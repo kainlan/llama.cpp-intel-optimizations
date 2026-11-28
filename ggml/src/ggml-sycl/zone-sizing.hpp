@@ -776,9 +776,12 @@ bool zone_onednn_plan_same(const zone_onednn_plan & a, const zone_onednn_plan & 
 // share. Pure.
 zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & plan, size_t capacity_bytes);
 
-// What a device's zone sizing knows before it decides, for zone_onednn_pp_admission_next. One struct with named
-// fields, so two flags or two sizes passed in the wrong order do not compile silently.
+// What a device's zone sizing knows before it decides, for zone_onednn_pp_admission_next. A caller sets each field by
+// name, so two flags or two sizes cannot trade places unread. The empty constructor is user-provided on purpose: it
+// makes the struct no aggregate, so a positional brace list, which would bring the swap back, does not compile.
 struct zone_onednn_pp_admission_next_inputs {
+    zone_onednn_pp_admission_next_inputs() {}
+
     bool             arena_active = false;    // the device has an arena now
     bool             give_back    = false;    // zone_arena_ensure_options::give_back is set
     zone_onednn_plan stored;                  // the plan stored on the zone now

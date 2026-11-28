@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1901,13 +1902,18 @@ int main() {
             CHECK(buffers(a_in, held, none, true, 1024, &src0, &src1) && src0 == 0 && src1 == 0,
                   "planned under its own zone at 1024 rows, A holds no f16 copy: the scratch supplies ffn_down");
         }
-        const ggml_sycl::zone_onednn_pp_admission next =
-            ggml_sycl::zone_onednn_pp_admission_next({ .arena_active       = true,
-                                                       .give_back          = false,
-                                                       .stored             = a_plan,
-                                                       .live               = b_plan,
-                                                       .capacity_bytes     = cap,
-                                                       .planned_zone_bytes = 0 });
+        // The inputs are set field by field: they are no aggregate, so a positional brace list, where two flags or
+        // two sizes could trade places unread, does not compile.
+        static_assert(!std::is_aggregate<ggml_sycl::zone_onednn_pp_admission_next_inputs>::value,
+                      "zone_onednn_pp_admission_next_inputs must not take a positional brace list");
+        ggml_sycl::zone_onednn_pp_admission_next_inputs next_in;
+        next_in.arena_active                           = true;
+        next_in.give_back                              = false;
+        next_in.stored                                 = a_plan;
+        next_in.live                                   = b_plan;
+        next_in.capacity_bytes                         = cap;
+        next_in.planned_zone_bytes                     = 0;
+        const ggml_sycl::zone_onednn_pp_admission next = ggml_sycl::zone_onednn_pp_admission_next(next_in);
         CHECK(same(next, ggml_sycl::zone_onednn_pp_admission_of(ggml_sycl::zone_onednn_plan_keep(a_plan, b_plan), cap)),
               "with an arena the next admission is the kept plan's over the zone's capacity");
         CHECK(next.planned_weights_bytes == 170 * mib && next.planned_activations_bytes == 17 * mib &&
@@ -1932,13 +1938,14 @@ int main() {
         const zone_onednn_plan                    a_tight    = plan(126 * mib, 160 * mib, 112 * mib, 14 * mib);
         const ggml_sycl::zone_onednn_pp_admission held_tight = ggml_sycl::zone_onednn_pp_admission_of(a_tight, cap);
         const zone_onednn_plan                    c_plan     = plan(190 * mib, 64 * mib, 150 * mib, 40 * mib);
-        const ggml_sycl::zone_onednn_pp_admission wider =
-            ggml_sycl::zone_onednn_pp_admission_next({ .arena_active       = true,
-                                                       .give_back          = false,
-                                                       .stored             = a_tight,
-                                                       .live               = c_plan,
-                                                       .capacity_bytes     = cap,
-                                                       .planned_zone_bytes = 0 });
+        ggml_sycl::zone_onednn_pp_admission_next_inputs wider_in;
+        wider_in.arena_active                           = true;
+        wider_in.give_back                              = false;
+        wider_in.stored                                 = a_tight;
+        wider_in.live                                   = c_plan;
+        wider_in.capacity_bytes                         = cap;
+        wider_in.planned_zone_bytes                     = 0;
+        const ggml_sycl::zone_onednn_pp_admission wider = ggml_sycl::zone_onednn_pp_admission_next(wider_in);
         CHECK(held_tight.pair_bound_bytes == 126 * mib && wider.pair_bound_bytes == 190 * mib,
               "the tight zone bounds the pair at 126 MiB, the wider plan kept in it at 190 MiB");
         {
@@ -1954,13 +1961,14 @@ int main() {
 
         // An owner with no live context, the loading model among them, is planned for the next admission alone: B under
         // the tight zone would be refused its own pair at its 512-row load, but the zone it keeps holds B's pair.
-        const ggml_sycl::zone_onednn_pp_admission b_next =
-            ggml_sycl::zone_onednn_pp_admission_next({ .arena_active       = true,
-                                                       .give_back          = false,
-                                                       .stored             = a_tight,
-                                                       .live               = b_plan,
-                                                       .capacity_bytes     = cap,
-                                                       .planned_zone_bytes = 0 });
+        ggml_sycl::zone_onednn_pp_admission_next_inputs b_next_in;
+        b_next_in.arena_active                           = true;
+        b_next_in.give_back                              = false;
+        b_next_in.stored                                 = a_tight;
+        b_next_in.live                                   = b_plan;
+        b_next_in.capacity_bytes                         = cap;
+        b_next_in.planned_zone_bytes                     = 0;
+        const ggml_sycl::zone_onednn_pp_admission b_next = ggml_sycl::zone_onednn_pp_admission_next(b_next_in);
         {
             size_t src0 = 1, src1 = 1;
             CHECK(buffers(b_in, held_tight, moving_to(b_next), false, 512, &src0, &src1) && src0 == 0 && src1 == 0,
@@ -1977,13 +1985,14 @@ int main() {
         const size_t                              short_cap  = 230 * mib;
         const ggml_sycl::zone_onednn_pp_admission kept_short = ggml_sycl::zone_onednn_pp_admission_of(
             ggml_sycl::zone_onednn_plan_keep_short(a_plan, b_plan, short_cap, 0), short_cap);
-        const ggml_sycl::zone_onednn_pp_admission short_next =
-            ggml_sycl::zone_onednn_pp_admission_next({ .arena_active       = true,
-                                                       .give_back          = false,
-                                                       .stored             = a_plan,
-                                                       .live               = b_plan,
-                                                       .capacity_bytes     = short_cap,
-                                                       .planned_zone_bytes = 0 });
+        ggml_sycl::zone_onednn_pp_admission_next_inputs short_in;
+        short_in.arena_active                                = true;
+        short_in.give_back                                   = false;
+        short_in.stored                                      = a_plan;
+        short_in.live                                        = b_plan;
+        short_in.capacity_bytes                              = short_cap;
+        short_in.planned_zone_bytes                          = 0;
+        const ggml_sycl::zone_onednn_pp_admission short_next = ggml_sycl::zone_onednn_pp_admission_next(short_in);
         CHECK(kept_short.planned_weights_bytes + kept_short.planned_activations_bytes <= kept_short.pair_bound_bytes,
               "a zone kept short holds the kept pair, so its halves fit its bound");
         CHECK(kept_short.pair_bound_bytes == 187 * mib && kept_short.planned_weights_bytes == 170 * mib &&
@@ -2001,12 +2010,14 @@ int main() {
         }
 
         // No arena yet: the next admission is the live plan over the zone the reserve is asked for.
-        CHECK(same(ggml_sycl::zone_onednn_pp_admission_next({ .arena_active       = false,
-                                                              .give_back          = false,
-                                                              .stored             = zone_onednn_plan(),
-                                                              .live               = b_plan,
-                                                              .capacity_bytes     = 0,
-                                                              .planned_zone_bytes = 300 * mib }),
+        ggml_sycl::zone_onednn_pp_admission_next_inputs no_arena_in;
+        no_arena_in.arena_active       = false;
+        no_arena_in.give_back          = false;
+        no_arena_in.stored             = zone_onednn_plan();
+        no_arena_in.live               = b_plan;
+        no_arena_in.capacity_bytes     = 0;
+        no_arena_in.planned_zone_bytes = 300 * mib;
+        CHECK(same(ggml_sycl::zone_onednn_pp_admission_next(no_arena_in),
                    ggml_sycl::zone_onednn_pp_admission_of(b_plan, 300 * mib)),
               "with no arena the next admission is the live plan over the planned ONEDNN zone");
         CHECK(same(ggml_sycl::zone_onednn_pp_admission_of(b_plan, 300 * mib),
@@ -2394,13 +2405,14 @@ int main() {
                 // The zone the sizing asks the reserve for: the pair and its Graph floor, or the pair alone where a
                 // quarter of the budget is smaller (the clamp never goes below the pair).
                 for (const size_t planned_zone : { live.bare_bytes + live.graph_floor_bytes, live.bare_bytes }) {
-                    const ggml_sycl::zone_onednn_pp_admission next =
-                        ggml_sycl::zone_onednn_pp_admission_next({ .arena_active       = true,
-                                                                   .give_back          = false,
-                                                                   .stored             = zone_onednn_plan(),
-                                                                   .live               = live,
-                                                                   .capacity_bytes     = early_zone,
-                                                                   .planned_zone_bytes = planned_zone });
+                    ggml_sycl::zone_onednn_pp_admission_next_inputs next_in;
+                    next_in.arena_active                           = true;
+                    next_in.give_back                              = false;
+                    next_in.stored                                 = zone_onednn_plan();
+                    next_in.live                                   = live;
+                    next_in.capacity_bytes                         = early_zone;
+                    next_in.planned_zone_bytes                     = planned_zone;
+                    const ggml_sycl::zone_onednn_pp_admission next = ggml_sycl::zone_onednn_pp_admission_next(next_in);
                     ggml_sycl::zone_onednn_pp_admission_moves moves;
                     (void) ggml_sycl::zone_onednn_pp_admission_moves_open(moves, next);
                     size_t w = 1, r = 1, src0 = 1, src1 = 1;
@@ -2432,13 +2444,14 @@ int main() {
         live.graph_floor_bytes = 64 * mib;
         live.weights_bytes     = 250 * mib;
         live.activations_bytes = 25 * mib;
-        const ggml_sycl::zone_onednn_pp_admission kept =
-            ggml_sycl::zone_onednn_pp_admission_next({ .arena_active       = true,
-                                                       .give_back          = true,
-                                                       .stored             = stored,
-                                                       .live               = live,
-                                                       .capacity_bytes     = early_zone,
-                                                       .planned_zone_bytes = live.bare_bytes });
+        ggml_sycl::zone_onednn_pp_admission_next_inputs give_back_in;
+        give_back_in.arena_active                      = true;
+        give_back_in.give_back                         = true;
+        give_back_in.stored                            = stored;
+        give_back_in.live                              = live;
+        give_back_in.capacity_bytes                    = early_zone;
+        give_back_in.planned_zone_bytes                = live.bare_bytes;
+        const ggml_sycl::zone_onednn_pp_admission kept = ggml_sycl::zone_onednn_pp_admission_next(give_back_in);
         CHECK(same(kept, ggml_sycl::zone_onednn_pp_admission_of(stored, early_zone)),
               "a give-back the zone is too small for moves to the plan it keeps, over the zone as built");
         CHECK(!ggml_sycl::zone_onednn_pp_scratch_supplies(true, true, kept.arena_active, kept.pair_bound_bytes,
@@ -2450,12 +2463,14 @@ int main() {
         small.bare_bytes        = 187 * mib;
         small.weights_bytes     = 170 * mib;
         small.activations_bytes = 17 * mib;
-        CHECK(same(ggml_sycl::zone_onednn_pp_admission_next({ .arena_active       = true,
-                                                              .give_back          = false,
-                                                              .stored             = stored,
-                                                              .live               = small,
-                                                              .capacity_bytes     = early_zone,
-                                                              .planned_zone_bytes = 251 * mib }),
+        ggml_sycl::zone_onednn_pp_admission_next_inputs small_in;
+        small_in.arena_active       = true;
+        small_in.give_back          = false;
+        small_in.stored             = stored;
+        small_in.live               = small;
+        small_in.capacity_bytes     = early_zone;
+        small_in.planned_zone_bytes = 251 * mib;
+        CHECK(same(ggml_sycl::zone_onednn_pp_admission_next(small_in),
                    ggml_sycl::zone_onednn_pp_admission_of(ggml_sycl::zone_onednn_plan_keep(stored, small), early_zone)),
               "a pair the zone holds keeps it: the next admission is the kept plan's over the zone's capacity");
 

@@ -806,11 +806,17 @@ def claim_readers_ask_for_their_own_half(sycl: str) -> bool:
 
 # ---- D14: a zone sizing re-plans every model for the plan it will store, before the RUNTIME read ------------------
 
-# The ensure's own members, each passed by its field's name (zone_onednn_pp_admission_next_inputs).
-MOVE_IN_ENSURE = ("const size_t admission_move = planned_dense_scratch_admission_move(dev_id, "
-                  "zone_onednn_pp_admission_next({ .arena_active = arena_active(), "
-                  ".give_back = options.give_back != nullptr, .stored = onednn_zone_plan_load(), .live = live_plan, "
-                  ".capacity_bytes = zone_capacity(vram_zone_id::ONEDNN), .planned_zone_bytes = onednn_zone }));")
+# The ensure's own members, each set by its field's name (zone_onednn_pp_admission_next_inputs), all six right before
+# the call, so none is left at its default and nothing between them changes one.
+MOVE_INPUT_CAPACITY = "next_inputs.capacity_bytes = zone_capacity(vram_zone_id::ONEDNN);"
+MOVE_INPUT_ZONE = "next_inputs.planned_zone_bytes = onednn_zone;"
+MOVE_INPUT_GIVE_BACK = "next_inputs.give_back = options.give_back != nullptr;"
+MOVE_IN_ENSURE = ("zone_onednn_pp_admission_next_inputs next_inputs; "
+                  "next_inputs.arena_active = arena_active(); " + MOVE_INPUT_GIVE_BACK + " "
+                  "next_inputs.stored = onednn_zone_plan_load(); next_inputs.live = live_plan; "
+                  + MOVE_INPUT_CAPACITY + " " + MOVE_INPUT_ZONE + " "
+                  "const size_t admission_move = planned_dense_scratch_admission_move(dev_id, "
+                  "zone_onednn_pp_admission_next(next_inputs));")
 SETTLE_GUARD = "const planned_dense_scratch_admission_settle_on_exit settle_on_exit{ *this, dev_id, admission_move };"
 # The move's argument that a zone the reserve rounds up admits no less needs the zone floored at the live pair.
 ZONE_FLOOR_WITNESS = "GGML_SYCL_WITNESS(onednn_zone >= live_plan.bare_bytes, "
@@ -1396,7 +1402,16 @@ def test_mutant_zone_sizing_moving_a_give_back_as_a_rebuild_fails():
     # A give-back keeps a zone too small for the live pair as built and stores nothing; moved as a sizing that may
     # rebuild, it would admit the live pair over a zone nobody builds.
     assert not claim_zone_sizing_moves_the_admission_first(
-        _once(CACHE, ".give_back = options.give_back != nullptr,", ".give_back = false,", within=ENSURE_SIG))
+        _once(CACHE, MOVE_INPUT_GIVE_BACK, "next_inputs.give_back = false;", within=ENSURE_SIG))
+
+
+def test_mutant_zone_sizing_swapping_the_two_zone_sizes_fails():
+    # The zone's capacity now and the zone the reserve is asked for are both sizes; swapped, the move would plan a
+    # kept zone over the size asked for and a rebuild over the zone it replaces.
+    swapped = _once(_once(CACHE, MOVE_INPUT_CAPACITY, "next_inputs.capacity_bytes = onednn_zone;", within=ENSURE_SIG),
+                    MOVE_INPUT_ZONE, "next_inputs.planned_zone_bytes = zone_capacity(vram_zone_id::ONEDNN);",
+                    within=ENSURE_SIG)
+    assert not claim_zone_sizing_moves_the_admission_first(swapped)
 
 
 def test_mutant_zone_sizing_without_the_zone_floor_witness_fails():
