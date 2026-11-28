@@ -1,4 +1,4 @@
-== item1b-14r-vs-b98615804: <lead-scratchpad>/t31w-minors/red/test-zone-sizing@c922e97f0.cpp lines 2206-2298 against b98615804's zone-sizing (b98615804 sycl: the dense f16 plan keeps the oneDNN-supplied weights by activation row width)
+== item1b-14r-vs-b98615804: <RED>/test-zone-sizing@c922e97f0.cpp lines 2206-2298 against b98615804's zone-sizing (b98615804 sycl: the dense f16 plan keeps the oneDNN-supplied weights by activation row width)
 == glue: glue-b.hpp
 glued: zone_dequant_f16_planned_at_merged x6, zone_dense_scratch_largest_ubatch x2, blocks closed after line 2298: 0
 == run

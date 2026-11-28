@@ -1,4 +1,4 @@
-== item1c-f1-14p-vs-5f32487b0: <lead-scratchpad>/t31w-minors/red/test-zone-sizing@c922e97f0.cpp lines 1854-1922 against 5f32487b0's zone-sizing (5f32487b0 sycl: plan the f16 copies the oneDNN PP scratch refuses at the context's micro-batch)
+== item1c-f1-14p-vs-5f32487b0: <RED>/test-zone-sizing@c922e97f0.cpp lines 1854-1922 against 5f32487b0's zone-sizing (5f32487b0 sycl: plan the f16 copies the oneDNN PP scratch refuses at the context's micro-batch)
 == glue: glue-c.hpp
 glued: zone_dequant_f16_inputs x3, zone_dequant_f16_pairs_add x3, zone_dequant_f16_planned_for_owner x1, zone_onednn_pp_admission_moves x3, zone_onednn_pp_admission_moves_open x1, zone_onednn_pp_admission_of x2, zone_onednn_pp_admission_next x1, blocks closed after line 1922: 1
 == run

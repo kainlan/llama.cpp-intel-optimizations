@@ -1,6 +1,0 @@
-== item1b-14r-control-head: <lead-scratchpad>/t31w-minors/red/test-zone-sizing@c922e97f0.cpp lines 2206-2298 against c922e97f0's zone-sizing (c922e97f0 test: blank lines around the model table's struct in the rebuilt-zone case)
-== glue: empty-glue.hpp
-glued: blocks closed after line 2298: 0
-== run
-PASS: every check of the extracted lines held
-== exit 0

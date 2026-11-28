@@ -1,0 +1,6 @@
+== item5-aggregate-mutant-d3f3fcba7: test-zone-sizing at d3f3fcba7 (d3f3fcba7 sycl: fill zone_onednn_pp_admission_next_inputs by name, the C++17 way) against <RED>/tree-d3f3fcba7-aggregate-mutant
+<RED>/tree-d3f3fcba7-aggregate-mutant/ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:1907:23: error: static assertion failed due to requirement '!std::is_aggregate<ggml_sycl::zone_onednn_pp_admission_next_inputs>::value': zone_onednn_pp_admission_next_inputs must not take a positional brace list
+ 1907 |         static_assert(!std::is_aggregate<ggml_sycl::zone_onednn_pp_admission_next_inputs>::value,
+      |                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1 error generated.
+== COMPILE FAILED

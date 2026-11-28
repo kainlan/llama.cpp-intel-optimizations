@@ -1,6 +1,6 @@
 // Case 14r against b98615804: the union snapshot. b98615804 keeps each model's f16 pairs by row width, but its
-// plan-at-n_ubatch readers (planned_dense_scratch_snapshot_of in b98615804's unified-cache.cpp) build ONE inputs for the
-// device: the always-counted figures the largest over the owners (merged_accepted) and every owner's pairs added
+// plan-at-n_ubatch readers (planned_dense_scratch_snapshot_of in b98615804's unified-cache.cpp) build ONE inputs for
+// the device: the always-counted figures the largest over the owners (merged_accepted) and every owner's pairs added
 // into one set by row width (zone_dequant_f16_pairs_add), then plan that set as one model's
 // (planned_dense_scratch_bytes_at_for: zone_dequant_f16_planned_at). b98615804 has no per-model merge, so the merged
 // names below are that snapshot, built from b98615804's own functions; the fit's search took the same single inputs
@@ -9,7 +9,8 @@
 
 namespace glue {
 
-inline ggml_sycl::zone_dequant_f16_inputs snapshot_of(const ggml_sycl::zone_dequant_f16_inputs * models, size_t n_models) {
+inline ggml_sycl::zone_dequant_f16_inputs snapshot_of(const ggml_sycl::zone_dequant_f16_inputs * models,
+                                                      size_t                                     n_models) {
     ggml_sycl::zone_dequant_f16_inputs snapshot;
     for (size_t i = 0; i < n_models; ++i) {
         snapshot.weight_bytes         = std::max(snapshot.weight_bytes, models[i].weight_bytes);

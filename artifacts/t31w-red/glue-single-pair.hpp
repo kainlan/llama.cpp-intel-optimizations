@@ -19,7 +19,9 @@ struct zone_dequant_f16_inputs {
     zone_dequant_f16_pairs pairs;
 };
 
-inline void zone_dequant_f16_pairs_add(zone_dequant_f16_pairs & pairs, size_t weight_bytes, size_t src1_bytes_per_token) {
+inline void zone_dequant_f16_pairs_add(zone_dequant_f16_pairs & pairs,
+                                       size_t                   weight_bytes,
+                                       size_t                   src1_bytes_per_token) {
     // One shape per op, so each op is its own per-layer group.
     const int64_t op = 1 + static_cast<int64_t>(pairs.inventory.size());
     for (size_t layer = 0; layer < ggml_sycl::k_zone_per_layer_min_group; ++layer) {

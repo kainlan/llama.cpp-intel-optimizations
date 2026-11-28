@@ -1,0 +1,4 @@
+== item5-control-d3f3fcba7: test-zone-sizing at d3f3fcba7 (d3f3fcba7 sycl: fill zone_onednn_pp_admission_next_inputs by name, the C++17 way) against <RED>/tree-d3f3fcba7
+== run
+PASS: zone-sizing structural path-scoped maxima
+== exit 0
