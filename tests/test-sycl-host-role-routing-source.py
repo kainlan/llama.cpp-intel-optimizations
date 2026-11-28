@@ -578,7 +578,7 @@ SITE_TABLE = [
     (_GS, "ggml_sycl_moe_direct_host_prepare", i + 1, _AMHP, _HC, _ES, "-", cohort, "-", "host", "SCRATCH", "-",
      "EXPERT")
     for i, cohort in enumerate(['"moe_direct_host_activation"', '"moe_direct_host_output"',
-                                '"moe_q1_nvfp4_recipe_workspace"'])
+                                '"moe_direct_host_activation_q8"', '"moe_q1_nvfp4_recipe_workspace"'])
 ] + [
     (_GS, "ggml_sycl_mul_mat_id", 8, "assign", _HC, _ES, "-", '"moe_pp_cpu_island_act"', "-", "host", "SCRATCH", "-",
      "EXPERT"),
@@ -760,9 +760,9 @@ NEW_ROWS = {
 
 # The doc's per-class counts that the tree no longer matches: (phrase in the doc, class, role, the tree's count).
 DOC_COUNT_DRIFT = [
-    ("23 `EXPERT_STAGING`", "EXPERT", _ES, 27,
-     "ggml_sycl_mul_mat_id's moe_q1_nvfp4_recipe_workspace and ggml_sycl_moe_direct_host_prepare's activation, output "
-     "and recipe workspace are new; moe_stream_ring::reserve is a 28th, device tier"),
+    ("23 `EXPERT_STAGING`", "EXPERT", _ES, 28,
+     "ggml_sycl_mul_mat_id's moe_q1_nvfp4_recipe_workspace and ggml_sycl_moe_direct_host_prepare's activation, output, "
+     "activation_q8 and recipe workspace are new; moe_stream_ring::reserve is a 29th, device tier"),
 ]
 
 

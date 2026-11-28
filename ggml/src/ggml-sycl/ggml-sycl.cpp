@@ -86682,16 +86682,21 @@ static expert_dispatch_entry ggml_sycl_make_expert_dispatch_entry(int64_t       
 }
 
 // What the host leg of a MUL_MAT_ID node whose batch mixes card and HOST experts owns. Its host experts' occurrences run
-// on the CPU through the host recipe, one task per occurrence, and their rows reach dst after the card kernel's output
-// copy. The three buffers are host-pinned and held until the node's terminal task: the job reads the activations and
-// writes the output, and the copies on the node's queue read the output after the job.
+// on the CPU through the host recipe, one task per occurrence, all of them as one batch on the CPU arena
+// (ggml_sycl_cpu_moe_host_aos_execute_batch, plan Task 27), and their rows reach dst after the card kernel's output
+// copy. The four buffers are host-pinned and held until the node's terminal task: the job reads the activations,
+// quantizes them into activation_q8 and writes the output, and the copies on the node's queue read the output after
+// the job.
 struct moe_direct_host_work {
     std::vector<cpu_moe_host_aos_task> tasks;          // occurrence order; each holds its expert's host lease
     std::vector<uint32_t>              occurrences;    // tasks[i]'s occurrence in the batch, strictly increasing
     std::vector<sycl::event>           marker_inputs;  // the host experts' ready events, then the activation copy
     ggml_sycl::mem_handle              activation;     // the dense activation rows span_first_row .. + span_rows
     ggml_sycl::mem_handle              output;         // [task][N]
-    ggml_sycl::mem_handle              workspace;      // the recipe's workspace, used by each task in turn
+    ggml_sycl::mem_handle              activation_q8;  // [task][qrow]: each task's activation row, quantized once
+    size_t                             activation_q8_bytes = 0;
+    ggml_sycl::mem_handle              workspace;      // the recipe's workspace: each task's check validates its lease;
+                                                       // the batch does not write it
     size_t                             span_first_row = 0;
     size_t                             span_rows      = 0;
     size_t                             row_k          = 0;  // K, the activation row length
@@ -86702,8 +86707,8 @@ struct moe_direct_host_work {
 
 // A mixed node's host leg: its work, the job's input marker, and the job once launched.
 //
-// let_go_job() is the one way a leg stops its job early. A job let go stops waiting for its input marker and runs no
-// further task, so it writes no more rows; only a leg whose rows nothing will read lets its job go. That is so twice:
+// let_go_job() is the one way a leg stops its job early. A job let go stops waiting for its input marker and does not
+// start its batch, so it writes no rows; only a leg whose rows nothing will read lets its job go. That is so twice:
 // - The leg is going (the destructor). `job` comes from std::async, so its last copy waits the job, and a job still
 //   waiting for its marker would wait for a device write that may never come. A leg parked in a terminal goes when the
 //   workspace registry lets its slot go, and at process exit that registry (unified_cache_moe_mmid_registry()'s
@@ -86712,8 +86717,8 @@ struct moe_direct_host_work {
 // - The leg is parked after its graph failed (the direct block's catch, before the terminal task is submitted): its
 //   job would otherwise wait for a marker that may never be written, spinning a core until exit.
 // Either way, whoever drops the leg, under the registry's and the pool's locks or on the submitting thread, waits at
-// most for the task in hand. On the terminal task's path the join has already waited the job, and the flag changes
-// nothing.
+// most for the batch in hand: the job reads the flag last just before its batch, which then runs all of the leg's tasks
+// on the CPU arena. On the terminal task's path the join has already waited the job, and the flag changes nothing.
 struct moe_direct_host_leg {
     std::shared_ptr<moe_direct_host_work> work;
     ggml_sycl::cpu_job_input_marker       marker;
@@ -93200,8 +93205,8 @@ static moe_direct_host_prepared ggml_sycl_moe_direct_host_prepare(ggml_backend_s
         tickets.push_back(std::move(ticket));
     }
     // The recipe's workspace is the one buffer with a plan term: the plan sizes moe_host_recipe_workspace_bytes for
-    // every host recipe. The activation and output buffers below have none; they fit through the host SCRATCH zone's
-    // headroom, so their refusals name no plan term.
+    // every host recipe. The activation, output and activation_q8 buffers below have none; they fit through the host
+    // SCRATCH zone's headroom, so their refusals name no plan term.
     if (recipe_bytes == 0 || recipe_bytes > plan.moe_host_recipe_workspace_bytes) {
         return refuse_workspace("recipe_workspace", recipe_bytes, plan.moe_host_recipe_workspace_bytes);
     }
@@ -93226,6 +93231,21 @@ static moe_direct_host_prepared ggml_sycl_moe_direct_host_prepare(ggml_backend_s
                                       &work->output)) {
         return refuse_workspace("output", out_size, std::nullopt);
     }
+    // The batch quantizes each task's activation row once, into its own row of this buffer: the vec-dot type's row of
+    // K values per task, about a quarter of the f32 activation span.
+    const auto * src0_traits = src0 ? ggml_sycl_get_type_traits_cpu(src0->type) : nullptr;
+    const auto * vdt_traits =
+        src0_traits && src0_traits->vec_dot ? ggml_sycl_get_type_traits_cpu(src0_traits->vec_dot_type) : nullptr;
+    if (!vdt_traits) {
+        return refuse_workspace("activation_q8", 0, std::nullopt);
+    }
+    const size_t q8_size = host.size() * ggml_row_size(src0_traits->vec_dot_type, K);
+    if (!allocate_managed_host_pinned(queue, ctx.device, q8_size, ggml_sycl::alloc_role::EXPERT_STAGING,
+                                      ggml_sycl::runtime_category::HOST_COMPUTE, "moe_direct_host_activation_q8",
+                                      &work->activation_q8)) {
+        return refuse_workspace("activation_q8", q8_size, std::nullopt);
+    }
+    work->activation_q8_bytes = q8_size;
     if (!allocate_managed_host_pinned(queue, ctx.device, recipe_bytes, ggml_sycl::alloc_role::EXPERT_STAGING,
                                       ggml_sycl::runtime_category::HOST_COMPUTE, "moe_q1_nvfp4_recipe_workspace",
                                       &work->workspace)) {
@@ -93281,9 +93301,11 @@ static bool ggml_sycl_moe_direct_host_gather(sycl::queue &                      
     return ggml_sycl::unified_cache_cpu_job_input_marker_arm(queue, work.marker_inputs, &leg->marker, why);
 }
 
-// The job runs on its own thread. Every task passed the host recipe's check before admission, so a refusal here is a
-// broken invariant: it is logged and thrown into the job's future, which the join's host task rethrows, and the graph
-// fails at its boundary. Nothing aborts.
+// The job runs on its own thread, and runs the leg's tasks as one batch on the CPU arena
+// (ggml_sycl_cpu_moe_host_aos_execute_batch): the batch quantizes each task's activation row into activation_q8 and
+// writes each task's output row; the recipe workspace is checked but not written by it. Every task passed the host
+// recipe's check before admission, so a refusal here is a broken invariant: it is logged and thrown into the job's
+// future, which the join's host task rethrows, and the graph fails at its boundary. Nothing aborts.
 static void ggml_sycl_moe_direct_host_launch(moe_direct_host_leg * leg) {
     leg->job =
         std::async(std::launch::async, [work = leg->work, marker = leg->marker]() mutable {
@@ -93291,31 +93313,38 @@ static void ggml_sycl_moe_direct_host_launch(moe_direct_host_leg * leg) {
             // join's host task may), so the job lets go of the buffers and leases when it returns.
             const std::shared_ptr<moe_direct_host_work> held   = std::move(work);
             const ggml_sycl::cpu_job_input_marker       inputs = std::move(marker);
-            // A job let go (moe_direct_host_leg) throws here or before its next task: the input wait ignores let_go.
+            // A job let go (moe_direct_host_leg) throws here or before its batch: the input wait ignores let_go.
             ggml_sycl::cpu_job_input_marker_wait(inputs, &held->let_go);
             if (held->let_go.load(std::memory_order_acquire)) {
                 throw std::runtime_error("MUL_MAT_ID direct route host job let go before its inputs landed");
             }
             moe_cpu_job_wait_inputs(inputs, nullptr, 0);
-            for (size_t t = 0; t < held->tasks.size(); ++t) {
-                if (held->let_go.load(std::memory_order_acquire)) {
-                    throw std::runtime_error("MUL_MAT_ID direct route host job let go before all its tasks ran");
-                }
-                ggml_sycl::moe_batch_reject_reason reject = ggml_sycl::moe_batch_reject_reason::NONE;
-                bool executed                             = ggml_sycl_cpu_moe_host_aos_execute(held->tasks[t], &reject);
+            if (held->let_go.load(std::memory_order_acquire)) {
+                throw std::runtime_error("MUL_MAT_ID direct route host job let go before its tasks ran");
+            }
+            ggml_sycl::moe_batch_reject_reason reject = ggml_sycl::moe_batch_reject_reason::NONE;
+            size_t                             failed = 0;
+            bool executed = ggml_sycl_cpu_moe_host_aos_execute_batch(held->tasks.data(), held->tasks.size(),
+                                                                     held->activation_q8.resolve().ptr,
+                                                                     held->activation_q8_bytes, &reject, &failed);
 #ifdef GGML_SYCL_Q1_NVFP4_ROUTE_TESTING
-                // The one way to witness this refusal: a correct build's check before admission rules it out.
-                if (executed && ggml_sycl_q1_nvfp4_test_consume_failure(GGML_SYCL_Q1_NVFP4_TEST_FAILURE_HOST_JOB)) {
-                    executed = false;
-                    reject   = ggml_sycl::moe_batch_reject_reason::RECIPE_MISMATCH;
-                }
+            // The one way to witness this refusal: a correct build's check before admission rules it out.
+            if (executed && ggml_sycl_q1_nvfp4_test_consume_failure(GGML_SYCL_Q1_NVFP4_TEST_FAILURE_HOST_JOB)) {
+                executed = false;
+                reject   = ggml_sycl::moe_batch_reject_reason::RECIPE_MISMATCH;
+                failed   = 0;
+            }
 #endif
-                if (!executed) {
+            if (!executed) {
+                if (failed < held->occurrences.size()) {
                     GGML_LOG_ERROR("[MOE-HOST-JOB] tensor=%s route=direct step=host_job occurrence=%u reason=%s\n",
-                                   held->tensor.c_str(), static_cast<unsigned>(held->occurrences[t]),
+                                   held->tensor.c_str(), static_cast<unsigned>(held->occurrences[failed]),
                                    ggml_sycl::moe_batch_reject_reason_name(reject));
-                    throw std::runtime_error("MUL_MAT_ID direct route host task refused");
+                } else {
+                    GGML_LOG_ERROR("[MOE-HOST-JOB] tensor=%s route=direct step=host_job occurrence=none reason=%s\n",
+                                   held->tensor.c_str(), ggml_sycl::moe_batch_reject_reason_name(reject));
                 }
+                throw std::runtime_error("MUL_MAT_ID direct route host task refused");
             }
         }).share();
 }

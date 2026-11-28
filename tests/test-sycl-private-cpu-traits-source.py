@@ -128,8 +128,12 @@ PROVIDER_FILES = ("cpu-traits-support.cpp", "cpu-traits-support.hpp")
 # Comment-blind call-site inventory of the private provider's wrapper, per consumer file. A new consumer, or
 # a consumer growing a call, is a deliberate edit here rather than a drifting literal total.
 # cpu-dispatch.cpp: 24. The host recipe's check (cpu_moe_host_aos_check_into) asks for the type's traits and its
-# vec-dot traits once, and its executor runs on what the check found rather than asking again.
-EXPECTED_PRIVATE_TRAIT_CALLS = {"cpu-dispatch.cpp": 24, "ggml-sycl.cpp": 8, "unified-cache.cpp": 1}
+# vec-dot traits once, and its executors, the single task and the batch, run on what the check found rather than
+# asking again.
+# ggml-sycl.cpp: 11. The host recipe's type test (ggml_sycl_moe_host_recipe_type_ok) asks for the type's traits and its
+# vec-dot traits, and so does the direct route's host leg (ggml_sycl_moe_direct_host_prepare), which sizes the batch's
+# Q8 activation buffer from the vec-dot type (llama.cpp-lj12).
+EXPECTED_PRIVATE_TRAIT_CALLS = {"cpu-dispatch.cpp": 24, "ggml-sycl.cpp": 11, "unified-cache.cpp": 1}
 private_trait_calls, raw_trait_calls = {}, {}
 for p in sorted(sycl_dir.rglob("*")):
     if p.suffix not in (".cpp", ".hpp") or "tests" in p.parts or p.name in PROVIDER_FILES:

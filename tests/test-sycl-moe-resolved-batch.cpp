@@ -4,8 +4,11 @@
 #include "ggml-sycl/moe-resolved-batch.hpp"
 #include "ggml-sycl/unified-cache.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +31,14 @@ struct cpu_moe_host_aos_task {
 
 bool ggml_sycl_cpu_moe_host_aos_execute(const cpu_moe_host_aos_task & task,
                                         ggml_sycl::moe_batch_reject_reason * reject = nullptr);
+bool ggml_sycl_cpu_moe_host_aos_check(const cpu_moe_host_aos_task &        task,
+                                      ggml_sycl::moe_batch_reject_reason * reject = nullptr);
+bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *        tasks,
+                                              size_t                               n_tasks,
+                                              void *                               q8,
+                                              size_t                               q8_bytes,
+                                              ggml_sycl::moe_batch_reject_reason * reject      = nullptr,
+                                              size_t *                             failed_task = nullptr);
 
 #define CHECK(c)                                                 \
     do {                                                         \
@@ -1069,6 +1080,147 @@ static bool test_numerical_q1_nvfp4_host_executor() {
     return true;
 }
 
+// The direct route's host leg runs its tasks as one batch (llama.cpp-lj12, plan Task 27). Seven one-row tasks on three
+// experts, each expert's tasks far apart in task order: every output row is bit-identical to the single-task
+// executor's on the same task, a refusal writes nothing, and an empty batch is a no-op. N = 96 leaves the second 64-row
+// block partial.
+static bool test_host_aos_execute_batch() {
+    using namespace ggml_sycl;
+    int identity = 300;
+    for (ggml_type type : { GGML_TYPE_NVFP4, GGML_TYPE_Q1_0 }) {
+        constexpr int64_t K = 256, N = 96;
+        constexpr size_t  n_experts = 3, n_tasks = 7;
+        const int32_t     ids[n_tasks] = { 0, 1, 0, 2, 1, 0, 2 };
+        const auto *      traits       = ggml_sycl_get_type_traits_cpu(type);
+        CHECK(traits && traits->vec_dot);
+        const auto * base_traits = ggml_get_type_traits(type);
+        CHECK(base_traits && base_traits->from_float_ref);
+        const size_t row_size = ggml_row_size(type, K);
+        const size_t qrow     = ggml_row_size(traits->vec_dot_type, K);
+
+        std::vector<std::vector<uint8_t>> weights(n_experts, std::vector<uint8_t>(row_size * N, 0));
+        std::vector<float>                values(static_cast<size_t>(K));
+        for (size_t e = 0; e < n_experts; ++e) {
+            for (int64_t n = 0; n < N; ++n) {
+                for (int64_t k = 0; k < K; ++k) {
+                    values[static_cast<size_t>(k)] =
+                        float(int((k * 5 + n * 3 + int64_t(e) * 11) % 17) - 8) / float(5 + e);
+                }
+                base_traits->from_float_ref(values.data(), weights[e].data() + static_cast<size_t>(n) * row_size, K);
+            }
+        }
+        // PROMPT recipes admitted for n_tasks rows, so a task that asks for 2 rows passes the shared check and only
+        // the batch's one-row rule refuses it.
+        std::vector<moe_batch_route> routes;
+        for (size_t e = 0; e < n_experts; ++e) {
+            auto route = route_for(weights[e].data(), -1, moe_batch_residency::HOST, GGML_LAYOUT_AOS, GGML_LAYOUT_AOS,
+                                   identity++);
+            route.recipe.request = { moe_route_phase::PROMPT, K, N, n_tasks, type, 0 };
+            CHECK(plan_moe_host_workspace(route.recipe.request, qrow, sizeof(size_t) * 4, &route.recipe.workspace));
+            routes.push_back(route);
+        }
+        auto admitted = build_moe_resolved_batch(ids, n_tasks, 1, 0, [&](int32_t id) { return routes[id]; });
+        CHECK(admitted && admitted.batch.operands.size() == n_tasks);
+        const size_t         bytes = routes[0].recipe.workspace.total_bytes;
+        std::vector<uint8_t> storage(bytes + 128);
+        void *               raw       = storage.data();
+        size_t               available = storage.size();
+        void *               aligned   = std::align(routes[0].recipe.workspace.alignment, bytes, raw, available);
+        CHECK(aligned);
+        const mem_handle workspace_lease = weight_handle(aligned, 0, GGML_LAYOUT_AOS, identity++, false);
+
+        std::vector<float> activations(n_tasks * K);
+        for (size_t t = 0; t < n_tasks; ++t) {
+            for (int64_t k = 0; k < K; ++k) {
+                activations[t * K + static_cast<size_t>(k)] = float((k * 7 + int64_t(t) * 3) % 13) / 4.0f - 1.5f;
+            }
+        }
+        std::vector<float>                 expected(n_tasks * N, 0.0f), output(n_tasks * N, 99.0f);
+        std::vector<cpu_moe_host_aos_task> tasks(n_tasks);
+        for (size_t t = 0; t < n_tasks; ++t) {
+            tasks[t].recipe                    = admitted.batch.operands[t].recipe();
+            tasks[t].admitted_recipe_signature = admitted.batch.operands[t].admitted_recipe_signature();
+            tasks[t].weight_lease              = admitted.batch.operands[t].lease();
+            tasks[t].activations               = activations.data() + t * K;
+            tasks[t].output                    = output.data() + t * N;
+            tasks[t].workspace                 = aligned;
+            tasks[t].workspace_bytes           = bytes;
+            tasks[t].workspace_lease           = workspace_lease;
+            tasks[t].execution_rows            = 1;
+        }
+        // Expected: the single-task executor on each task in turn, each into its own row.
+        moe_batch_reject_reason reject = moe_batch_reject_reason::NONE;
+        for (size_t t = 0; t < n_tasks; ++t) {
+            cpu_moe_host_aos_task one = tasks[t];
+            one.output                = expected.data() + t * N;
+            CHECK(ggml_sycl_cpu_moe_host_aos_execute(one, &reject));
+        }
+        // Positive control: the reference rows are not zero (a zero block scale returns exactly 0) and the rows of one
+        // expert differ, so a batch that hands one task's row to another fails the comparison.
+        bool nonzero = false;
+        for (float v : expected) {
+            nonzero = nonzero || v != 0.0f;
+        }
+        CHECK(nonzero);
+        CHECK(std::memcmp(expected.data(), expected.data() + 2 * N, N * sizeof(float)) != 0);
+        auto untouched = [&]() {
+            for (float v : output) {
+                if (v != 99.0f) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto rows_match = [&](size_t t) {
+            if (std::memcmp(output.data() + t * N, expected.data() + t * N, N * sizeof(float)) == 0) {
+                return true;
+            }
+            std::fprintf(stderr, "FAIL: %s batch row %zu differs from the single-task executor's\n",
+                         ggml_type_name(type), t);
+            return false;
+        };
+
+        std::vector<uint8_t> q8(n_tasks * qrow);
+        size_t               failed = SIZE_MAX;
+        reject                      = moe_batch_reject_reason::RECIPE_MISSING;
+        CHECK(ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size(), &reject, &failed));
+        CHECK(reject == moe_batch_reject_reason::NONE);
+        for (size_t t = 0; t < n_tasks; ++t) {
+            CHECK(rows_match(t));
+        }
+
+        // A q8 buffer one byte short, or none, is refused before anything is written.
+        std::fill(output.begin(), output.end(), 99.0f);
+        failed = SIZE_MAX;
+        CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size() - 1, &reject,
+                                                        &failed));
+        CHECK(reject == moe_batch_reject_reason::WORKSPACE_UNDERSIZED && failed == 0 && untouched());
+        CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, nullptr, q8.size(), &reject, &failed));
+        CHECK(reject == moe_batch_reject_reason::WORKSPACE_UNDERSIZED && untouched());
+
+        // A task of two rows passes the shared check but not the batch's one-row rule: refused by name, nothing
+        // written, the task named.
+        tasks[4].execution_rows = 2;
+        CHECK(ggml_sycl_cpu_moe_host_aos_check(tasks[4], &reject));
+        failed = SIZE_MAX;
+        CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size(), &reject, &failed));
+        CHECK(reject == moe_batch_reject_reason::RECIPE_MISMATCH && failed == 4 && untouched());
+        tasks[4].execution_rows = 1;
+
+        // No tasks: true, nothing written.
+        reject = moe_batch_reject_reason::RECIPE_MISSING;
+        CHECK(ggml_sycl_cpu_moe_host_aos_execute_batch(nullptr, 0, nullptr, 0, &reject, &failed));
+        CHECK(reject == moe_batch_reject_reason::NONE && untouched());
+
+        // One task alone, a group of one: its row matches, and no other row is written.
+        CHECK(ggml_sycl_cpu_moe_host_aos_execute_batch(&tasks[3], 1, q8.data(), qrow, &reject, &failed));
+        CHECK(rows_match(3));
+        std::fill(output.begin() + 3 * N, output.begin() + 4 * N, 99.0f);
+        CHECK(untouched());
+    }
+    return true;
+}
+
 static bool test_decode_admission_is_route_mode_independent() {
     int           local = 13;
     const int32_t ids[] = { 2, 2 };
@@ -1206,7 +1358,7 @@ int main() {
         !test_planned_prompt_hybrid_identity_readiness_and_layout_miss() ||
         !test_retained_role_alignment_and_terminal_transaction() || !test_recipe_matrix_workspace_and_immutability() ||
         !test_recipe_workspace_follows_the_planned_micro_batch() || !test_numerical_q1_nvfp4_host_executor() ||
-        !test_decode_admission_is_route_mode_independent()) {
+        !test_host_aos_execute_batch() || !test_decode_admission_is_route_mode_independent()) {
         return 1;
     }
     if (!test_staged_ring_route_contract() || !test_admission_entry_reuse_is_graph_keyed_for_staged_bundles()) {
