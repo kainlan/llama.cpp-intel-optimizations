@@ -4,8 +4,9 @@ entry's lease until the fill's event.
 
 The fill's source is read by a copy that runs after the call returns, so a cache
 reclaim that frees the source early would corrupt the copy. Each caller whose source
-is a cache entry therefore builds an owner handoff over that source and retains it to
-the stage result's event.
+is a cache entry therefore holds that source's lease until the stage result's event: it
+builds an owner handoff over the source and retains it to the event, or (the prefetcher)
+keeps the source owner in the request beside the event.
 
 This is a tripwire, not a proof. A later change to a lease site, made without knowing
 the rule, fails here and has to update a pin in the same commit, where a reviewer sees it.
@@ -24,18 +25,26 @@ not tests/, which is test code, and not docs/, which is markdown):
     the assignments that bind the names it uses through the retain: the handoff built
     over the handle the kernel reads, the stage call and its out-handle, the destination
     installed on the handoff, and the retain over that very stage result.
-  * The handoff struct, the retain helper, get_cached_tensor_ptr and the prefetcher's
-    cancel_all and gc_completed are pinned whole; so are the prefetcher's request block
-    (stage call through the end of hint_locked) and await_owned's wait-then-erase span.
+  * The handoff struct, the retain helper, get_cached_tensor_ptr,
+    ggml_sycl_get_cached_tensor_ptr_for and the prefetcher's cancel_all, await_owned and
+    gc_completed are pinned whole; so is the prefetcher's request block (stage call
+    through the end of hint_locked). Every statement in expert-prefetch.cpp that removes
+    from or replaces inflight_ is in RELEASES.
   * In the dense preload, src_ptr is assigned only at its declaration and from `cached`,
-    and get_cached_tensor_ptr is the only producer of `cached` (so it stays tensor->data).
-  * Each pinned signature occurs exactly once, and no #define or #undef names a pinned
-    identifier, so a second copy or a macro cannot hide the real one.
+    `cached` only from ggml_sycl_get_cached_tensor_ptr_for (whose only non-null return is
+    get_cached_tensor_ptr's, pinned to return nullptr), and nothing takes their address;
+    so src_ptr stays tensor->data.
+  * The prefetch descriptor pairs src_ptr with the source owner, and hint_locked never
+    reassigns the owner before the stage call.
+  * Each pinned definition occurs exactly once (a wrapped signature or a forward
+    declaration is fine), and no #define or #undef names a pinned identifier, so a second
+    copy or a macro cannot hide the real one.
 
 LIMITS.  Each is one sentence.
-  * This reads text, not control flow: an early `continue` or `return` ahead of a retain,
-    or a retain moved to a path a block does not cover, needs a device test.
+  * Control flow outside the pinned spans is not seen: which paths reach a pinned site
+    needs a device test.
   * Names are bound only inside the pinned spans; an assignment outside them is not seen.
+  * A #define of an unpinned name that a pinned span uses is not seen.
   * A call spelled by token pasting (`direct_stage_##kind`) cannot be seen.
   * A call on a line that also holds a raw string with a stray quote can be misread.
   * A digit separator beside quote-holding string literals is read as a quote by
@@ -58,7 +67,7 @@ import textwrap
 import time
 from pathlib import Path
 
-from sycl_gate import body, norm, strip_comments
+from sycl_gate import norm, strip_comments
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = "tests/test-sycl-direct-stage-source-lease-source.py"
@@ -121,36 +130,58 @@ for _file in (UC, UH):
                   "unified_cache_direct_stage_expert_tensor"):
         CALLS[(_file, "definition " + _name, 1)] = (DEFINITION, None)
 
+# A statement that removes from or replaces the prefetcher's inflight_ map.
+RELEASE = (r"inflight_\s*\.\s*(?:erase|clear|swap|extract|merge)\b|inflight_\s*=(?!=)|"
+           r"\.\s*swap\s*\(\s*inflight_\b|(?<![\w.])swap\s*\(\s*inflight_\b|std::move\s*\(\s*inflight_\b")
 IDENT = re.compile(r"(?<![\w])((?:unified_cache_)?direct_stage_(?:expert_tensor|expert|weight))\b")
 HANDOFF_CTOR = r"ggml_sycl_direct_stage_owner_handoff handoff\("
 # One pass over the code: string and character literals whole, numeric literals whole (so a digit
 # separator is not read as a quote), braces, semicolons, the identifier, and the handoff constructor.
 TOKEN = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|"
-                   r"(?<![\w'])(?:0[xX][0-9a-fA-F']+|\d[\d']*)|[{};]|" + IDENT.pattern + "|(" + HANDOFF_CTOR + ")")
+                   r"(?<![\w'])(?:0[xX][0-9a-fA-F']+|\d[\d']*)|[{};]|" + IDENT.pattern +
+                   "|(" + HANDOFF_CTOR + ")|(" + RELEASE + ")")
 LITERAL = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'")
 SPLICE = re.compile(r"\\\r?\n")
 CONTROL = re.compile(r"(?:if|for|while|switch|catch|do|try|else)\b")
 TYPE_HEADER = re.compile(r"(?:namespace|extern|struct|class|enum|union)\b")
 
 RETAIN_CALL = "ggml_sycl_retain_direct_stage_owners("
+# Text of the pinned definitions' first lines, used to write the self-test mutants.
 HANDOFF_STRUCT = "struct ggml_sycl_direct_stage_owner_handoff {"
 HELPER = "static void ggml_sycl_retain_direct_stage_owners("
 CACHED_PTR = "void * get_cached_tensor_ptr(const char * tensor_name, "
 CACHED_FOR = "void * ggml_sycl_get_cached_tensor_ptr_for("
-PRELOAD_SIG = "static void ggml_sycl_preload_model_weights() {"
 HINT = "bool ExpertPrefetcher::hint_locked("
 AWAIT = "ExpertPrefetcher::owned_result ExpertPrefetcher::await_owned("
 CANCEL = "void ExpertPrefetcher::cancel_all() {"
 GC = "void ExpertPrefetcher::gc_completed() {"
-PINNED_SIGNATURES = ((GS, HANDOFF_STRUCT), (GS, HELPER), (GS, CACHED_PTR), (GS, CACHED_FOR), (GS, PRELOAD_SIG),
-                     (PF, HINT), (PF, AWAIT), (PF, CANCEL), (PF, GC))
+# (file, name, kind) of each pinned definition, found by name whatever the line wrapping.
+D_STRUCT = (GS, "ggml_sycl_direct_stage_owner_handoff", "struct")
+D_HELPER = (GS, "ggml_sycl_retain_direct_stage_owners", "function")
+D_CACHED = (GS, "get_cached_tensor_ptr", "function")
+D_CACHED_FOR = (GS, "ggml_sycl_get_cached_tensor_ptr_for", "function")
+D_PRELOAD = (GS, "ggml_sycl_preload_model_weights", "function")
+D_DESCRIPTOR = (GS, "moe_acquire_expert_stage_descriptor", "function")
+D_HINT = (PF, "ExpertPrefetcher::hint_locked", "function")
+D_AWAIT = (PF, "ExpertPrefetcher::await_owned", "function")
+D_CANCEL = (PF, "ExpertPrefetcher::cancel_all", "function")
+D_GC = (PF, "ExpertPrefetcher::gc_completed", "function")
+# Every statement in expert-prefetch.cpp that removes from or replaces inflight_, by enclosing function.
+RELEASES = {
+    (PF, "ExpertPrefetcher::~ExpertPrefetcher", 1): "late exit: the map is leaked on purpose, never released",
+    (PF, "ExpertPrefetcher::await_owned", 1): "the request's wait failed",
+    (PF, "ExpertPrefetcher::await_owned", 2): "the request is claimed after its wait",
+    (PF, "ExpertPrefetcher::cancel_all", 1): "swapped out, released only after every wait",
+    (PF, "ExpertPrefetcher::gc_completed", 1): "erased only once its event is complete",
+}
 # A #define or #undef of one of these would change what the pinned text means.
 PINNED_NAMES = ("direct_stage_weight", "direct_stage_expert", "direct_stage_expert_tensor",
                 "unified_cache_direct_stage_weight", "unified_cache_direct_stage_expert",
                 "unified_cache_direct_stage_expert_tensor", "ggml_sycl_direct_stage_owner_handoff",
                 "ggml_sycl_retain_direct_stage_owners", "retain_handles_until_event_transactional",
                 "get_cached_tensor_ptr", "ggml_sycl_get_cached_tensor_ptr_for", "ggml_sycl_preload_model_weights",
-                "gc_completed", "hint_locked", "cancel_all", "await_owned", "set_destination")
+                "gc_completed", "hint_locked", "cancel_all", "await_owned", "set_destination",
+                "moe_acquire_expert_stage_descriptor")
 NAME_RE = re.compile(r"\b(?:" + "|".join(PINNED_NAMES) + r")\b")
 DEFINE_RE = re.compile(r"(?m)^[ \t]*#[ \t]*(?:define|undef)[ \t]+(?:" + "|".join(PINNED_NAMES) + r")\b.*$")
 
@@ -280,12 +311,43 @@ CACHED_PTR_BODY = (
     "*tier_out = ggml_sycl::memory_tier::UNRESOLVED; } return nullptr; }"
 )
 
-CACHED_ASSIGNMENT = (
-    "cached_ptr = get_cached_tensor_ptr(tensor->name, &tier, &in_inventory);"
+CACHED_FOR_BODY = (
+    "{ if (alloc_out) { *alloc_out = sycl::usm::alloc::unknown; } if (found_in_inventory) { "
+    "*found_in_inventory = false; } if (!tensor || tensor->name[0] == '\\0') { return nullptr; } "
+    "if (g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1) { return nullptr; } "
+    "ggml_sycl::memory_tier tier = ggml_sycl::memory_tier::UNRESOLVED; bool in_inventory = false; "
+    "void * cached_ptr = get_cached_tensor_ptr(tensor->name, &tier, &in_inventory); if "
+    "(found_in_inventory) { *found_in_inventory = in_inventory; } if (tier_out) { *tier_out = "
+    "tier; } if (!cached_ptr) { return nullptr; } sycl::queue & q = "
+    "ggml_sycl_get_device(device).default_queue(); sycl::usm::alloc alloc = "
+    "ggml_sycl_get_alloc_type(cached_ptr); if (alloc_out) { *alloc_out = alloc; } auto * extra = "
+    "static_cast<ggml_tensor_extra_gpu *>(tensor->extra); if (extra && !(g_sycl_tp_config.enabled "
+    "&& g_sycl_tp_config.world_size > 1)) { if (!extra->data_handle[device].is_weight()) { if "
+    "(tier == ggml_sycl::memory_tier::VRAM && alloc == sycl::usm::alloc::device) { "
+    "extra->set_data_device(device, cached_ptr); } else { extra->set_data_device(device, "
+    "nullptr); } } if (extra->layout.mode == GGML_LAYOUT_AOS) { extra->layout.data_ptr = "
+    "cached_ptr; extra->layout.size = ggml_nbytes(tensor); extra->layout.device_id = (alloc == "
+    "sycl::usm::alloc::device) ? device : -1; } } return cached_ptr; }"
 )
 
 PRELOAD_SRC_ASSIGNMENTS = (
     "src_ptr = tensor->data; | src_ptr = cached;"
+)
+
+PRELOAD_CACHED_ASSIGNMENTS = (
+    "cached = ggml_sycl_get_cached_tensor_ptr_for(tensor, device, &tier, nullptr, &src_alloc);"
+)
+
+DESCRIPTOR_SRC_ASSIGNMENTS = (
+    "out.src_ptr = source.ptr;"
+)
+
+DESCRIPTOR_OWNER_ASSIGNMENTS = (
+    "out.source_owner = std::move(source.handle);"
+)
+
+HINT_SOURCE_OWNER_ASSIGNMENTS = (
+    ""
 )
 
 PREFETCH_REQUEST_BLOCK = (
@@ -310,12 +372,32 @@ CANCEL_ALL_BODY = (
     "if (queue) { try { queue->wait_and_throw(); } catch (...) { } } }"
 )
 
-AWAIT_WAIT_ERASE_SPAN = (
-    "ev_copy = it->second.event; } try { ev_copy.wait_and_throw(); } catch (const sycl::exception "
-    "& e) { GGML_LOG_WARN(\"[SYCL] Prefetch await failed for L%d E%d: %s\\n\", layer_idx, "
-    "expert_idx, e.what()); std::lock_guard<std::mutex> lock(mutex_); inflight_.erase(key); "
-    "return result; } std::lock_guard<std::mutex> lock(mutex_); auto it = inflight_.find(key); if "
-    "(it == inflight_.end() || !it->second.destination_owner.valid()) { return result; } "
+AWAIT_OWNED_BODY = (
+    "{ owned_result result{}; if (!is_initialized()) { return result; } expert_stage_descriptor "
+    "descriptor; const bool have_descriptor = moe_acquire_expert_stage_descriptor(layer_idx, "
+    "expert_idx, device_id_, descriptor); expert_prefetch_cache_key key{}; if (have_descriptor) { "
+    "key = { descriptor.cache_key, descriptor.layout }; } sycl::event ev_copy; { "
+    "std::lock_guard<std::mutex> lock(mutex_); if (!have_descriptor) { auto match = "
+    "inflight_.end(); for (auto it = inflight_.begin(); it != inflight_.end(); ++it) { if "
+    "(it->second.layer_id == layer_idx && it->second.expert_id == expert_idx) { if (match != "
+    "inflight_.end()) { return result; } match = it; } } if (match == inflight_.end()) { return "
+    "result; } key = match->first; } auto it = inflight_.find(key); if (it == inflight_.end()) { "
+    "if (!have_descriptor) { return result; } unified_cache * cache = "
+    "get_existing_unified_cache_for_device(device_id_); if (!cache) { return result; } "
+    "expert_resolve_request req{}; req.key = descriptor.cache_key; req.requested_layout = "
+    "descriptor.layout; req.layer_id = descriptor.layer_id; req.expert_id = descriptor.expert_id; "
+    "req.current_device = device_id_; req.device_policy = "
+    "expert_resolve_device_policy::CURRENT_ONLY; req.allow_host = false; auto cached = "
+    "cache->resolve_expert(req); if (!cached || !cached.lifetime || !cached.lifetime->valid()) { "
+    "return result; } try { if (cached.has_ready_event) { cached.ready_event.wait_and_throw(); } "
+    "} catch (...) { return result; } result.ptr = cached.ptr; result.owner = "
+    "std::move(*cached.lifetime); result.ready = cached.has_ready_event ? cached.ready_event : "
+    "sycl::event{}; return result; } ev_copy = it->second.event; } try { "
+    "ev_copy.wait_and_throw(); } catch (const sycl::exception & e) { GGML_LOG_WARN(\"[SYCL] "
+    "Prefetch await failed for L%d E%d: %s\\n\", layer_idx, expert_idx, e.what()); "
+    "std::lock_guard<std::mutex> lock(mutex_); inflight_.erase(key); return result; } "
+    "std::lock_guard<std::mutex> lock(mutex_); auto it = inflight_.find(key); if (it == "
+    "inflight_.end() || !it->second.destination_owner.valid()) { return result; } "
     "completed_count_++; result.ptr = it->second.device_ptr; result.owner = "
     "std::move(it->second.destination_owner); result.ready = it->second.event; "
     "inflight_.erase(it); return result; }"
@@ -343,7 +425,7 @@ def last_group_name(header: str):
             if depth == 0:
                 groups.append(start)
     for start in reversed(groups):
-        name = re.search(r"([A-Za-z_~][\w:]*)\s*$", header[:start])
+        name = re.search(r"([A-Za-z_~][\w:~]*)\s*$", header[:start])
         if name:
             return name.group(1), header[:start][:name.start()]
     return None, ""
@@ -365,16 +447,17 @@ def enclosing_function(stack: list) -> str:
 def relevant(raw: str) -> bool:
     """Whether this file's text names anything the contract pins; the rest of the files need no analysis."""
     spliced = SPLICE.sub("", raw)
-    return bool(IDENT.search(spliced) or NAME_RE.search(spliced))
+    return bool(IDENT.search(spliced) or NAME_RE.search(spliced) or "inflight_" in spliced)
 
 
 @functools.lru_cache(maxsize=64)
 def analyse(raw: str):
     """(comment-stripped text, [(offset, enclosing function, ordinal, identifier)], {(function, ordinal): offset of
-    each owner handoff declaration}, the text with string literals emptied) of one source file. A line splice is
-    removed first, so an identifier split by one is still seen."""
+    each owner handoff declaration}, the text with string literals emptied, [(offset, enclosing function, ordinal)] of
+    each statement that releases inflight_) of one source file. A line splice is removed first, so an identifier
+    split by one is still seen."""
     text = strip_comments(SPLICE.sub("", raw))
-    found, handoffs, stack, seen, last = [], {}, [], {}, 0
+    found, handoffs, releases, stack, seen, last = [], {}, [], [], {}, 0
     for m in TOKEN.finditer(text):
         tok = m.group(0)
         if tok == "{":
@@ -397,7 +480,11 @@ def analyse(raw: str):
             fn = enclosing_function(stack)
             seen[("handoff", fn)] = seen.get(("handoff", fn), 0) + 1
             handoffs[(fn, seen[("handoff", fn)])] = m.start()
-    return text, found, handoffs, empty_strings(text)
+        elif m.group(3):
+            fn = enclosing_function(stack)
+            seen[("release", fn)] = seen.get(("release", fn), 0) + 1
+            releases.append((m.start(), fn, seen[("release", fn)]))
+    return text, found, handoffs, empty_strings(text), releases
 
 
 def empty_strings(text: str) -> str:
@@ -433,25 +520,69 @@ def source_argument(text: str, at: int, ident: str) -> str:
     return norm(parts[2 if ident.startswith("unified_cache_") else 1]).strip()
 
 
-def once(files: dict, name: str, signature: str):
-    """The analysis of file `name`, after requiring `signature` to occur exactly once in its code (strings emptied)."""
+def match_close(text: str, open_at: int) -> int:
+    """The offset of the bracket that closes the one at `open_at`, string and character literals skipped; -1 if none."""
+    opening = text[open_at]
+    closing = {"(": ")", "{": "}"}[opening]
+    depth, at = 0, open_at
+    while at < len(text):
+        ch = text[at]
+        if ch in "\"'":
+            end = at + 1
+            while end < len(text) and text[end] != ch:
+                end += 2 if text[end] == "\\" else 1
+            at = end + 1
+            continue
+        depth += ch == opening
+        depth -= ch == closing
+        if depth == 0:
+            return at
+        at += 1
+    return -1
+
+
+@functools.lru_cache(maxsize=256)
+def definitions(text: str, name: str, kind: str) -> list:
+    """Offsets of the `{` that opens each definition of `name` (a struct, or a function whose parameter list is
+    followed by qualifiers and `{`), however the signature is wrapped. Calls and forward declarations are not
+    definitions."""
+    if kind == "struct":
+        return [m.end() - 1 for m in re.finditer(r"\bstruct\s+%s\s*\{" % re.escape(name), text)]
+    found = []
+    for m in re.finditer(r"(?<![\w:~>.])%s\s*\(" % re.escape(name), text):
+        close = match_close(text, m.end() - 1)
+        if close >= 0:
+            after = re.compile(r"[\s\w:<>*&,\[\]-]*").match(text, close + 1).end()
+            if after < len(text) and text[after] == "{":
+                found.append(after)
+    return found
+
+
+def definition(files: dict, where: tuple):
+    """(analysis of the file, offset of the `{` of the one definition), after requiring there be exactly one."""
+    name, what, kind = where
     assert name in files, "%s is missing" % name
     analysis = analyse(files[name])
-    found = len(re.findall(re.escape(signature).replace(r"\ ", r"\s+"), analysis[3]))
-    assert found == 1, ("%r occurs %d times in %s, not once: a second copy or a split definition hides the "
-                        "pinned one" % (signature, found, name))
-    return analysis
+    opens = definitions(analysis[0], what, kind)
+    assert len(opens) == 1, ("%s is defined %d times in %s, not once: a second copy or a split definition hides the "
+                             "pinned one" % (what, len(opens), name))
+    return analysis, opens[0]
 
 
-def whole_body(files: dict, name: str, signature: str) -> str:
-    text = once(files, name, signature)[0]
-    got = body(text, signature)
-    assert got, "%r has no body" % signature
-    return norm(got)
+@functools.lru_cache(maxsize=256)
+def normalised_span(text: str, open_at: int) -> str:
+    close = match_close(text, open_at)
+    assert close >= 0, "no closing brace for the definition at offset %d" % open_at
+    return norm(text[open_at:close + 1])
+
+
+def whole_body(files: dict, where: tuple) -> str:
+    analysis, open_at = definition(files, where)
+    return normalised_span(analysis[0], open_at)
 
 
 def site_block(files: dict, fn: str, ordinal: int, start_re: str) -> str:
-    text, _, handoffs, _ = analyse(files[GS])
+    text, handoffs = analyse(files[GS])[0], analyse(files[GS])[2]
     assert (fn, ordinal) in handoffs, "no owner handoff in %s #%d" % (fn, ordinal)
     at = handoffs[(fn, ordinal)]
     starts = [m.start() for m in re.finditer(start_re, text) if m.start() < at]
@@ -464,27 +595,23 @@ def site_block(files: dict, fn: str, ordinal: int, start_re: str) -> str:
 
 
 def assignments(text: str, variable: str) -> str:
-    found = re.findall(r"(?<![\w.>])%s\s*=(?!=)[^;]*;" % variable, empty_strings(text))
+    found = re.findall(r"(?<![\w.>])%s\s*=(?!=)[^;]*;" % re.escape(variable), empty_strings(text))
     return " | ".join(found)
 
 
 def request_block(files: dict) -> str:
-    text, found, _, _ = once(files, PF, HINT)
-    start = text.find(HINT)
-    inner = body(text, HINT)
-    end = text.index(inner, start) + len(inner)
-    mention = [at for at, fn, n, _ in found if (fn, n) == ("ExpertPrefetcher::hint_locked", 1)]
+    analysis, open_at = definition(files, D_HINT)
+    text, found = analysis[0], analysis[1]
+    start, end = text.rfind(D_HINT[1].split("::")[1], 0, open_at), match_close(text, open_at) + 1
+    mention = [at for at, fn, n, _ in found if (fn, n) == (D_HINT[1], 1)]
     assert mention, "hint_locked no longer has the stage call"
     starts = [m.start() for m in re.finditer(r"direct_stage_result\s+sr;", text) if start < m.start() < mention[0]]
     assert starts and mention[0] < end, "the stage call is not in hint_locked after its result declaration"
     return norm(text[starts[-1]:end])
 
 
-def await_span(files: dict) -> str:
-    text = whole_body(files, PF, AWAIT)
-    start = text.find("ev_copy = it->second.event;")
-    assert start >= 0, "await_owned no longer copies the request's event"
-    return text[start:]
+def assigned(files: dict, where: tuple, variable: str) -> str:
+    return assignments(whole_body(files, where), variable)
 
 
 # constant -> how to read the pinned text out of the sources now
@@ -492,15 +619,19 @@ EXTRACTORS = {
     "SITE_PLANNED_BLOCK": lambda f: site_block(f, *SITES[0][:2], SITES[0][2]),
     "SITE_INIT1_BLOCK": lambda f: site_block(f, *SITES[1][:2], SITES[1][2]),
     "SITE_INIT2_BLOCK": lambda f: site_block(f, *SITES[2][:2], SITES[2][2]),
-    "HANDOFF_STRUCT_BODY": lambda f: whole_body(f, GS, HANDOFF_STRUCT),
-    "RETAIN_HELPER_BODY": lambda f: whole_body(f, GS, HELPER),
-    "CACHED_PTR_BODY": lambda f: whole_body(f, GS, CACHED_PTR),
-    "CACHED_ASSIGNMENT": lambda f: assignments(whole_body(f, GS, CACHED_FOR), "cached_ptr"),
-    "PRELOAD_SRC_ASSIGNMENTS": lambda f: assignments(whole_body(f, GS, PRELOAD_SIG), "src_ptr"),
+    "HANDOFF_STRUCT_BODY": lambda f: whole_body(f, D_STRUCT),
+    "RETAIN_HELPER_BODY": lambda f: whole_body(f, D_HELPER),
+    "CACHED_PTR_BODY": lambda f: whole_body(f, D_CACHED),
+    "CACHED_FOR_BODY": lambda f: whole_body(f, D_CACHED_FOR),
+    "PRELOAD_SRC_ASSIGNMENTS": lambda f: assigned(f, D_PRELOAD, "src_ptr"),
+    "PRELOAD_CACHED_ASSIGNMENTS": lambda f: assigned(f, D_PRELOAD, "cached"),
+    "DESCRIPTOR_SRC_ASSIGNMENTS": lambda f: assigned(f, D_DESCRIPTOR, "out.src_ptr"),
+    "DESCRIPTOR_OWNER_ASSIGNMENTS": lambda f: assigned(f, D_DESCRIPTOR, "out.source_owner"),
+    "HINT_SOURCE_OWNER_ASSIGNMENTS": lambda f: assigned(f, D_HINT, "info.source_owner"),
     "PREFETCH_REQUEST_BLOCK": request_block,
-    "CANCEL_ALL_BODY": lambda f: whole_body(f, PF, CANCEL),
-    "AWAIT_WAIT_ERASE_SPAN": await_span,
-    "GC_COMPLETED_BODY": lambda f: whole_body(f, PF, GC),
+    "CANCEL_ALL_BODY": lambda f: whole_body(f, D_CANCEL),
+    "AWAIT_OWNED_BODY": lambda f: whole_body(f, D_AWAIT),
+    "GC_COMPLETED_BODY": lambda f: whole_body(f, D_GC),
 }
 
 
@@ -528,17 +659,20 @@ SOURCES = "every direct-stage call passes the source expression its row names"
 THREE_SITES = "three direct-stage call sites build a source handoff"
 STRUCT = "the handoff struct is pinned whole"
 HELPER_CHECK = "the retain helper is pinned whole"
-CACHED_CHECK = "get_cached_tensor_ptr is pinned whole and is the only producer of the cached pointer"
-PRELOAD_CHECK = "the dense preload assigns src_ptr only from tensor->data and the cached pointer"
+CACHED_CHECK = "get_cached_tensor_ptr and ggml_sycl_get_cached_tensor_ptr_for are pinned whole"
+PRELOAD_CHECK = ("the dense preload takes cached only from ggml_sycl_get_cached_tensor_ptr_for and src_ptr only from "
+                 "tensor->data or cached, and nothing takes their address")
+DESCRIPTOR_CHECK = "the prefetch descriptor pairs src_ptr with its owner and hint_locked never reassigns the owner"
+RELEASES_CHECK = "every statement that removes from or replaces inflight_ is in the release table"
 REQUEST = "the prefetch request block is pinned from the stage call to the end of hint_locked"
 CANCEL_CHECK = "cancel_all is pinned whole"
-AWAIT_CHECK = "await_owned's wait-then-erase span is pinned"
+AWAIT_CHECK = "await_owned is pinned whole"
 GC_CHECK = "gc_completed is pinned whole"
 DEFINES = "no #define or #undef names a pinned identifier"
 BLOCK_PLANNED = site_check_name(PLANNED, 1)
 BLOCK_INIT1 = site_check_name(INIT, 1)
 BLOCK_INIT2 = site_check_name(INIT, 2)
-CHECK_COUNT = 15
+CHECK_COUNT = 17
 
 
 def evaluate(files: dict) -> list:
@@ -581,8 +715,16 @@ def evaluate(files: dict) -> list:
         handoffs = analyse(files.get(GS, ""))[2]
         assert set(handoffs) == {(fn, n) for fn, n, _, _ in SITES}, "handoff sites %s" % sorted(handoffs)
 
-    def cached():
-        pinned(files, "CACHED_PTR_BODY", "CACHED_ASSIGNMENT")
+    def preload():
+        pinned(files, "PRELOAD_SRC_ASSIGNMENTS", "PRELOAD_CACHED_ASSIGNMENTS")
+        taken = re.findall(r"&\s*(?:src_ptr|cached)\b", empty_strings(whole_body(files, D_PRELOAD)))
+        assert not taken, "the dense preload takes the address of src_ptr or cached (%d times)" % len(taken)
+
+    def releases():
+        found = {(name, fn, n) for name, analysis in analysed.items() if name == PF for _, fn, n in analysis[4]}
+        extra, gone = sorted(found - set(RELEASES)), sorted(set(RELEASES) - found)
+        assert not extra and not gone, (
+            "unlisted inflight_ releases %s; listed releases that are gone %s" % (extra, gone))
 
     def defines():
         hits = [(name, line.strip()) for name, analysis in analysed.items() for line in DEFINE_RE.findall(analysis[0])]
@@ -595,12 +737,15 @@ def evaluate(files: dict) -> list:
         check(site_check_name(fn, ordinal), lambda constant=constant: pinned(files, constant))
     check(STRUCT, lambda: pinned(files, "HANDOFF_STRUCT_BODY"))
     check(HELPER_CHECK, lambda: pinned(files, "RETAIN_HELPER_BODY"))
-    check(CACHED_CHECK, cached)
-    check(PRELOAD_CHECK, lambda: pinned(files, "PRELOAD_SRC_ASSIGNMENTS"))
+    check(CACHED_CHECK, lambda: pinned(files, "CACHED_PTR_BODY", "CACHED_FOR_BODY"))
+    check(PRELOAD_CHECK, preload)
+    check(DESCRIPTOR_CHECK, lambda: pinned(files, "DESCRIPTOR_SRC_ASSIGNMENTS", "DESCRIPTOR_OWNER_ASSIGNMENTS",
+                                           "HINT_SOURCE_OWNER_ASSIGNMENTS"))
     check(REQUEST, lambda: pinned(files, "PREFETCH_REQUEST_BLOCK"))
     check(CANCEL_CHECK, lambda: pinned(files, "CANCEL_ALL_BODY"))
-    check(AWAIT_CHECK, lambda: pinned(files, "AWAIT_WAIT_ERASE_SPAN"))
+    check(AWAIT_CHECK, lambda: pinned(files, "AWAIT_OWNED_BODY"))
     check(GC_CHECK, lambda: pinned(files, "GC_COMPLETED_BODY"))
+    check(RELEASES_CHECK, releases)
     check(DEFINES, defines)
     assert len(results) == CHECK_COUNT
     return results
@@ -755,7 +900,7 @@ MUTANTS = [
     ("handoff struct written twice under #if 0", GS, duplicate(HANDOFF_STRUCT, "if0"), {STRUCT}),
     ("handoff struct written twice", GS, duplicate(HANDOFF_STRUCT, "plain"), {STRUCT}),
     ("get_cached_tensor_ptr written twice", GS, duplicate(CACHED_PTR, "plain"), {CACHED_CHECK}),
-    ("gc_completed written twice under #if 0", PF, duplicate(GC, "if0"), {GC_CHECK}),
+    ("gc_completed written twice under #if 0", PF, duplicate(GC, "if0"), {GC_CHECK, RELEASES_CHECK}),
     ("dense preload reads another cache entry", GS,
      lambda t: replace_nth(t, "unified_cache_direct_stage_weight(device, cache_key, src_ptr,",
                            "unified_cache_direct_stage_weight(device, cache_key, other_entry.resolve(device).ptr,"),
@@ -795,9 +940,11 @@ MUTANTS = [
      lambda t: replace_nth(t, OWNER_LINE, OWNER_LINE + "\n    req.source_owner = {};"), {REQUEST}),
     ("request erased right after the emplace", PF,
      lambda t: replace_nth(t, "inflight_.emplace(key, std::move(req));",
-                           "inflight_.emplace(key, std::move(req)); inflight_.erase(key);"), {REQUEST}),
+                           "inflight_.emplace(key, std::move(req)); inflight_.erase(key);"),
+     {REQUEST, RELEASES_CHECK}),
     ("request erased before hint_locked returns", PF,
-     lambda t: replace_nth(t, HINT_END, "    inflight_.erase(key);\n" + HINT_END), {REQUEST}),
+     lambda t: replace_nth(t, HINT_END, "    inflight_.erase(key);\n" + HINT_END),
+     {REQUEST, RELEASES_CHECK}),
     ("request dropped instead of kept", PF,
      lambda t: replace_nth(t, "inflight_.emplace(key, std::move(req));", "(void) req;"), {REQUEST}),
     ("request source owner dropped", PF, lambda t: replace_nth(t, OWNER_LINE, ""), {REQUEST}),
@@ -816,6 +963,46 @@ MUTANTS = [
     ("gc forced complete", PF,
      lambda t: replace_nth(t, "        if (!complete) {", "        complete = true;\n        if (!complete) {"),
      {GC_CHECK}),
+    ("the wrapper returns a resident lookup when the cached pointer is null", GS,
+     lambda t: replace_in(t, CACHED_FOR, "    if (!cached_ptr) {\n        return nullptr;\n    }",
+                          "    if (!cached_ptr) {\n"
+                          "        return ggml_sycl_lookup_resident_weight(tensor, device);\n    }"),
+     {CACHED_CHECK}),
+    ("the wrapper returns the layout pointer", GS,
+     lambda t: replace_in(t, CACHED_FOR, "    return cached_ptr;\n}",
+                          "    return extra ? extra->layout.data_ptr : cached_ptr;\n}"),
+     {CACHED_CHECK}),
+    ("the preload takes cached from another resolver", GS,
+     lambda t: replace_nth(t, "void * cached = ggml_sycl_get_cached_tensor_ptr_for(tensor, device, &tier, nullptr, "
+                           "&src_alloc);", "void * cached = ggml_sycl_resolve_resident_weight(tensor, device, "
+                           "&src_alloc);"), {PRELOAD_CHECK}),
+    ("the preload hands src_ptr's address to a resolver", GS,
+     lambda t: replace_nth(t, PRELOAD_CACHED, PRELOAD_CACHED + " ggml_sycl_prefer_resident_source(tensor, device, "
+                           "&src_ptr);"), {PRELOAD_CHECK}),
+    ("await releases the source owner when the request is claimed", PF,
+     lambda t: replace_in(t, AWAIT, "        ev_copy = it->second.event;",
+                          "        it->second.source_owner = {};\n        ev_copy = it->second.event;"), {AWAIT_CHECK}),
+    ("a new member drops every in-flight request", PF,
+     lambda t: t + "\nvoid ExpertPrefetcher::drop_all() {\n    inflight_.clear();\n}\n", {RELEASES_CHECK}),
+    ("descriptor takes src_ptr from another view", GS,
+     lambda t: replace_nth(t, "out.src_ptr = source.ptr;", "out.src_ptr = soa_view.ptr ? soa_view.ptr : source.ptr;"),
+     {DESCRIPTOR_CHECK}),
+    ("descriptor takes its owner from another handle", GS,
+     lambda t: replace_nth(t, "out.source_owner = std::move(source.handle);",
+                           "out.source_owner = std::move(other.handle);"), {DESCRIPTOR_CHECK}),
+    ("hint_locked empties the owner before the stage call", PF,
+     lambda t: replace_nth(t, "    sycl::queue * bcs_q = &cache->get_bcs_queue();",
+                           "    info.source_owner = {};\n    sycl::queue * bcs_q = &cache->get_bcs_queue();"),
+     {DESCRIPTOR_CHECK}),
+    ("benign: get_cached_tensor_ptr's signature wrapped", GS,
+     lambda t: replace_nth(t, "void * get_cached_tensor_ptr(const char * tensor_name, ggml_sycl::memory_tier * "
+                           "tier_out, bool * found_in_inventory) {", "void * get_cached_tensor_ptr(const char * "
+                           "tensor_name,\n                             ggml_sycl::memory_tier * tier_out,\n"
+                           "                             bool * found_in_inventory) {"), set()),
+    ("benign: a forward declaration of the retain helper", GS,
+     lambda t: replace_nth(t, HELPER, "static void ggml_sycl_retain_direct_stage_owners(\n"
+                           "    ggml_sycl_direct_stage_owner_handoff & handoff, const ggml_sycl::direct_stage_result & "
+                           "result,\n    sycl::queue & queue);\n\n" + HELPER), set()),
 ]
 
 
