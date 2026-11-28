@@ -1237,8 +1237,9 @@ static bool test_host_aos_execute_batch_case(ggml_type type, const std::vector<i
     CHECK(reject == moe_batch_reject_reason::INVALID_REQUEST && failed == 2 && untouched());
     tasks[2].activations = activations.data() + 2 * K;
 
-    // Task 3's workspace lease, three ways the check refuses by name: one that resolves to another pointer than the
-    // task's workspace, an empty one, and one that resolves on a device (a lease made on_device at HOST_DEVICE).
+    // Task 3's workspace lease, four ways the check refuses by name: one that resolves to another pointer than the
+    // task's workspace, an empty one, one that resolves on a device (a lease made on_device at HOST_DEVICE), and one
+    // owned by a real device, which resolves to nothing at HOST_DEVICE.
     std::vector<uint8_t> elsewhere(storage.size());
 
     struct lease_case {
