@@ -474,11 +474,12 @@ def evaluate(backend, common, cache, zone):
     # D2: the plan follows the runtime n_ubatch, decided in the runtime-context transaction (before any graph
     # records, so it is not mid-recording growth), and a rung the RUNTIME zone cannot hold is refused there --
     # the auto-ubatch probe is that same transaction, so rung selection consults the plan without a second source.
-    # The merged inputs and the admission reach the plan-at-n_ubatch readers in one snapshot under the owner table's
-    # leaf mutex, so a reader never pairs inputs and an admission of two table states.
+    # The inputs (the Q8_1 row merged, each accepted owner's f16 inputs apart) and the admission reach the
+    # plan-at-n_ubatch readers in one snapshot under the owner table's leaf mutex, so a reader never pairs inputs and an
+    # admission of two table states.
     snapshot_fn = function_body(
         cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\([^)]*\)\s*\{") or ""
-    results["the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot"] = \
+    results["the plan's n_ubatch is published, and the readers take its owners' inputs in one snapshot"] = \
         "g_planned_dense_scratch_n_ubatch" in cache and \
         all(n in snapshot_fn for n in ("planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN",
                                        "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)",
@@ -1582,14 +1583,14 @@ if args.self_test:
                        "ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_hold, prev_owner);"),
           common, cache, zone)),
         ("load-time n_ubatch dropped",
-         "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
+         "the plan's n_ubatch is published, and the readers take its owners' inputs in one snapshot",
          (backend, common, mutate(cache, "g_planned_dense_scratch_n_ubatch", "g_planned_XXXX_n_ubatch", 99), zone)),
         ("snapshot without the pair inputs",
-         "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
+         "the plan's n_ubatch is published, and the readers take its owners' inputs in one snapshot",
          (backend, common, mutate_in_func(cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\(",
                                           "snapshot.f16[snapshot.n_f16++] = inputs;", "(void) inputs;"), zone)),
         ("snapshot outside the leaf mutex",
-         "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
+         "the plan's n_ubatch is published, and the readers take its owners' inputs in one snapshot",
          (backend, common, mutate_in_func(cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\(",
                                           "std::lock_guard<std::mutex>", "std::unique_lock<std::mutex>"), zone)),
         ("Q8 walk back to select()", "the Q8 walk no longer asks select() on its own",

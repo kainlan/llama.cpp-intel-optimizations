@@ -50,8 +50,10 @@ The fix this gate pins: the inputs are terms in the owner table llama.cpp-ihk6 b
       load's n_ubatch and stores the figures they give at that n_ubatch, and the re-plan derives them at the owner's
       planned n_ubatch, both through one helper (planned_dequant_f16_figures_locked) that reads the owner's inputs and
       the device's admission as the table holds it (zone_dequant_f16_planned_for_owner); no setter, re-plan or release
-      looks up a cache, so the leaf mutex never waits on the cache lock; the plan-at-n_ubatch readers take the merged
-      inputs and the table's admission in one snapshot under the leaf mutex (planned_dense_scratch_snapshot_of).
+      looks up a cache, so the leaf mutex never waits on the cache lock; the plan-at-n_ubatch readers take the inputs
+      (the Q8_1 row merged, each accepted owner's f16 inputs apart) and the table's admission in one snapshot under
+      the leaf mutex (planned_dense_scratch_snapshot_of), and plan each owner's f16 inputs at their n_ubatch before
+      they merge the figures (zone_dequant_f16_planned_at_merged).
   D14. a zone sizing re-plans every model on the device for the ONEDNN plan it is about to store before it reads the
       RUNTIME requirement: ensure_planned_arena_zones moves the table's admission to the one it will store
       (planned_dense_scratch_admission_move with zone_onednn_pp_admission_next over its own members) before
@@ -473,9 +475,10 @@ def claim_dense_plan_is_published_from_the_merge(cache: str) -> bool:
 
 
 def claim_readers_take_one_snapshot_under_the_leaf(cache: str) -> bool:
-    """The plan-at-n_ubatch readers (the explicit micro-batch's room and the runtime fit) take the merged inputs and
-    the table's admission for the device in one snapshot under the leaf mutex, so the inputs and the admission are of
-    one table state, and size each half at their n_ubatch from it. The fit takes the snapshot, and releases the leaf
+    """The plan-at-n_ubatch readers (the explicit micro-batch's room and the runtime fit) take the inputs (the Q8_1
+    row merged over the accepted owners, each accepted owner's f16 inputs apart) and the table's admission for the
+    device in one snapshot under the leaf mutex, so the inputs and the admission are of one table state, and size each
+    half at their n_ubatch from it, the f16 half planned owner by owner and then merged. The fit takes the snapshot, and releases the leaf
     mutex, before it looks up the device's cache, for both the rung asked and the largest rung that fits."""
     t = norm(cache)
     snap = body(t, SNAPSHOT_SIG)

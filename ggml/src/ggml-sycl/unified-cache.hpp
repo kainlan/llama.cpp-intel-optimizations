@@ -3247,9 +3247,9 @@ bool     unified_cache_planned_dense_scratch_owner_rejected(int                 
                                                             lifecycle::SlotToken owner,
                                                             bool *               q8_rejected,
                                                             bool *               f16_rejected);
-// The plan's total bytes at `n_ubatch` without changing the published plan (a probe asks this): the f16 half counts the
-// pair inputs where the device's oneDNN PP zone refuses their pair at `n_ubatch`, as the re-plan does. Takes the cache
-// lock shared.
+// The plan's total bytes at `n_ubatch` without changing the published plan (a probe asks this): the f16 half is each
+// model's plan at `n_ubatch`, its pairs counted where the device's oneDNN PP zone refuses them there, as the re-plan
+// does, merged as the publish merges the models' figures. Takes the owner table's leaf mutex, never the cache lock.
 bool     unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_ubatch, size_t * out);
 // llama.cpp-p6i0: the load's planned compute term, the bytes the scheduler's compute buffer occupies in the RUNTIME
 // zone (zone_compute_term_bytes over the probe measure's chunks), a named RUNTIME consumer folded into
