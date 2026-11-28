@@ -8231,11 +8231,7 @@ temporary, `packed_rows_dev`, as Task 24's BF16 arm admits its row map; the scra
   - Inkling's B70 prompt runs about 4.7% faster at pp512 and about 3% faster on the long prompt.
 - *Next.* The remaining per-expert submission is the dequant, 96,556 per pass with 768.8 GB written. The profile
   does not time its kernel. The next task measures that time and removes the per-micro-batch dequant (see "Not in
-  scope" above). **Scheduled (2026-11-28):** see
-  `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md` for the full specs of **Task 26a** (batched per-phase F16
-  dequant + dequant profiler timing, `llama.cpp-cl5q` part b), **Task 26b** (`fmcp` Stage 4 width lift past 512 rows),
-  **Task D1** (decode host-submission overhead: `binbcast` `REUSE`, `REPEAT` elision, resident-decode bundle/scratch
-  reuse, tiny F32 GEMV), and **Task H1** (`IQ1_S`/`IQ1_M`/`IQ4_XS` MMVQ-ID kernels + claim-without-ring guard).
+  scope" above).
 - *Follow-ups on `llama.cpp-cl5q`* (comment `c-pkth`): the table could carry `{i1, i2, packed_row}` directly, and the
   table's upload could share the row map's stage.
 
@@ -8863,6 +8859,12 @@ run ran once, B70 = `level_zero:0`, B50 = `level_zero:1`, and pp / tg are in t/s
     executor. Task 25's ABBA flagged the same GPT-OSS row the same way.
 - *What the task bought.* The per-expert dequant is gone. Inkling's B70 prompt runs about 20% faster at pp512 and
   about 19% faster on the long prompt, with perplexity no worse.
+- *Next (scheduled 2026-11-28).* See `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md` for the ROI-ranked
+  multi-track roadmap and full specs anchored at `fdc64e95`: **Task 27a** (`fmcp` Stage 4 width lift past 512 rows,
+  cutting `nvfp4.pp.repack.nk`'s 608.8 GB / 1.38 s by ~3.3× at `-ub 2048`), **Task 27b** (batched per-phase F16 dequant
+  + profiler timing fix for non-WOQ Q/IQ types, `llama.cpp-cl5q` part b), **Task D1** (decode host-submission overhead:
+  `binbcast` `REUSE`, `REPEAT` elision, resident-decode bundle/scratch reuse, tiny F32 GEMV), and **Task H1**
+  (`IQ1_S`/`IQ1_M`/`IQ4_XS` GPU MMVQ-ID kernels + Task 21 step 1d claim-without-ring guard).
 
 ### Task 27: The direct route's host leg runs its NVFP4 tasks as one batch on the CPU arena (written 2026-11-28)
 
