@@ -8475,11 +8475,12 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // each settles its own move alone. The move's inputs are read one after another, the stored plan under its mutex
     // and the arena and the ONEDNN capacity with no lock, as onednn_pp_admission_stamped reads them: a sizing racing
     // this one can change the zone between those reads and this call's decision, and the move's admission can then
-    // err either way until this sizing's own settle closes it. With the arena read as gone, or a capacity read below
-    // live_plan.bare_bytes on a sizing that is not a give-back, zone_onednn_pp_admission_next answers
-    // zone_onednn_pp_admission_of(live_plan, onednn_zone), which can admit more or less than the kept plan over the
-    // real capacity; a misread capacity that still holds the live pair bounds the kept plan lower, which over-plans,
-    // or higher, which under-plans.
+    // err either way until this sizing's own settle closes it. zone_onednn_pp_admission_next picks one of three
+    // answers from what was read: with the arena read as gone, or a capacity read below live_plan.bare_bytes on a
+    // sizing that is not a give-back, the live plan over onednn_zone; on a give-back with a capacity read below
+    // live_plan.bare_bytes, the stored plan over the capacity read; otherwise the kept plan over the capacity read.
+    // A misread can pick another answer than the zone at the decision calls for, or the right one over the wrong
+    // capacity, so the error has no fixed direction.
     zone_onednn_pp_admission_next_inputs next_inputs;
     next_inputs.arena_active       = arena_active();
     next_inputs.give_back          = options.give_back != nullptr;
