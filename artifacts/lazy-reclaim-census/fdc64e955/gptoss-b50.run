@@ -1,0 +1,7 @@
+HEAD=fdc64e955 ninja=0 load=4.62 before: HostBacking_kB: 7234828 MemAvailable: 122755120 kB Shmem: 5485272 kB 
+VRAM_PREFLIGHT=OK level_zero:1 drm/0000:09:00.0/vram0 held=39MiB of 16304MiB limit=1024MiB
+CMD_RC=0
+settled HostBacking_kB: 7147656 MemAvailable: 122596336 kB Shmem: 5485284 kB 
+kernel_gpu_lines=0
+LOCK_RELEASED
+RUN_DONE

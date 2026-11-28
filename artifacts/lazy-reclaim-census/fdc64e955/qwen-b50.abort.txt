@@ -1,0 +1,6 @@
+0.02.527.901 W [HOST-PLAN] lazy device=0 budget=94425264128 source=computed planned=8592031936 weights=0 named_terms=67108864 kv=67108864 zones=6442451136 caches_carving=1 envelope=0 lazy_resident=2147483648 ring=2097152 reserve=2147483648 leftover=83685748544 mem_available_pre=125563777024 p3_post_load=111603035968 yieldable=1721761792 tables=1 host=0 storage=1 refusal=none
+0.02.788.659 W [HOST-PLAN] lazy device=0 budget=94425264128 source=computed planned=8592031936 weights=0 named_terms=67108864 kv=67108864 zones=6442451136 caches_carving=1 envelope=0 lazy_resident=2147483648 ring=2097152 reserve=2147483648 leftover=83685748544 mem_available_pre=125563777024 p3_post_load=111603035968 yieldable=1721761792 tables=1 host=0 storage=1 refusal=none
+<lead-scratchpad>/wt-u7s4/ggml/src/ggml-cpu/ops.cpp:5355: GGML_ASSERT(i01 >= 0 && i01 < ne01) failed
+<lead-scratchpad>/wt-u7s4/ggml/src/ggml-cpu/ops.cpp:5355: GGML_ASSERT(i01 >= 0 && i01 < ne01) failed
+<lead-scratchpad>/wt-u7s4/ggml/src/ggml-cpu/ops.cpp:5355: GGML_ASSERT(i01 >= 0 && i01 < ne01) failed
+<lead-scratchpad>/wt-u7s4/ggml/src/ggml-cpu/ops.cpp:5355: GGML_ASSERT(i01 >= 0 && i01 < ne01) failed

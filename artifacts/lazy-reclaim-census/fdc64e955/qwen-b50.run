@@ -1,0 +1,8 @@
+HEAD=fdc64e955 ninja=0 load=6.49 before: HostBacking_kB: 7109956 MemAvailable: 122931780 kB Shmem: 5492568 kB 
+VRAM_PREFLIGHT=OK level_zero:1 drm/0000:09:00.0/vram0 held=39MiB of 16304MiB limit=1024MiB
+<lead-scratchpad>/lib/run-one.sh: line 21: 1939747 Aborted                    (core dumped) timeout "$TMO" env ONEAPI_DEVICE_SELECTOR=level_zero:$IDX GGML_SYCL_TUNING_CACHE=0 "$@" > "$OUT" 2>&1
+CMD_RC=134
+settled HostBacking_kB: 7299348 MemAvailable: 122378696 kB Shmem: 5525616 kB 
+kernel_gpu_lines=0
+LOCK_RELEASED
+RUN_DONE

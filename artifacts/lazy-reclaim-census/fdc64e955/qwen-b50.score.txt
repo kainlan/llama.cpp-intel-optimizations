@@ -1,0 +1,23 @@
+VALID=0
+rc=134 end=0 kernel_gpu_lines=0 guard=0 bad=4 ext_alloc_lines=4 ext_alloc_count=0 ext_alloc_match=0
+counter ext_alloc_count=0
+counter ext_alloc_arena=0
+counter zone_plan_refusal=0
+counter zone_cascade_miss=0
+counter zone_unconverted_miss=0
+counter refusal_unattributed=0
+-- ext-alloc groups (arena tag cohort site role category zone : count bytes)
+1 unified_alloc:device moe_compact_missing unified-cache.cpp:30209 7 6 5 : 1 4
+1 unified_alloc:device moe_compact_ptrs unified-cache.cpp:30209 7 6 5 : 1 40960
+1 unified_alloc:device moe_expert_ptr_tables unified-cache.cpp:30209 7 6 5 : 1 331776
+1 unified_alloc:device moe_ids_staging unified-cache.cpp:30209 7 6 5 : 1 20480
+-- zone refusal lines
+-- raw gate lines
+-- host fallbacks
+-- graph-time host fallbacks (OFFLOAD_STATS, per graph)
+-- hold spills
+hold_spill_raw_warn_lines=0
+unified_alloc_failed_lines=0
+[HOST-PLAN] lazy device=0 budget=94425264128 source=computed planned=8592031936 weights=0 named_terms=67108864 kv=67108864 zones=6442451136 caches_carving=1 envelope=0 lazy_resident=2147483648 ring=2097152 reserve=2147483648 leftover=83685748544 mem_available_pre=125563777024 p3_post_load=111603035968 yieldable=1721761792 tables=1 host=0 storage=1 refusal=none
+[HOST-PLAN] lazy device=0 budget=94425264128 source=computed planned=8592031936 weights=0 named_terms=67108864 kv=67108864 zones=6442451136 caches_carving=1 envelope=0 lazy_resident=2147483648 ring=2097152 reserve=2147483648 leftover=83685748544 mem_available_pre=125563777024 p3_post_load=111603035968 yieldable=1721761792 tables=1 host=0 storage=1 refusal=none
+KERNEL_RESET_LINES=0
