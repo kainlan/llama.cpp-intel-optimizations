@@ -5079,10 +5079,10 @@ class unified_cache {
 
     // Whether each live device expert staged from the file mapping [base, base + size) still holds the mapped bytes it
     // was copied from, the precondition for dropping it to the mapping instead of writing it back. Off unless
-    // GGML_SYCL_EXPERT_MAPPED_PARITY is set: 1 compares; flip also flips one byte of the first read-back, so the compare
-    // must fail. Each compared expert is read back over the DMA queue and waited on, so it runs only where nothing
-    // computes: the SYCL_Mapped buffer's free calls it while that mapping is still live. It prints one WARN line,
-    // [EXPERT-MAPPED-PARITY], and changes nothing in the cache.
+    // GGML_SYCL_EXPERT_MAPPED_PARITY is set: 1 compares; flip also flips one byte of the first read-back, so the
+    // compare must fail. Each compared expert is read back over the DMA queue and waited on, so it runs only where
+    // nothing computes: the SYCL_Mapped buffer's free calls it while that mapping is still live. It prints one WARN
+    // line, [EXPERT-MAPPED-PARITY], and changes nothing in the cache.
     void report_expert_mapped_parity(const void * base, size_t size);
 
     // Re-admit one lent triplet to the device, the inverse of loan_expert_triplet(). Each member's host copy must be
@@ -10324,8 +10324,8 @@ void unified_cache_file_mapped_load_leave() noexcept;
 void unified_cache_file_mapped_counters_log();
 
 // The mode GGML_SYCL_EXPERT_MAPPED_PARITY asks unified_cache::report_expert_mapped_parity for ("1", "flip"), or null
-// when it is unset, empty or 0. One getenv and nothing else, so a SYCL_Mapped buffer's free asks it before it touches the
-// backend or a cache, and the report asks the same function, so the two cannot disagree on whether it is on.
+// when it is unset, empty or 0. One getenv and nothing else, so a SYCL_Mapped buffer's free asks it before it touches
+// the backend or a cache, and the report asks the same function, so the two cannot disagree on whether it is on.
 const char * unified_cache_expert_mapped_parity_mode();
 
 // A cache materialization on this thread: direct_stage_weight, the expert stages and the fills they run. Its copies of

@@ -30741,9 +30741,10 @@ std::string test_expert_mapping_bounce_probe() {
         image[b] = static_cast<uint8_t>((b * 131 + (b >> 12) * 7 + 0x5b) & 0xff);
     }
     // In the working directory, not /tmp (a tmpfs, whose pages are always resident), and written with O_DIRECT, so no
-    // page of the file is cached when it is mapped and the first pass reads it cold. A file system that refuses O_DIRECT
-    // takes a cached write instead, and resident_before then shows the first pass warm. So does one that opens the file
-    // but refuses or shortens a direct write: O_DIRECT is cleared and the whole file is written again from offset 0.
+    // page of the file is cached when it is mapped and the first pass reads it cold. A file system that refuses
+    // O_DIRECT takes a cached write instead, and resident_before then shows the first pass warm. So does one that opens
+    // the file but refuses or shortens a direct write: O_DIRECT is cleared and the whole file is written again from
+    // offset 0.
     char path[]       = "./test-bounce-probe-XXXXXX";
     int  fd           = ::mkostemp(path, O_DIRECT);
     bool direct_write = fd >= 0;

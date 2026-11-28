@@ -47,18 +47,20 @@ so the device experts are still in the cache when it runs.
   `memcmp`s it with the mapping. The wait is a teardown diagnostic's; it refuses while a graph computes
   (`[EXPERT-PARITY-SKIPPED]`).
 - Lifetime: for an entry with its own owner the handle is a copy of its `direct_alloc_owner`, which keeps the
-  allocation alive. For an arena entry it is a chunk lease, which keeps the arena chunk mapped but not the entry's
-  range: if the entry is retired after the locks drop and its range reused, the read-back reads the new bytes and
-  counts `differ`, never a use-after-free. Such an entry always counts under `shared`. The read-back is ordered after
-  the events captured under the locks only, not after a write made later. **When a line shows `differ > 0`, look at
-  its `shared`**: a `differ` that `shared` can cover may be a reused range, not a changed expert.
+  allocation alive. Every entry without its own `direct_alloc_owner` (an arena range, a pool slot, a bulk
+  allocation's member) gets a chunk lease, which keeps the chunk mapped but not the entry's range: if the entry is
+  retired after the locks drop and its range reused, the read-back reads the new bytes and counts `differ`, never a
+  use-after-free. Every such entry counts under `shared`. The read-back is ordered after the events captured under
+  the locks only, not after a write made later. A `differ` on an entry that owns its storage cannot be a reuse, so it
+  is counted again as `differ_owned`.
 - `GGML_SYCL_EXPERT_MAPPED_PARITY=flip`: the same, and one byte of the first read-back is flipped before its compare,
-  so `differ >= 1`. A `flip` run that prints `differ=0` means the probe is broken.
+  so `differ >= 1`. A `flip` run that prints `differ=0` means the probe is broken. If the flipped expert owns its
+  storage, the flip run also prints `differ_owned=1`; score `differ_owned` on the `=1` runs only.
 
 It prints one WARN line per freed mapping:
 
 ```
-[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B
+[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B differ_owned=O
 ```
 
 | field | meaning |
@@ -69,13 +71,14 @@ It prints one WARN line per freed mapping:
 | `not_mapped` | device experts whose source lies in no live `FILE_MAPPED` reservation, or runs past this one's end; read it from the run's first line |
 | `shared` | of `compared`, how many do not own their storage alone (the loan's own refusal: a bulk allocation, a pool slot, an owner that is not exactly the entry): the drop cannot give their room back on its own |
 | `bytes` | the bytes compared |
+| `differ_owned` | of `differ`, how many are on experts that own their storage (not `shared`): these cannot be a range reused after the copy-out |
 
 A multi-file model (Qwen3.8 Flash has six) frees one mapping per file and prints one line per file. An expert is
-attributed to the mapping its source lies in, so **sum** `compared`, `equal`, `differ`, `not_aos`, `shared` and
-`bytes` over the lines. Read `not_mapped` from the run's **first** `[EXPERT-MAPPED-PARITY]` line, and do not sum it: a
-file's reservation is released when its buffer is freed, and a device expert does not hold its mapping, so every
-device expert of a file already freed counts as not mapped on each later line. On the first line every mapping is
-still live, so its `not_mapped` counts only the experts whose source no mapping ever held.
+attributed to the mapping its source lies in, so **sum** `compared`, `equal`, `differ`, `not_aos`, `shared`, `bytes`
+and `differ_owned` over the lines. Read `not_mapped` from the run's **first** `[EXPERT-MAPPED-PARITY]` line, and do
+not sum it: a file's reservation is released when its buffer is freed, and a device expert does not hold its
+mapping, so every device expert of a file already freed counts as not mapped on each later line. On the first line
+every mapping is still live, so its `not_mapped` counts only the experts whose source no mapping ever held.
 
 ## Instrument 2: the bounce probe
 
@@ -113,7 +116,8 @@ each ring slot holds the file's bytes of the last chunk sent to it.
 Each run once (they load a model or touch a GPU), under `GPU.lock`, host backing sampled before and ~5 s after
 (`source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib`), no `-c`, no `-ngl`.
 
-Parity, one run per model and card; the line to read is `grep 'EXPERT-MAPPED-PARITY' <log>` (`grep -c` >= 1):
+Parity, one run per model and card; the line to read is `grep 'EXPERT-MAPPED-PARITY' <log>` (`grep -c` >= 1), and
+`grep 'EXPERT-MAPPED-PARITY' <log> | grep -c 'differ_owned=[1-9]'` must print 0 on every `=1` run:
 
 ```bash
 GGML_SYCL_EXPERT_MAPPED_PARITY=1 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf -lm mmap -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' --reasoning-format none --reasoning-budget 0 -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0 2>&1 | tee <log>
@@ -144,11 +148,11 @@ The driver version for each row: `dpkg -l libze-intel-gpu1 | tail -1`.
 
 ### Parity (part a)
 
-| model | card | compared | equal | differ | not_aos | not_mapped | shared | driver | verdict |
-|-------|------|----------|-------|--------|---------|------------|--------|--------|---------|
-| GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
-| Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
-| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
+| model | card | compared | equal | differ | differ_owned | not_aos | not_mapped | shared | driver | verdict |
+|-------|------|----------|-------|--------|--------------|---------|------------|--------|--------|---------|
+| GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
+| Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
+| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
 
 Positive control (`flip`, GPT-OSS 20B on the B50): compared lead run pending, differ lead run pending.
 
@@ -176,7 +180,11 @@ stream phase must use (ii).
 ## Decision rules
 
 - `differ == 0` on every model and card where `compared > 0` is the precondition for every drop task. If not, the drop
-  is not built. A `differ` that `shared` can cover is read first as a reused arena range (see Lifetime above).
+  is not built, whatever `shared` says. `shared` only says where to look: a `differ` on an entry without its own
+  owner can be a range reused after the copy-out (see Lifetime above), and finding that out is the follow-up's work,
+  not a pass.
+- `differ_owned > 0` on any `=1` run settles the precondition as failed in that one run: an expert that owns its
+  storage cannot have been reused, so its device bytes really differ from the mapping.
 - A model qualifies for the drop when its summed `compared - shared > 0`: it has device experts that match the mapping
   and own their storage alone, so dropping one gives its room back. Record in the parity table which models qualify.
 - `compared > 0` on at least one model and card, or the probe proves nothing. `compared == 0` with `not_aos > 0`

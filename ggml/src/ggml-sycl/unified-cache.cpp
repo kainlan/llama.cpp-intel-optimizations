@@ -18690,10 +18690,10 @@ const char * unified_cache_expert_mapped_parity_mode() {
 
 // Whether a device AOS expert still holds the mapped file bytes it was staged from, so dropping it to the mapping would
 // lose nothing: each live device expert whose source lies in [base, base + size), the mapping about to be released, is
-// read back and compared with it. The SYCL_Mapped buffer's free reads the gate before it looks up the cache, so with the
-// gate unset a freed mapping costs one getenv and nothing else; here it is read again before anything is collected,
-// allocated or copied. Each read-back is waited on: a teardown diagnostic may wait, a decode or reclaim path may not, so
-// it refuses while a graph computes.
+// read back and compared with it. The SYCL_Mapped buffer's free reads the gate before it looks up the cache, so with
+// the gate unset a freed mapping costs one getenv and nothing else; here it is read again before anything is
+// collected, allocated or copied. Each read-back is waited on: a teardown diagnostic may wait, a decode or reclaim path
+// may not, so it refuses while a graph computes.
 void unified_cache::report_expert_mapped_parity(const void * base, size_t size) {
     const char * parity_env = unified_cache_expert_mapped_parity_mode();
     if (!parity_env || !base || size == 0) {
@@ -18710,10 +18710,11 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
     // One expert to read back: where its mapped bytes are, how many of them its tensor has (the entry may be padded
     // past them, and the padding is zeros, not file bytes), the events its last writes recorded, and a handle for the
     // copy's source. For an entry with its own owner (direct_alloc_owner) the handle is a copy of that owner, which
-    // keeps the allocation itself alive. For an arena entry it is a chunk lease, which keeps the arena chunk mapped but
-    // not the entry's range: once the locks drop the entry can be retired, and a range freed and reused meanwhile reads
-    // back as `differ`, never as a use-after-free. Such an entry always counts under `shared`, the loan's test for
-    // storage the expert does not own alone, so a `differ` is read beside `shared`.
+    // keeps the allocation itself alive. Every other entry (an arena range, a pool slot, a bulk allocation's member)
+    // gets a chunk lease, which keeps the chunk mapped but not the entry's range: once the locks drop the entry can be
+    // retired, and a range freed and reused meanwhile reads back as `differ`, never as a use-after-free. Such an entry
+    // always counts under `shared`, the loan's test for storage the expert does not own alone. A differ on an entry
+    // that owns its storage cannot be a reuse, so it is counted again as `differ_owned`.
     struct parity_source {
         const void *             src   = nullptr;
         size_t                   bytes = 0;
@@ -18782,11 +18783,12 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
         }
     }
 
-    uint64_t compared = 0;
-    uint64_t equal    = 0;
-    uint64_t differ   = 0;
-    uint64_t shared   = 0;
-    uint64_t bytes    = 0;
+    uint64_t compared     = 0;
+    uint64_t equal        = 0;
+    uint64_t differ       = 0;
+    uint64_t differ_owned = 0;
+    uint64_t shared       = 0;
+    uint64_t bytes        = 0;
     if (!sources.empty()) {
         // One pinned stage serves every read-back: each is waited on before the next reuses it.
         sycl::queue & q = get_dma_queue();
@@ -18812,6 +18814,7 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
                 ++equal;
             } else {
                 ++differ;
+                differ_owned += s.shared ? 0 : 1;
             }
             shared += s.shared ? 1 : 0;
             bytes += s.bytes;
@@ -18819,10 +18822,10 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
     }
     GGML_LOG_WARN(
         "[EXPERT-MAPPED-PARITY] device=%d compared=%llu equal=%llu differ=%llu not_aos=%llu not_mapped=%llu "
-        "shared=%llu bytes=%llu\n",
+        "shared=%llu bytes=%llu differ_owned=%llu\n",
         device_id_, (unsigned long long) compared, (unsigned long long) equal, (unsigned long long) differ,
         (unsigned long long) not_aos, (unsigned long long) not_mapped, (unsigned long long) shared,
-        (unsigned long long) bytes);
+        (unsigned long long) bytes, (unsigned long long) differ_owned);
 }
 
 unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view &           src,
