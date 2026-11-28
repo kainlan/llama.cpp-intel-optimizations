@@ -28,14 +28,15 @@ not tests/, which is test code, and not docs/, which is markdown):
   * The handoff struct, the retain helper, get_cached_tensor_ptr,
     ggml_sycl_get_cached_tensor_ptr_for and the prefetcher's cancel_all, await_owned and
     gc_completed are pinned whole; so is the prefetcher's request block (stage call
-    through the end of hint_locked). Every statement in expert-prefetch.cpp that removes
-    from or replaces inflight_ is in RELEASES.
+    through the end of hint_locked). Every statement in expert-prefetch.cpp or
+    expert-prefetch.hpp that removes from or replaces inflight_ (erase, clear, swap, extract,
+    merge, assignment, std::move, std::exchange) is in RELEASES.
   * In the dense preload, src_ptr is assigned only at its declaration and from `cached`,
     `cached` only from ggml_sycl_get_cached_tensor_ptr_for (whose only non-null return is
     get_cached_tensor_ptr's, pinned to return nullptr), and nothing takes their address;
     so src_ptr stays tensor->data.
-  * The prefetch descriptor pairs src_ptr with the source owner, and hint_locked never
-    reassigns the owner before the stage call.
+  * The prefetch descriptor pairs src_ptr with the source owner, and hint_locked assigns
+    info.src_ptr nowhere and names info.source_owner only where it moves it into the request.
   * Each pinned definition occurs exactly once (a wrapped signature or a forward
     declaration is fine), and no #define or #undef names a pinned identifier, so a second
     copy or a macro cannot hide the real one.
@@ -80,6 +81,7 @@ GS = "ggml-sycl.cpp"
 UC = "unified-cache.cpp"
 UH = "unified-cache.hpp"
 PF = "expert-prefetch.cpp"
+PH = "expert-prefetch.hpp"
 
 CACHE = "cache entry, handoff required"
 TEST_BYTES = "test fixture host bytes, no cache source"
@@ -97,8 +99,9 @@ LOAN = "test_expert_direct_stage_outside_a_load_copies_through_staging"
 
 # (file, enclosing function, ordinal within it) -> (source class, source-argument expression).
 # The dense preload rows pass src_ptr, which starts as tensor->data; the one branch that could
-# replace it takes `cached`, whose only producer (get_cached_tensor_ptr) is pinned to return
-# nullptr, so src_ptr stays tensor->data.
+# replace it takes `cached`, whose only producer (ggml_sycl_get_cached_tensor_ptr_for, whose only
+# non-null return is get_cached_tensor_ptr's) is pinned to return nullptr, so src_ptr stays
+# tensor->data.
 CALLS = {
     (GS, PLANNED, 1): (CACHE, "stage_src_ptr"),
     (GS, INIT, 1): (CACHE, "upload_src"),
@@ -131,8 +134,9 @@ for _file in (UC, UH):
         CALLS[(_file, "definition " + _name, 1)] = (DEFINITION, None)
 
 # A statement that removes from or replaces the prefetcher's inflight_ map.
-RELEASE = (r"inflight_\s*\.\s*(?:erase|clear|swap|extract|merge)\b|inflight_\s*=(?!=)|"
-           r"\.\s*swap\s*\(\s*inflight_\b|(?<![\w.])swap\s*\(\s*inflight_\b|std::move\s*\(\s*inflight_\b")
+RELEASE = (r"(?<!\w)inflight_\s*\.\s*(?:erase|clear|swap|extract|merge)\b|(?<!\w)inflight_\s*=(?!=)|"
+           r"\.\s*swap\s*\(\s*inflight_\b|(?<![\w.])swap\s*\(\s*inflight_\b|"
+           r"std::(?:move|exchange)\s*\(\s*inflight_\b")
 IDENT = re.compile(r"(?<![\w])((?:unified_cache_)?direct_stage_(?:expert_tensor|expert|weight))\b")
 HANDOFF_CTOR = r"ggml_sycl_direct_stage_owner_handoff handoff\("
 # One pass over the code: string and character literals whole, numeric literals whole (so a digit
@@ -151,7 +155,6 @@ HANDOFF_STRUCT = "struct ggml_sycl_direct_stage_owner_handoff {"
 HELPER = "static void ggml_sycl_retain_direct_stage_owners("
 CACHED_PTR = "void * get_cached_tensor_ptr(const char * tensor_name, "
 CACHED_FOR = "void * ggml_sycl_get_cached_tensor_ptr_for("
-HINT = "bool ExpertPrefetcher::hint_locked("
 AWAIT = "ExpertPrefetcher::owned_result ExpertPrefetcher::await_owned("
 CANCEL = "void ExpertPrefetcher::cancel_all() {"
 GC = "void ExpertPrefetcher::gc_completed() {"
@@ -166,7 +169,8 @@ D_HINT = (PF, "ExpertPrefetcher::hint_locked", "function")
 D_AWAIT = (PF, "ExpertPrefetcher::await_owned", "function")
 D_CANCEL = (PF, "ExpertPrefetcher::cancel_all", "function")
 D_GC = (PF, "ExpertPrefetcher::gc_completed", "function")
-# Every statement in expert-prefetch.cpp that removes from or replaces inflight_, by enclosing function.
+# Every statement in expert-prefetch.cpp or expert-prefetch.hpp that removes from or replaces inflight_,
+# by enclosing function.
 RELEASES = {
     (PF, "ExpertPrefetcher::~ExpertPrefetcher", 1): "late exit: the map is leaked on purpose, never released",
     (PF, "ExpertPrefetcher::await_owned", 1): "the request's wait failed",
@@ -346,8 +350,12 @@ DESCRIPTOR_OWNER_ASSIGNMENTS = (
     "out.source_owner = std::move(source.handle);"
 )
 
-HINT_SOURCE_OWNER_ASSIGNMENTS = (
+HINT_SOURCE_PTR_ASSIGNMENTS = (
     ""
+)
+
+HINT_SOURCE_OWNER_MENTIONS = (
+    "req.source_owner = std::move(info.source_owner);"
 )
 
 PREFETCH_REQUEST_BLOCK = (
@@ -599,6 +607,13 @@ def assignments(text: str, variable: str) -> str:
     return " | ".join(found)
 
 
+def mentions_of(text_files: dict, where: tuple, name: str) -> str:
+    """Every statement of the function that names `name` at all (a read, a move, an assignment)."""
+    body = empty_strings(whole_body(text_files, where))
+    pattern = r"[^;{}]*(?<![\w.>])%s\b[^;]*;" % r"\s*\.\s*".join(re.escape(part) for part in name.split("."))
+    return " | ".join(norm(m.group(0)).strip() for m in re.finditer(pattern, body))
+
+
 def request_block(files: dict) -> str:
     analysis, open_at = definition(files, D_HINT)
     text, found = analysis[0], analysis[1]
@@ -627,7 +642,8 @@ EXTRACTORS = {
     "PRELOAD_CACHED_ASSIGNMENTS": lambda f: assigned(f, D_PRELOAD, "cached"),
     "DESCRIPTOR_SRC_ASSIGNMENTS": lambda f: assigned(f, D_DESCRIPTOR, "out.src_ptr"),
     "DESCRIPTOR_OWNER_ASSIGNMENTS": lambda f: assigned(f, D_DESCRIPTOR, "out.source_owner"),
-    "HINT_SOURCE_OWNER_ASSIGNMENTS": lambda f: assigned(f, D_HINT, "info.source_owner"),
+    "HINT_SOURCE_PTR_ASSIGNMENTS": lambda f: assigned(f, D_HINT, "info.src_ptr"),
+    "HINT_SOURCE_OWNER_MENTIONS": lambda f: mentions_of(f, D_HINT, "info.source_owner"),
     "PREFETCH_REQUEST_BLOCK": request_block,
     "CANCEL_ALL_BODY": lambda f: whole_body(f, D_CANCEL),
     "AWAIT_OWNED_BODY": lambda f: whole_body(f, D_AWAIT),
@@ -662,7 +678,8 @@ HELPER_CHECK = "the retain helper is pinned whole"
 CACHED_CHECK = "get_cached_tensor_ptr and ggml_sycl_get_cached_tensor_ptr_for are pinned whole"
 PRELOAD_CHECK = ("the dense preload takes cached only from ggml_sycl_get_cached_tensor_ptr_for and src_ptr only from "
                  "tensor->data or cached, and nothing takes their address")
-DESCRIPTOR_CHECK = "the prefetch descriptor pairs src_ptr with its owner and hint_locked never reassigns the owner"
+DESCRIPTOR_CHECK = ("the prefetch descriptor pairs src_ptr with its owner and hint_locked assigns no src_ptr and "
+                    "names the owner only to move it into the request")
 RELEASES_CHECK = "every statement that removes from or replaces inflight_ is in the release table"
 REQUEST = "the prefetch request block is pinned from the stage call to the end of hint_locked"
 CANCEL_CHECK = "cancel_all is pinned whole"
@@ -717,11 +734,11 @@ def evaluate(files: dict) -> list:
 
     def preload():
         pinned(files, "PRELOAD_SRC_ASSIGNMENTS", "PRELOAD_CACHED_ASSIGNMENTS")
-        taken = re.findall(r"&\s*(?:src_ptr|cached)\b", empty_strings(whole_body(files, D_PRELOAD)))
+        taken = re.findall(r"(?<!&)&(?!&)\s*(?:src_ptr|cached)\b", empty_strings(whole_body(files, D_PRELOAD)))
         assert not taken, "the dense preload takes the address of src_ptr or cached (%d times)" % len(taken)
 
     def releases():
-        found = {(name, fn, n) for name, analysis in analysed.items() if name == PF for _, fn, n in analysis[4]}
+        found = {(name, fn, n) for name, analysis in analysed.items() if name in (PF, PH) for _, fn, n in analysis[4]}
         extra, gone = sorted(found - set(RELEASES)), sorted(set(RELEASES) - found)
         assert not extra and not gone, (
             "unlisted inflight_ releases %s; listed releases that are gone %s" % (extra, gone))
@@ -740,7 +757,7 @@ def evaluate(files: dict) -> list:
     check(CACHED_CHECK, lambda: pinned(files, "CACHED_PTR_BODY", "CACHED_FOR_BODY"))
     check(PRELOAD_CHECK, preload)
     check(DESCRIPTOR_CHECK, lambda: pinned(files, "DESCRIPTOR_SRC_ASSIGNMENTS", "DESCRIPTOR_OWNER_ASSIGNMENTS",
-                                           "HINT_SOURCE_OWNER_ASSIGNMENTS"))
+                                           "HINT_SOURCE_PTR_ASSIGNMENTS", "HINT_SOURCE_OWNER_MENTIONS"))
     check(REQUEST, lambda: pinned(files, "PREFETCH_REQUEST_BLOCK"))
     check(CANCEL_CHECK, lambda: pinned(files, "CANCEL_ALL_BODY"))
     check(AWAIT_CHECK, lambda: pinned(files, "AWAIT_OWNED_BODY"))
@@ -947,7 +964,8 @@ MUTANTS = [
      {REQUEST, RELEASES_CHECK}),
     ("request dropped instead of kept", PF,
      lambda t: replace_nth(t, "inflight_.emplace(key, std::move(req));", "(void) req;"), {REQUEST}),
-    ("request source owner dropped", PF, lambda t: replace_nth(t, OWNER_LINE, ""), {REQUEST}),
+    ("request source owner dropped", PF, lambda t: replace_nth(t, OWNER_LINE, ""),
+     {REQUEST, DESCRIPTOR_CHECK}),
     ("request block copied into a string literal", PF,
      with_decoy(lambda t: replace_nth(t, "    prefetch_request req;",
                                       "    sr.event = sycl::event{};\n    prefetch_request req;")), {REQUEST}),
@@ -990,6 +1008,25 @@ MUTANTS = [
     ("descriptor takes its owner from another handle", GS,
      lambda t: replace_nth(t, "out.source_owner = std::move(source.handle);",
                            "out.source_owner = std::move(other.handle);"), {DESCRIPTOR_CHECK}),
+    ("hint_locked re-points src_ptr before the stage call", PF,
+     lambda t: replace_nth(t, "    sycl::queue * bcs_q = &cache->get_bcs_queue();",
+                           "    if (const void * near = ggml_sycl_nearest_replica(info.cache_key, device_id_)) {\n"
+                           "        info.src_ptr = near;\n    }\n    sycl::queue * bcs_q = &cache->get_bcs_queue();"),
+     {DESCRIPTOR_CHECK}),
+    ("hint_locked moves the owner into a local before the request", PF,
+     lambda t: replace_nth(t, "    sycl::queue * bcs_q = &cache->get_bcs_queue();",
+                           "    auto taken = std::move(info.source_owner);\n"
+                           "    sycl::queue * bcs_q = &cache->get_bcs_queue();"),
+     {DESCRIPTOR_CHECK}),
+    ("a new member exchanges the in-flight map out", PF,
+     lambda t: t + "\nvoid ExpertPrefetcher::take_all() {\n    auto dropped = std::exchange(inflight_, {});\n}\n",
+     {RELEASES_CHECK}),
+    ("an inline header member clears the in-flight map", PH,
+     lambda t: t + "\nvoid drop_all() { inflight_.clear(); }\n", {RELEASES_CHECK}),
+    ("benign: the preload compares cached under &&", GS,
+     lambda t: replace_nth(t, PRELOAD_CACHED,
+                           PRELOAD_CACHED + " if (tier != ggml_sycl::memory_tier::NONE && cached) {}"),
+     set()),
     ("hint_locked empties the owner before the stage call", PF,
      lambda t: replace_nth(t, "    sycl::queue * bcs_q = &cache->get_bcs_queue();",
                            "    info.source_owner = {};\n    sycl::queue * bcs_q = &cache->get_bcs_queue();"),
