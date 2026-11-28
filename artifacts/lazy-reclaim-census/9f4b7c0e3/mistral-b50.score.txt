@@ -1,0 +1,19 @@
+VALID=0
+rc=1 end=1 kernel_gpu_lines=0 guard=0 bad=0 ext_alloc_lines=1 ext_alloc_count=1 ext_alloc_match=1
+counter ext_alloc_count=1
+counter ext_alloc_arena=1
+counter zone_plan_refusal=1
+counter zone_cascade_miss=0
+counter zone_unconverted_miss=0
+counter refusal_unattributed=0
+-- ext-alloc groups (arena tag cohort site role category zone : count bytes)
+1 unified_alloc:device ggml-sycl.cpp:124050 ggml-sycl.cpp:124050 1 1 1 : 1 7315200
+-- zone refusal lines
+      1 [ZONE-PLAN-BUG] dev=0 zone=RUNTIME cohort=mul-mat-dequant-f16-src0 site=common.hpp:6494 bytes=117440512 zone_used=502793472 zone_capacity=536870912
+-- raw gate lines
+-- host fallbacks
+-- graph-time host fallbacks (OFFLOAD_STATS, per graph)
+-- hold spills
+hold_spill_raw_warn_lines=0
+unified_alloc_failed_lines=0
+KERNEL_RESET_LINES=0

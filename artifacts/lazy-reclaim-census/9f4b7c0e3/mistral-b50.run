@@ -1,0 +1,8 @@
+HEAD=9f4b7c0e3 ninja=2 load=26.28 before: HostBacking_kB: 5949912 MemAvailable: 194114232 kB Shmem: 3479924 kB 
+VRAM_PREFLIGHT=OK level_zero:1 drm/0000:09:00.0/vram0 held=39MiB of 16304MiB limit=1024MiB
+peak HostBacking_kB=12428404 (2 s samples while the command ran)
+CMD_RC=1
+settled HostBacking_kB: 6918976 MemAvailable: 195846888 kB Shmem: 3920860 kB 
+kernel_gpu_lines=0
+LOCK_RELEASED
+RUN_DONE
