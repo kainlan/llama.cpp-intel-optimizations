@@ -127,6 +127,9 @@ static int g_tests_skipped = 0;
 // was not a completed run of the case's logic -- so "N run, M passed,
 // K skipped" always satisfies N == M + (failures) with skips counted
 // separately, matching test-mem-handle-wrong-device.cpp's TEST_SKIP.
+// No case calls this today; it stays so that a skip added later fails the
+// mem-handle-eviction ctest through FAIL_REGULAR_EXPRESSION rather than
+// reading green.
 #define TEST_SKIP(reason)                         \
     do {                                          \
         g_tests_skipped++;                        \
@@ -1380,8 +1383,10 @@ struct device_usm_gate {
 // system-scope load over host USM at ~1 us per iteration. A device-scope load over device USM is an L3 round trip, an
 // order of magnitude cheaper, so at the old bound a healthy kernel could run out its spins before the second queue's
 // memset landed. 16,000,000 at an assumed 50-125 ns per iteration bounds a stuck gate at ~0.8-2 s. That stays under the
-// 10 s per-case target and the 120 s binary TIMEOUT, and it keeps the kernel well short of a job-timeout GT reset. The
-// assumption is measured, not trusted: each case prints the spins it used and the kernel's wall time ("[GATE]").
+// 10 s per-case target and the 120 s binary TIMEOUT, and it keeps the kernel short of the cards' 10 s preempt and job
+// timeouts, past which the driver resets the GT. The per-iteration cost is bounded, not measured: each case prints the
+// spins it used and the kernel's wall time in microseconds ("[GATE]"), and the device run's [GATE] line divides into an
+// upper bound per iteration. That line, not this comment, is where the figure for a card comes from.
 static constexpr uint32_t kInFlightKernelSpinBound = 16000000u;
 
 // =============================================================================
@@ -1412,21 +1417,24 @@ static constexpr uint32_t kInFlightKernelSpinBound = 16000000u;
 // Steps 4 and 6 together are the discriminating pair: 6 is the positive control
 // that shows the eviction path WOULD have freed A absent the retained lease.
 //
-// What step 4 does NOT prove by itself: that the kernel was still executing
-// at the instant evict() ran.  out_host[1] < spin_bound is satisfied equally
-// by "the kernel spun and was interrupted by the gate" and by "the kernel had
-// not even started yet"; neither disproves "the kernel had already finished".
-// The real discriminator this test relies on is structural, not timing: step
-// 4 finding A still resolvable AND step 5 reading back A's correct original
-// bytes can only both hold if the retained lease was live in in_use_count at
-// the moment evict() ran -- that is exactly what evict_one()'s in_use_count
-// check gates, independent of the kernel's precise progress.  As an
-// ADDITIONAL, non-asserted, informational discriminator, this case also
-// samples the kernel event's execution status immediately before the
-// eviction attempt and reports whether it observed "not yet complete" -- a
-// genuine positive when it holds, but its absence does not indict the test
-// (a fast enough run can legitimately finish before that sample is taken),
-// so the case does not gate on it.
+// Why the kernel's event is incomplete when evict() runs: the gate's flag is
+// zeroed by a waited memset before the kernel is submitted and is set only by
+// gate.open(), which comes after the eviction attempt.  The kernel can end in
+// only two ways: it sees the flag set, which needs the open, or it runs out
+// its spin bound.  So out_host[1] < spin_bound orders the kernel's completion
+// after the open, and the open after the eviction attempt: the assertion is
+// the proof that the event was incomplete at evict().  The event's execution
+// status, sampled right before the eviction attempt, must then read "not
+// complete"; that is asserted too, after the spin assertion so its message
+// cannot mask the spin assertion's.
+//
+// spins=0 in the [GATE] line means the kernel had been submitted and had not
+// yet started when the eviction ran: it began only after the open's memset
+// had landed.  That is the state the event-bound lease is defined over (the
+// lease lives until the event completes, whatever the kernel's progress), so
+// this case proves its name either way.  It does not show a kernel already
+// resident on the card while the eviction runs; the arena chunk-lease case
+// below is the evidence for that, when its [GATE] line shows spins above 0.
 //
 // Scope note: this exercises the unified_cache entry lease (in_use_count) and
 // (see test_in_flight_kernel_arena_chunk_lease_blocks_replan below) the
@@ -1529,9 +1537,9 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
     const uint32_t leases_retained = lease.entry->in_use_count.load();
 
     // Step 4: eviction while the kernel is in flight must be deferred.
-    // Informational-only discriminator (see the block comment above): sample
-    // whether the kernel event still reports "not complete" right before the
-    // eviction attempt.  Not asserted -- see that comment for why.
+    // Sample the kernel event's status right before the eviction attempt; the
+    // spin-bound assertion below implies it reads "not complete" (see the
+    // block comment above).
     const bool kernel_apparently_still_running =
         ev.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete;
     const uint64_t gen_before = ggml_sycl::cache_generation();
@@ -1578,9 +1586,9 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
     uint32_t out_host[2] = { 0, 0 };
     q.memcpy(out_host, out, sizeof(out_host)).wait();
     fprintf(stderr,
-            "  [GATE] in_flight_kernel_lease_blocks_eviction: spins=%u of bound %u, submit->kernel-done %lld ms\n",
+            "  [GATE] in_flight_kernel_lease_blocks_eviction: spins=%u of bound %u, submit->kernel-done %lld us\n",
             out_host[1], spin_bound,
-            (long long) std::chrono::duration_cast<std::chrono::milliseconds>(kernel_done_time - submit_time).count());
+            (long long) std::chrono::duration_cast<std::chrono::microseconds>(kernel_done_time - submit_time).count());
     const uint32_t leases_after_drain = lease.entry->in_use_count.load();
 
     // From here on it is safe to assert and return early: no retained handle
@@ -1594,15 +1602,12 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
     TEST_ASSERT(still_there && ptr_live == ptr, "A must still resolve to the same pointer during in-flight work");
     TEST_ASSERT(gen_live == gen_before, "cache_generation must not bump while eviction is deferred");
     TEST_ASSERT(out_host[1] < spin_bound,
-                "kernel must have observed the gate open (not the spin bound): the second queue's memset of the "
-                "device-USM gate did not reach the running kernel");
+                "kernel must have observed the gate open: spins == bound means the second queue's memset of the "
+                "device-USM gate never reached the kernel; 4294967295 means the kernel never wrote out[1]");
     TEST_ASSERT(out_host[0] == 0x5Au * entry_bytes, "kernel must have read A's original bytes, not freed memory");
     TEST_ASSERT(leases_after_drain == 0, "drain must have released the retained lease");
-    if (!kernel_apparently_still_running) {
-        fprintf(stderr,
-                "  [NOTE] in_flight_kernel_lease_blocks_eviction: kernel event already reported complete at "
-                "the eviction-attempt sample; the informational discriminator did not fire this run\n");
-    }
+    TEST_ASSERT(kernel_apparently_still_running,
+                "kernel event must read not-complete at the eviction attempt: the gate opens only after it");
 
     // Step 6: positive control -- with the lease gone the same eviction frees A.
     (void) cache.evict(entry_bytes * 2);
@@ -1694,6 +1699,14 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
 //   5. Call ensure_planned_arena_zones() again with the same raised target:
 //      must now return true -- the positive control showing step 3's refusal
 //      was the lease, not some unrelated ineligibility.
+//
+// The kernel's event is incomplete at step 3 by the same chain as the
+// WEIGHT-lease case: the flag is set only by the open in step 4, so
+// out_host[1] < spin_bound orders the kernel's completion after it.  The
+// refusal itself comes from the host-held chunk lease, not from the kernel;
+// the in-flight kernel is what would make a wrong rebuild dangerous.  A
+// [GATE] spins figure above 0 shows the second queue's memset reached a
+// kernel already resident on the card.
 // =============================================================================
 static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl::queue & q) {
     TEST_BEGIN("in_flight_kernel_arena_chunk_lease_blocks_replan");
@@ -1852,9 +1865,9 @@ static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl::queue & 
     q.memcpy(out_host, out, sizeof(out_host)).wait();
     fprintf(stderr,
             "  [GATE] in_flight_kernel_arena_chunk_lease_blocks_replan: spins=%u of bound %u, "
-            "submit->kernel-done %lld ms\n",
+            "submit->kernel-done %lld us\n",
             out_host[1], spin_bound,
-            (long long) std::chrono::duration_cast<std::chrono::milliseconds>(kernel_done_time - submit_time).count());
+            (long long) std::chrono::duration_cast<std::chrono::microseconds>(kernel_done_time - submit_time).count());
 
     const bool replanned_after_release = cache.ensure_planned_arena_zones();
 
@@ -1874,8 +1887,8 @@ static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl::queue & 
     TEST_ASSERT(host_side_latency < std::chrono::seconds(5),
                 "host must open the gate within a few seconds of kernel submission on every path");
     TEST_ASSERT(out_host[1] < spin_bound,
-                "kernel must have observed the gate open (not the spin bound): the second queue's memset of the "
-                "device-USM gate did not reach the running kernel");
+                "kernel must have observed the gate open: spins == bound means the second queue's memset of the "
+                "device-USM gate never reached the kernel; 4294967295 means the kernel never wrote out[1]");
     TEST_ASSERT(!replanned_while_leased,
                 "ensure_planned_arena_zones() must refuse an in-place rebuild while the chunk is leased by "
                 "in-flight work");

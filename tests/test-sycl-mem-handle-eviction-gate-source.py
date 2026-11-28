@@ -13,7 +13,8 @@ WHAT IT CHECKS (comments stripped from every C++ and CMake region it reads):
   * each case: no skip path (no TEST_SKIP, no hand-rolled g_tests_skipped); the capability check is a TEST_ASSERT;
     a device-scope acquire load, no system scope; no host-USM gate; the gate opens after the kernel submit and before
     the kernel wait, and its memset is waited; `out` starts all-ones, so a slot the kernel never wrote fails; the
-    spin-bound assertion and the [GATE] line are present.
+    spin-bound assertion and the [GATE] line are present, the [GATE] line printed before that assertion so a failing
+    run still shows its spins.
   * the spin bound is exactly 16,000,000 (see SPIN_BOUND below), the system-scope helper is gone, main prints
     "PASSED WITH SKIPS" on a skip, and the mem-handle-eviction registration fails a run that prints it.
 
@@ -21,16 +22,20 @@ WHAT A TEXT CONTRACT CANNOT SEE: whether the second queue's memset really execut
 holds the engine, how long one spin iteration takes, and whether the kernel observes the store. Only the device run
 shows those: each case's [GATE] line (spins used, submit-to-kernel-done time) and its PASSED line.
 
+NOT PINNED (hostile spellings the pins deliberately do not chase): a gate allocated as `sycl::malloc_shared` or as
+`sycl::malloc(n, q, sycl::usm::alloc::host)`; a host gate allocated in a helper outside the struct and the two case
+regions; an open done from a host_task (or any other host-side store) instead of the second queue's memset. A
+reviewer reads for those; the contract catches the honest regressions, not an adversary.
+
 NOT VACUOUS: `--self-test` builds mutants in memory from the real sources, requires each to fail at its named check
 and the unmutated sources to pass. A mutant whose anchor no longer matches is reported stale by name, and the rest
 still run.
 """
+import re
 import sys
-from pathlib import Path
 
-from sycl_gate import body, cmake_strip, finish, gate, norm
+from sycl_gate import ROOT, body, cmake_strip, finish, gate, norm
 
-ROOT = Path(__file__).resolve().parents[1]
 EVICT_REL = "ggml/src/ggml-sycl/tests/test-mem-handle-eviction.cpp"
 SCM_REL = "ggml/src/ggml-sycl/CMakeLists.txt"
 
@@ -39,17 +44,18 @@ CASE2 = "static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl:
 CASES = (("case1", CASE1, "static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan"),
          ("case2", CASE2, "int main(int argc"))
 
-# 5 struct checks, 12 per case, 4 file-wide checks.
-EXPECTED_CHECKS = 5 + 2 * 12 + 4
+# 5 struct checks, 13 per case, 4 file-wide checks.
+EXPECTED_CHECKS = 5 + 2 * 13 + 4
 
 # The spin bound is pinned exactly. A larger bound is unsafe: both cards' compute engines run with a 10 s preempt
 # timeout and a 10 s job timeout, so a kernel that spins out a stuck gate for longer than that is reset by the driver
-# (a GT reset) instead of ending cleanly and failing its assertion. 16,000,000 device-scope loads take ~0.8-2 s.
+# (a GT reset) instead of ending cleanly and failing its assertion (both read from the cards' xe sysfs). At an assumed
+# 50-125 ns per device-scope load 16,000,000 spins last ~0.8-2 s; the device run's [GATE] line bounds the real cost.
 SPIN_BOUND = "static constexpr uint32_t kInFlightKernelSpinBound = 16000000u;"
 
-# The one host-USM allocation case 1 owns legitimately: the bytes it caches as entry A. Any other host-USM allocation
-# in a case body is a host gate coming back.
-CASE1_SOURCE_BYTES = "void * src_host = sycl::malloc_host(entry_bytes, q);"
+# The one host-USM allocation case 1 owns legitimately: the bytes it caches as entry A (matched by its size argument, so
+# a renamed local does not break it). Any other host-USM allocation in a case body is a host gate coming back.
+CASE1_SOURCE_BYTES = re.compile(r"malloc_host\(entry_bytes")
 
 
 def section(source: str, begin: str, end: str) -> str:
@@ -68,7 +74,9 @@ def checks(evict: str, scm: str) -> list:
     out = []
 
     def struct_text() -> str:
-        return norm(section(evict, "struct device_usm_gate {", "kInFlightKernelSpinBound"))
+        text = body(norm(evict), "struct device_usm_gate {")
+        assert text, "no device_usm_gate"
+        return text
 
     def c_open_queue():
         assert "open_q(q.get_context(), q.get_device()" in struct_text()
@@ -123,8 +131,8 @@ def checks(evict: str, scm: str) -> list:
         def c_no_host_gate(case_text=case_text, tag=tag):
             t = case_text()
             if tag == "case1":
-                assert t.count(CASE1_SOURCE_BYTES) == 1, "the source-bytes allocation moved"
-                t = t.replace(CASE1_SOURCE_BYTES, "")
+                t, n = CASE1_SOURCE_BYTES.subn("", t)
+                assert n == 1, "the source-bytes allocation moved"
             # A call, templated or not; an assertion message may still name malloc_host in prose.
             assert "malloc_host(" not in t
             assert "malloc_host<" not in t
@@ -142,13 +150,17 @@ def checks(evict: str, scm: str) -> list:
             assert first(t, "ev.wait_and_throw();") < first(t, "gate.opened.wait_and_throw();")
 
         def c_out_all_ones(case_text=case_text):
-            assert "q.memset(out, 0xFF, 2 * sizeof(uint32_t)).wait();" in case_text()
+            assert re.search(r"memset\(\w+, 0xFF", case_text())
 
         def c_spin_assert(case_text=case_text):
             assert "TEST_ASSERT(out_host[1] < spin_bound" in case_text()
 
         def c_gate_line(case_text=case_text):
             assert "[GATE] in_flight_kernel_" in case_text()
+
+        def c_gate_line_first(case_text=case_text):
+            t = case_text()
+            assert first(t, "[GATE] in_flight_kernel_") < first(t, "TEST_ASSERT(out_host[1] < spin_bound")
 
         out += [
             (tag + ": no skip path", c_no_skip),
@@ -163,11 +175,13 @@ def checks(evict: str, scm: str) -> list:
             (tag + ": out starts all-ones so an unwritten slot fails", c_out_all_ones),
             (tag + ": the spin-bound assertion is present", c_spin_assert),
             (tag + ": the [GATE] evidence line is printed", c_gate_line),
+            (tag + ": the [GATE] line is printed before the spin-bound assertion", c_gate_line_first),
         ]
 
     def c_helper_gone():
-        assert "device_supports_system_scope_atomics" not in evict
-        assert "usm_atomic_host_allocations" not in evict
+        code = norm(evict)
+        assert "device_supports_system_scope_atomics" not in code
+        assert "usm_atomic_host_allocations" not in code
 
     def c_spin_bound():
         assert SPIN_BOUND in norm(evict)
@@ -207,9 +221,10 @@ CAPABILITY = ("    TEST_ASSERT(device_supports_device_scope_atomics(q.get_device
               "                \"device lacks memory_scope::device atomics; the gate cannot run "
               "(a failure, not a skip)\");\n")
 SPIN_ASSERT = ("    TEST_ASSERT(out_host[1] < spin_bound,\n"
-               "                \"kernel must have observed the gate open (not the spin bound): "
-               "the second queue's memset of the \"\n"
-               "                \"device-USM gate did not reach the running kernel\");\n")
+               "                \"kernel must have observed the gate open: spins == bound means the second "
+               "queue's memset of the \"\n"
+               "                \"device-USM gate never reached the kernel; 4294967295 means the kernel never "
+               "wrote out[1]\");\n")
 DEVICE_SCOPE = "sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::device,"
 OPEN_MEMSET = "opened         = open_q.memset(flag, 1, sizeof(int));"
 OUT_INIT = "    q.memset(out, 0xFF, 2 * sizeof(uint32_t)).wait();\n"
@@ -220,6 +235,13 @@ CASE1_OPEN = ("    gate.open();\n    const auto gate_open_time    = std::chrono:
               "    // Step 5")
 # Only case 2 reads `read_bytes` right after the gate's flag alias.
 CASE2_AFTER_OUT = "    int * const flag = gate.flag;\n\n    constexpr size_t      read_bytes"
+CASE1_GATE_PRINT = ("    fprintf(stderr,\n"
+                    "            \"  [GATE] in_flight_kernel_lease_blocks_eviction: spins=%u of bound %u, "
+                    "submit->kernel-done %lld us\\n\",\n"
+                    "            out_host[1], spin_bound,\n"
+                    "            (long long) std::chrono::duration_cast<std::chrono::microseconds>(kernel_done_time - "
+                    "submit_time).count());\n")
+CASE1_LAST_ASSERT = "    TEST_ASSERT(leases_after_drain == 0, \"drain must have released the retained lease\");\n"
 CASE1_WAIT = "    ev.wait_and_throw();\n    gate.opened.wait_and_throw();\n    const auto kernel_done_time"
 
 # (label, expected failing check, file, [(old, new, how)]); how = 1 replaces the first occurrence, "all" replaces every
@@ -285,6 +307,9 @@ MUTANTS = (
     ("[GATE] line dropped from case 2", "case2: the [GATE] evidence line is printed", "ev",
      [('"  [GATE] in_flight_kernel_arena_chunk_lease_blocks_replan',
        '"  in_flight_kernel_arena_chunk_lease_blocks_replan', 1)]),
+    ("[GATE] line moved below the assertions in case 1",
+     "case1: the [GATE] line is printed before the spin-bound assertion", "ev",
+     [(CASE1_GATE_PRINT, "", 1), (CASE1_LAST_ASSERT, CASE1_LAST_ASSERT + CASE1_GATE_PRINT, 1)]),
     ("system-scope helper back", "the system-scope capability helper is gone", "ev",
      [("static bool device_supports_device_scope_atomics(",
        "static bool device_supports_system_scope_atomics(const sycl::device &);\n"
