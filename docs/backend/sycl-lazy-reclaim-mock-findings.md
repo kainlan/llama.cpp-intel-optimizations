@@ -81,24 +81,30 @@ the entry.
 **Q4. Does the room come back in the same pass, or only after `drain_retained_handles`?** In the same pass that
 finalizes the entry. Draining the lease alone gives nothing back: after the drain and before the pass, `pending=1` and
 `zone_available=233766912`, and the probe asserts both figures there (tests/test-sycl-lazy-reclaim-mock.cpp:285-289).
-From reading, nothing but an explicit pass runs the deferred-free walk in this process: the retained store's drain
-worker only waits on a record's event and drops its handles (`retained_handle_drain_loop`,
-ggml/src/ggml-sycl/mem-handle.cpp:284-389); a lease's release only lowers the entry's `in_use_count`
-(mem-handle.cpp:1460-1475); the watchdog thread (`watchdog_thread_fn`, ggml/src/ggml-sycl/common.cpp:744) makes no cache
-call; and the prefetch worker starts only on a `queue_layer_prefetch` call (uc:14577-14578), which the probe never
-makes. The one pass then printed `pending=0 zone_available=233832448`, the figure before the stage, and the probe
-asserts both figures right after that pass, before any drain (tests/test-sycl-lazy-reclaim-mock.cpp:294-298). The case's
-teardown then drained the store and printed `settled: pending=0 zone_available=233832448 graph-retained handles=0`
-(tests/test-sycl-lazy-reclaim-mock.cpp:219-223). From reading, the room came back in one pass because the stage's write
-event, the event it returns (uc:10706, uc:10753), had already completed: the probe waits on it before the retire
-(tests/test-sycl-lazy-reclaim-mock.cpp:252). In that pass, the finalize calls `release_entry_allocation_locked`
-(uc:16851), which queues the owner with its write event (uc:16874); the deferred walk in the same
-`process_deferred_frees_locked` call finds the event complete (uc:17266-17267) and drops the queued owner, and the
-owner's release returns the block to the zone. Also from reading (the probe does not print which branch ran): the queued
-entry is `managed`, not `zone_managed` (uc:16996-17000), and its pointer is in the arena, so the walk takes the
-`is_arena` branch (uc:17280-17282), and the owner drops when `vector_compact_visit` destroys the entry, not in the
-`entry.managed` branch at uc:17283-17286. The output shows the room back before the pass returns, so a reclaim that
-releases an owner can retry with no drain between the two.
+From reading, no background thread calls the deferred-free walk in this process: the retained store's drain worker only
+waits on a record's event and drops its handles (`retained_handle_drain_loop`,
+ggml/src/ggml-sycl/mem-handle.cpp:284-389); the stage's lease is made by `from_weight_lease_locked` (uc:10728), which
+delegates to `from_weight_lease_snapshot` (mem-handle.cpp:632) and takes an arena chunk lease there (it sets
+`chunk_source_` to 2, mem-handle.cpp:714-725), so the lease's release lowers the entry's `in_use_count` and then the
+chunk's lease counts through `arena_release_chunk_lease` (mem-handle.cpp:1460-1491, uc:32752-32768), counters only,
+freeing nothing; the watchdog thread (`watchdog_thread_fn`, ggml/src/ggml-sycl/common.cpp:744) makes no cache call; and
+the prefetch worker starts only on a `queue_layer_prefetch` call (uc:14577-14578), which the probe never makes. The walk
+also runs at shutdown (`~unified_cache` calls `shutdown_resources` at uc:8450, which calls
+`process_deferred_frees_public` at uc:8747), after the last case. Between the drain and the two reads before the pass the
+main thread calls only `drain_retained_handles`, `retired_pending_count_for_test` and `zone_available`
+(tests/test-sycl-lazy-reclaim-mock.cpp:280-289). The one pass then printed `pending=0 zone_available=233832448`, the
+figure before the stage, and the probe asserts both figures right after that pass, before any drain
+(tests/test-sycl-lazy-reclaim-mock.cpp:294-298). The case's teardown then drained the store and printed `settled:
+pending=0 zone_available=233832448 graph-retained handles=0` (tests/test-sycl-lazy-reclaim-mock.cpp:219-223). From
+reading, the room came back in one pass because the stage's write event, the event it returns (uc:10706, uc:10753), had
+already completed: the probe waits on it before the retire (tests/test-sycl-lazy-reclaim-mock.cpp:252). In that pass,
+the finalize calls `release_entry_allocation_locked` (uc:16851), which queues the owner with its write event (uc:16874);
+the deferred walk in the same `process_deferred_frees_locked` call finds the event complete (uc:17266-17267) and drops
+the queued owner, and the owner's release returns the block to the zone. Also from reading (the probe does not print
+which branch ran): the queued entry is `managed`, not `zone_managed` (uc:16996-17000), and its pointer is in the arena,
+so the walk takes the `is_arena` branch (uc:17280-17282), and the owner drops when `vector_compact_visit` destroys the
+entry, not in the `entry.managed` branch at uc:17283-17286. The output shows the room back before the pass returns, so a
+reclaim that releases an owner can retry with no drain between the two.
 
 **Q5. Can the mock share a process with test-sycl-retained-reap?** From reading (no output decides this): they must not
 share a process, and the mock is its own executable.
@@ -134,8 +140,8 @@ cache teardown: live external allocation control"), and `unified_cache_shutdown_
 runtime allocation owners (uc:26372-26389). From reading, every owner gets an allocation control (uc:22364-22367), so
 that covers the raw device owner of the full-zone case and the host-pinned owners of the host-fallback case. The probe
 line-buffers its stdout (tests/test-sycl-lazy-reclaim-mock.cpp:528), and the `ctest -V` log prints these lines in the
-same order; across the whole run the two logs differ only in the host budget figures and in where the `[SYCL] Watchdog
-started` line falls.
+same order; across the whole run the two logs differ only in the host budget figures, the addresses, and where the
+`[SYCL] Watchdog started` line falls (a diff of the two, with ctest's `271: ` prefix and header lines removed).
 
 **Q7. With the WEIGHT zone full, does `direct_stage_expert` take the host fallback?** Not by itself: it takes a raw
 device allocation outside the arena. With the raw gate closed, it does. Two cases show both.
@@ -286,10 +292,14 @@ Each item says what kind of case it could mislead.
 
 - The whole test runs in about one second.
 - A drain that does not wait does nothing. From reading, `drain_retained_handles(false)` returns true at once and never
-  touches the store (ggml/src/ggml-sycl/mem-handle.cpp:2480-2486); only the background drain worker releases records
-  (mem-handle.cpp:284-389). A later case must not call `drain_retained_handles(false)` to flush the store: it flushes
-  nothing. The probe flushes with `drain_retained_handles(true)` (tests/test-sycl-lazy-reclaim-mock.cpp:60, :280 and
-  :480).
+  touches the store (ggml/src/ggml-sycl/mem-handle.cpp:2480-2486). The store has two release paths: the background drain
+  worker (`retained_handle_drain_loop`, mem-handle.cpp:284-389), and `release_retained_referencing`
+  (mem-handle.cpp:2592), which erases matching records from the queue synchronously (mem-handle.cpp:2635), also takes
+  the record the worker holds (mem-handle.cpp:2640-2644), and is called by the cache's own optional-layout reclaim in
+  `finish_optional_layout_release` (uc:12617). The probe reaches neither except through `drain_retained_handles(true)`
+  (tests/test-sycl-lazy-reclaim-mock.cpp:60, :280 and :480). A later case must not call `drain_retained_handles(false)`
+  to flush the store: it flushes nothing. A lazy-reclaim case that needs a retained record gone synchronously has that
+  reaper, and must say which of the two paths it relies on.
 
 ## Adding a case
 
