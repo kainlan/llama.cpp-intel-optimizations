@@ -419,22 +419,17 @@ zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & pl
     return admission;
 }
 
-zone_onednn_pp_admission zone_onednn_pp_admission_next(bool                     arena_active,
-                                                       bool                     give_back,
-                                                       const zone_onednn_plan & stored,
-                                                       const zone_onednn_plan & live,
-                                                       size_t                   capacity_bytes,
-                                                       size_t                   planned_zone_bytes) {
+zone_onednn_pp_admission zone_onednn_pp_admission_next(const zone_onednn_pp_admission_next_inputs & in) {
     // Every outcome that keeps the zone needs it to hold the kept pair, which is at least the live one, so a zone that
     // cannot hold the live pair is rebuilt for it, kept as built by a give-back that stores nothing, or refused.
-    const bool zone_holds_live = capacity_bytes >= live.bare_bytes;
-    if (!arena_active || (!zone_holds_live && !give_back)) {
-        return zone_onednn_pp_admission_of(live, planned_zone_bytes);
+    const bool zone_holds_live = in.capacity_bytes >= in.live.bare_bytes;
+    if (!in.arena_active || (!zone_holds_live && !in.give_back)) {
+        return zone_onednn_pp_admission_of(in.live, in.planned_zone_bytes);
     }
     if (!zone_holds_live) {
-        return zone_onednn_pp_admission_of(stored, capacity_bytes);
+        return zone_onednn_pp_admission_of(in.stored, in.capacity_bytes);
     }
-    return zone_onednn_pp_admission_of(zone_onednn_plan_keep(stored, live), capacity_bytes);
+    return zone_onednn_pp_admission_of(zone_onednn_plan_keep(in.stored, in.live), in.capacity_bytes);
 }
 
 bool zone_mmq_src1_row_bytes(int64_t ne10, size_t * out) {

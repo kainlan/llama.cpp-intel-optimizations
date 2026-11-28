@@ -602,17 +602,20 @@ bool zone_onednn_pp_admission_settle(zone_onednn_pp_admission &               he
                                      uint64_t &                               held_generation,
                                      const zone_onednn_pp_admission_stamped & read);
 
-// One owner's f16 dequant figures at `n_ubatch` (zone_dequant_f16_planned_at), from the device's admission `held` and,
-// while zone sizings are moving it, the admissions they will store (`moves`). A move stores a new zone plan under every
-// model live on the device: a later load's keep can replace the planned pair with its own, and an op the old pair
-// supplied can leave the bound under the new one. An owner with a live backend context runs graphs under `held` until
-// a plan is stored and under one of the open moves' admissions after it, so it is planned for all of them (each figure
-// the largest): its plan never falls below what any of them refuses while a move is in flight, and the RUNTIME zone a
-// sizing checks counts what its new admission refuses before the plan that refuses it is stored. An owner with no live
-// context runs no graph before its context's transaction re-plans it, so it is planned for the open moves' admissions
-// alone, and the admission the device has now does not inflate a loading model's own plan; a sizing that can only
-// rebuild the zone moves to the rebuilt zone's admission (zone_onednn_pp_admission_next). No move open: `held` alone. A
-// null out is ignored. Pure.
+// One owner's f16 dequant figures at `n_ubatch` (zone_dequant_f16_planned_at), each the largest over the admissions
+// below. A null out is ignored. Pure. Why the moves count: a move stores a new zone plan under every model live on the
+// device, a later load's keep can replace the planned pair with its own, and an op the old pair supplied can leave the
+// bound under the new one. By case:
+// - No move open: `held`, the device's admission, alone.
+// - Moves open, an owner with a live backend context: `held` and every open move's admission (`moves`). Its graphs
+//   run under `held` until a plan is stored and under one of the moves' after it, so its plan never falls below what
+//   any of them refuses, and the RUNTIME zone a sizing checks counts what its new admission refuses before it is
+//   stored.
+// - Moves open, an owner with no live context (the loading model among them): the open moves' admissions alone. It
+//   runs no graph before its context's transaction re-plans it, so the admission the device has now does not inflate
+//   its plan. A sizing that can only rebuild the zone moves to the rebuilt zone's admission
+//   (zone_onednn_pp_admission_next).
+// - A move counted in `overflow`: also an admission that refuses every pair, the most any admission can refuse.
 void zone_dequant_f16_planned_for_owner(const zone_dequant_f16_inputs &        inputs,
                                         const zone_onednn_pp_admission &       held,
                                         const zone_onednn_pp_admission_moves & moves,
@@ -773,42 +776,52 @@ bool zone_onednn_plan_same(const zone_onednn_plan & a, const zone_onednn_plan & 
 // share. Pure.
 zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & plan, size_t capacity_bytes);
 
-// The admission a device's zone sizing for `live` will store, read before it decides. With no arena, `live` over the
-// `planned_zone_bytes` ONEDNN zone the reserve is asked for. With an arena whose ONEDNN zone (`capacity_bytes`) cannot
-// hold `live`'s pair, no outcome keeps that zone for it: a zone found sufficient holds the plan's whole zone, and a zone
-// kept short must still hold the kept pair (zone_arena_shortfall_is_reservation_only), which is at least `live`'s. So
-// the sizing rebuilds the arena and stores `live` over a zone of at least `planned_zone_bytes`, or refuses, and the
-// admission is the rebuild's: the loading model is planned for the zone it is about to get, not the one it replaces. A
-// give-back (`give_back`, zone_arena_ensure_options::give_back) never rebuilds for another zone, so it keeps that zone
-// as built, stores nothing, and the admission is `stored` over it. Otherwise it is the plan kept from `stored` and
-// `live` (zone_onednn_plan_keep) over the zone's capacity, and the other outcomes admit at least as much, so a plan
-// derived from this one holds under them: a zone kept short keeps the same pair under a smaller Graph floor
-// (zone_onednn_plan_keep_short), so its bound is no lower; a give-back rebuild keeps the same plan in a zone no
-// smaller; a reserve rounds the zone up; a refusal stores nothing. Two outcomes store less. A rebuild of a zone that
-// could have been kept stores `live` over the rebuilt zone, and only when nothing holds the arena
-// (zone_arena_rebuild_allowed), so no model has a live context under it (a model with a live context holds zone
-// bytes); the kept plan over the old zone can over-plan the loading model there, never under-plan it, since `live` over
-// a zone that holds its pair supplies every op the pair was planned from. A give-back that finds another zone short
-// stores nothing, and its zone keeps `stored`: no less than the kept plan admits while `stored` already holds `live`'s
-// pair, as it does when the same load's earlier sizing stored it for the same `live`. Each "no less" above reads a
-// larger bound as admitting no less, which holds only while the admission's planned halves fit its bound: halves that
-// do not fit leave the request alone to decide (zone_onednn_pp_scratch_planned), so halves of (60, 60) MiB supply an op
-// of (100, 10) MiB under a 110 MiB bound and refuse it under 130 MiB, where they fit and merge with it to 160. The
-// halves and the bare figure are separate stored figures: the pair's setter stores their sum as the bare figure and the
-// reserve only raises it, so the halves sum to at most the bare figure, except when a failed load's restore puts the
-// halves back on their own and loses the bare figure's compare-exchange to a raise, which can leave halves above it
-// (the state zone_onednn_pp_scratch_planned names). The admissions this is read for have a bound of at least the bare
-// figure: the zone the sizing asks the reserve for is floored at `live`'s bare figure (the ensure's clamp never goes
-// below it, which the ensure checks with GGML_SYCL_WITNESS on the bare figure, not on the halves' sum), and a zone is
-// kept short only while it holds the kept pair (zone_arena_shortfall_is_reservation_only). A stored plan whose pair
-// exceeds its zone (one a failed load put back over a zone its rebuild made smaller,
-// unified_cache::onednn_zone_plan_put_back) cannot be kept short. Pure.
-zone_onednn_pp_admission zone_onednn_pp_admission_next(bool                     arena_active,
-                                                       bool                     give_back,
-                                                       const zone_onednn_plan & stored,
-                                                       const zone_onednn_plan & live,
-                                                       size_t                   capacity_bytes,
-                                                       size_t                   planned_zone_bytes);
+// What a device's zone sizing knows before it decides, for zone_onednn_pp_admission_next. One struct with named
+// fields, so two flags or two sizes passed in the wrong order do not compile silently.
+struct zone_onednn_pp_admission_next_inputs {
+    bool             arena_active = false;    // the device has an arena now
+    bool             give_back    = false;    // zone_arena_ensure_options::give_back is set
+    zone_onednn_plan stored;                  // the plan stored on the zone now
+    zone_onednn_plan live;                    // the plan the sizing is for
+    size_t           capacity_bytes     = 0;  // the ONEDNN zone's capacity now
+    size_t           planned_zone_bytes = 0;  // the ONEDNN zone the reserve is asked for
+};
+
+// The admission a device's zone sizing for `live` will store, read before it decides. Pure. By outcome:
+// - No arena: `live` over `planned_zone_bytes`.
+// - An arena whose ONEDNN zone (`capacity_bytes`) cannot hold `live`'s pair, no give-back: `live` over
+//   `planned_zone_bytes`. No outcome keeps that zone: a zone found sufficient holds the plan's whole zone, and one kept
+//   short must hold the kept pair (zone_arena_shortfall_is_reservation_only), at least `live`'s. The sizing rebuilds
+//   for `live` or refuses, so the loading model is planned for the zone it is about to get.
+// - The same zone with a give-back: `stored` over the zone as built. A give-back never rebuilds for another zone and
+//   stores nothing.
+// - Otherwise: the plan kept from `stored` and `live` (zone_onednn_plan_keep) over the zone's capacity.
+// Outcomes that admit at least that much, so a plan derived from it holds under them:
+// - a zone kept short keeps the same pair under a smaller Graph floor (zone_onednn_plan_keep_short): its bound is no
+//   lower;
+// - a give-back rebuild keeps the same plan in a zone no smaller;
+// - a reserve rounds the zone up;
+// - a refusal stores nothing.
+// Outcomes that store less:
+// - a rebuild of a zone that could have been kept stores `live` over the rebuilt zone, and only when nothing holds the
+//   arena (zone_arena_rebuild_allowed), so no model has a live context under it. The kept plan can over-plan the
+//   loading model there, never under-plan it: `live` over a zone that holds its pair supplies every op it was
+//   planned from;
+// - a give-back that finds another zone short stores nothing and keeps `stored`, which admits no less while `stored`
+//   already holds `live`'s pair (the same load's earlier sizing stored it for the same `live`).
+// Each "no less" reads a larger bound as admitting no less, which holds only while the planned halves fit the bound.
+// Halves that do not fit leave the request alone to decide (zone_onednn_pp_scratch_planned): halves of (60, 60) MiB
+// supply an op of (100, 10) MiB under a 110 MiB bound and refuse it under 130 MiB, where they fit and merge to 160.
+// - The halves sum to at most the bare figure: they are separate stored figures, the pair's setter stores their sum
+//   as the bare figure, and the reserve only raises it. Exception: a failed load's restore puts the halves back on
+//   their own and can lose the bare figure's compare-exchange to a raise, leaving halves above it (the state
+//   zone_onednn_pp_scratch_planned names).
+// - The bound is at least the bare figure: the zone the sizing asks the reserve for is floored at `live`'s bare figure
+//   (the ensure's GGML_SYCL_WITNESS checks the bare figure, not the halves' sum), and a zone is kept short only while
+//   it holds the kept pair (zone_arena_shortfall_is_reservation_only).
+// - A stored plan whose pair exceeds its zone (one a failed load put back over a zone its rebuild made smaller,
+//   unified_cache::onednn_zone_plan_put_back) cannot be kept short.
+zone_onednn_pp_admission zone_onednn_pp_admission_next(const zone_onednn_pp_admission_next_inputs & in);
 
 // Whether the oneDNN PP scratch is allowed to supply a dense op's f16 copies at all, as a function of the
 // GGML_SYCL_ONEDNN_PP_UNIFIED_SCRATCH setting and the weight's type (llama.cpp-8ony). `env_mode` is the parsed
