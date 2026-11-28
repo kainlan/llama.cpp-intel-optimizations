@@ -112,35 +112,40 @@ Task 26b (`fdc64e95`) moved NVFP4's default prompt arm onto `nvfp4.pp.repack.nk`
 
 #### Architecture & Design
 1. **Batched phase-level dequant entry point (`ggml/src/ggml-sycl/convert.hpp`, `convert.cpp`):**
-   - Define a batched dequantizer interface that takes a device pointer array `const void * const * src_ptrs`, `size_t n_experts`, `sycl::half * dst_base`, `int64_t weight_elems`, `int64_t ne00`, `int64_t ne01`, `ggml_type type`, `layout_mode layout`, `const std::vector<sycl::event> & deps`, and **returns `sycl::event` directly**:
+   - Define a batched dequantizer interface that crosses the `ggml-sycl.cpp` → `convert.cpp` boundary using `ggml_sycl::mem_handle` (never raw `void *`, per `docs/design/sycl-canonical-memory-architecture.md` §1.3), resolves transient device views immediately before kernel submission, and **returns `sycl::event` directly**:
      ```cpp
-     // Dequantizes n_experts identically-shaped experts from src_ptrs[e] into
-     // dst_base + e * weight_elems in a single SYCL kernel launch. Returns an
-     // engaged event on success, or std::nullopt if (type, layout) has no batched
-     // kernel (caller falls back to the per-expert loop).
+     // Dequantizes n_experts identically-shaped experts from
+     // src_ptrs_handle[src_ptrs_offset .. +n_experts) into
+     // dst_handle[dst_elem_offset + e * weight_elems] in a single SYCL kernel
+     // launch. Resolves both mem_handles on `device` right before launch (never
+     // stores raw pointers). Returns an engaged event on success, or std::nullopt
+     // if (type, layout) has no batched kernel or either handle is not device-resident.
      std::optional<sycl::event> ggml_sycl_dequant_batch_to_fp16(
          sycl::queue &                    stream,
+         int                              device,
          ggml_type                        type,
          layout_mode                      layout,
-         const void * const *             src_ptrs_device,
+         const ggml_sycl::mem_handle &    src_ptrs_handle,
+         size_t                           src_ptrs_offset,
          size_t                           n_experts,
-         sycl::half *                     dst_base,
+         const ggml_sycl::mem_handle &    dst_handle,
+         size_t                           dst_elem_offset,
          int64_t                          weight_elems,
          int64_t                          ne00,
          int64_t                          ne01,
          const std::vector<sycl::event> & deps);
      ```
-   - **Kernel shape:** Use a 2-D/3-D `nd_range<3>` where `group(1)` indexes expert `e ∈ [0, n_experts)` and `group(2)` indexes blocks `ib ∈ [0, nb)` within the expert (using a grid-stride loop over `ib` so large tensors never overflow 32-bit work-group indices), reading `src_ptrs_device[e]` and writing `dst_base + e * weight_elems`:
+   - **Kernel shape:** Resolve `src_ptrs_handle.resolve(device)` and `dst_handle.resolve(device)` into transient kernel-local pointers only inside the launcher (`on_device` verified). Use a 2-D/3-D `nd_range<3>` where `group(1)` indexes expert `e ∈ [0, n_experts)` and `group(2)` indexes blocks `ib ∈ [0, nb)` within the expert (using a grid-stride loop over `ib` so large tensors never overflow 32-bit work-group indices), reading `src_ptrs_device[src_ptrs_offset + e]` and writing `dst_base + dst_elem_offset + e * weight_elems`:
      - **AOS quantized types (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `Q2_0`, `Q1_0`, `NVFP4` F16 fallback)**: one templated batched launcher reusing the existing per-block `dequantize_block_*` helpers in `dequantize.hpp` / `convert.cpp` (with `iq1s_grid_gpu` / IQ grid tables bound identically to the single-expert launchers).
      - **Q8_0 SOA (`GGML_TYPE_Q8_0`, `GGML_LAYOUT_SOA`)** & **MXFP4 SOA (`GGML_TYPE_MXFP4`, `GGML_LAYOUT_SOA`)**: add batched wrappers or return `std::nullopt` for mixed-layout phases (where experts within one phase differ in `expert.layout`, e.g., SOA device experts mixed with AOS windowed-ring experts — check `phase_uniform_layout` first!).
    - **Fix single-expert fallback profiling too:** For any `(type, layout)` that falls back to the per-expert loop (or mixed-layout phases), return the actual kernel `sycl::event` (or pass `n_experts = 1` through the same launcher) instead of relying on `ext_oneapi_get_last_event()`.
 
 2. **Executor integration (`ggml/src/ggml-sycl/ggml-sycl.cpp` in `try_pp_onednn_f16_batched`, `~101645-101970`):**
-   - **Device pointer-table staging (zero memory-contract violations):**
-     - Allocate a single `scoped_unified_queue_temp<const void *> dequant_src_ptrs_dev` of capacity `active_count` alongside `packed_rows_dev` BEFORE `reserve_pp_moe_onednn_scratch`, with cohort id `"moe_pp_dequant_ptrs"` (same placement & scope rules as Task 25's `packed_rows_dev`, respecting pin S5 of `tests/test-sycl-moe-gate-up-role-source.py` — no queue calls before `pp_batched_submitted = true`).
+   - **Device pointer-table staging (strict unified-cache & `mem_handle` ownership):**
+     - Allocate a single `scoped_unified_queue_temp<const void *> dequant_src_ptrs_dev` (which allocates through `unified_allocate_owner`, wraps in a `mem_handle`, and retains that `mem_handle` until its queue-ordered release marker completes) of capacity `active_count` alongside `packed_rows_dev` BEFORE `reserve_pp_moe_onednn_scratch`, with cohort id `"moe_pp_dequant_ptrs"` (respecting pin S5 of `tests/test-sycl-moe-gate-up-role-source.py` — no queue calls before `pp_batched_submitted = true`).
      - On allocation failure, return `reject_batched(moe_pp_batched_refusal::DEQUANT_PTR_STAGING, nullptr)` (new post-claim refusal right after `PACKED_ROW_STAGING` in `moe-mmvq-tables.hpp:669`, keeping `COUNT <= 32`; update `moe_pp_batched_refusal_name`, `moe_pp_batched_refusal_after_claim`, `tests/test-sycl-moe-mmvq-tables.cpp`, and `tests/test-sycl-moe-pp-batched-types-source.py`).
-     - **Non-windowed path (`!pp_stream_windowed`):** Build `host_dequant_ptrs[0..active_count)` once, upload once via `ggml_sycl_safe_memcpy` next to `packed_rows_ready` (yielding `dequant_ptrs_ready`), and pass `dequant_src_ptrs_dev.get() + phase.begin` for each phase `p`.
-     - **Windowed-ring path (`pp_stream_windowed`):** Deferred experts resolve inside phase `p` right after `window_begin`. Copy only `phase_count = phase.end - phase.begin` pointers into `dequant_src_ptrs_dev.get() + phase.begin` via `ggml_sycl_safe_memcpy` (disjoint slices per phase) and chain the copy event + `window_ready` into the batched dequant launch.
+     - **Non-windowed path (`!pp_stream_windowed`):** Build `host_dequant_ptrs[0..active_count)` once from the experts' resolved `mem_handle` views (keeping every `expert.lease` alive via `retain_expert_leases_until`), upload once via `ggml_sycl_safe_memcpy` next to `packed_rows_ready` (yielding `dequant_ptrs_ready`), and pass `dequant_src_ptrs_dev.handle` + `phase.begin` and the slot's weight `mem_handle` + `phase_offset` for each phase `p`.
+     - **Windowed-ring path (`pp_stream_windowed`):** Deferred experts resolve inside phase `p` right after `window_begin`. Copy only `phase_count = phase.end - phase.begin` pointers into `dequant_src_ptrs_dev` at offset `phase.begin` via `ggml_sycl_safe_memcpy` (disjoint slices per phase) and chain the copy event + `window_ready` into the batched dequant launch.
    - **Uniform-layout check per phase:** Verify all experts in `[phase.begin, phase.end)` share one `layout_mode`. If uniform and supported, submit **one** `ggml_sycl_profile_submit` call with `bytes = phase_count * weight_elems * sizeof(sycl::half)` and `metadata = "phase=expert_dequant_f16;batched=1"`. Otherwise fall back cleanly to the per-expert loop.
    - **Window & half-buffer barriers:** Preserve `half_readers[phase.buffer]` barrier and `window_done` unchanged.
    - **Host-only planner helper (`moe-pp-pack.hpp`):** Add pure helper `moe_pp_phase_uniform_layout(...)` tested on the host in `ggml/src/ggml-sycl/tests/test-moe-pp-pack.cpp`.
@@ -188,21 +193,22 @@ After Tasks 18–19 (and with `llama.cpp-o6mp` already compacting deferred frees
   - Verify `ggml_mul_mat(ctx0, states, queries)` accepts `query` with identical dimensions/strides without mutating it, and verify CPU & SYCL output is bit-for-bit identical.
 
 ##### D1c: Cut all-resident `MUL_MAT_ID` per-node host cost (`ggml-sycl.cpp:91375-91530`)
-- **Memory-ownership invariant (STRICT):** Every allocation and expert lease stays governed by `mem_handle` until GPU completion (`docs/design/sycl-canonical-memory-architecture.md`). No raw-pointer storage or bypassed retention!
+- **Memory-ownership invariant (STRICT):** Every allocation goes through `unified_cache` and every expert lease/scratch buffer stays governed by `mem_handle` until GPU completion (`docs/design/sycl-canonical-memory-architecture.md` §1.2–§1.3). No raw-pointer storage, no bypassed retention, and **no `SCRATCH`-zone `mem_handle` held across token/graph boundaries**.
 - **Optimization 1 — Shared immutable table dispatch bundle:**
   - On `ggml_tensor_extra_gpu`'s full-local AOS pointer table entry (updated only when the table is built or invalidated on an expert move/eviction), cache a `std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> cached_dispatch_bundle` tagged with the table's generation counter.
   - Add a lightweight `retain_shared_handles_until_event_or_keep(std::shared_ptr<const std::vector<mem_handle>> bundle, const sycl::event & ev)` helper in `unified-cache` / `mem-handle` that stores the `shared_ptr` (1 atomic refcount bump!) instead of cloning 128–256 `mem_handle` objects per node.
-  - On table rebuild/invalidation, the old `shared_ptr` is simply replaced on the table struct; any in-flight GPU work keeps the old vector alive until its completion event fires.
-- **Optimization 2 — Per-context reusable resident-decode Q8_1 scratch slot:**
-  - Instead of calling `unified_allocate_owner` + deferred-free 96 times per token for `geometry.q8_bytes` (~3–10 KB), keep a single `mem_handle resident_decode_q8_scratch` (allocated through `unified_allocate_owner` in `vram_zone_id::SCRATCH`, sized to `max_q8_bytes` seen on the decode graph) on `ggml_backend_sycl_context` (or `graph_compute` scope), reset/released on context destroy or graph end.
-  - Since all resident-decode nodes on a device submit onto the **same in-order `ctx.stream()`**, node `k+1`'s `quantize_row_q8_1` cannot overwrite the scratch before node `k`'s `mul_mat_vec_q_id` finishes reading it on the device. Retain the single `resident_decode_q8_scratch` handle once at graph completion and keep the per-node fallback if `ctx` has no scratch slot or a multi-stream path is active.
-  - Audit against `tests/test-sycl-alloc-zone-contract.py` and the static-storage inventory (`scripts/sycl-static-storage-audit.py`).
+  - **Mandatory invalidation & teardown rule:** On table rebuild, expert move/eviction invalidation, or model teardown, `cached_dispatch_bundle.reset()` MUST run immediately so the cache never retains stale `in_use_count > 0` weight leases or blocks `weight_entry_reclaimable()`; any still-in-flight GPU kernel keeps the old immutable vector alive solely through its own event-retained `shared_ptr` until completion.
+- **Optimization 2 — Single-graph reusable resident-decode Q8_1 scratch `mem_handle`:**
+  - Instead of calling `unified_allocate_owner` + deferred-free 96 times per token for `geometry.q8_bytes` (~3–10 KB), allocate **one** `mem_handle` via `unified_allocate_owner` → `mem_handle::from_owned_alloc` in `vram_zone_id::SCRATCH` scoped **strictly to a single `graph_compute` invocation** (never stored on `ggml_backend_sycl_context` across tokens, which would violate `SCRATCH`'s token-scoped contract and cause `zone_settle()` to refuse zone resets per §1.2).
+  - Pre-size (or grow-once by releasing/replacing) to `max_q8_bytes` for the current decode graph; since all resident-decode nodes on a device submit onto the **same in-order `ctx.stream()`**, node `k+1`'s `quantize_row_q8_1` cannot overwrite the scratch before node `k`'s `mul_mat_vec_q_id` finishes reading it on the device.
+  - At the end of `graph_compute` (and on any early exit/error), release the graph's single `mem_handle` through `retain_handles_until_event_or_keep(..., last_resident_decode_event)` so **0 `SCRATCH` handles survive past the graph's completion event**. Keep the per-node fallback if a multi-stream path is active.
+  - Audit against `tests/test-sycl-alloc-zone-contract.py`, `GGML_SYCL_STRICT_LEASES=1`, and `scripts/sycl-static-storage-audit.py`.
 
 ##### D1d: Native SYCL small-`m` (`m <= 16, n == 1`) F32 dot/GEMV fast path
 - **Files:** `ggml/src/ggml-sycl/ggml-sycl.cpp` (`~68460-68530`, before `DnnlGemmWrapper::gemm` for F32 `src0`/`src1`), plus a small kernel helper in `mmvq.cpp` / `ggml-sycl.cpp`.
 - **Change:**
   - When `src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32`, `ne11 == 1` (single vector per batch), `ne01 <= 16` (covers Inkling's `m = 2, 3, 4, 5` depth-mixing GEMVs cleanly), contiguous inner dimension (`nb00 == sizeof(float)`, `nb10 == sizeof(float)`), and `ne02 == ne12`:
-  - Dispatch one lightweight native SYCL sub-group dot kernel (`1` sub-group per output `(m, batch)` element, vectorized `sycl::float4` loads when `ne00 % 4 == 0`, sub-group XOR reduction, single `parallel_for` across all `ne01 * ne12 * ne13` outputs), bypassing oneDNN primitive lookup and submission overhead entirely.
+  - Pass `const ggml_sycl::mem_handle &` operands (`src0_handle`, `src1_handle`, `dst_handle`) into the helper and resolve transient views right at kernel launch (per §1.3; zero new allocations). Dispatch one lightweight native SYCL sub-group dot kernel (`1` sub-group per output `(m, batch)` element, vectorized `sycl::float4` loads when `ne00 % 4 == 0`, sub-group XOR reduction, single `parallel_for` across all `ne01 * ne12 * ne13` outputs), bypassing oneDNN primitive lookup and submission overhead entirely.
   - Profile under `mulmat.f32_small_gemv` so `kprof.csv` shows the exact before/after delta vs `mulmat.onednn_gemm.unbatched`.
 
 #### Verification & Acceptance Gates (Arc B70/B50 Host)
