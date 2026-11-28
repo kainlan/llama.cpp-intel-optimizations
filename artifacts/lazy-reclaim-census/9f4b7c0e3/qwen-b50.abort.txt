@@ -1,0 +1,3 @@
+❌️ Unable to attach: program terminated with signal SIGABRT, Aborted.
+<lead-scratchpad>/wt-base-9f4b/ggml/src/ggml-cpu/ops.cpp:5355: GGML_ASSERT(i01 >= 0 && i01 < ne01) failed
+[SYCL-FATAL] settle: waiting 200 ms before the process ends, so the GPU driver can stop its idle submission rings (GGML_SYCL_FATAL_EXIT_SETTLE_MS)
