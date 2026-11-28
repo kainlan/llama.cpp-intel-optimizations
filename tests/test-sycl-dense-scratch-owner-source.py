@@ -193,12 +193,13 @@ FIGURES_LOCKED_SIG = ("static bool planned_dequant_f16_figures_locked(int device
                       "uint32_t n_ubatch, size_t * weight_bytes, size_t * src1_bytes_per_token)")
 REPLAN_DEVICE_SIG = "static bool planned_dense_scratch_replan_device_locked(int device_id)"
 OWNER_BYTES_SIG = "static size_t planned_dequant_f16_owner_bytes_locked(int device_id, lifecycle::SlotToken owner)"
-PAIR_BOUND_SIG = ("bool unified_cache_get_onednn_pp_pair_bound(int device_id, size_t * bound, size_t * planned_weights, "
-                  "size_t * planned_activations)")
+PAIR_BOUND_SIG = ("bool unified_cache_get_onednn_pp_pair_bound(int device_id, size_t * bound, "
+                  "size_t * planned_weights, size_t * planned_activations)")
 MOVE_SIG ="static size_t planned_dense_scratch_admission_move(int device_id, const zone_onednn_pp_admission & next)"
 SETTLE_SIG = ("static void planned_dense_scratch_admission_settle(int device_id, size_t move, "
-              "const zone_onednn_pp_admission_stamped & stored)")
+              "const zone_onednn_pp_admission_stamped & stored, planned_dense_scratch_settle_cause cause)")
 SETTLE_GUARD_SIG = "struct planned_dense_scratch_admission_settle_on_exit {"
+SETTLE_CAUSE_SIG = "enum class planned_dense_scratch_settle_cause {"
 SNAPSHOT_SIG = "static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(int device_id)"
 BYTES_AT_FOR_SIG = ("static bool planned_dense_scratch_bytes_at_for(const planned_dense_scratch_snapshot & snapshot, "
                     "uint32_t n_ubatch, size_t * out)")
@@ -481,8 +482,9 @@ def claim_readers_take_one_snapshot_under_the_leaf(cache: str) -> bool:
     """The plan-at-n_ubatch readers (the explicit micro-batch's room and the runtime fit) take the inputs (the Q8_1
     row merged over the accepted owners, each accepted owner's f16 inputs apart) and the table's admission for the
     device in one snapshot under the leaf mutex, so the inputs and the admission are of one table state, and size each
-    half at their n_ubatch from it, the f16 half planned owner by owner and then merged. The fit takes the snapshot, and releases the leaf
-    mutex, before it looks up the device's cache, for both the rung asked and the largest rung that fits."""
+    half at their n_ubatch from it, the f16 half planned owner by owner and then merged. The fit takes the snapshot,
+    and releases the leaf mutex, before it looks up the device's cache, for both the rung asked and the largest rung
+    that fits."""
     t = norm(cache)
     snap = body(t, SNAPSHOT_SIG)
     at_for = body(t, BYTES_AT_FOR_SIG)
@@ -834,8 +836,15 @@ ZONE_PLAN_WRITERS = ("onednn_zone_plan_keep_and_store(", "onednn_zone_plan_keep_
 # Every write of the table's admission, its generation or its open moves: an assignment to any of them, the open and
 # the close of a move, or the settle helper that takes the admission and its generation by reference.
 _TABLE_ADMISSION_WRITE = re.compile(r"g_planned_load_terms\.(?:admission|admission_generation|moves)\[[^\]]*\]\s*=(?!=)"
-                                    r"|zone_onednn_pp_admission_moves_(?:open|close)\(|zone_onednn_pp_admission_settle\(")
+                                    r"|zone_onednn_pp_admission_moves_(?:open|close)\("
+                                    r"|zone_onednn_pp_admission_settle\(")
 MOVES_REF = "g_planned_load_terms.moves["
+# The settle each caller makes, with the cause its WARN is worded by: the ensure's guard ends a zone sizing, and each
+# restore puts a zone plan back without sizing a zone.
+GUARD_SETTLE = ("planned_dense_scratch_admission_settle(device_id, move, cache.onednn_pp_admission_stamped(), "
+                "planned_dense_scratch_settle_cause::ZONE_SIZING);")
+RESTORE_SETTLE = ("planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped(), "
+                  "planned_dense_scratch_settle_cause::ZONE_PLAN_RESTORE);")
 
 
 def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
@@ -846,10 +855,10 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
     writers of the table's admission and its open moves, take the leaf mutex alone, re-plan every owner the device
     holds but a rejected one and republish, and look up no cache, nor does any helper they call under the leaf (the
     owner's f16 bytes, the re-plan and its figures and rejection, both publishes); the move opens a slot of its own and
-    returns it, and
-    every settle closes the move its own move returned, no other; the open moves are read only by the figures helper.
-    The settle measures each owner's f16 plan before it commits and names a live owner whose plan rose on a WARN after
-    the lock. The ensure checks that the zone it asks for holds the live pair before it moves."""
+    returns it, and every settle closes the move its own move returned, no other; the open moves are read only by the
+    figures helper. The settle measures each owner's f16 plan before it commits and names a live owner whose plan rose
+    on a WARN after the lock, worded by the cause its caller passes (the two claim_*_settle_warns_* claims). The
+    ensure checks that the zone it asks for holds the live pair before it moves."""
     t = norm(cache)
     ens = body(t, ENSURE_SIG)
     move = body(t, MOVE_SIG)
@@ -876,18 +885,16 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
             and ens.count("planned_dense_scratch_admission_move(") == 1 and ens.count(SETTLE_GUARD) == 1
             and ens.count(ZONE_FLOOR_WITNESS) == 1 and ordered(ens, ZONE_FLOOR_WITNESS, MOVE_IN_ENSURE)
             and ordered(guard, "const unified_cache & cache;", "int device_id;", "size_t move;",
-                        "~planned_dense_scratch_admission_settle_on_exit() { planned_dense_scratch_admission_settle("
-                        "device_id, move, cache.onednn_pp_admission_stamped()); }")
+                        "~planned_dense_scratch_admission_settle_on_exit() { " + GUARD_SETTLE + " }")
             and ordered(terms_restore, "unified_cache * const cache = get_existing_unified_cache_for_device(device);",
                         "const size_t move = planned_dense_scratch_admission_move(device, "
                         "cache->onednn_pp_admission_with(onednn_zone_plan));",
-                        "cache->onednn_zone_plan_store(onednn_zone_plan);",
-                        "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());")
+                        "cache->onednn_zone_plan_store(onednn_zone_plan);", RESTORE_SETTLE)
             and ordered(record_restore, "unified_cache * const cache = get_existing_unified_cache_for_device(device);",
                         "const size_t move = planned_dense_scratch_admission_move(device, "
                         "cache->onednn_pp_admission_with(prior.onednn_zone_plan));",
                         "cache->onednn_zone_plan_put_back(written.onednn_zone_plan, prior.onednn_zone_plan);",
-                        "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());")
+                        RESTORE_SETTLE)
             # The move's definition and its three callers: the ensure, load_published_terms::restore and
             # load_published_record::restore. The settle's definition and its three callers: the ensure's guard
             # (~planned_dense_scratch_admission_settle_on_exit) and the same two restores. All checked above; a new
@@ -906,7 +913,7 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
                         REPLAN_DEVICE_CALL,
                         "const size_t after = planned_dequant_f16_owner_bytes_locked(device_id, owner);",
                         "if (owners.context_live(device_id, owner) && after > before[owner.slot]) {",
-                        "}); } for (size_t i = 0; i < n_raised; ++i) { GGML_LOG_WARN(", "raised[i].owner.slot",
+                        "}); } for (size_t i = 0; i < n_raised; ++i) {", "GGML_LOG_WARN(", "raised[i].owner.slot",
                         "raised[i].before", "raised[i].after")
             and move.count(LOCK) == 1 and settle.count(LOCK) == 1
             and not any(s in x for x in (move, settle, dev, *leaf_helpers) for s in CACHE_READS)
@@ -926,6 +933,71 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
                         "(void) planned_dense_scratch_replan_locked(device_id, owner, &stored); }",
                         "changed = changed || stored;", "return changed;")
             and LOCK not in dev and PUBLISH_CALL not in dev)
+
+
+SETTLE_WARN_IF = "if (cause == planned_dense_scratch_settle_cause::ZONE_SIZING) {"
+SETTLE_WARN_ELSE = "} else {"
+# Both WARNs name the device, the owner by slot and generation, and its plan before and after the rise.
+SETTLE_WARN_ARGS = ("device_id, raised[i].owner.slot, (unsigned long long) raised[i].owner.generation, "
+                    "raised[i].before / (1024.0 * 1024.0), raised[i].after / (1024.0 * 1024.0));")
+_C_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def settle_warn_branches(cache: str) -> tuple[str, str]:
+    """The settle's two WARN branches as norm() text: the one under ZONE_SIZING and the else after it. Both empty
+    unless the settle's WARNs are that one if/else with one GGML_LOG_WARN in each branch."""
+    settle = body(norm(cache), SETTLE_SIG)
+    at = settle.find(SETTLE_WARN_IF)
+    if at < 0:
+        return "", ""
+    sizing = body(settle[at:], SETTLE_WARN_IF)
+    tail = settle[at + len(SETTLE_WARN_IF) - 1 + len(sizing) - 1:]
+    other = body(tail, SETTLE_WARN_ELSE) if tail.startswith(SETTLE_WARN_ELSE) else ""
+    if (not sizing or not other or settle.count("GGML_LOG_WARN(") != 2
+            or sizing.count("GGML_LOG_WARN(") != 1 or other.count("GGML_LOG_WARN(") != 1):
+        return "", ""
+    return sizing, other
+
+
+def warn_message(branch: str) -> str:
+    """The format string of a branch's WARN: its adjacent string literals joined, so a re-wrap moves no pin."""
+    return "".join(_C_STRING.findall(branch))
+
+
+def claim_sizing_settle_warns_of_a_rise_after_the_runtime_zone(cache: str) -> bool:
+    """A zone sizing's settle words its WARN as what happened: the plan stored refuses more than the zone sizing planned
+    for, and the owner's plan rose after the RUNTIME zone was sized. The ensure's guard is the one caller that passes
+    ZONE_SIZING, and the branch under it names the owner and both figures and no restore."""
+    t = norm(cache)
+    sizing, _ = settle_warn_branches(cache)
+    msg = warn_message(sizing)
+    return (body(t, SETTLE_GUARD_SIG).count(GUARD_SETTLE) == 1
+            # The settle's branch and the guard's call; a new caller that settles as a sizing changes this count.
+            and t.count("planned_dense_scratch_settle_cause::ZONE_SIZING") == 2
+            and SETTLE_WARN_ARGS in sizing
+            and "the ONEDNN zone plan stored refuses more than the zone sizing planned for" in msg
+            and "model slot %u generation %llu has a live context" in msg
+            and msg.endswith("rose from %.1f MB to %.1f MB after the RUNTIME zone was sized\\n")
+            and "restore" not in msg)
+
+
+def claim_restore_settle_warns_that_no_runtime_zone_was_sized(cache: str) -> bool:
+    """A restore's settle words its WARN as what happened: the zone plan the restore put back refuses more than the
+    restore planned for, and a restore sizes no RUNTIME zone. Both restores pass ZONE_PLAN_RESTORE, the cause has no
+    third value (the else branch is the restore's), and that branch names the owner and both figures and no sizing."""
+    t = norm(cache)
+    _, restore = settle_warn_branches(cache)
+    msg = warn_message(restore)
+    return (body(t, TERMS_RESTORE_SIG).count(RESTORE_SETTLE) == 1
+            and body(t, RECORD_RESTORE_SIG).count(RESTORE_SETTLE) == 1
+            # The two restores' calls; the settle's else branch does not name the cause.
+            and t.count("planned_dense_scratch_settle_cause::ZONE_PLAN_RESTORE") == 2
+            and body(t, SETTLE_CAUSE_SIG) == "{ ZONE_SIZING, ZONE_PLAN_RESTORE, }"
+            and SETTLE_WARN_ARGS in restore
+            and "the ONEDNN zone plan a restore put back refuses more than the restore planned for" in msg
+            and "model slot %u generation %llu has a live context" in msg
+            and msg.endswith("rose from %.1f MB to %.1f MB; a restore sizes no RUNTIME zone for it\\n")
+            and "zone sizing" not in msg and "was sized" not in msg)
 
 
 # ---- positive runs --------------------------------------------------------------------------------------------------
@@ -965,6 +1037,14 @@ def test_replan_rederives_the_owners_own_inputs():
 
 def test_zone_sizing_moves_the_admission_first():
     assert claim_zone_sizing_moves_the_admission_first(CACHE)
+
+
+def test_sizing_settle_warns_of_a_rise_after_the_runtime_zone():
+    assert claim_sizing_settle_warns_of_a_rise_after_the_runtime_zone(CACHE)
+
+
+def test_restore_settle_warns_that_no_runtime_zone_was_sized():
+    assert claim_restore_settle_warns_that_no_runtime_zone_was_sized(CACHE)
 
 
 def test_owner_plans_at_its_live_contexts_largest():
@@ -1475,9 +1555,7 @@ def test_mutant_terms_restore_without_the_move_fails():
 
 
 def test_mutant_record_restore_without_the_settle_fails():
-    assert not claim_zone_sizing_moves_the_admission_first(
-        _once(CACHE, "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());", "",
-              within=RECORD_RESTORE_SIG))
+    assert not claim_zone_sizing_moves_the_admission_first(_once(CACHE, RESTORE_SETTLE, "", within=RECORD_RESTORE_SIG))
 
 
 def test_mutant_move_looking_up_the_cache_under_the_leaf_mutex_fails():
@@ -1510,16 +1588,47 @@ def test_mutant_move_writing_one_shared_slot_fails():
 
 def test_mutant_guard_settling_a_move_it_did_not_open_fails():
     assert not claim_zone_sizing_moves_the_admission_first(
-        _once(CACHE, "planned_dense_scratch_admission_settle(device_id, move, cache.onednn_pp_admission_stamped());",
-              "planned_dense_scratch_admission_settle(device_id, 0, cache.onednn_pp_admission_stamped());",
+        _once(CACHE, GUARD_SETTLE, GUARD_SETTLE.replace("(device_id, move,", "(device_id, 0,"),
               within=SETTLE_GUARD_SIG))
 
 
 def test_mutant_restore_settling_a_move_it_did_not_open_fails():
     assert not claim_zone_sizing_moves_the_admission_first(
-        _once(CACHE, "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());",
-              "planned_dense_scratch_admission_settle(device, zone_onednn_pp_admission_moves::slots, "
-              "cache->onednn_pp_admission_stamped());", within=RECORD_RESTORE_SIG))
+        _once(CACHE, RESTORE_SETTLE,
+              RESTORE_SETTLE.replace("(device, move,", "(device, zone_onednn_pp_admission_moves::slots,"),
+              within=RECORD_RESTORE_SIG))
+
+
+def test_mutant_restore_settle_warning_as_a_zone_sizing_fails():
+    # The wording before the cause: a restore's rise reported as one that came after a RUNTIME zone was sized, when a
+    # restore sizes none.
+    assert not claim_restore_settle_warns_that_no_runtime_zone_was_sized(
+        _once(CACHE, '"%.1f MB to %.1f MB; a restore sizes no RUNTIME zone for it\\n"',
+              '"%.1f MB to %.1f MB after the RUNTIME zone was sized\\n"', within=SETTLE_SIG))
+
+
+def test_mutant_sizing_settle_warning_as_a_restore_fails():
+    assert not claim_sizing_settle_warns_of_a_rise_after_the_runtime_zone(
+        _once(CACHE, '"%.1f MB after the RUNTIME zone was sized\\n"',
+              '"%.1f MB; a restore sizes no RUNTIME zone for it\\n"', within=SETTLE_SIG))
+
+
+def test_mutant_guard_settling_as_a_restore_fails():
+    assert not claim_sizing_settle_warns_of_a_rise_after_the_runtime_zone(
+        _once(CACHE, GUARD_SETTLE, GUARD_SETTLE.replace("::ZONE_SIZING", "::ZONE_PLAN_RESTORE"),
+              within=SETTLE_GUARD_SIG))
+
+
+def test_mutant_restore_settling_as_a_zone_sizing_fails():
+    assert not claim_restore_settle_warns_that_no_runtime_zone_was_sized(
+        _once(CACHE, RESTORE_SETTLE, RESTORE_SETTLE.replace("::ZONE_PLAN_RESTORE", "::ZONE_SIZING"),
+              within=RECORD_RESTORE_SIG))
+
+
+def test_mutant_settle_cause_with_a_third_value_fails():
+    # A third cause would take the else branch and be told a restore put the zone plan back.
+    assert not claim_restore_settle_warns_that_no_runtime_zone_was_sized(
+        _once(CACHE, "ZONE_PLAN_RESTORE, };", "ZONE_PLAN_RESTORE, CACHE_CONSTRUCTION, };"))
 
 
 def test_mutant_settle_warning_on_a_context_less_owner_fails():
@@ -1546,8 +1655,8 @@ def test_mutant_guard_reading_the_admission_and_its_generation_apart_fails():
     # Two reads: a sizing between them pairs an older admission with a newer generation, which no later settle replaces.
     assert not claim_zone_sizing_moves_the_admission_first(
         _once(CACHE, "cache.onednn_pp_admission_stamped()",
-              "zone_onednn_pp_admission_stamped{ cache.onednn_pp_admission(), cache.onednn_pp_admission_stamped().generation }",
-              within=SETTLE_GUARD_SIG))
+              "zone_onednn_pp_admission_stamped{ cache.onednn_pp_admission(), "
+              "cache.onednn_pp_admission_stamped().generation }", within=SETTLE_GUARD_SIG))
 
 
 def test_mutant_device_replan_re_planning_a_rejected_owner_fails():

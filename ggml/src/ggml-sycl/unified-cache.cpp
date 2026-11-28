@@ -971,9 +971,16 @@ zone_onednn_pp_admission unified_cache::onednn_pp_admission() const {
     return onednn_pp_admission_with(onednn_zone_plan_load());
 }
 
-// The plan and its generation are read together, and the zone's capacity after them: a teardown or reserve changes the
-// zone before it takes the next generation (onednn_zone_generation_bump), so a read whose generation is current can
-// see a zone newer than it, never one older.
+// The plan and its generation are read together under the plan's mutex. Whether the arena is active and the ONEDNN
+// zone's capacity are read after them with no lock, the same read the op arm makes
+// (unified_cache_get_onednn_pp_pair_bound): no lock is taken by every zone writer, since the pair's reserve sizes
+// under onednn_scratch_mutex_ and a load's sizing under the inventory lock. A teardown or reserve changes the zone
+// before it takes the next generation (onednn_zone_generation_bump), so a read whose generation is current sees that
+// zone; a zone change racing the read can show a zone newer than the generation, never one older. Such an admission
+// errs until the racing sizing's own settle, whose later generation replaces it: an arena read as gone, or a capacity
+// below the plan's zone, over-plans the f16 copies (RUNTIME bytes held idle), and a capacity above it under-plans them
+// (a graph can need a copy its plan lacks). Accepted until the zone's figures get a lock of their own that every
+// writer and this read take.
 zone_onednn_pp_admission_stamped unified_cache::onednn_pp_admission_stamped() const {
     zone_onednn_pp_admission_stamped read;
     zone_onednn_plan                 plan;
@@ -1089,8 +1096,9 @@ static std::atomic<size_t>   g_planned_mmq_src1_scratch_bytes[GGML_SYCL_MAX_DEVI
 // plus the src1 copy, see zone_dequant_f16_*), folded into the same RUNTIME zone requirement.
 static std::atomic<size_t>   g_planned_dequant_f16_src0_bytes[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<size_t>   g_planned_dequant_f16_src1_bytes[GGML_SYCL_MAX_DEVICES]{};
-// llama.cpp-kpjw: the n_ubatch each half of the plan is sized at, the merge over the accepted owners on the device
-// (llama.cpp-45qo): [0] the Q8_1 half and [1] the f16 half, because each half is merged over its own accepted owners.
+// The n_ubatch each half of the plan is sized at, the merge over the accepted owners on the device (the owner table
+// below): [0] the Q8_1 half and [1] the f16 half, because each half is merged over its own accepted owners, so one
+// model's rejected half does not move the n_ubatch the other model's plan is sized at.
 // The inputs the plan is sized from stay in the owner table, which a re-plan at the runtime n_ubatch re-derives from
 // and the plan-at-n_ubatch readers read under its mutex (planned_dense_scratch_snapshot_of).
 static std::atomic<uint32_t> g_planned_dense_scratch_n_ubatch[GGML_SYCL_MAX_DEVICES][2]{};
@@ -3545,9 +3553,11 @@ static size_t planned_dequant_f16_owner_bytes_locked(int device_id, lifecycle::S
 // admission it runs under now and `next`, an owner with none, the loading model among them, for `next` alone
 // (zone_dequant_f16_planned_for_owner). The RUNTIME zone the sizing then checks or builds holds what the new admission
 // refuses for a running model, and a load whose kept zone cannot hold it is refused by name there instead of a graph of
-// that model later. Another sizing of the device may be open (zone_onednn_pp_admission_moves): this one's admission
-// joins its, and the settle it is paired with closes this one alone. Returns the move its settle closes. Takes
-// g_planned_load_terms.mutex alone; the caller reads `next` from its own cache before.
+// that model later. The exception is a zone plan stored that refuses more than every open move planned for: that rise
+// comes after the RUNTIME zone was sized, and the settle names it on a WARN (planned_dense_scratch_admission_settle).
+// Another sizing of the device may be open (zone_onednn_pp_admission_moves): this one's admission joins its, and the
+// settle it is paired with closes this one alone. Returns the move its settle closes. Takes g_planned_load_terms.mutex
+// alone; the caller reads `next` from its own cache before.
 static size_t planned_dense_scratch_admission_move(int device_id, const zone_onednn_pp_admission & next) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return zone_onednn_pp_admission_moves::slots;
@@ -3560,18 +3570,29 @@ static size_t planned_dense_scratch_admission_move(int device_id, const zone_one
     return move;
 }
 
+// What a settle ends, so its WARN says what moved the plan: a zone sizing, which sized the RUNTIME zone between its
+// move and its settle, or a restore that puts a zone plan back (load_published_terms::restore, or a failed load's
+// load_published_record::restore), which sizes no zone.
+enum class planned_dense_scratch_settle_cause {
+    ZONE_SIZING,
+    ZONE_PLAN_RESTORE,
+};
+
 // The end of a zone sizing or a restore of the zone plan on `device_id`, on every exit, refusals included. `stored` is
 // the admission the device's cache describes now, with its generation (unified_cache::onednn_pp_admission_stamped): the
 // table takes it unless another settle already put in one read from a later state of the zone
 // (zone_onednn_pp_admission_settle), `move` (what the paired planned_dense_scratch_admission_move returned) closes, and
-// every owner is re-planned for the table's admission and the moves still open. A plan raised for an admission the sizing then did not store falls back, and the figures the table holds
-// are the ones the op arm and the graph-entry walk ask with. The move planned a model with a live context for the
-// admission it ran under and every open move's, so the settle cannot raise its plan unless the stored zone refuses
-// what all of those supplied: a plan the RUNTIME zone was sized without, named on a WARN with the owner and both
-// figures. Takes g_planned_load_terms.mutex alone; the caller reads `stored` from its own cache before.
+// every owner is re-planned for the table's admission and the moves still open. A plan raised for an admission the
+// sizing then did not store falls back, and the figures the table holds are the ones the op arm and the graph-entry
+// walk ask with. The move planned a model with a live context for the admission it ran under and every open move's,
+// so the settle cannot raise its plan unless the stored zone refuses what all of those supplied. Such a rise is named
+// on a WARN with the owner and both figures, worded by `cause`: after a zone sizing it is a plan the RUNTIME zone was
+// sized without; after a restore, no RUNTIME zone was sized for it. Takes g_planned_load_terms.mutex alone; the caller
+// reads `stored` from its own cache before.
 static void planned_dense_scratch_admission_settle(int                                      device_id,
                                                    size_t                                   move,
-                                                   const zone_onednn_pp_admission_stamped & stored) {
+                                                   const zone_onednn_pp_admission_stamped & stored,
+                                                   planned_dense_scratch_settle_cause       cause) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return;
     }
@@ -3605,12 +3626,21 @@ static void planned_dense_scratch_admission_settle(int                          
         });
     }
     for (size_t i = 0; i < n_raised; ++i) {
-        GGML_LOG_WARN(
-            "[LOAD-PLAN] device %d: the ONEDNN zone plan stored refuses more than the zone sizing planned for: model "
-            "slot %u generation %llu has a live context, and its f16 dequant plan rose from %.1f MB to %.1f MB after "
-            "the RUNTIME zone was sized\n",
-            device_id, raised[i].owner.slot, (unsigned long long) raised[i].owner.generation,
-            raised[i].before / (1024.0 * 1024.0), raised[i].after / (1024.0 * 1024.0));
+        if (cause == planned_dense_scratch_settle_cause::ZONE_SIZING) {
+            GGML_LOG_WARN(
+                "[LOAD-PLAN] device %d: the ONEDNN zone plan stored refuses more than the zone sizing planned for: "
+                "model slot %u generation %llu has a live context, and its f16 dequant plan rose from %.1f MB to "
+                "%.1f MB after the RUNTIME zone was sized\n",
+                device_id, raised[i].owner.slot, (unsigned long long) raised[i].owner.generation,
+                raised[i].before / (1024.0 * 1024.0), raised[i].after / (1024.0 * 1024.0));
+        } else {
+            GGML_LOG_WARN(
+                "[LOAD-PLAN] device %d: the ONEDNN zone plan a restore put back refuses more than the restore "
+                "planned for: model slot %u generation %llu has a live context, and its f16 dequant plan rose from "
+                "%.1f MB to %.1f MB; a restore sizes no RUNTIME zone for it\n",
+                device_id, raised[i].owner.slot, (unsigned long long) raised[i].owner.generation,
+                raised[i].before / (1024.0 * 1024.0), raised[i].after / (1024.0 * 1024.0));
+        }
     }
 }
 
@@ -3623,7 +3653,8 @@ struct planned_dense_scratch_admission_settle_on_exit {
     size_t                move;
 
     ~planned_dense_scratch_admission_settle_on_exit() {
-        planned_dense_scratch_admission_settle(device_id, move, cache.onednn_pp_admission_stamped());
+        planned_dense_scratch_admission_settle(device_id, move, cache.onednn_pp_admission_stamped(),
+                                               planned_dense_scratch_settle_cause::ZONE_SIZING);
     }
 };
 
@@ -4401,7 +4432,8 @@ void load_published_terms::restore(int device, uint32_t groups) const noexcept {
             const size_t move =
                 planned_dense_scratch_admission_move(device, cache->onednn_pp_admission_with(onednn_zone_plan));
             cache->onednn_zone_plan_store(onednn_zone_plan);
-            planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());
+            planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped(),
+                                                   planned_dense_scratch_settle_cause::ZONE_PLAN_RESTORE);
         }
     }
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMVQ) {
@@ -4443,7 +4475,8 @@ void load_published_record::restore(int device) const noexcept {
             const size_t move =
                 planned_dense_scratch_admission_move(device, cache->onednn_pp_admission_with(prior.onednn_zone_plan));
             cache->onednn_zone_plan_put_back(written.onednn_zone_plan, prior.onednn_zone_plan);
-            planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());
+            planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped(),
+                                                   planned_dense_scratch_settle_cause::ZONE_PLAN_RESTORE);
         }
     }
     // The sum goes back from what this load published to what it held before, in one compare-exchange: the pair's
@@ -8423,19 +8456,25 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     }
 #endif
     // The zone is never asked for below the live pair's bare figure: the admission a rebuild or a first reserve stores
-    // then holds the pair's halves inside its bound while they sum to at most that figure (zone_onednn_pp_admission_next
-    // names when they do not), so a reserve that rounds the zone up admits no less than the move below opens.
+    // then holds the pair's halves inside its bound while they sum to at most that figure
+    // (zone_onednn_pp_admission_next names when they do not), so a reserve that rounds the zone up admits no less than
+    // the move below opens.
     GGML_SYCL_WITNESS(onednn_zone >= live_plan.bare_bytes, "the planned ONEDNN zone is below the live plan's pair");
 
     // The plan this call stores for the ONEDNN zone (kept, kept short, or rebuilt below) moves what the oneDNN PP
     // scratch admits under every model live on the device, and a later load's keep can refuse an op the earlier plan
     // supplied to a model whose context is already running. Every owner on the device is re-planned for the admission
     // this call will store before the RUNTIME requirement is read (planned_dense_scratch_admission_move), so the zone
-    // checked or built below holds it, and a zone that cannot refuses this load by name instead of a graph later. On
-    // every exit, refusals included, the owners are re-planned for the admission the zone then has. Both read this
-    // cache's own members, never the device's cache lookup: the constructor's sizing runs with g_cache_rw_mutex held.
+    // checked or built below holds it, and a zone that cannot refuses this load by name instead of a graph later. The
+    // exception is a plan stored here that refuses more than every open move planned for: that rise comes after the
+    // RUNTIME zone was sized, and the settle names it on a WARN. On every exit, refusals included, the owners are
+    // re-planned for the admission the zone then has. Both read this cache's own members, never the device's cache
+    // lookup: the constructor's sizing runs with g_cache_rw_mutex held.
     // Another sizing of this device can be open at once (the oneDNN pair's reserve sizes without the inventory lock);
-    // each settles its own move alone.
+    // each settles its own move alone. The move's inputs are read one after another, the stored plan under its mutex
+    // and the arena and the ONEDNN capacity with no lock, as onednn_pp_admission_stamped reads them: a sizing racing
+    // this one can change the zone between those reads and this call's decision, and the move then errs until that
+    // sizing's settle, over-planning for an arena read as gone or a smaller capacity and under-planning for a larger.
     zone_onednn_pp_admission_next_inputs next_inputs;
     next_inputs.arena_active       = arena_active();
     next_inputs.give_back          = options.give_back != nullptr;
