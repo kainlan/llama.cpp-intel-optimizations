@@ -317,7 +317,7 @@ def main() -> int:
         if bad:
             print(f"FAIL: {bad} self-test mutant(s) not caught on their own pin {TAG}")
             return 1
-    print(f"PASS: the watchdog ticks after each returning queue wait and each CPU expert batch or recipe task {TAG}")
+    print(f"PASS: the watchdog ticks after each returning queue wait and each CPU expert batch or host-recipe batch {TAG}")
     return 0
 
 

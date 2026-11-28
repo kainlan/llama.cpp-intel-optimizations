@@ -98180,7 +98180,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 void * recipe_workspace = nullptr;
                 size_t recipe_workspace_bytes = 0;
 
-                // The recipe batch's Q8 buffer, allocated below; the job owns it once it is queued.
+                // The recipe batch's Q8 buffer, allocated below; the job's capture holds it once it is queued.
                 ggml_sycl::mem_handle recipe_q8_owner;
                 size_t                recipe_q8_bytes = 0;
                 if (immutable_host_recipe) {
@@ -98199,7 +98199,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     // The job runs its tasks as one batch (ggml_sycl_cpu_moe_host_aos_execute_batch), which quantizes
                     // each task's activation row once into its own row of this buffer: n_cpu rows of
                     // ggml_row_size(vec_dot_type, K) bytes. Unplanned and not zeroed, like the direct route's
-                    // activation_q8 (ggml_sycl_moe_direct_host_prepare); the job owns it until it returns.
+                    // activation_q8 (ggml_sycl_moe_direct_host_prepare). The job's lambda captures its owner, which
+                    // lives in the std::async shared state and is released when the last copy of the job's future is
+                    // destroyed, as the recipe workspace's owner is.
                     const auto * src0_traits = ggml_sycl_get_type_traits_cpu(src0->type);
                     const auto * vdt_traits  = src0_traits && src0_traits->vec_dot ?
                                                    ggml_sycl_get_type_traits_cpu(src0_traits->vec_dot_type) :

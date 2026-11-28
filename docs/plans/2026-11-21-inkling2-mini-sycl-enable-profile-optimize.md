@@ -9143,13 +9143,15 @@ short-lived `std::async` job threads, with no arena worker running a single vec_
      src0_traits->vec_dot_type)`. If `src0_traits` or its `vec_dot` is null, or `vdt_traits` or its `from_float` is
      null, `throw ggml_sycl_fallback_error("MUL_MAT_ID Q1/NVFP4 host batch has no Q8 quantizer")`, as the recipe
      workspace's failure does just above. Mirror `ggml_sycl_moe_direct_host_prepare` (`:93225-93236`).
-   - `q8_bytes = n_cpu * ggml_row_size(src0_traits->vec_dot_type, K)`. Allocate it with
-     `allocate_managed_host_pinned(*stream, ctx.device, q8_bytes, ggml_sycl::alloc_role::EXPERT_STAGING,
-     ggml_sycl::runtime_category::HOST_COMPUTE, "moe_cpu_dispatch_activation_q8", &q8_owner)`, `q8_owner` a
-     `ggml_sycl::mem_handle` declared beside `recipe_workspace_owner`. No zero-init, no plan term (as the direct leg's
-     `activation_q8`). On failure throw the same fallback error.
-2. *The job (about `:98317`).* The lambda captures `q8_owner = std::move(q8_owner)` and `q8_bytes`, and its loop becomes
-   one call:
+   - `recipe_q8_bytes = n_cpu * ggml_row_size(src0_traits->vec_dot_type, K)`. Allocate it with
+     `allocate_managed_host_pinned(*stream, ctx.device, recipe_q8_bytes, ggml_sycl::alloc_role::EXPERT_STAGING,
+     ggml_sycl::runtime_category::HOST_COMPUTE, "moe_cpu_dispatch_activation_q8", &recipe_q8_owner)`,
+     `recipe_q8_owner` a `ggml_sycl::mem_handle` declared beside `recipe_workspace_owner` (the names follow it). No
+     zero-init, no plan term (as the direct leg's `activation_q8`). On failure
+     `throw ggml_sycl_fallback_error("MUL_MAT_ID Q1/NVFP4 host batch Q8 buffer unavailable")`: a message of its own,
+     since "has no Q8 quantizer" names the traits check only.
+2. *The job (about `:98317`).* The lambda captures `q8_owner = std::move(recipe_q8_owner)` and
+   `q8_bytes = recipe_q8_bytes`, and its loop becomes one call:
    ```cpp
    prologue();
    ggml_sycl::moe_batch_reject_reason reject = ggml_sycl::moe_batch_reject_reason::NONE;
@@ -9170,7 +9172,7 @@ short-lived `std::async` job threads, with no arena worker running a single vec_
 `tests/test-sycl-moe-resolved-batch-source.py`, in the style of its Task 27 cases (read the file first):
 - the `immutable_host_recipe` job calls `ggml_sycl_cpu_moe_host_aos_execute_batch`;
 - no `ggml_sycl_cpu_moe_host_aos_execute(` call remains in `ggml-sycl.cpp`;
-- `moe_cpu_dispatch_activation_q8` is allocated and its owner reaches the job;
+- `moe_cpu_dispatch_activation_q8` is allocated, a failed allocation throws, and its owner reaches the job;
 - three `re.subn` mutants make it fail: put the per-task loop back, drop the q8 owner capture, pass a non-null `let_go`.
 Run it first and watch it fail on `3789a37f6`, then make it pass.
 
@@ -9182,8 +9184,9 @@ count requires. The host test `test-sycl-moe-resolved-batch` is device-labelled:
 **Gotchas.**
 - Bit-exactness is the device acceptance: the B50 long prompt's text must stay byte-identical to
   `inkling/t26b5-long-b50-b0d0937d98/out.txt`.
-- `q8_owner` must outlive the job: the lambda owns it and it is released when the job returns, like
-  `workspace_owner`. Never store `resolve().ptr`.
+- `q8_owner` must outlive the job: the lambda's capture owns it. The capture lives in the `std::async` shared state, so
+  it is released when the last copy of the job's future is destroyed, as `workspace_owner` is. Never store
+  `resolve().ptr`.
 - Tasks of this path are one row each (`execution_rows = 1`) and have distinct output rows (`out_pinned + ci * N`),
   as the batch requires.
 - The arena is entered from the job's `std::async` thread, as it is for the direct leg.
