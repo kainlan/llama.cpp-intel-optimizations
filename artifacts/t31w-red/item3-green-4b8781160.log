@@ -1,0 +1,4 @@
+== item3-green-4b8781160: test-zone-sizing at 4b8781160 (4b8781160 sycl: a load that can only rebuild the ONEDNN zone is planned for the zone it builds)
+== run
+PASS: zone-sizing structural path-scoped maxima
+== exit 0

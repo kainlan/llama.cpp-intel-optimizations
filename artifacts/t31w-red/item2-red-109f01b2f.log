@@ -1,0 +1,4 @@
+== item2-red-109f01b2f: test-zone-sizing at 109f01b2f (109f01b2f sycl: test that a settle never puts back an admission older than the one held (red))
+== run
+FAIL: <lead-scratchpad>/t31w-minors/red/tree-109f01b2f/ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:2030: after both settled A's live context holds ffn_down's (112, 28) MiB: the zone refuses it
+== exit 1

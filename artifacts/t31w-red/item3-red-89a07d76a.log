@@ -1,0 +1,4 @@
+== item3-red-89a07d76a: test-zone-sizing at 89a07d76a (89a07d76a sycl: test that a load which can only rebuild the early arena plans no f16 copy (red))
+== run
+FAIL: <lead-scratchpad>/t31w-minors/red/tree-89a07d76a/ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:2337: the loading model, with no context yet, plans no f16 copy: the rebuilt zone supplies every op of its own pair
+== exit 1
