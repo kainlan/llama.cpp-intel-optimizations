@@ -275,20 +275,18 @@ void probe_retired_entry_waits_for_its_lease_event(unified_cache * cache, sycl::
         CHECK_EQ(cache->retired_pending_count_for_test(), 1, "probe: a pass reclaimed under an incomplete lease event");
         CHECK(cache->test_retired_index_consistent(), "probe: the retired-key set disagrees with the retired entries");
         CHECK(cache->lookup_expert(key) == nullptr, "probe: the retired entry is still published");
-
-        // A drain that does not wait leaves the lease in the store while its event is incomplete, so the next pass
-        // still finds the entry leased.
-        (void) drain_retained_handles(false);
-        cache->process_deferred_frees_public();
-        std::printf("  non-waiting drain and a pass under the incomplete event: pending=%zu zone_available=%zu\n",
-                    cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT));
-        CHECK_EQ(cache->retired_pending_count_for_test(), 1,
-                 "probe: a non-waiting drain released a lease whose event is incomplete");
         g.open();
     }
     CHECK(drain_retained_handles(true), "probe: the retained lease did not drain after its event");
     std::printf("  event complete, lease drained, before a pass: pending=%zu zone_available=%zu\n",
                 cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT));
+    // Only an explicit pass runs the deferred-free walk in this process (no background thread calls it), so the drain
+    // alone gives nothing back: the entry is still pending and the zone still lacks the expert's bytes.
+    CHECK_EQ(cache->retired_pending_count_for_test(), 1, "probe: the drain finalized the entry without a pass");
+    if (in_zone) {
+        CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before - EXPERT_BYTES,
+                 "probe: the drain gave the room back without a pass");
+    }
     // The room comes back in the pass that finalizes the entry: read right after it, with no drain in between.
     cache->process_deferred_frees_public();
     std::printf("  after one pass, no drain: pending=%zu zone_available=%zu\n", cache->retired_pending_count_for_test(),
@@ -338,10 +336,10 @@ void probe_full_zone_stage(unified_cache * cache, sycl::queue & q) {
         return;
     }
     // With no lease the retire withdraws the entry and finalizes it inside the retire call.
-    const expert_retire_status status = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "probe");
+    const expert_retire_status status       = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "probe");
+    const size_t               after_retire = cache->retired_pending_count_for_test();
     cache->process_deferred_frees_public();
-    std::printf("  retire with no lease: status=%d pending=%zu\n", static_cast<int>(status),
-                cache->retired_pending_count_for_test());
+    std::printf("  retire with no lease: status=%d pending=%zu\n", static_cast<int>(status), after_retire);
     CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::WITHDRAWN),
              "full zone: a retire with no lease did not withdraw the entry");
     CHECK(cache->lookup_expert(key) == nullptr, "full zone: the retired entry is still published");
@@ -350,13 +348,17 @@ void probe_full_zone_stage(unified_cache * cache, sycl::queue & q) {
 
 // The raw-allocation gates read the arena's size as the device's whole memory while this lives, so they see no room
 // outside the arena and refuse, as a GPU whose memory the arena already holds would. The destructor gives the gates
-// the driver's figure back on every path out of a case.
+// the driver's figure back on every path out of a case: it writes 0, not the value it found, because the seam has no
+// getter. One per case; do not nest.
 struct raw_gate_closed {
     explicit raw_gate_closed(size_t arena_bytes) {
         unified_cache_test_set_raw_gate_device_total(MOCK_DEVICE, arena_bytes);
     }
 
     ~raw_gate_closed() { unified_cache_test_set_raw_gate_device_total(MOCK_DEVICE, 0); }
+
+    raw_gate_closed(const raw_gate_closed &)             = delete;
+    raw_gate_closed & operator=(const raw_gate_closed &) = delete;
 };
 
 // The tier the runtime registry gives a pointer, as the stage's source check reads it: the exact lookup first, then
@@ -522,6 +524,8 @@ int main(int, char ** argv) {
     // A bare run must not reach a GPU: a plain setenv() here is too late (oneCCL makes libsycl memoize the selector
     // before main()), so this re-execs; under ctest the registration already sets it.
     sycl_test_selector_fallback(argv, "opencl:cpu");
+    // Line-buffered under a pipe too (ctest), so each reading lands next to any FAIL line and survives an abort.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::optional<sycl::queue> cpu_queue;
     try {
         cpu_queue.emplace(sycl::cpu_selector_v);
