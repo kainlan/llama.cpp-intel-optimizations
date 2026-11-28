@@ -590,8 +590,9 @@ void zone_onednn_pp_admission_moves_close(zone_onednn_pp_admission_moves & moves
 // the largest): its plan never falls below what any of them refuses while a move is in flight, and the RUNTIME zone a
 // sizing checks counts what its new admission refuses before the plan that refuses it is stored. An owner with no live
 // context runs no graph before its context's transaction re-plans it, so it is planned for the open moves' admissions
-// alone, and the zone a loading model is about to replace does not inflate the loading model's own plan. No move open:
-// `held` alone. A null out is ignored. Pure.
+// alone, and the admission the device has now does not inflate a loading model's own plan; a sizing that can only
+// rebuild the zone moves to the rebuilt zone's admission (zone_onednn_pp_admission_next). No move open: `held` alone. A
+// null out is ignored. Pure.
 void zone_dequant_f16_planned_for_owner(const zone_dequant_f16_inputs &        inputs,
                                         const zone_onednn_pp_admission &       held,
                                         const zone_onednn_pp_admission_moves & moves,
@@ -751,14 +752,24 @@ bool zone_onednn_plan_same(const zone_onednn_plan & a, const zone_onednn_plan & 
 // share. Pure.
 zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & plan, size_t capacity_bytes);
 
-// The admission a device's zone sizing for `live` will store, read before it decides: with an arena, the plan kept from
-// the stored one and `live` (zone_onednn_plan_keep) over the zone's `capacity_bytes`; with none, `live` over the
-// `planned_zone_bytes` ONEDNN zone the reserve is asked for. The other outcomes admit at least as much, so a plan
+// The admission a device's zone sizing for `live` will store, read before it decides. With no arena, `live` over the
+// `planned_zone_bytes` ONEDNN zone the reserve is asked for. With an arena whose ONEDNN zone (`capacity_bytes`) cannot
+// hold `live`'s pair, no outcome keeps that zone for it: a zone found sufficient holds the plan's whole zone, and a zone
+// kept short must still hold the kept pair (zone_arena_shortfall_is_reservation_only), which is at least `live`'s. So
+// the sizing rebuilds the arena and stores `live` over a zone of at least `planned_zone_bytes`, or refuses, and the
+// admission is the rebuild's: the loading model is planned for the zone it is about to get, not the one it replaces. A
+// give-back (`give_back`, zone_arena_ensure_options::give_back) never rebuilds for another zone, so it keeps that zone
+// as built, stores nothing, and the admission is `stored` over it. Otherwise it is the plan kept from `stored` and
+// `live` (zone_onednn_plan_keep) over the zone's capacity, and the other outcomes admit at least as much, so a plan
 // derived from this one holds under them: a zone kept short keeps the same pair under a smaller Graph floor
 // (zone_onednn_plan_keep_short), so its bound is no lower; a give-back rebuild keeps the same plan in a zone no
-// smaller; a reserve rounds the zone up; a refusal stores nothing. A rebuild of an active arena stores `live` over the
-// rebuilt zone instead, and only when nothing holds the arena (zone_arena_rebuild_allowed), so no model has a live
-// context under it: a model with a live context holds zone bytes. Pure.
+// smaller; a reserve rounds the zone up; a refusal stores nothing. Two outcomes store less. A rebuild of a zone that
+// could have been kept stores `live` over the rebuilt zone, and only when nothing holds the arena
+// (zone_arena_rebuild_allowed), so no model has a live context under it (a model with a live context holds zone
+// bytes); the kept plan over the old zone can over-plan the loading model there, never under-plan it, since `live` over
+// a zone that holds its pair supplies every op the pair was planned from. A give-back that finds another zone short
+// stores nothing, and its zone keeps `stored`: no less than the kept plan admits while `stored` already holds `live`'s
+// pair, as it does when the same load's earlier sizing stored it for the same `live`. Pure.
 zone_onednn_pp_admission zone_onednn_pp_admission_next(bool                     arena_active,
                                                        bool                     give_back,
                                                        const zone_onednn_plan & stored,

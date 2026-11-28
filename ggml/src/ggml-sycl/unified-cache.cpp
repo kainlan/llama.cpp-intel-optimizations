@@ -3358,8 +3358,10 @@ bool unified_cache_set_planned_dequant_f16_scratch(int                          
     // the explicit micro-batch's room agree. That admission is the zone the device has now, and this load's zone sizing
     // may store another: it re-plans every owner on the device for the admission it will store before it sizes the
     // RUNTIME zone (planned_dense_scratch_admission_move), which plans this owner, with no live context yet, for the
-    // admissions the open sizings will store alone. So the zone it replaces never inflates this load's plan in the
-    // RUNTIME zone it is checked against.
+    // admissions the open sizings will store alone. A sizing that cannot keep the zone for this load's pair moves to the
+    // zone it rebuilds, so a zone too small for the pair does not inflate the plan the RUNTIME zone is sized for; one
+    // that can keep the zone moves to the kept plan over it (zone_onednn_pp_admission_next says what a rebuild after
+    // that stores instead).
     constexpr int           n_terms        = 3 + 2 * planned_load_term_dequant_f16_pair_count;
     planned_load_term_value terms[n_terms] = {
         { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,         inputs.weight_bytes         },
