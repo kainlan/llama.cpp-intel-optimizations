@@ -53,6 +53,7 @@
 #include <utility>
 #if !defined(_WIN32)
 #    include <dlfcn.h>
+#    include <fcntl.h>
 #    include <sys/mman.h>
 #    include <sys/resource.h>
 #    include <sys/stat.h>
@@ -30696,6 +30697,171 @@ std::string test_expert_refill_belongs_to_the_lending_model() {
     return {};
 }
 
+std::string test_expert_mapping_bounce_probe() {
+    // What it costs to bring an expert from the model file's mapping back to the device through pinned staging: the
+    // submitting thread copies each expert-sized chunk from the mapping into an EXPERT_STAGING stage and submits one
+    // H2D from it on the BCS queue, with no host wait between the two. It measures and asserts no speed. It prints
+    // [BOUNCE-PROBE] at WARN:
+    //   bytes            one chunk, about one GPT-OSS 20B MXFP4 expert member (2880 x 2880 at 4.25 bits);
+    //   submit_us        the mean memcpy plus H2D submit per chunk, pages warm;
+    //   gbps             the warm bounce's rate, from the first memcpy to the last H2D's completion;
+    //   direct_gbps      the same H2Ds from the filled stages alone, the pinned rate the bounce is held against;
+    //   staged_h2d_delta the stage-to-device copies that took the copy path's staged branch, which must be none;
+    //   cold_us          the mean memcpy plus submit per chunk on the first pass, after the file's pages were dropped,
+    //                    and cold_gbps that pass's rate; resident_before says how many pages were still resident;
+    //   direct_submit_us the mean H2D submit per chunk with no memcpy, for the share of submit_us the copy is;
+    //   alloc_us         the mean time to allocate one stage, outside submit_us;
+    //   probed_gbps      the device's load-time pinned H2D probe, 0 when no load probed it.
+    // The waits on the H2D events are the probe's, to time completion and to compare bytes. Its one assertion: the
+    // device copies of the last chunks equal the file's bytes.
+#    if defined(_WIN32)
+    // No file-mapping tier on this platform.
+    return {};
+#    else
+    constexpr size_t chunk_bytes = 4u << 20;
+    constexpr size_t n_chunks    = 16;
+    constexpr size_t file_bytes  = chunk_bytes * n_chunks;
+    constexpr size_t n_dst       = 4;  // a device ring: the in-order BCS queue orders the reuse of each slot
+
+    test_loan_fixture fx(/*layers=*/1, /*experts=*/1, /*model_id=*/0x626f756e63ull);
+    if (!fx.cache) {
+        return "no unified cache for device 0";
+    }
+    if (!test_ensure_weight_zone(fx.cache, *fx.queue, n_dst * chunk_bytes)) {
+        return "no WEIGHT zone could be reserved";
+    }
+    sycl::queue & bcs = fx.cache->get_bcs_queue();
+
+    std::vector<uint8_t> pattern(file_bytes);
+    for (size_t b = 0; b < file_bytes; ++b) {
+        pattern[b] = static_cast<uint8_t>((b * 131 + (b >> 12) * 7 + 0x5b) & 0xff);
+    }
+    // In the working directory, not /tmp: a tmpfs file has no page cache to drop, so its first read is never cold.
+    char      path[] = "./test-bounce-probe-XXXXXX";
+    const int fd     = ::mkstemp(path);
+    if (fd < 0) {
+        return "no file for the bounce probe in the working directory";
+    }
+    size_t written = 0;
+    while (written < file_bytes) {
+        const ssize_t n = ::write(fd, pattern.data() + written, file_bytes - written);
+        if (n <= 0) {
+            break;
+        }
+        written += static_cast<size_t>(n);
+    }
+    // Written back first, so the page cache's copies are clean and the drop can take them.
+    const bool dropped = written == file_bytes && ::fdatasync(fd) == 0 &&
+                         ::posix_fadvise(fd, 0, static_cast<off_t>(file_bytes), POSIX_FADV_DONTNEED) == 0;
+    file_mapping_request req{};
+    req.device      = fx.device;
+    req.fd          = fd;
+    req.file_size   = file_bytes;
+    req.reservation = { 0, file_bytes };
+    req.role        = alloc_role::WEIGHT;
+    req.segments.push_back({ 0, file_bytes });
+    allocation_result mapped = written == file_bytes ? unified_allocate_file_mapping(req) : allocation_result{};
+    ::close(fd);
+    ::unlink(path);
+    if (written != file_bytes) {
+        return test_loan_fail("the bounce probe's file was written %zu of %zu bytes", written, file_bytes);
+    }
+    if (!mapped) {
+        return test_loan_fail("the file-mapping tier refused the bounce probe's %zu bytes", file_bytes);
+    }
+    const uint8_t * const map     = static_cast<const uint8_t *>(mapped.owner.metadata().ptr);
+    const mem_handle      mapping = mem_handle::from_owned_alloc(std::move(mapped.owner));
+
+    const size_t               page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    std::vector<unsigned char> residency((file_bytes + page - 1) / page);
+    size_t                     resident_before = 0;
+    if (::mincore(const_cast<uint8_t *>(map), file_bytes, residency.data()) == 0) {
+        for (unsigned char r : residency) {
+            resident_before += r & 1;
+        }
+    } else {
+        resident_before = residency.size();  // unknown: read as warm, never as cold
+    }
+
+    std::vector<mem_handle> dst;
+    for (size_t k = 0; k < n_dst; ++k) {
+        dst.push_back(::ggml_sycl_device_expert_alloc(fx.device, chunk_bytes));
+        if (!dst.back().valid()) {
+            return test_loan_fail("no WEIGHT zone room for device slot %zu of the bounce probe", k);
+        }
+    }
+    using probe_clock = std::chrono::steady_clock;
+    auto us_since     = [](probe_clock::time_point t0) {
+        return std::chrono::duration<double, std::micro>(probe_clock::now() - t0).count();
+    };
+    std::vector<mem_handle> stages(n_chunks);
+    const auto              alloc_t0 = probe_clock::now();
+    for (size_t i = 0; i < n_chunks; ++i) {
+        if (!alloc_pinned_stage_handle_terminal(chunk_bytes, bcs, fx.device, "bounce-probe", false, &stages[i])) {
+            return test_loan_fail("no pinned EXPERT_STAGING stage of %zu bytes for chunk %zu", chunk_bytes, i);
+        }
+    }
+    const double alloc_us = us_since(alloc_t0) / n_chunks;
+
+    // One pass: per chunk, the memcpy from the mapping into its stage and the H2D submit, timed together; with
+    // `from_mapping` false the stages already hold the chunks and only the H2Ds run. Returns the summed submit time
+    // and the wall time to the last completion, and adds the staged copies to `staged`.
+    uint64_t staged = 0;
+    auto     pass   = [&](bool from_mapping, double & submit_us, double & wall_us) {
+        std::vector<sycl::event> events;
+        events.reserve(n_chunks);
+        const uint64_t staged_before = mem_copy_staged_wait_census_this_thread().staged_h2d;
+        const auto     t0            = probe_clock::now();
+        submit_us                    = 0.0;
+        for (size_t i = 0; i < n_chunks; ++i) {
+            const auto s0 = probe_clock::now();
+            if (from_mapping) {
+                std::memcpy(stages[i].resolve().ptr, map + i * chunk_bytes, chunk_bytes);
+            }
+            events.push_back(mem_copy_async(dst[i % n_dst], stages[i], chunk_bytes, bcs));
+            submit_us += us_since(s0);
+        }
+        staged += mem_copy_staged_wait_census_this_thread().staged_h2d - staged_before;
+        for (sycl::event & e : events) {
+            e.wait_and_throw();
+        }
+        wall_us = us_since(t0);
+    };
+    auto gbps = [](double us) {
+        return us > 0.0 ? static_cast<double>(file_bytes) / (us * 1e3) : 0.0;
+    };
+
+    double cold_submit_us = 0.0, cold_wall_us = 0.0;
+    double warm_submit_us = 0.0, warm_wall_us = 0.0;
+    double direct_submit_us = 0.0, direct_wall_us = 0.0;
+    pass(/*from_mapping=*/true, cold_submit_us, cold_wall_us);
+    pass(/*from_mapping=*/true, warm_submit_us, warm_wall_us);
+
+    // The bounce's bytes: each ring slot holds the last chunk the warm pass sent it.
+    mem_handle readback = ::ggml_sycl_host_expert_alloc(fx.device, chunk_bytes);
+    if (!readback.valid()) {
+        return "no pinned host storage for the bounce probe's readback";
+    }
+    for (size_t k = 0; k < n_dst; ++k) {
+        const size_t chunk = n_chunks - n_dst + k;
+        mem_copy_async(readback, dst[chunk % n_dst], chunk_bytes, *fx.queue).wait_and_throw();
+        if (std::memcmp(readback.resolve().ptr, pattern.data() + chunk * chunk_bytes, chunk_bytes) != 0) {
+            return test_loan_fail("chunk %zu reached the device unequal to the file's bytes", chunk);
+        }
+    }
+    pass(/*from_mapping=*/false, direct_submit_us, direct_wall_us);
+
+    GGML_LOG_WARN(
+        "[BOUNCE-PROBE] bytes=%zu submit_us=%.1f gbps=%.2f direct_gbps=%.2f staged_h2d_delta=%llu cold_us=%.1f "
+        "cold_gbps=%.2f direct_submit_us=%.1f alloc_us=%.1f probed_gbps=%.2f resident_before=%zu/%zu dropped=%d "
+        "chunks=%zu\n",
+        chunk_bytes, warm_submit_us / n_chunks, gbps(warm_wall_us), gbps(direct_wall_us), (unsigned long long) staged,
+        cold_submit_us / n_chunks, gbps(cold_wall_us), direct_submit_us / n_chunks, alloc_us,
+        ::ggml_sycl_h2d_probed_gbps(fx.device), resident_before, residency.size(), dropped ? 1 : 0, n_chunks);
+    return {};
+#    endif
+}
+
 }  // namespace ggml_sycl
 #endif  // GGML_SYCL_PRIVATE_TESTING
 
@@ -59135,7 +59301,13 @@ static const char * ggml_backend_sycl_mapped_buffer_type_name(ggml_backend_buffe
 }
 
 static void ggml_backend_sycl_mapped_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    delete static_cast<sycl_mapped_buf_ctx *>(buffer->context);
+    auto *    ctx    = static_cast<sycl_mapped_buf_ctx *>(buffer->context);
+    // Before the owner goes, while the mapping is still live: the parity report reads it (off unless asked for).
+    const int device = ggml_sycl_device_id_from_backend_dev(buffer->buft->device);
+    if (ggml_sycl::unified_cache * cache = ggml_sycl::get_existing_unified_cache_for_device(device)) {
+        cache->report_expert_mapped_parity(ctx->base, ctx->size);
+    }
+    delete ctx;
 }
 
 // Whether `buffer` is a SYCL_Mapped buffer, a slice of the model file's mapping (design 5efe §4.3): its free_buffer is

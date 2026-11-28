@@ -18683,6 +18683,138 @@ void unified_cache_file_mapped_counters_log() {
                   static_cast<unsigned long long>(unified_cache_file_mapped_device_copies_outside_materialization()));
 }
 
+// Whether a device AOS expert still holds the mapped file bytes it was staged from, so dropping it to the mapping would
+// lose nothing: each live device expert whose source lies in [base, base + size), the mapping about to be released, is
+// read back and compared with it. The gate is read before anything is collected, allocated or copied, so with it unset
+// this costs one getenv per freed mapping. Each read-back is waited on: a teardown diagnostic may wait, a decode or
+// reclaim path may not, so it refuses while a graph computes.
+void unified_cache::report_expert_mapped_parity(const void * base, size_t size) {
+    const char * mode = std::getenv("GGML_SYCL_EXPERT_MAPPED_PARITY");
+    if (!mode || mode[0] == '\0' || mode[0] == '0' || !base || size == 0) {
+        return;
+    }
+    if (unified_cache_is_graph_compute_active()) {
+        GGML_LOG_WARN("[EXPERT-PARITY-SKIPPED] device=%d: a graph is computing, so no expert is read back\n",
+                      device_id_);
+        return;
+    }
+    const bool      flip = std::strcmp(mode, "flip") == 0;
+    const uint8_t * lo   = static_cast<const uint8_t *>(base);
+
+    // One expert to read back: where its mapped bytes are, how many of them its tensor has (the entry may be padded
+    // past them, and the padding is zeros, not file bytes), and what keeps its device bytes alive until the read-back
+    // completes: the entry's own owner, or for an arena entry a handle over its storage, plus a bulk allocation's
+    // shared owner. `shared` is the loan's test for storage the expert does not own alone.
+    struct parity_source {
+        const void *             src   = nullptr;
+        size_t                   bytes = 0;
+        mem_handle               device;
+        std::shared_ptr<void>    storage;
+        std::vector<sycl::event> deps;
+        bool                     shared = false;
+    };
+
+    std::vector<parity_source> sources;
+    uint64_t                   not_aos     = 0;
+    uint64_t                   not_mapped  = 0;
+    size_t                     stage_bytes = 0;
+    {
+        // Every handle is built under both locks, so no entry can go between the copy-out and its read-back; both are
+        // dropped before anything is copied.
+        std::shared_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
+        std::shared_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
+        std::lock(direct_lock, cache_lock);
+        const auto & registry = alloc_registry::instance();
+        for (const auto & [key, e] : entries_) {
+            if (key.type != cache_entry_type::MOE_EXPERT || e.retired || e.location != cache_location::DEVICE ||
+                e.host_resident || !e.device_ptr || !e.src_ptr || e.state == cache_entry_state::FAILED ||
+                e.state == cache_entry_state::EVICTING) {
+                continue;
+            }
+            const uint8_t * src   = static_cast<const uint8_t *>(e.src_ptr);
+            const bool      here  = src >= lo && static_cast<size_t>(src - lo) < size;
+            const size_t    bytes = key.id.nbytes != 0 && key.id.nbytes <= e.size ? key.id.nbytes : e.size;
+            if (!here) {
+                // Another mapping's expert is that buffer's to report; one whose source no mapping holds cannot be
+                // dropped at all.
+                if (!registry.is_file_mapped(e.src_ptr)) {
+                    ++not_mapped;
+                }
+                continue;
+            }
+            if (e.layout != GGML_LAYOUT_AOS) {
+                ++not_aos;
+                continue;
+            }
+            if (bytes > size - static_cast<size_t>(src - lo)) {
+                ++not_mapped;  // its bytes run past the mapping, so the mapping cannot hold all of them
+                continue;
+            }
+            alloc_metadata md{};
+            parity_source  s{};
+            s.src     = e.src_ptr;
+            s.bytes   = bytes;
+            s.device  = e.direct_alloc_owner.valid() ?
+                            e.direct_alloc_owner :
+                            make_copy_handle_for_raw_ptr(e.device_ptr, e.layout, device_id_, e.size);
+            s.storage = e.storage_owner;
+            s.shared  = e.storage_owner || e.pool_allocated || !e.direct_alloc_owner.owner_metadata(&md) ||
+                       md.ptr != e.device_ptr || md.size != e.size || md.cache_backing ||
+                       md.tier != alloc_tier::DEVICE_VRAM;
+            if (e.has_ready_event) {
+                s.deps.push_back(e.ready_event);
+            }
+            if (e.has_write_event) {
+                s.deps.push_back(e.last_write_event);
+            }
+            stage_bytes = std::max(stage_bytes, bytes);
+            sources.push_back(std::move(s));
+        }
+    }
+
+    uint64_t compared = 0;
+    uint64_t equal    = 0;
+    uint64_t differ   = 0;
+    uint64_t shared   = 0;
+    uint64_t bytes    = 0;
+    if (!sources.empty()) {
+        // One pinned stage serves every read-back: each is waited on before the next reuses it.
+        sycl::queue & q = get_dma_queue();
+        mem_handle    stage;
+        if (!alloc_pinned_stage_handle_terminal(stage_bytes, q, device_id_, "expert-mapped-parity", false, &stage)) {
+            GGML_LOG_WARN("[EXPERT-PARITY-SKIPPED] device=%d: no pinned stage of %zu bytes for the read-back\n",
+                          device_id_, stage_bytes);
+            return;
+        }
+        uint8_t * host = static_cast<uint8_t *>(stage.resolve().ptr);
+        for (const parity_source & s : sources) {
+            try {
+                mem_copy_async(stage, 0, s.device, 0, s.bytes, q, s.deps).wait_and_throw();
+            } catch (const sycl::exception & ex) {
+                GGML_ABORT("[EXPERT-MAPPED-PARITY] device=%d: the read-back of %zu bytes failed: %s", device_id_,
+                           s.bytes, ex.what());
+            }
+            if (flip && compared == 0) {
+                host[0] ^= 0xff;  // the positive control: the first compare must now fail
+            }
+            ++compared;
+            if (std::memcmp(host, s.src, s.bytes) == 0) {
+                ++equal;
+            } else {
+                ++differ;
+            }
+            shared += s.shared ? 1 : 0;
+            bytes += s.bytes;
+        }
+    }
+    GGML_LOG_WARN(
+        "[EXPERT-MAPPED-PARITY] device=%d compared=%llu equal=%llu differ=%llu not_aos=%llu not_mapped=%llu "
+        "shared=%llu bytes=%llu\n",
+        device_id_, (unsigned long long) compared, (unsigned long long) equal, (unsigned long long) differ,
+        (unsigned long long) not_aos, (unsigned long long) not_mapped, (unsigned long long) shared,
+        (unsigned long long) bytes);
+}
+
 unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view &           src,
                                                            size_t                           total_bytes,
                                                            size_t                           slice_bytes,

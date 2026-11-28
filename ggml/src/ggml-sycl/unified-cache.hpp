@@ -5077,6 +5077,14 @@ class unified_cache {
     // that changes in between is refused there.
     bool has_expert_source(ggml_sycl_cache_id key, bool to_device) const;
 
+    // Whether each live device expert staged from the file mapping [base, base + size) still holds the mapped bytes it
+    // was copied from, the precondition for dropping it to the mapping instead of writing it back. Off unless
+    // GGML_SYCL_EXPERT_MAPPED_PARITY is set: 1 compares; flip also flips one byte of the first read-back, so the compare
+    // must fail. Each compared expert is read back over the DMA queue and waited on, so it runs only where nothing
+    // computes: the SYCL_Mapped buffer's free calls it while that mapping is still live. It prints one WARN line,
+    // [EXPERT-MAPPED-PARITY], and changes nothing in the cache.
+    void report_expert_mapped_parity(const void * base, size_t size);
+
     // Re-admit one lent triplet to the device, the inverse of loan_expert_triplet(). Each member's host copy must be
     // the one a loan published: a live AOS host-pinned entry under key whose direct_alloc_owner is its whole pinned
     // storage, which the direct mirror and the id mapping both name, with no device entry under the member's
