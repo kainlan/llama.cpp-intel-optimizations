@@ -1112,22 +1112,25 @@ static std::atomic<size_t>   g_planned_state_term_bytes[GGML_SYCL_MAX_DEVICES]{}
 // be published over by one computed before a later contribution landed. The writers run on different threads (the
 // loader thread reserves and rolls back, the unloading thread or the quarantine reaper releases a slot) and their call
 // sites share no exclusive lock, which is why this has its own.
-// The mutex is a leaf: nothing is called while it is held. Readers of the published merge never take it; the readers
-// of the dense plan at an n_ubatch of their own take it for one consistent read of the owners' inputs and the admission
-// below (planned_dense_scratch_snapshot_of).
+// The mutex is a leaf: no lock is taken while it is held. It is taken under others: the constructor's zone sizing holds
+// g_cache_rw_mutex exclusively, reserve_onednn_scratch holds its cache's onednn_scratch_mutex_ across a zone sizing,
+// and the load and runtime-context paths hold g_tensor_inventory_mutex. The second is why canonical contract 12.5 ranks
+// it L5, after onednn_scratch_mutex_. Readers of the published merge never take it; the readers of the dense plan at an
+// n_ubatch of their own take it for one consistent read of the owners' inputs and the admission below
+// (planned_dense_scratch_snapshot_of).
 //
 // The dense f16 figures depend on what the device's oneDNN PP scratch admits (zone_dequant_f16_planned_at), which the
 // ONEDNN zone's stored plan and capacity decide. The figures every dense plan is derived from are kept here, under the
 // same mutex as the owners, so a re-plan never reads them from the cache and never reads a copy older than the one the
 // last zone sizing settled: `admission` is the device's admission as the zone sizings and restores left it, read from
 // the zone state of generation `admission_generation`, and a settle that read an older state leaves it
-// (zone_onednn_pp_admission_settle). `moves`
-// holds what each zone sizing open on the device will store, from its move to its settle; an owner with a live context
-// is planned for `admission` and all of them (zone_dequant_f16_planned_for_owner). The zone sizing writes both
-// (planned_dense_scratch_admission_move and planned_dense_scratch_admission_settle), from figures it reads before it
-// takes the mutex. The last model's release tears the arena down without a sizing and leaves `admission` as the torn
-// down zone admitted: no more than that zone refuses, since with no arena every pair is supplied, and the next load's
-// start sizes the zones again before it plans (unified_cache::reserve_released_arena).
+// (zone_onednn_pp_admission_settle). `moves` holds what each zone sizing open on the device will store, from its move
+// to its settle; an owner with a live context is planned for `admission` and all of them
+// (zone_dequant_f16_planned_for_owner). The zone sizing writes both (planned_dense_scratch_admission_move and
+// planned_dense_scratch_admission_settle), from figures it reads before it takes the mutex. The last model's release
+// tears the arena down without a sizing and leaves `admission` as the torn down zone admitted: no more than that zone
+// refuses, since with no arena every pair is supplied, and the next load's start sizes the zones again before it plans
+// (unified_cache::reserve_released_arena).
 struct planned_load_terms_state {
     std::mutex                     mutex;
     planned_load_terms             owners;
@@ -3391,14 +3394,16 @@ bool unified_cache_set_planned_dequant_f16_scratch(int                          
                                                    const zone_dequant_f16_inputs & inputs,
                                                    uint32_t                        n_ubatch) {
     // The load keeps its inputs and plans what they give at its n_ubatch against the admission the table holds for the
-    // device (planned_dequant_f16_figures_locked), the same figures the plan-at-n_ubatch readers derive, so the plan and
-    // the explicit micro-batch's room agree. That admission is the zone the device has now, and this load's zone sizing
-    // may store another: it re-plans every owner on the device for the admission it will store before it sizes the
-    // RUNTIME zone (planned_dense_scratch_admission_move), which plans this owner, with no live context yet, for the
-    // admissions the open sizings will store alone. A sizing that cannot keep the zone for this load's pair moves to the
-    // zone it rebuilds, so a zone too small for the pair does not inflate the plan the RUNTIME zone is sized for; one
-    // that can keep the zone moves to the kept plan over it (zone_onednn_pp_admission_next says what a rebuild after
-    // that stores instead).
+    // device (planned_dequant_f16_figures_locked). While no zone sizing is open those are the figures the
+    // plan-at-n_ubatch readers (unified_cache_planned_dense_scratch_bytes_at) derive at the same n_ubatch, so the plan
+    // and the explicit micro-batch's room agree. While one is open they need not: the readers take the held admission
+    // alone, not the open moves', and their own n_ubatch. The held admission is the zone the device has now, and this
+    // load's zone sizing may store another: it re-plans every owner on the device for the admission it will store
+    // before it sizes the RUNTIME zone (planned_dense_scratch_admission_move), which plans this owner, with no live
+    // context yet, for the admissions the open sizings will store alone. A sizing that cannot keep the zone for this
+    // load's pair moves to the zone it rebuilds, so a zone too small for the pair does not inflate the plan the RUNTIME
+    // zone is sized for; one that can keep the zone moves to the kept plan over it (zone_onednn_pp_admission_next says
+    // what a rebuild after that stores instead).
     constexpr int           n_terms        = 3 + 2 * planned_load_term_dequant_f16_pair_count;
     planned_load_term_value terms[n_terms] = {
         { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,         inputs.weight_bytes         },
@@ -25034,6 +25039,8 @@ bool unified_cache::reserve_onednn_scratch(size_t weights_size, size_t activatio
             if (dev_id >= 0 && unified_cache_get_planned_onednn_scratchpad_bytes_stored(dev_id) < total_needed) {
                 unified_cache_set_planned_onednn_scratchpad_bytes(dev_id, total_needed);
             }
+            // Still under onednn_scratch_mutex_: the sizing's move and settle take the dense plan table's leaf mutex
+            // (g_planned_load_terms.mutex) under it, the nesting canonical contract 12.5 ranks that mutex L5 for.
             (void) ensure_planned_arena_zones();
             zone_cap = zone_capacity(vram_zone_id::ONEDNN);
         }

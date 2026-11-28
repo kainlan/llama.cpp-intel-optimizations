@@ -3219,9 +3219,11 @@ size_t unified_cache_get_planned_dequant_f16_buffer_bytes(int device_id, bool sr
 // the device, when the owner's own figure for either buffer was rejected (its inputs for that buffer read 0, so it
 // refuses while it is live; another owner's rejection does not refuse it), when the model has no room for another
 // context's value (unified_cache_planned_dense_scratch_context_room), or when a figure overflows. The f16 figures at
-// that n_ubatch count the owner's pair inputs where the device's oneDNN PP zone refuses their pair, read from the zone
-// as the op arm and the graph-entry walk read it, so each op at that n_ubatch is supplied by the scratch or held by the
-// plan. Takes the cache lock shared before the table's leaf mutex: not to be called with either held.
+// that n_ubatch count the owner's pair inputs where the device's oneDNN PP admission refuses their pair: the admission
+// as the table holds it (the one the last settle took, and the ones open zone sizings will store), not a read of the
+// zone. While no sizing is open that is the admission the op arm and the graph-entry walk read from the zone, so each
+// op at that n_ubatch is supplied by the scratch or held by the plan. Takes the table's leaf mutex alone and looks up
+// no cache: not to be called with the leaf mutex held.
 bool     unified_cache_replan_planned_dense_scratch(int                  device_id,
                                                     lifecycle::SlotToken owner,
                                                     uint64_t             context,
@@ -3248,8 +3250,10 @@ bool     unified_cache_planned_dense_scratch_owner_rejected(int                 
                                                             bool *               q8_rejected,
                                                             bool *               f16_rejected);
 // The plan's total bytes at `n_ubatch` without changing the published plan (a probe asks this): the f16 half is each
-// model's plan at `n_ubatch`, its pairs counted where the device's oneDNN PP zone refuses them there, as the re-plan
-// does, merged as the publish merges the models' figures. Takes the owner table's leaf mutex, never the cache lock.
+// model's plan at `n_ubatch`, its pairs counted where the admission the table holds for the device refuses them there,
+// merged as the publish merges the models' figures. It reads the held admission alone, not the ones open zone sizings
+// will store, so it matches the re-plan's figures at the same n_ubatch only while no sizing is open. Takes the owner
+// table's leaf mutex, never the cache lock.
 bool     unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_ubatch, size_t * out);
 // llama.cpp-p6i0: the load's planned compute term, the bytes the scheduler's compute buffer occupies in the RUNTIME
 // zone (zone_compute_term_bytes over the probe measure's chunks), a named RUNTIME consumer folded into
