@@ -1962,6 +1962,8 @@ int main() {
             ggml_sycl::zone_onednn_plan_keep_short(a_plan, b_plan, short_cap, 0), short_cap);
         const ggml_sycl::zone_onednn_pp_admission short_next =
             ggml_sycl::zone_onednn_pp_admission_next(true, false, a_plan, b_plan, short_cap, 0);
+        CHECK(kept_short.planned_weights_bytes + kept_short.planned_activations_bytes <= kept_short.pair_bound_bytes,
+              "a zone kept short holds the kept pair, so its halves fit its bound and a larger bound admits no less");
         for (uint32_t n = 32; n <= 4096; n += 32) {
             size_t w_short = 0, r_short = 0, w_next = 0, r_next = 0;
             ggml_sycl::zone_dequant_f16_planned_at(a_in, kept_short, n, &w_short, &r_short);
@@ -2338,6 +2340,8 @@ int main() {
                     CHECK(same(next, ggml_sycl::zone_onednn_pp_admission_of(live, planned_zone)),
                           "a load that can only rebuild moves to the admission the rebuild stores: its pair over the "
                           "zone it asks for");
+                    CHECK(next.planned_weights_bytes + next.planned_activations_bytes <= next.pair_bound_bytes,
+                          "the rebuild's admission holds its halves: a zone the reserve rounds up admits no less");
                 }
             }
         }
@@ -2372,6 +2376,25 @@ int main() {
         CHECK(same(ggml_sycl::zone_onednn_pp_admission_next(true, false, stored, small, early_zone, 251 * mib),
                    ggml_sycl::zone_onednn_pp_admission_of(ggml_sycl::zone_onednn_plan_keep(stored, small), early_zone)),
               "a pair the zone holds keeps it: the next admission is the kept plan's over the zone's capacity");
+
+        // A larger bound admits no less only while the planned halves fit the bound. Halves of (60, 60) MiB do not fit
+        // a 110 MiB bound, so the request alone decides and a (100, 10) MiB op is supplied; under 130 MiB they fit, merge
+        // with it to 160 MiB and refuse it. With halves that fit, every bound above admits what a smaller one did.
+        auto supplies = [](size_t bound, size_t planned_w, size_t planned_a, size_t w, size_t a) {
+            return ggml_sycl::zone_onednn_pp_scratch_supplies(true, true, true, bound, planned_w, planned_a, w, a);
+        };
+        CHECK(supplies(110 * mib, 60 * mib, 60 * mib, 100 * mib, 10 * mib) &&
+                  !supplies(130 * mib, 60 * mib, 60 * mib, 100 * mib, 10 * mib),
+              "halves that do not fit the smaller bound make the verdict fall as the bound rises");
+        for (size_t bound = 120 * mib; bound < 200 * mib; bound += 4 * mib) {
+            for (size_t w = 0; w <= 160 * mib; w += 8 * mib) {
+                for (size_t a = 0; a <= 160 * mib; a += 8 * mib) {
+                    CHECK(!supplies(bound, 60 * mib, 60 * mib, w, a) ||
+                              supplies(bound + 4 * mib, 60 * mib, 60 * mib, w, a),
+                          "with halves that fit, a larger bound supplies every op a smaller one did");
+                }
+            }
+        }
     }
 
     // ---- Case 14: the planned dense scratch is ONE reservation that follows the runtime n_ubatch (llama.cpp-kpjw) --

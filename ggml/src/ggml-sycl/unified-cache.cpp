@@ -8378,6 +8378,9 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         onednn_zone = onednn_zone_budget_cap;
     }
 #endif
+    // The zone is never asked for below the live pair: the admission a rebuild or a first reserve stores then holds the
+    // pair's halves inside its bound, so a reserve that rounds the zone up admits no less than the move below opens.
+    GGML_SYCL_WITNESS(onednn_zone >= live_plan.bare_bytes, "the planned ONEDNN zone is below the live plan's pair");
 
     // The plan this call stores for the ONEDNN zone (kept, kept short, or rebuilt below) moves what the oneDNN PP
     // scratch admits under every model live on the device, and a later load's keep can refuse an op the earlier plan

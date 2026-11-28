@@ -630,8 +630,9 @@ void zone_dequant_f16_planned_for_owner(const zone_dequant_f16_inputs &        i
 // is held, give the same answer; a refused op draws the f16 dequant buffers on the routes that draw them, and the
 // walk sizes them for it at max(plan, demand). When the planned pair itself does not fit the bound, nothing can
 // merge with it and the request alone is the rule. The arena floors the zone at the bare plan, so that is only a
-// stored plan whose halves exceed the sum they were stored with, not a state it builds from a consistent plan.
-// Pass 0, 0 for no planned pair. Pure.
+// stored plan whose halves exceed the sum they were stored with, or one a failed load put back over a zone its rebuild
+// made smaller, not a state the sizing builds from a consistent plan. Then a larger bound can admit less
+// (zone_onednn_pp_admission_next names who relies on it not). Pass 0, 0 for no planned pair. Pure.
 bool zone_onednn_pp_scratch_planned(bool   arena_active,
                                     size_t pair_bound_bytes,
                                     size_t planned_weights_bytes,
@@ -769,7 +770,15 @@ zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & pl
 // bytes); the kept plan over the old zone can over-plan the loading model there, never under-plan it, since `live` over
 // a zone that holds its pair supplies every op the pair was planned from. A give-back that finds another zone short
 // stores nothing, and its zone keeps `stored`: no less than the kept plan admits while `stored` already holds `live`'s
-// pair, as it does when the same load's earlier sizing stored it for the same `live`. Pure.
+// pair, as it does when the same load's earlier sizing stored it for the same `live`. Each "no less" above reads a
+// larger bound as admitting no less, which holds only while the admission's planned halves fit its bound: halves that
+// do not fit leave the request alone to decide (zone_onednn_pp_scratch_planned), so halves of (60, 60) MiB supply an op
+// of (100, 10) MiB under a 110 MiB bound and refuse it under 130 MiB, where they fit and merge with it to 160. The
+// halves of a plan sum to its bare figure, and the admissions this is read for have a bound of at least that figure:
+// the zone the sizing asks the reserve for is floored at `live`'s pair (the ensure's clamp never goes below it, which
+// the ensure checks with GGML_SYCL_WITNESS), and a zone is kept short only while it holds the kept pair
+// (zone_arena_shortfall_is_reservation_only). A stored plan whose pair exceeds its zone (one a failed load put back over
+// a zone its rebuild made smaller, unified_cache::onednn_zone_plan_put_back) cannot be kept short. Pure.
 zone_onednn_pp_admission zone_onednn_pp_admission_next(bool                     arena_active,
                                                        bool                     give_back,
                                                        const zone_onednn_plan & stored,

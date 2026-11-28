@@ -810,6 +810,8 @@ MOVE_IN_ENSURE = ("const size_t admission_move = planned_dense_scratch_admission
                   "zone_onednn_pp_admission_next(arena_active(), options.give_back != nullptr, onednn_zone_plan_load(), "
                   "live_plan, zone_capacity(vram_zone_id::ONEDNN), onednn_zone));")
 SETTLE_GUARD = "const planned_dense_scratch_admission_settle_on_exit settle_on_exit{ *this, dev_id, admission_move };"
+# The move's argument that a zone the reserve rounds up admits no less needs the zone floored at the live pair.
+ZONE_FLOOR_WITNESS = "GGML_SYCL_WITNESS(onednn_zone >= live_plan.bare_bytes, "
 RUNTIME_READ = "unified_cache_get_planned_runtime_zone_requirement(dev_id, &planned_runtime_scratch)"
 REPLAN_DEVICE_CALL = "if (planned_dense_scratch_replan_device_locked(device_id)) { " + PUBLISH_CALL + " }"
 # Every writer of the plan a cache's ONEDNN zone was sized from.
@@ -830,7 +832,7 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
     holds but a rejected one and republish, and look up no cache; the move opens a slot of its own and returns it, and
     every settle closes the move its own move returned, no other; the open moves are read only by the figures helper.
     The settle measures each owner's f16 plan before it commits and names a live owner whose plan rose on a WARN after
-    the lock."""
+    the lock. The ensure checks that the zone it asks for holds the live pair before it moves."""
     t = norm(cache)
     ens = body(t, ENSURE_SIG)
     move = body(t, MOVE_SIG)
@@ -852,6 +854,7 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
             and ordered(ens, MOVE_IN_ENSURE, SETTLE_GUARD, "const size_t runtime_floor = "
                         "unified_cache_runtime_zone_floor_bytes();", RUNTIME_READ)
             and ens.count("planned_dense_scratch_admission_move(") == 1 and ens.count(SETTLE_GUARD) == 1
+            and ens.count(ZONE_FLOOR_WITNESS) == 1 and ordered(ens, ZONE_FLOOR_WITNESS, MOVE_IN_ENSURE)
             and ordered(guard, "const unified_cache & cache;", "int device_id;", "size_t move;",
                         "~planned_dense_scratch_admission_settle_on_exit() { planned_dense_scratch_admission_settle("
                         "device_id, move, cache.onednn_pp_admission()); }")
@@ -1391,6 +1394,12 @@ def test_mutant_zone_sizing_moving_a_give_back_as_a_rebuild_fails():
     assert not claim_zone_sizing_moves_the_admission_first(
         _once(CACHE, "zone_onednn_pp_admission_next(arena_active(), options.give_back != nullptr, ",
               "zone_onednn_pp_admission_next(arena_active(), false, ", within=ENSURE_SIG))
+
+
+def test_mutant_zone_sizing_without_the_zone_floor_witness_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, ZONE_FLOOR_WITNESS + '"the planned ONEDNN zone is below the live plan\'s pair");', "",
+              within=ENSURE_SIG))
 
 
 def test_mutant_zone_plan_written_outside_a_move_fails():
