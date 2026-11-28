@@ -760,6 +760,7 @@ zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & pl
 // rebuilt zone instead, and only when nothing holds the arena (zone_arena_rebuild_allowed), so no model has a live
 // context under it: a model with a live context holds zone bytes. Pure.
 zone_onednn_pp_admission zone_onednn_pp_admission_next(bool                     arena_active,
+                                                       bool                     give_back,
                                                        const zone_onednn_plan & stored,
                                                        const zone_onednn_plan & live,
                                                        size_t                   capacity_bytes,

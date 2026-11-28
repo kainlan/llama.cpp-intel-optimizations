@@ -409,10 +409,12 @@ zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & pl
 }
 
 zone_onednn_pp_admission zone_onednn_pp_admission_next(bool                     arena_active,
+                                                       bool                     give_back,
                                                        const zone_onednn_plan & stored,
                                                        const zone_onednn_plan & live,
                                                        size_t                   capacity_bytes,
                                                        size_t                   planned_zone_bytes) {
+    (void) give_back;
     return arena_active ? zone_onednn_pp_admission_of(zone_onednn_plan_keep(stored, live), capacity_bytes) :
                           zone_onednn_pp_admission_of(live, planned_zone_bytes);
 }

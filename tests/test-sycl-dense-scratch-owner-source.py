@@ -807,8 +807,8 @@ def claim_readers_ask_for_their_own_half(sycl: str) -> bool:
 # ---- D14: a zone sizing re-plans every model for the plan it will store, before the RUNTIME read ------------------
 
 MOVE_IN_ENSURE = ("const size_t admission_move = planned_dense_scratch_admission_move(dev_id, "
-                  "zone_onednn_pp_admission_next(arena_active(), onednn_zone_plan_load(), live_plan, "
-                  "zone_capacity(vram_zone_id::ONEDNN), onednn_zone));")
+                  "zone_onednn_pp_admission_next(arena_active(), options.give_back != nullptr, onednn_zone_plan_load(), "
+                  "live_plan, zone_capacity(vram_zone_id::ONEDNN), onednn_zone));")
 SETTLE_GUARD = "const planned_dense_scratch_admission_settle_on_exit settle_on_exit{ *this, dev_id, admission_move };"
 RUNTIME_READ = "unified_cache_get_planned_runtime_zone_requirement(dev_id, &planned_runtime_scratch)"
 REPLAN_DEVICE_CALL = "if (planned_dense_scratch_replan_device_locked(device_id)) { " + PUBLISH_CALL + " }"
@@ -1383,6 +1383,14 @@ def test_mutant_zone_sizing_reading_the_stored_plan_for_the_move_fails():
         _once(CACHE, MOVE_IN_ENSURE,
               "const size_t admission_move = planned_dense_scratch_admission_move(dev_id, onednn_pp_admission());",
               within=ENSURE_SIG))
+
+
+def test_mutant_zone_sizing_moving_a_give_back_as_a_rebuild_fails():
+    # A give-back keeps a zone too small for the live pair as built and stores nothing; moved as a sizing that may
+    # rebuild, it would admit the live pair over a zone nobody builds.
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "zone_onednn_pp_admission_next(arena_active(), options.give_back != nullptr, ",
+              "zone_onednn_pp_admission_next(arena_active(), false, ", within=ENSURE_SIG))
 
 
 def test_mutant_zone_plan_written_outside_a_move_fails():

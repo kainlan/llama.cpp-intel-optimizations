@@ -1902,7 +1902,7 @@ int main() {
                   "planned under its own zone at 1024 rows, A holds no f16 copy: the scratch supplies ffn_down");
         }
         const ggml_sycl::zone_onednn_pp_admission next =
-            ggml_sycl::zone_onednn_pp_admission_next(true, a_plan, b_plan, cap, 0);
+            ggml_sycl::zone_onednn_pp_admission_next(true, false, a_plan, b_plan, cap, 0);
         CHECK(same(next, ggml_sycl::zone_onednn_pp_admission_of(ggml_sycl::zone_onednn_plan_keep(a_plan, b_plan), cap)),
               "with an arena the next admission is the kept plan's over the zone's capacity");
         CHECK(next.planned_weights_bytes == 170 * mib && next.planned_activations_bytes == 17 * mib &&
@@ -1928,7 +1928,7 @@ int main() {
         const ggml_sycl::zone_onednn_pp_admission held_tight = ggml_sycl::zone_onednn_pp_admission_of(a_tight, cap);
         const zone_onednn_plan                    c_plan     = plan(190 * mib, 64 * mib, 150 * mib, 40 * mib);
         const ggml_sycl::zone_onednn_pp_admission wider =
-            ggml_sycl::zone_onednn_pp_admission_next(true, a_tight, c_plan, cap, 0);
+            ggml_sycl::zone_onednn_pp_admission_next(true, false, a_tight, c_plan, cap, 0);
         CHECK(held_tight.pair_bound_bytes == 126 * mib && wider.pair_bound_bytes == 190 * mib,
               "the tight zone bounds the pair at 126 MiB, the wider plan kept in it at 190 MiB");
         {
@@ -1945,7 +1945,7 @@ int main() {
         // An owner with no live context, the loading model among them, is planned for the next admission alone: B under
         // the tight zone would be refused its own pair at its 512-row load, but the zone it keeps holds B's pair.
         const ggml_sycl::zone_onednn_pp_admission b_next =
-            ggml_sycl::zone_onednn_pp_admission_next(true, a_tight, b_plan, cap, 0);
+            ggml_sycl::zone_onednn_pp_admission_next(true, false, a_tight, b_plan, cap, 0);
         {
             size_t src0 = 1, src1 = 1;
             CHECK(buffers(b_in, held_tight, moving_to(b_next), false, 512, &src0, &src1) && src0 == 0 && src1 == 0,
@@ -1961,7 +1961,7 @@ int main() {
         const ggml_sycl::zone_onednn_pp_admission kept_short = ggml_sycl::zone_onednn_pp_admission_of(
             ggml_sycl::zone_onednn_plan_keep_short(a_plan, b_plan, short_cap, 0), short_cap);
         const ggml_sycl::zone_onednn_pp_admission short_next =
-            ggml_sycl::zone_onednn_pp_admission_next(true, a_plan, b_plan, short_cap, 0);
+            ggml_sycl::zone_onednn_pp_admission_next(true, false, a_plan, b_plan, short_cap, 0);
         for (uint32_t n = 32; n <= 4096; n += 32) {
             size_t w_short = 0, r_short = 0, w_next = 0, r_next = 0;
             ggml_sycl::zone_dequant_f16_planned_at(a_in, kept_short, n, &w_short, &r_short);
@@ -1971,7 +1971,7 @@ int main() {
         }
 
         // No arena yet: the next admission is the live plan over the zone the reserve is asked for.
-        CHECK(same(ggml_sycl::zone_onednn_pp_admission_next(false, zone_onednn_plan(), b_plan, 0, 300 * mib),
+        CHECK(same(ggml_sycl::zone_onednn_pp_admission_next(false, false, zone_onednn_plan(), b_plan, 0, 300 * mib),
                    ggml_sycl::zone_onednn_pp_admission_of(b_plan, 300 * mib)),
               "with no arena the next admission is the live plan over the planned ONEDNN zone");
         CHECK(same(ggml_sycl::zone_onednn_pp_admission_of(b_plan, 300 * mib),
@@ -2261,6 +2261,117 @@ int main() {
             ggml_sycl::zone_dequant_f16_planned_at_merged(always, 2, adm, 512, &w, &r);
             CHECK(w == 50 * mib && r == 9000, "the figures counted at every micro-batch merge half by half");
         }
+    }
+
+    // ---- Case 14s: a load whose pair the early zone cannot hold is planned for the zone its rebuild builds ----------
+    // The early arena's ONEDNN zone holds 256 MiB and no stored plan. A dense model whose pair at the load's
+    // micro-batch is larger cannot keep that zone: a zone kept short must still hold the kept pair, so the sizing
+    // rebuilds the arena with the pair and its Graph floor, or refuses the load. Planned for the early zone instead,
+    // the model's own largest op is refused alone and the loading model would plan a copy as large as its whole pair.
+    // The weights are each model's attention and FFN matrices in f16, each on its own activation row (K x 2 bytes):
+    // Qwen3-14B at 4096 rows, Qwen3-32B and Qwen2.5-32B at 512.
+    {
+        const size_t mib = 1024u * 1024u;
+        auto same = [](const ggml_sycl::zone_onednn_pp_admission & a, const ggml_sycl::zone_onednn_pp_admission & b) {
+            return a.arena_active == b.arena_active && a.pair_bound_bytes == b.pair_bound_bytes &&
+                   a.planned_weights_bytes == b.planned_weights_bytes &&
+                   a.planned_activations_bytes == b.planned_activations_bytes;
+        };
+        struct dense_model {
+            size_t   hidden;
+            size_t   ffn;
+            size_t   q_dim;
+            uint32_t n_ubatch;
+            size_t   bare_mib;
+        };
+        const dense_model models[] = {
+            { 5120, 17408, 5120, 4096, 306 }, // Qwen3-14B
+            { 5120, 25600, 8192, 512,  275 }, // Qwen3-32B
+            { 5120, 27648, 5120, 512,  297 }, // Qwen2.5-32B
+        };
+        const size_t                              early_zone = 256 * mib;
+        // The early arena's sizing stored the empty plan: the bound is the whole zone.
+        const ggml_sycl::zone_onednn_pp_admission held =
+            ggml_sycl::zone_onednn_pp_admission_of(zone_onednn_plan(), early_zone);
+        for (const dense_model & m : models) {
+            // (K, N) of q, o, k/v, ffn_up and ffn_down.
+            const size_t ops[5][2] = {
+                { m.hidden, m.q_dim  },
+                { m.q_dim,  m.hidden },
+                { m.hidden, 1024     },
+                { m.hidden, m.ffn    },
+                { m.ffn,    m.hidden },
+            };
+            ggml_sycl::zone_dequant_f16_inputs in;
+            size_t                             largest_weight = 0;
+            size_t                             widest_row     = 0;
+            for (const auto & op : ops) {
+                const size_t weight = op[0] * op[1] * F16_BYTES;
+                const size_t row    = op[0] * F16_BYTES;
+                ggml_sycl::zone_dequant_f16_pairs_add(in.pairs, weight, row);
+                largest_weight = std::max(largest_weight, weight);
+                widest_row     = std::max(widest_row, row);
+            }
+            const ggml_sycl::zone_onednn_pp_pair pair =
+                ggml_sycl::zone_onednn_pp_pair_plan(largest_weight, widest_row, m.n_ubatch);
+            CHECK(pair.sized && pair.weights_bytes + pair.activations_bytes == m.bare_mib * mib,
+                  "the model's pair at its load micro-batch is larger than the early zone");
+            for (const size_t floor_mib : { 64u, 192u, 384u }) {
+                zone_onednn_plan live;
+                live.bare_bytes        = pair.weights_bytes + pair.activations_bytes;
+                live.graph_floor_bytes = floor_mib * mib;
+                live.weights_bytes     = pair.weights_bytes;
+                live.activations_bytes = pair.activations_bytes;
+                // The zone the sizing asks the reserve for: the pair and its Graph floor, or the pair alone where a
+                // quarter of the budget is smaller (the clamp never goes below the pair).
+                for (const size_t planned_zone : { live.bare_bytes + live.graph_floor_bytes, live.bare_bytes }) {
+                    const ggml_sycl::zone_onednn_pp_admission next = ggml_sycl::zone_onednn_pp_admission_next(
+                        true, false, zone_onednn_plan(), live, early_zone, planned_zone);
+                    ggml_sycl::zone_onednn_pp_admission_moves moves;
+                    (void) ggml_sycl::zone_onednn_pp_admission_moves_open(moves, next);
+                    size_t w = 1, r = 1, src0 = 1, src1 = 1;
+                    ggml_sycl::zone_dequant_f16_planned_for_owner(in, held, moves, false, m.n_ubatch, &w, &r);
+                    CHECK(ggml_sycl::zone_dequant_f16_plan_bytes(w, r, m.n_ubatch, &src0, &src1) && src0 == 0 &&
+                              src1 == 0,
+                          "the loading model, with no context yet, plans no f16 copy: the rebuilt zone supplies every "
+                          "op of its own pair");
+                    CHECK(same(next, ggml_sycl::zone_onednn_pp_admission_of(live, planned_zone)),
+                          "a load that can only rebuild moves to the admission the rebuild stores: its pair over the "
+                          "zone it asks for");
+                }
+            }
+        }
+
+        // A give-back keeps a zone too small for the live pair as built and stores nothing, so the zone goes on
+        // admitting by the plan it holds: Mistral 7B's (112, 14) MiB pair under a 64 MiB Graph floor, a 192 MiB bound.
+        // Qwen3-32B's ffn_up at 512 rows (250 MiB beside 5 MiB of rows) is larger than that bound and is refused; under
+        // the live pair, which the zone never stores, it would be supplied.
+        zone_onednn_plan stored;
+        stored.bare_bytes        = 126 * mib;
+        stored.graph_floor_bytes = 64 * mib;
+        stored.weights_bytes     = 112 * mib;
+        stored.activations_bytes = 14 * mib;
+        zone_onednn_plan live;
+        live.bare_bytes        = 275 * mib;
+        live.graph_floor_bytes = 64 * mib;
+        live.weights_bytes     = 250 * mib;
+        live.activations_bytes = 25 * mib;
+        const ggml_sycl::zone_onednn_pp_admission kept =
+            ggml_sycl::zone_onednn_pp_admission_next(true, true, stored, live, early_zone, live.bare_bytes);
+        CHECK(same(kept, ggml_sycl::zone_onednn_pp_admission_of(stored, early_zone)),
+              "a give-back the zone is too small for moves to the plan it keeps, over the zone as built");
+        CHECK(!ggml_sycl::zone_onednn_pp_scratch_supplies(true, true, kept.arena_active, kept.pair_bound_bytes,
+                                                          kept.planned_weights_bytes, kept.planned_activations_bytes,
+                                                          250 * mib, 512 * 5120 * F16_BYTES),
+              "under the kept plan Qwen3-32B's ffn_up is refused, as the zone refuses it");
+        // A pair the early zone holds keeps the zone, as before: the kept plan's over its capacity.
+        zone_onednn_plan small  = live;
+        small.bare_bytes        = 187 * mib;
+        small.weights_bytes     = 170 * mib;
+        small.activations_bytes = 17 * mib;
+        CHECK(same(ggml_sycl::zone_onednn_pp_admission_next(true, false, stored, small, early_zone, 251 * mib),
+                   ggml_sycl::zone_onednn_pp_admission_of(ggml_sycl::zone_onednn_plan_keep(stored, small), early_zone)),
+              "a pair the zone holds keeps it: the next admission is the kept plan's over the zone's capacity");
     }
 
     // ---- Case 14: the planned dense scratch is ONE reservation that follows the runtime n_ubatch (llama.cpp-kpjw) --

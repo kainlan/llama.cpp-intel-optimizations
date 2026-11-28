@@ -8387,8 +8387,8 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // Another sizing of this device can be open at once (the oneDNN pair's reserve sizes without the inventory lock);
     // each settles its own move alone.
     const size_t admission_move = planned_dense_scratch_admission_move(
-        dev_id, zone_onednn_pp_admission_next(arena_active(), onednn_zone_plan_load(), live_plan,
-                                              zone_capacity(vram_zone_id::ONEDNN), onednn_zone));
+        dev_id, zone_onednn_pp_admission_next(arena_active(), options.give_back != nullptr, onednn_zone_plan_load(),
+                                              live_plan, zone_capacity(vram_zone_id::ONEDNN), onednn_zone));
     const planned_dense_scratch_admission_settle_on_exit settle_on_exit{ *this, dev_id, admission_move };
 
     const size_t                  runtime_floor         = unified_cache_runtime_zone_floor_bytes();
