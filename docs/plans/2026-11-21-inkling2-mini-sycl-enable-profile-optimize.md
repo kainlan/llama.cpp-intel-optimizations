@@ -9119,6 +9119,88 @@ included, was fixed by the implementer.
 it regresses no cell. The part of the leg that does not parallelize yet is no slower than before Task 27. Making the
 arena actually spread the items is `llama.cpp-o1hw`.
 
+### Task 28: The CPU dispatch path runs its NVFP4 and Q1_0 recipe tasks as one batch too (written 2026-11-28, llama.cpp-o1hw)
+
+**Track:** A. **Depends on:** Task 27 (merged; the batch function exists). **Tracker:** `llama.cpp-o1hw`.
+
+**Why.** Task 27's lead acceptance found that the B50 long prompt still spends about 98 of its 134 vec_dot CPU-s on
+short-lived `std::async` job threads, with no arena worker running a single vec_dot in those windows
+(`inkling/t27-long-perf-b50-5f00984a52/perf.data`; per-window table from `perf script -F tid,time,ip,sym`).
+- That is 118 windows of 0.4-1.0 s each, one thread busy, 100% `ggml_vec_dot_nvfp4_q8_0`, no TBB frame.
+- They are the legacy CPU dispatch path of `ggml_sycl_mul_mat_id`, not the direct route's host leg that Task 27
+  batched. Its `immutable_host_recipe` job (`ggml-sycl.cpp`, about `:98317`) still loops
+  `for (task : tasks) ggml_sycl_cpu_moe_host_aos_execute(task)`, one task and one thread at a time.
+- Which ops take it: the executor logs `[MOE-EXEC-TRACE] dev 0 layer N: cpu (... ring-unavailable)` for layers 15,
+  16 and 17 (three ops each per ubatch) and 18 and 19 (one each): 11 ops per 512-token ubatch, 110 over the prompt.
+  The plan keeps those layers' experts on the host, so every expert of them runs on this path.
+- The same loop serves decode for those layers, so tg may move too.
+
+**What changes.** One file of production code, `ggml/src/ggml-sycl/ggml-sycl.cpp`, in `ggml_sycl_mul_mat_id`'s
+`if (immutable_host_recipe)` branches (find each site by its code; line numbers are from `3789a37f6`):
+1. *Setup, next to `recipe_tasks.reserve(n_cpu)` (about `:98195`).* Allocate the batch's Q8 buffer, on the dispatch
+   thread, before any task is built:
+   - `src0_traits = ggml_sycl_get_type_traits_cpu(src0->type)`, `vdt_traits = ggml_sycl_get_type_traits_cpu(
+     src0_traits->vec_dot_type)`. If `src0_traits` or its `vec_dot` is null, or `vdt_traits` or its `from_float` is
+     null, `throw ggml_sycl_fallback_error("MUL_MAT_ID Q1/NVFP4 host batch has no Q8 quantizer")`, as the recipe
+     workspace's failure does just above. Mirror `ggml_sycl_moe_direct_host_prepare` (`:93225-93236`).
+   - `q8_bytes = n_cpu * ggml_row_size(src0_traits->vec_dot_type, K)`. Allocate it with
+     `allocate_managed_host_pinned(*stream, ctx.device, q8_bytes, ggml_sycl::alloc_role::EXPERT_STAGING,
+     ggml_sycl::runtime_category::HOST_COMPUTE, "moe_cpu_dispatch_activation_q8", &q8_owner)`, `q8_owner` a
+     `ggml_sycl::mem_handle` declared beside `recipe_workspace_owner`. No zero-init, no plan term (as the direct leg's
+     `activation_q8`). On failure throw the same fallback error.
+2. *The job (about `:98317`).* The lambda captures `q8_owner = std::move(q8_owner)` and `q8_bytes`, and its loop becomes
+   one call:
+   ```cpp
+   prologue();
+   ggml_sycl::moe_batch_reject_reason reject = ggml_sycl::moe_batch_reject_reason::NONE;
+   size_t                             failed = 0;
+   if (!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), tasks.size(), q8_owner.resolve().ptr, q8_bytes,
+                                                 &reject, &failed, nullptr)) {
+       GGML_ABORT("[CPU-TG] host AOS expert recipe refused: %s (task %zu); its host-expert rows would be dropped "
+                  "(llama.cpp-93tw)", ggml_sycl::moe_batch_reject_reason_name(reject), failed);
+   }
+   ```
+   `let_go` is null: this path has no let-go. A refusal still aborts, as the loop's did (llama.cpp-93tw, z4kd): the
+   job runs after its MUL_MAT_ID returned, so nothing is left to refuse to. Keep `GGML_UNUSED(workspace_owner)`.
+3. *`cpu-dispatch.hpp`.* Say in the comment above `ggml_sycl_cpu_moe_host_aos_execute` that it is now the reference
+   executor for the batch's bit-exactness tests, with no production caller. Do not delete it.
+4. *Nothing else.* Not the quantization, not the vec_dot call, not the batch function, not the direct leg.
+
+**RED.** The path sits inside `ggml_sycl_mul_mat_id` and cannot be unit-tested on a card. Add a source contract to
+`tests/test-sycl-moe-resolved-batch-source.py`, in the style of its Task 27 cases (read the file first):
+- the `immutable_host_recipe` job calls `ggml_sycl_cpu_moe_host_aos_execute_batch`;
+- no `ggml_sycl_cpu_moe_host_aos_execute(` call remains in `ggml-sycl.cpp`;
+- `moe_cpu_dispatch_activation_q8` is allocated and its owner reaches the job;
+- three `re.subn` mutants make it fail: put the per-task loop back, drop the q8 owner capture, pass a non-null `let_go`.
+Run it first and watch it fail on `3789a37f6`, then make it pass.
+
+**Contracts that will move.** The Task 27 changes touched the watchdog test W7, `private-cpu-traits`, `mixed-direct`,
+`host-role-routing`, the static-storage inventory CSV and `docs/backend/sycl-env-vars.md`. Run the same sweeps
+(`bash scripts/check-ctest-safety-net.sh` is not needed; the Python-only ones are) and update what a changed call or
+count requires. The host test `test-sycl-moe-resolved-batch` is device-labelled: build it, do not run it.
+
+**Gotchas.**
+- Bit-exactness is the device acceptance: the B50 long prompt's text must stay byte-identical to
+  `inkling/t26b5-long-b50-b0d0937d98/out.txt`.
+- `q8_owner` must outlive the job: the lambda owns it and it is released when the job returns, like
+  `workspace_owner`. Never store `resolve().ptr`.
+- Tasks of this path are one row each (`execution_rows = 1`) and have distinct output rows (`out_pinned + ci * N`),
+  as the batch requires.
+- The arena is entered from the job's `std::async` thread, as it is for the direct leg.
+- The batch checks every task before it writes anything, so a refusal leaves no partial output.
+- Put miniconda's `bin` first on `PATH` for every build: the registered `Python3_EXECUTABLE` otherwise moves to
+  `/usr/bin/python3` and the alloc-zone contracts go red.
+
+**Lead acceptance.** Once each, on the merged build:
+1. The Mistral and GPT-OSS gates, and the Inkling gate on the B70, the B50 and both cards.
+2. The B50 long prompt, plain: byte-identical text; record pp / tg against 22.24 / 7.85.
+3. The B50 long prompt under `perf record -F 49`: the vec_dot samples must now sit on the arena's threads, not on
+   one job thread per op. Record the CPU-s of the job windows against 98.
+4. `sweeps.sh`, no new red.
+5. `abba-t27.sh` with the base at `3789a37f6`: Inkling B50 pp512 and tg128 must read REAL-UP or NOISE, every other cell
+   NOISE; a flag under 1% gets a BAAB.
+6. Merge, then push to `fork/master` fast-forward only.
+
 ## Tracker tasks owed (kept here because the tracker is unreachable from the lead session)
 
 *Left by Task 21, step 1d (2026-11-24):*
