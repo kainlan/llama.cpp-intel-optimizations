@@ -10,8 +10,11 @@ before any of that is built:
 - (b) What does the bounce cost: a `memcpy` from the mapping into a pinned `EXPERT_STAGING` stage, then one H2D from
   the stage, with no host wait on an event between the two? Which thread should run it?
 
-Status: **the instruments are built. The GPT-OSS 20B B50 parity row is measured (a lead run at `5034b7549`); every
-other measured cell below is lead run pending.** Nothing in the tables is an estimate.
+Status: **the instruments are built.** Measured so far, by lead runs:
+- the GPT-OSS 20B B50 parity row (at `5034b7549`);
+- the Inkling-2-Mini B70 parity row and the `flip` control (at `a86de6f4c`).
+
+Every other measured cell below is lead run pending. Nothing in the tables is an estimate.
 
 ## What reading already settles (part a, at staging time)
 
@@ -181,9 +184,10 @@ each ring slot holds the file's bytes of the last chunk sent to it.
 ## Lead commands
 
 Each run once (they load a model or touch a GPU), under `GPU.lock`, host backing sampled before and ~5 s after
-(`source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib`), no `-c`, no `-ngl`.
+(`source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib`), no `-ngl`, and no `-c` except on the Inkling
+command (below).
 
-Parity, one run per model and card. On every run, `=1` and `flip`:
+Parity, one `=1` run per model and card, plus the one `flip` run. On every one of them:
 
 - `grep -c 'EXPERT-MAPPED-PARITY' <log>` must print 1 (one card, one line). No line means the gate was off or the
   process did not reach model teardown, nothing else;
@@ -209,22 +213,30 @@ What each arm should show, from the code and the master baseline, not from a run
   `-lm mmap` changes nothing on that card. That load binds four `SYCL_Mapped` model buffers (`QS.err` 3655-3658) and
   reports `mapped sources=17565.0 MB`: those are its device experts' sources. Its host experts are pinned copies
   (`pinned/host_cpu=52449.6 MB`, `mapped=0.0 MB`), and the line does not count host experts at all. Its experts are
-  IQ4_NL, so its device experts are AOS: the first arm expected to show `compared >= 1`.
+  IQ4_NL, so its device experts are AOS and `compared >= 1` is expected. It is a single `=1` run.
 - **Inkling-2-Mini on the B70**, `-lm mmap`: a mapping load like the others. Its experts are NVFP4 and BF16, both
-  AOS, so `compared >= 1` is expected here too.
+  AOS. Measured: every device expert is compared (see the parity table).
 - A load with `-lm none` has no mapping: every device expert counts under `not_mapped`, and the line still prints.
 
 ```bash
 GGML_SYCL_EXPERT_MAPPED_PARITY=1 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf -lm mmap -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' --reasoning-format none --reasoning-budget 0 -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0 2>&1 | tee <log>
 GGML_SYCL_EXPERT_MAPPED_PARITY=1 ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900 ./build/bin/llama-cli -m /models/Qwen3.8-Flash-Next-GGUF/exps-IQ4_NL/Qwen3.8-Flash-Next-exps-IQ4_NL-00001-of-00006.gguf -lm mmap -st --simple-io --no-display-prompt -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0 2>&1 | tee <log>
-GGML_SYCL_EXPERT_MAPPED_PARITY=1 ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900 ./build/bin/llama-cli -m /models/Inkling-2-Mini-UD-Q8_K_XL.gguf -lm mmap -st --simple-io --no-display-prompt -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0 2>&1 | tee <log>
+GGML_SYCL_EXPERT_MAPPED_PARITY=1 GGML_SYCL_MOE_MULTI_GPU=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900 ./build/bin/llama-completion -m /models/Inkling-2-Mini-UD-Q8_K_XL.gguf -lm mmap -c 8192 -no-cnv -p '1, 2, 3, 4, 5,' -n 15 --seed 42 --temp 0 > <out> 2> <log>
 ```
 
-The positive control, one run in total: the Qwen3.8 B70 command with `GGML_SYCL_EXPERT_MAPPED_PARITY=flip`, run after
-its `=1` arm. It must print `differ=` >= 1 on a line with `compared=` >= 1. The rule: **the `flip` arm runs on a model
-whose `=1` arm showed `compared >= 1`, and a `flip` arm with `compared=0` measured nothing.** If the Qwen3.8 `=1` arm
-shows `compared=0`, the `flip` arm moves to the Inkling-2-Mini B70 command, on the same condition. GPT-OSS cannot host
-it: every one of its device experts is `not_aos`.
+The Inkling command is the canonical Inkling gate's form (`scripts/sycl-canonical-gates.sh`, `run_inkling` and its
+comment), with `llama-completion` and `-no-cnv` for the reasons that comment gives. Its `-c 8192` is the gate's own
+fixed context, not a context shrunk to fit: the model's default context is its 1,048,576-token training context,
+which the load refuses by name on these cards. It writes stdout and stderr apart, as the gate does: in one merged
+log the stderr lines land between the echoed prompt and its continuation, and the answer line no longer starts with
+`1, 2, 3`. The parity line is on stderr (`<log>`); the answer is scored on `<out>` with the gate's test,
+`grep -cE '^ ?1, 2, 3, 4, 5, 6, 7, 8, 9, 10' <out>`, which must print 1.
+
+The positive control tests the instrument, not the model, so it runs once in all, on the cheapest model whose `=1`
+arm showed `compared >= 1`: that was Inkling-2-Mini on the B70, run as the Inkling command above with
+`GGML_SYCL_EXPERT_MAPPED_PARITY=flip`. It must print `differ=` >= 1 on a line with `compared=` >= 1. A `flip` arm with
+`compared=0` measured nothing. GPT-OSS cannot host it, because every one of its device experts is `not_aos`. The
+Qwen3.8 arm stays a single `=1` run.
 
 The bounce, B50 (the registration pins `level_zero:1`); the line is `grep 'BOUNCE-PROBE' <log>`, and the run exits 0:
 
@@ -251,7 +263,7 @@ The driver version for each row: `dpkg -l libze-intel-gpu1 | tail -1`.
 |-------|------|----------------|----------|-------|------------------|----------------------------|---------|------------|------------------------------------------|--------|--------|---------|
 | GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | 2304 | 0 | 0 | 0 | 0 | 2304 | 0 | 0 / 0 / 0 / 0 | 0 | 26.44 (installed package; the log does not print it) | no verdict: every device expert is `not_aos` (see "What `not_aos` means for the drop") |
 | Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
-| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
+| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | 6144 | 6144 | 6144 | 0 | 0 | 0 | 0 | 0 / 0 / 0 / 0 | 1024 | 26.44 (installed package; the log does not print it) | qualifies: `compared - shared - differ_owned` = 5120 (bytes compared 19619905536) |
 
 GPT-OSS 20B B50 row:
 - class: lead run, once, at `5034b7549`, `=1`, `-lm mmap`;
@@ -260,10 +272,31 @@ GPT-OSS 20B B50 row:
 - the run: `CMD_RC=0`, the answer line present, 0 kernel GPU lines, peak host backing 15.0 GiB;
 - the scoring: one line, `partition ok`, 0 `SKIPPED` and 0 `FAILED` lines, 0 ` differ=[1-9]` lines.
 
+Inkling-2-Mini B70 row:
+- class: lead run, once, at `a86de6f4c`, `=1`, `-lm mmap -c 8192`;
+- log: `<lead-scratchpad>/lazy-reclaim-exec/evidence-t12/lead-a86de6f4c/parity-inkling-b70.log`, with the runner
+  record `parity-inkling-b70.run` beside it;
+- the run: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.7 GiB;
+- the scoring: one line, `partition ok`, `equal + differ = compared`, 0 `SKIPPED` and 0 `FAILED` lines, 0
+  ` differ=[1-9]` lines;
+- its 6144 device experts are 24 layers x 128 experts x 2 tensors (`ffn_gate_up_exps`, `ffn_down_exps`).
+
+Why `shared=1024` of 6144: a compared expert counts as `shared` when the cache entry does not own its storage alone.
+That is, it is a member of a bulk allocation (`storage_owner`, set when S1-PRELOAD stages a whole expert tensor into
+one allocation), a pool slot (`pool_allocated`), or its `direct_alloc_owner` is not exactly the entry's own
+device-VRAM block. Each entry is still compared once, over its own bytes, however many members share the
+allocation. The line does not say which 1024 entries they are. A bulk-staged tensor contributes all 128 of its
+experts, and 1024 is eight such tensors, but reading has not established which eight.
+
 `<lead-scratchpad>` is the lead session's scratchpad directory.
 
-Positive control (`flip`, on the first model whose `=1` arm shows `compared >= 1`, expected Qwen3.8 on the B70):
-model lead run pending, compared lead run pending, differ lead run pending.
+Positive control (`flip`, on Inkling-2-Mini on the B70, the cheapest model whose `=1` arm showed `compared >= 1`):
+- class: lead run, once, at `a86de6f4c`;
+- log: `<lead-scratchpad>/lazy-reclaim-exec/evidence-t12/lead-a86de6f4c/flip-inkling-b70.log`, with
+  `flip-inkling-b70.run` beside it;
+- the run: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.9 GiB;
+- the line is the `=1` line with `equal=6143 differ=1` (`compared=6144`, `differ_owned=0`, so the flipped expert was
+  a `shared` one). The control is met: the compare path sees a one-byte difference.
 
 ### Bounce (part b)
 
@@ -297,8 +330,12 @@ stream phase must use (ii).
   device bytes really differ from the mapping.
 - A model qualifies for the drop when its `compared - shared - differ_owned > 0`: it has device experts that match
   the mapping and own their storage alone, so dropping one gives its room back. Record in the parity table which
-  models qualify.
-- `compared > 0` on at least one model and card, or the probe proves nothing. A model whose device experts are all
+  models qualify. Inkling-2-Mini on the B70 reads this way:
+  - every device expert was compared, with 0 `differ`, so 5120 of its 6144 qualify;
+  - its 1024 `shared` experts match the mapping but cannot give their room back on their own;
+  - the first rule's "every model and card" still waits on the Qwen3.8 row.
+- `compared > 0` on at least one model and card, and a `flip` run with `compared >= 1` and `differ >= 1`, or the
+  probe proves nothing. A model whose device experts are all
   `not_aos` (GPT-OSS) is neither qualified nor disqualified: the drop tasks may not drop its experts on this
   instrument's evidence, and only the layout-aware parity follow-up can decide it. If `compared == 0` with
   `not_aos > 0` on every model, no drop task is planned on this spike's evidence. `compared == 0` with most of
