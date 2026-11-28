@@ -479,7 +479,7 @@ def relevant(raw: str) -> bool:
     return RELEVANT[key]
 
 
-Analysis = collections.namedtuple("Analysis", "text found handoffs bare releases memo")
+Analysis = collections.namedtuple("Analysis", "text found handoffs releases memo")
 
 
 # Room for every relevant backend file (16 now) and a few mutated copies, which the least recently used leave first.
@@ -489,7 +489,6 @@ def analyse(raw: str) -> Analysis:
     text      the comment-stripped text;
     found     [(offset, enclosing function, ordinal, identifier)] of each direct-stage mention;
     handoffs  {(function, ordinal): offset} of each owner handoff declaration;
-    bare      the text with string literals emptied;
     releases  [(offset, enclosing function, ordinal)] of each statement that releases inflight_;
     memo      what the lookups below have already worked out for this file. It lives and dies with the analysis,
     so the few analyses the cache holds are all it keeps."""
@@ -521,7 +520,7 @@ def analyse(raw: str) -> Analysis:
             fn = enclosing_function(stack)
             seen[("release", fn)] = seen.get(("release", fn), 0) + 1
             releases.append((m.start(), fn, seen[("release", fn)]))
-    return Analysis(text, found, handoffs, empty_strings(text), releases, {})
+    return Analysis(text, found, handoffs, releases, {})
 
 
 def empty_strings(text: str) -> str:
@@ -769,6 +768,8 @@ def evaluate(files: dict, calls: dict = None) -> list:
                 for name, analysis in analysed.items() for at, fn, n, ident in analysis.found}
 
     def table():
+        for file in sorted({key[0] for key in calls}):
+            analysis_of(files, file)
         extra, gone = sorted(set(mentions) - set(calls)), sorted(set(calls) - set(mentions))
         assert not extra and not gone, (
             "unlisted direct-stage mentions %s: add a CALLS row for each (its source class and the source "
@@ -790,6 +791,8 @@ def evaluate(files: dict, calls: dict = None) -> list:
         assert not wrong, "; ".join(wrong)
 
     def sites():
+        for file in sorted({site[0] for site in SITES}):
+            analysis_of(files, file)
         found = {(name, fn, n) for name, analysis in analysed.items() for fn, n in analysis.handoffs}
         wanted = {(file, fn, n) for file, fn, n, _, _ in SITES}
         assert found == wanted, (
@@ -797,12 +800,14 @@ def evaluate(files: dict, calls: dict = None) -> list:
             "constant), or remove the handoff" % (sorted(found), sorted(wanted)))
 
     def cache_rows():
-        rows = {(file, fn) for (file, fn, _), (cls, _) in calls.items() if cls == CACHE}
-        blocks = {(file, fn) for file, fn, _, _, _ in SITES}
-        assert rows == blocks, (
-            "cache-entry rows without a handoff block in SITES: %s (add the block, or fix the row's class); "
-            "blocks without a cache-entry row in CALLS: %s (add the row)" % (sorted(rows - blocks),
-                                                                          sorted(blocks - rows)))
+        rows = collections.Counter((file, fn) for (file, fn, _), (cls, _) in calls.items() if cls == CACHE)
+        blocks = collections.Counter((file, fn) for file, fn, _, _, _ in SITES)
+        differ = sorted(key for key in set(rows) | set(blocks) if rows[key] != blocks[key])
+        assert not differ, (
+            "per function, the cache-entry rows of CALLS and the handoff blocks of SITES differ: %s. For a "
+            "function with more rows, add a handoff block, its SITES entry and its pin; for one with more blocks, "
+            "add the cache-entry row or remove the block" % "; ".join(
+                "%s %s has %d rows and %d blocks" % (key[0], key[1], rows[key], blocks[key]) for key in differ))
 
     def preload():
         pinned(files, "PRELOAD_SRC_ASSIGNMENTS", "PRELOAD_CACHED_ASSIGNMENTS")
@@ -810,6 +815,8 @@ def evaluate(files: dict, calls: dict = None) -> list:
         assert not taken, "the dense preload takes the address of src_ptr or cached (%d times)" % len(taken)
 
     def releases():
+        for file in sorted({key[0] for key in RELEASES}):
+            analysis_of(files, file)
         found = {(name, fn, n) for name, analysis in analysed.items() if name in (PF, PH)
                  for _, fn, n in analysis.releases}
         extra, gone = sorted(found - set(RELEASES)), sorted(set(RELEASES) - found)
@@ -938,7 +945,8 @@ def with_decoy(edit):
     return lambda t: 'static const char * decoy = "%s";\n' % globals()["PREFETCH_REQUEST_BLOCK"] + edit(t)
 
 
-# name, file, edit, the exact set of checks that must fail (empty: the edit must still pass)
+# name, file, edit, the exact set of checks that must fail (empty: the edit must still pass), and optionally a
+# fifth element: a function that edits a copy of CALLS, for a case that changes the table and not the source
 MUTANTS = [
     ("retain commented out", GS, lambda t: replace_nth(t, RETAIN_1, "// " + RETAIN_1), {BLOCK_PLANNED}),
     ("retain deleted", GS, lambda t: replace_nth(t, RETAIN_1, ""), {BLOCK_PLANNED}),
@@ -1136,6 +1144,10 @@ MUTANTS = [
                            "result,\n    sycl::queue & queue);\n\n" + HELPER), set()),
     ("a cache-entry row whose function builds no handoff", UC, inject("zz_cache_caller", INJECTED_CALL),
      {CACHE_ROWS}, lambda calls: calls.update({(UC, "zz_cache_caller", 1): (CACHE, "ptr")}) or calls),
+    ("a third cache-entry call in a function that already has two blocks", GS, inject(INIT, INJECTED_CALL),
+     {CACHE_ROWS}, lambda calls: calls.update({(GS, INIT, 3): (CACHE, "ptr")}) or calls),
+    ("a block whose function has no cache-entry row", GS, lambda t: t,
+     {CACHE_ROWS}, lambda calls: calls.update({(GS, PLANNED, 1): (MODEL, "stage_src_ptr")}) or calls),
     ("a fourth function builds a handoff", GS,
      inject("zz_fourth_handoff", "ggml_sycl_direct_stage_owner_handoff zz_handoff(h);"), {SITES_CHECK}),
     ("benign: a handoff declaration realigned with extra spaces", GS,
