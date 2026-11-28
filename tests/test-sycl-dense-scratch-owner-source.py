@@ -192,7 +192,10 @@ REPLAN_LOCKED_SIG = ("static bool planned_dense_scratch_replan_locked(int device
 FIGURES_LOCKED_SIG = ("static bool planned_dequant_f16_figures_locked(int device_id, lifecycle::SlotToken owner, "
                       "uint32_t n_ubatch, size_t * weight_bytes, size_t * src1_bytes_per_token)")
 REPLAN_DEVICE_SIG = "static bool planned_dense_scratch_replan_device_locked(int device_id)"
-MOVE_SIG = "static size_t planned_dense_scratch_admission_move(int device_id, const zone_onednn_pp_admission & next)"
+OWNER_BYTES_SIG = "static size_t planned_dequant_f16_owner_bytes_locked(int device_id, lifecycle::SlotToken owner)"
+PAIR_BOUND_SIG = ("bool unified_cache_get_onednn_pp_pair_bound(int device_id, size_t * bound, size_t * planned_weights, "
+                  "size_t * planned_activations)")
+MOVE_SIG ="static size_t planned_dense_scratch_admission_move(int device_id, const zone_onednn_pp_admission & next)"
 SETTLE_SIG = ("static void planned_dense_scratch_admission_settle(int device_id, size_t move, "
               "const zone_onednn_pp_admission_stamped & stored)")
 SETTLE_GUARD_SIG = "struct planned_dense_scratch_admission_settle_on_exit {"
@@ -207,7 +210,7 @@ RECORD_RESTORE_SIG = "void load_published_record::restore(int device) const noex
 # What looks up a device's cache or reads one: none of it may run under the table's leaf mutex, which the cache's
 # own sizing takes while it holds g_cache_rw_mutex.
 CACHE_READS = ("get_unified_cache_for_device(", "get_existing_unified_cache_for_device(", "onednn_pp_admission(",
-               "onednn_pp_admission_stamped(", "onednn_pp_admission_with(", "onednn_pp_admission_of_device(", "unified_cache_get_onednn_pp_pair_bound(",
+               "onednn_pp_admission_stamped(", "onednn_pp_admission_with(", "unified_cache_get_onednn_pp_pair_bound(",
                "zone_capacity(", "onednn_zone_plan_load(")
 RELEASE_SIG = "bool unified_cache_release_planned_dense_scratch_context(int device_id, uint64_t context)"
 ROOM_SIG = ("bool unified_cache_planned_dense_scratch_context_room(int device_id, lifecycle::SlotToken owner, "
@@ -507,7 +510,10 @@ def claim_readers_take_one_snapshot_under_the_leaf(cache: str) -> bool:
                         "unified_cache * cache = get_unified_cache_for_device(device_id);",
                         FIT_SEARCHES_EACH_OWNER)
             and fit.count("planned_dense_scratch_snapshot_of(") == 1 and LOCK not in fit
-            and fit.count("planned_dense_scratch_bytes_at_for(snapshot,") == fit.count("planned_dense_scratch_bytes_at_for(")
+            and fit.count("planned_dense_scratch_bytes_at_for(snapshot,")
+            == fit.count("planned_dense_scratch_bytes_at_for(")
+            # The two readers of the snapshot: unified_cache_planned_dense_scratch_bytes_at and
+            # unified_cache_dense_scratch_runtime_fit, both checked above. A new reader changes this count.
             and t.count("planned_dense_scratch_snapshot_of(device_id)") == 2)
 
 
@@ -838,7 +844,9 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
     settles it on every exit; every write of the stored zone plan in the sizing comes after the move. Each restore of
     the zone plan moves for the plan it puts back before the store and settles after. Move and settle are the only
     writers of the table's admission and its open moves, take the leaf mutex alone, re-plan every owner the device
-    holds but a rejected one and republish, and look up no cache; the move opens a slot of its own and returns it, and
+    holds but a rejected one and republish, and look up no cache, nor does any helper they call under the leaf (the
+    owner's f16 bytes, the re-plan and its figures and rejection, both publishes); the move opens a slot of its own and
+    returns it, and
     every settle closes the move its own move returned, no other; the open moves are read only by the figures helper.
     The settle measures each owner's f16 plan before it commits and names a live owner whose plan rose on a WARN after
     the lock. The ensure checks that the zone it asks for holds the live pair before it moves."""
@@ -851,7 +859,10 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
     terms_restore = body(t, TERMS_RESTORE_SIG)
     record_restore = body(t, RECORD_RESTORE_SIG)
     fig = body(t, FIGURES_LOCKED_SIG)
-    if not all((ens, move, settle, guard, dev, terms_restore, record_restore, fig)):
+    # Every helper the move and the settle reach with the leaf held, besides the device re-plan itself.
+    leaf_helpers = [body(t, sig) for sig in (OWNER_BYTES_SIG, REPLAN_LOCKED_SIG, FIGURES_LOCKED_SIG,
+                                             REJECTED_LOCKED_SIG, PUBLISH_SIG, DENSE_PUBLISH_SIG)]
+    if not all((ens, move, settle, guard, dev, terms_restore, record_restore, fig, *leaf_helpers)):
         return False
     moved_at = ens.find(MOVE_IN_ENSURE)
     writers_after_move = all(ens.find(w) < 0 or ens.find(w) > moved_at for w in ZONE_PLAN_WRITERS)
@@ -877,12 +888,16 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
                         "cache->onednn_pp_admission_with(prior.onednn_zone_plan));",
                         "cache->onednn_zone_plan_put_back(written.onednn_zone_plan, prior.onednn_zone_plan);",
                         "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());")
+            # The move's definition and its three callers: the ensure, load_published_terms::restore and
+            # load_published_record::restore. The settle's definition and its three callers: the ensure's guard
+            # (~planned_dense_scratch_admission_settle_on_exit) and the same two restores. All checked above; a new
+            # caller changes these counts.
             and t.count("planned_dense_scratch_admission_move(") == 4
             and t.count("planned_dense_scratch_admission_settle(") == 4
             and ordered(move, "if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) { "
                         "return zone_onednn_pp_admission_moves::slots; }", LOCK,
-                        "const size_t move = zone_onednn_pp_admission_moves_open(g_planned_load_terms.moves[device_id], "
-                        "next);", REPLAN_DEVICE_CALL, "return move;")
+                        "const size_t move = zone_onednn_pp_admission_moves_open("
+                        "g_planned_load_terms.moves[device_id], next);", REPLAN_DEVICE_CALL, "return move;")
             and ordered(settle, "if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) { return; }", LOCK,
                         "before[owner.slot] = planned_dequant_f16_owner_bytes_locked(device_id, owner);",
                         "(void) zone_onednn_pp_admission_settle(g_planned_load_terms.admission[device_id], "
@@ -894,11 +909,15 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
                         "}); } for (size_t i = 0; i < n_raised; ++i) { GGML_LOG_WARN(", "raised[i].owner.slot",
                         "raised[i].before", "raised[i].after")
             and move.count(LOCK) == 1 and settle.count(LOCK) == 1
-            and not any(s in move + settle + dev for s in CACHE_READS)
+            and not any(s in x for x in (move, settle, dev, *leaf_helpers) for s in CACHE_READS)
+            # The three writes: the move's zone_onednn_pp_admission_moves_open, the settle's
+            # zone_onednn_pp_admission_settle and its zone_onednn_pp_admission_moves_close. A new writer changes this.
             and len(admission_writes) == 3
             and len(admission_writes) == len(_TABLE_ADMISSION_WRITE.findall(move + settle))
             and move.count("zone_onednn_pp_admission_moves_open(") == 1
             and settle.count("zone_onednn_pp_admission_moves_close(") == 1
+            # The three references to the open moves: the move's open, the settle's close and the figures helper's
+            # read (planned_dequant_f16_figures_locked). A new reader or writer changes this count.
             and t.count(MOVES_REF) == sum(x.count(MOVES_REF) for x in (move, settle, fig)) == 3
             and ordered(dev, "bool changed = false;",
                         "g_planned_load_terms.owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {",
@@ -1421,9 +1440,31 @@ def test_mutant_zone_sizing_without_the_zone_floor_witness_fails():
 
 
 def test_mutant_zone_plan_written_outside_a_move_fails():
+    # The pair-bound accessor reads the stored plan; one that also stored a plan would move the admission with no
+    # move open and no settle after.
+    read = "const zone_onednn_pp_admission admission = cache->onednn_pp_admission();"
     assert not claim_zone_sizing_moves_the_admission_first(
-        _once(CACHE, "bool unified_cache::drain_all_queues_noexcept() noexcept {",
-              "bool unified_cache::drain_all_queues_noexcept() noexcept { onednn_zone_plan_store(zone_onednn_plan{});"))
+        _once(CACHE, read, read + " cache->onednn_zone_plan_store(zone_onednn_plan{});", within=PAIR_BOUND_SIG))
+
+
+# A helper the settle calls with the leaf held that looked up a cache would take g_cache_rw_mutex under the leaf, the
+# order the cache's own sizing takes the other way round.
+LEAF_CACHE_READ = "(void) get_existing_unified_cache_for_device(0);"
+
+
+def test_mutant_owner_bytes_reading_a_cache_under_the_leaf_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, OWNER_BYTES_SIG + " {", OWNER_BYTES_SIG + " { " + LEAF_CACHE_READ))
+
+
+def test_mutant_publish_reading_a_cache_under_the_leaf_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, PUBLISH_SIG + " {", PUBLISH_SIG + " { " + LEAF_CACHE_READ))
+
+
+def test_mutant_dense_publish_reading_a_cache_under_the_leaf_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, DENSE_PUBLISH_SIG + " {", DENSE_PUBLISH_SIG + " { " + LEAF_CACHE_READ))
 
 
 def test_mutant_terms_restore_without_the_move_fails():

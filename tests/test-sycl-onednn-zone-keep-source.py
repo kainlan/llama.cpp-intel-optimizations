@@ -508,12 +508,16 @@ def claim_every_zone_change_takes_a_generation(uc: str) -> bool:
     teardown = block_at(ensure, ensure.find(TEARDOWN_REFUSED)) if TEARDOWN_REFUSED in ensure else ""
     reserve = block_at(ensure, ensure.find(RESERVE_REFUSED)) if RESERVE_REFUSED in ensure else ""
     return (
+        # The four writes are the accessors': onednn_zone_plan_store, onednn_zone_plan_keep_and_store,
+        # onednn_zone_plan_keep_short_and_store and onednn_zone_plan_put_back. A new writer changes this count.
         len(writes) == 4
         and all(w.strip() == GENERATION_NEXT for w in writes)
         and ordered(stamped, MEMBER_LOCK, STAMPED_READ, STAMPED_ZONE)
         and fn_body(c, BUMP_SIG).count(GENERATION_NEXT) == 1
         and len(re.findall(gen_member, c))
         == sum(len(re.findall(gen_member, fn_body(c, sig))) for sig in ACCESSOR_SIGS)
+        # The two bumps are the refused teardown's and the refused reserve's, checked one by one below. A new branch
+        # that changes the zone and stores no plan adds one here and its own check.
         and ensure.count(GENERATION_BUMP) == 2
         and teardown.split("{", 1)[-1].strip().startswith(GENERATION_BUMP)
         and reserve.split("{", 1)[-1].strip().startswith(GENERATION_BUMP)

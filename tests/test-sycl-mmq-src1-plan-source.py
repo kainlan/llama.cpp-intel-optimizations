@@ -392,7 +392,7 @@ def evaluate(backend, common, cache, zone):
     # helper reads.
     f16_figures_fn = function_body(cache, r"static bool planned_dequant_f16_figures_locked\([^)]*\)\s*\{") or ""
     f16_inputs_fn = function_body(cache, r"static bool planned_dequant_f16_inputs_locked\([^)]*\)\s*\{") or ""
-    fit_fn =function_body(cache, r"bool unified_cache_dense_scratch_runtime_fit\([^)]*\)\s*\{")
+    fit_fn = function_body(cache, r"bool unified_cache_dense_scratch_runtime_fit\([^)]*\)\s*\{")
     quantizing_route = function_body(backend, r"static bool ggml_sycl_mul_mat_src1_quantizing_route\([^)]*\)\s*\{")
     fallback_decision = function_body(
         backend, r"static ggml_sycl::MatmulDecision ggml_sycl_mul_mat_legacy_fallback_decision\([^)]*\)\s*\{")
