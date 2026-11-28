@@ -90,8 +90,8 @@ chunk's lease counts through `arena_release_chunk_lease` (mem-handle.cpp:1460-14
 freeing nothing; the watchdog thread (`watchdog_thread_fn`, ggml/src/ggml-sycl/common.cpp:744) makes no cache call; and
 the prefetch worker starts only on a `queue_layer_prefetch` call (uc:14577-14578), which the probe never makes. The walk
 also runs at shutdown (`~unified_cache` calls `shutdown_resources` at uc:8450, which calls
-`process_deferred_frees_public` at uc:8747), after the last case. Between the drain and the two reads before the pass the
-main thread calls only `drain_retained_handles`, `retired_pending_count_for_test` and `zone_available`
+`process_deferred_frees_public` at uc:8747), after the last case. Between the drain and the two reads before the pass
+the main thread calls only `drain_retained_handles`, `retired_pending_count_for_test` and `zone_available`
 (tests/test-sycl-lazy-reclaim-mock.cpp:280-289). The one pass then printed `pending=0 zone_available=233832448`, the
 figure before the stage, and the probe asserts both figures right after that pass, before any drain
 (tests/test-sycl-lazy-reclaim-mock.cpp:294-298). The case's teardown then drained the store and printed `settled:
