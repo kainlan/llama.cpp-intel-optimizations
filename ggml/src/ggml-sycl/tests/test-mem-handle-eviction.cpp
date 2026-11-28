@@ -118,9 +118,11 @@ static int g_tests_skipped = 0;
         }                      \
     } while (0)
 
-// A skip is not a pass and not a failure: it means the environment could not
-// exercise the case (e.g. the device lacks a capability the case needs), so
-// nothing about the case's correctness was proven either way.  Unlike
+// A skip is not a pass: it means the environment could not exercise the
+// case (e.g. the device lacks a capability the case needs), so nothing about
+// the case's correctness was proven either way.  A run with any skip prints
+// "PASSED WITH SKIPS", which the mem-handle-eviction ctest registration
+// treats as a failure (FAIL_REGULAR_EXPRESSION).  Unlike
 // TEST_BEGIN's g_tests_run, this decrements g_tests_run back out -- a skip
 // was not a completed run of the case's logic -- so "N run, M passed,
 // K skipped" always satisfies N == M + (failures) with skips counted
@@ -1333,10 +1335,10 @@ static bool device_supports_device_scope_atomics(const sycl::device & dev) {
     return std::find(caps.begin(), caps.end(), sycl::memory_scope::device) != caps.end();
 }
 
-// The constructor zeroes the flag on the open queue itself. That both initialises the flag and warms the queue's command
-// list, so the later open is not that queue's first submission. The destructor opens the gate if nothing did and waits
-// for the memset, then frees the flag. Both cases wait for the kernel's event before any return, so no kernel still
-// reads the flag here.
+// The constructor zeroes the flag on the open queue itself. That both initialises the flag and warms the queue's
+// command list, so the later open is not that queue's first submission. The destructor opens the gate if nothing did
+// and waits for the memset, then frees the flag. Both cases wait for the kernel's event before any return, so no
+// kernel still reads the flag here.
 struct device_usm_gate {
     sycl::queue & kernel_q;
     sycl::queue   open_q;
@@ -1489,7 +1491,8 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
     uint32_t *      out = sycl::malloc_device<uint32_t>(2, q);
     TEST_ASSERT(gate.flag != nullptr && out != nullptr, "gate/out allocation should succeed");
     sycl_free_guard out_guard(q, out);
-    q.memset(out, 0, 2 * sizeof(uint32_t)).wait();
+    // All-ones, at or above the spin bound: a slot the kernel never wrote fails the spins assertion.
+    q.memset(out, 0xFF, 2 * sizeof(uint32_t)).wait();
     int * const flag = gate.flag;
 
     const unsigned char * data        = static_cast<const unsigned char *>(ptr);
@@ -1750,7 +1753,8 @@ static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl::queue & 
     uint32_t *      out = sycl::malloc_device<uint32_t>(2, q);
     TEST_ASSERT(gate.flag != nullptr && out != nullptr, "gate/out allocation should succeed");
     sycl_free_guard out_guard(q, out);
-    q.memset(out, 0, 2 * sizeof(uint32_t)).wait();
+    // All-ones, at or above the spin bound: a slot the kernel never wrote fails the spins assertion.
+    q.memset(out, 0xFF, 2 * sizeof(uint32_t)).wait();
     int * const flag = gate.flag;
 
     constexpr size_t      read_bytes  = 4096;  // arbitrary "in use" touch, well inside the reserved arena

@@ -1085,6 +1085,13 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-mem-handle-eviction-gate-source.py)
     set_tests_properties(test-sycl-mem-handle-eviction-gate-source PROPERTIES
         LABELS "sycl;handle;source;source-contract;hostonly;python" TIMEOUT 30)
+    # The same contract's mutants: each must fail at its named check and the real sources must pass, so no
+    # pin above passes vacuously.
+    add_test(NAME test-sycl-mem-handle-eviction-gate-source-self-test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-mem-handle-eviction-gate-source.py
+            --self-test)
+    set_tests_properties(test-sycl-mem-handle-eviction-gate-source-self-test PROPERTIES
+        LABELS "sycl;handle;source;source-contract;hostonly;python" TIMEOUT 120)
     # An over-capacity CPU expert dispatch must fall back, not abort (llama.cpp-sfal).
     # Run WITH --self-test: a text-only check whose anchors stop matching real code
     # passes vacuously, and --self-test requires its 5 mutants to still be caught.
