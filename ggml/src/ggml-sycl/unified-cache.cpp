@@ -977,10 +977,11 @@ zone_onednn_pp_admission unified_cache::onednn_pp_admission() const {
 // under onednn_scratch_mutex_ and a load's sizing under the inventory lock. A teardown or reserve changes the zone
 // before it takes the next generation (onednn_zone_generation_bump), so a read whose generation is current sees that
 // zone; a zone change racing the read can show a zone newer than the generation, never one older. Such an admission
-// errs until the racing sizing's own settle, whose later generation replaces it: an arena read as gone, or a capacity
-// below the plan's zone, over-plans the f16 copies (RUNTIME bytes held idle), and a capacity above it under-plans them
-// (a graph can need a copy its plan lacks). Accepted until the zone's figures get a lock of their own that every
-// writer and this read take.
+// errs until the racing sizing's own settle, whose later generation replaces it. An arena read as gone gives the
+// default admission, which supplies every pair (zone_onednn_pp_scratch_planned), so it under-plans the f16 copies of
+// the pairs the zone really refuses (a graph can need a copy its plan lacks); a capacity read below the zone's bounds
+// the pair lower and over-plans them (RUNTIME bytes held idle), and one read above it under-plans them. Accepted until
+// the zone's figures get a lock of their own that every writer and this read take.
 zone_onednn_pp_admission_stamped unified_cache::onednn_pp_admission_stamped() const {
     zone_onednn_pp_admission_stamped read;
     zone_onednn_plan                 plan;
@@ -8473,8 +8474,12 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // Another sizing of this device can be open at once (the oneDNN pair's reserve sizes without the inventory lock);
     // each settles its own move alone. The move's inputs are read one after another, the stored plan under its mutex
     // and the arena and the ONEDNN capacity with no lock, as onednn_pp_admission_stamped reads them: a sizing racing
-    // this one can change the zone between those reads and this call's decision, and the move then errs until that
-    // sizing's settle, over-planning for an arena read as gone or a smaller capacity and under-planning for a larger.
+    // this one can change the zone between those reads and this call's decision, and the move's admission can then
+    // err either way until this sizing's own settle closes it. With the arena read as gone, or a capacity read below
+    // live_plan.bare_bytes on a sizing that is not a give-back, zone_onednn_pp_admission_next answers
+    // zone_onednn_pp_admission_of(live_plan, onednn_zone), which can admit more or less than the kept plan over the
+    // real capacity; a misread capacity that still holds the live pair bounds the kept plan lower, which over-plans,
+    // or higher, which under-plans.
     zone_onednn_pp_admission_next_inputs next_inputs;
     next_inputs.arena_active       = arena_active();
     next_inputs.give_back          = options.give_back != nullptr;

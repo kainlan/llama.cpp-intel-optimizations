@@ -195,7 +195,8 @@ REPLAN_DEVICE_SIG = "static bool planned_dense_scratch_replan_device_locked(int 
 OWNER_BYTES_SIG = "static size_t planned_dequant_f16_owner_bytes_locked(int device_id, lifecycle::SlotToken owner)"
 PAIR_BOUND_SIG = ("bool unified_cache_get_onednn_pp_pair_bound(int device_id, size_t * bound, "
                   "size_t * planned_weights, size_t * planned_activations)")
-MOVE_SIG ="static size_t planned_dense_scratch_admission_move(int device_id, const zone_onednn_pp_admission & next)"
+MOVE_SIG = ("static size_t planned_dense_scratch_admission_move(int device_id, "
+            "const zone_onednn_pp_admission & next)")
 SETTLE_SIG = ("static void planned_dense_scratch_admission_settle(int device_id, size_t move, "
               "const zone_onednn_pp_admission_stamped & stored, planned_dense_scratch_settle_cause cause)")
 SETTLE_GUARD_SIG = "struct planned_dense_scratch_admission_settle_on_exit {"
