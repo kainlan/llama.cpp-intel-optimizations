@@ -1079,8 +1079,9 @@ if (Python3_Interpreter_FOUND)
     set_tests_properties(test-sycl-moe-ptr-table-retention-source PROPERTIES
         LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 30)
     # The pointer-table lease census in sycl-memory-design.md, pinned in source: the setter retains every replaced
-    # lease behind a barrier on its stream, and the bag's writers, the table's readers and the open decode defect
-    # (R8-R10) are counted. Text-only. The second test runs --self-test: each named mutant must fail its own check.
+    # lease behind a barrier on its stream; the bag's writers, the table sources and their callers, the readers (with
+    # R12's owner chain) and the open decode defect (R8-R10) are counted. Text-only. The second test runs --self-test:
+    # each named mutant must fail its own check, and each benign edit (re-wrap, comment, log string) must pass.
     add_test(NAME test-sycl-moe-ptr-table-lease-census-source
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-lease-census-source.py)
     set_tests_properties(test-sycl-moe-ptr-table-lease-census-source PROPERTIES
