@@ -5,7 +5,7 @@ added, registered as `test-sycl-lazy-reclaim-mock` (labels `sycl;hostonly;tdd`, 
 The probe is a real `unified_cache` on the OpenCL CPU device, made the way `tests/test-sycl-zone-exact-alloc.cpp` makes
 it: a 320 MiB budget, 1 MiB compute and runtime arenas, `unified_cache_register_for_queue(0, q)` on a `cpu_selector_v`
 queue. Nothing in it touches a GPU. Line numbers in production files are at `9f4b7c0e3`; line numbers in the probe are
-at `7b728ad5e`, its last change, a comment only: the logs quoted here were taken at `9a2acf0fa`. `uc` is
+at `99ac7f5c5`, its last change, a comment only: the logs quoted here were taken at `9a2acf0fa`. `uc` is
 `ggml/src/ggml-sycl/unified-cache.cpp` and `uh` is `ggml/src/ggml-sycl/unified-cache.hpp`. A statement that comes from
 reading code, not from a printed line, cites the line; an argument built from code also says "from reading".
 
