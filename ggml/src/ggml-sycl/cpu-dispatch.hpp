@@ -159,10 +159,15 @@ struct cpu_moe_host_aos_task {
 bool ggml_sycl_cpu_moe_host_aos_check(const cpu_moe_host_aos_task &        task,
                                       ggml_sycl::moe_batch_reject_reason * reject = nullptr);
 
+// Runs one task, all of its execution rows, on the calling thread. No production code calls it since plan Task 28
+// (llama.cpp-o1hw): the direct route's host leg and ggml_sycl_mul_mat_id's CPU dispatch path both run
+// ggml_sycl_cpu_moe_host_aos_execute_batch. It stays as the reference executor that the batch's bit-exactness tests
+// (test-sycl-moe-resolved-batch) compare the batch against, task by task.
 bool ggml_sycl_cpu_moe_host_aos_execute(const cpu_moe_host_aos_task & task,
                                         ggml_sycl::moe_batch_reject_reason * reject = nullptr);
 
-// Runs the tasks of a direct-route host leg as one batch (llama.cpp-lj12, plan Task 27). Every task is one row
+// Runs Q1_0/NVFP4 host-recipe tasks as one batch: a direct-route host leg's (llama.cpp-lj12, plan Task 27) and the
+// recipe job of ggml_sycl_mul_mat_id's CPU dispatch path (llama.cpp-o1hw, plan Task 28). Every task is one row
 // (execution_rows == 1) of a Q1_0 or NVFP4 HOST expert in AOS, and all tasks share one type, K and N; tasks may share
 // a weight. q8 holds n_tasks rows of ggml_row_size(vec_dot_type, K) bytes, owned by the caller. Each task's activation
 // row is quantized once into its q8 row, and output[n] = vec_dot(weight row n, q8 row) is computed over (weight, block

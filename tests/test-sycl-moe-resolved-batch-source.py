@@ -423,7 +423,10 @@ def violations(header: str, source: str, host_test: str, mem_handle_source: str)
         # The operand's retained fields are read through accessors now (value-owned canonical entry).
         "fallback uses retained recipe kernel": "moe_route_kernel_name(operand.recipe().kernel)",
         "fallback uses retained recipe reason": "operand.recipe_reason() ? operand.recipe_reason()",
-        "production host recipe executor": "ggml_sycl_cpu_moe_host_aos_execute(task, &reject)",
+        # The CPU dispatch path's recipe job runs all of its tasks as one batch (plan Task 28, llama.cpp-o1hw);
+        # test_cpu_dispatch_recipe_job_runs_one_batch pins the whole job.
+        "production host recipe executor":
+            "ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), tasks.size(),",
         "execution-row bounded activation copy":
             "std::memcpy(act, task.activations, rows * static_cast<size_t>(K) * sizeof(float))",
         "inventory planned host recipe workspace": "plan.moe_host_recipe_workspace_bytes",
@@ -1429,7 +1432,8 @@ def test_contract_and_mutation_witnesses() -> None:
          source.replace("ggml_sycl::choose_moe_batch_executor(", "ggml_sycl::moe_batch_executor_choice("),
          host_test, mem_source),
         ("drop-production-host-recipe-executor", header,
-         source.replace("ggml_sycl_cpu_moe_host_aos_execute(task, &reject)", "false"),
+         source.replace("ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), tasks.size(),",
+                        "ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), 0,"),
          host_test, mem_source),
         ("restore-full-admitted-activation-copy", header,
          source.replace("std::memcpy(act, task.activations, rows * static_cast<size_t>(K) * sizeof(float))",
@@ -1806,6 +1810,114 @@ def test_prestage_receipt_lists_only_pins_it_set() -> None:
         assert prestage_receipt_violations(header, mutated), f"mutation survived: {name}"
     void_header = header.replace(PIN_DECLARATION, PIN_DECLARATION.replace("bool pin", "void pin", 1), 1)
     assert void_header != header and prestage_receipt_violations(void_header, source), "mutation survived: pin-void"
+
+
+# Plan Task 28 (llama.cpp-o1hw): the CPU dispatch path of ggml_sycl_mul_mat_id runs its Q1_0/NVFP4 recipe tasks as one
+# batch on the CPU arena (ggml_sycl_cpu_moe_host_aos_execute_batch), as the direct route's host leg does since Task 27,
+# instead of looping ggml_sycl_cpu_moe_host_aos_execute task by task on its std::async thread. The dispatch thread
+# allocates the batch's Q8 buffer before it builds a task, and the job owns it until it returns.
+RECIPE_JOB_ANCHOR = "workspace_owner = std::move(recipe_workspace_owner)"
+RECIPE_Q8_DECLARATION = "ggml_sycl::mem_handle recipe_q8_owner;"
+RECIPE_WORKSPACE_TAG = '"moe_q1_nvfp4_recipe_workspace", &recipe_workspace_owner'
+RECIPE_Q8_TRAITS = ("const auto * vdt_traits = src0_traits && src0_traits->vec_dot ? "
+                    "ggml_sycl_get_type_traits_cpu(src0_traits->vec_dot_type) : nullptr;")
+RECIPE_Q8_TRAITS_REFUSAL = "if (!vdt_traits || !vdt_traits->from_float) {"
+RECIPE_Q8_REFUSAL = 'throw ggml_sycl_fallback_error("MUL_MAT_ID Q1/NVFP4 host batch has no Q8 quantizer");'
+RECIPE_Q8_BYTES = "recipe_q8_bytes = n_cpu * ggml_row_size(src0_traits->vec_dot_type, K);"
+RECIPE_Q8_ALLOC = ("allocate_managed_host_pinned(*stream, ctx.device, recipe_q8_bytes, "
+                   "ggml_sycl::alloc_role::EXPERT_STAGING, ggml_sycl::runtime_category::HOST_COMPUTE, "
+                   '"moe_cpu_dispatch_activation_q8", &recipe_q8_owner)')
+RECIPE_TASKS_RESERVE = "recipe_tasks.reserve(n_cpu);"
+RECIPE_Q8_CAPTURE = "q8_owner = std::move(recipe_q8_owner), q8_bytes = recipe_q8_bytes"
+RECIPE_BATCH_CALL = ("ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), tasks.size(), q8_owner.resolve().ptr, "
+                     "q8_bytes, &reject, &failed, nullptr)")
+RECIPE_REFUSAL_ABORT = "GGML_ABORT("
+RECIPE_REFUSAL_REASON = "ggml_sycl::moe_batch_reject_reason_name(reject), failed);"
+SINGLE_TASK_EXECUTOR = re.compile(r"\bggml_sycl_cpu_moe_host_aos_execute\s*\(")
+
+
+def recipe_job(function: str) -> tuple[str, str]:
+    """The immutable_host_recipe job's std::async capture list and lambda body, from comment-free text."""
+    anchor = function.index(RECIPE_JOB_ANCHOR)
+    launch = function.rindex("std::async(", 0, anchor)
+    brace = function.index("{", anchor)
+    return function[launch:brace], function_definition(function[brace:], "{")
+
+
+def cpu_dispatch_recipe_batch_violations(source: str) -> list[str]:
+    """The CPU dispatch path's recipe job runs one batch over a Q8 buffer the dispatch thread allocated for it.
+
+    - setup: the dispatch thread looks up the vec_dot type's quantizer, refuses the op when there is none, and
+      allocates n_cpu Q8 rows host-pinned under their own cohort, after the recipe workspace and before any task is
+      built;
+    - the job captures that buffer's owner, so the buffer lives until the job returns, and calls the batch once, after
+      its prologue, with no let-go (nothing on this path lets a job go);
+    - a refusal still aborts, naming its reason and task: the job runs after its MUL_MAT_ID returned;
+    - no per-task loop is left: ggml-sycl.cpp calls ggml_sycl_cpu_moe_host_aos_execute nowhere.
+    """
+    code = without_comments(source)
+    if MUL_MAT_ID_SIGNATURE not in code:
+        return ["ggml_sycl_mul_mat_id definition"]
+    function = function_definition(code, MUL_MAT_ID_SIGNATURE)
+    if RECIPE_JOB_ANCHOR not in function:
+        return ["the immutable_host_recipe job (its recipe workspace capture) is missing"]
+    capture, body = recipe_job(function)
+    failures: list[str] = []
+    calls = SINGLE_TASK_EXECUTOR.findall(code)
+    if calls:
+        failures.append(f"ggml-sycl.cpp still calls the single-task executor ggml_sycl_cpu_moe_host_aos_execute "
+                        f"({len(calls)} call(s)); the recipe job must run its tasks as one batch")
+    body_tokens = tokens(body)
+    if "for" in body_tokens or "while" in body_tokens:
+        failures.append("the recipe job loops over its tasks; it must make one batch call")
+    if not contains_tokens(tokens(capture), RECIPE_Q8_CAPTURE):
+        failures.append("the recipe job does not capture the Q8 buffer's owner and size, so the buffer can be released "
+                        "while the job reads it")
+    batch_calls = call_arguments(body, "ggml_sycl_cpu_moe_host_aos_execute_batch")
+    if len(batch_calls) != 1:
+        failures.append(f"the recipe job calls ggml_sycl_cpu_moe_host_aos_execute_batch {len(batch_calls)} times, "
+                        "not once")
+    elif batch_calls[0][-1:] != ["nullptr"]:
+        failures.append(f"the recipe job passes a let_go ({batch_calls[0][-1:]}); this path lets no job go")
+    if not contains_tokens(body_tokens, RECIPE_BATCH_CALL):
+        failures.append(f"the recipe job's batch call is not: {RECIPE_BATCH_CALL}")
+    else:
+        if not token_sequence_index(body_tokens, "prologue();") < token_sequence_index(body_tokens, RECIPE_BATCH_CALL):
+            failures.append("the recipe job runs its batch before its prologue waits the inputs")
+        for witness in (RECIPE_REFUSAL_ABORT, RECIPE_REFUSAL_REASON):
+            if not contains_tokens(body_tokens, witness):
+                failures.append(f"the recipe job's refusal does not abort naming its reason and task: {witness}")
+    function_tokens = tokens(function)
+    order = []
+    for witness in (RECIPE_Q8_DECLARATION, RECIPE_WORKSPACE_TAG, RECIPE_Q8_TRAITS, RECIPE_Q8_TRAITS_REFUSAL,
+                    RECIPE_Q8_REFUSAL, RECIPE_Q8_BYTES, RECIPE_Q8_ALLOC, RECIPE_TASKS_RESERVE, RECIPE_JOB_ANCHOR):
+        try:
+            order.append(token_sequence_index(function_tokens, witness))
+        except ValueError:
+            failures.append(f"recipe Q8 setup: {witness}")
+    if len(order) == 9 and order != sorted(order):
+        failures.append("the recipe job's Q8 buffer is not set up on the dispatch thread after the recipe workspace "
+                        "and before any task is built")
+    return failures
+
+
+def test_cpu_dispatch_recipe_job_runs_one_batch() -> None:
+    source = SOURCE.read_text()
+    assert not cpu_dispatch_recipe_batch_violations(source)
+    code = without_comments(source)
+    per_task_loop = ("for (const cpu_moe_host_aos_task & task : tasks) { ggml_sycl::moe_batch_reject_reason r; "
+                     "if (!ggml_sycl_cpu_moe_host_aos_execute(task, &r)) { GGML_ABORT(\"refused\"); } }")
+    mutants = {
+        "per-task-loop": re.subn(r"if\s*\(\s*!\s*ggml_sycl_cpu_moe_host_aos_execute_batch\s*\(.*?\)\s*\)\s*\{",
+                                 per_task_loop + " if (false) {", code, count=1, flags=re.DOTALL),
+        "drop-q8-owner-capture": re.subn(r"q8_owner\s*=\s*std::move\(\s*recipe_q8_owner\s*\)\s*,\s*", "", code,
+                                         count=1),
+        "non-null-let-go": re.subn(r"(ggml_sycl_cpu_moe_host_aos_execute_batch\s*\(\s*tasks\.data\(\).*?&failed\s*,\s*)"
+                                   r"nullptr\s*\)", r"\1&let_go)", code, count=1, flags=re.DOTALL),
+    }
+    for name, (mutated, n) in mutants.items():
+        assert n == 1 and mutated != code, f"mutation changed nothing: {name}"
+        assert cpu_dispatch_recipe_batch_violations(mutated), f"mutation survived: {name}"
 
 
 if __name__ == "__main__":

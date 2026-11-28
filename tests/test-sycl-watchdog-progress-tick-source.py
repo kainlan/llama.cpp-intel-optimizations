@@ -22,14 +22,14 @@ THE CONTRACT.  With comments blanked:
       row executors, never inside rows_body, the hot loop.
   W3. (ggml_sycl_cpu_expert_mul_mat_adaptive) the reduced-precision loop, which does not
       go through W2's function, ticks after it when it ran.
-  W6. (ggml_sycl_cpu_moe_host_aos_execute, the Q1_0/NVFP4 host-recipe executor, which the
-      batched executor refuses and a std::async producer loops once per task) the success
-      path ticks once, after the output copy and before `return true`, never inside the
-      row loop.  It is the single-threaded CPU expert producer, so the slowest one.
-  W7. (ggml_sycl_cpu_moe_host_aos_execute_batch, the direct route's host leg, which runs all of a
-      leg's tasks as one batch on the CPU arena, llama.cpp-lj12) the success path ticks exactly
-      once, at the function's own brace depth after its item loops, never inside an item, and
-      then returns true.
+  W6. (ggml_sycl_cpu_moe_host_aos_execute, the single-task Q1_0/NVFP4 host-recipe executor,
+      which the batched executor refuses; no production code calls it since llama.cpp-o1hw, and
+      it stays as the reference the batch's tests compare against) the success path ticks once,
+      after the output copy and before `return true`, never inside the row loop.
+  W7. (ggml_sycl_cpu_moe_host_aos_execute_batch, which runs all of a direct-route host leg's tasks
+      (llama.cpp-lj12) and all of a CPU dispatch recipe job's tasks (llama.cpp-o1hw) as one batch
+      on the CPU arena) the success path ticks exactly once, at the function's own brace depth
+      after its item loops, never inside an item, and then returns true.
   W4. No polling and no knob.  watchdog_thread_fn waits on nothing and queries no event,
       the heartbeat stays one relaxed store, and neither W1's nor W2's function gains a
       getenv.
