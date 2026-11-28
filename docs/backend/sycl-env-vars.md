@@ -342,9 +342,9 @@ comes from.
 
 | Value | Default | Effect |
 |-------|---------|--------|
-| `barrier` | **yes** (also the fallback for any unrecognised value) | Manufacture the event with `ext_oneapi_submit_barrier()`. On an in-order queue this is silently promoted to `safe`. |
-| `safe` | | Manufacture the event with an empty `single_task` marker kernel. |
-| `reuse` | | Return the binbcast kernel's own submission event — no extra submission. Falls back to a real `safe` submission if no kernel event was captured. |
+| `reuse` | **yes** (was `barrier`; also the fallback for any unrecognised value) | Return the binbcast kernel's own submission event — no extra submission. Falls back to a real `safe` submission if no kernel event was captured. |
+| `barrier` | (opt-out) | Manufacture the event with `ext_oneapi_submit_barrier()`. On an in-order queue this is silently promoted to `safe`. |
+| `safe` | (opt-out) | Manufacture the event with an empty `single_task` marker kernel. |
 
 `reuse` exists to remove the empty marker submissions from the decode path (72 per
 token on GPT-OSS 20B). The kernel event carries the same guarantee both consumers

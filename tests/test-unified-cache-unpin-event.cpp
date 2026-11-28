@@ -142,11 +142,12 @@ static bool check_event_source_policy() {
     };
 
     const expectation cases[] = {
-        { nullptr,   "barrier", "submission", "submission" },
+        { nullptr,   "reuse",   "kernel",     "submission" },
+        { "",        "reuse",   "kernel",     "submission" },
         { "barrier", "barrier", "submission", "submission" },
         { "safe",    "safe",    "submission", "submission" },
         { "reuse",   "reuse",   "kernel",     "submission" },
-        { "bogus",   "barrier", "submission", "submission" },
+        { "bogus",   "reuse",   "kernel",     "submission" },
     };
 
     const char * saved     = std::getenv("GGML_SYCL_BINBCAST_EVENT_MODE");
