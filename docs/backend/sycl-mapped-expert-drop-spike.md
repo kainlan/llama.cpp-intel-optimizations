@@ -109,12 +109,15 @@ prints one line per device cache. Nothing else triggers it, so no expert is coun
   `[EXPERT-PARITY-SKIPPED]` with the cause, and still prints its line, with those experts under `unread`. A read-back
   that throws prints `[EXPERT-PARITY-FAILED]` and ends the process through the backend's fatal exit.
 - Lifetime: for an entry with its own owner the handle is a copy of its `direct_alloc_owner`, which keeps the
-  allocation alive. Every entry without its own `direct_alloc_owner` (an arena range, a pool slot, a bulk
-  allocation's member) gets a chunk lease, which keeps the chunk mapped but not the entry's range: if the entry is
-  retired after the locks drop and its range reused, the read-back reads the new bytes and counts `differ`, never a
-  use-after-free. Every such entry counts under `shared`. The read-back is ordered after the events captured under
-  the locks only, not after a write made later. A `differ` on an entry that owns its storage cannot be a reuse, so it
-  is counted again as `differ_owned`.
+  allocation alive. That owner can be wider than the entry: `register_host_expert_owned` takes the entry's pointer
+  and a caller's allocation owner separately, so the pointer can lie inside the owner. So, with the locks dropped, the
+  report resolves the owner and reads from the entry's own address within it. An entry whose bytes do not lie inside
+  the owner's resolved view is not read and counts under `not_located`. Every entry without its own
+  `direct_alloc_owner` (an arena range, a pool slot) gets a chunk lease made at its own address, which keeps the chunk
+  mapped but not the entry's range: if the entry is retired after the locks drop and its range reused, the read-back
+  reads the new bytes and counts `differ`, never a use-after-free. Every such entry counts under `shared`. The
+  read-back is ordered after the events captured under the locks only, not after a write made later. A `differ` on
+  an entry that owns its storage cannot be a reuse, so it is counted again as `differ_owned`.
 - `GGML_SYCL_EXPERT_MAPPED_PARITY=flip`: the same, and one byte of the first read-back is flipped before its compare,
   so `differ >= 1`. A `flip` run that prints `differ=0` means the probe is broken. If the flipped expert owns its
   storage, the flip run also prints `differ_owned=1`; score `differ_owned` on the `=1` runs only.
@@ -124,13 +127,14 @@ sets its log threshold to `LOG_LEVEL_ERROR` (`tools/cli/cli.cpp`), and its log c
 That is why the first device run printed no line at all.
 
 ```
-[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B differ_owned=O slot=L device_experts=T no_source=X retired=R not_ready=Y unread=U
+[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B differ_owned=O slot=L device_experts=T no_source=X retired=R not_ready=Y unread=U not_located=N
 ```
 
 The line partitions the slot's device experts (`MOE_EXPERT` entries on the device, not host-resident). Every device
-expert lands in exactly one of seven counts, tested in this order:
+expert lands in exactly one of eight counts, tested in this order:
 
-**`device_experts = retired + not_ready + no_source + not_mapped + not_aos + compared + unread`** holds on every line.
+**`device_experts = retired + not_ready + no_source + not_mapped + not_aos + not_located + compared + unread`** holds
+on every line.
 
 | field | meaning |
 |-------|---------|
@@ -139,11 +143,12 @@ expert lands in exactly one of seven counts, tested in this order:
 | `not_ready` | entries in state `FAILED` or `EVICTING`, or with no device pointer |
 | `no_source` | entries with no recorded source: the cache cannot name the bytes a re-admit would read |
 | `not_mapped` | entries whose source does not lie wholly inside one live `FILE_MAPPED` reservation (a load that maps no file sources them from pinned memory) |
-| `not_aos` | mapped entries whose layout is not AOS: the drop does not apply |
+| `not_aos` | mapped entries whose layout is not AOS: the report does not compare them, and cannot qualify them for the drop (see "What `not_aos` means for the drop") |
+| `not_located` | mapped AOS entries with their own owner whose bytes do not lie inside that owner's resolved view: not read, because the report cannot name where they are. Added after the recorded GPT-OSS and Inkling runs, whose builds printed no such field |
 | `compared` | mapped AOS entries read back and compared |
 | `unread` | mapped AOS entries not read back, because the report skipped (see `[EXPERT-PARITY-SKIPPED]`) |
 | `equal` / `differ` | of `compared`, how many match the mapping byte for byte over the tensor's bytes per expert |
-| `shared` | of `compared`, how many do not own their storage alone (the loan's own refusal: a bulk allocation, a pool slot, an owner that is not exactly the entry): the drop cannot give their room back on its own |
+| `shared` | of `compared`, how many do not own their storage alone (the loan's own refusal: a storage owner shared with other entries, a pool slot, an owner that is not exactly the entry): the drop cannot give their room back on its own |
 | `bytes` | the bytes compared |
 | `differ_owned` | of `differ`, how many are on experts that own their storage (not `shared`): these cannot be a range reused after the copy-out. An attribution read, not the pass test |
 
@@ -189,12 +194,24 @@ command (below).
 
 Parity, one `=1` run per model and card, plus the one `flip` run. On every one of them:
 
-- `grep -c 'EXPERT-MAPPED-PARITY' <log>` must print 1 (one card, one line). No line means the gate was off or the
-  process did not reach model teardown, nothing else;
-- the partition must hold; this prints `partition ok`, and anything else is a broken report:
-  `grep 'EXPERT-MAPPED-PARITY' <log> | awk '{for(i=2;i<=NF;i++){split($i,kv,"=");v[kv[1]]=kv[2]} t=v["retired"]+v["not_ready"]+v["no_source"]+v["not_mapped"]+v["not_aos"]+v["compared"]+v["unread"]; print (t==v["device_experts"] ? "partition ok" : "PARTITION BROKEN")}'`;
+- `grep -c 'EXPERT-MAPPED-PARITY' <log>` must print 1 (one card, one line). No line means one of these, and
+  nothing else:
+  - the gate was off;
+  - the process did not reach `llama_model`'s destructor;
+  - the model holds no SYCL model token (`sycl_model_token.model_id == 0`), so the destructor calls no SYCL hook;
+  - the lifecycle hooks are disabled (`llama_model_sycl_hooks_enabled`: `ggml_backend_device_backends_disabled()`,
+    or a required hook missing from the backend's proc table), or `ggml_backend_sycl_model_teardown_begin` itself
+    is missing;
+  - no device has a unified cache, so there is no cache to print a line for;
+  - a build with neither `GGML_USE_SYCL` nor `GGML_BACKEND_DL`, where the destructor compiles no SYCL teardown;
 - `grep -c 'EXPERT-PARITY-SKIPPED' <log>` must print 0: a skip leaves experts under `unread`, not compared;
-- `grep -c 'EXPERT-PARITY-FAILED' <log>` must print 0.
+- `grep -c 'EXPERT-PARITY-FAILED' <log>` must print 0;
+- the partition must hold. This prints `partition ok`, and anything else is a broken report (a line from a build that
+  prints no `not_located` field reads it as 0):
+
+```bash
+grep 'EXPERT-MAPPED-PARITY' <log> | awk '{for(i=2;i<=NF;i++){split($i,kv,"=");v[kv[1]]=kv[2]} t=v["retired"]+v["not_ready"]+v["no_source"]+v["not_mapped"]+v["not_aos"]+v["not_located"]+v["compared"]+v["unread"]; print (t==v["device_experts"] ? "partition ok" : "PARTITION BROKEN")}'
+```
 
 On every `=1` run, then:
 
@@ -202,7 +219,8 @@ On every `=1` run, then:
   it off `differ_owned=`);
 - `differ_owned` is read for attribution only: on a failed run it says whether the differ can be a reused range.
 
-What each arm should show, from the code and the master baseline, not from a run of this report:
+What each arm should show. The expectations come from the code and the master baseline. Where a lead run has since
+measured an arm, its bullet says so, and the figures are in the results table:
 
 - **GPT-OSS 20B on the B50**, `-lm mmap`: a mapping load. Its expert tensors bind `SYCL_Mapped`, so its device
   experts are sourced from a `FILE_MAPPED` reservation and `not_mapped` should be near 0. Its experts are MXFP4, so
@@ -211,7 +229,8 @@ What each arm should show, from the code and the master baseline, not from a run
 - **Qwen3.8 Flash on the B70**: the baseline command line (`docs/backend/data/lazy-reclaim/baseline-9f4b7c0e3/QS.err`)
   loads with `load_mode = mmap` under the default `-lm auto`, because a discrete card reports `mmap_support`. So
   `-lm mmap` changes nothing on that card. That load binds four `SYCL_Mapped` model buffers (`QS.err` 3655-3658) and
-  reports `mapped sources=17565.0 MB`: those are its device experts' sources. Its host experts are pinned copies
+  reports `mapped sources=17565.0 MB`: those are the sources of its device weights (`weights=17568.5 MB device` on
+  `QS.err` line 3568), dense ones included, and the device experts are among them. Its host experts are pinned copies
   (`pinned/host_cpu=52449.6 MB`, `mapped=0.0 MB`), and the line does not count host experts at all. Its experts are
   IQ4_NL, so its device experts are AOS and `compared >= 1` is expected. It is a single `=1` run.
 - **Inkling-2-Mini on the B70**, `-lm mmap`: a mapping load like the others. Its experts are NVFP4 and BF16, both
@@ -261,30 +280,36 @@ The driver version for each row: `dpkg -l libze-intel-gpu1 | tail -1`.
 
 | model | card | device_experts | compared | equal | differ (pass: 0) | differ_owned (attribution) | not_aos | not_mapped | no_source / retired / not_ready / unread | shared | driver | verdict |
 |-------|------|----------------|----------|-------|------------------|----------------------------|---------|------------|------------------------------------------|--------|--------|---------|
-| GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | 2304 | 0 | 0 | 0 | 0 | 2304 | 0 | 0 / 0 / 0 / 0 | 0 | 26.44 (installed package; the log does not print it) | no verdict: every device expert is `not_aos` (see "What `not_aos` means for the drop") |
+| GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | 2304 | 0 | 0 | 0 | 0 | 2304 | 0 | 0 / 0 / 0 / 0 | 0 | 26.44.40734.10 | no verdict: every device expert is `not_aos` (see "What `not_aos` means for the drop") |
 | Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
-| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | 6144 | 6144 | 6144 | 0 | 0 | 0 | 0 | 0 / 0 / 0 / 0 | 1024 | 26.44 (installed package; the log does not print it) | qualifies: `compared - shared - differ_owned` = 5120 (bytes compared 19619905536) |
+| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | 6144 | 6144 | 6144 | 0 | 0 | 0 | 0 | 0 / 0 / 0 / 0 | 1024 | 26.44.40734.10 | qualifies: `compared - shared - differ_owned` = 5120 (bytes compared 19619905536) |
 
 GPT-OSS 20B B50 row:
 - class: lead run, once, at `5034b7549`, `=1`, `-lm mmap`;
 - log: `<lead-scratchpad>/lazy-reclaim-exec/evidence-t12/lead-5034b7549/parity-gptoss-b50.log`, with the runner
   record `parity-gptoss-b50.run` beside it;
 - the run: `CMD_RC=0`, the answer line present, 0 kernel GPU lines, peak host backing 15.0 GiB;
-- the scoring: one line, `partition ok`, 0 `SKIPPED` and 0 `FAILED` lines, 0 ` differ=[1-9]` lines.
+- the scoring: one line, `partition ok`, 0 `SKIPPED` and 0 `FAILED` lines, 0 ` differ=[1-9]` lines;
+- driver: `26.44.40734.10-1~26.04~ppa2`, from the lead chain's arm record `chain-fix1-arm1.out`.
 
 Inkling-2-Mini B70 row:
 - class: lead run, once, at `a86de6f4c`, `=1`, `-lm mmap -c 8192`;
 - log: `<lead-scratchpad>/lazy-reclaim-exec/evidence-t12/lead-a86de6f4c/parity-inkling-b70.log`, with the runner
   record `parity-inkling-b70.run` beside it;
 - the run: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.7 GiB;
+- the streams: stdout and stderr were captured into the one linked log, not apart as the Inkling command above
+  writes them. So the answer was not scored with the gate's regex: stderr lines split the output, and the
+  continuation `6, 7, 8, 9, 10,` stands on a line of its own (line 7415), so the digits do run through 10;
 - the scoring: one line, `partition ok`, `equal + differ = compared`, 0 `SKIPPED` and 0 `FAILED` lines, 0
   ` differ=[1-9]` lines;
+- driver: `26.44.40734.10-1~26.04~ppa2`, from the lead chain's arm record `chain-fix1-inkling.out`;
 - its 6144 device experts are 24 layers x 128 experts x 2 tensors (`ffn_gate_up_exps`, `ffn_down_exps`).
 
 Why `shared=1024` of 6144: a compared expert counts as `shared` when the cache entry does not own its storage alone.
-That is, it is a member of a bulk allocation (`storage_owner`, set when S1-PRELOAD stages a whole expert tensor into
-one allocation), a pool slot (`pool_allocated`), or its `direct_alloc_owner` is not exactly the entry's own
-device-VRAM block. Each entry is still compared once, over its own bytes, however many members share the
+That is, it has a `storage_owner` (storage it shares with other entries), it is a pool slot (`pool_allocated`), or its
+`direct_alloc_owner` is not exactly the entry's own device-VRAM block. A `storage_owner` is set, for example, when
+S1-PRELOAD stages a whole expert tensor into one allocation, and also when `register_host_expert_owned` publishes an
+entry at `cache_location::DEVICE`. Each entry is still compared once, over its own bytes, however many members share the
 allocation. The line does not say which 1024 entries they are. A bulk-staged tensor contributes all 128 of its
 experts, and 1024 is eight such tensors, but reading has not established which eight.
 
@@ -295,6 +320,9 @@ Positive control (`flip`, on Inkling-2-Mini on the B70, the cheapest model whose
 - log: `<lead-scratchpad>/lazy-reclaim-exec/evidence-t12/lead-a86de6f4c/flip-inkling-b70.log`, with
   `flip-inkling-b70.run` beside it;
 - the run: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.9 GiB;
+- the streams: merged into the one linked log, as in the `=1` run, so the answer was not scored with the gate's
+  regex (the continuation is on line 7415);
+- driver: `26.44.40734.10-1~26.04~ppa2`, from `chain-fix1-flip.out`;
 - the line is the `=1` line with `equal=6143 differ=1` (`compared=6144`, `differ_owned=0`, so the flipped expert was
   a `shared` one). The control is met: the compare path sees a one-byte difference.
 
