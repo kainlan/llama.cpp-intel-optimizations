@@ -1252,6 +1252,10 @@ static bool test_host_aos_execute_batch_case(ggml_type type, const std::vector<i
         { mem_handle{}, moe_batch_reject_reason::WORKSPACE_LEASE_MISSING },
         { weight_handle(aligned, mem_handle::HOST_DEVICE, GGML_LAYOUT_AOS, identity++, true),
          moe_batch_reject_reason::WRONG_DEVICE },
+        // A lease owned by a real device is a different path: resolve(HOST_DEVICE) of a device-owned handle is null,
+        // so the check finds no workspace lease rather than one on the wrong device.
+        { weight_handle(aligned, 0, GGML_LAYOUT_AOS, identity++, true),
+         moe_batch_reject_reason::WORKSPACE_LEASE_MISSING },
     };
     for (const lease_case & c : lease_cases) {
         tasks[3].workspace_lease = c.lease;
@@ -1313,12 +1317,35 @@ static bool test_host_aos_execute_batch_case(ggml_type type, const std::vector<i
 
     // A task whose N, K or type differs from task 0's passes the shared check, and the batch refuses it by name as a
     // recipe mismatch before anything is written: N = 40, K = 128, and the other of NVFP4 and Q1_0.
-    const ggml_type       other_type = type == GGML_TYPE_NVFP4 ? GGML_TYPE_Q1_0 : GGML_TYPE_NVFP4;
-    std::vector<uint8_t>  other_weight(ggml_row_size(other_type, K) * N, 0);
+    const ggml_type other_type = type == GGML_TYPE_NVFP4 ? GGML_TYPE_Q1_0 : GGML_TYPE_NVFP4;
+    const auto *    other_base = ggml_get_type_traits(other_type);
+    CHECK(other_base && other_base->from_float_ref);
+    const size_t         other_row = ggml_row_size(other_type, K);
+    std::vector<uint8_t> other_weight(other_row * N, 0);
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t k = 0; k < K; ++k) {
+            values[static_cast<size_t>(k)] = float(int((k * 3 + n * 7) % 11) - 5) / 4.0f;
+        }
+        other_base->from_float_ref(values.data(), other_weight.data() + static_cast<size_t>(n) * other_row, K);
+    }
     std::vector<float>    narrow_output(N, 99.0f), typed_output(N, 99.0f);
     cpu_moe_host_aos_task narrow, typed;
     CHECK(variant(type, 128, N, weights[1].data(), narrow_output.data(), &narrow));
     CHECK(variant(other_type, K, N, other_weight.data(), typed_output.data(), &typed));
+
+    // Controls: each variant alone is a batch of one that matches the single-task executor bit-exactly, with rows
+    // that are not all zero. K = 128 reads the first half of each weight row as written, whole blocks of both types.
+    for (cpu_moe_host_aos_task * solo : { &narrow, &typed }) {
+        std::vector<float> solo_expected(N, 0.0f), solo_output(N, 99.0f);
+        float * const      kept = solo->output;
+        solo->output            = solo_expected.data();
+        CHECK(ggml_sycl_cpu_moe_host_aos_execute(*solo, &reject));
+        solo->output = solo_output.data();
+        CHECK(ggml_sycl_cpu_moe_host_aos_execute_batch(solo, 1, q8.data(), q8.size(), &reject, &failed));
+        CHECK(std::memcmp(solo_output.data(), solo_expected.data(), N * sizeof(float)) == 0);
+        CHECK(std::any_of(solo_expected.begin(), solo_expected.end(), [](float v) { return v != 0.0f; }));
+        solo->output = kept;
+    }
     std::fill(small_output.begin(), small_output.end(), 99.0f);
     for (const cpu_moe_host_aos_task * odd : { &small, &narrow, &typed }) {
         CHECK(ggml_sycl_cpu_moe_host_aos_check(*odd, &reject));
