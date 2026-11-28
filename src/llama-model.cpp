@@ -2557,9 +2557,10 @@ llama_model::~llama_model() {
     // which is exactly the sweep that could not tell a dead model's weights from
     // a live one's idle ones.
     //
-    // pimpl owns the ggml contexts and buffers, so it must be destroyed FIRST:
-    // the hook reports any surviving weight lease as a leak, and this model's own
-    // tensors hold leases until their extras go.
+    // pimpl owns the ggml contexts and buffers, so it must be destroyed before
+    // the unload hook (hooks.unload) runs: that hook reports any surviving weight
+    // lease as a leak, and this model's own tensors hold leases until their
+    // extras go.
     if (sycl_model_token.model_id != 0) {
         const ggml_sycl_model_token token = { sycl_model_token.model_id, sycl_model_token.load_txn_id,
                                               sycl_model_token.slot, sycl_model_token.slot_generation };

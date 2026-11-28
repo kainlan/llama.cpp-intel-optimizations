@@ -18696,9 +18696,9 @@ const char * unified_cache_expert_mapped_parity_mode() {
 // reclaim or free path, and it refuses to read back while a graph computes.
 //
 // It prints exactly one [EXPERT-MAPPED-PARITY] line, even when it compares nothing, and partitions the model's device
-// experts: device_experts = compared + not_aos + not_mapped + no_source + retired + not_ready + unread. The line goes
-// to stderr directly, not through the log callback: llama-cli's default threshold drops every WARN, and a scored line
-// must be printed exactly once in every tool.
+// experts: device_experts = compared + not_aos + not_mapped + no_source + retired + not_ready + unread + not_located.
+// The line goes to stderr directly, not through the log callback: llama-cli's default threshold drops every WARN, and
+// a scored line must be printed exactly once in every tool.
 void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     const char * parity_env = unified_cache_expert_mapped_parity_mode();
     if (!parity_env) {
@@ -18710,15 +18710,20 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     // One expert to read back: its source bytes, how many of them its tensor has (the entry may be padded past them,
     // and the padding is zeros, not file bytes), the events its last writes recorded, and a handle for the copy's
     // source. For an entry with its own owner (direct_alloc_owner) the handle is a copy of that owner, which keeps the
-    // allocation itself alive. Every other entry (an arena range, a pool slot, a bulk allocation's member) gets a
-    // chunk lease, which keeps the chunk mapped but not the entry's range: once the locks drop the entry can be
-    // retired, and a range freed and reused meanwhile reads back as `differ`, never as a use-after-free. Such an entry
-    // always counts under `shared`, the loan's test for storage the expert does not own alone. A differ on an entry
-    // that owns its storage cannot be a reuse, so it is counted again as `differ_owned`.
+    // allocation itself alive. That owner can be wider than the entry (a caller's allocation registered with the
+    // entry's pointer inside it), so the read starts at the entry's own address within the owner's resolved view; an
+    // entry whose bytes do not lie inside that view is not read and counts under `not_located`. An entry without its
+    // own owner (an arena range, a pool slot) gets a chunk lease made at its own address, which keeps the chunk mapped
+    // but not the entry's range: once the locks drop the entry can be retired, and a range freed and reused meanwhile
+    // reads back as `differ`, never as a use-after-free. Such an entry always counts under `shared`, the loan's test
+    // for storage the expert does not own alone. A differ on an entry that owns its storage cannot be a reuse, so it is
+    // counted again as `differ_owned`.
     struct parity_source {
         const void *             src   = nullptr;
         size_t                   bytes = 0;
         mem_handle               device;
+        uintptr_t                entry_addr = 0;      // where the entry's bytes start, located in `device` later
+        bool                     owner_view = false;  // `device` is the entry's owner, not a view made at entry_addr
         std::shared_ptr<void>    storage;
         std::vector<sycl::event> deps;
         bool                     shared = false;
@@ -18775,10 +18780,11 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
             parity_source  s{};
             s.src     = e.src_ptr;
             s.bytes   = bytes;
-            s.device  = e.direct_alloc_owner.valid() ?
-                            e.direct_alloc_owner :
-                            make_copy_handle_for_raw_ptr(e.device_ptr, e.layout, device_id_, e.size);
-            s.storage = e.storage_owner;
+            s.owner_view = e.direct_alloc_owner.valid();
+            s.device     = s.owner_view ? e.direct_alloc_owner :
+                                          make_copy_handle_for_raw_ptr(e.device_ptr, e.layout, device_id_, e.size);
+            s.entry_addr = reinterpret_cast<uintptr_t>(e.device_ptr);
+            s.storage    = e.storage_owner;
             s.shared  = e.storage_owner || e.pool_allocated || !e.direct_alloc_owner.owner_metadata(&md) ||
                        md.ptr != e.device_ptr || md.size != e.size || md.cache_backing ||
                        md.tier != alloc_tier::DEVICE_VRAM;
@@ -18799,6 +18805,7 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     uint64_t   differ_owned = 0;
     uint64_t   shared       = 0;
     uint64_t   bytes        = 0;
+    uint64_t   not_located  = 0;
     mem_handle stage;
     if (!sources.empty() && unified_cache_is_graph_compute_active()) {
         std::fprintf(stderr,
@@ -18814,8 +18821,21 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
         sycl::queue & q    = get_dma_queue();
         uint8_t *     host = static_cast<uint8_t *>(stage.resolve().ptr);
         for (const parity_source & s : sources) {
+            // The owner is resolved only now, with no cache lock held; the copy of it keeps the allocation alive.
+            size_t src_offset = 0;
+            if (s.owner_view) {
+                const resolved_ptr view  = s.device.resolve();
+                const uintptr_t    start = reinterpret_cast<uintptr_t>(view.ptr);
+                const size_t       bound = view.extent != 0 ? view.extent : s.device.size();
+                if (!view.ptr || s.entry_addr < start || s.entry_addr - start > bound ||
+                    s.bytes > bound - (s.entry_addr - start)) {
+                    ++not_located;
+                    continue;
+                }
+                src_offset = s.entry_addr - start;
+            }
             try {
-                mem_copy_async(stage, 0, s.device, 0, s.bytes, q, s.deps).wait_and_throw();
+                mem_copy_async(stage, 0, s.device, src_offset, s.bytes, q, s.deps).wait_and_throw();
             } catch (const sycl::exception & ex) {
                 std::fprintf(stderr, "[EXPERT-PARITY-FAILED] device=%d: the read-back of %zu bytes failed: %s\n",
                              device_id_, s.bytes, ex.what());
@@ -18835,16 +18855,16 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
             bytes += s.bytes;
         }
     }
-    const uint64_t unread = static_cast<uint64_t>(sources.size()) - compared;
+    const uint64_t unread = static_cast<uint64_t>(sources.size()) - compared - not_located;
     std::fprintf(stderr,
                  "[EXPERT-MAPPED-PARITY] device=%d compared=%llu equal=%llu differ=%llu not_aos=%llu not_mapped=%llu "
                  "shared=%llu bytes=%llu differ_owned=%llu slot=%u device_experts=%llu no_source=%llu retired=%llu "
-                 "not_ready=%llu unread=%llu\n",
+                 "not_ready=%llu unread=%llu not_located=%llu\n",
                  device_id_, (unsigned long long) compared, (unsigned long long) equal, (unsigned long long) differ,
                  (unsigned long long) not_aos, (unsigned long long) not_mapped, (unsigned long long) shared,
                  (unsigned long long) bytes, (unsigned long long) differ_owned, slot,
                  (unsigned long long) device_experts, (unsigned long long) no_source, (unsigned long long) retired,
-                 (unsigned long long) not_ready, (unsigned long long) unread);
+                 (unsigned long long) not_ready, (unsigned long long) unread, (unsigned long long) not_located);
     std::fflush(stderr);
 }
 
