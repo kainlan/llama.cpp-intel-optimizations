@@ -98183,6 +98183,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 ggml_sycl::mem_handle recipe_workspace_owner;
                 void * recipe_workspace = nullptr;
                 size_t recipe_workspace_bytes = 0;
+
+                // The recipe batch's Q8 buffer, allocated below; the job's capture holds it once it is queued.
+                ggml_sycl::mem_handle recipe_q8_owner;
+                size_t                recipe_q8_bytes = 0;
                 if (immutable_host_recipe) {
                     recipe_workspace_bytes = entries.front().admitted_recipe_ticket.recipe().workspace.total_bytes;
                     auto * cache = ggml_sycl::get_unified_cache_for_device(ctx.device);
@@ -98196,6 +98200,26 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         throw ggml_sycl_fallback_error("MUL_MAT_ID Q1/NVFP4 planned workspace unavailable");
                     }
                     recipe_workspace = recipe_workspace_owner.resolve().ptr;
+                    // The job runs its tasks as one batch (ggml_sycl_cpu_moe_host_aos_execute_batch), which quantizes
+                    // each task's activation row once into its own row of this buffer: n_cpu rows of
+                    // ggml_row_size(vec_dot_type, K) bytes. Unplanned and not zeroed, like the direct route's
+                    // activation_q8 (ggml_sycl_moe_direct_host_prepare). The job's lambda captures its owner, which
+                    // lives in the std::async shared state and is released when the last copy of the job's future is
+                    // destroyed, as the recipe workspace's owner is.
+                    const auto * src0_traits = ggml_sycl_get_type_traits_cpu(src0->type);
+                    const auto * vdt_traits  = src0_traits && src0_traits->vec_dot ?
+                                                   ggml_sycl_get_type_traits_cpu(src0_traits->vec_dot_type) :
+                                                   nullptr;
+                    if (!vdt_traits || !vdt_traits->from_float) {
+                        throw ggml_sycl_fallback_error("MUL_MAT_ID Q1/NVFP4 host batch has no Q8 quantizer");
+                    }
+                    recipe_q8_bytes = n_cpu * ggml_row_size(src0_traits->vec_dot_type, K);
+                    if (!allocate_managed_host_pinned(*stream, ctx.device, recipe_q8_bytes,
+                                                      ggml_sycl::alloc_role::EXPERT_STAGING,
+                                                      ggml_sycl::runtime_category::HOST_COMPUTE,
+                                                      "moe_cpu_dispatch_activation_q8", &recipe_q8_owner)) {
+                        throw ggml_sycl_fallback_error("MUL_MAT_ID Q1/NVFP4 host batch Q8 buffer unavailable");
+                    }
                     recipe_tasks.reserve(n_cpu);
                 } else {
                     batch_tasks.reserve(n_cpu);
@@ -98318,21 +98342,27 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 std::function<void()> job_prologue = moe_cpu_job_prologue(*stream, std::move(job_inputs), src0);
                 auto & cpu_pool = g_cpu_expert_pools[ctx.device];
                 if (immutable_host_recipe) {
+                    // The job runs its tasks as one batch on the CPU arena (plan Task 28, llama.cpp-o1hw), entered
+                    // from this std::async thread as the direct route's host leg enters it. The batch checks every
+                    // task before it writes anything, and this path has no let-go.
                     result.future = std::async(std::launch::async, [tasks           = std::move(recipe_tasks),
                                                                     workspace_owner = std::move(recipe_workspace_owner),
+                                                                    q8_owner        = std::move(recipe_q8_owner),
+                                                                    q8_bytes        = recipe_q8_bytes,
                                                                     prologue = std::move(job_prologue)]() mutable {
                         GGML_UNUSED(workspace_owner);
                         prologue();
-                        for (const cpu_moe_host_aos_task & task : tasks) {
-                            ggml_sycl::moe_batch_reject_reason reject;
-                            if (!ggml_sycl_cpu_moe_host_aos_execute(task, &reject)) {
-                                // The job runs after its MUL_MAT_ID returned, so no caller is left to
-                                // refuse to, and its rows are needed (llama.cpp-93tw, llama.cpp-z4kd).
-                                GGML_ABORT(
-                                    "[CPU-TG] host AOS expert recipe refused: %s; its host-expert rows would be "
-                                    "dropped (llama.cpp-93tw)",
-                                    ggml_sycl::moe_batch_reject_reason_name(reject));
-                            }
+                        ggml_sycl::moe_batch_reject_reason reject = ggml_sycl::moe_batch_reject_reason::NONE;
+                        size_t                             failed = 0;
+                        if (!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), tasks.size(),
+                                                                      q8_owner.resolve().ptr, q8_bytes, &reject,
+                                                                      &failed, nullptr)) {
+                            // The job runs after its MUL_MAT_ID returned, so no caller is left to refuse to, and
+                            // its rows are needed (llama.cpp-93tw, llama.cpp-z4kd).
+                            GGML_ABORT(
+                                "[CPU-TG] host AOS expert recipe refused: %s (task %zu); its host-expert rows would "
+                                "be dropped (llama.cpp-93tw)",
+                                ggml_sycl::moe_batch_reject_reason_name(reject), failed);
                         }
                     });
                 } else if (cpu_pool.is_active()) {

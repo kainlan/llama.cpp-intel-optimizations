@@ -1,0 +1,4 @@
+preflight 2026-11-28T14:09:41-05:00
+GGML_SYCL:BOOL=ON
+ldd_count=2
+driver=libze_intel_gpu.so.1.18.40734
