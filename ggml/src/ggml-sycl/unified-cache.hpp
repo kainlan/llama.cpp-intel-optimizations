@@ -3200,8 +3200,11 @@ size_t unified_cache_get_planned_mmq_src1_scratch_bytes(int device_id);
 // n_ubatch. Folded into unified_cache_get_planned_runtime_zone_requirement(). False on overflow or a refused owner.
 // Owner-keyed and validated like the Q8_1 plan (llama.cpp-45qo). `inputs.pairs` are the weights the oneDNN PP scratch
 // is planned to supply, one per activation row width (path_scoped_maxima::dequant_f16_pairs): kept with the owner, and
-// each counted by the re-plan, the fit and the plan-at-n_ubatch query at an n_ubatch where the device's zone refuses
-// that pair (zone_dequant_f16_planned_at), not at the load's n_ubatch.
+// each counted at the n_ubatch a reader asks about, not the load's, wherever the device's oneDNN PP admission refuses
+// that pair there (zone_dequant_f16_planned_at). The admission is the one the dense plan table holds, not a read of the
+// zone: the fit and the plan-at-n_ubatch query read the one the last settle took, and the re-plan reads it with the
+// ones open zone sizings will store, by the owner rule of zone_dequant_f16_planned_for_owner. That equals the zone's
+// own admission only while no sizing is open.
 bool     unified_cache_set_planned_dequant_f16_scratch(int                             device_id,
                                                        lifecycle::SlotToken            owner,
                                                        const zone_dequant_f16_inputs & inputs,

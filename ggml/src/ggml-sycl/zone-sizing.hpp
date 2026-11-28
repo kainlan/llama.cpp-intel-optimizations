@@ -794,11 +794,15 @@ zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & pl
 // larger bound as admitting no less, which holds only while the admission's planned halves fit its bound: halves that
 // do not fit leave the request alone to decide (zone_onednn_pp_scratch_planned), so halves of (60, 60) MiB supply an op
 // of (100, 10) MiB under a 110 MiB bound and refuse it under 130 MiB, where they fit and merge with it to 160. The
-// halves of a plan sum to its bare figure, and the admissions this is read for have a bound of at least that figure:
-// the zone the sizing asks the reserve for is floored at `live`'s pair (the ensure's clamp never goes below it, which
-// the ensure checks with GGML_SYCL_WITNESS), and a zone is kept short only while it holds the kept pair
-// (zone_arena_shortfall_is_reservation_only). A stored plan whose pair exceeds its zone (one a failed load put back over
-// a zone its rebuild made smaller, unified_cache::onednn_zone_plan_put_back) cannot be kept short. Pure.
+// halves and the bare figure are separate stored figures: the pair's setter stores their sum as the bare figure and the
+// reserve only raises it, so the halves sum to at most the bare figure, except when a failed load's restore puts the
+// halves back on their own and loses the bare figure's compare-exchange to a raise, which can leave halves above it
+// (the state zone_onednn_pp_scratch_planned names). The admissions this is read for have a bound of at least the bare
+// figure: the zone the sizing asks the reserve for is floored at `live`'s bare figure (the ensure's clamp never goes
+// below it, which the ensure checks with GGML_SYCL_WITNESS on the bare figure, not on the halves' sum), and a zone is
+// kept short only while it holds the kept pair (zone_arena_shortfall_is_reservation_only). A stored plan whose pair
+// exceeds its zone (one a failed load put back over a zone its rebuild made smaller,
+// unified_cache::onednn_zone_plan_put_back) cannot be kept short. Pure.
 zone_onednn_pp_admission zone_onednn_pp_admission_next(bool                     arena_active,
                                                        bool                     give_back,
                                                        const zone_onednn_plan & stored,
