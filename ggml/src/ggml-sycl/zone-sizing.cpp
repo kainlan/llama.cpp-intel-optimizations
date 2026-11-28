@@ -359,6 +359,12 @@ void zone_onednn_pp_admission_moves_close(zone_onednn_pp_admission_moves & moves
     }
 }
 
+bool zone_onednn_pp_admission_settle(zone_onednn_pp_admission_stamped &       held,
+                                     const zone_onednn_pp_admission_stamped & read) {
+    held = read;
+    return true;
+}
+
 void zone_dequant_f16_planned_for_owner(const zone_dequant_f16_inputs &        inputs,
                                         const zone_onednn_pp_admission &       held,
                                         const zone_onednn_pp_admission_moves & moves,

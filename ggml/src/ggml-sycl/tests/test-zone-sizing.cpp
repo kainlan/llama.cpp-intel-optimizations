@@ -2008,6 +2008,36 @@ int main() {
                   "a closed slot opens again");
         }
 
+        // Two sizings settle in the other order from the one they read in. The reserve's sizing reads the admission A's
+        // zone has before B's load stores its kept plan; B's load stores it, reads it and settles first. The reserve's
+        // settle comes last with the older read and must not put it back: A's zone now refuses ffn_down, and A's live
+        // context, planned for the table's admission alone once both moves closed, must still hold its copies.
+        {
+            using stamped = ggml_sycl::zone_onednn_pp_admission_stamped;
+            stamped                                   table{ held, 1 };
+            ggml_sycl::zone_onednn_pp_admission_moves moves;
+            const size_t  load_move    = ggml_sycl::zone_onednn_pp_admission_moves_open(moves, next);
+            const size_t  reserve_move = ggml_sycl::zone_onednn_pp_admission_moves_open(moves, held);
+            const stamped reserve_read{ held, 1 };  // read before B's store moved the generation on
+            const stamped load_read{ next, 2 };     // B's store, then B's read
+            CHECK(ggml_sycl::zone_onednn_pp_admission_settle(table, load_read), "B's settle takes its newer read");
+            ggml_sycl::zone_onednn_pp_admission_moves_close(moves, load_move);
+            const bool reserve_took = ggml_sycl::zone_onednn_pp_admission_settle(table, reserve_read);
+            ggml_sycl::zone_onednn_pp_admission_moves_close(moves, reserve_move);
+            size_t src0 = 0, src1 = 0;
+            CHECK(buffers(a_in, table.admission, moves, true, 1024, &src0, &src1) && src0 == 112 * mib &&
+                      src1 == 28 * mib,
+                  "after both settled A's live context holds ffn_down's (112, 28) MiB: the zone refuses it");
+            CHECK(!reserve_took && same(table.admission, next) && table.generation == 2,
+                  "the later settle of an older read leaves the newer admission and its generation in place");
+            // Two reads of one generation saw one plan, and the later one read the zone no earlier: it is taken. A new
+            // cache's generation continues the process-wide count, so its first settle is above a dead cache's.
+            CHECK(ggml_sycl::zone_onednn_pp_admission_settle(table, stamped{ next, 2 }) &&
+                      ggml_sycl::zone_onednn_pp_admission_settle(table, stamped{ held, 9 }) &&
+                      same(table.admission, held),
+                  "a read of the same or a later generation replaces the admission");
+        }
+
         // More sizings open than there are slots: the one past them is counted, and while it is open every owner is
         // planned for an admission that refuses every pair as well, so A holds ffn_down's copies under a zone whose
         // every open admission supplies it. Its close takes that back.

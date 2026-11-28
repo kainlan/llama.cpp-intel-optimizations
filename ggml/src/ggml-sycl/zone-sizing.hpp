@@ -582,6 +582,19 @@ size_t zone_onednn_pp_admission_moves_open(zone_onednn_pp_admission_moves & move
 // Closes the move `token` opened, and no other. A token no move holds is ignored. Pure.
 void zone_onednn_pp_admission_moves_close(zone_onednn_pp_admission_moves & moves, size_t token);
 
+// An admission as a settle read it from the cache whose ONEDNN zone it describes, with the generation of the zone state
+// it was read from. The cache moves the generation on at every write of the zone's plan and after the zone sizing tears
+// down or reserves the arena, so a read with a larger generation saw a later state of the zone.
+struct zone_onednn_pp_admission_stamped {
+    zone_onednn_pp_admission admission;
+    uint64_t                 generation = 0;
+};
+
+// A settle's write of the admission it read (`read`) over the one a device's dense plans are derived from (`held`).
+// Returns whether `held` took it. Pure.
+bool zone_onednn_pp_admission_settle(zone_onednn_pp_admission_stamped &       held,
+                                     const zone_onednn_pp_admission_stamped & read);
+
 // One owner's f16 dequant figures at `n_ubatch` (zone_dequant_f16_planned_at), from the device's admission `held` and,
 // while zone sizings are moving it, the admissions they will store (`moves`). A move stores a new zone plan under every
 // model live on the device: a later load's keep can replace the planned pair with its own, and an op the old pair
