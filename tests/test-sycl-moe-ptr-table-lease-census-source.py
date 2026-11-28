@@ -18,25 +18,31 @@ between tokens:
     `moe_retained_pointer_table`), and each one's code-site count, so a new reader that takes a table from an upload,
     the query or one of their wrappers turns this red;
   - the table takers: the set of functions declared in a production header under ggml/src/ggml-sycl/ with a
-    `const void * const *` parameter, and each one's call count in ggml-sycl.cpp, those with no caller included, so a
-    new kernel fed a table that an existing reader already holds turns this red;
+    pointer-table parameter (`const T * const *` or `const T * const name[]`, T a plain or qualified type name), and
+    each one's call count in ggml-sycl.cpp, template arguments allowed, those with no caller included, so a new kernel
+    fed a table that an existing reader already holds turns this red;
   - the readers: the counts of `moe_ptrs_ptr(` sites and of dispatch-bundle snapshots, each snapshot followed by a
     retain before the next snapshot;
   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
     holds until the terminal host task releases it;
-  - R13, the prompt oneDNN WOQ repack: its experts' route leases sit in the batched executor's `active_experts`, which
-    a drain retains to a barrier on a decline or a GEMM failure and which the success path retains to the done marker,
-    after the prompt-down release; the count of the executor's `return` and `throw` statements after its first repack
-    is the set of exits the census traced;
+  - R13, the prompt oneDNN WOQ repack: its experts' route leases move into the batched executor's `active_experts`; a
+    drain that retains what `active_experts` holds to a barrier sits before each decline and GEMM-stage failure, and a
+    retain of what it holds to the done marker sits on the success path, after the prompt-down release. The pins say
+    that each retain is there, not that the leases are still held when it runs. The count of the executor's `return`
+    and `throw` statements after its first repack is the set of exits the census traced;
+  - R5b's retention guard, whose destructor drains the stream: the code sites of its type outside its own definition,
+    per enclosing definition, are R5b's one object and nothing else, so none sits in R13's executor or R8-R10's readers;
   - R8, R9 and R10, and R13's exception exit, an open defect: the three default decode readers retain nothing after
     their kernels, and R13's executor retains nothing when a call after its first repack throws outside the GEMM
     stage's try. These pins state today's text on purpose. The fix changes them, and the census rows, in the same
     commit.
 
 A new writer of the bag, a new caller of a table source or a table taker, a new table taker, a dropped retain, a new
-exit in R13's executor, or a cover added to R8-R10 or to R13's exception exit turns this red: grade the change in the
-census, then update the pin it tripped.
+exit in R13's executor, or a cover for R8-R10 or for R13's exception exit in a form these pins read turns this red:
+grade the change in the census, then update the pin it tripped. The forms read are a `retain_handles_until_event` call
+or a snapshot in R8-R10's pinned regions; a catch, or a call of `drain_submitted_phases`, `retain_expert_leases_until`
+or `retain_handles_until_event`, in R13's executor; and an object of R5b's guard type in any function.
 
 --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
 edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
@@ -51,15 +57,23 @@ LIMITS (named, not pinned):
     the per-file site count; a writer in a file not read here is not seen at all. A new write through P10's own bag
     reference (P10 has no cover of its own already) is not seen.
   - Table sources are discovered in ggml-sycl.cpp only, by their return type, and table takers in the production
-    headers only, by a parameter of that type. A reader that gets a table from a function of another file or of
-    another return type (a record, a ring), or of the same type spelled otherwise (`auto`, an alias, `const void **`),
-    returned through an out-parameter or carried in a struct member (the bench argument structs in
-    `ggml-sycl-bench.hpp`), is not seen. `ggml_sycl_moe_decode_direct_decide`'s out-parameter is today's instance of
-    the out-parameter form. Once such a wrapper has a row, a later caller of the wrapper is not seen.
+    headers only, by a parameter `const T * const *` or `const T * const name[]`, T a plain or qualified type name. A
+    reader that gets a table from a function of another file or of another return type (a record, a ring), or of the
+    same type spelled otherwise (`auto`, an alias, `const void **`), returned through an out-parameter or carried in a
+    struct member (the bench argument structs in `ggml-sycl-bench.hpp`), is not seen, nor is a taker whose parameter
+    is spelled otherwise (an alias, `const T **`, a template parameter, a template-id pointee).
+    `ggml_sycl_moe_decode_direct_decide`'s out-parameter is today's instance of the out-parameter form. Once such a
+    wrapper has a row, a later caller of the wrapper is not seen.
   - A table taker's calls are counted in ggml-sycl.cpp only; a call in another file, or through a function pointer,
     is not seen.
   - R13's exit count counts the executor's own `return` and `throw` statements, not calls that can throw: an exception
     from a call is the open exit the census records, and a new throwing call is not seen.
+  - R13's pins say that each retain is there, not that the leases are still held when it runs: a clear or reset of a
+    lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
+  - A cover that runs as the destructor of an object of a type other than R5b's guard is not seen when that type is
+    defined outside the reader, nor when a type defined inside it waits or retains without a catch or a call of the
+    three helpers R13's pin counts (`~guard() { stream->wait(); }`). In R8-R10, a cover other than a retain or a
+    snapshot (a wait, a guard of another type) is not seen.
   - An assignment to the update function's stream through an alias (`std::swap`, a pointer to it) is not seen.
   - The R5d pin reads braces, not the preprocessor: an `#if` around the inner `if` is not seen.
 """
@@ -123,7 +137,8 @@ def flex(text: str) -> str:
 
 
 def calls(name: str) -> str:
-    return word(name) + r"\s*\("
+    """A call or declarator of `name`, with or without template arguments (`name<4, 4>(`)."""
+    return word(name) + r"\s*(?:<[^;{}()]*?>\s*)?\("
 
 
 def count(pattern: str, text: str) -> int:
@@ -308,9 +323,10 @@ def check_table_sources(src):
         "row in %s and a cover, then change the count. %s" % (new, gone, wrong, DOC, NEW_SITE)
 
 
-# Every function declared in a production header with a `const void * const *` parameter (the table takers), and its
-# calls in ggml-sycl.cpp. The set is discovered, so a new taker fails until it is classified here. An overload shares
-# its name's count.
+# Every function declared in a production header with a pointer-table parameter (the table takers): `const T * const *`
+# or the array spelling `const T * const name[]`, T a plain or qualified type name. Each one's calls in ggml-sycl.cpp,
+# template arguments allowed. The set is discovered, so a new taker fails until it is classified here. An overload
+# shares its name's count.
 TABLE_TAKERS = {
     # R11 (the hybrid decode record's table), R8, R7 twice (the prompt grouped-down dispatch and the hybrid arm's layout
     # dispatch), R5d (dead) and R2.
@@ -335,6 +351,13 @@ TABLE_TAKERS = {
     "repack_mxfp4_soa_to_woq_coalesced_batched": 1,
     # The secondary card's ring table (`ring.dev_ptrs`, on the opt-in multi-GPU route): outside the census.
     "mmvq_submit_mxfp4_soa_batched": 1,
+    # R3's fused XMX kernels, fed the extra's table that R3 reads, cast to their typed pointee.
+    "launch_fused_xmx_moe_q8_0_soa": 1,
+    "try_fused_xmx_moe_mxfp4_tiled": 1,
+    "try_fused_xmx_moe_mxfp4_soa": 1,
+    # A table of graph-node descriptors for the retained-activation flush, read on the host: no expert storage,
+    # outside the census.
+    "ggml_sycl_cpu_retained_flush_selective": 1,
     # No caller in ggml-sycl.cpp. A first caller is a new reader.
     "ggml_sycl_moe_down_sum_xmx_direct_final_mxfp4": 0,
     "mmvq_moe_batched_dispatch_down_sum_from_cached_q8_mxfp4": 0,
@@ -344,17 +367,24 @@ TABLE_TAKERS = {
     "mmvq_submit_quant_aos_id": 0,
     "repack_mxfp4_soa_to_woq_batched": 0,
     "repack_mxfp4_xmx_tiled_to_woq_batched": 0,
+    # The fused XMX GEMMs behind R3's try_ launchers, called only from their header.
+    "fused_xmx_moe_gemm_mxfp4_soa": 0,
+    "fused_xmx_moe_gemm_mxfp4_tiled": 0,
+    # A table of strings (environment names and values): no expert storage, outside the census.
+    "ubatch_placement_config": 0,
 }
-# The type as a parameter: up to two words (a qualifier, a name) and then `,`, `)`, `=` or `[`. A return type, a member
-# or a cast is followed by something else.
-TABLE_PARAM = re.compile(r"const\s+void\s*\*\s*const\s*\*(?=\s*(?:\w+\s*){0,2}[,)=\[])")
+# A pointer-table type: `const T * const`, T one name or a qualified one, then `*` and, as a parameter, up to two words
+# (a qualifier, a name) and `,`, `)`, `=` or `[`; or a name and `[` (the array spelling). A return type, a member or a
+# cast is followed by something else.
+_TABLE_TYPE = r"const\s+(?:(?:struct|unsigned|signed)\s+)?\w+(?:\s*::\s*\w+)*\s*\*\s*const"
+TABLE_PARAM = re.compile(_TABLE_TYPE + r"(?:\s*\*(?=\s*(?:\w+\s*){0,2}[,)=\[])|\s+\w+\s*\[)")
 _TAKERS = {}
 
 
 def takers_in(text: str) -> frozenset:
-    """The names of the functions whose parameter lists hold a `const void * const *` parameter in `text`: from each
-    parameter, the walk back to the unbalanced `(` and the name before it. A `;`, or a `{` it did not close, met first
-    means the type is not a parameter."""
+    """The names of the functions whose parameter lists hold a pointer-table parameter in `text`: from each parameter,
+    the walk back to the unbalanced `(` and the name before it. A `;`, or a `{` it did not close, met first means the
+    type is not a parameter."""
     got = _TAKERS.get(text)
     if got is not None:
         return got
@@ -402,7 +432,8 @@ def check_table_takers(src):
     wrong = ["%s has %d, the census counts %d" % (name, count(calls(name), bare), want)
              for name, want in TABLE_TAKERS.items() if count(calls(name), bare) != want]
     assert not wrong, "gs: table taker calls moved: %s; a new call of a table-taking function is a new kernel " \
-        "reading a pointer table: give it a row in %s and a cover, then update this count" % ("; ".join(wrong), DOC)
+        "reading a pointer table: give it a row in %s and a cover, then update this count (a taker classified " \
+        "outside the census above needs only its count)" % ("; ".join(wrong), DOC)
 
 
 # R1: ggml_sycl_mul_mat_id_vec_q reads the extra's table in its recording arm and its direct arm.
@@ -658,6 +689,47 @@ def check_r13_owner(src):
         "gs: try_pp_onednn_f16_batched is no longer defined once and called once"
 
 
+# R5b's retention guard: a type whose destructor drains the stream before its handles go, so an object of it is a cover
+# for every exit after it is armed. Its code sites outside its own definition, per enclosing column-0 definition: the
+# one object in R5b's function, and none in any other (ggml_sycl_mul_mat_id, which holds R13's executor and R8-R10's
+# readers, among them). A reference or pointer to the type counts as a site too.
+GUARD = "ggml_sycl_moe_resident_decode_retention"
+GUARD_DEF = flex("struct ggml_sycl_moe_resident_decode_retention {")
+GUARD_SITES = {"ggml_sycl_mul_mat_id_nvfp4_resident_decode": 1}
+_HEAD_RE = re.compile(r"[^;{}]*\{")
+
+
+def enclosing_definition(bare: str, at: int) -> str:
+    """The column-0 definition whose braces hold offset `at` of `bare`: a function's name, the keyword and name of a
+    struct, class, union or namespace, or `file scope`. Walks back line by line from `at`."""
+    pos = bare.rfind("\n", 0, at) + 1
+    while True:
+        if re.match(r"[A-Za-z_]", bare[pos:pos + 1]):
+            head = _HEAD_RE.match(bare, pos)
+            if head and head.end() - 1 < at < match_close(bare, head.end() - 1):
+                text = head.group(0)
+                named = re.match(r"\s*(struct|class|union|namespace)\s+(\w+)", text) or re.search(r"(\w+)\s*\(", text)
+                return " ".join(named.groups()) if named else text.strip()[:60]
+        if pos == 0:
+            return "file scope"
+        pos = bare.rfind("\n", 0, pos - 1) + 1
+
+
+def check_retention_guards(src):
+    bare = bare_of(src["gs"])
+    defs = [m for m in re.finditer(GUARD_DEF, bare)]
+    assert len(defs) == 1, "gs: the definition of %s occurs %d times, want 1" % (GUARD, len(defs))
+    def_end = match_close(bare, defs[0].end() - 1)
+    got = {}
+    for m in re.finditer(word(GUARD) + r"(?!\w)", bare):
+        if not defs[0].start() <= m.start() <= def_end:
+            where = enclosing_definition(bare, m.start())
+            got[where] = got.get(where, 0) + 1
+    assert got == GUARD_SITES, "gs: %s's code sites outside its definition are %s per enclosing definition, the " \
+        "census counts %s: a new retention guard is a new cover: regrade the row it covers in %s, then update this " \
+        "count" % (GUARD, got, GUARD_SITES, DOC)
+
+
 # gs `moe_ptrs_ptr(` code sites. The 11:
 #   2 private-test fixtures (R5f);
 #   1 preload probe, no kernel (R5e);
@@ -710,8 +782,10 @@ CHECKS = [
      check_r9_r10_caller),
     ("r12-owner", "R12: the MMID direct route's table and leases go into its own owner, released by its terminal task",
      check_r12_owner),
-    ("r13-owner", "R13: the batched executor's route leases are retained on every traced exit, and its exception exit "
-     "retains nothing (open defect)", check_r13_owner),
+    ("r13-owner", "R13: the batched executor's retain of its route leases sits on every traced exit, and its exception "
+     "exit retains nothing (open defect)", check_r13_owner),
+    ("retention-guards", "R5b's retention guard type has one object, in R5b's function, and no site in any other "
+     "definition", check_retention_guards),
     ("moe-ptrs-ptr-count", "gs moe_ptrs_ptr( code sites are the census count", check_moe_ptrs_ptr_count),
 ]
 
@@ -732,6 +806,10 @@ def evaluate(src) -> dict:
 MMID = "static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) try {"
 R13_DONE = "            sycl::event done = ggml_sycl_submit_marker<pp_moe_prompt_down_dispatch_done_marker>(*stream);\n"
 R13_SOA_INDENT = " " * 62
+R13_SUBMITTED = "            pp_batched_submitted = true;\n"
+R13_ELSE_RETAIN = "            } else {\n                retain_expert_leases_until(done);\n            }\n"
+R13_WOQ_FALLBACK = "            if (pp_woq_arm && !pp_woq_nvfp4 && !mxfp4_repack_batched) {\n"
+NVFP4_REPACK_DECL = "void repack_nvfp4_to_woq_nk_batched(const void * const * srcs,"
 
 # (name, [(file, precondition text, replacement)], the check that must catch it). Each is a plausible good-faith edit.
 MUTANTS = [
@@ -832,9 +910,7 @@ MUTANTS = [
        "bool mmvq_moe_batched_dispatch_triple_mxfp4_soa(ggml_backend_sycl_context & ctx, const void * const * gate,\n"
        "                                               const void * const * up, const void * const * down);\n\n"
        "bool mmvq_moe_batched_dispatch(ggml_backend_sycl_context &      ctx,\n")], "table-takers"),
-    ("r13-retain-removed",
-     [("gs", "            } else {\n                retain_expert_leases_until(done);\n            }\n",
-       "            }\n")], "r13-owner"),
+    ("r13-retain-removed", [("gs", R13_ELSE_RETAIN, "            }\n")], "r13-owner"),
     ("r13-new-exit-before-retain",
      [("gs", R13_DONE,
        "            if (packed_rows.empty()) {\n                return false;\n            }\n" + R13_DONE)],
@@ -848,6 +924,34 @@ MUTANTS = [
        "            struct drain_on_unwind {\n                std::function<void()> drain;\n"
        "                ~drain_on_unwind() { if (std::uncaught_exceptions() > 0) { drain(); } }\n"
        "            } drain_guard{ drain_submitted_phases };\n")], "r13-owner"),
+    # The same cover spelled as R5b's is: an object of R5b's guard type, armed at the first submission and disarmed
+    # after the success retain (the spec reviewer's r8).
+    ("r13-exception-exit-covered-by-the-retention-guard",
+     [("gs", R13_SUBMITTED,
+       R13_SUBMITTED + "            ggml_sycl_moe_resident_decode_retention unwind_drain;\n"
+       "            unwind_drain.submitted = stream;\n"),
+      ("gs", R13_ELSE_RETAIN, R13_ELSE_RETAIN + "            unwind_drain.submitted = nullptr;\n")],
+     "retention-guards"),
+    # New takers declared with the array spelling and with a typed pointee (the spec reviewer's m7 and m8).
+    ("new-table-taker-array-spelling",
+     [("hdr:ggml/src/ggml-sycl/convert.hpp", NVFP4_REPACK_DECL,
+       "void repack_q4_0_to_woq_batched(const void * const srcs[], int n_slots, dpct::queue_ptr stream);\n"
+       + NVFP4_REPACK_DECL)], "table-takers"),
+    ("new-table-taker-typed-pointee",
+     [("hdr:ggml/src/ggml-sycl/convert.hpp", NVFP4_REPACK_DECL,
+       "void repack_q4_0_to_woq_batched(const uint8_t * const * srcs, int n_slots, dpct::queue_ptr stream);\n"
+       + NVFP4_REPACK_DECL)], "table-takers"),
+    # New calls of R3's typed fused XMX launchers: a plain one (the spec reviewer's m9) and a templated one.
+    ("new-call-of-a-typed-xmx-launcher",
+     [("gs", R13_WOQ_FALLBACK,
+       R13_WOQ_FALLBACK + "                auto [ok2, ev2] = try_fused_xmx_moe_mxfp4_soa(\n"
+       "                    sycl::event{}, nullptr, nullptr,\n"
+       "                    reinterpret_cast<const uint8_t * const *>(repack_srcs.data()), true);\n")], "table-takers"),
+    ("new-call-of-a-templated-xmx-launcher",
+     [("gs", R13_WOQ_FALLBACK,
+       R13_WOQ_FALLBACK + "                sycl::event ev2 = moe_xmx::launch_fused_xmx_moe_q8_0_soa<8, 4>(\n"
+       "                    *stream, sycl::event{}, nullptr, nullptr,\n"
+       "                    reinterpret_cast<const int8_t * const *>(repack_srcs.data()), true);\n")], "table-takers"),
 ]
 
 # (name, [(file, precondition text, replacement)]): edits that change nothing the census grades. Every check must pass.
@@ -898,6 +1002,12 @@ BENIGN = [
        "                        repack_srcs.data(), n_slots, batched_weight_bytes, weight_slot_bytes, "
        "woq_nibble_slot_bytes,\n"
        "                        blocks_per_row, static_cast<int>(ne01), ctx.stream(), ctx.device);\n")]),
+    # A comment naming R5b's guard in R13's executor, and R3's templated launcher with its arguments re-spaced.
+    ("comment-in-r13-names-the-retention-guard",
+     [("gs", R13_SUBMITTED, "            // No ggml_sycl_moe_resident_decode_retention here: the drain covers the "
+       "declines.\n" + R13_SUBMITTED)]),
+    ("respace-r3-templated-launcher",
+     [("gs", "moe_xmx::launch_fused_xmx_moe_q8_0_soa<4, 4>(\n", "moe_xmx::launch_fused_xmx_moe_q8_0_soa< 4, 4 >(\n")]),
 ]
 
 
