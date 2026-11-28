@@ -284,6 +284,29 @@ void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
     }
 }
 
+void zone_dequant_f16_planned_at_merged(const zone_dequant_f16_inputs *  inputs,
+                                        size_t                           count,
+                                        const zone_onednn_pp_admission & admission,
+                                        uint32_t                         n_ubatch,
+                                        size_t *                         weight_bytes,
+                                        size_t *                         src1_bytes_per_token) {
+    size_t w = 0;
+    size_t r = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t model_w = 0;
+        size_t model_r = 0;
+        zone_dequant_f16_planned_at(inputs[i], admission, n_ubatch, &model_w, &model_r);
+        w = std::max(w, model_w);
+        r = std::max(r, model_r);
+    }
+    if (weight_bytes) {
+        *weight_bytes = w;
+    }
+    if (src1_bytes_per_token) {
+        *src1_bytes_per_token = r;
+    }
+}
+
 void zone_dequant_f16_pairs_add(zone_dequant_f16_pairs & pairs, size_t weight_bytes, size_t src1_bytes_per_token) {
     if (weight_bytes == 0) {
         return;
@@ -832,7 +855,8 @@ bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
 }
 
 uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_bytes_per_token,
-                                           const zone_dequant_f16_inputs &  f16,
+                                           const zone_dequant_f16_inputs *  f16,
+                                           size_t                           f16_count,
                                            const zone_onednn_pp_admission & admission,
                                            size_t                           other_runtime_bytes,
                                            size_t                           capacity_bytes,
@@ -850,7 +874,7 @@ uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_
         size_t f16_weights = 0;
         size_t f16_per_tok = 0;
         size_t total       = 0;
-        zone_dequant_f16_planned_at(f16, admission, ub, &f16_weights, &f16_per_tok);
+        zone_dequant_f16_planned_at_merged(f16, f16_count, admission, ub, &f16_weights, &f16_per_tok);
         if (zone_dense_scratch_total_bytes(mmq_bytes_per_token, f16_weights, f16_per_tok, ub, &total) &&
             total <= avail) {
             return ub;

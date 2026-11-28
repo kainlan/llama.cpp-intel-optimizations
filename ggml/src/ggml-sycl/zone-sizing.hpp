@@ -541,13 +541,25 @@ bool zone_dequant_f16_pair_unsupplied(const zone_onednn_pp_admission & admission
 
 // The dense f16 dequant plan's weight copy and activation row at `n_ubatch`: the inputs that count at every
 // micro-batch, each raised to the weight and the row of every pair the scratch refuses at `n_ubatch`
-// (zone_dequant_f16_pair_unsupplied), and to no other pair's. The result feeds zone_dequant_f16_plan_bytes at the same `n_ubatch`. A null out
-// is ignored. Pure.
+// (zone_dequant_f16_pair_unsupplied), and to no other pair's. The result feeds zone_dequant_f16_plan_bytes at the same
+// `n_ubatch`. A null out is ignored. Pure.
 void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
                                  const zone_onednn_pp_admission & admission,
                                  uint32_t                         n_ubatch,
                                  size_t *                         weight_bytes,
                                  size_t *                         src1_bytes_per_token);
+
+// The dense f16 dequant plan at `n_ubatch` of the `count` models whose inputs are `inputs`, on one device: each model's
+// own plan there (zone_dequant_f16_planned_at), the weight copies and the rows each merged to their largest, as the
+// published plan merges the models' figures. The models' pairs are not added together: on a device with more row widths
+// than one model's slots, that would fold one model's weight onto another model's wider row, a pair no op runs. Nothing
+// for no models. A null out is ignored. Pure.
+void zone_dequant_f16_planned_at_merged(const zone_dequant_f16_inputs *  inputs,
+                                        size_t                           count,
+                                        const zone_onednn_pp_admission & admission,
+                                        uint32_t                         n_ubatch,
+                                        size_t *                         weight_bytes,
+                                        size_t *                         src1_bytes_per_token);
 
 // The admissions the zone sizings open on one device will store (zone_onednn_pp_admission_next), each from the
 // sizing's move until its settle. Two sizings of one device can be open at once: the oneDNN pair's reserve sizes the
@@ -858,11 +870,12 @@ bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
                                     size_t * out);
 
 // Largest n_ubatch, a multiple of 32 no larger than `search_max`, whose planned dense scratch plus
-// `other_runtime_bytes` fits `capacity_bytes`. The f16 half is planned at each candidate micro-batch
-// (zone_dequant_f16_planned_at), so a rung where the oneDNN PP scratch refuses the pair it was planned to supply counts
-// the f16 copies that rung draws instead. Zero when not even 32 rows fit.
+// `other_runtime_bytes` fits `capacity_bytes`. The f16 half is the `f16_count` models' plan at each candidate
+// micro-batch (zone_dequant_f16_planned_at_merged), so a rung where the oneDNN PP scratch refuses a pair it was planned
+// to supply counts the f16 copies that rung draws instead. Zero when not even 32 rows fit.
 uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_bytes_per_token,
-                                           const zone_dequant_f16_inputs &  f16,
+                                           const zone_dequant_f16_inputs *  f16,
+                                           size_t                           f16_count,
                                            const zone_onednn_pp_admission & admission,
                                            size_t                           other_runtime_bytes,
                                            size_t                           capacity_bytes,

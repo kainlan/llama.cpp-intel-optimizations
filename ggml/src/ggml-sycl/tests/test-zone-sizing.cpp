@@ -1757,19 +1757,19 @@ int main() {
         // 1568: 16128 x 1568 + 112 MiB + 28672 x 1568 = 179.0 MiB, and 1600 rows take 180.4 MiB.
         {
             const ggml_sycl::zone_dequant_f16_inputs in = inputs_of(mm);
-            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, in, ma, 0, 180 * mib,
+            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0, 180 * mib,
                                                                4096) == 1568,
                   "a 180 MiB zone holds 1568 rows once a rung counts the f16 copies the scratch refuses");
-            CHECK(
-                ggml_sycl::zone_dense_scratch_largest_ubatch(
-                    mm.mmq_src1_bytes_per_token, in, ggml_sycl::zone_onednn_pp_admission{}, 0, 180 * mib, 4096) == 4096,
-                "with no arena the scratch is not zone-bound and supplies every op: only the Q8_1 buffer counts");
-            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, in, ma, 0, 100 * mib,
+            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1,
+                                                               ggml_sycl::zone_onednn_pp_admission{}, 0, 180 * mib,
+                                                               4096) == 4096,
+                  "with no arena the scratch is not zone-bound and supplies every op: only the Q8_1 buffer counts");
+            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0, 100 * mib,
                                                                4096) == 512,
                   "a zone too small for the 112 MiB copy keeps the rungs the scratch supplies");
-            const uint32_t ub =
-                ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, in, ma, 0, 180 * mib, 4096);
-            size_t w = 0, r = 0, fits = 0, over = 0;
+            const uint32_t ub = ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0,
+                                                                             180 * mib, 4096);
+            size_t         w = 0, r = 0, fits = 0, over = 0;
             ggml_sycl::zone_dequant_f16_planned_at(in, ma, ub, &w, &r);
             CHECK(ggml_sycl::zone_dense_scratch_total_bytes(mm.mmq_src1_bytes_per_token, w, r, ub, &fits) &&
                       fits <= 180 * mib,
@@ -2148,6 +2148,119 @@ int main() {
                   "more widths than slots: the widest three exactly, the fourth widest row with the heaviest weight "
                   "of it and every narrower width, in either order");
         }
+        // The planned pair's halves are the largest of these weights and the widest of these rows at the micro-batch
+        // the pair was planned at, so there every slot, the folded one too, merges to the planned pair itself and is
+        // supplied: no idle reservation.
+        {
+            const uint32_t                            plan_n = 512;
+            const ggml_sycl::zone_onednn_pp_admission at_plan{ true, 60 * mib + 6000 * plan_n, 60 * mib,
+                                                               6000 * plan_n };
+            ggml_sycl::zone_dequant_f16_inputs        six_in;
+            six_in.pairs = forward;
+            size_t w = 1, r = 1;
+            ggml_sycl::zone_dequant_f16_planned_at(six_in, at_plan, plan_n, &w, &r);
+            CHECK(w == 0 && r == 0, "at the planning micro-batch the folded slot is supplied too: nothing is planned");
+        }
+    }
+
+    // ---- Case 14r: two models on one device are each planned on their own pairs, then merged ---------------------
+    // The device's f16 plan at an n_ubatch is each model's own plan there, merged half by half, as the published plan
+    // merges the models' figures. Model A has three light weights on wide rows, model B two light ones and a heavy one
+    // on narrower rows: six widths between them, more than one model's slots. Adding B's pairs to A's would fold B's
+    // 120 MiB weight onto the fourth-widest row of the six (B's widest), a pair no op runs: refused while every op of
+    // either model fits, and holding a row wider than any op refused once B's heavy op is.
+    {
+        const size_t mib = 1024u * 1024u;
+
+        struct op {
+            size_t weight_bytes;
+            size_t src1_bytes_per_token;
+        };
+
+        const op a_ops[] = {
+            { 10 * mib, 8000 },
+            { 10 * mib, 7000 },
+            { 10 * mib, 6000 },
+        };
+        const op b_ops[] = {
+            { 10 * mib,  5000 },
+            { 10 * mib,  4000 },
+            { 120 * mib, 3000 },
+        };
+        ggml_sycl::zone_dequant_f16_inputs models[2];
+        ggml_sycl::zone_dequant_f16_inputs added;
+        for (const op & o : a_ops) {
+            ggml_sycl::zone_dequant_f16_pairs_add(models[0].pairs, o.weight_bytes, o.src1_bytes_per_token);
+            ggml_sycl::zone_dequant_f16_pairs_add(added.pairs, o.weight_bytes, o.src1_bytes_per_token);
+        }
+        for (const op & o : b_ops) {
+            ggml_sycl::zone_dequant_f16_pairs_add(models[1].pairs, o.weight_bytes, o.src1_bytes_per_token);
+            ggml_sycl::zone_dequant_f16_pairs_add(added.pairs, o.weight_bytes, o.src1_bytes_per_token);
+        }
+        auto refused = [](const ggml_sycl::zone_onednn_pp_admission & adm, const op & o, uint32_t n) {
+            return !ggml_sycl::zone_onednn_pp_scratch_supplies(true, true, adm.arena_active, adm.pair_bound_bytes,
+                                                               adm.planned_weights_bytes, adm.planned_activations_bytes,
+                                                               o.weight_bytes, o.src1_bytes_per_token * n);
+        };
+        // A planned pair of (16, 2) MiB under a 123 MiB bound. At 1024 rows B's heavy op asks 120 MiB beside 2.9 MiB of
+        // rows and fits; the folded pair asks 120 MiB beside 4.9 MiB and does not.
+        const ggml_sycl::zone_onednn_pp_admission adm{ true, 123 * mib, 16 * mib, 2 * mib };
+        CHECK(added.pairs.pair[3].weight_bytes == 120 * mib && added.pairs.pair[3].src1_bytes_per_token == 5000,
+              "the six widths added together fold B's 120 MiB weight onto B's widest row");
+        {
+            size_t w = 1, r = 1;
+            ggml_sycl::zone_dequant_f16_planned_at(added, adm, 1024, &w, &r);
+            CHECK(w == 120 * mib && r == 5000,
+                  "the case discriminates: at 1024 rows the pairs added together plan a copy no op draws");
+            ggml_sycl::zone_dequant_f16_planned_at_merged(models, 2, adm, 1024, &w, &r);
+            CHECK(w == 0 && r == 0, "at 1024 rows every op of both models fits: the merged plan holds nothing");
+            ggml_sycl::zone_dequant_f16_planned_at_merged(models, 2, adm, 2048, &w, &r);
+            CHECK(w == 120 * mib && r == 3000,
+                  "at 2048 rows B's heavy op is refused: the plan holds its weight and its own row, not B's widest");
+        }
+        // At every bound and micro-batch the merged plan is exactly what the refused ops of both models draw.
+        for (const size_t planned_weights : { 16 * mib, 100 * mib }) {
+            for (const uint32_t n : { 512u, 1024u, 2048u }) {
+                for (size_t bound = 20 * mib; bound <= 140 * mib; bound += mib) {
+                    const ggml_sycl::zone_onednn_pp_admission at{ true, bound, planned_weights, 2 * mib };
+                    size_t                                    want_w = 0, want_r = 0, w = 1, r = 1;
+                    for (const op * ops : { a_ops, b_ops }) {
+                        for (size_t i = 0; i < 3; ++i) {
+                            if (refused(at, ops[i], n)) {
+                                want_w = std::max(want_w, ops[i].weight_bytes);
+                                want_r = std::max(want_r, ops[i].src1_bytes_per_token);
+                            }
+                        }
+                    }
+                    ggml_sycl::zone_dequant_f16_planned_at_merged(models, 2, at, n, &w, &r);
+                    CHECK(w == want_w && r == want_r,
+                          "at every bound the merged plan is the heaviest weight and the widest row refused in either "
+                          "model");
+                }
+            }
+        }
+        // The fit's search plans each rung the same way. In a 100 MiB zone the merged plan is empty up to 1024 rows
+        // and holds B's 120 MiB copy past them; the folded pair would hold it from 640 rows.
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, models, 2, adm, 0, 100 * mib, 2048) == 1024,
+              "the largest rung of the two models is 1024, where B's heavy op is still supplied");
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, &added, 1, adm, 0, 100 * mib, 2048) == 608,
+              "the case discriminates: the folded pair would refuse every rung from 640 rows");
+        {
+            // No models plan nothing; one model's merged plan is its own; the always-counted figures merge too.
+            size_t w = 1, r = 1, own_w = 0, own_r = 0;
+            ggml_sycl::zone_dequant_f16_planned_at_merged(nullptr, 0, adm, 2048, &w, &r);
+            CHECK(w == 0 && r == 0, "no models plan nothing");
+            ggml_sycl::zone_dequant_f16_planned_at_merged(&models[1], 1, adm, 2048, &w, &r);
+            ggml_sycl::zone_dequant_f16_planned_at(models[1], adm, 2048, &own_w, &own_r);
+            CHECK(w == own_w && r == own_r, "one model's merged plan is its own plan");
+            ggml_sycl::zone_dequant_f16_inputs always[2];
+            always[0].weight_bytes         = 50 * mib;
+            always[0].src1_bytes_per_token = 100;
+            always[1].weight_bytes         = 30 * mib;
+            always[1].src1_bytes_per_token = 9000;
+            ggml_sycl::zone_dequant_f16_planned_at_merged(always, 2, adm, 512, &w, &r);
+            CHECK(w == 50 * mib && r == 9000, "the figures counted at every micro-batch merge half by half");
+        }
     }
 
     // ---- Case 14: the planned dense scratch is ONE reservation that follows the runtime n_ubatch (llama.cpp-kpjw) --
@@ -2182,29 +2295,30 @@ int main() {
             in.src1_bytes_per_token = src1_bytes_per_token;
             return in;
         };
-        const ggml_sycl::zone_dequant_f16_inputs  no_f16 = f16_always(0, 0);
+        const ggml_sycl::zone_dequant_f16_inputs  no_f16  = f16_always(0, 0);
+        const ggml_sycl::zone_dequant_f16_inputs  big_f16 = f16_always(104857600, 20480);
         const ggml_sycl::zone_onednn_pp_admission no_arena;
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 512 * MiB, 4096) == 4096,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 512 * MiB, 4096) == 4096,
               "a 512 MiB RUNTIME zone holds every rung the ladder can try");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 36 * MiB, 4096) == 1920,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 36 * MiB, 4096) == 1920,
               "a 36 MiB zone holds 1920 rows of K=17408, a multiple of 32");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 36 * MiB, 1000) == 992,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 36 * MiB, 1000) == 992,
               "the search bound is honoured and rounded down to a multiple of 32");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 20 * MiB, 36 * MiB, 4096) == 832,
-              "other planned RUNTIME consumers come off the capacity first");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, f16_always(104857600, 20480), no_arena, 0, 100 * MiB,
-                                                           4096) == 0,
+        CHECK(
+            ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 20 * MiB, 36 * MiB, 4096) == 832,
+            "other planned RUNTIME consumers come off the capacity first");
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &big_f16, 1, no_arena, 0, 100 * MiB, 4096) == 0,
               "a weight copy larger than the zone fits no n_ubatch at all");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 40 * MiB, 36 * MiB, 4096) == 0,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 40 * MiB, 36 * MiB, 4096) == 0,
               "other consumers larger than the zone leave nothing");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 512 * MiB, 31) == 0,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 512 * MiB, 31) == 0,
               "a search bound under one row group finds nothing");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, no_f16, no_arena, 0, 512 * MiB, 4096) == 4096,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, &no_f16, 1, no_arena, 0, 512 * MiB, 4096) == 4096,
               "with nothing planned every searched rung fits");
         {
             // The answer is a fixed point of the total: it fits, and the next row group does not.
             const uint32_t ub =
-                ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 36 * MiB, 4096);
+                ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 36 * MiB, 4096);
             size_t         fits = 0, over = 0;
             CHECK(ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, ub, &fits) && fits <= 36 * MiB &&
                       ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, ub + 32, &over) && over > 36 * MiB,

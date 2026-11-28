@@ -481,8 +481,8 @@ def evaluate(backend, common, cache, zone):
     results["the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot"] = \
         "g_planned_dense_scratch_n_ubatch" in cache and \
         all(n in snapshot_fn for n in ("planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN",
-                                       "planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES",
-                                       "zone_dequant_f16_pairs_add(snapshot.f16.pairs,",
+                                       "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)",
+                                       "snapshot.f16[snapshot.n_f16++] = inputs;",
                                        "g_planned_load_terms.admission[device_id]",
                                        "std::lock_guard<std::mutex>"))
     results["the re-plan goes through the same two plan stores as the load-time setters"] = \
@@ -640,9 +640,11 @@ def evaluate(backend, common, cache, zone):
     # and every rung the fit searches, counts the f16 copies the scratch refuses at that n_ubatch, against the one
     # snapshot of the device's admission the fit took.
     results["the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there"] = \
-        "zone_dequant_f16_planned_at(" in bytes_at_fn and \
+        re.search(r"zone_dequant_f16_planned_at_merged\(\s*snapshot\.f16,\s*snapshot\.n_f16,\s*snapshot\.admission,",
+                  bytes_at_fn) is not None and \
         "planned_dense_scratch_snapshot_of(device_id)" in fit_fn and \
-        re.search(r"zone_dense_scratch_largest_ubatch\([^;]*snapshot\.f16,\s*snapshot\.admission,", fit_fn) is not None
+        re.search(r"zone_dense_scratch_largest_ubatch\([^;]*snapshot\.f16,\s*snapshot\.n_f16,\s*snapshot\.admission,",
+                  fit_fn) is not None
 
     # --- llama.cpp-kpjw review r2 ---------------------------------------------------------------------------
     # F1: held back means the zone ALONE would have served the request and the hold is what keeps it out. A
@@ -1556,7 +1558,7 @@ if args.self_test:
         ("plan at an n_ubatch blind to the scratch's refusal",
          "the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there",
          (backend, common, mutate_in_func(cache, r"static bool planned_dense_scratch_bytes_at_for\(",
-                                          "zone_dequant_f16_planned_at(", "zone_dequant_f16_XXXX("), zone)),
+                                          "zone_dequant_f16_planned_at_merged(", "zone_dequant_f16_XXXX("), zone)),
         ("fit search blind to the scratch's refusal",
          "the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there",
          (backend, common, mutate_in_func(cache, r"bool unified_cache_dense_scratch_runtime_fit\(",
@@ -1585,8 +1587,7 @@ if args.self_test:
         ("snapshot without the pair inputs",
          "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
          (backend, common, mutate_in_func(cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\(",
-                                          "zone_dequant_f16_pairs_add(snapshot.f16.pairs,",
-                                          "zone_dequant_f16_pairs_add(inputs.pairs,"), zone)),
+                                          "snapshot.f16[snapshot.n_f16++] = inputs;", "(void) inputs;"), zone)),
         ("snapshot outside the leaf mutex",
          "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
          (backend, common, mutate_in_func(cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\(",

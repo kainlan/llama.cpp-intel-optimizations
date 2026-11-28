@@ -3655,13 +3655,15 @@ bool unified_cache_planned_dense_scratch_owner_rejected(int                  dev
     return planned_dense_scratch_owner_rejected_locked(device_id, owner, q8_rejected, f16_rejected);
 }
 
-// The dense plan's inputs on one device as the plan-at-n_ubatch readers need them: each merged over the owners whose
-// figure for its half was accepted, as the publish merges the plan (the f16 pairs added up by row width), with the
-// admission the table holds for the device and whether either half's merge could be sized at all.
+// The dense plan's inputs on one device as the plan-at-n_ubatch readers need them: the Q8_1 row merged over the owners
+// whose figure for it was accepted, and the f16 inputs of each owner whose f16 figure was accepted, kept apart until
+// each is planned at the reader's n_ubatch (zone_dequant_f16_planned_at_merged), as the publish merges the owners'
+// figures; with the admission the table holds for the device and whether either half's merge could be sized at all.
 struct planned_dense_scratch_snapshot {
     bool                     invalid      = false;
     size_t                   q8_per_token = 0;
-    zone_dequant_f16_inputs  f16;
+    zone_dequant_f16_inputs  f16[lifecycle::model_slot_count];
+    size_t                   n_f16 = 0;
     zone_onednn_pp_admission admission;
 };
 
@@ -3677,20 +3679,15 @@ static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(int devi
     snapshot.invalid = g_planned_dense_scratch_invalid[device_id][0].load(std::memory_order_acquire) ||
                        g_planned_dense_scratch_invalid[device_id][1].load(std::memory_order_acquire);
     snapshot.q8_per_token = owners.merged_accepted(device_id, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, q8_flag);
-    snapshot.f16.weight_bytes =
-        owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, f16_flag);
-    snapshot.f16.src1_bytes_per_token =
-        owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, f16_flag);
-    // The pairs are added up by row width over the owners whose f16 figure was accepted, as one model's are: each
-    // slot's maximum taken on its own would pair one model's weight with another model's row.
+    // Each accepted owner's f16 inputs apart. A slot's maximum over the owners would pair one model's weight with
+    // another model's row, and so would adding one model's pairs to another's on a device with more row widths than
+    // one model's slots. There is at most one owner per model slot.
     owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
         size_t                  rejected = 0;
         zone_dequant_f16_inputs inputs;
-        if (owners.get(device_id, owner, f16_flag, &rejected) && rejected == 0 &&
-            planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {
-            for (const zone_dequant_f16_pair & pair : inputs.pairs.pair) {
-                zone_dequant_f16_pairs_add(snapshot.f16.pairs, pair.weight_bytes, pair.src1_bytes_per_token);
-            }
+        if (snapshot.n_f16 < lifecycle::model_slot_count && owners.get(device_id, owner, f16_flag, &rejected) &&
+            rejected == 0 && planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {
+            snapshot.f16[snapshot.n_f16++] = inputs;
         }
     });
     snapshot.admission = g_planned_load_terms.admission[device_id];
@@ -3707,7 +3704,8 @@ static bool planned_dense_scratch_bytes_at_for(const planned_dense_scratch_snaps
     }
     size_t f16_weights = 0;
     size_t f16_per_tok = 0;
-    zone_dequant_f16_planned_at(snapshot.f16, snapshot.admission, n_ubatch, &f16_weights, &f16_per_tok);
+    zone_dequant_f16_planned_at_merged(snapshot.f16, snapshot.n_f16, snapshot.admission, n_ubatch, &f16_weights,
+                                       &f16_per_tok);
     return zone_dense_scratch_total_bytes(snapshot.q8_per_token, f16_weights, f16_per_tok, n_ubatch, out);
 }
 
@@ -3776,7 +3774,7 @@ bool unified_cache_dense_scratch_runtime_fit(int        device_id,
     const bool fits = other <= zone_bytes && need <= zone_bytes - other;
     if (largest_ubatch) {
         *largest_ubatch = fits ? n_ubatch :
-                                 zone_dense_scratch_largest_ubatch(snapshot.q8_per_token, snapshot.f16,
+                                 zone_dense_scratch_largest_ubatch(snapshot.q8_per_token, snapshot.f16, snapshot.n_f16,
                                                                    snapshot.admission, other, zone_bytes, n_ubatch);
     }
     return fits;

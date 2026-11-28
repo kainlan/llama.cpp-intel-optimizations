@@ -243,18 +243,22 @@ DENSE_READS = (("MMQ_SRC1_BYTES_PER_TOKEN", "q8_flag"), ("DENSE_SCRATCH_N_UBATCH
                ("DEQUANT_F16_WEIGHT_BYTES", "f16_flag"), ("DEQUANT_F16_SRC1_BYTES_PER_TOKEN", "f16_flag"),
                ("DENSE_SCRATCH_N_UBATCH", "f16_flag"))
 
-# The plan-at-n_ubatch readers' snapshot: the inputs a figure is derived from at an n_ubatch, merged over the
-# accepted owners (D13), each into its own field.
-SNAPSHOT_READS = (("q8_per_token", "MMQ_SRC1_BYTES_PER_TOKEN", "q8_flag"),
-                  ("f16.weight_bytes", "DEQUANT_F16_ALWAYS_WEIGHT_BYTES", "f16_flag"),
-                  ("f16.src1_bytes_per_token", "DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN", "f16_flag"))
-# The snapshot's pairs: added up by row width over the owners whose f16 figure was accepted, as one model's pairs are,
-# never a per-slot maximum, which would pair one model's weight with another model's row.
-SNAPSHOT_PAIRS = ("owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {",
-                  "if (owners.get(device_id, owner, f16_flag, &rejected) && rejected == 0 && "
-                  "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {",
-                  "for (const zone_dequant_f16_pair & pair : inputs.pairs.pair) {",
-                  "zone_dequant_f16_pairs_add(snapshot.f16.pairs, pair.weight_bytes, pair.src1_bytes_per_token);")
+# The plan-at-n_ubatch readers' snapshot: the Q8_1 row a figure is derived from at an n_ubatch, merged over the
+# accepted owners (D13).
+SNAPSHOT_READS = (("q8_per_token", "MMQ_SRC1_BYTES_PER_TOKEN", "q8_flag"),)
+# The snapshot's f16 inputs: each owner's whose f16 figure was accepted, kept apart, at most one per model slot. Never a
+# per-slot maximum, and never one model's pairs added to another's: either pairs one model's weight with another
+# model's row.
+SNAPSHOT_F16 = ("owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {",
+                "if (snapshot.n_f16 < lifecycle::model_slot_count && owners.get(device_id, owner, f16_flag, &rejected) "
+                "&& rejected == 0 && planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {",
+                "snapshot.f16[snapshot.n_f16++] = inputs;")
+# The readers plan each owner's f16 inputs at their n_ubatch and merge the figures, for the rung asked and every rung
+# the fit searches.
+READERS_PLAN_EACH_OWNER = ("zone_dequant_f16_planned_at_merged(snapshot.f16, snapshot.n_f16, snapshot.admission, "
+                           "n_ubatch, &f16_weights, &f16_per_tok);")
+FIT_SEARCHES_EACH_OWNER = ("zone_dense_scratch_largest_ubatch(snapshot.q8_per_token, snapshot.f16, snapshot.n_f16, "
+                           "snapshot.admission, other, zone_bytes, n_ubatch)")
 
 # The dense f16 dequant pairs' terms, slot by slot (zone_dequant_f16_pairs).
 F16_PAIR_TERMS = tuple(f"DEQUANT_F16_PAIR_{i}_{half}" for i in range(4) for half in ("WEIGHT_BYTES",
@@ -484,13 +488,12 @@ def claim_readers_take_one_snapshot_under_the_leaf(cache: str) -> bool:
             and ordered(snap, "const planned_load_term q8_flag = planned_load_term::MMQ_SRC1_REJECTED;",
                         "const planned_load_term f16_flag = planned_load_term::DEQUANT_F16_REJECTED;", LOCK,
                         "snapshot.invalid = g_planned_dense_scratch_invalid[device_id][0].load(", *reads,
-                        *SNAPSHOT_PAIRS, "snapshot.admission = g_planned_load_terms.admission[device_id];",
+                        *SNAPSHOT_F16, "snapshot.admission = g_planned_load_terms.admission[device_id];",
                         "return snapshot;")
-            and "merged_accepted(device_id, planned_load_term::DEQUANT_F16_PAIR" not in snap
+            and "merged_accepted(device_id, planned_load_term::DEQUANT_F16" not in snap
+            and "zone_dequant_f16_pairs_add(" not in snap
             and "g_planned_load_terms.moves" not in snap and not any(s in snap for s in CACHE_READS)
-            and ordered(at_for, "if (snapshot.invalid) { return false; }",
-                        "zone_dequant_f16_planned_at(snapshot.f16, snapshot.admission, n_ubatch, &f16_weights, "
-                        "&f16_per_tok);",
+            and ordered(at_for, "if (snapshot.invalid) { return false; }", READERS_PLAN_EACH_OWNER,
                         "return zone_dense_scratch_total_bytes(snapshot.q8_per_token, f16_weights, f16_per_tok, "
                         "n_ubatch, out);")
             and "return planned_dense_scratch_bytes_at_for(planned_dense_scratch_snapshot_of(device_id), n_ubatch, "
@@ -498,7 +501,8 @@ def claim_readers_take_one_snapshot_under_the_leaf(cache: str) -> bool:
             and ordered(fit, "const planned_dense_scratch_snapshot snapshot = planned_dense_scratch_snapshot_of("
                              "device_id);",
                         "if (!planned_dense_scratch_bytes_at_for(snapshot, n_ubatch, &need)) {",
-                        "unified_cache * cache = get_unified_cache_for_device(device_id);")
+                        "unified_cache * cache = get_unified_cache_for_device(device_id);",
+                        FIT_SEARCHES_EACH_OWNER)
             and fit.count("planned_dense_scratch_snapshot_of(") == 1 and LOCK not in fit
             and fit.count("planned_dense_scratch_bytes_at_for(snapshot,") == fit.count("planned_dense_scratch_bytes_at_for(")
             and t.count("planned_dense_scratch_snapshot_of(device_id)") == 2)
@@ -1279,24 +1283,47 @@ def test_mutant_replan_looking_up_the_cache_under_the_leaf_mutex_fails():
         _once(CACHE, LOCK, LOCK + " (void) get_unified_cache_for_device(device_id);", within=REPLAN_SIG))
 
 
-def test_mutant_snapshot_not_merging_the_pair_inputs_fails():
+def test_mutant_snapshot_dropping_the_f16_inputs_fails():
     assert not claim_readers_take_one_snapshot_under_the_leaf(
-        _once(CACHE, "zone_dequant_f16_pairs_add(snapshot.f16.pairs, pair.weight_bytes, pair.src1_bytes_per_token);",
-              "(void) pair;", within=SNAPSHOT_SIG))
+        _once(CACHE, "snapshot.f16[snapshot.n_f16++] = inputs;", "(void) inputs;", within=SNAPSHOT_SIG))
 
 
-def test_mutant_snapshot_pairs_from_a_rejected_owner_fails():
+def test_mutant_snapshot_inputs_from_a_rejected_owner_fails():
     assert not claim_readers_take_one_snapshot_under_the_leaf(
-        _once(CACHE, "if (owners.get(device_id, owner, f16_flag, &rejected) && rejected == 0 && "
-              "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {",
-              "if (planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {", within=SNAPSHOT_SIG))
+        _once(CACHE, "owners.get(device_id, owner, f16_flag, &rejected) &&", "", within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_past_the_model_slots_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.n_f16 < lifecycle::model_slot_count &&", "", within=SNAPSHOT_SIG))
 
 
 def test_mutant_snapshot_merging_the_pairs_slot_by_slot_fails():
     assert not claim_readers_take_one_snapshot_under_the_leaf(
-        _once(CACHE, "zone_dequant_f16_pairs_add(snapshot.f16.pairs, pair.weight_bytes, pair.src1_bytes_per_token);",
-              "(void) pair; snapshot.f16.pairs.pair[0].weight_bytes = owners.merged_accepted(device_id, "
-              "planned_load_term::DEQUANT_F16_PAIR_0_WEIGHT_BYTES, f16_flag);", within=SNAPSHOT_SIG))
+        _once(CACHE, "snapshot.f16[snapshot.n_f16++] = inputs;",
+              "(void) inputs; snapshot.n_f16 = 1; snapshot.f16[0].pairs.pair[0].weight_bytes = "
+              "owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_PAIR_0_WEIGHT_BYTES, f16_flag);",
+              within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_adding_the_owners_pairs_together_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.f16[snapshot.n_f16++] = inputs;",
+              "for (const zone_dequant_f16_pair & pair : inputs.pairs.pair) { "
+              "zone_dequant_f16_pairs_add(snapshot.f16[0].pairs, pair.weight_bytes, pair.src1_bytes_per_token); } "
+              "snapshot.n_f16 = 1;", within=SNAPSHOT_SIG))
+
+
+def test_mutant_room_planning_one_owner_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.f16, snapshot.n_f16, snapshot.admission, n_ubatch,",
+              "snapshot.f16, 1, snapshot.admission, n_ubatch,", within=BYTES_AT_FOR_SIG))
+
+
+def test_mutant_fit_search_planning_one_owner_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.f16, snapshot.n_f16, snapshot.admission, other,",
+              "snapshot.f16, 1, snapshot.admission, other,", within=FIT_SIG))
 
 
 def test_mutant_figures_reading_one_pair_slot_fails():
@@ -1307,8 +1334,8 @@ def test_mutant_figures_reading_one_pair_slot_fails():
 
 def test_mutant_snapshot_reading_the_owners_figures_for_the_inputs_fails():
     assert not claim_readers_take_one_snapshot_under_the_leaf(
-        _once(CACHE, "owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, f16_flag);",
-              "owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_WEIGHT_BYTES, f16_flag);",
+        _once(CACHE, "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)",
+              "owners.get(device_id, owner, planned_load_term::DEQUANT_F16_WEIGHT_BYTES, &inputs.weight_bytes)",
               within=SNAPSHOT_SIG))
 
 
