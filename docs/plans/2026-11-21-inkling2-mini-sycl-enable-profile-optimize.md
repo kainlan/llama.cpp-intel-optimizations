@@ -9204,6 +9204,44 @@ count requires. The host test `test-sycl-moe-resolved-batch` is device-labelled:
    NOISE; a flag under 1% gets a BAAB.
 6. Merge, then push to `fork/master` fast-forward only.
 
+**Lead acceptance record (2026-11-28), on `task/inkling2-t28`'s full build at `9318251553`, base `3789a37f6` (the Task 27
+build, code at `5f00984a52`).** Each device run ran once, B70 = `level_zero:0`, B50 = `level_zero:1`, and pp / tg are in
+t/s. Evidence is in `inkling/t28-*`.
+
+*Review.* Spec and quality reviews passed; every finding, minors included, was fixed by the implementer.
+
+*Host test.* `test-sycl-moe-resolved-batch` passed under `GPU.lock`.
+
+*Step 1, gates.*
+- Mistral passes on the B70; GPT-OSS passes on the B50 and the B70 (count line 1).
+- Inkling passes on the B70, the B50 and both cards. No kernel fault line appeared on any run.
+
+*Step 2, long prompt (4737 tokens at `-c 8192`).*
+- B50: **43.15 / 10.12**, against 22.24 / 7.85 (Task 27) and 20.64 / 7.36 (Task 26b-5): prompt eval 109.8 s, down from
+  213 s. The text is byte-identical to `t26b5-long-b50-b0d0937d98`.
+- B70: 368.06 / 20.39 under a peer build's tail; the interleaved ABBA's B70 Inkling tg cell is 30.2 (MIXED), so the dip
+  is host contention, not the change. Text byte-identical.
+
+*Step 3, perf.* MET. `ggml_vec_dot_nvfp4_q8_0` now runs on 23 persistent arena workers, which carry 96% of its CPU-s.
+The one-thread-per-op job windows are gone: the legacy CPU dispatch path entered the arena for the first time.
+The root cause was that `ggml_sycl_mul_mat_id`'s `immutable_host_recipe` job kept its own serial per-task loop, which
+Task 27 did not cover (`llama.cpp-o1hw`).
+
+*Step 4, sweeps.* There is no new red. Sweep 1 has the three known reds (`test-llama-lazy-declaration-source`,
+`test-llama-lazy-range-record-source`, `test-llama-context-cpu-only-compile`); sweep 2 is 22 of 22.
+
+*Step 5, ABBA* (8 reps per arm, per-arm medians; 73 of 335 busy samples, all from the peer's single-thread tests).
+- Inkling B50 pp512: 40.14 / 40.30 to 55.42 / 55.87, **REAL-UP, +38%**.
+- Inkling B50 tg128: 11.67 / 11.75 to 12.95 / 12.92, **REAL-UP, +10.9%**.
+- Inkling B70 pp and tg, GPT-OSS B50 pp and tg: NOISE or MIXED.
+- Mistral B70 pp: NOISE. Mistral B70 tg read REAL at -0.07% (a=111.46, b=111.38, b2=111.39, a2=111.40). A reversed-order
+  BAAB (b a a2 b2) read b=111.62, a=111.77, a2=111.87, b2=111.81: MIXED, pooled -0.1%, inside one stddev (0.4). The
+  cell is noise.
+
+*Decision.* Pushed. It is bit-exact, it gains on the B50 prompt and decode, and it regresses no cell. Follow-ups:
+`llama.cpp-wd42` (the recipe path's `zero_init` blocking waits) and the mixed-layer device MMVQ, which now holds about
+47 s of the long prompt.
+
 ## Tracker tasks owed (kept here because the tracker is unreachable from the lead session)
 
 *Left by Task 21, step 1d (2026-11-24):*
