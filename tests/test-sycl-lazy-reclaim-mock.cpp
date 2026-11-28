@@ -280,7 +280,7 @@ void probe_retired_entry_waits_for_its_lease_event(unified_cache * cache, sycl::
     CHECK(drain_retained_handles(true), "probe: the retained lease did not drain after its event");
     std::printf("  event complete, lease drained, before a pass: pending=%zu zone_available=%zu\n",
                 cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT));
-    // Only an explicit pass runs the deferred-free walk in this process (no background thread calls it), so the drain
+    // No background thread calls the deferred-free walk; besides an explicit pass only shutdown runs it. So the drain
     // alone gives nothing back: the entry is still pending and the zone still lacks the expert's bytes.
     CHECK_EQ(cache->retired_pending_count_for_test(), 1, "probe: the drain finalized the entry without a pass");
     if (in_zone) {
