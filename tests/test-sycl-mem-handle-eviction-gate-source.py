@@ -50,7 +50,8 @@ EXPECTED_CHECKS = 5 + 2 * 13 + 4
 # The spin bound is pinned exactly. A larger bound is unsafe: both cards' compute engines run with a 10 s preempt
 # timeout and a 10 s job timeout, so a kernel that spins out a stuck gate for longer than that is reset by the driver
 # (a GT reset) instead of ending cleanly and failing its assertion (both read from the cards' xe sysfs). At an assumed
-# 50-125 ns per device-scope load 16,000,000 spins last ~0.8-2 s; the device run's [GATE] line bounds the real cost.
+# 50-125 ns per device-scope load 16,000,000 spins last ~0.8-2 s; the device run's [GATE] line bounds the real cost
+# when its spins figure is above 0.
 SPIN_BOUND = "static constexpr uint32_t kInFlightKernelSpinBound = 16000000u;"
 
 # The one host-USM allocation case 1 owns legitimately: the bytes it caches as entry A (matched by its size argument, so

@@ -1386,7 +1386,8 @@ struct device_usm_gate {
 // 10 s per-case target and the 120 s binary TIMEOUT, and it keeps the kernel short of the cards' 10 s preempt and job
 // timeouts, past which the driver resets the GT. The per-iteration cost is bounded, not measured: each case prints the
 // spins it used and the kernel's wall time in microseconds ("[GATE]"), and the device run's [GATE] line divides into an
-// upper bound per iteration. That line, not this comment, is where the figure for a card comes from.
+// upper bound per iteration when its spins figure is above 0. That line, not this comment, is where the figure for a
+// card comes from.
 static constexpr uint32_t kInFlightKernelSpinBound = 16000000u;
 
 // =============================================================================
