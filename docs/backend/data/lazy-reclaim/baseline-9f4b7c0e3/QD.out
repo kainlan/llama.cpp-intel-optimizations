@@ -1,0 +1,260 @@
+# SYCL Backend Memory Design (unified cache + mem_handle)
+
+**This is the key design constraint of this fork's SYCL backend. Do not forget it.**
+
+Every GPU, host-pinned, staging, scratch, graph-temporary, KV, oneDNN, and
+weight-layout allocation in the SYCL backend flows through **one allocator**
+(the unified cache) and is owned by **one lifetime token** (`mem_handle`). No
+code in the backend calls `sycl::malloc_device` / `sycl::malloc_host` /
+`sycl::free` directly, keys anything by a raw device pointer, or stores a raw
+`void*` as the source of truth for an allocation.
+
+This doc is the narrative onboarding for that design. The authoritative,
+enforceable version — with the exact allowlist of permitted allocation and
+pointer-resolution entry points, and the migration inventory of not-yet-compliant
+sites — is
+[`docs/design/sycl-canonical-memory-architecture.md`](../design/sycl-canonical-memory-architecture.md).
+Code lives in `ggml/src/ggml-sycl/{unified-cache.hpp,unified-cache.cpp,mem-handle.hpp,mem-handle.cpp}`.
+
+## Why
+
+GPU memory on this hardware is scarce and multi-tiered (device VRAM → pinned
+host → mmap). Weights, KV, and scratch compete for it, and the cache must be
+free to **move an allocation between tiers** (evict a weight to host, promote it
+back) at any time. If any consumer held a raw VRAM pointer, that move would
+leave it dangling — `DEVICE_LOST` or silent corruption. So the invariant is:
+
+> The cache owns **placement**. The handle owns **lifetime**. A raw pointer is
+> only a **transient view**, resolved from a handle for one immediate use
+> (a kernel submit, a oneDNN call, a scoped CPU access) and never stored.
+
+## The three primitives
+
+Every memory decision in the backend reduces to one of these three (see the
+canonical contract §1 for the formal version):
+
+1. **Planner** (`compute_placement_plan` → `placement_plan`) — the sole
+   authority for *deciding where memory lives*. Runs once at model-load time and
+   produces a plan covering dense weights, MoE experts, KV cache (per slot,
+   where the layer that executes the slot lives), and oneDNN scratch, assigning
+   each to a device and a VRAM zone.
+
+2. **Unified cache** (`ggml_sycl::unified_cache`) — the sole *allocator and
+   owner* of backend memory. Holds the tiered weight cache (device VRAM / pinned
+   host / mmap, LRU eviction), the VRAM arena and its zones, the host pinned
+   pool, and all runtime/scratch/KV allocations. Enforces the VRAM budget
+   (`min(total*pct, free_at_init)` with the free reading rounded down to
+   64 MiB, less the external headroom) and does ref-counted eviction.
+
+3. **`mem_handle`** (`ggml_sycl::mem_handle`) — the *ownership and lifetime
+   token*. A lightweight, copyable, ref-counted handle that resolves to the
+   current pointer on dereference. Holding a handle guarantees the backing
+   allocation cannot be freed or evicted underneath you.
+
+## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
+
+The division of labour between the planner and the dispatcher is fixed, and it
+runs in exactly one direction:
+
+> **The planning pass decides where data lives. Inference then executes each op
+> where its data already is.** A `mem_handle` can point at a specific GPU's VRAM
+> or at system host pinned memory; if the operand is in a device's VRAM, that
+> device runs the op — if it is in host pinned memory, the **CPU** runs the op.
+
+Placement is chosen for fit and for where execution will be most optimal — e.g.
+**dense weights fill VRAM first, before MoE experts are placed there** — and
+that decision is made in the planning pass and revised only by the plan
+transaction at a graph boundary (the loan, the refill and the named move,
+below), which republishes the plan the next graph reads. The dispatcher never
+re-litigates it at op time. Two symmetric failure modes are therefore forbidden:
+
+- **No GPU "zero-copy" reads of host memory.** Feeding a host-pinned pointer to
+  a GPU kernel is slower than CPU dispatch (measured: CPU AOS 18–30 GB/s vs GPU
+  zero-copy 11.3 GB/s) and breaks the tier abstraction.
+- **No weight streaming.** Copying host-resident weights into device scratch
+  per dispatch so the GPU can run the op is the same violation paid twice — a
+  PCIe copy *plus* scratch pressure. The answer to "this expert is
+  host-resident" is CPU expert dispatch (the `CpuExpertPool` machinery, live in
+  `ggml_sycl_mul_mat_id`), overlapped with GPU work via `sycl::depends_on`
+  (~9.7 µs cross-device latency). If a VRAM-starved configuration is too slow on
+  CPU, the fix is placement (budget, eviction priority), never a streaming path.
+
+**Amendment, 2026-10-19.** The owner amended the "no weight streaming" bullet
+above for prompt processing: *"Our unified cache is meant to intelligently
+handle everything automatically, if it's faster to stream host pinned weights to
+vram it should do that. No idea is too complicated for us to consider."* The
+amendment lets a host-pinned expert be streamed to VRAM for a prompt when the
+cost model says that is faster, and the unified cache is meant to decide
+automatically. Which path runs today is set out under "Two regimes" in the
+subsection below. The 2026-08-16 ruling still stands for where weights live.
+
+Scope boundary, so the rule is not over-applied: staging that converts the
+*format* of **device-resident** data (e.g. on-device dequant of MXFP4 into an
+f16 scratch for oneDNN) is not a placement violation — the bytes never cross the
+host/device boundary. The rule governs *residency*, not layout conversion. Even
+so, such conversion scratch belongs to planned zones (see "Path-scoped zone
+sizing"), not ad-hoc per-dispatch transients.
+
+Conformance is auditable, not aspirational: `llama.cpp-v4jk` tracks the standing
+audit that no dispatch route can receive a host-resident operand and stage it to
+device (the routes themselves carry no residency branch — the diversion must be
+proven structural, upstream, where `requires_host_staging` and the HOST tier are
+modelled).
+
+### The executor cost model and the prefill ring (owner ruling 2026-10-19)
+
+The 2026-08-16 ruling still decides where weights live. Placement assigns each
+expert to a device or to host-pinned memory, and a prompt does not move that
+assignment. The 2026-10-19 amendment governs how a host-resident expert is
+computed, and the executor cost model decides that per layer.
+
+**Decision unit.** The decision is made per layer per micro-batch.
+`moe_exec_weigh` (`moe-exec-cost.hpp`) prices two options for the layer's
+host-resident experts: `t_cpu`, computing them on the CPU where they live, and
+`t_ring`, staging them through the prefill ring and computing them on the
+device. `moe_exec_decision_log` prints one `[MOE-EXEC]` line when a layer's
+recorded choice changes. The regimes below say what each choice does.
+
+**Two regimes.** In decode, host-resident experts compute on the CPU. In prompt
+processing, the path depends on `GGML_SYCL_MOE_EXEC`. Under `auto`, the default,
+a layer's host-resident experts are staged through the ring when the cost model
+chooses the ring. Under `ring`, they are staged on every layer the batched
+executor claims whole, whatever the cost model prices. Under `cpu`, nothing is
+staged. `moe_stream_stage_now` is the one predicate. Task 10
+(llama.cpp-3460) lifted ruling c-3skf (llama.cpp-xod7), under which `auto` only
+recorded the choice. The ring serves one consumer, the batched prompt executor
+(llama.cpp-348c), and only a layer that executor claims whole. The ring's index
+build asks the library claim once per (layer, role) and records the answer on
+each host item: it stages as one AOS slot, and its consumer is the executor.
+`moe_stream_executor_claims` holds for a layer when every host matrix of it is
+such an item and a ring can exist. `begin_layer` gives a RING decision only to
+such a layer, and `executor_claims` asks again once the ring is reserved. A
+layer that the executor does not claim, or whose ring cannot exist, is decided
+for the CPU. So is a layer the cost model prices for the CPU, a layer of a plan
+that left its experts mapped, and every host layer under
+`GGML_SYCL_MOE_EXEC=cpu`. A prompt op of such a layer whose experts are all on
+the host leaves the hybrid world: the retained per-expert path runs it, with the
+host experts on its CPU island, grouped per expert (`moe_pp_cpu_split_choose`).
+The op keeps the hybrid route, which runs host rows one at a time from their
+host leases, when the island cannot run it: a fused or chunked matrix, a type
+that needs its direct kernel, an expert the plan does not place or places on
+another device, or a load that routes experts to a second device. A mixed op,
+with experts on this device and on the host, is split when the batched executor
+takes its device experts in their planned layout: the executor runs those and
+the island runs the rest, one after the other. Otherwise it keeps the hybrid
+route. The ring never serves some of a layer's host matrices while the rest stay
+hybrid, so no staged copy is wasted on a layer that does not run on the device.
+The `STAGED_RING` resolver route is kept, but the ring stages nothing for it:
+every staged entry's consumer is the executor, so the resolver counts a lookup
+as a handoff (`handed_off` on the trace line) when the executor takes the
+weight, and as a CLAIMED refusal otherwise. Under `ring`, a prompt that refused
+any entry logs one WARN (`report_staged_routes`).
+`GGML_SYCL_MOE_EXEC_DECLINE_LAYER` (llama.cpp-ny6i) forces one layer off the
+executor, with the reason `declined`, so a gate can prove the CPU island
+on a layer the executor would claim.
+
+**The ring.** The ring holds one executor window per region, not a layer. The
+executor dequantizes a phase of one role (gate, up or down) at a time, and a
+phase holds `G_plan` experts: the planned f16 weight slot over one expert's f16
+bytes, halved when two fit (the executor's own two-buffer rule, capped by
+`GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX`). `moe_stream_ring_size` is given
+`window_slots`, the smaller of `G_plan` and the most host matrices one role of
+one layer has (`role_items_max`), and sizes two regions of that many slots, each
+slot one matrix of the largest streamable size. `host_matrices_per_layer_max`,
+the slot need of the heaviest whole layer, sizes nothing; it selects the
+ring-unavailable rule for a layer with no host matrix of a streamable type and appears in the ring-unavailable WARN
+beside `window_slots`. The sizing refuses the ring,
+leaving none, when its bytes exceed an eleventh of the device's expert bytes
+counted with the bytes lent to the ring (`bytes > (resident_expert_bytes +
+lent_bytes) / 11`). That is a tenth of what the device's expert set keeps once the
+ring's own loan has left it, and it is the same before the loan and after it.
+Every slot is AOS: the ring does no SOA staging and no reorder.
+
+The windows are the epochs. `moe_stream_phase::window_begin` stages the window the
+executor is about to dequantize, unless the previous call prefetched it, into the
+current region, and then prefetches the next window into the other region, so
+that copy overlaps this window's dequants. A layer's first window of a
+micro-batch is *exposed*: no earlier window hides its copy, and no window
+prefetches across layers. Reuse of a region is ordered on the device behind the
+dequants of the window it last held (`window_done`, the region's read gate) and
+behind the event that ended its previous use, chained through
+`current_region_gate`, so the host never waits.
+
+`moe_stream_ring::reserve` takes the ring's slots from the WEIGHT zone, one
+allocation per slot. Each slot first calls `unified_cache_zone_allocate_owner`.
+If the zone refuses, a second attempt goes through `unified_allocate_owner`, as
+an `EXPERT_STAGING` allocation in the `moe_stream_ring` cohort that prefers the
+WEIGHT zone and forbids a spill. Each resulting `alloc_owner` is wrapped with
+`mem_handle::from_owned_alloc`, and `moe_stream_ring::acquire_slot` hands out
+each slot as its own `mem_handle`, so no raw pointer is kept.
+
+**The copy queue.** The ring copies on the cache's BCS queue
+(`unified_cache::get_bcs_queue`, which falls back to the DMA queue and then to
+the compute queue), and the load-time H2D probe times the same queue, so the rate
+that prices the ring's copy term is the rate the ring sees. No Level Zero
+copy-engine queue was built. The Task 4 spike (llama.cpp-efck, c-0cu6) timed a
+64 MiB pinned copy on either cache queue at 2.5 to 3.5 ms while a one-work-group
+or full-EU spin kernel held the compute queue for 89 to 131 ms, on both cards:
+every row `overlap=yes` and `staged_h2d=0`. The corrected engine counters of a
+later run (c-2oac) show the BCS class busy and the CCS class at 0 on five of eight
+rows, for either queue: under the v2 Level Zero adapter the copies from either
+queue already run on the blitter and overlap compute, so the
+`GGML_SYCL_COPY_ENGINE` knob was descoped (llama.cpp-a64a).
+
+**The planned room.** At default placement the routed experts fill the WEIGHT
+zone, and a loan cannot fund a slot larger than every lendable matrix, so the
+ring's room is planned and the loan is the fallback. The single-device planner
+holds the room before it packs the routed experts (`hold_moe_stream_ring_room`,
+the last term after the KV room and the PP-alternate charges). The room is the
+ring's own size: `moe_stream_plan_ring_geometry`, which the phase and the fit
+size the ring with, under the planned f16 weight slot, the executor's group cap
+and nothing lent, over the host experts the pack is predicted to leave. Holding
+the room can push more experts to the host and widen the ring, so the planner
+packs again with the room held until the ring fits in it, for at most 8 rounds.
+A run that has not settled by then holds the 8th round's ring, which no pack
+with that room held was checked against; the line says so, the phase's ring can
+then be larger, and the loan funds the rest. The room is held whole or not at
+all. In a settled run it cannot exceed what is left, because with nothing left
+for the experts the ring's cap refuses the ring first. In a run that has not
+settled, a partial room would send every expert to the host for a ring the cap
+then refuses. The room comes out of the WEIGHT zone's remaining bytes and
+counts in the plan's `vram_bytes`, which the WOQ guard keeps free. It is
+accounting, not an allocation: the ring still reserves its slots at each prompt
+and releases them at its end. The runtime KV re-derivation keeps the room in
+the plan's accounting (`refresh_kv_byte_totals`), and the oneDNN scratch ring's
+budget room, which reads `vram_bytes`, leaves it alone. The runtime KV fit does
+not: it reads the zone's live free bytes (`ggml_sycl_kv_capacity_live`), and
+the ring holds no slots between prompts, so there the room counts as KV
+headroom. KV has priority at runtime, as in the planner's order of dense
+weights, then KV, then experts. A context whose KV exceeds the load plan's KV
+plus its KV room therefore takes the ring's room. The prompt's reserve is then
+refused, and the loan and the "reserve refused" line are what remain; no
+plan-time line says why, and on Qwen3.8 the loan finds nothing to lend. The
+room needs no padding: the ring allocates each slot at
+`MOE_STREAM_RING_SLOT_ALIGN`, which is the zone allocator's 256-byte grain, the
+slot is a multiple of it, and the allocator keeps no header in the zone. Only
+the single-device planner holds a room. A multi-device plan holds none, so there
+the ring still depends on the loan. One
+`[SYCL-PLAN] MoE window ring room` line per placement pass that sizes a ring
+names the room and the experts it displaced, as a WARN when it displaced any or
+did not settle. None is held, with a WARN, when the eleventh-of-the-expert-bytes
+cap above refuses the ring once the room is held, or when the room exceeds what
+is left; the ring then needs the loan below. The staged-type mask the room is
+sized over is the type half of the executor'
+
+Summarize the design described above in five short bullet points.
+
+<think>
+
+</think>
+
+Here is a summary of the SYCL backend memory design:
+
+*   **Unified Ownership & Lifetime:** All memory allocations flow through a single `unified_cache` allocator, managed by ref-counted `mem_handle` tokens that guarantee lifetime safety and allow the cache to move data between tiers (VRAM, pinned host, mmap) without dangling pointers.
+*   **Placement-Driven Execution:** The planning pass strictly determines data residency; inference executes operations where the data already resides (GPU for VRAM, CPU for host-pinned), explicitly forbidding GPU "zero-copy" reads of host memory or ad-hoc weight streaming to maintain tier abstraction.
+*   **Prefill Ring for Host Experts:** An amendment allows host-resident MoE experts to be streamed to VRAM during prompt processing via a dedicated "prefill ring" if a cost model determines it is faster than CPU dispatch, using a double-buffered window to overlap PCIe copies with GPU dequantization.
+*   **Planned VRAM Reservation:** The planner proactively reserves VRAM space for the prefill ring within the weight zone before packing experts, ensuring the ring can allocate slots without relying on dynamic loans or evicting critical KV cache data.
+*   **Strict Pointer Discipline:** Raw device pointers are treated only as transient views resolved from handles for immediate use (e.g., kernel submission) and are never stored, ensuring that any cache-driven data movement remains transparent to the execution logic. [end of text]
+
+
+CMD_RC=0

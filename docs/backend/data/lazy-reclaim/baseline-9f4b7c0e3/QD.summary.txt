@@ -1,0 +1,6 @@
+rc=0 kernel_reset_lines=0 text_md5=4c9e55fa81
+HEAD=9f4b7c0e3 ninja=2 load=33.28 before: HostBacking_kB: 4374940 MemAvailable: 199221208 kB Shmem: 1601008 kB 
+peak HostBacking_kB=67033096 (2 s samples while the command ran)
+settled HostBacking_kB: 5815536 MemAvailable: 193849572 kB Shmem: 3456144 kB 
+common_perf_print:        eval time =   16830.72 ms /   301 runs   (   55.92 ms per token,    17.88 tokens per second)
+common_perf_print: prompt eval time =   22553.67 ms /  4065 tokens (    5.55 ms per token,   180.24 tokens per second)

@@ -1,0 +1,1 @@
+[EXT-ALLOC] dev=0 arena=1 bytes=7315200 tag=unified_alloc:device cohort=ggml-sycl.cpp:124050 site=ggml-sycl.cpp:124050 role=1 category=1 prefer_vram_zone=1 total_external=7315200

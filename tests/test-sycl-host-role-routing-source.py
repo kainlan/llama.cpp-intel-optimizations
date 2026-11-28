@@ -573,14 +573,15 @@ SITE_TABLE = [
 ] + [
     (_GS, "ggml_sycl_mul_mat_id", i + 2, _AMHP, _HC, _ES, "-", cohort, "-", "host", "SCRATCH", "-", "EXPERT")
     for i, cohort in enumerate(['"moe_cpu_dispatch_act"', '"moe_cpu_dispatch_out"', '"moe_q1_nvfp4_recipe_workspace"',
-                                '"moe_planner_cpu_act"', '"moe_planner_cpu_out"', '"moe_planner_cpu_weight"'])
+                                '"moe_cpu_dispatch_activation_q8"', '"moe_planner_cpu_act"', '"moe_planner_cpu_out"',
+                                '"moe_planner_cpu_weight"'])
 ] + [
     (_GS, "ggml_sycl_moe_direct_host_prepare", i + 1, _AMHP, _HC, _ES, "-", cohort, "-", "host", "SCRATCH", "-",
      "EXPERT")
     for i, cohort in enumerate(['"moe_direct_host_activation"', '"moe_direct_host_output"',
                                 '"moe_direct_host_activation_q8"', '"moe_q1_nvfp4_recipe_workspace"'])
 ] + [
-    (_GS, "ggml_sycl_mul_mat_id", 8, "assign", _HC, _ES, "-", '"moe_pp_cpu_island_act"', "-", "host", "SCRATCH", "-",
+    (_GS, "ggml_sycl_mul_mat_id", 9, "assign", _HC, _ES, "-", '"moe_pp_cpu_island_act"', "-", "host", "SCRATCH", "-",
      "EXPERT"),
     (_GS, "ggml_sycl_attn_host_staging_block_alloc", 1, "assign", _HC, "COMPUTE", "DEVICE",
      "host_staging_kind_name(kind)", "DEVICE", "host", "SCRATCH", "ggml_sycl_attn_host_staging_token", "DEVICE"),
@@ -760,9 +761,10 @@ NEW_ROWS = {
 
 # The doc's per-class counts that the tree no longer matches: (phrase in the doc, class, role, the tree's count).
 DOC_COUNT_DRIFT = [
-    ("23 `EXPERT_STAGING`", "EXPERT", _ES, 28,
-     "ggml_sycl_mul_mat_id's moe_q1_nvfp4_recipe_workspace and ggml_sycl_moe_direct_host_prepare's activation, output, "
-     "activation_q8 and recipe workspace are new; moe_stream_ring::reserve is a 29th, device tier"),
+    ("23 `EXPERT_STAGING`", "EXPERT", _ES, 29,
+     "ggml_sycl_mul_mat_id's moe_q1_nvfp4_recipe_workspace and moe_cpu_dispatch_activation_q8 and "
+     "ggml_sycl_moe_direct_host_prepare's activation, output, activation_q8 and recipe workspace are new; "
+     "moe_stream_ring::reserve is a 30th, device tier"),
 ]
 
 

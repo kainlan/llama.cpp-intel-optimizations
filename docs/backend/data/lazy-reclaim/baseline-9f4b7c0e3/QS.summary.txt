@@ -1,0 +1,8 @@
+rc=0 kernel_reset_lines=0 text_md5=faacbed8de
+HEAD=9f4b7c0e3 ninja=2 load=26.07 before: HostBacking_kB: 3924324 MemAvailable: 205297524 kB Shmem: 1439176 kB 
+peak HostBacking_kB=78576512 (2 s samples while the command ran)
+settled HostBacking_kB: 4177476 MemAvailable: 200154548 kB Shmem: 1601000 kB 
+common_perf_print:        eval time =   16903.99 ms /   127 runs   (  133.10 ms per token,     7.51 tokens per second)
+common_perf_print: prompt eval time =    3113.31 ms /   349 tokens (    8.92 ms per token,   112.10 tokens per second)
+5.29.364.275 W [MOE-SWAP] device 0: 129 boundaries (0 off, 0 skipped, 0 held by loans), 127 decode graphs (64 after a move), 5310 proposals, 5310 evicts (14004.9 MiB), 5310 admits (14004.9 MiB), 0 restores, pending high-water 3651; prompt boundaries 1: 3651 proposals, 3651 admits (9629.3 MiB), K 1.69 (CPU 22.0 GB/s, h2d 26.0 GB/s)
+5.29.364.644 W [MOE-SWAP] device 0: accepted transactions 64 (evict 32, admit 32) over 127 decode graphs; open slots 0; deferred for host room 0 (last room 12435.8 MiB); held for device room 0; no admissible host expert at 0 boundaries (0 file-mapped triplets passed over); off: none; settled from the plan after a throw: 0 batches (0 moves moved); unsettled at report: 0 moves; transaction cost over

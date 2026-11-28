@@ -1,0 +1,4 @@
+[EXT-ALLOC] dev=0 arena=1 bytes=331776 tag=unified_alloc:device cohort=moe_expert_ptr_tables site=unified-cache.cpp:30209 role=7 category=6 prefer_vram_zone=5 total_external=331776
+[EXT-ALLOC] dev=0 arena=1 bytes=20480 tag=unified_alloc:device cohort=moe_ids_staging site=unified-cache.cpp:30209 role=7 category=6 prefer_vram_zone=5 total_external=352256
+[EXT-ALLOC] dev=0 arena=1 bytes=40960 tag=unified_alloc:device cohort=moe_compact_ptrs site=unified-cache.cpp:30209 role=7 category=6 prefer_vram_zone=5 total_external=393216
+[EXT-ALLOC] dev=0 arena=1 bytes=4 tag=unified_alloc:device cohort=moe_compact_missing site=unified-cache.cpp:30209 role=7 category=6 prefer_vram_zone=5 total_external=393220
