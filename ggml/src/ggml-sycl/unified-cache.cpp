@@ -18683,14 +18683,20 @@ void unified_cache_file_mapped_counters_log() {
                   static_cast<unsigned long long>(unified_cache_file_mapped_device_copies_outside_materialization()));
 }
 
+const char * unified_cache_expert_mapped_parity_mode() {
+    const char * parity_env = std::getenv("GGML_SYCL_EXPERT_MAPPED_PARITY");
+    return parity_env && parity_env[0] != '\0' && parity_env[0] != '0' ? parity_env : nullptr;
+}
+
 // Whether a device AOS expert still holds the mapped file bytes it was staged from, so dropping it to the mapping would
 // lose nothing: each live device expert whose source lies in [base, base + size), the mapping about to be released, is
-// read back and compared with it. The gate is read before anything is collected, allocated or copied, so with it unset
-// this costs one getenv per freed mapping. Each read-back is waited on: a teardown diagnostic may wait, a decode or
-// reclaim path may not, so it refuses while a graph computes.
+// read back and compared with it. The SYCL_Mapped buffer's free reads the gate before it looks up the cache, so with the
+// gate unset a freed mapping costs one getenv and nothing else; here it is read again before anything is collected,
+// allocated or copied. Each read-back is waited on: a teardown diagnostic may wait, a decode or reclaim path may not, so
+// it refuses while a graph computes.
 void unified_cache::report_expert_mapped_parity(const void * base, size_t size) {
-    const char * parity_env = std::getenv("GGML_SYCL_EXPERT_MAPPED_PARITY");
-    if (!parity_env || parity_env[0] == '\0' || parity_env[0] == '0' || !base || size == 0) {
+    const char * parity_env = unified_cache_expert_mapped_parity_mode();
+    if (!parity_env || !base || size == 0) {
         return;
     }
     if (unified_cache_is_graph_compute_active()) {
@@ -18702,9 +18708,12 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
     const uint8_t * lo   = static_cast<const uint8_t *>(base);
 
     // One expert to read back: where its mapped bytes are, how many of them its tensor has (the entry may be padded
-    // past them, and the padding is zeros, not file bytes), and what keeps its device bytes alive until the read-back
-    // completes: the entry's own owner, or for an arena entry a handle over its storage, plus a bulk allocation's
-    // shared owner. `shared` is the loan's test for storage the expert does not own alone.
+    // past them, and the padding is zeros, not file bytes), the events its last writes recorded, and a handle for the
+    // copy's source. For an entry with its own owner (direct_alloc_owner) the handle is a copy of that owner, which
+    // keeps the allocation itself alive. For an arena entry it is a chunk lease, which keeps the arena chunk mapped but
+    // not the entry's range: once the locks drop the entry can be retired, and a range freed and reused meanwhile reads
+    // back as `differ`, never as a use-after-free. Such an entry always counts under `shared`, the loan's test for
+    // storage the expert does not own alone, so a `differ` is read beside `shared`.
     struct parity_source {
         const void *             src   = nullptr;
         size_t                   bytes = 0;
@@ -18719,8 +18728,8 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
     uint64_t                   not_mapped  = 0;
     size_t                     stage_bytes = 0;
     {
-        // Every handle is built under both locks, so no entry can go between the copy-out and its read-back; both are
-        // dropped before anything is copied.
+        // Each source is copied out under both locks, which are dropped before anything is copied. The read-back is
+        // ordered only after the ready and write events captured here, not after anything written later.
         std::shared_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
         std::shared_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
         std::lock(direct_lock, cache_lock);
@@ -18735,8 +18744,9 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
             const bool      here  = src >= lo && static_cast<size_t>(src - lo) < size;
             const size_t    bytes = key.id.nbytes != 0 && key.id.nbytes <= e.size ? key.id.nbytes : e.size;
             if (!here) {
-                // Another mapping's expert is that buffer's to report; one whose source no mapping holds cannot be
-                // dropped at all.
+                // Another live mapping's expert is that buffer's to report. One whose source no live mapping holds
+                // counts here: never mapped, or its file's mapping already released by an earlier buffer's free, since
+                // a device expert does not hold its mapping's owner.
                 if (!registry.is_file_mapped(e.src_ptr)) {
                     ++not_mapped;
                 }

@@ -1,9 +1,9 @@
 # Spike: can a device expert be dropped to its file mapping?
 
-The lazy-reclaim plan's Track B wants a clean device expert to be **dropped** when it is evicted, not written back
-to the host: if the model file's mapping still holds exactly the bytes the device copy was staged from, the eviction
-loses nothing, and the expert comes back later from the mapping through a pinned staging bounce. This spike answers
-two questions before any of that is built:
+A planned eviction mode would **drop** a clean device expert when it is evicted, not write it back to the host: if
+the model file's mapping still holds exactly the bytes the device copy was staged from, the eviction loses nothing,
+and the expert comes back later from the mapping through a pinned staging bounce. This spike answers two questions
+before any of that is built:
 
 - (a) Does a device AOS expert staged from the mapping still hold exactly the mapped file bytes when it is evicted?
   Which canonical models have device experts it applies to?
@@ -36,14 +36,22 @@ individually owned (`GGML_SYCL_UNIFIED_SOA` defaults on), and whether every such
 released. `llama_model`'s destructor frees the model's buffers before the SYCL unload hook reclaims its cache entries,
 so the device experts are still in the cache when it runs.
 
-- `GGML_SYCL_EXPERT_MAPPED_PARITY` unset, empty or `0`: off. The gate is read before anything is collected, allocated
-  or copied, so it costs one `getenv` per freed mapping.
+- `GGML_SYCL_EXPERT_MAPPED_PARITY` unset, empty or `0`: off. The buffer's free reads the gate
+  (`unified_cache_expert_mapped_parity_mode`) before it looks up any cache, with the device recorded in the buffer at
+  creation, so with the gate off a freed mapping costs one `getenv` and nothing else. The report reads the gate through
+  the same function.
 - `GGML_SYCL_EXPERT_MAPPED_PARITY=1`: for each live (not retired, not `FAILED` or `EVICTING`) device `MOE_EXPERT` entry,
-  under `direct_stage_mutex_` and `rw_mutex_` shared, it copies out the source pointer, the compare length and a
-  handle that keeps the device bytes alive (the entry's `direct_alloc_owner`, or for an arena entry a handle over its
-  storage, plus a bulk allocation's `storage_owner`). With both locks dropped it reads each one back over the DMA
-  queue into one pinned `EXPERT_STAGING` stage, waits, and `memcmp`s it with the mapping. The wait is a teardown
-  diagnostic's; it refuses while a graph computes (`[EXPERT-PARITY-SKIPPED]`).
+  under `direct_stage_mutex_` and `rw_mutex_` shared, it copies out the source pointer, the compare length, the
+  entry's ready and last-write events, a bulk allocation's `storage_owner` and a handle for the device bytes. With both
+  locks dropped it reads each one back over the DMA queue into one pinned `EXPERT_STAGING` stage, waits, and
+  `memcmp`s it with the mapping. The wait is a teardown diagnostic's; it refuses while a graph computes
+  (`[EXPERT-PARITY-SKIPPED]`).
+- Lifetime: for an entry with its own owner the handle is a copy of its `direct_alloc_owner`, which keeps the
+  allocation alive. For an arena entry it is a chunk lease, which keeps the arena chunk mapped but not the entry's
+  range: if the entry is retired after the locks drop and its range reused, the read-back reads the new bytes and
+  counts `differ`, never a use-after-free. Such an entry always counts under `shared`. The read-back is ordered after
+  the events captured under the locks only, not after a write made later. **When a line shows `differ > 0`, look at
+  its `shared`**: a `differ` that `shared` can cover may be a reused range, not a changed expert.
 - `GGML_SYCL_EXPERT_MAPPED_PARITY=flip`: the same, and one byte of the first read-back is flipped before its compare,
   so `differ >= 1`. A `flip` run that prints `differ=0` means the probe is broken.
 
@@ -58,13 +66,16 @@ It prints one WARN line per freed mapping:
 | `compared` | AOS device experts whose source lies in this mapping, read back and compared |
 | `equal` / `differ` | of those, how many match the mapping byte for byte over the tensor's bytes per expert |
 | `not_aos` | device experts whose source lies in this mapping but whose layout is not AOS: the drop does not apply |
-| `not_mapped` | device experts whose source lies in no live `FILE_MAPPED` reservation, or runs past this one's end |
+| `not_mapped` | device experts whose source lies in no live `FILE_MAPPED` reservation, or runs past this one's end; read it from the run's first line |
 | `shared` | of `compared`, how many do not own their storage alone (the loan's own refusal: a bulk allocation, a pool slot, an owner that is not exactly the entry): the drop cannot give their room back on its own |
 | `bytes` | the bytes compared |
 
 A multi-file model (Qwen3.8 Flash has six) frees one mapping per file and prints one line per file. An expert is
 attributed to the mapping its source lies in, so **sum** `compared`, `equal`, `differ`, `not_aos`, `shared` and
-`bytes` over the lines. `not_mapped` is the same set of entries on every line: read it from one line, do not sum it.
+`bytes` over the lines. Read `not_mapped` from the run's **first** `[EXPERT-MAPPED-PARITY]` line, and do not sum it: a
+file's reservation is released when its buffer is freed, and a device expert does not hold its mapping, so every
+device expert of a file already freed counts as not mapped on each later line. On the first line every mapping is
+still live, so its `not_mapped` counts only the experts whose source no mapping ever held.
 
 ## Instrument 2: the bounce probe
 
@@ -72,7 +83,9 @@ The `mapping_bounce_probe` case of `test-moe-expert-loan` (`test_expert_mapping_
 `ggml/src/ggml-sycl/ggml-sycl.cpp`). It writes a 64 MiB file in the working directory (not `/tmp`, a tmpfs whose pages
 are always resident) with `O_DIRECT`, so none of its pages is cached, and maps it with `unified_allocate_file_mapping`,
 as `map_host_copy` does. (`posix_fadvise(DONTNEED)` would do the same, but the raw-mapping allowlist,
-`tests/test-sycl-raw-mmap-allowlist-source.py`, keeps every page-advice call in the file-mapping wrappers.) Then, per 4 MiB chunk (about one GPT-OSS 20B MXFP4 expert
+`tests/test-sycl-raw-mmap-allowlist-source.py`, keeps every page-advice call in the file-mapping wrappers.) A file
+system that refuses `O_DIRECT` at open, or refuses or shortens a direct write, gets the whole file written again from
+offset 0 without it, and the line reports `direct_write=0`. Then, per 4 MiB chunk (about one GPT-OSS 20B MXFP4 expert
 member), it copies the chunk from the mapping into its own pinned `EXPERT_STAGING` stage
 (`alloc_pinned_stage_handle_terminal`) and submits one `mem_copy_async` from the stage to a 4-slot device ring on the
 cache's BCS queue: a cold pass, a warm pass, then the same H2Ds from the filled stages alone. The probe waits on the
@@ -93,7 +106,7 @@ each ring slot holds the file's bytes of the last chunk sent to it.
 | `direct_submit_us` | mean H2D submit per chunk with no `memcpy`, so `submit_us - direct_submit_us` is the copy's share |
 | `alloc_us` | mean time to allocate one stage, not inside `submit_us` |
 | `probed_gbps` | the load-time pinned H2D probe (`ggml_sycl_h2d_probed_gbps`); 0 in the fixture, which loads no model |
-| `resident_before`, `direct_write` | pages of the file resident (`mincore`) before the cold pass, and whether the `O_DIRECT` write was taken (a file system that refuses it gets a cached write): a cold figure counts only when `resident_before` is near 0 |
+| `resident_before`, `direct_write` | pages of the file resident (`mincore`) before the cold pass, and whether the whole file went out by the `O_DIRECT` write (0: it was written through the page cache): a cold figure counts only when `resident_before` is near 0 |
 
 ## Lead commands
 
@@ -162,12 +175,15 @@ stream phase must use (ii).
 
 ## Decision rules
 
-- `differ == 0` on every model and card where `compared > 0` is the precondition for every drop task. If not, Track B
-  stops.
+- `differ == 0` on every model and card where `compared > 0` is the precondition for every drop task. If not, the drop
+  is not built. A `differ` that `shared` can cover is read first as a reused arena range (see Lifetime above).
+- A model qualifies for the drop when its summed `compared - shared > 0`: it has device experts that match the mapping
+  and own their storage alone, so dropping one gives its room back. Record in the parity table which models qualify.
 - `compared > 0` on at least one model and card, or the probe proves nothing. `compared == 0` with `not_aos > 0`
-  everywhere means the drop never applies: Track B stops and plans no further tasks. `compared == 0` with every count 0
-  means the hook ran after the device entries were gone: move it to a point where both the entries and the mapping
-  are live, and run again.
+  everywhere means the drop never applies, and no further drop task is planned. `compared == 0` with the summed
+  counts and the first line's `not_mapped` all 0 means the hook ran after the device entries were gone: move it to a
+  point where both the entries and the mapping are live, and run again. (A later line's `not_mapped` can be above 0
+  even then, from an earlier file's released mapping, so it does not count against this rule.)
 - `staged_h2d_delta` must be 0. If not, the mapped bounce routes its H2D through `mem_copy_direct_submit` with the stage
   as the source.
 

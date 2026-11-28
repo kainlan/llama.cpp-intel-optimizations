@@ -10323,6 +10323,11 @@ void unified_cache_file_mapped_load_leave() noexcept;
 // survives llama-completion's default log threshold (§5.3 "Where the lead reads both counters").
 void unified_cache_file_mapped_counters_log();
 
+// The mode GGML_SYCL_EXPERT_MAPPED_PARITY asks unified_cache::report_expert_mapped_parity for ("1", "flip"), or null
+// when it is unset, empty or 0. One getenv and nothing else, so a SYCL_Mapped buffer's free asks it before it touches the
+// backend or a cache, and the report asks the same function, so the two cannot disagree on whether it is on.
+const char * unified_cache_expert_mapped_parity_mode();
+
 // A cache materialization on this thread: direct_stage_weight, the expert stages and the fills they run. Its copies of
 // mapped bytes are the materialization itself, not a device read of the file, so they are not counted. Thread-local:
 // another thread's copy during the materialization is still counted.

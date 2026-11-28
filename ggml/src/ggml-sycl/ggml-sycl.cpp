@@ -30742,10 +30742,11 @@ std::string test_expert_mapping_bounce_probe() {
     }
     // In the working directory, not /tmp (a tmpfs, whose pages are always resident), and written with O_DIRECT, so no
     // page of the file is cached when it is mapped and the first pass reads it cold. A file system that refuses O_DIRECT
-    // takes a cached write instead, and resident_before then shows the first pass warm.
-    char       path[]       = "./test-bounce-probe-XXXXXX";
-    int        fd           = ::mkostemp(path, O_DIRECT);
-    const bool direct_write = fd >= 0;
+    // takes a cached write instead, and resident_before then shows the first pass warm. So does one that opens the file
+    // but refuses or shortens a direct write: O_DIRECT is cleared and the whole file is written again from offset 0.
+    char path[]       = "./test-bounce-probe-XXXXXX";
+    int  fd           = ::mkostemp(path, O_DIRECT);
+    bool direct_write = fd >= 0;
     if (fd < 0) {
         std::strcpy(path, "./test-bounce-probe-XXXXXX");
         fd = ::mkstemp(path);
@@ -30754,12 +30755,22 @@ std::string test_expert_mapping_bounce_probe() {
         return "no file for the bounce probe in the working directory";
     }
     size_t written = 0;
-    while (written < file_bytes) {
-        const ssize_t n = ::write(fd, image + written, file_bytes - written);
-        if (n <= 0) {
-            break;
+    for (int write_round = 0; write_round < 2 && written < file_bytes; ++write_round) {
+        if (write_round == 1) {
+            const int flags = ::fcntl(fd, F_GETFL);
+            if (!direct_write || flags < 0 || ::fcntl(fd, F_SETFL, flags & ~O_DIRECT) != 0) {
+                break;
+            }
+            direct_write = false;
+            written      = 0;
         }
-        written += static_cast<size_t>(n);
+        while (written < file_bytes) {
+            const ssize_t n = ::pwrite(fd, image + written, file_bytes - written, static_cast<off_t>(written));
+            if (n <= 0) {
+                break;
+            }
+            written += static_cast<size_t>(n);
+        }
     }
     file_mapping_request req{};
     req.device      = fx.device;
@@ -59299,6 +59310,9 @@ struct sycl_mapped_buf_ctx {
     void *                base             = nullptr;
     size_t                size             = 0;
     uint64_t              base_file_offset = 0;  // the file offset `base` stands for, page aligned
+    // The buffer type's device, recorded at creation so the free never resolves it: resolving goes through
+    // ggml_backend_sycl_reg(), which would re-arm a backend that is shutting down.
+    int                   device           = -1;
 };
 
 static const char * ggml_backend_sycl_mapped_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -59307,11 +59321,13 @@ static const char * ggml_backend_sycl_mapped_buffer_type_name(ggml_backend_buffe
 }
 
 static void ggml_backend_sycl_mapped_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    auto *    ctx    = static_cast<sycl_mapped_buf_ctx *>(buffer->context);
-    // Before the owner goes, while the mapping is still live: the parity report reads it (off unless asked for).
-    const int device = ggml_sycl_device_id_from_backend_dev(buffer->buft->device);
-    if (ggml_sycl::unified_cache * cache = ggml_sycl::get_existing_unified_cache_for_device(device)) {
-        cache->report_expert_mapped_parity(ctx->base, ctx->size);
+    auto * ctx = static_cast<sycl_mapped_buf_ctx *>(buffer->context);
+    // Before the owner goes, while the mapping is still live: the parity report reads it. Its gate is asked first, so
+    // with it unset the free costs one getenv and looks up no cache.
+    if (ggml_sycl::unified_cache_expert_mapped_parity_mode() != nullptr) {
+        if (ggml_sycl::unified_cache * cache = ggml_sycl::get_existing_unified_cache_for_device(ctx->device)) {
+            cache->report_expert_mapped_parity(ctx->base, ctx->size);
+        }
     }
     delete ctx;
 }
@@ -59685,6 +59701,7 @@ ggml_backend_buffer_t ggml_backend_sycl_mapped_buffer_from_file(ggml_backend_dev
     ctx->base             = meta.ptr;
     ctx->size             = meta.size;
     ctx->base_file_offset = reservation_first;
+    ctx->device           = device;
 
     ggml_backend_buffer_i iface{};
     iface.free_buffer   = ggml_backend_sycl_mapped_buffer_free_buffer;
