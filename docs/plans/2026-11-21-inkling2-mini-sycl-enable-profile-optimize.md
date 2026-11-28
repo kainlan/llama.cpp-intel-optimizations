@@ -8231,7 +8231,11 @@ temporary, `packed_rows_dev`, as Task 24's BF16 arm admits its row map; the scra
   - Inkling's B70 prompt runs about 4.7% faster at pp512 and about 3% faster on the long prompt.
 - *Next.* The remaining per-expert submission is the dequant, 96,556 per pass with 768.8 GB written. The profile
   does not time its kernel. The next task measures that time and removes the per-micro-batch dequant (see "Not in
-  scope" above).
+  scope" above). **Scheduled (2026-11-28):** see
+  `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md` for the full specs of **Task 26a** (batched per-phase F16
+  dequant + dequant profiler timing, `llama.cpp-cl5q` part b), **Task 26b** (`fmcp` Stage 4 width lift past 512 rows),
+  **Task D1** (decode host-submission overhead: `binbcast` `REUSE`, `REPEAT` elision, resident-decode bundle/scratch
+  reuse, tiny F32 GEMV), and **Task H1** (`IQ1_S`/`IQ1_M`/`IQ4_XS` MMVQ-ID kernels + claim-without-ring guard).
 - *Follow-ups on `llama.cpp-cl5q`* (comment `c-pkth`): the table could carry `{i1, i2, packed_row}` directly, and the
   table's upload could share the row map's stage.
 
@@ -8863,7 +8867,7 @@ run ran once, B70 = `level_zero:0`, B50 = `level_zero:1`, and pp / tg are in t/s
 ## Tracker tasks owed (kept here because the tracker is unreachable from the lead session)
 
 *Left by Task 21, step 1d (2026-11-24):*
-- IQ expert types have no device prompt route without the ring. IQ1_S, IQ1_M and IQ4_XS have no MMVQ id kernel, so
+- **[Scheduled: Task H1 in `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md`]** IQ expert types have no device prompt route without the ring. IQ1_S, IQ1_M and IQ4_XS have no MMVQ id kernel, so
   a resident prompt node of theirs runs only on the batched oneDNN executor, in the PP MoE ring, and decode stays
   refused for them. Step 1d therefore keeps their ring even where the plan made with it leaves their experts on the
   host, and a model whose IQ experts overflow a card pays the ring's room in experts moved to the host. The executor's
@@ -8910,11 +8914,12 @@ run ran once, B70 = `level_zero:0`, B50 = `level_zero:1`, and pp / tg are in t/s
 - The Q1_0/NVFP4 direct route copies the ids to the host and waits for them on every expert node
   (`ggml_sycl_copy_ids_to_host` under `MOE_WAIT_B1`): 88 waits per decoded Inkling token. Task 8g's BF16
   route reads the ids on the card from the tensor's full-coverage table. Candidate for Stage 3: the same for
-  Q1_0/NVFP4 when every expert is on the card.
-- The bin-broadcast op submits a marker per op in its default event mode and waits on the whole queue after
+  Q1_0/NVFP4 when every expert is on the card. *(Done for all-resident NVFP4 decode in Task 18; per-node host cost
+  follow-up scheduled as Task D1c in `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md`.)*
+- **[Scheduled: Task D1a in `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md`]** The bin-broadcast op submits a marker per op in its default event mode and waits on the whole queue after
   any op with a staged host source (`binbcast.cpp`). Candidates for Stage 3; the census after Tasks 8g and 8i
   says who still stages.
-- The residual query weights (`attn_res_query`, `ffn_res_query`, `output_res_query`, `msg_query`) go through
+- **[Scheduled: Task D1b in `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md`]** The residual query weights (`attn_res_query`, `ffn_res_query`, `output_res_query`, `msg_query`) go through
   a `REPEAT` that is an identity copy at one token (`src/models/inkling2.cpp`, `graph::mix`): 208 dispatches
   per decoded token.
 - GPT-OSS's 72 expert `.bias` tensors are planned dense on the card and registered as expert weights, the
