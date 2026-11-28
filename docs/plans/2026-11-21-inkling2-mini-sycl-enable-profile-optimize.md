@@ -8934,6 +8934,8 @@ code-quality review (2026-11-28): a leg let go mid-batch waits for at most the i
    - the task's `recipe.request.type`, `K` or `N` differs from task 0's, as `RECIPE_MISMATCH`.
 3. Let `qrow = ggml_row_size(checked[0].traits->vec_dot_type, K)`, and `wrow = ggml_row_size(type, K)`. If `q8 ==
    nullptr` or `q8_bytes < n_tasks * qrow`, refuse `WORKSPACE_UNDERSIZED` with `*failed_task = 0`.
+3b. If `let_go` is set, return false with `*reject = NONE` and `*failed_task = n_tasks`, before anything is quantized
+   or written.
 4. Quantize: for each t, `checked[t].vdt->from_float(tasks[t].activations, q8 + t * qrow, K)`. Under
    `GGML_SYCL_HAS_TBB` and `n_tasks > 8`, do it inside `ggml_sycl_cpu_arena().execute([&]{
    parallel_for(blocked_range<size_t>(0, n_tasks, 8), ...) })`, otherwise serially: a decode leg's 2-3 tasks
@@ -8974,8 +8976,10 @@ made, so a refused leg allocates nothing; the allocation follows the `output` al
   `refuse_workspace("activation_q8", q8_size, std::nullopt)`. It has no plan term, the same as `activation` and
   `output`. It is `host.size()` rows of `ggml_row_size(vec_dot_type, K)` bytes, about 0.27x the f32 bytes of that
   many rows. It is not a quarter of the f32 activation span: the span holds dense rows, and for gate_up (`ne11 == 1`) up
-  to top_k tasks share one dense row, so the Q8 buffer can be about 2.1x the span. It is unplanned like `activation`
-  and `output`, and fits through the same host SCRATCH headroom (corrected 2026-11-28, code-quality review).
+  to top_k tasks share one dense row, so the Q8 buffer can be about 2.1x the span: Inkling's top_k is 8
+  (`n_expert_used = 8` in its load log, as the 2026-11-28 re-review read it), and 8 x 0.27 is about 2.1. It is
+  unplanned like `activation` and `output`, and fits through the same host SCRATCH headroom (corrected 2026-11-28,
+  code-quality review).
 - Update the comment at `:93202-93204` to list `activation_q8` with the buffers that have no plan term.
 
 **Launch (`ggml_sycl_moe_direct_host_launch`).** Replace the per-task loop (`:93300-93319`) with:
