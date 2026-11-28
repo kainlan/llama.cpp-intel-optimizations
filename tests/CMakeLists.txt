@@ -1078,6 +1078,12 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-retention-source.py)
     set_tests_properties(test-sycl-moe-ptr-table-retention-source PROPERTIES
         LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 30)
+    # A direct-stage fill from a cache-entry source must hold the source's lease to the
+    # fill's event, or a reclaim could free it under the copy. Text-only, no device.
+    add_test(NAME test-sycl-direct-stage-source-lease-source
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-direct-stage-source-lease-source.py)
+    set_tests_properties(test-sycl-direct-stage-source-lease-source PROPERTIES
+        LABELS "sycl;handle;source;source-contract;hostonly;python" TIMEOUT 30)
     # An over-capacity CPU expert dispatch must fall back, not abort (llama.cpp-sfal).
     # Run WITH --self-test: a text-only check whose anchors stop matching real code
     # passes vacuously, and --self-test requires its 5 mutants to still be caught.
