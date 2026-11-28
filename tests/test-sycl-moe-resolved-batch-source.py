@@ -1827,6 +1827,8 @@ RECIPE_Q8_BYTES = "recipe_q8_bytes = n_cpu * ggml_row_size(src0_traits->vec_dot_
 RECIPE_Q8_ALLOC = ("allocate_managed_host_pinned(*stream, ctx.device, recipe_q8_bytes, "
                    "ggml_sycl::alloc_role::EXPERT_STAGING, ggml_sycl::runtime_category::HOST_COMPUTE, "
                    '"moe_cpu_dispatch_activation_q8", &recipe_q8_owner)')
+RECIPE_Q8_ALLOC_GUARD = ("if (!" + RECIPE_Q8_ALLOC + ") { "
+                         'throw ggml_sycl_fallback_error("MUL_MAT_ID Q1/NVFP4 host batch Q8 buffer unavailable"); }')
 RECIPE_TASKS_RESERVE = "recipe_tasks.reserve(n_cpu);"
 RECIPE_Q8_CAPTURE = "q8_owner = std::move(recipe_q8_owner), q8_bytes = recipe_q8_bytes"
 RECIPE_BATCH_CALL = ("ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), tasks.size(), q8_owner.resolve().ptr, "
@@ -1834,6 +1836,7 @@ RECIPE_BATCH_CALL = ("ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), tas
 RECIPE_REFUSAL_ABORT = "GGML_ABORT("
 RECIPE_REFUSAL_REASON = "ggml_sycl::moe_batch_reject_reason_name(reject), failed);"
 SINGLE_TASK_EXECUTOR = re.compile(r"\bggml_sycl_cpu_moe_host_aos_execute\s*\(")
+RECIPE_REFUSAL_IF = re.compile(r"\bif\s*\(\s*!\s*ggml_sycl_cpu_moe_host_aos_execute_batch\s*\(")
 
 
 def recipe_job(function: str) -> tuple[str, str]:
@@ -1844,15 +1847,43 @@ def recipe_job(function: str) -> tuple[str, str]:
     return function[launch:brace], function_definition(function[brace:], "{")
 
 
+def recipe_refusal_branch(body: str) -> tuple[str, str] | None:
+    """The condition and the braced block of the job's `if (!ggml_sycl_cpu_moe_host_aos_execute_batch(...)) {...}`.
+
+    None when the job has no such if, or when its condition is not followed by a braced block.
+    """
+    match = RECIPE_REFUSAL_IF.search(body)
+    if not match:
+        return None
+    open_paren = body.index("(", match.start())
+    depth = 0
+    for i in range(open_paren, len(body)):
+        if body[i] == "(":
+            depth += 1
+        elif body[i] == ")":
+            depth -= 1
+            if depth == 0:
+                break
+    else:
+        return None
+    rest = body[i + 1:]
+    if not rest.lstrip().startswith("{"):
+        return None
+    brace = i + 1 + (len(rest) - len(rest.lstrip()))
+    return body[open_paren + 1:i], function_definition(body[brace:], "{")
+
+
 def cpu_dispatch_recipe_batch_violations(source: str) -> list[str]:
     """The CPU dispatch path's recipe job runs one batch over a Q8 buffer the dispatch thread allocated for it.
 
     - setup: the dispatch thread looks up the vec_dot type's quantizer, refuses the op when there is none, and
       allocates n_cpu Q8 rows host-pinned under their own cohort, after the recipe workspace and before any task is
       built;
-    - the job captures that buffer's owner, so the buffer lives until the job returns, and calls the batch once, after
-      its prologue, with no let-go (nothing on this path lets a job go);
-    - a refusal still aborts, naming its reason and task: the job runs after its MUL_MAT_ID returned;
+    - a failed Q8 allocation throws the op's fallback error rather than leaving the job a null buffer;
+    - the job captures that buffer's owner (held by the std::async shared state until the last copy of the job's future
+      is destroyed), and calls the batch once, after its prologue, with no let-go (nothing on this path lets a job go);
+    - a refusal still aborts, inside the batch call's own `if (!...)` branch, naming its reason and task: the job runs
+      after its MUL_MAT_ID returned;
     - no per-task loop is left: ggml-sycl.cpp calls ggml_sycl_cpu_moe_host_aos_execute nowhere.
     """
     code = without_comments(source)
@@ -1882,15 +1913,24 @@ def cpu_dispatch_recipe_batch_violations(source: str) -> list[str]:
     if not contains_tokens(body_tokens, RECIPE_BATCH_CALL):
         failures.append(f"the recipe job's batch call is not: {RECIPE_BATCH_CALL}")
     else:
-        if not token_sequence_index(body_tokens, "prologue();") < token_sequence_index(body_tokens, RECIPE_BATCH_CALL):
+        if not contains_tokens(body_tokens, "prologue();"):
+            failures.append("the recipe job does not run its prologue, so its batch does not wait the inputs")
+        elif not (token_sequence_index(body_tokens, "prologue();")
+                  < token_sequence_index(body_tokens, RECIPE_BATCH_CALL)):
             failures.append("the recipe job runs its batch before its prologue waits the inputs")
-        for witness in (RECIPE_REFUSAL_ABORT, RECIPE_REFUSAL_REASON):
-            if not contains_tokens(body_tokens, witness):
-                failures.append(f"the recipe job's refusal does not abort naming its reason and task: {witness}")
+        branch = recipe_refusal_branch(body)
+        if branch is None or tokens(branch[0]) != tokens("!" + RECIPE_BATCH_CALL):
+            failures.append(f"the recipe job does not branch on its batch call's refusal: if (!{RECIPE_BATCH_CALL}) {{")
+        else:
+            block_tokens = tokens(branch[1])
+            for witness in (RECIPE_REFUSAL_ABORT, RECIPE_REFUSAL_REASON):
+                if not contains_tokens(block_tokens, witness):
+                    failures.append(f"the recipe job's refusal branch does not abort naming its reason and task: "
+                                    f"{witness}")
     function_tokens = tokens(function)
     order = []
     for witness in (RECIPE_Q8_DECLARATION, RECIPE_WORKSPACE_TAG, RECIPE_Q8_TRAITS, RECIPE_Q8_TRAITS_REFUSAL,
-                    RECIPE_Q8_REFUSAL, RECIPE_Q8_BYTES, RECIPE_Q8_ALLOC, RECIPE_TASKS_RESERVE, RECIPE_JOB_ANCHOR):
+                    RECIPE_Q8_REFUSAL, RECIPE_Q8_BYTES, RECIPE_Q8_ALLOC_GUARD, RECIPE_TASKS_RESERVE, RECIPE_JOB_ANCHOR):
         try:
             order.append(token_sequence_index(function_tokens, witness))
         except ValueError:
@@ -1914,6 +1954,17 @@ def test_cpu_dispatch_recipe_job_runs_one_batch() -> None:
                                          count=1),
         "non-null-let-go": re.subn(r"(ggml_sycl_cpu_moe_host_aos_execute_batch\s*\(\s*tasks\.data\(\).*?&failed\s*,\s*)"
                                    r"nullptr\s*\)", r"\1&let_go)", code, count=1, flags=re.DOTALL),
+        # The refusal branch is left empty and the abort moves into a branch that never runs.
+        "abort-outside-refusal-branch": re.subn(
+            r"(if\s*\(\s*!\s*ggml_sycl_cpu_moe_host_aos_execute_batch\s*\(.*?\)\s*\)\s*\{)", r"\1 } if (false) {",
+            code, count=1, flags=re.DOTALL),
+        # The allocation is still made, but its result is ignored: the job would run on a null buffer.
+        "allocation-result-unchecked": re.subn(
+            r"if\s*\(\s*!\s*(allocate_managed_host_pinned\s*\([^;]*?\"moe_cpu_dispatch_activation_q8\"[^;]*?\))\s*\)"
+            r"\s*\{\s*throw[^;]*;\s*\}", r"(void) \1;", code, count=1, flags=re.DOTALL),
+        # Without its prologue the job is reported by name, not by a traceback.
+        "missing-prologue": re.subn(r"(GGML_UNUSED\(workspace_owner\);)\s*prologue\(\);(\s*ggml_sycl::moe_batch)",
+                                    r"\1\2", code, count=1),
     }
     for name, (mutated, n) in mutants.items():
         assert n == 1 and mutated != code, f"mutation changed nothing: {name}"
