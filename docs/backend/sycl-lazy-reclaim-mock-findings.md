@@ -35,8 +35,8 @@ from reading, that release frees the source's block (Q7, second source).
 
 `ctest --test-dir build -R '^test-sycl-zone-exact-alloc$' -V` was run once. It printed `all ok`, not `VOID`:
 ```
-mock: arena 335544320 bytes, WEIGHT capacity 233832448, available 233832448
-test-sycl-zone-exact-alloc: all ok
+270: mock: arena 335544320 bytes, WEIGHT capacity 233832448, available 233832448
+270: test-sycl-zone-exact-alloc: all ok
 1/1 Test #270: test-sycl-zone-exact-alloc .......   Passed    1.03 sec
 ```
 
@@ -232,8 +232,9 @@ Each item says what kind of case it could mislead.
 3. **The zones are small and grouped.** The startup log shows one 320 MiB chunk: a 1 MiB runtime zone, SCRATCH raised to
    16 MiB, oneDNN clamped to 80 MiB, and `shared KV+weight=223.0 MB`. From reading, SCRATCH starts at the compute
    arena's 1 MiB (uc:7955) and is raised when it is below a floor (uc:8002, uc:8021); oneDNN starts at 256 MiB (uc:8060)
-   and is capped at a quarter of the budget (uc:8097-8111); and KV and WEIGHT share one allocator (uc:30665). Misleads a
-   per-allocator-group reclaim case that assumes KV and WEIGHT are separate, and any figure sized from a GPU arena.
+   and is capped at a quarter of the available budget here (uc:8097-8111; the cap is the larger of that quarter and the
+   plan's bare oneDNN pair); and KV and WEIGHT share one allocator (uc:30665). Misleads a per-allocator-group reclaim
+   case that assumes KV and WEIGHT are separate, and any figure sized from a GPU arena.
 4. **There are no host zones, but there is a pinned chunk pool.** The output shows `host_zones_configured=0`, and the
    first stage commits a 2 GiB pinned runtime chunk (`[SYCL] Allocated pinned runtime chunk 1 (size=2048.0 MB ...`).
    From reading, a host-resident release then goes to `host_pool_free`, not `host_zone_free` (uc:16880-16885). Misleads
