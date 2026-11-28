@@ -127,7 +127,6 @@ every `=1` run:
 - `grep -c 'EXPERT-PARITY-FAILED' <log>` must print 0;
 - `differ_owned` is then read for attribution only: on a failed run it says whether the differ can be a reused range.
 
-
 ```bash
 GGML_SYCL_EXPERT_MAPPED_PARITY=1 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf -lm mmap -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' --reasoning-format none --reasoning-budget 0 -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0 2>&1 | tee <log>
 GGML_SYCL_EXPERT_MAPPED_PARITY=1 ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900 ./build/bin/llama-cli -m /models/Qwen3.8-Flash-Next-GGUF/exps-IQ4_NL/Qwen3.8-Flash-Next-exps-IQ4_NL-00001-of-00006.gguf -lm mmap -st --simple-io --no-display-prompt -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0 2>&1 | tee <log>
