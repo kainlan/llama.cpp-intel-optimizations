@@ -13,14 +13,14 @@
 // to have the same key and nothing moves at commit. An owner's contribution leaves only by its own key: the load's
 // rollback, or the slot's release at teardown.
 //
-// The dense scratch plan's inputs live here too (llama.cpp-45qo): the Q8_1 src1 bytes per token, the f16 dequant
-// weight maximum and src1 bytes per token, the n_ubatch they are sized at, and a flag per buffer for a figure the
-// sizing rejected. unified-cache.cpp sizes each buffer's plan from the merge of each input over the owners whose figure
-// for that buffer was accepted (merged_accepted): one model's overflow does not invalidate the plan of a model already
-// running (llama.cpp-kpjw), and the rejected owner adds nothing to that buffer's plan while it is live. The f16 figures
-// depend on the n_ubatch, because the oneDNN PP scratch supplies a weight's copies only while the pair it asks for fits
-// the zone it was planned in, so the owner also keeps the inputs they are derived from, and a re-plan at another
-// n_ubatch derives them again.
+// The dense scratch plan's inputs live here too, so they are kept and dropped by owner like the terms above: the Q8_1
+// src1 bytes per token, the f16 dequant weight maximum and src1 bytes per token, the n_ubatch they are sized at, and a
+// flag per buffer for a figure the sizing rejected. unified-cache.cpp sizes each buffer's plan from the merge of each
+// input over the owners whose figure for that buffer was accepted (merged_accepted): one model's overflow does not
+// invalidate the plan of a model already running, and the rejected owner adds nothing to that buffer's plan while it
+// is live. The f16 figures depend on the n_ubatch, because the oneDNN PP scratch supplies a weight's copies only while
+// the pair it asks for fits the zone it was planned in, so the owner also keeps the inputs they are derived from, and a
+// re-plan at another n_ubatch derives them again.
 //
 // An owner's planned n_ubatch is the largest of the values its live backend contexts last published, each context's
 // own entry replaced by its own later publish, or the load's n_ubatch when no context is live (planned_n_ubatch).
@@ -66,7 +66,7 @@ enum class planned_load_term {
     DEQUANT_F16_PAIR_2_SRC1_BYTES_PER_TOKEN,
     DEQUANT_F16_PAIR_3_WEIGHT_BYTES,
     DEQUANT_F16_PAIR_3_SRC1_BYTES_PER_TOKEN,
-    DENSE_SCRATCH_N_UBATCH,       // the n_ubatch both dense scratch plans are sized at (llama.cpp-kpjw)
+    DENSE_SCRATCH_N_UBATCH,       // the n_ubatch both dense scratch plans are sized at: the owner's planned n_ubatch
     DENSE_SCRATCH_LOAD_N_UBATCH,  // the n_ubatch the load planned at: the plan's with no live context
     MMQ_SRC1_REJECTED,            // 1: the Q8_1 src1 figure overflowed its sizing
     DEQUANT_F16_REJECTED,         // 1: the f16 dequant figure overflowed its sizing
@@ -294,8 +294,8 @@ class planned_load_terms {
         return false;
     }
 
-    // Call `f(owner)` for each owner holding a contribution on `device`, in slot order: the owners a device-wide re-plan
-    // walks. Nothing for a device out of range.
+    // Call `f(owner)` for each owner holding a contribution on `device`, in slot order: the owners a device-wide
+    // re-plan walks. Nothing for a device out of range.
     template <typename F> void for_each_owner(int device, F && f) const {
         if (!device_in_range(device)) {
             return;

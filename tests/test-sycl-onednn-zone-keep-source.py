@@ -250,7 +250,8 @@ STAMPED_READ = "plan = onednn_zone_plan_; read.generation = onednn_zone_generati
 STAMPED_ZONE = "read.admission = onednn_pp_admission_with(plan);"
 GENERATION_BUMP = "onednn_zone_generation_bump();"
 TEARDOWN_REFUSED = "if (!arena_destroy()) {"
-RESERVE_REFUSED = "if (!arena_reserve(queue_, budget_, max_alloc, safe_max_alloc, scratch_zone, onednn_zone, runtime_zone, "
+RESERVE_REFUSED = ("if (!arena_reserve(queue_, budget_, max_alloc, safe_max_alloc, scratch_zone, onednn_zone, "
+                   "runtime_zone, ")
 OF_DEVICE_FN = "onednn_zone_plan_load_of_device"
 OF_DEVICE_SIG = f"static zone_onednn_plan {OF_DEVICE_FN}(int device_id) {{"
 OF_DEVICE_LOOKUP = "const unified_cache * const cache = get_existing_unified_cache_for_device(device_id);"
@@ -628,9 +629,9 @@ def test_readers_ask_the_cache_that_owns_the_zone():
 def test_every_zone_change_takes_a_generation():
     assert claim_every_zone_change_takes_a_generation(UC), (
         "every write of the ONEDNN zone plan must take the next generation in its critical section, the zone sizing "
-        "must take one after a refused teardown and a refused reserve, and the stamped admission must read the plan and "
-        "the generation together and the zone after them: a settle that read an older zone could otherwise put its "
-        "admission back over a newer one"
+        "must take one after a refused teardown and a refused reserve, and the stamped admission must read the plan "
+        "and the generation together and the zone after them: a settle that read an older zone could otherwise put "
+        "its admission back over a newer one"
     )
 
 

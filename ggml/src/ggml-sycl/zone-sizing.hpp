@@ -489,11 +489,12 @@ size_t zone_dense_src1_planned_bytes_per_token(bool   f16_drawable,
                                                size_t bf16_bytes_per_token);
 
 // Whether a dense weight's f16 copies are planned into the dequant buffers at every micro-batch, because nothing but
-// the dequant buffers will supply them (llama.cpp-8ony). True for a weight the ONEDNN zone was not sized for (the LM
-// head, a tied embedding: zone_is_onednn_reorder_eligible is false) and for a type the scratch is off for
-// (GGML_SYCL_ONEDNN_PP_UNIFIED_SCRATCH=0). A head that the zone's slack happens to supply is still planned: whether the
-// head runs on many rows or on the last row only is unknown until llama.cpp-fkpg delivers n_outputs, and an unused plan
-// is bounded by that one weight's f16 copy.
+// the dequant buffers will supply them: the oneDNN PP scratch is planned for the zone's own per-layer weights only.
+// True for a weight the ONEDNN zone was not sized for (the LM head, a tied embedding: zone_is_onednn_reorder_eligible
+// is false) and for a type the scratch is off for (GGML_SYCL_ONEDNN_PP_UNIFIED_SCRATCH=0). A head that the zone's
+// slack happens to supply is still planned: whether the head runs on many rows or on the last row only depends on the
+// context's n_outputs, which the load is not given when it plans, and an unused plan is bounded by that one weight's
+// f16 copy.
 //
 // False for a per-layer weight of an enabled type, the zone's own plan. That is not "never planned": the scratch
 // supplies such an op only while its pair, merged per half with the planned pair, fits the pair bound
@@ -562,11 +563,13 @@ void zone_dequant_f16_planned_at_merged(const zone_dequant_f16_inputs *  inputs,
                                         size_t *                         src1_bytes_per_token);
 
 // The admissions the zone sizings open on one device will store (zone_onednn_pp_admission_next), each from the
-// sizing's move until its settle. Two sizings of one device can be open at once: the oneDNN pair's reserve sizes the
-// zones from a compute thread without the inventory lock a load's sizing holds. Each settle closes its own move alone,
-// so a sizing that ends first leaves the other's admission in force until that one ends too. A move opened while every
-// slot is taken is counted in `overflow` instead; while one is, an owner is planned for an admission that refuses every
-// pair as well, the most any admission can refuse.
+// sizing's move until its settle. Two moves of one device can be open at once: the oneDNN pair's reserve sizes the
+// zones from a compute thread without the inventory lock that a load's sizing and both restores of the zone plan hold.
+// The other two slots are spare: an opener no lock shown here excludes (a cache constructor's sizing holds the cache
+// map's lock instead) is planned for its own admission rather than for the overflow's. Each settle closes its own move
+// alone, so a sizing that ends first leaves the other's admission in force until that one ends too. A move opened
+// while every slot is taken is counted in `overflow` instead; while one is, an owner is planned for an admission that
+// refuses every pair as well, the most any admission can refuse.
 struct zone_onednn_pp_admission_moves {
     static constexpr size_t  slots = 4;
     zone_onednn_pp_admission next[slots];
@@ -579,13 +582,16 @@ struct zone_onednn_pp_admission_moves {
 size_t zone_onednn_pp_admission_moves_open(zone_onednn_pp_admission_moves & moves,
                                            const zone_onednn_pp_admission & next);
 
-// Closes the move `token` opened, and no other. A token no move holds is ignored. Pure.
+// Closes the move `token` opened, and no other, provided each token is closed exactly once: a slot freed by the first
+// close can be opened again by another move, and an `overflow` token (`slots`) only counts down, so a second close of
+// either would close another move's. Every move is closed by the one settle paired with it. A token no move holds (a
+// free slot, or `slots` with no move in `overflow`) is ignored. Pure.
 void zone_onednn_pp_admission_moves_close(zone_onednn_pp_admission_moves & moves, size_t token);
 
 // An admission as a settle read it from the cache whose ONEDNN zone it describes, with the generation of the zone state
 // it was read from (unified_cache::onednn_pp_admission_stamped). The cache takes the next generation at every write of
-// the zone's plan and after the zone sizing tears down or reserves the arena, and from one process-wide count, so a read
-// with a larger generation saw a later state of the zone.
+// the zone's plan and after the zone sizing tears down or reserves the arena, and from one process-wide count, so a
+// read with a larger generation saw a later state of the zone.
 struct zone_onednn_pp_admission_stamped {
     zone_onednn_pp_admission admission;
     uint64_t                 generation = 0;
@@ -760,10 +766,11 @@ struct zone_onednn_plan {
 // weights make (zone_dequant_f16_planned_at). A model already running is held to that too: the zone sizing that keeps
 // the plan re-plans every model on the device for the admission it is about to store (zone_onednn_pp_admission_next,
 // zone_dequant_f16_planned_for_owner) before it checks the RUNTIME zone, so an op of a running model that the kept pair
-// refuses is in that model's plan before the kept plan is stored, and a RUNTIME zone that cannot hold it refuses the load
-// that keeps the plan, by name, never a graph of the running model later. The Graph floor is a separate requirement on
-// the same zone and keeps its own maximum. A rebuilt zone is described by the live plan outright (the caller stores it
-// directly). Pure.
+// refuses is in that model's plan before the kept plan is stored, and a RUNTIME zone that cannot hold it refuses the
+// load that keeps the plan, by name, never a graph of the running model later. The exception is a plan stored that
+// refuses more than every open move planned for: that rise comes after the RUNTIME zone was sized, and the settle names
+// it on a WARN. The Graph floor is a separate requirement on the same zone and keeps its own maximum. A rebuilt zone is
+// described by the live plan outright (the caller stores it directly). Pure.
 zone_onednn_plan zone_onednn_plan_keep(const zone_onednn_plan & held, const zone_onednn_plan & live);
 
 // Whether two snapshots are the same in all four figures: the test a load's published record uses to tell that the

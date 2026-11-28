@@ -1599,7 +1599,8 @@ int main() {
     // supplies every op (no idle reservation at the planning micro-batch).
     {
         const size_t mib   = 1024u * 1024u;
-        // A dense Q4_0 per-layer weight, marked as unified_cache_adapt_zone_inventory marks it under the default scratch.
+        // A dense Q4_0 per-layer weight, marked as unified_cache_adapt_zone_inventory marks it under the default
+        // scratch.
         auto         layer = [&](int64_t ne0, int64_t ne1) {
             const size_t     q4_0_bytes = static_cast<size_t>(ne0) * static_cast<size_t>(ne1) / 32 * 18;
             zone_tensor_desc d          = desc("blk.0.weight", q4_0_bytes, TYPE_Q4_0, ne0, ne1, 1, 1);
@@ -1672,8 +1673,8 @@ int main() {
             }
             return nullptr;
         };
-        // The plan is no more than what the ops the scratch refuses at `n` draw: the heaviest weight among them, and the
-        // widest row times `n`. Both models have two row widths, which the pairs keep exactly.
+        // The plan is no more than what the ops the scratch refuses at `n` draw: the heaviest weight among them, and
+        // the widest row times `n`. Both models have two row widths, which the pairs keep exactly.
         auto holds_only_refused = [&](const std::vector<family> & families, const path_scoped_maxima & m,
                                       const ggml_sycl::zone_onednn_pp_admission & adm, uint32_t n) {
             size_t src0 = 0, src1 = 0, w = 0, a = 0;
@@ -1754,8 +1755,8 @@ int main() {
                   "at 1024 rows the plan is ffn_down's (112.0, 28.0) MiB");
         }
         // The fit the auto-ubatch ladder asks counts what a rung draws. In a 180 MiB RUNTIME zone the Q8_1 buffer alone
-        // fits 4096 rows, but every rung past 512 also holds ffn_down's 112 MiB copy and its rows, so the largest rung is
-        // 1568: 16128 x 1568 + 112 MiB + 28672 x 1568 = 179.0 MiB, and 1600 rows take 180.4 MiB.
+        // fits 4096 rows, but every rung past 512 also holds ffn_down's 112 MiB copy and its rows, so the largest rung
+        // is 1568: 16128 x 1568 + 112 MiB + 28672 x 1568 = 179.0 MiB, and 1600 rows take 180.4 MiB.
         {
             const ggml_sycl::zone_dequant_f16_inputs in = inputs_of(mm);
             CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0, 180 * mib,
@@ -1795,8 +1796,11 @@ int main() {
             }
         }
 
-        // Qwen3-14B Q4_0 on the B70 (the ticket's figures): ONEDNN zone 287.1 MiB, Graph floor 64.0 MiB, bound
-        // 223.1 MiB; planned pair (170, 17) MiB at 512 rows. ffn_down (17408 x 5120) leaves the bound above ~1599 rows.
+        // Qwen3-14B Q4_0 on the B70 (level_zero:0), as a -v rerun of `llama-bench -p 0 -n 32 -d 8192 -fa 1` measured it
+        // at 97db9565e: ONEDNN zone 287.1 MiB (raised at load), Graph floor 64.0 MiB ("Graph-scratch zone floor ...
+        // n_ubatch=512 n_ctx=512"), bound 223.1 MiB ("[SYCL-PLAN] oneDNN scratchpad: 223.1 MB (onednn_reorder
+        // 170.0 MB + onednn_eligible 53.1 MB)"); planned pair (170, 17) MiB at 512 rows. ffn_down (17408 x 5120) leaves
+        // the bound above ~1599 rows.
         const std::vector<family> qwen = {
             { "attn_q",      5120,  5120  },
             { "attn_k",      5120,  1024  },
@@ -1845,13 +1849,14 @@ int main() {
             "no arena: the scratch is not zone-bound and supplies the pair");
     }
 
-    // ---- Case 14p: a later load's zone plan re-plans the dense scratch of a model already running ---------------------
-    // Mistral 7B Q4_0 (A) runs a context at 1024 rows on a device whose 256 MiB ONEDNN zone holds A's (112, 14) MiB pair
-    // beside a 64 MiB Graph floor: the bound is 192 MiB and A's ffn_down asks (112, 28) MiB, which the scratch supplies,
-    // so A's dense plan holds no f16 copy. Qwen3-14B (B) then loads on the device; its (170, 17) MiB pair fits the zone,
-    // so the zone is kept and the stored plan becomes B's pair (zone_onednn_plan_keep). Under it A's ffn_down merges per
-    // half to 198 MiB and is refused, so from then on it draws the dequant buffers. A's context was planned before the
-    // keep, so the zone sizing must re-plan A for the admission it is about to store, before it checks the RUNTIME zone.
+    // ---- Case 14p: a later load's zone plan re-plans the dense scratch of a model already running -------------------
+    // Mistral 7B Q4_0 (A) runs a context at 1024 rows on a device whose 256 MiB ONEDNN zone holds A's (112, 14) MiB
+    // pair beside a 64 MiB Graph floor: the bound is 192 MiB and A's ffn_down asks (112, 28) MiB, which the scratch
+    // supplies, so A's dense plan holds no f16 copy. Qwen3-14B (B) then loads on the device; its (170, 17) MiB pair
+    // fits the zone, so the zone is kept and the stored plan becomes B's pair (zone_onednn_plan_keep). Under it A's
+    // ffn_down merges per half to 198 MiB and is refused, so from then on it draws the dequant buffers. A's context was
+    // planned before the keep, so the zone sizing must re-plan A for the admission it is about to store, before it
+    // checks the RUNTIME zone.
     {
         const size_t mib = 1024u * 1024u;
         auto same = [](const ggml_sycl::zone_onednn_pp_admission & a, const ggml_sycl::zone_onednn_pp_admission & b) {
@@ -1933,8 +1938,8 @@ int main() {
         }
 
         // The other direction: an admission that supplies more must not lower a live context's plan before it is
-        // stored. A's zone with a 160 MiB Graph floor bounds the pair at A's own 126 MiB, which refuses ffn_down at 1024
-        // rows; a later plan with a (150, 40) MiB pair raises the bound to 190 MiB, which supplies it.
+        // stored. A's zone with a 160 MiB Graph floor bounds the pair at A's own 126 MiB, which refuses ffn_down at
+        // 1024 rows; a later plan with a (150, 40) MiB pair raises the bound to 190 MiB, which supplies it.
         const zone_onednn_plan                    a_tight    = plan(126 * mib, 160 * mib, 112 * mib, 14 * mib);
         const ggml_sycl::zone_onednn_pp_admission held_tight = ggml_sycl::zone_onednn_pp_admission_of(a_tight, cap);
         const zone_onednn_plan                    c_plan     = plan(190 * mib, 64 * mib, 150 * mib, 40 * mib);
@@ -2042,9 +2047,11 @@ int main() {
             ggml_sycl::zone_onednn_pp_admission_moves_close(moves, reserve_move);
             CHECK(buffers(a_in, held, moves, true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
                   "the reserve's sizing ends first and B's move stays open: A still holds (112, 28) MiB");
+            // A second close of a token is outside the close's contract (each token is closed once): what it shows
+            // here is only that closing a slot no move holds, the reserve's still free, is ignored.
             ggml_sycl::zone_onednn_pp_admission_moves_close(moves, reserve_move);
             CHECK(buffers(a_in, held, moves, true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
-                  "closing the reserve's move again, its slot still free, closes no other");
+                  "closing the reserve's slot again while it is still free is ignored: B's move stays open");
             ggml_sycl::zone_onednn_pp_admission_moves_close(moves, load_move);
             CHECK(buffers(a_in, held, moves, true, 1024, &src0, &src1) && src0 == 0 && src1 == 0,
                   "once both settled with A's zone held, A is planned for it alone and holds none");
@@ -2116,11 +2123,12 @@ int main() {
     }
 
     // ---- Case 14q: the plan holds the ops the scratch refuses, not the largest weight beside the widest row --------
-    // Three weights the scratch is planned to supply, each on its own activation row: a heavy one on a narrow row (X), a
-    // middle one on a middle row (M), a light one on the widest row (Y). The verdict merges each half with the planned
-    // pair, so at 1024 rows any of them can be refused while the others fit. The largest weight beside the widest row
-    // (160 MiB with Y's row) is a pair no op runs: it is refused while every op fits, and it holds X's weight where only
-    // M or Y is refused. The plan holds the heaviest weight and the widest row of the ops refused, nothing when none is.
+    // Three weights the scratch is planned to supply, each on its own activation row: a heavy one on a narrow row (X),
+    // a middle one on a middle row (M), a light one on the widest row (Y). The verdict merges each half with the
+    // planned pair, so at 1024 rows any of them can be refused while the others fit. The largest weight beside the
+    // widest row (160 MiB with Y's row) is a pair no op runs: it is refused while every op fits, and it holds X's
+    // weight where only M or Y is refused. The plan holds the heaviest weight and the widest row of the ops refused,
+    // nothing when none is.
     {
         const size_t   mib = 1024u * 1024u;
         const uint32_t n   = 1024;
@@ -2475,8 +2483,9 @@ int main() {
               "a pair the zone holds keeps it: the next admission is the kept plan's over the zone's capacity");
 
         // A larger bound admits no less only while the planned halves fit the bound. Halves of (60, 60) MiB do not fit
-        // a 110 MiB bound, so the request alone decides and a (100, 10) MiB op is supplied; under 130 MiB they fit, merge
-        // with it to 160 MiB and refuse it. With halves that fit, every bound above admits what a smaller one did.
+        // a 110 MiB bound, so the request alone decides and a (100, 10) MiB op is supplied; under 130 MiB they fit,
+        // merge with it to 160 MiB and refuse it. With halves that fit, every bound above admits what a smaller one
+        // did.
         auto supplies = [](size_t bound, size_t planned_w, size_t planned_a, size_t w, size_t a) {
             return ggml_sycl::zone_onednn_pp_scratch_supplies(true, true, true, bound, planned_w, planned_a, w, a);
         };

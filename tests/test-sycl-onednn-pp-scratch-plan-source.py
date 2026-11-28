@@ -372,7 +372,8 @@ def evaluate(backend, cache, cache_hpp, zone_sizing, model, header, common, disp
     admission_with = function_body(
         cache, r"zone_onednn_pp_admission unified_cache::onednn_pp_admission_with\(const zone_onednn_plan & plan\)"
                r" const\s*\{")
-    admission_member = function_body(cache, r"zone_onednn_pp_admission unified_cache::onednn_pp_admission\(\) const\s*\{")
+    admission_member = function_body(
+        cache, r"zone_onednn_pp_admission unified_cache::onednn_pp_admission\(\) const\s*\{")
     admission_of = function_body(
         zone_sizing, r"zone_onednn_pp_admission zone_onednn_pp_admission_of\(const zone_onednn_plan & plan,\s*"
                      r"size_t capacity_bytes\)\s*\{")
@@ -920,7 +921,8 @@ if args.self_test and not failed:
                          "std::max(capacity_bytes,"))),
         ("accessor skips the admission", "the accessor answers through the admission's pure bound",
          (backend, mutate_in_func(cache, r"bool unified_cache_get_onednn_pp_pair_bound\(",
-                                  "cache->onednn_pp_admission()", "cache->onednn_pp_admission_with(zone_onednn_plan{})"),
+                                  "cache->onednn_pp_admission()",
+                                  "cache->onednn_pp_admission_with(zone_onednn_plan{})"),
           cache_hpp)),
         # The helper's one statement, and what a second statement of the formula beside it would look like.
         ("helper restates the pure bound", "the helper does not restate the pure bound",
@@ -945,7 +947,8 @@ if args.self_test and not failed:
         ("helper ignores the plan it is passed", "the helper is the admission's bound over the plan it is passed",
          (backend, mutate_in_func(cache, bound_sig, "admission_of(plan,", "admission_of(zone_onednn_plan(),"),
           cache_hpp)),
-        ("helper reads another field of the admission", "the helper is the admission's bound over the plan it is passed",
+        ("helper reads another field of the admission",
+         "the helper is the admission's bound over the plan it is passed",
          (backend, mutate_in_func(cache, bound_sig, ".pair_bound_bytes", ".planned_weights_bytes"), cache_hpp)),
         ("accessor bounds by another cache's plan", "the accessor bounds by its own cache's plan",
          (backend, mutate_in_func(cache, r"bool unified_cache_get_onednn_pp_pair_bound\(",
