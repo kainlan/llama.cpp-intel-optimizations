@@ -5709,11 +5709,14 @@ class unified_cache {
     // What the oneDNN PP scratch admits on this cache's ONEDNN zone when `plan` describes it: the plan's halves and its
     // pair bound over the zone's capacity (zone_onednn_pp_admission_of); none while the cache has no arena. Takes no
     // lock.
-    zone_onednn_pp_admission onednn_pp_admission_with(const zone_onednn_plan & plan) const;
+    zone_onednn_pp_admission         onednn_pp_admission_with(const zone_onednn_plan & plan) const;
     // What it admits now: onednn_pp_admission_with the stored plan. The op arm and the graph-entry walk read it
-    // (unified_cache_get_onednn_pp_pair_bound), and each zone sizing or restore of the plan settles the dense scratch
-    // plan on it. Takes onednn_zone_plan_mutex_ alone.
-    zone_onednn_pp_admission onednn_pp_admission() const;
+    // (unified_cache_get_onednn_pp_pair_bound). Takes onednn_zone_plan_mutex_ alone.
+    zone_onednn_pp_admission         onednn_pp_admission() const;
+    // What it admits now with the generation of the zone state it was read from (zone_onednn_pp_admission_stamped): the
+    // plan and the generation together, the zone's capacity after them. Each zone sizing or restore of the plan settles
+    // the dense scratch plan on it (zone_onednn_pp_admission_settle). Takes onednn_zone_plan_mutex_ alone.
+    zone_onednn_pp_admission_stamped onednn_pp_admission_stamped() const;
 
     const vram_zone & get_zone(vram_zone_id zone) const { return arena_zones_[static_cast<int>(zone)]; }
 
@@ -7135,11 +7138,24 @@ class unified_cache {
     // no floor for the bound to keep free, and a Graph scratch the pair leaves no room for takes the DIRECT path under
     // its cap, as one that misses any full ONEDNN zone does.
     //
-    // onednn_zone_plan_mutex_ guards the plan alone. Each of the five accessors (the load, the put-back and the store
-    // declared above, the two below) takes it alone and calls only the pure rules of zone-sizing.hpp while it holds it,
-    // so it is a leaf: nothing is taken under it, and it may be taken under any lock.
+    // onednn_zone_plan_mutex_ guards the plan and its generation alone. Each of the seven accessors (the load, the
+    // put-back, the store and the stamped admission declared above, the three below) takes it alone and calls only the
+    // pure rules of zone-sizing.hpp and the generation count while it holds it, so it is a leaf: nothing is taken under
+    // it, and it may be taken under any lock.
     mutable std::mutex onednn_zone_plan_mutex_;
     zone_onednn_plan   onednn_zone_plan_{};
+    // The generation of the zone's state, which a settle reads with the admission (onednn_pp_admission_stamped) so it
+    // never puts back an admission older than the one the table holds (zone_onednn_pp_admission_settle). Every write of
+    // the plan takes the next one, and so does a teardown or reserve of the arena by the zone sizing that stores no plan
+    // after it (onednn_zone_generation_bump), each after the zone changed. They come from one process-wide count, and the
+    // cache takes one when it is built, so a device's next cache starts above every generation its last one handed out.
+    uint64_t           onednn_zone_generation_ = onednn_zone_generation_next();
+
+    // The next generation of the process-wide count. Takes no lock.
+    static uint64_t onednn_zone_generation_next();
+    // The zone's state takes the next generation without a plan written: after a teardown or reserve of the arena that
+    // stores no plan. Takes onednn_zone_plan_mutex_ alone.
+    void            onednn_zone_generation_bump();
 
     // Keeps the larger plan (zone_onednn_plan_keep) as the zone plan, in ONE critical section: the zone was found
     // sufficient for `plan` and kept as built. Takes onednn_zone_plan_mutex_ alone.

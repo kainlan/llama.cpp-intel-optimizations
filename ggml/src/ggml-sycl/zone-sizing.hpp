@@ -583,16 +583,23 @@ size_t zone_onednn_pp_admission_moves_open(zone_onednn_pp_admission_moves & move
 void zone_onednn_pp_admission_moves_close(zone_onednn_pp_admission_moves & moves, size_t token);
 
 // An admission as a settle read it from the cache whose ONEDNN zone it describes, with the generation of the zone state
-// it was read from. The cache moves the generation on at every write of the zone's plan and after the zone sizing tears
-// down or reserves the arena, so a read with a larger generation saw a later state of the zone.
+// it was read from (unified_cache::onednn_pp_admission_stamped). The cache takes the next generation at every write of
+// the zone's plan and after the zone sizing tears down or reserves the arena, and from one process-wide count, so a read
+// with a larger generation saw a later state of the zone.
 struct zone_onednn_pp_admission_stamped {
     zone_onednn_pp_admission admission;
     uint64_t                 generation = 0;
 };
 
-// A settle's write of the admission it read (`read`) over the one a device's dense plans are derived from (`held`).
-// Returns whether `held` took it. Pure.
-bool zone_onednn_pp_admission_settle(zone_onednn_pp_admission_stamped &       held,
+// A settle's write of the admission it read (`read`) over the one a device's dense plans are derived from (`held`,
+// read at `held_generation`). A settle reads before it takes the table's mutex, so two sizings of one device can settle
+// in the other order from the one they read in: the oneDNN pair's reserve reads the zone, a load stores a new plan,
+// reads it and settles, and the reserve's settle comes last. So `read` replaces `held` unless it is older (a smaller
+// generation), and the table never goes back to an admission the zone has left. Two reads of one generation saw one
+// plan; their zones can differ only while a teardown or reserve is under way, and the sizing that does it settles
+// after it with a later generation, so the later of the two is taken. Returns whether `held` took `read`. Pure.
+bool zone_onednn_pp_admission_settle(zone_onednn_pp_admission &               held,
+                                     uint64_t &                               held_generation,
                                      const zone_onednn_pp_admission_stamped & read);
 
 // One owner's f16 dequant figures at `n_ubatch` (zone_dequant_f16_planned_at), from the device's admission `held` and,

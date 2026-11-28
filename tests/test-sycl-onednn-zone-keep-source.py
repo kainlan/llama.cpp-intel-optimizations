@@ -45,7 +45,11 @@ the blocked rebuild keeps the zones when the floor is all they lack. These check
   Every accessor is a member that takes that mutex, and nothing else touches the member;
 - readers: the pair reserve and its refusal read their own cache's plan; the pair-bound and Graph-room accessors read
   the plan of the cache whose capacity they read; a reader that holds only a device id (the published-terms snapshot,
-  the plan's floor line) asks that device's existing cache through one helper, which creates none.
+  the plan's floor line) asks that device's existing cache through one helper, which creates none;
+- generation: the zone's state has a generation beside the plan, under the same mutex. Every write of the plan takes
+  the next one in the same critical section, the zone sizing takes one after a teardown or a reserve that stores no
+  plan, and the stamped admission reads the plan and the generation together and the zone after them. A settle of
+  the dense scratch plan that read an older state then cannot put its admission back over a newer one.
 
 Host-only text assertions, no SYCL device. llama_test_pytest hands this file to pytest.main(), so the checks live
 inside test_*() functions. Checks read comment-stripped, whitespace-normalised text. Each check has a mutation witness
@@ -151,7 +155,8 @@ SHORT_RULE = "zone_onednn_plan_keep_short(onednn_zone_plan_, live, have.onednn, 
 ONLY_RULE = (
     "zone_arena_shortfall_is_reservation_only(have, need, zone_onednn_kept_pair_bytes(short_plan, held_pair_bytes))"
 )
-STORE = "if (store) { onednn_zone_plan_ = short_plan; }"
+GENERATION_NEXT = "onednn_zone_generation_ = onednn_zone_generation_next();"
+STORE = f"if (store) {{ onednn_zone_plan_ = short_plan; {GENERATION_NEXT} }}"
 ENTRY_SIG = "static bool ggml_sycl_ensure_load_arena_zones(int device, ggml_sycl::zone_arena_refusal & refusal) {"
 ENTRY_FIRST = "options.ring_release_first = true;"
 ENTRY_SPENT = "options.ring_release_first = false;"
@@ -236,7 +241,16 @@ ACCESSOR_SIGS = (
     "void unified_cache::onednn_zone_plan_keep_and_store(const zone_onednn_plan & plan) {",
     "bool unified_cache::onednn_zone_plan_keep_short_and_store(",
     "void unified_cache::onednn_zone_plan_put_back(",
+    "zone_onednn_pp_admission_stamped unified_cache::onednn_pp_admission_stamped() const {",
+    "void unified_cache::onednn_zone_generation_bump() {",
 )
+STAMPED_SIG = ACCESSOR_SIGS[5]
+BUMP_SIG = ACCESSOR_SIGS[6]
+STAMPED_READ = "plan = onednn_zone_plan_; read.generation = onednn_zone_generation_; }"
+STAMPED_ZONE = "read.admission = onednn_pp_admission_with(plan);"
+GENERATION_BUMP = "onednn_zone_generation_bump();"
+TEARDOWN_REFUSED = "if (!arena_destroy()) {"
+RESERVE_REFUSED = "if (!arena_reserve(queue_, budget_, max_alloc, safe_max_alloc, scratch_zone, onednn_zone, runtime_zone, "
 OF_DEVICE_FN = "onednn_zone_plan_load_of_device"
 OF_DEVICE_SIG = f"static zone_onednn_plan {OF_DEVICE_FN}(int device_id) {{"
 OF_DEVICE_LOOKUP = "const unified_cache * const cache = get_existing_unified_cache_for_device(device_id);"
@@ -481,6 +495,31 @@ def claim_readers_ask_the_cache_that_owns_the_zone(uc: str) -> bool:
     )
 
 
+def claim_every_zone_change_takes_a_generation(uc: str) -> bool:
+    """Each write of the plan in an accessor is followed by the next generation in the same block, the stamped admission
+    reads the plan and the generation under one lock and the zone after it, the bump takes the lock once, and the zone
+    sizing bumps first thing in each of the two branches where it changed the zone and stores no plan: a refused
+    teardown and a refused reserve. The member is touched only in the accessors."""
+    c = code(uc)
+    ensure = _ensure(uc)
+    writes = re.findall(r"\bonednn_zone_plan_\s*=(?!=)[^;]*;\s*([^;]*;)", c)
+    stamped = fn_body(c, STAMPED_SIG)
+    gen_member = r"\bonednn_zone_generation_(?!\w)"
+    teardown = block_at(ensure, ensure.find(TEARDOWN_REFUSED)) if TEARDOWN_REFUSED in ensure else ""
+    reserve = block_at(ensure, ensure.find(RESERVE_REFUSED)) if RESERVE_REFUSED in ensure else ""
+    return (
+        len(writes) == 4
+        and all(w.strip() == GENERATION_NEXT for w in writes)
+        and ordered(stamped, MEMBER_LOCK, STAMPED_READ, STAMPED_ZONE)
+        and fn_body(c, BUMP_SIG).count(GENERATION_NEXT) == 1
+        and len(re.findall(gen_member, c))
+        == sum(len(re.findall(gen_member, fn_body(c, sig))) for sig in ACCESSOR_SIGS)
+        and ensure.count(GENERATION_BUMP) == 2
+        and teardown.split("{", 1)[-1].strip().startswith(GENERATION_BUMP)
+        and reserve.split("{", 1)[-1].strip().startswith(GENERATION_BUMP)
+    )
+
+
 def keep_checks(uc: str, gs: str, hpp: str = HPP) -> dict:
     return {
         "place": claim_keep_sits_in_the_blocked_branch(uc),
@@ -493,6 +532,7 @@ def keep_checks(uc: str, gs: str, hpp: str = HPP) -> dict:
         "log": claim_both_lines_name_the_stored_floor(uc),
         "home": claim_the_zone_plan_lives_on_its_cache(uc, hpp),
         "readers": claim_readers_ask_the_cache_that_owns_the_zone(uc),
+        "generation": claim_every_zone_change_takes_a_generation(uc),
     }
 
 
@@ -581,6 +621,15 @@ def test_readers_ask_the_cache_that_owns_the_zone():
     )
 
 
+def test_every_zone_change_takes_a_generation():
+    assert claim_every_zone_change_takes_a_generation(UC), (
+        "every write of the ONEDNN zone plan must take the next generation in its critical section, the zone sizing "
+        "must take one after a refused teardown and a refused reserve, and the stamped admission must read the plan and "
+        "the generation together and the zone after them: a settle that read an older zone could otherwise put its "
+        "admission back over a newer one"
+    )
+
+
 def test_witnesses():
     assert all(keep_checks(UC, GS).values()), f"sanity: every check passes on the source: {keep_checks(UC, GS)}"
 
@@ -595,7 +644,7 @@ def test_witnesses():
     # The maximum floor stored for a kept zone: the Graph room would read larger than the zone holds.
     only_fails(mutate_in(UC, KEEP_SIG, SHORT_RULE, "zone_onednn_plan_keep(onednn_zone_plan_, live)"), GS, "rule")
     # The keep stored even when the caller defers it.
-    only_fails(mutate_in(UC, KEEP_SIG, STORE, "onednn_zone_plan_ = short_plan;"), GS, "rule")
+    only_fails(mutate_in(UC, KEEP_SIG, STORE, f"onednn_zone_plan_ = short_plan; {GENERATION_NEXT}"), GS, "rule")
     # The predicate applied a second time, in the entry.
     second_rule = (
         ENTRY_KEPT_RING + " if (!ggml_sycl::zone_arena_shortfall_is_reservation_only(refusal.have, refusal.need, 0)) "
@@ -700,6 +749,20 @@ def test_witnesses():
     # The Graph-room accessor the same way.
     only_fails(mutate_in(UC, ROOM_SIG, "cache->onednn_zone_plan_load(), capacity",
                          f"{OF_DEVICE_FN}(device_id), capacity"), GS, "readers")
+    # A write of the plan that leaves the generation where it was: a settle that read before it is taken after it.
+    only_fails(mutate_in(UC, "void unified_cache::onednn_zone_plan_keep_and_store(const zone_onednn_plan & plan) {",
+                         GENERATION_NEXT, ""), GS, "generation")
+    # The stamped admission reading the zone before the generation: an older zone paired with a newer generation.
+    only_fails(mutate_in(UC, STAMPED_SIG, STAMPED_ZONE + " return read;",
+                         "return read;").replace(
+        "zone_onednn_pp_admission_stamped read; zone_onednn_plan plan;",
+        "zone_onednn_pp_admission_stamped read; zone_onednn_plan plan = onednn_zone_plan_load(); "
+        "read.admission = onednn_pp_admission_with(plan);", 1), GS, "generation")
+    # A refused reserve that leaves the generation where it was.
+    only_fails(mutate_in(UC, ENSURE_SIG, GENERATION_BUMP + " if (refusal != nullptr) { "
+                         "refusal->reason = zone_arena_refusal_reason::RESERVE_FAILED;",
+                         "if (refusal != nullptr) { refusal->reason = zone_arena_refusal_reason::RESERVE_FAILED;"),
+               GS, "generation")
     # The device-id helper creating a cache for a reader that only asks.
     only_fails(mutate_in(UC, OF_DEVICE_SIG, "get_existing_unified_cache_for_device(device_id)",
                          "get_unified_cache_for_device(device_id)"), GS, "readers")

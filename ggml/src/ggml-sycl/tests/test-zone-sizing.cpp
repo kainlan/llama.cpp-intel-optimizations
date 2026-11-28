@@ -2014,27 +2014,29 @@ int main() {
         // context, planned for the table's admission alone once both moves closed, must still hold its copies.
         {
             using stamped = ggml_sycl::zone_onednn_pp_admission_stamped;
-            stamped                                   table{ held, 1 };
+
+            ggml_sycl::zone_onednn_pp_admission       table            = held;
+            uint64_t                                  table_generation = 1;
             ggml_sycl::zone_onednn_pp_admission_moves moves;
             const size_t  load_move    = ggml_sycl::zone_onednn_pp_admission_moves_open(moves, next);
             const size_t  reserve_move = ggml_sycl::zone_onednn_pp_admission_moves_open(moves, held);
-            const stamped reserve_read{ held, 1 };  // read before B's store moved the generation on
+            const stamped reserve_read{ held, 1 };  // read before B's store took the next generation
             const stamped load_read{ next, 2 };     // B's store, then B's read
-            CHECK(ggml_sycl::zone_onednn_pp_admission_settle(table, load_read), "B's settle takes its newer read");
+            CHECK(ggml_sycl::zone_onednn_pp_admission_settle(table, table_generation, load_read),
+                  "B's settle takes its newer read");
             ggml_sycl::zone_onednn_pp_admission_moves_close(moves, load_move);
-            const bool reserve_took = ggml_sycl::zone_onednn_pp_admission_settle(table, reserve_read);
+            const bool reserve_took = ggml_sycl::zone_onednn_pp_admission_settle(table, table_generation, reserve_read);
             ggml_sycl::zone_onednn_pp_admission_moves_close(moves, reserve_move);
             size_t src0 = 0, src1 = 0;
-            CHECK(buffers(a_in, table.admission, moves, true, 1024, &src0, &src1) && src0 == 112 * mib &&
-                      src1 == 28 * mib,
+            CHECK(buffers(a_in, table, moves, true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
                   "after both settled A's live context holds ffn_down's (112, 28) MiB: the zone refuses it");
-            CHECK(!reserve_took && same(table.admission, next) && table.generation == 2,
+            CHECK(!reserve_took && same(table, next) && table_generation == 2,
                   "the later settle of an older read leaves the newer admission and its generation in place");
-            // Two reads of one generation saw one plan, and the later one read the zone no earlier: it is taken. A new
-            // cache's generation continues the process-wide count, so its first settle is above a dead cache's.
-            CHECK(ggml_sycl::zone_onednn_pp_admission_settle(table, stamped{ next, 2 }) &&
-                      ggml_sycl::zone_onednn_pp_admission_settle(table, stamped{ held, 9 }) &&
-                      same(table.admission, held),
+            // A read of the generation held saw the same plan and is taken; a new cache's generations continue the
+            // process-wide count, so its first settle is above every one a dead cache of the device handed out.
+            CHECK(ggml_sycl::zone_onednn_pp_admission_settle(table, table_generation, stamped{ next, 2 }) &&
+                      ggml_sycl::zone_onednn_pp_admission_settle(table, table_generation, stamped{ held, 9 }) &&
+                      same(table, held) && table_generation == 9,
                   "a read of the same or a later generation replaces the admission");
         }
 

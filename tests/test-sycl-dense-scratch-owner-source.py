@@ -194,7 +194,7 @@ FIGURES_LOCKED_SIG = ("static bool planned_dequant_f16_figures_locked(int device
 REPLAN_DEVICE_SIG = "static bool planned_dense_scratch_replan_device_locked(int device_id)"
 MOVE_SIG = "static size_t planned_dense_scratch_admission_move(int device_id, const zone_onednn_pp_admission & next)"
 SETTLE_SIG = ("static void planned_dense_scratch_admission_settle(int device_id, size_t move, "
-              "const zone_onednn_pp_admission & stored)")
+              "const zone_onednn_pp_admission_stamped & stored)")
 SETTLE_GUARD_SIG = "struct planned_dense_scratch_admission_settle_on_exit {"
 SNAPSHOT_SIG = "static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(int device_id)"
 BYTES_AT_FOR_SIG = ("static bool planned_dense_scratch_bytes_at_for(const planned_dense_scratch_snapshot & snapshot, "
@@ -207,7 +207,7 @@ RECORD_RESTORE_SIG = "void load_published_record::restore(int device) const noex
 # What looks up a device's cache or reads one: none of it may run under the table's leaf mutex, which the cache's
 # own sizing takes while it holds g_cache_rw_mutex.
 CACHE_READS = ("get_unified_cache_for_device(", "get_existing_unified_cache_for_device(", "onednn_pp_admission(",
-               "onednn_pp_admission_with(", "onednn_pp_admission_of_device(", "unified_cache_get_onednn_pp_pair_bound(",
+               "onednn_pp_admission_stamped(", "onednn_pp_admission_with(", "onednn_pp_admission_of_device(", "unified_cache_get_onednn_pp_pair_bound(",
                "zone_capacity(", "onednn_zone_plan_load(")
 RELEASE_SIG = "bool unified_cache_release_planned_dense_scratch_context(int device_id, uint64_t context)"
 ROOM_SIG = ("bool unified_cache_planned_dense_scratch_context_room(int device_id, lifecycle::SlotToken owner, "
@@ -817,9 +817,10 @@ REPLAN_DEVICE_CALL = "if (planned_dense_scratch_replan_device_locked(device_id))
 # Every writer of the plan a cache's ONEDNN zone was sized from.
 ZONE_PLAN_WRITERS = ("onednn_zone_plan_keep_and_store(", "onednn_zone_plan_keep_short_and_store(",
                      "onednn_zone_plan_store(", "onednn_zone_plan_put_back(")
-# Every write of the table's admission or its open moves: an assignment to either, or the open and the close of a move.
-_TABLE_ADMISSION_WRITE = re.compile(r"g_planned_load_terms\.(?:admission|moves)\[[^\]]*\]\s*=(?!=)"
-                                    r"|zone_onednn_pp_admission_moves_(?:open|close)\(")
+# Every write of the table's admission, its generation or its open moves: an assignment to any of them, the open and
+# the close of a move, or the settle helper that takes the admission and its generation by reference.
+_TABLE_ADMISSION_WRITE = re.compile(r"g_planned_load_terms\.(?:admission|admission_generation|moves)\[[^\]]*\]\s*=(?!=)"
+                                    r"|zone_onednn_pp_admission_moves_(?:open|close)\(|zone_onednn_pp_admission_settle\(")
 MOVES_REF = "g_planned_load_terms.moves["
 
 
@@ -857,17 +858,17 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
             and ens.count(ZONE_FLOOR_WITNESS) == 1 and ordered(ens, ZONE_FLOOR_WITNESS, MOVE_IN_ENSURE)
             and ordered(guard, "const unified_cache & cache;", "int device_id;", "size_t move;",
                         "~planned_dense_scratch_admission_settle_on_exit() { planned_dense_scratch_admission_settle("
-                        "device_id, move, cache.onednn_pp_admission()); }")
+                        "device_id, move, cache.onednn_pp_admission_stamped()); }")
             and ordered(terms_restore, "unified_cache * const cache = get_existing_unified_cache_for_device(device);",
                         "const size_t move = planned_dense_scratch_admission_move(device, "
                         "cache->onednn_pp_admission_with(onednn_zone_plan));",
                         "cache->onednn_zone_plan_store(onednn_zone_plan);",
-                        "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission());")
+                        "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());")
             and ordered(record_restore, "unified_cache * const cache = get_existing_unified_cache_for_device(device);",
                         "const size_t move = planned_dense_scratch_admission_move(device, "
                         "cache->onednn_pp_admission_with(prior.onednn_zone_plan));",
                         "cache->onednn_zone_plan_put_back(written.onednn_zone_plan, prior.onednn_zone_plan);",
-                        "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission());")
+                        "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());")
             and t.count("planned_dense_scratch_admission_move(") == 4
             and t.count("planned_dense_scratch_admission_settle(") == 4
             and ordered(move, "if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) { "
@@ -876,7 +877,8 @@ def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
                         "next);", REPLAN_DEVICE_CALL, "return move;")
             and ordered(settle, "if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) { return; }", LOCK,
                         "before[owner.slot] = planned_dequant_f16_owner_bytes_locked(device_id, owner);",
-                        "g_planned_load_terms.admission[device_id] = stored;",
+                        "(void) zone_onednn_pp_admission_settle(g_planned_load_terms.admission[device_id], "
+                        "g_planned_load_terms.admission_generation[device_id], stored);",
                         "zone_onednn_pp_admission_moves_close(g_planned_load_terms.moves[device_id], move);",
                         REPLAN_DEVICE_CALL,
                         "const size_t after = planned_dequant_f16_owner_bytes_locked(device_id, owner);",
@@ -1417,7 +1419,7 @@ def test_mutant_terms_restore_without_the_move_fails():
 
 def test_mutant_record_restore_without_the_settle_fails():
     assert not claim_zone_sizing_moves_the_admission_first(
-        _once(CACHE, "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission());", "",
+        _once(CACHE, "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());", "",
               within=RECORD_RESTORE_SIG))
 
 
@@ -1451,16 +1453,16 @@ def test_mutant_move_writing_one_shared_slot_fails():
 
 def test_mutant_guard_settling_a_move_it_did_not_open_fails():
     assert not claim_zone_sizing_moves_the_admission_first(
-        _once(CACHE, "planned_dense_scratch_admission_settle(device_id, move, cache.onednn_pp_admission());",
-              "planned_dense_scratch_admission_settle(device_id, 0, cache.onednn_pp_admission());",
+        _once(CACHE, "planned_dense_scratch_admission_settle(device_id, move, cache.onednn_pp_admission_stamped());",
+              "planned_dense_scratch_admission_settle(device_id, 0, cache.onednn_pp_admission_stamped());",
               within=SETTLE_GUARD_SIG))
 
 
 def test_mutant_restore_settling_a_move_it_did_not_open_fails():
     assert not claim_zone_sizing_moves_the_admission_first(
-        _once(CACHE, "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission());",
+        _once(CACHE, "planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());",
               "planned_dense_scratch_admission_settle(device, zone_onednn_pp_admission_moves::slots, "
-              "cache->onednn_pp_admission());", within=RECORD_RESTORE_SIG))
+              "cache->onednn_pp_admission_stamped());", within=RECORD_RESTORE_SIG))
 
 
 def test_mutant_settle_warning_on_a_context_less_owner_fails():
@@ -1473,6 +1475,22 @@ def test_mutant_a_third_writer_of_the_table_admission_fails():
     assert not claim_zone_sizing_moves_the_admission_first(
         _once(CACHE, "*stored = false;", "*stored = false; g_planned_load_terms.moves[device_id] = {};",
               within=REPLAN_LOCKED_SIG))
+
+
+def test_mutant_settle_writing_the_admission_whatever_its_generation_fails():
+    # Last writer wins: a settle that read the zone before a later sizing would replace that sizing's admission.
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "(void) zone_onednn_pp_admission_settle(g_planned_load_terms.admission[device_id], "
+              "g_planned_load_terms.admission_generation[device_id], stored);",
+              "g_planned_load_terms.admission[device_id] = stored.admission;", within=SETTLE_SIG))
+
+
+def test_mutant_guard_reading_the_admission_and_its_generation_apart_fails():
+    # Two reads: a sizing between them pairs an older admission with a newer generation, which no later settle replaces.
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "cache.onednn_pp_admission_stamped()",
+              "zone_onednn_pp_admission_stamped{ cache.onednn_pp_admission(), cache.onednn_pp_admission_stamped().generation }",
+              within=SETTLE_GUARD_SIG))
 
 
 def test_mutant_device_replan_re_planning_a_rejected_owner_fails():

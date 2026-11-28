@@ -359,9 +359,14 @@ void zone_onednn_pp_admission_moves_close(zone_onednn_pp_admission_moves & moves
     }
 }
 
-bool zone_onednn_pp_admission_settle(zone_onednn_pp_admission_stamped &       held,
+bool zone_onednn_pp_admission_settle(zone_onednn_pp_admission &               held,
+                                     uint64_t &                               held_generation,
                                      const zone_onednn_pp_admission_stamped & read) {
-    held = read;
+    if (read.generation < held_generation) {
+        return false;
+    }
+    held            = read.admission;
+    held_generation = read.generation;
     return true;
 }
 

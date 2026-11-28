@@ -934,11 +934,27 @@ static std::atomic<size_t>   g_planned_onednn_pair_activations_bytes[GGML_SYCL_M
 
 // The accessors of the plan an ONEDNN zone was sized from, which lives on the cache that owns the zone
 // (unified_cache::onednn_zone_plan_; its declaration says why it is kept and what a zone with none stored is bounded
-// by). Each takes onednn_zone_plan_mutex_ alone and calls only the pure rules of zone-sizing.hpp while it holds it.
+// by), and of the generation of the zone's state beside it. Each takes onednn_zone_plan_mutex_ alone and calls only the
+// pure rules of zone-sizing.hpp and the generation count while it holds it. Each write of the plan takes the next
+// generation with it.
+
+// The one count every cache's ONEDNN zone generations come from (unified_cache::onednn_zone_generation_): a device's
+// next cache starts above every generation its last one handed out.
+static std::atomic<uint64_t> g_onednn_zone_generation{ 0 };
+
+uint64_t unified_cache::onednn_zone_generation_next() {
+    return g_onednn_zone_generation.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void unified_cache::onednn_zone_generation_bump() {
+    std::lock_guard<std::mutex> lock(onednn_zone_plan_mutex_);
+    onednn_zone_generation_ = onednn_zone_generation_next();
+}
 
 void unified_cache::onednn_zone_plan_store(const zone_onednn_plan & plan) {
     std::lock_guard<std::mutex> lock(onednn_zone_plan_mutex_);
-    onednn_zone_plan_ = plan;
+    onednn_zone_plan_       = plan;
+    onednn_zone_generation_ = onednn_zone_generation_next();
 }
 
 zone_onednn_plan unified_cache::onednn_zone_plan_load() const {
@@ -955,12 +971,28 @@ zone_onednn_pp_admission unified_cache::onednn_pp_admission() const {
     return onednn_pp_admission_with(onednn_zone_plan_load());
 }
 
+// The plan and its generation are read together, and the zone's capacity after them: a teardown or reserve changes the
+// zone before it takes the next generation (onednn_zone_generation_bump), so a read whose generation is current can
+// see a zone newer than it, never one older.
+zone_onednn_pp_admission_stamped unified_cache::onednn_pp_admission_stamped() const {
+    zone_onednn_pp_admission_stamped read;
+    zone_onednn_plan                 plan;
+    {
+        std::lock_guard<std::mutex> lock(onednn_zone_plan_mutex_);
+        plan            = onednn_zone_plan_;
+        read.generation = onednn_zone_generation_;
+    }
+    read.admission = onednn_pp_admission_with(plan);
+    return read;
+}
+
 // Keep the larger plan (zone_onednn_plan_keep) as the stored one, in ONE critical section. A load, a keep and a store
 // taken separately would let two contexts planning on one device each read the same plan and the later store drop the
 // other's larger figure. Takes the mutex itself, so it must not call the accessors above.
 void unified_cache::onednn_zone_plan_keep_and_store(const zone_onednn_plan & plan) {
     std::lock_guard<std::mutex> lock(onednn_zone_plan_mutex_);
-    onednn_zone_plan_ = zone_onednn_plan_keep(onednn_zone_plan_, plan);
+    onednn_zone_plan_       = zone_onednn_plan_keep(onednn_zone_plan_, plan);
+    onednn_zone_generation_ = onednn_zone_generation_next();
 }
 
 // Whether a rebuild that something live blocks is short of the oneDNN Graph floor alone
@@ -986,7 +1018,8 @@ bool unified_cache::onednn_zone_plan_keep_short_and_store(const zone_onednn_plan
         return false;
     }
     if (store) {
-        onednn_zone_plan_ = short_plan;
+        onednn_zone_plan_       = short_plan;
+        onednn_zone_generation_ = onednn_zone_generation_next();
     }
     return true;
 }
@@ -1005,7 +1038,8 @@ void unified_cache::onednn_zone_plan_put_back(const zone_onednn_plan & written, 
     const size_t                held     = arena_held_onednn_pair_bytes();
     std::lock_guard<std::mutex> lock(onednn_zone_plan_mutex_);
     if (zone_onednn_plan_same(onednn_zone_plan_, written)) {
-        onednn_zone_plan_ = zone_onednn_plan_keep_short(prior, prior, capacity, held);
+        onednn_zone_plan_       = zone_onednn_plan_keep_short(prior, prior, capacity, held);
+        onednn_zone_generation_ = onednn_zone_generation_next();
     }
 }
 
@@ -1085,7 +1119,9 @@ static std::atomic<size_t>   g_planned_state_term_bytes[GGML_SYCL_MAX_DEVICES]{}
 // The dense f16 figures depend on what the device's oneDNN PP scratch admits (zone_dequant_f16_planned_at), which the
 // ONEDNN zone's stored plan and capacity decide. The figures every dense plan is derived from are kept here, under the
 // same mutex as the owners, so a re-plan never reads them from the cache and never reads a copy older than the one the
-// last zone sizing settled: `admission` is the device's admission as the last zone sizing or restore left it. `moves`
+// last zone sizing settled: `admission` is the device's admission as the zone sizings and restores left it, read from
+// the zone state of generation `admission_generation`, and a settle that read an older state leaves it
+// (zone_onednn_pp_admission_settle). `moves`
 // holds what each zone sizing open on the device will store, from its move to its settle; an owner with a live context
 // is planned for `admission` and all of them (zone_dequant_f16_planned_for_owner). The zone sizing writes both
 // (planned_dense_scratch_admission_move and planned_dense_scratch_admission_settle), from figures it reads before it
@@ -1096,6 +1132,7 @@ struct planned_load_terms_state {
     std::mutex                     mutex;
     planned_load_terms             owners;
     zone_onednn_pp_admission       admission[GGML_SYCL_MAX_DEVICES];
+    uint64_t                       admission_generation[GGML_SYCL_MAX_DEVICES] = {};
     zone_onednn_pp_admission_moves moves[GGML_SYCL_MAX_DEVICES];
 };
 
@@ -3519,16 +3556,17 @@ static size_t planned_dense_scratch_admission_move(int device_id, const zone_one
 }
 
 // The end of a zone sizing or a restore of the zone plan on `device_id`, on every exit, refusals included. `stored` is
-// the admission the device's cache describes now (unified_cache::onednn_pp_admission): the table holds it, `move` (what
-// the paired planned_dense_scratch_admission_move returned) closes, and every owner is re-planned for it and the moves
-// still open. A plan raised for an admission the sizing then did not store falls back, and the figures the table holds
+// the admission the device's cache describes now, with its generation (unified_cache::onednn_pp_admission_stamped): the
+// table takes it unless another settle already put in one read from a later state of the zone
+// (zone_onednn_pp_admission_settle), `move` (what the paired planned_dense_scratch_admission_move returned) closes, and
+// every owner is re-planned for the table's admission and the moves still open. A plan raised for an admission the sizing then did not store falls back, and the figures the table holds
 // are the ones the op arm and the graph-entry walk ask with. The move planned a model with a live context for the
 // admission it ran under and every open move's, so the settle cannot raise its plan unless the stored zone refuses
 // what all of those supplied: a plan the RUNTIME zone was sized without, named on a WARN with the owner and both
 // figures. Takes g_planned_load_terms.mutex alone; the caller reads `stored` from its own cache before.
-static void planned_dense_scratch_admission_settle(int                              device_id,
-                                                   size_t                           move,
-                                                   const zone_onednn_pp_admission & stored) {
+static void planned_dense_scratch_admission_settle(int                                      device_id,
+                                                   size_t                                   move,
+                                                   const zone_onednn_pp_admission_stamped & stored) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return;
     }
@@ -3548,7 +3586,8 @@ static void planned_dense_scratch_admission_settle(int                          
         owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
             before[owner.slot] = planned_dequant_f16_owner_bytes_locked(device_id, owner);
         });
-        g_planned_load_terms.admission[device_id] = stored;
+        (void) zone_onednn_pp_admission_settle(g_planned_load_terms.admission[device_id],
+                                               g_planned_load_terms.admission_generation[device_id], stored);
         zone_onednn_pp_admission_moves_close(g_planned_load_terms.moves[device_id], move);
         if (planned_dense_scratch_replan_device_locked(device_id)) {
             planned_load_terms_publish_locked();
@@ -3571,15 +3610,15 @@ static void planned_dense_scratch_admission_settle(int                          
 }
 
 // The settle of a zone sizing on one device (planned_dense_scratch_admission_settle), run on every exit of
-// unified_cache::ensure_planned_arena_zones once its move ran, for that move. The admission is read through the cache's
-// own members as the exit left the zone and its plan.
+// unified_cache::ensure_planned_arena_zones once its move ran, for that move. The admission and its generation are read
+// through the cache's own members, in one call, as the exit left the zone and its plan.
 struct planned_dense_scratch_admission_settle_on_exit {
     const unified_cache & cache;
     int                   device_id;
     size_t                move;
 
     ~planned_dense_scratch_admission_settle_on_exit() {
-        planned_dense_scratch_admission_settle(device_id, move, cache.onednn_pp_admission());
+        planned_dense_scratch_admission_settle(device_id, move, cache.onednn_pp_admission_stamped());
     }
 };
 
@@ -4357,7 +4396,7 @@ void load_published_terms::restore(int device, uint32_t groups) const noexcept {
             const size_t move =
                 planned_dense_scratch_admission_move(device, cache->onednn_pp_admission_with(onednn_zone_plan));
             cache->onednn_zone_plan_store(onednn_zone_plan);
-            planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission());
+            planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());
         }
     }
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMVQ) {
@@ -4399,7 +4438,7 @@ void load_published_record::restore(int device) const noexcept {
             const size_t move =
                 planned_dense_scratch_admission_move(device, cache->onednn_pp_admission_with(prior.onednn_zone_plan));
             cache->onednn_zone_plan_put_back(written.onednn_zone_plan, prior.onednn_zone_plan);
-            planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission());
+            planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped());
         }
     }
     // The sum goes back from what this load published to what it held before, in one compare-exchange: the pair's
@@ -8684,7 +8723,10 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         if (!arena_destroy()) {
             // The reserve below would take the arena it failed to tear down for a fresh one and answer for zones it
             // never sized, so the call refuses here. A teardown that refused before it freed a chunk left the arena as
-            // it was, and its compute zone is bound again for whoever still uses it.
+            // it was, and its compute zone is bound again for whoever still uses it. One that freed a chunk changed the
+            // zone and stores no plan, so the zone's state takes the next generation here: a settle that read the zone
+            // before must not replace this call's.
+            onednn_zone_generation_bump();
             const zone_arena_teardown_refusal cause = arena_teardown_refusal();
             if (!zone_arena_teardown_left_closed(cause)) {
                 compute_arena_bind();
@@ -8696,7 +8738,9 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     if (!arena_reserve(queue_, budget_, max_alloc, safe_max_alloc, scratch_zone, onednn_zone, runtime_zone,
                        device_total_vram_)) {
         // The have is what the device has now, read after the failed reserve; the arena a rebuild destroyed for it is
-        // named apart.
+        // named apart. The zone it destroyed stores no plan, so its state takes the next generation, as at a refused
+        // teardown.
+        onednn_zone_generation_bump();
         if (refusal != nullptr) {
             refusal->reason   = zone_arena_refusal_reason::RESERVE_FAILED;
             refusal->device   = dev_id;
