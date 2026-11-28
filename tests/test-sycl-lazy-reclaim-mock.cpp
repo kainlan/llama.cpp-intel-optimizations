@@ -433,8 +433,6 @@ void stage_host_fallback(unified_cache * cache,
              "host fallback: a retire with no lease did not withdraw the entry");
     CHECK(!published, "host fallback: the retired entry is still published");
     CHECK_EQ(after_pass, 0, "host fallback: the retired entry did not finalize");
-    // Every reading is taken. Drain now, so the next stage does not meet this stage's owner still in the store.
-    CHECK(drain_retained_handles(true), "host fallback: the retained store did not drain after the stage");
 }
 
 // With the WEIGHT zone full and the raw gate closed, an expert stage reaches the host fallback. Two sources, one the
@@ -475,6 +473,9 @@ void probe_host_fallback_stage(unified_cache * cache, sycl::queue & q) {
         raw_gate_closed closed(cache->arena_total_size());
         if (plain.ptr) {
             stage_host_fallback(cache, q, plain.ptr, "malloc_host", true);
+            // Between the two stages, not inside stage_host_fallback: the next stage must not meet this stage's owner
+            // still in the store, and no drain may stand between the in-place release and the defect reads below.
+            CHECK(drain_retained_handles(true), "host fallback: the retained store did not drain after the stage");
         }
         if (registered_ptr) {
             std::memset(registered_ptr, 0x1E, EXPERT_BYTES);
