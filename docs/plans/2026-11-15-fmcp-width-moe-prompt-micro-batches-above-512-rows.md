@@ -73,9 +73,11 @@ most three at once, Opus for ownership and placement code).
 | C | W2.3, W2.4, W2.5 | Opus, xhigh | Stage 2: the packed bound, one sizing source, the planner switch |
 | L (lead) | L1, G1, G2, W3.0, W4.0 | lead | The fault hunt, the stage gates, the stage 3 spike, the stage 4 measurement |
 
-Stage 3's tasks are Amendment 3, written on 2026-11-16 after the W3.0 spike. Stage 4's tasks are not in this
-document yet: they are written as an amendment after the W4.0 measurement. Since the owner's ruling of 2026-11-16
-the lead decides each amendment's design and reports it; it no longer waits for a review before implementers start.
+Stage 3's tasks are Amendment 3, written on 2026-11-16 after the W3.0 spike. Stage 4's tasks (`W4.0` measurement +
+raising `llama_auto_ubatch_moe_ceiling` past 512 under the 2026-11-15 owner gate) are scheduled as **Task 26b** in
+`docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md` (sequenced after Task 26a batched per-phase dequant). Since the
+owner's ruling of 2026-11-16 the lead decides each amendment's design and reports it; it no longer waits for a review
+before implementers start.
 
 ### Dependency Graph
 
