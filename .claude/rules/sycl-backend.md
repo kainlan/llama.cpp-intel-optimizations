@@ -128,12 +128,17 @@ forcing eviction.
 
 These are the architecture items of the old "Hard-Won Rules" chapter.
 
-One item below has a newer amendment that the moved text does not carry. The item "PLACEMENT
+One item below has two newer amendments that the moved text does not carry. The item "PLACEMENT
 DECIDES THE EXECUTOR" forbids weight streaming. The ruling of 2026-10-19 amended that for prompt
 processing: a host-pinned expert may be staged to VRAM for a prompt when the executor cost model
-says that is faster. The 2026-08-16 ruling still decides where weights live. Read "Placement
-decides the executor" and "The executor cost model and the prefill ring" in
+says that is faster. The ruling of 2026-11-28 extends it to file-mapped experts, which may bounce
+through pinned staging into the prompt ring. The 2026-08-16 ruling still decides where weights
+live. Read "Placement decides the executor" and "The executor cost model and the prefill ring" in
 `docs/backend/sycl-memory-design.md` before you change either path.
+
+Reclaim: the unified cache's lazy-reclaim design and the places today's code still reaps eagerly
+are in `CLAUDE.md` (SYCL Memory Ownership) and in "Pre-allocate up front, reclaim lazily" in
+`docs/backend/sycl-memory-design.md`.
 
 - **The unified cache owns all GPU/host memory** (decision Feb 9, 2026). Weight placement, eviction (device→pinned host→mmap), and budget tracking all flow through it.
 - **Use smart handles, never hold a raw `void*` from the cache.** A raw VRAM pointer becomes dangling the moment the cache evicts to host → DEVICE_LOST errors or corrupted results. Handles must resolve location on dereference so the cache can move data between tiers transparently.
