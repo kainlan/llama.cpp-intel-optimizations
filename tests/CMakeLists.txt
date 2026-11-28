@@ -1085,11 +1085,13 @@ if (Python3_Interpreter_FOUND)
     set_tests_properties(test-sycl-direct-stage-source-lease-source PROPERTIES
         LABELS "sycl;handle;source;source-contract;hostonly;python" TIMEOUT 30)
     # The same contract's positive control: it builds mutants of the real source and
-    # requires each to fail at its named check, so a stale anchor cannot pass silently.
+    # requires each to fail at its named checks, so a stale pin cannot pass silently.
+    # It rescans the backend for every mutant, hence the longer limit.
     add_test(NAME test-sycl-direct-stage-source-lease-source-self-test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-direct-stage-source-lease-source.py --self-test)
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-direct-stage-source-lease-source.py --self-test)
     set_tests_properties(test-sycl-direct-stage-source-lease-source-self-test PROPERTIES
-        LABELS "sycl;handle;source;source-contract;hostonly;python" TIMEOUT 30)
+        LABELS "sycl;handle;source;source-contract;hostonly;python" TIMEOUT 120)
     # An over-capacity CPU expert dispatch must fall back, not abort (llama.cpp-sfal).
     # Run WITH --self-test: a text-only check whose anchors stop matching real code
     # passes vacuously, and --self-test requires its 5 mutants to still be caught.

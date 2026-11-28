@@ -7,50 +7,66 @@ reclaim that frees the source early would corrupt the copy. Each caller whose so
 is a cache entry therefore builds an owner handoff over that source and retains it to
 the stage result's event.
 
-WHAT IT CHECKS, in the comment-stripped production sources directly under
-ggml/src/ggml-sycl/ (tests/ is not read):
+This is a tripwire, not a proof. A later change to a lease site, made without knowing
+the rule, fails here and has to update a pin in the same commit, where a reviewer sees it.
+
+WHAT IT CHECKS, in the comment-stripped production sources under ggml/src/ggml-sycl/
+(every .cpp .hpp .h .hh .inc .cc .cxx .ipp, including dpct/ and template-instances/;
+not tests/, which is test code, and not docs/, which is markdown):
   * Every mention of direct_stage_weight / _expert / _expert_tensor, with or without the
     unified_cache_ prefix and however it is spelled around (a call, a space before the
     paren, a function or member pointer), is listed in CALLS, keyed by file, enclosing
     function and ordinal within that function. Definitions, declarations and the
     forwarding wrappers have their own rows. An unlisted mention, or a listed one that
     is gone, fails, so a new caller has to be classified here on purpose.
-  * Each listed call passes the source expression its row names, so a caller that starts
-    reading another pointer is seen, not only one that appears.
-  * Each of the three calls whose source is a cache entry is pinned as one block: the
-    handoff built over the handle the kernel reads, the stage call and its out-handle, the
-    destination installed on the handoff, and the retain over that very stage result.
-  * The handoff struct and the retain helper are pinned whole, and
-    get_cached_tensor_ptr is pinned to return nullptr only (the dense preload rows rest
-    on that: their source cannot be a cache entry).
-  * The prefetcher's request block, from the stage call through the emplace into
-    inflight_, and the whole of gc_completed are pinned.
+  * Each listed call passes the source expression its row names.
+  * Each of the three calls whose source is a cache entry is pinned as one block, from
+    the assignments that bind the names it uses through the retain: the handoff built
+    over the handle the kernel reads, the stage call and its out-handle, the destination
+    installed on the handoff, and the retain over that very stage result.
+  * The handoff struct, the retain helper, get_cached_tensor_ptr and the prefetcher's
+    cancel_all and gc_completed are pinned whole; so are the prefetcher's request block
+    (stage call through the end of hint_locked) and await_owned's wait-then-erase span.
+  * In the dense preload, src_ptr is assigned only at its declaration and from `cached`,
+    and get_cached_tensor_ptr is the only producer of `cached` (so it stays tensor->data).
+  * Each pinned signature occurs exactly once, and no #define or #undef names a pinned
+    identifier, so a second copy or a macro cannot hide the real one.
 
-LIMITS.  This reads text, not control flow: an early `continue` or `return` ahead of a
-retain, or a retain moved elsewhere in a path the block does not cover, needs a device
-test. It also cannot see a call spelled by token pasting (`direct_stage_##kind`), which
-no identifier match finds.
+LIMITS.  Each is one sentence.
+  * This reads text, not control flow: an early `continue` or `return` ahead of a retain,
+    or a retain moved to a path a block does not cover, needs a device test.
+  * Names are bound only inside the pinned spans; an assignment outside them is not seen.
+  * A call spelled by token pasting (`direct_stage_##kind`) cannot be seen.
+  * A call on a line that also holds a raw string with a stray quote can be misread.
+  * A digit separator beside quote-holding string literals is read as a quote by
+    strip_comments in sycl_gate.py, which other contracts share.
 
 `--self-test` builds mutants of the real sources in memory and requires each to fail at
-its named checks (and the separator case to still pass), and the unmutated sources to
-pass.
+its named checks (the separator case must still pass), and the unmutated sources to
+pass. `--print-pins` prints every pinned text as it is now, for updating a pin.
 
 GGML_SYCL_DIRECT_STAGE_LEASE_BACKEND_SOURCE names a ggml-sycl.cpp to check instead of the
-repository's, and GGML_SYCL_DIRECT_STAGE_LEASE_BACKEND_DIR a directory to read every
-other backend source from (a mutated scratch copy). Each is printed whenever it is set.
+repository's, and GGML_SYCL_DIRECT_STAGE_LEASE_BACKEND_DIR a directory to read the backend
+sources from (a mutated scratch copy). Each is printed whenever it is set.
 """
 import functools
+import json
 import os
 import re
 import sys
+import textwrap
+import time
 from pathlib import Path
 
-from sycl_gate import body, finish, gate, norm, strip_comments
+from sycl_gate import body, norm, strip_comments
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = "tests/test-sycl-direct-stage-source-lease-source.py"
 SOURCE_ENV = "GGML_SYCL_DIRECT_STAGE_LEASE_BACKEND_SOURCE"
 DIR_ENV = "GGML_SYCL_DIRECT_STAGE_LEASE_BACKEND_DIR"
 BACKEND_DIR = ROOT / "ggml/src/ggml-sycl"
+SUFFIXES = (".cpp", ".hpp", ".h", ".hh", ".inc", ".cc", ".cxx", ".ipp")
+UNREAD_DIRS = ("tests", "docs")
 GS = "ggml-sycl.cpp"
 UC = "unified-cache.cpp"
 UH = "unified-cache.hpp"
@@ -70,15 +86,10 @@ INIT = "moe_hybrid_init_once"
 PLANNED = "ggml_sycl_materialize_planned_expert_layout"
 LOAN = "test_expert_direct_stage_outside_a_load_copies_through_staging"
 
-
-def _definition(file, name):
-    return {(file, "definition " + name, 1): (DEFINITION, None)}
-
-
 # (file, enclosing function, ordinal within it) -> (source class, source-argument expression).
 # The dense preload rows pass src_ptr, which starts as tensor->data; the one branch that could
-# replace it asks ggml_sycl_get_cached_tensor_ptr_for, whose only producer (get_cached_tensor_ptr)
-# is pinned below to return nullptr, so src_ptr stays tensor->data.
+# replace it takes `cached`, whose only producer (get_cached_tensor_ptr) is pinned to return
+# nullptr, so src_ptr stays tensor->data.
 CALLS = {
     (GS, PLANNED, 1): (CACHE, "stage_src_ptr"),
     (GS, INIT, 1): (CACHE, "upload_src"),
@@ -108,14 +119,16 @@ for _file in (UC, UH):
     for _name in ("direct_stage_weight", "direct_stage_expert", "direct_stage_expert_tensor",
                   "unified_cache_direct_stage_weight", "unified_cache_direct_stage_expert",
                   "unified_cache_direct_stage_expert_tensor"):
-        CALLS.update({k: v for k, v in _definition(_file, _name).items()})
+        CALLS[(_file, "definition " + _name, 1)] = (DEFINITION, None)
 
 IDENT = re.compile(r"(?<![\w])((?:unified_cache_)?direct_stage_(?:expert_tensor|expert|weight))\b")
+HANDOFF_CTOR = r"ggml_sycl_direct_stage_owner_handoff handoff\("
 # One pass over the code: string and character literals whole, numeric literals whole (so a digit
-# separator is not read as a quote), braces, semicolons, and the identifier itself.
+# separator is not read as a quote), braces, semicolons, the identifier, and the handoff constructor.
 TOKEN = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|"
-                   r"(?<![\w'])(?:0[xX][0-9a-fA-F']+|\d[\d']*)|[{};]|" + IDENT.pattern +
-                   r"|(ggml_sycl_direct_stage_owner_handoff handoff\()")
+                   r"(?<![\w'])(?:0[xX][0-9a-fA-F']+|\d[\d']*)|[{};]|" + IDENT.pattern + "|(" + HANDOFF_CTOR + ")")
+LITERAL = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'")
+SPLICE = re.compile(r"\\\r?\n")
 CONTROL = re.compile(r"(?:if|for|while|switch|catch|do|try|else)\b")
 TYPE_HEADER = re.compile(r"(?:namespace|extern|struct|class|enum|union)\b")
 
@@ -123,12 +136,51 @@ RETAIN_CALL = "ggml_sycl_retain_direct_stage_owners("
 HANDOFF_STRUCT = "struct ggml_sycl_direct_stage_owner_handoff {"
 HELPER = "static void ggml_sycl_retain_direct_stage_owners("
 CACHED_PTR = "void * get_cached_tensor_ptr(const char * tensor_name, "
+CACHED_FOR = "void * ggml_sycl_get_cached_tensor_ptr_for("
+PRELOAD_SIG = "static void ggml_sycl_preload_model_weights() {"
+HINT = "bool ExpertPrefetcher::hint_locked("
+AWAIT = "ExpertPrefetcher::owned_result ExpertPrefetcher::await_owned("
+CANCEL = "void ExpertPrefetcher::cancel_all() {"
 GC = "void ExpertPrefetcher::gc_completed() {"
-SITES = ((PLANNED, 1, "SITE_PLANNED_BLOCK"), (INIT, 1, "SITE_INIT1_BLOCK"), (INIT, 2, "SITE_INIT2_BLOCK"))
+PINNED_SIGNATURES = ((GS, HANDOFF_STRUCT), (GS, HELPER), (GS, CACHED_PTR), (GS, CACHED_FOR), (GS, PRELOAD_SIG),
+                     (PF, HINT), (PF, AWAIT), (PF, CANCEL), (PF, GC))
+# A #define or #undef of one of these would change what the pinned text means.
+PINNED_NAMES = ("direct_stage_weight", "direct_stage_expert", "direct_stage_expert_tensor",
+                "unified_cache_direct_stage_weight", "unified_cache_direct_stage_expert",
+                "unified_cache_direct_stage_expert_tensor", "ggml_sycl_direct_stage_owner_handoff",
+                "ggml_sycl_retain_direct_stage_owners", "retain_handles_until_event_transactional",
+                "get_cached_tensor_ptr", "ggml_sycl_get_cached_tensor_ptr_for", "ggml_sycl_preload_model_weights",
+                "gc_completed", "hint_locked", "cancel_all", "await_owned", "set_destination")
+NAME_RE = re.compile(r"\b(?:" + "|".join(PINNED_NAMES) + r")\b")
+DEFINE_RE = re.compile(r"(?m)^[ \t]*#[ \t]*(?:define|undef)[ \t]+(?:" + "|".join(PINNED_NAMES) + r")\b.*$")
 
-# Each block is the comment-stripped, whitespace-normalised text of the production code.
+# (function, ordinal of its handoff, start of the block: the assignment that binds the names it uses, pin)
+SITES = (
+    (PLANNED, 1, r"sycl::queue\s*\*\s*q\s*=\s*&cache->get_bcs_queue\(\);", "SITE_PLANNED_BLOCK"),
+    (INIT, 1, r"const\s+void\s*\*\s*upload_src\s*=\s*info\.data_ptr;", "SITE_INIT1_BLOCK"),
+    (INIT, 2, r"const\s+void\s*\*\s*upload_src\s*=\s*info\.data_ptr;", "SITE_INIT2_BLOCK"),
+)
+
+# Each pinned text is the comment-stripped, whitespace-normalised production code, as --print-pins prints it.
 SITE_PLANNED_BLOCK = (
-    "ggml_sycl_direct_stage_owner_handoff handoff(stage_from_soa ? source_layout_handle : "
+    "sycl::queue * q = &cache->get_bcs_queue(); ggml_sycl::mem_handle storage_handle; "
+    "ggml_sycl::mem_handle source_layout_handle; const void * stage_src_ptr = source.ptr; size_t "
+    "stage_src_size = meta->bytes; const void * stage_fill_ctx = fill_ctx; bool stage_from_soa = "
+    "false; bool waited_source_ready = false; #if SYCL_XMX_MOE_AVAILABLE if (layout == "
+    "GGML_LAYOUT_XMX_TILED || layout == GGML_LAYOUT_XMX_TILED_BUNDLE4) { auto * extra = "
+    "static_cast<ggml_tensor_extra_gpu *>(src0->extra); if (extra) { const size_t soa_bytes = "
+    "ggml_sycl_layout_bytes_for_dims(meta->type, meta->ne0, meta->ne1, GGML_LAYOUT_SOA, device); "
+    "ggml_tensor_extra_gpu::resolved_moe_expert_storage_record logical{}; if (soa_bytes != 0 && "
+    "extra->resolve_moe_storage_record(expert_id, GGML_LAYOUT_SOA, device, soa_bytes, &logical)) "
+    "{ if (logical.has_ready_event) { try { logical.ready_event.wait_and_throw(); "
+    "waited_source_ready = true; } catch (const sycl::exception & e) { "
+    "GGML_LOG_WARN(\"[MOE-MATERIALIZE] SOA source wait failed for %s expert=%d device=%d: %s\\n\", "
+    "src0 && src0->name ? src0->name : \"?\", expert_id, device, e.what()); } } "
+    "source_layout_handle = std::move(logical.logical_handle); tiled_ctx.source_layout = "
+    "GGML_LAYOUT_SOA; stage_src_ptr = logical.ptr; stage_src_size = soa_bytes; stage_fill_ctx = "
+    "&tiled_ctx; stage_from_soa = true; } } } #endif ggml_sycl::scoped_planned_materialization "
+    "planned_materialization(cache, \"MoE selected expert layout materialize\"); auto stage_once = "
+    "[&]() { ggml_sycl_direct_stage_owner_handoff handoff(stage_from_soa ? source_layout_handle : "
     "source.handle); storage_handle = ggml_sycl::mem_handle{}; ggml_sycl::direct_stage_result "
     "result{}; try { result = cache->direct_stage_expert(key, stage_src_ptr, stage_src_size, "
     "dst_bytes, layout, fill_fn, stage_fill_ctx, q, &storage_handle); "
@@ -138,10 +190,32 @@ SITE_PLANNED_BLOCK = (
 )
 
 SITE_INIT1_BLOCK = (
-    "ggml_sycl_direct_stage_owner_handoff handoff(d2h_staging); ggml_sycl::mem_handle "
-    "storage_handle; ggml_sycl::direct_stage_result stage_result{}; try { stage_result = "
-    "budget.cache->direct_stage_expert(key, upload_src, info.bytes, dst_bytes, GGML_LAYOUT_SOA, "
-    "ggml_sycl_fill_reordered_host, &reorder_ctx, phase2_bcs, &storage_handle); "
+    "const void * upload_src = info.data_ptr; ggml_sycl::mem_handle d2h_staging; if "
+    "(src_on_device) { ggml_sycl::alloc_request req{}; req.queue = &q; req.device = "
+    "ggml_sycl_get_device_id_from_queue(q); req.size = info.bytes; req.intent.role = "
+    "ggml_sycl::alloc_role::STAGING; req.intent.category = "
+    "ggml_sycl::runtime_category::HOST_COMPUTE; req.intent.constraints.must_host_pinned = true; "
+    "req.intent.constraints.use_pinned_pool = true; d2h_staging = "
+    "ggml_sycl::unified_allocate(req); auto staged_result = d2h_staging.resolve(req.device); if "
+    "(!staged_result || staged_result.on_device || staged_result.ptr == nullptr) { "
+    "GGML_LOG_ERROR(\"[MOE-PHASE2] D2H staging alloc failed for L%d E%d (%zu bytes)\\n\", "
+    "info.layer_id, info.expert_idx, info.bytes); continue; } const int source_device = "
+    "ggml_sycl_device_owner_for_ptr(info.data_ptr, true); sycl::queue * source_queue = "
+    "ggml_sycl_owner_queue_for_ptr(info.data_ptr, source_device, q); ggml_sycl::mem_handle "
+    "src_handle = ggml_sycl::mem_handle::from_chunk_ptr(const_cast<void *>(info.data_ptr), "
+    "source_device, GGML_LAYOUT_AOS, true); if (!d2h_staging.valid() || !src_handle.valid()) { "
+    "GGML_LOG_ERROR(\"[MOE-PHASE2] D2H staging mem_handle missing for L%d E%d\\n\", info.layer_id, "
+    "info.expert_idx); continue; } ggml_sycl::mem_copy(d2h_staging, src_handle, info.bytes, "
+    "*source_queue); upload_src = staged_result.ptr; } reorder_ctx = {}; reorder_ctx.type = "
+    "info.tensor->type; reorder_ctx.ncols = ncols; reorder_ctx.nrows = nrows; reorder_ctx.nbytes "
+    "= info.bytes; reorder_ctx.dst_bytes = dst_bytes; reorder_ctx.layout = GGML_LAYOUT_SOA; "
+    "reorder_ctx.src_is_device = false; reorder_ctx.device_id = budget.dev; "
+    "GGML_SYCL_DEBUG(\"[MOE-PHASE2-PLAN] Uploading L%d E%d to GPU%d (planner-assigned)\\n\", "
+    "info.layer_id, info.expert_idx, budget.dev); sycl::queue * phase2_bcs = "
+    "&budget.cache->get_bcs_queue(); ggml_sycl_direct_stage_owner_handoff handoff(d2h_staging); "
+    "ggml_sycl::mem_handle storage_handle; ggml_sycl::direct_stage_result stage_result{}; try { "
+    "stage_result = budget.cache->direct_stage_expert(key, upload_src, info.bytes, dst_bytes, "
+    "GGML_LAYOUT_SOA, ggml_sycl_fill_reordered_host, &reorder_ctx, phase2_bcs, &storage_handle); "
     "handoff.set_destination(storage_handle); } catch (const std::exception & e) { "
     "GGML_LOG_ERROR(\"[MOE-PHASE2] direct_stage_expert EXCEPTION: %s\\n\", e.what()); "
     "ggml_sycl_drain_direct_stage_queue(*phase2_bcs); continue; } catch (...) { "
@@ -151,13 +225,33 @@ SITE_INIT1_BLOCK = (
 )
 
 SITE_INIT2_BLOCK = (
-    "ggml_sycl_direct_stage_owner_handoff handoff(d2h_staging); ggml_sycl::mem_handle "
-    "storage_handle; ggml_sycl::direct_stage_result stage_result{}; try { stage_result = "
-    "budget.cache->direct_stage_expert(key, upload_src, info.bytes, dst_bytes, GGML_LAYOUT_SOA, "
-    "ggml_sycl_fill_reordered_host, &reorder_ctx, phase2_bcs, &storage_handle); "
-    "handoff.set_destination(storage_handle); } catch (const std::exception & e) { "
-    "GGML_LOG_ERROR(\"[MOE-PHASE2] direct_stage_expert EXCEPTION: %s\\n\", e.what()); "
-    "ggml_sycl_drain_direct_stage_queue(*phase2_bcs); continue; } catch (...) { "
+    "const void * upload_src = info.data_ptr; ggml_sycl::mem_handle d2h_staging; if "
+    "(src_on_device) { ggml_sycl::alloc_request req{}; req.queue = &q; req.device = "
+    "ggml_sycl_get_device_id_from_queue(q); req.size = info.bytes; req.intent.role = "
+    "ggml_sycl::alloc_role::STAGING; req.intent.category = "
+    "ggml_sycl::runtime_category::HOST_COMPUTE; req.intent.constraints.must_host_pinned = true; "
+    "req.intent.constraints.use_pinned_pool = true; d2h_staging = "
+    "ggml_sycl::unified_allocate(req); auto staged_result = d2h_staging.resolve(req.device); if "
+    "(!staged_result || staged_result.on_device || staged_result.ptr == nullptr) { "
+    "GGML_LOG_ERROR(\"[MOE-PHASE2] D2H staging alloc failed for L%d E%d (%zu bytes)\\n\", "
+    "info.layer_id, info.expert_idx, info.bytes); continue; } const int source_device = "
+    "ggml_sycl_device_owner_for_ptr(info.data_ptr, true); sycl::queue * source_queue = "
+    "ggml_sycl_owner_queue_for_ptr(info.data_ptr, source_device, q); ggml_sycl::mem_handle "
+    "src_handle = ggml_sycl::mem_handle::from_chunk_ptr(const_cast<void *>(info.data_ptr), "
+    "source_device, GGML_LAYOUT_AOS, true); if (!d2h_staging.valid() || !src_handle.valid()) { "
+    "GGML_LOG_ERROR(\"[MOE-PHASE2] D2H staging mem_handle missing for L%d E%d\\n\", info.layer_id, "
+    "info.expert_idx); continue; } ggml_sycl::mem_copy(d2h_staging, src_handle, info.bytes, "
+    "*source_queue); upload_src = staged_result.ptr; } reorder_ctx = {}; reorder_ctx.type = "
+    "info.tensor->type; reorder_ctx.ncols = ncols; reorder_ctx.nrows = nrows; reorder_ctx.nbytes "
+    "= info.bytes; reorder_ctx.dst_bytes = dst_bytes; reorder_ctx.layout = GGML_LAYOUT_SOA; "
+    "reorder_ctx.src_is_device = false; reorder_ctx.device_id = budget.dev; sycl::queue * "
+    "phase2_bcs = &budget.cache->get_bcs_queue(); ggml_sycl_direct_stage_owner_handoff "
+    "handoff(d2h_staging); ggml_sycl::mem_handle storage_handle; ggml_sycl::direct_stage_result "
+    "stage_result{}; try { stage_result = budget.cache->direct_stage_expert(key, upload_src, "
+    "info.bytes, dst_bytes, GGML_LAYOUT_SOA, ggml_sycl_fill_reordered_host, &reorder_ctx, "
+    "phase2_bcs, &storage_handle); handoff.set_destination(storage_handle); } catch (const "
+    "std::exception & e) { GGML_LOG_ERROR(\"[MOE-PHASE2] direct_stage_expert EXCEPTION: %s\\n\", "
+    "e.what()); ggml_sycl_drain_direct_stage_queue(*phase2_bcs); continue; } catch (...) { "
     "GGML_LOG_ERROR(\"[MOE-PHASE2] direct_stage_expert UNKNOWN EXCEPTION\\n\"); "
     "ggml_sycl_drain_direct_stage_queue(*phase2_bcs); continue; } "
     "ggml_sycl_retain_direct_stage_owners(handoff, stage_result, *phase2_bcs);"
@@ -178,6 +272,22 @@ RETAIN_HELPER_BODY = (
     "return; } } ggml_sycl_drain_direct_stage_queue(queue); }"
 )
 
+CACHED_PTR_BODY = (
+    "{ if (found_in_inventory) { *found_in_inventory = false; } if (!tensor_name) { return "
+    "nullptr; } { std::lock_guard lock(g_tensor_inventory_mutex); auto it = "
+    "g_tensor_inventory_index.find(tensor_name); if (it == g_tensor_inventory_index.end()) { "
+    "return nullptr; } if (found_in_inventory) { *found_in_inventory = true; } } if (tier_out) { "
+    "*tier_out = ggml_sycl::memory_tier::UNRESOLVED; } return nullptr; }"
+)
+
+CACHED_ASSIGNMENT = (
+    "cached_ptr = get_cached_tensor_ptr(tensor->name, &tier, &in_inventory);"
+)
+
+PRELOAD_SRC_ASSIGNMENTS = (
+    "src_ptr = tensor->data; | src_ptr = cached;"
+)
+
 PREFETCH_REQUEST_BLOCK = (
     "direct_stage_result sr; mem_handle destination_owner; try { sr = "
     "cache->direct_stage_expert(info.cache_key, info.src_ptr, info.src_size, info.dst_size, "
@@ -189,7 +299,26 @@ PREFETCH_REQUEST_BLOCK = (
     "std::move(destination_owner); req.cache_key = info.cache_key; req.layout = info.layout; "
     "req.size = info.dst_size; req.layer_id = info.layer_id; req.expert_id = info.expert_id; try "
     "{ inflight_.emplace(key, std::move(req)); } catch (...) { try { sr.event.wait_and_throw(); } "
-    "catch (...) {} return false; }"
+    "catch (...) {} return false; } GGML_SYCL_DEBUG(\"[PREFETCH] hint L%d E%d: async DMA "
+    "submitted, dev=%d ptr=%p\\n\", layer_idx, expert_idx, device_id_, sr.ptr); return true; }"
+)
+
+CANCEL_ALL_BODY = (
+    "{ decltype(inflight_) cancelled; std::shared_ptr<sycl::queue> queue; { "
+    "std::lock_guard<std::mutex> lock(mutex_); cancelled.swap(inflight_); queue = dma_queue_; } "
+    "for (auto & [key, req] : cancelled) { try { req.event.wait_and_throw(); } catch (...) { } } "
+    "if (queue) { try { queue->wait_and_throw(); } catch (...) { } } }"
+)
+
+AWAIT_WAIT_ERASE_SPAN = (
+    "ev_copy = it->second.event; } try { ev_copy.wait_and_throw(); } catch (const sycl::exception "
+    "& e) { GGML_LOG_WARN(\"[SYCL] Prefetch await failed for L%d E%d: %s\\n\", layer_idx, "
+    "expert_idx, e.what()); std::lock_guard<std::mutex> lock(mutex_); inflight_.erase(key); "
+    "return result; } std::lock_guard<std::mutex> lock(mutex_); auto it = inflight_.find(key); if "
+    "(it == inflight_.end() || !it->second.destination_owner.valid()) { return result; } "
+    "completed_count_++; result.ptr = it->second.device_ptr; result.owner = "
+    "std::move(it->second.destination_owner); result.ready = it->second.event; "
+    "inflight_.erase(it); return result; }"
 )
 
 GC_COMPLETED_BODY = (
@@ -232,11 +361,19 @@ def enclosing_function(stack: list) -> str:
     return "?"
 
 
+@functools.lru_cache(maxsize=None)
+def relevant(raw: str) -> bool:
+    """Whether this file's text names anything the contract pins; the rest of the files need no analysis."""
+    spliced = SPLICE.sub("", raw)
+    return bool(IDENT.search(spliced) or NAME_RE.search(spliced))
+
+
 @functools.lru_cache(maxsize=64)
-def prepared(raw: str):
+def analyse(raw: str):
     """(comment-stripped text, [(offset, enclosing function, ordinal, identifier)], {(function, ordinal): offset of
-    each owner handoff declaration}) of one source file."""
-    text = strip_comments(raw)
+    each owner handoff declaration}, the text with string literals emptied) of one source file. A line splice is
+    removed first, so an identifier split by one is still seen."""
+    text = strip_comments(SPLICE.sub("", raw))
     found, handoffs, stack, seen, last = [], {}, [], {}, 0
     for m in TOKEN.finditer(text):
         tok = m.group(0)
@@ -260,7 +397,12 @@ def prepared(raw: str):
             fn = enclosing_function(stack)
             seen[("handoff", fn)] = seen.get(("handoff", fn), 0) + 1
             handoffs[(fn, seen[("handoff", fn)])] = m.start()
-    return text, found, handoffs
+    return text, found, handoffs, empty_strings(text)
+
+
+def empty_strings(text: str) -> str:
+    """`text` with the inside of every string literal removed, so a name in a message is not read as code."""
+    return LITERAL.sub(lambda lit: '""' if lit.group(0)[0] == '"' else lit.group(0), text)
 
 
 def source_argument(text: str, at: int, ident: str) -> str:
@@ -291,28 +433,135 @@ def source_argument(text: str, at: int, ident: str) -> str:
     return norm(parts[2 if ident.startswith("unified_cache_") else 1]).strip()
 
 
+def once(files: dict, name: str, signature: str):
+    """The analysis of file `name`, after requiring `signature` to occur exactly once in its code (strings emptied)."""
+    assert name in files, "%s is missing" % name
+    analysis = analyse(files[name])
+    found = len(re.findall(re.escape(signature).replace(r"\ ", r"\s+"), analysis[3]))
+    assert found == 1, ("%r occurs %d times in %s, not once: a second copy or a split definition hides the "
+                        "pinned one" % (signature, found, name))
+    return analysis
+
+
+def whole_body(files: dict, name: str, signature: str) -> str:
+    text = once(files, name, signature)[0]
+    got = body(text, signature)
+    assert got, "%r has no body" % signature
+    return norm(got)
+
+
+def site_block(files: dict, fn: str, ordinal: int, start_re: str) -> str:
+    text, _, handoffs, _ = analyse(files[GS])
+    assert (fn, ordinal) in handoffs, "no owner handoff in %s #%d" % (fn, ordinal)
+    at = handoffs[(fn, ordinal)]
+    starts = [m.start() for m in re.finditer(start_re, text) if m.start() < at]
+    assert starts, "the assignment that starts this block (%s) is gone" % start_re
+    window = norm(text[starts[-1]:at + 8000])
+    ctor = window.find(norm(HANDOFF_CTOR.replace("\\", "")))
+    cut = window.find(RETAIN_CALL, max(ctor, 0))
+    assert ctor >= 0 and cut >= 0, "no retain follows the handoff"
+    return window[:window.index(";", cut) + 1]
+
+
+def assignments(text: str, variable: str) -> str:
+    found = re.findall(r"(?<![\w.>])%s\s*=(?!=)[^;]*;" % variable, empty_strings(text))
+    return " | ".join(found)
+
+
+def request_block(files: dict) -> str:
+    text, found, _, _ = once(files, PF, HINT)
+    start = text.find(HINT)
+    inner = body(text, HINT)
+    end = text.index(inner, start) + len(inner)
+    mention = [at for at, fn, n, _ in found if (fn, n) == ("ExpertPrefetcher::hint_locked", 1)]
+    assert mention, "hint_locked no longer has the stage call"
+    starts = [m.start() for m in re.finditer(r"direct_stage_result\s+sr;", text) if start < m.start() < mention[0]]
+    assert starts and mention[0] < end, "the stage call is not in hint_locked after its result declaration"
+    return norm(text[starts[-1]:end])
+
+
+def await_span(files: dict) -> str:
+    text = whole_body(files, PF, AWAIT)
+    start = text.find("ev_copy = it->second.event;")
+    assert start >= 0, "await_owned no longer copies the request's event"
+    return text[start:]
+
+
+# constant -> how to read the pinned text out of the sources now
+EXTRACTORS = {
+    "SITE_PLANNED_BLOCK": lambda f: site_block(f, *SITES[0][:2], SITES[0][2]),
+    "SITE_INIT1_BLOCK": lambda f: site_block(f, *SITES[1][:2], SITES[1][2]),
+    "SITE_INIT2_BLOCK": lambda f: site_block(f, *SITES[2][:2], SITES[2][2]),
+    "HANDOFF_STRUCT_BODY": lambda f: whole_body(f, GS, HANDOFF_STRUCT),
+    "RETAIN_HELPER_BODY": lambda f: whole_body(f, GS, HELPER),
+    "CACHED_PTR_BODY": lambda f: whole_body(f, GS, CACHED_PTR),
+    "CACHED_ASSIGNMENT": lambda f: assignments(whole_body(f, GS, CACHED_FOR), "cached_ptr"),
+    "PRELOAD_SRC_ASSIGNMENTS": lambda f: assignments(whole_body(f, GS, PRELOAD_SIG), "src_ptr"),
+    "PREFETCH_REQUEST_BLOCK": request_block,
+    "CANCEL_ALL_BODY": lambda f: whole_body(f, PF, CANCEL),
+    "AWAIT_WAIT_ERASE_SPAN": await_span,
+    "GC_COMPLETED_BODY": lambda f: whole_body(f, PF, GC),
+}
+
+
+def mismatch(constant: str, got: str) -> str:
+    wants = globals()[constant]
+    at = next((i for i, (a, b) in enumerate(zip(got, wants)) if a != b), min(len(got), len(wants)))
+    return ("%s differs at index %d:\n  now   ...%s...\n  wants ...%s...\n"
+            "If the change keeps the lease, update %s (`python3 %s --print-pins` prints the current text); "
+            "if not, the change drops it." % (constant, at, got[max(0, at - 40):at + 40],
+                                               wants[max(0, at - 40):at + 40], constant, SCRIPT))
+
+
+def pinned(files: dict, *constants: str):
+    for constant in constants:
+        got = EXTRACTORS[constant](files)
+        assert got == globals()[constant], mismatch(constant, got)
+
+
+def site_check_name(fn: str, ordinal: int) -> str:
+    return "handoff in %s #%d is pinned from the assignments that bind it to its retain" % (fn, ordinal)
+
+
+TABLE = "every direct-stage mention is in the source-class table"
+SOURCES = "every direct-stage call passes the source expression its row names"
+THREE_SITES = "three direct-stage call sites build a source handoff"
+STRUCT = "the handoff struct is pinned whole"
+HELPER_CHECK = "the retain helper is pinned whole"
+CACHED_CHECK = "get_cached_tensor_ptr is pinned whole and is the only producer of the cached pointer"
+PRELOAD_CHECK = "the dense preload assigns src_ptr only from tensor->data and the cached pointer"
+REQUEST = "the prefetch request block is pinned from the stage call to the end of hint_locked"
+CANCEL_CHECK = "cancel_all is pinned whole"
+AWAIT_CHECK = "await_owned's wait-then-erase span is pinned"
+GC_CHECK = "gc_completed is pinned whole"
+DEFINES = "no #define or #undef names a pinned identifier"
+BLOCK_PLANNED = site_check_name(PLANNED, 1)
+BLOCK_INIT1 = site_check_name(INIT, 1)
+BLOCK_INIT2 = site_check_name(INIT, 2)
+CHECK_COUNT = 15
+
+
 def evaluate(files: dict) -> list:
-    """[(check name, failure text or None)] for these raw sources, a {file name: text} of the backend directory."""
+    """[(check name, failure text or None)] for these raw sources, a {path under the backend directory: text}."""
     results = []
 
     def check(name, fn):
         try:
             fn()
             results.append((name, None))
-        except (AssertionError, AttributeError, ValueError, IndexError) as error:
-            results.append((name, "%s: %s" % (type(error).__name__, error) if not isinstance(
-                error, AssertionError) else (str(error) or "assertion failed")))
+        except AssertionError as error:
+            results.append((name, str(error) or "assertion failed"))
+        except (AttributeError, ValueError, IndexError, KeyError) as error:
+            results.append((name, "the check could not read the source: %s: %s" % (type(error).__name__, error)))
 
-    scans = {name: prepared(raw) for name, raw in files.items() if IDENT.search(raw)}
-    mentions = {(name, fn, n): (text, at, ident)
-                for name, (text, found, _) in scans.items() for at, fn, n, ident in found}
+    analysed = {name: analyse(raw) for name, raw in files.items() if relevant(raw)}
+    mentions = {(name, fn, n): (analysis[0], at, ident)
+                for name, analysis in analysed.items() for at, fn, n, ident in analysis[1]}
 
     def table():
         extra, gone = sorted(set(mentions) - set(CALLS)), sorted(set(CALLS) - set(mentions))
         assert not extra and not gone, "unlisted direct-stage mentions %s; listed mentions that are gone %s" % (
             extra, gone)
-
-    check("every direct-stage mention is in the source-class table", table)
 
     def sources():
         wrong = []
@@ -328,61 +577,59 @@ def evaluate(files: dict) -> list:
                 wrong.append("%s passes %r, row says %r" % (key, actual, expected))
         assert not wrong, "; ".join(wrong)
 
-    check("every direct-stage call passes the source expression its row names", sources)
-
-    gs_text, _, handoffs = prepared(files.get(GS, ""))
-
     def sites():
-        assert set(handoffs) == {(fn, n) for fn, n, _ in SITES}, "handoff sites %s" % sorted(handoffs)
+        handoffs = analyse(files.get(GS, ""))[2]
+        assert set(handoffs) == {(fn, n) for fn, n, _, _ in SITES}, "handoff sites %s" % sorted(handoffs)
 
-    check("three direct-stage call sites build a source handoff", sites)
+    def cached():
+        pinned(files, "CACHED_PTR_BODY", "CACHED_ASSIGNMENT")
 
-    for fn, ordinal, pin in SITES:
-        def site(fn=fn, ordinal=ordinal, pin=pin):
-            assert (fn, ordinal) in handoffs, "no handoff in %s #%d" % (fn, ordinal)
-            window = norm(gs_text[handoffs[(fn, ordinal)]:handoffs[(fn, ordinal)] + 6000])
-            cut = window.find(RETAIN_CALL)
-            assert cut >= 0, "no retain follows the handoff"
-            block = window[:window.index(";", cut) + 1]
-            assert block == globals()[pin], "the site block changed:\n  now   %s\n  wants %s" % (block, globals()[pin])
+    def defines():
+        hits = [(name, line.strip()) for name, analysis in analysed.items() for line in DEFINE_RE.findall(analysis[0])]
+        assert not hits, "pinned identifiers are redefined: %s" % hits
 
-        check("handoff in %s #%d is pinned from its constructor to its retain" % (fn, ordinal), site)
-
-    def pinned(text, signature, expected, what):
-        def run():
-            got = norm(body(text, signature))
-            assert got == expected, "%s changed:\n  now   %s\n  wants %s" % (what, got, expected)
-        return run
-
-    check("the handoff struct is pinned whole", pinned(gs_text, HANDOFF_STRUCT, HANDOFF_STRUCT_BODY, "the struct"))
-    check("the retain helper is pinned whole", pinned(gs_text, HELPER, RETAIN_HELPER_BODY, "the helper"))
-
-    def cached_ptr():
-        text = norm(body(gs_text, CACHED_PTR))
-        assert text, "get_cached_tensor_ptr is gone"
-        returns = re.findall(r"return[^;]*;", text)
-        assert returns and all(r == "return nullptr;" for r in returns), "it returns %s" % returns
-
-    check("get_cached_tensor_ptr returns nullptr only", cached_ptr)
-
-    pf_text = prepared(files.get(PF, ""))[0]
-
-    def request():
-        text = norm(pf_text)
-        start = text.find(PREFETCH_REQUEST_BLOCK[:60])
-        assert start >= 0 and text[start:start + len(PREFETCH_REQUEST_BLOCK)] == PREFETCH_REQUEST_BLOCK, \
-            "the prefetch request block changed"
-
-    check("the prefetch request block is pinned from the stage call to the inflight_ emplace", request)
-    check("gc_completed is pinned whole", pinned(pf_text, GC, GC_COMPLETED_BODY, "gc_completed"))
+    check(TABLE, table)
+    check(SOURCES, sources)
+    check(THREE_SITES, sites)
+    for (fn, ordinal, _, constant) in SITES:
+        check(site_check_name(fn, ordinal), lambda constant=constant: pinned(files, constant))
+    check(STRUCT, lambda: pinned(files, "HANDOFF_STRUCT_BODY"))
+    check(HELPER_CHECK, lambda: pinned(files, "RETAIN_HELPER_BODY"))
+    check(CACHED_CHECK, cached)
+    check(PRELOAD_CHECK, lambda: pinned(files, "PRELOAD_SRC_ASSIGNMENTS"))
+    check(REQUEST, lambda: pinned(files, "PREFETCH_REQUEST_BLOCK"))
+    check(CANCEL_CHECK, lambda: pinned(files, "CANCEL_ALL_BODY"))
+    check(AWAIT_CHECK, lambda: pinned(files, "AWAIT_WAIT_ERASE_SPAN"))
+    check(GC_CHECK, lambda: pinned(files, "GC_COMPLETED_BODY"))
+    check(DEFINES, defines)
+    assert len(results) == CHECK_COUNT
     return results
 
 
+def literal(name: str, text: str) -> str:
+    """`name = ( "..." ... )` for a pinned text, wrapped the way the constants below are written."""
+    lines = textwrap.wrap(text, 92, break_long_words=False, break_on_hyphens=False) or [""]
+    pieces = ["    " + json.dumps(line + (" " if at < len(lines) - 1 else "")) for at, line in enumerate(lines)]
+    assert "".join(json.loads(piece) for piece in pieces) == text
+    return "%s = (\n%s\n)" % (name, "\n".join(pieces))
+
+
+def print_pins(files: dict) -> None:
+    for constant, extract in EXTRACTORS.items():
+        try:
+            print(literal(constant, extract(files)) + "\n")
+        except AssertionError as error:
+            print("# %s cannot be read from the sources: %s\n" % (constant, error))
+
+
 def load_backend() -> dict:
-    """{file name: text} of every production .cpp/.hpp directly under the backend directory."""
+    """{path relative to the backend directory: text} of every production source file under it (not tests/, docs/)."""
     directory = Path(os.environ.get(DIR_ENV) or BACKEND_DIR)
-    files = {p.name: p.read_text(encoding="utf-8", errors="replace")
-             for p in sorted(directory.iterdir()) if p.suffix in (".cpp", ".hpp") and p.is_file()}
+    files = {}
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory)
+        if path.suffix in SUFFIXES and path.is_file() and relative.parts[0] not in UNREAD_DIRS:
+            files[relative.as_posix()] = path.read_text(encoding="utf-8", errors="replace")
     if os.environ.get(SOURCE_ENV):
         files[GS] = Path(os.environ[SOURCE_ENV]).read_text(encoding="utf-8")
     return files
@@ -408,21 +655,45 @@ def inject(name: str, source: str):
     return lambda t: t + "\nstatic void %s(ggml_sycl::unified_cache * cache) {\n    %s\n}\n" % (name, source)
 
 
-TABLE = "every direct-stage mention is in the source-class table"
-SOURCES = "every direct-stage call passes the source expression its row names"
-BLOCK_PLANNED = "handoff in %s #1 is pinned from its constructor to its retain" % PLANNED
-BLOCK_INIT1 = "handoff in %s #1 is pinned from its constructor to its retain" % INIT
-BLOCK_INIT2 = "handoff in %s #2 is pinned from its constructor to its retain" % INIT
-STRUCT = "the handoff struct is pinned whole"
-HELPER_CHECK = "the retain helper is pinned whole"
-CACHED_CHECK = "get_cached_tensor_ptr returns nullptr only"
-REQUEST = "the prefetch request block is pinned from the stage call to the inflight_ emplace"
-GC_CHECK = "gc_completed is pinned whole"
+def duplicate(signature: str, form: str):
+    """The definition that starts at `signature` written twice, so the pinned one is not the first."""
+    def edit(text):
+        start = text.find(signature)
+        assert start >= 0, "stale mutant: %r is gone" % signature
+        brace = start + len(signature) - 1 if signature.endswith("{") else text.index("{", start + len(signature))
+        depth, end = 0, brace
+        while True:
+            depth += (text[end] == "{") - (text[end] == "}")
+            end += 1
+            if depth == 0:
+                break
+        copy = text[start:end]
+        doubled = {"if0": "#if 0\n%s\n#else\n%s\n#endif\n", "plain": "%s\n%s\n"}[form] % (copy, copy)
+        return text[:start] + doubled + text[end:]
+    return edit
+
+
 RETAIN_1 = "ggml_sycl_retain_direct_stage_owners(handoff, result, *q);"
 STAGE_RETAIN = "ggml_sycl_retain_direct_stage_owners(handoff, stage_result, *phase2_bcs);"
 PLANNED_CTOR = "handoff(stage_from_soa ? source_layout_handle : source.handle)"
+PLANNED_SCOPE = ("ggml_sycl::scoped_planned_materialization planned_materialization("
+                 'cache, "MoE selected expert layout materialize");')
 OWNER_LINE = "req.source_owner      = std::move(info.source_owner);"
+INIT_CTOR = "ggml_sycl_direct_stage_owner_handoff handoff(d2h_staging);"
+UPLOAD_DONE = "                        upload_src = staged_result.ptr;\n                    }"
 CALL_NEW = "cache->direct_stage_expert (key, ptr, 1, 1, GGML_LAYOUT_AOS, nullptr, nullptr, q, &h);"
+INJECTED_CALL = "cache->direct_stage_expert(key, ptr, 1, 1, GGML_LAYOUT_AOS, 0, 0, q, &h);"
+HINT_END = "    return true;\n}\n\nvoid ExpertPrefetcher::hint_batch("
+GC_GUARD = "        if (!complete) {\n            ++it;\n            continue;\n        }"
+PRELOAD_CACHED = "src_ptr = cached;"
+CACHED_RETURN = "    return nullptr;\n}"
+DEBRIS = "int sep_probe = 1'000; "
+
+
+def with_decoy(edit):
+    """`edit`, plus the pinned request block's text in a string literal at the start of the file."""
+    return lambda t: 'static const char * decoy = "%s";\n' % globals()["PREFETCH_REQUEST_BLOCK"] + edit(t)
+
 
 # name, file, edit, the exact set of checks that must fail (empty: the edit must still pass)
 MUTANTS = [
@@ -450,6 +721,22 @@ MUTANTS = [
      lambda t: replace_nth(t, RETAIN_1, "result = ggml_sycl::direct_stage_result{}; " + RETAIN_1), {BLOCK_PLANNED}),
     ("owners cleared before the retain", GS,
      lambda t: replace_nth(t, RETAIN_1, "handoff.owners.clear(); " + RETAIN_1), {BLOCK_PLANNED}),
+    ("SOA source handle emptied", GS,
+     lambda t: replace_nth(t, "source_layout_handle    = std::move(logical.logical_handle);",
+                           "source_layout_handle    = ggml_sycl::mem_handle{};"), {BLOCK_PLANNED}),
+    ("AOS source handle reset before the scope", GS,
+     lambda t: replace_nth(t, PLANNED_SCOPE, "source.handle = {};\n" + PLANNED_SCOPE), {BLOCK_PLANNED}),
+    ("stage source reassigned before the scope", GS,
+     lambda t: replace_nth(t, PLANNED_SCOPE, "stage_src_ptr = other_ptr;\n" + PLANNED_SCOPE), {BLOCK_PLANNED}),
+    ("d2h staging handle reset after the copy", GS,
+     lambda t: replace_nth(t, UPLOAD_DONE, UPLOAD_DONE + "\n d2h_staging = ggml_sycl::mem_handle{};"), {BLOCK_INIT1}),
+    ("upload source reassigned before the second handoff", GS,
+     lambda t: replace_nth(t, INIT_CTOR, "upload_src = other_src; " + INIT_CTOR, 2), {BLOCK_INIT2}),
+    ("d2h staging replaced before the second handoff", GS,
+     lambda t: replace_nth(t, INIT_CTOR, "d2h_staging = std::move(other_handle); " + INIT_CTOR, 2), {BLOCK_INIT2}),
+    ("dense preload reassigns src_ptr", GS,
+     lambda t: replace_nth(t, PRELOAD_CACHED, PRELOAD_CACHED + " src_ptr = other_entry.resolve(device).ptr;"),
+     {PRELOAD_CHECK}),
     ("handoff stores an empty first owner", GS,
      lambda t: replace_nth(t, "owners.push_back(source);", "owners.emplace_back();"), {STRUCT}),
     ("set_destination is a no-op", GS,
@@ -461,12 +748,25 @@ MUTANTS = [
      lambda t: replace_in(t, HELPER, "    ggml_sycl_drain_direct_stage_queue(queue);\n}", "}"), {HELPER_CHECK}),
     ("helper's catch drain deleted", GS,
      lambda t: replace_in(t, HELPER, "            ggml_sycl_drain_direct_stage_queue(queue);", ""), {HELPER_CHECK}),
+    ("helper defined away by a macro", GS,
+     lambda t: t + "\n#define ggml_sycl_retain_direct_stage_owners other_retain\n", {DEFINES}),
+    ("helper written twice under #if 0", GS, duplicate(HELPER, "if0"), {HELPER_CHECK}),
+    ("helper written twice", GS, duplicate(HELPER, "plain"), {HELPER_CHECK}),
+    ("handoff struct written twice under #if 0", GS, duplicate(HANDOFF_STRUCT, "if0"), {STRUCT}),
+    ("handoff struct written twice", GS, duplicate(HANDOFF_STRUCT, "plain"), {STRUCT}),
+    ("get_cached_tensor_ptr written twice", GS, duplicate(CACHED_PTR, "plain"), {CACHED_CHECK}),
+    ("gc_completed written twice under #if 0", PF, duplicate(GC, "if0"), {GC_CHECK}),
     ("dense preload reads another cache entry", GS,
      lambda t: replace_nth(t, "unified_cache_direct_stage_weight(device, cache_key, src_ptr,",
                            "unified_cache_direct_stage_weight(device, cache_key, other_entry.resolve(device).ptr,"),
      {SOURCES}),
     ("get_cached_tensor_ptr returns a cache pointer", GS,
-     lambda t: replace_in(t, CACHED_PTR, "    return nullptr;\n}", "    return cached_entry_ptr;\n}"), {CACHED_CHECK}),
+     lambda t: replace_in(t, CACHED_PTR, CACHED_RETURN, "    return cached_entry_ptr;\n}"), {CACHED_CHECK}),
+    ("get_cached_tensor_ptr returns through a macro", GS,
+     lambda t: replace_in(t, CACHED_PTR, CACHED_RETURN, "    RETURN_CACHED;\n}"), {CACHED_CHECK}),
+    ("cached pointer taken from another lookup", GS,
+     lambda t: replace_nth(t, "cached_ptr   = get_cached_tensor_ptr(tensor->name, &tier, &in_inventory);",
+                           "cached_ptr   = other_lookup(tensor->name);"), {CACHED_CHECK}),
     ("new caller, a space before the paren", GS, inject("injected_space", CALL_NEW), {TABLE}),
     ("new caller through a function pointer", GS,
      inject("injected_fnptr", "auto fn = &ggml_sycl::unified_cache_direct_stage_expert; fn(0, key, ptr);"), {TABLE}),
@@ -476,12 +776,15 @@ MUTANTS = [
     ("new caller through std::invoke", GS,
      inject("injected_invoke", "std::invoke(&ggml_sycl::unified_cache::direct_stage_expert, cache, key, ptr);"),
      {TABLE}),
-    ("new caller in a second file", "mmvq.cpp",
-     inject("injected_elsewhere", "cache->direct_stage_expert(key, ptr, 1, 1, GGML_LAYOUT_AOS, 0, 0, q, &h);"),
-     {TABLE}),
+    ("new caller in a second file", "mmvq.cpp", inject("injected_elsewhere", INJECTED_CALL), {TABLE}),
+    ("new caller in a header", "injected_header.h", inject("injected_in_h", INJECTED_CALL), {TABLE}),
+    ("new caller in an include file", "injected_include.inc", inject("injected_in_inc", INJECTED_CALL), {TABLE}),
+    ("new caller in a .cc file", "injected_source.cc", inject("injected_in_cc", INJECTED_CALL), {TABLE}),
+    ("new caller in a scanned subdirectory", "template-instances/injected.cpp",
+     inject("injected_in_dir", INJECTED_CALL), {TABLE}),
     ("digit separator before an existing call", GS,
      lambda t: replace_nth(t, "auto staged = cache->direct_stage_expert(expert_cache_key, req.src_ptr, req.src_size, "
-                           "req.dst_size,", "int sep_probe = 1'000; auto staged = cache->direct_stage_expert("
+                           "req.dst_size,", DEBRIS + "auto staged = cache->direct_stage_expert("
                            "expert_cache_key, req.src_ptr, req.src_size, req.dst_size + 0 * 'x',"), set()),
     ("event cleared before the request is built", PF,
      lambda t: replace_nth(t, "    prefetch_request req;", "    sr.event = sycl::event{};\n    prefetch_request req;"),
@@ -493,17 +796,31 @@ MUTANTS = [
     ("request erased right after the emplace", PF,
      lambda t: replace_nth(t, "inflight_.emplace(key, std::move(req));",
                            "inflight_.emplace(key, std::move(req)); inflight_.erase(key);"), {REQUEST}),
+    ("request erased before hint_locked returns", PF,
+     lambda t: replace_nth(t, HINT_END, "    inflight_.erase(key);\n" + HINT_END), {REQUEST}),
     ("request dropped instead of kept", PF,
      lambda t: replace_nth(t, "inflight_.emplace(key, std::move(req));", "(void) req;"), {REQUEST}),
     ("request source owner dropped", PF, lambda t: replace_nth(t, OWNER_LINE, ""), {REQUEST}),
-    ("gc guard removed", PF, lambda t: replace_nth(t, "        if (!complete) {\n            ++it;\n            continue;\n        }", ""),
-     {GC_CHECK}),
+    ("request block copied into a string literal", PF,
+     with_decoy(lambda t: replace_nth(t, "    prefetch_request req;",
+                                      "    sr.event = sycl::event{};\n    prefetch_request req;")), {REQUEST}),
+    ("cancel_all releases the source owner before its waits", PF,
+     lambda t: replace_in(t, CANCEL, "    for (auto & [key, req] : cancelled) {",
+                          "    for (auto & [key, req] : cancelled) {\n        req.source_owner = {};"), {CANCEL_CHECK}),
+    ("cancel_all skips the waits", PF,
+     lambda t: replace_in(t, CANCEL, "            req.event.wait_and_throw();", "            (void) req;"),
+     {CANCEL_CHECK}),
+    ("await erases without waiting", PF,
+     lambda t: replace_in(t, AWAIT, "        ev_copy.wait_and_throw();", "        (void) ev_copy;"), {AWAIT_CHECK}),
+    ("gc guard removed", PF, lambda t: replace_nth(t, GC_GUARD, ""), {GC_CHECK}),
     ("gc forced complete", PF,
-     lambda t: replace_nth(t, "        if (!complete) {", "        complete = true;\n        if (!complete) {"), {GC_CHECK}),
+     lambda t: replace_nth(t, "        if (!complete) {", "        complete = true;\n        if (!complete) {"),
+     {GC_CHECK}),
 ]
 
 
 def self_test(files: dict) -> int:
+    started = time.time()
     failed, stale = 0, 0
     base = [name for name, why in evaluate(files) if why]
     print("unmutated sources: %s" % ("PASS" if not base else "FAIL " + "; ".join(base)))
@@ -511,23 +828,24 @@ def self_test(files: dict) -> int:
     for name, target, edit, expected in MUTANTS:
         try:
             mutated = dict(files)
-            mutated[target] = edit(files[target])
-        except AssertionError as error:
-            print("mutant %-48s STALE: %s" % (name, error))
+            mutated[target] = edit(files.get(target, ""))
+        except (AssertionError, KeyError, ValueError, IndexError) as error:
+            print("mutant %-52s STALE: %s" % (name, error))
             stale += 1
             continue
         broke = {check for check, why in evaluate(mutated) if why}
         ok = broke == expected
         failed += not ok
-        print("mutant %-48s %s" % (name, ("rejected at %s" % sorted(expected) if expected else "still passes")
+        print("mutant %-52s %s" % (name, ("rejected at %s" % sorted(expected) if expected else "still passes")
                                    if ok else "WRONG: failed %s, wanted %s" % (sorted(broke), sorted(expected))))
     total = len(MUTANTS) + 1
-    print("%d/%d self-test cases as required (%d stale)" % (total - failed - stale, total, stale))
+    print("%d/%d self-test cases as required (%d stale); wall time %.1f s" %
+          (total - failed - stale, total, stale, time.time() - started))
     return 1 if failed or stale else 0
 
 
 def main() -> None:
-    for env, what in ((SOURCE_ENV, "ggml-sycl.cpp"), (DIR_ENV, "the backend sources")):
+    for env, what in ((SOURCE_ENV, "ggml-sycl.cpp"), (DIR_ENV, "backend sources")):
         if os.environ.get(env):
             print("%s is set: checking %s instead of the repository's %s%s" %
                   (env, os.environ[env], what, " (--self-test ignores it)" if "--self-test" in sys.argv else ""))
@@ -536,10 +854,18 @@ def main() -> None:
         files = load_backend()
         os.environ.update(saved)
         sys.exit(self_test(files))
-    for name, why in evaluate(load_backend()):
-        with gate(name):
-            assert why is None, why
-    finish("direct-stage source lease contract: PASS", min_checks=11)
+    if "--print-pins" in sys.argv:
+        print_pins(load_backend())
+        return
+    results = evaluate(load_backend())
+    for name, why in results:
+        if why:
+            print("FAIL %s\n     %s" % (name, why.replace("\n", "\n     ")), file=sys.stderr)
+    failed = sum(1 for _, why in results if why)
+    print("%d/%d checks passed" % (len(results) - failed, len(results)))
+    if failed:
+        sys.exit(1)
+    print("direct-stage source lease contract: PASS")
 
 
 if __name__ == "__main__":
