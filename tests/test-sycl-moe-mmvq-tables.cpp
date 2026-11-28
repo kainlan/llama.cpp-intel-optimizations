@@ -232,6 +232,10 @@ int main() {
         // a signature-generic vec_dot, so the generic _id path takes it with no adaptor. Until phase 4 the
         // type had no SYCL kernel of any kind and was refused (yitq/phbr).
         { GGML_TYPE_Q2_0,    GGML_LAYOUT_AOS, "q2_0/AOS"    },
+        // Track C Task H1 (llama.cpp-w4qk): IQ1_S, IQ1_M and IQ4_XS (QK_K blocks, vdr 1, generic vec_dot or adaptor).
+        { GGML_TYPE_IQ1_S,   GGML_LAYOUT_AOS, "iq1_s/AOS"   },
+        { GGML_TYPE_IQ1_M,   GGML_LAYOUT_AOS, "iq1_m/AOS"   },
+        { GGML_TYPE_IQ4_XS,  GGML_LAYOUT_AOS, "iq4_xs/AOS"  },
     };
 
     for (const auto & req : required) {
@@ -245,19 +249,28 @@ int main() {
         }
     }
 
+    // 4b. Verify IQ1_S, IQ1_M, IQ4_XS are AoS-only (all non-AOS layouts refused).
+    for (const ggml_type aos_only_iq : { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS }) {
+        for (const ggml_layout_mode layout : all_layouts()) {
+            if (layout == GGML_LAYOUT_AOS) {
+                continue;
+            }
+            if (moe_mmvq_capability_supports_layout(aos_only_iq, layout) ||
+                moe_mmvq_batched_dispatch_supports_layout(aos_only_iq, layout)) {
+                std::printf("FAIL: type=%d non-AOS layout=%d must be refused\n", static_cast<int>(aos_only_iq),
+                            static_cast<int>(layout));
+                ++failures;
+            }
+        }
+    }
+
     // 5. The types with no _id kernel family must stay unadvertised. This is the
     //    half that keeps a future coverage pass honest: widening capability for
     //    these without adding the kernel turns a clean refusal into a wrong answer.
-    // The two families that remain refused, for different reasons. IQ4_XS, IQ1_S and
-    // IQ1_M are refused only because no _id tuple and, where their vec_dot takes grid
-    // tables, no generic-signature adaptor has been written for them yet (IQ4_NL, the
-    // IQ3 and the IQ2 types are covered since s36q); each moves out of this list in
-    // the change that adds its kernel. The float types cannot use MMVQ at all -- it
-    // quantizes the activation to Q8_1 and dispatches vec_dot_*_q8_1, meaningless for
-    // float weights. Covering either must move this list in the same change, which
-    // is the point.
-    const ggml_type uncovered[] = { GGML_TYPE_IQ4_XS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_F16,
-                                    GGML_TYPE_F32,    GGML_TYPE_BF16 };
+    // The float types cannot use MMVQ at all -- it quantizes the activation to Q8_1
+    // and dispatches vec_dot_*_q8_1, meaningless for float weights. Covering any must
+    // move this list in the same change, which is the point.
+    const ggml_type uncovered[] = { GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16 };
     for (const ggml_type type : uncovered) {
         for (const ggml_layout_mode layout : all_layouts()) {
             if (moe_mmvq_capability_supports_layout(type, layout)) {
@@ -286,13 +299,15 @@ int main() {
         GGML_TYPE_Q4_1,  GGML_TYPE_Q4_K,    GGML_TYPE_Q5_K,   GGML_TYPE_Q6_K,   GGML_TYPE_Q5_0,
         GGML_TYPE_Q5_1,  GGML_TYPE_Q2_K,    GGML_TYPE_Q3_K,   GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_XXS,
         GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,  GGML_TYPE_Q2_0,
+        GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,   GGML_TYPE_IQ4_XS,
     };
     //    The exact set that regressed: dense MUL_MAT kernels exist, _id does not.
     //    BF16/tq2_0 are absent on purpose -- 186348705 already refuses them by
     //    leaving them out of the dense allowlist, so they never reached here. q2_0
-    //    was refused the same way until s36q phase 4 gave it both kernels.
+    //    was refused the same way until s36q phase 4 gave it both kernels, and
+    //    IQ1_S, IQ1_M, IQ4_XS gained _id kernels in Track C Task H1.
     const ggml_type admission_refused[] = {
-        GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS,
+        GGML_TYPE_F32, GGML_TYPE_F16,
     };
 
     for (const ggml_type type : admission_expected) {
@@ -1115,7 +1130,7 @@ int main() {
             { GGML_TYPE_IQ4_NL, true,  "Qwen's host-pinned experts stage through the ring"         },
             { GGML_TYPE_Q8_0,   true,  "an f16 row at AOS and SOA"                                 },
             { GGML_TYPE_Q4_0,   true,  "an f16 row at AOS and SOA"                                 },
-            { GGML_TYPE_IQ4_XS, true,  "an f16 row at AOS, though no MMVQ-ID kernel"               },
+            { GGML_TYPE_IQ4_XS, true,  "an f16 row at AOS and an MMVQ-ID kernel"                 },
             { GGML_TYPE_NVFP4,  true,  "Inkling's NVFP4 prompt experts run on the f16 arm"         },
             { GGML_TYPE_Q1_0,   false, "Q1_0 experts run on the MMID direct route"                 },
             { GGML_TYPE_BF16,   false, "Inkling's BF16 experts run on the BF16 direct route"       },
@@ -1203,13 +1218,11 @@ int main() {
     // 19. The ring uses a type reaches (moe_pp_ring_uses_of_type): each bit is the table its consumer reads, so a type
     // gains or loses a use only with that table. The ring decision (moe_pp_ring_check_resident_only) reads two sets of
     // types from these tables, and both are pinned here by name. The resident-only set is the types that reach the
-    // resident claim alone: NVFP4 (its host experts run an immutable recipe, so the ring never stages them) and IQ1_S,
-    // IQ1_M and IQ4_XS (no MMVQ id kernel, so the ring never stages them either). The drop set is the resident-only
-    // types the MMID direct route also runs (moe_mmid_direct_route_runs_type): NVFP4 alone. A load drops a ring only
-    // when its weights are all of the drop set and the plan made with it leaves one of their experts on the host;
-    // IQ1_S, IQ1_M and IQ4_XS keep it, because the ring is their resident layers' only device prompt route. A staged
-    // type (Qwen's IQ4_NL) and MXFP4, which the per-expert path stages at SOA, keep their ring as before. Q1_0 and F32
-    // reach none.
+    // resident claim alone: NVFP4 alone (its host experts run an immutable recipe, so the ring never stages them). The
+    // drop set is the resident-only types the MMID direct route also runs (moe_mmid_direct_route_runs_type): NVFP4
+    // alone. A load drops a ring only when its weights are all of the drop set and the plan made with it leaves one of
+    // their experts on the host. IQ1_S, IQ1_M and IQ4_XS now have MMVQ-ID kernels and reach MOE_PP_RING_USE_STAGED like
+    // IQ4_NL and MXFP4's per-expert SOA staging, so they keep their ring. Q1_0 and F32 reach none.
     {
         const auto check_uses = [&](ggml_type type, uint32_t want, const char * why) {
             const uint32_t got = moe_pp_ring_uses_of_type(type);
@@ -1219,9 +1232,12 @@ int main() {
             }
         };
         check_uses(GGML_TYPE_NVFP4, MOE_PP_RING_USE_RESIDENT, "Inkling: the executor's f16 arm, never staged");
-        check_uses(GGML_TYPE_IQ1_S, MOE_PP_RING_USE_RESIDENT, "the f16 arm, no MMVQ id kernel to stage beside");
-        check_uses(GGML_TYPE_IQ1_M, MOE_PP_RING_USE_RESIDENT, "the f16 arm, no MMVQ id kernel to stage beside");
-        check_uses(GGML_TYPE_IQ4_XS, MOE_PP_RING_USE_RESIDENT, "the f16 arm, no MMVQ id kernel to stage beside");
+        check_uses(GGML_TYPE_IQ1_S, MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED,
+                   "Track C H1: MMVQ-ID kernel and host-staged f16 arm");
+        check_uses(GGML_TYPE_IQ1_M, MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED,
+                   "Track C H1: MMVQ-ID kernel and host-staged f16 arm");
+        check_uses(GGML_TYPE_IQ4_XS, MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED,
+                   "Track C H1: MMVQ-ID kernel and host-staged f16 arm");
         check_uses(GGML_TYPE_IQ4_NL, MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED,
                    "Qwen: host-pinned experts stage through the ring");
         check_uses(GGML_TYPE_MXFP4, MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_SOA_EXPERT,
@@ -1248,9 +1264,8 @@ int main() {
             const bool direct        = moe_mmid_direct_route_runs_type(type);
             const bool resident_only = uses == MOE_PP_RING_USE_RESIDENT;
             const bool want_direct   = in_types(type, { GGML_TYPE_Q1_0, GGML_TYPE_NVFP4 });
-            const bool want_resident_only =
-                in_types(type, { GGML_TYPE_NVFP4, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS });
-            const bool want_drop_set = in_types(type, { GGML_TYPE_NVFP4 });
+            const bool want_resident_only = in_types(type, { GGML_TYPE_NVFP4 });
+            const bool want_drop_set      = in_types(type, { GGML_TYPE_NVFP4 });
             if (direct != want_direct || resident_only != want_resident_only ||
                 (resident_only && direct) != want_drop_set) {
                 std::printf(
@@ -1293,17 +1308,17 @@ int main() {
             { GGML_TYPE_IQ2_XXS, use_staged   },
             { GGML_TYPE_IQ2_XS,  use_staged   },
             { GGML_TYPE_IQ3_XXS, use_staged   },
-            { GGML_TYPE_IQ1_S,   use_resident },
+            { GGML_TYPE_IQ1_S,   use_staged   },
             { GGML_TYPE_IQ4_NL,  use_staged   },
             { GGML_TYPE_IQ3_S,   use_staged   },
             { GGML_TYPE_IQ2_S,   use_staged   },
-            { GGML_TYPE_IQ4_XS,  use_resident },
+            { GGML_TYPE_IQ4_XS,  use_staged   },
             { GGML_TYPE_I8,      use_none     },
             { GGML_TYPE_I16,     use_none     },
             { GGML_TYPE_I32,     use_none     },
             { GGML_TYPE_I64,     use_none     },
             { GGML_TYPE_F64,     use_none     },
-            { GGML_TYPE_IQ1_M,   use_resident },
+            { GGML_TYPE_IQ1_M,   use_staged   },
             { GGML_TYPE_BF16,    use_none     },
             { GGML_TYPE_TQ1_0,   use_none     },
             { GGML_TYPE_TQ2_0,   use_none     },

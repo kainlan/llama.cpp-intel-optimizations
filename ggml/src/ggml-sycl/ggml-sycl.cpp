@@ -91655,6 +91655,11 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_sycl::place
     if (planned_layout == GGML_LAYOUT_XMX_TILED && role == MOE_TENSOR_DOWN) {
         return false;
     }
+    if (plan == nullptr &&
+        (ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0 ||
+         ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0)) {
+        return false;
+    }
     return ggml_sycl_moe_pp_batched_takes_layout(weight->type, planned_layout);
 }
 
@@ -91726,6 +91731,10 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_device_part(const ggml_sycl::
     // The executor takes XMX_TILED for gate and up only, so a claimed tiled down would always decline, and a split
     // op's tiled decline throws.
     if (planned_layout == GGML_LAYOUT_XMX_TILED && moe_classify_tensor(weight->name) == MOE_TENSOR_DOWN) {
+        return false;
+    }
+    if (ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0 ||
+        ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0) {
         return false;
     }
     return ggml_sycl_moe_pp_batched_takes_layout(weight->type, planned_layout);
