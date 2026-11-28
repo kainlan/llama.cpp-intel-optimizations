@@ -252,6 +252,9 @@ BOUND_FN = "onednn_pp_pair_bound_for"
 # plan, this cache's plan, or the plan of the cache whose capacity the accessor reads.
 BOUND_FIRST_ARGS = {"const zone_onednn_plan & plan", "zone_plan", "onednn_zone_plan_load()",
                     "cache->onednn_zone_plan_load()"}
+# The pair-bound accessor reads the admission of the cache it looked up, which derives the bound from that cache's plan
+# and capacity by the formula the dense scratch plan settles on.
+PAIR_BOUND_READ = "const zone_onednn_pp_admission admission = cache->onednn_pp_admission();"
 
 
 def _ensure(uc: str) -> str:
@@ -452,9 +455,10 @@ def claim_the_zone_plan_lives_on_its_cache(uc: str, hpp: str) -> bool:
 
 def claim_readers_ask_the_cache_that_owns_the_zone(uc: str) -> bool:
     """Every use of the pair-bound helper passes a plan read from a cache it already holds: the reserve and its refusal
-    their own cache's, the pair-bound and Graph-room accessors the cache whose capacity they read (the exact reads are
-    pinned in test-sycl-onednn-pp-scratch-plan-source.py and test-sycl-onednn-graph-scratch-refusal-source.py). None of
-    those three bodies reads a plan through the device-id helper, and the reserve looks no cache up. The readers that
+    their own cache's, the Graph-room accessor the cache whose capacity it reads. The pair-bound accessor reads the
+    admission of the cache it looked up, which takes that cache's plan and capacity (the exact reads are pinned in
+    test-sycl-onednn-pp-scratch-plan-source.py and test-sycl-onednn-graph-scratch-refusal-source.py). None of those
+    three bodies reads a plan through the device-id helper, and the reserve looks no cache up. The readers that
     hold only a device id (the published-terms snapshot and the plan's floor line) ask that device's existing cache
     through that one helper, which creates none."""
     c = code(uc)
@@ -466,7 +470,8 @@ def claim_readers_ask_the_cache_that_owns_the_zone(uc: str) -> bool:
     of_device_sites = 1 + fn_body(c, TERMS_SIG).count(of_device) + fn_body(c, POPULATE_SIG).count(of_device)
     return (
         set(first_args(c, BOUND_FN)) <= BOUND_FIRST_ARGS
-        and all(BOUND_FN + "(" in body for body in (reserve, pair_bound, room))
+        and all(BOUND_FN + "(" in body for body in (reserve, room))
+        and pair_bound.count(PAIR_BOUND_READ) == 1
         and ordered(fn_body(c, OF_DEVICE_SIG), OF_DEVICE_LOOKUP, OF_DEVICE_READ)
         and c.count(of_device) == of_device_sites
         and RESERVE_FIRST in reserve
@@ -689,8 +694,9 @@ def test_witnesses():
                          "zone_cap)"), GS, "readers")
     # The pair-bound accessor reading a plan through a second lookup, which can find another cache than the one
     # whose capacity it reads.
-    only_fails(mutate_in(UC, PAIR_BOUND_SIG, "zone_plan = cache->onednn_zone_plan_load();",
-                         f"zone_plan = {OF_DEVICE_FN}(device_id);"), GS, "readers")
+    only_fails(mutate_in(UC, PAIR_BOUND_SIG, PAIR_BOUND_READ,
+                         "const zone_onednn_pp_admission admission = cache->onednn_pp_admission_with("
+                         f"{OF_DEVICE_FN}(device_id));"), GS, "readers")
     # The Graph-room accessor the same way.
     only_fails(mutate_in(UC, ROOM_SIG, "cache->onednn_zone_plan_load(), capacity",
                          f"{OF_DEVICE_FN}(device_id), capacity"), GS, "readers")
