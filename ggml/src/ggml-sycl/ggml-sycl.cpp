@@ -30755,6 +30755,8 @@ std::string test_expert_mapping_bounce_probe() {
     if (fd < 0) {
         return "no file for the bounce probe in the working directory";
     }
+    // Unlinked at once, so a killed run leaves no 64 MiB file behind: the mapping takes the fd (and dups it), not path.
+    ::unlink(path);
     size_t written = 0;
     for (int write_round = 0; write_round < 2 && written < file_bytes; ++write_round) {
         if (write_round == 1) {
@@ -30782,7 +30784,6 @@ std::string test_expert_mapping_bounce_probe() {
     req.segments.push_back({ 0, file_bytes });
     allocation_result mapped = written == file_bytes ? unified_allocate_file_mapping(req) : allocation_result{};
     ::close(fd);
-    ::unlink(path);
     if (written != file_bytes) {
         return test_loan_fail("the bounce probe's file was written %zu of %zu bytes", written, file_bytes);
     }

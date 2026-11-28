@@ -44,8 +44,10 @@ so the device experts are still in the cache when it runs.
   under `direct_stage_mutex_` and `rw_mutex_` shared, it copies out the source pointer, the compare length, the
   entry's ready and last-write events, a bulk allocation's `storage_owner` and a handle for the device bytes. With both
   locks dropped it reads each one back over the DMA queue into one pinned `EXPERT_STAGING` stage, waits, and
-  `memcmp`s it with the mapping. The wait is a teardown diagnostic's; it refuses while a graph computes
-  (`[EXPERT-PARITY-SKIPPED]`).
+  `memcmp`s it with the mapping. The wait is a teardown diagnostic's. It prints `[EXPERT-PARITY-SKIPPED]` instead of
+  a parity line, and counts none of that mapping's experts, when a graph is computing or when no pinned stage can be
+  allocated for the read-back. A read-back that throws prints `[EXPERT-PARITY-FAILED]` and ends the process through
+  the backend's fatal exit.
 - Lifetime: for an entry with its own owner the handle is a copy of its `direct_alloc_owner`, which keeps the
   allocation alive. Every entry without its own `direct_alloc_owner` (an arena range, a pool slot, a bulk
   allocation's member) gets a chunk lease, which keeps the chunk mapped but not the entry's range: if the entry is
@@ -71,7 +73,7 @@ It prints one WARN line per freed mapping:
 | `not_mapped` | device experts whose source lies in no live `FILE_MAPPED` reservation, or runs past this one's end; read it from the run's first line |
 | `shared` | of `compared`, how many do not own their storage alone (the loan's own refusal: a bulk allocation, a pool slot, an owner that is not exactly the entry): the drop cannot give their room back on its own |
 | `bytes` | the bytes compared |
-| `differ_owned` | of `differ`, how many are on experts that own their storage (not `shared`): these cannot be a range reused after the copy-out |
+| `differ_owned` | of `differ`, how many are on experts that own their storage (not `shared`): these cannot be a range reused after the copy-out. An attribution read, not the pass test |
 
 A multi-file model (Qwen3.8 Flash has six) frees one mapping per file and prints one line per file. An expert is
 attributed to the mapping its source lies in, so **sum** `compared`, `equal`, `differ`, `not_aos`, `shared`, `bytes`
@@ -116,8 +118,15 @@ each ring slot holds the file's bytes of the last chunk sent to it.
 Each run once (they load a model or touch a GPU), under `GPU.lock`, host backing sampled before and ~5 s after
 (`source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib`), no `-c`, no `-ngl`.
 
-Parity, one run per model and card; the line to read is `grep 'EXPERT-MAPPED-PARITY' <log>` (`grep -c` >= 1), and
-`grep 'EXPERT-MAPPED-PARITY' <log> | grep -c 'differ_owned=[1-9]'` must print 0 on every `=1` run:
+Parity, one run per model and card. The lines to read are `grep 'EXPERT-MAPPED-PARITY' <log>` (`grep -c` >= 1). On
+every `=1` run:
+
+- the pass test: `grep 'EXPERT-MAPPED-PARITY' <log> | grep -c ' differ=[1-9]'` must print 0 (the leading space keeps
+  it off `differ_owned=`);
+- `grep -c 'EXPERT-PARITY-SKIPPED' <log>` must print 0: a skipped line means that mapping's experts were not counted;
+- `grep -c 'EXPERT-PARITY-FAILED' <log>` must print 0;
+- `differ_owned` is then read for attribution only: on a failed run it says whether the differ can be a reused range.
+
 
 ```bash
 GGML_SYCL_EXPERT_MAPPED_PARITY=1 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf -lm mmap -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' --reasoning-format none --reasoning-budget 0 -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0 2>&1 | tee <log>
@@ -136,10 +145,11 @@ ctest --test-dir build -R '^sycl-moe-expert-loan$' -V 2>&1 | tee <log>
 
 The bounce on the B70 is the same binary pinned there, with the registration's environment, run from the repository
 root (an ext4 directory, so the cold pass is cold). It runs the whole loan suite on that card, which its registration
-does not; whether to run it is the lead's call, and without it the B70 bounce row stays empty:
+does not; whether to run it is the lead's call, and without it the B70 bounce row stays empty. A run with no
+`[BOUNCE-PROBE]` line measured nothing (without `setvars.sh` the binary prints SKIP and exits 0):
 
 ```bash
-ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_SYCL_STRICT_LEASES=1 timeout 300 ./build/bin/test-moe-expert-loan 2>&1 | tee <log>
+source /opt/intel/oneapi/setvars.sh --force; ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_SYCL_STRICT_LEASES=1 timeout 300 ./build/bin/test-moe-expert-loan 2>&1 | tee <log>
 ```
 
 The driver version for each row: `dpkg -l libze-intel-gpu1 | tail -1`.
@@ -148,7 +158,7 @@ The driver version for each row: `dpkg -l libze-intel-gpu1 | tail -1`.
 
 ### Parity (part a)
 
-| model | card | compared | equal | differ | differ_owned | not_aos | not_mapped | shared | driver | verdict |
+| model | card | compared | equal | differ (pass: 0) | differ_owned (attribution) | not_aos | not_mapped | shared | driver | verdict |
 |-------|------|----------|-------|--------|--------------|---------|------------|--------|--------|---------|
 | GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
 | Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
@@ -179,14 +189,16 @@ stream phase must use (ii).
 
 ## Decision rules
 
-- `differ == 0` on every model and card where `compared > 0` is the precondition for every drop task. If not, the drop
-  is not built, whatever `shared` says. `shared` only says where to look: a `differ` on an entry without its own
-  owner can be a range reused after the copy-out (see Lifetime above), and finding that out is the follow-up's work,
-  not a pass.
-- `differ_owned > 0` on any `=1` run settles the precondition as failed in that one run: an expert that owns its
-  storage cannot have been reused, so its device bytes really differ from the mapping.
-- A model qualifies for the drop when its summed `compared - shared > 0`: it has device experts that match the mapping
-  and own their storage alone, so dropping one gives its room back. Record in the parity table which models qualify.
+- `differ == 0` on every model and card where `compared > 0` is the precondition for every drop task, scored with the
+  ` differ=[1-9]` command above. If not, the drop is not built, whatever `shared` or `differ_owned` says. `shared`
+  only says where to look: a `differ` on an entry without its own owner can be a range reused after the copy-out (see
+  Lifetime above), and finding that out is the follow-up's work, not a pass.
+- `differ_owned` is the attribution read, not the pass test. When it is above 0 on a `=1` run, that run's failure
+  needs no follow-up to rule out a reused range: an expert that owns its storage cannot have been reused, so its
+  device bytes really differ from the mapping.
+- A model qualifies for the drop when its summed `compared - shared - differ_owned > 0`: it has device experts that
+  match the mapping and own their storage alone, so dropping one gives its room back. Record in the parity table
+  which models qualify.
 - `compared > 0` on at least one model and card, or the probe proves nothing. `compared == 0` with `not_aos > 0`
   everywhere means the drop never applies, and no further drop task is planned. `compared == 0` with the summed
   counts and the first line's `not_mapped` all 0 means the hook ran after the device entries were gone: move it to a

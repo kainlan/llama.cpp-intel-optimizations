@@ -18803,8 +18803,9 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
             try {
                 mem_copy_async(stage, 0, s.device, 0, s.bytes, q, s.deps).wait_and_throw();
             } catch (const sycl::exception & ex) {
-                GGML_ABORT("[EXPERT-MAPPED-PARITY] device=%d: the read-back of %zu bytes failed: %s", device_id_,
-                           s.bytes, ex.what());
+                std::fprintf(stderr, "[EXPERT-PARITY-FAILED] device=%d: the read-back of %zu bytes failed: %s\n",
+                             device_id_, s.bytes, ex.what());
+                ggml_sycl_fatal_exit(ggml_sycl_fatal_exit_code(ex.what()), "report_expert_mapped_parity");
             }
             if (flip && compared == 0) {
                 host[0] ^= 0xff;  // the positive control: the first compare must now fail
