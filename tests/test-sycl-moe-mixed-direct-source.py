@@ -30,7 +30,8 @@ The claims, each failure message starting with its name:
   (host-quarantine). A leg lets its job go before its future goes and as it is parked, and a job let go stops waiting
   for its input marker and starts no further item of its batch (host-let-go): the registry lets a quarantined slot go
   at process exit before the cache abandons the marker word, std::async's future waits its job, and a parked leg's
-  marker may never be written.
+  marker may never be written. The batch reads let_go after its checks and before it quantizes, as each item starts,
+  and after the items and before the heartbeat (batch-let-go).
 - terminal-*: the node's terminal is armed on the last host row copy, after the device output copy.
 - funnel-order: the per-op funnel flushes a pending CPU scatter on every op's path before MUL_MAT_ID is dispatched,
   which the direct block relies on to read src1 rows a deferred scatter may still owe.
@@ -621,9 +622,39 @@ def let_go_violations(src: dict[str, str]) -> list[str]:
     return found
 
 
+def batch_let_go_violations(src: dict[str, str]) -> list[str]:
+    # A leg let go while its batch runs waits, under whatever lock drops it, for at most the quantize pass and the items
+    # in hand. That holds only while the batch reads let_go at three points: after the checks and before the quantize
+    # pass, as each item starts, and after the items and before the heartbeat, which must not count a stopped batch as
+    # progress.
+    found: list[str] = []
+    batch = definition(src["cpu"], "bool ggml_sycl_cpu_moe_host_aos_execute_batch(")
+    code = code_of(batch) if batch else ""
+    reads = (r"\bauto\s+let_go_set\s*=\s*\[\s*let_go\s*\]\s*\(\s*\)\s*\{\s*return\s+let_go\s*!=\s*nullptr\s*&&\s*"
+             r"let_go\s*->\s*load\s*\(\s*std::memory_order_acquire\s*\)\s*;\s*\}\s*;")
+    if not re.search(reads, code):
+        found.append("batch-let-go: the batch does not read let_go with acquire, or reads it when it is null")
+    stop = r"\bif\s*\(\s*let_go_set\s*\(\s*\)\s*\)\s*\{\s*return\s+stopped\s*\(\s*\)\s*;\s*\}"
+    stops = [m.span() for m in re.finditer(stop, code)]
+    undersized = code.find("moe_batch_reject_reason::WORKSPACE_UNDERSIZED")
+    quantize = re.search(r"\bauto\s+quantize\s*=", code)
+    if undersized < 0 or not quantize or not any(undersized < a and b < quantize.start() for a, b in stops):
+        found.append("batch-let-go: the batch quantizes every task's activation row after it was let go")
+    item = (r"\bauto\s+run_item\s*=\s*\[\s*&\s*\]\s*\(\s*size_t\s+i\s*\)\s*\{\s*"
+            r"if\s*\(\s*let_go_set\s*\(\s*\)\s*\)\s*\{\s*return\s*;\s*\}")
+    if not re.search(item, code):
+        found.append("batch-let-go: an item starts after the batch was let go")
+    last_item = code.rfind("run_item(i);")
+    heartbeat = code.find("ggml_sycl_watchdog_heartbeat(")
+    if last_item < 0 or heartbeat < 0 or not any(last_item < a and b < heartbeat for a, b in stops):
+        found.append("batch-let-go: a batch stopped by let_go returns true and ticks the watchdog")
+    return found
+
+
 def violations(src: dict[str, str]) -> list[str]:
     return (kernel_violations(src) + table_violations(src) + view_violations(src) + admission_violations(src) +
-            direct_violations(src) + cpu_violations(src) + funnel_violations(src) + let_go_violations(src))
+            direct_violations(src) + cpu_violations(src) + funnel_violations(src) + let_go_violations(src) +
+            batch_let_go_violations(src))
 
 
 def test_anchors_exist() -> None:
@@ -714,6 +745,15 @@ def test_mutations_are_witnessed() -> None:
         # A batch stopped by let_go is reported as a refused task.
         ("sycl", r'throw std::runtime_error\("MUL_MAT_ID direct route host job let go before all its tasks '
          r'ran"\);', "(void) 0;", "host-let-go"),
+        # The batch quantizes after it was let go: the read between the checks and the quantize pass is gone.
+        ("cpu", r"(return refuse\(0, moe_batch_reject_reason::WORKSPACE_UNDERSIZED\);.*?)if \(let_go_set\(\)\) \{\s*"
+                r"return stopped\(\);\s*\}", r"\1", "batch-let-go"),
+        # An item starts after the batch was let go: the read at the top of run_item is gone.
+        ("cpu", r"(auto\s+run_item\s*=\s*\[&\]\(size_t i\) \{)\s*if \(let_go_set\(\)\) \{\s*return;[^\n]*\n\s*\}",
+         r"\1", "batch-let-go"),
+        # A stopped batch ticks the watchdog and returns true: the read after the items is gone.
+        ("cpu", r"if \(let_go_set\(\)\) \{\s*return stopped\(\);[^\n]*\n\s*\}(\s*// Every task's row is written)",
+         r"\1", "batch-let-go"),
         # A job let go after its inputs landed runs its batch anyway.
         ("sycl", r"(moe_cpu_job_wait_inputs\(inputs, nullptr, 0\);)\s*if \(held->let_go\.load\("
                  r"std::memory_order_acquire\)\) \{\s*throw std::runtime_error\([^;]*\);\s*\}", r"\1",

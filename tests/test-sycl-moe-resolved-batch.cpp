@@ -1229,13 +1229,38 @@ static bool test_host_aos_execute_batch_case(ggml_type type, const std::vector<i
     CHECK(reject == moe_batch_reject_reason::RECIPE_MISMATCH && failed == 4 && untouched());
     tasks[4].execution_rows = 1;
 
-    // A task the shared check refuses keeps the check's reason, which is never NONE: task 2 with no activations.
+    // A task the shared check refuses keeps the check's reason: task 2 with no activations is an invalid request.
     tasks[2].activations = nullptr;
     failed               = SIZE_MAX;
     reject               = moe_batch_reject_reason::NONE;
     CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size(), &reject, &failed));
-    CHECK(reject != moe_batch_reject_reason::NONE && failed == 2 && untouched());
+    CHECK(reject == moe_batch_reject_reason::INVALID_REQUEST && failed == 2 && untouched());
     tasks[2].activations = activations.data() + 2 * K;
+
+    // Task 3's workspace lease, three ways the check refuses by name: one that resolves to another pointer than the
+    // task's workspace, an empty one, and one that resolves on a device (a lease made on_device at HOST_DEVICE).
+    std::vector<uint8_t> elsewhere(storage.size());
+
+    struct lease_case {
+        mem_handle              lease;
+        moe_batch_reject_reason why;
+    };
+
+    const lease_case lease_cases[] = {
+        { weight_handle(elsewhere.data(), 0, GGML_LAYOUT_AOS, identity++, false),
+         moe_batch_reject_reason::POINTER_MISMATCH },
+        { mem_handle{}, moe_batch_reject_reason::WORKSPACE_LEASE_MISSING },
+        { weight_handle(aligned, mem_handle::HOST_DEVICE, GGML_LAYOUT_AOS, identity++, true),
+         moe_batch_reject_reason::WRONG_DEVICE },
+    };
+    for (const lease_case & c : lease_cases) {
+        tasks[3].workspace_lease = c.lease;
+        failed                   = SIZE_MAX;
+        reject                   = moe_batch_reject_reason::NONE;
+        CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size(), &reject, &failed));
+        CHECK(reject == c.why && failed == 3 && untouched());
+    }
+    tasks[3].workspace_lease = workspace_lease;
 
     // No task array for a non-empty batch is an invalid request, and nothing is written.
     failed = SIZE_MAX;
@@ -1253,36 +1278,60 @@ static bool test_host_aos_execute_batch_case(ggml_type type, const std::vector<i
     std::fill(output.begin() + 3 * N, output.begin() + 4 * N, 99.0f);
     CHECK(untouched());
 
-    // A narrower shape: N = 40 is one item, so a task of it alone runs the serial item path, and in a batch with
-    // tasks of N = 96 it is refused by name as a shape mismatch before anything is written.
-    constexpr int64_t N_small = 40;
-    auto              small_route =
-        route_for(weights[1].data(), -1, moe_batch_residency::HOST, GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, identity++);
-    small_route.recipe.request = { moe_route_phase::PROMPT, K, N_small, n_tasks, type, 0 };
-    CHECK(plan_moe_host_workspace(small_route.recipe.request, qrow, sizeof(size_t) * 4, &small_route.recipe.workspace));
-    CHECK(small_route.recipe.workspace.total_bytes <= bytes);
-    const int32_t small_ids[]    = { 1 };
-    auto          small_admitted = build_moe_resolved_batch(small_ids, 1, 1, 0, [&](int32_t) { return small_route; });
-    CHECK(small_admitted && small_admitted.batch.operands.size() == 1);
+    // One task of another shape or type, on its own admitted route and plan, writing its own output.
+    auto variant = [&](ggml_type vtype, int64_t vK, int64_t vN, void * weight, float * out,
+                       cpu_moe_host_aos_task * task) -> bool {
+        const auto * vtraits = ggml_sycl_get_type_traits_cpu(vtype);
+        CHECK(vtraits && vtraits->vec_dot);
+        auto route = route_for(weight, -1, moe_batch_residency::HOST, GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, identity++);
+        route.recipe.request = { moe_route_phase::PROMPT, vK, vN, n_tasks, vtype, 0 };
+        CHECK(plan_moe_host_workspace(route.recipe.request, ggml_row_size(vtraits->vec_dot_type, vK),
+                                      sizeof(size_t) * 4, &route.recipe.workspace));
+        CHECK(route.recipe.workspace.total_bytes <= bytes &&
+              route.recipe.workspace.alignment == routes[0].recipe.workspace.alignment);
+        const int32_t one[]        = { 1 };
+        auto          admitted_one = build_moe_resolved_batch(one, 1, 1, 0, [&](int32_t) { return route; });
+        CHECK(admitted_one && admitted_one.batch.operands.size() == 1);
+        *task                           = tasks[0];
+        task->recipe                    = admitted_one.batch.operands[0].recipe();
+        task->admitted_recipe_signature = admitted_one.batch.operands[0].admitted_recipe_signature();
+        task->weight_lease              = admitted_one.batch.operands[0].lease();
+        task->workspace_bytes           = route.recipe.workspace.total_bytes;
+        task->output                    = out;
+        return true;
+    };
+
+    // A narrower shape: N = 40 is one item, so a task of it alone runs the serial item path.
+    constexpr int64_t     N_small = 40;
     std::vector<float>    small_expected(N_small, 0.0f), small_output(N_small, 99.0f);
-    cpu_moe_host_aos_task small     = tasks[0];
-    small.recipe                    = small_admitted.batch.operands[0].recipe();
-    small.admitted_recipe_signature = small_admitted.batch.operands[0].admitted_recipe_signature();
-    small.weight_lease              = small_admitted.batch.operands[0].lease();
-    small.workspace_bytes           = small_route.recipe.workspace.total_bytes;
-    small.output                    = small_expected.data();
+    cpu_moe_host_aos_task small;
+    CHECK(variant(type, K, N_small, weights[1].data(), small_expected.data(), &small));
     CHECK(ggml_sycl_cpu_moe_host_aos_execute(small, &reject));
     small.output = small_output.data();
     CHECK(ggml_sycl_cpu_moe_host_aos_execute_batch(&small, 1, q8.data(), qrow, &reject, &failed));
     CHECK(std::memcmp(small_output.data(), small_expected.data(), N_small * sizeof(float)) == 0);
 
+    // A task whose N, K or type differs from task 0's passes the shared check, and the batch refuses it by name as a
+    // recipe mismatch before anything is written: N = 40, K = 128, and the other of NVFP4 and Q1_0.
+    const ggml_type       other_type = type == GGML_TYPE_NVFP4 ? GGML_TYPE_Q1_0 : GGML_TYPE_NVFP4;
+    std::vector<uint8_t>  other_weight(ggml_row_size(other_type, K) * N, 0);
+    std::vector<float>    narrow_output(N, 99.0f), typed_output(N, 99.0f);
+    cpu_moe_host_aos_task narrow, typed;
+    CHECK(variant(type, 128, N, weights[1].data(), narrow_output.data(), &narrow));
+    CHECK(variant(other_type, K, N, other_weight.data(), typed_output.data(), &typed));
     std::fill(small_output.begin(), small_output.end(), 99.0f);
-    const cpu_moe_host_aos_task mixed[] = { tasks[0], tasks[1], small };
-    failed                              = SIZE_MAX;
-    CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(mixed, 3, q8.data(), q8.size(), &reject, &failed));
-    CHECK(reject == moe_batch_reject_reason::RECIPE_MISMATCH && failed == 2 && untouched());
-    for (float v : small_output) {
-        CHECK(v == 99.0f);
+    for (const cpu_moe_host_aos_task * odd : { &small, &narrow, &typed }) {
+        CHECK(ggml_sycl_cpu_moe_host_aos_check(*odd, &reject));
+        const cpu_moe_host_aos_task mixed[] = { tasks[0], tasks[1], *odd };
+        failed                              = SIZE_MAX;
+        reject                              = moe_batch_reject_reason::NONE;
+        CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(mixed, 3, q8.data(), q8.size(), &reject, &failed));
+        CHECK(reject == moe_batch_reject_reason::RECIPE_MISMATCH && failed == 2 && untouched());
+    }
+    for (const std::vector<float> * out : { &small_output, &narrow_output, &typed_output }) {
+        for (float v : *out) {
+            CHECK(v == 99.0f);
+        }
     }
     return true;
 }

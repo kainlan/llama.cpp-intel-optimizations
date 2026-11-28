@@ -86719,17 +86719,18 @@ struct moe_direct_host_work {
 // - The leg is parked after its graph failed (the direct block's catch, before the terminal task is submitted): its
 //   job would otherwise wait for a marker that may never be written, spinning a core until exit.
 // Either way, whoever drops the leg, under the registry's and the pool's locks or on the submitting thread, waits at
-// most for the batch's items in hand: each item of ggml_sycl_cpu_moe_host_aos_execute_batch reads the flag as it
-// starts, and an item is one weight's block of 64 rows. On the terminal task's path the join has already waited the
-// job, and the flag changes nothing.
+// most for the batch's quantize pass and the items in hand: ggml_sycl_cpu_moe_host_aos_execute_batch reads the flag
+// before it quantizes and as each item starts, and an item is one weight's block of 64 rows. On the terminal task's
+// path the join has already waited the job, and the flag changes nothing.
 //
 // Destruction order at exit. The batch runs in the CPU arena (ggml_sycl_cpu_arena(), cpu-dispatch.cpp), a
 // function-local static. When its first use came after unified_cache_moe_mmid_registry()'s static was constructed, a
 // process that exits without freeing its backend destroys the arena first, and a leg the registry drops afterwards
 // must not have a job inside it. That holds for every leg the registry can drop: it holds only parked legs, and a leg
-// is let go as it is parked, so its job, waiting for its marker or in its batch, stops within one item, long before
-// exit. A leg that is not parked is joined by its terminal task before it goes. What stays open is a process that exits
-// (from another thread) while a job runs an item, the exposure every arena user shares; it is one item wide.
+// is let go as it is parked, so its job, waiting for its marker or in its batch, stops within the quantize pass and one
+// item. A leg that is not parked is joined by its terminal task before it goes. What stays open is a process that
+// exits (from another thread) while a job is inside the arena, the exposure every arena user shares; it is the
+// quantize pass and one item wide.
 struct moe_direct_host_leg {
     std::shared_ptr<moe_direct_host_work> work;
     ggml_sycl::cpu_job_input_marker       marker;
@@ -93224,12 +93225,13 @@ static moe_direct_host_prepared ggml_sycl_moe_direct_host_prepare(ggml_backend_s
     // The batch quantizes each task's activation row once, into its own row of activation_q8: host.size() rows of
     // ggml_row_size(vec_dot_type, K) bytes, about 0.27x the f32 bytes of that many rows. Tasks that share a dense row
     // each get their own (up to top_k of them when ne11 == 1), so it can exceed the f32 activation span, which holds
-    // dense rows. Unplanned, like activation and output. The vec_dot test mirrors cpu_moe_host_aos_check_into, so a
-    // type without vec_dot is refused here, before any allocation.
+    // dense rows. Unplanned, like activation and output. The vec_dot and from_float tests mirror
+    // cpu_moe_host_aos_check_into, so a type the batch cannot quantize or multiply is refused here, before any
+    // allocation.
     const auto * src0_traits = src0 ? ggml_sycl_get_type_traits_cpu(src0->type) : nullptr;
     const auto * vdt_traits =
         src0_traits && src0_traits->vec_dot ? ggml_sycl_get_type_traits_cpu(src0_traits->vec_dot_type) : nullptr;
-    if (!vdt_traits) {
+    if (!vdt_traits || !vdt_traits->from_float) {
         return refuse_workspace("activation_q8", 0, std::nullopt);
     }
     const size_t q8_size   = host.size() * ggml_row_size(src0_traits->vec_dot_type, K);
