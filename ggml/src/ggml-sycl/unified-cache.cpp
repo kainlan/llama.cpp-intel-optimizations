@@ -1072,11 +1072,11 @@ static std::string onednn_zone_plan_short_text(const zone_onednn_plan & stored, 
 #endif
 
 // The most an op's f16 pair may be for the ONEDNN zone of capacity `capacity_bytes`, sized from `plan`, to count it as
-// planned (zone_onednn_pp_pair_bound). The one source for the admission accessor and for the reserve's own merge and
-// refusal, which all pass the plan stored on the cache whose zone they ask about, so they cannot disagree about what
-// the zone was planned to hold.
+// planned: the bound of that plan's admission (zone_onednn_pp_admission_of), so there is one formula for it. The
+// reserve's merge and refusal and the graph-scratch room ask it with the plan stored on the cache whose zone they ask
+// about; the admission accessor reads the same admission through onednn_pp_admission.
 static size_t onednn_pp_pair_bound_for(const zone_onednn_plan & plan, size_t capacity_bytes) {
-    return zone_onednn_pp_pair_bound(capacity_bytes, plan.bare_bytes, plan.graph_floor_bytes);
+    return zone_onednn_pp_admission_of(plan, capacity_bytes).pair_bound_bytes;
 }
 // llama.cpp-479i: planned bytes of the per-context dense MMQ/MMVQ Q8_1 src1 buffer
 // (n_ubatch * bytes-per-token from the inventory, 256-aligned), folded into the
@@ -25691,21 +25691,21 @@ bool unified_cache_reserve_onednn_scratch(int device_id, size_t weights_size, si
     return cache->reserve_onednn_scratch(weights_size, activations_size);
 }
 
-// llama.cpp-8ony: the most an op's f16 pair may be for the ONEDNN zone to count it as planned, from the zone the arena
-// was built with and the two figures it was sized from (the pair's own plan and the Graph SDPA floor, stored on the
-// same cache by its zone sizing when it kept or built the zone; see unified_cache::onednn_zone_plan_ for a zone with
-// none stored, and onednn_pp_pair_bound_for). Capacity minus the floor is
-// slack nobody else planned for, so a pair inside it cannot push the Graph SDPA scratch onto its DIRECT path (an
-// unplanned device allocation); a pair above it would. The bound never falls below the plan (a clamped zone holds the
-// plan), nor above the capacity. No figure is read live or recomputed here: both are overwritten by later plans the
-// zone was not rebuilt for. The planned halves let the admission refuse an op whose per-half maximum with the planned
-// pair leaves the bound (zone_onednn_pp_scratch_planned), the one kind of op that made the reserve replace its held
-// pair. Not covered: where a growth step is still reached (a stored plan whose halves do not fit the bound, which the
-// arena does not build from a consistent plan since it floors the zone at the bare plan; no planned pair stored; a
-// pair held from an earlier stored plan of a zone that was kept; or two admitted ops above the plan in different
-// halves of a zone with slack; see zone_onednn_scratch_reserve_target), it needs the superseded pair and the new one
-// in the zone at once (see the note in reserve_onednn_scratch), so a pair inside the bound can still fall through to
-// the unplanned direct allocation while its predecessor drains.
+// The most an op's f16 pair may be for the ONEDNN zone to count it as planned, and the planned halves, read once from
+// the cache's admission (unified_cache::onednn_pp_admission): the plan its zone sizing stored when it kept or built the
+// zone (see unified_cache::onednn_zone_plan_ for a zone with none stored) over the zone's capacity, bounded by
+// zone_onednn_pp_admission_of, the formula onednn_pp_pair_bound_for answers by too. Capacity minus the plan's Graph
+// SDPA floor is slack nobody else planned for, so a pair inside it cannot push the Graph SDPA scratch onto its DIRECT
+// path (an unplanned device allocation); a pair above it would. The bound never falls below the plan (a clamped zone
+// holds the plan), nor above the capacity. No figure is read live or recomputed here: the planner's figures are
+// overwritten by later plans the zone was not rebuilt for. The planned halves let the admission refuse an op whose
+// per-half maximum with the planned pair leaves the bound (zone_onednn_pp_scratch_planned), the one kind of op that
+// made the reserve replace its held pair. Not covered: where a growth step is still reached (a stored plan whose
+// halves do not fit the bound, which the arena does not build from a consistent plan since it floors the zone at the
+// bare plan; no planned pair stored; a pair held from an earlier stored plan of a zone that was kept; or two admitted
+// ops above the plan in different halves of a zone with slack; see zone_onednn_scratch_reserve_target), it needs the
+// superseded pair and the new one in the zone at once (see the note in reserve_onednn_scratch), so a pair inside the
+// bound can still fall through to the unplanned direct allocation while its predecessor drains.
 bool unified_cache_get_onednn_pp_pair_bound(int      device_id,
                                             size_t * bound,
                                             size_t * planned_weights,
