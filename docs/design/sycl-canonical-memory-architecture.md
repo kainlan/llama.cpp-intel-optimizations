@@ -2185,7 +2185,13 @@ higher one. Two keyed same-rank locks require the stable key order; pointer
 address is not an owner key. A global/transitional lock has synthetic
 `GLOBAL_SENTINEL`, which sorts before every keyed lock **for diagnostics only**;
 co-holding a global/transitional lock and any other lock at the same rank is
-forbidden. In particular `g_sycl_graph_compute_mutex` must be replaced, not
+forbidden, except for the two L5 nestings this section records as exceptions:
+the global `g_runtime_alloc_mutex` taken under the pinned pool's keyed
+`pinned_chunk_pool::mutex_`, and the dense scratch plan table's global
+`g_planned_load_terms.mutex` taken under the keyed `onednn_scratch_mutex_`. Each
+inner lock is a strict leaf that takes nothing under it, so no order through it
+can close a cycle; a new exception needs that standing and its own record here.
+In particular `g_sycl_graph_compute_mutex` must be replaced, not
 nested with per-device execution locks, and `g_cache_rw_mutex` must be dropped
 before a per-cache L4 lock is acquired. Snapshot/revalidate bridges these cases.
 The target **deletes** `g_onednn_scratch_lock_mutex` and
