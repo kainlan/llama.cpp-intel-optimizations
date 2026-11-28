@@ -1970,8 +1970,10 @@ int main() {
                   "with a live context the same owner would hold its copies for the old zone until the plan is stored");
         }
 
-        // A zone kept short keeps the kept plan's pair under a smaller Graph floor, so its bound is no lower and the
-        // plan derived from the next admission holds under it at every micro-batch.
+        // A zone kept short keeps the kept plan's pair under a smaller Graph floor: the 230 MiB zone holds B's 187 MiB
+        // pair with 43 MiB of Graph room, so the next admission over it is the kept-short plan's, B's (170, 17) MiB
+        // pair under a 187 MiB bound, and the two plan the same copies at every micro-batch. A test of the zone against
+        // the pair and its full Graph floor (251 MiB) would send it to the live plan over the planned zone instead.
         const size_t                              short_cap  = 230 * mib;
         const ggml_sycl::zone_onednn_pp_admission kept_short = ggml_sycl::zone_onednn_pp_admission_of(
             ggml_sycl::zone_onednn_plan_keep_short(a_plan, b_plan, short_cap, 0), short_cap);
@@ -1983,13 +1985,19 @@ int main() {
                                                        .capacity_bytes     = short_cap,
                                                        .planned_zone_bytes = 0 });
         CHECK(kept_short.planned_weights_bytes + kept_short.planned_activations_bytes <= kept_short.pair_bound_bytes,
-              "a zone kept short holds the kept pair, so its halves fit its bound and a larger bound admits no less");
+              "a zone kept short holds the kept pair, so its halves fit its bound");
+        CHECK(kept_short.pair_bound_bytes == 187 * mib && kept_short.planned_weights_bytes == 170 * mib &&
+                  kept_short.planned_activations_bytes == 17 * mib,
+              "the zone kept short admits B's (170, 17) MiB pair under a 187 MiB bound");
+        CHECK(same(short_next, kept_short),
+              "the next admission over a zone kept short is the kept-short plan's, not the live plan's over the "
+              "planned zone");
         for (uint32_t n = 32; n <= 4096; n += 32) {
             size_t w_short = 0, r_short = 0, w_next = 0, r_next = 0;
             ggml_sycl::zone_dequant_f16_planned_at(a_in, kept_short, n, &w_short, &r_short);
             ggml_sycl::zone_dequant_f16_planned_at(a_in, short_next, n, &w_next, &r_next);
-            CHECK(w_short <= w_next && r_short <= r_next,
-                  "a zone kept short refuses nothing the next admission supplies, at every micro-batch");
+            CHECK(w_short == w_next && r_short == r_next,
+                  "a zone kept short and the next admission plan the same copies at every micro-batch");
         }
 
         // No arena yet: the next admission is the live plan over the zone the reserve is asked for.
