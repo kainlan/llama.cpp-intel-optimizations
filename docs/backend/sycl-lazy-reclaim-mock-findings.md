@@ -1,17 +1,21 @@
 # Host-only mock unified_cache for the lazy-reclaim cases: findings
 
-Measured on 2026-11-28 at master `9f4b7c0e3` with the probe `tests/test-sycl-lazy-reclaim-mock.cpp`, registered as
-`test-sycl-lazy-reclaim-mock` (labels `sycl;hostonly;tdd`, `ONEAPI_DEVICE_SELECTOR=opencl:cpu`). The probe is a real
-`unified_cache` on the OpenCL CPU device, made the way `tests/test-sycl-zone-exact-alloc.cpp` makes it: a 320 MiB
-budget, 1 MiB compute and runtime arenas, `unified_cache_register_for_queue(0, q)` on a `cpu_selector_v` queue. Nothing
-in it touches a GPU. Line numbers below are at `9f4b7c0e3`. `uc` is `ggml/src/ggml-sycl/unified-cache.cpp` and `uh` is
-`ggml/src/ggml-sycl/unified-cache.hpp`. A statement that comes from reading code, not from a printed line, says "from
-reading" and cites the line.
+Measured on 2026-11-28 on production code at master `9f4b7c0e3`, with the probe `tests/test-sycl-lazy-reclaim-mock.cpp`
+added, registered as `test-sycl-lazy-reclaim-mock` (labels `sycl;hostonly;tdd`, `ONEAPI_DEVICE_SELECTOR=opencl:cpu`).
+The probe is a real `unified_cache` on the OpenCL CPU device, made the way `tests/test-sycl-zone-exact-alloc.cpp` makes
+it: a 320 MiB budget, 1 MiB compute and runtime arenas, `unified_cache_register_for_queue(0, q)` on a `cpu_selector_v`
+queue. Nothing in it touches a GPU. Line numbers in production files are at `9f4b7c0e3`; line numbers in the probe are
+at `a931634a9`, its last change. `uc` is `ggml/src/ggml-sycl/unified-cache.cpp` and `uh` is
+`ggml/src/ggml-sycl/unified-cache.hpp`. A statement that comes from reading code, not from a printed line, cites the
+line; an argument built from code also says "from reading".
 
-Run commands:
+Run commands, after `source /opt/intel/oneapi/setvars.sh --force`. The output blocks in Q1-Q7 are from the direct run
+(the third command, stdout line-buffered by `stdbuf`); the lifetime lines quoted in Q7 are from the fourth:
 ```bash
 ./scripts/sycl-build.sh test-sycl-lazy-reclaim-mock
-ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' -V
+ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' -j 1 -V
+ONEAPI_DEVICE_SELECTOR=opencl:cpu timeout 120 stdbuf -oL -eL ./build/bin/test-sycl-lazy-reclaim-mock
+GGML_SYCL_UNIFIED_ALLOC_LIFETIME_TRACE=1 ONEAPI_DEVICE_SELECTOR=opencl:cpu timeout 120 stdbuf -oL -eL ./build/bin/test-sycl-lazy-reclaim-mock
 ```
 
 ## Verdict
@@ -20,8 +24,8 @@ The mock works. It reaches an active arena (Q1), stages an expert into the WEIGH
 while an event-bound lease is alive on an incomplete host_task event and finalizes it once the lease drops (Q3), and
 gives the room back in the pass that finalizes it, with no further drain (Q4). The retired-entry reclaim cases belong in
 this binary. Read "Where the mock differs from a GPU run" before writing one: a stage into a full WEIGHT zone takes a
-raw device allocation unless the raw gate is closed (Q7), and the backend's device list is empty in this process (item 5
-of that section).
+raw device allocation unless the raw gate is closed (Q7), and the backend reports no device in this process (item 5 of
+that section).
 
 The host-fallback probe also found a defect in production code: with the source's owner still live, the pinned pool
 handed out a registered host-pinned source's block after a host-fallback entry published in place over it was released;
@@ -65,27 +69,29 @@ release.
   event complete, lease drained, before a pass: pending=1 zone_available=233766912
   after one pass, no drain: pending=0 zone_available=233832448
 ```
-`status=3` is `expert_retire_status::DEFERRED` (uh:4156). From reading, what holds the entry is its lease count: the
-lease that `retain_handles_until_event` keeps in the retained store holds `in_use_count` above 0, and
-`finalize_retired_entries_locked` (uc:17129-17213, reached from uc:17255) skips an entry whose count is not 0
-(uc:17157); the walk never reads the gate's event itself. The third line is the control for the store's side: after a
-drain that does not wait (`drain_retained_handles(false)`), with the event still incomplete, the next pass still found
-the entry pending. The retired-key set stayed consistent (`test_retired_index_consistent`). Once the gate opened and
-`drain_retained_handles(true)` dropped the lease, the next pass finalized the entry.
+From reading, `status=3` is `expert_retire_status::DEFERRED` (uh:4156). From reading, what holds the entry is its lease
+count: the stage raises the entry's `in_use_count` when it hands out the lease (uc:10725), the probe passes that lease
+to `retain_handles_until_event` (tests/test-sycl-lazy-reclaim-mock.cpp:166), and `finalize_retired_entries_locked`
+(uc:17129-17213, reached from uc:17255) skips an entry whose count is not 0 (uc:17157); the walk never reads the gate's
+event itself. The third line is the control for the store's side: after a drain that does not wait
+(`drain_retained_handles(false)`, tests/test-sycl-lazy-reclaim-mock.cpp:184), with the event still incomplete, the next
+pass still found the entry pending. The retired-key set stayed consistent: the probe checks
+`test_retired_index_consistent` (tests/test-sycl-lazy-reclaim-mock.cpp:179 and :203), and the run printed `all ok`. Once
+the gate opened and `drain_retained_handles(true)` dropped the lease, the next pass finalized the entry.
 
 **Q4. Does the room come back in the same pass, or only after `drain_retained_handles`?** In the same pass that
 finalizes the entry. Draining the lease alone gives nothing back: after the drain and before the pass, `pending=1` and
 `zone_available=233766912`. The one pass then printed `pending=0 zone_available=233832448`, the figure before the stage,
 and a further drain changed nothing (`after a further drain: pending=0 zone_available=233832448`). From reading, the
-room came back in one pass because the stage's write event had already completed: the probe waits on it before the
-retire (tests/test-sycl-lazy-reclaim-mock.cpp:155). In that pass, the finalize calls `release_entry_allocation_locked`
-(uc:16851), which queues the owner with its write event (uc:16874); the deferred walk in the same
-`process_deferred_frees_locked` call finds the event complete (uc:17266-17267) and drops the queued owner, and the
-owner's release returns the block to the zone. Also from reading (the probe does not print which branch ran): the queued
-entry is `managed`, not `zone_managed`, and its pointer is in the arena, so the walk takes the `is_arena` branch
-(uc:17280-17282), and the owner drops when `vector_compact_visit` destroys the entry, not in the `entry.managed` branch
-at uc:17283-17286. The output shows the room back before the pass returns, so a reclaim that releases an owner can retry
-with no drain between the two.
+room came back in one pass because the stage's write event, the event it returns (uc:10706, uc:10753), had already
+completed: the probe waits on it before the retire (tests/test-sycl-lazy-reclaim-mock.cpp:155). In that pass, the
+finalize calls `release_entry_allocation_locked` (uc:16851), which queues the owner with its write event (uc:16874); the
+deferred walk in the same `process_deferred_frees_locked` call finds the event complete (uc:17266-17267) and drops the
+queued owner, and the owner's release returns the block to the zone. Also from reading (the probe does not print which
+branch ran): the queued entry is `managed`, not `zone_managed` (uc:16996-17000), and its pointer is in the arena, so the
+walk takes the `is_arena` branch (uc:17280-17282), and the owner drops when `vector_compact_visit` destroys the entry,
+not in the `entry.managed` branch at uc:17283-17286. The output shows the room back before the pass returns, so a
+reclaim that releases an owner can retry with no drain between the two.
 
 **Q5. Can the mock share a process with test-sycl-retained-reap?** From reading (no output decides this): they must not
 share a process, and the mock is its own executable.
@@ -101,9 +107,10 @@ share a process, and the mock is its own executable.
   tests/test-sycl-retained-reap.cpp:642-644) with `GGML_SYCL_STRICT_LEASES=1`; each child would rebuild a 320 MiB arena
   and a host pool.
 
-The retired-entry reclaim cases live in `test-sycl-lazy-reclaim-mock`. It copies only retained-reap's `gate`.
+The retired-entry reclaim cases live in `test-sycl-lazy-reclaim-mock`. It copies only retained-reap's `gate`
+(tests/test-sycl-lazy-reclaim-mock.cpp:63-88, from tests/test-sycl-retained-reap.cpp:121-147).
 
-**Q6. What does the process print at shutdown?** With line-buffered output:
+**Q6. What does the process print at shutdown?** The direct run, with line-buffered output, printed:
 ```
 end: WEIGHT available 233832448 (start 233832448), retired pending 0, graph-retained handles 0
 [VRAM-ARENA] Destroyed 1 chunk(s), released 320.0 MB
@@ -113,13 +120,14 @@ test-sycl-lazy-reclaim-mock: all ok
 ```
 `shutdown_unified_cache()` returns true, `unified_cache_shutdown_state_clean()` is true, and the census
 (`unified_cache_shutdown_owner_census_for_test`) counts no cache, active arena, live arena chunk or shared-context
-queue. From reading, the census has no owner counter: it fills four counts, the four printed (uh:10874). Also from
+queue. From reading, the census has no owner counter: it fills four counts, the four printed (uc:26395-26412). Also from
 reading: `shutdown: returned 1` is what shows no owner outside the cache's own backing was live, because
 `shutdown_unified_cache` refuses while any such allocation control survives (uc:26761-26764, "shutdown refused before
 cache teardown: live external allocation control"), and `unified_cache_shutdown_state_clean` checks a snapshot of the
-runtime allocation owners (uc:26372-26389). That covers the raw device owner of the full-zone case and the host-pinned
-owners of the host-fallback case. The ctest log (green-r2.log) has the two bracketed lines earlier, before lines the
-program printed first; the line-buffered run has them here, so the difference is stdout buffering under ctest's pipe.
+runtime allocation owners (uc:26372-26389). From reading, every owner gets an allocation control (uc:22364-22367), so
+that covers the raw device owner of the full-zone case and the host-pinned owners of the host-fallback case. The `ctest
+-V` log has the two bracketed lines earlier, before lines the program printed first; the direct run has them here, so
+the difference is stdout buffering under ctest's pipe.
 
 **Q7. With the WEIGHT zone full, does `direct_stage_expert` take the host fallback?** Not by itself: it takes a raw
 device allocation outside the arena. With the raw gate closed, it does. Two cases show both.
@@ -132,19 +140,19 @@ device allocation outside the arena. With the raw gate closed, it does. Two case
   retire with no lease: status=2 pending=0
 ```
 The raw gate's line compares the request with a 252839.4 MB device, the host's memory, and the stage made one raw device
-allocation outside the arena (`vram_owns=0`); `entry_location=0` is `cache_location::DEVICE` (uh:4068). From reading,
-the zone miss falls to the `unified_allocate_owner` branch (uc:10383-10403), which runs because the mock has no
-placement plan (`coherent_cache_placement_plan_owner(this)->entries.empty()`, uc:10383); with a placement plan the zone
-miss is refused by name instead (uc:10409-10430).
+allocation outside the arena (`vram_owns=0`); from reading, `entry_location=0` is `cache_location::DEVICE` (uh:4068).
+From reading, the zone miss falls to the `unified_allocate_owner` branch (uc:10383-10403), which runs because the mock
+has no placement plan (`coherent_cache_placement_plan_owner(this)->entries.empty()`, uc:10383); with a placement plan
+the zone miss is refused by name instead (uc:10409-10430).
 
 *Raw gate closed.* `unified_cache_test_set_raw_gate_device_total(0, cache->arena_total_size())`, an existing
 private-testing seam, makes the raw gates read the arena's size as the whole device: the refused line below reads
-`device 320.0 MB`. The probe sets it in a guard object (`raw_gate_closed`) whose destructor sets it back to 0, the
-driver's figure (uh:10904), on every path out of the case. From reading, the branch the fallback then takes depends on
-the tier the registry gives the source (`host_registration_tier`, uc:12787-12797: `query_location`, then the row that
-contains the pointer, read at uc:10450), so the case stages two sources. It printed (`tier` 1 is HOST_PINNED and 2
-UNREGISTERED, uh:8504 and uh:8507; `entry_location` 1 is `cache_location::HOST_PINNED`, uh:4069; `status=2` is
-WITHDRAWN, uh:4155):
+`device 320.0 MB`. The probe sets it in a guard object (`raw_gate_closed`,
+tests/test-sycl-lazy-reclaim-mock.cpp:281-287) whose destructor sets it back to 0, the driver's figure (uh:10904), on
+every path out of the case. From reading, the branch the fallback then takes depends on the tier the registry gives the
+source (`host_registration_tier`, uc:12787-12797: `query_location`, then the row that contains the pointer, read at
+uc:10450), so the case stages two sources. It printed (from reading, `tier` 1 is HOST_PINNED and 2 UNREGISTERED, uh:8504
+and uh:8507; `entry_location` 1 is `cache_location::HOST_PINNED`, uh:4069; `status=2` is WITHDRAWN, uh:4155):
 ```
   control host-pinned request before any stage: ptr=0x750bd680e040 error=0
   source malloc_host: ptr=0x750d24d57000 tier=2 registry_row=(nil)+0
@@ -161,44 +169,53 @@ WITHDRAWN, uh:4155):
   pinned pool asked for the source's size, source owner live: ptr=0x750bd67fe040 is_source_block=1
 ```
 - The raw gate refused (the `[RAW-GATE] ... refused` line), no raw device allocation was counted, and the stage reached
-  the host fallback (the `[DIRECT-STAGE] ... host arena fallback` line; uc:10432 is where that branch starts).
+  the host fallback (the `[DIRECT-STAGE] ... host arena fallback` line; from reading, that branch starts at uc:10432).
 - A `sycl::malloc_host` source is UNREGISTERED (`tier=2`), and the entry points at a new 65536-byte host-pinned
-  allocation, not at the source (`in_place=0`): the pinned-copy branch (uc:10463-10488). A run with
-  `GGML_SYCL_UNIFIED_ALLOC_LIFETIME_TRACE=1` (trace-r2.log) shows that allocation made at the stage (`alloc id=22 ...
-  tier=host_pinned ... cohort=direct_stage_expert_host`) and released before the retire line prints (`release-begin ...
-  id=22`). That the entry holds its owner is from reading (uc:10534). The print order cannot tell which call released
-  it, because the retire line is printed after the pass and a drain. From reading: the retire's finalize queues the
-  owner behind a barrier event (uc:16875), and the pass's deferred walk drops it once that event is complete (uc:17266,
-  the `entry.managed` branch at uc:17283-17286, since the block is outside the arena).
+  allocation, not at the source (`in_place=0`): from reading, the pinned-copy branch (uc:10463-10488). A run with
+  `GGML_SYCL_UNIFIED_ALLOC_LIFETIME_TRACE=1` shows that allocation made at the stage (`alloc id=22 ... tier=host_pinned
+  ... cohort=direct_stage_expert_host`) and released before the retire line prints (`release-begin ... id=22`). That the
+  entry holds its owner is from reading (uc:10534). The print order cannot tell which call released it, because the
+  retire line is printed after the pass and a drain. From reading: the retire's finalize queues the owner behind a
+  barrier event (uc:16875), and the pass's deferred walk drops it once that event is complete (uc:17266, the
+  `entry.managed` branch at uc:17283-17286, since the block is outside the arena).
 - A source the registry holds as HOST_PINNED (the probe allocates it with `unified_allocate_owner`, `must_host_pinned`
-  and `use_pinned_pool`) takes the in-place branch: the entry points at the source itself (`in_place=1`), and the trace
-  prints no allocation for it. That the entry holds no owner is from reading: uc:10457-10462 assign none, and uc:10534
-  stores the empty `host_alloc_owner`. No output shows it: from reading, the accessor that reads an entry's owner,
-  `test_expert_host_entry_state`, looks up the key `{MOE_EXPERT, key, -1, -1}` (uc:17819), while a direct-stage key
-  carries `expert_id = -1000 - layout` (uc:9796-9801), so it does not find this entry.
+  and `use_pinned_pool`, tests/test-sycl-lazy-reclaim-mock.cpp:366-376) takes the in-place branch: the entry points at
+  the source itself (`in_place=1`), and the trace prints no allocation for it. That the entry holds no owner is from
+  reading: uc:10457-10462 assign none, and uc:10534 stores the empty `host_alloc_owner`. No output shows it: from
+  reading, the accessor that reads an entry's owner, `test_expert_host_entry_state`, looks up the key `{MOE_EXPERT, key,
+  -1, -1}` (uc:17819), while a direct-stage key carries `expert_id = -1000 - layout` (uc:9796-9801), so it does not find
+  this entry.
 - `has_write_event` is not printed. From reading, both branches set it false (uc:10536), so the release queues the
   owner, if there is one, behind a barrier event rather than a write event.
 - A retire with no lease withdraws and finalizes either entry inside the retire call (from reading: uc:11650; the
   printed `pending=0` comes before any pass). From reading, the pass that follows has no retired entry left to finalize
-  (its finalize call, uc:17255); only its deferred walk (uc:17266) can release anything.
+  (its finalize call, uc:17255); only its deferred walk (uc:17266) can release that entry's queued owner, if it has one.
 
-**Defect found: the in-place entry's release frees a block it does not own.** After the in-place entry was retired and
-finalized, with the source's owner still live and its registry row still present (`source tier after=1
-registry_row=0x750bd67fe040+65536`), the pinned pool handed the source's own block to a new request
-(`is_source_block=1`). The same owner request that the control was served by before any stage now fails with `error=4`
-(METADATA_PUBLICATION_FAILED). No line shows the address that request was given: the probe prints a null pointer and the
-trace prints nothing for a failed allocation. From reading: the pool returned a pointer (`miss=none` is written only
-when the pointer is not null, uc:21706-21707); `runtime_registry_claim_ptr_locked` refuses an address that holds a live
-row (uc:2762-2769, called at uc:21811); `unified_free_record` gives the block back to the pool (uc:21836-21838, then
-uc:20779-20783); and because the owner's metadata was already published, the failure maps to METADATA_PUBLICATION_FAILED
-(uc:22403-22408). The output supports one inference: the trace (trace-r2.log) shows the only live 65536-byte pinned rows
-were the source (id=18) and the held control (id=19), so a refused publication means the pool handed out the source's
-address. The cause, from reading: the in-place entry has no owner and is not marked `non_owning_external_host`, so
+**Defect found: after the in-place entry is released, the pinned pool hands out the source's block while the source's
+owner is live.** After the in-place entry was retired and finalized, with the source's owner still live and its registry
+row still present (`source tier after=1 registry_row=0x750bd67fe040+65536`), the pinned pool handed the source's own
+block to a new request (`is_source_block=1`). The same owner request that the control was served by before any stage now
+fails with `error=4` (from reading, METADATA_PUBLICATION_FAILED, uh:9031-9035). No line shows the address that request
+was given: the probe prints a null pointer and the trace prints nothing for a failed allocation. From reading: with no
+host zones, a null pointer writes `ZONES_NOT_CONFIGURED` (uc:21703-21707), so `miss=none` says the pool returned a
+pointer if the request reached uc:21706; the probe starts `miss` at NONE (tests/test-sycl-lazy-reclaim-mock.cpp:403), so
+the line alone does not show that it did. Also from reading: `runtime_registry_claim_ptr_locked` refuses an address that
+holds a live row (uc:2762-2769, called at uc:21811); `unified_free_record` gives the block back to the pool
+(uc:21836-21838, then uc:20779-20783); and because the owner's metadata was already published, the failure maps to
+METADATA_PUBLICATION_FAILED (uc:22403-22408). The output supports one inference: the trace shows the source (id=18) and
+the held control (id=19) as the only 65536-byte host-pinned rows it printed as allocated and not yet released (it does
+not print every allocation: id=1 is released at shutdown with no alloc line), so a refused publication means the pool
+handed out the source's address. The cause, from reading: the in-place entry has no owner and is not marked
+`non_owning_external_host` (uc:16857 checks it; the entry built at uc:10517-10536 does not set it), so
 `release_entry_allocation_locked` reaches the host branch (uc:16880-16885) and calls `host_pool_free` on the source's
 block (`host_zone_free(WEIGHT, ...)` when host zones are configured). For a retire with no lease this runs inside the
 retire call, as above. From reading, production reaches the in-place branch only on a cache with no placement plan
 (uc:10409-10430) whose raw device allocation also fails (uc:10383-10403), and only for a source the registry holds as
-HOST_PINNED (uc:10457). The probe records this and asserts neither answer, so that a fix can turn the line into a check.
+HOST_PINNED (uc:10457). The probe records this and asserts neither answer
+(tests/test-sycl-lazy-reclaim-mock.cpp:400-402), so that a fix can turn the line into a check. Until it is fixed, the
+host-fallback case runs last in the binary (tests/test-sycl-lazy-reclaim-mock.cpp:451): from reading the case's cleanup
+(tests/test-sycl-lazy-reclaim-mock.cpp:412-422), the pinned pool's free list is only consistent because the pool handed
+back the source's own block, so a case added after it may run on a corrupted pool.
 
 ## Where the mock differs from a GPU run
 
@@ -212,27 +229,30 @@ Each item says what kind of case it could mislead.
    named refusal (uc:10409-10430), and the placement and coherence checks run plan-less. Misleads any case that asserts
    a refusal by name or admission in plan mode: such a case must install a plan, or say that it covers the plan-less
    path only.
-3. **The zones are small and grouped.** The startup log shows one 320 MiB chunk: 1 MiB compute and runtime zones,
-   SCRATCH raised to 16 MiB, oneDNN clamped to 80 MiB, and KV and WEIGHT sharing one 223 MiB allocator. Misleads a
+3. **The zones are small and grouped.** The startup log shows one 320 MiB chunk: a 1 MiB runtime zone, SCRATCH raised to
+   16 MiB, oneDNN clamped to 80 MiB, and `shared KV+weight=223.0 MB`. From reading, SCRATCH starts at the compute
+   arena's 1 MiB (uc:7955) and is raised when it is below a floor (uc:8002, uc:8021); oneDNN starts at 256 MiB (uc:8060)
+   and is capped at a quarter of the budget (uc:8097-8111); and KV and WEIGHT share one allocator (uc:30665). Misleads a
    per-allocator-group reclaim case that assumes KV and WEIGHT are separate, and any figure sized from a GPU arena.
 4. **There are no host zones, but there is a pinned chunk pool.** The output shows `host_zones_configured=0`, and the
    first stage commits a 2 GiB pinned runtime chunk (`[SYCL] Allocated pinned runtime chunk 1 (size=2048.0 MB ...`).
    From reading, a host-resident release then goes to `host_pool_free`, not `host_zone_free` (uc:16880-16885). Misleads
    a case about a host-zone miss or about how the host WEIGHT zone is accounted.
-5. **The backend sees no device.** `ggml_sycl_init` prints `SYCL: failed to initialize: ggml_sycl_init`, which it prints
-   only when its device count is 0 (ggml-sycl.cpp:39458-39459), and, from reading, every queue resolves to device 0
-   through the dpct fallback (uc:19102-19123). Misleads a multi-device or second-device case, and any path that reads
-   the backend's device information (capabilities, free memory) or iterates over the device count.
+5. **The backend reports no device.** `ggml_sycl_init` prints `SYCL: failed to initialize: ggml_sycl_init`, which, from
+   reading, it prints only when its device count is 0 (ggml-sycl.cpp:39458-39459), and, from reading, every queue
+   resolves to device 0 through the dpct fallback (uc:19102-19123). Misleads a multi-device or second-device case, and
+   any path that reads the backend's device information (capabilities, free memory) or iterates over the device count.
 6. **Graph compute is never active**: nothing in the test sets it, and from reading `process_deferred_frees_public`
    returns early only while it is (uc:17241). Misleads a case about the guard that skips the deferred-free walk while a
    graph executes: the mock cannot show the guarded behaviour.
 7. **The test queue has no profiling**: it is made from `cpu_selector_v` with no property list
    (tests/test-sycl-lazy-reclaim-mock.cpp:441). Misleads a case about the fail-closed reclaim on a profiling run, or
    about what the synchronize's boundary observes there: such a case needs a queue made with profiling enabled.
-8. **Events complete on the CPU, quickly and in host order.** The lease event comes from the `gate`'s host_task
-   (tests/test-sycl-lazy-reclaim-mock.cpp:70), and the deferred frees' barriers are submitted to the CPU queue; neither
-   behaves like a Level Zero kernel or barrier event. Misleads any "not ready yet" case that relies on timing: hold
-   readiness with the `gate`, never with time.
+8. **Events are CPU events.** The lease event comes from the `gate`'s host_task
+   (tests/test-sycl-lazy-reclaim-mock.cpp:70), and from reading the deferred frees' barriers are submitted on the
+   cache's queue (`submit_barrier_all()`, uc:16978), here the CPU queue (tests/test-sycl-lazy-reclaim-mock.cpp:441);
+   from reading, neither is a Level Zero kernel or barrier event. Misleads any "not ready yet" case that relies on
+   timing: hold readiness with the `gate`, never with time.
 9. **The fixture is minimal.** A fake key (model id 4242, tests/test-sycl-lazy-reclaim-mock.cpp:120), AOS F32 layout, a
    plain copy (no fill function, no SoA or reorder fill) and no load transaction. Misleads a case about reviving an
    entry across layouts, SoA expert layouts, or the load-transaction stamp.
@@ -247,12 +267,13 @@ Each item says what kind of case it could mislead.
 ## Other observations
 
 - The whole test runs in about one second.
-- A drain that does not wait leaves a lease whose event is incomplete in the retained store (Q3); a waiting drain
-  (`drain_retained_handles(true)`) after the gate opens drops it.
+- After a drain that does not wait, with the lease's event incomplete, the next pass still found the entry pending (Q3);
+  after the gate opened, a waiting drain (`drain_retained_handles(true)`) and one pass finalized it.
 
 ## Where the cases live
 
-Q1 and Q3 are yes, so the retired-entry reclaim cases are written on this binary, and `mem-handle-eviction` is not
-their host. Q4 shows that a reclaim which releases an owner gets the room back synchronously, before its retry. A case
-that needs the host fallback, for example one that retires a host-fallback entry, runs on the mock with the raw gate
-closed as in Q7, and must name the source tier it stages from.
+Q1 and Q3 are yes, so the retired-entry reclaim cases are written on this binary, and `mem-handle-eviction` is not their
+host. Q4 shows that a reclaim which releases an owner gets the room back synchronously, before its retry. A case that
+needs the host fallback, for example one that retires a host-fallback entry, runs on the mock with the raw gate closed
+as in Q7, and must name the source tier it stages from; until the in-place release is fixed, a new case goes before the
+host-fallback case, which runs last (Q7).
