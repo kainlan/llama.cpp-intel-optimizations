@@ -589,8 +589,10 @@ def check_hot_cold(code: str, hostpath_src: str | None = None, expert_pool_src: 
 
     prologue_def = "std::function<void()> job_prologue = moe_cpu_job_prologue(*stream, std::move(job_inputs), src0);"
     submits = (
+        # The recipe job runs its tasks as one batch since llama.cpp-o1hw (plan Task 28).
         "prologue = std::move(job_prologue)]() mutable { GGML_UNUSED(workspace_owner); prologue(); "
-        "for (const cpu_moe_host_aos_task & task : tasks) {",
+        "ggml_sycl::moe_batch_reject_reason reject = ggml_sycl::moe_batch_reject_reason::NONE; size_t failed = 0; "
+        "if (!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), tasks.size(),",
         # The last argument is the job's device-signal half (llama.cpp-qwn5); the prologue is the same one.
         "result.future = cpu_pool.submit_batch(std::move(batch_tasks), std::move(job_prologue), {}, "
         "moe_cpu_job_trace_request(job_trace, src0), std::move(job_signal));",

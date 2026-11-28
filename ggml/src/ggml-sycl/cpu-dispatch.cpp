@@ -42,11 +42,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #if __has_include(<oneapi/tbb/blocked_range.h>) && __has_include(<oneapi/tbb/parallel_for.h>)
 #    include <oneapi/tbb/blocked_range.h>
@@ -877,18 +880,38 @@ struct cpu_moe_host_aos_checked {
 };
 
 // Every refusal the host recipe can make, in one place: ggml_sycl_cpu_moe_host_aos_check runs it and drops the
-// findings, ggml_sycl_cpu_moe_host_aos_execute runs it and executes on them.
+// findings, ggml_sycl_cpu_moe_host_aos_execute and ggml_sycl_cpu_moe_host_aos_execute_batch run it and execute on them.
 static bool cpu_moe_host_aos_check_into(const cpu_moe_host_aos_task &        task,
                                         ggml_sycl::moe_batch_reject_reason * reject,
                                         cpu_moe_host_aos_checked *           out) {
     using namespace ggml_sycl;
+    // Each refusal names its reason, which the batch executor reports for the first task it refuses (llama.cpp-lj12).
+    auto refuse = [&](moe_batch_reject_reason why) {
+        if (reject) {
+            *reject = why;
+        }
+        return false;
+    };
+    if (!task.activations || !task.output || !task.workspace) {
+        return refuse(moe_batch_reject_reason::INVALID_REQUEST);
+    }
     const resolved_ptr workspace_resolved = task.workspace_lease.resolve(mem_handle::HOST_DEVICE);
-    if (!task.activations || !task.output || !task.workspace || !workspace_resolved.ptr ||
-        workspace_resolved.on_device || workspace_resolved.ptr != task.workspace || task.recipe.request.K > INT_MAX ||
-        task.recipe.request.N > INT_MAX || task.recipe.request.K <= 0 || task.recipe.request.N <= 0 ||
-        task.recipe.workspace.alignment == 0 ||
-        (reinterpret_cast<uintptr_t>(task.workspace) & (task.recipe.workspace.alignment - 1)) != 0 ||
-        !validate_moe_execution_recipe(task.recipe, task.admitted_recipe_signature, task.weight_lease,
+    if (!workspace_resolved.ptr) {
+        return refuse(moe_batch_reject_reason::WORKSPACE_LEASE_MISSING);
+    }
+    if (workspace_resolved.on_device) {
+        return refuse(moe_batch_reject_reason::WRONG_DEVICE);
+    }
+    if (workspace_resolved.ptr != task.workspace) {
+        return refuse(moe_batch_reject_reason::POINTER_MISMATCH);
+    }
+    if (task.recipe.request.K > INT_MAX || task.recipe.request.N > INT_MAX || task.recipe.request.K <= 0 ||
+        task.recipe.request.N <= 0 || task.recipe.workspace.alignment == 0 ||
+        (reinterpret_cast<uintptr_t>(task.workspace) & (task.recipe.workspace.alignment - 1)) != 0) {
+        return refuse(moe_batch_reject_reason::INVALID_REQUEST);
+    }
+    // The validator names its own reason on every refusal.
+    if (!validate_moe_execution_recipe(task.recipe, task.admitted_recipe_signature, task.weight_lease,
                                        moe_batch_residency::HOST, /*has_ready_event=*/false, task.recipe.request.submit,
                                        true, task.workspace_bytes, reject)) {
         return false;
@@ -972,11 +995,171 @@ bool ggml_sycl_cpu_moe_host_aos_execute(const cpu_moe_host_aos_task &        tas
         }
     }
     std::memcpy(task.output, output, rows * static_cast<size_t>(N) * sizeof(float));
-    // The task's rows are written: host progress for the [SYCL-WATCHDOG] (llama.cpp-ff00). Q1_0/NVFP4 experts never
-    // reach cpu_expert_mul_mat_batched_run, and their producer runs this one task at a time on one thread, so it is
-    // the slowest CPU expert producer. Once per task, never per row.
+    // The task's rows are written: host progress for the [SYCL-WATCHDOG] (llama.cpp-ff00). Once per task, never per
+    // row. No production code runs this executor since llama.cpp-o1hw: both Q1_0/NVFP4 host producers, the direct
+    // route's host leg and the CPU dispatch path's recipe job, run ggml_sycl_cpu_moe_host_aos_execute_batch. It is the
+    // reference the batch's bit-exactness tests compare against.
     ggml_sycl_watchdog_heartbeat();
     if (reject) *reject = moe_batch_reject_reason::NONE;
+    return true;
+}
+
+bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *        tasks,
+                                              size_t                               n_tasks,
+                                              void *                               q8,
+                                              size_t                               q8_bytes,
+                                              ggml_sycl::moe_batch_reject_reason * reject,
+                                              size_t *                             failed_task,
+                                              const std::atomic<bool> *            let_go) {
+    using namespace ggml_sycl;
+    auto let_go_set = [let_go]() {
+        return let_go != nullptr && let_go->load(std::memory_order_acquire);
+    };
+    auto refuse = [&](size_t t, moe_batch_reject_reason why) {
+        if (reject) {
+            *reject = why;
+        }
+        if (failed_task) {
+            *failed_task = t;
+        }
+        return false;
+    };
+    if (reject) {
+        *reject = moe_batch_reject_reason::NONE;
+    }
+    if (n_tasks == 0) {
+        return true;
+    }
+    if (tasks == nullptr || n_tasks > UINT32_MAX) {
+        return refuse(0, moe_batch_reject_reason::INVALID_REQUEST);
+    }
+    // Every task passes the host recipe's check, as one row of task 0's type and shape, before anything is written.
+    std::vector<cpu_moe_host_aos_checked> checked(n_tasks);
+    const auto &                          first = tasks[0].recipe.request;
+    for (size_t t = 0; t < n_tasks; ++t) {
+        moe_batch_reject_reason why = moe_batch_reject_reason::NONE;
+        if (!cpu_moe_host_aos_check_into(tasks[t], &why, &checked[t])) {
+            return refuse(t, why);
+        }
+        const auto & request = tasks[t].recipe.request;
+        if (checked[t].rows != 1 || request.type != first.type || request.K != first.K || request.N != first.N) {
+            return refuse(t, moe_batch_reject_reason::RECIPE_MISMATCH);
+        }
+    }
+    const auto * traits = checked[0].traits;
+    const int    K      = static_cast<int>(first.K);
+    const int    N      = static_cast<int>(first.N);
+    const size_t qrow   = ggml_row_size(traits->vec_dot_type, K);
+    const size_t wrow   = ggml_row_size(first.type, K);
+    // qrow == 0 guards the division of the overflow-safe size check; Q1_0's and NVFP4's vec-dot rows are never empty.
+    if (q8 == nullptr || qrow == 0 || n_tasks > q8_bytes / qrow) {
+        return refuse(0, moe_batch_reject_reason::WORKSPACE_UNDERSIZED);
+    }
+    // A let-go batch refuses no task: it returns false with *reject == NONE and names no task.
+    auto stopped = [&]() {
+        if (failed_task) {
+            *failed_task = n_tasks;
+        }
+        return false;
+    };
+    if (let_go_set()) {
+        return stopped();
+    }
+    uint8_t * const q8b = static_cast<uint8_t *>(q8);
+
+    // Each task's activation row is quantized once, as the single-task executor quantizes it. The arena is entered
+    // only for more than one grain of 8 tasks; a decode leg's 2-3 tasks quantize on the job's thread.
+    constexpr size_t quantize_grain = 8;
+    auto             quantize       = [&](size_t t) {
+        checked[t].vdt->from_float(tasks[t].activations, q8b + t * qrow, K);
+    };
+    bool quantized = false;
+#if GGML_SYCL_HAS_TBB
+    if (n_tasks > quantize_grain) {
+        ggml_sycl_cpu_arena().execute([&] {
+            ggml_sycl_tbb::parallel_for(ggml_sycl_tbb::blocked_range<size_t>(0, n_tasks, quantize_grain),
+                                        [&](const ggml_sycl_tbb::blocked_range<size_t> & r) {
+                                            for (size_t t = r.begin(); t < r.end(); ++t) {
+                                                quantize(t);
+                                            }
+                                        });
+        });
+        quantized = true;
+    }
+#endif
+    if (!quantized) {
+        for (size_t t = 0; t < n_tasks; ++t) {
+            quantize(t);
+        }
+    }
+
+    // The tasks of one weight form a group, in task order within it. Built before the parallel region: an item
+    // allocates nothing and cannot throw.
+    std::vector<uint32_t> order(n_tasks);
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return std::less<const void *>()(checked[a].weight.ptr, checked[b].weight.ptr);
+    });
+    std::vector<std::pair<uint32_t, uint32_t>> groups;  // [begin, end) runs of `order` that share a weight
+    for (uint32_t begin = 0; begin < n_tasks;) {
+        uint32_t end = begin + 1;
+        while (end < n_tasks && checked[order[end]].weight.ptr == checked[order[begin]].weight.ptr) {
+            ++end;
+        }
+        groups.emplace_back(begin, end);
+        begin = end;
+    }
+
+    // An item is a (group, block of rows) pair. Its rows are the outer loop and its group's tasks the inner one, so a
+    // weight row is read from memory once for all of that expert's tokens. Each element is the single-task
+    // executor's vec_dot call, on the same weight row and the same Q8 row, so the batch is bit-identical to it.
+    constexpr int rows_per_item = 64;
+    const size_t  blocks        = (static_cast<size_t>(N) + rows_per_item - 1) / rows_per_item;
+    const size_t  n_items       = groups.size() * blocks;
+    auto          run_item      = [&](size_t i) {
+        if (let_go_set()) {
+            return;  // let go: no further item starts
+        }
+        const auto &    g      = groups[i / blocks];
+        const int       n0     = static_cast<int>((i % blocks) * rows_per_item);
+        const int       n1     = static_cast<int>(std::min<int64_t>(N, int64_t(n0) + rows_per_item));
+        const uint8_t * weight = static_cast<const uint8_t *>(checked[order[g.first]].weight.ptr);
+        for (int n = n0; n < n1; ++n) {
+            const uint8_t * row = weight + static_cast<size_t>(n) * wrow;
+            for (uint32_t j = g.first; j < g.second; ++j) {
+                const uint32_t t   = order[j];
+                float          dot = 0.0f;
+                traits->vec_dot(K, &dot, sizeof(float), row, 0, q8b + static_cast<size_t>(t) * qrow, 0, 1);
+                tasks[t].output[n] = dot;
+            }
+        }
+    };
+    bool ran = false;
+#if GGML_SYCL_HAS_TBB
+    // The leg's job thread becomes the arena's master, as cpu_expert_mul_mat_batched_run's non-pool callers do.
+    if (n_items > 1) {
+        ggml_sycl_cpu_arena().execute([&] {
+            ggml_sycl_tbb::parallel_for(ggml_sycl_tbb::blocked_range<size_t>(0, n_items, 1),
+                                        [&](const ggml_sycl_tbb::blocked_range<size_t> & r) {
+                                            for (size_t i = r.begin(); i < r.end(); ++i) {
+                                                run_item(i);
+                                            }
+                                        });
+        });
+        ran = true;
+    }
+#endif
+    if (!ran) {
+        for (size_t i = 0; i < n_items; ++i) {
+            run_item(i);
+        }
+    }
+    if (let_go_set()) {
+        return stopped();  // some items may not have run, so some rows are unwritten
+    }
+    // Every task's row is written: host progress for the [SYCL-WATCHDOG] (llama.cpp-ff00), once per batch, after
+    // its items and never inside them, as the single-task reference executor ticks once per task.
+    ggml_sycl_watchdog_heartbeat();
     return true;
 }
 
@@ -1615,9 +1798,10 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
                     total_rows, (int) act_q_map.size());
     // The rows are written: host progress for the [SYCL-WATCHDOG], which a prompt graph's host-tiered experts
     // otherwise show only when the graph ends (llama.cpp-ff00). The pool, the plain std::async producer and the inline
-    // sites run this function; Q1_0/NVFP4 experts run ggml_sycl_cpu_moe_host_aos_execute instead, which ticks per
-    // task. It ticks once per batch, never per row: rows_body is the hot loop. A batch runs only on inputs the device
-    // already produced, so a stalled device stops these ticks within one batch.
+    // sites run this function; Q1_0/NVFP4 experts run ggml_sycl_cpu_moe_host_aos_execute_batch instead (llama.cpp-lj12,
+    // llama.cpp-o1hw), which ticks the same way. This function ticks once per batch, never per row:
+    // rows_body is the hot loop. A batch runs only on inputs the device already produced, so a stalled device stops
+    // these ticks within one batch.
     ggml_sycl_watchdog_heartbeat();
 }
 

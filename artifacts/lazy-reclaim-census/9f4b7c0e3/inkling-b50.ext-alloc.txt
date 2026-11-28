@@ -1,0 +1,6 @@
+[EXT-ALLOC] dev=0 arena=1 bytes=1028870272 tag=unified_alloc:device cohort=backend-buffer-runtime-zone site=ggml-sycl.cpp:52969 role=1 category=1 prefer_vram_zone=3 total_external=1028870272
+[EXT-ALLOC] dev=0 arena=1 bytes=83968 tag=unified_alloc:device cohort=moe_expert_ptr_tables site=unified-cache.cpp:30209 role=7 category=6 prefer_vram_zone=5 total_external=1028954240
+[EXT-ALLOC] dev=0 arena=1 bytes=16384 tag=unified_alloc:device cohort=moe_ids_staging site=unified-cache.cpp:30209 role=7 category=6 prefer_vram_zone=5 total_external=1028970624
+[EXT-ALLOC] dev=0 arena=1 bytes=32768 tag=unified_alloc:device cohort=moe_compact_ptrs site=unified-cache.cpp:30209 role=7 category=6 prefer_vram_zone=5 total_external=1029003392
+[EXT-ALLOC] dev=0 arena=1 bytes=4 tag=unified_alloc:device cohort=moe_compact_missing site=unified-cache.cpp:30209 role=7 category=6 prefer_vram_zone=5 total_external=1029003396
+[EXT-ALLOC] dev=0 arena=1 bytes=512 tag=unified_alloc:device cohort=expert-prefetch.cpp:931 site=expert-prefetch.cpp:931 role=1 category=1 prefer_vram_zone=5 total_external=1029003908

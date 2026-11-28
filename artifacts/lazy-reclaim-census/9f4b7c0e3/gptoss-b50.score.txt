@@ -1,0 +1,24 @@
+VALID=1
+rc=0 end=1 kernel_gpu_lines=0 guard=0 bad=0 ext_alloc_lines=76 ext_alloc_count=76 ext_alloc_match=1
+counter ext_alloc_count=76
+counter ext_alloc_arena=76
+counter zone_plan_refusal=0
+counter zone_cascade_miss=0
+counter zone_unconverted_miss=0
+counter refusal_unattributed=0
+-- ext-alloc groups (arena tag cohort site role category zone : count bytes)
+1 unified_alloc:device ggml-sycl.cpp:74653 ggml-sycl.cpp:74653 3 2 5 : 69 17664
+1 unified_alloc:device mmvq.cpp:2024 mmvq.cpp:2024 6 2 5 : 1 12960
+1 unified_alloc:device mmvq.cpp:2067 mmvq.cpp:2067 6 2 5 : 2 207360
+1 unified_alloc:device moe_compact_missing unified-cache.cpp:30209 7 6 5 : 1 4
+1 unified_alloc:device moe_compact_ptrs unified-cache.cpp:30209 7 6 5 : 1 16384
+1 unified_alloc:device moe_expert_ptr_tables unified-cache.cpp:30209 7 6 5 : 1 768
+1 unified_alloc:device moe_ids_staging unified-cache.cpp:30209 7 6 5 : 1 8192
+-- zone refusal lines
+-- raw gate lines
+-- host fallbacks
+-- graph-time host fallbacks (OFFLOAD_STATS, per graph)
+-- hold spills
+hold_spill_raw_warn_lines=0
+unified_alloc_failed_lines=0
+KERNEL_RESET_LINES=0
