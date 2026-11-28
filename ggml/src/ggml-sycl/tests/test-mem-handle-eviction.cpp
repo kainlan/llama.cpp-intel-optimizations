@@ -1321,40 +1321,66 @@ static void require_fully_drained_or_abort(const char * case_name, bool already_
     }
 }
 
-// Both in-flight-kernel cases below mint a device-side sycl::atomic_ref over
-// memory_scope::system so a GPU kernel can observe a host-USM store without a
-// queue round-trip.  This file is the ONLY place in the SYCL backend that
-// does so (verified: `grep -rn 'memory_scope::system' ggml/src/ggml-sycl/`
-// matches only the two cases below).  Not every device/backend combination is
-// guaranteed to support a GPU-side atomic observing a host-USM write -- query
-// before relying on it instead of assuming.
-static bool device_supports_system_scope_atomics(const sycl::device & dev) {
-    if (!dev.has(sycl::aspect::usm_atomic_host_allocations)) {
-        return false;
-    }
+// Both in-flight-kernel cases below keep a kernel resident on the card with a gate it polls. The gate is an int in
+// device USM that the kernel reads with a device-scope atomic load. A memset submitted on a second queue opens it. That
+// queue is its own sycl::queue on the kernel queue's context and device, so the memset is not ordered behind the
+// spinning kernel on the in-order kernel queue. A host-USM gate read at system scope cannot run on the Battlemage cards
+// this binary is registered on: they advertise neither the host-USM atomics aspect nor system-scope atomics.
+// Device scope over device USM needs only memory_scope::device. That is checked as a failure, never a skip. A skipped
+// case proves nothing, and these two once passed as green while skipping on every run.
+static bool device_supports_device_scope_atomics(const sycl::device & dev) {
     const auto caps = dev.get_info<sycl::info::device::atomic_memory_scope_capabilities>();
-    return std::find(caps.begin(), caps.end(), sycl::memory_scope::system) != caps.end();
+    return std::find(caps.begin(), caps.end(), sycl::memory_scope::device) != caps.end();
 }
 
-// Iteration bound for the device-side gate spin in both cases below.
-//
-// The ORIGINAL bound here was 400,000,000 -- an ITERATION count, not a time
-// bound.  A system-scope atomic load against host USM is not a cheap
-// device-local load; a stuck gate could cost up to ~1 microsecond per
-// iteration on comparable hardware.  At that per-iteration cost 400,000,000
-// iterations is up to ~400 SECONDS worst case -- minutes, not the "ends
-// quickly" the old comment implied -- against a ctest TIMEOUT of 120s for
-// this whole binary (CMakeLists.txt, the `add_test(NAME mem-handle-eviction
-// ...)` / `set_tests_properties(... TIMEOUT 120 ...)` pair).  A run that hit
-// that worst case would be SIGTERMed by ctest with a kernel still resident on
-// the card: the documented reboot-only wedge, not a clean failure.
-//
-// 2,000,000 iterations bounds the same worst case at ~2 seconds
-// (2,000,000 x 1us), comfortably under both a 10s per-case design target and
-// the 120s binary-wide TIMEOUT, while still large enough that a healthy run
-// (host opens the gate within milliseconds -- see the wall-clock check in
-// each case below) never gets close to it.
-static constexpr uint32_t kInFlightKernelSpinBound = 2000000u;
+// The constructor zeroes the flag on the open queue itself. That both initialises the flag and warms the queue's command
+// list, so the later open is not that queue's first submission. The destructor opens the gate if nothing did and waits
+// for the memset, then frees the flag. Both cases wait for the kernel's event before any return, so no kernel still
+// reads the flag here.
+struct device_usm_gate {
+    sycl::queue & kernel_q;
+    sycl::queue   open_q;
+    int *         flag = nullptr;
+    sycl::event   opened;
+    bool          open_submitted = false;
+
+    explicit device_usm_gate(sycl::queue & q) :
+        kernel_q(q),
+        open_q(q.get_context(), q.get_device(), sycl::property::queue::in_order{}) {
+        flag = sycl::malloc_device<int>(1, kernel_q);
+        if (flag) {
+            open_q.memset(flag, 0, sizeof(int)).wait_and_throw();
+        }
+    }
+
+    device_usm_gate(const device_usm_gate &)             = delete;
+    device_usm_gate & operator=(const device_usm_gate &) = delete;
+
+    void open() {
+        if (flag && !open_submitted) {
+            opened         = open_q.memset(flag, 1, sizeof(int));
+            open_submitted = true;
+        }
+    }
+
+    ~device_usm_gate() {
+        open();
+        if (open_submitted) {
+            opened.wait();
+        }
+        if (flag) {
+            sycl::free(flag, kernel_q);
+        }
+    }
+};
+
+// Iteration bound for the device-side gate spin in both cases below. The old bound (2,000,000) was sized for a
+// system-scope load over host USM at ~1 us per iteration. A device-scope load over device USM is an L3 round trip, an
+// order of magnitude cheaper, so at the old bound a healthy kernel could run out its spins before the second queue's
+// memset landed. 16,000,000 at an assumed 50-125 ns per iteration bounds a stuck gate at ~0.8-2 s. That stays under the
+// 10 s per-case target and the 120 s binary TIMEOUT, and it keeps the kernel well short of a job-timeout GT reset. The
+// assumption is measured, not trusted: each case prints the spins it used and the kernel's wall time ("[GATE]").
+static constexpr uint32_t kInFlightKernelSpinBound = 16000000u;
 
 // =============================================================================
 // Test: in-flight kernel + event-bound lease blocks eviction (llama.cpp-goegc.1,
@@ -1370,7 +1396,7 @@ static constexpr uint32_t kInFlightKernelSpinBound = 2000000u;
 // Shape:
 //   1. ensure_cached(A) -> READY; acquire_weight_lease(A) and package it into a
 //      WEIGHT-kind mem_handle (from_weight_lease_locked transfers the bump).
-//   2. Submit a kernel that spins on a host-USM gate, then sums A's bytes into
+//   2. Submit a kernel that spins on a device-USM gate, then sums A's bytes into
 //      an output buffer.
 //   3. retain_handles_until_event({copy of handle}, event); drop the local
 //      handle.  The retained copy is now the ONLY lease.
@@ -1428,11 +1454,8 @@ static constexpr uint32_t kInFlightKernelSpinBound = 2000000u;
 // =============================================================================
 static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
     TEST_BEGIN("in_flight_kernel_lease_blocks_eviction");
-    if (!device_supports_system_scope_atomics(q.get_device())) {
-        TEST_SKIP(
-            "device lacks system-scope USM atomic support (aspect::usm_atomic_host_allocations and/or "
-            "memory_scope::system not in atomic_memory_scope_capabilities)");
-    }
+    TEST_ASSERT(device_supports_device_scope_atomics(q.get_device()),
+                "device lacks memory_scope::device atomics; the gate cannot run (a failure, not a skip)");
 
     constexpr size_t         entry_bytes = 4 * 1024;
     constexpr size_t         budget      = 16 * 1024 * 1024;
@@ -1461,26 +1484,25 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
     TEST_ASSERT(handle.valid(), "lease-backed handle must be valid");
     TEST_ASSERT(lease.entry->in_use_count.load() == 1, "exactly one lease outstanding after packaging");
 
-    // Gate in host USM so the host can open it while the kernel is resident.
-    int *      gate = sycl::malloc_host<int>(1, q);
-    uint32_t * out  = sycl::malloc_device<uint32_t>(2, q);
-    TEST_ASSERT(gate != nullptr && out != nullptr, "gate/out allocation should succeed");
-    sycl_free_guard gate_guard(q, gate);
+    // Gate in device USM, opened from a second queue while the kernel is resident.
+    device_usm_gate gate(q);
+    uint32_t *      out = sycl::malloc_device<uint32_t>(2, q);
+    TEST_ASSERT(gate.flag != nullptr && out != nullptr, "gate/out allocation should succeed");
     sycl_free_guard out_guard(q, out);
-    *gate = 0;
     q.memset(out, 0, 2 * sizeof(uint32_t)).wait();
+    int * const flag = gate.flag;
 
     const unsigned char * data        = static_cast<const unsigned char *>(ptr);
     const auto            submit_time = std::chrono::steady_clock::now();
     sycl::event           ev          = q.submit([&](sycl::handler & h) {
         h.single_task([=]() {
-            sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+            sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::device,
                                                 sycl::access::address_space::global_space>
-                     g(*gate);
+                     g(*flag);
             // Bounded spin: a stuck gate ends the kernel instead of wedging the
             // card (GT reset cascade); the host-side assertion then fails loudly.
             uint32_t spins = 0;
-            while (g.load() == 0 && spins < spin_bound) {
+            while (g.load(sycl::memory_order::acquire) == 0 && spins < spin_bound) {
                 ++spins;
             }
             uint32_t sum = 0;
@@ -1524,11 +1546,9 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
     // here is synchronous, cheap, host-only bookkeeping (no waits, no
     // sleeps), so this happens within milliseconds on every path through this
     // function -- the wall-clock check below turns that guarantee into an
-    // assertion instead of leaving it implicit.
-    sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                     sycl::access::address_space::global_space>
-        host_gate(*gate);
-    host_gate.store(1);
+    // assertion instead of leaving it implicit.  The open is the second
+    // queue's memset (device_usm_gate::open()).
+    gate.open();
     const auto gate_open_time    = std::chrono::steady_clock::now();
     const auto host_side_latency = std::chrono::duration_cast<std::chrono::milliseconds>(gate_open_time - submit_time);
 
@@ -1548,10 +1568,16 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
     // rather than returns.
     const bool drained_first_attempt = ggml_sycl::drain_retained_handles(true, 10000);
     ev.wait_and_throw();
+    gate.opened.wait_and_throw();
+    const auto kernel_done_time = std::chrono::steady_clock::now();
     require_fully_drained_or_abort("in_flight_kernel_lease_blocks_eviction", drained_first_attempt);
 
     uint32_t out_host[2] = { 0, 0 };
     q.memcpy(out_host, out, sizeof(out_host)).wait();
+    fprintf(stderr,
+            "  [GATE] in_flight_kernel_lease_blocks_eviction: spins=%u of bound %u, submit->kernel-done %lld ms\n",
+            out_host[1], spin_bound,
+            (long long) std::chrono::duration_cast<std::chrono::milliseconds>(kernel_done_time - submit_time).count());
     const uint32_t leases_after_drain = lease.entry->in_use_count.load();
 
     // From here on it is safe to assert and return early: no retained handle
@@ -1564,7 +1590,9 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
     TEST_ASSERT(freed_live == 0, "evict() must free nothing while the entry is leased by in-flight work");
     TEST_ASSERT(still_there && ptr_live == ptr, "A must still resolve to the same pointer during in-flight work");
     TEST_ASSERT(gen_live == gen_before, "cache_generation must not bump while eviction is deferred");
-    TEST_ASSERT(out_host[1] < spin_bound, "kernel must have observed the gate open (not the spin bound)");
+    TEST_ASSERT(out_host[1] < spin_bound,
+                "kernel must have observed the gate open (not the spin bound): the second queue's memset of the "
+                "device-USM gate did not reach the running kernel");
     TEST_ASSERT(out_host[0] == 0x5Au * entry_bytes, "kernel must have read A's original bytes, not freed memory");
     TEST_ASSERT(leases_after_drain == 0, "drain must have released the retained lease");
     if (!kernel_apparently_still_running) {
@@ -1643,7 +1671,7 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
 //      message for the environment conditions (not just a test bug) that
 //      can legitimately make it false.
 //   2. arena_acquire_chunk_lease(base) leases that chunk; submit a kernel
-//      that spins on a host-USM gate, then reads a few bytes at the base
+//      that spins on a device-USM gate, then reads a few bytes at the base
 //      pointer into an output buffer -- proof the chunk is in use by
 //      in-flight device work, mirroring the WEIGHT-lease kernel.
 //   3. Re-pin GGML_SYCL_COMPUTE_ARENA_MB=1 (restored to its external value
@@ -1666,11 +1694,8 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
 // =============================================================================
 static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl::queue & q) {
     TEST_BEGIN("in_flight_kernel_arena_chunk_lease_blocks_replan");
-    if (!device_supports_system_scope_atomics(q.get_device())) {
-        TEST_SKIP(
-            "device lacks system-scope USM atomic support (aspect::usm_atomic_host_allocations and/or "
-            "memory_scope::system not in atomic_memory_scope_capabilities)");
-    }
+    TEST_ASSERT(device_supports_device_scope_atomics(q.get_device()),
+                "device lacks memory_scope::device atomics; the gate cannot run (a failure, not a skip)");
 
     // Pin the SAME small-zone geometry test_device_publication_fault_phases
     // uses (:653-682); see the block comment above for the admission
@@ -1721,24 +1746,23 @@ static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl::queue & 
     arena_chunk_lease_guard chunk_lease_guard(cache, chunk_idx);
     TEST_ASSERT(cache.arena_chunk_has_leases(chunk_idx), "chunk lease must be visible immediately after acquire");
 
-    int *      gate = sycl::malloc_host<int>(1, q);
-    uint32_t * out  = sycl::malloc_device<uint32_t>(2, q);
-    TEST_ASSERT(gate != nullptr && out != nullptr, "gate/out allocation should succeed");
-    sycl_free_guard gate_guard(q, gate);
+    device_usm_gate gate(q);
+    uint32_t *      out = sycl::malloc_device<uint32_t>(2, q);
+    TEST_ASSERT(gate.flag != nullptr && out != nullptr, "gate/out allocation should succeed");
     sycl_free_guard out_guard(q, out);
-    *gate = 0;
     q.memset(out, 0, 2 * sizeof(uint32_t)).wait();
+    int * const flag = gate.flag;
 
     constexpr size_t      read_bytes  = 4096;  // arbitrary "in use" touch, well inside the reserved arena
     const unsigned char * data        = static_cast<const unsigned char *>(arena_ptr);
     const auto            submit_time = std::chrono::steady_clock::now();
     sycl::event           ev          = q.submit([&](sycl::handler & h) {
         h.single_task([=]() {
-            sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+            sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::device,
                                                 sycl::access::address_space::global_space>
-                     g(*gate);
+                     g(*flag);
             uint32_t spins = 0;
-            while (g.load() == 0 && spins < spin_bound) {
+            while (g.load(sycl::memory_order::acquire) == 0 && spins < spin_bound) {
                 ++spins;
             }
             uint32_t sum = 0;
@@ -1793,11 +1817,9 @@ static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl::queue & 
     // WEIGHT-lease case above: a stuck kernel here would hold arena chunk 0's
     // pointer live, and this cache's destructor (shutdown_resources())
     // GGML_ABORTs the whole process if it cannot drain live allocator owners
-    // at teardown.
-    sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                     sycl::access::address_space::global_space>
-        host_gate(*gate);
-    host_gate.store(1);
+    // at teardown.  The open is the second queue's memset
+    // (device_usm_gate::open()).
+    gate.open();
     const auto gate_open_time    = std::chrono::steady_clock::now();
     const auto host_side_latency = std::chrono::duration_cast<std::chrono::milliseconds>(gate_open_time - submit_time);
 
@@ -1817,11 +1839,18 @@ static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl::queue & 
     // this path does not go through), so this case has no equivalent window
     // to guard beyond the RAII guard already in place above.
     ev.wait_and_throw();
+    gate.opened.wait_and_throw();
+    const auto kernel_done_time = std::chrono::steady_clock::now();
     chunk_lease_guard.release_now();
     const bool chunk_lease_cleared = !cache.arena_chunk_has_leases(chunk_idx);
 
     uint32_t out_host[2] = { 0, 0 };
     q.memcpy(out_host, out, sizeof(out_host)).wait();
+    fprintf(stderr,
+            "  [GATE] in_flight_kernel_arena_chunk_lease_blocks_replan: spins=%u of bound %u, "
+            "submit->kernel-done %lld ms\n",
+            out_host[1], spin_bound,
+            (long long) std::chrono::duration_cast<std::chrono::milliseconds>(kernel_done_time - submit_time).count());
 
     const bool replanned_after_release = cache.ensure_planned_arena_zones();
 
@@ -1840,7 +1869,9 @@ static bool test_in_flight_kernel_arena_chunk_lease_blocks_replan(sycl::queue & 
 
     TEST_ASSERT(host_side_latency < std::chrono::seconds(5),
                 "host must open the gate within a few seconds of kernel submission on every path");
-    TEST_ASSERT(out_host[1] < spin_bound, "kernel must have observed the gate open (not the spin bound)");
+    TEST_ASSERT(out_host[1] < spin_bound,
+                "kernel must have observed the gate open (not the spin bound): the second queue's memset of the "
+                "device-USM gate did not reach the running kernel");
     TEST_ASSERT(!replanned_while_leased,
                 "ensure_planned_arena_zones() must refuse an in-place rebuild while the chunk is leased by "
                 "in-flight work");
@@ -1928,11 +1959,13 @@ int main(int argc, char ** argv) {
         return 1;
     }
     if (g_tests_skipped > 0) {
-        // A skip means an environment condition (e.g. no system-scope USM
-        // atomic support) kept a case from running its logic at all -- that
+        // A skip means an environment condition (a capability the device
+        // lacks) kept a case from running its logic at all -- that
         // case proved nothing, in either direction.  Reporting this as
         // "ALL TESTS PASSED" would read as an unqualified green when some
-        // fraction of the suite is actually unverified this run.
+        // fraction of the suite is actually unverified this run.  The ctest
+        // registration fails a run that prints this line
+        // (FAIL_REGULAR_EXPRESSION), so a skipped case is never green there.
         fprintf(stderr, "PASSED WITH SKIPS\n");
         return 0;
     }

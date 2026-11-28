@@ -3593,6 +3593,10 @@ set_tests_properties(mem-handle-eviction PROPERTIES
     # Exits 77 when no SYCL device is available; without SKIP_RETURN_CODE
     # ctest renders that as FAILED rather than Skipped (llama.cpp-ivin).
     SKIP_RETURN_CODE 77
+    # A run in which any case skipped proves nothing about that case, so it
+    # fails rather than reading green. A whole-binary skip prints other text
+    # and still reports as Skipped through SKIP_RETURN_CODE.
+    FAIL_REGULAR_EXPRESSION "PASSED WITH SKIPS"
 )
 if (Python3_Interpreter_FOUND)
     add_test(NAME mem-handle-eviction-b70-repeat-clean-exit
