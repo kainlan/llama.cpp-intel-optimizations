@@ -21,8 +21,10 @@ not tests/, which is test code, and not docs/, which is markdown):
     forwarding wrappers have their own rows. An unlisted mention, or a listed one that
     is gone, fails, so a new caller has to be classified here on purpose.
   * Each listed call passes the source expression its row names.
-  * Each of the three calls whose source is a cache entry is pinned as one block, from
-    the assignments that bind the names it uses through the retain: the handoff built
+  * Each call whose source is a cache entry is pinned as one block (SITES: file, function,
+    constant), and the functions of the cache-entry rows of CALLS are exactly the functions
+    of those blocks, so a new cache-entry caller needs a handoff block and its pin. A block
+    runs from the assignments that bind the names it uses through the retain: the handoff built
     over the handle the kernel reads, the stage call and its out-handle, the destination
     installed on the handoff, and the retain over that very stage result.
   * The handoff struct, the retain helper, get_cached_tensor_ptr,
@@ -65,6 +67,7 @@ GGML_SYCL_DIRECT_STAGE_LEASE_BACKEND_SOURCE names a ggml-sycl.cpp to check inste
 repository's, and GGML_SYCL_DIRECT_STAGE_LEASE_BACKEND_DIR a directory to read the backend
 sources from (a mutated scratch copy). Each is printed whenever it is set.
 """
+import collections
 import functools
 import json
 import os
@@ -88,6 +91,11 @@ UC = "unified-cache.cpp"
 UH = "unified-cache.hpp"
 PF = "expert-prefetch.cpp"
 PH = "expert-prefetch.hpp"
+
+# The six names of the direct-stage API: the member functions and the unified_cache_ free functions.
+API_NAMES = ("direct_stage_weight", "direct_stage_expert", "direct_stage_expert_tensor",
+             "unified_cache_direct_stage_weight", "unified_cache_direct_stage_expert",
+             "unified_cache_direct_stage_expert_tensor")
 
 CACHE = "cache entry, handoff required"
 TEST_BYTES = "test fixture host bytes, no cache source"
@@ -134,9 +142,7 @@ CALLS = {
     (UC, "unified_cache_direct_stage_expert_tensor", 1): (FORWARD, "src"),
 }
 for _file in (UC, UH):
-    for _name in ("direct_stage_weight", "direct_stage_expert", "direct_stage_expert_tensor",
-                  "unified_cache_direct_stage_weight", "unified_cache_direct_stage_expert",
-                  "unified_cache_direct_stage_expert_tensor"):
+    for _name in API_NAMES:
         CALLS[(_file, "definition " + _name, 1)] = (DEFINITION, None)
 
 # A statement that removes from or replaces the prefetcher's inflight_ map.
@@ -145,8 +151,10 @@ RELEASE = (r"(?<!\w)inflight_\s*\.\s*(?:erase|clear|swap|extract|merge)\b|(?<!\w
            r"(?<![\w.])swap\s*\(\s*(?:this\s*->\s*)?inflight_\b|"
            r"(?<![\w.])swap\s*\([^;()]*,\s*(?:this\s*->\s*)?inflight_\b|"
            r"std::(?:move|exchange)\s*\(\s*(?:this\s*->\s*)?inflight_\b")
-IDENT = re.compile(r"(?<![\w])((?:unified_cache_)?direct_stage_(?:expert_tensor|expert|weight))\b")
-HANDOFF_CTOR = r"ggml_sycl_direct_stage_owner_handoff handoff\("
+IDENT = re.compile(r"(?<![\w])(" + "|".join(sorted(API_NAMES, key=len, reverse=True)) + r")\b")
+# A handoff declaration, whatever the variable is called and however the declarations are aligned.
+HANDOFF_CTOR = r"ggml_sycl_direct_stage_owner_handoff\s+\w+\s*\("
+HANDOFF_RE = re.compile(HANDOFF_CTOR)
 # One pass over the code: string and character literals whole, numeric literals whole (so a digit
 # separator is not read as a quote), braces, semicolons, the identifier, and the handoff constructor.
 TOKEN = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|"
@@ -187,9 +195,7 @@ RELEASES = {
     (PF, "ExpertPrefetcher::gc_completed", 1): "erased only once its event is complete",
 }
 # A #define or #undef of one of these would change what the pinned text means.
-PINNED_NAMES = ("direct_stage_weight", "direct_stage_expert", "direct_stage_expert_tensor",
-                "unified_cache_direct_stage_weight", "unified_cache_direct_stage_expert",
-                "unified_cache_direct_stage_expert_tensor", "ggml_sycl_direct_stage_owner_handoff",
+PINNED_NAMES = API_NAMES + ("ggml_sycl_direct_stage_owner_handoff",
                 "ggml_sycl_retain_direct_stage_owners", "retain_handles_until_event_transactional",
                 "get_cached_tensor_ptr", "ggml_sycl_get_cached_tensor_ptr_for", "ggml_sycl_preload_model_weights",
                 "gc_completed", "hint_locked", "cancel_all", "await_owned", "set_destination",
@@ -197,11 +203,13 @@ PINNED_NAMES = ("direct_stage_weight", "direct_stage_expert", "direct_stage_expe
 NAME_RE = re.compile(r"\b(?:" + "|".join(PINNED_NAMES) + r")\b")
 DEFINE_RE = re.compile(r"(?m)^[ \t]*#[ \t]*(?:define|undef)[ \t]+(?:" + "|".join(PINNED_NAMES) + r")\b.*$")
 
-# (function, ordinal of its handoff, start of the block: the assignment that binds the names it uses, pin)
+# (file, function, ordinal of its handoff, start of the block: the assignment that binds the names it uses, pin).
+# Each is a function that holds a cache entry's source lease through a handoff; CALLS rows of class CACHE name
+# the same (file, function) pairs.
 SITES = (
-    (PLANNED, 1, r"sycl::queue\s*\*\s*q\s*=\s*&cache->get_bcs_queue\(\);", "SITE_PLANNED_BLOCK"),
-    (INIT, 1, r"const\s+void\s*\*\s*upload_src\s*=\s*info\.data_ptr;", "SITE_INIT1_BLOCK"),
-    (INIT, 2, r"const\s+void\s*\*\s*upload_src\s*=\s*info\.data_ptr;", "SITE_INIT2_BLOCK"),
+    (GS, PLANNED, 1, r"sycl::queue\s*\*\s*q\s*=\s*&cache->get_bcs_queue\(\);", "SITE_PLANNED_BLOCK"),
+    (GS, INIT, 1, r"const\s+void\s*\*\s*upload_src\s*=\s*info\.data_ptr;", "SITE_INIT1_BLOCK"),
+    (GS, INIT, 2, r"const\s+void\s*\*\s*upload_src\s*=\s*info\.data_ptr;", "SITE_INIT2_BLOCK"),
 )
 
 # Each pinned text is the comment-stripped, whitespace-normalised production code, as --print-pins prints it.
@@ -459,19 +467,32 @@ def enclosing_function(stack: list) -> str:
     return "?"
 
 
-@functools.lru_cache(maxsize=None)
+RELEVANT = {}  # (length, hash) of a file's text -> whether it is relevant; the key keeps no text alive
+
+
 def relevant(raw: str) -> bool:
     """Whether this file's text names anything the contract pins; the rest of the files need no analysis."""
-    spliced = SPLICE.sub("", raw)
-    return bool(IDENT.search(spliced) or NAME_RE.search(spliced) or "inflight_" in spliced)
+    key = (len(raw), hash(raw))
+    if key not in RELEVANT:
+        spliced = SPLICE.sub("", raw)
+        RELEVANT[key] = bool(IDENT.search(spliced) or NAME_RE.search(spliced) or "inflight_" in spliced)
+    return RELEVANT[key]
 
 
-@functools.lru_cache(maxsize=64)
-def analyse(raw: str):
-    """(comment-stripped text, [(offset, enclosing function, ordinal, identifier)], {(function, ordinal): offset of
-    each owner handoff declaration}, the text with string literals emptied, [(offset, enclosing function, ordinal)] of
-    each statement that releases inflight_) of one source file. A line splice is removed first, so an identifier
-    split by one is still seen."""
+Analysis = collections.namedtuple("Analysis", "text found handoffs bare releases memo")
+
+
+# Room for every relevant backend file (16 now) and a few mutated copies, which the least recently used leave first.
+@functools.lru_cache(maxsize=20)
+def analyse(raw: str) -> Analysis:
+    """One source file, with a line splice removed first so an identifier split by one is still seen:
+    text      the comment-stripped text;
+    found     [(offset, enclosing function, ordinal, identifier)] of each direct-stage mention;
+    handoffs  {(function, ordinal): offset} of each owner handoff declaration;
+    bare      the text with string literals emptied;
+    releases  [(offset, enclosing function, ordinal)] of each statement that releases inflight_;
+    memo      what the lookups below have already worked out for this file. It lives and dies with the analysis,
+    so the few analyses the cache holds are all it keeps."""
     text = strip_comments(SPLICE.sub("", raw))
     found, handoffs, releases, stack, seen, last = [], {}, [], [], {}, 0
     for m in TOKEN.finditer(text):
@@ -500,7 +521,7 @@ def analyse(raw: str):
             fn = enclosing_function(stack)
             seen[("release", fn)] = seen.get(("release", fn), 0) + 1
             releases.append((m.start(), fn, seen[("release", fn)]))
-    return text, found, handoffs, empty_strings(text), releases
+    return Analysis(text, found, handoffs, empty_strings(text), releases, {})
 
 
 def empty_strings(text: str) -> str:
@@ -557,11 +578,17 @@ def match_close(text: str, open_at: int) -> int:
     return -1
 
 
-@functools.lru_cache(maxsize=256)
-def definitions(text: str, name: str, kind: str) -> list:
+def definitions(analysis: Analysis, name: str, kind: str) -> list:
     """Offsets of the `{` that opens each definition of `name` (a struct, or a function whose parameter list is
     followed by qualifiers and `{`), however the signature is wrapped. Calls and forward declarations are not
     definitions."""
+    key = ("definitions", name, kind)
+    if key not in analysis.memo:
+        analysis.memo[key] = find_definitions(analysis.text, name, kind)
+    return analysis.memo[key]
+
+
+def find_definitions(text: str, name: str, kind: str) -> list:
     if kind == "struct":
         return [m.end() - 1 for m in re.finditer(r"\bstruct\s+%s\s*\{" % re.escape(name), text)]
     found = []
@@ -574,19 +601,33 @@ def definitions(text: str, name: str, kind: str) -> list:
     return found
 
 
+def analysis_of(files: dict, name: str) -> Analysis:
+    """The analysis of one backend source file, which must be there."""
+    assert name in files, ("%s is missing from the backend sources (a renamed or moved file: update the contract's "
+                           "file names)" % name)
+    return analyse(files[name])
+
+
 def definition(files: dict, where: tuple):
     """(analysis of the file, offset of the `{` of the one definition), after requiring there be exactly one."""
     name, what, kind = where
-    assert name in files, "%s is missing" % name
-    analysis = analyse(files[name])
-    opens = definitions(analysis[0], what, kind)
+    analysis = analysis_of(files, name)
+    opens = definitions(analysis, what, kind)
+    assert opens, ("%s is not defined in %s: it was renamed or its signature changed, so update its D_* entry "
+                   "(and the pins that read it)" % (what, name))
     assert len(opens) == 1, ("%s is defined %d times in %s, not once: a second copy or a split definition hides the "
                              "pinned one" % (what, len(opens), name))
     return analysis, opens[0]
 
 
-@functools.lru_cache(maxsize=256)
-def normalised_span(text: str, open_at: int) -> str:
+def normalised_span(analysis: Analysis, open_at: int) -> str:
+    key = ("span", open_at)
+    if key not in analysis.memo:
+        analysis.memo[key] = span_text(analysis.text, open_at)
+    return analysis.memo[key]
+
+
+def span_text(text: str, open_at: int) -> str:
     close = match_close(text, open_at)
     assert close >= 0, "no closing brace for the definition at offset %d" % open_at
     return norm(text[open_at:close + 1])
@@ -594,19 +635,21 @@ def normalised_span(text: str, open_at: int) -> str:
 
 def whole_body(files: dict, where: tuple) -> str:
     analysis, open_at = definition(files, where)
-    return normalised_span(analysis[0], open_at)
+    return normalised_span(analysis, open_at)
 
 
-def site_block(files: dict, fn: str, ordinal: int, start_re: str) -> str:
-    text, handoffs = analyse(files[GS])[0], analyse(files[GS])[2]
-    assert (fn, ordinal) in handoffs, "no owner handoff in %s #%d" % (fn, ordinal)
+def site_block(files: dict, where: tuple) -> str:
+    name, fn, ordinal, start_re, _ = where
+    analysis = analysis_of(files, name)
+    text, handoffs = analysis.text, analysis.handoffs
+    assert (fn, ordinal) in handoffs, "no owner handoff in %s #%d of %s" % (fn, ordinal, name)
     at = handoffs[(fn, ordinal)]
     starts = [m.start() for m in re.finditer(start_re, text) if m.start() < at]
     assert starts, "the assignment that starts this block (%s) is gone" % start_re
     window = norm(text[starts[-1]:at + 8000])
-    ctor = window.find(norm(HANDOFF_CTOR.replace("\\", "")))
-    cut = window.find(RETAIN_CALL, max(ctor, 0))
-    assert ctor >= 0 and cut >= 0, "no retain follows the handoff"
+    ctor = HANDOFF_RE.search(window)
+    cut = window.find(RETAIN_CALL, ctor.start() if ctor else 0)
+    assert ctor and cut >= 0, "no retain follows the handoff"
     return window[:window.index(";", cut) + 1]
 
 
@@ -625,7 +668,7 @@ def mentions_of(text_files: dict, where: tuple, name: str) -> str:
 
 def request_block(files: dict) -> str:
     analysis, open_at = definition(files, D_HINT)
-    text, found = analysis[0], analysis[1]
+    text, found = analysis.text, analysis.found
     start, end = text.rfind(D_HINT[1].split("::")[1], 0, open_at), match_close(text, open_at) + 1
     mention = [at for at, fn, n, _ in found if (fn, n) == (D_HINT[1], 1)]
     assert mention, "hint_locked no longer has the stage call"
@@ -640,9 +683,7 @@ def assigned(files: dict, where: tuple, variable: str) -> str:
 
 # constant -> how to read the pinned text out of the sources now
 EXTRACTORS = {
-    "SITE_PLANNED_BLOCK": lambda f: site_block(f, *SITES[0][:2], SITES[0][2]),
-    "SITE_INIT1_BLOCK": lambda f: site_block(f, *SITES[1][:2], SITES[1][2]),
-    "SITE_INIT2_BLOCK": lambda f: site_block(f, *SITES[2][:2], SITES[2][2]),
+    **{site[4]: (lambda f, site=site: site_block(f, site)) for site in SITES},
     "HANDOFF_STRUCT_BODY": lambda f: whole_body(f, D_STRUCT),
     "RETAIN_HELPER_BODY": lambda f: whole_body(f, D_HELPER),
     "CACHED_PTR_BODY": lambda f: whole_body(f, D_CACHED),
@@ -685,7 +726,8 @@ def site_check_name(fn: str, ordinal: int) -> str:
 
 TABLE = "every direct-stage mention is in the source-class table"
 SOURCES = "every direct-stage call passes the source expression its row names"
-THREE_SITES = "three direct-stage call sites build a source handoff"
+SITES_CHECK = "the functions that build a source handoff are the ones the SITES table lists"
+CACHE_ROWS = "every cache-entry row of CALLS has a pinned handoff block, and every block has a cache-entry row"
 STRUCT = "the handoff struct is pinned whole"
 HELPER_CHECK = "the retain helper is pinned whole"
 CACHED_CHECK = "get_cached_tensor_ptr and ggml_sycl_get_cached_tensor_ptr_for are pinned whole"
@@ -699,14 +741,18 @@ CANCEL_CHECK = "cancel_all is pinned whole"
 AWAIT_CHECK = "await_owned is pinned whole"
 GC_CHECK = "gc_completed is pinned whole"
 DEFINES = "no #define or #undef names a pinned identifier"
+FIXED_CHECKS = (TABLE, SOURCES, SITES_CHECK, CACHE_ROWS, STRUCT, HELPER_CHECK, CACHED_CHECK, PRELOAD_CHECK,
+                DESCRIPTOR_CHECK, REQUEST, CANCEL_CHECK, AWAIT_CHECK, GC_CHECK, RELEASES_CHECK, DEFINES)
 BLOCK_PLANNED = site_check_name(PLANNED, 1)
 BLOCK_INIT1 = site_check_name(INIT, 1)
 BLOCK_INIT2 = site_check_name(INIT, 2)
-CHECK_COUNT = 17
+CHECK_COUNT = len(FIXED_CHECKS) + len(SITES)
 
 
-def evaluate(files: dict) -> list:
-    """[(check name, failure text or None)] for these raw sources, a {path under the backend directory: text}."""
+def evaluate(files: dict, calls: dict = None) -> list:
+    """[(check name, failure text or None)] for these raw sources, a {path under the backend directory: text},
+    against the CALLS table (or the one given, for a self-test case that edits it)."""
+    calls = CALLS if calls is None else calls
     results = []
 
     def check(name, fn):
@@ -719,17 +765,19 @@ def evaluate(files: dict) -> list:
             results.append((name, "the check could not read the source: %s: %s" % (type(error).__name__, error)))
 
     analysed = {name: analyse(raw) for name, raw in files.items() if relevant(raw)}
-    mentions = {(name, fn, n): (analysis[0], at, ident)
-                for name, analysis in analysed.items() for at, fn, n, ident in analysis[1]}
+    mentions = {(name, fn, n): (analysis.text, at, ident)
+                for name, analysis in analysed.items() for at, fn, n, ident in analysis.found}
 
     def table():
-        extra, gone = sorted(set(mentions) - set(CALLS)), sorted(set(CALLS) - set(mentions))
-        assert not extra and not gone, "unlisted direct-stage mentions %s; listed mentions that are gone %s" % (
-            extra, gone)
+        extra, gone = sorted(set(mentions) - set(calls)), sorted(set(calls) - set(mentions))
+        assert not extra and not gone, (
+            "unlisted direct-stage mentions %s: add a CALLS row for each (its source class and the source "
+            "expression it passes; a cache-entry source also needs a SITES block and its pin); listed mentions "
+            "that are gone %s: delete their rows" % (extra, gone))
 
     def sources():
         wrong = []
-        for key, (cls, expected) in sorted(CALLS.items()):
+        for key, (cls, expected) in sorted(calls.items()):
             if expected is None or key not in mentions:
                 continue
             text, at, ident = mentions[key]
@@ -742,8 +790,19 @@ def evaluate(files: dict) -> list:
         assert not wrong, "; ".join(wrong)
 
     def sites():
-        handoffs = analyse(files.get(GS, ""))[2]
-        assert set(handoffs) == {(fn, n) for fn, n, _, _ in SITES}, "handoff sites %s" % sorted(handoffs)
+        found = {(name, fn, n) for name, analysis in analysed.items() for fn, n in analysis.handoffs}
+        wanted = {(file, fn, n) for file, fn, n, _, _ in SITES}
+        assert found == wanted, (
+            "handoffs are built in %s but SITES lists %s: pin each new block in SITES (its start assignment and a "
+            "constant), or remove the handoff" % (sorted(found), sorted(wanted)))
+
+    def cache_rows():
+        rows = {(file, fn) for (file, fn, _), (cls, _) in calls.items() if cls == CACHE}
+        blocks = {(file, fn) for file, fn, _, _, _ in SITES}
+        assert rows == blocks, (
+            "cache-entry rows without a handoff block in SITES: %s (add the block, or fix the row's class); "
+            "blocks without a cache-entry row in CALLS: %s (add the row)" % (sorted(rows - blocks),
+                                                                          sorted(blocks - rows)))
 
     def preload():
         pinned(files, "PRELOAD_SRC_ASSIGNMENTS", "PRELOAD_CACHED_ASSIGNMENTS")
@@ -751,19 +810,23 @@ def evaluate(files: dict) -> list:
         assert not taken, "the dense preload takes the address of src_ptr or cached (%d times)" % len(taken)
 
     def releases():
-        found = {(name, fn, n) for name, analysis in analysed.items() if name in (PF, PH) for _, fn, n in analysis[4]}
+        found = {(name, fn, n) for name, analysis in analysed.items() if name in (PF, PH)
+                 for _, fn, n in analysis.releases}
         extra, gone = sorted(found - set(RELEASES)), sorted(set(RELEASES) - found)
         assert not extra and not gone, (
-            "unlisted inflight_ releases %s; listed releases that are gone %s" % (extra, gone))
+            "unlisted inflight_ releases %s: add a RELEASES row for each, saying why the release waits for the "
+            "request's event; listed releases that are gone %s: delete their rows" % (extra, gone))
 
     def defines():
-        hits = [(name, line.strip()) for name, analysis in analysed.items() for line in DEFINE_RE.findall(analysis[0])]
+        hits = [(name, line.strip()) for name, analysis in analysed.items()
+                for line in DEFINE_RE.findall(analysis.text)]
         assert not hits, "pinned identifiers are redefined: %s" % hits
 
     check(TABLE, table)
     check(SOURCES, sources)
-    check(THREE_SITES, sites)
-    for (fn, ordinal, _, constant) in SITES:
+    check(SITES_CHECK, sites)
+    check(CACHE_ROWS, cache_rows)
+    for (_, fn, ordinal, _, constant) in SITES:
         check(site_check_name(fn, ordinal), lambda constant=constant: pinned(files, constant))
     check(STRUCT, lambda: pinned(files, "HANDOFF_STRUCT_BODY"))
     check(HELPER_CHECK, lambda: pinned(files, "RETAIN_HELPER_BODY"))
@@ -793,20 +856,25 @@ def print_pins(files: dict) -> None:
     for constant, extract in EXTRACTORS.items():
         try:
             print(literal(constant, extract(files)) + "\n")
-        except AssertionError as error:
+        except (AssertionError, KeyError, ValueError, IndexError, AttributeError) as error:
             print("# %s cannot be read from the sources: %s\n" % (constant, error))
 
 
 def load_backend() -> dict:
     """{path relative to the backend directory: text} of every production source file under it (not tests/, docs/)."""
     directory = Path(os.environ.get(DIR_ENV) or BACKEND_DIR)
+    if not directory.is_dir():
+        sys.exit("%s is not a directory: set %s to a backend source directory, or unset it" % (directory, DIR_ENV))
     files = {}
     for path in sorted(directory.rglob("*")):
         relative = path.relative_to(directory)
         if path.suffix in SUFFIXES and path.is_file() and relative.parts[0] not in UNREAD_DIRS:
             files[relative.as_posix()] = path.read_text(encoding="utf-8", errors="replace")
     if os.environ.get(SOURCE_ENV):
-        files[GS] = Path(os.environ[SOURCE_ENV]).read_text(encoding="utf-8")
+        try:
+            files[GS] = Path(os.environ[SOURCE_ENV]).read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            sys.exit("%s names a file that cannot be read (%s): fix the path or unset it" % (SOURCE_ENV, error))
     return files
 
 
@@ -1066,6 +1134,12 @@ MUTANTS = [
      lambda t: replace_nth(t, HELPER, "static void ggml_sycl_retain_direct_stage_owners(\n"
                            "    ggml_sycl_direct_stage_owner_handoff & handoff, const ggml_sycl::direct_stage_result & "
                            "result,\n    sycl::queue & queue);\n\n" + HELPER), set()),
+    ("a cache-entry row whose function builds no handoff", UC, inject("zz_cache_caller", INJECTED_CALL),
+     {CACHE_ROWS}, lambda calls: calls.update({(UC, "zz_cache_caller", 1): (CACHE, "ptr")}) or calls),
+    ("a fourth function builds a handoff", GS,
+     inject("zz_fourth_handoff", "ggml_sycl_direct_stage_owner_handoff zz_handoff(h);"), {SITES_CHECK}),
+    ("benign: a handoff declaration realigned with extra spaces", GS,
+     lambda t: replace_nth(t, INIT_CTOR, "ggml_sycl_direct_stage_owner_handoff     handoff(d2h_staging);"), set()),
 ]
 
 
@@ -1075,15 +1149,17 @@ def self_test(files: dict) -> int:
     base = [name for name, why in evaluate(files) if why]
     print("unmutated sources: %s" % ("PASS" if not base else "FAIL " + "; ".join(base)))
     failed += bool(base)
-    for name, target, edit, expected in MUTANTS:
+    for name, target, edit, expected, *tables in MUTANTS:
         try:
             mutated = dict(files)
             mutated[target] = edit(files.get(target, ""))
+            calls = tables[0](dict(CALLS)) if tables else None
         except (AssertionError, KeyError, ValueError, IndexError) as error:
             print("mutant %-52s STALE: %s" % (name, error))
             stale += 1
             continue
-        broke = {check for check, why in evaluate(mutated) if why}
+        broke = {check for check, why in evaluate(mutated, calls) if why}
+        del mutated
         ok = broke == expected
         failed += not ok
         print("mutant %-52s %s" % (name, ("rejected at %s" % sorted(expected) if expected else "still passes")
