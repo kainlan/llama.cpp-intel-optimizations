@@ -4,9 +4,10 @@
 Placement decides the executor per occurrence (lead ruling 2026-11-22). The direct block in ggml_sycl_mul_mat_id is
 the one place a Q1_0/NVFP4 node runs: it admits a batch whose operands are each PRIMARY on its card or HOST, with at
 least one on the card. Card occurrences run in the admitted device kernel; host occurrences run on the CPU through the
-host recipe (ggml_sycl_cpu_moe_host_aos_execute), and their rows reach dst after the kernel's output copy, on the same
-in-order queue. One terminal covers both legs. These claims are read from the source; the device test
-(test-q1-nvfp4-admitted-device.cpp, mixed_cases) runs the mixes.
+host recipe, all of a node's host occurrences as one batch on the CPU arena (ggml_sycl_cpu_moe_host_aos_execute_batch,
+plan Task 27), and their rows reach dst after the kernel's output copy, on the same in-order queue. One terminal
+covers both legs. These claims are read from the source; the device test (test-q1-nvfp4-admitted-device.cpp,
+mixed_cases) runs the mixes.
 
 The claims, each failure message starting with its name:
 - kernel-*: the kernel computes no occurrence whose expert is not on the card, and reads through no null slot. An id
@@ -23,13 +24,14 @@ The claims, each failure message starting with its name:
 - host-*: the host leg refuses by name before admission (no input marker in play, a task the host recipe would refuse,
   no host workspace), never aborts, and lets a failure in its job reach the graph boundary through the join's host task.
   A workspace refusal prints the plan term only for the recipe workspace, the one buffer that has one, and planned=none
-  for the activation and output buffers (host-workspace).
+  for the activation, output and activation_q8 buffers (host-workspace).
   The host recipe's executor runs on its check's findings. A leg whose catch could not drain the queue joins the
   bundle's quarantine through the terminal, unless the terminal task was submitted, which then owns its release
   (host-quarantine). A leg lets its job go before its future goes and as it is parked, and a job let go stops waiting
-  for its input marker and runs no further task (host-let-go): the registry lets a quarantined slot go at process exit
-  before the cache abandons the marker word, std::async's future waits its job, and a parked leg's marker may never be
-  written.
+  for its input marker and starts no further item of its batch (host-let-go): the registry lets a quarantined slot go
+  at process exit before the cache abandons the marker word, std::async's future waits its job, and a parked leg's
+  marker may never be written. The batch reads let_go after its checks and before it quantizes, as each item starts,
+  and after the items and before the heartbeat (batch-let-go).
 - terminal-*: the node's terminal is armed on the last host row copy, after the device output copy.
 - funnel-order: the per-op funnel flushes a pending CPU scatter on every op's path before MUL_MAT_ID is dispatched,
   which the direct block relies on to read src1 rows a deferred scatter may still owe.
@@ -432,7 +434,7 @@ def direct_violations(src: dict[str, str]) -> list[str]:
     # have none, so their refusal carries none and the decline prints planned=none, never another buffer's budget.
     calls = re.findall(r'refuse_workspace\("(\w+)", \w+, ([^()]*)\)', spaced(prepare))
     terms = {"recipe_workspace": "plan.moe_host_recipe_workspace_bytes", "activation": "std::nullopt",
-             "output": "std::nullopt"}
+             "output": "std::nullopt", "activation_q8": "std::nullopt"}
     prepared = struct_body(code_of(sycl), "moe_direct_host_prepared") or ""
     if {buffer for buffer, _ in calls} != set(terms) or any(term != terms[buffer] for buffer, term in calls) or \
             not re.search(r"\bstd::optional<size_t>\s+planned\s*;", prepared):
@@ -449,8 +451,9 @@ def direct_violations(src: dict[str, str]) -> list[str]:
         if "GGML_ABORT" in code_of(body):
             found.append(f"host-no-abort: {name} aborts")
     launch = helpers.get("ggml_sycl_moe_direct_host_launch", "")
-    if not all(part in launch for part in ("moe_cpu_job_wait_inputs(", "ggml_sycl_cpu_moe_host_aos_execute(", "throw ")):
-        found.append("host-worker: the job does not wait its input marker, run the host recipe and throw on a "
+    if not all(part in launch for part in ("moe_cpu_job_wait_inputs(", "ggml_sycl_cpu_moe_host_aos_execute_batch(",
+                                           "throw ")):
+        found.append("host-worker: the job does not wait its input marker, run the host recipe's batch and throw on a "
                      "refusal")
     join = spaced(helpers.get("ggml_sycl_moe_direct_host_join", ""))
     # The join holds the job's future and nothing else: a functor copy the runtime keeps cannot hold the leg's buffers.
@@ -576,16 +579,30 @@ def let_go_violations(src: dict[str, str]) -> list[str]:
     # The throw comes right after the marker wait: the input wait after it waits the marker again, without let_go.
     stop = re.search(r"\bcpu_job_input_marker_wait\s*\(\s*inputs\s*,\s*&\s*held\s*->\s*let_go\s*\)\s*;\s*" +
                      throw_if_let_go, launch)
-    run = launch.find("ggml_sycl_cpu_moe_host_aos_execute(")
+    run = launch.find("ggml_sycl_cpu_moe_host_aos_execute_batch(")
     if not stop or run < 0 or not stop.end() < run:
         found.append("host-let-go: the job does not wait its marker with the leg's let_go and throw, running nothing, "
                      "once let go")
-    # A job let go while it runs stops at its next task: a dropped leg then waits for at most the task in hand, not for
-    # every task left, under whatever lock or on whatever thread drops it.
-    each = re.search(r"\bfor\s*\(\s*size_t\s+t\s*=\s*0\s*;\s*t\s*<\s*held\s*->\s*tasks\s*\.\s*size\s*\(\s*\)\s*;\s*"
-                     r"\+\+\s*t\s*\)\s*\{\s*" + throw_if_let_go, launch)
-    if not stop or not each or not stop.end() < each.start() or not each.end() < run:
-        found.append("host-let-go: a job let go between its tasks runs the tasks left")
+    # A job let go after its inputs landed does not start its batch: the flag is read once more after the input wait,
+    # right before the batch, so a dropped leg waits for at most the batch in hand, under whatever lock or on whatever
+    # thread drops it.
+    last = re.search(r"\bmoe_cpu_job_wait_inputs\s*\(\s*inputs\s*,\s*nullptr\s*,\s*0\s*\)\s*;\s*" + throw_if_let_go,
+                     launch)
+    if not stop or not last or not stop.end() < last.start() or not last.end() < run:
+        found.append("host-let-go: a job let go after its inputs landed runs its batch")
+    # A job let go while its batch runs stops within one item: the batch reads the leg's let_go at each item, and a
+    # batch that refused nothing but stopped for it throws as a let-go job, not as a refused task.
+    text = host_helpers(src["sycl"]).get("ggml_sycl_moe_direct_host_launch", "")
+    passes = re.search(r"\bggml_sycl_cpu_moe_host_aos_execute_batch\s*\([^;]*,\s*&\s*held\s*->\s*let_go\s*\)\s*;",
+                       launch)
+    stopped = re.search(r"if\s*\(\s*!\s*executed\s*&&\s*reject\s*==\s*ggml_sycl::moe_batch_reject_reason::NONE\s*&&\s*"
+                        r"held\s*->\s*let_go\s*\.\s*load\s*\(\s*std::memory_order_acquire\s*\)\s*\)\s*\{[^{}]*"
+                        r'throw std::runtime_error\("MUL_MAT_ID direct route host job let go '
+                        r'before all its tasks ran"\);',
+                        text)
+    if not passes or not stopped:
+        found.append("host-let-go: a job let go while its batch runs finishes the batch, or reports the stop as a "
+                     "refused task")
     # A parked leg's rows are never read (the graph has failed), and its marker may never be written: its job is let go
     # as it is parked, so it neither spins a core until exit nor runs tasks whose rows nothing reads.
     if not re.search(r"\}\s*else\s+if\s*\(\s*(?:!\s*terminal_submitted\s*&&\s*)?completion\s*->\s*host_leg\s*\)\s*\{"
@@ -605,9 +622,39 @@ def let_go_violations(src: dict[str, str]) -> list[str]:
     return found
 
 
+def batch_let_go_violations(src: dict[str, str]) -> list[str]:
+    # A leg let go while its batch runs waits, under whatever lock drops it, for at most the quantize pass and the items
+    # in hand. That holds only while the batch reads let_go at three points: after the checks and before the quantize
+    # pass, as each item starts, and after the items and before the heartbeat, which must not count a stopped batch as
+    # progress.
+    found: list[str] = []
+    batch = definition(src["cpu"], "bool ggml_sycl_cpu_moe_host_aos_execute_batch(")
+    code = code_of(batch) if batch else ""
+    reads = (r"\bauto\s+let_go_set\s*=\s*\[\s*let_go\s*\]\s*\(\s*\)\s*\{\s*return\s+let_go\s*!=\s*nullptr\s*&&\s*"
+             r"let_go\s*->\s*load\s*\(\s*std::memory_order_acquire\s*\)\s*;\s*\}\s*;")
+    if not re.search(reads, code):
+        found.append("batch-let-go: the batch does not read let_go with acquire, or reads it when it is null")
+    stop = r"\bif\s*\(\s*let_go_set\s*\(\s*\)\s*\)\s*\{\s*return\s+stopped\s*\(\s*\)\s*;\s*\}"
+    stops = [m.span() for m in re.finditer(stop, code)]
+    undersized = code.find("moe_batch_reject_reason::WORKSPACE_UNDERSIZED")
+    quantize = re.search(r"\bauto\s+quantize\s*=", code)
+    if undersized < 0 or not quantize or not any(undersized < a and b < quantize.start() for a, b in stops):
+        found.append("batch-let-go: the batch quantizes every task's activation row after it was let go")
+    item = (r"\bauto\s+run_item\s*=\s*\[\s*&\s*\]\s*\(\s*size_t\s+i\s*\)\s*\{\s*"
+            r"if\s*\(\s*let_go_set\s*\(\s*\)\s*\)\s*\{\s*return\s*;\s*\}")
+    if not re.search(item, code):
+        found.append("batch-let-go: an item starts after the batch was let go")
+    last_item = code.rfind("run_item(i);")
+    heartbeat = code.find("ggml_sycl_watchdog_heartbeat(")
+    if last_item < 0 or heartbeat < 0 or not any(last_item < a and b < heartbeat for a, b in stops):
+        found.append("batch-let-go: a batch stopped by let_go returns true and ticks the watchdog")
+    return found
+
+
 def violations(src: dict[str, str]) -> list[str]:
     return (kernel_violations(src) + table_violations(src) + view_violations(src) + admission_violations(src) +
-            direct_violations(src) + cpu_violations(src) + funnel_violations(src) + let_go_violations(src))
+            direct_violations(src) + cpu_violations(src) + funnel_violations(src) + let_go_violations(src) +
+            batch_let_go_violations(src))
 
 
 def test_anchors_exist() -> None:
@@ -693,8 +740,22 @@ def test_mutations_are_witnessed() -> None:
         ("sycl", r"work->let_go\.store\(true, std::memory_order_release\);", "(void) work;", "host-let-go"),
         # The leg goes without letting its job go.
         ("sycl", r"~moe_direct_host_leg\(\) \{\s*let_go_job\(\);\s*\}", "~moe_direct_host_leg() {}", "host-let-go"),
-        # A job let go between its tasks runs the tasks left.
-        ("sycl", r"(for \(size_t t = 0; t < held->tasks\.size\(\); \+\+t\) \{)\s*if \(held->let_go\.load\("
+        # The batch does not read the leg's let_go, so a job let go mid-batch runs every item.
+        ("sycl", r"(&reject, &failed),\s*&held->let_go\);", r"\1);", "host-let-go"),
+        # A batch stopped by let_go is reported as a refused task.
+        ("sycl", r'throw std::runtime_error\("MUL_MAT_ID direct route host job let go before all its tasks '
+         r'ran"\);', "(void) 0;", "host-let-go"),
+        # The batch quantizes after it was let go: the read between the checks and the quantize pass is gone.
+        ("cpu", r"(return refuse\(0, moe_batch_reject_reason::WORKSPACE_UNDERSIZED\);.*?)if \(let_go_set\(\)\) \{\s*"
+                r"return stopped\(\);\s*\}", r"\1", "batch-let-go"),
+        # An item starts after the batch was let go: the read at the top of run_item is gone.
+        ("cpu", r"(auto\s+run_item\s*=\s*\[&\]\(size_t i\) \{)\s*if \(let_go_set\(\)\) \{\s*return;[^\n]*\n\s*\}",
+         r"\1", "batch-let-go"),
+        # A stopped batch ticks the watchdog and returns true: the read after the items is gone.
+        ("cpu", r"if \(let_go_set\(\)\) \{\s*return stopped\(\);[^\n]*\n\s*\}(\s*// Every task's row is written)",
+         r"\1", "batch-let-go"),
+        # A job let go after its inputs landed runs its batch anyway.
+        ("sycl", r"(moe_cpu_job_wait_inputs\(inputs, nullptr, 0\);)\s*if \(held->let_go\.load\("
                  r"std::memory_order_acquire\)\) \{\s*throw std::runtime_error\([^;]*\);\s*\}", r"\1",
          "host-let-go"),
         # A parked leg's job keeps waiting for a marker that may never be written.

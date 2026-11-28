@@ -8910,14 +8910,20 @@ against, and the single-task executor.
 // of rows) items on the CPU arena. Each element is the single vec_dot call that ggml_sycl_cpu_moe_host_aos_execute
 // makes, so the result is bit-identical to running the tasks one after another. Every task passes the host recipe's
 // check before anything is computed. On the first refusal nothing is written, *reject names the reason and
-// *failed_task the task. n_tasks == 0 is a no-op that returns true.
+// *failed_task the task. n_tasks == 0 is a no-op that returns true. Each task's output row must be its own.
+// let_go, when not null, is read after the checks, at the start of each item and after the items: once it reads
+// true, no further item starts, and the call returns false with *reject == NONE and *failed_task == n_tasks.
 bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *        tasks,
                                               size_t                               n_tasks,
                                               void *                               q8,
                                               size_t                               q8_bytes,
                                               ggml_sycl::moe_batch_reject_reason * reject      = nullptr,
-                                              size_t *                             failed_task = nullptr);
+                                              size_t *                             failed_task = nullptr,
+                                              const std::atomic<bool> *            let_go      = nullptr);
 ```
+
+The `let_go` parameter, the item-level stop and the `n_tasks > 8` arena guard in step 4 were added by the
+code-quality review (2026-11-28): a leg let go mid-batch waits for at most the items in hand, not the whole batch.
 
 **Definition (`cpu-dispatch.cpp`).** Write it in this order:
 1. Set `*reject = NONE`. If `n_tasks == 0`, return true.
@@ -8928,14 +8934,17 @@ bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *     
    - the task's `recipe.request.type`, `K` or `N` differs from task 0's, as `RECIPE_MISMATCH`.
 3. Let `qrow = ggml_row_size(checked[0].traits->vec_dot_type, K)`, and `wrow = ggml_row_size(type, K)`. If `q8 ==
    nullptr` or `q8_bytes < n_tasks * qrow`, refuse `WORKSPACE_UNDERSIZED` with `*failed_task = 0`.
+3b. If `let_go` is set, return false with `*reject = NONE` and `*failed_task = n_tasks`, before anything is quantized
+   or written.
 4. Quantize: for each t, `checked[t].vdt->from_float(tasks[t].activations, q8 + t * qrow, K)`. Under
-   `GGML_SYCL_HAS_TBB`, do it inside `ggml_sycl_cpu_arena().execute([&]{ parallel_for(blocked_range<size_t>(0,
-   n_tasks, 8), ...) })`, otherwise serially.
+   `GGML_SYCL_HAS_TBB` and `n_tasks > 8`, do it inside `ggml_sycl_cpu_arena().execute([&]{
+   parallel_for(blocked_range<size_t>(0, n_tasks, 8), ...) })`, otherwise serially: a decode leg's 2-3 tasks
+   quantize on the job's own thread.
 5. Group: build `std::vector<uint32_t> order(n_tasks)` with 0..n-1, and `std::stable_sort` it by
    `checked[t].weight.ptr`. Then build `std::vector<std::pair<uint32_t, uint32_t>> groups`, the `[begin, end)` runs in
    `order` that share a weight pointer.
 6. Items: `constexpr int rows_per_item = 64`, `blocks = (N + 63) / 64`, `n_items = groups.size() * blocks`. Item `i` is
-   group `i / blocks` and rows `[(i % blocks) * 64, min(N, + 64))`. Its body:
+   group `i / blocks` and rows `[(i % blocks) * 64, min(N, + 64))`. It returns at once if `let_go` is set. Its body:
    ```cpp
    for (int n = n0; n < n1; ++n) {
        const uint8_t * row = static_cast<const uint8_t *>(checked[order[g.first]].weight.ptr) + size_t(n) * wrow;
@@ -8949,13 +8958,15 @@ bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *     
    ```
    Under `GGML_SYCL_HAS_TBB` and `n_items > 1`, run the items in `ggml_sycl_cpu_arena().execute(...)` with
    `parallel_for(blocked_range<int>(0, n_items, 1), ...)`. Otherwise run them in a plain loop.
-7. Call `ggml_sycl_watchdog_heartbeat()` once, after the items, as the single-task executor does once per task.
-   Return true.
+7. If `let_go` is set, return false with `*reject == NONE` and `*failed_task = n_tasks`. Otherwise call
+   `ggml_sycl_watchdog_heartbeat()` once, after the items, as the single-task executor does once per task, and
+   return true.
 
 The batch writes straight into `tasks[t].output`. It does not use the recipe workspace (`task.workspace`) and does not
 copy through it. The check still validates the workspace lease, as today.
 
-**Prepare (`ggml_sycl_moe_direct_host_prepare`).** After the `output` allocation (`:93224-93228`):
+**Prepare (`ggml_sycl_moe_direct_host_prepare`).** The traits lookup and its refusal come before the work object is
+made, so a refused leg allocates nothing; the allocation follows the `output` allocation (`:93224-93228`):
 - `const size_t q8_size = host.size() * ggml_row_size(<the type's vec_dot_type>, K);`. Take the type from
   `ggml_sycl_get_type_traits_cpu(src0->type)->vec_dot_type`, the way `cpu_moe_host_aos_check_into` finds it
   (`cpu-dispatch.cpp:901-902`). If the traits or the `vec_dot_type` traits are missing, refuse
@@ -8963,7 +8974,12 @@ copy through it. The check still validates the workspace lease, as today.
 - Allocate `work->activation_q8` with `allocate_managed_host_pinned(queue, ctx.device, q8_size,
   alloc_role::EXPERT_STAGING, runtime_category::HOST_COMPUTE, "moe_direct_host_activation_q8", ...)`. On failure,
   `refuse_workspace("activation_q8", q8_size, std::nullopt)`. It has no plan term, the same as `activation` and
-  `output`. Q8 is about a quarter of the f32 activation span, so it fits in the same host SCRATCH headroom.
+  `output`. It is `host.size()` rows of `ggml_row_size(vec_dot_type, K)` bytes, about 0.27x the f32 bytes of that
+  many rows. It is not a quarter of the f32 activation span: the span holds dense rows, and for gate_up (`ne11 == 1`) up
+  to top_k tasks share one dense row, so the Q8 buffer can be about 2.1x the span: Inkling's top_k is 8
+  (`n_expert_used = 8` in its load log, as the 2026-11-28 re-review read it), and 8 x 0.27 is about 2.1. It is
+  unplanned like `activation` and `output`, and fits through the same host SCRATCH headroom (corrected 2026-11-28,
+  code-quality review).
 - Update the comment at `:93202-93204` to list `activation_q8` with the buffers that have no plan term.
 
 **Launch (`ggml_sycl_moe_direct_host_launch`).** Replace the per-task loop (`:93300-93319`) with:
@@ -8973,10 +8989,12 @@ if (held->let_go.load(std::memory_order_acquire)) {
 }
 ggml_sycl::moe_batch_reject_reason reject = ggml_sycl::moe_batch_reject_reason::NONE;
 size_t                             failed = 0;
-bool executed = ggml_sycl_cpu_moe_host_aos_execute_batch(held->tasks.data(), held->tasks.size(),
-                                                         held->activation_q8.resolve().ptr,
-                                                         held->activation_q8_bytes, &reject, &failed);
+bool                               executed = ggml_sycl_cpu_moe_host_aos_execute_batch(
+    held->tasks.data(), held->tasks.size(), held->activation_q8.resolve().ptr, held->activation_q8_bytes,
+    &reject, &failed, &held->let_go);
 ```
+- After the injection, `!executed` with `reject == NONE` and `let_go` set throws
+  `"MUL_MAT_ID direct route host job let go before all its tasks ran"`: the batch stopped, and refused nothing.
 - `moe_direct_host_work` stores `size_t activation_q8_bytes` next to the handle, set in prepare.
 - Keep the `GGML_SYCL_Q1_NVFP4_ROUTE_TESTING` injection as it is, once per job, setting `failed = 0`.
 - On `!executed`, log `[MOE-HOST-JOB] ... occurrence=%u` with `held->occurrences[failed]` (guard `failed <
