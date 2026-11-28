@@ -5,6 +5,7 @@
 #include "ggml-sycl/unified-cache.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -38,7 +39,8 @@ bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *     
                                               void *                               q8,
                                               size_t                               q8_bytes,
                                               ggml_sycl::moe_batch_reject_reason * reject      = nullptr,
-                                              size_t *                             failed_task = nullptr);
+                                              size_t *                             failed_task = nullptr,
+                                              const std::atomic<bool> *            let_go      = nullptr);
 
 #define CHECK(c)                                                 \
     do {                                                         \
@@ -1180,14 +1182,35 @@ static bool test_host_aos_execute_batch() {
             return false;
         };
 
-        std::vector<uint8_t> q8(n_tasks * qrow);
-        size_t               failed = SIZE_MAX;
-        reject                      = moe_batch_reject_reason::RECIPE_MISSING;
+        // The batch neither reads nor writes the recipe workspace: a sentinel fill of its storage survives the batch.
+        std::fill(storage.begin(), storage.end(), uint8_t(0xA5));
+        const std::vector<uint8_t> sentinel = storage;
+        std::vector<uint8_t>       q8(n_tasks * qrow);
+        size_t                     failed = SIZE_MAX;
+        reject                            = moe_batch_reject_reason::RECIPE_MISSING;
         CHECK(ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size(), &reject, &failed));
         CHECK(reject == moe_batch_reject_reason::NONE);
         for (size_t t = 0; t < n_tasks; ++t) {
             CHECK(rows_match(t));
         }
+        CHECK(storage == sentinel);
+
+        // A let_go that is not set changes nothing; one already set starts no item, writes no row and returns false
+        // with no reason and no task named.
+        std::atomic<bool> let_go{ false };
+        std::fill(output.begin(), output.end(), 99.0f);
+        CHECK(ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size(), &reject, &failed,
+                                                       &let_go));
+        for (size_t t = 0; t < n_tasks; ++t) {
+            CHECK(rows_match(t));
+        }
+        std::fill(output.begin(), output.end(), 99.0f);
+        let_go.store(true);
+        failed = SIZE_MAX;
+        reject = moe_batch_reject_reason::RECIPE_MISSING;
+        CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size(), &reject, &failed,
+                                                        &let_go));
+        CHECK(reject == moe_batch_reject_reason::NONE && failed == n_tasks && untouched());
 
         // A q8 buffer one byte short, or none, is refused before anything is written.
         std::fill(output.begin(), output.end(), 99.0f);
@@ -1195,8 +1218,10 @@ static bool test_host_aos_execute_batch() {
         CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size() - 1, &reject,
                                                         &failed));
         CHECK(reject == moe_batch_reject_reason::WORKSPACE_UNDERSIZED && failed == 0 && untouched());
+        failed = SIZE_MAX;
+        reject = moe_batch_reject_reason::NONE;
         CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, nullptr, q8.size(), &reject, &failed));
-        CHECK(reject == moe_batch_reject_reason::WORKSPACE_UNDERSIZED && untouched());
+        CHECK(reject == moe_batch_reject_reason::WORKSPACE_UNDERSIZED && failed == 0 && untouched());
 
         // A task of two rows passes the shared check but not the batch's one-row rule: refused by name, nothing
         // written, the task named.
@@ -1230,6 +1255,39 @@ static bool test_host_aos_execute_batch() {
         CHECK(rows_match(3));
         std::fill(output.begin() + 3 * N, output.begin() + 4 * N, 99.0f);
         CHECK(untouched());
+
+        // A narrower shape: N = 40 is one item, so a task of it alone runs the serial item path, and in a batch with
+        // tasks of N = 96 it is refused by name as a shape mismatch before anything is written.
+        constexpr int64_t N_small = 40;
+        auto              small_route =
+            route_for(weights[1].data(), -1, moe_batch_residency::HOST, GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, identity++);
+        small_route.recipe.request = { moe_route_phase::PROMPT, K, N_small, n_tasks, type, 0 };
+        CHECK(plan_moe_host_workspace(small_route.recipe.request, qrow, sizeof(size_t) * 4,
+                                      &small_route.recipe.workspace));
+        CHECK(small_route.recipe.workspace.total_bytes <= bytes);
+        const int32_t small_ids[] = { 1 };
+        auto small_admitted       = build_moe_resolved_batch(small_ids, 1, 1, 0, [&](int32_t) { return small_route; });
+        CHECK(small_admitted && small_admitted.batch.operands.size() == 1);
+        std::vector<float>    small_expected(N_small, 0.0f), small_output(N_small, 99.0f);
+        cpu_moe_host_aos_task small     = tasks[0];
+        small.recipe                    = small_admitted.batch.operands[0].recipe();
+        small.admitted_recipe_signature = small_admitted.batch.operands[0].admitted_recipe_signature();
+        small.weight_lease              = small_admitted.batch.operands[0].lease();
+        small.workspace_bytes           = small_route.recipe.workspace.total_bytes;
+        small.output                    = small_expected.data();
+        CHECK(ggml_sycl_cpu_moe_host_aos_execute(small, &reject));
+        small.output = small_output.data();
+        CHECK(ggml_sycl_cpu_moe_host_aos_execute_batch(&small, 1, q8.data(), qrow, &reject, &failed));
+        CHECK(std::memcmp(small_output.data(), small_expected.data(), N_small * sizeof(float)) == 0);
+
+        std::fill(small_output.begin(), small_output.end(), 99.0f);
+        const cpu_moe_host_aos_task mixed[] = { tasks[0], tasks[1], small };
+        failed                              = SIZE_MAX;
+        CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(mixed, 3, q8.data(), q8.size(), &reject, &failed));
+        CHECK(reject == moe_batch_reject_reason::RECIPE_MISMATCH && failed == 2 && untouched());
+        for (float v : small_output) {
+            CHECK(v == 99.0f);
+        }
     }
     return true;
 }

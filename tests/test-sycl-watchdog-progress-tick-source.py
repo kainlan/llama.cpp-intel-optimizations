@@ -191,6 +191,19 @@ def self_test(s: dict) -> int:
     def sub(pattern: str, repl: str, flags: int = 0):
         return lambda text: re.sub(pattern, repl, text, count=1, flags=flags)
 
+    class MutantDrift(Exception):
+        pass
+
+    BATCH_TICK = r"\n\s*ggml_sycl_watchdog_heartbeat\(\);\n"
+
+    def one(pattern: str, repl: str, text: str) -> str:
+        """Exactly one substitution, or the mutant's anchor drifted: a W7 placement mutant whose insertion missed
+        would otherwise pass as "no tick"."""
+        out, n = re.subn(pattern, repl, text, count=2)
+        if n != 1:
+            raise MutantDrift(f"{pattern!r} matched {n} times, not once")
+        return out
+
     def in_batch(mutate):
         """Apply `mutate` to the batch host-recipe executor's definition alone (W7)."""
         def apply(text: str) -> str:
@@ -236,22 +249,16 @@ def self_test(s: dict) -> int:
                           r"\n\2ggml_sycl_watchdog_heartbeat();\1",
                           re.sub(r"(std::memcpy\(task\.output, output, [^\n]*\n(?:\s*//[^\n]*\n)*)\s*ggml_sycl_watchdog_heartbeat\(\);\n",
                                  r"\1", t, count=1), count=1), "W6"),
-        ("batch executor no tick", "dispatch",
-         in_batch(lambda b: re.sub(r"\n\s*ggml_sycl_watchdog_heartbeat\(\);\n", "\n", b, count=1)), "W7"),
+        ("batch executor no tick", "dispatch", in_batch(lambda b: one(BATCH_TICK, "\n", b)), "W7"),
         ("batch executor ticks per element", "dispatch",
-         in_batch(lambda b: re.sub(r"(\n(\s*)tasks\[t\]\.output\[n\] = dot;\n)",
-                                   r"\1\2ggml_sycl_watchdog_heartbeat();\n",
-                                   re.sub(r"\n\s*ggml_sycl_watchdog_heartbeat\(\);\n", "\n", b, count=1), count=1)),
-         "W7"),
+         in_batch(lambda b: one(r"(\n(\s*)tasks\[t\]\.output\[n\] = dot;\n)", r"\1\2ggml_sycl_watchdog_heartbeat();\n",
+                                one(BATCH_TICK, "\n", b))), "W7"),
         ("batch executor ticks in its serial item loop", "dispatch",
-         in_batch(lambda b: re.sub(r"(for \(size_t i = 0; i < n_items; \+\+i\) \{\n(\s*)run_item\(i\);\n)",
-                                   r"\1\2ggml_sycl_watchdog_heartbeat();\n",
-                                   re.sub(r"\n\s*ggml_sycl_watchdog_heartbeat\(\);\n", "\n", b, count=1), count=1)),
-         "W7"),
+         in_batch(lambda b: one(r"(for \(size_t i = 0; i < n_items; \+\+i\) \{\n(\s*)run_item\(i\);\n)",
+                                r"\1\2ggml_sycl_watchdog_heartbeat();\n", one(BATCH_TICK, "\n", b))), "W7"),
         ("batch executor ticks before its items", "dispatch",
-         in_batch(lambda b: re.sub(r"(\n(\s*)bool ran = false;\n)", r"\n\2ggml_sycl_watchdog_heartbeat();\1",
-                                   re.sub(r"\n\s*ggml_sycl_watchdog_heartbeat\(\);\n", "\n", b, count=1), count=1)),
-         "W7"),
+         in_batch(lambda b: one(r"(\n(\s*)bool ran = false;\n)", r"\n\2ggml_sycl_watchdog_heartbeat();\1",
+                                one(BATCH_TICK, "\n", b))), "W7"),
         ("reduced loop no tick", "dispatch",
          sub(r"\n\s*if \(n_reduced > 0\) \{\n\s*ggml_sycl_watchdog_heartbeat\(\);[^\n]*\n\s*\}", ""), "W3"),
         ("watchdog thread polls an event", "common",
@@ -270,7 +277,12 @@ def self_test(s: dict) -> int:
     bad = 0
     for name, key, mutate, pin in mutants:
         m = dict(s)
-        m[key] = mutate(s[key])
+        try:
+            m[key] = mutate(s[key])
+        except MutantDrift as e:
+            print(f"  self-test: mutant '{name}' did not apply: {e}")
+            bad += 1
+            continue
         if m[key] == s[key]:
             print(f"  self-test: mutant '{name}' did not apply")
             bad += 1

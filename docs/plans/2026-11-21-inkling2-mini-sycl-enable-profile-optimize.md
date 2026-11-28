@@ -8963,7 +8963,10 @@ copy through it. The check still validates the workspace lease, as today.
 - Allocate `work->activation_q8` with `allocate_managed_host_pinned(queue, ctx.device, q8_size,
   alloc_role::EXPERT_STAGING, runtime_category::HOST_COMPUTE, "moe_direct_host_activation_q8", ...)`. On failure,
   `refuse_workspace("activation_q8", q8_size, std::nullopt)`. It has no plan term, the same as `activation` and
-  `output`. Q8 is about a quarter of the f32 activation span, so it fits in the same host SCRATCH headroom.
+  `output`. It is `host.size()` rows of `ggml_row_size(vec_dot_type, K)` bytes, about 0.27x the f32 bytes of that
+  many rows. It is not a quarter of the f32 activation span: the span holds dense rows, and for gate_up (`ne11 == 1`) up
+  to top_k tasks share one dense row, so the Q8 buffer can be about 2.1x the span. It is unplanned like `activation`
+  and `output`, and fits through the same host SCRATCH headroom (corrected 2026-11-28, code-quality review).
 - Update the comment at `:93202-93204` to list `activation_q8` with the buffers that have no plan term.
 
 **Launch (`ggml_sycl_moe_direct_host_launch`).** Replace the per-task loop (`:93300-93319`) with:

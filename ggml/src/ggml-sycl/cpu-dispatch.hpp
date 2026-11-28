@@ -14,6 +14,8 @@
 #include "common.hpp"
 #include "moe-resolved-batch.hpp"
 
+#include <atomic>
+
 namespace ggml_sycl {
 class CpuRowWorkers;  // cpu-row-workers.hpp
 }
@@ -167,13 +169,18 @@ bool ggml_sycl_cpu_moe_host_aos_execute(const cpu_moe_host_aos_task & task,
 // of rows) items on the CPU arena. Each element is the single vec_dot call that ggml_sycl_cpu_moe_host_aos_execute
 // makes, so the result is bit-identical to running the tasks one after another. Every task passes the host recipe's
 // check before anything is computed. On the first refusal nothing is written, *reject names the reason and
-// *failed_task the task. n_tasks == 0 is a no-op that returns true.
+// *failed_task the task. n_tasks == 0 is a no-op that returns true. Each task's output row must be its own and overlap
+// no other task's: the arena's threads write them concurrently.
+// let_go, when not null, is read after the checks, at the start of each item and after the items: once it reads
+// true, no further item starts (an item already started runs to its end), the rows of the items not run are left
+// unwritten, and the call returns false with *reject == NONE, since no task was refused, and *failed_task == n_tasks.
 bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *        tasks,
                                               size_t                               n_tasks,
                                               void *                               q8,
                                               size_t                               q8_bytes,
                                               ggml_sycl::moe_batch_reject_reason * reject      = nullptr,
-                                              size_t *                             failed_task = nullptr);
+                                              size_t *                             failed_task = nullptr,
+                                              const std::atomic<bool> *            let_go      = nullptr);
 
 // Compute multiple experts concurrently on the CPU thread pool.
 // Deduplicates activation quantization: tasks sharing the same act_host pointer

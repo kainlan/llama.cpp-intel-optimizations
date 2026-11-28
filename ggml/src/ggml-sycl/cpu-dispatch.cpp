@@ -1009,8 +1009,12 @@ bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *     
                                               void *                               q8,
                                               size_t                               q8_bytes,
                                               ggml_sycl::moe_batch_reject_reason * reject,
-                                              size_t *                             failed_task) {
+                                              size_t *                             failed_task,
+                                              const std::atomic<bool> *            let_go) {
     using namespace ggml_sycl;
+    auto let_go_set = [let_go]() {
+        return let_go != nullptr && let_go->load(std::memory_order_acquire);
+    };
     auto refuse = [&](size_t t, moe_batch_reject_reason why) {
         if (reject) {
             *reject = why;
@@ -1051,26 +1055,43 @@ bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *     
     if (q8 == nullptr || qrow == 0 || n_tasks > q8_bytes / qrow) {
         return refuse(0, moe_batch_reject_reason::WORKSPACE_UNDERSIZED);
     }
+    // A let-go batch refuses no task: it returns false with *reject == NONE and names no task.
+    auto stopped = [&]() {
+        if (failed_task) {
+            *failed_task = n_tasks;
+        }
+        return false;
+    };
+    if (let_go_set()) {
+        return stopped();
+    }
     uint8_t * const q8b = static_cast<uint8_t *>(q8);
 
-    // Each task's activation row is quantized once, as the single-task executor quantizes it.
-    auto quantize = [&](size_t t) {
+    // Each task's activation row is quantized once, as the single-task executor quantizes it. The arena is entered
+    // only for more than one grain of 8 tasks; a decode leg's 2-3 tasks quantize on the job's thread.
+    constexpr size_t quantize_grain = 8;
+    auto             quantize       = [&](size_t t) {
         checked[t].vdt->from_float(tasks[t].activations, q8b + t * qrow, K);
     };
+    bool quantized = false;
 #if GGML_SYCL_HAS_TBB
-    ggml_sycl_cpu_arena().execute([&] {
-        ggml_sycl_tbb::parallel_for(ggml_sycl_tbb::blocked_range<size_t>(0, n_tasks, 8),
-                                    [&](const ggml_sycl_tbb::blocked_range<size_t> & r) {
-                                        for (size_t t = r.begin(); t < r.end(); ++t) {
-                                            quantize(t);
-                                        }
-                                    });
-    });
-#else
-    for (size_t t = 0; t < n_tasks; ++t) {
-        quantize(t);
+    if (n_tasks > quantize_grain) {
+        ggml_sycl_cpu_arena().execute([&] {
+            ggml_sycl_tbb::parallel_for(ggml_sycl_tbb::blocked_range<size_t>(0, n_tasks, quantize_grain),
+                                        [&](const ggml_sycl_tbb::blocked_range<size_t> & r) {
+                                            for (size_t t = r.begin(); t < r.end(); ++t) {
+                                                quantize(t);
+                                            }
+                                        });
+        });
+        quantized = true;
     }
 #endif
+    if (!quantized) {
+        for (size_t t = 0; t < n_tasks; ++t) {
+            quantize(t);
+        }
+    }
 
     // The tasks of one weight form a group, in task order within it. Built before the parallel region: an item
     // allocates nothing and cannot throw.
@@ -1096,6 +1117,9 @@ bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *     
     const size_t  blocks        = (static_cast<size_t>(N) + rows_per_item - 1) / rows_per_item;
     const size_t  n_items       = groups.size() * blocks;
     auto          run_item      = [&](size_t i) {
+        if (let_go_set()) {
+            return;  // let go: no further item starts
+        }
         const auto &    g      = groups[i / blocks];
         const int       n0     = static_cast<int>((i % blocks) * rows_per_item);
         const int       n1     = static_cast<int>(std::min<int64_t>(N, int64_t(n0) + rows_per_item));
@@ -1129,6 +1153,9 @@ bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *     
         for (size_t i = 0; i < n_items; ++i) {
             run_item(i);
         }
+    }
+    if (let_go_set()) {
+        return stopped();  // some items may not have run, so some rows are unwritten
     }
     // Every task's row is written: host progress for the [SYCL-WATCHDOG] (llama.cpp-ff00), once per batch, after
     // its items and never inside them, as the single-task executor ticks once per task.
@@ -1772,8 +1799,9 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
     // The rows are written: host progress for the [SYCL-WATCHDOG], which a prompt graph's host-tiered experts
     // otherwise show only when the graph ends (llama.cpp-ff00). The pool, the plain std::async producer and the inline
     // sites run this function; Q1_0/NVFP4 experts run ggml_sycl_cpu_moe_host_aos_execute instead, which ticks per
-    // task, or its batch, which ticks per batch. It ticks once per batch, never per row: rows_body is the hot loop. A
-    // batch runs only on inputs the device already produced, so a stalled device stops these ticks within one batch.
+    // task, or ggml_sycl_cpu_moe_host_aos_execute_batch, which ticks per batch. It ticks once per batch, never per row:
+    // rows_body is the hot loop. A batch runs only on inputs the device already produced, so a stalled device stops
+    // these ticks within one batch.
     ggml_sycl_watchdog_heartbeat();
 }
 
