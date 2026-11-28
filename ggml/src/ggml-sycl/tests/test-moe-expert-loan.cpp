@@ -272,12 +272,13 @@
 //
 // The bounce a file-mapped expert takes back to the device, measured rather than asserted:
 //
-//   mapping_bounce_probe    A 64 MiB file written in the working directory, its pages dropped, then mapped. Each 4 MiB
-//                           chunk is copied from the mapping into a pinned EXPERT_STAGING stage and sent to a device
-//                           ring slot by one H2D on the BCS queue, with no wait between the two: once cold, once warm,
-//                           then the H2Ds alone from the filled stages. One [BOUNCE-PROBE] WARN line carries the
-//                           figures (submit_us, gbps, direct_gbps, staged_h2d_delta, cold_us and the rest). The only
-//                           assertion: each ring slot holds the file's bytes of the last chunk sent to it.
+//   mapping_bounce_probe    A 64 MiB file written with O_DIRECT in the working directory, so none of its pages is
+//                           cached, then mapped. Each 4 MiB chunk is copied from the mapping into a pinned
+//                           EXPERT_STAGING stage and sent to a device ring slot by one H2D on the BCS queue, with no
+//                           wait between the two: once cold, once warm, then the H2Ds alone from the filled stages.
+//                           One [BOUNCE-PROBE] WARN line carries the figures (submit_us, gbps, direct_gbps,
+//                           staged_h2d_delta, cold_us and the rest). The only assertion: each ring slot holds the
+//                           file's bytes of the last chunk sent to it.
 //
 // Who owns a moved copy. Each case claims some triplets for a model as a load claims what it staged, moves one, then
 // releases the model as its teardown does, its tensors' records first; they run last, since a release scans the whole

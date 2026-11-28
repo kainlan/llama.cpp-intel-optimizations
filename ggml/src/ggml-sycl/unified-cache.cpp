@@ -18689,8 +18689,8 @@ void unified_cache_file_mapped_counters_log() {
 // this costs one getenv per freed mapping. Each read-back is waited on: a teardown diagnostic may wait, a decode or
 // reclaim path may not, so it refuses while a graph computes.
 void unified_cache::report_expert_mapped_parity(const void * base, size_t size) {
-    const char * mode = std::getenv("GGML_SYCL_EXPERT_MAPPED_PARITY");
-    if (!mode || mode[0] == '\0' || mode[0] == '0' || !base || size == 0) {
+    const char * parity_env = std::getenv("GGML_SYCL_EXPERT_MAPPED_PARITY");
+    if (!parity_env || parity_env[0] == '\0' || parity_env[0] == '0' || !base || size == 0) {
         return;
     }
     if (unified_cache_is_graph_compute_active()) {
@@ -18698,7 +18698,7 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
                       device_id_);
         return;
     }
-    const bool      flip = std::strcmp(mode, "flip") == 0;
+    const bool      flip = std::strcmp(parity_env, "flip") == 0;
     const uint8_t * lo   = static_cast<const uint8_t *>(base);
 
     // One expert to read back: where its mapped bytes are, how many of them its tensor has (the entry may be padded

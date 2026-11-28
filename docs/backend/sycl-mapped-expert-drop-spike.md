@@ -69,9 +69,10 @@ attributed to the mapping its source lies in, so **sum** `compared`, `equal`, `d
 ## Instrument 2: the bounce probe
 
 The `mapping_bounce_probe` case of `test-moe-expert-loan` (`test_expert_mapping_bounce_probe` in
-`ggml/src/ggml-sycl/ggml-sycl.cpp`). It writes a 64 MiB file in the working directory (not `/tmp`, a tmpfs with no page
-cache to drop), `fdatasync`s it, drops its pages with `posix_fadvise(DONTNEED)` and maps it with
-`unified_allocate_file_mapping`, as `map_host_copy` does. Then, per 4 MiB chunk (about one GPT-OSS 20B MXFP4 expert
+`ggml/src/ggml-sycl/ggml-sycl.cpp`). It writes a 64 MiB file in the working directory (not `/tmp`, a tmpfs whose pages
+are always resident) with `O_DIRECT`, so none of its pages is cached, and maps it with `unified_allocate_file_mapping`,
+as `map_host_copy` does. (`posix_fadvise(DONTNEED)` would do the same, but the raw-mapping allowlist,
+`tests/test-sycl-raw-mmap-allowlist-source.py`, keeps every page-advice call in the file-mapping wrappers.) Then, per 4 MiB chunk (about one GPT-OSS 20B MXFP4 expert
 member), it copies the chunk from the mapping into its own pinned `EXPERT_STAGING` stage
 (`alloc_pinned_stage_handle_terminal`) and submits one `mem_copy_async` from the stage to a 4-slot device ring on the
 cache's BCS queue: a cold pass, a warm pass, then the same H2Ds from the filled stages alone. The probe waits on the
@@ -79,7 +80,7 @@ H2D events only to time completion and to compare the bytes; the submit loop its
 each ring slot holds the file's bytes of the last chunk sent to it.
 
 ```
-[BOUNCE-PROBE] bytes=4194304 submit_us=… gbps=… direct_gbps=… staged_h2d_delta=… cold_us=… cold_gbps=… direct_submit_us=… alloc_us=… probed_gbps=… resident_before=R/T dropped=0|1 chunks=16
+[BOUNCE-PROBE] bytes=4194304 submit_us=… gbps=… direct_gbps=… staged_h2d_delta=… cold_us=… cold_gbps=… direct_submit_us=… alloc_us=… probed_gbps=… resident_before=R/T direct_write=0|1 chunks=16
 ```
 
 | field | meaning |
@@ -88,11 +89,11 @@ each ring slot holds the file's bytes of the last chunk sent to it.
 | `gbps` | warm bounce rate, first `memcpy` to last H2D completion |
 | `direct_gbps` | the same H2Ds from the filled stages, no `memcpy`: the pinned rate the bounce is held against |
 | `staged_h2d_delta` | stage-to-device copies that took `mem_copy`'s staged branch; it must be 0 |
-| `cold_us`, `cold_gbps` | the first pass, after the pages were dropped |
+| `cold_us`, `cold_gbps` | the first pass, with none of the file's pages cached |
 | `direct_submit_us` | mean H2D submit per chunk with no `memcpy`, so `submit_us - direct_submit_us` is the copy's share |
 | `alloc_us` | mean time to allocate one stage, not inside `submit_us` |
 | `probed_gbps` | the load-time pinned H2D probe (`ggml_sycl_h2d_probed_gbps`); 0 in the fixture, which loads no model |
-| `resident_before`, `dropped` | pages of the file still resident (`mincore`) before the cold pass, and whether the drop call succeeded: a cold figure counts only when `resident_before` is near 0 |
+| `resident_before`, `direct_write` | pages of the file resident (`mincore`) before the cold pass, and whether the `O_DIRECT` write was taken (a file system that refuses it gets a cached write): a cold figure counts only when `resident_before` is near 0 |
 
 ## Lead commands
 
