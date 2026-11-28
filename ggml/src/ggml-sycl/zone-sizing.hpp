@@ -529,6 +529,45 @@ void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
                                  size_t *                         weight_bytes,
                                  size_t *                         src1_bytes_per_token);
 
+// The admissions the zone sizings open on one device will store (zone_onednn_pp_admission_next), each from the
+// sizing's move until its settle. Two sizings of one device can be open at once: the oneDNN pair's reserve sizes the
+// zones from a compute thread without the inventory lock a load's sizing holds. Each settle closes its own move alone,
+// so a sizing that ends first leaves the other's admission in force until that one ends too. A move opened while every
+// slot is taken is counted in `overflow` instead; while one is, an owner is planned for an admission that refuses every
+// pair as well, the most any admission can refuse.
+struct zone_onednn_pp_admission_moves {
+    static constexpr size_t  slots = 4;
+    zone_onednn_pp_admission next[slots];
+    bool                     open[slots] = {};
+    size_t                   overflow    = 0;
+};
+
+// Opens a move to `next`: the token its settle passes to zone_onednn_pp_admission_moves_close, `slots` when every slot
+// was open and the move is counted in `overflow`. Pure.
+size_t zone_onednn_pp_admission_moves_open(zone_onednn_pp_admission_moves & moves,
+                                           const zone_onednn_pp_admission & next);
+
+// Closes the move `token` opened, and no other. A token no move holds is ignored. Pure.
+void zone_onednn_pp_admission_moves_close(zone_onednn_pp_admission_moves & moves, size_t token);
+
+// One owner's f16 dequant figures at `n_ubatch` (zone_dequant_f16_planned_at), from the device's admission `held` and,
+// while zone sizings are moving it, the admissions they will store (`moves`). A move stores a new zone plan under every
+// model live on the device: a later load's keep can replace the planned pair with its own, and an op the old pair
+// supplied can leave the bound under the new one. An owner with a live backend context runs graphs under `held` until
+// a plan is stored and under one of the open moves' admissions after it, so it is planned for all of them (each figure
+// the largest): its plan never falls below what any of them refuses while a move is in flight, and the RUNTIME zone a
+// sizing checks counts what its new admission refuses before the plan that refuses it is stored. An owner with no live
+// context runs no graph before its context's transaction re-plans it, so it is planned for the open moves' admissions
+// alone, and the zone a loading model is about to replace does not inflate the loading model's own plan. No move open:
+// `held` alone. A null out is ignored. Pure.
+void zone_dequant_f16_planned_for_owner(const zone_dequant_f16_inputs &        inputs,
+                                        const zone_onednn_pp_admission &       held,
+                                        const zone_onednn_pp_admission_moves & moves,
+                                        bool                                   context_live,
+                                        uint32_t                               n_ubatch,
+                                        size_t *                               weight_bytes,
+                                        size_t *                               src1_bytes_per_token);
+
 // ---------------------------------------------------------------------------
 // oneDNN PP scratch admission (llama.cpp-8ony)
 // ---------------------------------------------------------------------------
@@ -660,18 +699,39 @@ struct zone_onednn_plan {
 // bare plan, the held one on a tie. Maxing each half on its own would build a pair no plan had, above what the zone
 // holds. Keeping one pair means an op sized by the other plan's halves, whose per-half maximum with the kept pair
 // leaves the bound, is refused at admission (zone_onednn_pp_scratch_planned) rather than replacing the kept pair. It
-// draws the f16 dequant buffers. Their plan counts a pair-eligible weight where the stored pair refuses the pair those
-// weights make (zone_dequant_f16_planned_at), as the runtime-context transaction read the stored plan when it re-planned
-// the context. A plan kept by a later load is read by the next transaction, not by a context already planned: an op
-// that kept plan refuses is grown by the graph-entry walk in the RUNTIME zone past the context's plan, and the walk
-// refuses the graph when that zone cannot hold it. The Graph floor is a
-// separate requirement on the same zone and keeps its own maximum. A rebuilt zone is described by the live plan
-// outright (the caller stores it directly). Pure.
+// draws the f16 dequant buffers, whose plan counts a pair-eligible weight where the stored pair refuses the pair those
+// weights make (zone_dequant_f16_planned_at). A model already running is held to that too: the zone sizing that keeps
+// the plan re-plans every model on the device for the admission it is about to store (zone_onednn_pp_admission_next,
+// zone_dequant_f16_planned_for_owner) before it checks the RUNTIME zone, so an op of a running model that the kept pair
+// refuses is in that model's plan before the kept plan is stored, and a RUNTIME zone that cannot hold it refuses the load
+// that keeps the plan, by name, never a graph of the running model later. The Graph floor is a separate requirement on
+// the same zone and keeps its own maximum. A rebuilt zone is described by the live plan outright (the caller stores it
+// directly). Pure.
 zone_onednn_plan zone_onednn_plan_keep(const zone_onednn_plan & held, const zone_onednn_plan & live);
 
 // Whether two snapshots are the same in all four figures: the test a load's published record uses to tell that the
 // stored snapshot still holds what the load left in it. Pure.
 bool zone_onednn_plan_same(const zone_onednn_plan & a, const zone_onednn_plan & b);
+
+// The oneDNN PP scratch's figures for an arena whose ONEDNN zone holds `capacity_bytes` and is described by `plan`: the
+// pair bound over that capacity (zone_onednn_pp_pair_bound over the plan's bare figure and Graph floor) and the plan's
+// two halves. The one formula the op arm's accessor (unified_cache_get_onednn_pp_pair_bound) and the dense scratch plan
+// share. Pure.
+zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & plan, size_t capacity_bytes);
+
+// The admission a device's zone sizing for `live` will store, read before it decides: with an arena, the plan kept from
+// the stored one and `live` (zone_onednn_plan_keep) over the zone's `capacity_bytes`; with none, `live` over the
+// `planned_zone_bytes` ONEDNN zone the reserve is asked for. The other outcomes admit at least as much, so a plan
+// derived from this one holds under them: a zone kept short keeps the same pair under a smaller Graph floor
+// (zone_onednn_plan_keep_short), so its bound is no lower; a give-back rebuild keeps the same plan in a zone no
+// smaller; a reserve rounds the zone up; a refusal stores nothing. A rebuild of an active arena stores `live` over the
+// rebuilt zone instead, and only when nothing holds the arena (zone_arena_rebuild_allowed), so no model has a live
+// context under it: a model with a live context holds zone bytes. Pure.
+zone_onednn_pp_admission zone_onednn_pp_admission_next(bool                     arena_active,
+                                                       const zone_onednn_plan & stored,
+                                                       const zone_onednn_plan & live,
+                                                       size_t                   capacity_bytes,
+                                                       size_t                   planned_zone_bytes);
 
 // Whether the oneDNN PP scratch is allowed to supply a dense op's f16 copies at all, as a function of the
 // GGML_SYCL_ONEDNN_PP_UNIFIED_SCRATCH setting and the weight's type (llama.cpp-8ony). `env_mode` is the parsed

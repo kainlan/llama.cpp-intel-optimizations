@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 using ggml_sycl::planned_load_term;
 using ggml_sycl::planned_load_term_value;
@@ -462,6 +463,35 @@ void test_a_newer_owner_sweeps_stale_dense_scratch_inputs() {
           "device 2 reads B's inputs, not generation 1's leftover 19584 and 2048");
 }
 
+// A zone sizing that moves a device's oneDNN PP admission re-plans every owner on the device, and plans an owner with a
+// live backend context for both the admission it runs under now and the one about to be stored. So the table names
+// the owners on a device, and which of them have a context recorded there.
+void test_a_device_names_its_owners_and_their_live_contexts() {
+    printf("for_each_owner names the owners on a device; context_live tells the ones with a context recorded there\n");
+    planned_load_terms t;
+    auto               owners_on = [&](int device) {
+        std::vector<SlotToken> out;
+        t.for_each_owner(device, [&](SlotToken owner) { out.push_back(owner); });
+        return out;
+    };
+    check(owners_on(0).empty(), "an empty table names no owner");
+    check(load_q8(t, 0, kB, 512) && load_q8(t, 0, kA, 512) && load_q8(t, 1, kA, 512), "A and B load on device 0");
+    const std::vector<SlotToken> on_0 = owners_on(0);
+    check(on_0.size() == 2 && on_0[0].slot == kA.slot && on_0[0].generation == kA.generation &&
+              on_0[1].slot == kB.slot && on_0[1].generation == kB.generation,
+          "device 0 names A then B, in slot order, with their generations");
+    check(owners_on(1).size() == 1 && owners_on(2).empty(), "device 1 names A alone, device 2 nobody");
+    check(owners_on(-1).empty() && owners_on(GGML_SYCL_MAX_DEVICES).empty(), "a device out of range names nobody");
+    check(!t.context_live(0, kA) && !t.context_live(0, kB), "with no context recorded, no owner has one live");
+    check(t.set_context_n_ubatch(0, kA, kCtx1, 1024), "a context of A publishes 1024 on device 0");
+    check(t.context_live(0, kA) && !t.context_live(0, kB), "A has a live context on device 0, B none");
+    check(!t.context_live(1, kA), "a context on device 0 is not live on device 1");
+    const SlotToken a_next{ kA.slot, kA.generation + 1 };
+    check(!t.context_live(0, a_next), "another generation of A's slot is another owner");
+    check(t.drop_context(0, kCtx1, nullptr) && !t.context_live(0, kA), "its context destroyed, A has none live");
+    check(t.drop(kB) && owners_on(0).size() == 1, "B unloads: device 0 names A alone");
+}
+
 }  // namespace
 
 int main() {
@@ -487,6 +517,7 @@ int main() {
     test_the_ladder_settle_lowers_its_own_rung();
     test_context_entries_are_bounded_and_owned();
     test_the_term_count_is_the_enum_count();
+    test_a_device_names_its_owners_and_their_live_contexts();
 
     printf("%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

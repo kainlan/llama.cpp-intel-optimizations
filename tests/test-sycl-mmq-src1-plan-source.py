@@ -388,7 +388,9 @@ def evaluate(backend, common, cache, zone):
     # llama.cpp-45qo: the public re-plan records the publishing context's n_ubatch, and this locked helper re-derives
     # the owner's plan from its own inputs (also called when a context is destroyed).
     replan_locked_fn = function_body(cache, r"static bool planned_dense_scratch_replan_locked\([^)]*\)\s*\{")
-    fit_fn = function_body(cache, r"bool unified_cache_dense_scratch_runtime_fit\([^)]*\)\s*\{")
+    # The f16 figures both the load-time setter and the re-plan store, derived from the owner's own inputs.
+    f16_figures_fn = function_body(cache, r"static bool planned_dequant_f16_figures_locked\([^)]*\)\s*\{") or ""
+    fit_fn =function_body(cache, r"bool unified_cache_dense_scratch_runtime_fit\([^)]*\)\s*\{")
     quantizing_route = function_body(backend, r"static bool ggml_sycl_mul_mat_src1_quantizing_route\([^)]*\)\s*\{")
     fallback_decision = function_body(
         backend, r"static ggml_sycl::MatmulDecision ggml_sycl_mul_mat_legacy_fallback_decision\([^)]*\)\s*\{")
@@ -470,11 +472,19 @@ def evaluate(backend, common, cache, zone):
     # D2: the plan follows the runtime n_ubatch, decided in the runtime-context transaction (before any graph
     # records, so it is not mid-recording growth), and a rung the RUNTIME zone cannot hold is refused there --
     # the auto-ubatch probe is that same transaction, so rung selection consults the plan without a second source.
-    results["the plan's merged inputs are published for the readers"] = \
-        all(n in cache for n in ("g_planned_mmq_src1_bytes_per_token", "g_planned_dequant_f16_weight_bytes_max",
-                                 "g_planned_dequant_f16_src1_bytes_per_token", "g_planned_dense_scratch_n_ubatch"))
+    # The merged inputs and the admission reach the plan-at-n_ubatch readers in one snapshot under the owner table's
+    # leaf mutex, so a reader never pairs inputs and an admission of two table states.
+    snapshot_fn = function_body(
+        cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\([^)]*\)\s*\{") or ""
+    results["the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot"] = \
+        "g_planned_dense_scratch_n_ubatch" in cache and \
+        all(n in snapshot_fn for n in ("planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN",
+                                       "planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES",
+                                       "planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES",
+                                       "g_planned_load_terms.admission[device_id]",
+                                       "std::lock_guard<std::mutex>"))
     results["the re-plan goes through the same two plan stores as the load-time setters"] = \
-        "planned_dense_scratch_replan_locked(device_id, owner, admission, &stored)" in replan_fn and \
+        "planned_dense_scratch_replan_locked(device_id, owner, &stored)" in replan_fn and \
         "planned_mmq_src1_scratch_store_locked(" in replan_locked_fn and \
         "planned_dequant_f16_scratch_store_locked(" in replan_locked_fn and \
         "planned_mmq_src1_scratch_store_locked(" in set_q8_fn and \
@@ -621,16 +631,16 @@ def evaluate(backend, common, cache, zone):
     results["a rejected figure is flagged, and an unsizable plan is refused by name"] = \
         re.search(r"planned_load_term::MMQ_SRC1_REJECTED,\s*1\s*\}", store_q8_fn) is not None and \
         re.search(r"planned_load_term::DEQUANT_F16_REJECTED,\s*1\s*\}", store_f16_fn) is not None and \
-        "g_planned_dense_scratch_invalid" in dense_publish_fn and "g_planned_dense_scratch_invalid" in bytes_at_fn and \
+        "g_planned_dense_scratch_invalid" in dense_publish_fn and "g_planned_dense_scratch_invalid" in snapshot_fn and \
+        re.search(r"if\s*\(\s*snapshot\.invalid\s*\)", bytes_at_fn) is not None and \
         "planned_dense_scratch_bytes_at_for(" in bytes_at_public_fn and "planned_dense_scratch_bytes_at_for(" in fit_fn
     # The oneDNN PP scratch supplies a per-layer weight only while its pair fits the zone, so the plan at an n_ubatch,
-    # and every rung the fit searches, counts the f16 copies the scratch refuses at that n_ubatch, against one read of
-    # the device's admission figures.
+    # and every rung the fit searches, counts the f16 copies the scratch refuses at that n_ubatch, against the one
+    # snapshot of the device's admission the fit took.
     results["the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there"] = \
         "zone_dequant_f16_planned_at(" in bytes_at_fn and \
-        "onednn_pp_admission_of_device(device_id)" in fit_fn and \
-        re.search(r"zone_dense_scratch_largest_ubatch\([^;]*planned_dequant_f16_inputs_load\(device_id\),\s*admission,",
-                  fit_fn) is not None
+        "planned_dense_scratch_snapshot_of(device_id)" in fit_fn and \
+        re.search(r"zone_dense_scratch_largest_ubatch\([^;]*snapshot\.f16,\s*snapshot\.admission,", fit_fn) is not None
 
     # --- llama.cpp-kpjw review r2 ---------------------------------------------------------------------------
     # F1: held back means the zone ALONE would have served the request and the hold is what keeps it out. A
@@ -671,7 +681,9 @@ def evaluate(backend, common, cache, zone):
     # nothing (its n_ubatch included), and only that owner's own re-plan refuses while it is live.
     results["the dense replan re-derives only its owner's inputs"] = \
         re.search(r"bool unified_cache_replan_planned_dense_scratch\([^)]*lifecycle::SlotToken owner", cache) \
-        is not None and "g_planned_load_terms.owners.get(device_id, owner," in replan_locked_fn
+        is not None and "g_planned_load_terms.owners.get(device_id, owner," in replan_locked_fn and \
+        "planned_dequant_f16_figures_locked(device_id, owner," in replan_locked_fn and \
+        f16_figures_fn.count("owners.get(device_id, owner,") == 4
     results["the transaction re-plans the published model's own plan"] = \
         re.search(r"unified_cache_replan_planned_dense_scratch\(\s*ctx->device,\s*current_token\.owner,", txn) \
         is not None
@@ -1545,8 +1557,7 @@ if args.self_test:
         ("fit search blind to the scratch's refusal",
          "the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there",
          (backend, common, mutate_in_func(cache, r"bool unified_cache_dense_scratch_runtime_fit\(",
-                                          "planned_dequant_f16_inputs_load(device_id), admission,",
-                                          "planned_dequant_f16_inputs_load(device_id), zone_onednn_pp_admission{},"),
+                                          "snapshot.admission, other,", "zone_onednn_pp_admission{}, other,"),
           zone)),
         ("transaction never checks the fit", "the transaction refuses a rung the RUNTIME zone cannot hold",
          (mutate_in_func(backend, r"static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction\(",
@@ -1565,8 +1576,18 @@ if args.self_test:
                        "ggml_sycl::lifecycle::SlotToken{}, 512); "
                        "ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_hold, prev_owner);"),
           common, cache, zone)),
-        ("load-time inputs dropped", "the plan's merged inputs are published for the readers",
+        ("load-time n_ubatch dropped",
+         "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
          (backend, common, mutate(cache, "g_planned_dense_scratch_n_ubatch", "g_planned_XXXX_n_ubatch", 99), zone)),
+        ("snapshot without the pair inputs",
+         "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
+         (backend, common, mutate_in_func(cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\(",
+                                          "planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES",
+                                          "planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES"), zone)),
+        ("snapshot outside the leaf mutex",
+         "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
+         (backend, common, mutate_in_func(cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\(",
+                                          "std::lock_guard<std::mutex>", "std::unique_lock<std::mutex>"), zone)),
         ("Q8 walk back to select()", "the Q8 walk no longer asks select() on its own",
          (mutate_in_func(backend, r"static bool ggml_sycl_mmq_src1_ensure_for_graph\(",
                          "ggml_sycl_mul_mat_src1_quantizing_route(",
@@ -1669,7 +1690,11 @@ if args.self_test:
         ("replan ignores its owner", "the dense replan re-derives only its owner's inputs",
          (backend, common, mutate_all_in_func(cache, r"static bool planned_dense_scratch_replan_locked\(",
                                               "g_planned_load_terms.owners.get(device_id, owner,",
-                                              "g_planned_load_terms.owners.get(device_id, lifecycle::SlotToken{},", 6),
+                                              "g_planned_load_terms.owners.get(device_id, lifecycle::SlotToken{},", 2),
+          zone)),
+        ("f16 figures read another owner's inputs", "the dense replan re-derives only its owner's inputs",
+         (backend, common, mutate_in_func(cache, r"static bool planned_dequant_f16_figures_locked\(",
+                                          "owners.get(device_id, owner,", "owners.get(device_id, lifecycle::SlotToken{},"),
           zone)),
         ("transaction re-plans another owner", "the transaction re-plans the published model's own plan",
          (mutate_re_in_func(backend, r"static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction\(",
@@ -1793,10 +1818,8 @@ if args.self_test:
          (mutate_in_func(backend, r"void ggml_backend_sycl_context::log_planned_scratch_stats\(\)",
                          "hold_spills_kv_zone=", "hold_XXXX="), common, cache, zone)),
         ("fit check trusts an unsizable plan", "a rejected figure is flagged, and an unsizable plan is refused by name",
-         (backend, common, mutate_in_func(mutate_in_func(cache, r"static bool planned_dense_scratch_bytes_at_for\(",
-                                                         "g_planned_dense_scratch_invalid", "g_planned_XXXX"),
-                                          r"static bool planned_dense_scratch_bytes_at_for\(",
-                                          "g_planned_dense_scratch_invalid", "g_planned_XXXX"), zone)),
+         (backend, common, mutate_in_func(cache, r"static bool planned_dense_scratch_bytes_at_for\(",
+                                          "if (snapshot.invalid) {", "if (false) {"), zone)),
 
         # r3 backend-side mutants
         ("entry not registered for backend-DL", "the exported entry is registered for a backend-DL build",

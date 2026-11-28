@@ -256,6 +256,36 @@ class planned_load_terms {
         return out != 0 ? out : c->values[static_cast<int>(planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH)];
     }
 
+    // Whether `owner` holds a contribution on `device` with at least one backend context's n_ubatch recorded there: a
+    // model with a live context on the device, whose graphs run under whatever the device's zones admit now. False for
+    // an owner that holds nothing there or an argument out of range.
+    bool context_live(int device, lifecycle::SlotToken owner) const {
+        const planned_load_term_contribution * c = owned(device, owner);
+        if (c == nullptr) {
+            return false;
+        }
+        for (const planned_context_n_ubatch & entry : c->contexts) {
+            if (entry.context != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Call `f(owner)` for each owner holding a contribution on `device`, in slot order: the owners a device-wide re-plan
+    // walks. Nothing for a device out of range.
+    template <typename F> void for_each_owner(int device, F && f) const {
+        if (!device_in_range(device)) {
+            return;
+        }
+        for (uint32_t slot = 0; slot < lifecycle::model_slot_count; ++slot) {
+            const uint64_t generation = contributions_[device][slot].generation;
+            if (generation != 0) {
+                f(lifecycle::SlotToken{ slot, generation });
+            }
+        }
+    }
+
     // `owner`'s own value of `term` on `device`, into `*out`. False, writing 0, when the owner holds no contribution
     // there (another generation of its slot is another owner) or the arguments are out of range.
     bool get(int device, lifecycle::SlotToken owner, planned_load_term term, size_t * out) const {

@@ -1817,6 +1817,199 @@ int main() {
             "no arena: the scratch is not zone-bound and supplies the pair");
     }
 
+    // ---- Case 14p: a later load's zone plan re-plans the dense scratch of a model already running ---------------------
+    // Mistral 7B Q4_0 (A) runs a context at 1024 rows on a device whose 256 MiB ONEDNN zone holds A's (112, 14) MiB pair
+    // beside a 64 MiB Graph floor: the bound is 192 MiB and A's ffn_down asks (112, 28) MiB, which the scratch supplies,
+    // so A's dense plan holds no f16 copy. Qwen3-14B (B) then loads on the device; its (170, 17) MiB pair fits the zone,
+    // so the zone is kept and the stored plan becomes B's pair (zone_onednn_plan_keep). Under it A's ffn_down merges per
+    // half to 198 MiB and is refused, so from then on it draws the dequant buffers. A's context was planned before the
+    // keep, so the zone sizing must re-plan A for the admission it is about to store, before it checks the RUNTIME zone.
+    {
+        const size_t mib = 1024u * 1024u;
+        auto same = [](const ggml_sycl::zone_onednn_pp_admission & a, const ggml_sycl::zone_onednn_pp_admission & b) {
+            return a.arena_active == b.arena_active && a.pair_bound_bytes == b.pair_bound_bytes &&
+                   a.planned_weights_bytes == b.planned_weights_bytes &&
+                   a.planned_activations_bytes == b.planned_activations_bytes;
+        };
+        auto plan = [](size_t bare, size_t floor, size_t weights, size_t activations) {
+            zone_onednn_plan p;
+            p.bare_bytes        = bare;
+            p.graph_floor_bytes = floor;
+            p.weights_bytes     = weights;
+            p.activations_bytes = activations;
+            return p;
+        };
+        // The f16 figures an owner holds at `n` rows, as the plan's two buffers.
+        auto buffers = [](const ggml_sycl::zone_dequant_f16_inputs &        in,
+                          const ggml_sycl::zone_onednn_pp_admission &       held,
+                          const ggml_sycl::zone_onednn_pp_admission_moves & moves, bool context_live, uint32_t n,
+                          size_t * src0, size_t * src1) {
+            size_t w = 0, r = 0;
+            ggml_sycl::zone_dequant_f16_planned_for_owner(in, held, moves, context_live, n, &w, &r);
+            return ggml_sycl::zone_dequant_f16_plan_bytes(w, r, n, src0, src1);
+        };
+        // No zone sizing open on the device, and one open moving it to `next`.
+        const ggml_sycl::zone_onednn_pp_admission_moves none;
+        auto moving_to = [](const ggml_sycl::zone_onednn_pp_admission & next) {
+            ggml_sycl::zone_onednn_pp_admission_moves moves;
+            (void) ggml_sycl::zone_onednn_pp_admission_moves_open(moves, next);
+            return moves;
+        };
+        ggml_sycl::zone_dequant_f16_inputs a_in;
+        a_in.pair_weight_bytes         = 112 * mib;          // ffn_gate, ffn_up and ffn_down: 4096 x 14336 in f16
+        a_in.pair_src1_bytes_per_token = 14336 * F16_BYTES;  // ffn_down's row
+        ggml_sycl::zone_dequant_f16_inputs b_in;
+        b_in.pair_weight_bytes         = 170 * mib;
+        b_in.pair_src1_bytes_per_token = 17408 * F16_BYTES;
+        const size_t           cap     = 256 * mib;
+        const zone_onednn_plan a_plan  = plan(126 * mib, 64 * mib, 112 * mib, 14 * mib);
+        const zone_onednn_plan b_plan  = plan(187 * mib, 64 * mib, 170 * mib, 17 * mib);
+
+        const ggml_sycl::zone_onednn_pp_admission held = ggml_sycl::zone_onednn_pp_admission_of(a_plan, cap);
+        CHECK(held.arena_active && held.pair_bound_bytes == 192 * mib && held.planned_weights_bytes == 112 * mib &&
+                  held.planned_activations_bytes == 14 * mib,
+              "A's zone admits under a 192 MiB bound with A's (112, 14) MiB pair planned");
+        {
+            size_t src0 = 1, src1 = 1;
+            CHECK(buffers(a_in, held, none, true, 1024, &src0, &src1) && src0 == 0 && src1 == 0,
+                  "planned under its own zone at 1024 rows, A holds no f16 copy: the scratch supplies ffn_down");
+        }
+        const ggml_sycl::zone_onednn_pp_admission next =
+            ggml_sycl::zone_onednn_pp_admission_next(true, a_plan, b_plan, cap, 0);
+        CHECK(same(next, ggml_sycl::zone_onednn_pp_admission_of(ggml_sycl::zone_onednn_plan_keep(a_plan, b_plan), cap)),
+              "with an arena the next admission is the kept plan's over the zone's capacity");
+        CHECK(next.planned_weights_bytes == 170 * mib && next.planned_activations_bytes == 17 * mib &&
+                  next.pair_bound_bytes == 192 * mib,
+              "B's load keeps the zone with B's (170, 17) MiB pair under the same 192 MiB bound");
+        CHECK(!ggml_sycl::zone_onednn_pp_scratch_supplies(true, true, true, next.pair_bound_bytes,
+                                                          next.planned_weights_bytes, next.planned_activations_bytes,
+                                                          112 * mib, 1024 * 14336 * F16_BYTES),
+              "under the kept pair A's ffn_down at 1024 rows merges to 198 MiB and is refused");
+        {
+            size_t src0 = 0, src1 = 0;
+            CHECK(
+                buffers(a_in, held, moving_to(next), true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
+                "while B's load moves the zone plan, A's live context holds ffn_down's (112, 28) MiB at 1024 rows");
+            CHECK(buffers(a_in, next, none, true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
+                  "and once the kept plan is stored A is planned for it alone: the same (112, 28) MiB");
+        }
+
+        // The other direction: an admission that supplies more must not lower a live context's plan before it is
+        // stored. A's zone with a 160 MiB Graph floor bounds the pair at A's own 126 MiB, which refuses ffn_down at 1024
+        // rows; a later plan with a (150, 40) MiB pair raises the bound to 190 MiB, which supplies it.
+        const zone_onednn_plan                    a_tight    = plan(126 * mib, 160 * mib, 112 * mib, 14 * mib);
+        const ggml_sycl::zone_onednn_pp_admission held_tight = ggml_sycl::zone_onednn_pp_admission_of(a_tight, cap);
+        const zone_onednn_plan                    c_plan     = plan(190 * mib, 64 * mib, 150 * mib, 40 * mib);
+        const ggml_sycl::zone_onednn_pp_admission wider =
+            ggml_sycl::zone_onednn_pp_admission_next(true, a_tight, c_plan, cap, 0);
+        CHECK(held_tight.pair_bound_bytes == 126 * mib && wider.pair_bound_bytes == 190 * mib,
+              "the tight zone bounds the pair at 126 MiB, the wider plan kept in it at 190 MiB");
+        {
+            size_t src0 = 0, src1 = 0;
+            CHECK(buffers(a_in, held_tight, none, true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
+                  "under the tight zone A holds ffn_down's copies at 1024 rows");
+            CHECK(buffers(a_in, held_tight, moving_to(wider), true, 1024, &src0, &src1) && src0 == 112 * mib &&
+                      src1 == 28 * mib,
+                  "while the wider plan is not stored yet, A's live context keeps them: the plan does not fall early");
+            CHECK(buffers(a_in, wider, none, true, 1024, &src0, &src1) && src0 == 0 && src1 == 0,
+                  "once the wider plan is stored, A is planned for it alone and holds none");
+        }
+
+        // An owner with no live context, the loading model among them, is planned for the next admission alone: B under
+        // the tight zone would be refused its own pair at its 512-row load, but the zone it keeps holds B's pair.
+        const ggml_sycl::zone_onednn_pp_admission b_next =
+            ggml_sycl::zone_onednn_pp_admission_next(true, a_tight, b_plan, cap, 0);
+        {
+            size_t src0 = 1, src1 = 1;
+            CHECK(buffers(b_in, held_tight, moving_to(b_next), false, 512, &src0, &src1) && src0 == 0 && src1 == 0,
+                  "the loading model is planned for the zone it keeps: the zone it replaces does not inflate its plan");
+            CHECK(buffers(b_in, held_tight, moving_to(b_next), true, 512, &src0, &src1) && src0 == 170 * mib &&
+                      src1 == 17 * mib,
+                  "with a live context the same owner would hold its copies for the old zone until the plan is stored");
+        }
+
+        // A zone kept short keeps the kept plan's pair under a smaller Graph floor, so its bound is no lower and the
+        // plan derived from the next admission holds under it at every micro-batch.
+        const size_t                              short_cap  = 230 * mib;
+        const ggml_sycl::zone_onednn_pp_admission kept_short = ggml_sycl::zone_onednn_pp_admission_of(
+            ggml_sycl::zone_onednn_plan_keep_short(a_plan, b_plan, short_cap, 0), short_cap);
+        const ggml_sycl::zone_onednn_pp_admission short_next =
+            ggml_sycl::zone_onednn_pp_admission_next(true, a_plan, b_plan, short_cap, 0);
+        for (uint32_t n = 32; n <= 4096; n += 32) {
+            size_t w_short = 0, r_short = 0, w_next = 0, r_next = 0;
+            ggml_sycl::zone_dequant_f16_planned_at(a_in, kept_short, n, &w_short, &r_short);
+            ggml_sycl::zone_dequant_f16_planned_at(a_in, short_next, n, &w_next, &r_next);
+            CHECK(w_short <= w_next && r_short <= r_next,
+                  "a zone kept short refuses nothing the next admission supplies, at every micro-batch");
+        }
+
+        // No arena yet: the next admission is the live plan over the zone the reserve is asked for.
+        CHECK(same(ggml_sycl::zone_onednn_pp_admission_next(false, zone_onednn_plan(), b_plan, 0, 300 * mib),
+                   ggml_sycl::zone_onednn_pp_admission_of(b_plan, 300 * mib)),
+              "with no arena the next admission is the live plan over the planned ONEDNN zone");
+        CHECK(same(ggml_sycl::zone_onednn_pp_admission_of(b_plan, 300 * mib),
+                   ggml_sycl::zone_onednn_pp_admission{ true, 236 * mib, 170 * mib, 17 * mib }),
+              "the admission of a plan is its pair bound over the capacity and its two halves");
+
+        // Two zone sizings open on the device at once: B's load moves the plan to B's kept pair, and the oneDNN pair's
+        // reserve, sizing the zones from A's compute thread without the load's inventory lock, moves it to A's own plan
+        // read before B's store. Each sizing's settle closes its own move alone. A's live context holds ffn_down's
+        // copies while B's move is open, whichever sizing opened last and whichever ends first.
+        {
+            using moves_t = ggml_sycl::zone_onednn_pp_admission_moves;
+            moves_t      moves;
+            const size_t load_move    = ggml_sycl::zone_onednn_pp_admission_moves_open(moves, next);
+            // The reserve read the plan before B's store: it moves to the admission A's zone has now.
+            const size_t reserve_move = ggml_sycl::zone_onednn_pp_admission_moves_open(moves, held);
+            CHECK(load_move < moves_t::slots && reserve_move < moves_t::slots && load_move != reserve_move,
+                  "two open sizings hold two moves");
+            size_t src0 = 0, src1 = 0;
+            CHECK(buffers(a_in, held, moves, true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
+                  "the reserve's move opened after B's leaves B's open: A's live context holds (112, 28) MiB");
+            ggml_sycl::zone_onednn_pp_admission_moves_close(moves, reserve_move);
+            CHECK(buffers(a_in, held, moves, true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
+                  "the reserve's sizing ends first and B's move stays open: A still holds (112, 28) MiB");
+            ggml_sycl::zone_onednn_pp_admission_moves_close(moves, reserve_move);
+            CHECK(buffers(a_in, held, moves, true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
+                  "closing the reserve's move again, its slot still free, closes no other");
+            ggml_sycl::zone_onednn_pp_admission_moves_close(moves, load_move);
+            CHECK(buffers(a_in, held, moves, true, 1024, &src0, &src1) && src0 == 0 && src1 == 0,
+                  "once both settled with A's zone held, A is planned for it alone and holds none");
+            CHECK(ggml_sycl::zone_onednn_pp_admission_moves_open(moves, next) < moves_t::slots,
+                  "a closed slot opens again");
+        }
+
+        // More sizings open than there are slots: the one past them is counted, and while it is open every owner is
+        // planned for an admission that refuses every pair as well, so A holds ffn_down's copies under a zone whose
+        // every open admission supplies it. Its close takes that back.
+        {
+            using moves_t = ggml_sycl::zone_onednn_pp_admission_moves;
+            moves_t moves;
+            size_t  tokens[moves_t::slots];
+            for (size_t i = 0; i < moves_t::slots; ++i) {
+                tokens[i] = ggml_sycl::zone_onednn_pp_admission_moves_open(moves, held);
+            }
+            const size_t past = ggml_sycl::zone_onednn_pp_admission_moves_open(moves, held);
+            CHECK(past == moves_t::slots && moves.overflow == 1, "a move past the slots is counted, not dropped");
+            size_t src0 = 0, src1 = 0;
+            CHECK(buffers(a_in, held, moves, true, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
+                  "while it is open A holds ffn_down's (112, 28) MiB: the admission it stands for is unknown");
+            CHECK(buffers(a_in, held, moves, false, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
+                  "an owner with no live context too");
+            ggml_sycl::zone_onednn_pp_admission_moves_close(moves, past);
+            CHECK(moves.overflow == 0 && buffers(a_in, held, moves, true, 1024, &src0, &src1) && src0 == 0 && src1 == 0,
+                  "its close leaves the slots' admissions, which supply ffn_down: A holds none");
+            for (size_t i = 0; i < moves_t::slots; ++i) {
+                ggml_sycl::zone_onednn_pp_admission_moves_close(moves, tokens[i]);
+            }
+            bool any_open = false;
+            for (size_t i = 0; i < moves_t::slots; ++i) {
+                any_open = any_open || moves.open[i];
+            }
+            CHECK(!any_open && moves.overflow == 0, "every move closed leaves none open");
+        }
+    }
+
     // ---- Case 14: the planned dense scratch is ONE reservation that follows the runtime n_ubatch (llama.cpp-kpjw) --
     // B70, full card, Qwen3.6-27B perplexity (-c 512 gives n_ctx 2048 with 4 sequences, n_batch 2048): the plan was
     // sized at the load-time n_ubatch (512, 10027264 B), auto-ubatch then chose 2048 (40108288 B), and the compute

@@ -286,6 +286,85 @@ void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
     }
 }
 
+size_t zone_onednn_pp_admission_moves_open(zone_onednn_pp_admission_moves & moves,
+                                           const zone_onednn_pp_admission & next) {
+    for (size_t i = 0; i < zone_onednn_pp_admission_moves::slots; ++i) {
+        if (!moves.open[i]) {
+            moves.next[i] = next;
+            moves.open[i] = true;
+            return i;
+        }
+    }
+    ++moves.overflow;
+    return zone_onednn_pp_admission_moves::slots;
+}
+
+void zone_onednn_pp_admission_moves_close(zone_onednn_pp_admission_moves & moves, size_t token) {
+    if (token < zone_onednn_pp_admission_moves::slots) {
+        moves.open[token] = false;
+    } else if (token == zone_onednn_pp_admission_moves::slots && moves.overflow > 0) {
+        --moves.overflow;
+    }
+}
+
+void zone_dequant_f16_planned_for_owner(const zone_dequant_f16_inputs &        inputs,
+                                        const zone_onednn_pp_admission &       held,
+                                        const zone_onednn_pp_admission_moves & moves,
+                                        bool                                   context_live,
+                                        uint32_t                               n_ubatch,
+                                        size_t *                               weight_bytes,
+                                        size_t *                               src1_bytes_per_token) {
+    size_t w       = 0;
+    size_t r       = 0;
+    bool   planned = false;
+    auto   fold    = [&](const zone_onednn_pp_admission & admission) {
+        size_t aw = 0;
+        size_t ar = 0;
+        zone_dequant_f16_planned_at(inputs, admission, n_ubatch, &aw, &ar);
+        w       = std::max(w, aw);
+        r       = std::max(r, ar);
+        planned = true;
+    };
+    for (size_t i = 0; i < zone_onednn_pp_admission_moves::slots; ++i) {
+        if (moves.open[i]) {
+            fold(moves.next[i]);
+        }
+    }
+    if (moves.overflow > 0) {
+        // A bound of zero leaves every pair with a weight out of it: what no move's admission can refuse more than.
+        zone_onednn_pp_admission refuses_every_pair;
+        refuses_every_pair.arena_active = true;
+        fold(refuses_every_pair);
+    }
+    if (!planned || context_live) {
+        fold(held);
+    }
+    if (weight_bytes) {
+        *weight_bytes = w;
+    }
+    if (src1_bytes_per_token) {
+        *src1_bytes_per_token = r;
+    }
+}
+
+zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & plan, size_t capacity_bytes) {
+    zone_onednn_pp_admission admission;
+    admission.arena_active     = true;
+    admission.pair_bound_bytes = zone_onednn_pp_pair_bound(capacity_bytes, plan.bare_bytes, plan.graph_floor_bytes);
+    admission.planned_weights_bytes     = plan.weights_bytes;
+    admission.planned_activations_bytes = plan.activations_bytes;
+    return admission;
+}
+
+zone_onednn_pp_admission zone_onednn_pp_admission_next(bool                     arena_active,
+                                                       const zone_onednn_plan & stored,
+                                                       const zone_onednn_plan & live,
+                                                       size_t                   capacity_bytes,
+                                                       size_t                   planned_zone_bytes) {
+    return arena_active ? zone_onednn_pp_admission_of(zone_onednn_plan_keep(stored, live), capacity_bytes) :
+                          zone_onednn_pp_admission_of(live, planned_zone_bytes);
+}
+
 bool zone_mmq_src1_row_bytes(int64_t ne10, size_t * out) {
     if (!out || ne10 <= 0) {
         return false;

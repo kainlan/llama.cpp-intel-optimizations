@@ -5709,6 +5709,15 @@ class unified_cache {
     uint64_t         zone_room_epoch(vram_zone_id zone) const noexcept;
     void   dump_live_zone_allocations(vram_zone_id zone, const char * where, size_t max_entries = 32) const;
 
+    // What the oneDNN PP scratch admits on this cache's ONEDNN zone when `plan` describes it: the plan's halves and its
+    // pair bound over the zone's capacity (zone_onednn_pp_admission_of); none while the cache has no arena. Takes no
+    // lock.
+    zone_onednn_pp_admission onednn_pp_admission_with(const zone_onednn_plan & plan) const;
+    // What it admits now: onednn_pp_admission_with the stored plan. The op arm and the graph-entry walk read it
+    // (unified_cache_get_onednn_pp_pair_bound), and each zone sizing or restore of the plan settles the dense scratch
+    // plan on it. Takes onednn_zone_plan_mutex_ alone.
+    zone_onednn_pp_admission onednn_pp_admission() const;
+
     const vram_zone & get_zone(vram_zone_id zone) const { return arena_zones_[static_cast<int>(zone)]; }
 
     // Number of chunks.  Usually 1 (a single sycl::malloc_device covers the
