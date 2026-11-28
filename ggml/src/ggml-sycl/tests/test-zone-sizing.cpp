@@ -2311,6 +2311,7 @@ int main() {
                    a.planned_weights_bytes == b.planned_weights_bytes &&
                    a.planned_activations_bytes == b.planned_activations_bytes;
         };
+
         struct dense_model {
             size_t   hidden;
             size_t   ffn;
@@ -2318,6 +2319,7 @@ int main() {
             uint32_t n_ubatch;
             size_t   bare_mib;
         };
+
         const dense_model models[] = {
             { 5120, 17408, 5120, 4096, 306 }, // Qwen3-14B
             { 5120, 25600, 8192, 512,  275 }, // Qwen3-32B
