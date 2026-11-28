@@ -76,6 +76,12 @@ def views_of(text: str):
 _TOKEN_RE = re.compile(r"\w+|\S")
 
 
+def word(name: str) -> str:
+    """`name` with no word character before it. The pattern opens with the literal and checks the boundary with a
+    lookbehind, so the regex engine finds candidates by its literal search: a leading \\b scans ~10x slower."""
+    return r"%s(?<!\w%s)" % (re.escape(name), re.escape(name))
+
+
 def flex(text: str) -> str:
     """A regex for `text` that allows any whitespace between tokens (none needed between punctuation), so a clang-format
     re-alignment or re-wrap does not move the match."""
@@ -85,15 +91,12 @@ def flex(text: str) -> str:
         if i:
             word_pair = re.match(r"\w", tokens[i - 1][-1]) and re.match(r"\w", token[0])
             out.append(r"\s+" if word_pair else r"\s*")
-        out.append(re.escape(token))
-    pattern = "".join(out)
-    if re.match(r"\w", tokens[0][0]):
-        pattern = r"\b" + pattern
-    return pattern
+        out.append(word(token) if i == 0 and re.match(r"\w", token[0]) else re.escape(token))
+    return "".join(out)
 
 
 def calls(name: str) -> str:
-    return r"\b%s\s*\(" % re.escape(name)
+    return word(name) + r"\s*\("
 
 
 def count(pattern: str, text: str) -> int:
@@ -131,7 +134,7 @@ def check_sources(src):
 
 
 SETTER_SIG = r"static\s+void\s+ggml_sycl_set_moe_ptr_table_leases\s*\("
-UPDATE_SIG = r"\bbool\s+ggml_sycl_update_moe_ptr_table\s*\(\s*ggml_backend_sycl_context\s*&"
+UPDATE_SIG = word("bool") + r"\s+ggml_sycl_update_moe_ptr_table\s*\(\s*ggml_backend_sycl_context\s*&"
 UPLOAD_SIG = r"static\s+const\s+void\s*\*\s*const\s*\*\s*ggml_sycl_upload_moe_transient_ptr_table\s*\("
 SNAP = "ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle"
 SNAP_DEFINITION = flex("std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(const")
@@ -210,7 +213,7 @@ def check_update_stream(src):
 #   common.cpp 1: P12's clear in release_extra_gpu.
 #   common.hpp 1: the declaration.
 #   mmvq.cpp 1: a const read in mxfp4_moe_ptr_table_handle_for_tensor (the prepack arm's lease copy).
-BAG = r"\bmoe_expert_ptrs_leases\b"
+BAG = word("moe_expert_ptrs_leases") + r"(?!\w)"
 BAG_SITES = {"gs": 16, "common_cpp": 1, "common_hpp": 1, "mmvq": 1}
 
 
@@ -333,7 +336,7 @@ HYBRID_SITES = 4
 
 def check_r5d_decl(src):
     _, bare = views_of(src["gs"])
-    got = count(r"\b%s\b" % HYBRID, bare)
+    got = count(word(HYBRID) + r"(?!\w)", bare)
     assert got == HYBRID_SITES, "gs: %s has %d code sites, the census counts %d" % (HYBRID, got, HYBRID_SITES)
     decls = count(flex("const bool %s = ne12 == 1 || selected_hybrid_route;" % HYBRID), bare)
     assert decls == 1, "gs: the const declaration of %s occurs %d times, want 1" % (HYBRID, decls)
@@ -342,7 +345,7 @@ def check_r5d_decl(src):
 def check_r5d_nesting(src):
     raw = src["gs"]
     code, bare = views_of(raw)
-    opens = [m.start() for m in re.finditer(r"\bif\s*\(\s*%s\s*\)\s*\{" % HYBRID, bare)]
+    opens = [m.start() for m in re.finditer(word("if") + r"\s*\(\s*%s\s*\)\s*\{" % HYBRID, bare)]
     assert len(opens) == 2, "gs: `if (%s) {` occurs %d times, the census counts 2 (outer and inner); if R5d is now " \
         "reachable, give it its own bundle retain and regrade its row in %s" % (HYBRID, len(opens), DOC)
     outer_brace, inner_brace = (bare.index("{", at) for at in opens)
