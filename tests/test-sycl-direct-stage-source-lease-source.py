@@ -30,7 +30,7 @@ not tests/, which is test code, and not docs/, which is markdown):
     gc_completed are pinned whole; so is the prefetcher's request block (stage call
     through the end of hint_locked). Every statement in expert-prefetch.cpp or
     expert-prefetch.hpp that removes from or replaces inflight_ (erase, clear, swap, extract,
-    merge, assignment, std::move, std::exchange) is in RELEASES.
+    merge, assignment, std::move, std::exchange) is in RELEASES, apart from the forms LIMITS names.
   * In the dense preload, src_ptr is assigned only at its declaration and from `cached`,
     `cached` only from ggml_sycl_get_cached_tensor_ptr_for (whose only non-null return is
     get_cached_tensor_ptr's, pinned to return nullptr), and nothing takes their address;
@@ -50,7 +50,8 @@ LIMITS.  Each is one sentence.
     std::exchange, a reference or an alias of the descriptor is not seen, and a
     reassignment of the whole descriptor moves pointer and owner together, which this
     contract does not cover.
-  * A release spelled `std :: exchange` (spaces inside the qualifier) is not seen.
+  * A release spelled `std :: move` or `std :: exchange` (spaces inside the qualifier) is not seen.
+  * A swap whose argument before inflight_ holds a call or a cast is not seen.
   * A call spelled by token pasting (`direct_stage_##kind`) cannot be seen.
   * A call on a line that also holds a raw string with a stray quote can be misread.
   * A digit separator beside quote-holding string literals is read as a quote by
@@ -690,8 +691,8 @@ HELPER_CHECK = "the retain helper is pinned whole"
 CACHED_CHECK = "get_cached_tensor_ptr and ggml_sycl_get_cached_tensor_ptr_for are pinned whole"
 PRELOAD_CHECK = ("the dense preload takes cached only from ggml_sycl_get_cached_tensor_ptr_for and src_ptr only from "
                  "tensor->data or cached, and nothing takes their address")
-DESCRIPTOR_CHECK = ("the prefetch descriptor pairs src_ptr with its owner and hint_locked assigns no src_ptr and "
-                    "names the owner only to move it into the request")
+DESCRIPTOR_CHECK = ("the prefetch descriptor pairs src_ptr with its owner and hint_locked assigns no src_ptr "
+                    "with = and names the owner only to move it into the request")
 RELEASES_CHECK = "every statement that removes from or replaces inflight_ is in the release table"
 REQUEST = "the prefetch request block is pinned from the stage call to the end of hint_locked"
 CANCEL_CHECK = "cancel_all is pinned whole"
