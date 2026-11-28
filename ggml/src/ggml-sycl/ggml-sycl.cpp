@@ -77029,8 +77029,8 @@ bool ggml_sycl_update_moe_ptr_table(ggml_backend_sycl_context &  ctx,
         GGML_SYCL_DEBUG("[MOE-PTR] Host-only pointer table ready for %s; device upload skipped\n",
                         src0->name ? src0->name : "?");
     }
-    // ctx.stream() is the execution queue, or the device's default queue before the cache exists: never null, the
-    // host-only arm included, which is the one arm above that does not already dereference it.
+    // ctx.stream() is the execution queue, or the device's default queue before the cache exists: never null. Every
+    // path above has already dereferenced it at the cache lookup; the assert states the precondition the setter needs.
     GGML_ASSERT(stream != nullptr && "MoE pointer-table update has no stream to retain replaced leases behind");
     ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(table_leases), *stream);
 
