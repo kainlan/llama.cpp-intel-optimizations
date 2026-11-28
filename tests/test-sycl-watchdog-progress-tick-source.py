@@ -26,6 +26,10 @@ THE CONTRACT.  With comments blanked:
       batched executor refuses and a std::async producer loops once per task) the success
       path ticks once, after the output copy and before `return true`, never inside the
       row loop.  It is the single-threaded CPU expert producer, so the slowest one.
+  W7. (ggml_sycl_cpu_moe_host_aos_execute_batch, the direct route's host leg, which runs all of a
+      leg's tasks as one batch on the CPU arena, llama.cpp-lj12) the success path ticks exactly
+      once, at the function's own brace depth after its item loops, never inside an item, and
+      then returns true.
   W4. No polling and no knob.  watchdog_thread_fn waits on nothing and queries no event,
       the heartbeat stays one relaxed store, and neither W1's nor W2's function gains a
       getenv.
@@ -53,6 +57,7 @@ TICK = "ggml_sycl_watchdog_heartbeat();"
 QUEUE_WAIT_SIG = r"static\s+void\s+ggml_sycl_trace_queue_wait\s*\(\s*queue_ptr\s+q\s*,[^)]*\)\s*\{"
 RUN_SIG = r"static\s+void\s+cpu_expert_mul_mat_batched_run\s*\([^)]*\)\s*\{"
 RECIPE_SIG = r"bool\s+ggml_sycl_cpu_moe_host_aos_execute\s*\([^)]*\)\s*\{"
+BATCH_SIG = r"bool\s+ggml_sycl_cpu_moe_host_aos_execute_batch\s*\([^)]*\)\s*\{"
 ADAPTIVE_SIG = r"void\s+ggml_sycl_cpu_expert_mul_mat_adaptive\s*\([^)]*\)\s*\{"
 THREAD_SIG = r"static\s+void\s+watchdog_thread_fn\s*\([^)]*\)\s*\{"
 HEARTBEAT_SIG = r"void\s+ggml_sycl_watchdog_heartbeat\s*\(\s*\)\s*\{"
@@ -129,6 +134,15 @@ def check_batched(dispatch: str) -> None:
             + re.escape(TICK) + r" if \(reject\) \*reject = moe_batch_reject_reason::NONE; return true;$")
     if recipe.count(TICK) != 1 or not re.search(tail, recipe):
         fail("W6", "the host-recipe expert executor does not tick once after its output copy and before it returns")
+    batch = body_of(code, BATCH_SIG, "W7")
+    shape = strip_strings(batch)
+    ticks = [m.start() for m in re.finditer(re.escape(TICK), batch)]
+    items = batch.rfind("run_item(i);")
+    if len(ticks) != 1 or items < 0 or ticks[0] < items or \
+            shape[:ticks[0]].count("{") != shape[:ticks[0]].count("}") or \
+            not re.search(re.escape(TICK) + r" return true;$", flat(batch)):
+        fail("W7", "the batch host-recipe executor does not tick exactly once, after and outside its item loops, "
+                   "right before it returns true")
     adaptive = flat(body_of(code, ADAPTIVE_SIG, "W3"))
     want = ("for (int i = 0; i < n_reduced; i++) { cpu_expert_mul_mat_int4(tasks[n_full + i]); } "
             "if (n_reduced > 0) { " + TICK + " }")
@@ -168,7 +182,7 @@ def read_sources(root: Path) -> dict:
 
 def check(s: dict) -> None:
     check_queue_wait(s["backend"])
-    check_batched(s["dispatch"])  # W2, W6, W3
+    check_batched(s["dispatch"])  # W2, W6, W7, W3
     check_no_polling(s["backend"], s["dispatch"], s["common"])
     check_doc_and_banner(s["doc"], s["common"])
 
@@ -176,6 +190,29 @@ def check(s: dict) -> None:
 def self_test(s: dict) -> int:
     def sub(pattern: str, repl: str, flags: int = 0):
         return lambda text: re.sub(pattern, repl, text, count=1, flags=flags)
+
+    class MutantDrift(Exception):
+        pass
+
+    BATCH_TICK = r"\n\s*ggml_sycl_watchdog_heartbeat\(\);\n"
+
+    def one(pattern: str, repl: str, text: str) -> str:
+        """Exactly one substitution, or the mutant's anchor drifted: a W7 placement mutant whose insertion missed
+        would otherwise pass as "no tick"."""
+        out, n = re.subn(pattern, repl, text, count=2)
+        if n != 1:
+            raise MutantDrift(f"{pattern!r} matched {n} times, not once")
+        return out
+
+    def in_batch(mutate):
+        """Apply `mutate` to the batch host-recipe executor's definition alone (W7)."""
+        def apply(text: str) -> str:
+            m = re.search(BATCH_SIG, text)
+            if not m:
+                return text
+            end = text.index("\n}\n", m.end()) + 3
+            return text[:m.start()] + mutate(text[m.start():end]) + text[end:]
+        return apply
 
     untraced = r"(ggml_sycl_cpu_job_gates_clear_queue_wait\(gate_sleep\);\n)(\s*)ggml_sycl_watchdog_heartbeat\(\);\n(\s*return;)"
     # The untraced branch's head inside ggml_sycl_trace_queue_wait; other functions also have `if (!enabled) {`.
@@ -212,6 +249,16 @@ def self_test(s: dict) -> int:
                           r"\n\2ggml_sycl_watchdog_heartbeat();\1",
                           re.sub(r"(std::memcpy\(task\.output, output, [^\n]*\n(?:\s*//[^\n]*\n)*)\s*ggml_sycl_watchdog_heartbeat\(\);\n",
                                  r"\1", t, count=1), count=1), "W6"),
+        ("batch executor no tick", "dispatch", in_batch(lambda b: one(BATCH_TICK, "\n", b)), "W7"),
+        ("batch executor ticks per element", "dispatch",
+         in_batch(lambda b: one(r"(\n(\s*)tasks\[t\]\.output\[n\] = dot;\n)", r"\1\2ggml_sycl_watchdog_heartbeat();\n",
+                                one(BATCH_TICK, "\n", b))), "W7"),
+        ("batch executor ticks in its serial item loop", "dispatch",
+         in_batch(lambda b: one(r"(for \(size_t i = 0; i < n_items; \+\+i\) \{\n(\s*)run_item\(i\);\n)",
+                                r"\1\2ggml_sycl_watchdog_heartbeat();\n", one(BATCH_TICK, "\n", b))), "W7"),
+        ("batch executor ticks before its items", "dispatch",
+         in_batch(lambda b: one(r"(\n(\s*)bool ran = false;\n)", r"\n\2ggml_sycl_watchdog_heartbeat();\1",
+                                one(BATCH_TICK, "\n", b))), "W7"),
         ("reduced loop no tick", "dispatch",
          sub(r"\n\s*if \(n_reduced > 0\) \{\n\s*ggml_sycl_watchdog_heartbeat\(\);[^\n]*\n\s*\}", ""), "W3"),
         ("watchdog thread polls an event", "common",
@@ -230,7 +277,12 @@ def self_test(s: dict) -> int:
     bad = 0
     for name, key, mutate, pin in mutants:
         m = dict(s)
-        m[key] = mutate(s[key])
+        try:
+            m[key] = mutate(s[key])
+        except MutantDrift as e:
+            print(f"  self-test: mutant '{name}' did not apply: {e}")
+            bad += 1
+            continue
         if m[key] == s[key]:
             print(f"  self-test: mutant '{name}' did not apply")
             bad += 1

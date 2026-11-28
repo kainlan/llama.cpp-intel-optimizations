@@ -8231,7 +8231,11 @@ temporary, `packed_rows_dev`, as Task 24's BF16 arm admits its row map; the scra
   - Inkling's B70 prompt runs about 4.7% faster at pp512 and about 3% faster on the long prompt.
 - *Next.* The remaining per-expert submission is the dequant, 96,556 per pass with 768.8 GB written. The profile
   does not time its kernel. The next task measures that time and removes the per-micro-batch dequant (see "Not in
-  scope" above).
+  scope" above). **Scheduled (2026-11-28):** see
+  `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md` for the full specs of **Task 26a** (batched per-phase F16
+  dequant + dequant profiler timing, `llama.cpp-cl5q` part b), **Task 26b** (`fmcp` Stage 4 width lift past 512 rows),
+  **Task D1** (decode host-submission overhead: `binbcast` `REUSE`, `REPEAT` elision, resident-decode bundle/scratch
+  reuse, tiny F32 GEMV), and **Task H1** (`IQ1_S`/`IQ1_M`/`IQ4_XS` MMVQ-ID kernels + claim-without-ring guard).
 - *Follow-ups on `llama.cpp-cl5q`* (comment `c-pkth`): the table could carry `{i1, i2, packed_row}` directly, and the
   table's upload could share the row map's stage.
 
@@ -8860,10 +8864,265 @@ run ran once, B70 = `level_zero:0`, B50 = `level_zero:1`, and pp / tg are in t/s
 - *What the task bought.* The per-expert dequant is gone. Inkling's B70 prompt runs about 20% faster at pp512 and
   about 19% faster on the long prompt, with perplexity no worse.
 
+### Task 27: The direct route's host leg runs its NVFP4 tasks as one batch on the CPU arena (written 2026-11-28)
+
+**Tracker:** `llama.cpp-lj12`, comment c-ivev, which holds the attribution and the ruling.
+
+**Why.** On the B50, Inkling's 4737-token prompt takes 227 s (20.9 t/s). The device is busy for about 55 s of that.
+- Placement leaves about 32% of the expert groups on the host. A mixed layer is not claimed by the batched executor,
+  because the claim needs every expert on the card. So the layer takes the direct MMID route:
+  - its card experts run `mmvq_submit_q1_nvfp4_aos_id_admitted`;
+  - its HOST experts run `ggml_sycl_moe_direct_host_launch` (`ggml-sycl.cpp:93287`), one `std::async` thread per op.
+- That thread calls `ggml_sycl_cpu_moe_host_aos_execute` (`cpu-dispatch.cpp:934`) once per (token, expert)
+  occurrence, with `execution_rows = 1`. Each call is a full N-row GEMV: it reads all of the expert's weights, uses one
+  thread, and shares nothing with the expert's other tokens.
+- The node's queue then joins the job with a host task before the scatter, so the card waits on that one thread on
+  every layer.
+- perf (`inkling/t-lj12-attr-b50/perf.data`) puts about 127 CPU-s in `ggml_vec_dot_nvfp4_q8_0`, on 387 short-lived
+  threads. That is the B50 prompt's largest cost.
+
+**What changes.** One new executor, `ggml_sycl_cpu_moe_host_aos_execute_batch`, runs every task of a leg as one batch:
+1. It checks every task with `cpu_moe_host_aos_check_into` before it computes anything.
+2. It quantizes each task's activation row once, into a caller-supplied Q8 buffer.
+3. It computes `output[t][n] = vec_dot(K, weight_row_n, q8[t])` over work items, each a (weight, block of 64 output
+   rows) pair, on the CPU arena (`ggml_sycl_cpu_arena()`, `cpu-dispatch.cpp:3327`). An item loops its rows outermost
+   and the tasks of its weight innermost, so a weight row (about 1.3 KB at K = 2304) is read from memory once for all of
+   that expert's tokens.
+
+Each output element is still one `traits->vec_dot` call on the same Q8 row and the same weight row as today, so the
+result is bit-identical to running the tasks one after another. Placement, the recipe, the marker, the join and the
+scatter do not change. `ggml_sycl_cpu_moe_host_aos_execute` stays as it is: it is the reference the new test compares
+against, and the single-task executor.
+
+**File scope.**
+- `ggml/src/ggml-sycl/cpu-dispatch.hpp` (declaration, after `:161`), `ggml/src/ggml-sycl/cpu-dispatch.cpp` (definition,
+  after `ggml_sycl_cpu_moe_host_aos_execute` at `:981`).
+- `ggml/src/ggml-sycl/ggml-sycl.cpp`:
+  - `moe_direct_host_work` (`:86688`) gains `ggml_sycl::mem_handle activation_q8;` (`[task][qrow]`);
+  - `ggml_sycl_moe_direct_host_prepare` (`:93143`) allocates it;
+  - `ggml_sycl_moe_direct_host_launch` (`:93287`) calls the batch.
+- `tests/test-sycl-moe-resolved-batch.cpp`: the new host test.
+- The source contracts that pin the old loop (see Contracts).
+
+**Declaration (`cpu-dispatch.hpp`).**
+
+```cpp
+// Runs the tasks of a direct-route host leg as one batch (llama.cpp-lj12, plan Task 27). Every task is one row
+// (execution_rows == 1) of a Q1_0 or NVFP4 HOST expert in AOS, and all tasks share one type, K and N; tasks may share
+// a weight. q8 holds n_tasks rows of ggml_row_size(vec_dot_type, K) bytes, owned by the caller. Each task's activation
+// row is quantized once into its q8 row, and output[n] = vec_dot(weight row n, q8 row) is computed over (weight, block
+// of rows) items on the CPU arena. Each element is the single vec_dot call that ggml_sycl_cpu_moe_host_aos_execute
+// makes, so the result is bit-identical to running the tasks one after another. Every task passes the host recipe's
+// check before anything is computed. On the first refusal nothing is written, *reject names the reason and
+// *failed_task the task. n_tasks == 0 is a no-op that returns true. Each task's output row must be its own.
+// let_go, when not null, is read after the checks, at the start of each item and after the items: once it reads
+// true, no further item starts, and the call returns false with *reject == NONE and *failed_task == n_tasks.
+bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *        tasks,
+                                              size_t                               n_tasks,
+                                              void *                               q8,
+                                              size_t                               q8_bytes,
+                                              ggml_sycl::moe_batch_reject_reason * reject      = nullptr,
+                                              size_t *                             failed_task = nullptr,
+                                              const std::atomic<bool> *            let_go      = nullptr);
+```
+
+The `let_go` parameter, the item-level stop and the `n_tasks > 8` arena guard in step 4 were added by the
+code-quality review (2026-11-28): a leg let go mid-batch waits for at most the items in hand, not the whole batch.
+
+**Definition (`cpu-dispatch.cpp`).** Write it in this order:
+1. Set `*reject = NONE`. If `n_tasks == 0`, return true.
+2. Check each task with `cpu_moe_host_aos_check_into` into a `std::vector<cpu_moe_host_aos_checked>` of `n_tasks`.
+   Refuse the batch, and set `*failed_task = t`, if:
+   - the check refuses (keep its reason);
+   - `checked.rows != 1`, as `RECIPE_MISMATCH`;
+   - the task's `recipe.request.type`, `K` or `N` differs from task 0's, as `RECIPE_MISMATCH`.
+3. Let `qrow = ggml_row_size(checked[0].traits->vec_dot_type, K)`, and `wrow = ggml_row_size(type, K)`. If `q8 ==
+   nullptr` or `q8_bytes < n_tasks * qrow`, refuse `WORKSPACE_UNDERSIZED` with `*failed_task = 0`.
+3b. If `let_go` is set, return false with `*reject = NONE` and `*failed_task = n_tasks`, before anything is quantized
+   or written.
+4. Quantize: for each t, `checked[t].vdt->from_float(tasks[t].activations, q8 + t * qrow, K)`. Under
+   `GGML_SYCL_HAS_TBB` and `n_tasks > 8`, do it inside `ggml_sycl_cpu_arena().execute([&]{
+   parallel_for(blocked_range<size_t>(0, n_tasks, 8), ...) })`, otherwise serially: a decode leg's 2-3 tasks
+   quantize on the job's own thread.
+5. Group: build `std::vector<uint32_t> order(n_tasks)` with 0..n-1, and `std::stable_sort` it by
+   `checked[t].weight.ptr`. Then build `std::vector<std::pair<uint32_t, uint32_t>> groups`, the `[begin, end)` runs in
+   `order` that share a weight pointer.
+6. Items: `constexpr int rows_per_item = 64`, `blocks = (N + 63) / 64`, `n_items = groups.size() * blocks`. Item `i` is
+   group `i / blocks` and rows `[(i % blocks) * 64, min(N, + 64))`. It returns at once if `let_go` is set. Its body:
+   ```cpp
+   for (int n = n0; n < n1; ++n) {
+       const uint8_t * row = static_cast<const uint8_t *>(checked[order[g.first]].weight.ptr) + size_t(n) * wrow;
+       for (uint32_t j = g.first; j < g.second; ++j) {
+           const uint32_t t = order[j];
+           float dot = 0.0f;
+           traits->vec_dot(K, &dot, sizeof(float), row, 0, q8b + size_t(t) * qrow, 0, 1);
+           tasks[t].output[n] = dot;
+       }
+   }
+   ```
+   Under `GGML_SYCL_HAS_TBB` and `n_items > 1`, run the items in `ggml_sycl_cpu_arena().execute(...)` with
+   `parallel_for(blocked_range<int>(0, n_items, 1), ...)`. Otherwise run them in a plain loop.
+7. If `let_go` is set, return false with `*reject == NONE` and `*failed_task = n_tasks`. Otherwise call
+   `ggml_sycl_watchdog_heartbeat()` once, after the items, as the single-task executor does once per task, and
+   return true.
+
+The batch writes straight into `tasks[t].output`. It does not use the recipe workspace (`task.workspace`) and does not
+copy through it. The check still validates the workspace lease, as today.
+
+**Prepare (`ggml_sycl_moe_direct_host_prepare`).** The traits lookup and its refusal come before the work object is
+made, so a refused leg allocates nothing; the allocation follows the `output` allocation (`:93224-93228`):
+- `const size_t q8_size = host.size() * ggml_row_size(<the type's vec_dot_type>, K);`. Take the type from
+  `ggml_sycl_get_type_traits_cpu(src0->type)->vec_dot_type`, the way `cpu_moe_host_aos_check_into` finds it
+  (`cpu-dispatch.cpp:901-902`). If the traits or the `vec_dot_type` traits are missing, refuse
+  `refuse_workspace("activation_q8", 0, std::nullopt)`.
+- Allocate `work->activation_q8` with `allocate_managed_host_pinned(queue, ctx.device, q8_size,
+  alloc_role::EXPERT_STAGING, runtime_category::HOST_COMPUTE, "moe_direct_host_activation_q8", ...)`. On failure,
+  `refuse_workspace("activation_q8", q8_size, std::nullopt)`. It has no plan term, the same as `activation` and
+  `output`. It is `host.size()` rows of `ggml_row_size(vec_dot_type, K)` bytes, about 0.27x the f32 bytes of that
+  many rows. It is not a quarter of the f32 activation span: the span holds dense rows, and for gate_up (`ne11 == 1`) up
+  to top_k tasks share one dense row, so the Q8 buffer can be about 2.1x the span: Inkling's top_k is 8
+  (`n_expert_used = 8` in its load log, as the 2026-11-28 re-review read it), and 8 x 0.27 is about 2.1. It is
+  unplanned like `activation` and `output`, and fits through the same host SCRATCH headroom (corrected 2026-11-28,
+  code-quality review).
+- Update the comment at `:93202-93204` to list `activation_q8` with the buffers that have no plan term.
+
+**Launch (`ggml_sycl_moe_direct_host_launch`).** Replace the per-task loop (`:93300-93319`) with:
+```cpp
+if (held->let_go.load(std::memory_order_acquire)) {
+    throw std::runtime_error("MUL_MAT_ID direct route host job let go before its tasks ran");
+}
+ggml_sycl::moe_batch_reject_reason reject = ggml_sycl::moe_batch_reject_reason::NONE;
+size_t                             failed = 0;
+bool                               executed = ggml_sycl_cpu_moe_host_aos_execute_batch(
+    held->tasks.data(), held->tasks.size(), held->activation_q8.resolve().ptr, held->activation_q8_bytes,
+    &reject, &failed, &held->let_go);
+```
+- After the injection, `!executed` with `reject == NONE` and `let_go` set throws
+  `"MUL_MAT_ID direct route host job let go before all its tasks ran"`: the batch stopped, and refused nothing.
+- `moe_direct_host_work` stores `size_t activation_q8_bytes` next to the handle, set in prepare.
+- Keep the `GGML_SYCL_Q1_NVFP4_ROUTE_TESTING` injection as it is, once per job, setting `failed = 0`.
+- On `!executed`, log `[MOE-HOST-JOB] ... occurrence=%u` with `held->occurrences[failed]` (guard `failed <
+  occurrences.size()`), then throw as today.
+- Update the comments on `moe_direct_host_work` (`:86684-86687`, and the `workspace` field "used by each task in turn")
+  and on the launch (`:93284-93286`): the job runs its tasks as one batch on the CPU arena, and the recipe workspace is
+  checked but not written by the batch.
+
+**RED (host test, `tests/test-sycl-moe-resolved-batch.cpp`).** Add `test_host_aos_execute_batch()` beside the
+existing host-executor test (`:960-1070`), built the same way (`route_for`, `plan_moe_host_workspace`,
+`build_moe_resolved_batch`, an aligned workspace). Run it for `GGML_TYPE_NVFP4` and `GGML_TYPE_Q1_0` at K = 256 and N
+= 96, so the last row block is partial.
+1. Three expert weight buffers with distinct contents. Seven tasks on experts `{0, 1, 0, 2, 1, 0, 2}`, each with its
+   own activation row (`float((k * 7 + t * 3) % 13) / 4.0f - 1.5f`), each `execution_rows = 1`.
+2. Expected: run `ggml_sycl_cpu_moe_host_aos_execute` on each task into its own `expected[t]` row.
+3. Batch: outputs set to 99.0f, a q8 buffer of exactly `7 * qrow` bytes, `execute_batch` returns true, and
+   `std::memcmp(output, expected)` is 0 for every row. The check is bit-exact, not a tolerance.
+4. `q8_bytes = 7 * qrow - 1`: returns false with `WORKSPACE_UNDERSIZED`, and every output float is still 99.0f.
+5. Task 4 with `execution_rows = 2` (keep its admitted rows at 2 or more): returns false, `RECIPE_MISMATCH`,
+   `failed_task == 4`, and every output is still 99.0f.
+6. `n_tasks = 0`: returns true and writes nothing.
+7. One task alone matches its serial row bit-exactly, so a group of one is covered.
+
+Run: `ctest --test-dir build -R '^test-sycl-moe-resolved-batch$' --output-on-failure`. Before GREEN it fails to
+compile, because the function does not exist.
+
+**GREEN.** The executor, the prepare and the launch above. Build `ggml-sycl`, `test-sycl-moe-resolved-batch` and
+`llama-completion`, then run the host test and the source contracts below. Report the device runs for the lead; the
+implementer runs none.
+
+**Contracts that this task updates on purpose.**
+- `tests/test-sycl-watchdog-progress-tick-source.py`: W6 pins the heartbeat in `ggml_sycl_cpu_moe_host_aos_execute`.
+  Keep W6, and add a claim that the batch calls `ggml_sycl_watchdog_heartbeat()` exactly once, after its item loop
+  and outside it, with a mutant that moves the call into the loop.
+- `tests/test-sycl-private-cpu-traits-source.py` (`:130`): the count of trait lookups in `cpu-dispatch.cpp` changes if
+  the batch adds one. Update the count and its comment.
+- Run `inkling/lead/t7a/sweeps.sh` (the lead's) on the branch tip, or both of its sweeps by hand. Fix every red this
+  task causes. The four known reds stay red.
+
+**Commit:** `sycl: the direct MMID route's host leg runs its NVFP4 tasks as one batch on the CPU arena
+(llama.cpp-lj12)`. Stage only the files above.
+
+**Gotchas.**
+- Bit-exactness is the acceptance check on the device too: Inkling's B50 long-prompt text must stay byte-identical to
+  `inkling/t26b5-long-b50-b0d0937d98/out.txt`. Do not change the quantization (`vdt->from_float` per task row), the
+  vec_dot call or its arguments. Do not accumulate over K blocks in a new order.
+- `ggml_sycl_cpu_arena()` and `ggml_sycl_tbb` exist only under `GGML_SYCL_HAS_TBB` (`cpu-dispatch.cpp:54-60` and
+  `:3324-3331`). The arena is defined after `:981`, so declare it before the batch function. A forward declaration
+  is already at `:377`; use it.
+- The body must not throw, and nothing in it allocates. `order` and `groups` are built before the parallel region.
+- Tasks of one weight may be far apart in occurrence order. The output rows stay in task order (`tasks[t].output`), so
+  the scatter is unchanged.
+- The job thread is the leg's `std::async` thread. Calling `arena.execute` from it makes it the arena's master; that is
+  how `cpu_expert_mul_mat_batched_run`'s non-pool callers run too (`cpu-dispatch.cpp:1545-1551`).
+- Decode also takes this leg on the B50: about 2-3 host tasks per op. The batch parallelizes those over row blocks as
+  well. The lead's ABBA has an Inkling B50 tg cell for this. Do not add a work threshold unless that cell regresses.
+- Line numbers are from `fdc64e955`. Find each site by its code.
+
+**Lead acceptance.** Run in this order, once each, on the merged `feat/inkling2` build:
+1. The Mistral and GPT-OSS gates, and the Inkling gate on the B70, the B50 and both cards.
+2. The B50 long prompt, plain:
+   - its text must be byte-identical to `t26b5-long-b50-b0d0937d98/out.txt`;
+   - record its pp / tg against 20.64 / 7.36.
+3. The B50 long prompt under `perf record -F 49` (`run-long-perf.sh`): `ggml_vec_dot_nvfp4_q8_0`'s samples must be
+   spread over the arena's threads, not on one thread per job. Record its CPU-s against 127.
+4. `sweeps.sh`, with no new red.
+5. `abba.sh`, base `fdc64e955` against new, with a fifth cell: Inkling B50 pp512.
+   - That cell must read REAL-UP.
+   - The Inkling B50 tg cell must be NOISE or REAL-UP.
+   - Every other cell must be NOISE. A flag under 1% gets a BAAB before it is read as real.
+6. Merge, then push to `fork/master` fast-forward only, under the standing authorization.
+
+**Lead acceptance record (2026-11-28), on `feat/inkling2`'s full build at `5f00984a52`, base `fdc64e955`.** Each
+device run ran once, B70 = `level_zero:0`, B50 = `level_zero:1`, and pp / tg are in t/s. Evidence is in `inkling/t27-*`.
+
+*Review.* Spec review PASS. Quality review FAIL, then fixed. Re-reviews r2, r3 and r4 PASS. Every finding, minors
+included, was fixed by the implementer.
+
+*Host test.* `test-sycl-moe-resolved-batch` passed under `GPU.lock` at `5f00984a52`.
+
+*Step 1, gates.*
+- Mistral passes on the B70.
+- GPT-OSS passes on the B50 and the B70 (count line 1).
+- Inkling passes on the B70, the B50 and both cards.
+- No kernel fault line appeared on any run.
+
+*Step 2, long prompt (4737 tokens at `-c 8192`).*
+- B50: 22.24 / 7.85, against 20.64 / 7.36, which is +7.8% / +6.7%. The text is byte-identical to
+  `t26b5-long-b50-b0d0937d98`.
+- B70: 368.06 / 28.34, against 381.96 / 28.31. The B70 has no host leg, and its text is byte-identical too.
+
+*Step 3, perf. NOT MET.*
+- `ggml_vec_dot_nvfp4_q8_0` takes 6560 samples, about 134 CPU-s. That is the same work as before, as a bit-exact
+  batch must be.
+- About 98 CPU-s ran on the leg's `std::async` job threads: 157 short-lived threads, each almost entirely vec_dot.
+- The 22 arena workers, mostly on the E-cores, took about 18 CPU-s.
+- So the batch runs, but `arena.execute(parallel_for)` barely spreads its items. That is why the long prompt gained
+  14 s and not the ~100 s the attribution allowed.
+- The cause is open: `llama.cpp-o1hw`, with hypotheses and a first probe.
+
+*Step 4, sweeps.* There is no new red.
+- Sweep 1 has the three known reds: `test-llama-lazy-declaration-source`, `test-llama-lazy-range-record-source` and
+  `test-llama-context-cpu-only-compile`. `sycl-private-cpu-traits-source` is now green.
+- Sweep 2 is 22 of 22, run with the build registered on miniconda's python. The first run of sweep 2 had the
+  alloc-zone family red and three skips. That came from a detached build that had re-registered `/usr/bin/python3`,
+  not from the code.
+
+*Step 5, ABBA* (8 reps per arm, per-arm medians).
+- Inkling B50 pp512: 33.96 / 34.11 to 40.88 / 40.57, **REAL-UP, +19.6%**.
+- Inkling B50 tg128: 10.61 / 10.62 to 11.60 / 11.59, **REAL-UP, +9.2%**.
+- The Inkling B70 and Mistral B70 cells read MIXED or REAL-UP by under 0.2%.
+- GPT-OSS B50 pp read REAL at -0.5%, and its tg read MIXED.
+  - A reversed-order BAAB of that cell flipped pp to REAL-UP.
+  - Pooled over both orders, pp is -0.11% and tg -0.19%, both within one stddev (pp stddev about 15). The cell is
+    noise.
+
+*Decision.* The change is pushed although step 3 is not met. It is bit-exact; it gains on the B50 prompt and decode;
+it regresses no cell. The part of the leg that does not parallelize yet is no slower than before Task 27. Making the
+arena actually spread the items is `llama.cpp-o1hw`.
+
 ## Tracker tasks owed (kept here because the tracker is unreachable from the lead session)
 
 *Left by Task 21, step 1d (2026-11-24):*
-- IQ expert types have no device prompt route without the ring. IQ1_S, IQ1_M and IQ4_XS have no MMVQ id kernel, so
+- **[Scheduled: Task H1 in `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md`]** IQ expert types have no device prompt route without the ring. IQ1_S, IQ1_M and IQ4_XS have no MMVQ id kernel, so
   a resident prompt node of theirs runs only on the batched oneDNN executor, in the PP MoE ring, and decode stays
   refused for them. Step 1d therefore keeps their ring even where the plan made with it leaves their experts on the
   host, and a model whose IQ experts overflow a card pays the ring's room in experts moved to the host. The executor's
@@ -8910,11 +9169,12 @@ run ran once, B70 = `level_zero:0`, B50 = `level_zero:1`, and pp / tg are in t/s
 - The Q1_0/NVFP4 direct route copies the ids to the host and waits for them on every expert node
   (`ggml_sycl_copy_ids_to_host` under `MOE_WAIT_B1`): 88 waits per decoded Inkling token. Task 8g's BF16
   route reads the ids on the card from the tensor's full-coverage table. Candidate for Stage 3: the same for
-  Q1_0/NVFP4 when every expert is on the card.
-- The bin-broadcast op submits a marker per op in its default event mode and waits on the whole queue after
+  Q1_0/NVFP4 when every expert is on the card. *(Done for all-resident NVFP4 decode in Task 18; per-node host cost
+  follow-up scheduled as Task D1c in `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md`.)*
+- **[Scheduled: Task D1a in `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md`]** The bin-broadcast op submits a marker per op in its default event mode and waits on the whole queue after
   any op with a staged host source (`binbcast.cpp`). Candidates for Stage 3; the census after Tasks 8g and 8i
   says who still stages.
-- The residual query weights (`attn_res_query`, `ffn_res_query`, `output_res_query`, `msg_query`) go through
+- **[Scheduled: Task D1b in `docs/plans/2026-11-28-sycl-multi-track-perf-roadmap.md`]** The residual query weights (`attn_res_query`, `ffn_res_query`, `output_res_query`, `msg_query`) go through
   a `REPEAT` that is an identity copy at one token (`src/models/inkling2.cpp`, `graph::mix`): 208 dispatches
   per decoded token.
 - GPT-OSS's 72 expert `.bias` tensors are planned dense on the card and registered as expert weights, the
