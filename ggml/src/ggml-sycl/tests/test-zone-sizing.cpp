@@ -914,6 +914,9 @@ int main() {
         CHECK(zone_scoped_maxima(layers).dequant_f16_weight_bytes == 0 &&
                   zone_scoped_maxima(layers).dequant_f16_src1_bytes_per_token == 0,
               "default scratch, layer weights only: the zone's plan supplies them all, the dequant plan is empty");
+        CHECK(zone_scoped_maxima(layers).dequant_f16_pair_weight_bytes == layer_w &&
+                  zone_scoped_maxima(layers).dequant_f16_pair_src1_bytes_per_token == 4096 * F16_BYTES,
+              "they are the pair figures instead, counted only where the scratch refuses their pair (Case 14o)");
 
         std::vector<zone_tensor_desc> with_head = layers;
         with_head.push_back(marked("output.weight", 4096, 32000, head_w, true));
@@ -927,6 +930,8 @@ int main() {
         }
         CHECK(zone_scoped_maxima(off).dequant_f16_weight_bytes == layer_w,
               "scratch off: the layer weights draw the dequant buffers, so they size the plan");
+        CHECK(zone_scoped_maxima(off).dequant_f16_pair_weight_bytes == 0 && mh.dequant_f16_pair_weight_bytes == layer_w,
+              "neither a type the scratch is off for nor the head is a pair figure");
 
         // The unconditional marks (dense Q8_0) still count, and the two sources take the larger.
         std::vector<zone_tensor_desc> mixed = layers;
@@ -1580,6 +1585,238 @@ int main() {
         }
     }
 
+    // ---- Case 14o: an op the scratch refuses at the context's micro-batch is held by the dequant plan --------------
+    // Mistral 7B Q4_0 on the B50 at its default context, micro-batch chosen by the auto-ubatch ladder: the load planned
+    // the pair at 512 rows, the ladder chose 2048, and the graph-entry walk refused the first prompt graph ("the dense
+    // f16 dequant src0 buffer needs 112.0 MB (widest op ffn_gate-0) ... planned 0.0 MB for both buffers at the runtime
+    // n_ubatch=2048"). The classifier had left every per-layer Q4_0 weight out of the plan as the zone's own, while the
+    // runtime's verdict at 2048 rows refused each one's pair. Asked as one question at the context's micro-batch, every
+    // op is supplied by the scratch or held by the plan, never neither, and the plan stays empty wherever the scratch
+    // supplies every op (no idle reservation at the planning micro-batch).
+    {
+        const size_t mib   = 1024u * 1024u;
+        // A dense Q4_0 per-layer weight, marked as unified_cache_adapt_zone_inventory marks it under the default scratch.
+        auto         layer = [&](int64_t ne0, int64_t ne1) {
+            const size_t     q4_0_bytes = static_cast<size_t>(ne0) * static_cast<size_t>(ne1) / 32 * 18;
+            zone_tensor_desc d          = desc("blk.0.weight", q4_0_bytes, TYPE_Q4_0, ne0, ne1, 1, 1);
+            d.dequant_f16_if_unsupplied_weight_bytes         = d.reorder_size;
+            d.dequant_f16_if_unsupplied_src1_bytes_per_token = static_cast<size_t>(ne0) * F16_BYTES;
+            d.pp_scratch_type_enabled                        = true;
+            d.onednn_pp_src1_bytes_per_token                 = static_cast<size_t>(ne0) * F16_BYTES;
+            (void) ggml_sycl::zone_mmq_src1_bytes_per_token(ne0, 1, 1, &d.mmq_src1_bytes_per_token);
+            return d;
+        };
+
+        struct family {
+            const char * name;
+            int64_t      ne0;
+            int64_t      ne1;
+        };
+
+        auto inventory_of = [&](const std::vector<family> & families, int n_layer, int64_t n_embd, int64_t n_vocab) {
+            std::vector<zone_tensor_desc> inv;
+            for (const family & f : families) {
+                for (int i = 0; i < n_layer; i++) {
+                    inv.push_back(layer(f.ne0, f.ne1));
+                }
+            }
+            // The token embedding is gathered only; the head is a Q6_K singleton the zone is not sized for.
+            zone_tensor_desc embd = layer(n_embd, n_vocab);
+            embd.get_rows_only    = true;
+            inv.push_back(embd);
+            const size_t     q6_k_bytes = static_cast<size_t>(n_embd) * static_cast<size_t>(n_vocab) / 256 * 210;
+            zone_tensor_desc head       = desc("output.weight", q6_k_bytes, TYPE_Q6_K, n_embd, n_vocab, 1, 1);
+            (void) ggml_sycl::zone_mmq_src1_bytes_per_token(n_embd, 1, 1, &head.mmq_src1_bytes_per_token);
+            inv.push_back(head);
+            return inv;
+        };
+        auto inputs_of = [](const path_scoped_maxima & m) {
+            ggml_sycl::zone_dequant_f16_inputs in;
+            in.weight_bytes              = m.dequant_f16_weight_bytes;
+            in.src1_bytes_per_token      = m.dequant_f16_src1_bytes_per_token;
+            in.pair_weight_bytes         = m.dequant_f16_pair_weight_bytes;
+            in.pair_src1_bytes_per_token = m.dequant_f16_pair_src1_bytes_per_token;
+            return in;
+        };
+        // The planned src0 / src1 buffers at `n`, through the same two formulas the plan publishes with.
+        auto plan_at = [&](const path_scoped_maxima & m, const ggml_sycl::zone_onednn_pp_admission & adm, uint32_t n,
+                           size_t * src0, size_t * src1) {
+            size_t w = 0, r = 0;
+            ggml_sycl::zone_dequant_f16_planned_at(inputs_of(m), adm, n, &w, &r);
+            return ggml_sycl::zone_dequant_f16_plan_bytes(w, r, n, src0, src1);
+        };
+        // The runtime's verdict for one family's op over `n` rows (ggml_sycl_onednn_pp_scratch_supplies' numbers).
+        auto supplied = [](const ggml_sycl::zone_onednn_pp_admission & adm, const family & f, uint32_t n) {
+            const size_t w = static_cast<size_t>(f.ne0) * static_cast<size_t>(f.ne1) * F16_BYTES;
+            const size_t a = static_cast<size_t>(n) * static_cast<size_t>(f.ne0) * F16_BYTES;
+            return ggml_sycl::zone_onednn_pp_scratch_supplies(true, true, adm.arena_active, adm.pair_bound_bytes,
+                                                              adm.planned_weights_bytes, adm.planned_activations_bytes,
+                                                              w, a);
+        };
+        // The first family whose op at `n` rows is neither supplied nor held by the plan; null when there is none.
+        auto uncovered = [&](const std::vector<family> & families, const path_scoped_maxima & m,
+                             const ggml_sycl::zone_onednn_pp_admission & adm, uint32_t n) -> const char * {
+            size_t src0 = 0, src1 = 0;
+            if (!plan_at(m, adm, n, &src0, &src1)) {
+                return "the plan overflowed";
+            }
+            for (const family & f : families) {
+                const size_t w = static_cast<size_t>(f.ne0) * static_cast<size_t>(f.ne1) * F16_BYTES;
+                const size_t a = static_cast<size_t>(n) * static_cast<size_t>(f.ne0) * F16_BYTES;
+                if (!supplied(adm, f, n) && (src0 < w || src1 < a)) {
+                    return f.name;
+                }
+            }
+            return nullptr;
+        };
+        auto every_supplied = [&](const std::vector<family> & families, const ggml_sycl::zone_onednn_pp_admission & adm,
+                                  uint32_t n) {
+            for (const family & f : families) {
+                if (!supplied(adm, f, n)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        // The admission production reads: the pair planned at the load's 512 rows, the bound over the zone's capacity.
+        auto admission_of = [](const path_scoped_maxima & m, size_t capacity, size_t graph_floor) {
+            const ggml_sycl::zone_onednn_pp_pair pair =
+                ggml_sycl::zone_onednn_pp_pair_plan(m.onednn_reorder, m.onednn_pp_src1_bytes_per_token, 512);
+            ggml_sycl::zone_onednn_pp_admission adm;
+            adm.arena_active              = true;
+            adm.planned_weights_bytes     = pair.weights_bytes;
+            adm.planned_activations_bytes = pair.activations_bytes;
+            adm.pair_bound_bytes          = ggml_sycl::zone_onednn_pp_pair_bound(
+                capacity, pair.weights_bytes + pair.activations_bytes, graph_floor);
+            return adm;
+        };
+
+        // Mistral 7B Q4_0: the run's ONEDNN zone is 1205862400 B (1150.0 MiB). The log prints no Graph floor; the walk
+        // refusing ffn_gate-0 at 2048 rows puts the bound under 128 MiB, so the floor is at least 1022 MiB. A floor of
+        // 1024 MiB leaves the bound at the bare plan, 126 MiB; a bound just under 128 MiB must give the same verdicts.
+        const std::vector<family> mistral = {
+            { "attn_q",      4096,  4096  },
+            { "attn_k",      4096,  1024  },
+            { "attn_v",      4096,  1024  },
+            { "attn_output", 4096,  4096  },
+            { "ffn_gate",    4096,  14336 },
+            { "ffn_up",      4096,  14336 },
+            { "ffn_down",    14336, 4096  },
+        };
+        const family                              ffn_gate = mistral[4];
+        const family                              ffn_down = mistral[6];
+        const path_scoped_maxima                  mm       = zone_scoped_maxima(inventory_of(mistral, 32, 4096, 32000));
+        const size_t                              mistral_zone = 1205862400;
+        const ggml_sycl::zone_onednn_pp_admission ma           = admission_of(mm, mistral_zone, 1024 * mib);
+        CHECK(ma.planned_weights_bytes == 112 * mib && ma.planned_activations_bytes == 14 * mib &&
+                  ma.pair_bound_bytes == 126 * mib,
+              "Mistral's planned pair is (112.0, 14.0) MiB at 512 rows and its bound the bare 126.0 MiB");
+        CHECK(mm.dequant_f16_weight_bytes == 0 && mm.dequant_f16_src1_bytes_per_token == 0,
+              "no Mistral weight is planned at every micro-batch: the head is Q6_K, the embedding a gather");
+
+        // The incident: ffn_gate at 2048 rows asks (112, 16) MiB, which merges with the planned pair to 128 MiB.
+        CHECK(!supplied(ma, ffn_gate, 2048), "at 2048 rows the scratch refuses ffn_gate's pair, as the walk did");
+        {
+            size_t src0 = 0, src1 = 0;
+            CHECK(plan_at(mm, ma, 2048, &src0, &src1) && src0 >= 112 * mib,
+                  "at 2048 rows the plan holds ffn_gate's 112.0 MiB f16 copy the scratch refuses");
+            CHECK(src1 >= 2048 * 14336 * F16_BYTES, "and ffn_down's 2048-row activation copy (56.0 MiB)");
+        }
+        // The twin at the planning micro-batch: everything is the scratch's, so nothing is reserved.
+        {
+            size_t src0 = 1, src1 = 1;
+            CHECK(every_supplied(mistral, ma, 512), "at the 512 rows the pair was planned at the scratch supplies all");
+            CHECK(plan_at(mm, ma, 512, &src0, &src1) && src0 == 0 && src1 == 0,
+                  "at 512 rows the plan stays empty: no idle reservation");
+        }
+        // 1024 rows: ffn_gate merges to exactly the bound and is supplied, ffn_down (112, 28) is not.
+        {
+            size_t src0 = 0, src1 = 0;
+            CHECK(supplied(ma, ffn_gate, 1024) && !supplied(ma, ffn_down, 1024),
+                  "at 1024 rows ffn_gate is supplied and ffn_down is not");
+            CHECK(plan_at(mm, ma, 1024, &src0, &src1) && src0 == 112 * mib && src1 == 28 * mib,
+                  "at 1024 rows the plan is ffn_down's (112.0, 28.0) MiB");
+        }
+        // The fit the auto-ubatch ladder asks counts what a rung draws. In a 180 MiB RUNTIME zone the Q8_1 buffer alone
+        // fits 4096 rows, but every rung past 512 also holds ffn_down's 112 MiB copy and its rows, so the largest rung is
+        // 1568: 16128 x 1568 + 112 MiB + 28672 x 1568 = 179.0 MiB, and 1600 rows take 180.4 MiB.
+        {
+            const ggml_sycl::zone_dequant_f16_inputs in = inputs_of(mm);
+            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, in, ma, 0, 180 * mib,
+                                                               4096) == 1568,
+                  "a 180 MiB zone holds 1568 rows once a rung counts the f16 copies the scratch refuses");
+            CHECK(
+                ggml_sycl::zone_dense_scratch_largest_ubatch(
+                    mm.mmq_src1_bytes_per_token, in, ggml_sycl::zone_onednn_pp_admission{}, 0, 180 * mib, 4096) == 4096,
+                "with no arena the scratch is not zone-bound and supplies every op: only the Q8_1 buffer counts");
+            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, in, ma, 0, 100 * mib,
+                                                               4096) == 512,
+                  "a zone too small for the 112 MiB copy keeps the rungs the scratch supplies");
+            const uint32_t ub =
+                ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, in, ma, 0, 180 * mib, 4096);
+            size_t w = 0, r = 0, fits = 0, over = 0;
+            ggml_sycl::zone_dequant_f16_planned_at(in, ma, ub, &w, &r);
+            CHECK(ggml_sycl::zone_dense_scratch_total_bytes(mm.mmq_src1_bytes_per_token, w, r, ub, &fits) &&
+                      fits <= 180 * mib,
+                  "the rung the search names fits with the copies it draws");
+            ggml_sycl::zone_dequant_f16_planned_at(in, ma, ub + 32, &w, &r);
+            CHECK(ggml_sycl::zone_dense_scratch_total_bytes(mm.mmq_src1_bytes_per_token, w, r, ub + 32, &over) &&
+                      over > 180 * mib,
+                  "and the next row group does not");
+        }
+        for (const size_t bound_floor : { 1024 * mib, mistral_zone - 128 * mib + 1 }) {
+            const ggml_sycl::zone_onednn_pp_admission adm = admission_of(mm, mistral_zone, bound_floor);
+            for (uint32_t n = 32; n <= 4096; n += 32) {
+                CHECK(uncovered(mistral, mm, adm, n) == nullptr,
+                      "Mistral: at every micro-batch each op is supplied by the scratch or held by the plan");
+                size_t src0 = 0, src1 = 0;
+                CHECK(
+                    plan_at(mm, adm, n, &src0, &src1) && ((src0 == 0 && src1 == 0) == every_supplied(mistral, adm, n)),
+                    "Mistral: the plan is empty exactly where the scratch supplies every op");
+            }
+        }
+
+        // Qwen3-14B Q4_0 on the B70 (the ticket's figures): ONEDNN zone 287.1 MiB, Graph floor 64.0 MiB, bound
+        // 223.1 MiB; planned pair (170, 17) MiB at 512 rows. ffn_down (17408 x 5120) leaves the bound above ~1599 rows.
+        const std::vector<family> qwen = {
+            { "attn_q",      5120,  5120  },
+            { "attn_k",      5120,  1024  },
+            { "attn_v",      5120,  1024  },
+            { "attn_output", 5120,  5120  },
+            { "ffn_gate",    5120,  17408 },
+            { "ffn_up",      5120,  17408 },
+            { "ffn_down",    17408, 5120  },
+        };
+        const path_scoped_maxima                  qm = zone_scoped_maxima(inventory_of(qwen, 40, 5120, 151936));
+        const ggml_sycl::zone_onednn_pp_admission qa = admission_of(qm, 301046170, 64 * mib);
+        CHECK(qa.planned_weights_bytes == 170 * mib && qa.planned_activations_bytes == 17 * mib &&
+                  qa.pair_bound_bytes == 301046170 - 64 * mib,
+              "Qwen3-14B's planned pair is (170.0, 17.0) MiB and its bound 223.1 MiB");
+        for (const uint32_t n : { 512u, 1536u }) {
+            size_t src0 = 1, src1 = 1;
+            CHECK(every_supplied(qwen, qa, n) && plan_at(qm, qa, n, &src0, &src1) && src0 == 0 && src1 == 0,
+                  "Qwen3-14B: where the scratch supplies every op the plan is empty");
+        }
+        for (const uint32_t n : { 1664u, 2048u }) {
+            size_t src0 = 0, src1 = 0;
+            CHECK(!supplied(qa, qwen[6], n) && plan_at(qm, qa, n, &src0, &src1) && src0 >= 170 * mib &&
+                      src1 >= static_cast<size_t>(n) * 17408 * F16_BYTES,
+                  "Qwen3-14B: past ~1599 rows ffn_down's pair is refused and the plan holds its f16 copies");
+        }
+        for (uint32_t n = 32; n <= 4096; n += 32) {
+            CHECK(uncovered(qwen, qm, qa, n) == nullptr,
+                  "Qwen3-14B: at every micro-batch each op is supplied by the scratch or held by the plan");
+        }
+
+        // The edges of the pair verdict.
+        CHECK(!ggml_sycl::zone_dequant_f16_pair_unsupplied(ma, 0, 28672, 4096), "no pair weight: nothing to plan");
+        CHECK(ggml_sycl::zone_dequant_f16_pair_unsupplied(ma, 112 * mib, SIZE_MAX / 2, 4096),
+              "a row count that overflows is refused, not wrapped into a small pair");
+        CHECK(
+            !ggml_sycl::zone_dequant_f16_pair_unsupplied(ggml_sycl::zone_onednn_pp_admission{}, 112 * mib, 28672, 4096),
+            "no arena: the scratch is not zone-bound and supplies the pair");
+    }
+
     // ---- Case 14: the planned dense scratch is ONE reservation that follows the runtime n_ubatch (llama.cpp-kpjw) --
     // B70, full card, Qwen3.6-27B perplexity (-c 512 gives n_ctx 2048 with 4 sequences, n_batch 2048): the plan was
     // sized at the load-time n_ubatch (512, 10027264 B), auto-ubatch then chose 2048 (40108288 B), and the compute
@@ -1603,27 +1840,38 @@ int main() {
               "an overflowing total is refused, not wrapped into a small size");
         CHECK(!ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, 512, nullptr), "a null out is refused");
 
-        // The runtime-context transaction refuses a rung the zone cannot hold, and names the largest that fits.
-        const size_t MiB = 1024 * 1024;
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, 0, 0, 0, 512 * MiB, 4096) == 4096,
+        // The runtime-context transaction refuses a rung the zone cannot hold, and names the largest that fits. These
+        // f16 figures count at every micro-batch (no pair figures; Case 14o covers those).
+        const size_t MiB        = 1024 * 1024;
+        auto         f16_always = [](size_t weight_bytes, size_t src1_bytes_per_token) {
+            ggml_sycl::zone_dequant_f16_inputs in;
+            in.weight_bytes         = weight_bytes;
+            in.src1_bytes_per_token = src1_bytes_per_token;
+            return in;
+        };
+        const ggml_sycl::zone_dequant_f16_inputs  no_f16 = f16_always(0, 0);
+        const ggml_sycl::zone_onednn_pp_admission no_arena;
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 512 * MiB, 4096) == 4096,
               "a 512 MiB RUNTIME zone holds every rung the ladder can try");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, 0, 0, 0, 36 * MiB, 4096) == 1920,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 36 * MiB, 4096) == 1920,
               "a 36 MiB zone holds 1920 rows of K=17408, a multiple of 32");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, 0, 0, 0, 36 * MiB, 1000) == 992,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 36 * MiB, 1000) == 992,
               "the search bound is honoured and rounded down to a multiple of 32");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, 0, 0, 20 * MiB, 36 * MiB, 4096) == 832,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 20 * MiB, 36 * MiB, 4096) == 832,
               "other planned RUNTIME consumers come off the capacity first");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, 104857600, 20480, 0, 100 * MiB, 4096) == 0,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, f16_always(104857600, 20480), no_arena, 0, 100 * MiB,
+                                                           4096) == 0,
               "a weight copy larger than the zone fits no n_ubatch at all");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, 0, 0, 40 * MiB, 36 * MiB, 4096) == 0,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 40 * MiB, 36 * MiB, 4096) == 0,
               "other consumers larger than the zone leave nothing");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, 0, 0, 0, 512 * MiB, 31) == 0,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 512 * MiB, 31) == 0,
               "a search bound under one row group finds nothing");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, 0, 0, 0, 512 * MiB, 4096) == 4096,
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, no_f16, no_arena, 0, 512 * MiB, 4096) == 4096,
               "with nothing planned every searched rung fits");
         {
             // The answer is a fixed point of the total: it fits, and the next row group does not.
-            const uint32_t ub = ggml_sycl::zone_dense_scratch_largest_ubatch(19584, 0, 0, 0, 36 * MiB, 4096);
+            const uint32_t ub =
+                ggml_sycl::zone_dense_scratch_largest_ubatch(19584, no_f16, no_arena, 0, 36 * MiB, 4096);
             size_t         fits = 0, over = 0;
             CHECK(ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, ub, &fits) && fits <= 36 * MiB &&
                       ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, ub + 32, &over) && over > 36 * MiB,

@@ -474,7 +474,7 @@ def evaluate(backend, common, cache, zone):
         all(n in cache for n in ("g_planned_mmq_src1_bytes_per_token", "g_planned_dequant_f16_weight_bytes_max",
                                  "g_planned_dequant_f16_src1_bytes_per_token", "g_planned_dense_scratch_n_ubatch"))
     results["the re-plan goes through the same two plan stores as the load-time setters"] = \
-        "planned_dense_scratch_replan_locked(device_id, owner, &stored)" in replan_fn and \
+        "planned_dense_scratch_replan_locked(device_id, owner, admission, &stored)" in replan_fn and \
         "planned_mmq_src1_scratch_store_locked(" in replan_locked_fn and \
         "planned_dequant_f16_scratch_store_locked(" in replan_locked_fn and \
         "planned_mmq_src1_scratch_store_locked(" in set_q8_fn and \
@@ -614,11 +614,23 @@ def evaluate(backend, common, cache, zone):
         0 <= store_q8_fn.find("zone_mmq_src1_scratch_bytes(") < store_q8_fn.find("owners.set(")
     results["the f16 setter validates before it stores"] = \
         0 <= store_f16_fn.find("zone_dequant_f16_plan_bytes(") < store_f16_fn.find("owners.set(")
-    bytes_at_fn = function_body(cache, r"bool unified_cache_planned_dense_scratch_bytes_at\([^)]*\)\s*\{") or ""
+    # The plan-at-n_ubatch query and the fit share one helper, so both judge a micro-batch against one admission read.
+    bytes_at_fn = function_body(cache, r"static bool planned_dense_scratch_bytes_at_for\([^)]*\)\s*\{") or ""
+    bytes_at_public_fn = \
+        function_body(cache, r"bool unified_cache_planned_dense_scratch_bytes_at\([^)]*\)\s*\{") or ""
     results["a rejected figure is flagged, and an unsizable plan is refused by name"] = \
         re.search(r"planned_load_term::MMQ_SRC1_REJECTED,\s*1\s*\}", store_q8_fn) is not None and \
         re.search(r"planned_load_term::DEQUANT_F16_REJECTED,\s*1\s*\}", store_f16_fn) is not None and \
-        "g_planned_dense_scratch_invalid" in dense_publish_fn and "g_planned_dense_scratch_invalid" in bytes_at_fn
+        "g_planned_dense_scratch_invalid" in dense_publish_fn and "g_planned_dense_scratch_invalid" in bytes_at_fn and \
+        "planned_dense_scratch_bytes_at_for(" in bytes_at_public_fn and "planned_dense_scratch_bytes_at_for(" in fit_fn
+    # The oneDNN PP scratch supplies a per-layer weight only while its pair fits the zone, so the plan at an n_ubatch,
+    # and every rung the fit searches, counts the f16 copies the scratch refuses at that n_ubatch, against one read of
+    # the device's admission figures.
+    results["the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there"] = \
+        "zone_dequant_f16_planned_at(" in bytes_at_fn and \
+        "onednn_pp_admission_of_device(device_id)" in fit_fn and \
+        re.search(r"zone_dense_scratch_largest_ubatch\([^;]*planned_dequant_f16_inputs_load\(device_id\),\s*admission,",
+                  fit_fn) is not None
 
     # --- llama.cpp-kpjw review r2 ---------------------------------------------------------------------------
     # F1: held back means the zone ALONE would have served the request and the hold is what keeps it out. A
@@ -1526,6 +1538,16 @@ if args.self_test:
          (mutate_in_func(backend, r"static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction\(",
                          "if (!probe_mode && next_kv_info.n_ubatch != 0) {", "if (next_kv_info.n_ubatch != 0) {"),
           common, cache, zone)),
+        ("plan at an n_ubatch blind to the scratch's refusal",
+         "the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there",
+         (backend, common, mutate_in_func(cache, r"static bool planned_dense_scratch_bytes_at_for\(",
+                                          "zone_dequant_f16_planned_at(", "zone_dequant_f16_XXXX("), zone)),
+        ("fit search blind to the scratch's refusal",
+         "the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there",
+         (backend, common, mutate_in_func(cache, r"bool unified_cache_dense_scratch_runtime_fit\(",
+                                          "planned_dequant_f16_inputs_load(device_id), admission,",
+                                          "planned_dequant_f16_inputs_load(device_id), zone_onednn_pp_admission{},"),
+          zone)),
         ("transaction never checks the fit", "the transaction refuses a rung the RUNTIME zone cannot hold",
          (mutate_in_func(backend, r"static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction\(",
                          "unified_cache_dense_scratch_runtime_fit(", "unified_cache_XXXX("), common, cache, zone)),
@@ -1647,7 +1669,7 @@ if args.self_test:
         ("replan ignores its owner", "the dense replan re-derives only its owner's inputs",
          (backend, common, mutate_all_in_func(cache, r"static bool planned_dense_scratch_replan_locked\(",
                                               "g_planned_load_terms.owners.get(device_id, owner,",
-                                              "g_planned_load_terms.owners.get(device_id, lifecycle::SlotToken{},", 4),
+                                              "g_planned_load_terms.owners.get(device_id, lifecycle::SlotToken{},", 6),
           zone)),
         ("transaction re-plans another owner", "the transaction re-plans the published model's own plan",
          (mutate_re_in_func(backend, r"static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction\(",
@@ -1771,9 +1793,9 @@ if args.self_test:
          (mutate_in_func(backend, r"void ggml_backend_sycl_context::log_planned_scratch_stats\(\)",
                          "hold_spills_kv_zone=", "hold_XXXX="), common, cache, zone)),
         ("fit check trusts an unsizable plan", "a rejected figure is flagged, and an unsizable plan is refused by name",
-         (backend, common, mutate_in_func(mutate_in_func(cache, r"bool unified_cache_planned_dense_scratch_bytes_at\(",
+         (backend, common, mutate_in_func(mutate_in_func(cache, r"static bool planned_dense_scratch_bytes_at_for\(",
                                                          "g_planned_dense_scratch_invalid", "g_planned_XXXX"),
-                                          r"bool unified_cache_planned_dense_scratch_bytes_at\(",
+                                          r"static bool planned_dense_scratch_bytes_at_for\(",
                                           "g_planned_dense_scratch_invalid", "g_planned_XXXX"), zone)),
 
         # r3 backend-side mutants

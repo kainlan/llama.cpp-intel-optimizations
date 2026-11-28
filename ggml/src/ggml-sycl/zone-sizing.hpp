@@ -92,10 +92,12 @@ struct zone_tensor_desc {
 
     // The same two figures for a dense weight the oneDNN PP scratch may or may not supply (llama.cpp-8ony): a type
     // the unified kernel's oneDNN f16 route serves (Q4_0, MXFP4). Its f16 copies come from the scratch when the
-    // scratch is enabled for its type and the tensor is a per-layer weight the ONEDNN zone was sized for;
-    // otherwise they come from the planned dequant buffers, so only then do they count
-    // (zone_dequant_f16_planned_when_unsupplied). Zero means "not such a tensor". Unlike the two fields above,
-    // these are not planned unconditionally: that would reserve a copy for every layer weight the scratch supplies.
+    // scratch is enabled for its type, the tensor is a per-layer weight the ONEDNN zone was sized for, and the pair it
+    // asks for at the context's micro-batch fits the bound; otherwise they come from the planned dequant buffers. A
+    // weight the scratch can never supply counts at every micro-batch (zone_dequant_f16_planned_when_unsupplied); one
+    // it is planned to supply counts only where its pair is refused (path_scoped_maxima::dequant_f16_pair_weight_bytes).
+    // Zero means "not such a tensor". Unlike the two fields above, these are not planned unconditionally: that would
+    // reserve a copy for every layer weight the scratch supplies.
     size_t dequant_f16_if_unsupplied_weight_bytes         = 0;
     size_t dequant_f16_if_unsupplied_src1_bytes_per_token = 0;
     // The adapter's answer to "is the oneDNN PP scratch enabled for this tensor's type" (environment and the
@@ -159,6 +161,14 @@ struct path_scoped_maxima {
     // candidates. Both are plain maxima over marked tensors, like mmq_src1_bytes_per_token.
     size_t dequant_f16_weight_bytes         = 0;
     size_t dequant_f16_src1_bytes_per_token = 0;
+
+    // The same two maxima over the marked weights the oneDNN PP scratch is planned to supply: the per-layer weights of a
+    // type the scratch is enabled for (zone_dequant_f16_planned_when_unsupplied is false for them). The scratch supplies
+    // them up to the micro-batch the pair was planned at, and a wider micro-batch can push their pair past the bound,
+    // where they draw the dequant buffers after all. So these count only at a micro-batch where the pair they make is
+    // not supplied (zone_dequant_f16_planned_at), never at the planning micro-batch itself.
+    size_t dequant_f16_pair_weight_bytes         = 0;
+    size_t dequant_f16_pair_src1_bytes_per_token = 0;
 
     // Widest f16 activation row (bytes per token) the oneDNN PP scratch is asked for: the maximum of the adapter's
     // marks (zone_tensor_desc::onednn_pp_src1_bytes_per_token) over the oneDNN reorder eligible set onednn_reorder is
@@ -455,25 +465,69 @@ size_t zone_dense_src1_planned_bytes_per_token(bool   f16_drawable,
                                                bool   bf16_drawable,
                                                size_t bf16_bytes_per_token);
 
-// Whether a dense weight's f16 copies are planned into the dequant buffers because the oneDNN PP scratch will not
-// supply them (llama.cpp-8ony). The scratch supplies an op when it is enabled for the weight's type and the pair
-// fits the ONEDNN zone; the zone's own plan covers exactly the per-layer weights (zone_is_onednn_reorder_eligible).
-// An eligible weight of an enabled type is therefore supplied, and needs no dequant plan, on the condition that the
-// pair is within the pair bound. The pair plan's activations half is sized at the micro-batch the load planned the
-// context for (zone_onednn_pp_pair_plan), so the condition holds up to that micro-batch. A context that later runs a
-// wider micro-batch than the load planned (the zone cannot grow once weights are live) asks for a wider activations
-// half. Such an op is supplied only while its per-half maximum with the planned pair still fits the pair bound
-// (zone_onednn_pp_scratch_planned); otherwise it is refused at acquire and by the graph-entry walk alike, draws the
-// dequant buffers, and the walk grows them past their plan. An admitted op is reserved at the per-half maximum of the
-// planned, held and requested pairs (zone_onednn_scratch_reserve_target), which never shrinks a half, so the held pair
-// is not replaced inside a graph, except in the cases that target's comment lists (a stored plan whose halves do not
-// fit the bound, which the arena does not build from a consistent plan; no planned pair stored; a pair held from an
-// earlier stored plan of a kept zone; two admitted ops above the plan in different halves of a zone with slack).
-// A weight the zone was not sized for (the LM head, a tied embedding) or a type the scratch is off for
-// (GGML_SYCL_ONEDNN_PP_UNIFIED_SCRATCH=0) draws the dequant buffers instead. A head that the zone's slack happens to
-// supply is still planned: whether the head runs on many rows or on the last row only is unknown until llama.cpp-fkpg
-// delivers n_outputs, and an unused plan is bounded by that one weight's f16 copy. Pure.
+// Whether a dense weight's f16 copies are planned into the dequant buffers at every micro-batch, because nothing but
+// the dequant buffers will supply them (llama.cpp-8ony). True for a weight the ONEDNN zone was not sized for (the LM
+// head, a tied embedding: zone_is_onednn_reorder_eligible is false) and for a type the scratch is off for
+// (GGML_SYCL_ONEDNN_PP_UNIFIED_SCRATCH=0). A head that the zone's slack happens to supply is still planned: whether the
+// head runs on many rows or on the last row only is unknown until llama.cpp-fkpg delivers n_outputs, and an unused plan
+// is bounded by that one weight's f16 copy.
+//
+// False for a per-layer weight of an enabled type, the zone's own plan. That is not "never planned": the scratch
+// supplies such an op only while its pair, merged per half with the planned pair, fits the pair bound
+// (zone_onednn_pp_scratch_planned). The planned pair's activations half is sized at the micro-batch the load planned
+// (zone_onednn_pp_pair_plan), and the zone cannot grow once weights are live, so a context that runs a wider
+// micro-batch asks for a wider activations half and can leave the bound. Such an op is refused at acquire and by the
+// graph-entry walk alike and draws the dequant buffers. Its f16 figures are therefore the classifier's pair maxima
+// (path_scoped_maxima::dequant_f16_pair_weight_bytes), and the plan counts them at exactly the micro-batches the
+// runtime's own verdict refuses their pair (zone_dequant_f16_planned_at). Planning them at every micro-batch would
+// reserve a copy the scratch supplies at the planning micro-batch; planning them at none leaves an op that neither the
+// scratch nor the plan holds, and the walk then refuses the graph. Pure.
 bool zone_dequant_f16_planned_when_unsupplied(bool pp_scratch_type_enabled, bool pair_eligible);
+
+// The four figures the oneDNN PP scratch's verdict on one device is computed from (zone_onednn_pp_scratch_supplies):
+// whether the device has an arena, the pair bound, and the planned pair's two halves, as
+// unified_cache_get_onednn_pp_pair_bound reads them from the zone the arena was built with. The planner reads them
+// once and passes them in as plain numbers, so it asks the same question the op arm and the graph-entry walk ask, with
+// the same numbers. With no arena, nothing was planned and the scratch comes from the unified-cache allocation path.
+struct zone_onednn_pp_admission {
+    bool   arena_active              = false;
+    size_t pair_bound_bytes          = 0;
+    size_t planned_weights_bytes     = 0;
+    size_t planned_activations_bytes = 0;
+};
+
+// The dense f16 dequant plan's inputs, split by when they count. The first two count at every micro-batch (the dense
+// Q8_0 marks, a weight the zone was not sized for, a type the scratch is off for, the BF16 route's row). The pair
+// figures are the weights the scratch is planned to supply (path_scoped_maxima::dequant_f16_pair_weight_bytes) and
+// count only at a micro-batch where the scratch does not supply their pair.
+struct zone_dequant_f16_inputs {
+    size_t weight_bytes              = 0;
+    size_t src1_bytes_per_token      = 0;
+    size_t pair_weight_bytes         = 0;
+    size_t pair_src1_bytes_per_token = 0;
+};
+
+// Whether the oneDNN PP scratch refuses, at `n_ubatch`, the pair the weights it is planned to supply ask for: the
+// largest such weight and `n_ubatch` rows of the widest such activation row, asked of the runtime's own verdict
+// (zone_onednn_pp_scratch_supplies, as a candidate of an enabled type). The verdict only refuses more as either half
+// grows, so a weight whose own pair is refused makes this pair refused too: whenever any of those ops draws the dequant
+// buffers, this is true, and the plan holds the largest of them. It can be true while each op's own pair is supplied
+// (the widest weight and the widest row are different tensors); the plan then holds a copy no op draws, bounded by
+// the largest such weight. False when there is no such weight. A row count that overflows is refused. Pure.
+bool zone_dequant_f16_pair_unsupplied(const zone_onednn_pp_admission & admission,
+                                      size_t                           pair_weight_bytes,
+                                      size_t                           pair_src1_bytes_per_token,
+                                      uint32_t                         n_ubatch);
+
+// The dense f16 dequant plan's weight copy and activation row at `n_ubatch`: the inputs that count at every
+// micro-batch, each raised to the pair figure when the scratch refuses the pair at `n_ubatch`
+// (zone_dequant_f16_pair_unsupplied). The result feeds zone_dequant_f16_plan_bytes at the same `n_ubatch`. A null out
+// is ignored. Pure.
+void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
+                                 const zone_onednn_pp_admission & admission,
+                                 uint32_t                         n_ubatch,
+                                 size_t *                         weight_bytes,
+                                 size_t *                         src1_bytes_per_token);
 
 // ---------------------------------------------------------------------------
 // oneDNN PP scratch admission (llama.cpp-8ony)
@@ -606,8 +660,11 @@ struct zone_onednn_plan {
 // bare plan, the held one on a tie. Maxing each half on its own would build a pair no plan had, above what the zone
 // holds. Keeping one pair means an op sized by the other plan's halves, whose per-half maximum with the kept pair
 // leaves the bound, is refused at admission (zone_onednn_pp_scratch_planned) rather than replacing the kept pair. It
-// draws the f16 dequant buffers, whose plan does not count a pair-eligible weight, so the graph-entry walk grows them
-// in the RUNTIME zone past their plan and refuses the graph when that zone cannot hold them. The Graph floor is a
+// draws the f16 dequant buffers. Their plan counts a pair-eligible weight where the stored pair refuses the pair those
+// weights make (zone_dequant_f16_planned_at), as the runtime-context transaction read the stored plan when it re-planned
+// the context. A plan kept by a later load is read by the next transaction, not by a context already planned: an op
+// that kept plan refuses is grown by the graph-entry walk in the RUNTIME zone past the context's plan, and the walk
+// refuses the graph when that zone cannot hold it. The Graph floor is a
 // separate requirement on the same zone and keeps its own maximum. A rebuilt zone is described by the live plan
 // outright (the caller stores it directly). Pure.
 zone_onednn_plan zone_onednn_plan_keep(const zone_onednn_plan & held, const zone_onednn_plan & live);
@@ -721,13 +778,15 @@ bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
                                     size_t * out);
 
 // Largest n_ubatch, a multiple of 32 no larger than `search_max`, whose planned dense scratch plus
-// `other_runtime_bytes` fits `capacity_bytes`. Zero when not even 32 rows fit.
-uint32_t zone_dense_scratch_largest_ubatch(size_t   mmq_bytes_per_token,
-                                           size_t   f16_weight_bytes,
-                                           size_t   f16_src1_bytes_per_token,
-                                           size_t   other_runtime_bytes,
-                                           size_t   capacity_bytes,
-                                           uint32_t search_max);
+// `other_runtime_bytes` fits `capacity_bytes`. The f16 half is planned at each candidate micro-batch
+// (zone_dequant_f16_planned_at), so a rung where the oneDNN PP scratch refuses the pair it was planned to supply counts
+// the f16 copies that rung draws instead. Zero when not even 32 rows fit.
+uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_bytes_per_token,
+                                           const zone_dequant_f16_inputs &  f16,
+                                           const zone_onednn_pp_admission & admission,
+                                           size_t                           other_runtime_bytes,
+                                           size_t                           capacity_bytes,
+                                           uint32_t                         search_max);
 
 // One planned buffer: its plan figure and the bytes its backing holds now.
 struct zone_planned_buffer {

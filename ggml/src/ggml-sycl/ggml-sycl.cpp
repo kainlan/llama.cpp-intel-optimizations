@@ -16292,7 +16292,8 @@ static ggml_sycl_dense_scratch_planned ggml_sycl_plan_load_dense_scratch(int    
         ggml_sycl::zone_dense_src1_planned_bytes_per_token(f16_drawable, maxima.dequant_f16_src1_bytes_per_token,
                                                            ggml_sycl_bf16_onednn_scratch_drawable(),
                                                            maxima.bf16_onednn_src1_bytes_per_token),
-        n_ubatch);
+        f16_drawable ? maxima.dequant_f16_pair_weight_bytes : 0,
+        f16_drawable ? maxima.dequant_f16_pair_src1_bytes_per_token : 0, n_ubatch);
     return planned;
 }
 
@@ -16770,7 +16771,8 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
         owned ? " -- sizing overflowed, nothing planned" : " -- no staged load owns it, nothing planned";
     // The dense f16 dequant buffers (src0 and src1 copies) are planned the same way, from the inventory maxima the
     // adapter marked (dense Q8_0 weights, and Q4_0 / MXFP4 weights the oneDNN PP scratch will not supply), in the same
-    // RUNTIME zone (ggml_sycl_plan_load_dense_scratch).
+    // RUNTIME zone (ggml_sycl_plan_load_dense_scratch). The weights the scratch is planned to supply are kept as pair
+    // figures: the runtime-context transaction counts them at a context's n_ubatch where the zone refuses their pair.
     {
         const uint32_t                        dense_n_ubatch = ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch);
         const ggml_sycl_dense_scratch_planned dense_planned =

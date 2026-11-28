@@ -3198,11 +3198,16 @@ size_t unified_cache_get_planned_mmq_src1_scratch_bytes(int device_id);
 // llama.cpp-479i: plan the per-context dense f16 dequant buffers (src0 copy + src1 copy) from
 // the inventory maxima (zone_scoped_maxima().dequant_f16_weight_bytes / _src1_bytes_per_token) at
 // n_ubatch. Folded into unified_cache_get_planned_runtime_zone_requirement(). False on overflow or a refused owner.
-// Owner-keyed and validated like the Q8_1 plan (llama.cpp-45qo).
+// Owner-keyed and validated like the Q8_1 plan (llama.cpp-45qo). `pair_weight_bytes` / `pair_src1_bytes_per_token` are
+// the maxima of the weights the oneDNN PP scratch is planned to supply (path_scoped_maxima::dequant_f16_pair_weight_
+// bytes): kept with the owner, and counted by the re-plan, the fit and the plan-at-n_ubatch query at an n_ubatch where
+// the device's zone refuses their pair (zone_dequant_f16_planned_at), not at the load's n_ubatch.
 bool     unified_cache_set_planned_dequant_f16_scratch(int                  device_id,
                                                        lifecycle::SlotToken owner,
                                                        size_t               max_weight_bytes,
                                                        size_t               src1_bytes_per_token,
+                                                       size_t               pair_weight_bytes,
+                                                       size_t               pair_src1_bytes_per_token,
                                                        uint32_t             n_ubatch);
 // Both buffers' bytes together (what the RUNTIME zone requirement folds in), and each alone: the graph walk
 // ensures each buffer at max(its own plan, the graph's demand).
@@ -3216,7 +3221,10 @@ size_t unified_cache_get_planned_dequant_f16_buffer_bytes(int device_id, bool sr
 // as it is. `owner_n_ubatch` (optional) receives the owner's planned n_ubatch. False when the owner planned nothing on
 // the device, when the owner's own figure for either buffer was rejected (its inputs for that buffer read 0, so it
 // refuses while it is live; another owner's rejection does not refuse it), when the model has no room for another
-// context's value (unified_cache_planned_dense_scratch_context_room), or when a figure overflows.
+// context's value (unified_cache_planned_dense_scratch_context_room), or when a figure overflows. The f16 figures at
+// that n_ubatch count the owner's pair inputs where the device's oneDNN PP zone refuses their pair, read from the zone
+// as the op arm and the graph-entry walk read it, so each op at that n_ubatch is supplied by the scratch or held by the
+// plan. Takes the cache lock shared before the table's leaf mutex: not to be called with either held.
 bool     unified_cache_replan_planned_dense_scratch(int                  device_id,
                                                     lifecycle::SlotToken owner,
                                                     uint64_t             context,
@@ -3242,7 +3250,9 @@ bool     unified_cache_planned_dense_scratch_owner_rejected(int                 
                                                             lifecycle::SlotToken owner,
                                                             bool *               q8_rejected,
                                                             bool *               f16_rejected);
-// The plan's total bytes at `n_ubatch` without changing the published plan (a probe asks this).
+// The plan's total bytes at `n_ubatch` without changing the published plan (a probe asks this): the f16 half counts the
+// pair inputs where the device's oneDNN PP zone refuses their pair at `n_ubatch`, as the re-plan does. Takes the cache
+// lock shared.
 bool     unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_ubatch, size_t * out);
 // llama.cpp-p6i0: the load's planned compute term, the bytes the scheduler's compute buffer occupies in the RUNTIME
 // zone (zone_compute_term_bytes over the probe measure's chunks), a named RUNTIME consumer folded into
@@ -3282,7 +3292,9 @@ bool             unified_cache_drop_planned_load_terms(lifecycle::SlotToken owne
 // Whether the dense scratch at `n_ubatch` fits the RUNTIME zone's CAPACITY beside the other n_ubatch-independent
 // planned consumers. Capacity, not free space: free space depends on which compute buffers are live, capacity is
 // the fact the plan can be held to. `largest_ubatch` (optional) receives n_ubatch when it fits, else the largest
-// multiple of 32 below it that does (0 when none). `needed` / `capacity` are optional diagnostics.
+// multiple of 32 below it that does (0 when none). Each micro-batch is judged with the f16 copies the oneDNN PP scratch
+// refuses at that micro-batch (unified_cache_planned_dense_scratch_bytes_at), so the auto-ubatch ladder judges a rung
+// with the copies its prompt graphs draw. `needed` / `capacity` are optional diagnostics.
 bool     unified_cache_dense_scratch_runtime_fit(int        device_id,
                                                  uint32_t   n_ubatch,
                                                  size_t *   needed,

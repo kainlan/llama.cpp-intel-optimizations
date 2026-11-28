@@ -209,12 +209,21 @@ path_scoped_maxima zone_scoped_maxima(const std::vector<zone_tensor_desc> & inve
         maxima.dequant_f16_weight_bytes = std::max(maxima.dequant_f16_weight_bytes, tensor.dequant_f16_weight_bytes);
         maxima.dequant_f16_src1_bytes_per_token =
             std::max(maxima.dequant_f16_src1_bytes_per_token, tensor.dequant_f16_src1_bytes_per_token);
-        if (tensor.dequant_f16_if_unsupplied_weight_bytes != 0 &&
-            zone_dequant_f16_planned_when_unsupplied(tensor.pp_scratch_type_enabled, onednn_eligible)) {
-            maxima.dequant_f16_weight_bytes =
-                std::max(maxima.dequant_f16_weight_bytes, tensor.dequant_f16_if_unsupplied_weight_bytes);
-            maxima.dequant_f16_src1_bytes_per_token = std::max(maxima.dequant_f16_src1_bytes_per_token,
-                                                               tensor.dequant_f16_if_unsupplied_src1_bytes_per_token);
+        // A weight the scratch is planned to supply goes to the pair maxima, which count only at a micro-batch where
+        // the scratch refuses the pair; every other marked weight counts at every micro-batch.
+        if (tensor.dequant_f16_if_unsupplied_weight_bytes != 0) {
+            if (zone_dequant_f16_planned_when_unsupplied(tensor.pp_scratch_type_enabled, onednn_eligible)) {
+                maxima.dequant_f16_weight_bytes =
+                    std::max(maxima.dequant_f16_weight_bytes, tensor.dequant_f16_if_unsupplied_weight_bytes);
+                maxima.dequant_f16_src1_bytes_per_token = std::max(
+                    maxima.dequant_f16_src1_bytes_per_token, tensor.dequant_f16_if_unsupplied_src1_bytes_per_token);
+            } else {
+                maxima.dequant_f16_pair_weight_bytes =
+                    std::max(maxima.dequant_f16_pair_weight_bytes, tensor.dequant_f16_if_unsupplied_weight_bytes);
+                maxima.dequant_f16_pair_src1_bytes_per_token =
+                    std::max(maxima.dequant_f16_pair_src1_bytes_per_token,
+                             tensor.dequant_f16_if_unsupplied_src1_bytes_per_token);
+            }
         }
         maxima.bf16_onednn_src1_bytes_per_token =
             std::max(maxima.bf16_onednn_src1_bytes_per_token, tensor.bf16_onednn_src1_bytes_per_token);
@@ -238,6 +247,43 @@ bool zone_onednn_plan_same(const zone_onednn_plan & a, const zone_onednn_plan & 
 
 bool zone_dequant_f16_planned_when_unsupplied(bool pp_scratch_type_enabled, bool pair_eligible) {
     return !(pp_scratch_type_enabled && pair_eligible);
+}
+
+bool zone_dequant_f16_pair_unsupplied(const zone_onednn_pp_admission & admission,
+                                      size_t                           pair_weight_bytes,
+                                      size_t                           pair_src1_bytes_per_token,
+                                      uint32_t                         n_ubatch) {
+    if (pair_weight_bytes == 0) {
+        return false;
+    }
+    if (n_ubatch != 0 && pair_src1_bytes_per_token > SIZE_MAX / n_ubatch) {
+        return true;
+    }
+    // The runtime asks for an op over a full micro-batch exactly this pair's shape: the weight's f16 copy and the
+    // micro-batch's rows of its f16 activations (ggml_sycl_onednn_pp_scratch_supplies).
+    return !zone_onednn_pp_scratch_supplies(true, true, admission.arena_active, admission.pair_bound_bytes,
+                                            admission.planned_weights_bytes, admission.planned_activations_bytes,
+                                            pair_weight_bytes, pair_src1_bytes_per_token * n_ubatch);
+}
+
+void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
+                                 const zone_onednn_pp_admission & admission,
+                                 uint32_t                         n_ubatch,
+                                 size_t *                         weight_bytes,
+                                 size_t *                         src1_bytes_per_token) {
+    size_t w = inputs.weight_bytes;
+    size_t r = inputs.src1_bytes_per_token;
+    if (zone_dequant_f16_pair_unsupplied(admission, inputs.pair_weight_bytes, inputs.pair_src1_bytes_per_token,
+                                         n_ubatch)) {
+        w = std::max(w, inputs.pair_weight_bytes);
+        r = std::max(r, inputs.pair_src1_bytes_per_token);
+    }
+    if (weight_bytes) {
+        *weight_bytes = w;
+    }
+    if (src1_bytes_per_token) {
+        *src1_bytes_per_token = r;
+    }
 }
 
 bool zone_mmq_src1_row_bytes(int64_t ne10, size_t * out) {
@@ -677,24 +723,27 @@ bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
     return true;
 }
 
-uint32_t zone_dense_scratch_largest_ubatch(size_t   mmq_bytes_per_token,
-                                           size_t   f16_weight_bytes,
-                                           size_t   f16_src1_bytes_per_token,
-                                           size_t   other_runtime_bytes,
-                                           size_t   capacity_bytes,
-                                           uint32_t search_max) {
+uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_bytes_per_token,
+                                           const zone_dequant_f16_inputs &  f16,
+                                           const zone_onednn_pp_admission & admission,
+                                           size_t                           other_runtime_bytes,
+                                           size_t                           capacity_bytes,
+                                           uint32_t                         search_max) {
     constexpr uint32_t k_row_group = 32;
     if (other_runtime_bytes >= capacity_bytes) {
         return 0;
     }
     const size_t avail = capacity_bytes - other_runtime_bytes;
     uint32_t     ub    = search_max / k_row_group * k_row_group;
-    // The total is monotonic in n_ubatch, so step down from the bound until it fits. A hopeless zone (the weight
-    // copy alone is too big) walks the whole range, at most search_max / 32 cheap steps, once per transaction.
+    // The total is monotonic in n_ubatch (the pair figures, once refused, stay refused at every wider micro-batch), so
+    // step down from the bound until it fits. A hopeless zone (the weight copy alone is too big) walks the whole range,
+    // at most search_max / 32 cheap steps, once per transaction.
     for (; ub >= k_row_group; ub -= k_row_group) {
-        size_t total = 0;
-        if (zone_dense_scratch_total_bytes(mmq_bytes_per_token, f16_weight_bytes, f16_src1_bytes_per_token, ub,
-                                           &total) &&
+        size_t f16_weights = 0;
+        size_t f16_per_tok = 0;
+        size_t total       = 0;
+        zone_dequant_f16_planned_at(f16, admission, ub, &f16_weights, &f16_per_tok);
+        if (zone_dense_scratch_total_bytes(mmq_bytes_per_token, f16_weights, f16_per_tok, ub, &total) &&
             total <= avail) {
             return ub;
         }
