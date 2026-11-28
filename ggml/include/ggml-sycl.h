@@ -2288,6 +2288,11 @@ GGML_BACKEND_API uint32_t ggml_backend_sycl_model_slot_current(void);
 // generation. Migrated owners must use model_unloaded_token after dropping
 // their tensors/buffers.
 GGML_BACKEND_API void ggml_backend_sycl_model_unloaded(uint32_t slot);
+// Called by a model's owner when its teardown begins, before it frees any of the model's buffers, so the model's
+// cache entries and the file mappings they were staged from are both still live. It reads them and changes nothing:
+// with GGML_SYCL_EXPERT_MAPPED_PARITY set it prints the expert parity report of the model's slot, and otherwise it
+// costs one getenv. Proc name: "ggml_backend_sycl_model_teardown_begin".
+GGML_BACKEND_API void ggml_backend_sycl_model_teardown_begin(struct ggml_sycl_model_token model);
 // Generation-safe teardown used by migrated model owners.
 GGML_BACKEND_API enum ggml_sycl_lifecycle_result ggml_backend_sycl_model_unloaded_token(
     struct ggml_sycl_model_token model);

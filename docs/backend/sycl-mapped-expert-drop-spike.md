@@ -19,10 +19,19 @@ estimate.
   `mem_copy_async` of `src_size` bytes from `src_ptr`, and the entry records `entry.src_ptr = src_ptr`. The device
   entry's size may be larger than `src_size` (`ggml_sycl_expert_stage_bytes` pads an AOS member to its triplet's
   slot), and that tail is zero-filled.
-- S1-PRELOAD passes `tensor->data + e * nb[2]` as the source. With `-lm mmap` the tensor sits in a `SYCL_Mapped`
-  buffer whose segments are mapped `PROT_READ`, `MAP_SHARED`, so nothing in the process can write them.
+- S1-PRELOAD passes `tensor->data + e * nb[2]` as the source. On a load that maps its files (`-lm mmap`, or `-lm
+  auto` on a discrete card, which resolves to mmap because the card reports `mmap_support`), the plan backs every
+  weight `FILE_MAPPED` unless it names another backing, and a routed-expert tensor, which the plan does not index by
+  name, gets that default. `select_weight_buft` then binds such a weight to the device's `SYCL_Mapped` buffer type
+  (`GGML_SYCL_WEIGHTS_EVICTABLE` is on by default), device-planned ones included: the mapping is their staging
+  source. So an expert tensor sits in a `SYCL_Mapped` buffer whose segments are mapped `PROT_READ`, `MAP_SHARED`,
+  inside a `FILE_MAPPED` reservation that the buffer owns, and nothing in the process can write them. On a load that
+  maps no file (`-lm none`) the tensor sits in `SYCL_Host` pinned memory instead, and there is no mapping to drop to.
 - So at staging time the device bytes `[0, nb[2])` equal the file range. The expert's cache key carries that length
   as `ggml_sycl_cache_id::nbytes` (`nb[2]`), which is what the parity report compares.
+- A re-admit of a dropped expert would read the same bytes again: the entry records `src_ptr`, and a re-stage passes
+  the same `tensor->data + e * nb[2]`. Those are the bytes the report compares. (No function named
+  `expert_device_staged_from` exists in this tree; the source the cache knows is the entry's `src_ptr`.)
 
 What reading cannot settle, and the device runs measure: that nothing writes those device bytes afterwards (a reorder
 in place, a SoA conversion over the same storage, a requantisation), which models keep their device experts AOS and
@@ -31,23 +40,32 @@ individually owned (`GGML_SYCL_UNIFIED_SOA` defaults on), and whether every such
 
 ## Instrument 1: the parity report
 
-`unified_cache::report_expert_mapped_parity(base, size)` (`ggml/src/ggml-sycl/unified-cache.cpp`), called from
-`ggml_backend_sycl_mapped_buffer_free_buffer` (`ggml/src/ggml-sycl/ggml-sycl.cpp`) before the buffer's mapping owner is
-released. `llama_model`'s destructor frees the model's buffers before the SYCL unload hook reclaims its cache entries,
-so the device experts are still in the cache when it runs.
+`unified_cache::report_expert_mapped_parity(slot)` (`ggml/src/ggml-sycl/unified-cache.cpp`), reached through
+`ggml_backend_sycl_model_teardown_begin` (`ggml/src/ggml-sycl/ggml-sycl.cpp`). `llama_model`'s destructor
+(`src/llama-model.cpp`) calls that hook for every SYCL model, **before** `pimpl.reset()` frees any of the model's
+buffers. At that point:
 
-- `GGML_SYCL_EXPERT_MAPPED_PARITY` unset, empty or `0`: off. The buffer's free reads the gate
-  (`unified_cache_expert_mapped_parity_mode`) before it looks up any cache, with the device recorded in the buffer at
-  creation, so with the gate off a freed mapping costs one `getenv` and nothing else. The report reads the gate through
-  the same function.
-- `GGML_SYCL_EXPERT_MAPPED_PARITY=1`: for each live (not retired, not `FAILED` or `EVICTING`) device `MOE_EXPERT` entry,
-  under `direct_stage_mutex_` and `rw_mutex_` shared, it copies out the source pointer, the compare length, the
-  entry's ready and last-write events, a bulk allocation's `storage_owner` and a handle for the device bytes. With both
-  locks dropped it reads each one back over the DMA queue into one pinned `EXPERT_STAGING` stage, waits, and
-  `memcmp`s it with the mapping. The wait is a teardown diagnostic's. It prints `[EXPERT-PARITY-SKIPPED]` instead of
-  a parity line, and counts none of that mapping's experts, when a graph is computing or when no pinned stage can be
-  allocated for the read-back. A read-back that throws prints `[EXPERT-PARITY-FAILED]` and ends the process through
-  the backend's fatal exit.
+- the model's device experts are still in the cache: the SYCL unload hook, which reclaims them, runs after
+  `pimpl.reset()`;
+- the mapping they were staged from is still live: it is the `FILE_MAPPED` reservation of the model's `SYCL_Mapped`
+  buffer, which `sycl_mapped_buf_ctx::owner` holds until that buffer's free inside `pimpl.reset()`. It is not the
+  loader's own `llama_mmap`: a weight the loader copies out of that mapping (into `SYCL_Host` or a CPU buffer) is
+  staged from the copy, so its entry counts under `not_mapped`.
+
+So the report runs once on every load that reaches model teardown, whether or not it has a `SYCL_Mapped` buffer, and
+prints one line per device cache. Nothing else triggers it, so no expert is counted twice.
+
+- `GGML_SYCL_EXPERT_MAPPED_PARITY` unset, empty or `0`: off. The hook reads the gate
+  (`unified_cache_expert_mapped_parity_mode`) before it looks up any cache, so with the gate off a model teardown
+  costs one `getenv` and nothing else. The report reads the gate through the same function.
+- `GGML_SYCL_EXPERT_MAPPED_PARITY=1`: for each of the slot's device `MOE_EXPERT` entries, under `direct_stage_mutex_`
+  and `rw_mutex_` shared, it classifies the entry and, for one it can compare, copies out the source pointer, the
+  compare length, the entry's ready and last-write events, a bulk allocation's `storage_owner` and a handle for the
+  device bytes. With both locks dropped it reads each one back over the DMA queue into one pinned `EXPERT_STAGING`
+  stage, waits, and `memcmp`s it with the mapping. Only a diagnostic run waits, at teardown, never a decode, reclaim
+  or free path. When a graph is computing, or no pinned stage can be allocated, it reads nothing back, prints
+  `[EXPERT-PARITY-SKIPPED]` with the cause, and still prints its line, with those experts under `unread`. A read-back
+  that throws prints `[EXPERT-PARITY-FAILED]` and ends the process through the backend's fatal exit.
 - Lifetime: for an entry with its own owner the handle is a copy of its `direct_alloc_owner`, which keeps the
   allocation alive. Every entry without its own `direct_alloc_owner` (an arena range, a pool slot, a bulk
   allocation's member) gets a chunk lease, which keeps the chunk mapped but not the entry's range: if the entry is
@@ -59,28 +77,36 @@ so the device experts are still in the cache when it runs.
   so `differ >= 1`. A `flip` run that prints `differ=0` means the probe is broken. If the flipped expert owns its
   storage, the flip run also prints `differ_owned=1`; score `differ_owned` on the `=1` runs only.
 
-It prints one WARN line per freed mapping:
+The line goes straight to stderr, not through the log callback, so every tool prints it exactly once: `llama-cli`
+sets its log threshold to `LOG_LEVEL_ERROR` (`tools/cli/cli.cpp`), and its log callback drops every `GGML_LOG_WARN`.
+That is why the first device run printed no line at all.
 
 ```
-[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B differ_owned=O
+[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B differ_owned=O slot=L device_experts=T no_source=X retired=R not_ready=Y unread=U
 ```
+
+The line partitions the slot's device experts (`MOE_EXPERT` entries on the device, not host-resident). Every device
+expert lands in exactly one of seven counts, tested in this order:
+
+**`device_experts = retired + not_ready + no_source + not_mapped + not_aos + compared + unread`** holds on every line.
 
 | field | meaning |
 |-------|---------|
-| `compared` | AOS device experts whose source lies in this mapping, read back and compared |
-| `equal` / `differ` | of those, how many match the mapping byte for byte over the tensor's bytes per expert |
-| `not_aos` | device experts whose source lies in this mapping but whose layout is not AOS: the drop does not apply |
-| `not_mapped` | device experts whose source lies in no live `FILE_MAPPED` reservation, or runs past this one's end; read it from the run's first line |
+| `device_experts` | the slot's device experts on this device: the total the counts below partition |
+| `retired` | retired entries |
+| `not_ready` | entries in state `FAILED` or `EVICTING`, or with no device pointer |
+| `no_source` | entries with no recorded source: the cache cannot name the bytes a re-admit would read |
+| `not_mapped` | entries whose source does not lie wholly inside one live `FILE_MAPPED` reservation (a load that maps no file sources them from pinned memory) |
+| `not_aos` | mapped entries whose layout is not AOS: the drop does not apply |
+| `compared` | mapped AOS entries read back and compared |
+| `unread` | mapped AOS entries not read back, because the report skipped (see `[EXPERT-PARITY-SKIPPED]`) |
+| `equal` / `differ` | of `compared`, how many match the mapping byte for byte over the tensor's bytes per expert |
 | `shared` | of `compared`, how many do not own their storage alone (the loan's own refusal: a bulk allocation, a pool slot, an owner that is not exactly the entry): the drop cannot give their room back on its own |
 | `bytes` | the bytes compared |
 | `differ_owned` | of `differ`, how many are on experts that own their storage (not `shared`): these cannot be a range reused after the copy-out. An attribution read, not the pass test |
 
-A multi-file model (Qwen3.8 Flash has six) frees one mapping per file and prints one line per file. An expert is
-attributed to the mapping its source lies in, so **sum** `compared`, `equal`, `differ`, `not_aos`, `shared`, `bytes`
-and `differ_owned` over the lines. Read `not_mapped` from the run's **first** `[EXPERT-MAPPED-PARITY]` line, and do
-not sum it: a file's reservation is released when its buffer is freed, and a device expert does not hold its
-mapping, so every device expert of a file already freed counts as not mapped on each later line. On the first line
-every mapping is still live, so its `not_mapped` counts only the experts whose source no mapping ever held.
+One line per device cache covers every file of the model, so nothing is summed across files. The lead commands pin
+one card, so a run prints one line.
 
 ## Instrument 2: the bounce probe
 
@@ -118,14 +144,34 @@ each ring slot holds the file's bytes of the last chunk sent to it.
 Each run once (they load a model or touch a GPU), under `GPU.lock`, host backing sampled before and ~5 s after
 (`source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib`), no `-c`, no `-ngl`.
 
-Parity, one run per model and card. The lines to read are `grep 'EXPERT-MAPPED-PARITY' <log>` (`grep -c` >= 1). On
-every `=1` run:
+Parity, one run per model and card. On every run, `=1` and `flip`:
+
+- `grep -c 'EXPERT-MAPPED-PARITY' <log>` must print 1 (one card, one line). No line means the gate was off or the
+  process did not reach model teardown, nothing else;
+- the partition must hold; this prints `partition ok`, and anything else is a broken report:
+  `grep 'EXPERT-MAPPED-PARITY' <log> | awk '{for(i=2;i<=NF;i++){split($i,kv,"=");v[kv[1]]=kv[2]} t=v["retired"]+v["not_ready"]+v["no_source"]+v["not_mapped"]+v["not_aos"]+v["compared"]+v["unread"]; print (t==v["device_experts"] ? "partition ok" : "PARTITION BROKEN")}'`;
+- `grep -c 'EXPERT-PARITY-SKIPPED' <log>` must print 0: a skip leaves experts under `unread`, not compared;
+- `grep -c 'EXPERT-PARITY-FAILED' <log>` must print 0.
+
+On every `=1` run, then:
 
 - the pass test: `grep 'EXPERT-MAPPED-PARITY' <log> | grep -c ' differ=[1-9]'` must print 0 (the leading space keeps
   it off `differ_owned=`);
-- `grep -c 'EXPERT-PARITY-SKIPPED' <log>` must print 0: a skipped line means that mapping's experts were not counted;
-- `grep -c 'EXPERT-PARITY-FAILED' <log>` must print 0;
-- `differ_owned` is then read for attribution only: on a failed run it says whether the differ can be a reused range.
+- `differ_owned` is read for attribution only: on a failed run it says whether the differ can be a reused range.
+
+What each arm should show, from the code and the master baseline, not from a run of this report:
+
+- **GPT-OSS 20B on the B50**, `-lm mmap`: a mapping load. Its expert tensors bind `SYCL_Mapped`, so its device
+  experts are sourced from a `FILE_MAPPED` reservation and `not_mapped` should be near 0. Whether `compared` is above
+  0 depends on the layout the device experts are in (`not_aos` takes the rest), which is what the run measures.
+- **Qwen3.8 Flash on the B70**: the baseline command line (`docs/backend/data/lazy-reclaim/baseline-9f4b7c0e3/QS.err`)
+  loads with `load_mode = mmap` under the default `-lm auto`, because a discrete card reports `mmap_support`. So
+  `-lm mmap` changes nothing on that card. That load binds four `SYCL_Mapped` model buffers (`QS.err` 3655-3658) and
+  reports `mapped sources=17565.0 MB`: those are its device experts' sources. Its host experts are pinned copies
+  (`pinned/host_cpu=52449.6 MB`, `mapped=0.0 MB`), and the line does not count host experts at all.
+- **Inkling-2-Mini on the B70**, `-lm mmap`: a mapping load like the others. Its device experts' sources are read
+  from the line; nothing here predicts them.
+- A load with `-lm none` has no mapping: every device expert counts under `not_mapped`, and the line still prints.
 
 ```bash
 GGML_SYCL_EXPERT_MAPPED_PARITY=1 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf -lm mmap -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' --reasoning-format none --reasoning-budget 0 -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0 2>&1 | tee <log>
@@ -157,11 +203,11 @@ The driver version for each row: `dpkg -l libze-intel-gpu1 | tail -1`.
 
 ### Parity (part a)
 
-| model | card | compared | equal | differ (pass: 0) | differ_owned (attribution) | not_aos | not_mapped | shared | driver | verdict |
-|-------|------|----------|-------|--------|--------------|---------|------------|--------|--------|---------|
-| GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
-| Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
-| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
+| model | card | device_experts | compared | equal | differ (pass: 0) | differ_owned (attribution) | not_aos | not_mapped | no_source / retired / not_ready / unread | shared | driver | verdict |
+|-------|------|----------------|----------|-------|------------------|----------------------------|---------|------------|------------------------------------------|--------|--------|---------|
+| GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
+| Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
+| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
 
 Positive control (`flip`, GPT-OSS 20B on the B50): compared lead run pending, differ lead run pending.
 
@@ -195,14 +241,14 @@ stream phase must use (ii).
 - `differ_owned` is the attribution read, not the pass test. When it is above 0 on a `=1` run, that run's failure
   needs no follow-up to rule out a reused range: an expert that owns its storage cannot have been reused, so its
   device bytes really differ from the mapping.
-- A model qualifies for the drop when its summed `compared - shared - differ_owned > 0`: it has device experts that
-  match the mapping and own their storage alone, so dropping one gives its room back. Record in the parity table
-  which models qualify.
+- A model qualifies for the drop when its `compared - shared - differ_owned > 0`: it has device experts that match
+  the mapping and own their storage alone, so dropping one gives its room back. Record in the parity table which
+  models qualify.
 - `compared > 0` on at least one model and card, or the probe proves nothing. `compared == 0` with `not_aos > 0`
-  everywhere means the drop never applies, and no further drop task is planned. `compared == 0` with the summed
-  counts and the first line's `not_mapped` all 0 means the hook ran after the device entries were gone: move it to a
-  point where both the entries and the mapping are live, and run again. (A later line's `not_mapped` can be above 0
-  even then, from an earlier file's released mapping, so it does not count against this rule.)
+  everywhere means the drop never applies, and no further drop task is planned. `compared == 0` with most of
+  `device_experts` under `not_mapped` means the experts were not sourced from a mapping on that load: check the
+  load mode before reading anything else. `device_experts == 0` means the slot had no device experts at teardown:
+  a report that ran after the reclaim, or a model with none on that card.
 - `staged_h2d_delta` must be 0. If not, the mapped bounce routes its H2D through `mem_copy_direct_submit` with the stage
   as the source.
 

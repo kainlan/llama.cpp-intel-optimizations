@@ -84,6 +84,8 @@ struct llama_model_sycl_lifecycle_hooks {
     decltype(&ggml_backend_sycl_stage_load_inventory_plan)     stage_inventory               = nullptr;
     decltype(&ggml_backend_sycl_mapped_buffer_type_for_device) mapped_buffer_type_for_device = nullptr;
     decltype(&ggml_backend_sycl_mapped_buffer_from_file)       mapped_buffer_from_file       = nullptr;
+    // A read-only diagnostic hook at the start of the model's teardown. Optional: a backend without it is not refused.
+    decltype(&ggml_backend_sycl_model_teardown_begin)          teardown_begin                = nullptr;
 };
 
 static llama_model_sycl_lifecycle_hooks llama_model_sycl_hooks() {
@@ -120,6 +122,8 @@ static llama_model_sycl_lifecycle_hooks llama_model_sycl_hooks() {
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_mapped_buffer_type_for_device"));
         result.mapped_buffer_from_file = reinterpret_cast<decltype(result.mapped_buffer_from_file)>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_mapped_buffer_from_file"));
+        result.teardown_begin = reinterpret_cast<decltype(result.teardown_begin)>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_model_teardown_begin"));
         break;
     }
     return result;
@@ -2559,8 +2563,13 @@ llama_model::~llama_model() {
     if (sycl_model_token.model_id != 0) {
         const ggml_sycl_model_token token = { sycl_model_token.model_id, sycl_model_token.load_txn_id,
                                               sycl_model_token.slot, sycl_model_token.slot_generation };
-        pimpl.reset();
         const auto hooks = llama_model_sycl_hooks();
+        // Before the buffers go: the model's cache entries and the file mappings its weights were staged from are
+        // both still live here, and only here.
+        if (llama_model_sycl_hooks_enabled(hooks) && hooks.teardown_begin) {
+            hooks.teardown_begin(token);
+        }
+        pimpl.reset();
         if (llama_model_sycl_hooks_enabled(hooks)) {
             const auto rc = hooks.unload(token);
             if (rc == GGML_SYCL_LIFECYCLE_OK || rc == GGML_SYCL_LIFECYCLE_OK_ALREADY_DEAD) {

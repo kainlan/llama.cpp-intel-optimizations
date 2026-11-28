@@ -11439,6 +11439,15 @@ void ggml_backend_sycl_model_unloaded(uint32_t slot) {
     GGML_LOG_WARN("[SYCL] rejected generation-less model teardown for slot %u\n", slot);
 }
 
+void ggml_backend_sycl_model_teardown_begin(ggml_sycl_model_token token) {
+    // A read-only diagnostic, so it takes no lifecycle token or module guard: the gate is asked first, and with it
+    // unset nothing else runs. Here, before the owner frees a weight buffer, the model's device experts are still in
+    // the cache and the SYCL_Mapped reservations they were staged from are still held by their buffers.
+    if (ggml_sycl::unified_cache_expert_mapped_parity_mode() != nullptr) {
+        ggml_sycl::unified_cache_report_expert_mapped_parity(token.slot);
+    }
+}
+
 ggml_sycl_lifecycle_result ggml_backend_sycl_model_unloaded_token(ggml_sycl_model_token token) {
     ggml_sycl_replan_token     l0(GGML_SYCL_REPLAN_KIND_LIFECYCLE);
     sycl_module_mutation_guard module_guard;
@@ -59312,9 +59321,6 @@ struct sycl_mapped_buf_ctx {
     void *                base             = nullptr;
     size_t                size             = 0;
     uint64_t              base_file_offset = 0;  // the file offset `base` stands for, page aligned
-    // The buffer type's device, recorded at creation so the free never resolves it: resolving goes through
-    // ggml_backend_sycl_reg(), which would re-arm a backend that is shutting down.
-    int                   device           = -1;
 };
 
 static const char * ggml_backend_sycl_mapped_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -59323,15 +59329,7 @@ static const char * ggml_backend_sycl_mapped_buffer_type_name(ggml_backend_buffe
 }
 
 static void ggml_backend_sycl_mapped_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    auto * ctx = static_cast<sycl_mapped_buf_ctx *>(buffer->context);
-    // Before the owner goes, while the mapping is still live: the parity report reads it. Its gate is asked first, so
-    // with it unset the free costs one getenv and looks up no cache.
-    if (ggml_sycl::unified_cache_expert_mapped_parity_mode() != nullptr) {
-        if (ggml_sycl::unified_cache * cache = ggml_sycl::get_existing_unified_cache_for_device(ctx->device)) {
-            cache->report_expert_mapped_parity(ctx->base, ctx->size);
-        }
-    }
-    delete ctx;
+    delete static_cast<sycl_mapped_buf_ctx *>(buffer->context);
 }
 
 // Whether `buffer` is a SYCL_Mapped buffer, a slice of the model file's mapping (design 5efe §4.3): its free_buffer is
@@ -59703,7 +59701,6 @@ ggml_backend_buffer_t ggml_backend_sycl_mapped_buffer_from_file(ggml_backend_dev
     ctx->base             = meta.ptr;
     ctx->size             = meta.size;
     ctx->base_file_offset = reservation_first;
-    ctx->device           = device;
 
     ggml_backend_buffer_i iface{};
     iface.free_buffer   = ggml_backend_sycl_mapped_buffer_free_buffer;
@@ -138016,6 +138013,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_execution_session_finish_reset") == 0) {
         return (void *) ggml_backend_sycl_execution_session_finish_reset;
+    }
+    if (strcmp(name, "ggml_backend_sycl_model_teardown_begin") == 0) {
+        return (void *) ggml_backend_sycl_model_teardown_begin;
     }
     if (strcmp(name, "ggml_backend_sycl_model_unloaded_token") == 0) {
         return (void *) ggml_backend_sycl_model_unloaded_token;

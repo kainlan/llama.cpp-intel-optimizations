@@ -5077,13 +5077,13 @@ class unified_cache {
     // that changes in between is refused there.
     bool has_expert_source(ggml_sycl_cache_id key, bool to_device) const;
 
-    // Whether each live device expert staged from the file mapping [base, base + size) still holds the mapped bytes it
-    // was copied from, the precondition for dropping it to the mapping instead of writing it back. Off unless
-    // GGML_SYCL_EXPERT_MAPPED_PARITY is set: 1 compares; flip also flips one byte of the first read-back, so the
-    // compare must fail. Each compared expert is read back over the DMA queue and waited on, so it runs only where
-    // nothing computes: the SYCL_Mapped buffer's free calls it while that mapping is still live. It prints one WARN
-    // line, [EXPERT-MAPPED-PARITY], and changes nothing in the cache.
-    void report_expert_mapped_parity(const void * base, size_t size);
+    // Whether each device expert of the model in `slot` still holds the mapped file bytes a re-admit would read, the
+    // precondition for dropping it to the mapping instead of writing it back. Off unless GGML_SYCL_EXPERT_MAPPED_PARITY
+    // is set: 1 compares; flip also flips one byte of the first read-back, so the compare must fail. Each compared
+    // expert is read back over the DMA queue and waited on, so it runs only where nothing computes: the model's
+    // teardown calls it before any weight buffer is freed. It prints one [EXPERT-MAPPED-PARITY] line to stderr, which
+    // partitions the model's device experts, and changes nothing in the cache.
+    void report_expert_mapped_parity(uint32_t slot);
 
     // Re-admit one lent triplet to the device, the inverse of loan_expert_triplet(). Each member's host copy must be
     // the one a loan published: a live AOS host-pinned entry under key whose direct_alloc_owner is its whole pinned
@@ -10324,9 +10324,13 @@ void unified_cache_file_mapped_load_leave() noexcept;
 void unified_cache_file_mapped_counters_log();
 
 // The mode GGML_SYCL_EXPERT_MAPPED_PARITY asks unified_cache::report_expert_mapped_parity for ("1", "flip"), or null
-// when it is unset, empty or 0. One getenv and nothing else, so a SYCL_Mapped buffer's free asks it before it touches
-// the backend or a cache, and the report asks the same function, so the two cannot disagree on whether it is on.
+// when it is unset, empty or 0. One getenv and nothing else, so the model teardown hook asks it before it touches a
+// cache, and the report asks the same function, so the two cannot disagree on whether it is on.
 const char * unified_cache_expert_mapped_parity_mode();
+
+// The parity report of the model in `slot`, on every device cache that exists: one [EXPERT-MAPPED-PARITY] line each.
+// Off unless GGML_SYCL_EXPERT_MAPPED_PARITY is set, at the cost of one getenv.
+void unified_cache_report_expert_mapped_parity(uint32_t slot);
 
 // A cache materialization on this thread: direct_stage_weight, the expert stages and the fills they run. Its copies of
 // mapped bytes are the materialization itself, not a device read of the file, so they are not counted. Thread-local:

@@ -18688,30 +18688,30 @@ const char * unified_cache_expert_mapped_parity_mode() {
     return parity_env && parity_env[0] != '\0' && parity_env[0] != '0' ? parity_env : nullptr;
 }
 
-// Whether a device AOS expert still holds the mapped file bytes it was staged from, so dropping it to the mapping would
-// lose nothing: each live device expert whose source lies in [base, base + size), the mapping about to be released, is
-// read back and compared with it. The SYCL_Mapped buffer's free reads the gate before it looks up the cache, so with
-// the gate unset a freed mapping costs one getenv and nothing else; here it is read again before anything is
-// collected, allocated or copied. Each read-back is waited on: a teardown diagnostic may wait, a decode or reclaim path
-// may not, so it refuses while a graph computes.
-void unified_cache::report_expert_mapped_parity(const void * base, size_t size) {
+// Whether each device expert of the model in `slot` still holds the bytes a re-admit would read again, so dropping
+// it would lose nothing. Those bytes are the entry's src_ptr: S1-PRELOAD stages an expert from its tensor's bytes,
+// which on a load that maps files lie in a SYCL_Mapped buffer's FILE_MAPPED reservation, and a re-stage passes the
+// same pointer. The model's teardown calls this before it frees a weight buffer, so every reservation and every entry
+// is still live. Each read-back is waited on: only a diagnostic run (the gate on) waits, at teardown, never a decode,
+// reclaim or free path, and it refuses to read back while a graph computes.
+//
+// It prints exactly one [EXPERT-MAPPED-PARITY] line, even when it compares nothing, and partitions the model's device
+// experts: device_experts = compared + not_aos + not_mapped + no_source + retired + not_ready + unread. The line goes
+// to stderr directly, not through the log callback: llama-cli's default threshold drops every WARN, and a scored line
+// must be printed exactly once in every tool.
+void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     const char * parity_env = unified_cache_expert_mapped_parity_mode();
-    if (!parity_env || !base || size == 0) {
+    if (!parity_env) {
         return;
     }
-    if (unified_cache_is_graph_compute_active()) {
-        GGML_LOG_WARN("[EXPERT-PARITY-SKIPPED] device=%d: a graph is computing, so no expert is read back\n",
-                      device_id_);
-        return;
-    }
-    const bool      flip = std::strcmp(parity_env, "flip") == 0;
-    const uint8_t * lo   = static_cast<const uint8_t *>(base);
+    const bool     flip = std::strcmp(parity_env, "flip") == 0;
+    const uint32_t bit  = slot < MODEL_SLOT_COUNT ? 1u << slot : 0u;
 
-    // One expert to read back: where its mapped bytes are, how many of them its tensor has (the entry may be padded
-    // past them, and the padding is zeros, not file bytes), the events its last writes recorded, and a handle for the
-    // copy's source. For an entry with its own owner (direct_alloc_owner) the handle is a copy of that owner, which
-    // keeps the allocation itself alive. Every other entry (an arena range, a pool slot, a bulk allocation's member)
-    // gets a chunk lease, which keeps the chunk mapped but not the entry's range: once the locks drop the entry can be
+    // One expert to read back: its source bytes, how many of them its tensor has (the entry may be padded past them,
+    // and the padding is zeros, not file bytes), the events its last writes recorded, and a handle for the copy's
+    // source. For an entry with its own owner (direct_alloc_owner) the handle is a copy of that owner, which keeps the
+    // allocation itself alive. Every other entry (an arena range, a pool slot, a bulk allocation's member) gets a
+    // chunk lease, which keeps the chunk mapped but not the entry's range: once the locks drop the entry can be
     // retired, and a range freed and reused meanwhile reads back as `differ`, never as a use-after-free. Such an entry
     // always counts under `shared`, the loan's test for storage the expert does not own alone. A differ on an entry
     // that owns its storage cannot be a reuse, so it is counted again as `differ_owned`.
@@ -18725,40 +18725,50 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
     };
 
     std::vector<parity_source> sources;
-    uint64_t                   not_aos     = 0;
-    uint64_t                   not_mapped  = 0;
-    size_t                     stage_bytes = 0;
+    uint64_t                   device_experts = 0;
+    uint64_t                   retired        = 0;
+    uint64_t                   not_ready      = 0;
+    uint64_t                   no_source      = 0;
+    uint64_t                   not_mapped     = 0;
+    uint64_t                   not_aos        = 0;
+    size_t                     stage_bytes    = 0;
     {
         // Each source is copied out under both locks, which are dropped before anything is copied. The read-back is
-        // ordered only after the ready and write events captured here, not after anything written later.
+        // ordered only after the ready and write events captured here, not after anything written later. The reasons
+        // are tested in this order, so each device expert lands in exactly one count.
         std::shared_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
         std::shared_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
         std::lock(direct_lock, cache_lock);
         const auto & registry = alloc_registry::instance();
         for (const auto & [key, e] : entries_) {
-            if (key.type != cache_entry_type::MOE_EXPERT || e.retired || e.location != cache_location::DEVICE ||
-                e.host_resident || !e.device_ptr || !e.src_ptr || e.state == cache_entry_state::FAILED ||
-                e.state == cache_entry_state::EVICTING) {
+            if (key.type != cache_entry_type::MOE_EXPERT || (e.owner_mask & bit) == 0 ||
+                e.location != cache_location::DEVICE || e.host_resident) {
                 continue;
             }
-            const uint8_t * src   = static_cast<const uint8_t *>(e.src_ptr);
-            const bool      here  = src >= lo && static_cast<size_t>(src - lo) < size;
-            const size_t    bytes = key.id.nbytes != 0 && key.id.nbytes <= e.size ? key.id.nbytes : e.size;
-            if (!here) {
-                // Another live mapping's expert is that buffer's to report. One whose source no live mapping holds
-                // counts here: never mapped, or its file's mapping already released by an earlier buffer's free, since
-                // a device expert does not hold its mapping's owner.
-                if (!registry.is_file_mapped(e.src_ptr)) {
-                    ++not_mapped;
-                }
+            ++device_experts;
+            if (e.retired) {
+                ++retired;
+                continue;
+            }
+            if (!e.device_ptr || e.state == cache_entry_state::FAILED || e.state == cache_entry_state::EVICTING) {
+                ++not_ready;
+                continue;
+            }
+            if (!e.src_ptr) {
+                ++no_source;  // the cache cannot name the bytes a re-admit would read
+                continue;
+            }
+            // The source must lie wholly inside one live FILE_MAPPED reservation: a pinned or pageable copy (a load
+            // that maps no file) is not a mapping the expert could be dropped to.
+            const size_t bytes   = key.id.nbytes != 0 && key.id.nbytes <= e.size ? key.id.nbytes : e.size;
+            const auto   mapping = registry.lookup_copy(e.src_ptr);
+            const size_t offset  = mapping ? reinterpret_cast<uintptr_t>(e.src_ptr) - mapping->base : 0;
+            if (!mapping || mapping->type != alloc_type::FILE_MAPPED || bytes > mapping->size - offset) {
+                ++not_mapped;
                 continue;
             }
             if (e.layout != GGML_LAYOUT_AOS) {
                 ++not_aos;
-                continue;
-            }
-            if (bytes > size - static_cast<size_t>(src - lo)) {
-                ++not_mapped;  // its bytes run past the mapping, so the mapping cannot hold all of them
                 continue;
             }
             alloc_metadata md{};
@@ -18783,22 +18793,26 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
         }
     }
 
-    uint64_t compared     = 0;
-    uint64_t equal        = 0;
-    uint64_t differ       = 0;
-    uint64_t differ_owned = 0;
-    uint64_t shared       = 0;
-    uint64_t bytes        = 0;
-    if (!sources.empty()) {
+    uint64_t   compared     = 0;
+    uint64_t   equal        = 0;
+    uint64_t   differ       = 0;
+    uint64_t   differ_owned = 0;
+    uint64_t   shared       = 0;
+    uint64_t   bytes        = 0;
+    mem_handle stage;
+    if (!sources.empty() && unified_cache_is_graph_compute_active()) {
+        std::fprintf(stderr,
+                     "[EXPERT-PARITY-SKIPPED] device=%d slot=%u: a graph is computing, so no expert is read back\n",
+                     device_id_, slot);
+    } else if (!sources.empty() && !alloc_pinned_stage_handle_terminal(stage_bytes, get_dma_queue(), device_id_,
+                                                                       "expert-mapped-parity", false, &stage)) {
+        std::fprintf(stderr,
+                     "[EXPERT-PARITY-SKIPPED] device=%d slot=%u: no pinned stage of %zu bytes for the read-back\n",
+                     device_id_, slot, stage_bytes);
+    } else if (!sources.empty()) {
         // One pinned stage serves every read-back: each is waited on before the next reuses it.
-        sycl::queue & q = get_dma_queue();
-        mem_handle    stage;
-        if (!alloc_pinned_stage_handle_terminal(stage_bytes, q, device_id_, "expert-mapped-parity", false, &stage)) {
-            GGML_LOG_WARN("[EXPERT-PARITY-SKIPPED] device=%d: no pinned stage of %zu bytes for the read-back\n",
-                          device_id_, stage_bytes);
-            return;
-        }
-        uint8_t * host = static_cast<uint8_t *>(stage.resolve().ptr);
+        sycl::queue & q    = get_dma_queue();
+        uint8_t *     host = static_cast<uint8_t *>(stage.resolve().ptr);
         for (const parity_source & s : sources) {
             try {
                 mem_copy_async(stage, 0, s.device, 0, s.bytes, q, s.deps).wait_and_throw();
@@ -18821,12 +18835,37 @@ void unified_cache::report_expert_mapped_parity(const void * base, size_t size) 
             bytes += s.bytes;
         }
     }
-    GGML_LOG_WARN(
-        "[EXPERT-MAPPED-PARITY] device=%d compared=%llu equal=%llu differ=%llu not_aos=%llu not_mapped=%llu "
-        "shared=%llu bytes=%llu differ_owned=%llu\n",
-        device_id_, (unsigned long long) compared, (unsigned long long) equal, (unsigned long long) differ,
-        (unsigned long long) not_aos, (unsigned long long) not_mapped, (unsigned long long) shared,
-        (unsigned long long) bytes, (unsigned long long) differ_owned);
+    const uint64_t unread = static_cast<uint64_t>(sources.size()) - compared;
+    std::fprintf(stderr,
+                 "[EXPERT-MAPPED-PARITY] device=%d compared=%llu equal=%llu differ=%llu not_aos=%llu not_mapped=%llu "
+                 "shared=%llu bytes=%llu differ_owned=%llu slot=%u device_experts=%llu no_source=%llu retired=%llu "
+                 "not_ready=%llu unread=%llu\n",
+                 device_id_, (unsigned long long) compared, (unsigned long long) equal, (unsigned long long) differ,
+                 (unsigned long long) not_aos, (unsigned long long) not_mapped, (unsigned long long) shared,
+                 (unsigned long long) bytes, (unsigned long long) differ_owned, slot,
+                 (unsigned long long) device_experts, (unsigned long long) no_source, (unsigned long long) retired,
+                 (unsigned long long) not_ready, (unsigned long long) unread);
+    std::fflush(stderr);
+}
+
+void unified_cache_report_expert_mapped_parity(uint32_t slot) {
+    if (!unified_cache_expert_mapped_parity_mode()) {
+        return;
+    }
+    // A snapshot, so no read-back runs under the cache map's lock: the caches are reported one after another, and the
+    // shared pointers keep each alive meanwhile.
+    std::vector<std::shared_ptr<unified_cache>> reported;
+    {
+        std::shared_lock<std::shared_mutex> read_lock(g_cache_rw_mutex);
+        for (auto & [device_id, cache] : unified_cache_device_caches()) {
+            if (cache) {
+                reported.push_back(cache);
+            }
+        }
+    }
+    for (const auto & cache : reported) {
+        cache->report_expert_mapped_parity(slot);
+    }
 }
 
 unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view &           src,
