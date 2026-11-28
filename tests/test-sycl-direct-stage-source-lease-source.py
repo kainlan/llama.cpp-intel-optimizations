@@ -36,7 +36,7 @@ not tests/, which is test code, and not docs/, which is markdown):
     get_cached_tensor_ptr's, pinned to return nullptr), and nothing takes their address;
     so src_ptr stays tensor->data.
   * The prefetch descriptor pairs src_ptr with the source owner, and hint_locked assigns
-    info.src_ptr nowhere and names info.source_owner only where it moves it into the request.
+    info.src_ptr with = nowhere and names info.source_owner only where it moves it into the request.
   * Each pinned definition occurs exactly once (a wrapped signature or a forward
     declaration is fine), and no #define or #undef names a pinned identifier, so a second
     copy or a macro cannot hide the real one.
@@ -46,6 +46,11 @@ LIMITS.  Each is one sentence.
     needs a device test.
   * Names are bound only inside the pinned spans; an assignment outside them is not seen.
   * A #define of an unpinned name that a pinned span uses is not seen.
+  * hint_locked's src_ptr is checked only for a plain = assignment; a write through
+    std::exchange, a reference or an alias of the descriptor is not seen, and a
+    reassignment of the whole descriptor moves pointer and owner together, which this
+    contract does not cover.
+  * A release spelled `std :: exchange` (spaces inside the qualifier) is not seen.
   * A call spelled by token pasting (`direct_stage_##kind`) cannot be seen.
   * A call on a line that also holds a raw string with a stray quote can be misread.
   * A digit separator beside quote-holding string literals is read as a quote by
@@ -135,8 +140,10 @@ for _file in (UC, UH):
 
 # A statement that removes from or replaces the prefetcher's inflight_ map.
 RELEASE = (r"(?<!\w)inflight_\s*\.\s*(?:erase|clear|swap|extract|merge)\b|(?<!\w)inflight_\s*=(?!=)|"
-           r"\.\s*swap\s*\(\s*inflight_\b|(?<![\w.])swap\s*\(\s*inflight_\b|"
-           r"std::(?:move|exchange)\s*\(\s*inflight_\b")
+           r"\.\s*swap\s*\(\s*(?:this\s*->\s*)?inflight_\b|"
+           r"(?<![\w.])swap\s*\(\s*(?:this\s*->\s*)?inflight_\b|"
+           r"(?<![\w.])swap\s*\([^;()]*,\s*(?:this\s*->\s*)?inflight_\b|"
+           r"std::(?:move|exchange)\s*\(\s*(?:this\s*->\s*)?inflight_\b")
 IDENT = re.compile(r"(?<![\w])((?:unified_cache_)?direct_stage_(?:expert_tensor|expert|weight))\b")
 HANDOFF_CTOR = r"ggml_sycl_direct_stage_owner_handoff handoff\("
 # One pass over the code: string and character literals whole, numeric literals whole (so a digit
@@ -603,7 +610,8 @@ def site_block(files: dict, fn: str, ordinal: int, start_re: str) -> str:
 
 
 def assignments(text: str, variable: str) -> str:
-    found = re.findall(r"(?<![\w.>])%s\s*=(?!=)[^;]*;" % re.escape(variable), empty_strings(text))
+    spelled = r"\s*\.\s*".join(re.escape(part) for part in variable.split("."))
+    found = re.findall(r"(?<![\w.>])%s\s*=(?!=)[^;]*;" % spelled, empty_strings(text))
     return " | ".join(found)
 
 
@@ -654,10 +662,14 @@ EXTRACTORS = {
 def mismatch(constant: str, got: str) -> str:
     wants = globals()[constant]
     at = next((i for i, (a, b) in enumerate(zip(got, wants)) if a != b), min(len(got), len(wants)))
-    return ("%s differs at index %d:\n  now   ...%s...\n  wants ...%s...\n"
-            "If the change keeps the lease, update %s (`python3 %s --print-pins` prints the current text); "
-            "if not, the change drops it." % (constant, at, got[max(0, at - 40):at + 40],
-                                               wants[max(0, at - 40):at + 40], constant, SCRIPT))
+    tail = ("If the change keeps the lease, update %s (`python3 %s --print-pins` prints the current text); "
+            "if not, the change drops it." % (constant, SCRIPT))
+    if constant == "HINT_SOURCE_OWNER_MENTIONS":
+        tail = ("A read of the owner (a log, a validity test) is allowed: add the statement to %s "
+                "(`python3 %s --print-pins` prints the current text). A move, copy, reset or swap of it "
+                "before the request block drops or splits the lease." % (constant, SCRIPT))
+    return "%s differs at index %d:\n  now   ...%s...\n  wants ...%s...\n%s" % (
+        constant, at, got[max(0, at - 40):at + 40], wants[max(0, at - 40):at + 40], tail)
 
 
 def pinned(files: dict, *constants: str):
@@ -1017,6 +1029,19 @@ MUTANTS = [
      lambda t: replace_nth(t, "    sycl::queue * bcs_q = &cache->get_bcs_queue();",
                            "    auto taken = std::move(info.source_owner);\n"
                            "    sycl::queue * bcs_q = &cache->get_bcs_queue();"),
+     {DESCRIPTOR_CHECK}),
+    ("a new member swaps the in-flight map with std::swap", PF,
+     lambda t: t + "\nvoid ExpertPrefetcher::zz_member() {\n    decltype(inflight_) x;\n"
+                   "    std::swap(x, inflight_);\n}\n",
+     {RELEASES_CHECK}),
+    ("a new member swaps this->inflight_ out", PF,
+     lambda t: t + "\nvoid ExpertPrefetcher::zz_member() {\n    decltype(inflight_) x;\n"
+                   "    x.swap(this->inflight_);\n}\n", {RELEASES_CHECK}),
+    ("benign: std::swap of two unrelated values", PF,
+     lambda t: t + "\nvoid ExpertPrefetcher::zz_member() {\n    int a = 0, b = 1;\n    std::swap(a, b);\n}\n", set()),
+    ("hint_locked re-points src_ptr through a spaced member access", PF,
+     lambda t: replace_nth(t, "    sycl::queue * bcs_q = &cache->get_bcs_queue();",
+                           "    info . src_ptr = nullptr;\n    sycl::queue * bcs_q = &cache->get_bcs_queue();"),
      {DESCRIPTOR_CHECK}),
     ("a new member exchanges the in-flight map out", PF,
      lambda t: t + "\nvoid ExpertPrefetcher::take_all() {\n    auto dropped = std::exchange(inflight_, {});\n}\n",
