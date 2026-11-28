@@ -995,10 +995,10 @@ bool ggml_sycl_cpu_moe_host_aos_execute(const cpu_moe_host_aos_task &        tas
         }
     }
     std::memcpy(task.output, output, rows * static_cast<size_t>(N) * sizeof(float));
-    // The task's rows are written: host progress for the [SYCL-WATCHDOG] (llama.cpp-ff00). Q1_0/NVFP4 experts never
-    // reach cpu_expert_mul_mat_batched_run, and the retained core's producer runs this one task at a time on one thread
-    // (the direct route's host leg runs ggml_sycl_cpu_moe_host_aos_execute_batch instead), so it is the slowest CPU
-    // expert producer. Once per task, never per row.
+    // The task's rows are written: host progress for the [SYCL-WATCHDOG] (llama.cpp-ff00). Once per task, never per
+    // row. No production code runs this executor since llama.cpp-o1hw: both Q1_0/NVFP4 host producers, the direct
+    // route's host leg and the CPU dispatch path's recipe job, run ggml_sycl_cpu_moe_host_aos_execute_batch. It is the
+    // reference the batch's bit-exactness tests compare against.
     ggml_sycl_watchdog_heartbeat();
     if (reject) *reject = moe_batch_reject_reason::NONE;
     return true;
@@ -1158,7 +1158,7 @@ bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *     
         return stopped();  // some items may not have run, so some rows are unwritten
     }
     // Every task's row is written: host progress for the [SYCL-WATCHDOG] (llama.cpp-ff00), once per batch, after
-    // its items and never inside them, as the single-task executor ticks once per task.
+    // its items and never inside them, as the single-task reference executor ticks once per task.
     ggml_sycl_watchdog_heartbeat();
     return true;
 }
@@ -1798,8 +1798,8 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
                     total_rows, (int) act_q_map.size());
     // The rows are written: host progress for the [SYCL-WATCHDOG], which a prompt graph's host-tiered experts
     // otherwise show only when the graph ends (llama.cpp-ff00). The pool, the plain std::async producer and the inline
-    // sites run this function; Q1_0/NVFP4 experts run ggml_sycl_cpu_moe_host_aos_execute instead, which ticks per
-    // task, or ggml_sycl_cpu_moe_host_aos_execute_batch, which ticks per batch. It ticks once per batch, never per row:
+    // sites run this function; Q1_0/NVFP4 experts run ggml_sycl_cpu_moe_host_aos_execute_batch instead (llama.cpp-lj12,
+    // llama.cpp-o1hw), which ticks the same way. This function ticks once per batch, never per row:
     // rows_body is the hot loop. A batch runs only on inputs the device already produced, so a stalled device stops
     // these ticks within one batch.
     ggml_sycl_watchdog_heartbeat();

@@ -130,14 +130,14 @@ PROVIDER_FILES = ("cpu-traits-support.cpp", "cpu-traits-support.hpp")
 # cpu-dispatch.cpp: 24. The host recipe's check (cpu_moe_host_aos_check_into) asks for the type's traits and its
 # vec-dot traits once, and its executors, the single task and the batch, run on what the check found rather than
 # asking again.
-# ggml-sycl.cpp: 11. The host recipe's type test (ggml_sycl_moe_host_recipe_type_ok) asks for the type's traits and its
-# vec-dot traits, and so does the direct route's host leg (ggml_sycl_moe_direct_host_prepare), which sizes the batch's
-# Q8 activation buffer from the vec-dot type (llama.cpp-lj12). The pin of 8 before that was stale by one: 59982b948
-# added the CPU island's type test (two lookups) and 7efe70921 folded the recipe's own vec-dot lookup into it as
-# ggml_sycl_moe_host_recipe_type_ok, so at a1ce2fd18 that helper's two (:42965, :42966) and the recipe's remaining
-# type lookup (:43242) were three where the pin counted two, and the file had 9: 42965, 42966, 43242, 82957, 83141,
-# 92614, 97387, 106159, 136267.
-EXPECTED_PRIVATE_TRAIT_CALLS = {"cpu-dispatch.cpp": 24, "ggml-sycl.cpp": 11, "unified-cache.cpp": 1}
+# ggml-sycl.cpp: 13. The host recipe's type test (ggml_sycl_moe_host_recipe_type_ok) asks for the type's traits and its
+# vec-dot traits, and so do the direct route's host leg (ggml_sycl_moe_direct_host_prepare, llama.cpp-lj12) and the
+# CPU dispatch path's recipe job (ggml_sycl_mul_mat_id, llama.cpp-o1hw), which each size their batch's Q8 activation
+# buffer from the vec-dot type. The pin of 8 before lj12's 11 was stale by one: 59982b948 added the CPU island's type
+# test (two lookups) and 7efe70921 folded the recipe's own vec-dot lookup into it as ggml_sycl_moe_host_recipe_type_ok,
+# so at a1ce2fd18 that helper's two (:42965, :42966) and the recipe's remaining type lookup (:43242) were three where
+# the pin counted two, and the file had 9: 42965, 42966, 43242, 82957, 83141, 92614, 97387, 106159, 136267.
+EXPECTED_PRIVATE_TRAIT_CALLS = {"cpu-dispatch.cpp": 24, "ggml-sycl.cpp": 13, "unified-cache.cpp": 1}
 private_trait_calls, raw_trait_calls = {}, {}
 for p in sorted(sycl_dir.rglob("*")):
     if p.suffix not in (".cpp", ".hpp") or "tests" in p.parts or p.name in PROVIDER_FILES:
