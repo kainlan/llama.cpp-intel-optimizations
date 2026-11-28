@@ -177,6 +177,15 @@ void probe_retired_entry_waits_for_its_lease_event(unified_cache * cache, sycl::
         CHECK_EQ(cache->retired_pending_count_for_test(), 1, "probe: a pass reclaimed under an incomplete lease event");
         CHECK(cache->test_retired_index_consistent(), "probe: the retired-key set disagrees with the retired entries");
         CHECK(cache->lookup_expert(key) == nullptr, "probe: the retired entry is still published");
+
+        // A drain that does not wait leaves the lease in the store while its event is incomplete, so the next pass
+        // still finds the entry leased.
+        (void) drain_retained_handles(false);
+        cache->process_deferred_frees_public();
+        std::printf("  non-waiting drain and a pass under the incomplete event: pending=%zu zone_available=%zu\n",
+                    cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT));
+        CHECK_EQ(cache->retired_pending_count_for_test(), 1,
+                 "probe: a non-waiting drain released a lease whose event is incomplete");
         g.open();
     }
     CHECK(drain_retained_handles(true), "probe: the retained lease did not drain after its event");
@@ -265,6 +274,158 @@ void probe_full_zone_stage(unified_cache * cache, sycl::queue & q) {
     }
 }
 
+// The raw-allocation gates read the arena's size as the device's whole memory while this lives, so they see no room
+// outside the arena and refuse, as a GPU whose memory the arena already holds would. The destructor gives the gates
+// the driver's figure back on every path out of a case.
+struct raw_gate_closed {
+    explicit raw_gate_closed(size_t arena_bytes) {
+        unified_cache_test_set_raw_gate_device_total(MOCK_DEVICE, arena_bytes);
+    }
+
+    ~raw_gate_closed() { unified_cache_test_set_raw_gate_device_total(MOCK_DEVICE, 0); }
+};
+
+// The tier the runtime registry gives a pointer, as the stage's source check reads it: the exact lookup first, then
+// the row that contains the pointer.
+int registry_tier(const void * ptr, alloc_metadata * row) {
+    *row                  = alloc_metadata{};
+    const alloc_tier tier = query_location(ptr, MOCK_DEVICE).tier;
+    if (tier != alloc_tier::UNREGISTERED) {
+        (void) unified_lookup_runtime_allocation(ptr, row);
+        return static_cast<int>(tier);
+    }
+    if (unified_lookup_runtime_allocation(ptr, row)) {
+        return static_cast<int>(row->tier);
+    }
+    return static_cast<int>(alloc_tier::UNREGISTERED);
+}
+
+// Stages `src` into the full WEIGHT zone with the raw gate closed, prints which branch of the host fallback served it,
+// then retires it with no lease and runs one deferred-free pass.
+void stage_host_fallback(unified_cache * cache, sycl::queue & q, uint64_t aux_id, const void * src, const char * what) {
+    alloc_metadata src_row;
+    const int      src_tier = registry_tier(src, &src_row);
+    std::printf("  source %s: ptr=%p tier=%d registry_row=%p+%zu\n", what, src, src_tier, src_row.ptr, src_row.size);
+
+    const uint64_t           raw_before = unified_cache_ext_alloc_count_for_testing(MOCK_DEVICE);
+    const ggml_sycl_cache_id key        = make_id(aux_id, EXPERT_BYTES);
+    mem_handle               lease;
+    direct_stage_result      staged =
+        cache->direct_stage_expert(key, src, EXPERT_BYTES, EXPERT_BYTES, GGML_LAYOUT_AOS, nullptr, nullptr, &q, &lease);
+    const uint64_t raw = unified_cache_ext_alloc_count_for_testing(MOCK_DEVICE) - raw_before;
+    CHECK(staged.ok, "host fallback: the stage was refused");
+    if (!staged.ok) {
+        std::printf("  staged ok=0 raw_device_allocations=%llu\n", static_cast<unsigned long long>(raw));
+        return;
+    }
+    alloc_metadata       staged_row;
+    const int            staged_tier = registry_tier(staged.ptr, &staged_row);
+    const weight_entry * entry       = cache->lookup_expert(key);
+    uint32_t             in_use      = 0;
+    const bool           has_entry   = cache->test_expert_device_entry_in_use(key, &in_use);
+    std::printf(
+        "  staged ok=1 ptr=%p in_place=%d vram_owns=%d raw_device_allocations=%llu entry_location=%d "
+        "staged_tier=%d staged_registry_row=%p+%zu in_use=%u lease_on_device=%d\n",
+        staged.ptr, staged.ptr == src ? 1 : 0, cache->vram_owns(staged.ptr) ? 1 : 0,
+        static_cast<unsigned long long>(raw), entry ? static_cast<int>(entry->location) : -1, staged_tier,
+        staged_row.ptr, staged_row.size, has_entry ? in_use : 0u, lease.valid() && lease.resolve().on_device ? 1 : 0);
+    CHECK_EQ(raw, 0, "host fallback: a raw device allocation was made with the gate closed");
+    CHECK(!cache->vram_owns(staged.ptr), "host fallback: the expert is in the arena");
+
+    lease = {};
+
+    const expert_retire_status status       = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "probe");
+    const size_t               after_retire = cache->retired_pending_count_for_test();
+    cache->process_deferred_frees_public();
+    const size_t after_pass = cache->retired_pending_count_for_test();
+    settle();
+    alloc_metadata src_after;
+    const int      src_tier_after = registry_tier(src, &src_after);
+    std::printf(
+        "  retire with no lease: status=%d pending=%zu; one pass: pending=%zu published=%d; source tier after=%d "
+        "registry_row=%p+%zu\n",
+        static_cast<int>(status), after_retire, after_pass, cache->lookup_expert(key) != nullptr ? 1 : 0,
+        src_tier_after, src_after.ptr, src_after.size);
+    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "host fallback: the retired entry did not finalize");
+}
+
+// With the WEIGHT zone full and the raw gate closed, an expert stage reaches the host fallback. Two sources, one the
+// registry does not know and one it registered as host-pinned, show the fallback's two branches.
+void probe_host_fallback_stage(unified_cache * cache, sycl::queue & q) {
+    std::printf("an expert staged into a full WEIGHT zone with the raw gate closed:\n");
+    std::vector<alloc_owner> fill;
+    const bool               full = fill_zone(cache, &fill);
+    std::printf("  fill: %zu owners, zone_available=%zu host_zones_configured=%d\n", fill.size(),
+                cache->zone_available(vram_zone_id::WEIGHT), cache->host_zones_configured() ? 1 : 0);
+    CHECK(full, "host fallback: the WEIGHT zone could not be filled");
+
+    void * plain = sycl::malloc_host(EXPERT_BYTES, q);
+    CHECK(plain != nullptr, "host fallback: malloc_host for the source failed");
+
+    alloc_request req{};
+    req.queue                               = &q;
+    req.device                              = MOCK_DEVICE;
+    req.size                                = EXPERT_BYTES;
+    req.alignment                           = 256;
+    req.intent.role                         = alloc_role::WEIGHT;
+    req.intent.category                     = runtime_category::EXPERT_CACHE;
+    req.intent.cohort_id                    = "lazy_reclaim_mock_source";
+    req.intent.constraints.must_host_pinned = true;
+    req.intent.constraints.use_pinned_pool  = true;
+    allocation_result registered            = unified_allocate_owner(req);
+    void *            registered_ptr        = registered ? registered.owner.metadata().ptr : nullptr;
+    CHECK(registered_ptr != nullptr, "host fallback: the registered host-pinned source was refused");
+    // A second block of the same request, held to the end, as the control for the request made after the in-place
+    // entry's release: it shows such a request is served while the source's owner lives, and holding it keeps its
+    // block out of the later answer.
+    allocation_result control     = unified_allocate_owner(req);
+    void *            control_ptr = control ? control.owner.metadata().ptr : nullptr;
+    std::printf("  control host-pinned request before any stage: ptr=%p error=%d\n", control_ptr,
+                static_cast<int>(control.error));
+    CHECK(control_ptr != nullptr, "host fallback: the control host-pinned request was refused");
+
+    if (full) {
+        raw_gate_closed closed(cache->arena_total_size());
+        if (plain) {
+            std::memset(plain, 0x2D, EXPERT_BYTES);
+            stage_host_fallback(cache, q, 3, plain, "malloc_host");
+        }
+        if (registered_ptr) {
+            std::memset(registered_ptr, 0x1E, EXPERT_BYTES);
+            stage_host_fallback(cache, q, 4, registered_ptr, "registered host-pinned");
+        }
+    }
+    if (registered_ptr) {
+        // Whether the in-place entry's release gave the source's block back to the pinned pool while the source's
+        // owner still holds it. Two reads: the same owner request the control was served by, and the pool asked
+        // directly for a block of that size. This records what happens; it asserts neither answer.
+        host_zone_alloc_miss miss   = host_zone_alloc_miss::NONE;
+        req.host_zone_miss          = &miss;
+        allocation_result probe     = unified_allocate_owner(req);
+        void *            probe_ptr = probe ? probe.owner.metadata().ptr : nullptr;
+        std::printf("  owner request after the in-place release, source owner live: ptr=%p error=%d miss=%s\n",
+                    probe_ptr, static_cast<int>(probe.error), host_zone_alloc_miss_name(miss));
+        void * pooled = cache->host_pool_alloc(EXPERT_BYTES, 64);
+        std::printf("  pinned pool asked for the source's size, source owner live: ptr=%p is_source_block=%d\n", pooled,
+                    pooled == registered_ptr ? 1 : 0);
+        // A block that is the source's is already the source owner's to give back, once; any other goes back here.
+        if (pooled != nullptr && pooled != registered_ptr) {
+            cache->host_pool_free(pooled, EXPERT_BYTES);
+        }
+        (void) probe.owner.reset();
+        (void) registered.owner.reset();
+    }
+    (void) control.owner.reset();
+    for (alloc_owner & owner : fill) {
+        (void) owner.reset();
+    }
+    fill.clear();
+    settle();
+    if (plain) {
+        sycl::free(plain, q);
+    }
+}
+
 }  // namespace
 
 int main(int, char ** argv) {
@@ -281,6 +442,7 @@ int main(int, char ** argv) {
 
     probe_retired_entry_waits_for_its_lease_event(cache, q);
     probe_full_zone_stage(cache, q);
+    probe_host_fallback_stage(cache, q);
     settle();
     std::printf("end: WEIGHT available %zu (start %zu), retired pending %zu, graph-retained handles %zu\n",
                 cache->zone_available(vram_zone_id::WEIGHT), weight_start, cache->retired_pending_count_for_test(),
