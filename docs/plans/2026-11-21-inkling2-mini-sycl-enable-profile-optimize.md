@@ -9067,6 +9067,54 @@ implementer runs none.
    - Every other cell must be NOISE. A flag under 1% gets a BAAB before it is read as real.
 6. Merge, then push to `fork/master` fast-forward only, under the standing authorization.
 
+**Lead acceptance record (2026-11-28), on `feat/inkling2`'s full build at `5f00984a52`, base `fdc64e955`.** Each
+device run ran once, B70 = `level_zero:0`, B50 = `level_zero:1`, and pp / tg are in t/s. Evidence is in `inkling/t27-*`.
+
+*Review.* Spec review PASS. Quality review FAIL, then fixed. Re-reviews r2, r3 and r4 PASS. Every finding, minors
+included, was fixed by the implementer.
+
+*Host test.* `test-sycl-moe-resolved-batch` passed under `GPU.lock` at `5f00984a52`.
+
+*Step 1, gates.*
+- Mistral passes on the B70.
+- GPT-OSS passes on the B50 and the B70 (count line 1).
+- Inkling passes on the B70, the B50 and both cards.
+- No kernel fault line appeared on any run.
+
+*Step 2, long prompt (4737 tokens at `-c 8192`).*
+- B50: 22.24 / 7.85, against 20.64 / 7.36, which is +7.8% / +6.7%. The text is byte-identical to
+  `t26b5-long-b50-b0d0937d98`.
+- B70: 368.06 / 28.34, against 381.96 / 28.31. The B70 has no host leg, and its text is byte-identical too.
+
+*Step 3, perf. NOT MET.*
+- `ggml_vec_dot_nvfp4_q8_0` takes 6560 samples, about 134 CPU-s. That is the same work as before, as a bit-exact
+  batch must be.
+- About 98 CPU-s ran on the leg's `std::async` job threads: 157 short-lived threads, each almost entirely vec_dot.
+- The 22 arena workers, mostly on the E-cores, took about 18 CPU-s.
+- So the batch runs, but `arena.execute(parallel_for)` barely spreads its items. That is why the long prompt gained
+  14 s and not the ~100 s the attribution allowed.
+- The cause is open: `llama.cpp-o1hw`, with hypotheses and a first probe.
+
+*Step 4, sweeps.* There is no new red.
+- Sweep 1 has the three known reds: `test-llama-lazy-declaration-source`, `test-llama-lazy-range-record-source` and
+  `test-llama-context-cpu-only-compile`. `sycl-private-cpu-traits-source` is now green.
+- Sweep 2 is 22 of 22, run with the build registered on miniconda's python. The first run of sweep 2 had the
+  alloc-zone family red and three skips. That came from a detached build that had re-registered `/usr/bin/python3`,
+  not from the code.
+
+*Step 5, ABBA* (8 reps per arm, per-arm medians).
+- Inkling B50 pp512: 33.96 / 34.11 to 40.88 / 40.57, **REAL-UP, +19.6%**.
+- Inkling B50 tg128: 10.61 / 10.62 to 11.60 / 11.59, **REAL-UP, +9.2%**.
+- The Inkling B70 and Mistral B70 cells read MIXED or REAL-UP by under 0.2%.
+- GPT-OSS B50 pp read REAL at -0.5%, and its tg read MIXED.
+  - A reversed-order BAAB of that cell flipped pp to REAL-UP.
+  - Pooled over both orders, pp is -0.11% and tg -0.19%, both within one stddev (pp stddev about 15). The cell is
+    noise.
+
+*Decision.* The change is pushed although step 3 is not met. It is bit-exact; it gains on the B50 prompt and decode;
+it regresses no cell. The part of the leg that does not parallelize yet is no slower than before Task 27. Making the
+arena actually spread the items is `llama.cpp-o1hw`.
+
 ## Tracker tasks owed (kept here because the tracker is unreachable from the lead session)
 
 *Left by Task 21, step 1d (2026-11-24):*
