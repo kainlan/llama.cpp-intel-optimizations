@@ -5,9 +5,9 @@ added, registered as `test-sycl-lazy-reclaim-mock` (labels `sycl;hostonly;tdd`, 
 The probe is a real `unified_cache` on the OpenCL CPU device, made the way `tests/test-sycl-zone-exact-alloc.cpp` makes
 it: a 320 MiB budget, 1 MiB compute and runtime arenas, `unified_cache_register_for_queue(0, q)` on a `cpu_selector_v`
 queue. Nothing in it touches a GPU. Line numbers in production files are at `9f4b7c0e3`; line numbers in the probe are
-at `9a2acf0fa`, its last change. `uc` is `ggml/src/ggml-sycl/unified-cache.cpp` and `uh` is
-`ggml/src/ggml-sycl/unified-cache.hpp`. A statement that comes from reading code, not from a printed line, cites the
-line; an argument built from code also says "from reading".
+at `7b728ad5e`, its last change, a comment only: the logs quoted here were taken at `9a2acf0fa`. `uc` is
+`ggml/src/ggml-sycl/unified-cache.cpp` and `uh` is `ggml/src/ggml-sycl/unified-cache.hpp`. A statement that comes from
+reading code, not from a printed line, cites the line; an argument built from code also says "from reading".
 
 Run commands, after `source /opt/intel/oneapi/setvars.sh --force`. The output blocks in Q1-Q7 are from the direct run
 (the third command; the probe line-buffers its own stdout, tests/test-sycl-lazy-reclaim-mock.cpp:528); the lifetime
@@ -284,9 +284,10 @@ Each item says what kind of case it could mislead.
     about the host fallback unless it says which source tier it uses.
 11. **`settle()` drains the retained store synchronously** (tests/test-sycl-lazy-reclaim-mock.cpp:59), where, from
     reading, production relies on the background drain worker (`retained_handle_drain_loop`, started at
-    ggml/src/ggml-sycl/mem-handle.cpp:392). A case that reads a figure must not drain between the step it measures and
-    the reading, as Q4 avoids doing; the probe calls `settle()` only in the case teardown, `run_case`
-    (tests/test-sycl-lazy-reclaim-mock.cpp:220).
+    ggml/src/ggml-sycl/mem-handle.cpp:392), and on an optional-layout yield also on the synchronous reaper
+    `release_retained_referencing`, which drops only records whose event is complete (Other observations). A case that
+    reads a figure must not drain between the step it measures and the reading, as Q4 avoids doing; the probe calls
+    `settle()` only in the case teardown, `run_case` (tests/test-sycl-lazy-reclaim-mock.cpp:220).
 
 ## Other observations
 
@@ -294,12 +295,16 @@ Each item says what kind of case it could mislead.
 - A drain that does not wait does nothing. From reading, `drain_retained_handles(false)` returns true at once and never
   touches the store (ggml/src/ggml-sycl/mem-handle.cpp:2480-2486). The store has two release paths: the background drain
   worker (`retained_handle_drain_loop`, mem-handle.cpp:284-389), and `release_retained_referencing`
-  (mem-handle.cpp:2592), which erases matching records from the queue synchronously (mem-handle.cpp:2635), also takes
-  the record the worker holds (mem-handle.cpp:2640-2644), and is called by the cache's own optional-layout reclaim in
-  `finish_optional_layout_release` (uc:12617). The probe reaches neither except through `drain_retained_handles(true)`
-  (tests/test-sycl-lazy-reclaim-mock.cpp:60, :280 and :480). A later case must not call `drain_retained_handles(false)`
-  to flush the store: it flushes nothing. A lazy-reclaim case that needs a retained record gone synchronously has that
-  reaper, and must say which of the two paths it relies on.
+  (mem-handle.cpp:2592), which takes matching records out of the queue synchronously (mem-handle.cpp:2635) and drops
+  those whose event is complete, or every one when the caller passes `RETAINED_REAP_EVENTS_COMPLETE_BY_CALLER`, putting
+  the rest back (mem-handle.cpp:2662-2668, :2732-2734, :2745-2760). It does not take a matching record the worker holds:
+  it waits until the worker has dropped it, or counts it pending when a query caller finds its event incomplete
+  (mem-handle.cpp:2640-2644, :2705-2717). The cache calls it with `RETAINED_REAP_QUERY_EVENT_STATUS` in
+  `finish_optional_layout_release` (uc:12612-12617). The probe reaches neither except through
+  `drain_retained_handles(true)` (tests/test-sycl-lazy-reclaim-mock.cpp:60, :280 and :480). A later case must not call
+  `drain_retained_handles(false)` to flush the store: it flushes nothing. A lazy-reclaim case that needs a retained
+  record gone synchronously has that reaper, and must say which of the two paths it relies on; the cache's own call
+  never releases a record whose event is still running.
 
 ## Adding a case
 
