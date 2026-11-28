@@ -1,8 +1,9 @@
 // Host probe for the reclaim cases: a real unified_cache on the OpenCL CPU device, registered through
-// unified_cache_register_for_queue() with a one-chunk arena, as test-sycl-zone-exact-alloc builds it. It answers whether
-// an expert staged into that cache can be retired, held retired by an event-bound lease whose event a host_task keeps
-// incomplete, and finalized once the event completes, with its room back in the WEIGHT zone; and where an expert staged
-// into a full WEIGHT zone lands. Nothing here touches a GPU (the registration pins the selector to the CPU device).
+// unified_cache_register_for_queue() with a one-chunk arena, as test-sycl-zone-exact-alloc builds it. It answers
+// whether an expert staged into that cache can be retired, held retired by an event-bound lease whose event a host_task
+// keeps incomplete, and finalized once the event completes, with its room back in the WEIGHT zone; and where an expert
+// staged into a full WEIGHT zone lands. Nothing here touches a GPU (the registration pins the selector to the CPU
+// device).
 //
 // Usage:
 //   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-lazy-reclaim-mock
@@ -408,7 +409,12 @@ void probe_host_fallback_stage(unified_cache * cache, sycl::queue & q) {
         void * pooled = cache->host_pool_alloc(EXPERT_BYTES, 64);
         std::printf("  pinned pool asked for the source's size, source owner live: ptr=%p is_source_block=%d\n", pooled,
                     pooled == registered_ptr ? 1 : 0);
-        // A block that is the source's is already the source owner's to give back, once; any other goes back here.
+        // The pool's books balance here only because the pool hands back the source's own block: the in-place
+        // entry's release freed it, the failed owner request took it and gave it back, host_pool_alloc takes it
+        // again, and the source owner's reset below frees it once. If the defect remains and the pool picks another
+        // block, that reset frees the source's block a second time, and unified_cache_shutdown_state_clean() would
+        // not see a corrupted pool free list. So this case runs last in the binary until the in-place release is
+        // fixed: a case added after it would run on a pool it may have corrupted.
         if (pooled != nullptr && pooled != registered_ptr) {
             cache->host_pool_free(pooled, EXPERT_BYTES);
         }
@@ -442,6 +448,7 @@ int main(int, char ** argv) {
 
     probe_retired_entry_waits_for_its_lease_event(cache, q);
     probe_full_zone_stage(cache, q);
+    // Last: its cleanup can leave the pinned pool's free list corrupted while the in-place release is defective.
     probe_host_fallback_stage(cache, q);
     settle();
     std::printf("end: WEIGHT available %zu (start %zu), retired pending %zu, graph-retained handles %zu\n",
