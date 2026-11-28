@@ -914,9 +914,10 @@ int main() {
         CHECK(zone_scoped_maxima(layers).dequant_f16_weight_bytes == 0 &&
                   zone_scoped_maxima(layers).dequant_f16_src1_bytes_per_token == 0,
               "default scratch, layer weights only: the zone's plan supplies them all, the dequant plan is empty");
-        CHECK(zone_scoped_maxima(layers).dequant_f16_pair_weight_bytes == layer_w &&
-                  zone_scoped_maxima(layers).dequant_f16_pair_src1_bytes_per_token == 4096 * F16_BYTES,
-              "they are the pair figures instead, counted only where the scratch refuses their pair (Case 14o)");
+        const ggml_sycl::zone_dequant_f16_pairs layer_pairs = zone_scoped_maxima(layers).dequant_f16_pairs;
+        CHECK(layer_pairs.pair[0].weight_bytes == layer_w &&
+                  layer_pairs.pair[0].src1_bytes_per_token == 4096 * F16_BYTES && layer_pairs.pair[1].weight_bytes == 0,
+              "they are one pair instead, counted only where the scratch refuses it (Case 14o)");
 
         std::vector<zone_tensor_desc> with_head = layers;
         with_head.push_back(marked("output.weight", 4096, 32000, head_w, true));
@@ -930,8 +931,10 @@ int main() {
         }
         CHECK(zone_scoped_maxima(off).dequant_f16_weight_bytes == layer_w,
               "scratch off: the layer weights draw the dequant buffers, so they size the plan");
-        CHECK(zone_scoped_maxima(off).dequant_f16_pair_weight_bytes == 0 && mh.dequant_f16_pair_weight_bytes == layer_w,
-              "neither a type the scratch is off for nor the head is a pair figure");
+        CHECK(zone_scoped_maxima(off).dequant_f16_pairs.pair[0].weight_bytes == 0 &&
+                  mh.dequant_f16_pairs.pair[0].weight_bytes == layer_w &&
+                  mh.dequant_f16_pairs.pair[1].weight_bytes == 0,
+              "neither a type the scratch is off for nor the head is a pair");
 
         // The unconditional marks (dense Q8_0) still count, and the two sources take the larger.
         std::vector<zone_tensor_desc> mixed = layers;
@@ -1632,10 +1635,9 @@ int main() {
         };
         auto inputs_of = [](const path_scoped_maxima & m) {
             ggml_sycl::zone_dequant_f16_inputs in;
-            in.weight_bytes              = m.dequant_f16_weight_bytes;
-            in.src1_bytes_per_token      = m.dequant_f16_src1_bytes_per_token;
-            in.pair_weight_bytes         = m.dequant_f16_pair_weight_bytes;
-            in.pair_src1_bytes_per_token = m.dequant_f16_pair_src1_bytes_per_token;
+            in.weight_bytes         = m.dequant_f16_weight_bytes;
+            in.src1_bytes_per_token = m.dequant_f16_src1_bytes_per_token;
+            in.pairs                = m.dequant_f16_pairs;
             return in;
         };
         // The planned src0 / src1 buffers at `n`, through the same two formulas the plan publishes with.
@@ -1668,6 +1670,19 @@ int main() {
                 }
             }
             return nullptr;
+        };
+        // The plan is no more than what the ops the scratch refuses at `n` draw: the heaviest weight among them, and the
+        // widest row times `n`. Both models have two row widths, which the pairs keep exactly.
+        auto holds_only_refused = [&](const std::vector<family> & families, const path_scoped_maxima & m,
+                                      const ggml_sycl::zone_onednn_pp_admission & adm, uint32_t n) {
+            size_t src0 = 0, src1 = 0, w = 0, a = 0;
+            for (const family & f : families) {
+                if (!supplied(adm, f, n)) {
+                    w = std::max(w, static_cast<size_t>(f.ne0) * static_cast<size_t>(f.ne1) * F16_BYTES);
+                    a = std::max(a, static_cast<size_t>(n) * static_cast<size_t>(f.ne0) * F16_BYTES);
+                }
+            }
+            return plan_at(m, adm, n, &src0, &src1) && src0 == w && src1 == a;
         };
         auto every_supplied = [&](const std::vector<family> & families, const ggml_sycl::zone_onednn_pp_admission & adm,
                                   uint32_t n) {
@@ -1773,6 +1788,9 @@ int main() {
                 CHECK(
                     plan_at(mm, adm, n, &src0, &src1) && ((src0 == 0 && src1 == 0) == every_supplied(mistral, adm, n)),
                     "Mistral: the plan is empty exactly where the scratch supplies every op");
+                CHECK(
+                    holds_only_refused(mistral, mm, adm, n),
+                    "Mistral: at every micro-batch the plan is the heaviest refused weight and the widest refused row");
             }
         }
 
@@ -1806,10 +1824,19 @@ int main() {
         for (uint32_t n = 32; n <= 4096; n += 32) {
             CHECK(uncovered(qwen, qm, qa, n) == nullptr,
                   "Qwen3-14B: at every micro-batch each op is supplied by the scratch or held by the plan");
+            CHECK(holds_only_refused(qwen, qm, qa, n),
+                  "Qwen3-14B: at every micro-batch the plan is the heaviest refused weight and the widest refused row");
         }
 
         // The edges of the pair verdict.
         CHECK(!ggml_sycl::zone_dequant_f16_pair_unsupplied(ma, 0, 28672, 4096), "no pair weight: nothing to plan");
+        CHECK(
+            mm.dequant_f16_pairs.pair[0].weight_bytes == 112 * mib &&
+                mm.dequant_f16_pairs.pair[0].src1_bytes_per_token == 14336 * F16_BYTES &&
+                mm.dequant_f16_pairs.pair[1].weight_bytes == 112 * mib &&
+                mm.dequant_f16_pairs.pair[1].src1_bytes_per_token == 4096 * F16_BYTES &&
+                mm.dequant_f16_pairs.pair[2].weight_bytes == 0,
+            "Mistral's pairs: ffn_down's 112 MiB on its 14336-wide row, ffn_gate's and ffn_up's on the 4096-wide row");
         CHECK(ggml_sycl::zone_dequant_f16_pair_unsupplied(ma, 112 * mib, SIZE_MAX / 2, 4096),
               "a row count that overflows is refused, not wrapped into a small pair");
         CHECK(
@@ -1855,15 +1882,15 @@ int main() {
             (void) ggml_sycl::zone_onednn_pp_admission_moves_open(moves, next);
             return moves;
         };
+        // ffn_gate, ffn_up and ffn_down are 4096 x 14336 in f16: the first two on a 4096-wide row, ffn_down on 14336.
         ggml_sycl::zone_dequant_f16_inputs a_in;
-        a_in.pair_weight_bytes         = 112 * mib;          // ffn_gate, ffn_up and ffn_down: 4096 x 14336 in f16
-        a_in.pair_src1_bytes_per_token = 14336 * F16_BYTES;  // ffn_down's row
+        ggml_sycl::zone_dequant_f16_pairs_add(a_in.pairs, 112 * mib, 4096 * F16_BYTES);
+        ggml_sycl::zone_dequant_f16_pairs_add(a_in.pairs, 112 * mib, 14336 * F16_BYTES);
         ggml_sycl::zone_dequant_f16_inputs b_in;
-        b_in.pair_weight_bytes         = 170 * mib;
-        b_in.pair_src1_bytes_per_token = 17408 * F16_BYTES;
-        const size_t           cap     = 256 * mib;
-        const zone_onednn_plan a_plan  = plan(126 * mib, 64 * mib, 112 * mib, 14 * mib);
-        const zone_onednn_plan b_plan  = plan(187 * mib, 64 * mib, 170 * mib, 17 * mib);
+        ggml_sycl::zone_dequant_f16_pairs_add(b_in.pairs, 170 * mib, 17408 * F16_BYTES);
+        const size_t           cap    = 256 * mib;
+        const zone_onednn_plan a_plan = plan(126 * mib, 64 * mib, 112 * mib, 14 * mib);
+        const zone_onednn_plan b_plan = plan(187 * mib, 64 * mib, 170 * mib, 17 * mib);
 
         const ggml_sycl::zone_onednn_pp_admission held = ggml_sycl::zone_onednn_pp_admission_of(a_plan, cap);
         CHECK(held.arena_active && held.pair_bound_bytes == 192 * mib && held.planned_weights_bytes == 112 * mib &&
@@ -2010,6 +2037,119 @@ int main() {
         }
     }
 
+    // ---- Case 14q: the plan holds the ops the scratch refuses, not the largest weight beside the widest row --------
+    // Three weights the scratch is planned to supply, each on its own activation row: a heavy one on a narrow row (X), a
+    // middle one on a middle row (M), a light one on the widest row (Y). The verdict merges each half with the planned
+    // pair, so at 1024 rows any of them can be refused while the others fit. The largest weight beside the widest row
+    // (160 MiB with Y's row) is a pair no op runs: it is refused while every op fits, and it holds X's weight where only
+    // M or Y is refused. The plan holds the heaviest weight and the widest row of the ops refused, nothing when none is.
+    {
+        const size_t   mib = 1024u * 1024u;
+        const uint32_t n   = 1024;
+
+        struct op {
+            size_t weight_bytes;
+            size_t src1_bytes_per_token;
+        };
+
+        // A row of K f16 elements over 1024 rows is K / 512 MiB.
+        const op                           x     = { 160 * mib, 2048 * F16_BYTES };   // 4 MiB of activations
+        const op                           m     = { 120 * mib, 28672 * F16_BYTES };  // 56 MiB
+        const op                           y     = { 8 * mib, 32768 * F16_BYTES };    // 64 MiB
+        const op                           ops[] = { x, m, y };
+        ggml_sycl::zone_dequant_f16_inputs in;
+        for (const op & o : ops) {
+            ggml_sycl::zone_dequant_f16_pairs_add(in.pairs, o.weight_bytes, o.src1_bytes_per_token);
+        }
+        auto refused = [&](const ggml_sycl::zone_onednn_pp_admission & adm, const op & o) {
+            return !ggml_sycl::zone_onednn_pp_scratch_supplies(true, true, adm.arena_active, adm.pair_bound_bytes,
+                                                               adm.planned_weights_bytes, adm.planned_activations_bytes,
+                                                               o.weight_bytes, o.src1_bytes_per_token * n);
+        };
+        auto planned = [&](const ggml_sycl::zone_onednn_pp_admission & adm, size_t * w, size_t * r) {
+            ggml_sycl::zone_dequant_f16_planned_at(in, adm, n, w, r);
+        };
+        // A small planned pair (16, 8) MiB: X merges to 168 MiB, M to 176, Y to 80.
+        const ggml_sycl::zone_onednn_pp_admission mid_only{ true, 170 * mib, 16 * mib, 8 * mib };
+        const ggml_sycl::zone_onednn_pp_admission none_refused{ true, 200 * mib, 16 * mib, 8 * mib };
+        // A heavy planned pair (150, 8) MiB: X merges to 168 MiB, M to 206, Y to 214.
+        const ggml_sycl::zone_onednn_pp_admission wide_refused{ true, 180 * mib, 150 * mib, 8 * mib };
+        {
+            size_t w = 0, r = 0;
+            CHECK(!refused(mid_only, x) && refused(mid_only, m) && !refused(mid_only, y),
+                  "under a 170 MiB bound only M is refused: X and Y, the two extremes, both fit");
+            planned(mid_only, &w, &r);
+            CHECK(w == 120 * mib && r == 28672 * F16_BYTES,
+                  "only M is refused: the plan holds M's 120 MiB weight and M's row, not X's weight beside Y's row");
+            CHECK(!refused(none_refused, x) && !refused(none_refused, m) && !refused(none_refused, y),
+                  "under a 200 MiB bound every op fits");
+            planned(none_refused, &w, &r);
+            CHECK(w == 0 && r == 0,
+                  "every op fits: the plan holds nothing, though X's weight beside Y's row would not fit");
+            CHECK(!refused(wide_refused, x) && refused(wide_refused, m) && refused(wide_refused, y),
+                  "beside a heavy planned pair the widest-row op is refused and the heaviest, narrow one fits");
+            planned(wide_refused, &w, &r);
+            CHECK(w == 120 * mib && r == 32768 * F16_BYTES,
+                  "the plan holds M's weight, the heaviest refused, and Y's row, the widest refused: not X's 160 MiB");
+        }
+        // At every bound the plan is exactly what the refused ops draw.
+        for (const size_t planned_weights : { 16 * mib, 150 * mib }) {
+            for (size_t bound = 60 * mib; bound <= 260 * mib; bound += 2 * mib) {
+                const ggml_sycl::zone_onednn_pp_admission adm{ true, bound, planned_weights, 8 * mib };
+                size_t                                    want_w = 0, want_r = 0, w = 1, r = 1;
+                for (const op & o : ops) {
+                    if (refused(adm, o)) {
+                        want_w = std::max(want_w, o.weight_bytes);
+                        want_r = std::max(want_r, o.src1_bytes_per_token);
+                    }
+                }
+                planned(adm, &w, &r);
+                CHECK(w == want_w && r == want_r,
+                      "at every bound the plan is the heaviest refused weight and the widest refused row");
+            }
+        }
+
+        // The pairs keep one entry per row width, widest first; one width's entries keep the heaviest weight.
+        ggml_sycl::zone_dequant_f16_pairs same_width;
+        ggml_sycl::zone_dequant_f16_pairs_add(same_width, 20 * mib, 4096);
+        ggml_sycl::zone_dequant_f16_pairs_add(same_width, 0, 65536);
+        ggml_sycl::zone_dequant_f16_pairs_add(same_width, 50 * mib, 4096);
+        ggml_sycl::zone_dequant_f16_pairs_add(same_width, 30 * mib, 4096);
+        CHECK(same_width.pair[0].weight_bytes == 50 * mib && same_width.pair[0].src1_bytes_per_token == 4096 &&
+                  same_width.pair[1].weight_bytes == 0,
+              "one row width is one pair with its heaviest weight, and a weight of 0 adds nothing");
+
+        // Six row widths in two orders: the widest three are kept exactly, and the last pair is the fourth widest row
+        // with the heaviest weight of it and the two narrower widths, whatever order they came in.
+        const op six[] = {
+            { 10 * mib, 1000 },
+            { 60 * mib, 2000 },
+            { 30 * mib, 3000 },
+            { 5 * mib,  4000 },
+            { 40 * mib, 5000 },
+            { 20 * mib, 6000 },
+        };
+        ggml_sycl::zone_dequant_f16_pairs forward, backward;
+        for (size_t i = 0; i < 6; ++i) {
+            ggml_sycl::zone_dequant_f16_pairs_add(forward, six[i].weight_bytes, six[i].src1_bytes_per_token);
+            ggml_sycl::zone_dequant_f16_pairs_add(backward, six[5 - i].weight_bytes, six[5 - i].src1_bytes_per_token);
+        }
+        const op kept[] = {
+            { 20 * mib, 6000 },
+            { 40 * mib, 5000 },
+            { 5 * mib,  4000 },
+            { 60 * mib, 3000 },
+        };
+        for (size_t i = 0; i < ggml_sycl::zone_dequant_f16_pairs::slots; ++i) {
+            CHECK(forward.pair[i].weight_bytes == kept[i].weight_bytes &&
+                      forward.pair[i].src1_bytes_per_token == kept[i].src1_bytes_per_token &&
+                      backward.pair[i].weight_bytes == kept[i].weight_bytes &&
+                      backward.pair[i].src1_bytes_per_token == kept[i].src1_bytes_per_token,
+                  "more widths than slots: the widest three exactly, the fourth widest row with the heaviest weight "
+                  "of it and every narrower width, in either order");
+        }
+    }
+
     // ---- Case 14: the planned dense scratch is ONE reservation that follows the runtime n_ubatch (llama.cpp-kpjw) --
     // B70, full card, Qwen3.6-27B perplexity (-c 512 gives n_ctx 2048 with 4 sequences, n_batch 2048): the plan was
     // sized at the load-time n_ubatch (512, 10027264 B), auto-ubatch then chose 2048 (40108288 B), and the compute
@@ -2034,7 +2174,7 @@ int main() {
         CHECK(!ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, 512, nullptr), "a null out is refused");
 
         // The runtime-context transaction refuses a rung the zone cannot hold, and names the largest that fits. These
-        // f16 figures count at every micro-batch (no pair figures; Case 14o covers those).
+        // f16 figures count at every micro-batch (no pairs; Cases 14o and 14q cover those).
         const size_t MiB        = 1024 * 1024;
         auto         f16_always = [](size_t weight_bytes, size_t src1_bytes_per_token) {
             ggml_sycl::zone_dequant_f16_inputs in;

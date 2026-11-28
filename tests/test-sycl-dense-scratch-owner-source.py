@@ -176,8 +176,9 @@ DROP_SIG_T = "bool drop(lifecycle::SlotToken owner)"
 Q8_SET_SIG = ("bool unified_cache_set_planned_mmq_src1_scratch(int device_id, lifecycle::SlotToken owner, "
               "size_t bytes_per_token, uint32_t n_ubatch)")
 F16_SET_SIG = ("bool unified_cache_set_planned_dequant_f16_scratch(int device_id, lifecycle::SlotToken owner, "
-               "size_t max_weight_bytes, size_t src1_bytes_per_token, size_t pair_weight_bytes, "
-               "size_t pair_src1_bytes_per_token, uint32_t n_ubatch)")
+               "const zone_dequant_f16_inputs & inputs, uint32_t n_ubatch)")
+INPUTS_LOCKED_SIG = ("static bool planned_dequant_f16_inputs_locked(int device_id, lifecycle::SlotToken owner, "
+                     "zone_dequant_f16_inputs * inputs)")
 Q8_STORE_SIG = "static bool planned_mmq_src1_scratch_store_locked(int device_id, lifecycle::SlotToken owner,"
 F16_STORE_SIG = "static bool planned_dequant_f16_scratch_store_locked(int device_id, lifecycle::SlotToken owner,"
 PUBLISH_SIG = "static void planned_load_terms_publish_locked()"
@@ -246,13 +247,20 @@ DENSE_READS = (("MMQ_SRC1_BYTES_PER_TOKEN", "q8_flag"), ("DENSE_SCRATCH_N_UBATCH
 # accepted owners (D13), each into its own field.
 SNAPSHOT_READS = (("q8_per_token", "MMQ_SRC1_BYTES_PER_TOKEN", "q8_flag"),
                   ("f16.weight_bytes", "DEQUANT_F16_ALWAYS_WEIGHT_BYTES", "f16_flag"),
-                  ("f16.src1_bytes_per_token", "DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN", "f16_flag"),
-                  ("f16.pair_weight_bytes", "DEQUANT_F16_PAIR_WEIGHT_BYTES", "f16_flag"),
-                  ("f16.pair_src1_bytes_per_token", "DEQUANT_F16_PAIR_SRC1_BYTES_PER_TOKEN", "f16_flag"))
+                  ("f16.src1_bytes_per_token", "DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN", "f16_flag"))
+# The snapshot's pairs: added up by row width over the owners whose f16 figure was accepted, as one model's pairs are,
+# never a per-slot maximum, which would pair one model's weight with another model's row.
+SNAPSHOT_PAIRS = ("owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {",
+                  "if (owners.get(device_id, owner, f16_flag, &rejected) && rejected == 0 && "
+                  "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {",
+                  "for (const zone_dequant_f16_pair & pair : inputs.pairs.pair) {",
+                  "zone_dequant_f16_pairs_add(snapshot.f16.pairs, pair.weight_bytes, pair.src1_bytes_per_token);")
 
+# The dense f16 dequant pairs' terms, slot by slot (zone_dequant_f16_pairs).
+F16_PAIR_TERMS = tuple(f"DEQUANT_F16_PAIR_{i}_{half}" for i in range(4) for half in ("WEIGHT_BYTES",
+                                                                                    "SRC1_BYTES_PER_TOKEN"))
 # The inputs the f16 figures are derived from at an n_ubatch (D13).
-F16_INPUT_TERMS = ("DEQUANT_F16_ALWAYS_WEIGHT_BYTES", "DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN",
-                   "DEQUANT_F16_PAIR_WEIGHT_BYTES", "DEQUANT_F16_PAIR_SRC1_BYTES_PER_TOKEN")
+F16_INPUT_TERMS = ("DEQUANT_F16_ALWAYS_WEIGHT_BYTES", "DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN") + F16_PAIR_TERMS
 
 DENSE_TERMS = ("MMQ_SRC1_BYTES_PER_TOKEN", "DEQUANT_F16_WEIGHT_BYTES", "DEQUANT_F16_SRC1_BYTES_PER_TOKEN",
                "DENSE_SCRATCH_N_UBATCH", "DENSE_SCRATCH_LOAD_N_UBATCH", "MMQ_SRC1_REJECTED",
@@ -290,7 +298,13 @@ def claim_table_carries_the_dense_terms_all_or_nothing(table: str) -> bool:
     enum = body(t, "enum class planned_load_term")
     s = body(t, SET_MANY_SIG)
     d = body(t, DROP_SIG_T)
+    pair_arrays = [f"constexpr planned_load_term planned_load_term_dequant_f16_pair_{half}"
+                   f"[planned_load_term_dequant_f16_pair_count] = {{ "
+                   + " ".join(f"planned_load_term::DEQUANT_F16_PAIR_{i}_{term}," for i in range(4)) + " };"
+                   for half, term in (("weight", "WEIGHT_BYTES"), ("src1", "SRC1_BYTES_PER_TOKEN"))]
     return (bool(enum) and all(re.search(rf"\b{n}\b", enum) for n in DENSE_TERMS)
+            and "constexpr int planned_load_term_dequant_f16_pair_count = 4;" in t
+            and all(a in t for a in pair_arrays)
             and "size_t values[planned_load_term_count] = {};" in t
             and re.search(r"\bDEQUANT_F16_REJECTED, COUNT, \}", enum) is not None
             and "constexpr int planned_load_term_count = static_cast<int>(planned_load_term::COUNT);" in t
@@ -346,13 +360,17 @@ def claim_q8_setter_is_the_owner_store(cache: str) -> bool:
         + LOAD_N_UBATCH_SET)
 
 
-# The f16 setter records the load's n_ubatch together with the inputs a re-plan derives the f16 figures from (D13).
-F16_INPUTS = ("{ planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, max_weight_bytes },",
-              "{ planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, src1_bytes_per_token },",
-              "{ planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES, pair_weight_bytes },",
-              "{ planned_load_term::DEQUANT_F16_PAIR_SRC1_BYTES_PER_TOKEN, pair_src1_bytes_per_token },",
+# The f16 setter records the load's n_ubatch together with the inputs a re-plan derives the f16 figures from (D13):
+# the every-n_ubatch inputs, and each pair slot's weight and row.
+F16_INPUTS = ("{ planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, inputs.weight_bytes },",
+              "{ planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, inputs.src1_bytes_per_token },",
               "{ planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH, n_ubatch },")
-F16_INPUTS_SET = "g_planned_load_terms.owners.set(device_id, owner, inputs, 5, replaced)"
+F16_PAIR_INPUTS = ("for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {",
+                   "terms[3 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], "
+                   "inputs.pairs.pair[i].weight_bytes };",
+                   "terms[4 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], "
+                   "inputs.pairs.pair[i].src1_bytes_per_token };")
+F16_INPUTS_SET = "g_planned_load_terms.owners.set(device_id, owner, terms, n_terms, replaced)"
 
 
 def claim_f16_setter_is_the_owner_store(cache: str) -> bool:
@@ -365,8 +383,11 @@ def claim_f16_setter_is_the_owner_store(cache: str) -> bool:
         cache, F16_SET_SIG,
         F16_INPUTS_SET + " && planned_dequant_f16_figures_locked(device_id, owner, n_ubatch, &weights, &per_token) && "
         "planned_dequant_f16_scratch_store_locked(device_id, owner, weights, per_token, n_ubatch, &planned, nullptr);")
-        and ordered(b, "const planned_load_term_value inputs[] = {", *F16_INPUTS, "};", "const bool stored")
+        and ordered(b, "constexpr int n_terms = 3 + 2 * planned_load_term_dequant_f16_pair_count;",
+                    "planned_load_term_value terms[n_terms] = {", *F16_INPUTS, "};", *F16_PAIR_INPUTS,
+                    "const bool stored")
         and b.count("{ planned_load_term::") == len(F16_INPUTS)
+        and "static_assert(planned_load_term_dequant_f16_pair_count == zone_dequant_f16_pairs::slots," in norm(cache)
         and not any(s in b for s in CACHE_READS))
 
 
@@ -463,7 +484,9 @@ def claim_readers_take_one_snapshot_under_the_leaf(cache: str) -> bool:
             and ordered(snap, "const planned_load_term q8_flag = planned_load_term::MMQ_SRC1_REJECTED;",
                         "const planned_load_term f16_flag = planned_load_term::DEQUANT_F16_REJECTED;", LOCK,
                         "snapshot.invalid = g_planned_dense_scratch_invalid[device_id][0].load(", *reads,
-                        "snapshot.admission = g_planned_load_terms.admission[device_id];", "return snapshot;")
+                        *SNAPSHOT_PAIRS, "snapshot.admission = g_planned_load_terms.admission[device_id];",
+                        "return snapshot;")
+            and "merged_accepted(device_id, planned_load_term::DEQUANT_F16_PAIR" not in snap
             and "g_planned_load_terms.moves" not in snap and not any(s in snap for s in CACHE_READS)
             and ordered(at_for, "if (snapshot.invalid) { return false; }",
                         "zone_dequant_f16_planned_at(snapshot.f16, snapshot.admission, n_ubatch, &f16_weights, "
@@ -498,11 +521,18 @@ def claim_replan_rederives_the_owners_own_inputs(cache: str) -> bool:
     fig = body(t, FIGURES_LOCKED_SIG)
     gets = ("planned_load_term::DENSE_SCRATCH_N_UBATCH, &owner_n_ubatch)", "owner_n_ubatch == 0 ||",
             "planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, &q8_per_token)")
-    fig_gets = ("planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, &inputs.weight_bytes)",
-                "planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, &inputs.src1_bytes_per_token)",
-                "planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES, &inputs.pair_weight_bytes)",
-                "planned_load_term::DEQUANT_F16_PAIR_SRC1_BYTES_PER_TOKEN, &inputs.pair_src1_bytes_per_token)")
-    return (bool(b) and bool(h) and bool(fig)
+    inp = body(t, INPUTS_LOCKED_SIG)
+    inp_gets = ("planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, &inputs->weight_bytes)",
+                "planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, &inputs->src1_bytes_per_token)",
+                "for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {",
+                "zone_dequant_f16_pair & pair = inputs->pairs.pair[i];",
+                "planned_load_term_dequant_f16_pair_weight[i], &pair.weight_bytes)",
+                "planned_load_term_dequant_f16_pair_src1[i], &pair.src1_bytes_per_token)", "return true;")
+    fig_gets = ("zone_dequant_f16_inputs inputs;",
+                "if (!planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) { return false; }")
+    return (bool(b) and bool(h) and bool(fig) and bool(inp)
+            and ordered(inp, *inp_gets) and inp.count("owners.get(device_id, owner,") == 4
+            and "owners.get(" not in fig
             and ordered(b, LOCK,
                         "if (planned_dense_scratch_owner_rejected_locked(device_id, owner, nullptr, nullptr)) "
                         "{ return false; }",
@@ -526,13 +556,12 @@ def claim_replan_rederives_the_owners_own_inputs(cache: str) -> bool:
                         "g_planned_load_terms.moves[device_id], owners.context_live(device_id, owner), n_ubatch, "
                         "weight_bytes, src1_bytes_per_token);",
                         "return true;")
-            and LOCK not in h + fig and PUBLISH_CALL not in h + fig
+            and LOCK not in h + fig + inp and PUBLISH_CALL not in h + fig + inp
             and h.count("g_planned_load_terms.owners.get(device_id, owner,") == 2
-            and fig.count("owners.get(device_id, owner,") == 4
-            and "planned_load_term::DEQUANT_F16_WEIGHT_BYTES," not in h + fig
-            and not any(s in b + h + fig for s in CACHE_READS)
+            and "planned_load_term::DEQUANT_F16_WEIGHT_BYTES," not in h + fig + inp
+            and not any(s in b + h + fig + inp for s in CACHE_READS)
             and "g_planned_dense_scratch_invalid" not in b + h
-            and ".merged(" not in h + fig and ".merged_accepted(" not in h + fig)
+            and ".merged(" not in h + fig + inp and ".merged_accepted(" not in h + fig + inp)
 
 
 def claim_owner_plans_at_its_live_contexts_largest(cache: str, table: str, sycl: str) -> bool:
@@ -1193,8 +1222,9 @@ def test_mutant_f16_setter_not_storing_its_inputs_fails():
 
 def test_mutant_f16_setter_dropping_the_pair_inputs_fails():
     assert not claim_f16_setter_is_the_owner_store(
-        _once(CACHE, "{ planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES, pair_weight_bytes },",
-              "{ planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES, 0 },", within=F16_SET_SIG))
+        _once(CACHE, "terms[3 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], "
+              "inputs.pairs.pair[i].weight_bytes };",
+              "terms[3 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], 0 };", within=F16_SET_SIG))
 
 
 def test_mutant_f16_setter_storing_its_every_n_ubatch_inputs_as_the_figures_fails():
@@ -1251,8 +1281,28 @@ def test_mutant_replan_looking_up_the_cache_under_the_leaf_mutex_fails():
 
 def test_mutant_snapshot_not_merging_the_pair_inputs_fails():
     assert not claim_readers_take_one_snapshot_under_the_leaf(
-        _once(CACHE, "owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES, f16_flag);",
-              "0;", within=SNAPSHOT_SIG))
+        _once(CACHE, "zone_dequant_f16_pairs_add(snapshot.f16.pairs, pair.weight_bytes, pair.src1_bytes_per_token);",
+              "(void) pair;", within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_pairs_from_a_rejected_owner_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "if (owners.get(device_id, owner, f16_flag, &rejected) && rejected == 0 && "
+              "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {",
+              "if (planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {", within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_merging_the_pairs_slot_by_slot_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "zone_dequant_f16_pairs_add(snapshot.f16.pairs, pair.weight_bytes, pair.src1_bytes_per_token);",
+              "(void) pair; snapshot.f16.pairs.pair[0].weight_bytes = owners.merged_accepted(device_id, "
+              "planned_load_term::DEQUANT_F16_PAIR_0_WEIGHT_BYTES, f16_flag);", within=SNAPSHOT_SIG))
+
+
+def test_mutant_figures_reading_one_pair_slot_fails():
+    assert not claim_replan_rederives_the_owners_own_inputs(
+        _once(CACHE, "for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {",
+              "for (int i = 0; i < 1; ++i) {", within=INPUTS_LOCKED_SIG))
 
 
 def test_mutant_snapshot_reading_the_owners_figures_for_the_inputs_fails():

@@ -388,8 +388,10 @@ def evaluate(backend, common, cache, zone):
     # llama.cpp-45qo: the public re-plan records the publishing context's n_ubatch, and this locked helper re-derives
     # the owner's plan from its own inputs (also called when a context is destroyed).
     replan_locked_fn = function_body(cache, r"static bool planned_dense_scratch_replan_locked\([^)]*\)\s*\{")
-    # The f16 figures both the load-time setter and the re-plan store, derived from the owner's own inputs.
+    # The f16 figures both the load-time setter and the re-plan store, derived from the owner's own inputs, which one
+    # helper reads.
     f16_figures_fn = function_body(cache, r"static bool planned_dequant_f16_figures_locked\([^)]*\)\s*\{") or ""
+    f16_inputs_fn = function_body(cache, r"static bool planned_dequant_f16_inputs_locked\([^)]*\)\s*\{") or ""
     fit_fn =function_body(cache, r"bool unified_cache_dense_scratch_runtime_fit\([^)]*\)\s*\{")
     quantizing_route = function_body(backend, r"static bool ggml_sycl_mul_mat_src1_quantizing_route\([^)]*\)\s*\{")
     fallback_decision = function_body(
@@ -480,7 +482,7 @@ def evaluate(backend, common, cache, zone):
         "g_planned_dense_scratch_n_ubatch" in cache and \
         all(n in snapshot_fn for n in ("planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN",
                                        "planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES",
-                                       "planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES",
+                                       "zone_dequant_f16_pairs_add(snapshot.f16.pairs,",
                                        "g_planned_load_terms.admission[device_id]",
                                        "std::lock_guard<std::mutex>"))
     results["the re-plan goes through the same two plan stores as the load-time setters"] = \
@@ -683,7 +685,8 @@ def evaluate(backend, common, cache, zone):
         re.search(r"bool unified_cache_replan_planned_dense_scratch\([^)]*lifecycle::SlotToken owner", cache) \
         is not None and "g_planned_load_terms.owners.get(device_id, owner," in replan_locked_fn and \
         "planned_dequant_f16_figures_locked(device_id, owner," in replan_locked_fn and \
-        f16_figures_fn.count("owners.get(device_id, owner,") == 4
+        "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)" in f16_figures_fn and \
+        f16_inputs_fn.count("owners.get(device_id, owner,") == 4
     results["the transaction re-plans the published model's own plan"] = \
         re.search(r"unified_cache_replan_planned_dense_scratch\(\s*ctx->device,\s*current_token\.owner,", txn) \
         is not None
@@ -1582,8 +1585,8 @@ if args.self_test:
         ("snapshot without the pair inputs",
          "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
          (backend, common, mutate_in_func(cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\(",
-                                          "planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES",
-                                          "planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES"), zone)),
+                                          "zone_dequant_f16_pairs_add(snapshot.f16.pairs,",
+                                          "zone_dequant_f16_pairs_add(inputs.pairs,"), zone)),
         ("snapshot outside the leaf mutex",
          "the plan's n_ubatch is published, and the readers take its merged inputs in one snapshot",
          (backend, common, mutate_in_func(cache, r"static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of\(",
@@ -1693,7 +1696,7 @@ if args.self_test:
                                               "g_planned_load_terms.owners.get(device_id, lifecycle::SlotToken{},", 2),
           zone)),
         ("f16 figures read another owner's inputs", "the dense replan re-derives only its owner's inputs",
-         (backend, common, mutate_in_func(cache, r"static bool planned_dequant_f16_figures_locked\(",
+         (backend, common, mutate_in_func(cache, r"static bool planned_dequant_f16_inputs_locked\(",
                                           "owners.get(device_id, owner,", "owners.get(device_id, lifecycle::SlotToken{},"),
           zone)),
         ("transaction re-plans another owner", "the transaction re-plans the published model's own plan",

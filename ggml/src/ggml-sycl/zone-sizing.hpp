@@ -95,7 +95,7 @@ struct zone_tensor_desc {
     // scratch is enabled for its type, the tensor is a per-layer weight the ONEDNN zone was sized for, and the pair it
     // asks for at the context's micro-batch fits the bound; otherwise they come from the planned dequant buffers. A
     // weight the scratch can never supply counts at every micro-batch (zone_dequant_f16_planned_when_unsupplied); one
-    // it is planned to supply counts only where its pair is refused (path_scoped_maxima::dequant_f16_pair_weight_bytes).
+    // it is planned to supply counts only where its pair is refused (path_scoped_maxima::dequant_f16_pairs).
     // Zero means "not such a tensor". Unlike the two fields above, these are not planned unconditionally: that would
     // reserve a copy for every layer weight the scratch supplies.
     size_t dequant_f16_if_unsupplied_weight_bytes         = 0;
@@ -125,6 +125,30 @@ struct zone_tensor_desc {
     // an expert stack, when the oneDNN PP admission serves BF16 (the route's own gate). Zero means "not such a weight".
     size_t bf16_onednn_src1_bytes_per_token = 0;
 };
+
+// One pair the oneDNN PP scratch is planned to supply, as the dense f16 dequant plan keeps it: an activation row's
+// width (f16 bytes per token) and the largest f16 weight that runs with a row that wide. An empty pair has no weight.
+struct zone_dequant_f16_pair {
+    size_t weight_bytes         = 0;
+    size_t src1_bytes_per_token = 0;
+};
+
+// The weights the oneDNN PP scratch is planned to supply, one pair per activation row width
+// (zone_dequant_f16_pairs_add). The scratch's verdict only refuses more as either half grows, so at any micro-batch the
+// heaviest weight of a row width is refused whenever any weight of that width is, and the plan holds exactly the
+// weights and rows of the widths refused there (zone_dequant_f16_planned_at). The largest weight and the widest row
+// kept apart would make a pair no op runs: refused while every op's own pair is supplied, and holding a weight heavier
+// than any op refused. The pairs are kept widest first. A model with more row widths than slots keeps the widest
+// `slots - 1` exactly, and the last slot holds the next widest row with the heaviest weight of that width and every
+// narrower one: a pair refused whenever any of theirs is, which holds each of them.
+struct zone_dequant_f16_pairs {
+    static constexpr size_t slots = 4;
+    zone_dequant_f16_pair   pair[slots];
+};
+
+// Adds a weight the scratch is planned to supply, with its activation row, to `pairs` under the rule above. The pairs
+// come out the same whatever order the weights are added in. A weight of 0 adds nothing. Pure.
+void zone_dequant_f16_pairs_add(zone_dequant_f16_pairs & pairs, size_t weight_bytes, size_t src1_bytes_per_token);
 
 struct path_scoped_maxima {
     size_t any_tensor         = 0;  // the legacy global max; consumers not yet repointed use this
@@ -162,13 +186,12 @@ struct path_scoped_maxima {
     size_t dequant_f16_weight_bytes         = 0;
     size_t dequant_f16_src1_bytes_per_token = 0;
 
-    // The same two maxima over the marked weights the oneDNN PP scratch is planned to supply: the per-layer weights of a
-    // type the scratch is enabled for (zone_dequant_f16_planned_when_unsupplied is false for them). The scratch supplies
-    // them up to the micro-batch the pair was planned at, and a wider micro-batch can push their pair past the bound,
-    // where they draw the dequant buffers after all. So these count only at a micro-batch where the pair they make is
-    // not supplied (zone_dequant_f16_planned_at), never at the planning micro-batch itself.
-    size_t dequant_f16_pair_weight_bytes         = 0;
-    size_t dequant_f16_pair_src1_bytes_per_token = 0;
+    // The marked weights the oneDNN PP scratch is planned to supply, by activation row width: the per-layer weights of
+    // a type the scratch is enabled for (zone_dequant_f16_planned_when_unsupplied is false for them). The scratch
+    // supplies them up to the micro-batch the pair was planned at, and a wider micro-batch can push a pair past the
+    // bound, where its weights draw the dequant buffers after all. So each counts only at a micro-batch where its pair
+    // is not supplied (zone_dequant_f16_planned_at), never at the planning micro-batch itself.
+    zone_dequant_f16_pairs dequant_f16_pairs;
 
     // Widest f16 activation row (bytes per token) the oneDNN PP scratch is asked for: the maximum of the adapter's
     // marks (zone_tensor_desc::onednn_pp_src1_bytes_per_token) over the oneDNN reorder eligible set onednn_reorder is
@@ -477,11 +500,11 @@ size_t zone_dense_src1_planned_bytes_per_token(bool   f16_drawable,
 // (zone_onednn_pp_scratch_planned). The planned pair's activations half is sized at the micro-batch the load planned
 // (zone_onednn_pp_pair_plan), and the zone cannot grow once weights are live, so a context that runs a wider
 // micro-batch asks for a wider activations half and can leave the bound. Such an op is refused at acquire and by the
-// graph-entry walk alike and draws the dequant buffers. Its f16 figures are therefore the classifier's pair maxima
-// (path_scoped_maxima::dequant_f16_pair_weight_bytes), and the plan counts them at exactly the micro-batches the
-// runtime's own verdict refuses their pair (zone_dequant_f16_planned_at). Planning them at every micro-batch would
-// reserve a copy the scratch supplies at the planning micro-batch; planning them at none leaves an op that neither the
-// scratch nor the plan holds, and the walk then refuses the graph. Pure.
+// graph-entry walk alike and draws the dequant buffers. Its f16 figures are therefore one of the classifier's pairs
+// (path_scoped_maxima::dequant_f16_pairs), and the plan counts each pair at exactly the micro-batches the runtime's own
+// verdict refuses it (zone_dequant_f16_planned_at). Planning them at every micro-batch would reserve a copy the scratch
+// supplies at the planning micro-batch; planning them at none would leave an op that neither the scratch nor the plan
+// holds. Pure.
 bool zone_dequant_f16_planned_when_unsupplied(bool pp_scratch_type_enabled, bool pair_eligible);
 
 // The four figures the oneDNN PP scratch's verdict on one device is computed from (zone_onednn_pp_scratch_supplies):
@@ -497,31 +520,28 @@ struct zone_onednn_pp_admission {
 };
 
 // The dense f16 dequant plan's inputs, split by when they count. The first two count at every micro-batch (the dense
-// Q8_0 marks, a weight the zone was not sized for, a type the scratch is off for, the BF16 route's row). The pair
-// figures are the weights the scratch is planned to supply (path_scoped_maxima::dequant_f16_pair_weight_bytes) and
-// count only at a micro-batch where the scratch does not supply their pair.
+// Q8_0 marks, a weight the zone was not sized for, a type the scratch is off for, the BF16 route's row). The pairs are
+// the weights the scratch is planned to supply (path_scoped_maxima::dequant_f16_pairs), each counted only at a
+// micro-batch where the scratch does not supply it.
 struct zone_dequant_f16_inputs {
-    size_t weight_bytes              = 0;
-    size_t src1_bytes_per_token      = 0;
-    size_t pair_weight_bytes         = 0;
-    size_t pair_src1_bytes_per_token = 0;
+    size_t                 weight_bytes         = 0;
+    size_t                 src1_bytes_per_token = 0;
+    zone_dequant_f16_pairs pairs;
 };
 
-// Whether the oneDNN PP scratch refuses, at `n_ubatch`, the pair the weights it is planned to supply ask for: the
-// largest such weight and `n_ubatch` rows of the widest such activation row, asked of the runtime's own verdict
-// (zone_onednn_pp_scratch_supplies, as a candidate of an enabled type). The verdict only refuses more as either half
-// grows, so a weight whose own pair is refused makes this pair refused too: whenever any of those ops draws the dequant
-// buffers, this is true, and the plan holds the largest of them. It can be true while each op's own pair is supplied
-// (the widest weight and the widest row are different tensors); the plan then holds a copy no op draws, bounded by
-// the largest such weight. False when there is no such weight. A row count that overflows is refused. Pure.
+// Whether the oneDNN PP scratch refuses, at `n_ubatch`, one pair the plan keeps (zone_dequant_f16_pairs): its weight
+// and `n_ubatch` rows of its activation row, asked of the runtime's own verdict (zone_onednn_pp_scratch_supplies, as a
+// candidate of an enabled type). For a row width the pairs keep exactly, that is the verdict on the heaviest op of the
+// width, refused whenever any op of the width is. False when there is no such weight. A row count that overflows is
+// refused. Pure.
 bool zone_dequant_f16_pair_unsupplied(const zone_onednn_pp_admission & admission,
                                       size_t                           pair_weight_bytes,
                                       size_t                           pair_src1_bytes_per_token,
                                       uint32_t                         n_ubatch);
 
 // The dense f16 dequant plan's weight copy and activation row at `n_ubatch`: the inputs that count at every
-// micro-batch, each raised to the pair figure when the scratch refuses the pair at `n_ubatch`
-// (zone_dequant_f16_pair_unsupplied). The result feeds zone_dequant_f16_plan_bytes at the same `n_ubatch`. A null out
+// micro-batch, each raised to the weight and the row of every pair the scratch refuses at `n_ubatch`
+// (zone_dequant_f16_pair_unsupplied), and to no other pair's. The result feeds zone_dequant_f16_plan_bytes at the same `n_ubatch`. A null out
 // is ignored. Pure.
 void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
                                  const zone_onednn_pp_admission & admission,

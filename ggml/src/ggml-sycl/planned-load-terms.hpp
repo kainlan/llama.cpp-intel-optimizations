@@ -53,13 +53,19 @@ enum class planned_load_term {
     MMQ_SRC1_BYTES_PER_TOKEN,          // the dense Q8_1 src1 buffer's bytes per token (llama.cpp-479i)
     DEQUANT_F16_WEIGHT_BYTES,          // the dense f16 dequant src0 copy: the largest weight it holds at the n_ubatch
     DEQUANT_F16_SRC1_BYTES_PER_TOKEN,  // the dense f16 dequant src1 copy's bytes per token at the n_ubatch
-    // The two figures above are derived per n_ubatch from these four (zone_dequant_f16_planned_at): the inputs that
-    // count at every n_ubatch, and those of the weights the oneDNN PP scratch is planned to supply, which count only
-    // where it refuses their pair.
+    // The two figures above are derived per n_ubatch from these (zone_dequant_f16_planned_at): the inputs that count at
+    // every n_ubatch, and the pairs of the weights the oneDNN PP scratch is planned to supply, one per activation row
+    // width (zone_dequant_f16_pairs), each counted only where the scratch refuses it.
     DEQUANT_F16_ALWAYS_WEIGHT_BYTES,
     DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,
-    DEQUANT_F16_PAIR_WEIGHT_BYTES,
-    DEQUANT_F16_PAIR_SRC1_BYTES_PER_TOKEN,
+    DEQUANT_F16_PAIR_0_WEIGHT_BYTES,
+    DEQUANT_F16_PAIR_0_SRC1_BYTES_PER_TOKEN,
+    DEQUANT_F16_PAIR_1_WEIGHT_BYTES,
+    DEQUANT_F16_PAIR_1_SRC1_BYTES_PER_TOKEN,
+    DEQUANT_F16_PAIR_2_WEIGHT_BYTES,
+    DEQUANT_F16_PAIR_2_SRC1_BYTES_PER_TOKEN,
+    DEQUANT_F16_PAIR_3_WEIGHT_BYTES,
+    DEQUANT_F16_PAIR_3_SRC1_BYTES_PER_TOKEN,
     DENSE_SCRATCH_N_UBATCH,       // the n_ubatch both dense scratch plans are sized at (llama.cpp-kpjw)
     DENSE_SCRATCH_LOAD_N_UBATCH,  // the n_ubatch the load planned at: the plan's with no live context
     MMQ_SRC1_REJECTED,            // 1: the Q8_1 src1 figure overflowed its sizing
@@ -68,6 +74,22 @@ enum class planned_load_term {
 };
 
 constexpr int planned_load_term_count = static_cast<int>(planned_load_term::COUNT);
+
+// The dense f16 dequant pairs' terms, slot by slot (zone_dequant_f16_pairs::slots of them, which the cache asserts).
+constexpr int planned_load_term_dequant_f16_pair_count = 4;
+
+constexpr planned_load_term planned_load_term_dequant_f16_pair_weight[planned_load_term_dequant_f16_pair_count] = {
+    planned_load_term::DEQUANT_F16_PAIR_0_WEIGHT_BYTES,
+    planned_load_term::DEQUANT_F16_PAIR_1_WEIGHT_BYTES,
+    planned_load_term::DEQUANT_F16_PAIR_2_WEIGHT_BYTES,
+    planned_load_term::DEQUANT_F16_PAIR_3_WEIGHT_BYTES,
+};
+constexpr planned_load_term planned_load_term_dequant_f16_pair_src1[planned_load_term_dequant_f16_pair_count] = {
+    planned_load_term::DEQUANT_F16_PAIR_0_SRC1_BYTES_PER_TOKEN,
+    planned_load_term::DEQUANT_F16_PAIR_1_SRC1_BYTES_PER_TOKEN,
+    planned_load_term::DEQUANT_F16_PAIR_2_SRC1_BYTES_PER_TOKEN,
+    planned_load_term::DEQUANT_F16_PAIR_3_SRC1_BYTES_PER_TOKEN,
+};
 
 // One term and the value an owner stores for it.
 struct planned_load_term_value {

@@ -3198,17 +3198,14 @@ size_t unified_cache_get_planned_mmq_src1_scratch_bytes(int device_id);
 // llama.cpp-479i: plan the per-context dense f16 dequant buffers (src0 copy + src1 copy) from
 // the inventory maxima (zone_scoped_maxima().dequant_f16_weight_bytes / _src1_bytes_per_token) at
 // n_ubatch. Folded into unified_cache_get_planned_runtime_zone_requirement(). False on overflow or a refused owner.
-// Owner-keyed and validated like the Q8_1 plan (llama.cpp-45qo). `pair_weight_bytes` / `pair_src1_bytes_per_token` are
-// the maxima of the weights the oneDNN PP scratch is planned to supply (path_scoped_maxima::dequant_f16_pair_weight_
-// bytes): kept with the owner, and counted by the re-plan, the fit and the plan-at-n_ubatch query at an n_ubatch where
-// the device's zone refuses their pair (zone_dequant_f16_planned_at), not at the load's n_ubatch.
-bool     unified_cache_set_planned_dequant_f16_scratch(int                  device_id,
-                                                       lifecycle::SlotToken owner,
-                                                       size_t               max_weight_bytes,
-                                                       size_t               src1_bytes_per_token,
-                                                       size_t               pair_weight_bytes,
-                                                       size_t               pair_src1_bytes_per_token,
-                                                       uint32_t             n_ubatch);
+// Owner-keyed and validated like the Q8_1 plan (llama.cpp-45qo). `inputs.pairs` are the weights the oneDNN PP scratch
+// is planned to supply, one per activation row width (path_scoped_maxima::dequant_f16_pairs): kept with the owner, and
+// each counted by the re-plan, the fit and the plan-at-n_ubatch query at an n_ubatch where the device's zone refuses
+// that pair (zone_dequant_f16_planned_at), not at the load's n_ubatch.
+bool     unified_cache_set_planned_dequant_f16_scratch(int                             device_id,
+                                                       lifecycle::SlotToken            owner,
+                                                       const zone_dequant_f16_inputs & inputs,
+                                                       uint32_t                        n_ubatch);
 // Both buffers' bytes together (what the RUNTIME zone requirement folds in), and each alone: the graph walk
 // ensures each buffer at max(its own plan, the graph's demand).
 size_t unified_cache_get_planned_dequant_f16_scratch_bytes(int device_id);

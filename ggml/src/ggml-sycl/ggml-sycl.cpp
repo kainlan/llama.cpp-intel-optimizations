@@ -16287,13 +16287,15 @@ static ggml_sycl_dense_scratch_planned ggml_sycl_plan_load_dense_scratch(int    
     const bool                      f16_drawable = ggml_sycl_dequant_f16_scratch_drawable();
     planned.mmq_src1 =
         ggml_sycl::unified_cache_set_planned_mmq_src1_scratch(device, owner, maxima.mmq_src1_bytes_per_token, n_ubatch);
-    planned.dequant_f16 = ggml_sycl::unified_cache_set_planned_dequant_f16_scratch(
-        device, owner, f16_drawable ? maxima.dequant_f16_weight_bytes : 0,
-        ggml_sycl::zone_dense_src1_planned_bytes_per_token(f16_drawable, maxima.dequant_f16_src1_bytes_per_token,
-                                                           ggml_sycl_bf16_onednn_scratch_drawable(),
-                                                           maxima.bf16_onednn_src1_bytes_per_token),
-        f16_drawable ? maxima.dequant_f16_pair_weight_bytes : 0,
-        f16_drawable ? maxima.dequant_f16_pair_src1_bytes_per_token : 0, n_ubatch);
+    ggml_sycl::zone_dequant_f16_inputs f16;
+    if (f16_drawable) {
+        f16.weight_bytes = maxima.dequant_f16_weight_bytes;
+        f16.pairs        = maxima.dequant_f16_pairs;
+    }
+    f16.src1_bytes_per_token = ggml_sycl::zone_dense_src1_planned_bytes_per_token(
+        f16_drawable, maxima.dequant_f16_src1_bytes_per_token, ggml_sycl_bf16_onednn_scratch_drawable(),
+        maxima.bf16_onednn_src1_bytes_per_token);
+    planned.dequant_f16 = ggml_sycl::unified_cache_set_planned_dequant_f16_scratch(device, owner, f16, n_ubatch);
     return planned;
 }
 

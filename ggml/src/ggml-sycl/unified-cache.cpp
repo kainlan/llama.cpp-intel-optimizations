@@ -3290,6 +3290,30 @@ static bool planned_dequant_f16_scratch_store_locked(int                        
     return owners.set(device_id, owner, accepted, 4, replaced);
 }
 
+static_assert(planned_load_term_dequant_f16_pair_count == zone_dequant_f16_pairs::slots,
+              "the table keeps one weight term and one row term for each dense f16 dequant pair slot");
+
+// `owner`'s f16 dequant inputs on `device_id`, as its setter stored them. False when the owner holds no inputs there.
+// Called with g_planned_load_terms.mutex held.
+static bool planned_dequant_f16_inputs_locked(int                       device_id,
+                                              lifecycle::SlotToken      owner,
+                                              zone_dequant_f16_inputs * inputs) {
+    const planned_load_terms & owners = g_planned_load_terms.owners;
+    if (!owners.get(device_id, owner, planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, &inputs->weight_bytes) ||
+        !owners.get(device_id, owner, planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,
+                    &inputs->src1_bytes_per_token)) {
+        return false;
+    }
+    for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {
+        zone_dequant_f16_pair & pair = inputs->pairs.pair[i];
+        if (!owners.get(device_id, owner, planned_load_term_dequant_f16_pair_weight[i], &pair.weight_bytes) ||
+            !owners.get(device_id, owner, planned_load_term_dequant_f16_pair_src1[i], &pair.src1_bytes_per_token)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // `owner`'s f16 dequant figures at `n_ubatch` on `device_id`, from its own inputs and the device's admission as the
 // table holds it: the admission the device has now and, while zone sizings move it, the ones they will store, for an
 // owner with a live context there and an owner with none alike (zone_dequant_f16_planned_for_owner). False when the
@@ -3299,16 +3323,11 @@ static bool planned_dequant_f16_figures_locked(int                  device_id,
                                                uint32_t             n_ubatch,
                                                size_t *             weight_bytes,
                                                size_t *             src1_bytes_per_token) {
-    const planned_load_terms & owners = g_planned_load_terms.owners;
-    zone_dequant_f16_inputs    inputs;
-    if (!owners.get(device_id, owner, planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, &inputs.weight_bytes) ||
-        !owners.get(device_id, owner, planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,
-                    &inputs.src1_bytes_per_token) ||
-        !owners.get(device_id, owner, planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES, &inputs.pair_weight_bytes) ||
-        !owners.get(device_id, owner, planned_load_term::DEQUANT_F16_PAIR_SRC1_BYTES_PER_TOKEN,
-                    &inputs.pair_src1_bytes_per_token)) {
+    zone_dequant_f16_inputs inputs;
+    if (!planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {
         return false;
     }
+    const planned_load_terms & owners = g_planned_load_terms.owners;
     zone_dequant_f16_planned_for_owner(inputs, g_planned_load_terms.admission[device_id],
                                        g_planned_load_terms.moves[device_id], owners.context_live(device_id, owner),
                                        n_ubatch, weight_bytes, src1_bytes_per_token);
@@ -3330,13 +3349,10 @@ bool unified_cache_set_planned_mmq_src1_scratch(int                  device_id,
     return stored && planned;
 }
 
-bool unified_cache_set_planned_dequant_f16_scratch(int                  device_id,
-                                                   lifecycle::SlotToken owner,
-                                                   size_t               max_weight_bytes,
-                                                   size_t               src1_bytes_per_token,
-                                                   size_t               pair_weight_bytes,
-                                                   size_t               pair_src1_bytes_per_token,
-                                                   uint32_t             n_ubatch) {
+bool unified_cache_set_planned_dequant_f16_scratch(int                             device_id,
+                                                   lifecycle::SlotToken            owner,
+                                                   const zone_dequant_f16_inputs & inputs,
+                                                   uint32_t                        n_ubatch) {
     // The load keeps its inputs and plans what they give at its n_ubatch against the admission the table holds for the
     // device (planned_dequant_f16_figures_locked), the same figures the plan-at-n_ubatch readers derive, so the plan and
     // the explicit micro-batch's room agree. That admission is the zone the device has now, and this load's zone sizing
@@ -3344,21 +3360,24 @@ bool unified_cache_set_planned_dequant_f16_scratch(int                  device_i
     // RUNTIME zone (planned_dense_scratch_admission_move), which plans this owner, with no live context yet, for the
     // admissions the open sizings will store alone. So the zone it replaces never inflates this load's plan in the
     // RUNTIME zone it is checked against.
-    bool                          planned  = false;
-    const planned_load_term_value inputs[] = {
-        { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,         max_weight_bytes          },
-        { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, src1_bytes_per_token      },
-        { planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES,           pair_weight_bytes         },
-        { planned_load_term::DEQUANT_F16_PAIR_SRC1_BYTES_PER_TOKEN,   pair_src1_bytes_per_token },
-        { planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH,             n_ubatch                  },
+    constexpr int           n_terms        = 3 + 2 * planned_load_term_dequant_f16_pair_count;
+    planned_load_term_value terms[n_terms] = {
+        { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,         inputs.weight_bytes         },
+        { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, inputs.src1_bytes_per_token },
+        { planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH,             n_ubatch                    },
     };
-    const bool stored = planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
+    for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {
+        terms[3 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], inputs.pairs.pair[i].weight_bytes };
+        terms[4 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], inputs.pairs.pair[i].src1_bytes_per_token };
+    }
+    bool       planned = false;
+    const bool stored  = planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
         size_t weights   = 0;
         size_t per_token = 0;
-        return g_planned_load_terms.owners.set(device_id, owner, inputs, 5, replaced) &&
+        return g_planned_load_terms.owners.set(device_id, owner, terms, n_terms, replaced) &&
                planned_dequant_f16_figures_locked(device_id, owner, n_ubatch, &weights, &per_token) &&
                planned_dequant_f16_scratch_store_locked(device_id, owner, weights, per_token, n_ubatch, &planned,
-                                                        nullptr);
+                                                         nullptr);
     });
     return stored && planned;
 }
@@ -3637,8 +3656,8 @@ bool unified_cache_planned_dense_scratch_owner_rejected(int                  dev
 }
 
 // The dense plan's inputs on one device as the plan-at-n_ubatch readers need them: each merged over the owners whose
-// figure for its half was accepted, as the publish merges the plan, with the admission the table holds for the device
-// and whether either half's merge could be sized at all.
+// figure for its half was accepted, as the publish merges the plan (the f16 pairs added up by row width), with the
+// admission the table holds for the device and whether either half's merge could be sized at all.
 struct planned_dense_scratch_snapshot {
     bool                     invalid      = false;
     size_t                   q8_per_token = 0;
@@ -3662,10 +3681,18 @@ static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(int devi
         owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, f16_flag);
     snapshot.f16.src1_bytes_per_token =
         owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, f16_flag);
-    snapshot.f16.pair_weight_bytes =
-        owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_PAIR_WEIGHT_BYTES, f16_flag);
-    snapshot.f16.pair_src1_bytes_per_token =
-        owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_PAIR_SRC1_BYTES_PER_TOKEN, f16_flag);
+    // The pairs are added up by row width over the owners whose f16 figure was accepted, as one model's are: each
+    // slot's maximum taken on its own would pair one model's weight with another model's row.
+    owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
+        size_t                  rejected = 0;
+        zone_dequant_f16_inputs inputs;
+        if (owners.get(device_id, owner, f16_flag, &rejected) && rejected == 0 &&
+            planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {
+            for (const zone_dequant_f16_pair & pair : inputs.pairs.pair) {
+                zone_dequant_f16_pairs_add(snapshot.f16.pairs, pair.weight_bytes, pair.src1_bytes_per_token);
+            }
+        }
+    });
     snapshot.admission = g_planned_load_terms.admission[device_id];
     return snapshot;
 }
