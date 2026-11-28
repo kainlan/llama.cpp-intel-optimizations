@@ -885,13 +885,33 @@ static bool cpu_moe_host_aos_check_into(const cpu_moe_host_aos_task &        tas
                                         ggml_sycl::moe_batch_reject_reason * reject,
                                         cpu_moe_host_aos_checked *           out) {
     using namespace ggml_sycl;
+    // Each refusal names its reason, which the batch executor reports for the first task it refuses (llama.cpp-lj12).
+    auto refuse = [&](moe_batch_reject_reason why) {
+        if (reject) {
+            *reject = why;
+        }
+        return false;
+    };
+    if (!task.activations || !task.output || !task.workspace) {
+        return refuse(moe_batch_reject_reason::INVALID_REQUEST);
+    }
     const resolved_ptr workspace_resolved = task.workspace_lease.resolve(mem_handle::HOST_DEVICE);
-    if (!task.activations || !task.output || !task.workspace || !workspace_resolved.ptr ||
-        workspace_resolved.on_device || workspace_resolved.ptr != task.workspace || task.recipe.request.K > INT_MAX ||
-        task.recipe.request.N > INT_MAX || task.recipe.request.K <= 0 || task.recipe.request.N <= 0 ||
-        task.recipe.workspace.alignment == 0 ||
-        (reinterpret_cast<uintptr_t>(task.workspace) & (task.recipe.workspace.alignment - 1)) != 0 ||
-        !validate_moe_execution_recipe(task.recipe, task.admitted_recipe_signature, task.weight_lease,
+    if (!workspace_resolved.ptr) {
+        return refuse(moe_batch_reject_reason::WORKSPACE_LEASE_MISSING);
+    }
+    if (workspace_resolved.on_device) {
+        return refuse(moe_batch_reject_reason::WRONG_DEVICE);
+    }
+    if (workspace_resolved.ptr != task.workspace) {
+        return refuse(moe_batch_reject_reason::POINTER_MISMATCH);
+    }
+    if (task.recipe.request.K > INT_MAX || task.recipe.request.N > INT_MAX || task.recipe.request.K <= 0 ||
+        task.recipe.request.N <= 0 || task.recipe.workspace.alignment == 0 ||
+        (reinterpret_cast<uintptr_t>(task.workspace) & (task.recipe.workspace.alignment - 1)) != 0) {
+        return refuse(moe_batch_reject_reason::INVALID_REQUEST);
+    }
+    // The validator names its own reason on every refusal.
+    if (!validate_moe_execution_recipe(task.recipe, task.admitted_recipe_signature, task.weight_lease,
                                        moe_batch_residency::HOST, /*has_ready_event=*/false, task.recipe.request.submit,
                                        true, task.workspace_bytes, reject)) {
         return false;
@@ -1027,6 +1047,7 @@ bool ggml_sycl_cpu_moe_host_aos_execute_batch(const cpu_moe_host_aos_task *     
     const int    N      = static_cast<int>(first.N);
     const size_t qrow   = ggml_row_size(traits->vec_dot_type, K);
     const size_t wrow   = ggml_row_size(first.type, K);
+    // qrow == 0 guards the division of the overflow-safe size check; Q1_0's and NVFP4's vec-dot rows are never empty.
     if (q8 == nullptr || qrow == 0 || n_tasks > q8_bytes / qrow) {
         return refuse(0, moe_batch_reject_reason::WORKSPACE_UNDERSIZED);
     }

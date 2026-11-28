@@ -1207,6 +1207,19 @@ static bool test_host_aos_execute_batch() {
         CHECK(reject == moe_batch_reject_reason::RECIPE_MISMATCH && failed == 4 && untouched());
         tasks[4].execution_rows = 1;
 
+        // A task the shared check refuses keeps the check's reason, which is never NONE: task 2 with no activations.
+        tasks[2].activations = nullptr;
+        failed               = SIZE_MAX;
+        reject               = moe_batch_reject_reason::NONE;
+        CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(tasks.data(), n_tasks, q8.data(), q8.size(), &reject, &failed));
+        CHECK(reject != moe_batch_reject_reason::NONE && failed == 2 && untouched());
+        tasks[2].activations = activations.data() + 2 * K;
+
+        // No task array for a non-empty batch is an invalid request, and nothing is written.
+        failed = SIZE_MAX;
+        CHECK(!ggml_sycl_cpu_moe_host_aos_execute_batch(nullptr, n_tasks, q8.data(), q8.size(), &reject, &failed));
+        CHECK(reject == moe_batch_reject_reason::INVALID_REQUEST && failed == 0 && untouched());
+
         // No tasks: true, nothing written.
         reject = moe_batch_reject_reason::RECIPE_MISSING;
         CHECK(ggml_sycl_cpu_moe_host_aos_execute_batch(nullptr, 0, nullptr, 0, &reject, &failed));

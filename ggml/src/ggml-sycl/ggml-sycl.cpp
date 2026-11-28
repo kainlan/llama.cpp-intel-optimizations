@@ -93233,6 +93233,7 @@ static moe_direct_host_prepared ggml_sycl_moe_direct_host_prepare(ggml_backend_s
     }
     // The batch quantizes each task's activation row once, into its own row of this buffer: the vec-dot type's row of
     // K values per task, about a quarter of the f32 activation span.
+    // The vec_dot test mirrors cpu_moe_host_aos_check_into: a type without vec_dot is refused before any allocation.
     const auto * src0_traits = src0 ? ggml_sycl_get_type_traits_cpu(src0->type) : nullptr;
     const auto * vdt_traits =
         src0_traits && src0_traits->vec_dot ? ggml_sycl_get_type_traits_cpu(src0_traits->vec_dot_type) : nullptr;
@@ -93341,6 +93342,8 @@ static void ggml_sycl_moe_direct_host_launch(moe_direct_host_leg * leg) {
                                    held->tensor.c_str(), static_cast<unsigned>(held->occurrences[failed]),
                                    ggml_sycl::moe_batch_reject_reason_name(reject));
                 } else {
+                    // Cannot happen from prepare: a refusing batch names a task below tasks.size(), and prepare
+                    // pushes one occurrence per task.
                     GGML_LOG_ERROR("[MOE-HOST-JOB] tensor=%s route=direct step=host_job occurrence=none reason=%s\n",
                                    held->tensor.c_str(), ggml_sycl::moe_batch_reject_reason_name(reject));
                 }
