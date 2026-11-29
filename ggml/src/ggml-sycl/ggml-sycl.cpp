@@ -134739,11 +134739,12 @@ static bool ggml_sycl_plan_cpu_work_is_dense_type(const ggml_sycl::placement_ent
 // consults when it declines an op because its data is host-planned, together
 // with supports_op's MUL_MAT allowlist type decline, which holds wherever the
 // plan put the weight. supports_op's other declines are outside this predicate:
-// those by the activation's shape (Q4_1 against a one-row activation, for one)
-// need the graph, which the plan does not carry, and those by op kind (a
-// GET_ROWS of a type with no SYCL gather kernel, for one) are not questions of
-// the MUL_MAT allowlist. The result names the clause that fired (nullptr =
-// none); each clause is a residency decline or the allowlist type decline:
+// those by the activation's shape (an IQ weight against a one-row activation
+// with several planes, for one) need the graph, which the plan does not carry,
+// and those by op kind (a GET_ROWS of a type with no SYCL gather kernel, for
+// one) are not questions of the MUL_MAT allowlist. The result names the clause
+// that fired (nullptr = none); each clause is a residency decline or the
+// allowlist type decline:
 //   "layer"      a dense layer planned on the host (layer_device < 0;
 //                ggml_sycl_op_is_planned_on_host's "layer_device<0").
 //   "kv"         a layer whose KV is planned on the host, using the plan's own
@@ -135356,10 +135357,6 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
                     if (a->ne[2] != b->ne[2] || a->ne[2] > 2) {
                         return false;
                     }
-                }
-                if (a_type == GGML_TYPE_Q4_1 && b->ne[1] == 1) {
-                    // Q4_1 small-n path can exceed error tolerance; prefer fallback.
-                    return false;
                 }
                 if (a_type == GGML_TYPE_IQ4_NL || a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ3_XXS ||
                     a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ2_XXS || a_type == GGML_TYPE_IQ2_XS ||

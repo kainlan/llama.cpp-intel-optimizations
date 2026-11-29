@@ -1064,6 +1064,102 @@ def test_review_mutations_are_detected() -> None:
     assert helper_cases != dispatch_cases
 
 
+# A Q4_1 weight against a one-row activation runs on the device. supports_op names no Q4_1 decline, and the route the
+# selector takes for that shape exists: a Q4_1 weight has no reordered layout, so it stays AOS; the MMVQ eligibility
+# admits every quantized type against an F32 activation; the priority walk returns MMVQ_AOS on that eligibility alone;
+# and the MMVQ column loop has a Q4_1 arm. That arm has no fused-add form, so the MUL_MAT+ADD fusion must not admit
+# Q4_1, or the add would be dropped. A batched activation (planes in dims 2 and 3) runs the same arm once per plane
+# from ggml_sycl_op_mul_mat's plane loop; MUL_MAT's first check declines a dim-3 mismatch, and its quantized
+# contiguity check a permuted or strided weight.
+MMVQ_SOURCE = ROOT / "ggml/src/ggml-sycl/mmvq.cpp"
+_MMVQ_ELIGIBILITY_SIGNATURE = re.compile(
+    r"static\s+bool\s+can_use_mul_mat_vec_q\s*\(\s*const\s+ggml_tensor\s*\*\s*src0\s*,[^)]*\)\s*\{"
+)
+_MMVQ_ELIGIBILITY_RETURN = (
+    "returnggml_is_quantized(src0->type)&&src1->type==GGML_TYPE_F32&&dst_type==GGML_TYPE_F32&&src1->ne[1]>0;"
+)
+_PREFERRED_KERNEL_SIGNATURE = re.compile(
+    r"std::optional<ggml_sycl_mul_mat_kernel>\s+ggml_sycl_select_preferred_kernel\s*\([^)]*\)\s*\{"
+)
+_PRIORITY_WALK = "for(constautokernel:k_mul_mat_priority){"
+_PRIORITY_MMVQ_AOS = "caseggml_sycl_mul_mat_kernel::MMVQ_AOS:if(use_mmvq_adj){returnkernel;}break;"
+_REORDER_MMVQ_SIGNATURE = re.compile(r"inline\s+bool\s+ggml_sycl_supports_reorder_mmvq\s*\([^)]*\)\s*\{")
+_FUSED_ADD_SIGNATURE = re.compile(r"static\s+bool\s+ggml_sycl_mmvq_fused_add_supported\s*\([^)]*\)\s*\{")
+_MMVQ_Q4_1_ARM = "mul_mat_vec_q4_1_q8_1_sycl(src0_dd_i,src1_ddq_i_bs,dst_dd_i_bs,ne00,row_diff,stream);"
+_MMVQ_COLUMN_LOOP = "for(inti=0;i<src1_ncols;i++){"
+
+
+def _type_cases(body: str) -> Set[str]:
+    return set(re.findall(r"caseGGML_TYPE_([A-Z0-9_]+):", _compact(body)))
+
+
+def _assert_q4_1_one_row_contract(full_source: str, mmvq_source: str) -> None:
+    mul_mat = _compact(_case(_supports_source(full_source), "MUL_MAT", "OUT_PROD"))
+    assert "GGML_TYPE_Q4_1" not in mul_mat, "supports_op declines a Q4_1 MUL_MAT by shape"
+
+    eligibility = _compact(_function_body(full_source, _MMVQ_ELIGIBILITY_SIGNATURE))
+    assert eligibility.endswith(_MMVQ_ELIGIBILITY_RETURN), eligibility[-200:]
+
+    select = _compact(_function_body(full_source, _PREFERRED_KERNEL_SIGNATURE))
+    walk = select[select.index(_PRIORITY_WALK) :]
+    assert walk.count(_PRIORITY_MMVQ_AOS) == 1, "the priority walk returns MMVQ_AOS on the MMVQ eligibility alone"
+
+    assert "Q4_1" not in _type_cases(_function_body(full_source, _REORDER_MMVQ_SIGNATURE)), "Q4_1 has a reorder"
+    assert "Q4_1" not in _type_cases(_function_body(full_source, _FUSED_ADD_SIGNATURE)), "Q4_1 takes a fused add"
+
+    mmvq = _compact(mmvq_source)
+    assert mmvq.count(_MMVQ_COLUMN_LOOP) == 1, "the MMVQ column loop"
+    arm_start = mmvq.find("caseGGML_TYPE_Q4_1:", mmvq.index(_MMVQ_COLUMN_LOOP))
+    assert arm_start >= 0, "the MMVQ column loop has no Q4_1 arm"
+    arm = mmvq[arm_start : mmvq.index("break;", arm_start)]
+    assert _MMVQ_Q4_1_ARM in arm, arm
+
+
+def test_mul_mat_admits_q4_1_against_a_one_row_activation() -> None:
+    _assert_q4_1_one_row_contract(SUPPORT_SOURCE.read_text(encoding="utf-8"), MMVQ_SOURCE.read_text(encoding="utf-8"))
+
+
+def test_q4_1_one_row_mutations_are_detected() -> None:
+    full_source = SUPPORT_SOURCE.read_text(encoding="utf-8")
+    mmvq_source = MMVQ_SOURCE.read_text(encoding="utf-8")
+    # The tree passes, so a rejected mutant is rejected for what it changed.
+    _assert_q4_1_one_row_contract(full_source, mmvq_source)
+
+    def rejects(source: str, mmvq: str = mmvq_source) -> bool:
+        return _contract_rejects(lambda text: _assert_q4_1_one_row_contract(text, mmvq), source)
+
+    def mutate(source: str, old: str, new: str) -> str:
+        assert source.count(old) == 1, old
+        return source.replace(old, new, 1)
+
+    # The one-row decline back in MUL_MAT.
+    iq_guard = "                if (a_type == GGML_TYPE_IQ4_NL || a_type == GGML_TYPE_IQ4_XS ||"
+    decline = (
+        "                if (a_type == GGML_TYPE_Q4_1 && b->ne[1] == 1) {\n"
+        "                    return false;\n"
+        "                }\n"
+    )
+    assert rejects(mutate(full_source, iq_guard, decline + iq_guard))
+    # MMVQ_AOS narrowed to the reorder types in the priority walk.
+    walk_aos = "            case ggml_sycl_mul_mat_kernel::MMVQ_AOS:\n                if (use_mmvq_adj) {"
+    narrowed = (
+        "            case ggml_sycl_mul_mat_kernel::MMVQ_AOS:\n"
+        "                if (use_mmvq_adj && ggml_sycl_supports_reorder_mmvq(src0->type)) {"
+    )
+    assert rejects(mutate(full_source, walk_aos, narrowed))
+    # Q4_1 given a reordered layout, or a fused-add form its arm does not have.
+    reorder = "inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type) {\n    switch (type) {\n"
+    assert rejects(mutate(full_source, reorder, reorder + "        case GGML_TYPE_Q4_1:\n"))
+    fused = (
+        "static bool ggml_sycl_mmvq_fused_add_supported(ggml_type type, layout_mode layout) {\n"
+        "    switch (type) {\n"
+    )
+    assert rejects(mutate(full_source, fused, fused + "        case GGML_TYPE_Q4_1:\n"))
+    # The MMVQ column loop without its Q4_1 arm.
+    arm = "                mul_mat_vec_q4_1_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);\n"
+    assert rejects(full_source, mutate(mmvq_source, arm, ""))
+
+
 if __name__ == "__main__":
     import sys
 
