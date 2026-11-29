@@ -24,7 +24,7 @@ between tokens:
     fed a table that an existing reader already holds turns this red;
   - the readers: the counts of `moe_ptrs_ptr(` sites and of dispatch-bundle snapshots, each snapshot followed by a
     retain in its window, which runs from the snapshot to the next snapshot or to the closing brace of the innermost
-    block that holds it (where its handles leave scope), whichever comes first;
+    block that holds it (where its handles leave scope), whichever comes first; a block that never closes fails;
   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
     holds until the terminal host task releases it;
@@ -91,7 +91,9 @@ LIMITS (named, not pinned):
     `retain_handles_until_event` call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles no
     snapshot took) is not seen.
   - An assignment to the update function's stream through an alias (`std::swap`, a pointer to it) is not seen.
-  - The R5d pin reads braces, not the preprocessor: an `#if` around the inner `if` is not seen.
+  - The R5d pin and the snapshot window read braces, not the preprocessor: an `#if` around the inner `if`, or an
+    `#if`/`#else` pair of openers in a snapshot's block (the window then runs past the block), is not seen. A block
+    whose braces never balance (an unclosed opener in a function at file scope) fails the snapshot check.
 """
 import re
 import sys
@@ -495,6 +497,7 @@ def check_mmvq_r1_retain(src):
 
 # gs snapshot sites: the definition, one private-test fixture, and the readers R5a, R5b, R2 and R5c.
 GS_SNAPSHOT_SITES = 6
+GS_SNAPSHOT_READERS = 4
 
 
 def snapshot_sites(bare: str):
@@ -502,8 +505,9 @@ def snapshot_sites(bare: str):
 
 
 def block_close(bare: str, at: int) -> int:
-    """The offset of the closing brace of the innermost brace block of `bare` that holds offset `at`, or the end of
-    `bare` at file scope. Walks back over balanced blocks to the first unmatched `{`."""
+    """The offset of the closing brace of the innermost brace block of `bare` that holds offset `at`, the end of
+    `bare` at file scope, or -1 when that block's braces never balance. Walks back over balanced blocks to the first
+    unmatched `{`."""
     depth = 0
     open_at, close_at = bare.rfind("{", 0, at), bare.rfind("}", 0, at)
     while open_at >= 0:
@@ -524,17 +528,32 @@ def check_snapshot_count(src):
         "gs: %d snapshot sites, the census counts %d. %s" % (got, GS_SNAPSHOT_SITES, NEW_SITE)
 
 
+def snapshot_readers(bare: str) -> list:
+    """The snapshot sites of `bare` that read a table: every site but the one inside a match of SNAP_DEFINITION (the
+    definition, however its parameters wrap) and the private-test fixture's."""
+    definitions = [(m.start(), m.end()) for m in re.finditer(SNAP_DEFINITION, bare)]
+    fixture = re.compile(SNAP_FIXTURE)
+    return [at for at in snapshot_sites(bare)
+            if not any(start <= at < end for start, end in definitions) and not fixture.match(bare, at)]
+
+
 def check_snapshots_retained(src):
     bare = bare_of(src["gs"])
     sites = snapshot_sites(bare)
-    definitions = [(m.start(), m.end()) for m in re.finditer(SNAP_DEFINITION, bare)]
-    bare_reads = []
+    readers = set(snapshot_readers(bare))
+    bare_reads, unbalanced = [], []
     for n, begin in enumerate(sites):
-        if any(start <= begin < end for start, end in definitions) or re.compile(SNAP_FIXTURE).match(bare, begin):
+        if begin not in readers:
             continue
-        end = min(sites[n + 1] if n + 1 < len(sites) else len(bare), block_close(bare, begin))
+        close = block_close(bare, begin)
+        if close < 0:
+            unbalanced.append(line_of(bare, begin))
+            continue
+        end = min(sites[n + 1] if n + 1 < len(sites) else len(bare), close)
         if "retain_handles_until_event" not in bare[begin:end]:
             bare_reads.append(line_of(bare, begin))
+    assert not unbalanced, "gs: the braces after the snapshot(s) at line(s) %s do not balance (an unclosed `{`, or " \
+        "an #if/#else pair of openers), so the window has no end" % unbalanced
     assert not bare_reads, "gs: snapshot(s) at line(s) %s are not retained before the next snapshot or the end of " \
         "the block that holds them" % bare_reads
 
@@ -821,7 +840,8 @@ CHECKS = [
     ("mmvq-r1-count", "mmvq reads the extra's table at R1's two counted sites", check_mmvq_r1_count),
     ("mmvq-r1-retain", "mmvq retains R1's dispatch bundle behind its kernel", check_mmvq_r1_retain),
     ("snapshot-count", "gs dispatch-bundle snapshot sites are the census count", check_snapshot_count),
-    ("snapshots-retained", "every gs dispatch-bundle snapshot is retained before the next", check_snapshots_retained),
+    ("snapshots-retained", "every gs dispatch-bundle snapshot is retained before the next or the end of its block",
+     check_snapshots_retained),
     ("r5d-decl", "R5d: moe_hybrid_with_plan is one const, declared once, at 4 code sites", check_r5d_decl),
     ("r5d-nesting", "R5d: its read is in the else of an if nested inside an if on the same const (unreachable)",
      check_r5d_nesting),
@@ -880,6 +900,7 @@ LONG_COMMENT = "".join("    // The kernel profile row above times the event it i
                        "detail %02d.\n" % i for i in range(24))
 SNAP_DEF_LINE = ("std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle("
                  "const ggml_tensor_extra_gpu * extra,\n")
+REWRAP_SNAP_DEFINITION = [("gs", SNAP_DEF_LINE, SNAP_DEF_LINE.replace("(", "(\n    ", 1))]
 SETTER_STREAM_PARAM = "                                               sycl::queue &                      stream) {\n"
 R1_FULL_VIEW = "    bool                 ptr_table_full_device_view = false;\n"
 R1_RETAIN = ("            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
@@ -936,6 +957,10 @@ MUTANTS = [
     # R2's retain deleted. Other retains follow it in ggml_sycl_mul_mat_id before R5c's snapshot, so a window bounded
     # by the function would not see this; the block that holds R2's snapshot ends before them.
     ("r2-retain-deleted", [("gs", R2_RETAIN, "")], "snapshots-retained"),
+    # An opener left unclosed after R5a's snapshot, in a function at file scope: its block's braces never balance, and
+    # the check must fail rather than read to the end of the file, where other retains lie.
+    ("unclosed-opener-after-r5a-snapshot", [("gs", R5A_SUBMIT, "    if (shape.n_tokens > 0) {\n" + R5A_SUBMIT)],
+     "snapshots-retained"),
     # A new use of R5d's condition, which could make R5d's read reachable.
     ("r5d-condition-gains-a-use",
      [("gs", R5D_DECL, R5D_DECL + "    const bool moe_hybrid_decode     = moe_hybrid_with_plan && ne12 == 1;\n")],
@@ -1159,8 +1184,9 @@ BENIGN = [
      [("gs", "moe_xmx::launch_fused_xmx_moe_q8_0_soa<4, 4>(\n", "moe_xmx::launch_fused_xmx_moe_q8_0_soa< 4, 4 >(\n")]),
     # A long comment between R5a's snapshot and its retain: the window is bounded by braces, not by a length.
     ("long-comment-in-r5a", [("gs", R5A_SUBMIT, LONG_COMMENT + R5A_SUBMIT)]),
-    # The snapshot's definition re-wrapped with its first parameter on its own line: still the definition, not a read.
-    ("rewrap-snapshot-definition", [("gs", SNAP_DEF_LINE, SNAP_DEF_LINE.replace("(", "(\n    ", 1))]),
+    # The snapshot's definition re-wrapped with its first parameter on its own line: still the definition, not a read
+    # (definition_skip_problem shows the skip itself).
+    ("rewrap-snapshot-definition", REWRAP_SNAP_DEFINITION),
     # A loop over a table and a sizeof of the table type in a header: a keyword's `(` opens no parameter list.
     ("header-loops-over-a-table",
      [("hdr:ggml/src/ggml-sycl/convert.hpp", NVFP4_REPACK_DECL,
@@ -1188,6 +1214,23 @@ def apply(real: dict, edits) -> tuple:
             return None, "its precondition text occurs %d times in %s, want 1: %r" % (found, path_of(key), old[:80])
         mutated[key] = mutated[key].replace(old, new, 1)
     return mutated, None
+
+
+def definition_skip_problem(real: dict):
+    """Why the snapshot's definition is not skipped by its SNAP_DEFINITION match, as is and re-wrapped, or None. The
+    re-wrapped benign case cannot show this alone: read as a snapshot, the definition's site sits at file scope and its
+    window reaches the setter's retain, so that case passes whether the site is skipped or not."""
+    mutated, stale = apply(real, REWRAP_SNAP_DEFINITION)
+    if stale:
+        return "STALE definition-skip check: %s" % stale
+    for label, src in (("as is", real), ("re-wrapped", mutated)):
+        bare = bare_of(src["gs"])
+        readers = snapshot_readers(bare)
+        if len(readers) != GS_SNAPSHOT_READERS:
+            return "the snapshot definition %s: %d reader sites (lines %s), want %d; the definition must be skipped " \
+                "by its SNAP_DEFINITION match" % (label, len(readers), [line_of(bare, at) for at in readers],
+                                                  GS_SNAPSHOT_READERS)
+    return None
 
 
 def self_test() -> int:
@@ -1230,6 +1273,12 @@ def self_test() -> int:
         else:
             passed += 1
             print("benign %s passes" % name)
+    skip = definition_skip_problem(real)
+    forget_except(keep)
+    if skip:
+        problems.append(skip)
+    else:
+        print("the snapshot definition, as is and re-wrapped, is skipped by its SNAP_DEFINITION match")
     expected = set(expect for _, _, expect in MUTANTS)
     uncovered = [key for key, _, _ in CHECKS if key not in expected]
     if uncovered:
