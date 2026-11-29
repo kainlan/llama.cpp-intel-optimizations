@@ -3371,8 +3371,8 @@ covered by T6's `dma_staging_last_events_`, which makes the resize's free wait o
 keep the bytes; neither alone does.
 
 **Acceptance Criteria:**
-- [ ] The new mock case `dma_slice_keeps_its_staging_owner_across_a_resize` passes on this task's tree (implementer,
-  host-only).
+- [ ] The new mock case `probe_dma_slice_keeps_its_staging_owner_across_a_resize` passes on this task's tree
+  (implementer, host-only).
 - [ ] RED, as a mutant (round 10, I-7). The criterion is restated at `9f4b7c0e3`; the old "fails on fdc64e955" is
   withdrawn. On the base tree the case passes even without the fix: the resize's free (uc 18556) goes through the
   event-less `enqueue_deferred_free(const managed_alloc_ref &)` (uc 16965-16989), whose `submit_barrier_all()` orders

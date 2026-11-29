@@ -15371,9 +15371,10 @@ size_t unified_cache::evict_one(size_t /* new_size */) {
                                                             host_pool_alloc(entry_size, 64);
 
                 if (host_dst) {
-                    // Issue async D2H copy through smart handles so host-pinned
-                    // ownership and source leases are retained until the event
-                    // completes.
+                    // Async D2H copy over non-owning views, which the copy's event retains. Neither end needs an owner:
+                    // the entry turns EVICTING below with this event as its eviction_event, and
+                    // finalize_evictions_locked() frees host_dst and releases the device block only once
+                    // event_complete(entry.eviction_event) is true. That check guards both ends.
                     sycl::queue & dq = get_dma_queue();
                     sycl::event   evt;
                     try {
@@ -15592,13 +15593,21 @@ sycl::event unified_cache::copy_to_device_async(void *                          
     const int     device_id  = get_device_id_from_queue(q);
     mem_handle    dst_handle = make_copy_handle_for_raw_ptr(dst, GGML_LAYOUT_AOS, device_id, size);
     mem_handle    src_handle = make_copy_handle_for_raw_ptr(const_cast<void *>(src), GGML_LAYOUT_AOS, device_id, size);
+    return copy_to_device_async(dst_handle, src_handle, size, deps, &q);
+}
 
+sycl::event unified_cache::copy_to_device_async(const mem_handle &               dst,
+                                                const mem_handle &               src,
+                                                size_t                           size,
+                                                const std::vector<sycl::event> & deps,
+                                                sycl::queue *                    override_q) {
+    sycl::queue & q = override_q ? *override_q : queue_;
     if (copy_to_device_sync_enabled()) {
-        sycl::event event = mem_copy_async(dst_handle, src_handle, size, q, deps);
+        sycl::event event = mem_copy_async(dst, src, size, q, deps);
         event.wait_and_throw();
         return submit_barrier_all();
     }
-    return mem_copy_async(dst_handle, src_handle, size, q, deps);
+    return mem_copy_async(dst, src, size, q, deps);
 }
 
 // NOTE for any NEW caller: this BLOCKS rather than polls on a queue that
@@ -18920,37 +18929,68 @@ void unified_cache::unpin_on_event(const ggml_sycl_cache_id & key_id,
     }
 }
 
+void unified_cache::release_dma_staging_buffers_locked() {
+    for (size_t i = 0; i < dma_staging_buffers_.size(); ++i) {
+        if (i < dma_staging_allocs_.size() && dma_staging_allocs_[i].ptr != nullptr) {
+            enqueue_deferred_free(dma_staging_allocs_[i]);
+            continue;
+        }
+        void * ptr = dma_staging_buffers_[i];
+        if (!ptr) {
+            continue;
+        }
+        enqueue_deferred_free(ptr, dma_slice_bytes_);
+    }
+    dma_staging_allocs_.clear();
+    dma_staging_buffers_.clear();
+    dma_slice_bytes_  = 0;
+    dma_buffer_count_ = 0;
+}
+
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+void unified_cache::release_dma_staging_buffers_for_testing() {
+    std::lock_guard<std::mutex> lock(dma_staging_mutex_);
+    release_dma_staging_buffers_locked();
+    dma_reserved_bytes_ = 0;
+}
+#endif
+
 bool unified_cache::get_dma_staging_buffers(size_t slice_bytes, size_t count, dma_staging_buffers & out) {
     out = {};
     if (slice_bytes == 0 || count == 0) {
         return false;
     }
+    // The handout copies the pointers and their owners under the pool's lock, so a resize on another thread can
+    // neither move the pointers a holder reads nor pair one pool's pointers with another pool's owners. Every slot
+    // carries an owner, so the slice copies always hold one: a handout without a valid owner for each slot is refused.
+    // That cannot happen today, since each slot is built through unified_allocate_owner() and from_owned_alloc(),
+    // and a pool missing any slot is dropped whole below.
+    const auto hand_out = [&](size_t handed_slice_bytes) {
+        if (dma_staging_buffers_.size() < count || dma_staging_allocs_.size() < count) {
+            return false;
+        }
+        out.buffers.assign(dma_staging_buffers_.begin(), dma_staging_buffers_.begin() + count);
+        out.owners.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (!dma_staging_allocs_[i].owner.valid()) {
+                out = {};
+                return false;
+            }
+            out.owners.push_back(dma_staging_allocs_[i].owner);
+        }
+        out.count       = count;
+        out.slice_bytes = handed_slice_bytes;
+        return true;
+    };
     std::lock_guard<std::mutex> lock(dma_staging_mutex_);
     if (!dma_staging_buffers_.empty()) {
         if (dma_buffer_count_ >= count && dma_slice_bytes_ >= slice_bytes) {
-            out.buffers     = dma_staging_buffers_.data();
-            out.count       = count;
-            out.slice_bytes = slice_bytes;
-            return true;
+            return hand_out(slice_bytes);
         }
         GGML_SYCL_DEBUG(
             "[UNIFIED-CACHE] DMA staging pool mismatch: have=%zu x %.1f MB, need=%zu x %.1f MB; reallocating\n",
             dma_buffer_count_, dma_slice_bytes_ / (1024.0 * 1024.0), count, slice_bytes / (1024.0 * 1024.0));
-        for (size_t i = 0; i < dma_staging_buffers_.size(); ++i) {
-            if (i < dma_staging_allocs_.size() && dma_staging_allocs_[i].ptr != nullptr) {
-                enqueue_deferred_free(dma_staging_allocs_[i]);
-                continue;
-            }
-            void * ptr = dma_staging_buffers_[i];
-            if (!ptr) {
-                continue;
-            }
-            enqueue_deferred_free(ptr, dma_slice_bytes_);
-        }
-        dma_staging_allocs_.clear();
-        dma_staging_buffers_.clear();
-        dma_slice_bytes_  = 0;
-        dma_buffer_count_ = 0;
+        release_dma_staging_buffers_locked();
     }
 
     const size_t old_reserved = dma_reserved_bytes_;
@@ -19006,10 +19046,7 @@ bool unified_cache::get_dma_staging_buffers(size_t slice_bytes, size_t count, dm
     dma_buffer_count_   = count;
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] DMA staging pool allocated: %zu x %.1f MB\n", count,
                     slice_bytes / (1024.0 * 1024.0));
-    out.buffers     = dma_staging_buffers_.data();
-    out.count       = count;
-    out.slice_bytes = dma_slice_bytes_;
-    return true;
+    return hand_out(dma_slice_bytes_);
 }
 
 // llama.cpp-5efe C4: stream_dma's refusals of a file-mapped source, process-wide.
@@ -19427,14 +19464,21 @@ unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view 
         try {
             if (copy_fn) {
                 copy_evt = copy_fn(queue_, staging.buffers[slot], cur, offset, src.ptr, src.size, ctx, copy_deps);
-            } else if (src.location == cache_location::HOST_MMAP) {
-                // Avoid direct queue_.memcpy from mmap'd pointers (can trigger device loss).
-                GGML_SYCL_DEBUG("[UNIFIED-CACHE] DMA stream staging mmap slice offset=%zu size=%zu\n", offset, cur);
-                copy_evt = copy_to_device_async(staging.buffers[slot], static_cast<const char *>(src.ptr) + offset, cur,
-                                                copy_deps);
             } else {
-                copy_evt = copy_to_device_async(staging.buffers[slot], static_cast<const char *>(src.ptr) + offset, cur,
-                                                copy_deps);
+                // Through the handle helper, never a direct queue_.memcpy: it stages a pointer that is not USM, and a
+                // direct memcpy from a mapping can lose the device.
+                if (src.location == cache_location::HOST_MMAP) {
+                    GGML_SYCL_DEBUG("[UNIFIED-CACHE] DMA stream staging mmap slice offset=%zu size=%zu\n", offset, cur);
+                }
+                // The copy holds the slot's owner until its event (mem_copy_async retains both ends), so a resize that
+                // queues the pool's free while this slice is in flight cannot release the buffer under it. The handout
+                // gives every slot a valid owner. The source stays a non-owning view: it is the caller's buffer, held
+                // by the caller for the stream.
+                const char * slice_src = static_cast<const char *>(src.ptr) + offset;
+                const int    device_id = get_device_id_from_queue(queue_);
+                mem_handle   src_handle =
+                    make_copy_handle_for_raw_ptr(const_cast<char *>(slice_src), GGML_LAYOUT_AOS, device_id, cur);
+                copy_evt = copy_to_device_async(staging.owners[slot], src_handle, cur, copy_deps);
             }
             // The first successful copy is already asynchronous work. Publish
             // that transition before attempting the paired compute submit.
