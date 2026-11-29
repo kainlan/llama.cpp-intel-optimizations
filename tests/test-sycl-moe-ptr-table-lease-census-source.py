@@ -22,11 +22,11 @@ between tokens:
     pointer-table parameter (`const T * const *` or `const T * const name[]`, T a plain or qualified type name), and
     each one's call count in ggml-sycl.cpp, template arguments allowed, those with no caller included, so a new kernel
     fed a table that an existing reader already holds turns this red;
-  - the readers: the counts of `moe_ptrs_ptr(` sites and of dispatch-bundle snapshots, each snapshot followed by a
-    vector retain (`retain_handles_until_event`) and each call of the cached bundle's getter by the shared retain, in
-    its window, which runs from the site to the next site of the same kind or to the closing brace of the innermost
-    block that holds it (where its handles leave scope), whichever comes first; a block that no brace closes before
-    the end of the file fails;
+  - the readers: the counts of `moe_ptrs_ptr(` sites, of dispatch-bundle snapshots, and of the snapshot and getter
+    sites that read a table, each snapshot followed by a vector retain (`retain_handles_until_event`) and each call of
+    the cached bundle's getter by the shared retain, in its window, which runs from the site to the next site of the
+    same kind or to the closing brace of the innermost block that holds it (where its handles leave scope), whichever
+    comes first; a block that no brace closes before the end of the file fails;
   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
     holds until the terminal host task releases it;
@@ -107,7 +107,8 @@ LIMITS (named, not pinned):
     vector or bundle passes, except in R5a's and R8-R10's windows, whose retain block is pinned whole. R5a's snapshot
     is graded like any other: its window spans the cached bundle's block. A snapshot whose handles move to
     an outer block and are retained after its own block closes, or that sits in braces of its own (an initializer
-    list), is reported as not retained.
+    list), is reported as not retained, as is a getter call written inside its retain's argument list: the retain's
+    name lies before the getter's window.
   - A retain spelled other than `retain_handles_until_event` (`local_temps.add`, an owner bundle) is not seen as a
     retain. In R8-R10's dispatcher bodies, such a retain of a snapshot's handles is seen through the snapshot; one of
     handles taken otherwise (the table's leases copied from the extra) is not.
@@ -580,15 +581,21 @@ def block_close(bare: str, at: int) -> int:
 
 
 def check_snapshot_count(src):
-    got = len(snapshot_sites(bare_of(src["gs"])))
+    bare = bare_of(src["gs"])
+    got = len(snapshot_sites(bare))
     assert got == GS_SNAPSHOT_SITES, \
         "gs: %d snapshot sites, the census counts %d. %s" % (got, GS_SNAPSHOT_SITES, NEW_SITE)
+    readers = snapshot_readers(bare)
+    assert len(readers) == GS_SNAPSHOT_READERS, \
+        "gs: %d snapshot and cached-bundle getter sites read a table (lines %s), the census counts %d: R5a, R2 and " \
+        "R5c's snapshots and R5a's, R5b's, R8's, R9's two and R10's getter calls. %s" % (
+            len(readers), [line_of(bare, at) for at in readers], GS_SNAPSHOT_READERS, NEW_SITE)
 
 
 def snapshot_readers(bare: str) -> list:
     """The snapshot sites of `bare` that read a table: every direct snapshot site except SNAP_DEFINITION, the
     private-test fixture, and the cached-bundle builder's inner call, plus every non-definition call of
-    ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle (R5b)."""
+    ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle (R5a, R5b, R8, R9's two and R10)."""
     definitions = [(m.start(), m.end()) for m in re.finditer(SNAP_DEFINITION, bare)]
     fixture = re.compile(SNAP_FIXTURE)
     cached_inner = re.compile(CACHED_SNAP_INNER)
@@ -620,13 +627,13 @@ def check_snapshots_retained(src):
                 continue
             end = min(sites[n + 1] if n + 1 < len(sites) else len(bare), close)
             if retain not in bare[begin:end]:
-                bare_reads.append(line_of(bare, begin))
+                bare_reads.append((line_of(bare, begin), retain))
     unbalanced.sort()
     bare_reads.sort()
     assert not unbalanced, "gs: the braces after the snapshot(s) at line(s) %s do not balance (an unclosed `{`, or " \
         "an #if/#else pair of openers), so the window has no end" % unbalanced
-    assert not bare_reads, "gs: snapshot(s) at line(s) %s are not retained before the next snapshot or the end of " \
-        "the block that holds them" % bare_reads
+    assert not bare_reads, "gs: these sites are not retained before the next site of their kind or the end of the " \
+        "block that holds them: %s" % "; ".join("line %d needs %s" % item for item in bare_reads)
 
 
 # R5d: `const bool moe_hybrid_with_plan` is declared once and read at three more code sites: a log argument, the outer
@@ -768,10 +775,11 @@ def check_decode_readers(src):
         assert close, "gs: %s has no `if` on its dispatch's result after the dispatch" % row
         window = bare[statement_end:close.start()]
         block = decode_retain_block(event, weights, has_set).search(window)
-        assert block, "gs: %s: no retain block after the dispatch that holds exactly %s and, for %s, the extra's " \
-            "cached bundle moved into %s with it" % (
-                row, "table_done (its event, or a barrier on ctx.stream())" if has_set else event,
-                " and ".join(weights), RETAIN_SHARED)
+        assert block, "gs: %s: no retain block between the dispatch and `%s` (line %d) that holds exactly %s and, " \
+            "for %s, the extra's cached bundle moved into %s with it; a block under that `if` or after it does not " \
+            "run on every path" % (row, re.sub(r"\s+", " ", close.group(0)), line_of(bare, close.start()),
+                                   "table_done (its event, or a barrier on ctx.stream())" if has_set else event,
+                                   " and ".join(weights), RETAIN_SHARED)
         names = block.groups()
         for n, weight in enumerate(weights):
             assert names[2 * n] == names[2 * n + 1], "gs: %s: the retain after %s's bundle %s moves %s" % (
@@ -813,8 +821,9 @@ BUILDER_STORE = flex("w.moe_ptr_table_cached_bundle[device] = built;")
 
 def check_bundle_slots(src):
     _, body = definition(src["gs"], CACHED_SNAP_DEFINITION, "gs cached bundle builder")
-    assert len(re.findall(BUILDER_SLOTS, body)) == 1, "gs: the cached bundle builder no longer adds every slot " \
-        "handle with identity to the bag's leases and the table's handle before it builds the bundle"
+    assert len(re.findall(BUILDER_SLOTS, body)) == 1, "gs: the cached bundle builder's slot block no longer reads as " \
+        "BUILDER_SLOTS pins it: check that it still adds every slot handle with identity to the bag's leases and the " \
+        "table's handle before it builds the bundle, then update the pin"
     stores = [m.start() for m in re.finditer(BUILDER_STORE, body)]
     assert len(stores) == 1 and stores[0] > re.search(BUILDER_SLOTS, body).end(), \
         "gs: the cached bundle builder no longer caches, once, the bundle it built with the slots"
@@ -1155,9 +1164,10 @@ CHECKS = [
      check_table_takers),
     ("mmvq-r1-count", "mmvq reads the extra's table at R1's two counted sites", check_mmvq_r1_count),
     ("mmvq-r1-retain", "mmvq retains R1's dispatch bundle behind its kernel", check_mmvq_r1_retain),
-    ("snapshot-count", "gs dispatch-bundle snapshot sites are the census count", check_snapshot_count),
-    ("snapshots-retained", "every gs dispatch-bundle snapshot is retained before the next or the end of its block",
-     check_snapshots_retained),
+    ("snapshot-count", "gs dispatch-bundle snapshot sites, and the snapshot and getter sites that read a table, are "
+     "the census counts", check_snapshot_count),
+    ("snapshots-retained", "every gs dispatch-bundle snapshot is retained before the next or the end of its block, "
+     "and every cached-bundle getter call by the shared retain", check_snapshots_retained),
     ("r5d-decl", "R5d: moe_hybrid_with_plan is one const, declared once, at 4 code sites", check_r5d_decl),
     ("r5d-nesting", "R5d: its read is in the else of an if nested inside an if on the same const (unreachable)",
      check_r5d_nesting),
@@ -1300,6 +1310,18 @@ MUTANTS = [
        "    std::vector<ggml_sycl::mem_handle> held = ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(\n"
        "        static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);\n"
        "    ggml_sycl::retain_handles_until_event(std::move(held), done);\n}\n\n" + MMID)], "snapshot-count"),
+    # A new caller of the cached bundle's getter, retained in its own function: the reader count still sees it. The
+    # bundle is named before its retain, as R5a's and R8-R10's are: a retain that wraps the getter call lies before
+    # the getter's window, and snapshots-retained reports it.
+    ("new-cached-bundle-caller-retained",
+     [("gs", MMID,
+       "static void ggml_sycl_moe_hold_cached_bundle_until(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,\n"
+       "                                                  sycl::event done) {\n"
+       "    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> held =\n"
+       "        ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(\n"
+       "            static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);\n"
+       "    ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(held), done);\n}\n\n" + MMID)],
+     "snapshot-count"),
     # R5a's retain deleted: its snapshot's handles go when the function returns, with the kernel still queued.
     ("r5a-retain-deleted", [("gs", R5A_RETAIN, R5A_RETAIN.split("\n", 1)[1])], "snapshots-retained"),
     # R2's retain deleted. Other retains follow it in ggml_sycl_mul_mat_id before R5c's snapshot, so a window bounded
@@ -1393,11 +1415,12 @@ MUTANTS = [
     ("r8-event-back-to-null",
      [("gs", "nullptr, 0, &direct_event, &direct_event_set, nullptr);", "nullptr, 0, nullptr, nullptr, nullptr);")],
      "decode-readers"),
-    # R9's table_done bound to a default event, which is complete at once: the snapshots go before the kernel runs.
+    # R9's table_done bound to a default event, which is complete at once: the bundles go before the kernel runs.
     ("r9-event-replaced",
      [("gs", "glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier();", "sycl::event{};")],
      "decode-readers"),
-    # R10's retain made conditional on the dispatch's success: a refused dispatch may already have submitted work.
+    # R10's retain made conditional on the dispatch's success: a refused dispatch may already have submitted work. The
+    # block's own opener becomes `if (ok_down) {`, the `if` R10's window ends at, so the window holds no retain block.
     ("r10-retains-only-on-success",
      [("gs", "                            {\n                                const sycl::event table_done =\n",
        "                            if (ok_down) {\n                                const sycl::event table_done =\n")],
@@ -1406,7 +1429,8 @@ MUTANTS = [
     # snapshot leaves unheld the experts only a slot holds.
     ("r5a-retain-removed", [("gs", R5A_CACHED_RETAIN, "")], "decode-readers"),
     # R5a's block moved next to its snapshot's retain, after the refusal: a refused submit keeps nothing. It enqueued
-    # nothing today, so this is the pin on the form, against a submitter that launches before it refuses.
+    # nothing today, so this is the pin on the form, against a submitter that launches before it refuses. The block
+    # then lies after `if (!submitted) {`, where R5a's window ends, so the window holds no retain block.
     ("r5a-retains-only-on-success", [("gs", R5A_BLOCK + R5A_REFUSAL, R5A_REFUSAL + R5A_BLOCK)], "decode-readers"),
     # R5a back on a per-dispatch clone of the bag and the table's handle, as its snapshot is.
     ("r5a-back-on-the-clone",

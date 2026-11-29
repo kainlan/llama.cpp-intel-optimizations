@@ -1996,7 +1996,7 @@ reference.
 
 | Slot writer | Slot write | Where it drops the cached bundle |
 |---|---|---|
-| P1 `ggml_sycl_upload_moe_transient_ptr_table` | resize (gs 74145), staged clear (gs 74224), store (gs 74229), null-expert clear (gs 74278) | resize: gs 74146. The rest: the setter (gs 74321, dropping at 74005); a refusal or a throw after a write: the stale mark (gs 74162, 74180) |
+| P1 `ggml_sycl_upload_moe_transient_ptr_table` | resize (gs 74145; never taken: `ggml_sycl_ensure_moe_ptr_table`, called at gs 74136, leaves `n_experts` slots on every path that returns true, gs 74880-74881, 74933, 75006), staged clear (gs 74224), store (gs 74229), null-expert clear (gs 74278) | resize: gs 74146. The rest: the setter (gs 74321, dropping at 74005); a refusal or a throw after a write: the stale mark (gs 74162, 74180) |
 | `ggml_sycl_ensure_moe_ptr_table` (gs 74858) | views of a new table (gs 74880-74881); new owners swapped in (gs 74933, 75006) | gs 74890; under the mutex at gs 74936 and 75009 |
 | P2 `ggml_sycl_update_moe_ptr_table` | resize (gs 76375), empty all (gs 76438), store (gs 76594), restore on an exit before its commit (gs 76410) | gs 76379, 76444, the setter (gs 77358), 76413 |
 | P5 `ggml_sycl_drop_lent_expert_views` | clear (gs 23140) | under the mutex (gs 23153) when the bag held the entry, else the stale mark (gs 23190) |
@@ -2007,12 +2007,18 @@ reference.
 
 Each layout release drops the cached bundle before or with the slot clears: the whole-layout release through P10 (gs
 77752) and then each slot's `forget_` (`common.hpp` 4377), the subset release through P10 and then each `take_`
-(`common.hpp` 4428), both before their drop. The builder copies the slots under the bundle mutex, as it copied the bag;
-it takes no other lock and waits for nothing. Most slot writes do not take that mutex (the bag's writers do); that no
-slot write runs while a builder reads was not traced. Nor was a second window: that no other thread writes a slot
-between a reader's dispatch and its call of the cached bundle's getter, or the bundle that call builds could miss an
-expert the dispatched kernel reads. Both rest on slot writes running on the thread that runs the ops or at graph and
-model boundaries, the premise that `ggml_sycl_drop_lent_expert_views` states for a loan and an evict (gs 23104-23105).
+(`common.hpp` 4428), both before their drop. The builder copies the slots under the bundle mutex, as it copied the
+bag, and waits for no device work. Each copy takes the source handle's spinlock and, for a handle with an arena or host
+chunk lease (an arena-resident expert's has one), `g_cache_rw_mutex` shared through
+`get_existing_unified_cache_for_device` (`mem-handle.cpp` 1896-1953, `bump_chunk_lease_for_copy` at 1840; uc
+19523-19531), the locks the bag's copies already took there. A path that holds `g_cache_rw_mutex` exclusively must not
+take a bundle mutex; whether one does was not traced. A host chunk lease's copy also takes the pinned pool's mutex
+(`pinned-pool.cpp` 1424), as the bag's copies did, and the same holds for a path that holds that mutex. Most slot
+writes do not take the bundle mutex (the bag's writers do); that no slot write runs while a builder reads was not
+traced. Nor was a second window: that no other thread writes a slot between a reader's dispatch and its call of the
+cached bundle's getter, or the bundle that call builds could miss an expert the dispatched kernel reads. Both rest on
+slot writes running on the thread that runs the ops or at graph and model boundaries, the premise that
+`ggml_sycl_drop_lent_expert_views` states for a loan and an evict (gs 23104-23105).
 
 | # | Reader | Retention after its kernel | Grade |
 |---|---|---|---|

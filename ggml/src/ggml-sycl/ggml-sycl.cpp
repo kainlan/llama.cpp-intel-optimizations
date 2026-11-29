@@ -74141,7 +74141,7 @@ static const void * const * ggml_sycl_upload_moe_transient_ptr_table(
 
     auto & expert_handles = extra->weight().moe_expert_handles[device];
     auto & ptr_payload    = extra->weight().moe_expert_ptr_payload[device];
-    if (expert_handles.size() != static_cast<size_t>(n_experts)) {
+    if (expert_handles.size() != static_cast<size_t>(n_experts)) {  // never taken: the ensure above sized the slots
         expert_handles.assign(static_cast<size_t>(n_experts), ggml_sycl::mem_handle{});
         extra->weight().invalidate_moe_ptr_table_cached_bundle(device);
     }
@@ -94168,8 +94168,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 // so the kernel holds the table's cached dispatch bundle (the bag's leases, the table's handle and
                 // every slot's handle) until its event, or, when the dispatcher set none, until a barrier on the
                 // stream it submits on. A refused dispatch may already have submitted part of its work, so the retain
-                // does not depend on the result. The bundle is null only for an extra with no table, and the retain
-                // takes a null or empty bundle as nothing to hold.
+                // does not depend on the result. The bundle is null only for an extra with no weight extension, and
+                // the retain takes a null or empty bundle as nothing to hold.
                 {
                     const sycl::event table_done =
                         direct_event_set ? direct_event : ctx.stream()->ext_oneapi_submit_barrier();
