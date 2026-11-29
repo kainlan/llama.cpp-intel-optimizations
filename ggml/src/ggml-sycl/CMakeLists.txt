@@ -4517,6 +4517,18 @@ set_tests_properties(test-sycl-lazy-reclaim-mock PROPERTIES
     TIMEOUT 120
     SKIP_RETURN_CODE 77
 )
+# The in-place refusal of a host-pinned source, on a pinned pool capped at 8 MiB in 4 MiB chunks, so exhausting the
+# pool pins no more than that. --pinned-refusal runs that case alone.
+set(_lazy_reclaim_pinned_refusal_env
+    "ONEAPI_DEVICE_SELECTOR=opencl:cpu" "GGML_SYCL_HOST_RESERVE_MB=8" "GGML_SYCL_PINNED_CHUNK_MB=4"
+    "LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+add_test(NAME test-sycl-lazy-reclaim-mock-pinned-refusal COMMAND test-sycl-lazy-reclaim-mock --pinned-refusal)
+set_tests_properties(test-sycl-lazy-reclaim-mock-pinned-refusal PROPERTIES
+    LABELS "sycl;hostonly;tdd"
+    ENVIRONMENT "${_lazy_reclaim_pinned_refusal_env}"
+    TIMEOUT 120
+    SKIP_RETURN_CODE 77
+)
 
 # Test: retain_handles_until_event() must route a handle by THIS thread's
 # recording state (llama.cpp-oze0).  Its guard was
@@ -9510,8 +9522,9 @@ if not [l for l in compiled.splitlines() if "failpoint" in l.lower()]:
     # sites that apply it: register_host_expert, register_host_weight and the direct stage's host fallback.
     set(_unreg_expert "FAIL \\[expert\\] register_host_expert accepted a malloc'ed UNREGISTERED pointer")
     set(_unreg_weight "FAIL \\[weight\\] register_host_weight accepted a malloc'ed UNREGISTERED pointer")
-    # With the refusal removed the direct stage's other-tier guard still refuses an UNREGISTERED source, so nothing is
-    # published in place; the mutant is killed by the refusal that is not counted.
+    # With the refusal removed the direct stage's in-place refusal still refuses an UNREGISTERED source, counted as an
+    # in-place refusal, so nothing is published in place; the mutant is killed by the unregistered-host refusal that is
+    # not counted.
     string(CONCAT _unreg_direct "FAIL \\[direct\\] direct_stage_expert counted 0 unregistered-host "
         "refusal\\(s\\) for the malloc'ed source")
     ggml_sycl_scratch_return_test(test-sycl-unregistered-host-refusal TIMEOUT 120 MUTANTS

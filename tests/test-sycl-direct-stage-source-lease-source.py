@@ -39,6 +39,14 @@ not tests/, which is test code, and not docs/, which is markdown):
     so src_ptr stays tensor->data.
   * The prefetch descriptor pairs src_ptr with the source owner, and hint_locked assigns
     info.src_ptr with = nowhere and names info.source_owner only where it moves it into the request.
+  * The expert host fallback in unified_cache::direct_stage_expert copies a registered or
+    unregistered source into an owned block, and refuses the stage, counted, when that copy is
+    refused: no source is published in place, since an entry over the source would hold no owner
+    of it. Its source handling is pinned whole, from the source's tier lookup through the
+    location the publication uses; host_ptr is assigned only its null start and the copy's
+    pointer anywhere in the function, and nothing marks the entry non_owning_external_host. It
+    is a fixed check, not a SITES row: SITES lists functions that build an owner handoff over a
+    cache-entry source, and the fallback builds none, it copies.
   * Each pinned definition occurs exactly once (a wrapped signature or a forward
     declaration is fine), and no #define or #undef names a pinned identifier, so a second
     copy or a macro cannot hide the real one.
@@ -185,6 +193,7 @@ D_HINT = (PF, "ExpertPrefetcher::hint_locked", "function")
 D_AWAIT = (PF, "ExpertPrefetcher::await_owned", "function")
 D_CANCEL = (PF, "ExpertPrefetcher::cancel_all", "function")
 D_GC = (PF, "ExpertPrefetcher::gc_completed", "function")
+D_STAGE_EXPERT = (UC, "unified_cache::direct_stage_expert", "function")
 # Every statement in expert-prefetch.cpp or expert-prefetch.hpp that removes from or replaces inflight_,
 # by enclosing function.
 RELEASES = {
@@ -436,6 +445,44 @@ GC_COMPLETED_BODY = (
 )
 
 
+HOST_FALLBACK_BLOCK = (
+    "const host_registration_view src_view = host_registration_tier(src_ptr, src_size, "
+    "cache_device); const alloc_tier src_tier = src_view.tier; if (src_tier != "
+    "alloc_tier::UNREGISTERED && host_registration_refuses(\"direct_stage_expert\", src_ptr, "
+    "src_size, src_view)) { return result; } void * host_ptr = nullptr; mem_handle "
+    "host_alloc_owner; alloc_request host_req{}; host_req.queue = queue; host_req.device = "
+    "cache_device; host_req.size = src_size; host_req.alignment = 256; host_req.intent.role = "
+    "alloc_role::WEIGHT; host_req.intent.category = runtime_category::EXPERT_CACHE; "
+    "host_req.intent.cohort_id = \"direct_stage_expert_host\"; "
+    "host_req.intent.constraints.must_host_pinned = true; "
+    "host_req.intent.constraints.use_pinned_pool = true; allocation_result host_allocation = "
+    "unified_allocate_owner(host_req); if (host_allocation) { mem_handle candidate = "
+    "mem_handle::from_owned_alloc(std::move(host_allocation.owner), GGML_LAYOUT_AOS); const auto "
+    "resolved = candidate.resolve(); if (resolved.ptr && !resolved.on_device) { host_alloc_owner "
+    "= std::move(candidate); host_ptr = resolved.ptr; mem_handle src_handle = "
+    "make_copy_handle_for_raw_ptr(const_cast<void *>(src_ptr), GGML_LAYOUT_AOS, cache_device, "
+    "src_size); mem_copy(host_alloc_owner, src_handle, src_size, *queue, {}); } } if (!host_ptr) "
+    "{ if (host_registration_refuses(\"direct_stage_expert\", src_ptr, src_size, src_view)) { "
+    "return result; } g_direct_stage_in_place_refusals.fetch_add(1, std::memory_order_relaxed); "
+    "GGML_LOG_WARN(\"[DIRECT-STAGE] direct_stage_expert refused: source tier %s cannot be "
+    "published in place: the entry would not own its block; ptr=%p size=%zu\\n\", "
+    "alloc_tier_name(src_tier), src_ptr, src_size); return result; } const cache_location loc = "
+    "cache_location::HOST_PINNED;"
+)
+
+HOST_FALLBACK_HOST_PTR_ASSIGNMENTS = (
+    "host_ptr = nullptr; | host_ptr = resolved.ptr;"
+)
+
+HOST_FALLBACK_NON_OWNING_ASSIGNMENTS = (
+    ""
+)
+
+# The two ends of the expert host fallback's source handling inside direct_stage_expert, as norm() spells them.
+HOST_FALLBACK_START = "const host_registration_view src_view = host_registration_tier("
+HOST_FALLBACK_END = "const cache_location loc = cache_location::HOST_PINNED;"
+
+
 def last_group_name(header: str):
     """The identifier right before the header's last top-level parenthesised group (the function's name)."""
     depth, groups, start = 0, [], 0
@@ -680,6 +727,17 @@ def assigned(files: dict, where: tuple, variable: str) -> str:
     return assignments(whole_body(files, where), variable)
 
 
+def host_fallback_block(files: dict) -> str:
+    """direct_stage_expert's host fallback, from the source's tier lookup through the location it publishes."""
+    body = whole_body(files, D_STAGE_EXPERT)
+    start = body.find(HOST_FALLBACK_START)
+    assert start >= 0, "direct_stage_expert no longer looks up its source's tier: %r is gone" % HOST_FALLBACK_START
+    end = body.find(HOST_FALLBACK_END, start)
+    assert end >= 0, ("direct_stage_expert's host fallback no longer publishes HOST_PINNED alone: %r is gone"
+                      % HOST_FALLBACK_END)
+    return body[start:end + len(HOST_FALLBACK_END)]
+
+
 # constant -> how to read the pinned text out of the sources now
 EXTRACTORS = {
     **{site[4]: (lambda f, site=site: site_block(f, site)) for site in SITES},
@@ -697,6 +755,9 @@ EXTRACTORS = {
     "CANCEL_ALL_BODY": lambda f: whole_body(f, D_CANCEL),
     "AWAIT_OWNED_BODY": lambda f: whole_body(f, D_AWAIT),
     "GC_COMPLETED_BODY": lambda f: whole_body(f, D_GC),
+    "HOST_FALLBACK_BLOCK": host_fallback_block,
+    "HOST_FALLBACK_HOST_PTR_ASSIGNMENTS": lambda f: assigned(f, D_STAGE_EXPERT, "host_ptr"),
+    "HOST_FALLBACK_NON_OWNING_ASSIGNMENTS": lambda f: assigned(f, D_STAGE_EXPERT, "entry.non_owning_external_host"),
 }
 
 
@@ -740,8 +801,11 @@ CANCEL_CHECK = "cancel_all is pinned whole"
 AWAIT_CHECK = "await_owned is pinned whole"
 GC_CHECK = "gc_completed is pinned whole"
 DEFINES = "no #define or #undef names a pinned identifier"
+HOST_FALLBACK_CHECK = ("the expert host fallback copies a registered or unregistered source into an owned block and "
+                       "refuses the stage when the copy is refused: no source is published in place")
 FIXED_CHECKS = (TABLE, SOURCES, SITES_CHECK, CACHE_ROWS, STRUCT, HELPER_CHECK, CACHED_CHECK, PRELOAD_CHECK,
-                DESCRIPTOR_CHECK, REQUEST, CANCEL_CHECK, AWAIT_CHECK, GC_CHECK, RELEASES_CHECK, DEFINES)
+                DESCRIPTOR_CHECK, REQUEST, CANCEL_CHECK, AWAIT_CHECK, GC_CHECK, RELEASES_CHECK, DEFINES,
+                HOST_FALLBACK_CHECK)
 BLOCK_PLANNED = site_check_name(PLANNED, 1)
 BLOCK_INIT1 = site_check_name(INIT, 1)
 BLOCK_INIT2 = site_check_name(INIT, 2)
@@ -847,6 +911,8 @@ def evaluate(files: dict, calls: dict = None) -> list:
     check(GC_CHECK, lambda: pinned(files, "GC_COMPLETED_BODY"))
     check(RELEASES_CHECK, releases)
     check(DEFINES, defines)
+    check(HOST_FALLBACK_CHECK, lambda: pinned(files, "HOST_FALLBACK_BLOCK", "HOST_FALLBACK_HOST_PTR_ASSIGNMENTS",
+                                              "HOST_FALLBACK_NON_OWNING_ASSIGNMENTS"))
     assert len(results) == CHECK_COUNT
     return results
 
@@ -938,6 +1004,10 @@ GC_GUARD = "        if (!complete) {\n            ++it;\n            continue;\n
 PRELOAD_CACHED = "src_ptr = cached;"
 CACHED_RETURN = "    return nullptr;\n}"
 DEBRIS = "int sep_probe = 1'000; "
+STAGE_EXPERT = "direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id"
+HOST_REQUEST = "        alloc_request host_req{};"
+IN_PLACE_COUNT = "            g_direct_stage_in_place_refusals.fetch_add(1, std::memory_order_relaxed);\n"
+OWNER_FIELD = "            entry.direct_alloc_owner = host_alloc_owner;"
 
 
 def with_decoy(edit):
@@ -1152,6 +1222,22 @@ MUTANTS = [
      inject("zz_fourth_handoff", "ggml_sycl_direct_stage_owner_handoff zz_handoff(h);"), {SITES_CHECK}),
     ("benign: a handoff declaration realigned with extra spaces", GS,
      lambda t: replace_nth(t, INIT_CTOR, "ggml_sycl_direct_stage_owner_handoff     handoff(d2h_staging);"), set()),
+    ("host fallback publishes a pinned source in place again", UC,
+     lambda t: replace_in(t, STAGE_EXPERT, HOST_REQUEST,
+                          "        if (src_tier == alloc_tier::HOST_PINNED) {\n"
+                          "            host_ptr = const_cast<void *>(src_ptr);\n        }\n" + HOST_REQUEST),
+     {HOST_FALLBACK_CHECK}),
+    ("host fallback publishes a mapped-file slice in place again", UC,
+     lambda t: replace_in(t, STAGE_EXPERT, IN_PLACE_COUNT,
+                          "            if (src_tier == alloc_tier::FILE_MAPPED) {\n"
+                          "                host_ptr = const_cast<void *>(src_ptr);\n            }\n" + IN_PLACE_COUNT),
+     {HOST_FALLBACK_CHECK}),
+    ("host fallback's in-place refusal uncounted", UC, lambda t: replace_in(t, STAGE_EXPERT, IN_PLACE_COUNT, ""),
+     {HOST_FALLBACK_CHECK}),
+    ("host fallback's entry marked non-owning", UC,
+     lambda t: replace_in(t, STAGE_EXPERT, OWNER_FIELD,
+                          OWNER_FIELD + "\n            entry.non_owning_external_host = true;"),
+     {HOST_FALLBACK_CHECK}),
 ]
 
 

@@ -23,10 +23,11 @@
 // the refusal counter unmoved: a refusal keyed on query_location alone would fire on a real load.
 //
 // A fourth case, direct, is the direct stage's host fallback (§4.8, §5.3). A destination no zone can hold sends
-// direct_stage_expert to its host fallback. A slice inside a pinned allocation, the control, is published in place as
-// HOST_PINNED without a pinned copy being tried. For the malloc'ed subject the pinned copy is tried and refused (a
-// source length no pinned pool can grant), and after a refused copy only a FILE_MAPPED source may be published in
-// place, so the subject is refused, counted, and leaves no entry: it has no owner to publish under.
+// direct_stage_expert to its host fallback, which publishes only a block it owns. A slice inside a pinned allocation,
+// the control, is copied into an owned pinned block: accepted, one entry, not the slice itself, and neither refusal
+// counter moves. For the malloc'ed subject the pinned copy is tried and refused (a source length no pinned pool can
+// grant), so the subject is refused, counted as an unregistered pointer, and leaves no entry: it has no owner to
+// publish under.
 //
 // A fifth case, overrun, is a slice that starts inside a pinned allocation and runs past its end. Both registrations
 // refuse it, with the counter and no entry; a slice ending exactly at the allocation's end is accepted.
@@ -365,18 +366,24 @@ int run_direct(checks & c) {
     const ggml_sycl_cache_id control_key = key_of(20);
     const ggml_sycl_cache_id subject_key = key_of(21);
 
-    uint64_t            refusals = unified_cache_unregistered_host_registration_refusals();
+    uint64_t            refusals          = unified_cache_unregistered_host_registration_refusals();
+    const uint64_t      in_place_refusals = unified_cache_direct_stage_in_place_refusals();
     direct_stage_result control;
     control =
         cache->direct_stage_expert(control_key, slice, slice_bytes, dst_bytes, GGML_LAYOUT_SOA, nullptr, nullptr, &q);
+    // The copy runs on the queue; it completes before the entry is dropped.
+    q.wait();
     const size_t control_dropped = cache->drop_expert_entries_for_tensor_layout(
         std::vector<ggml_sycl_cache_id>{ control_key }, GGML_LAYOUT_AOS, "test-sycl-unregistered-host-refusal");
-    if (!control.ok || control.ptr != slice || control_dropped != 1) {
-        c.void_case("the control, a slice inside a pinned allocation, was not published in place by the fallback (ok " +
-                    std::to_string(control.ok) + ", ptr==slice " + std::to_string(control.ptr == slice) + ", entries " +
-                    std::to_string(control_dropped) + "): a refusal of everything would read as the refusal working");
+    if (!control.ok || control_dropped != 1) {
+        c.void_case("the control, a slice inside a pinned allocation, was not published by the fallback (ok " +
+                    std::to_string(control.ok) + ", entries " + std::to_string(control_dropped) +
+                    "): a refusal of everything would read as the refusal working");
         return c.status();
     }
+    c.expect(control.ptr != slice,
+             "the control, a slice inside a pinned allocation, was published in place: its entry is the slice itself, "
+             "a block the entry does not own");
     c.expect(unified_cache_unregistered_host_registration_refusals() == refusals,
              "the control moved the refusal counter by " +
                  std::to_string(unified_cache_unregistered_host_registration_refusals() - refusals) + ", expected 0");
@@ -395,9 +402,13 @@ int run_direct(checks & c) {
     const uint64_t refused = unified_cache_unregistered_host_registration_refusals() - refusals;
     c.expect(refused == 1, "direct_stage_expert counted " + std::to_string(refused) +
                                " unregistered-host refusal(s) for the malloc'ed source, expected 1");
+    const uint64_t in_place = unified_cache_direct_stage_in_place_refusals() - in_place_refusals;
+    c.expect(in_place == 0, "direct_stage_expert counted " + std::to_string(in_place) +
+                                " in-place refusal(s), expected 0: the control is copied and the subject is refused "
+                                "as an unregistered pointer");
     if (c.status() == 0) {
         fprintf(stderr,
-                "[UNREGISTERED-HOST] direct_stage_expert refused the malloc'ed source and kept the pinned slice\n");
+                "[UNREGISTERED-HOST] direct_stage_expert refused the malloc'ed source and copied the pinned slice\n");
     }
     return c.status();
 }

@@ -10671,6 +10671,14 @@ static bool                   host_registration_refuses(const char *            
                                                         size_t                         size,
                                                         const host_registration_view & view);
 
+// Expert host fallbacks refused because the only way left was to publish a source the cache does not own in place,
+// process-wide. It sits above direct_stage_expert, which counts them, and not beside the registration refusals below.
+static std::atomic<uint64_t> g_direct_stage_in_place_refusals{ 0 };
+
+uint64_t unified_cache_direct_stage_in_place_refusals() noexcept {
+    return g_direct_stage_in_place_refusals.load(std::memory_order_relaxed);
+}
+
 direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
                                                        const void *         src_ptr,
                                                        size_t               src_size,
@@ -10829,68 +10837,58 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
             GGML_LOG_WARN("[DIRECT-STAGE] WEIGHT zone full (%zu bytes) — host arena fallback\n", dst_size);
         }
 
-        // The tier of the registered allocation the source lies in (design 5efe §4.8, §5.3, §7 C6). A source no
-        // registry names has no owner, so it is copied into an owned pinned block or refused, never published in place.
+        // The fallback publishes only a block it owns: every source is copied into an owned pinned block, and the stage
+        // is refused when that copy is. An entry over the source itself would hold no owner of it. A pinned source's
+        // owner cannot be leased (the registry is non-owning), and a mapped-file slice's mapping is released with its
+        // model's buffer, before the unload reclaims the model's entries.
+        //
+        // The tier of the registered allocation the source lies in (design 5efe §4.8, §5.3, §7 C6). A registered slice
+        // that overruns its row is refused before the copy reads a byte past the row.
         const host_registration_view src_view = host_registration_tier(src_ptr, src_size, cache_device);
         const alloc_tier             src_tier = src_view.tier;
+        if (src_tier != alloc_tier::UNREGISTERED &&
+            host_registration_refuses("direct_stage_expert", src_ptr, src_size, src_view)) {
+            return result;
+        }
 
-        void *         host_ptr       = nullptr;
-        bool           host_allocated = false;
-        mem_handle     host_alloc_owner;
-        cache_location loc            = cache_location::HOST_MMAP;
-
-        if (src_tier == alloc_tier::HOST_PINNED) {
+        void *        host_ptr = nullptr;
+        mem_handle    host_alloc_owner;
+        alloc_request host_req{};
+        host_req.queue                               = queue;
+        host_req.device                              = cache_device;
+        host_req.size                                = src_size;
+        host_req.alignment                           = 256;
+        host_req.intent.role                         = alloc_role::WEIGHT;
+        host_req.intent.category                     = runtime_category::EXPERT_CACHE;
+        host_req.intent.cohort_id                    = "direct_stage_expert_host";
+        host_req.intent.constraints.must_host_pinned = true;
+        host_req.intent.constraints.use_pinned_pool  = true;
+        allocation_result host_allocation            = unified_allocate_owner(host_req);
+        if (host_allocation) {
+            mem_handle candidate = mem_handle::from_owned_alloc(std::move(host_allocation.owner), GGML_LAYOUT_AOS);
+            const auto resolved  = candidate.resolve();
+            if (resolved.ptr && !resolved.on_device) {
+                host_alloc_owner = std::move(candidate);
+                host_ptr         = resolved.ptr;
+                mem_handle src_handle =
+                    make_copy_handle_for_raw_ptr(const_cast<void *>(src_ptr), GGML_LAYOUT_AOS, cache_device, src_size);
+                mem_copy(host_alloc_owner, src_handle, src_size, *queue, {});
+            }
+        }
+        if (!host_ptr) {
+            // The pinned copy was refused. A source in no registry is refused and counted as an unregistered host
+            // pointer; any other is refused here and counted, since publishing it in place is the only way left.
             if (host_registration_refuses("direct_stage_expert", src_ptr, src_size, src_view)) {
                 return result;
             }
-            host_ptr = const_cast<void *>(src_ptr);
-            loc      = cache_location::HOST_PINNED;
-        } else {
-            alloc_request host_req{};
-            host_req.queue                                      = queue;
-            host_req.device                                     = cache_device;
-            host_req.size                                       = src_size;
-            host_req.alignment                                  = 256;
-            host_req.intent.role                                = alloc_role::WEIGHT;
-            host_req.intent.category                            = runtime_category::EXPERT_CACHE;
-            host_req.intent.cohort_id                           = "direct_stage_expert_host";
-            host_req.intent.constraints.must_host_pinned        = true;
-            host_req.intent.constraints.use_pinned_pool         = true;
-            allocation_result host_allocation = unified_allocate_owner(host_req);
-            if (host_allocation) {
-                mem_handle candidate =
-                    mem_handle::from_owned_alloc(std::move(host_allocation.owner), GGML_LAYOUT_AOS);
-                const auto resolved = candidate.resolve();
-                if (resolved.ptr && !resolved.on_device) {
-                    host_alloc_owner = std::move(candidate);
-                    host_ptr         = resolved.ptr;
-                    host_allocated   = true;
-                    mem_handle src_handle = make_copy_handle_for_raw_ptr(
-                        const_cast<void *>(src_ptr), GGML_LAYOUT_AOS, cache_device, src_size);
-                    mem_copy(host_alloc_owner, src_handle, src_size, *queue, {});
-                    loc = cache_location::HOST_PINNED;
-                }
-            }
-            if (!host_ptr) {
-                // The pinned copy was refused. Publishing the source in place is allowed only for a slice of a
-                // FILE_MAPPED mapping (a HOST_PINNED source was published above). A source in no registry is refused
-                // and counted. A source in any other tier is refused without a count: the in-place publication takes
-                // no owner, and the fallback only ever meant a mapped slice, whose mapping the cache already holds.
-                if (host_registration_refuses("direct_stage_expert", src_ptr, src_size, src_view)) {
-                    return result;
-                }
-                if (src_tier != alloc_tier::FILE_MAPPED) {
-                    GGML_LOG_WARN(
-                        "[DIRECT-STAGE] direct_stage_expert refused: source tier %s cannot be published in place: "
-                        "the publication takes no owner and only a mapped-file slice may use it; ptr=%p size=%zu\n",
-                        alloc_tier_name(src_tier), src_ptr, src_size);
-                    return result;
-                }
-                host_ptr = const_cast<void *>(src_ptr);
-                loc      = cache_location::HOST_MMAP;
-                GGML_LOG_WARN("[DIRECT-STAGE] host arena exhausted, publishing the registered source in place\n");
-            }
+            g_direct_stage_in_place_refusals.fetch_add(1, std::memory_order_relaxed);
+            GGML_LOG_WARN(
+                "[DIRECT-STAGE] direct_stage_expert refused: source tier %s cannot be published in place: the entry "
+                "would not own its block; ptr=%p size=%zu\n",
+                alloc_tier_name(src_tier), src_ptr, src_size);
+            return result;
         }
+        const cache_location loc = cache_location::HOST_PINNED;
 
         std::shared_ptr<mem_handle> direct_handle;
         std::shared_ptr<mem_handle> replaced_direct_handle;
@@ -10926,14 +10924,10 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
                 // retired canonical entry merely because device allocation
                 // failed.
                 // A retired entry at this very pointer is refused too, since overwriting it would drop its retirement
-                // uncounted. It is reachable: a source published in place makes host_ptr the old entry's pointer,
-                // and the cache hit above takes only DEVICE entries, so a second host fallback for an expert retired
-                // while leased arrives here with the same pointer, size and layout.
+                // uncounted.
                 if (old->second.retired || old->second.device_ptr != host_ptr || old->second.size != src_size ||
                     old->second.layout != GGML_LAYOUT_AOS) {
-                    if (!can_replace_cache_entry_locked(cache_key, old->second,
-                                                        "direct_stage_expert/host-fallback")) {
-                        if (host_allocated) host_alloc_owner = {};
+                    if (!can_replace_cache_entry_locked(cache_key, old->second, "direct_stage_expert/host-fallback")) {
                         return result;
                     }
                     release_entry_allocation_locked(old->second);

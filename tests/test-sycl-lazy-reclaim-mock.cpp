@@ -7,6 +7,8 @@
 //
 // Usage:
 //   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-lazy-reclaim-mock
+//   ONEAPI_DEVICE_SELECTOR=opencl:cpu GGML_SYCL_HOST_RESERVE_MB=8 GGML_SYCL_PINNED_CHUNK_MB=4 \
+//       ./build/bin/test-sycl-lazy-reclaim-mock --pinned-refusal
 
 #include "alloc-registry.hpp"
 #include "ggml.h"
@@ -208,18 +210,10 @@ struct zone_fill {
 
 using case_fn = void (*)(unified_cache *, sycl::queue &);
 
-bool g_ran_last = false;
-
 // Runs one case, then settles and checks that it left nothing behind: no retired entry pending, every WEIGHT byte back
-// and an empty retained store. A case marked `last` must be the final one: any case after it fails by name. When the
-// in-place release of a registered host-pinned source is fixed, delete the `last` parameter and g_ran_last.
-void run_case(const char * name, case_fn fn, unified_cache * cache, sycl::queue & q, bool last = false) {
+// and an empty retained store.
+void run_case(const char * name, case_fn fn, unified_cache * cache, sycl::queue & q) {
     char msg[256];
-    if (g_ran_last) {
-        std::snprintf(msg, sizeof(msg), "%s: runs after the case that must run last", name);
-        CHECK(false, msg);
-        return;
-    }
     fn(cache, q);
     settle();
     std::printf("  settled: pending=%zu zone_available=%zu graph-retained handles=%zu\n",
@@ -231,7 +225,6 @@ void run_case(const char * name, case_fn fn, unified_cache * cache, sycl::queue 
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), g_weight_start, msg);
     std::snprintf(msg, sizeof(msg), "%s: left a graph-retained handle", name);
     CHECK_EQ(graph_retained_handle_count(), 0, msg);
-    g_ran_last = last;
 }
 
 // Stage, hold a lease on an incomplete event, retire, pass, open, drain, pass. The zone's free bytes are printed at
@@ -380,14 +373,26 @@ int registry_tier(const void * ptr, alloc_metadata * row) {
     return static_cast<int>(alloc_tier::UNREGISTERED);
 }
 
+// The request the host-fallback cases make for a registered host-pinned source of EXPERT_BYTES: the pinned pool's
+// block, with a runtime registry row the stage's source check reads as HOST_PINNED.
+alloc_request pinned_source_request(sycl::queue & q) {
+    alloc_request req{};
+    req.queue                               = &q;
+    req.device                              = MOCK_DEVICE;
+    req.size                                = EXPERT_BYTES;
+    req.alignment                           = 256;
+    req.intent.role                         = alloc_role::WEIGHT;
+    req.intent.category                     = runtime_category::EXPERT_CACHE;
+    req.intent.cohort_id                    = "lazy_reclaim_mock_source";
+    req.intent.constraints.must_host_pinned = true;
+    req.intent.constraints.use_pinned_pool  = true;
+    return req;
+}
+
 // Stages `src` into the full WEIGHT zone with the raw gate closed, prints which branch of the host fallback served it,
-// then retires it with no lease and runs one deferred-free pass. `expect_copy` is set for a source the registry does
-// not know, which the pinned-copy branch serves; the branch for a registered source is recorded, not asserted.
-void stage_host_fallback(unified_cache * cache,
-                         sycl::queue &   q,
-                         const void *    src,
-                         const char *    what,
-                         bool            expect_copy) {
+// then retires it with no lease and runs one deferred-free pass. Whatever its tier, the source is copied into a pinned
+// block the entry owns: the entry is never the source itself.
+void stage_host_fallback(unified_cache * cache, sycl::queue & q, const void * src, const char * what) {
     alloc_metadata src_row;
     const int      src_tier = registry_tier(src, &src_row);
     std::printf("  source %s: ptr=%p tier=%d registry_row=%p+%zu\n", what, src, src_tier, src_row.ptr, src_row.size);
@@ -416,15 +421,17 @@ void stage_host_fallback(unified_cache * cache,
     CHECK_EQ(raw, 0, "host fallback: a raw device allocation was made with the gate closed");
     CHECK(!cache->vram_owns(staged.ptr), "host fallback: the expert is in the arena");
     CHECK(entry != nullptr, "host fallback: the stage published no entry");
-    if (expect_copy) {
-        CHECK(staged.ptr != src, "host fallback: an unregistered source was not copied to a host-pinned block");
-    }
+    CHECK(staged.ptr != src, "host fallback: the entry is the source's own block (in_place=1), not a copy it owns");
+    CHECK(entry != nullptr && entry->location == cache_location::HOST_PINNED,
+          "host fallback: the entry is not a host-pinned block");
 
     lease = {};
 
-    // With no lease the retire withdraws the entry and finalizes it inside the retire call.
+    // With no lease the retire withdraws the entry and finalizes it inside the retire call, so nothing is pending
+    // right after it.
     const expert_retire_status status       = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "probe");
     const size_t               after_retire = cache->retired_pending_count_for_test();
+    CHECK_EQ(after_retire, 0, "host fallback: the retire with no lease left the entry pending");
     cache->process_deferred_frees_public();
     const size_t   after_pass = cache->retired_pending_count_for_test();
     const bool     published  = cache->lookup_expert(key) != nullptr;
@@ -442,7 +449,7 @@ void stage_host_fallback(unified_cache * cache,
 }
 
 // With the WEIGHT zone full and the raw gate closed, an expert stage reaches the host fallback. Two sources, one the
-// registry does not know and one it registered as host-pinned, show the fallback's two branches.
+// registry does not know and one it registered as host-pinned, are each copied into a pinned block the entry owns.
 void probe_host_fallback_stage(unified_cache * cache, sycl::queue & q) {
     std::printf("an expert staged into a full WEIGHT zone with the raw gate closed:\n");
     zone_fill fill(cache);
@@ -453,21 +460,12 @@ void probe_host_fallback_stage(unified_cache * cache, sycl::queue & q) {
     host_source plain(q, 0x2D);
     CHECK(plain.ptr != nullptr, "host fallback: malloc_host for the source failed");
 
-    alloc_request req{};
-    req.queue                               = &q;
-    req.device                              = MOCK_DEVICE;
-    req.size                                = EXPERT_BYTES;
-    req.alignment                           = 256;
-    req.intent.role                         = alloc_role::WEIGHT;
-    req.intent.category                     = runtime_category::EXPERT_CACHE;
-    req.intent.cohort_id                    = "lazy_reclaim_mock_source";
-    req.intent.constraints.must_host_pinned = true;
-    req.intent.constraints.use_pinned_pool  = true;
-    allocation_result registered            = unified_allocate_owner(req);
-    void *            registered_ptr        = registered ? registered.owner.metadata().ptr : nullptr;
+    alloc_request     req            = pinned_source_request(q);
+    allocation_result registered     = unified_allocate_owner(req);
+    void *            registered_ptr = registered ? registered.owner.metadata().ptr : nullptr;
     CHECK(registered_ptr != nullptr, "host fallback: the registered host-pinned source was refused");
-    // A second block of the same request, held to the end, as the control for the request made after the in-place
-    // entry's release: it shows such a request is served while the source's owner lives, and holding it keeps its
+    // A second block of the same request, held to the end, as the control for the request made after the entry's
+    // release: it shows such a request is served while the source's owner lives, and holding it keeps its
     // block out of the later answer.
     allocation_result control     = unified_allocate_owner(req);
     void *            control_ptr = control ? control.owner.metadata().ptr : nullptr;
@@ -478,40 +476,34 @@ void probe_host_fallback_stage(unified_cache * cache, sycl::queue & q) {
     if (fill.full) {
         raw_gate_closed closed(cache->arena_total_size());
         if (plain.ptr) {
-            stage_host_fallback(cache, q, plain.ptr, "malloc_host", true);
+            stage_host_fallback(cache, q, plain.ptr, "malloc_host");
             // Between the two stages, not inside stage_host_fallback: the next stage must not meet this stage's owner
-            // still in the store, and no drain may stand between the in-place release and the defect reads below.
+            // still in the store, and no drain may stand between the entry's release and the reads below.
             CHECK(drain_retained_handles(true), "host fallback: the retained store did not drain after the stage");
         }
         if (registered_ptr) {
             std::memset(registered_ptr, 0x1E, EXPERT_BYTES);
-            stage_host_fallback(cache, q, registered_ptr, "registered host-pinned", false);
+            stage_host_fallback(cache, q, registered_ptr, "registered host-pinned");
         }
     }
     if (registered_ptr) {
-        // Whether the in-place entry's release gave the source's block back to the pinned pool while the source's
-        // owner still holds it. Two reads: the same owner request the control was served by, and the pool asked
-        // directly for a block of that size. This records what happens; it asserts neither answer. When the
-        // in-place release is fixed, turn both reads into assertions (CHECK(probe_ptr != nullptr) and
-        // CHECK(pooled != registered_ptr)) and drop the `last` flag this case is run with in main().
+        // With the source owner still live: the same owner request the control was served by succeeds, and the pool
+        // asked for a block of that size does not return the source's, because the entry copied the source and never
+        // released the source's block.
         host_zone_alloc_miss miss   = host_zone_alloc_miss::NONE;
         req.host_zone_miss          = &miss;
         allocation_result probe     = unified_allocate_owner(req);
         void *            probe_ptr = probe ? probe.owner.metadata().ptr : nullptr;
-        std::printf("  owner request after the in-place release, source owner live: ptr=%p error=%d miss=%s\n",
+        std::printf("  owner request after the entry's release, source owner live: ptr=%p error=%d miss=%s\n",
                     probe_ptr, static_cast<int>(probe.error), host_zone_alloc_miss_name(miss));
         void * pooled = cache->host_pool_alloc(EXPERT_BYTES, 64);
         std::printf("  pinned pool asked for the source's size, source owner live: ptr=%p is_source_block=%d\n", pooled,
                     pooled == registered_ptr ? 1 : 0);
-        // The pool's books balance here only because the pool hands back the source's own block: the in-place
-        // entry's release freed it, the failed owner request took it and gave it back, host_pool_alloc takes it
-        // again, and the source owner's reset below frees it once. On either other path the source's block is
-        // still free in the pool when that reset frees it a second time, and unified_cache_shutdown_state_clean()
-        // would not see the corrupted free list: when the pool picks another block, and when it returns null. The
-        // null path cannot be made safe here, because the owner's reset is the only release this test has for the
-        // source; it is asserted not to happen instead: the pool's 2 GiB pinned chunk is almost empty, so a 64 KiB
-        // request is served. So this case runs last in the binary until the in-place release is fixed: a case added
-        // after it would run on a pool it may have corrupted.
+        CHECK(probe_ptr != nullptr && probe.error == allocation_error::NONE,
+              "host fallback: the owner request that worked before the stage failed after the entry's release");
+        CHECK(pooled != registered_ptr, "host fallback: the entry's release gave the source's block to the pool");
+        // The source's block is its owner's alone, so the owner's reset below frees it once, whatever block the pool
+        // returned here; a block the pool returned is freed back.
         CHECK(pooled != nullptr, "host fallback: the pinned pool refused a 64 KiB request from an almost empty chunk");
         if (pooled != nullptr && pooled != registered_ptr) {
             cache->host_pool_free(pooled, EXPERT_BYTES);
@@ -520,6 +512,125 @@ void probe_host_fallback_stage(unified_cache * cache, sycl::queue & q) {
         (void) registered.owner.reset();
     }
     (void) control.owner.reset();
+}
+
+// A registered host-pinned source staged through the host fallback loses its owner while the entry lives. The next
+// request of the source's size may be served the source's block and writes over it; the entry must still read the
+// source's bytes, which only a block of its own can hold.
+void host_fallback_entry_keeps_its_bytes_after_the_source_owner_goes(unified_cache * cache, sycl::queue & q) {
+    std::printf("a host-fallback entry keeps its bytes after its host-pinned source's owner goes:\n");
+    zone_fill fill(cache);
+    CHECK(fill.full, "keeps its bytes: the WEIGHT zone could not be filled");
+
+    const alloc_request req        = pinned_source_request(q);
+    allocation_result   source     = unified_allocate_owner(req);
+    void *              source_ptr = source ? source.owner.metadata().ptr : nullptr;
+    CHECK(source_ptr != nullptr, "keeps its bytes: the registered host-pinned source was refused");
+    if (!fill.full || source_ptr == nullptr) {
+        return;
+    }
+    std::memset(source_ptr, 0x1E, EXPERT_BYTES);
+
+    raw_gate_closed          closed(cache->arena_total_size());
+    const ggml_sycl_cache_id key = next_key();
+    mem_handle               lease;
+    direct_stage_result      staged = stage_expert(cache, q, key, source_ptr, &lease);
+    CHECK(staged.ok, "keeps its bytes: the stage was refused");
+    if (!staged.ok) {
+        (void) source.owner.reset();
+        return;
+    }
+    // The stage's copy reads the source on the queue: it completes before the source's owner goes.
+    q.wait();
+
+    // The source's owner goes first, while the entry and its lease live. A pass lets its release land, so the next
+    // request of the source's size can be served the source's block.
+    (void) source.owner.reset();
+    q.wait();
+    cache->process_deferred_frees_public();
+    allocation_result next     = unified_allocate_owner(req);
+    void *            next_ptr = next ? next.owner.metadata().ptr : nullptr;
+    if (next_ptr != nullptr) {
+        std::memset(next_ptr, 0x77, EXPERT_BYTES);
+    }
+    const auto * bytes = static_cast<const unsigned char *>(staged.ptr);
+    size_t       kept  = 0;
+    for (size_t i = 0; i < EXPERT_BYTES; ++i) {
+        kept += bytes[i] == 0x1E ? 1 : 0;
+    }
+    std::printf(
+        "  staged ptr=%p in_place=%d; the next request of the source's size: ptr=%p is_source_block=%d; entry bytes "
+        "still 0x1E: %zu of %zu\n",
+        staged.ptr, staged.ptr == source_ptr ? 1 : 0, next_ptr, next_ptr == source_ptr ? 1 : 0, kept, EXPERT_BYTES);
+    CHECK_EQ(kept, EXPERT_BYTES, "keeps its bytes: the entry's bytes changed after its source's owner went");
+
+    lease = {};
+
+    const expert_retire_status status = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "keeps its bytes");
+    CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::WITHDRAWN),
+             "keeps its bytes: a retire with no lease did not withdraw the entry");
+    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "keeps its bytes: the retire left the entry pending");
+    // The retire queued the copy's owner as a deferred free; one pass releases it, so the cache can shut down.
+    cache->process_deferred_frees_public();
+    (void) next.owner.reset();
+}
+
+// With the pinned pool exhausted for the copy, a registered host-pinned source is refused by name, not published in
+// place. It runs only under --pinned-refusal, whose registration caps the pinned pool at PINNED_REFUSAL_POOL_MB in
+// 4 MiB chunks, so exhausting the pool pins no more than that.
+constexpr size_t PINNED_REFUSAL_POOL_MB = 8;  // GGML_SYCL_HOST_RESERVE_MB in the registration
+
+void case_host_fallback_refuses_a_pinned_source_by_name(unified_cache * cache, sycl::queue & q) {
+    std::printf("a registered host-pinned source, with the pinned pool exhausted, is refused by name:\n");
+    zone_fill  fill(cache);
+    const bool full = fill.full;
+    CHECK(full, "pinned refusal: the WEIGHT zone could not be filled");
+
+    const alloc_request req            = pinned_source_request(q);
+    allocation_result   registered     = unified_allocate_owner(req);
+    void *              registered_ptr = registered ? registered.owner.metadata().ptr : nullptr;
+    CHECK(registered_ptr != nullptr, "pinned refusal: the registered host-pinned source was refused");
+
+    // Exhaust the pool for the copy. The cap is the most blocks the capped pool can hold, plus one: a pool that has not
+    // run out by then is not the capped pool, and the case stops rather than pin more.
+    const size_t        cap = PINNED_REFUSAL_POOL_MB * 1024 * 1024 / EXPERT_BYTES + 1;
+    std::vector<void *> held;
+    bool                exhausted = false;
+    while (held.size() < cap) {
+        void * p = cache->host_pool_alloc(EXPERT_BYTES, 64);
+        if (p == nullptr) {
+            exhausted = true;
+            break;
+        }
+        held.push_back(p);
+    }
+    std::printf("  pinned pool: %zu blocks of %zu bytes held, exhausted=%d\n", held.size(), EXPERT_BYTES,
+                exhausted ? 1 : 0);
+    CHECK(exhausted, "pinned refusal: the pinned pool did not run out within its capped budget");
+
+    if (full && registered_ptr != nullptr && exhausted) {
+        raw_gate_closed closed(cache->arena_total_size());
+        std::memset(registered_ptr, 0x4B, EXPERT_BYTES);
+        const uint64_t           refusals_before = unified_cache_direct_stage_in_place_refusals();
+        const ggml_sycl_cache_id key             = next_key();
+        mem_handle               lease;
+        direct_stage_result      staged  = stage_expert(cache, q, key, registered_ptr, &lease);
+        const uint64_t           refused = unified_cache_direct_stage_in_place_refusals() - refusals_before;
+        std::printf("  staged ok=%d ptr=%p in_place=%d in-place refusals counted=%llu\n", staged.ok ? 1 : 0, staged.ptr,
+                    staged.ptr == registered_ptr ? 1 : 0, static_cast<unsigned long long>(refused));
+        CHECK(!staged.ok, "pinned refusal: the stage was not refused");
+        CHECK_EQ(refused, 1, "pinned refusal: the refusal was not counted");
+        CHECK(cache->lookup_expert(key) == nullptr, "pinned refusal: an entry was published");
+        if (staged.ok) {
+            lease = {};
+            (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "pinned refusal");
+            cache->process_deferred_frees_public();
+        }
+    }
+    for (void * p : held) {
+        cache->host_pool_free(p, EXPERT_BYTES);
+    }
+    (void) registered.owner.reset();
 }
 
 // A row of the pointer registry (alloc_registry) over a block the case owns, removed on every path out of the case.
@@ -794,7 +905,7 @@ void probe_dma_handout_keeps_its_buffers_across_a_resize(unified_cache * cache, 
 
 }  // namespace
 
-int main(int, char ** argv) {
+int main(int argc, char ** argv) {
     // A bare run must not reach a GPU: a plain setenv() here is too late (oneCCL makes libsycl memoize the selector
     // before main()), so this re-execs; under ctest the registration already sets it.
     sycl_test_selector_fallback(argv, "opencl:cpu");
@@ -815,13 +926,27 @@ int main(int, char ** argv) {
                 cache->zone_capacity(vram_zone_id::WEIGHT), cache->zone_available(vram_zone_id::WEIGHT));
     g_weight_start = cache->zone_available(vram_zone_id::WEIGHT);
 
+    // The capped pinned pool this mode's registration sets up serves this case alone.
+    if (argc > 1 && std::strcmp(argv[1], "--pinned-refusal") == 0) {
+        run_case("pinned refusal", case_host_fallback_refuses_a_pinned_source_by_name, cache, q);
+        CHECK(shutdown_unified_cache(), "the cache did not shut down");
+        if (g_failures != 0) {
+            std::fprintf(stderr, "test-sycl-lazy-reclaim-mock --pinned-refusal: %d failure(s)\n", g_failures);
+            return 1;
+        }
+        std::printf("test-sycl-lazy-reclaim-mock --pinned-refusal: all ok\n");
+        return 0;
+    }
+
     run_case("lease event", probe_retired_entry_waits_for_its_lease_event, cache, q);
     run_case("full zone", probe_full_zone_stage, cache, q);
     run_case("dma resize", probe_dma_slice_keeps_its_staging_owner_across_a_resize, cache, q);
     run_case("dma handout", probe_dma_handout_keeps_its_buffers_across_a_resize, cache, q);
-    // A new case goes above this line: this one can leave the pinned pool's free list corrupted while the in-place
-    // release is defective, so it runs last.
-    run_case("host fallback", probe_host_fallback_stage, cache, q, true);
+    // The fallback copies every source into an owned pinned block, so this case releases only what it owns and may run
+    // anywhere.
+    run_case("host fallback", probe_host_fallback_stage, cache, q);
+    run_case("host fallback keeps its bytes", host_fallback_entry_keeps_its_bytes_after_the_source_owner_goes, cache,
+             q);
     std::printf("end: WEIGHT available %zu (start %zu), retired pending %zu, graph-retained handles %zu\n",
                 cache->zone_available(vram_zone_id::WEIGHT), g_weight_start, cache->retired_pending_count_for_test(),
                 graph_retained_handle_count());
