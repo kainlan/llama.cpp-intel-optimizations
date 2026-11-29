@@ -151,4 +151,62 @@ inline bool moe_pp_pack_row_table(const std::vector<std::pair<size_t, size_t>> &
     return true;
 }
 
+// Returns true and writes *out_layout when [begin, end) is non-empty, within [0, items.size()], and every entry in
+// [begin, end) yields the same layout via `layout_of`. Rejects null output, empty/inverted ranges, out-of-bounds
+// ranges, and mixed layouts, leaving *out_layout untouched on failure.
+template <typename ContainerT, typename LayoutFn, typename LayoutT>
+inline bool moe_pp_phase_uniform_layout(const ContainerT & items,
+                                        size_t             begin,
+                                        size_t             end,
+                                        LayoutFn           layout_of,
+                                        LayoutT *          out_layout) {
+    if (out_layout == nullptr || begin >= end || end > items.size()) {
+        return false;
+    }
+    const LayoutT first = layout_of(items[begin]);
+    for (size_t i = begin + 1; i < end; ++i) {
+        if (layout_of(items[i]) != first) {
+            return false;
+        }
+    }
+    *out_layout = first;
+    return true;
+}
+
+// Convenience overload when `layouts` directly stores layout values.
+template <typename LayoutT>
+inline bool moe_pp_phase_uniform_layout(const std::vector<LayoutT> & layouts,
+                                        size_t                       begin,
+                                        size_t                       end,
+                                        LayoutT *                    out_layout) {
+    return moe_pp_phase_uniform_layout(
+        layouts, begin, end, [](const LayoutT & layout) { return layout; }, out_layout);
+}
+
+// Validates that pointer span [begin, end) is non-empty, fits within [0, staging_capacity], and has no null pointer
+// returned by `ptr_of(i)` for i in [begin, end).
+template <typename PtrFn>
+inline bool moe_pp_validate_ptr_span(size_t begin, size_t end, size_t staging_capacity, PtrFn ptr_of) {
+    if (begin >= end || end > staging_capacity) {
+        return false;
+    }
+    for (size_t i = begin; i < end; ++i) {
+        if (ptr_of(i) == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Convenience overload validating ptrs[begin..end) fits in staging_capacity and contains no nullptr.
+inline bool moe_pp_validate_ptr_span(const std::vector<const void *> & ptrs,
+                                     size_t                            begin,
+                                     size_t                            end,
+                                     size_t                            staging_capacity) {
+    if (end > ptrs.size()) {
+        return false;
+    }
+    return moe_pp_validate_ptr_span(begin, end, staging_capacity, [&](size_t i) { return ptrs[i]; });
+}
+
 }  // namespace ggml_sycl
