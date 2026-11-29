@@ -4506,14 +4506,14 @@ struct unified_cache_entry {
     bool                  host_resident;    // Entry lives in host memory, not device (fallback when VRAM full)
     cache_location        location;         // DEVICE/HOST_PINNED/HOST_MMAP
     int                   owner_device = -1; // Cache/queue owner; callers cannot relabel this capability.
-    // Set by allocate_slot for a slot that is not added to the cache's budget (used_) as an entry of its own, so
-    // cache_budget_charged is false. Two kinds set it. A sub-allocation from the legacy layout_pool_ has no
-    // direct_alloc_owner: allocate_slot adds to used_ only the pool's new physical bytes, while a release subtracts
-    // the entry's whole size though the pool keeps those bytes until its reset, so the two sides do not match. An
-    // exact allocation from the arena's WEIGHT zone has its own owner, and the zone, not used_, accounts for it on
-    // both sides. The flag does not say whether the entry has an owner of its own; the loan and the parity report
-    // count it as storage the entry does not own alone.
-    bool                  pool_allocated       = false;  // Not added to used_ as an entry of its own
+    // Set at allocate_slot for a slot not added to the cache's budget (used_) as an entry of its own, so
+    // cache_budget_charged is false there. It does not say whether the entry has an owner of its own; the loan and the
+    // parity report count it as storage the entry does not own alone. An arena WEIGHT-zone slot (its own owner) is
+    // accounted by the zone on both sides. So is a legacy layout_pool_ slot the pool routed into the arena (no
+    // owner). A legacy layout_pool_ slot from the pool's own chunk (no owner): used_ gains the chunk's bytes when the
+    // pool makes the chunk and loses the entry's size at each release, though the pool keeps the bytes until its
+    // reset, so the two sides do not match.
+    bool                  pool_allocated       = false;  // allocate_slot does not add it to used_ by itself
     bool                  cache_budget_charged = false;  // True if this entry incremented cache used_
     bool                  retired              = false;  // Hidden from routing; erased after in_use_count reaches zero.
     sycl::event           last_write_event;              // Event from last fill/reorder that wrote to device_ptr
