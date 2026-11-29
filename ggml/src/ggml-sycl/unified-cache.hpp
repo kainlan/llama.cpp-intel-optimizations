@@ -6343,40 +6343,6 @@ class unified_cache {
     // Get size of a persistent scratch buffer (0 if not found)
     size_t get_persistent_scratch_size(const std::string & buffer_name) const;
 
-    // === Unified Allocation API (Phase 3) ===
-    // ALL VRAM allocations during inference should flow through this API.
-    // The cache queries L0 free VRAM before allocating, evicts weights if needed,
-    // and falls back to host-pinned memory when device allocation is unsafe.
-    //
-    // Lifetime categories control eviction eligibility and diagnostics:
-    //   PERSISTENT — weights, KV cache — freed only on model/context destruction
-    //   SCRATCH    — per-graph-compute scratch — reused between tokens
-    //   TEMPORARY  — within a single kernel dispatch
-
-    enum class alloc_lifetime : uint8_t {
-        PERSISTENT = 0,  // Weights, KV cache — model/context lifetime
-        SCRATCH    = 1,  // Per-graph scratch — reused between tokens
-        TEMPORARY  = 2,  // Per-kernel dispatch — freed immediately after
-    };
-
-    struct vram_alloc_result {
-        void * ptr       = nullptr;
-        bool   on_device = false;  // true = VRAM, false = host-pinned USM
-        size_t size      = 0;
-
-        explicit operator bool() const { return ptr != nullptr; }
-    };
-
-    // Primary allocation entry point.  Checks budget (used_ + runtime_reserved +
-    // size <= budget), queries L0 for real free VRAM as safety check, evicts
-    // cached weights when possible, and falls back to host-pinned memory.
-    // Thread-safe.  tag is a debug label for logging.
-    vram_alloc_result allocate(size_t size, alloc_lifetime lifetime, const char * tag = nullptr);
-
-    // Release a buffer obtained from allocate().  Adjusts budget tracking.
-    // Accepts both device and host-pinned pointers (determined automatically).
-    void deallocate(void * ptr, size_t size, alloc_lifetime lifetime);
-
     // === Compute Arena ===
     // Pre-reserved VRAM region for compute scratch buffers.
     // Reserved BEFORE S1-PRELOAD so weights cannot consume all VRAM.
@@ -6470,12 +6436,6 @@ class unified_cache {
         }
         return hwm;
     }
-
-    // === Expert Allocation ===
-    // Allocates from the expert portion of the cache budget.  Falls back to
-    // host-pinned when VRAM is full.  Tracked separately for diagnostics.
-
-    vram_alloc_result allocate_expert(size_t size);
 
     // === Live VRAM Queries ===
     // Query actual free VRAM from Level Zero (not just budget accounting).
@@ -7996,20 +7956,6 @@ class unified_cache {
     // to need no separate registry (unlike unified_free_record()'s general
     // mem_handle-keyed routing).
     int scratch_pool_region_of(const void * ptr) const;
-
-    // === Unified allocate() tracking (Phase 3) ===
-    // Track pointers returned by allocate() so deallocate() knows whether
-    // the pointer is device or host-pinned and which budget to adjust.
-    struct managed_alloc_entry {
-        size_t         size             = 0;
-        bool           on_device        = false;
-        bool           uses_pinned_pool = false;
-        host_zone_id   host_zone        = host_zone_id::COUNT;
-        alloc_lifetime lifetime         = alloc_lifetime::SCRATCH;
-    };
-
-    std::unordered_map<void *, managed_alloc_entry> managed_allocs_;
-    std::mutex                                      managed_allocs_mutex_;
 
     // Safety margin subtracted from L0-reported free VRAM to avoid driver OOM.
     static constexpr size_t VRAM_SAFETY_MARGIN = 128 * 1024 * 1024;  // 128 MB
@@ -10117,20 +10063,6 @@ void unified_cache_free_partial_entries(int device);
 // Returns the cache pointer, or nullptr on failure.
 unified_cache * unified_cache_register_for_queue(int device_id, sycl::queue & queue);
 
-// === Unified Allocation API — Free-Standing Wrappers (Phase 3) ===
-// Route to the unified_cache for the given device.  These are the preferred
-// entry points for code outside unified-cache.cpp.
-
-// Allocate VRAM (or host-pinned fallback) through the unified cache.
-// Returns result with ptr, on_device flag, and actual size.
-unified_cache::vram_alloc_result unified_cache_allocate(int                           device_id,
-                                                        size_t                        size,
-                                                        unified_cache::alloc_lifetime lifetime,
-                                                        const char *                  tag = nullptr);
-
-// Free a buffer previously obtained from unified_cache_allocate().
-void unified_cache_deallocate(int device_id, void * ptr, size_t size, unified_cache::alloc_lifetime lifetime);
-
 // Fill an existing unified-cache allocation by copying a host-pinned pattern
 // buffer through mem_handle operands.  This avoids post-load raw device memset
 // commands while preserving allocation/chunk leases for the destination.
@@ -10530,9 +10462,6 @@ size_t unified_cache_host_zone_used(host_zone_id zone);
 size_t unified_cache_host_zone_capacity(host_zone_id zone);
 size_t unified_cache_host_zone_largest_free_block(host_zone_id zone);
 
-// Allocate from expert budget (or host fallback).
-unified_cache::vram_alloc_result unified_cache_allocate_expert(int device_id, size_t size);
-
 // Query actual L0 free VRAM (with safety margin).
 size_t unified_cache_available_device(int device_id);
 
@@ -10591,8 +10520,10 @@ struct moe_inference_buffers {
 
 // Pre-allocate MoE inference buffers for a device.
 // Call during moe_hybrid_init_once() after model architecture is known.
-// Uses unified_cache_allocate() internally — respects budget and falls back to host.
-// Returns true if all buffers were allocated successfully.
+// Each buffer comes from unified_alloc with the CONTROL role, so the cache decides its tier; a refusal is not
+// retried elsewhere. Returns false only when device_id is out of range or the expert pointer tables cannot be
+// allocated: an IDs-staging, compact-pointer or compact-missing-flag buffer that cannot be allocated is logged and
+// left unset, and the call still returns true.
 bool moe_preallocate_inference_buffers(int device_id, const moe_buffer_params & params);
 
 // Get the pre-allocated MoE buffers for a device.
