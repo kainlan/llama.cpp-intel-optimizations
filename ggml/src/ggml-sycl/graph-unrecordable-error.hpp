@@ -1,10 +1,12 @@
 //
 // The exception an op throws while a command graph records, when a source it reads has no form a recorded kernel may
 // bake: host memory with no staged device copy. The op throws before it submits its own kernel, so no kernel of it is
-// in the graph, but bin-broadcast may have done work for its sources first: resolving them can stage one of them
-// (ggml_sycl_get_data_ptr_slow), and it may submit a barrier on its stream that orders a source's ready event
-// (ggml_sycl_chain_ready_event_if_needed). Whatever of that went to a stream being recorded is a node of the
-// recording, which the recorder that catches the error does not run. What runs instead is up to that recorder:
+// in the graph. Either op that throws it (bin-broadcast, and top-k mask through ggml_sycl_graph_input_recordable_ptr)
+// may have done work for its sources first: resolving a source can stage it or its sibling
+// (ggml_sycl_get_data_ptr_slow), a copy on the device's default queue outside tensor-parallel mode; bin-broadcast may
+// also submit a barrier on its stream that orders a source's ready event (ggml_sycl_chain_ready_event_if_needed).
+// Whatever of that went to a stream being recorded is a node of the recording, which the recorder that catches the
+// error does not run. What runs instead is up to that recorder:
 //   whole graph, first recording: the graph runs directly, and the context records no more graphs;
 //   whole graph, re-recording:    the graph runs directly and the active graph is dropped, so the next decode call
 //                                 records again through the first-recording arm;

@@ -3,19 +3,22 @@
 
 While a command graph records, an op whose source is host memory with no staged device copy cannot record a kernel
 that reads it: bin-broadcast's raw host staging needs a blocking copy, and ggml_sycl_graph_input_recordable_ptr has no
-staging at all. Both throw. The segment, keyed-slot, block-graphlet and MoE descriptor recorders catch any
-std::exception and fall back each in its own way, and a dense block range recording lets it fail the graph
-(graph-unrecordable-error.hpp lists each). The two whole-graph recorders (the first recording of a decode graph and
-the legacy re-record) caught only sycl::exception, so the throw reached graph_compute's std::exception handler and
-every decode returned GGML_STATUS_FAILED. Qwen3-14B Q4_0 on the B70 failed this way: a CPU split's
-host output fed a SYCL ADD.
+raw host staging of its own. Both throw, before the op submits its own kernel; resolving a source may already have
+staged it or its sibling (graph-unrecordable-error.hpp). The segment, keyed-slot, block-graphlet and MoE descriptor
+recorders catch any std::exception and fall back each in its own way, and a dense block range recording lets it fail
+the graph (graph-unrecordable-error.hpp lists each). The two whole-graph recorders (the first recording of a decode
+graph and the legacy re-record) caught only sycl::exception, so the throw reached graph_compute's std::exception
+handler and every decode returned GGML_STATUS_FAILED. Qwen3-14B Q4_0 on the B70 failed this way: a CPU split's host
+output fed a SYCL ADD.
 
 This gate pins the fix, which needs a GPU to run and so is pinned here by its source:
   - the two throw sites throw ggml_sycl_graph_unrecordable_error, a SYCL-free std::runtime_error that is neither
     ggml_sycl_fallback_error (which must still reach graph_compute's handler) nor sycl::exception, and whose message
     names the op and the source tensor;
-  - bin-broadcast throws ahead of its weight cache stage and its staging allocation, so a failing recording takes no
-    staging block and a failed allocation cannot return the host pointer into the recording;
+  - bin-broadcast throws ahead of three bounds in its raw host staging: the weight branch (the `if` on
+    ggml_sycl_tensor_is_weight), so a source that is not a weight cannot pass the throw on its way to the staging
+    allocation and the blocking copy; the weight cache stage; and the staging allocation, so a failing recording takes
+    no staging block from that code and a failed allocation cannot return the host pointer into the recording;
   - both whole-graph recorders catch it next to sycl::exception and give both one shared failure body, which runs
     the graph directly (compute_impl_unlocked); neither widens its catch to std::exception or `...`;
   - the first-recording body turns graphs off for the context and logs at WARN with the exception's message;
@@ -57,7 +60,8 @@ GUARD_NO_COPY = (
     "recording_end_guard & operator=(const recording_end_guard &) = delete;",
 )
 GUARD_COPYABLE = "recording_end_guard must delete its copy constructor and copy assignment"
-BINBCAST_THROW_LATE = "the recording throw must come before the weight cache stage and the staging allocation"
+BINBCAST_THROW_LATE = ("the recording throw must come before the weight branch, the weight cache stage and the staging "
+                       "allocation")
 
 
 def ws(text: str) -> str:
@@ -223,10 +227,13 @@ def binbcast_problems(texts: dict) -> list:
             problems.append("the recording throw's message must name the op and the source tensor")
         if lam.find(".wait();", m.end()) < 0:
             problems.append("the recording throw must come before the direct path's staging copy wait")
-        # Ahead of the weight cache stage and the staging allocation, so a failing recording takes no staging block
-        # and a failed allocation cannot return the host pointer into the recording.
-        stages = [lam.find(call) for call in ("unified_cache_direct_stage_weight(", "unified_allocate(")]
-        if min(stages) < 0 or m.start() > min(stages):
+        # Ahead of the weight branch, so a source that is not a weight cannot pass the throw on its way to the staging
+        # allocation and the blocking copy; and ahead of the weight cache stage and the staging allocation, so a failing
+        # recording takes no staging block from this lambda and a failed allocation cannot return the host pointer
+        # into the recording.
+        bounds = [lam.find(text) for text in ("if (ggml_sycl_tensor_is_weight(tensor)",
+                                              "unified_cache_direct_stage_weight(", "unified_allocate(")]
+        if min(bounds) < 0 or m.start() > min(bounds):
             problems.append(BINBCAST_THROW_LATE)
     return problems
 
@@ -306,6 +313,28 @@ def binbcast_throw_moved_back(texts: dict) -> dict:
     return out
 
 
+BINBCAST_RECORDING_TEST = "        if (ggml_sycl_graph_recording_this_thread()) {\n"
+BINBCAST_BLOCK_CLOSE = "        }\n"
+BINBCAST_WEIGHT_KEY = ("            ggml_sycl_cache_id cache_key = ggml_backend_sycl_get_weight_cache_key(tensor, "
+                       "device);\n")
+
+
+def binbcast_throw_moved_into_weight_branch(texts: dict) -> dict:
+    """The tree with bin-broadcast's whole recording block moved inside the weight branch, just before cache_key: a
+    source that is not a weight then misses while recording and reaches the staging allocation and the blocking copy."""
+    raw = texts[BINBCAST_REL]
+    start = raw.index(BINBCAST_RECORDING_TEST)
+    end = raw.index(BINBCAST_THROW_END, start) + len(BINBCAST_THROW_END)
+    assert raw.startswith(BINBCAST_BLOCK_CLOSE, end), "mutant precondition: the recording block ends after its throw"
+    end += len(BINBCAST_BLOCK_CLOSE)
+    rest = raw[:start] + raw[end:]
+    assert rest.count(BINBCAST_WEIGHT_KEY) == 1, "mutant precondition: one weight cache key in %s" % BINBCAST_REL
+    moved = "".join("    " + line if line.strip() else line for line in raw[start:end].splitlines(True))
+    out = dict(texts)
+    out[BINBCAST_REL] = rest.replace(BINBCAST_WEIGHT_KEY, moved + BINBCAST_WEIGHT_KEY)
+    return out
+
+
 def guard_copy_constructor_defaulted(texts: dict) -> dict:
     """The tree with recording_end_guard's deleted copy constructor turned into a defaulted one."""
     pattern = re.compile(r"(recording_end_guard\(const recording_end_guard &\)\s*=\s*)delete;")
@@ -340,6 +369,8 @@ MUTANTS = (
      lambda t: replace_once(t, BINBCAST_REL, '(tensor ? tensor->name : "(null)") +', '"?" +')),
     ("bin-broadcast's recording throw moves back behind the staging allocation", 1, binbcast_throw_moved_back,
      BINBCAST_THROW_LATE),
+    ("bin-broadcast's recording block moves inside the weight branch", 1, binbcast_throw_moved_into_weight_branch,
+     BINBCAST_THROW_LATE),
     ("the recordable-pointer helper throws std::runtime_error again", 2,
      lambda t: replace_once(t, STAGED_REL, "throw %s(" % ERROR_TYPE, "throw std::runtime_error(")),
     ("the unrecordable error derives from the fallback error", 0,
@@ -355,8 +386,8 @@ MUTANTS = (
                             "bool end_guard_open = false;")),
     ("recording_end_guard defaults its copy constructor, so a copy can be made", 5, guard_copy_constructor_defaulted,
      GUARD_COPYABLE),
-    # The reference member deletes the copy assignment whatever its declaration says, so no edit of that line makes the
-    # guard assignable; this row shows only that the check reads the explicit delete.
+    # Dropping or defaulting the declaration leaves the copy assignment deleted, because of the reference member, so
+    # this row shows only that the check reads the explicit delete.
     ("recording_end_guard drops its copy assignment's explicit delete", 5,
      lambda t: replace_once(t, SYCL_REL, "recording_end_guard & operator=(const recording_end_guard &) = delete;", ""),
      GUARD_COPYABLE),

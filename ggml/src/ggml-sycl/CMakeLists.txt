@@ -1054,10 +1054,10 @@ if (BUILD_TESTING)
     # and never block the host. Numbers: test-sycl-dsv4-hc-kernels (host) and test-backend-ops (device).
     # TOP_K_MASK joins them on the same terms, plus: the capability query llama's fused-op resolver asks is
     # supports_op's body with only the placement declines off; while recording, the op reads a graph input through
-    # the pre-stage's device copy (the lookup bin-broadcast shares, graph-input-staged.hpp) and throws before any
-    # submit on a source that is neither staged nor device memory, and the recorder that catches the throw decides
-    # what runs instead (graph-unrecordable-error.hpp); and its kernel has a barrier between the -inf fill and the
-    # kept cells.
+    # the pre-stage's device copy (the lookup bin-broadcast shares, graph-input-staged.hpp), and on a source that is
+    # neither pre-staged nor device memory it throws before it submits its own kernel (resolving the source may
+    # already have staged it), and the recorder that catches the throw decides what runs instead
+    # (graph-unrecordable-error.hpp); and its kernel has a barrier between the -inf fill and the kept cells.
     # --self-test: the allocation and host-wait checks are absence-based and pass on a tree that never had them.
     add_test(NAME sycl-dsv4-ops-source
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-dsv4-ops-source.py

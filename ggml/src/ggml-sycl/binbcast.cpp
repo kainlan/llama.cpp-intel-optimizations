@@ -877,8 +877,9 @@ inline void ggml_sycl_op_bin_bcast(ggml_backend_sycl_context & ctx,
                                       tensor ? tensor->name : "(null)", span_bytes, device,
                                       tensor ? (unsigned) tensor->flags : 0u);
             // Raw host staging needs a blocking copy, which a recording cannot hold. The throw comes ahead of the
-            // weight cache stage and the staging allocation, so a failing recording takes no staging block, and a
-            // failed allocation cannot hand the recording the host pointer.
+            // weight branch, the weight cache stage and the staging allocation, so every source that misses here
+            // reaches it, a failing recording takes no staging block from this lambda (resolving the other source may
+            // already have staged that one), and a failed allocation cannot hand the recording the host pointer.
             throw ggml_sycl_graph_unrecordable_error(std::string(ggml_op_name(dst->op)) + ": source " +
                                                      (tensor ? tensor->name : "(null)") +
                                                      " is host memory with no staged copy, so it is not "
