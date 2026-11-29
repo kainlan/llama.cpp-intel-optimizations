@@ -65,12 +65,13 @@ static inline void * ggml_sycl_graph_input_staged_ptr(ggml_backend_sycl_context 
 // While this thread records: the pre-stage's copy of a graph input (its handle in out_handle, for the caller's
 // terminal owners), else the tensor's own memory when that is device USM. Anything else throws
 // ggml_sycl_graph_unrecordable_error, and the caller resolves every source before it submits anything, so nothing is
-// half-recorded. The recorder then runs the work directly: the whole-graph recorders run the whole graph, and the
-// segment, keyed-slot, block-graphlet and MoE descriptor recorders run their segment. A dense block range recording has
-// no direct path once a range has run, so there the error fails the graph and range graphs stay off for the context.
-// That covers a miss on a host input (a second tensor over a range the pre-stage staged once gets no entry of its own):
-// its host-pinned pointer would have the GPU read host memory, which placement forbids, and a recording would keep
-// reading it after llama re-points the input's data; a pointer outside USM the GPU cannot read at all.
+// half-recorded. The recorder that catches it decides what runs instead (graph-unrecordable-error.hpp lists each
+// recorder): most run the work directly, as the whole graph, the split, one segment or one MoE node, but a dense block
+// range recording has no direct path once a range has run, so there the error fails the graph.
+//
+// That covers a miss on a host input (a second tensor over a range the pre-stage staged once gets no entry of its
+// own): its host-pinned pointer would have the GPU read host memory, which placement forbids, and a recording would
+// keep reading it after llama re-points the input's data; a pointer outside USM the GPU cannot read at all.
 //
 // Outside a recording: the resolved pointer, as every op resolves it.
 static inline void * ggml_sycl_graph_input_recordable_ptr(ggml_backend_sycl_context & ctx,

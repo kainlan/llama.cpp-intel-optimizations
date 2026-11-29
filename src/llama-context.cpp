@@ -804,10 +804,12 @@ static bool llama_context_sycl_plan_has_cpu_work(ggml_backend_dev_t dev) {
 // device. An in-place SYCL op never takes such an input's memory (ggml-alloc keeps
 // a node in the buffer it was assigned). If the CPU still runs an op the SYCL
 // backend does not support, the scheduler makes no copy of its output either. The
-// pre-stage stages that output too, but a SYCL op that reads it while a command
-// graph records finds no copy it may bake (the lookup takes only flagged graph
-// inputs), so the recording fails, and the backend runs that graph directly and
-// records no more graphs for the context.
+// pre-stage stages that output too, but the staged lookup takes only flagged graph
+// inputs, so bin-broadcast or the top-k mask reading it while a command graph
+// records finds no copy it may bake and throws. A whole-graph first recording then
+// runs the graph directly and records no more graphs, a dense block range recording
+// fails the graph, and the MoE segment recorders fall back with graphs left on
+// (graph-unrecordable-error.hpp in the SYCL backend has each recorder's fallback).
 //
 // The answer depends on the placement plan, which the auto-ubatch resyncs
 // re-publish after the constructor enumerates the backends, so sched_reserve()

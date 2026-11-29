@@ -1,9 +1,18 @@
 //
 // The exception an op throws while a command graph records, when a source it reads has no form a recorded kernel may
 // bake: host memory with no staged device copy. The op throws before it submits anything, so nothing of it is in the
-// graph, and the recorder that catches it runs the work directly instead. The whole-graph recorders run the whole
-// graph and turn graphs off for the context; the segment, keyed-slot, block-graphlet and MoE descriptor recorders run
-// their segment.
+// graph. What runs instead is up to the recorder that catches it:
+//   whole graph, first recording: the graph runs directly, and the context records no more graphs;
+//   whole graph, re-recording:    the graph runs directly and the active graph is dropped, so the next call records
+//                                 again through the first-recording arm;
+//   MoE segments:                 each segment runs as soon as it is recorded, so the ones before the failing segment
+//                                 have run; the split then runs again, through block graphlets, or directly with the
+//                                 graph shape whose segments failed remembered for the context;
+//   keyed segment slot:           that segment runs directly;
+//   MoE block graphlets:          the split runs directly, and block graphlets stay off for the context;
+//   MoE descriptor graph:         that MoE node runs directly;
+//   dense block range:            once a range has run there is no direct path, so the error fails the graph, and
+//                                 range graphs stay off for the context.
 //
 // A type of its own, so the whole-graph recorders can catch it without catching std::exception: that would also take
 // ggml_sycl_fallback_error, which must reach graph_compute's handler, and errors that are not about recording at all.

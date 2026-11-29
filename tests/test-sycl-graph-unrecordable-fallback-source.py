@@ -4,9 +4,10 @@
 While a command graph records, an op whose source is host memory with no staged device copy cannot record a kernel
 that reads it: bin-broadcast's raw host staging needs a blocking copy, and ggml_sycl_graph_input_recordable_ptr has no
 staging at all. Both throw. The segment, keyed-slot, block-graphlet and MoE descriptor recorders catch any
-std::exception and run their segment directly, but the two whole-graph recorders (the first recording of a decode
-graph and the legacy re-record) caught only sycl::exception. The throw then reached graph_compute's std::exception
-handler and every decode returned GGML_STATUS_FAILED. Qwen3-14B Q4_0 on the B70 failed this way: a CPU split's
+std::exception and fall back each in its own way, and a dense block range recording lets it fail the graph
+(graph-unrecordable-error.hpp lists each). The two whole-graph recorders (the first recording of a decode graph and
+the legacy re-record) caught only sycl::exception, so the throw reached graph_compute's std::exception handler and
+every decode returned GGML_STATUS_FAILED. Qwen3-14B Q4_0 on the B70 failed this way: a CPU split's
 host output fed a SYCL ADD.
 
 This gate pins the fix, which needs a GPU to run and so is pinned here by its source:
