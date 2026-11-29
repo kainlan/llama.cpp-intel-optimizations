@@ -27220,7 +27220,8 @@ bool shutdown_unified_cache() {
 }
 
 // ============================================================================
-// Phase 3: Unified Allocation API
+// unified_cache: device query, the test-only ensure_cached_alloc seam,
+// host arena and zones, compute arena, scratch pool
 // ============================================================================
 
 // --- unified_cache::available_device() ---
@@ -29177,7 +29178,7 @@ void unified_cache::scratch_pool_epoch_boundary() {
 }
 
 // ============================================================================
-// Phase 3: Free-Standing Wrappers
+// Free-Standing Wrappers
 // ============================================================================
 
 bool unified_cache_fill_with_host_copy(int           device_id,

@@ -353,7 +353,6 @@ The `unified_cache` class (unified-cache.hpp/cpp, ~1400 lines header, ~9100 line
 **Allocation APIs** (multiple layers):
 - `ensure_cached()` / `ensure_cached_layout()`: Weight-specific, includes DMA fill
 - `allocate_slot()` / `register_ready()` / `lookup()`: Decomposed cache operations
-- `allocate()` / `deallocate()`: Unified allocation with host fallback (Phase 3)
 - `unified_cache_allocate()` / `unified_cache_deallocate()`: Simplified global API
 - `unified_alloc()` / `unified_free()`: Low-level alloc with intent/constraints
 - `arena_alloc()` / `get_scratch()`: Pre-reserved pool sub-allocators
@@ -362,8 +361,12 @@ The `unified_cache` class (unified-cache.hpp/cpp, ~1400 lines header, ~9100 line
 
 The `ggml_sycl_pool_leg` in ggml-sycl.cpp is a best-fit buffer pool (similar to CUDA's `ggml_cuda_pool_leg`). It caches up to 1024 freed buffers and reuses them by best-fit matching. When no cached buffer fits, it calls into the unified cache allocation path:
 
-1. First tries `unified_cache_arena_alloc()` (bump from pre-reserved arena)
-2. Falls back to `unified_cache_allocate()` (budget-tracked device/host allocation)
+1. With the VRAM arena on (`vram_arena_enabled()` when the pool is built), it caches nothing: each request takes a
+   SCRATCH-zone block through `unified_allocate_owner()` (`must_device`), and when the zone has no room, a host-pinned
+   pool block (`must_host_pinned`, `use_pinned_pool`). If both fail it returns null.
+2. With the arena off, a miss in its free list takes a SCRATCH-zone block through `unified_cache_zone_allocate_owner()`
+   when the device cache's arena is active, and otherwise a COMPUTE request through `unified_allocate_owner()`. If
+   that fails it returns null.
 
 This is already partially integrated but not fully. The pool_leg still holds device pointers that the cache does not know about (between alloc and free from pool_leg's perspective).
 
@@ -673,7 +676,7 @@ struct vram_arena {
 
 **Risks**:
 - Arena may be too small for peak scratch usage. Mitigation: size arena based on worst-case scan during first graph_compute, then re-reserve with margin.
-- Lifetime mismatch if any pool_leg allocation outlives graph_compute. Mitigation: audit all alloc/free pairs; any persistent ones go through `allocate()` not pool.
+- Lifetime mismatch if any pool_leg allocation outlives graph_compute. Mitigation: audit all alloc/free pairs; any persistent ones go through `unified_allocate()`, not the pool.
 
 ### Phase 4: Priority-Based Eviction (3-4 days)
 
@@ -688,7 +691,6 @@ struct vram_arena {
 | `unified-cache.cpp` | `evict_one()` | Change victim selection: scan for lowest priority entry first, then LRU within that priority |
 | `unified-cache.cpp` | `evict_below_priority()` | NEW: Evict only entries with priority > threshold. Used when specific priority class needs space |
 | `unified-cache.cpp` | `ensure_cached_layout()` | Set priority based on entry type and layer position |
-| `unified-cache.cpp` | `allocate()` | Accept priority parameter. If VRAM full, evict entries with lower priority |
 
 **Current state**: `eviction_tier()` already assigns tiers (0=cold MoE, 1=hot MoE, 2=dense weight, 3=hot dense). `alloc_category_priority()` returns 0-4 for different allocation categories. The gap is that eviction does not consider what is requesting the space -- it just evicts the globally coldest entry.
 

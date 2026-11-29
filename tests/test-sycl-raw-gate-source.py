@@ -382,23 +382,6 @@ def claim_cache_has_no_tag_allocator(uc: str, uh: str, doc: str) -> bool:
     )
 
 
-def test_cache_has_no_tag_allocator():
-    assert claim_cache_has_no_tag_allocator(UC, UH, DOC), (
-        "unified-cache still carries the tag allocator (allocate/deallocate/allocate_expert, managed_allocs_), or the "
-        "live alloc_category overload of unified_cache_allocate is gone"
-    )
-
-
-def test_witness_tag_allocator_returns():
-    stub = "\nunified_cache::vram_alloc_result unified_cache::allocate_expert(size_t size) { return {}; }\n"
-    assert not claim_cache_has_no_tag_allocator(UC + stub, UH, DOC)
-
-
-def test_witness_live_overload_deleted():
-    gone = UC.replace(LIVE_CATEGORY_ALLOCATE, "void unified_cache_gone()")
-    assert not claim_cache_has_no_tag_allocator(gone, UH, DOC)
-
-
 def test_gate_sits_at_the_raw_exit():
     assert claim_gate_sits_at_the_raw_exit(UC), (
         "unified_alloc() does not gate its one raw device exit before the tracked malloc, or something before a zone "
@@ -467,6 +450,14 @@ def test_docs_describe_the_raw_gate():
     assert claim_docs_describe_the_raw_gate(DOC, UC, BACKEND, E2E), (
         "docs/backend/sycl-memory-design.md does not describe the raw-allocation gate (its two sites, its figure and "
         "its term), or it or a source still names the overcommit guard the gate replaced"
+    )
+
+
+def test_cache_has_no_tag_allocator():
+    assert claim_cache_has_no_tag_allocator(UC, UH, DOC), (
+        "unified-cache still carries the tag allocator (allocate/deallocate/allocate_expert, managed_allocs_), the "
+        "live alloc_category overload of unified_cache_allocate is gone, or docs/backend/sycl-memory-design.md still "
+        "names allocate(tag) or the raw host fallback item"
     )
 
 
@@ -656,6 +647,16 @@ def test_witness_docs_drop_the_gate():
 
 def test_witness_source_names_the_old_guard():
     assert not claim_docs_describe_the_raw_gate(DOC, UC + "\n// the overcommit guard refuses it\n", BACKEND, E2E)
+
+
+def test_witness_tag_allocator_returns():
+    stub = "\nunified_cache::vram_alloc_result unified_cache::allocate_expert(size_t size) { return {}; }\n"
+    assert not claim_cache_has_no_tag_allocator(UC + stub, UH, DOC)
+
+
+def test_witness_live_overload_deleted():
+    gone = UC.replace(LIVE_CATEGORY_ALLOCATE, "void unified_cache_gone()")
+    assert not claim_cache_has_no_tag_allocator(gone, UH, DOC)
 
 
 if __name__ == "__main__":
