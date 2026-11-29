@@ -53,6 +53,7 @@
 #include <utility>
 #if !defined(_WIN32)
 #    include <dlfcn.h>
+#    include <fcntl.h>
 #    include <sys/mman.h>
 #    include <sys/resource.h>
 #    include <sys/stat.h>
@@ -112,6 +113,7 @@
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/exit-settle.hpp"
 #include "ggml-sycl/expert-slot.hpp"
+#include "ggml-sycl/f32-small-gemv.hpp"
 #include "ggml-sycl/fattn.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/fusion-alias.hpp"
@@ -11438,6 +11440,16 @@ void ggml_backend_sycl_model_unloaded(uint32_t slot) {
     GGML_LOG_WARN("[SYCL] rejected generation-less model teardown for slot %u\n", slot);
 }
 
+void ggml_backend_sycl_model_teardown_begin(ggml_sycl_model_token token) {
+    // A read-only diagnostic, so it takes no lifecycle token or module guard: the gate is asked first, and with it off
+    // (anything but 1 or flip) nothing else runs. Here, before the owner frees a weight buffer, the model's device
+    // experts are still in the cache and the SYCL_Mapped reservations they were staged from are still held by their
+    // buffers.
+    if (ggml_sycl::unified_cache_expert_mapped_parity_mode() != nullptr) {
+        ggml_sycl::unified_cache_report_expert_mapped_parity(token.slot);
+    }
+}
+
 ggml_sycl_lifecycle_result ggml_backend_sycl_model_unloaded_token(ggml_sycl_model_token token) {
     ggml_sycl_replan_token     l0(GGML_SYCL_REPLAN_KIND_LIFECYCLE);
     sycl_module_mutation_guard module_guard;
@@ -16287,12 +16299,15 @@ static ggml_sycl_dense_scratch_planned ggml_sycl_plan_load_dense_scratch(int    
     const bool                      f16_drawable = ggml_sycl_dequant_f16_scratch_drawable();
     planned.mmq_src1 =
         ggml_sycl::unified_cache_set_planned_mmq_src1_scratch(device, owner, maxima.mmq_src1_bytes_per_token, n_ubatch);
-    planned.dequant_f16 = ggml_sycl::unified_cache_set_planned_dequant_f16_scratch(
-        device, owner, f16_drawable ? maxima.dequant_f16_weight_bytes : 0,
-        ggml_sycl::zone_dense_src1_planned_bytes_per_token(f16_drawable, maxima.dequant_f16_src1_bytes_per_token,
-                                                           ggml_sycl_bf16_onednn_scratch_drawable(),
-                                                           maxima.bf16_onednn_src1_bytes_per_token),
-        n_ubatch);
+    ggml_sycl::zone_dequant_f16_inputs f16;
+    if (f16_drawable) {
+        f16.weight_bytes = maxima.dequant_f16_weight_bytes;
+        f16.pairs        = maxima.dequant_f16_pairs;
+    }
+    f16.src1_bytes_per_token = ggml_sycl::zone_dense_src1_planned_bytes_per_token(
+        f16_drawable, maxima.dequant_f16_src1_bytes_per_token, ggml_sycl_bf16_onednn_scratch_drawable(),
+        maxima.bf16_onednn_src1_bytes_per_token);
+    planned.dequant_f16 = ggml_sycl::unified_cache_set_planned_dequant_f16_scratch(device, owner, f16, n_ubatch);
     return planned;
 }
 
@@ -16770,7 +16785,8 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
         owned ? " -- sizing overflowed, nothing planned" : " -- no staged load owns it, nothing planned";
     // The dense f16 dequant buffers (src0 and src1 copies) are planned the same way, from the inventory maxima the
     // adapter marked (dense Q8_0 weights, and Q4_0 / MXFP4 weights the oneDNN PP scratch will not supply), in the same
-    // RUNTIME zone (ggml_sycl_plan_load_dense_scratch).
+    // RUNTIME zone (ggml_sycl_plan_load_dense_scratch). The weights the scratch is planned to supply are kept as pair
+    // figures: the runtime-context transaction counts them at a context's n_ubatch where the zone refuses their pair.
     {
         const uint32_t                        dense_n_ubatch = ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch);
         const ggml_sycl_dense_scratch_planned dense_planned =
@@ -23139,8 +23155,16 @@ static void ggml_sycl_drop_lent_expert_views(ggml_tensor_extra_gpu *            
         stored = true;
     }
 
-    table_dropped =
-        w.moe_expert_ptrs_leases[device].take_key(ggml_sycl::moe_lease_key{ device, withdrawn }, retained) != 0;
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped_bundle;
+    {
+        std::lock_guard<std::mutex> lock(w.moe_ptr_table_bundle_mutex[device]);
+        table_dropped =
+            w.moe_expert_ptrs_leases[device].take_key(ggml_sycl::moe_lease_key{ device, withdrawn }, retained) != 0;
+        if (table_dropped) {
+            dropped_bundle = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
+        }
+    }
+    dropped_bundle.reset();
 
     ggml_sycl::moe_route_table & routes      = w.moe_route_tables[device];
     bool                         route_holds = slot < routes.experts.size() && on_entry(routes.experts[slot].lease);
@@ -25014,6 +25038,7 @@ struct test_loan_fixture {
                 w.moe_route_tables[device].invalidate();
                 w.moe_hybrid_decode[device].reset();
                 w.moe_device_table_valid[device] = false;
+                w.invalidate_moe_ptr_table_cached_bundle(device);
             }
         }
     }
@@ -25341,6 +25366,7 @@ struct test_loan_fixture {
             if (e < w.moe_expert_ptr_payload[device].size()) {
                 w.moe_expert_ptr_payload[device][e] = nullptr;
             }
+            w.invalidate_moe_ptr_table_cached_bundle(device);
         }
     }
 
@@ -30696,6 +30722,190 @@ std::string test_expert_refill_belongs_to_the_lending_model() {
     return {};
 }
 
+std::string test_expert_mapping_bounce_probe() {
+    // What it costs to bring an expert from the model file's mapping back to the device through pinned staging: the
+    // submitting thread copies each expert-sized chunk from the mapping into an EXPERT_STAGING stage and submits one
+    // H2D from it on the BCS queue, with no host wait between the two. It measures and asserts no speed. It prints
+    // [BOUNCE-PROBE] at WARN:
+    //   bytes            one chunk, about one GPT-OSS 20B MXFP4 expert member (2880 x 2880 at 4.25 bits);
+    //   submit_us        the mean memcpy plus H2D submit per chunk, pages warm;
+    //   gbps             the warm bounce's rate, from the first memcpy to the last H2D's completion;
+    //   direct_gbps      the same H2Ds from the filled stages alone, the pinned rate the bounce is held against;
+    //   staged_h2d_delta the stage-to-device copies that took the copy path's staged branch, which must be none;
+    //   cold_us          the mean memcpy plus submit per chunk on the first pass, with no page of the file cached,
+    //                    and cold_gbps that pass's rate; resident_before says how many were;
+    //   direct_submit_us the mean H2D submit per chunk with no memcpy, for the share of submit_us the copy is;
+    //   alloc_us         the mean time to allocate one stage, outside submit_us;
+    //   probed_gbps      the device's load-time pinned H2D probe, 0 when no load probed it.
+    // The waits on the H2D events are the probe's, to time completion and to compare bytes. Its one assertion: the
+    // device copies of the last chunks equal the file's bytes.
+#    if defined(_WIN32)
+    // No file-mapping tier on this platform.
+    return {};
+#    else
+    constexpr size_t chunk_bytes = 4u << 20;
+    constexpr size_t n_chunks    = 16;
+    constexpr size_t file_bytes  = chunk_bytes * n_chunks;
+    constexpr size_t n_dst       = 4;  // a device ring: the in-order BCS queue orders the reuse of each slot
+
+    test_loan_fixture fx(/*layers=*/1, /*experts=*/1, /*model_id=*/0x626f756e63ull);
+    if (!fx.cache) {
+        return "no unified cache for device 0";
+    }
+    if (!test_ensure_weight_zone(fx.cache, *fx.queue, n_dst * chunk_bytes)) {
+        return "no WEIGHT zone could be reserved";
+    }
+    sycl::queue & bcs = fx.cache->get_bcs_queue();
+
+    // The file's bytes, page aligned so an O_DIRECT write takes them.
+    const size_t         page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    std::vector<uint8_t> image_storage(file_bytes + page);
+    uint8_t * const      image =
+        image_storage.data() + (page - reinterpret_cast<uintptr_t>(image_storage.data()) % page) % page;
+    for (size_t b = 0; b < file_bytes; ++b) {
+        image[b] = static_cast<uint8_t>((b * 131 + (b >> 12) * 7 + 0x5b) & 0xff);
+    }
+    // In the working directory, not /tmp (a tmpfs, whose pages are always resident), and written with O_DIRECT, so no
+    // page of the file is cached when it is mapped and the first pass reads it cold. A file system that refuses
+    // O_DIRECT takes a cached write instead, and resident_before then shows the first pass warm. So does one that opens
+    // the file but refuses or shortens a direct write: O_DIRECT is cleared and the whole file is written again from
+    // offset 0.
+    char path[]       = "./test-bounce-probe-XXXXXX";
+    int  fd           = ::mkostemp(path, O_DIRECT);
+    bool direct_write = fd >= 0;
+    if (fd < 0) {
+        std::strcpy(path, "./test-bounce-probe-XXXXXX");
+        fd = ::mkstemp(path);
+    }
+    if (fd < 0) {
+        return "no file for the bounce probe in the working directory";
+    }
+    // Unlinked at once, so a killed run leaves no 64 MiB file behind: the mapping takes the fd (and dups it), not path.
+    ::unlink(path);
+    size_t written = 0;
+    for (int write_round = 0; write_round < 2 && written < file_bytes; ++write_round) {
+        if (write_round == 1) {
+            const int flags = ::fcntl(fd, F_GETFL);
+            if (!direct_write || flags < 0 || ::fcntl(fd, F_SETFL, flags & ~O_DIRECT) != 0) {
+                break;
+            }
+            direct_write = false;
+            written      = 0;
+        }
+        while (written < file_bytes) {
+            const ssize_t n = ::pwrite(fd, image + written, file_bytes - written, static_cast<off_t>(written));
+            if (n <= 0) {
+                break;
+            }
+            written += static_cast<size_t>(n);
+        }
+    }
+    file_mapping_request req{};
+    req.device      = fx.device;
+    req.fd          = fd;
+    req.file_size   = file_bytes;
+    req.reservation = { 0, file_bytes };
+    req.role        = alloc_role::WEIGHT;
+    req.segments.push_back({ 0, file_bytes });
+    allocation_result mapped = written == file_bytes ? unified_allocate_file_mapping(req) : allocation_result{};
+    ::close(fd);
+    if (written != file_bytes) {
+        return test_loan_fail("the bounce probe's file was written %zu of %zu bytes", written, file_bytes);
+    }
+    if (!mapped) {
+        return test_loan_fail("the file-mapping tier refused the bounce probe's %zu bytes", file_bytes);
+    }
+    const uint8_t * const map     = static_cast<const uint8_t *>(mapped.owner.metadata().ptr);
+    const mem_handle      mapping = mem_handle::from_owned_alloc(std::move(mapped.owner));
+
+    std::vector<unsigned char> residency((file_bytes + page - 1) / page);
+    size_t                     resident_before = 0;
+    if (::mincore(const_cast<uint8_t *>(map), file_bytes, residency.data()) == 0) {
+        for (unsigned char r : residency) {
+            resident_before += r & 1;
+        }
+    } else {
+        resident_before = residency.size();  // unknown: read as warm, never as cold
+    }
+
+    std::vector<mem_handle> dst;
+    for (size_t k = 0; k < n_dst; ++k) {
+        dst.push_back(::ggml_sycl_device_expert_alloc(fx.device, chunk_bytes));
+        if (!dst.back().valid()) {
+            return test_loan_fail("no WEIGHT zone room for device slot %zu of the bounce probe", k);
+        }
+    }
+    auto us_since = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    };
+    std::vector<mem_handle> stages(n_chunks);
+    const auto              alloc_t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < n_chunks; ++i) {
+        if (!alloc_pinned_stage_handle_terminal(chunk_bytes, bcs, fx.device, "bounce-probe", false, &stages[i])) {
+            return test_loan_fail("no pinned EXPERT_STAGING stage of %zu bytes for chunk %zu", chunk_bytes, i);
+        }
+    }
+    const double alloc_us = us_since(alloc_t0) / n_chunks;
+
+    // One pass: per chunk, the memcpy from the mapping into its stage and the H2D submit, timed together; with
+    // `from_mapping` false the stages already hold the chunks and only the H2Ds run. Returns the summed submit time
+    // and the wall time to the last completion, and adds the staged copies to `staged`.
+    uint64_t staged = 0;
+    auto     pass   = [&](bool from_mapping, double & submit_us, double & wall_us) {
+        std::vector<sycl::event> events;
+        events.reserve(n_chunks);
+        const uint64_t staged_before = mem_copy_staged_wait_census_this_thread().staged_h2d;
+        const auto     t0            = std::chrono::steady_clock::now();
+        submit_us                    = 0.0;
+        for (size_t i = 0; i < n_chunks; ++i) {
+            const auto s0 = std::chrono::steady_clock::now();
+            if (from_mapping) {
+                std::memcpy(stages[i].resolve().ptr, map + i * chunk_bytes, chunk_bytes);
+            }
+            events.push_back(mem_copy_async(dst[i % n_dst], stages[i], chunk_bytes, bcs));
+            submit_us += us_since(s0);
+        }
+        staged += mem_copy_staged_wait_census_this_thread().staged_h2d - staged_before;
+        for (sycl::event & e : events) {
+            e.wait_and_throw();
+        }
+        wall_us = us_since(t0);
+    };
+    auto gbps = [](double us) {
+        return us > 0.0 ? static_cast<double>(file_bytes) / (us * 1e3) : 0.0;
+    };
+
+    double cold_submit_us = 0.0, cold_wall_us = 0.0;
+    double warm_submit_us = 0.0, warm_wall_us = 0.0;
+    double direct_submit_us = 0.0, direct_wall_us = 0.0;
+    pass(/*from_mapping=*/true, cold_submit_us, cold_wall_us);
+    pass(/*from_mapping=*/true, warm_submit_us, warm_wall_us);
+
+    // The bounce's bytes: each ring slot holds the last chunk the warm pass sent it.
+    mem_handle readback = ::ggml_sycl_host_expert_alloc(fx.device, chunk_bytes);
+    if (!readback.valid()) {
+        return "no pinned host storage for the bounce probe's readback";
+    }
+    for (size_t k = 0; k < n_dst; ++k) {
+        const size_t chunk = n_chunks - n_dst + k;
+        mem_copy_async(readback, dst[chunk % n_dst], chunk_bytes, *fx.queue).wait_and_throw();
+        if (std::memcmp(readback.resolve().ptr, image + chunk * chunk_bytes, chunk_bytes) != 0) {
+            return test_loan_fail("chunk %zu reached the device unequal to the file's bytes", chunk);
+        }
+    }
+    pass(/*from_mapping=*/false, direct_submit_us, direct_wall_us);
+
+    GGML_LOG_WARN(
+        "[BOUNCE-PROBE] bytes=%zu submit_us=%.1f gbps=%.2f direct_gbps=%.2f staged_h2d_delta=%llu cold_us=%.1f "
+        "cold_gbps=%.2f direct_submit_us=%.1f alloc_us=%.1f probed_gbps=%.2f resident_before=%zu/%zu direct_write=%d "
+        "chunks=%zu\n",
+        chunk_bytes, warm_submit_us / n_chunks, gbps(warm_wall_us), gbps(direct_wall_us), (unsigned long long) staged,
+        cold_submit_us / n_chunks, gbps(cold_wall_us), direct_submit_us / n_chunks, alloc_us,
+        ::ggml_sycl_h2d_probed_gbps(fx.device), resident_before, residency.size(), direct_write ? 1 : 0, n_chunks);
+    return {};
+#    endif
+}
+
 }  // namespace ggml_sycl
 #endif  // GGML_SYCL_PRIVATE_TESTING
 
@@ -32572,6 +32782,7 @@ bool test_moe_ptr_table_dispatch_bundle_retains_table_compact_missing() {
     extra.weight().moe_expert_ptrs_compact_handle[0] = {};
     extra.weight().moe_expert_ptrs_missing_handle[0] = {};
     extra.weight().moe_expert_ptrs_leases[0].clear();
+    extra.weight().invalidate_moe_ptr_table_cached_bundle(0);
 
     const bool retained_after_clear = bundle_covers(table_ptr) && bundle_covers(compact_ptr) && bundle_covers(missing_ptr);
     const bool drain_blocked        = !ggml_sycl::drain_retained_handles(true, 20);
@@ -41168,6 +41379,7 @@ static void ggml_sycl_invalidate_backend_weight_mutation(ggml_backend_sycl_buffe
     extra->weight().note_moe_storage_change(ggml_sycl::moe_storage_change_log::ALL);
     extra->weight().moe_device_table_valid[ctx->device]          = false;
     extra->weight().moe_full_local_probe_generation[ctx->device] = 0;
+    extra->weight().invalidate_moe_ptr_table_cached_bundle(ctx->device);
     extra->layout_dirty                                          = true;
 
     const ggml_sycl_cache_id cache_key = ggml_backend_sycl_get_weight_cache_key(tensor, ctx->device);
@@ -48075,10 +48287,21 @@ static void ggml_sycl_release_stale_materialization_handles(const std::vector<gg
         extra->resolved_ptr[device]     = nullptr;
         extra->resolved_gen[device]     = 0;
 
-        extra->weight().moe_expert_ptrs_leases[device].clear();
+        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped_bundle;
+        std::vector<ggml_sycl::mem_handle>                        old_leases;
+        std::vector<ggml_sycl::mem_handle>                        old_expert_handles;
+        {
+            auto & w = extra->weight();
+            std::lock_guard<std::mutex> lock(w.moe_ptr_table_bundle_mutex[device]);
+            old_leases = w.moe_expert_ptrs_leases[device].take_all();
+            old_expert_handles.swap(w.moe_expert_handles[device]);
+            w.moe_device_table_valid[device] = false;
+            dropped_bundle                   = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
+        }
+        dropped_bundle.reset();
+        old_leases.clear();
+        old_expert_handles.clear();
         extra->clear_moe_storage_handles_for_owner(device);
-        extra->weight().moe_expert_handles[device].clear();
-        extra->weight().moe_device_table_valid[device] = false;
         extra->weight().moe_hybrid_decode[device].reset();
         extra->weight().moe_hybrid_decode_stamp[device] = {};
     }
@@ -61056,6 +61279,10 @@ ggml_backend_sycl_context::~ggml_backend_sycl_context() {
     dequant_f16_src0_scratch.release();
     dequant_f16_src1_scratch.release();
     moe_host_scatter_scratch.release();
+    resident_decode_q8_scratch        = {};
+    resident_decode_q8_scratch_bytes  = 0;
+    resident_decode_q8_scratch_device = -1;
+    resident_decode_q8_scratch_queue  = nullptr;
     // The buffers this context was owed are gone with it; nothing is left to hold the zone for. Only a hold this
     // context published: another live context's hold is not ours to clear.
     (void) ggml_sycl::unified_cache_release_planned_scratch_hold(device, planned_scratch_owner);
@@ -68638,6 +68865,236 @@ static bool ggml_sycl_mul_mat_src1_has_reader(const ggml_tensor * src0,
     throw;
 }
 
+static ggml_sycl_mul_mat_f32_small_gemv_env ggml_sycl_mul_mat_f32_small_gemv_env_of(
+    ggml_backend_sycl_context &         ctx,
+    const ggml_tensor *                 src0,
+    const ggml_tensor *                 src1,
+    const ggml_sycl_mul_mat_route_env & route_env,
+    bool                                on_device,
+    bool                                src0_aos,
+    bool                                src1_aos) {
+    ggml_sycl_mul_mat_f32_small_gemv_env env;
+    env.split           = route_env.split;
+    env.has_weight      = route_env.has_weight;
+    env.tensor_parallel = g_sycl_tp_config.enabled || is_tp_sharded_tensor(src0) || is_tp_sharded_tensor(src1);
+    env.recording       = ggml_sycl_graph_recording_active() ||
+                    ctx.stream()->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
+    env.on_device   = on_device;
+    env.src0_aos    = src0_aos;
+    env.src1_aos    = src1_aos;
+    env.multi_plane = src1 != nullptr && (src1->ne[2] > 1 || src1->ne[3] > 1);
+    return env;
+}
+
+struct f32_small_gemv_kernel;
+
+// Native SYCL sub-group dot/GEMV fast path for small-m (1 <= ne01 <= 16, ne11 == 1) F32 MUL_MAT.
+// Launches one 32-lane sub-group per output (m, i2, i3) directly on ctx.stream() using vectorized
+// sycl::float4 loads when ne00 % 4 == 0 and both rows are 16-byte aligned, bypassing oneDNN.
+[[nodiscard]] static bool ggml_sycl_mul_mat_f32_small_gemv(ggml_backend_sycl_context &           ctx,
+                                                           const ggml_tensor *                   src0,
+                                                           const ggml_tensor *                   src1,
+                                                           const ggml_sycl::resolved_ptr &       src0_r,
+                                                           const ggml_sycl::resolved_ptr &       src1_r,
+                                                           const ggml_sycl::resolved_ptr &       dst_r,
+                                                           const ggml_sycl_f32_small_gemv_geom & geom) {
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const queue_ptr stream = ctx.stream();
+
+    const float * a = static_cast<const float *>(src0_r.ptr);
+    const float * b = static_cast<const float *>(src1_r.ptr);
+    float *       c = static_cast<float *>(dst_r.ptr);
+    if (!stream || !a || !b || !c || geom.total_outputs <= 0) {
+        return false;
+    }
+
+    size_t stream_identity = 0;
+    ggml_sycl_chain_ready_event_if_needed(*stream, src0_r,
+                                          ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                                          GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV);
+    ggml_sycl_chain_ready_event_if_needed(*stream, src1_r,
+                                          ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                                          GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV);
+    ggml_sycl_chain_ready_event_if_needed(*stream, dst_r,
+                                          ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                                          GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV);
+
+    struct small_gemv_pin {
+        ggml_sycl_cache_id key;
+        ggml_layout_mode   layout;
+    };
+    struct small_gemv_pin_guard {
+        small_gemv_pin             pins[2]       = {};
+        int                        pin_count     = 0;
+        int                        unpinned_from = 0;
+        ggml_sycl::unified_cache * cache         = nullptr;
+        sycl::queue *              stream        = nullptr;
+        bool                       submitted     = false;
+
+        // Releases the pins the kernel's event did not take over. A destructor cannot rethrow. A drain that threw has
+        // not shown the submitted kernel done, so the pins stay set: a weight left pinned only stays in VRAM, while one
+        // unpinned under a kernel that may still read it could be evicted beneath it.
+        ~small_gemv_pin_guard() noexcept {
+            if (!cache || unpinned_from >= pin_count) {
+                return;
+            }
+            if (submitted && stream) {
+                try {
+                    stream->wait();
+                } catch (...) {
+                    GGML_LOG_ERROR("[MUL_MAT] f32 small GEMV: the stream drain failed, %d weight pin(s) stay set\n",
+                                   pin_count - unpinned_from);
+                    return;
+                }
+            }
+            for (int i = unpinned_from; i < pin_count; ++i) {
+                try {
+                    cache->unpin(pins[i].key, pins[i].layout);
+                } catch (...) {
+                    GGML_LOG_ERROR("[MUL_MAT] f32 small GEMV: an unpin failed, the weight's pin stays set\n");
+                }
+            }
+        }
+    } pin_guard;
+    pin_guard.stream = stream;
+
+    // Collect any weight lease handles (resolved.retention and/or weight root data_handle) so
+    // device-resident AOS F32 weights remain pinned until kernel completion or for graph replays.
+    std::vector<ggml_sycl::mem_handle> extra_owners;
+    auto                               collect_weight_handle = [&](const ggml_tensor * t) {
+        if (!t || !ggml_sycl_tensor_is_weight(t) || !ggml_sycl_valid_device_index(ctx.device)) {
+            return;
+        }
+        size_t              view_off = 0;
+        const ggml_tensor * root     = ggml_sycl_view_root_and_offset(t, view_off);
+        if (root && root->extra) {
+            const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(root->extra);
+            if (extra->data_handle[ctx.device].valid()) {
+                extra_owners.push_back(extra->data_handle[ctx.device]);
+            }
+        }
+    };
+    collect_weight_handle(src0);
+    collect_weight_handle(src1);
+
+    std::optional<ggml_sycl::terminal_retention_ticket> retention_ticket;
+    if (src0_r.retention || src1_r.retention || dst_r.retention || !extra_owners.empty()) {
+        retention_ticket.emplace(
+            ggml_sycl::terminal_retention_ticket::prepare({ src0_r, src1_r, dst_r }, std::move(extra_owners)));
+    }
+
+    if (!ggml_sycl_should_skip_pin_unpin(ctx.device) &&
+        stream->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording &&
+        ggml_backend_sycl_weights_evictable() &&
+        (ggml_sycl_tensor_is_weight(src0) || ggml_sycl_tensor_is_weight(src1))) {
+        auto try_pin_weight = [&](const ggml_tensor * t) {
+            if (!t || !ggml_sycl_tensor_is_weight(t) || pin_guard.pin_count >= 2) {
+                return;
+            }
+            size_t              view_off = 0;
+            const ggml_tensor * root     = ggml_sycl_view_root_and_offset(t, view_off);
+            if (!root) {
+                return;
+            }
+            if (!pin_guard.cache) {
+                pin_guard.cache = ggml_sycl::get_unified_cache(*stream);
+                if (!pin_guard.cache) {
+                    return;
+                }
+            }
+            const ggml_sycl_cache_id key = ggml_backend_sycl_get_weight_cache_key(root, ctx.device);
+            if (key.valid && pin_guard.cache->is_cached(key, GGML_LAYOUT_AOS) &&
+                pin_guard.cache->pin(key, GGML_LAYOUT_AOS)) {
+                pin_guard.pins[pin_guard.pin_count++] = { key, GGML_LAYOUT_AOS };
+            }
+        };
+        try_pin_weight(src0);
+        try_pin_weight(src1);
+    }
+
+    constexpr int        wg_size = 32;
+    const sycl::range<1> local(wg_size);
+    const sycl::range<1> global(static_cast<size_t>(geom.total_outputs) * wg_size);
+
+    ggml_sycl_profile_label label{};
+    label.name       = "mulmat.f32_small_gemv";
+    label.category   = "mulmat";
+    label.queue_kind = "compute";
+    label.device     = ctx.device;
+    label.bytes      = static_cast<size_t>(geom.total_outputs) * static_cast<size_t>(geom.ne00) * 2 * sizeof(float) +
+                  static_cast<size_t>(geom.total_outputs) * sizeof(float);
+
+    const sycl::event kernel_event = ggml_sycl_profile_submit(*stream, label, [&](sycl::queue & profiled_queue) {
+        sycl::event ev = profiled_queue.submit([&](sycl::handler & h) {
+            h.parallel_for<f32_small_gemv_kernel>(
+                sycl::nd_range<1>(global, local), [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                    const int64_t out_idx = static_cast<int64_t>(item.get_group(0));
+                    if (out_idx >= geom.total_outputs) {
+                        return;
+                    }
+                    const auto sg   = item.get_sub_group();
+                    const int  lane = static_cast<int>(item.get_local_id(0));
+
+                    const int64_t m   = out_idx % geom.ne01;
+                    const int64_t rem = out_idx / geom.ne01;
+                    const int64_t i2  = rem % geom.ne12;
+                    const int64_t i3  = rem / geom.ne12;
+
+                    const float * row_a = a + i3 * geom.sa3 + i2 * geom.sa2 + m * geom.sa1;
+                    const float * row_b = b + i3 * geom.sb3 + i2 * geom.sb2;
+
+                    float      sum     = 0.0f;
+                    const bool vec4_ok = (geom.ne00 % 4 == 0) &&
+                                         (((reinterpret_cast<uintptr_t>(row_a) |
+                                            reinterpret_cast<uintptr_t>(row_b)) &
+                                           15u) == 0);
+                    if (vec4_ok) {
+                        const int64_t        n4 = geom.ne00 / 4;
+                        const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(row_a);
+                        const sycl::float4 * b4 = reinterpret_cast<const sycl::float4 *>(row_b);
+                        for (int64_t k4 = lane; k4 < n4; k4 += wg_size) {
+                            const sycl::float4 va = a4[k4];
+                            const sycl::float4 vb = b4[k4];
+                            sum += va.x() * vb.x() + va.y() * vb.y() + va.z() * vb.z() + va.w() * vb.w();
+                        }
+                    } else {
+                        for (int64_t k = lane; k < geom.ne00; k += wg_size) {
+                            sum += row_a[k] * row_b[k];
+                        }
+                    }
+
+                    const float total = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                    if (lane == 0) {
+                        c[i3 * geom.sd3 + i2 * geom.sd2 + m] = total;
+                    }
+                });
+        });
+        pin_guard.submitted = true;
+        if (retention_ticket.has_value()) {
+            retention_ticket->mark_submitted(*stream);
+        }
+        return ev;
+    });
+
+    if (retention_ticket.has_value()) {
+        retention_ticket->commit(kernel_event);
+    }
+    if (pin_guard.pin_count > 0 && pin_guard.cache) {
+        try {
+            for (; pin_guard.unpinned_from < pin_guard.pin_count; ++pin_guard.unpinned_from) {
+                const auto & p = pin_guard.pins[pin_guard.unpinned_from];
+                pin_guard.cache->unpin_on_event(p.key, p.layout, kernel_event);
+            }
+        } catch (const ggml_sycl_fallback_error &) {
+            // A planned refusal is never swallowed; ~small_gemv_pin_guard() drains the stream and unpins on the way.
+            throw;
+        } catch (...) {
+            // Fall through to ~small_gemv_pin_guard(), which drains stream and unpins remaining pins.
+        }
+    }
+    return true;
+}
+
 // The facts the batched F32 route reads that are not a function of the tensors (nonfa-stage.hpp), built only for a node
 // the tensors admit. `on_device` is the dispatch's own resolution of src0, src1 and dst. A command graph records when
 // the backend says so or the queue is in its recording state: a primitive the cache has not seen would be created
@@ -73704,14 +74161,55 @@ std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bun
     return bundle;
 }
 
+std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(const ggml_tensor_extra_gpu * extra,
+                                                                                                                  int device) {
+    if (!extra || device < 0 || device >= GGML_SYCL_MAX_DEVICES || !extra->weight_ext) {
+        return nullptr;
+    }
+    const auto & w = *extra->weight_ext;
+    std::lock_guard<std::mutex> lock(w.moe_ptr_table_bundle_mutex[device]);
+    if (w.moe_ptr_table_cached_bundle[device]) {
+        return w.moe_ptr_table_cached_bundle[device];
+    }
+
+    // The bag holds only the latest upload's slots, while the table can name an expert an earlier upload put there:
+    // moe_fusion_full_local_ptr_table validates the slots, not the bag. So the bundle also takes every slot handle
+    // that has identity, and a kernel that retains it holds every expert its table names, whatever a layout release
+    // then clears in place. A slot the latest upload wrote is held twice, one extra reference to what the bag keeps
+    // alive. Every writer of a slot drops this cached bundle, so it never holds an expert its slot let go.
+    auto handles =
+        ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(extra, device, false, false, moe_dispatch_bundle_dedup::NONE);
+    const auto & slot_handles = w.moe_expert_handles[device];
+    handles.reserve(handles.size() + slot_handles.size());
+    for (const ggml_sycl::mem_handle & slot_handle : slot_handles) {
+        if (ggml_sycl_mem_handle_has_identity(slot_handle)) {
+            handles.push_back(slot_handle);
+        }
+    }
+    auto built = std::make_shared<const std::vector<ggml_sycl::mem_handle>>(std::move(handles));
+    if (built->empty()) {
+        return built;
+    }
+
+    w.moe_ptr_table_cached_bundle[device] = built;
+    return built;
+}
+
+// On return, the replaced leases stay alive behind a barrier on `stream` (a reference: there is always a queue), the
+// queue of every kernel that reads the table, so one queued before the replacement finds its pointers leased. A throw
+// from the barrier or the retain releases both lease sets, and the caller must treat that as a failed replacement.
 static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *            extra,
                                                int                                device,
                                                std::vector<ggml_sycl::mem_handle> leases,
-                                               sycl::queue *                      stream) {
+                                               sycl::queue &                      stream) {
     if (!extra || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
         return;
     }
 
+    auto &                                                    w = extra->weight();
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
+    std::lock_guard<std::mutex>                               lock(w.moe_ptr_table_bundle_mutex[device]);
+    dropped = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
     ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
     auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];
     if (g_ggml_sycl_graph_recording) {
@@ -73727,9 +74225,7 @@ static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *          
 
     if (!active_leases.empty()) {
         std::vector<ggml_sycl::mem_handle> old_leases = active_leases.take_all();
-        if (stream) {
-            ggml_sycl::retain_handles_until_event(std::move(old_leases), stream->ext_oneapi_submit_barrier());
-        }
+        ggml_sycl::retain_handles_until_event(std::move(old_leases), stream.ext_oneapi_submit_barrier());
     }
     active_leases.assign(std::move(leases));
 }
@@ -73742,11 +74238,21 @@ void ggml_sycl_retain_moe_ptr_table_leases_until_event(ggml_tensor_extra_gpu * e
         return;
     }
 
-    auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];
-    if (active_leases.empty()) {
+    auto &                                                    w = extra->weight();
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
+    std::vector<ggml_sycl::mem_handle>                        leases;
+    {
+        std::lock_guard<std::mutex> lock(w.moe_ptr_table_bundle_mutex[device]);
+        dropped              = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
+        auto & active_leases = w.moe_expert_ptrs_leases[device];
+        if (!active_leases.empty()) {
+            leases = active_leases.take_all();
+        }
+    }
+    dropped.reset();
+    if (leases.empty()) {
         return;
     }
-    std::vector<ggml_sycl::mem_handle> leases = active_leases.take_all();
     ggml_sycl::retain_handles_until_event(std::move(leases), std::move(event));
 }
 
@@ -73842,8 +74348,9 @@ static const void * const * ggml_sycl_upload_moe_transient_ptr_table(
 
     auto & expert_handles = extra->weight().moe_expert_handles[device];
     auto & ptr_payload    = extra->weight().moe_expert_ptr_payload[device];
-    if (expert_handles.size() != static_cast<size_t>(n_experts)) {
+    if (expert_handles.size() != static_cast<size_t>(n_experts)) {  // never taken: the ensure above sized the slots
         expert_handles.assign(static_cast<size_t>(n_experts), ggml_sycl::mem_handle{});
+        extra->weight().invalidate_moe_ptr_table_cached_bundle(device);
     }
     if (ptr_payload.size() != static_cast<size_t>(n_experts)) {
         ptr_payload.assign(static_cast<size_t>(n_experts), nullptr);
@@ -74018,7 +74525,7 @@ static const void * const * ggml_sycl_upload_moe_transient_ptr_table(
         graph_table_handles.push_back(extra->weight().moe_expert_ptrs_handle[device]);
         ggml_sycl::retain_handles_until_event(std::move(graph_table_handles), sycl::event{});
     }
-    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(leases), &q);
+    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(leases), q);
 
     return static_cast<const void * const *>(extra->moe_ptrs_ptr(device));
 }
@@ -74587,6 +75094,7 @@ static bool ggml_sycl_ensure_moe_ptr_table(ggml_tensor_extra_gpu * extra,
             // Queued, not waited: every reader of the table is behind it on this in-order queue.
             ggml_sycl::mem_fill_async(extra->weight().moe_expert_ptrs_handle[device], 0, bytes, queue);
             ggml_sycl_invalidate_moe_full_local_probe(extra, device);
+            extra->weight().invalidate_moe_ptr_table_cached_bundle(device);
         }
         extra->weight().moe_device_table_valid[device] = true;
         return true;
@@ -74620,12 +75128,22 @@ static bool ggml_sycl_ensure_moe_ptr_table(ggml_tensor_extra_gpu * extra,
                     if (!retirement.secure()) {
                         return false;
                     }
-                    extra->weight().moe_expert_ptrs_handle[device]        = std::move(table_handle);
-                    extra->weight().moe_expert_ptrs_size[device]          = bytes;
-                    extra->weight().moe_expert_ptrs_from_prealloc[device] = true;
-                    extra->weight().moe_expert_handles[device].swap(new_handles);
-                    extra->weight().moe_expert_ptr_payload[device].swap(new_payload);
-                    extra->weight().moe_device_table_valid[device] = true;
+                    ggml_sycl::mem_handle                                   old_table_handle;
+                    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
+                    {
+                        auto & w = extra->weight();
+                        std::lock_guard<std::mutex> lock(w.moe_ptr_table_bundle_mutex[device]);
+                        old_table_handle                       = std::move(w.moe_expert_ptrs_handle[device]);
+                        w.moe_expert_ptrs_handle[device]       = std::move(table_handle);
+                        w.moe_expert_ptrs_size[device]         = bytes;
+                        w.moe_expert_ptrs_from_prealloc[device] = true;
+                        w.moe_expert_handles[device].swap(new_handles);
+                        w.moe_expert_ptr_payload[device].swap(new_payload);
+                        w.moe_device_table_valid[device] = true;
+                        dropped                          = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
+                    }
+                    dropped.reset();
+                    old_table_handle = {};
                 } catch (const std::bad_alloc &) {
                     return false;
                 }
@@ -74683,12 +75201,22 @@ static bool ggml_sycl_ensure_moe_ptr_table(ggml_tensor_extra_gpu * extra,
         if (!retirement.secure()) {
             return false;
         }
-        extra->weight().moe_expert_ptrs_handle[device]        = std::move(table_handle);
-        extra->weight().moe_expert_ptrs_size[device]          = bytes;
-        extra->weight().moe_expert_ptrs_from_prealloc[device] = false;
-        extra->weight().moe_expert_handles[device].swap(new_handles);
-        extra->weight().moe_expert_ptr_payload[device].swap(new_payload);
-        extra->weight().moe_device_table_valid[device] = true;
+        ggml_sycl::mem_handle                                   old_table_handle;
+        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
+        {
+            auto & w = extra->weight();
+            std::lock_guard<std::mutex> lock(w.moe_ptr_table_bundle_mutex[device]);
+            old_table_handle                        = std::move(w.moe_expert_ptrs_handle[device]);
+            w.moe_expert_ptrs_handle[device]        = std::move(table_handle);
+            w.moe_expert_ptrs_size[device]          = bytes;
+            w.moe_expert_ptrs_from_prealloc[device] = false;
+            w.moe_expert_handles[device].swap(new_handles);
+            w.moe_expert_ptr_payload[device].swap(new_payload);
+            w.moe_device_table_valid[device] = true;
+            dropped                          = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
+        }
+        dropped.reset();
+        old_table_handle = {};
     } catch (const std::bad_alloc &) {
         ggml_sycl_drain_direct_stage_queue(queue);
         return false;
@@ -76055,6 +76583,7 @@ bool ggml_sycl_update_moe_ptr_table(ggml_backend_sycl_context &  ctx,
         }
         // Invalidate stale device table so GPU kernels won't dereference evicted pointers.
         extra->weight().moe_device_table_valid[device] = false;
+        extra->weight().invalidate_moe_ptr_table_cached_bundle(device);
         ggml_sycl_invalidate_moe_full_local_probe(extra, device);
         GGML_SYCL_DEBUG("[MOE-PTR] Host-only pointer table mode for %s; skipping device table allocation\n",
                         src0->name ? src0->name : "?");
@@ -76088,6 +76617,7 @@ bool ggml_sycl_update_moe_ptr_table(ggml_backend_sycl_context &  ctx,
             extra->weight().moe_expert_handles[device]     = old_expert_handles;
             extra->weight().moe_expert_ptr_payload[device] = old_ptr_payload;
             extra->weight().moe_device_table_valid[device] = old_device_table_valid;
+            extra->weight().invalidate_moe_ptr_table_cached_bundle(device);
         }
 
         void commit() { armed = false; }
@@ -76118,6 +76648,7 @@ bool ggml_sycl_update_moe_ptr_table(ggml_backend_sycl_context &  ctx,
     } else {
         std::fill(ptr_payload.begin(), ptr_payload.end(), nullptr);
     }
+    extra->weight().invalidate_moe_ptr_table_cached_bundle(device);
     std::vector<int32_t>       ids_host;
     std::vector<uint8_t>       needed(static_cast<size_t>(n_experts), 0);
     bool                       using_full_resolved_view = false;
@@ -77028,7 +77559,10 @@ bool ggml_sycl_update_moe_ptr_table(ggml_backend_sycl_context &  ctx,
         GGML_SYCL_DEBUG("[MOE-PTR] Host-only pointer table ready for %s; device upload skipped\n",
                         src0->name ? src0->name : "?");
     }
-    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(table_leases), stream);
+    // ctx.stream() is the execution queue, or the device's default queue before the cache exists: never null. Every
+    // path above has already dereferenced it at the cache lookup; the assert states the precondition the setter needs.
+    GGML_ASSERT(stream != nullptr && "MoE pointer-table update has no stream to retain replaced leases behind");
+    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(table_leases), *stream);
 
     // Task 1E: Cache only shared expert IDs at GATE. Pointer tables are rebuilt
     // from the current tensor's canonical mem_handles at upload/dispatch time,
@@ -77384,21 +77918,48 @@ static bool ggml_sycl_release_moe_ptr_table_leases_for_layout(const ggml_tensor 
     if (!src0 || !extra || layout == GGML_LAYOUT_AOS || device < 0 || device >= ggml_sycl_info().device_count) {
         return false;
     }
-    auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];
-    if (active_leases.empty()) {
-        return false;
-    }
 
-    const size_t before  = active_leases.size();
-    const size_t removed = active_leases.remove_if([&](const ggml_sycl::mem_handle & handle) {
-        auto resolved = handle.resolve(device);
-        return resolved.ptr && resolved.layout == layout && (!resolved.on_device || handle.device() == device);
-    });
-    if (removed == 0) {
-        return false;
+    auto &                                                    w = extra->weight();
+    size_t                                                    before  = 0;
+    size_t                                                    removed = 0;
+    std::vector<ggml_sycl::mem_handle>                        removed_leases;
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
+    {
+        std::lock_guard<std::mutex> lock(w.moe_ptr_table_bundle_mutex[device]);
+        auto & active_leases = w.moe_expert_ptrs_leases[device];
+        if (active_leases.empty()) {
+            return false;
+        }
+        before = active_leases.size();
+        bool any_match = false;
+        for (const auto & handle : active_leases) {
+            auto resolved = handle.resolve(device);
+            if (resolved.ptr && resolved.layout == layout && (!resolved.on_device || handle.device() == device)) {
+                any_match = true;
+                break;
+            }
+        }
+        if (!any_match) {
+            return false;
+        }
+        std::vector<ggml_sycl::mem_handle> kept;
+        kept.reserve(before);
+        removed_leases.reserve(before);
+        std::vector<ggml_sycl::mem_handle> all = active_leases.take_all();
+        for (auto & handle : all) {
+            auto resolved = handle.resolve(device);
+            if (resolved.ptr && resolved.layout == layout && (!resolved.on_device || handle.device() == device)) {
+                removed_leases.push_back(std::move(handle));
+            } else {
+                kept.push_back(std::move(handle));
+            }
+        }
+        removed = removed_leases.size();
+        active_leases.assign(std::move(kept));
+        dropped = w.mark_moe_device_table_stale_locked(device);
     }
-
-    extra->weight().mark_moe_device_table_stale(device);
+    dropped.reset();
+    removed_leases.clear();
     if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
         static std::atomic<int> lease_release_log{ 0 };
         const int               n = lease_release_log.fetch_add(1, std::memory_order_relaxed);
@@ -83810,6 +84371,18 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
         // parallelism, so none of it applies, and its 32-layer name scan would cost a taken node about 64 snprintf.
         return;
     } else {
+        // Native SYCL small-m (ne01 <= 16, ne11 == 1) F32 dot/GEMV fast path, ordered after f32_batched so
+        // non-recording batched F32 prefill (T >= 2) keeps taking f32_batched, while decode (ne02 * ne03 == 1),
+        // graph-recorded ops, and device-resident AOS F32 weights (e.g. post-D1b src1 query) bypass oneDNN.
+        if (ggml_sycl_f32_small_gemv_geom f32_small_gemv_geom{};
+            ggml_sycl_mul_mat_f32_small_gemv_admits(src0, src1, dst, &f32_small_gemv_geom) &&
+            ggml_sycl_mul_mat_f32_small_gemv_env_admits(ggml_sycl_mul_mat_f32_small_gemv_env_of(
+                ctx, src0, src1, route_env, src0_on_device_r && src1_on_device_r && dst_on_device_r,
+                src0_resolved.layout == GGML_LAYOUT_AOS, src1_resolved.layout == GGML_LAYOUT_AOS)) &&
+            ggml_sycl_mul_mat_f32_small_gemv(ctx, src0, src1, src0_resolved, src1_resolved, dst_resolved,
+                                             f32_small_gemv_geom)) {
+            return;
+        }
         ggml_sycl::test_record_orchestrator_call();
         auto decision = ctx.matmul_orchestrator.select(src0, src1, dst, forced_layout);
         trace_decision("selected", decision);
@@ -90584,9 +91157,9 @@ static void ggml_sycl_mul_mat_id_bf16_direct(ggml_backend_sycl_context & ctx, gg
         refuse("one token's slots and rows exceed one kernel launch");
     }
 
-    // The table's dispatch bundle (its active expert leases and the table's own allocation) and the ids' storage stay
-    // alive until the kernel is done. A snapshot, as every production pointer-table dispatcher takes: the active
-    // leases stay on the table for the next dispatch from the same cached table.
+    // The table's active expert leases, the table's own allocation and the ids' storage stay alive until the kernel is
+    // done, on the success path. A snapshot: the active leases stay on the table for the next dispatch from the same
+    // cached table. The table's cached bundle, retained after the submit, also holds the experts only a slot holds.
     std::vector<ggml_sycl::mem_handle> retained = ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(
         static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);
     ggml_sycl_append_moe_dispatch_handle(retained, ids_handle);
@@ -90614,6 +91187,17 @@ static void ggml_sycl_mul_mat_id_bf16_direct(ggml_backend_sycl_context & ctx, gg
         submitted = ggml_sycl::moe_bf16_direct_submit(queue, table, src1_dev, ids_dev, dst_dev, shape, &last);
         return last;
     });
+    // The table names every expert its slots hold, and the bag's leases cover only the latest upload's: a layout
+    // release drops the extra's own hold on such an expert with no barrier. So the kernel holds the table's cached
+    // dispatch bundle (the bag's leases, the table's handle and every slot's handle) until kernel_event, the event of
+    // its last launch, which every earlier launch precedes. A refused submit enqueued nothing and left kernel_event
+    // default, already complete, so the bundle is retained on both paths without a barrier.
+    {
+        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> table_bundle =
+            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(static_cast<const ggml_tensor_extra_gpu *>(src0->extra),
+                                                               ctx.device);
+        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(table_bundle), kernel_event);
+    }
     if (!submitted) {
         refuse("the kernel refused the shape");
     }
@@ -91389,8 +91973,9 @@ static bool ggml_sycl_moe_resident_decode_route_available(const ggml_tensor *   
 // wait failed, until the next graph release or a complete reap of their owner. A taken node publishes and clears
 // `submitted` first, so it never drains.
 struct ggml_sycl_moe_resident_decode_retention {
-    std::vector<ggml_sycl::mem_handle> handles;
-    sycl::queue *                      submitted = nullptr;
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> shared_bundle;
+    std::vector<ggml_sycl::mem_handle>                        handles;
+    sycl::queue *                                             submitted = nullptr;
 
     ggml_sycl_moe_resident_decode_retention()                                                            = default;
     ggml_sycl_moe_resident_decode_retention(const ggml_sycl_moe_resident_decode_retention &)             = delete;
@@ -91404,12 +91989,14 @@ struct ggml_sycl_moe_resident_decode_retention {
                 // The backend's async handler records a device failure and throws nothing, so what lands here is the
                 // runtime's own synchronous error (a lost device), and the work may still be running. Nothing here
                 // throws: a destructor cannot rethrow without terminating, and keeping the handles is noexcept.
-                const size_t count = handles.size();
-                const bool   kept  = ggml_sycl::keep_handles_after_failed_wait(handles);
+                const size_t count       = handles.size() + (shared_bundle ? shared_bundle->size() : 0);
+                const bool   kept        = ggml_sycl::keep_handles_after_failed_wait(handles);
+                const bool   kept_shared = ggml_sycl::keep_shared_handles_after_failed_wait(shared_bundle);
                 GGML_LOG_ERROR(
                     "[MoE] NVFP4 resident decode route: a node exited without publishing its handles and the drain "
                     "threw; its %zu handles are %s\n",
-                    count, kept ? "kept, not released" : "released: no memory was left to keep them");
+                    count,
+                    (kept && kept_shared) ? "kept, not released" : "released: no memory was left to keep them");
             }
         }
     }
@@ -91481,39 +92068,58 @@ static bool ggml_sycl_mul_mat_id_nvfp4_resident_decode(ggml_backend_sycl_context
         return decline(moe_resident_decode_decline::TABLE_INCOMPLETE);
     }
 
-    // The quantized input: this node's own SCRATCH slice. A zone that cannot hold it is a planned miss, not a plan
-    // fault: the node declines and the admitted route runs it from its workspace.
-    sycl::queue * const      stream = ctx.stream();
-    ggml_sycl::alloc_request req{};
-    req.queue                                     = stream;
-    req.device                                    = ctx.device;
-    req.size                                      = geometry.q8_bytes;
-    req.intent.role                               = ggml_sycl::alloc_role::COMPUTE;
-    req.intent.category                           = ggml_sycl::runtime_category::COMPUTE;
-    req.intent.cohort_id                          = "moe_resident_decode_q8";
-    req.intent.constraints.must_device            = true;
-    req.intent.constraints.prefer_vram_zone       = ggml_sycl::vram_zone_id::SCRATCH;
-    req.intent.constraints.forbid_vram_zone_spill = true;
-    req.intent.constraints.cascade_step           = true;
-    ggml_sycl::allocation_result allocation       = ggml_sycl::unified_allocate_owner(req);
-    if (!allocation) {
-        return decline(moe_resident_decode_decline::SCRATCH);
+    // The quantized input: reuse this context's SCRATCH slice on its single in-order queue when large enough and
+    // still valid, otherwise allocate a new SCRATCH slice (never spilling). A zone that cannot hold it is a planned
+    // miss, not a plan fault: the node declines and the admitted route runs it from its workspace.
+    sycl::queue * const     stream = ctx.stream();
+    ggml_sycl::mem_handle   q8_handle;
+    ggml_sycl::resolved_ptr q8{};
+    if (ctx.resident_decode_q8_scratch.valid() && ctx.resident_decode_q8_scratch_device == ctx.device &&
+        ctx.resident_decode_q8_scratch_queue == stream &&
+        ctx.resident_decode_q8_scratch_bytes >= geometry.q8_bytes) {
+        q8_handle = ctx.resident_decode_q8_scratch;
+        q8        = q8_handle.resolve(ctx.device);
+        if (!q8 || q8.ptr == nullptr || !q8.on_device) {
+            q8_handle = {};
+            q8        = {};
+        }
     }
-    ggml_sycl::mem_handle q8_handle =
-        ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
-    const auto q8 = q8_handle.resolve(ctx.device);
-    if (!q8 || q8.ptr == nullptr || !q8.on_device) {
-        return decline(moe_resident_decode_decline::SCRATCH);
+    if (!q8_handle.valid()) {
+        ggml_sycl::alloc_request req{};
+        req.queue                                     = stream;
+        req.device                                    = ctx.device;
+        req.size                                      = geometry.q8_bytes;
+        req.intent.role                               = ggml_sycl::alloc_role::COMPUTE;
+        req.intent.category                           = ggml_sycl::runtime_category::COMPUTE;
+        req.intent.cohort_id                          = "moe_resident_decode_q8";
+        req.intent.constraints.must_device            = true;
+        req.intent.constraints.prefer_vram_zone       = ggml_sycl::vram_zone_id::SCRATCH;
+        req.intent.constraints.forbid_vram_zone_spill = true;
+        req.intent.constraints.cascade_step           = true;
+        ggml_sycl::allocation_result allocation       = ggml_sycl::unified_allocate_owner(req);
+        if (!allocation) {
+            return decline(moe_resident_decode_decline::SCRATCH);
+        }
+        q8_handle = ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
+        q8        = q8_handle.resolve(ctx.device);
+        if (!q8 || q8.ptr == nullptr || !q8.on_device) {
+            return decline(moe_resident_decode_decline::SCRATCH);
+        }
+        ctx.resident_decode_q8_scratch        = q8_handle;
+        ctx.resident_decode_q8_scratch_bytes  = geometry.q8_bytes;
+        ctx.resident_decode_q8_scratch_device = ctx.device;
+        ctx.resident_decode_q8_scratch_queue  = stream;
     }
 
-    // The table's dispatch bundle (its active expert leases and the table's own allocation), the ids' storage and the
-    // scratch stay alive until the kernel is done, and nothing else holds them for this node. The bundle is a
-    // snapshot, as every production pointer-table dispatcher takes, of the leases as the full-local table holds them
-    // (one per expert): the active leases stay on the table for the next dispatch from it.
+    // The table's cached immutable dispatch bundle (1 atomic refcount bump, zero per-handle cloning), the ids'
+    // storage and the Q8_1 scratch stay alive until the kernel is done. Retaining q8_handle per node guarantees that
+    // even if ctx is destroyed or grows resident_decode_q8_scratch while an earlier kernel is in flight, the in-flight
+    // kernel's scratch backing stays alive until GPU completion.
     ggml_sycl_moe_resident_decode_retention retention;
-    retention.handles =
-        ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(static_cast<const ggml_tensor_extra_gpu *>(src0->extra),
-                                                         ctx.device, false, false, moe_dispatch_bundle_dedup::NONE);
+    retention.shared_bundle =
+        ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(static_cast<const ggml_tensor_extra_gpu *>(src0->extra),
+                                                           ctx.device);
+    retention.handles.reserve(2);
     retention.handles.push_back(std::move(ids_handle));
     retention.handles.push_back(std::move(q8_handle));
 
@@ -91528,7 +92134,9 @@ static bool ggml_sycl_mul_mat_id_nvfp4_resident_decode(ggml_backend_sycl_context
             geometry.q8_bytes, dst_dev, ggml_nbytes(dst), &kernel_event)) {
         refuse("the kernel entry refused a shape the predicate took");
     }
+    ggml_sycl::retain_shared_handles_until_event_or_keep(retention.shared_bundle, kernel_event);
     ggml_sycl::retain_handles_until_event_or_keep(retention.handles, kernel_event);
+    retention.shared_bundle.reset();
     retention.submitted = nullptr;
     ggml_sycl_set_tensor_ready_event(dst, ctx.device, kernel_event, stream);
     ctx.moe_graphs_disabled_once = true;
@@ -91655,6 +92263,11 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_sycl::place
     if (planned_layout == GGML_LAYOUT_XMX_TILED && role == MOE_TENSOR_DOWN) {
         return false;
     }
+    if (plan == nullptr &&
+        (ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0 ||
+         ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0)) {
+        return false;
+    }
     return ggml_sycl_moe_pp_batched_takes_layout(weight->type, planned_layout);
 }
 
@@ -91726,6 +92339,10 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_device_part(const ggml_sycl::
     // The executor takes XMX_TILED for gate and up only, so a claimed tiled down would always decline, and a split
     // op's tiled decline throws.
     if (planned_layout == GGML_LAYOUT_XMX_TILED && moe_classify_tensor(weight->name) == MOE_TENSOR_DOWN) {
+        return false;
+    }
+    if (ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0 ||
+        ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0) {
         return false;
     }
     return ggml_sycl_moe_pp_batched_takes_layout(weight->type, planned_layout);
@@ -93748,10 +94365,26 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const int32_t * direct_ids = direct_table ? ggml_sycl_moe_ids_device_resident_ptr(ctx, ids) : nullptr;
             if (direct_ids) {
                 ctx.moe_graphs_disabled_once = true;
-                const bool direct_ok         = mmvq_moe_batched_dispatch(
+                sycl::event direct_event;
+                bool        direct_event_set = false;
+                const bool  direct_ok        = mmvq_moe_batched_dispatch(
                     ctx, src0, src1, dst, direct_table, nullptr, nullptr, nullptr, static_cast<int>(selected_rows),
                     static_cast<int>(src0->ne[2]), ids->ne[0], direct_layout, direct_ids, ids->nb[0], ids->nb[1],
-                    nullptr, 0, nullptr, nullptr, nullptr);
+                    nullptr, 0, &direct_event, &direct_event_set, nullptr);
+                // A layout release drops the table's leases and the extra's own holds on its experts with no barrier,
+                // so the kernel holds the table's cached dispatch bundle (the bag's leases, the table's handle and
+                // every slot's handle) until its event, or, when the dispatcher set none, until a barrier on the
+                // stream it submits on. A refused dispatch may already have submitted part of its work, so the retain
+                // does not depend on the result. The bundle is null only for an extra with no weight extension, and
+                // the retain takes a null or empty bundle as nothing to hold.
+                {
+                    const sycl::event table_done =
+                        direct_event_set ? direct_event : ctx.stream()->ext_oneapi_submit_barrier();
+                    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> table_bundle =
+                        ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+                            static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);
+                    ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(table_bundle), table_done);
+                }
                 if (direct_ok) {
                     if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
                         static std::atomic<int> direct_log{ 0 };
@@ -96363,6 +96996,21 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         g_moe_decode_route_census.s3_dispatch_count.fetch_add(1, std::memory_order_relaxed);
                         t_s3_end_for_s4 = t_s3_end;
                     }
+                    // As on the decode direct route: a layout release drops the gate and up tables' leases and the
+                    // extras' own holds on their experts with no barrier, so the kernel holds each table's cached
+                    // dispatch bundle until it is done, whether or not the dispatch reports success.
+                    {
+                        const sycl::event table_done =
+                            glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier();
+                        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> gate_bundle =
+                            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+                                static_cast<const ggml_tensor_extra_gpu *>(pair.gate_weight->extra), ctx.device);
+                        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(gate_bundle), table_done);
+                        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> up_bundle =
+                            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+                                static_cast<const ggml_tensor_extra_gpu *>(pair.up_weight->extra), ctx.device);
+                        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(up_bundle), table_done);
+                    }
                     if (ok_glu) {
                         ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_mmid_skip, pair.up_dst, ctx.device);
                         if (pair.gate_biased) {
@@ -96504,6 +97152,18 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                 decode_q8_handles_ok ? &decode_down_storage.handle : nullptr,
                                 down_ids_host_for_cached_q8, down_ids_host_count_for_cached_q8,
                                 down_ptr_table_build_deps, &down_event, &down_event_set);
+                            // As for the gate and up tables above: the kernel holds the down table's cached dispatch
+                            // bundle until it is done, whether or not the dispatch reports success.
+                            {
+                                const sycl::event table_done =
+                                    down_event_set ? down_event : ctx.stream()->ext_oneapi_submit_barrier();
+                                std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> down_bundle =
+                                    ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+                                        static_cast<const ggml_tensor_extra_gpu *>(pair.down_weight->extra),
+                                        ctx.device);
+                                ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(down_bundle),
+                                                                                     table_done);
+                            }
                             if (ok_down) {
                                 ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_mmid_skip, pair.down_dst,
                                                                       ctx.device);
@@ -101458,6 +102118,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             if (!packed_rows_dev.alloc(*stream, ctx.device, packed_rows.size(), "moe_pp_packed_rows")) {
                 return reject_batched(moe_pp_batched_refusal::PACKED_ROW_STAGING, nullptr);
             }
+            scoped_unified_queue_temp<const void *> dequant_src_ptrs_dev;
+            if (!pp_woq_arm && !dequant_src_ptrs_dev.alloc(*stream, ctx.device, active_count, "moe_pp_dequant_ptrs")) {
+                return reject_batched(moe_pp_batched_refusal::DEQUANT_PTR_STAGING, nullptr);
+            }
 
             // Admission has already refused a zero planned ring depth, so the
             // runtime helper's 0 -> 1 substitution is unreachable from here; it
@@ -101525,6 +102189,21 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const sycl::event packed_rows_ready =
                 ggml_sycl_safe_memcpy(*stream, packed_rows_dev.get(), packed_rows.data(),
                                       packed_rows.size() * sizeof(ggml_sycl::moe_pp_packed_row), {});
+
+            // Non-windowed f16 arm: all expert pointers are resolved, so stage the pointer table once.
+            std::vector<const void *>  host_dequant_ptrs;
+            std::optional<sycl::event> dequant_ptrs_ready;
+            if (!pp_woq_arm && !pp_stream_windowed) {
+                host_dequant_ptrs.reserve(active_count);
+                for (const pp_onednn_batched_expert & expert : active_experts) {
+                    host_dequant_ptrs.push_back(expert.ptr);
+                }
+                if (ggml_sycl::moe_pp_validate_ptr_span(host_dequant_ptrs, 0, active_count, active_count)) {
+                    dequant_ptrs_ready = ggml_sycl_safe_memcpy(
+                        *stream, dequant_src_ptrs_dev.get(), host_dequant_ptrs.data(),
+                        active_count * sizeof(const void *), {});
+                }
+            }
 
             // The device experts' ready events. A deferred expert's copy is ordered by its window's own barrier, in
             // the phase loop (llama.cpp-8epx): it is not submitted yet.
@@ -101726,8 +102405,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
             // llama.cpp-348c: one expert's ne00 x ne01 matrix into f16 at `dst`, from the pointer its lease resolved;
             // the lease is held until the done marker below. MXFP4 has its own SOA row-major kernel; every other
-            // expert takes the reader its layout picked above (llama.cpp-3460). The other converters return no event,
-            // so the profiler gets the in-order queue's last one, asked only while it records.
+            // expert prefers the event-returning single-expert dequantizer so the profiler records the real kernel
+            // sycl::event directly, falling back to expert.to_fp16 only if unsupported.
             auto dequant_expert_f16 = [&](const pp_onednn_batched_expert & expert, sycl::half * dst) {
                 if (src0->type == GGML_TYPE_MXFP4) {
                     dequantize_row_mxfp4_soa_to_fp16_rowmajor(expert.ptr, dst, blocks_per_row, static_cast<int>(ne01),
@@ -101744,17 +102423,85 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 const void * expert_src  = expert.ptr;
                 (void) ggml_sycl_profile_submit(*stream, dequant_label, [&](sycl::queue & profiled_queue) {
                     if (pp_q8_0_soa(expert)) {
+                        sycl::event ev;
                         dequantize_row_q8_0_soa_to_fp16_rowmajor(expert_src, dst, static_cast<int>(ne00 / QK8_0),
-                                                                 static_cast<int>(ne01), &profiled_queue);
-                    } else {
-                        expert.to_fp16(expert_src, dst, static_cast<int64_t>(weight_elems), &profiled_queue);
+                                                                 static_cast<int>(ne01), &profiled_queue, &ev);
+                        return ev;
                     }
-                    if (!ggml_sycl_kernel_profile_enabled()) {
-                        return sycl::event{};
+                    if (const std::optional<sycl::event> ev = ggml_sycl_dequant_single_to_fp16(
+                            profiled_queue, src0->type, expert.layout, expert_src, dst,
+                            static_cast<int64_t>(weight_elems), ne00, ne01)) {
+                        return *ev;
                     }
-                    const std::optional<sycl::event> last = profiled_queue.ext_oneapi_get_last_event();
-                    return last ? *last : profiled_queue.ext_oneapi_submit_barrier();
+                    expert.to_fp16(expert_src, dst, static_cast<int64_t>(weight_elems), &profiled_queue);
+                    return profiled_queue.ext_oneapi_submit_barrier();
                 });
+            };
+
+            // Batched per-phase f16 dequant: submits one ggml_sycl_profile_submit kernel over all experts in the
+            // phase when the phase has a uniform layout supported by ggml_sycl_dequant_batch_to_fp16.
+            auto try_dequant_phase_batched = [&](size_t       phase_begin,
+                                                 size_t       phase_end,
+                                                 sycl::half * phase_weights,
+                                                 uint32_t &   phase_launches) -> bool {
+                bool batched = false;
+                if (pp_mxfp4_labels || dequant_src_ptrs_dev.get() == nullptr) {
+                    return batched;
+                }
+                layout_mode phase_layout = GGML_LAYOUT_AOS;
+                if (!ggml_sycl::moe_pp_phase_uniform_layout(
+                        active_experts, phase_begin, phase_end,
+                        [](const pp_onednn_batched_expert & e) { return e.layout; }, &phase_layout)) {
+                    return batched;
+                }
+                if (!ggml_sycl_dequant_batch_supports_layout(src0->type, phase_layout)) {
+                    return batched;
+                }
+                const size_t             phase_count = phase_end - phase_begin;
+                std::vector<sycl::event> dequant_deps;
+                if (pp_stream_windowed) {
+                    std::vector<const void *> phase_ptrs;
+                    phase_ptrs.reserve(phase_count);
+                    for (size_t i = phase_begin; i < phase_end; ++i) {
+                        phase_ptrs.push_back(active_experts[i].ptr);
+                    }
+                    if (!ggml_sycl::moe_pp_validate_ptr_span(phase_ptrs, 0, phase_count, active_count - phase_begin)) {
+                        return batched;
+                    }
+                    const sycl::event copy_event = ggml_sycl_safe_memcpy(
+                        *stream, dequant_src_ptrs_dev.get() + phase_begin, phase_ptrs.data(),
+                        phase_count * sizeof(const void *), {});
+                    dequant_deps.push_back(copy_event);
+                } else {
+                    if (!dequant_ptrs_ready.has_value() ||
+                        !ggml_sycl::moe_pp_validate_ptr_span(host_dequant_ptrs, phase_begin, phase_end,
+                                                             active_count)) {
+                        return batched;
+                    }
+                    dequant_deps.push_back(*dequant_ptrs_ready);
+                }
+
+                ggml_sycl_profile_label dequant_label{};
+                dequant_label.name       = pp_dequant_label_name;
+                dequant_label.category   = "moe.pp.dequant";
+                dequant_label.queue_kind = "compute";
+                dequant_label.metadata   = "phase=expert_dequant_f16;batched=1";
+                dequant_label.device     = ctx.device;
+                dequant_label.bytes      = phase_count * weight_elems * sizeof(sycl::half);
+                (void) ggml_sycl_profile_submit(*stream, dequant_label, [&](sycl::queue & profiled_queue) {
+                    const std::optional<sycl::event> ev = ggml_sycl_dequant_batch_to_fp16(
+                        profiled_queue, src0->type, phase_layout, dequant_src_ptrs_dev.get() + phase_begin,
+                        phase_count, phase_weights, static_cast<int64_t>(weight_elems), ne00, ne01, dequant_deps);
+                    if (ev) {
+                        batched = true;
+                        return *ev;
+                    }
+                    return profiled_queue.ext_oneapi_submit_barrier();
+                });
+                if (batched) {
+                    ++phase_launches;
+                }
+                return batched;
             };
 
             // llama.cpp-348c: the phases the GEMMs run in. The WOQ arm, and an f16 arm whose slot holds every active
@@ -102037,9 +102784,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         stream->ext_oneapi_submit_barrier(half_readers[phase.buffer]);
                         half_readers[phase.buffer].clear();
                     }
-                    for (size_t i = phase.begin; i < phase.end; ++i) {
-                        dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);
-                        ++phase_launches;
+                    if (!try_dequant_phase_batched(phase.begin, phase.end, phase_weights, phase_launches)) {
+                        for (size_t i = phase.begin; i < phase.end; ++i) {
+                            dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);
+                            ++phase_launches;
+                        }
                     }
                 }
                 // llama.cpp-8epx: the window's slots are read only by the dequants above, plain kernels on this
@@ -115956,6 +116705,10 @@ static void ggml_sycl_graph_boundary_reset_arenas(ggml_backend_sycl_context * sy
     if (!sycl_ctx) {
         return;
     }
+    sycl_ctx->resident_decode_q8_scratch        = {};
+    sycl_ctx->resident_decode_q8_scratch_bytes  = 0;
+    sycl_ctx->resident_decode_q8_scratch_device = -1;
+    sycl_ctx->resident_decode_q8_scratch_queue  = nullptr;
     ggml_sycl_graph_boundary_set_cache_queues(sycl_ctx);
     ggml_sycl::drain_retained_handles(true);
     const int n_devs = ggml_sycl_info().total_gpu_count;
@@ -121767,6 +122520,31 @@ static void ggml_sycl_segment_forward_or_throw(ggml_backend_sycl_context & ctx, 
     ggml_sycl::host_dispatch_fail_closed(ok, counters, ctx.device, node, role);
 }
 
+// Ends a graph's recording when an exception leaves the code between begin_recording() and end_recording(). The
+// caller runs the work directly next, and those submissions must reach the device, not the abandoned graph, without
+// depending on what destroying a graph that is still recording does to its queue. Declared after the recorder scope,
+// so the recording ends before the scope puts the recording state back. open is set right after begin_recording()
+// and cleared right before end_recording().
+struct recording_end_guard {
+    sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph;
+    bool                                                       open = false;
+
+    explicit recording_end_guard(sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph) : graph(graph) {}
+
+    // A copy would end the recording twice.
+    recording_end_guard(const recording_end_guard &)             = delete;
+    recording_end_guard & operator=(const recording_end_guard &) = delete;
+
+    ~recording_end_guard() {
+        if (open) {
+            try {
+                graph.end_recording();
+            } catch (...) {
+            }
+        }
+    }
+};
+
 // Records one decode split into `slot` and runs it, so the split has executed when this returns. A run that fails
 // to record runs directly and stays direct in the slot. Everything a recorded graph baked a pointer to is retained
 // in the slot: what the recording sink collected, the pool scratch freed while recording, the Q8 activation
@@ -121842,19 +122620,7 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
                                               &slot.retained_handles, false);
 
             // A throw mid-recording ends the recording before the recorder puts the state back.
-            struct recording_end_guard {
-                sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph;
-                bool                                                       open = false;
-
-                ~recording_end_guard() {
-                    if (open) {
-                        try {
-                            graph.end_recording();
-                        } catch (...) {
-                        }
-                    }
-                }
-            } end_guard{ seg_graph };
+            recording_end_guard end_guard{ seg_graph };
 
             seg_graph.begin_recording(*stream);
             end_guard.open = true;
@@ -133653,6 +134419,19 @@ normal_dispatch:
                 }
             } recording_guard{ sycl_ctx };
 
+            // Both handlers below run this body, and the graph runs directly. The unrecordable-source error is thrown
+            // while nodes are being recorded, ahead of end_recording, finalize and the submission, so nothing the
+            // re-record recorded ran. A sycl::exception can come from anywhere in the try, the submission and the
+            // replay-futility clear after it included: then the graph may already have run, and the direct run
+            // repeats it. The unwind has already ended a recording still open and put the recording state back.
+            auto run_after_failed_rerecord = [&](const char * what) {
+                GGML_LOG_ERROR("[SYCL-GRAPH] re-record+re-finalize failed: %s, falling back\n", what);
+                g_graph_diag_counters.rerecord_failures.fetch_add(1, std::memory_order_relaxed);
+                // Invalidate and force re-record on next call
+                sycl_exec_graph_clear_active(sycl_ctx, "rerecord-failed");
+                compute_impl_unlocked();
+            };
+
             try {
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()),
                                                         { sycl_ex::property::graph::assume_buffer_outlives_graph{} });
@@ -133668,9 +134447,12 @@ normal_dispatch:
                 // recording's snapshot stays.
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
                                                   sycl_ctx->stream(), &sycl_ctx->graph_retained_handles, false);
+                recording_end_guard      end_guard{ model_sycl_graph };
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                end_guard.open = true;
                 g_graph_memcpy_count_during_recording.store(0, std::memory_order_relaxed);
                 compute_impl();
+                end_guard.open = false;
                 model_sycl_graph.end_recording();
                 {
                     int mc = g_graph_memcpy_count_during_recording.load(std::memory_order_relaxed);
@@ -133705,12 +134487,9 @@ normal_dispatch:
                     sycl_exec_graph_clear_active(sycl_ctx, "replay-futility");
                 }
             } catch (const sycl::exception & exc) {
-                // Unwinding has already put the recording state back.
-                GGML_LOG_ERROR("[SYCL-GRAPH] re-record+re-finalize failed: %s, falling back\n", exc.what());
-                g_graph_diag_counters.rerecord_failures.fetch_add(1, std::memory_order_relaxed);
-                // Invalidate and force re-record on next call
-                sycl_exec_graph_clear_active(sycl_ctx, "rerecord-failed");
-                compute_impl_unlocked();
+                run_after_failed_rerecord(exc.what());
+            } catch (const ggml_sycl_graph_unrecordable_error & exc) {
+                run_after_failed_rerecord(exc.what());
             }
             GGML_SYCL_DEBUG("[SYCL-GRAPH] re-record+update done\n");
         } else if (sycl_ctx->exec_graph) {
@@ -133756,6 +134535,24 @@ normal_dispatch:
                     }
                 }
             } recording_guard{ sycl_ctx };
+
+            // Both handlers below run this body: the graph runs directly, and this context records no more graphs.
+            // The unrecordable-source error is thrown while nodes are being recorded, ahead of end_recording, finalize
+            // and the submission, so nothing the recording recorded ran. A sycl::exception can come from anywhere in
+            // the try, the submission and the replay-futility clear after it included: then the graph may already
+            // have run, and the direct run repeats it. The unwind has already ended a recording still open and put
+            // the recording state back.
+            auto run_after_failed_recording = [&](const char * what) {
+                sycl_ctx->fa_graph_ptrs_valid = false;
+                sycl_ctx->fa_graph_ptrs.clear();
+                GGML_LOG_WARN("[SYCL-GRAPH] recording failed, disabling graphs: %s\n", what);
+                g_graph_diag_counters.full_record_failures.fetch_add(1, std::memory_order_relaxed);
+                sycl_ctx->graphs_disabled = true;
+
+                sycl_exec_graph_clear_active(sycl_ctx, "recording-failed");
+                compute_impl_unlocked();
+                record_completion(false);
+            };
 
             try {
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()),
@@ -133804,11 +134601,14 @@ normal_dispatch:
                 g_sycl_extra_submit_count_during_recording.store(0);
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
                                                   sycl_ctx->stream(), &sycl_ctx->graph_retained_handles, true);
+                recording_end_guard      end_guard{ model_sycl_graph };
                 g_graph_memcpy_count_during_recording.store(0, std::memory_order_relaxed);
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                end_guard.open = true;
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] calling compute_impl...\n");
                 compute_impl();
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] end_recording...\n");
+                end_guard.open = false;
                 model_sycl_graph.end_recording();
                 {
                     int mc = g_graph_memcpy_count_during_recording.load(std::memory_order_relaxed);
@@ -133848,17 +134648,10 @@ normal_dispatch:
 
                 GGML_SYCL_DEBUG("[SYCL-GRAPH] execute done\n");
             } catch (const sycl::exception & exc) {
-                // Unwinding has already put the recording state back.
-                sycl_ctx->fa_graph_ptrs_valid = false;
-                sycl_ctx->fa_graph_ptrs.clear();
-                GGML_LOG_WARN("[SYCL-GRAPH] recording failed, disabling graphs: %s\n", exc.what());
-                g_graph_diag_counters.full_record_failures.fetch_add(1, std::memory_order_relaxed);
-                sycl_ctx->graphs_disabled = true;
-
-                sycl_exec_graph_clear_active(sycl_ctx, "recording-failed");
-                compute_impl_unlocked();
-                record_completion(false);
-
+                run_after_failed_recording(exc.what());
+                return GGML_STATUS_SUCCESS;
+            } catch (const ggml_sycl_graph_unrecordable_error & exc) {
+                run_after_failed_recording(exc.what());
                 return GGML_STATUS_SUCCESS;
             }
         }
@@ -134235,6 +135028,10 @@ static void ggml_backend_sycl_graph_boundary_exception_cleanup(ggml_backend_sycl
         try { ggml_sycl_recover_exact_mmid_after_drain(cleanup_ctx); } catch (...) {}
         try { graph_unpin_transient_leases_after_direct_execution(cleanup_ctx); } catch (...) {}
         try { (void) ggml_sycl_execution_release_graph(cleanup_ctx); } catch (...) {}
+        cleanup_ctx->resident_decode_q8_scratch        = {};
+        cleanup_ctx->resident_decode_q8_scratch_bytes  = 0;
+        cleanup_ctx->resident_decode_q8_scratch_device = -1;
+        cleanup_ctx->resident_decode_q8_scratch_queue  = nullptr;
         cleanup_ctx->last_graph_event.reset();
         cleanup_ctx->last_graph_event_deferred_decode = false;
     }
@@ -134404,6 +135201,10 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
             ggml_sycl_graph_compute_fallback_clear_graphs(cleanup_ctx);
             try { graph_unpin_transient_leases_after_direct_execution(cleanup_ctx); } catch (...) {}
             try { (void) ggml_sycl_execution_release_graph(cleanup_ctx); } catch (...) {}
+            cleanup_ctx->resident_decode_q8_scratch        = {};
+            cleanup_ctx->resident_decode_q8_scratch_bytes  = 0;
+            cleanup_ctx->resident_decode_q8_scratch_device = -1;
+            cleanup_ctx->resident_decode_q8_scratch_queue  = nullptr;
             cleanup_ctx->last_graph_event.reset();
             cleanup_ctx->last_graph_event_deferred_decode = false;
         }
@@ -134710,11 +135511,12 @@ static bool ggml_sycl_plan_cpu_work_is_dense_type(const ggml_sycl::placement_ent
 // consults when it declines an op because its data is host-planned, together
 // with supports_op's MUL_MAT allowlist type decline, which holds wherever the
 // plan put the weight. supports_op's other declines are outside this predicate:
-// those by the activation's shape (Q4_1 against a one-row activation, for one)
-// need the graph, which the plan does not carry, and those by op kind (a
-// GET_ROWS of a type with no SYCL gather kernel, for one) are not questions of
-// the MUL_MAT allowlist. The result names the clause that fired (nullptr =
-// none); each clause is a residency decline or the allowlist type decline:
+// those by the activation's shape (an IQ weight against a one-row activation
+// with several planes, for one) need the graph, which the plan does not carry,
+// and those by op kind (a GET_ROWS of a type with no SYCL gather kernel, for
+// one) are not questions of the MUL_MAT allowlist. The result names the clause
+// that fired (nullptr = none); each clause is a residency decline or the
+// allowlist type decline:
 //   "layer"      a dense layer planned on the host (layer_device < 0;
 //                ggml_sycl_op_is_planned_on_host's "layer_device<0").
 //   "kv"         a layer whose KV is planned on the host, using the plan's own
@@ -135327,10 +136129,6 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
                     if (a->ne[2] != b->ne[2] || a->ne[2] > 2) {
                         return false;
                     }
-                }
-                if (a_type == GGML_TYPE_Q4_1 && b->ne[1] == 1) {
-                    // Q4_1 small-n path can exceed error tolerance; prefer fallback.
-                    return false;
                 }
                 if (a_type == GGML_TYPE_IQ4_NL || a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ3_XXS ||
                     a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ2_XXS || a_type == GGML_TYPE_IQ2_XS ||
@@ -137819,6 +138617,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_execution_session_finish_reset") == 0) {
         return (void *) ggml_backend_sycl_execution_session_finish_reset;
+    }
+    if (strcmp(name, "ggml_backend_sycl_model_teardown_begin") == 0) {
+        return (void *) ggml_backend_sycl_model_teardown_begin;
     }
     if (strcmp(name, "ggml_backend_sycl_model_unloaded_token") == 0) {
         return (void *) ggml_backend_sycl_model_unloaded_token;

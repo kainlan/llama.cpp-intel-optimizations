@@ -3556,6 +3556,12 @@ static __dpct_inline__ float vec_dot_iq2_xs_q8_1_id(const void * __restrict__ vb
     return vec_dot_iq2_xs_q8_1(vbq, bq8_1, iqs, iq2xs_grid);
 }
 
+static __dpct_inline__ float vec_dot_iq1_s_q8_1_id(const void * __restrict__ vbq,
+                                                   const block_q8_1 * __restrict__ bq8_1,
+                                                   const int & iqs) {
+    return vec_dot_iq1_s_q8_1(vbq, bq8_1, iqs, iq1s_grid_gpu);
+}
+
 template <int qk, int qi, typename block_q_t, int vdr>
 static void mul_mat_vec_q_iq1_s_q8_1(const void * __restrict__ vx,
                                      const void * __restrict__ vy,
@@ -18027,12 +18033,15 @@ bool mmvq_moe_batched_dispatch(ggml_backend_sycl_context &      ctx,
             }
             have_kernel_event = true;
             break;
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
@@ -22869,12 +22878,15 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
             }
             have_kernel_event = true;
             break;
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
@@ -24279,6 +24291,33 @@ bool mmvq_submit_quant_aos_id(sycl::queue &                    q,
                 return false;
             }
             event = mmvq_submit_aos_id_impl<GGML_TYPE_IQ3_S, QK_K, QI3_S / 2, block_iq3_s, 1, vec_dot_iq3_s_q8_1_id>(
+                q, expert_ptrs_device, y_q8_1, ids_device, dst, ncols, nrows_per_expert, total_batches, n_ids, n_tokens,
+                ne11, ids_nb0, ids_nb1, q8_nb11, q8_nb12, dst_nb1, dst_nb2, deps, nullptr);
+            break;
+        case GGML_TYPE_IQ1_S:
+            // The dense mul_mat_vec_q_iq1_s_q8_1 tuple (QK_K, QI1_S, vdr 1) with iq1s_grid_gpu via adaptor.
+            if (ncols % QK_K != 0) {
+                return false;
+            }
+            event = mmvq_submit_aos_id_impl<GGML_TYPE_IQ1_S, QK_K, QI1_S, block_iq1_s, 1, vec_dot_iq1_s_q8_1_id>(
+                q, expert_ptrs_device, y_q8_1, ids_device, dst, ncols, nrows_per_expert, total_batches, n_ids, n_tokens,
+                ne11, ids_nb0, ids_nb1, q8_nb11, q8_nb12, dst_nb1, dst_nb2, deps, nullptr);
+            break;
+        case GGML_TYPE_IQ1_M:
+            // The dense mul_mat_vec_q_iq1_m_q8_1 tuple (QK_K, QI1_S, vdr 1); vec_dot_iq1_m_q8_1 is already generic.
+            if (ncols % QK_K != 0) {
+                return false;
+            }
+            event = mmvq_submit_aos_id_impl<GGML_TYPE_IQ1_M, QK_K, QI1_S, block_iq1_m, 1, vec_dot_iq1_m_q8_1>(
+                q, expert_ptrs_device, y_q8_1, ids_device, dst, ncols, nrows_per_expert, total_batches, n_ids, n_tokens,
+                ne11, ids_nb0, ids_nb1, q8_nb11, q8_nb12, dst_nb1, dst_nb2, deps, nullptr);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            // The dense mul_mat_vec_q_iq4_xs_q8_1 tuple (QK_K, QI4_XS / 4, vdr 1); vec_dot_iq4_xs_q8_1 is already generic.
+            if (ncols % QK_K != 0) {
+                return false;
+            }
+            event = mmvq_submit_aos_id_impl<GGML_TYPE_IQ4_XS, QK_K, QI4_XS / 4, block_iq4_xs, 1, vec_dot_iq4_xs_q8_1>(
                 q, expert_ptrs_device, y_q8_1, ids_device, dst, ncols, nrows_per_expert, total_batches, n_ids, n_tokens,
                 ne11, ids_nb0, ids_nb1, q8_nb11, q8_nb12, dst_nb1, dst_nb2, deps, nullptr);
             break;

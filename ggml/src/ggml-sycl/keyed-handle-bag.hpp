@@ -1,9 +1,13 @@
 #pragma once
 // An unordered bag of handles with an index by key, so every handle on one key comes out without a walk of the bag.
 //
-// Why: the MoE pointer table holds one lease per expert it names (moe_expert_ptrs_leases), and an expert loan or evict
-// must take every lease on the device entry it retired off each table it touches. A plain vector made that a walk of
-// every lease of the tensor, per member moved. Here the walk is an index lookup by the entry's key.
+// Why: a MoE pointer table's bag (moe_expert_ptrs_leases) holds the leases its latest upload took on the experts it
+// resolved, and the table's own allocation; an upload replaces them, or, under graph recording, appends to them. It is
+// not one lease per expert the table names: the table can still name an expert an earlier upload wrote, and the bag
+// does not hold that one. The extra's slots (moe_expert_handles) hold the experts of a table built from them, and the
+// experts' storage records hold those of a table written during graph recording. An expert loan or evict must take
+// every lease on the device entry it retired off each bag it touches. A plain vector made that a walk of every lease of
+// the tensor, per member moved. Here the walk is an index lookup by the entry's key.
 //
 // The bag keeps its handles in one vector, so it iterates, indexes and moves out as one; its order is not meaningful
 // (a removal moves the last handle into the gap). A handle the key function gives no key (not a cache entry's weight)

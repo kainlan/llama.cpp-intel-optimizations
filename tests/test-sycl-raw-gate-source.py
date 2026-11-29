@@ -21,7 +21,9 @@ read:
   first arena reservation, and read only by the gate's figure; only the pure helpers and the two log lines read it;
 - a refusal names the request, the arena, the raw rows, the term, the device total and what fits; the figure is
   printed at INFO once per device per arena size, so a line printed before the arena existed is printed again;
-- the memory design doc describes the raw gate, and no source still names the overcommit guard it replaced.
+- the memory design doc describes the raw gate, and no source still names the overcommit guard it replaced;
+- the cache has no tag allocator: the dead allocate(size, lifetime, tag) chain and its raw host fallback are gone, and
+  the live category overload stays.
 
 Host-only text assertions, no SYCL device. llama_test_pytest hands this file to pytest.main(), so the checks live
 inside test_*() functions. Checks read COMMENT-STRIPPED, whitespace-normalised text. Each check has a mutation witness
@@ -350,6 +352,36 @@ def claim_docs_describe_the_raw_gate(doc: str, uc: str, backend: str, e2e: str) 
     )
 
 
+TAG_ALLOCATOR_NAMES = (
+    "vram_alloc_result",
+    "managed_allocs_",
+    "managed_alloc_entry",
+    "allocate_expert(",
+    "unified_cache::alloc_lifetime",
+    "enum class alloc_lifetime",
+    "unified_cache::allocate(",
+    "unified_cache::deallocate(",
+)
+LIVE_CATEGORY_ALLOCATE = (
+    "unified_alloc_result unified_cache_allocate(int device, size_t size, alloc_category category, sycl::queue & queue)"
+)
+# The open-deviation item for this fallback (docs/backend/sycl-memory-design.md, "Pre-allocate up front, reclaim
+# lazily"); it goes with the code.
+RAW_HOST_FALLBACK_ITEM = "*Raw host fallback in `unified_cache::allocate`.*"
+
+
+def claim_cache_has_no_tag_allocator(uc: str, uh: str, doc: str) -> bool:
+    # The tag allocator budgeted, evicted and fell back to raw device and raw host memory outside the plan; it had no
+    # caller. Its names must not come back, and the live category overload must not go with them.
+    c, h = code(uc), code(uh)
+    return (
+        not any(n in src for n in TAG_ALLOCATOR_NAMES for src in (c, h))
+        and LIVE_CATEGORY_ALLOCATE in c
+        and "allocate(tag)" not in doc
+        and RAW_HOST_FALLBACK_ITEM not in doc
+    )
+
+
 def test_gate_sits_at_the_raw_exit():
     assert claim_gate_sits_at_the_raw_exit(UC), (
         "unified_alloc() does not gate its one raw device exit before the tracked malloc, or something before a zone "
@@ -418,6 +450,14 @@ def test_docs_describe_the_raw_gate():
     assert claim_docs_describe_the_raw_gate(DOC, UC, BACKEND, E2E), (
         "docs/backend/sycl-memory-design.md does not describe the raw-allocation gate (its two sites, its figure and "
         "its term), or it or a source still names the overcommit guard the gate replaced"
+    )
+
+
+def test_cache_has_no_tag_allocator():
+    assert claim_cache_has_no_tag_allocator(UC, UH, DOC), (
+        "unified-cache still carries the tag allocator (allocate/deallocate/allocate_expert, managed_allocs_), the "
+        "live alloc_category overload of unified_cache_allocate is gone, or docs/backend/sycl-memory-design.md still "
+        "names allocate(tag) or the raw host fallback item"
     )
 
 
@@ -607,6 +647,16 @@ def test_witness_docs_drop_the_gate():
 
 def test_witness_source_names_the_old_guard():
     assert not claim_docs_describe_the_raw_gate(DOC, UC + "\n// the overcommit guard refuses it\n", BACKEND, E2E)
+
+
+def test_witness_tag_allocator_returns():
+    stub = "\nunified_cache::vram_alloc_result unified_cache::allocate_expert(size_t size) { return {}; }\n"
+    assert not claim_cache_has_no_tag_allocator(UC + stub, UH, DOC)
+
+
+def test_witness_live_overload_deleted():
+    gone = UC.replace(LIVE_CATEGORY_ALLOCATE, "void unified_cache_gone()")
+    assert not claim_cache_has_no_tag_allocator(gone, UH, DOC)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,21 @@
+HEAD=fb46a3c4e ninja=0 load=6.90 before: HostBacking_kB: 4055380 MemAvailable: 184957764 kB Shmem: 2557956 kB 
+settled HostBacking_kB: 3978052 MemAvailable: 188164452 kB Shmem: 2545432 kB 
+kernel_gpu_lines=0
+CMD_RC=0
+stay_mapped_lines=2
+ring_unavailable_lines=1
+moe_exec_layer_lines=38
+stage_window_lines=0
+file_mapped_counter_lines=2
+refusal_lines=0
+258:0.03.425.660 W [PLACEMENT] routed host experts stay mapped, so prompts run them on the CPU: the pinned plan's 57344.0 MB of host memory exceeds the 32768.0 MB budget, and a lazy table refuses it: lazy-table-cache-below-floor floors_and_bodies=6291456 ring_charge=2097152 fit_room=0 p3_room=97677011200. 51811.5 MB of experts go back to the mapping, and 119.5 MB of window-ring room stays held. Th
+3513:0.03.813.843 W [PLACEMENT] routed host experts stay mapped, so prompts run them on the CPU: the pinned plan's 57344.0 MB of host memory exceeds the 32768.0 MB budget, and a lazy table refuses it: lazy-table-cache-below-floor floors_and_bodies=6291456 ring_charge=2097152 fit_room=0 p3_room=97677011200. 52510.3 MB of experts go back to the mapping, and 119.5 MB of window-ring room stays held. T
+4069:2.36.600.132 W [FILE-MAPPED] counters: stream_dma_refusals=0 device_copies_outside_materialization=0
+9853:2.43.524.347 W [MOE-EXEC] device 0: stream ring unavailable: host experts left mapped by the plan (host_matrices_per_layer_max=0 window_slots=0 matrix_bytes_max=0 resident_expert_bytes=12886732800 n_slots=0 bytes=0)
+12592:3.19.729.660 W [FILE-MAPPED] counters: stream_dma_refusals=0 device_copies_outside_materialization=0
+     37 cpu (p=0.04 t_cpu=2989 us t_ring=3061 us ring-unavailable)
+      1 cpu (p=0.04 t_cpu=2731 us t_ring=2827 us ring-unavailable)
+common_perf_print:        eval time =    1909.82 ms /    31 runs   (   61.61 ms per token,    16.23 tokens per second)
+common_perf_print: prompt eval time =   33661.37 ms /  4065 tokens (    8.28 ms per token,   120.76 tokens per second)
+text md5 293c823cf0 (recorded, not scored: the forced budget changes the placement)
+L0B_STEP2_DONE

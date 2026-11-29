@@ -31,8 +31,8 @@
 // barrier, or an empty `single_task` marker).  REUSE instead returns the
 // binbcast kernel's own event, which carries the identical completion guarantee
 // for both consumers -- dst readiness publication and the weight-cache pin
-// release -- without adding a submission.  Opt-in via
-// `GGML_SYCL_BINBCAST_EVENT_MODE=reuse`.
+// release -- without adding a submission.  Default (`REUSE` when unset, empty,
+// or unrecognized); opt-out via `GGML_SYCL_BINBCAST_EVENT_MODE=barrier|safe`.
 enum class ggml_sycl_binbcast_event_mode {
     BARRIER,
     SAFE,
@@ -100,7 +100,7 @@ static void ggml_sycl_binbcast_tracef(const char * fmt, ...) {
 static ggml_sycl_binbcast_event_mode ggml_sycl_get_binbcast_event_mode() {
     const char * env = std::getenv("GGML_SYCL_BINBCAST_EVENT_MODE");
     if (!env || env[0] == '\0') {
-        return ggml_sycl_binbcast_event_mode::BARRIER;
+        return ggml_sycl_binbcast_event_mode::REUSE;
     }
     if (std::strcmp(env, "safe") == 0) {
         return ggml_sycl_binbcast_event_mode::SAFE;
@@ -111,7 +111,7 @@ static ggml_sycl_binbcast_event_mode ggml_sycl_get_binbcast_event_mode() {
     if (std::strcmp(env, "reuse") == 0) {
         return ggml_sycl_binbcast_event_mode::REUSE;
     }
-    return ggml_sycl_binbcast_event_mode::BARRIER;
+    return ggml_sycl_binbcast_event_mode::REUSE;
 }
 
 // Where the completion event handed to the binbcast post-op consumers comes from.
@@ -876,9 +876,17 @@ inline void ggml_sycl_op_bin_bcast(ggml_backend_sycl_context & ctx,
             ggml_sycl_binbcast_tracef("graph-input-miss tensor=%s bytes=%zu device=%d flags=0x%x",
                                       tensor ? tensor->name : "(null)", span_bytes, device,
                                       tensor ? (unsigned) tensor->flags : 0u);
+            // Raw host staging needs a blocking copy, which a recording cannot hold. The throw comes ahead of the
+            // weight branch, the weight cache stage and the staging allocation, so every source that misses here
+            // reaches it, a failing recording takes no staging block from this lambda (resolving the other source may
+            // already have staged that one), and a failed allocation cannot hand the recording the host pointer.
+            throw ggml_sycl_graph_unrecordable_error(std::string(ggml_op_name(dst->op)) + ": source " +
+                                                     (tensor ? tensor->name : "(null)") +
+                                                     " is host memory with no staged copy, so it is not "
+                                                     "graph-recordable");
         }
 
-        if (ggml_sycl_tensor_is_weight(tensor) && !g_ggml_sycl_graph_recording && span_bytes <= 1024ull * 1024ull) {
+        if (ggml_sycl_tensor_is_weight(tensor) && span_bytes <= 1024ull * 1024ull) {
             ggml_sycl_cache_id cache_key = ggml_backend_sycl_get_weight_cache_key(tensor, device);
             ggml_sycl_binbcast_tracef(
                 "cache-stage-try tensor=%s bytes=%zu device=%d src=%p key_valid=%d model=%llu name_hash=0x%llx",
@@ -928,9 +936,6 @@ inline void ggml_sycl_op_bin_bcast(ggml_backend_sycl_context & ctx,
                                   span_bytes, device, source_ptr, staged_result.ptr);
         GGML_SYCL_DEBUG("[SYCL-BINBCAST] staging raw host tensor=%s bytes=%zu device=%d src=%p dst=%p\n",
                         tensor ? tensor->name : "(null)", span_bytes, device, source_ptr, staged_result.ptr);
-        if (g_ggml_sycl_graph_recording) {
-            throw std::runtime_error("bin-broadcast raw host staging is not graph-recordable");
-        }
         ggml_sycl_graph_safe_memcpy(*main_stream, staged_result.ptr, source_ptr, span_bytes).wait();
         ggml_sycl_binbcast_tracef("stage-copied tensor=%s dst=%p", tensor ? tensor->name : "(null)", staged_result.ptr);
         staged_raw_host = true;

@@ -198,10 +198,12 @@ void mem_copy_staged_wait_census_format(const mem_copy_staged_wait_census & cens
 // submission-completion authority, not allocation attempts.  Same English word,
 // different subsystem; there is no relationship to infer.
 //
-// ONLY ggml-sycl.cpp CALLS THIS: the payload-staging site, the block-exec
-// dense host stage and the per-call MoE ids stage.  The staging
-// sites inside mem-ops.cpp still call the static alloc_pinned_stage_handle()
-// directly with k_stage_alloc_retries, and that is deliberate rather than a
+// Its callers are outside mem-ops.cpp: in ggml-sycl.cpp the payload-staging
+// site, the block-exec dense host stage, the per-call MoE ids stage and the
+// expert loan fixture's mapping bounce probe; in unified-cache.cpp the expert
+// mapped-parity report's read-back stage.  The staging sites inside mem-ops.cpp
+// still call the static alloc_pinned_stage_handle() directly with
+// k_stage_alloc_retries, and that is deliberate rather than a
 // half-finished migration: they are in the same TU as the static, so routing
 // them through this exported wrapper would add a call layer and buy nothing.
 // This entry point exists for callers that CANNOT see the static.  Do not

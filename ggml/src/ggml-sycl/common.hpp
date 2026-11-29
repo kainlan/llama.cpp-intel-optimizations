@@ -23,6 +23,7 @@
 #include "graph-prologue-memo.hpp"
 #include "graph-safe-memcpy-width.hpp"
 #include "graph-segment-cache.hpp"
+#include "graph-unrecordable-error.hpp"
 #include "kv-offload.hpp"
 #include "layer-streaming.hpp"
 #include "mem-handle.hpp"
@@ -704,6 +705,7 @@ enum ggml_sycl_ready_query_site {
     GGML_SYCL_READY_QUERY_SITE_MOE_XMX,
     GGML_SYCL_READY_QUERY_SITE_CPU_DISPATCH,
     GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_BATCHED,
+    GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV,
     GGML_SYCL_READY_QUERY_SITE_COUNT,
 };
 
@@ -742,6 +744,8 @@ inline const char * ggml_sycl_ready_query_site_name(ggml_sycl_ready_query_site s
             return "cpu_dispatch";
         case GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_BATCHED:
             return "mul_mat_f32_batched";
+        case GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV:
+            return "mul_mat_f32_small_gemv";
         case GGML_SYCL_READY_QUERY_SITE_OTHER:
         case GGML_SYCL_READY_QUERY_SITE_COUNT:
             break;
@@ -2427,9 +2431,11 @@ bool ggml_sycl_moe_prepare_compact_list(ggml_backend_sycl_context & ctx,
                                         const ggml_tensor *         src0,
                                         int64_t                     total_batches,
                                         bool                        allow_alloc);
-// Whether a dispatch bundle snapshot leaves out a handle whose allocation it already holds. A full-local table holds one
-// lease per expert, so a route that dispatches from it alone takes its leases as they are (NONE) and skips comparing
-// every handle with every other, O(n^2) per node. NONE changes no lifetime and keeps the handles BY_IDENTITY would:
+// Whether a dispatch bundle snapshot leaves out a handle whose allocation it already holds. The bag holds the leases of
+// the slots the table's latest upload was given, not of every slot the table names (the cached bundle,
+// ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle, adds the slots' own handles for that). A route takes those leases
+// as they are (NONE) and skips comparing every handle with every other, O(n^2) per node. NONE changes no lifetime and
+// keeps the handles BY_IDENTITY would:
 // each lease is a different expert's slice, and a slice's identity includes its offset and size, so no two leases
 // compare equal even when every slice is of one buffer. The one handle NONE takes twice is the table's own, which
 // ggml_sycl_set_moe_ptr_table_leases adds to the leases and the snapshot appends again after them: one extra
@@ -2444,6 +2450,9 @@ std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bun
     bool                          include_compact = false,
     bool                          include_missing = false,
     moe_dispatch_bundle_dedup     dedup           = moe_dispatch_bundle_dedup::BY_IDENTITY);
+std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+    const ggml_tensor_extra_gpu * extra,
+    int                           device);
 void ggml_sycl_retain_moe_ptr_table_leases_until_event(ggml_tensor_extra_gpu * extra, int device, sycl::event event);
 const int32_t * ggml_sycl_get_moe_ids_device_ptr(ggml_backend_sycl_context & ctx,
                                                  const ggml_tensor *         ids,
@@ -4040,6 +4049,37 @@ struct ggml_tensor_extra_gpu_weight_ext {
         return moe_ptrs_ptr_raw(dev);
     }
 
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> invalidate_moe_ptr_table_cached_bundle_locked(int dev) {
+        if (!ggml_sycl_valid_device_index(dev)) {
+            return {};
+        }
+        ++moe_ptr_table_bundle_generation[dev];
+        return std::move(moe_ptr_table_cached_bundle[dev]);
+    }
+
+    void invalidate_moe_ptr_table_cached_bundle(int dev) {
+        if (!ggml_sycl_valid_device_index(dev)) {
+            return;
+        }
+        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
+        {
+            std::lock_guard<std::mutex> lock(moe_ptr_table_bundle_mutex[dev]);
+            dropped = invalidate_moe_ptr_table_cached_bundle_locked(dev);
+        }
+        dropped.reset();
+    }
+
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> mark_moe_device_table_stale_locked(int dev) {
+        if (!ggml_sycl_valid_device_index(dev)) {
+            return {};
+        }
+        moe_device_table_valid[dev]          = false;
+        moe_full_local_probe_generation[dev] = 0;
+        moe_full_local_probe_layout[dev]     = GGML_LAYOUT_AOS;
+        moe_full_local_probe_ok[dev]         = false;
+        return invalidate_moe_ptr_table_cached_bundle_locked(dev);
+    }
+
     // Marks `dev`'s device pointer table stale and forgets its full-local probe, so moe_ptrs_ptr() answers nullptr and
     // the next MUL_MAT_ID or preload rebuilds the table instead of trusting a pointer to an expert it no longer holds.
     void mark_moe_device_table_stale(int dev) {
@@ -4050,6 +4090,7 @@ struct ggml_tensor_extra_gpu_weight_ext {
         moe_full_local_probe_generation[dev] = 0;
         moe_full_local_probe_layout[dev]     = GGML_LAYOUT_AOS;
         moe_full_local_probe_ok[dev]         = false;
+        invalidate_moe_ptr_table_cached_bundle(dev);
     }
 
     bool build_moe_ptr_payload_from_handles(int                   dev,
@@ -4490,7 +4531,11 @@ struct ggml_tensor_extra_gpu_weight_ext {
     ggml_sycl::moe_route_table         moe_route_tables[GGML_SYCL_MAX_DEVICES];
     std::vector<ggml_sycl::mem_handle> moe_expert_handles[GGML_SYCL_MAX_DEVICES];
     std::vector<void *>                moe_expert_ptr_payload[GGML_SYCL_MAX_DEVICES];
-    ggml_sycl::moe_lease_bag                        moe_expert_ptrs_leases[GGML_SYCL_MAX_DEVICES];
+    ggml_sycl::moe_lease_bag           moe_expert_ptrs_leases[GGML_SYCL_MAX_DEVICES];
+    mutable std::mutex                 moe_ptr_table_bundle_mutex[GGML_SYCL_MAX_DEVICES];
+    mutable std::shared_ptr<const std::vector<ggml_sycl::mem_handle>>
+                     moe_ptr_table_cached_bundle[GGML_SYCL_MAX_DEVICES];
+    mutable uint64_t moe_ptr_table_bundle_generation[GGML_SYCL_MAX_DEVICES] = { 0 };
 
     // MoE compact pointer list (row-major by id) and missing flag.
     ggml_sycl::mem_handle moe_expert_ptrs_compact_handle[GGML_SYCL_MAX_DEVICES];
@@ -6760,6 +6805,13 @@ struct ggml_backend_sycl_context {
         fattn_seq_id_buffers  seq_ids;
         fattn_operand_stage   operand_stage;
     } fattn_buffers;
+
+    // Reusable per-context Q8_1 scratch slot for NVFP4 resident decode on the context's in-order stream.
+    // Still retained per-node until kernel completion so destruction or growth cannot free an in-flight buffer.
+    ggml_sycl::mem_handle resident_decode_q8_scratch;
+    size_t                resident_decode_q8_scratch_bytes  = 0;
+    int                   resident_decode_q8_scratch_device = -1;
+    sycl::queue *         resident_decode_q8_scratch_queue  = nullptr;
 
     queue_ptr qptrs[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_STREAMS] = { { nullptr } };
 

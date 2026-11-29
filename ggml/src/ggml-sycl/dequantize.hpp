@@ -980,10 +980,9 @@ static void dequantize_block_q4_1(const void * __restrict__ vx, dst_t * __restri
 //================================== k-quants
 
 template<typename dst_t>
-static void dequantize_block_q2_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
-                                  const sycl::nd_item<3> &item_ct1) {
+static void dequantize_block_q2_K_at(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                     const int64_t i, const sycl::nd_item<3> &item_ct1) {
 
-    const int64_t i = item_ct1.get_group(2);
     const block_q2_K * x = (const block_q2_K *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1016,10 +1015,15 @@ static void dequantize_block_q2_K(const void * __restrict__ vx, dst_t * __restri
 }
 
 template<typename dst_t>
-static void dequantize_block_q3_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
+static void dequantize_block_q2_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
                                   const sycl::nd_item<3> &item_ct1) {
+    dequantize_block_q2_K_at(vx, yy, item_ct1.get_group(2), item_ct1);
+}
 
-    const int64_t i = item_ct1.get_group(2);
+template<typename dst_t>
+static void dequantize_block_q3_K_at(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                     const int64_t i, const sycl::nd_item<3> &item_ct1) {
+
     const block_q3_K * x = (const block_q3_K *) vx;
 
 #if QK_K == 256
@@ -1068,6 +1072,12 @@ static void dequantize_block_q3_K(const void * __restrict__ vx, dst_t * __restri
     }
 #endif
 
+}
+
+template<typename dst_t>
+static void dequantize_block_q3_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                  const sycl::nd_item<3> &item_ct1) {
+    dequantize_block_q3_K_at(vx, yy, item_ct1.get_group(2), item_ct1);
 }
 
 template<typename dst_t>
@@ -1150,11 +1160,9 @@ inline void dequantize_q4_K_common(dst_t * __restrict__ y, const uint8_t * __res
 }
 
 template<typename dst_t>
-static void dequantize_block_q4_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
-                                  uint8_t* scales_local, const sycl::nd_item<3> &item_ct1) {
+static void dequantize_block_q4_K_at(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                     uint8_t* scales_local, const int64_t i, const sycl::nd_item<3> &item_ct1) {
     const block_q4_K * x = (const block_q4_K *) vx;
-
-    const int64_t i = item_ct1.get_group(2);
 
 #if QK_K == 256
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1182,6 +1190,12 @@ static void dequantize_block_q4_K(const void * __restrict__ vx, dst_t * __restri
     y[tid+ 0] = d * (x[i].scales[0] & 0xF) * (q[tid] & 0xF) - m * (x[i].scales[0] >> 4);
     y[tid+32] = d * (x[i].scales[1] & 0xF) * (q[tid] >>  4) - m * (x[i].scales[1] >> 4);
 #endif
+}
+
+template<typename dst_t>
+static void dequantize_block_q4_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                  uint8_t* scales_local, const sycl::nd_item<3> &item_ct1) {
+    dequantize_block_q4_K_at(vx, yy, scales_local, item_ct1.get_group(2), item_ct1);
 }
 
 template <typename dst_t>
@@ -1215,11 +1229,9 @@ static void dequantize_block_q4_K_reorder(const void * __restrict__ vx, dst_t * 
 }
 
 template<typename dst_t>
-static void dequantize_block_q5_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
-                                  const sycl::nd_item<3> &item_ct1) {
+static void dequantize_block_q5_K_at(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                     const int64_t i, const sycl::nd_item<3> &item_ct1) {
     const block_q5_K * x = (const block_q5_K *) vx;
-
-    const int64_t i = item_ct1.get_group(2);
 
 #if QK_K == 256
     // assume 64 threads - this is very slightly better than the one below
@@ -1263,11 +1275,15 @@ static void dequantize_block_q5_K(const void * __restrict__ vx, dst_t * __restri
 }
 
 template<typename dst_t>
-static void dequantize_block_q6_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
+static void dequantize_block_q5_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
                                   const sycl::nd_item<3> &item_ct1) {
-    const block_q6_K * x = (const block_q6_K *) vx;
+    dequantize_block_q5_K_at(vx, yy, item_ct1.get_group(2), item_ct1);
+}
 
-    const int64_t i = item_ct1.get_group(2);
+template<typename dst_t>
+static void dequantize_block_q6_K_at(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                     const int64_t i, const sycl::nd_item<3> &item_ct1) {
+    const block_q6_K * x = (const block_q6_K *) vx;
 #if QK_K == 256
 
     // assume 64 threads - this is very slightly better than the one below
@@ -1308,6 +1324,12 @@ static void dequantize_block_q6_K(const void * __restrict__ vx, dst_t * __restri
 #endif
 }
 
+template<typename dst_t>
+static void dequantize_block_q6_K(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                  const sycl::nd_item<3> &item_ct1) {
+    dequantize_block_q6_K_at(vx, yy, item_ct1.get_group(2), item_ct1);
+}
+
 template <typename dst_t>
 static void dequantize_block_q6_K_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy,
                                           const sycl::nd_item<3> & item_ct1, int64_t n_blocks) {
@@ -1341,13 +1363,13 @@ static void dequantize_block_q6_K_reorder(const void * __restrict__ vx, dst_t * 
 }
 
 template<typename dst_t>
-static void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy,
-                                     const sycl::nd_item<3> &item_ct1,
-                                     const uint64_t *iq2xxs_grid_ptr,
-                                     const uint8_t *ksigns_iq2xs_ptr,
-                                     const uint8_t *kmask_iq2xs_ptr) {
+static void dequantize_block_iq2_xxs_at(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                        const int64_t i,
+                                        const sycl::nd_item<3> &item_ct1,
+                                        const uint64_t *iq2xxs_grid_ptr,
+                                        const uint8_t *ksigns_iq2xs_ptr,
+                                        const uint8_t *kmask_iq2xs_ptr) {
 
-    const int64_t i = item_ct1.get_group(2);
     const block_iq2_xxs * x = (const block_iq2_xxs  *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1369,13 +1391,23 @@ static void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __res
 }
 
 template<typename dst_t>
-static void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __restrict__ yy,
-                                    const sycl::nd_item<3> &item_ct1,
-                                    const uint64_t *iq2xs_grid,
-                                    const uint8_t *ksigns_iq2xs,
-                                    const uint8_t *kmask_iq2xs) {
+static void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                     const sycl::nd_item<3> &item_ct1,
+                                     const uint64_t *iq2xxs_grid_ptr,
+                                     const uint8_t *ksigns_iq2xs_ptr,
+                                     const uint8_t *kmask_iq2xs_ptr) {
+    dequantize_block_iq2_xxs_at(vx, yy, item_ct1.get_group(2), item_ct1, iq2xxs_grid_ptr, ksigns_iq2xs_ptr,
+                                kmask_iq2xs_ptr);
+}
 
-    const int64_t i = item_ct1.get_group(2);
+template<typename dst_t>
+static void dequantize_block_iq2_xs_at(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                       const int64_t i,
+                                       const sycl::nd_item<3> &item_ct1,
+                                       const uint64_t *iq2xs_grid,
+                                       const uint8_t *ksigns_iq2xs,
+                                       const uint8_t *kmask_iq2xs) {
+
     const block_iq2_xs * x = (const block_iq2_xs *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1394,12 +1426,20 @@ static void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __rest
 
 }
 
+template<typename dst_t>
+static void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                    const sycl::nd_item<3> &item_ct1,
+                                    const uint64_t *iq2xs_grid,
+                                    const uint8_t *ksigns_iq2xs,
+                                    const uint8_t *kmask_iq2xs) {
+    dequantize_block_iq2_xs_at(vx, yy, item_ct1.get_group(2), item_ct1, iq2xs_grid, ksigns_iq2xs, kmask_iq2xs);
+}
+
 template <typename dst_t>
 __dpct_inline__ static void
-dequantize_block_iq2_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
-                       const sycl::nd_item<3> &item_ct1) {
+dequantize_block_iq2_s_at(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                          const int64_t i, const sycl::nd_item<3> &item_ct1) {
 
-    const int64_t i = item_ct1.get_group(2);
     const block_iq2_s * x = (const block_iq2_s *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1420,14 +1460,21 @@ dequantize_block_iq2_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
 }
 
-template<typename dst_t>
-static void dequantize_block_iq3_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy,
-                                     const sycl::nd_item<3> &item_ct1,
-                                     const uint32_t *iq3xxs_grid,
-                                     const uint8_t *ksigns_iq2xs,
-                                     const uint8_t *kmask_iq2xs) {
+template <typename dst_t>
+__dpct_inline__ static void
+dequantize_block_iq2_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                       const sycl::nd_item<3> &item_ct1) {
+    dequantize_block_iq2_s_at(vx, yy, item_ct1.get_group(2), item_ct1);
+}
 
-    const int64_t i = item_ct1.get_group(2);
+template<typename dst_t>
+static void dequantize_block_iq3_xxs_at(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                        const int64_t i,
+                                        const sycl::nd_item<3> &item_ct1,
+                                        const uint32_t *iq3xxs_grid,
+                                        const uint8_t *ksigns_iq2xs,
+                                        const uint8_t *kmask_iq2xs) {
+
     const block_iq3_xxs * x = (const block_iq3_xxs  *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1452,13 +1499,21 @@ static void dequantize_block_iq3_xxs(const void * __restrict__ vx, dst_t * __res
 
 }
 
+template<typename dst_t>
+static void dequantize_block_iq3_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy,
+                                     const sycl::nd_item<3> &item_ct1,
+                                     const uint32_t *iq3xxs_grid,
+                                     const uint8_t *ksigns_iq2xs,
+                                     const uint8_t *kmask_iq2xs) {
+    dequantize_block_iq3_xxs_at(vx, yy, item_ct1.get_group(2), item_ct1, iq3xxs_grid, ksigns_iq2xs, kmask_iq2xs);
+}
+
 template <typename dst_t>
 __dpct_inline__ static void
-dequantize_block_iq3_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
-                       const sycl::nd_item<3> &item_ct1,
-                       const uint8_t *kmask_iq2xs, const uint32_t *iq3s_grid) {
+dequantize_block_iq3_s_at(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                          const int64_t i, const sycl::nd_item<3> &item_ct1,
+                          const uint8_t *kmask_iq2xs, const uint32_t *iq3s_grid) {
 
-    const int64_t i = item_ct1.get_group(2);
     const block_iq3_s * x = (const block_iq3_s *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1484,11 +1539,18 @@ dequantize_block_iq3_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
 template <typename dst_t>
 __dpct_inline__ static void
-dequantize_block_iq1_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
+dequantize_block_iq3_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
                        const sycl::nd_item<3> &item_ct1,
-                       const uint32_t *iq1s_grid_gpu) {
+                       const uint8_t *kmask_iq2xs, const uint32_t *iq3s_grid) {
+    dequantize_block_iq3_s_at(vx, yy, item_ct1.get_group(2), item_ct1, kmask_iq2xs, iq3s_grid);
+}
 
-    const int64_t i = item_ct1.get_group(2);
+template <typename dst_t>
+__dpct_inline__ static void
+dequantize_block_iq1_s_at(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                          const int64_t i, const sycl::nd_item<3> &item_ct1,
+                          const uint32_t *iq1s_grid_gpu) {
+
     const block_iq1_s * x = (const block_iq1_s  *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1514,11 +1576,18 @@ dequantize_block_iq1_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
 template <typename dst_t>
 __dpct_inline__ static void
-dequantize_block_iq1_m(const void *__restrict__ vx, dst_t *__restrict__ yy,
+dequantize_block_iq1_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
                        const sycl::nd_item<3> &item_ct1,
                        const uint32_t *iq1s_grid_gpu) {
+    dequantize_block_iq1_s_at(vx, yy, item_ct1.get_group(2), item_ct1, iq1s_grid_gpu);
+}
 
-    const int64_t i = item_ct1.get_group(2);
+template <typename dst_t>
+__dpct_inline__ static void
+dequantize_block_iq1_m_at(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                          const int64_t i, const sycl::nd_item<3> &item_ct1,
+                          const uint32_t *iq1s_grid_gpu) {
+
     const block_iq1_m * x = (const block_iq1_m  *) vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1548,10 +1617,17 @@ dequantize_block_iq1_m(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
 template <typename dst_t>
 __dpct_inline__ static void
-dequantize_block_iq4_nl(const void *__restrict__ vx, dst_t *__restrict__ yy,
-                        const sycl::nd_item<3> &item_ct1) {
+dequantize_block_iq1_m(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                       const sycl::nd_item<3> &item_ct1,
+                       const uint32_t *iq1s_grid_gpu) {
+    dequantize_block_iq1_m_at(vx, yy, item_ct1.get_group(2), item_ct1, iq1s_grid_gpu);
+}
 
-    const int64_t i = item_ct1.get_group(2);
+template <typename dst_t>
+__dpct_inline__ static void
+dequantize_block_iq4_nl_at(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                           const int64_t i, const sycl::nd_item<3> &item_ct1) {
+
     const block_iq4_nl * x = (const block_iq4_nl *) vx + i*(QK_K/QK4_NL);
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1568,12 +1644,17 @@ dequantize_block_iq4_nl(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
 }
 
+template <typename dst_t>
+__dpct_inline__ static void
+dequantize_block_iq4_nl(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                        const sycl::nd_item<3> &item_ct1) {
+    dequantize_block_iq4_nl_at(vx, yy, item_ct1.get_group(2), item_ct1);
+}
 
 template <typename dst_t>
 __dpct_inline__ static void
-dequantize_block_iq4_xs(const void *__restrict__ vx, dst_t *__restrict__ yy,
-                        const sycl::nd_item<3> &item_ct1) {
-    const int64_t i = item_ct1.get_group(2);
+dequantize_block_iq4_xs_at(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                           const int64_t i, const sycl::nd_item<3> &item_ct1) {
     const block_iq4_xs * x = (const block_iq4_xs *)vx;
 
     const int64_t tid = item_ct1.get_local_id(2);
@@ -1587,6 +1668,13 @@ dequantize_block_iq4_xs(const void *__restrict__ vx, dst_t *__restrict__ yy,
         y[j+ 0] = d * kvalues_iq4nl[q4[j] & 0xf];
         y[j+16] = d * kvalues_iq4nl[q4[j] >>  4];
     }
+}
+
+template <typename dst_t>
+__dpct_inline__ static void
+dequantize_block_iq4_xs(const void *__restrict__ vx, dst_t *__restrict__ yy,
+                        const sycl::nd_item<3> &item_ct1) {
+    dequantize_block_iq4_xs_at(vx, yy, item_ct1.get_group(2), item_ct1);
 }
 
 // Block dequantization kernel for MXFP4

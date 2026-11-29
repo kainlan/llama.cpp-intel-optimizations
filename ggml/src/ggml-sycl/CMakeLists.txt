@@ -1054,9 +1054,10 @@ if (BUILD_TESTING)
     # and never block the host. Numbers: test-sycl-dsv4-hc-kernels (host) and test-backend-ops (device).
     # TOP_K_MASK joins them on the same terms, plus: the capability query llama's fused-op resolver asks is
     # supports_op's body with only the placement declines off; while recording, the op reads a graph input through
-    # the pre-stage's device copy (the lookup bin-broadcast shares, graph-input-staged.hpp) and throws before any
-    # submit on a source that is neither staged nor device memory, so the segment runs directly; and its kernel has a
-    # barrier between the -inf fill and the kept cells.
+    # the pre-stage's device copy (the lookup bin-broadcast shares, graph-input-staged.hpp), and on a source that is
+    # neither pre-staged nor device memory it throws before it submits its own kernel (resolving the source may
+    # already have staged it), and the recorder that catches the throw decides what runs instead
+    # (graph-unrecordable-error.hpp); and its kernel has a barrier between the -inf fill and the kept cells.
     # --self-test: the allocation and host-wait checks are absence-based and pass on a tree that never had them.
     add_test(NAME sycl-dsv4-ops-source
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-dsv4-ops-source.py
@@ -3593,6 +3594,10 @@ set_tests_properties(mem-handle-eviction PROPERTIES
     # Exits 77 when no SYCL device is available; without SKIP_RETURN_CODE
     # ctest renders that as FAILED rather than Skipped (llama.cpp-ivin).
     SKIP_RETURN_CODE 77
+    # A run in which any case skipped proves nothing about that case, so it
+    # fails rather than reading green. A whole-binary skip prints other text
+    # and still reports as Skipped through SKIP_RETURN_CODE.
+    FAIL_REGULAR_EXPRESSION "PASSED WITH SKIPS"
 )
 if (Python3_Interpreter_FOUND)
     add_test(NAME mem-handle-eviction-b70-repeat-clean-exit
@@ -4476,6 +4481,37 @@ if (IntelSYCL_FOUND)
 endif()
 add_test(NAME test-sycl-zone-exact-alloc COMMAND test-sycl-zone-exact-alloc)
 set_tests_properties(test-sycl-zone-exact-alloc PROPERTIES
+    LABELS "sycl;hostonly;tdd"
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 120
+    SKIP_RETURN_CODE 77
+)
+
+# Test: the host-only mock unified_cache the lazy-reclaim cases run on. A real unified_cache on the OpenCL CPU
+# device, registered through unified_cache_register_for_queue() with a one-chunk arena, so the selector is pinned to
+# it: no GPU.
+add_executable(test-sycl-lazy-reclaim-mock
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-lazy-reclaim-mock.cpp
+)
+target_include_directories(test-sycl-lazy-reclaim-mock PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-lazy-reclaim-mock PRIVATE ${MEM_HANDLE_CONCURRENCY_TEST_SYCL_OPTIONS})
+target_link_options(test-sycl-lazy-reclaim-mock PRIVATE ${MEM_HANDLE_CONCURRENCY_TEST_SYCL_OPTIONS})
+target_compile_definitions(test-sycl-lazy-reclaim-mock PRIVATE
+    GGML_SYCL_WARP_SIZE=32
+    GGML_SYCL_DNNL=${GGML_SYCL_DNNL}
+    GGML_SYCL_PRIVATE_TESTING=1
+)
+target_link_libraries(test-sycl-lazy-reclaim-mock PRIVATE ggml-sycl-private-fixtures Threads::Threads)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-lazy-reclaim-mock PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+add_test(NAME test-sycl-lazy-reclaim-mock COMMAND test-sycl-lazy-reclaim-mock)
+set_tests_properties(test-sycl-lazy-reclaim-mock PROPERTIES
     LABELS "sycl;hostonly;tdd"
     ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
     TIMEOUT 120

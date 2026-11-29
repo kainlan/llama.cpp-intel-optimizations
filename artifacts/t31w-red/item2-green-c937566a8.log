@@ -1,0 +1,4 @@
+== item2-green-c937566a8: test-zone-sizing at c937566a8 (c937566a8 sycl: a settle never replaces an admission newer than the one it read) against <RED>/tree-c937566a8
+== run
+PASS: zone-sizing structural path-scoped maxima
+== exit 0

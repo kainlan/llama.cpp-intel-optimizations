@@ -1,0 +1,4 @@
+== item4-control-194a6502e: test-zone-sizing at 194a6502e (194a6502e test-zone-sizing: pin the next admission over a zone kept short) against <RED>/tree-194a6502e
+== run
+PASS: zone-sizing structural path-scoped maxima
+== exit 0

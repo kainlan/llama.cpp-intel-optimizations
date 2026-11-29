@@ -104,11 +104,11 @@ memory**. It manages five named zones:
 
 | Zone (`vram_zone_id`) | Purpose | Allocation lifetime |
 |---|---|---|
-| `KV` | KV cache buffers | Per context; reset at context free |
+| `KV` | KV cache buffers | Per context |
 | `WEIGHT` | Model weight cache | Process-scoped; evicted under pressure |
 | `ONEDNN` | oneDNN FP16 scratch | Fixed region per model load |
 | `RUNTIME` | Compute buffers, MoE pools, TP buffers | Per model load; some per-token |
-| `SCRATCH` | Per-token scratch; reset between tokens | Token-scoped |
+| `SCRATCH` | Per-token scratch | Token-scoped (epoch regions; see `sycl-memory-design.md`) |
 
 Plus a host-pinned tier managed by `host_zone_id` (`pinned-pool.hpp:56`), which
 has four named zones distinct from `vram_zone_id`:
@@ -246,6 +246,22 @@ committed, so not yet in `live_model_mask_`) model could be the true owner;
 this is exactly the race the existing `MODEL_TEARDOWN`-always-preserve rule
 guards against. See `llama.cpp-zjz6`'s tracker comment for the full evidence
 chain and the follow-up fix ticket.
+
+**Reclaim is lazy (owner ruling 2026-11-27, design approved 2026-11-28).** This paragraph states the design; it is
+not the lazy ring's reap of section 12.5. Under the design freeing an entry returns no room and writes nothing. An
+entry's room may be reclaimed only when no `mem_handle` and no event-held lease (section 12.6) refers to it and its
+last command's completion event is complete, read without a wait; it is reclaimed in `zone_alloc` on a miss, oldest
+first, only the bytes the request is short of, skipping entries that are not ready, and a miss the ready entries cannot
+cover is refused by name. Besides a zone miss, zone room is reclaimed only by a cache teardown and by a model-scoped
+reclaim. A zone block that is not a cache entry and is not queued goes straight back to free when it is released; that
+is not a reclaim. A RECLAIMABLE entry (a revivable retire in the planned code) is revived with no copy and becomes
+RECLAIMED (generation bumped) only when its room is taken; it is not the terminal RETIRED of a graph epoch (section
+12.2). Each zone answers two figures, its free bytes and the bytes it could free now without a wait (ready deferred zone
+frees, then ready RECLAIMABLE rooms), and every placement or admission decision counts both (owner clarification
+2026-11-28). A request that fits in free plus reclaimable room reclaims its shortfall in the same call. Today's code
+does not do this yet, and the lazy-reclaim plan (`docs/plans/2026-11-28-lazy-reclaim-unified-cache.md`) leaves some
+limits. Both lists, and the terms used here (cache teardown, model-scoped reclaim), are in
+`docs/backend/sycl-memory-design.md`, "Pre-allocate up front, reclaim lazily".
 
 ### 1.3 `mem_handle` (`ggml_sycl::mem_handle`)
 
@@ -780,9 +796,12 @@ triplet's host copy keeps its owner until the refill retires it. A named move
 graph boundary. Its admit brings named host triplets onto the card, mints each
 device copy from the WEIGHT zone at the size direct staging gives the expert, and
 retires the pinned host copy once its last lease drains. Its evict moves named
-resident triplets to pinned host storage through the loan's cache body; the
-device copy's room returns only when a later deferred-free pass reaps the
-retired entry, so an admit in the same call never gets it.
+resident triplets to pinned host storage through the loan's cache body; today the
+device copy's room returns only when a later deferred-free pass reaps the retired
+entry, so an admit in the same call never gets it. Under the lazy-reclaim design
+(section 1.2, "Reclaim is lazy") the admit's own zone miss will reclaim that room
+once the entry is ready, and an evict of a weight whose clean host copy was kept
+will write nothing.
 
 ---
 
@@ -1595,8 +1614,8 @@ The target lock inventory and mandatory order is concrete:
 | L1 | planned `lifecycle_registry_mutex`; current `g_tensor_inventory_mutex`, `g_sycl_load_summary_mutex`, `g_sycl_weight_identity_mutex`, `g_sycl_weight_usage_mutex`, `g_sycl_usage_unknown_mutex`, `g_layer_map_mutex`, `g_moe_phase_tiled_demoted_mutex`, `g_moe_phase_i8_demoted_mutex` | one process registry; transitional globals use sentinel rule below |
 | L2 | planned `device_execution_mutex[device]`; transitional `g_sycl_graph_compute_mutex` | ascending stable device ID |
 | L3 | planned `owner_registry_mutex` plus keyed `context_graph_mutex[ContextId]`; current `g_sycl_host_weight_extras_mutex`, `g_pending_kv_layer_masks_mutex`, `g_backend_context_by_device_mutex`, `sycl_ctx->graph_mutex`, `g_moe_expert_meta_mutex`, `g_expert_groups_mutex`, `g_expert_popularity_mutex`, `g_routing_indices_cache.mutex`, `moe_discovery_registry::mutex_` (`moe-discovery-state.hpp`), `g_moe_bias_state_mutex` | `(ModelId, ContextId, SessionId, SessionResetEpoch, GraphEpoch)` lexicographic |
-| L4 | cache/queue registries and metadata: current global `g_cache_rw_mutex`, per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths), `managed_allocs_mutex_`, `direct_stage_mutex_`, `layer_state_mutex_`, `g_weight_cache_alloc_mutex`, `g_fp16_cache.mtx`, `g_moe_buffers_mutex`, `g_pipeline_copy_queue_mutex`, block-exec function-local `copy_queue_mutex`, `ggml_backend_sycl_context::control_host_allocs_mutex` (`common.hpp`), `managed_host_pinned_buffers_mutex()`, the MoE MMID workspace registry's `moe_mmid_workspace_registry::state::mutex` (`moe-mmid-workspace.cpp`), and, last, the device cache's SCRATCH marked set `unified_cache::marked_set_mutex_` (taken before any pool call; the pinned pool's `mutex_` is the one listed lock named inside it) | device ID, ContextId (zero if absent), cache instance ID, then listed lock ordinal |
-| L5 | allocation/pool/work locks: first, the pinned host pool's `pinned_chunk_pool::mutex_` (`pinned-pool.hpp`; `grow_into` and the footprint reconcile nest `g_runtime_alloc_mutex` under it); current `vram_zone::alloc_mutex`, `staging_mutex_`, `dma_staging_mutex_`, `onednn_scratch_mutex_`, `pp_moe_onednn_scratch_mutex_`, `persistent_scratch_mutex_`, `prefetch_lifecycle_mutex_`, `prefetch_mutex_`, `partial_mutex_`, `g_runtime_alloc_mutex`, `g_offload_pool_mutex`, `g_offload_host_alloc_by_tag_mutex`, `g_pp_moe_onednn_scratch_slot_state[device].mutex`, the MoE CONTROL reservation ledger's file-local `g_mutex` (`moe-control-plan.cpp`), graph-local `arena_handles_mutex`, the host SCRATCH demand ledger's `host_scratch_ledger::mutex_` and the host holder plan's `host_holder_plans::mutex_` (both `host-zone-plan.hpp`), the host SCRATCH transactions' `unified_cache::host_scratch_txn_mutex_` (`unified-cache.hpp`), the ONEDNN zone plan's `unified_cache::onednn_zone_plan_mutex_` (`unified-cache.hpp`), the placement plans' `g_lifecycle_plan_mutex` (`unified-cache.cpp`), the MMID workspace pools' `registry_pool_state::mutex` and `moe_mmid_workspace_pool::state::mutex` (`moe-mmid-workspace.cpp`), the lazy IO pool registry's `g_lazy_registry_mutex` (`lazy-io-pool.cpp`), the lazy row cache's per-shard `lazy_row_cache::shard::mutex` (`lazy-row-cache.cpp`), the lazy landing slab's per-slot `lazy_landing_slot::lock` (`lazy-io-pool.hpp`), the lazy IO engine's per-pool queue lock `lazy_io_engine::mutex` (`lazy-io-pool.cpp`), the lazy STORAGE decline record's `g_lazy_decline_mutex` (`unified-cache.cpp`), and, last, the retained-handle store's `retained_handle_state::mutex` (`mem-handle.cpp`) | device ID, zone enum, subsystem ordinal above, then allocation ordinal |
+| L4 | cache/queue registries and metadata: current global `g_cache_rw_mutex`, per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths), `direct_stage_mutex_`, `layer_state_mutex_`, `g_weight_cache_alloc_mutex`, `g_fp16_cache.mtx`, `g_moe_buffers_mutex`, `g_pipeline_copy_queue_mutex`, block-exec function-local `copy_queue_mutex`, `ggml_backend_sycl_context::control_host_allocs_mutex` (`common.hpp`), `managed_host_pinned_buffers_mutex()`, the MoE MMID workspace registry's `moe_mmid_workspace_registry::state::mutex` (`moe-mmid-workspace.cpp`), and, last, the device cache's SCRATCH marked set `unified_cache::marked_set_mutex_` (taken before any pool call; the pinned pool's `mutex_` is the one listed lock named inside it) | device ID, ContextId (zero if absent), cache instance ID, then listed lock ordinal |
+| L5 | allocation/pool/work locks: first, the pinned host pool's `pinned_chunk_pool::mutex_` (`pinned-pool.hpp`; `grow_into` and the footprint reconcile nest `g_runtime_alloc_mutex` under it); current `vram_zone::alloc_mutex`, `staging_mutex_`, `dma_staging_mutex_`, `onednn_scratch_mutex_`, `pp_moe_onednn_scratch_mutex_`, `persistent_scratch_mutex_`, `prefetch_lifecycle_mutex_`, `prefetch_mutex_`, `partial_mutex_`, `g_runtime_alloc_mutex`, `g_offload_pool_mutex`, `g_offload_host_alloc_by_tag_mutex`, `g_pp_moe_onednn_scratch_slot_state[device].mutex`, the MoE CONTROL reservation ledger's file-local `g_mutex` (`moe-control-plan.cpp`), graph-local `arena_handles_mutex`, the host SCRATCH demand ledger's `host_scratch_ledger::mutex_` and the host holder plan's `host_holder_plans::mutex_` (both `host-zone-plan.hpp`), the host SCRATCH transactions' `unified_cache::host_scratch_txn_mutex_` (`unified-cache.hpp`), the ONEDNN zone plan's `unified_cache::onednn_zone_plan_mutex_` (`unified-cache.hpp`), the dense scratch plan table's `g_planned_load_terms.mutex` (`unified-cache.cpp`; after `onednn_scratch_mutex_`, which is held across a zone sizing that takes it), the placement plans' `g_lifecycle_plan_mutex` (`unified-cache.cpp`), the MMID workspace pools' `registry_pool_state::mutex` and `moe_mmid_workspace_pool::state::mutex` (`moe-mmid-workspace.cpp`), the lazy IO pool registry's `g_lazy_registry_mutex` (`lazy-io-pool.cpp`), the lazy row cache's per-shard `lazy_row_cache::shard::mutex` (`lazy-row-cache.cpp`), the lazy landing slab's per-slot `lazy_landing_slot::lock` (`lazy-io-pool.hpp`), the lazy IO engine's per-pool queue lock `lazy_io_engine::mutex` (`lazy-io-pool.cpp`), the lazy STORAGE decline record's `g_lazy_decline_mutex` (`unified-cache.cpp`), and, last, the retained-handle store's `retained_handle_state::mutex` (`mem-handle.cpp`) | device ID, zone enum, subsystem ordinal above, then allocation ordinal |
 | isolated C | planned `aggregate_completion_mutex[device]` for completion/quarantine queue mechanics | never co-held with L1-L5 or another C lock |
 | isolated D | current `g_residency_diag_mutex`, `g_sycl_canonical_checksum_mutex`, `g_sycl_alloc_trace_mutex`, the zone-reset audit's `zone_audit_state::mutex` (`unified-cache.cpp`), and planned `lifecycle_diagnostic_mutex` | never co-held with L1-L5/C or another D lock; format records before taking D |
 
@@ -1898,15 +1917,54 @@ pool's `mutex_` are taken only after it drops. The ledger's `drop_context` and
 The ONEDNN zone plan's `unified_cache::onednn_zone_plan_mutex_`
 (`unified-cache.hpp`; docs/backend/sycl-memory-design.md, "Where the zone plan
 lives") guards one cache's stored plan for its own ONEDNN zone, the two figures
-the zone was sized from. It sits at L5 and is **strictly leaf: each of its five
-accessors takes it alone and calls only the pure rules of `zone-sizing.hpp`
-under it, with no allocation, device work, callback or logging.** A reader that
+the zone was sized from, and the generation of the zone's state. It sits at L5
+and is **strictly leaf: each of its seven accessors takes it alone and calls
+only the pure rules of `zone-sizing.hpp` and the process-wide generation count
+(an atomic) under it, with no allocation, device work, callback or logging.** A reader that
 holds only a device id takes `g_cache_rw_mutex` (L4) shared for the lookup and
 releases it before it takes this one, so that reader never holds the two
 together. Cache creation does hold `g_cache_rw_mutex` exclusively while the
 constructor's zone sizing stores the plan, the L4-before-L5 order; that is why
 the zone sizing reads and writes its own cache's plan through the members and
 never looks a cache up.
+
+The dense scratch plan table's `g_planned_load_terms.mutex` (`unified-cache.cpp`,
+one process table) guards every model's dense scratch inputs and figures, each
+device's held oneDNN PP admission with its generation and open moves, and the
+per-device figures it publishes. It is **strictly leaf: each function that takes
+it takes it alone, looks up no cache and allocates nothing under it, and logs only
+after it drops.** It sits at L5 because two of its holders already hold a lock
+when they take it, and the rank must sit above both:
+
+- cache creation holds `g_cache_rw_mutex` (L4) exclusively while the
+  constructor's zone sizing moves and then settles the table's admission
+  (`planned_dense_scratch_admission_move` and `..._settle`), the L4-before-L5
+  order;
+- `unified_cache::reserve_onednn_scratch` holds its cache's
+  `onednn_scratch_mutex_` (L5) across `ensure_planned_arena_zones`, whose move and
+  settle take the table's mutex. This nesting is why the rank can be no lower than
+  L5, and why the table's mutex is listed after `onednn_scratch_mutex_`. A graph's
+  oneDNN PP scratch acquire reaches it this way under the graph compute L2 and L3
+  locks.
+
+Its other holders take it under `g_tensor_inventory_mutex` (L1) at most: the
+load's dense scratch setters, the runtime context transaction's re-plan, fit and
+zone sizings, owner teardown's drop, and the restore of an aborted load's
+published terms. That restore also holds its record's own mutex
+(`ggml_sycl_load_published_terms_saved::mutex`, `ggml-sycl.cpp`), a lock this
+table does not classify yet; it also takes `g_cache_rw_mutex` and
+`onednn_zone_plan_mutex_` under it, so its rank lies between L1 and L4. A
+backend context's destructor takes the table's mutex under no listed lock.
+
+The table's mutex is never co-held with `onednn_zone_plan_mutex_`: every caller
+reads the zone plan, or the admission stamped with its generation, before the move
+or the settle takes the table's mutex, so the plan mutex has dropped by then. The
+`onednn_scratch_mutex_` nesting co-holds this global lock with a keyed L5 lock,
+which the `GLOBAL_SENTINEL` rule below forbids at one rank. It is a recorded
+exception: nothing is taken under the table's mutex, so no order through it can
+close a cycle. The pinned pool's `grow_into` nests the global
+`g_runtime_alloc_mutex` under its keyed `pinned_chunk_pool::mutex_` on the same
+terms.
 
 The MoE CONTROL reservation ledger's `g_mutex` (`moe-control-plan.cpp`, `dimc`)
 guards the per-(device, plan) reservation table, the conversion generations, and
@@ -2146,7 +2204,13 @@ higher one. Two keyed same-rank locks require the stable key order; pointer
 address is not an owner key. A global/transitional lock has synthetic
 `GLOBAL_SENTINEL`, which sorts before every keyed lock **for diagnostics only**;
 co-holding a global/transitional lock and any other lock at the same rank is
-forbidden. In particular `g_sycl_graph_compute_mutex` must be replaced, not
+forbidden, except for the two L5 nestings this section records as exceptions:
+the global `g_runtime_alloc_mutex` taken under the pinned pool's keyed
+`pinned_chunk_pool::mutex_`, and the dense scratch plan table's global
+`g_planned_load_terms.mutex` taken under the keyed `onednn_scratch_mutex_`. Each
+inner lock is a strict leaf that takes nothing under it, so no order through it
+can close a cycle; a new exception needs that standing and its own record here.
+In particular `g_sycl_graph_compute_mutex` must be replaced, not
 nested with per-device execution locks, and `g_cache_rw_mutex` must be dropped
 before a per-cache L4 lock is acquired. Snapshot/revalidate bridges these cases.
 The target **deletes** `g_onednn_scratch_lock_mutex` and

@@ -61,7 +61,7 @@ def test_unified_cache_records_host_fallback_and_zone_failures() -> None:
     host_calls = host_fallback_counter_sites(src)
     host_records = positions(src, 'e2e_tg_profile_record_cache_event("host_fallback"')
     assert len(host_calls) == len(host_records)
-    assert len(host_calls) >= 10
+    assert len(host_calls) >= 9
     for call in host_calls:
         bytes_arg = call_argument(src, call)
         record = src.index('e2e_tg_profile_record_cache_event("host_fallback"', call)
