@@ -142,9 +142,11 @@ def main() -> int:
             print("FAIL: the staged-input lookup has no hit block")
             return 1
         hit = body[hit_open:hit_end]
-        # A miss while recording must reach the throw: a return between the hit block and the weight path would let
-        # a recorded kernel bake the host pointer. (The allocation-failure return further down is not on this
-        # stretch.)
+        # A miss while recording must reach the throw in the miss block: a return between the hit block and that throw
+        # would let a recorded kernel bake the host pointer. The check forbids a return all the way to the weight path,
+        # which lies past the throw (test-sycl-graph-unrecordable-fallback-source pins the throw ahead of it), so it
+        # asks a little more than the hazard needs. (The allocation-failure return further down is past the weight
+        # path.)
         weight = body.find("if (ggml_sycl_tensor_is_weight(tensor)", hit_end)
         if weight < 0:
             failures.append("stage_raw_host_source lost the weight cache path after the staged-input lookup")

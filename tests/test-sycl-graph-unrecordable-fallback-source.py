@@ -24,8 +24,9 @@ This gate pins the fix, which needs a GPU to run and so is pinned here by its so
     guard is the one file-scope recording_end_guard the keyed segment recorder already used, and it cannot be copied,
     since a copy would end the recording twice.
 
-Every claim is checked against the tree, and a fixed table of mutants (each a one-place edit of the tree's text) must
-each be rejected by the claim it targets, on every run.
+Every claim is checked against the tree, and a fixed table of mutants (each a one-place edit of the tree's text, or one
+move) must each be rejected by the claim it targets, on every run; where a row names a problem, that claim must report
+exactly that one.
 """
 
 from __future__ import annotations
@@ -305,6 +306,16 @@ def binbcast_throw_moved_back(texts: dict) -> dict:
     return out
 
 
+def guard_copy_constructor_defaulted(texts: dict) -> dict:
+    """The tree with recording_end_guard's deleted copy constructor turned into a defaulted one."""
+    pattern = re.compile(r"(recording_end_guard\(const recording_end_guard &\)\s*=\s*)delete;")
+    raw = texts[SYCL_REL]
+    assert len(pattern.findall(raw)) == 1, "mutant precondition: one deleted copy constructor in %s" % SYCL_REL
+    out = dict(texts)
+    out[SYCL_REL] = pattern.sub(r"\1default;", raw, count=1)
+    return out
+
+
 # (name, the claim it must turn red, the edit[, the one problem it must report]). Each edit is one place in the tree's
 # text, or one move.
 MUTANTS = (
@@ -342,9 +353,12 @@ MUTANTS = (
     ("the keyed segment recorder stops using the shared guard", 5,
      lambda t: replace_once(t, SYCL_REL, "recording_end_guard end_guard{ seg_graph };",
                             "bool end_guard_open = false;")),
-    ("recording_end_guard becomes copyable again", 5,
-     lambda t: replace_once(t, SYCL_REL, "recording_end_guard(const recording_end_guard &)",
-                            "recording_end_guard(recording_end_guard &&)"),
+    ("recording_end_guard defaults its copy constructor, so a copy can be made", 5, guard_copy_constructor_defaulted,
+     GUARD_COPYABLE),
+    # The reference member deletes the copy assignment whatever its declaration says, so no edit of that line makes the
+    # guard assignable; this row shows only that the check reads the explicit delete.
+    ("recording_end_guard drops its copy assignment's explicit delete", 5,
+     lambda t: replace_once(t, SYCL_REL, "recording_end_guard & operator=(const recording_end_guard &) = delete;", ""),
      GUARD_COPYABLE),
 )
 
