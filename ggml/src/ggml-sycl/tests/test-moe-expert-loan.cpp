@@ -104,6 +104,15 @@
 //                           the worker parked). The three device entries survive that boundary's pass; once the worker
 //                           goes and drains, the next pass erases them and returns their room, and the refill re-admits
 //                           the triplet.
+//   loan_keeps_entries_a_reading_kernel_holds
+//                           The same loan, slot 0 lease-only as above, while a kernel on the stream that reads expert
+//                           2 through slot 0's device table is still queued behind a host_task gate (the cache's DMA
+//                           queue checked apart from the stream, and the retained store drained first). The boundary's
+//                           100 ms drain times out on the barrier the loan retained its dropped views to (checked, and
+//                           logged at WARN: "[TEST] boundary drain timed out with the reader gated"), and with no graph
+//                           gate set (checked) the three device entries survive that boundary's pass. Once the gate
+//                           opens and the kernel ends, the store drains, the next pass erases the entries and returns
+//                           their room, and the refill re-admits the triplet. The gate opens on every return of the case.
 //   refill_returns_an_unengaged_prompts_loan_at_once
 //                           llama.cpp-i4ny: a three-triplet loan, then a prompt whose ring never engaged ends. The
 //                           first decode graph's boundary reads that from the phase, once, and at one triplet per
@@ -377,6 +386,8 @@ int main() {
     ok &= run_case("loan_reclaims_pointer_table_leases", ggml_sycl::test_expert_loan_reclaims_pointer_table_leases);
     ok &= run_case("loan_reclaims_after_a_timed_out_boundary_drain",
                    ggml_sycl::test_expert_loan_reclaims_after_a_timed_out_boundary_drain);
+    ok &= run_case("loan_keeps_entries_a_reading_kernel_holds",
+                   ggml_sycl::test_expert_loan_keeps_entries_a_reading_kernel_holds);
     ok &= run_case("refill_returns_an_unengaged_prompts_loan_at_once",
                    ggml_sycl::test_expert_refill_returns_an_unengaged_prompts_loan_at_once);
     ok &= run_case("refill_keeps_the_per_graph_refill_after_an_engaged_prompt",
