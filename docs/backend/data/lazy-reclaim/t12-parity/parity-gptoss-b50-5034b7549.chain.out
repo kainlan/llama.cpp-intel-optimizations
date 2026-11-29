@@ -1,0 +1,10 @@
+=== ARM parity-gptoss-b50 16:55:34 load=14.28 ninja=1 driver=26.44.40734.10-1~26.04~ppa2
+HEAD=5034b7549 ninja=1 load=14.28 before: HostBacking_kB: 3435364 MemAvailable: 204944536 kB Shmem: 1595328 kB 
+peak HostBacking_kB=15687484 (2 s samples while the command ran)
+CMD_RC=0
+settled HostBacking_kB: 3612576 MemAvailable: 205904884 kB Shmem: 1570324 kB 
+kernel_gpu_lines=0
+ARM_RESULT parity-gptoss-b50 rc=0 kernel_lines=0 tag_lines=1
+[EXPERT-MAPPED-PARITY] device=0 compared=0 equal=0 differ=0 not_aos=2304 not_mapped=0 shared=0 bytes=0 differ_owned=0 slot=0 device_experts=2304 no_source=0 retired=0 not_ready=0 unread=0
+ARM_PARITY parity-gptoss-b50 lines=1 partition=ok  skipped_or_failed=0
+CHAIN_DONE 17:11:57

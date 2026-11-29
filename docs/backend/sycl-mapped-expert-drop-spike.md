@@ -10,11 +10,12 @@ before any of that is built:
 - (b) What does the bounce cost: a `memcpy` from the mapping into a pinned `EXPERT_STAGING` stage, then one H2D from
   the stage, with no host wait on an event between the two? Which thread should run it?
 
-Status: **the instruments are built.** Measured so far, by lead runs:
-- the GPT-OSS 20B B50 parity row (at `5034b7549`);
-- the Inkling-2-Mini B70 parity row and the `flip` control (at `a86de6f4c`).
+Status: **the instruments are built.** Measured so far, by lead runs on builds older than the current read path:
+- the GPT-OSS 20B B50 parity row (built at `5034b7549`);
+- the Inkling-2-Mini B70 parity row and the `flip` control (built at `a86de6f4c`).
 
-Every other measured cell below is lead run pending. Nothing in the tables is an estimate.
+Every other measured cell below is lead run pending. Nothing in the tables is an estimate. The scored lines and runner
+records of those runs are committed in `docs/backend/data/lazy-reclaim/t12-parity/`.
 
 ## What reading already settles (part a, at staging time)
 
@@ -97,9 +98,11 @@ buffers. At that point:
 So the report runs once on every load that reaches model teardown, whether or not it has a `SYCL_Mapped` buffer, and
 prints one line per device cache. Nothing else triggers it, so no expert is counted twice.
 
-- `GGML_SYCL_EXPERT_MAPPED_PARITY` unset, empty or `0`: off. The hook reads the gate
-  (`unified_cache_expert_mapped_parity_mode`) before it looks up any cache, so with the gate off a model teardown
-  costs one `getenv` and nothing else. The report reads the gate through the same function.
+- `GGML_SYCL_EXPERT_MAPPED_PARITY` unset, empty or `0`: off. Only `1` and `flip` turn it on. Any other value prints
+  one `[EXPERT-PARITY-IGNORED]` line naming the value, on raw stderr, and leaves it off; that tag is not the report's,
+  so the line count below never counts it. The gate (`unified_cache_expert_mapped_parity_mode`) is read once per
+  process. The hook reads it before it looks up any cache, so with the gate off a model teardown costs one read of a
+  cached value and nothing else. The report reads the gate through the same function.
 - `GGML_SYCL_EXPERT_MAPPED_PARITY=1`: for each of the slot's device `MOE_EXPERT` entries, under `direct_stage_mutex_`
   and `rw_mutex_` shared, it classifies the entry and, for one it can compare, copies out the source pointer, the
   compare length, the entry's ready and last-write events, a bulk allocation's `storage_owner` and a handle for the
@@ -108,16 +111,24 @@ prints one line per device cache. Nothing else triggers it, so no expert is coun
   or free path. When a graph is computing, or no pinned stage can be allocated, it reads nothing back, prints
   `[EXPERT-PARITY-SKIPPED]` with the cause, and still prints its line, with those experts under `unread`. A read-back
   that throws prints `[EXPERT-PARITY-FAILED]` and ends the process through the backend's fatal exit.
-- Lifetime: for an entry with its own owner the handle is a copy of its `direct_alloc_owner`, which keeps the
-  allocation alive. That owner can be wider than the entry: `register_host_expert_owned` takes the entry's pointer
-  and a caller's allocation owner separately, so the pointer can lie inside the owner. So, with the locks dropped, the
-  report resolves the owner and reads from the entry's own address within it. An entry whose bytes do not lie inside
-  the owner's resolved view is not read and counts under `not_located`. Every entry without its own
-  `direct_alloc_owner` (an arena range, a pool slot) gets a chunk lease made at its own address, which keeps the chunk
-  mapped but not the entry's range: if the entry is retired after the locks drop and its range reused, the read-back
-  reads the new bytes and counts `differ`, never a use-after-free. Every such entry counts under `shared`. The
-  read-back is ordered after the events captured under the locks only, not after a write made later. A `differ` on
-  an entry that owns its storage cannot be a reuse, so it is counted again as `differ_owned`.
+- Lifetime, and where each read starts:
+  - For an entry with its own owner, the handle is a copy of its `direct_alloc_owner`, which keeps the allocation
+    alive. Every device publisher known today makes that owner start at the entry: the direct stages and the slot
+    allocation use the owner's own resolved pointer as the entry's, and a triplet admit uses the owner's base. No
+    publisher of a device entry with a wider owner is known. Nothing in the entry records that, though, so as a
+    defence the report reads through a slice of the owner at the entry's offset within the owner's resolved view.
+    `slice()` refuses a range past the owner's own size, and an owner of unknown size.
+  - Every entry without its own `direct_alloc_owner` gets a handle made at its own address, and is read only when
+    that handle is a chunk lease. Such entries are an arena range, a pool slot, or a member of a tensor-bulk stage
+    (`direct_stage_expert_tensor`, which sets a `storage_owner` and no `direct_alloc_owner`). The lease keeps the
+    chunk mapped but not the entry's range. If the entry is retired after the locks drop and its range reused, the
+    read-back reads the new bytes and counts `differ`. It is never a use-after-free, because the chunk the lease
+    holds outlives the read. Every such entry counts under `shared`.
+  - An entry neither handle can read whole counts under `not_located` and is not read. That covers no resolved view,
+    an extent of 0 (unknown), an extent short of the entry's bytes, or a handle that is not a chunk lease. So the
+    copy's own range check (`require_resolved_range`, which aborts) is never reached with a range it would refuse.
+  - The read-back is ordered after the events captured under the locks only, not after a write made later. A
+    `differ` on an entry that owns its storage cannot be a reuse, so it is counted again as `differ_owned`.
 - `GGML_SYCL_EXPERT_MAPPED_PARITY=flip`: the same, and one byte of the first read-back is flipped before its compare,
   so `differ >= 1`. A `flip` run that prints `differ=0` means the probe is broken. If the flipped expert owns its
   storage, the flip run also prints `differ_owned=1`; score `differ_owned` on the `=1` runs only.
@@ -127,7 +138,7 @@ sets its log threshold to `LOG_LEVEL_ERROR` (`tools/cli/cli.cpp`), and its log c
 That is why the first device run printed no line at all.
 
 ```
-[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B differ_owned=O slot=L device_experts=T no_source=X retired=R not_ready=Y unread=U not_located=N
+[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B differ_owned=O slot=L device_experts=T no_source=X retired=R not_ready=Y unread=U not_located=Z
 ```
 
 The line partitions the slot's device experts (`MOE_EXPERT` entries on the device, not host-resident). Every device
@@ -144,7 +155,7 @@ on every line.
 | `no_source` | entries with no recorded source: the cache cannot name the bytes a re-admit would read |
 | `not_mapped` | entries whose source does not lie wholly inside one live `FILE_MAPPED` reservation (a load that maps no file sources them from pinned memory) |
 | `not_aos` | mapped entries whose layout is not AOS: the report does not compare them, and cannot qualify them for the drop (see "What `not_aos` means for the drop") |
-| `not_located` | mapped AOS entries with their own owner whose bytes do not lie inside that owner's resolved view: not read, because the report cannot name where they are. Added after the recorded GPT-OSS and Inkling runs, whose builds printed no such field |
+| `not_located` | mapped AOS entries that no handle the report holds can read whole (see Lifetime above): not read. On a skipped run nothing is located, so such an entry counts under `unread` instead. Added after the recorded GPT-OSS and Inkling runs, whose builds printed no such field |
 | `compared` | mapped AOS entries read back and compared |
 | `unread` | mapped AOS entries not read back, because the report skipped (see `[EXPERT-PARITY-SKIPPED]`) |
 | `equal` / `differ` | of `compared`, how many match the mapping byte for byte over the tensor's bytes per expert |
@@ -204,6 +215,10 @@ Parity, one `=1` run per model and card, plus the one `flip` run. On every one o
     is missing;
   - no device has a unified cache, so there is no cache to print a line for;
   - a build with neither `GGML_USE_SYCL` nor `GGML_BACKEND_DL`, where the destructor compiles no SYCL teardown;
+  - the report ended the process before its line: a read-back that throws prints `[EXPERT-PARITY-FAILED]` and exits
+    through the backend's fatal exit. No other exit is in the report: every read is checked against its handle's
+    resolved range before the copy, so the copy's own range abort cannot fire;
+  - the gate held a value other than `1` or `flip`, which prints `[EXPERT-PARITY-IGNORED]` and leaves it off;
 - `grep -c 'EXPERT-PARITY-SKIPPED' <log>` must print 0: a skip leaves experts under `unread`, not compared;
 - `grep -c 'EXPERT-PARITY-FAILED' <log>` must print 0;
 - the partition must hold. This prints `partition ok`, and anything else is a broken report (a line from a build that
@@ -284,45 +299,50 @@ The driver version for each row: `dpkg -l libze-intel-gpu1 | tail -1`.
 | Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
 | Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | 6144 | 6144 | 6144 | 0 | 0 | 0 | 0 | 0 / 0 / 0 / 0 | 1024 | 26.44.40734.10 | qualifies: `compared - shared - differ_owned` = 5120 (bytes compared 19619905536) |
 
+Which build each row came from: the GPT-OSS row from a build of `5034b7549`, the Inkling row and the `flip` control
+from a build of `a86de6f4c`. Those builds read every device expert that has its own owner at offset 0 of that owner,
+and print no `not_located` field; the current report reads at the entry's own offset within its owner. For an owner
+that starts at its entry, which every known device publisher makes, the two reads are the same. The wider-owner path
+has not been exercised by any run.
+
 GPT-OSS 20B B50 row:
-- class: lead run, once, at `5034b7549`, `=1`, `-lm mmap`;
-- log: `<lead-scratchpad>/lazy-reclaim-exec/evidence-t12/lead-5034b7549/parity-gptoss-b50.log`, with the runner
-  record `parity-gptoss-b50.run` beside it;
+- class: lead run, once, of a build of `5034b7549`, `=1`, `-lm mmap`;
+- line and records: `docs/backend/data/lazy-reclaim/t12-parity/parity-gptoss-b50-5034b7549.line`, `.run` and
+  `.chain.out`;
 - the run: `CMD_RC=0`, the answer line present, 0 kernel GPU lines, peak host backing 15.0 GiB;
 - the scoring: one line, `partition ok`, 0 `SKIPPED` and 0 `FAILED` lines, 0 ` differ=[1-9]` lines;
-- driver: `26.44.40734.10-1~26.04~ppa2`, from the lead chain's arm record `chain-fix1-arm1.out`.
+- driver: `26.44.40734.10-1~26.04~ppa2`, from the arm record (`.chain.out`).
 
 Inkling-2-Mini B70 row:
-- class: lead run, once, at `a86de6f4c`, `=1`, `-lm mmap -c 8192`;
-- log: `<lead-scratchpad>/lazy-reclaim-exec/evidence-t12/lead-a86de6f4c/parity-inkling-b70.log`, with the runner
-  record `parity-inkling-b70.run` beside it;
+- class: lead run, once, of a build of `a86de6f4c`, `=1`, `-lm mmap -c 8192`;
+- line and records: `docs/backend/data/lazy-reclaim/t12-parity/parity-inkling-b70-a86de6f4c.line`, `.run` and
+  `.chain.out`;
 - the run: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.7 GiB;
 - the streams: stdout and stderr were captured into the one linked log, not apart as the Inkling command above
   writes them. So the answer was not scored with the gate's regex: stderr lines split the output, and the
   continuation `6, 7, 8, 9, 10,` stands on a line of its own (line 7415), so the digits do run through 10;
 - the scoring: one line, `partition ok`, `equal + differ = compared`, 0 `SKIPPED` and 0 `FAILED` lines, 0
   ` differ=[1-9]` lines;
-- driver: `26.44.40734.10-1~26.04~ppa2`, from the lead chain's arm record `chain-fix1-inkling.out`;
+- driver: `26.44.40734.10-1~26.04~ppa2`, from the arm record (`.chain.out`);
 - its 6144 device experts are 24 layers x 128 experts x 2 tensors (`ffn_gate_up_exps`, `ffn_down_exps`).
 
 Why `shared=1024` of 6144: a compared expert counts as `shared` when the cache entry does not own its storage alone.
 That is, it has a `storage_owner` (storage it shares with other entries), it is a pool slot (`pool_allocated`), or its
-`direct_alloc_owner` is not exactly the entry's own device-VRAM block. A `storage_owner` is set, for example, when
-S1-PRELOAD stages a whole expert tensor into one allocation, and also when `register_host_expert_owned` publishes an
-entry at `cache_location::DEVICE`. Each entry is still compared once, over its own bytes, however many members share the
+`direct_alloc_owner` is not exactly the entry's own device-VRAM block. On a device expert, a `storage_owner` is set
+when S1-PRELOAD stages a whole expert tensor into one allocation (`direct_stage_expert_tensor`).
+`register_host_expert[_owned]` sets one too, but only on host entries (`HOST_PINNED` or `HOST_MMAP`), which the line
+does not count. Each entry is still compared once, over its own bytes, however many members share the
 allocation. The line does not say which 1024 entries they are. A bulk-staged tensor contributes all 128 of its
 experts, and 1024 is eight such tensors, but reading has not established which eight.
 
-`<lead-scratchpad>` is the lead session's scratchpad directory.
-
 Positive control (`flip`, on Inkling-2-Mini on the B70, the cheapest model whose `=1` arm showed `compared >= 1`):
-- class: lead run, once, at `a86de6f4c`;
-- log: `<lead-scratchpad>/lazy-reclaim-exec/evidence-t12/lead-a86de6f4c/flip-inkling-b70.log`, with
-  `flip-inkling-b70.run` beside it;
+- class: lead run, once, of a build of `a86de6f4c`;
+- line and records: `docs/backend/data/lazy-reclaim/t12-parity/flip-inkling-b70-a86de6f4c.line`, `.run` and
+  `.chain.out`;
 - the run: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.9 GiB;
 - the streams: merged into the one linked log, as in the `=1` run, so the answer was not scored with the gate's
   regex (the continuation is on line 7415);
-- driver: `26.44.40734.10-1~26.04~ppa2`, from `chain-fix1-flip.out`;
+- driver: `26.44.40734.10-1~26.04~ppa2`, from the arm record (`.chain.out`);
 - the line is the `=1` line with `equal=6143 differ=1` (`compared=6144`, `differ_owned=0`, so the flipped expert was
   a `shared` one). The control is met: the compare path sees a one-byte difference.
 
@@ -344,8 +364,16 @@ Lead run pending. The candidates, and the rule that picks one:
 - (iii) a `host_task` on the BCS queue. Excluded unless the spike shows that `unified_cache_note_host_task` and the
   stall of the commands queued behind it are acceptable; this spike does not exercise it.
 
-If (i)'s submit time per window (`submit_us` x the experts the window moves) exceeds the window's compute time, the
-stream phase must use (ii).
+The rule, in bytes, from the bounce row's own figures:
+- The probe's `submit_us` is per 4 MiB chunk (`bytes=4194304`). A window that moves `B` bytes costs the submitting
+  thread about `submit_us x B / 4194304` µs. Experts are not chunks: the recorded Inkling line averages
+  `bytes / compared` = 19619905536 / 6144, about 3.19 MB per entry.
+- The calling thread (i) keeps up only if it submits a chunk faster than the link moves one. A chunk takes
+  `4194304 / (direct_gbps x 1e3)` µs at the pinned rate (`gbps` is bytes per nanosecond, as the probe computes it).
+  If `submit_us` is above that, the thread, not the link, bounds the bounce, and the stream phase must use (ii).
+- Whether (i)'s submit time also fits inside a window's compute time needs a window time that this doc does not
+  measure and no committed file it cites gives. That test belongs to the stream-phase task, which must measure the
+  window first.
 
 ## Decision rules
 
