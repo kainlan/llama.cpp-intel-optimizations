@@ -2013,12 +2013,13 @@ chunk lease (an arena-resident expert's has one), `g_cache_rw_mutex` shared thro
 `get_existing_unified_cache_for_device` (`mem-handle.cpp` 1896-1953, `bump_chunk_lease_for_copy` at 1840; uc
 19523-19531), the locks the bag's copies already took there. A path that holds `g_cache_rw_mutex` exclusively must not
 take a bundle mutex; whether one does was not traced. A host chunk lease's copy also takes the pinned pool's mutex
-(`pinned-pool.cpp` 1424), as the bag's copies did, and the same holds for a path that holds that mutex. Most slot
-writes do not take the bundle mutex (the bag's writers do); that no slot write runs while a builder reads was not
-traced. Nor was a second window: that no other thread writes a slot between a reader's dispatch and its call of the
-cached bundle's getter, or the bundle that call builds could miss an expert the dispatched kernel reads. Both rest on
-slot writes running on the thread that runs the ops or at graph and model boundaries, the premise that
-`ggml_sycl_drop_lent_expert_views` states for a loan and an evict (gs 23104-23105).
+(`pinned-pool.cpp` 1424), as the bag's copies did, so a path that holds the pinned pool's mutex must not take a bundle
+mutex either; whether one does was not traced. Most slot writes do not take the bundle mutex (the bag's writers do);
+that no slot write runs while a builder reads was not traced. Nor was a second window: that no other thread writes a
+slot between a reader's dispatch and its call of the cached bundle's getter, or the bundle that call builds could miss
+an expert the dispatched kernel reads. Both rest on slot writes running on the thread that runs the ops or at graph
+and model boundaries, the premise that `ggml_sycl_drop_lent_expert_views` states for a loan and an evict
+(gs 23104-23105).
 
 | # | Reader | Retention after its kernel | Grade |
 |---|---|---|---|
