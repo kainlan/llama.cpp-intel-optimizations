@@ -146,6 +146,8 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 ./build/bin/llama-bench \
   search for the message or `ggml-sycl\.cpp:[0-9]+:`. A probe with no positive control proves nothing.
 - **`llama-bench` traps.** It discards every log line unless you pass `-v`, so confirm a "before" capture is
   non-empty. `GGML_LOG_INFO` is dropped at default verbosity in every tool: emit a must-see diagnostic at WARN.
+  `llama-cli` drops WARN as well (its threshold is ERROR), so a GPT-OSS run shows backend WARN lines only with
+  `-v`; the gate itself stays without it.
   `-p 0 -n 4` does no prompt processing. Several `-m` values load models one after another, never together.
 - Models are in `/models/`; the default benchmark model is `mistral-7b-v0.1.Q4_0.gguf`. Detail for this
   section: `docs/backend/sycl-verification-traps.md`. Automated runner: `scripts/sycl-canonical-gates.sh`.

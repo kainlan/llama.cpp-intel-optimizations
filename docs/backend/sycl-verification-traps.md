@@ -354,7 +354,21 @@ Consequences worth knowing before you debug the wrong thing:
 - If you need a diagnostic visible in a normal run, emit it at **WARN**, not
   INFO. `ggml_check_sycl()`'s non-default-settings line does exactly this
   (`e7e2667bc`), and `tests/test-sycl-env-report.cpp` gates that it keeps
-  reaching the callback. A grep then returns
+  reaching the callback.
+- **WARN is not enough in `llama-cli`.** It lowers the threshold to ERROR
+  (`tools/cli/cli.cpp`: `params.verbosity = LOG_LEVEL_ERROR`), so it drops
+  every WARN line too. Every GPT-OSS gate and census arm runs through
+  `llama-cli`. Measured 2026-11-29 on GPT-OSS 20B on the B50, same command:
+  0 lines with a level prefix without `-v`, 616 WARN lines with it. The first
+  raw-exit census read "0 `[RAW-GATE]` lines, 0 host fallbacks" from two such
+  logs that could not have shown one (`docs/backend/sycl-raw-exit-census.md`).
+  To read a backend WARN line from a `llama-cli` run, add `-v` (it also prints
+  INFO and DEBUG lines and echoes the whole prompt on one line, so a scorer
+  must not match the prompt's own text), or print the probe on raw stderr.
+  The correctness gate keeps its form without `-v`: it scores the answer
+  line, not the log. `llama-completion` keeps WARN at its default.
+- The first mechanism has a second cost. A grep of a `llama-bench` log taken
+  without `-v` returns
 nothing, which is indistinguishable from "my change had no effect" or "that zone
 never got sized". **Always confirm a RED capture is non-empty before changing
 code**; an empty baseline proves nothing and voids the before/after.

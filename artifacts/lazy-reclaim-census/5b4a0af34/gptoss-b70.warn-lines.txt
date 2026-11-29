@@ -1,0 +1,41 @@
+# level counts: D=3171 I=799 W=360 none=1176
+# groups: 39
+1 | W | [SYCL] Device 0 alloc caps: raw=32002.9 MB, safe=30352.4 MB, host_unified=no
+1 | W | srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+1 | W | load: setting token '<|channel|>' (200005) attribute to USER_DEFINED (16), old attributes: 8
+1 | W | load: setting token '<|message|>' (200008) attribute to USER_DEFINED (16), old attributes: 8
+1 | W | load: setting token '<|constrain|>' (200003) attribute to USER_DEFINED (16), old attributes: 8
+1 | W | load: setting token '<|start|>' (200006) attribute to USER_DEFINED (16), old attributes: 8
+1 | W | load: special_eog_ids contains both '<|return|>' and '<|call|>', or '<|calls|>' and '<|flush|>' tokens, removing '<|end|>' token from EOG list
+2 | W | [PLACEMENT] KV context room on device 0: refused all 12 full-attention layer(s) by cost, held all 12 SWA layer(s) (3060.0 MB refused by cost); held 6.0 MB of 6.0 MB for n_ctx_context=131072 over planner n_ctx=512 (n_ctx_context is the model's default, training context: the caller named no n_ctx), before the routed experts; deciding layer 23 refused: host attention 4723.9 us/token (4473.9 fill at 50% and host-attn 30 GB/s + 1 split(s) x 250 us) vs displaced experts 5968.5 us/token (cpu-expert 5.6 GB/s, mxfp4 via gpt-oss-20b 2026-10-18 (c-ncj4)); it cost 0.0 MB of device-resident routed experts: 9682.0 MB (768 triplet(s)) on the device, against 9682.0 MB (768) with the room added back. n_ctx_context is the requested n_ctx.
+2 | W | [SYCL-PLAN] MoE batched MMVQ scratch, plan of 459 tensors: 72 expert op(s) at n_ubatch=512, depth 72 (every op: no op's allocation waits for an earlier op's release), 231.24 MB, the largest op 6.38 MB; the arena's ensure plans the SCRATCH zone for this bound and states the zone it plans
+1 | W | load_tensors: [LOAD-PLAN] compute slot on device 0: probe bound 404.0 MiB reserved in RUNTIME, admitted 404.0 MiB (1 of 1 recorded); measured at n_ctx 131072 ubatch 512, the context and micro-batch this load was told (the training context and ubatch 512 where it was told none); measure 13 ms probe, 10 ms admitted
+1 | W | [LOAD-PLAN] late check on device 0: compute term equal (404.0 MiB), early reservation stands
+1 | W | [HOSTMEM] phase=load-end | process: rss_anon=0.47 rss_file=11.51 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 6.00 GB zones(used/cap GB): dev0{pool=6.00 GB chunks=3 WEIGHT=0.00/0.06 KV=0.00/0.06 STAGING=0.57/1.16 SCRATCH=0.00/0.74} | ledger: sycl_host_buffers=0.00 host_expert_copy_cumulative=0.00 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=159.95 Shmem=3.87 AnonPages=70.84 Cached=118.56 Slab=10.16 kernel_other(driver BOs)=7.69 GB
+1 | W | [MOE-EXEC] h2d probe device 0: 25.3 GB/s (probed, not stored; iterations 23.8-25.3)
+2 | W | [FILE-MAPPED] counters: stream_dma_refusals=0 device_copies_outside_materialization=0
+1 | W | [SYCL-PLAN] tuning cache disabled: n_ubatch=0 (/home/kainlan/.cache/llama.cpp/sycl-tuning/IntelR_ArcTM_Pro_B70_Graphics-ubatch.json)
+1 | W | [ATTN-HOST] staging not planned (host dispatch off)
+1 | W | [SYCL] buffer-scoped provenance: minted first buffer owner id=0x8000000000002b6f slot=4294967294
+1 | W | [SCRATCH-STATS] device=0 compute_buffer=SYCL0 size=90.8 MB zone=runtime planned_compute_term=404.0 MiB
+1 | W | [SYCL-PLAN] auto n_ubatch=512 for n_ctx=131072 n_batch=2048 (tried 512; MoE GPU routing ceiling); pass -ub N to override
+1 | W | [SYCL] buffer-scoped provenance: registered first tensor name=embd owner=0x8000000000002b6f offset=0 nbytes=23040 device=0
+1 | W | [SYCL] tensor usage UNKNOWN: name=embd type=f32 ne=[2880,2,1,1]
+124 | W | [SYCL] tensor usage UNKNOWN: name=node_1 type=f32 ne=[2880,2,1,1]
+24 | W | [SYCL] tensor usage UNKNOWN: name=norm-0 type=f32 ne=[2880,2,1,1]
+24 | W | [SYCL] tensor usage UNKNOWN: name=Qcur-0 type=f32 ne=[4096,2,1,1]
+24 | W | [SYCL] tensor usage UNKNOWN: name=Kcur-0 type=f32 ne=[512,2,1,1]
+24 | W | [SYCL] tensor usage UNKNOWN: name=Vcur-0 type=f32 ne=[512,2,1,1]
+24 | W | [SYCL] tensor usage UNKNOWN: name=Qcur-0 (view) (permuted) (copy) type=f16 ne=[64,2,64,1]
+24 | W | [SYCL] tensor usage UNKNOWN: name=attn_out-0 type=f32 ne=[2880,2,1,1]
+24 | W | [SYCL] tensor usage UNKNOWN: name=ffn_inp-0 type=f32 ne=[2880,2,1,1]
+24 | W | [SYCL] tensor usage UNKNOWN: name=l_out-0 type=f32 ne=[2880,2,1,1]
+1 | W | [SYCL] tensor usage UNKNOWN: name=norm type=f32 ne=[2880,1,1,1]
+1 | W | [SYCL] tensor usage UNKNOWN: name=result_output type=f32 ne=[201088,1,1,1]
+3 | W | [CACHE-LOOKUP] MISS: model=0 hash=0x7b78f247ae40 aux=0x7b78f247ae40 layout=0 id_to_key_size=2619 entries_size=2619
+10 | W | [SYCL-ZERO-ALLOC-CHECK] graph_compute: runtime allocation detected during pp phase: +26.5 MB (total 3444.7 MB, baseline 3418.2 MB). Expected zero new allocations during steady-state inference.
+1 | W | [HOSTMEM] phase=pp-to-tg-before-refresh | process: rss_anon=3.87 rss_file=11.60 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 8.00 GB zones(used/cap GB): dev0{pool=8.00 GB chunks=4 WEIGHT=0.02/0.06 KV=0.00/0.06 STAGING=0.00/1.16 SCRATCH=0.14/2.74} | ledger: sycl_host_buffers=0.14 host_expert_copy_cumulative=0.00 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=154.40 Shmem=3.87 AnonPages=74.29 Cached=116.36 Slab=10.11 kernel_other(driver BOs)=9.75 GB
+1 | W | [SYCL-FUSION] alias gate: declined 0 of 1249 fused-kernel checks (RMS_NORM+MUL 0/16, ADD+RMS_NORM 0/750, MUL_MAT+ADD 0/384, router 0/99)
+1 | W | [SCRATCH-STATS] device=0 cohort=mmq-src1-q8 uses=585 allocs=1 op_growths=0 capacity=2304.2 KB planned=2304.2 KB peak_demand=18.0 KB
+1 | W | [SYCL] model slot 0 released: 459 registry rows, 2619 cache entries reclaimed
+1 | W | [UNIFIED-CACHE] SCRATCH zone use: device=0 high-water=0.06 MB of 0.00 MB with 4 allocations live, largest request=0.02 MB, requests placed=3063; zone misses (placements the zone refused, each spilled to raw device memory or refused by its caller): requests=0 bytes=0.00 MB largest=0.00 MB
