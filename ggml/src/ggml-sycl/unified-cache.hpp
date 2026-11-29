@@ -6027,8 +6027,8 @@ class unified_cache {
     }
 
     // Queues the DMA staging pool's buffers for a deferred free and empties the pool, as a resize does. A successful
-    // resize always leaves a pool; only this and a failed resize leave none. shutdown_unified_cache() refuses while an
-    // owner the pool holds is live, so a test that builds a pool releases it with this.
+    // resize always leaves a pool, and shutdown_unified_cache() refuses while an owner the pool holds is live, so a
+    // test that builds a pool releases it with this.
     void release_dma_staging_buffers_for_testing();
 #endif
 

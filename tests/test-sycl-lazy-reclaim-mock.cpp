@@ -626,7 +626,7 @@ uint64_t sycl_free_count() {
 // unified_free_record counts a sycl::free before it calls it, so a count that moves while the copy is gated is the old
 // buffer's owner dying (nothing else is queued: the pool has one slot, and the case flushes earlier frees first), and
 // a pass that returns with the count unmoved released no owner. Neither outcome depends on timing.
-void dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sycl::queue & q) {
+void probe_dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sycl::queue & q) {
     std::printf("a DMA slice copy holds its staging buffer's owner across a resize of the pool:\n");
     constexpr size_t SLOTS = 1;
     // The source must be one the copy reads directly: an endpoint mem-ops cannot show to be host USM takes its staged
@@ -741,7 +741,7 @@ void dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sy
 // A handout of the staging pool is held while a larger request resizes the one-slot pool. The pointer the handout
 // gives for its slot must stay the buffer its own owner holds, not become the resized pool's buffer: a holder reads
 // the pointer (a slice kernel's input) while its copy holds the owner, so the two must name one allocation.
-void dma_handout_keeps_its_buffers_across_a_resize(unified_cache * cache, sycl::queue & q) {
+void probe_dma_handout_keeps_its_buffers_across_a_resize(unified_cache * cache, sycl::queue & q) {
     std::printf("a DMA staging handout keeps its own buffer pointers across a resize of the pool:\n");
     constexpr size_t SLOTS = 1;
     cache->process_deferred_frees_public();
@@ -817,8 +817,8 @@ int main(int, char ** argv) {
 
     run_case("lease event", probe_retired_entry_waits_for_its_lease_event, cache, q);
     run_case("full zone", probe_full_zone_stage, cache, q);
-    run_case("dma resize", dma_slice_keeps_its_staging_owner_across_a_resize, cache, q);
-    run_case("dma handout", dma_handout_keeps_its_buffers_across_a_resize, cache, q);
+    run_case("dma resize", probe_dma_slice_keeps_its_staging_owner_across_a_resize, cache, q);
+    run_case("dma handout", probe_dma_handout_keeps_its_buffers_across_a_resize, cache, q);
     // A new case goes above this line: this one can leave the pinned pool's free list corrupted while the in-place
     // release is defective, so it runs last.
     run_case("host fallback", probe_host_fallback_stage, cache, q, true);

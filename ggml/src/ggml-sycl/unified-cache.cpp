@@ -15371,11 +15371,10 @@ size_t unified_cache::evict_one(size_t /* new_size */) {
                                                             host_pool_alloc(entry_size, 64);
 
                 if (host_dst) {
-                    // Async D2H copy over non-owning views, which the copy's event retains. Neither end needs an
-                    // owner: the entry turns EVICTING below with this event as its eviction_event, and
-                    // finalize_evictions_locked() frees host_dst and releases the device block only after its
-                    // `if (!event_complete(entry.eviction_event)) continue;` finds the copy complete. That check
-                    // is the guard for both ends.
+                    // Async D2H copy over non-owning views, which the copy's event retains. Neither end needs an owner:
+                    // the entry turns EVICTING below with this event as its eviction_event, and
+                    // finalize_evictions_locked() frees host_dst and releases the device block only once
+                    // event_complete(entry.eviction_event) is true. That check guards both ends.
                     sycl::queue & dq = get_dma_queue();
                     sycl::event   evt;
                     try {
