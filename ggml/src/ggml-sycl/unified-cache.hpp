@@ -5968,6 +5968,9 @@ class unified_cache {
         void ** buffers     = nullptr;
         size_t  count       = 0;
         size_t  slice_bytes = 0;
+        // Each buffer's owner, in the order of `buffers`, copied under the pool's lock together with the pointers. A
+        // holder keeps its buffers allocated across a resize, which queues the pool's own owners for a free.
+        std::vector<mem_handle> owners;
     };
 
     // Device-resident DMA staging buffer pool (for streaming).
@@ -6021,6 +6024,11 @@ class unified_cache {
     sycl::event copy_to_device_async_for_testing(void * dst, const void * src, size_t size) {
         return copy_to_device_async(dst, src, size, {}, nullptr);
     }
+
+    // Queues the DMA staging pool's buffers for a deferred free and empties the pool, as a resize does. Nothing else
+    // releases the pool before shutdown_resources(), and shutdown_unified_cache() refuses while an owner it holds is
+    // live, so a test that builds a pool releases it with this.
+    void release_dma_staging_buffers_for_testing();
 #endif
 
     // Defer freeing host allocations until the associated event completes.
@@ -6753,6 +6761,17 @@ class unified_cache {
                                      size_t                           size,
                                      const std::vector<sycl::event> & deps,
                                      sycl::queue *                    override_q = nullptr);
+    // The same copy over handles: mem_copy_async retains both until the copy's event, so an owning `dst` keeps its
+    // allocation alive while the copy is in flight. The raw form wraps its pointers in non-owning views; its callers
+    // hold the owners.
+    sycl::event copy_to_device_async(const mem_handle &               dst,
+                                     const mem_handle &               src,
+                                     size_t                           size,
+                                     const std::vector<sycl::event> & deps,
+                                     sycl::queue *                    override_q = nullptr);
+    // Queues every DMA staging buffer for a deferred free and empties the pool. Requires dma_staging_mutex_.
+    void        release_dma_staging_buffers_locked();
+
     // See this function's own comment at its definition in unified-cache.cpp
     // for the full BLOCKS-not-polls hazard on a queue that carries profiling,
     // and (llama.cpp-c6ah) a related but SEPARATE hazard in anything that
