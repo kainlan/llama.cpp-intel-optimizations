@@ -25724,8 +25724,9 @@ struct test_loan_fixture {
                 // barrier the dropped views were retained to cannot complete, and the boundary's bounded drain gives
                 // up. With no graph gate set, nothing but those views can keep the entries through the pass below.
                 if (drained || !reader || !reader->shut) {
-                    return test_loan_fail("the boundary drain did not time out with the reader gated (drained=%d)",
-                                          (int) drained);
+                    return test_loan_fail(
+                        "the boundary drain did not time out with the reader gated (drained=%d gated=%d)",
+                        (int) drained, (int) (reader && reader->shut));
                 }
                 if (unified_cache_is_graph_compute_active()) {
                     return "the graph gate is set, so the deferred-free pass would erase nothing whatever held the "
@@ -27712,6 +27713,12 @@ static std::string test_expert_loan_pointer_table_leases_case(test_loan_fixture:
         const void * const * table = static_cast<const void * const *>(fx.extras[0]->moe_ptrs_ptr(fx.device));
         if (!table) {
             return "slot 0 has no device table to read";
+        }
+        // A survival check that fails returns with the reader still queued, and it then reads expert 2's reclaimed
+        // room. Only the arena keeps that room mapped once the entry is erased.
+        if (!vram_arena_enabled()) {
+            return "the VRAM arena is off, so a reader left queued past a failed survival check could read freed "
+                   "device memory";
         }
         reader.close(*stream);
         reader.behind = stream->submit([&](sycl::handler & h) {
