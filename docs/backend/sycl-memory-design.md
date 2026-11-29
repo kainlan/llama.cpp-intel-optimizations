@@ -1878,6 +1878,219 @@ is the short form; this is the why):
   plus a copy. Let `resolve()` report residency and route accordingly. See
   "Placement decides the executor" above for the full rule and its scope.
 
+### Pointer-table lease census
+
+An MoE expert pointer table is a kernel ABI payload of raw device pointers, so the rule above applies to it: every
+expert it names stays leased until each kernel that reads the table is done. The guard that keeps reclaim off while a
+graph executes (`g_graph_compute_active`) may go only where that holds. This census grades, against the code, every
+path that publishes or drops the leases of a weight extra's expert pointer table, and every kernel that reads expert
+storage through a table of pointers, wherever the table is built: the extra's table, a record built from the extra's
+leases (R11), or a host vector built from a route's own expert leases (R13). The secondary card's ring table
+(`ring.dev_ptrs`, which `mmvq_submit_mxfp4_soa_batched` reads on the opt-in multi-GPU route, gs 88697-88726) is another
+table and outside this census.
+
+`tests/test-sycl-moe-ptr-table-lease-census-source.py` pins it. Any of these turns it red: a new lease-bag site; a new
+function that returns a table, or a new call of one; a new function declared in a production header with a
+pointer-table parameter (`const T * const *` or `const T * const name[]`, T a plain or qualified type name), or a new
+call of one, those with no caller today included; a new `moe_ptrs_ptr(` site; a new dispatch-bundle snapshot, or one
+whose retain is gone; R5d's block becoming reachable; a break in R12's owner chain or in R13's; a new `return` or
+`throw` in R13's executor after its first repack; a cover for R8, R9, R10 or R13's exception exit in a form the pins
+read, whose row then needs a new grade; a setter that can return having dropped replaced leases with no barrier (its
+exception exit is graded in P3 and not seen by the pins). The cover forms read are a `retain_handles_until_event` call
+or a dispatch-bundle snapshot in R8-R10, in the caller or in the dispatcher's body, whatever then holds the snapshot's
+handles; a catch, a drain or a retain in R13's executor; and an object of R5b's retention guard type in any function.
+A cover in another form (a guard of another type, a wait, a `local_temps.add` of handles no snapshot took) is not
+seen; the contract's LIMITS name these. Its `--self-test` proves each pin against a named mutant, fails when a check has
+none, and proves that a re-alignment, a re-wrap, a comment or a log string does not trip it.
+
+Line numbers are read at commit dd9280323, a merge of master 390da7af5 (the commits after it change no file under
+`ggml/`). Cites are `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` =
+`unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines drift: re-find each by its function.
+
+**A barrier grade covers a reader only on the barrier's own queue.** A barrier with no wait list completes after every
+command submitted to its queue before it, and orders nothing on another queue. Every one-queue barrier below (P3, P5,
+R1, R3, R7, R11, and the fallbacks of R2 and R5c) goes on `ctx.stream()` (`ggml_backend_sycl_context::stream()` in
+`common.hpp`: the device's execution queue, or its default queue before the cache exists) or on
+`ggml_sycl_execution_queue_for_device(device)`, which is the same execution queue, and every reader row submits its
+kernel on `ctx.stream()` (R12 through `exact_queue = ctx.stream()`, gs 97009). A reader moved to another queue loses
+its barrier cover.
+
+| # | Publication path | What holds the leases | Grade |
+|---|---|---|---|
+| P1 | `ggml_sycl_upload_moe_transient_ptr_table` (gs 73807-74029); every `moe_fusion_*` builder, `ggml_sycl_upload_moe_ptr_table_from_batch` and the retained variant funnel here | Each non-staged slot's handle goes into `leases` (gs 73945), which the setter keeps in the extra's `moe_expert_ptrs_leases` (gs 74026). Under graph recording the table's own handle goes to the graph sink (gs 74021-74025). | **Persistent lease** while published |
+| P2 | `ggml_sycl_update_moe_ptr_table` (gs 75982-77056) | One lease per device expert (gs 76282) and the host-route lease (gs 76826), handed to the setter (gs 77039) | **Persistent lease** |
+| P3 | Lease replacement in `ggml_sycl_set_moe_ptr_table_leases` (gs 73714-73740) | The old bag goes to `retain_handles_until_event(old, stream.ext_oneapi_submit_barrier())`. The stream is a `sycl::queue &`; both callers pass `ctx.stream()`. Before this census it was a pointer, and a null stream destroyed the old bag on the spot. | **Barrier on the stream** on every path that returns. On a throw from the barrier submit (gs 73735-73737) or from the retain's publication (`mem-handle.cpp` 2876-2878, then 2846-2857, before the swap into the store at 2858), **none**: the replaced leases and the new ones are released on the unwinding thread and the bag is left empty. Tracked as an open defect (`llama.cpp-ll1y`) |
+| P4 | Graph recording, in the setter (gs 73724-73733) | Copies of the new leases go to the graph sink (`retain_handles_until_event(..., sycl::event{})` under recording) | Graph lifetime |
+| P5 | Expert move or evict: `ggml_sycl_drop_lent_expert_views` (gs 23097; contract comment gs 23079-23096) | The bag's leases on the withdrawn entry are taken into `retained` (gs 23146-23147); the caller retains them behind a barrier on `ggml_sycl_execution_queue_for_device(device)` (gs 23652-23656), which is null only before the device has a cache, and a loan or evict runs on the cache | **Barrier on the execution queue** (the stream's queue) |
+| P6 | Staged ring slots (gs 73926-73933) | `expert_handles[slot]` is cleared and no lease is taken. The ring's reservation and region gates cover the slot, and `ggml_sycl_moe_stream_release_payload` nulls it. | **None**: ring-owned, by design |
+| P7 | Recording-time table write, `mmvq.cpp` 22296-22320 | The payload is built from `moe_expert_handles`; the `mem_copy_async` into the table handle retains `{table, host payload}` to the graph sink | Persistent (handles on the extra) |
+| P8 | Retained upload: `ggml_sycl_upload_moe_retained_ptr_table_from_batch` (gs 74089-74119) | It publishes through `ggml_sycl_upload_moe_ptr_table_from_batch`, that is P1, and returns the extra's table handle and the batch's card operand leases (`role_leases`). Its consumers hold them: the prompt fusion executor's owner bundle (gs 94740-94770) and R12's private table owner. `ggml_sycl_retain_moe_terminal_bundle` (gs 74121-74147) is unused: no file calls it. | **Held by the consumer**, beside P1's leases |
+| P9 | Optional-layout yield (uc 12928, 12953) | `readers_done = submit_barrier_all()` becomes each retired entry's `last_write_event` | Barrier on all queues |
+| P10 | Phase-layout lease release: `ggml_sycl_release_moe_ptr_table_leases_for_layout` (gs 77388-77419); its callers are under the table | The bag's leases of that layout are removed in place (`remove_if`, gs 77401) and destroyed; the table is marked stale. What then frees the entries, and when, is in "P10's entry release" below. | **None** of its own. A queued kernel is covered only by a lease held elsewhere ("P10's callers and cover" below). R8, R9 and R10 hold none. |
+| P11 | Load-time replan: `ggml_sycl_release_stale_materialization_handles` (gs 48064; the clear at 48082), called by the S1 preload (gs 48466) | The bag is cleared in place | None; it runs inside the model's own load, before that model computes a graph. |
+| P12 | Extra teardown: `release_extra_gpu` (`common.cpp` 1538) | The bag is cleared in place | None; the last reference to a weight's extra goes after the contexts that ran its model (`common.cpp` 1462-1463). |
+
+**P10's callers and cover.** P10 is called by `ggml_sycl_release_moe_tensor_layout` (gs 77519), by the subset release
+`ggml_sycl_release_moe_expert_layout_subset` (gs 77436) and by the tiled-target release in phase materialization (gs
+77786). Among their callers is the prompt-down transient SOA release inside `ggml_sycl_mul_mat_id` (gs 100257, 102422).
+A kernel queued before a P10 release is covered only by a lease held elsewhere: its own bundle or operand retain (R1,
+R2, R3, R5a-R5c, R7); its own record (R11); its own owner (R12, and the prompt fusion executor's owner bundle); or, for
+the prompt-down release in the batched executor, the op's expert leases, which R13's repacks read on the WOQ arm and
+the dequants on the f16 arm: they stay in `active_experts` across the release and are then retained to the done marker
+(gs 102421-102423). R8, R9 and R10 hold none; the closing paragraph says what does cover them. R13's exception exit
+leaves before that retain ("R13's exits" below).
+
+**P10's entry release.** Once the bag lets go, `drop_expert_entries_for_tensor_layout` (uc 13065) drops each entry of
+that layout whose in-use count is zero (uc 13116) and that is not still being filled, through
+`release_entry_allocation_locked` (uc 17236-17304). Its arms, in order, decide when the memory can be reused:
+
+- an entry with no pointer: nothing to free (uc 17238-17240);
+- an entry already released through its owner, or a non-owning external host view: nothing is freed here (uc
+  17242-17244);
+- a `storage_owner` view: nothing is freed (uc 17246-17250); the base owner frees when its last view drops;
+- an owner-backed entry (`direct_alloc_owner`) with a write event: the free is deferred on that event (uc 17259), which
+  orders it after the entry's writer, not after a reader;
+- an owner-backed entry without one: the free is deferred on `submit_barrier_all()` (uc 17260, 17350-17374), a barrier
+  on each of the cache's queues, the compute queue included (uc 17197-17234), so it orders after every command
+  already queued on those queues;
+- a host-resident entry: returned to the host zone or pool at once (uc 17265-17272);
+- an arena-owned entry with no owner: returned to its zone at once (`zone_free(arena_zone)`, the WEIGHT zone by
+  default, uc 17274-17278);
+- a layout-pool entry: only its budget charge is returned (uc 17281-17284); the pool block is not freed here;
+- a `pool_allocated` or budget-charged entry that reaches this point has lost its owner, and each asserts (uc
+  17286-17298);
+- any other entry, a legacy one: `enqueue_deferred_free(ptr, size)` (uc 17303) defers the free on
+  `submit_barrier_all()` (uc 17306-17348), and skips a layout-pool or arena pointer.
+
+Phase materialization (`ggml_sycl_materialize_moe_tensor_phase_layout`, gs 77748) calls the release right before it
+restages (gs 77885), stages on the cache's BCS queue (gs 77893), and turns the graph-compute gate off around its
+staging (gs 77895-77909).
+
+Test only: `ggml_sycl_retain_moe_ptr_table_leases_until_event` (gs 73742), whose callers are the private tests at gs
+8730 and 8747; a private-test fixture's `drop_records` (gs 25015); and
+`extra.weight().moe_expert_ptrs_leases[0].clear()` (gs 32578) in
+`test_moe_ptr_table_dispatch_bundle_retains_table_compact_missing` (gs 32475).
+
+| # | Reader | Retention after its kernel | Grade |
+|---|---|---|---|
+| R1 | MMVQ batched decode, `ggml_sycl_mul_mat_id_vec_q`: `mmvq.cpp` 22286 (recording) and 22348 (direct), `expert_ptrs = moe_ptrs_ptr(ctx.device)`; compact list `mmvq.cpp` 22533-22536 | `ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(..., used_compact_dispatch, used_compact_missing)`, then `retain_handles_until_event(bundle, stream->ext_oneapi_submit_barrier())` (`mmvq.cpp` 23089-23096) | **Barrier on the stream** |
+| R2 | Prompt batched dispatch in the non-hybrid arm of `ggml_sycl_mul_mat_id` (snapshot gs 100369, kernel gs 100376) | `retain_handles_until_event(bundle, completion_event_set ? completion_event : stream->ext_oneapi_submit_barrier())` (gs 100386-100388) | **Event-bound** (barrier fallback) |
+| R3 | XMX MoE (gs 85606; its fused kernels take that table at gs 86262, 86328 and 86380) | Operand leases are retained to `stream->ext_oneapi_submit_barrier()` (gs 86178-86183) and owned scratch to `done` (gs 85788). The table handle is a persistent prealloc on the extra, and its expert leases are P1's. | **Barrier on the stream** |
+| R4 | Compact build on the direct route (`mmvq.cpp` 17969) | The compact handle is a persistent extra allocation (`common.hpp` 4496-4501) | Persistent |
+| R5a | BF16 direct MoE (snapshot gs 90598) | `retain_handles_until_event(retained, kernel_event)` (gs 90628) | **Event-bound** |
+| R5b | Resident decode (snapshot gs 91523) | `retain_handles_until_event_or_keep(retention.handles, kernel_event)` (gs 91539); a guard drains the stream on an early exit (gs 91528-91531) | **Event-bound** |
+| R5c | Prompt down dispatch (snapshot gs 102577) | `prompt_down_dispatch_done_set ? prompt_down_dispatch_done : stream->ext_oneapi_submit_barrier()` (gs 102579-102582) | **Event-bound** (barrier fallback) |
+| R5d | Prompt batched dispatch in the dead `else` of `ggml_sycl_mul_mat_id`'s hybrid block: the table reads (gs 99855, 99873) and `mmvq_moe_batched_dispatch` (gs 99966) | None: the call passes no completion event, and the block retains no bundle | **Unreachable** ("Why R5d never runs" below). Made reachable, it needs its own bundle retain. |
+| R5e | Preload probe (gs 78889): a boolean test of `moe_ptrs_ptr`, no kernel | | Not a reader |
+| R5f | Private-test fixtures (gs 28567, 32535 and 32544) | | Test only |
+| R6 | MoE join queue (uc 8860, 14473-14490; uh 4940-4946; gs 35139-35165) | It holds only host-task joins of CPU expert jobs; the header forbids device commands on it. The scatter that consumes a join runs on the stream. | Not a table reader; stream barriers order after the scatter |
+| R7 | Kernels that read the table an upload returned, with no snapshot: the prompt grouped-down dispatch (gs 95200), the retained MMVQ route (gs 95491) and the hybrid arm's layout dispatch (gs 99221) | Their operand leases are retained behind a barrier on the stream (gs 95237, 95507, 99345), beside P1's table leases | **Barrier on the stream** |
+| R8 | Decode direct route in `ggml_sycl_mul_mat_id` (gs 93739-93776). `ggml_sycl_moe_decode_direct_table` (gs 74488) returns the extra's table from `moe_fusion_full_local_ptr_table` (gs 74256) or, on a stamp miss or a rewritten table, from an upload (P1: `moe_fusion_build_full_local_ptr_table`, called by `ggml_sycl_moe_decode_direct_decide`, gs 74469). Its `mmvq_moe_batched_dispatch` (gs 93759) gets no completion event. | Nothing after the kernel | **None of its own**: only the extra's holders cover it, and two layout releases clear them in place with no barrier (closing paragraph) |
+| R9 | Decode pair GLU in `ggml_sycl_mul_mat_id`: the gate and up tables from `moe_fusion_full_local_ptr_table` (gs 95899, 95902; re-queried at gs 95987, 96021) go to `mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa` (gs 96355; `mmvq.cpp` 19071) | The caller retains nothing; the dispatcher retains only in its opt-in prepack arm (below) | **None of its own** by default: as R8 |
+| R10 | Decode cached-Q8 down in `ggml_sycl_mul_mat_id`: the down table from `moe_fusion_full_local_ptr_table` (gs 96412; re-queried at 96467) goes to `mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4` (gs 96508; `mmvq.cpp` 20572-21254) | Nothing: neither the dispatcher nor the caller retains the table | **None of its own**: as R8 |
+| R11 | Hybrid decode event-chained route (`ggml_sycl_moe_hybrid_decode_event_chained`, gs 92608): the table of its own record (`moe_hybrid_decode_record`, gs 91852-91880), copied into planned scratch (gs 92815) and dispatched by `mmvq_moe_batched_dispatch` (gs 92821) | The record holds every expert's lease; a replaced or patched record's handles are retained behind a barrier on `ctx.stream()` (gs 92487, 92509, 92529, 92566) | **Barrier on the stream**, through its own record. Not the bag, so a P10 release does not touch it. |
+| R12 | MMID direct route in `ggml_sycl_mul_mat_id`: the extra's table from `ggml_sycl_upload_moe_retained_ptr_table_from_batch(..., skip_host=true)` (gs 96970-96975) goes to `mmvq_submit_q1_nvfp4_aos_id_admitted` (gs 97174; `mmvq.cpp` 24545) | Its private table owner holds the table handle and each card operand's lease until the route's terminal host task releases its admission bundle ("R12's owner" below) | **Event-bound**, through its own owner; not the bag, so a P10 release does not touch it |
+| R13 | Prompt oneDNN WOQ repack in the batched executor of `ggml_sycl_mul_mat_id`: a host vector of the experts' pointers (gs 101615-101619) goes to the NVFP4, XMX_TILED or SOA batched repack (gs 101633, 101644, 101649), which copies it by value into kernel arguments (`convert.cpp` 2789-2792, 2657-2660, 2053-2056) | Each expert's route lease, kept in `active_experts` and retained to a drain barrier on a decline or GEMM failure, or to the done marker ("R13's exits" below) | **None of its own** on its exception exit. Every other exit: **event-bound**, through the route's own expert leases; not the bag |
+
+**Why R5d never runs.** `const bool moe_hybrid_with_plan` is declared once (gs 97515). The outer
+`if (moe_hybrid_with_plan) {` (gs 97794-100171) opens a second `if (moe_hybrid_with_plan) {` (gs 97801-99497), so that
+`if`'s `} else {` ("Standard (non-hybrid) per-expert dispatch", gs 99497-100169) never runs.
+
+**R9's prepack arm.** The pair GLU dispatcher retains the tables' leases only in its gate/up prepack arm (`mmvq.cpp`
+19595-19640), taken only when `GGML_SYCL_MOE_GATEUP_PREPACK` is set non-zero (`mmvq.cpp` 1014-1016, read at 19457).
+
+**R12's owner, traced to its release.**
+
+1. `canonical_allocation_integration::bind` copies each card operand's lease into a counted owner, and `retain` does
+   the same for the table handle (gs 96990-97001; `mem-handle.cpp` 1129-1167); `graph_private_table_owner::create`
+   holds them all (gs 97003-97006).
+2. `workspace_admission_authority_issuer::direct` (gs 97070; uc 578-610) moves the owner into the authority's state;
+   `unified_cache_admit_moe_mmid_workspace` (gs 97080) moves that into the admitted bundle's `common_authority_` (mw
+   1650), and the bundle moves into `completion->bundle` (gs 97091).
+3. Before any kernel is submitted, `mark_possible_submit()` (gs 97120; mw 957-979) also parks the authority in each
+   workspace slot's `quarantine_authority`.
+4. On success, the host task submitted after `last` (the kernel, the output copy and the host scatter) calls
+   `terminal_release()`, which releases only once the terminal armed with `last` is ready (mw 1011-1055), and then
+   empties `completion->bundle` (gs 97233-97270).
+5. On failure: before the mark no kernel exists, and the owner drops with the route's locals or inside the admission.
+   After the mark, the catch drains the queue (gs 97292) before recovery (gs 97299). A refused release or a failed
+   drain leaves the owner in the quarantined slots until `recover_quarantined` frees them (mw 1752).
+
+**R13's exits, traced from the first repack to the retain.** The executor is the lambda `try_pp_onednn_f16_batched`
+(gs 100828-102493).
+
+1. The leases. The WOQ arm reads no ring window (`pp_stream_windowed` needs `!pp_woq_arm`, gs 101050-101052), so
+   each of its experts is a card expert: the route's lease, a copy of the resolved operand's (gs 94284), moves into
+   the expert (gs 101150) and the expert into `active_experts` (gs 101168), a local of the lambda (gs 101007).
+2. The queue. Each repack is given `ctx.stream()` (gs 101634, 101646, 101651) and submits on it (`convert.cpp` 2077,
+   2097, 2677, 2697, 2802; the shape-gate fallbacks pass it on, 2037 and 2646), after copying the vector by value into
+   its kernel arguments (`convert.cpp` 2053-2056, 2657-2660, 2789-2792; the fallbacks' own copies at 1606-1609 and
+   2322-2325). The lambda's `stream` is that queue (gs 95691).
+3. Success. `done` (gs 102416) is `ggml_sycl_submit_marker` on that queue: a `single_task` on an in-order queue, else
+   a barrier with no wait list (`common.hpp` 847-855). Either completes after every command queued before it there,
+   the repacks included. The prompt-down release (gs 102421-102422) runs while `active_experts` still holds the
+   leases, and `retain_expert_leases_until(done)` (gs 102423, or 102436 when no release runs) moves each valid lease
+   into `retain_handles_until_event` (gs 101876-101887).
+4. Failure and decline. An exception in the GEMM stage's try (gs 102071-102130) and a declined scratchpad (gs
+   102135-102136) both go to `gemm_stage_failed`, which drains (gs 101912) before its throws (gs 101925, 101936) and
+   its `return false` (gs 101938). The drain (gs 101895-101900) retains the leases to a barrier: a plain one when no
+   GEMM was submitted, which completes after every command queued before it, or one on `gemm_events`, each of which
+   was submitted with `{ deps_in }` (gs 102097, 102106, 102116), a plain barrier submitted after the repacks (gs
+   102072). The deferred-expert declines (gs 101960-101972, 102032) drain the same way; the WOQ arm never takes them.
+5. The open exit. Any other exception after the first repack kernel is queued leaves the lambda before a retain. The
+   calls that can throw there are many; among them:
+   - a later launch of the repack itself: each MXFP4 repack submits two kernels, and the NVFP4 one submits one kernel
+     per launch, one launch per 128 experts (`convert.cpp` 2786, 2802-2811);
+   - the profile markers under `GGML_SYCL_MXFP4_PP_PROFILE` (gs 101653-101655, 102139-102140), and the kernel
+     profiler's record inside each `ggml_sycl_profile_submit` under `GGML_SYCL_KERNEL_PROFILE`
+     (`sycl-kernel-profiler.hpp` 141);
+   - the activation gather (gs 101716) and the barrier after the GEMMs (gs 102138);
+   - the compare block's allocations and host calls outside its own try (gs 102159-102330), and the log-entry copies
+     (gs 102332-102335);
+   - the scatter (gs 102354), the done marker (gs 102416) and the releases (gs 102421-102422);
+   - the drain's own barrier (gs 101896-101897), and the retain's own allocations (`mem-handle.cpp` 2848-2858).
+
+   The unwind destroys `active_experts` with the lambda, and the resolved operands (gs 93827) with the body of
+   `ggml_sycl_mul_mat_id`, a function-try-block, before its handler runs. A resource-exhaustion error reaches that
+   handler, which runs the CPU fallback (gs 103770-103771). The handler returns only when the fallback recovers (gs
+   61666-61669): the leases are gone while the repack kernels may still be queued, and the graph goes on. Otherwise it
+   throws `ggml_sycl_fallback_error` (gs 61675), which fails the graph through `ggml_backend_sycl_graph_compute`'s
+   catch (gs 107206-107207, 134373), whose queue waits come after the leases are gone. Outside graph recording, any
+   other error ends the process (gs 103790, 107245). Whether another holder still holds each entry on that exit was not
+   traced.
+
+R8, R9 and R10 submit on `ctx.stream()` (`mmvq.cpp` 17676, 19129, 20617). The pair GLU and cached-Q8 down dispatchers
+also run in the retained prompt fusion executor (gs 94794, 94821). That caller passes P8's retained tables and holds
+their handles and role leases in its owner bundle (gs 94740-94770) until its terminal event, so it is not a reader of
+the bag.
+
+Three rows decide whether the guard can go: R8, R9 and R10, the default decode readers that hold nothing of their own.
+The extra holds the experts they read in three places, each a counted `mem_handle`: the slot's handle in
+`moe_expert_handles`, "the canonical table view and lifetime source" (`common.hpp` 4436-4437; stored at gs 73934); the
+expert's storage records (`moe_expert_storage_handles`); and the bag, which holds only the latest upload's slots (gs
+73945). `drop_expert_entries_for_tensor_layout` skips an entry whose in-use count is not zero (uc 13116), so an entry
+stays while any of them holds it. The defect is in two layout releases, which empty all three in place and then drop
+the entries, with no barrier:
+
+- `ggml_sycl_release_moe_tensor_layout` (gs 77507): the bag through P10 (gs 77519), the slot and the records through
+  `forget_moe_storage_handle_on_device` (gs 77534; `common.hpp` 4303-4347), then the drop (gs 77560);
+- the subset release `ggml_sycl_release_moe_expert_layout_subset` (gs 77421): the bag through P10 (gs 77436), then
+  `take_moe_storage_handle_on_device` (gs 77458; `common.hpp` 4349-4394), which empties the slot and moves the record
+  into a loop local that dies before the drop (gs 77485).
+
+The tiled-target release's own P10 call (gs 77786) strips only the bag: the slots and records still hold those experts.
+A layout release that runs while one of R8-R10's kernels is still queued leaves the experts it reads with whatever
+order their entry's free has ("P10's entry release" above): an arena-owned entry goes back to its zone at once. That
+breaks the rule "hold the handle until the event is done", and it is tracked as an open defect (`llama.cpp-95je`); this
+census records it and does not fix it. Whether such a release can run while one of those kernels is queued was not
+traced. R5d is unreachable at dd9280323; made reachable, it needs its own bundle retain.
+
+R13 bears on the guard too, on one exit: when a call after its first repack throws outside the GEMM stage's try, it
+holds nothing of its own while its repack kernels may still be queued (step 5 of "R13's exits" above). R5b's guard
+drains the stream on an early exit, and R12's catch drains the queue before recovery; R13's executor does neither. That
+breaks the same rule, and it is tracked as an open defect (`llama.cpp-ll1y`); this census records it and does not fix
+it.
+
 ## Epoch-refcounted transient zones (llama.cpp-2757 / iiff Option C)
 
 **Background.** `llama.cpp-iiff` set out to delete the SYCL backend's bulk
