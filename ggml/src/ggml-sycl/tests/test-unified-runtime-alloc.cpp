@@ -734,11 +734,9 @@ static bool direct_stage_host_fallback_counts_attempt(sycl::queue & q) {
     const direct_stage_result result = cache->direct_stage_expert(key, src, src_size, dst_size, GGML_LAYOUT_SOA,
                                                                   nullptr, nullptr, &q);
     const offload_stats_snapshot stats = offload_stats_get();
-    // The copy runs on the queue; it completes before its bytes are read.
-    q.wait();
-    const weight_entry * entry  = result.ok ? cache->lookup_expert(key) : nullptr;
-    const bool           pinned = entry != nullptr && entry->location == cache_location::HOST_PINNED;
-    bool                 same   = result.ok && result.ptr != nullptr && result.ptr != src;
+    const weight_entry *         entry  = result.ok ? cache->lookup_expert(key) : nullptr;
+    const bool                   pinned = entry != nullptr && entry->location == cache_location::HOST_PINNED;
+    bool                         same   = result.ok && result.ptr != nullptr && result.ptr != src;
     for (size_t i = 0; same && i < src_size; ++i) {
         same = static_cast<const unsigned char *>(result.ptr)[i] == 0x5a;
     }

@@ -10872,7 +10872,8 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
                 host_ptr         = resolved.ptr;
                 mem_handle src_handle =
                     make_copy_handle_for_raw_ptr(const_cast<void *>(src_ptr), GGML_LAYOUT_AOS, cache_device, src_size);
-                mem_copy(host_alloc_owner, src_handle, src_size, *queue, {});
+                // The copy reads the source, so it runs behind the events that publish the source.
+                mem_copy(host_alloc_owner, src_handle, src_size, *queue, deps);
             }
         }
         if (!host_ptr) {
@@ -27281,7 +27282,6 @@ bool shutdown_unified_cache() {
         owner_snapshot = capture_runtime_allocation_owner_snapshot();
     }
 
-#if GGML_SYCL_DNNL
     // llama.cpp-me60: drain and reclaim every cache's oneDNN Graph-scratch
     // DIRECT reuse pool BEFORE the pre-teardown census below -- a defect
     // that predates this ticket (traced to llama.cpp-0oxf; unrelated to
@@ -27331,15 +27331,16 @@ bool shutdown_unified_cache() {
     // false) rather than threading a "was this already done" flag through
     // it for one caller's benefit.
     //
-    // Does not disturb process_deferred_frees_public() or the
-    // has_pending_legacy_promotion_cleanup() check that run inside
-    // shutdown_resources() right after ITS OWN pool clear: both operate on
-    // entirely different state (embedded legacy-promotion registry rows on
-    // unified_cache_entry objects, and per-cache pending-cleanup flags)
-    // that this earlier pass does not touch at all -- draining a queue and
-    // clearing the (unrelated) Graph-scratch pool ahead of the census
-    // changes nothing about what either of those two checks finds when
-    // shutdown_resources() reaches them afterward.
+    // The pass also runs each cache's deferred frees, after its drain, for the
+    // same reason. An entry the cache dropped or retired releases its owner
+    // through a deferred free, which holds that owner's allocation control
+    // until a pass runs, and the census would read it as a live external
+    // owner. The drain completes every event those frees wait on, so the pass
+    // releases each one; it releases only frees already queued, never an
+    // owner a handle still holds. It is the pass release_for_no_live_model()
+    // runs at the last model's release. shutdown_resources() runs it again
+    // after its own pool clear, with its has_pending_legacy_promotion_cleanup()
+    // check, and finds only what this pass could not finish.
     //
     // llama.cpp-5ot1: skip this whole pass once SYCL is already shutting down
     // -- shutdown_resources() abandons cleanup on that path anyway (its own
@@ -27414,10 +27415,14 @@ bool shutdown_unified_cache() {
             // incomplete one to the background drain worker instead (see
             // its own comment).
             (void) item.second->drain_all_queues_noexcept();
+#if GGML_SYCL_DNNL
             item.second->onednn_graph_scratch_reclaim_pool("module shutdown (pre-census)");
+#endif
+            // A free whose event a failed drain left incomplete stays queued,
+            // and the census below refuses on its owner, retryably.
+            item.second->process_deferred_frees_public();
         }
     }
-#endif
 
     // Cache backing owners are released by pinned_chunk_pool destruction. Any
     // suballocation or external exact control must be released first: refusing

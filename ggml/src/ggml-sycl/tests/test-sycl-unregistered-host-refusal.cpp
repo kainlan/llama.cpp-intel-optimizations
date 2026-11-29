@@ -371,8 +371,6 @@ int run_direct(checks & c) {
     direct_stage_result control;
     control =
         cache->direct_stage_expert(control_key, slice, slice_bytes, dst_bytes, GGML_LAYOUT_SOA, nullptr, nullptr, &q);
-    // The copy runs on the queue; it completes before the entry is dropped.
-    q.wait();
     const size_t control_dropped = cache->drop_expert_entries_for_tensor_layout(
         std::vector<ggml_sycl_cache_id>{ control_key }, GGML_LAYOUT_AOS, "test-sycl-unregistered-host-refusal");
     if (!control.ok || control_dropped != 1) {

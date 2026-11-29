@@ -42,7 +42,8 @@ not tests/, which is test code, and not docs/, which is markdown):
   * The expert host fallback in unified_cache::direct_stage_expert copies a registered or
     unregistered source into an owned block, and refuses the stage, counted, when that copy is
     refused: no source is published in place, since an entry over the source would hold no owner
-    of it. Its source handling is pinned whole, from the source's tier lookup through the
+    of it. The copy reads the source only after the caller's ready events (deps). Its
+    source handling is pinned whole, from the source's tier lookup through the
     location the publication uses; host_ptr is assigned only its null start and the copy's
     pointer anywhere in the function, and nothing marks the entry non_owning_external_host. It
     is a fixed check, not a SITES row: SITES lists functions that build an owner handoff over a
@@ -461,7 +462,7 @@ HOST_FALLBACK_BLOCK = (
     "resolved = candidate.resolve(); if (resolved.ptr && !resolved.on_device) { host_alloc_owner "
     "= std::move(candidate); host_ptr = resolved.ptr; mem_handle src_handle = "
     "make_copy_handle_for_raw_ptr(const_cast<void *>(src_ptr), GGML_LAYOUT_AOS, cache_device, "
-    "src_size); mem_copy(host_alloc_owner, src_handle, src_size, *queue, {}); } } if (!host_ptr) "
+    "src_size); mem_copy(host_alloc_owner, src_handle, src_size, *queue, deps); } } if (!host_ptr) "
     "{ if (host_registration_refuses(\"direct_stage_expert\", src_ptr, src_size, src_view)) { "
     "return result; } g_direct_stage_in_place_refusals.fetch_add(1, std::memory_order_relaxed); "
     "GGML_LOG_WARN(\"[DIRECT-STAGE] direct_stage_expert refused: source tier %s cannot be "
@@ -801,8 +802,9 @@ CANCEL_CHECK = "cancel_all is pinned whole"
 AWAIT_CHECK = "await_owned is pinned whole"
 GC_CHECK = "gc_completed is pinned whole"
 DEFINES = "no #define or #undef names a pinned identifier"
-HOST_FALLBACK_CHECK = ("the expert host fallback copies a registered or unregistered source into an owned block and "
-                       "refuses the stage when the copy is refused: no source is published in place")
+HOST_FALLBACK_CHECK = ("the expert host fallback copies a registered or unregistered source into an owned block, "
+                       "behind the source's ready events, and refuses the stage when the copy is refused: no source "
+                       "is published in place")
 FIXED_CHECKS = (TABLE, SOURCES, SITES_CHECK, CACHE_ROWS, STRUCT, HELPER_CHECK, CACHED_CHECK, PRELOAD_CHECK,
                 DESCRIPTOR_CHECK, REQUEST, CANCEL_CHECK, AWAIT_CHECK, GC_CHECK, RELEASES_CHECK, DEFINES,
                 HOST_FALLBACK_CHECK)
@@ -1008,6 +1010,7 @@ STAGE_EXPERT = "direct_stage_result unified_cache::direct_stage_expert(ggml_sycl
 HOST_REQUEST = "        alloc_request host_req{};"
 IN_PLACE_COUNT = "            g_direct_stage_in_place_refusals.fetch_add(1, std::memory_order_relaxed);\n"
 OWNER_FIELD = "            entry.direct_alloc_owner = host_alloc_owner;"
+HOST_COPY = "                mem_copy(host_alloc_owner, src_handle, src_size, *queue, deps);"
 
 
 def with_decoy(edit):
@@ -1233,6 +1236,9 @@ MUTANTS = [
                           "                host_ptr = const_cast<void *>(src_ptr);\n            }\n" + IN_PLACE_COUNT),
      {HOST_FALLBACK_CHECK}),
     ("host fallback's in-place refusal uncounted", UC, lambda t: replace_in(t, STAGE_EXPERT, IN_PLACE_COUNT, ""),
+     {HOST_FALLBACK_CHECK}),
+    ("host fallback's copy no longer waits for the source's ready events", UC,
+     lambda t: replace_in(t, STAGE_EXPERT, HOST_COPY, HOST_COPY.replace("deps);", "{});")),
      {HOST_FALLBACK_CHECK}),
     ("host fallback's entry marked non-owning", UC,
      lambda t: replace_in(t, STAGE_EXPERT, OWNER_FIELD,

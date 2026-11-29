@@ -1489,7 +1489,15 @@ ticket reproduced on:
   parked DIRECT buffer keeps its own `EXTERNAL_EXACT` allocation control alive
   until reclaimed, and that census refuses shutdown while any such control
   survives, so this pass runs ahead of it rather than relying on
-  `shutdown_resources()`'s own, later reclaim. The runtime-context-update site
+  `shutdown_resources()`'s own, later reclaim. The same pass, in every build
+  and not only with oneDNN, then runs each cache's deferred frees
+  (`process_deferred_frees_public()`), for the same reason. An entry the cache
+  dropped or retired releases its owner through a queued deferred free. That
+  free's control would otherwise read as live at the census. The pass runs
+  after the drain, so the events those frees wait on are complete, and it is
+  the pass `release_for_no_live_model()` runs at the last model's release. A
+  free whose event a failed drain left pending stays queued, and the census
+  refuses on it, retryably. The runtime-context-update site
   reaches it through the free-function wrapper
   `unified_cache_reclaim_onednn_graph_scratch_pool()`; the context-reclaim and
   pre-census sites call the `onednn_graph_scratch_reclaim_pool()` member

@@ -21,6 +21,7 @@
 #include <dlfcn.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -540,8 +541,6 @@ void host_fallback_entry_keeps_its_bytes_after_the_source_owner_goes(unified_cac
         (void) source.owner.reset();
         return;
     }
-    // The stage's copy reads the source on the queue: it completes before the source's owner goes.
-    q.wait();
 
     // The source's owner goes first, while the entry and its lease live. A pass lets its release land, so the next
     // request of the source's size can be served the source's block.
@@ -570,9 +569,82 @@ void host_fallback_entry_keeps_its_bytes_after_the_source_owner_goes(unified_cac
     CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::WITHDRAWN),
              "keeps its bytes: a retire with no lease did not withdraw the entry");
     CHECK_EQ(cache->retired_pending_count_for_test(), 0, "keeps its bytes: the retire left the entry pending");
-    // The retire queued the copy's owner as a deferred free; one pass releases it, so the cache can shut down.
-    cache->process_deferred_frees_public();
     (void) next.owner.reset();
+}
+
+// A source published by an event the caller passes in deps: the stage's copy must read the source only after that
+// event, so the entry holds the bytes the event wrote and not the bytes the source held when the stage was called. The
+// event is a gate on a second queue, opened by a thread that first writes the source, since the copy blocks the
+// calling thread until it completes.
+void host_fallback_copy_waits_for_the_source_ready_event(unified_cache * cache, sycl::queue & q) {
+    std::printf("a host-fallback copy reads its source only after the source's ready event:\n");
+    zone_fill fill(cache);
+    CHECK(fill.full, "ready event: the WEIGHT zone could not be filled");
+
+    const alloc_request req        = pinned_source_request(q);
+    allocation_result   source     = unified_allocate_owner(req);
+    void *              source_ptr = source ? source.owner.metadata().ptr : nullptr;
+    CHECK(source_ptr != nullptr, "ready event: the registered host-pinned source was refused");
+    if (!fill.full || source_ptr == nullptr) {
+        return;
+    }
+    std::memset(source_ptr, 0x11, EXPERT_BYTES);
+
+    sycl::queue publisher(q.get_context(), q.get_device());
+    event_gate  ready(publisher);
+    std::thread writer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::memset(source_ptr, 0x3C, EXPERT_BYTES);
+        ready.open();
+    });
+
+    raw_gate_closed          closed(cache->arena_total_size());
+    const ggml_sycl_cache_id key    = next_key();
+    direct_stage_result      staged = cache->direct_stage_expert(
+        key, source_ptr, EXPERT_BYTES, EXPERT_BYTES, GGML_LAYOUT_AOS, nullptr, nullptr, &q, nullptr, { ready.event });
+    writer.join();
+    ready.event.wait();
+    CHECK(staged.ok, "ready event: the stage was refused");
+    size_t written = 0;
+    if (staged.ok) {
+        const auto * bytes = static_cast<const unsigned char *>(staged.ptr);
+        for (size_t i = 0; i < EXPERT_BYTES; ++i) {
+            written += bytes[i] == 0x3C ? 1 : 0;
+        }
+    }
+    std::printf("  staged ok=%d ptr=%p in_place=%d; entry bytes the ready event wrote (0x3C): %zu of %zu\n",
+                staged.ok ? 1 : 0, staged.ptr, staged.ptr == source_ptr ? 1 : 0, written, EXPERT_BYTES);
+    CHECK_EQ(written, EXPERT_BYTES, "ready event: the copy read the source before the source's ready event");
+
+    if (staged.ok) {
+        const expert_retire_status status = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "ready event");
+        CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::WITHDRAWN),
+                 "ready event: a retire with no lease did not withdraw the entry");
+    }
+    (void) source.owner.reset();
+}
+
+// The case the device runtime-alloc test runs: a host-fallback entry dropped by its tensor layout, with nothing after
+// the drop. The drop queues the copy's owner as a deferred free and nothing here runs a pass, so the module shutdown
+// at the end of main must release it before it judges what is still live.
+void host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown(unified_cache * cache, sycl::queue & q) {
+    std::printf("a host-fallback entry dropped by its layout leaves its queued free to the shutdown:\n");
+    zone_fill fill(cache);
+    CHECK(fill.full, "dropped entry: the WEIGHT zone could not be filled");
+    host_source src(q, 0x4B);
+    CHECK(src.ptr != nullptr, "dropped entry: malloc_host for the source failed");
+    if (!fill.full || src.ptr == nullptr) {
+        return;
+    }
+    raw_gate_closed          closed(cache->arena_total_size());
+    const ggml_sycl_cache_id key    = next_key();
+    direct_stage_result      staged = stage_expert(cache, q, key, src.ptr, nullptr);
+    const size_t dropped = cache->drop_expert_entries_for_tensor_layout(std::vector<ggml_sycl_cache_id>{ key },
+                                                                        GGML_LAYOUT_AOS, "test-sycl-lazy-reclaim-mock");
+    std::printf("  staged ok=%d in_place=%d; entries dropped=%zu\n", staged.ok ? 1 : 0, staged.ptr == src.ptr ? 1 : 0,
+                dropped);
+    CHECK(staged.ok && staged.ptr != src.ptr, "dropped entry: the stage did not copy the source into its own block");
+    CHECK_EQ(dropped, 1, "dropped entry: the layout drop did not drop the entry");
 }
 
 // With the pinned pool exhausted for the copy, a registered host-pinned source is refused by name, not published in
@@ -946,6 +1018,10 @@ int main(int argc, char ** argv) {
     // anywhere.
     run_case("host fallback", probe_host_fallback_stage, cache, q);
     run_case("host fallback keeps its bytes", host_fallback_entry_keeps_its_bytes_after_the_source_owner_goes, cache,
+             q);
+    run_case("host fallback ready event", host_fallback_copy_waits_for_the_source_ready_event, cache, q);
+    // Last: a later case's deferred-free pass would release what this case leaves for the shutdown below.
+    run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
              q);
     std::printf("end: WEIGHT available %zu (start %zu), retired pending %zu, graph-retained handles %zu\n",
                 cache->zone_available(vram_zone_id::WEIGHT), g_weight_start, cache->retired_pending_count_for_test(),
