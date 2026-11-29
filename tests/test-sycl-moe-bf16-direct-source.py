@@ -28,7 +28,9 @@ expert table and the device ids, with src1 and dst read and written in place. Th
       through moe_bf16_direct_submit() inside the kernel profiler's existing wrapper under the label
       mulmat.moe.bf16_direct (its metadata naming the launch count, from the one tokens-per-launch answer the route
       asks for), and retains a snapshot of the table's dispatch bundle (its active leases and the table's
-      own allocation) until the kernel's event, as the production pointer-table dispatchers do; it never consumes the
+      own allocation) until the kernel's event, as the production pointer-table dispatchers do (the table's cached
+      bundle, which also holds the slots' experts, is retained to the same event on every path from the submit; the
+      lease census contract pins that block); it never consumes the
       table's active leases (the next dispatch from the same cached table needs them), reads the ids on the host,
       waits, touches the MMID workspace or Q8_1, re-routes to the CPU or aborts; a refusal is a named WARN line and
       ggml_sycl_fallback_error;
