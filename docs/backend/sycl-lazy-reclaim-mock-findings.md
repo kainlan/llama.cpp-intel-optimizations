@@ -285,8 +285,7 @@ Each item says what kind of case it could mislead.
 10. **The source comes from the test.** A `sycl::malloc_host` source is unregistered; a registered host-pinned source
     also passes the fallback's registered-row checks first. Since 2026-11-29 both are copied into a pinned block the
     entry owns; until then the registered source took another branch (Q7). Neither is a slice of a registered file
-    mapping. Misleads a case
-    about the host fallback unless it says which source tier it uses.
+    mapping. Misleads a case about the host fallback unless it says which source tier it uses.
 11. **`settle()` drains the retained store synchronously** (tests/test-sycl-lazy-reclaim-mock.cpp:59), where, from
     reading, production relies on the background drain worker (`retained_handle_drain_loop`, started at
     ggml/src/ggml-sycl/mem-handle.cpp:392), and on an optional-layout yield also on the synchronous reaper

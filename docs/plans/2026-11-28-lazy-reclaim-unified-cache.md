@@ -5163,6 +5163,9 @@ From then on, T6 to T11 may append cases after it.
                     return result;
                 }
    ```
+   The quality review changed this WARN's text; the code now prints `[DIRECT-STAGE] direct_stage_expert refused: source
+   tier %s cannot be published in place: its pinned copy was refused and an entry over the source would not own its
+   block; ptr=%p size=%zu`.
    Beside uc 12770, add the counter and its accessor:
    ```cpp
    static std::atomic<uint64_t> g_direct_stage_in_place_refusals{ 0 };
