@@ -885,7 +885,7 @@ inline void ggml_sycl_op_bin_bcast(ggml_backend_sycl_context & ctx,
                                                      "graph-recordable");
         }
 
-        if (ggml_sycl_tensor_is_weight(tensor) && !g_ggml_sycl_graph_recording && span_bytes <= 1024ull * 1024ull) {
+        if (ggml_sycl_tensor_is_weight(tensor) && span_bytes <= 1024ull * 1024ull) {
             ggml_sycl_cache_id cache_key = ggml_backend_sycl_get_weight_cache_key(tensor, device);
             ggml_sycl_binbcast_tracef(
                 "cache-stage-try tensor=%s bytes=%zu device=%d src=%p key_valid=%d model=%llu name_hash=0x%llx",
