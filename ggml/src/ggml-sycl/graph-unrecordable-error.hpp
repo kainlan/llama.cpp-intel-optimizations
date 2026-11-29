@@ -9,7 +9,10 @@
 //                                 have run; the split then runs again, through block graphlets, or directly with the
 //                                 graph shape whose segments failed remembered for the context;
 //   keyed segment slot:           that segment runs directly;
-//   MoE block graphlets:          the split runs directly, and block graphlets stay off for the context;
+//   MoE block graphlets:          the gaps between recorded spans run directly while it records, so the ones before
+//                                 the failing span have run, and run again with the split; block graphlets stay off
+//                                 for the context, and the caller runs the split without them: directly, or through
+//                                 the MoE segment recorders when it tried block graphlets ahead of those;
 //   MoE descriptor graph:         that MoE node runs directly;
 //   dense block range:            once a range has run there is no direct path, so the error fails the graph, and
 //                                 range graphs stay off for the context.

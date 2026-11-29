@@ -807,9 +807,9 @@ static bool llama_context_sycl_plan_has_cpu_work(ggml_backend_dev_t dev) {
 // pre-stage stages that output too, but the staged lookup takes only flagged graph
 // inputs, so bin-broadcast or the top-k mask reading it while a command graph
 // records finds no copy it may bake and throws. A whole-graph first recording then
-// runs the graph directly and records no more graphs, a dense block range recording
-// fails the graph, and the MoE segment recorders fall back with graphs left on
-// (graph-unrecordable-error.hpp in the SYCL backend has each recorder's fallback).
+// runs the graph directly and records no more graphs, and a dense block range
+// recording fails the graph; the other recorders each fall back in their own way
+// (graph-unrecordable-error.hpp in the SYCL backend lists them).
 //
 // The answer depends on the placement plan, which the auto-ubatch resyncs
 // re-publish after the constructor enumerates the backends, so sched_reserve()

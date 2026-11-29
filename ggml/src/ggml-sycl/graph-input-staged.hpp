@@ -66,8 +66,9 @@ static inline void * ggml_sycl_graph_input_staged_ptr(ggml_backend_sycl_context 
 // terminal owners), else the tensor's own memory when that is device USM. Anything else throws
 // ggml_sycl_graph_unrecordable_error, and the caller resolves every source before it submits anything, so nothing is
 // half-recorded. The recorder that catches it decides what runs instead (graph-unrecordable-error.hpp lists each
-// recorder): most run the work directly, as the whole graph, the split, one segment or one MoE node, but a dense block
-// range recording has no direct path once a range has run, so there the error fails the graph.
+// recorder): most run that work another way, the whole graph, the split, one segment or one MoE node, directly or
+// through another recorder, but a dense block range recording has no direct path once a range has run, so there the
+// error fails the graph.
 //
 // That covers a miss on a host input (a second tensor over a range the pre-stage staged once gets no entry of its
 // own): its host-pinned pointer would have the GPU read host memory, which placement forbids, and a recording would

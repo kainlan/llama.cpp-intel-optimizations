@@ -29,8 +29,9 @@ Pinned here:
   * the top-k mask reads every source through the staged-input lookup bin-broadcast also uses
     (graph-input-staged.hpp): while recording, the graph pre-stage's device copy of a graph input by the pre-stage's
     own INPUT rule, else the tensor's own memory only when that is device USM, else a throw before anything is
-    submitted, so a recording never bakes a host pointer and the segment runs directly instead; the staging handles
-    join a terminal retention ticket committed on the kernel's event;
+    submitted, so a recording never bakes a host pointer and the recorder that catches the throw decides what runs
+    instead (graph-unrecordable-error.hpp); the staging handles join a terminal retention ticket committed on the
+    kernel's event;
   * the top-k mask kernel fills a row with -inf, then passes a group barrier, then writes the kept cells, and nothing
     in it returns before the barrier;
   * the host test's top-k mask controls each require the wrong oracle to differ from the kernel's output, and every
