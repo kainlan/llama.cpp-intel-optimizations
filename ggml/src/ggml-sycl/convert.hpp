@@ -388,21 +388,31 @@ void reorder_q4_0_coalesced_to_soa_sycl(
 // True if ggml_sycl_dequant_batch_to_fp16 supports (type, layout).
 bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout);
 
-// Dequantizes n_experts identically-shaped experts from src_ptrs_device[e] into
-// dst_base + e * weight_elems in a single SYCL kernel launch. Returns an
-// engaged event on success, or std::nullopt if (type, layout) has no batched
-// kernel (caller falls back to the per-expert loop).
-std::optional<sycl::event> ggml_sycl_dequant_batch_to_fp16(
-    sycl::queue &                    stream,
-    ggml_type                        type,
-    layout_mode                      layout,
-    const void * const *             src_ptrs_device,
-    size_t                           n_experts,
-    sycl::half *                     dst_base,
-    int64_t                          weight_elems,
-    int64_t                          ne00,
-    int64_t                          ne01,
-    const std::vector<sycl::event> & deps);
+// Most experts one ggml_sycl_dequant_batch_to_fp16 launch takes. Their source
+// pointers travel as kernel argument bytes, and the backend compiler refuses a
+// kernel whose arguments pass 2048 bytes (measured, see
+// GGML_SYCL_MXFP4_WOQ_REPACK_MAX_SLOTS): 128 pointers are 1 KiB, which leaves
+// the rest for the destination and shape arguments.
+constexpr size_t GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS = 128;
+
+// Dequantizes n_experts identically-shaped experts from srcs[e] into
+// dst_base + e * weight_elems in a single SYCL kernel launch. srcs is a host
+// array of 1 to GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS device pointers; the launch
+// copies it into its kernel arguments, so the array need not outlive the call
+// and the device reads no pointer table. Returns an engaged event on success,
+// or std::nullopt, having submitted nothing, if (type, layout) has no batched
+// kernel, the shape does not fit it, n_experts is out of range or a source is
+// null (the caller falls back to the per-expert loop).
+std::optional<sycl::event> ggml_sycl_dequant_batch_to_fp16(sycl::queue &                    stream,
+                                                           ggml_type                        type,
+                                                           layout_mode                      layout,
+                                                           const void * const *             srcs,
+                                                           size_t                           n_experts,
+                                                           sycl::half *                     dst_base,
+                                                           int64_t                          weight_elems,
+                                                           int64_t                          ne00,
+                                                           int64_t                          ne01,
+                                                           const std::vector<sycl::event> & deps);
 
 // Dequantizes one ne00 x ne01 expert matrix from src_device into fp16 at dst,
 // returning the real kernel sycl::event directly without ext_oneapi_get_last_event(),

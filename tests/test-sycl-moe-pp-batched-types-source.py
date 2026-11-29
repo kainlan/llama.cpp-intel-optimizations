@@ -150,6 +150,7 @@ FILES = {
     "tables": SYCL_DIR / "moe-mmvq-tables.hpp",
     "cost": SYCL_DIR / "moe-exec-cost.hpp",
     "convert": SYCL_DIR / "convert.cpp",
+    "convert_h": SYCL_DIR / "convert.hpp",
     "gemm": SYCL_DIR / "gemm.hpp",
     "common": SYCL_DIR / "common.hpp",
     "layer_plan": SYCL_DIR / "moe-layer-plan.hpp",
@@ -186,7 +187,7 @@ F16_KNOB = "GGML_SYCL_MOE_PP_ONEDNN_F16"
 # refusal already warns at default verbosity with the sizes, once per process.
 POST_CLAIM = [
     "EXPERT_NOT_LOCAL", "EXPERT_LAYOUT", "XMX_TILE_CAPS", "F16_TILED", "NO_DEQUANT", "SCRATCH_SIZE", "SCRATCH_CACHE",
-    "SCRATCH_RESERVE", "SCRATCH_SLOT", "SCRATCH_SLOT_SIZE", "PACKED_ROW_STAGING", "DEQUANT_PTR_STAGING", "GEMM",
+    "SCRATCH_RESERVE", "SCRATCH_SLOT", "SCRATCH_SLOT_SIZE", "PACKED_ROW_STAGING", "GEMM",
 ]
 # A decline after the dispatch took a staged ring slot, or on a weight the ring staged in full for this executor, is
 # printed whatever its cause (llama.cpp-3460): its staged experts then run on the CPU path.
@@ -1558,6 +1559,86 @@ def claim_w_ring_claim_guard(s):
     return fails
 
 
+# The f16 arm's batched dequant carries its experts' source pointers to the kernel as argument bytes, at most
+# GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS per launch, a phase's experts in launches of that many. A deferred expert's ring
+# slot is known only after its window is staged, so a device table of those pointers needs an upload per window: a
+# copy from a host vector, which mem_copy stages through a pinned allocation, queued between the window's barrier and
+# its dequant, with the dequant waiting on it. Qwen3.8's prompt on the B70 lost a fifth of its speed when that upload
+# came in. The executor keeps one copy, the packed-row table's, once per op.
+DEQUANT_CAP = "constexpr size_t GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS = 128;"
+DEQUANT_PHASE = "auto dequant_phase_batched = [&]("
+DEQUANT_SRCS = "std::array<const void *, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS> dequant_srcs{};"
+DEQUANT_CHUNK = "for (size_t first = phase_begin; first < phase_end; first += dequant_srcs.size()) {"
+DEQUANT_COUNT = "const size_t count = std::min(dequant_srcs.size(), phase_end - first);"
+DEQUANT_FILL = "dequant_srcs[i] = expert.ptr;"
+DEQUANT_DST = "sycl::half * const first_weights = phase_weights + (first - phase_begin) * weight_elems;"
+DEQUANT_CALL = ("ggml_sycl_dequant_batch_to_fp16( profiled_queue, src0->type, phase_layout, dequant_srcs.data(), "
+                "count, first_weights, static_cast<int64_t>(weight_elems), ne00, ne01, {});")
+DEQUANT_DECLINE = "if (!batched) { return first; } ++phase_launches;"
+DEQUANT_CALLER = ("const size_t batched_end = dequant_phase_batched(phase.begin, phase.end, phase_weights, "
+                  "phase_launches); for (size_t i = batched_end; i < phase.end; ++i) {")
+DEQUANT_TABLE = "struct dequant_src_table { const void * ptr[GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS];"
+DEQUANT_TABLE_BOUND = "static_assert(sizeof(dequant_src_table) <= 1024,"
+DEQUANT_REFUSE_N = "n_experts == 0 || n_experts > GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS"
+DEQUANT_TABLE_FILL = "if (srcs[e] == nullptr) { return std::nullopt; } table.ptr[e] = srcs[e];"
+# What the dequant may not do between a window's barrier and its kernels: copy, allocate, build a heap vector, wait.
+DEQUANT_FORBIDDEN = ("memcpy", "mem_copy", "scoped_unified_queue_temp", "unified_alloc", "std::vector", "wait(",
+                     "wait_and_throw", "pp_stream_windowed")
+
+
+def dequant_phase_body(lam):
+    at = lam.find(DEQUANT_PHASE)
+    if at < 0:
+        return None
+    open_pos = lam.find("{", lam.find(") -> size_t", at))
+    close = match_close(lam, open_pos) if open_pos >= 0 else -1
+    return lam[open_pos:close] if close > 0 else None
+
+
+def claim_x_dequant_srcs_by_value(s):
+    fails = []
+    lam = lambda_body(s["sycl"]) or ""
+    for gone in ("dequant_src_ptrs_dev", "scoped_unified_queue_temp<const void *>", "host_dequant_ptrs"):
+        if gone in lam:
+            fails.append(f"the executor still keeps `{gone}`: a device table of dequant source pointers")
+    copies = lam.count("ggml_sycl_safe_memcpy(")
+    if copies != 1:
+        fails.append(f"the executor makes {copies} ggml_sycl_safe_memcpy calls, want 1 (the packed-row table, once)")
+    body = dequant_phase_body(lam)
+    if body is None:
+        fails.append(f"`{DEQUANT_PHASE} ...) -> size_t` was not found in the executor")
+    else:
+        for bad in DEQUANT_FORBIDDEN:
+            if bad in body:
+                fails.append(f"dequant_phase_batched contains `{bad}`: the batched dequant must queue only kernels")
+        steps = (DEQUANT_SRCS, DEQUANT_CHUNK, DEQUANT_COUNT, DEQUANT_FILL, DEQUANT_DST, DEQUANT_CALL, DEQUANT_DECLINE)
+        at = 0
+        for step in steps:
+            found = body.find(step, at)
+            if found < 0:
+                fails.append(f"dequant_phase_batched lacks, in order: `{step}`")
+                break
+            at = found + len(step)
+        if body.count("ggml_sycl_dequant_batch_to_fp16(") != 1:
+            fails.append("dequant_phase_batched does not make exactly one ggml_sycl_dequant_batch_to_fp16 call")
+    if lam.count(DEQUANT_CALLER) != 1:
+        fails.append("the phase loop does not run the per-expert dequant from where dequant_phase_batched stopped")
+    if DEQUANT_CAP not in s["convert_h"]:
+        fails.append(f"convert.hpp does not declare `{DEQUANT_CAP}`")
+    for key in ("convert", "convert_h"):
+        if "src_ptrs_device" in s[key]:
+            fails.append(f"{FILES[key].name} still names `src_ptrs_device`: a device table of source pointers")
+    if DEQUANT_TABLE not in s["convert"] or DEQUANT_TABLE_BOUND not in s["convert"]:
+        fails.append("convert.cpp has no dequant_src_table of GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS pointers bounded to "
+                     "1 KiB of kernel arguments")
+    batch = one_definition(s["convert"], "ggml_sycl_dequant_batch_to_fp16") or ""
+    if DEQUANT_REFUSE_N not in batch:
+        fails.append("ggml_sycl_dequant_batch_to_fp16 does not refuse zero experts or more than the table holds")
+    if DEQUANT_TABLE_FILL not in batch:
+        fails.append("ggml_sycl_dequant_batch_to_fp16 does not copy each non-null source into its by-value table")
+    return fails
+
+
 CLAIMS = {
     "a": claim_a_one_table,
     "b": claim_b_table_types,
@@ -1582,6 +1663,7 @@ CLAIMS = {
     "u": claim_u_woq_arm,
     "v": claim_v_device_arm,
     "w": claim_w_ring_claim_guard,
+    "x": claim_x_dequant_srcs_by_value,
 }
 
 
@@ -1923,6 +2005,30 @@ MUTANTS = [
     ("w", "sycl", RING_CLAIM_GUARD,
      "if (plan == nullptr && ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0) "
      "{ return false; }"),
+    # A device table of the pointers back beside the by-value one, or its upload from the host array per launch.
+    ("x", "sycl", DEQUANT_SRCS, "scoped_unified_queue_temp<const void *> dequant_src_ptrs_dev; " + DEQUANT_SRCS),
+    ("x", "sycl", DEQUANT_FILL, DEQUANT_FILL + " (void) ggml_sycl_safe_memcpy(*stream, nullptr, dequant_srcs.data(), "
+     "count * sizeof(const void *), {});"),
+    # A host vector built per phase, or a host wait in front of the launch.
+    ("x", "sycl", DEQUANT_SRCS, "std::vector<const void *> dequant_srcs;"),
+    ("x", "sycl", DEQUANT_FILL, DEQUANT_FILL + " stream->wait();"),
+    # The windowed path apart from the other again.
+    ("x", "sycl", DEQUANT_CHUNK, "if (pp_stream_windowed) { } " + DEQUANT_CHUNK),
+    # A launch handed the whole phase, past the table's capacity; one launch per phase, never offset; the wrong
+    # destination for a later launch.
+    ("x", "sycl", DEQUANT_COUNT, "const size_t count = phase_end - first;"),
+    ("x", "sycl", DEQUANT_CHUNK, "for (size_t first = phase_begin; first < phase_end; first = phase_end) {"),
+    ("x", "sycl", DEQUANT_DST, "sycl::half * const first_weights = phase_weights;"),
+    # A declined launch leaving its experts to nobody, or the per-expert loop redoing the batched ones.
+    ("x", "sycl", DEQUANT_DECLINE, "++phase_launches;"),
+    ("x", "sycl", DEQUANT_CALLER, DEQUANT_CALLER.replace("size_t i = batched_end;", "size_t i = phase.begin;")),
+    # The cap past the measured 2 KiB argument ceiling, the bound gone, a launch past the table, a source unchecked
+    # or never copied.
+    ("x", "convert_h", DEQUANT_CAP, "constexpr size_t GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS = 256;"),
+    ("x", "convert", DEQUANT_TABLE_BOUND, "static_assert(true,"),
+    ("x", "convert", DEQUANT_REFUSE_N, "n_experts == 0"),
+    ("x", "convert", DEQUANT_TABLE_FILL, "table.ptr[e] = srcs[e];"),
+    ("x", "convert", DEQUANT_TABLE_FILL, "if (srcs[e] == nullptr) { return std::nullopt; }"),
 ]
 
 

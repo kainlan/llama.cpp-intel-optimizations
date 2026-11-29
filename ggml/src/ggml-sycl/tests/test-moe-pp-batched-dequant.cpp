@@ -727,7 +727,8 @@ bool type_list_known(const std::string & list) {
 }
 
 // Multi-expert batched-vs-single-expert bit-exactness check across NVFP4, Q4_0, Q8_0, IQ3_XXS, and IQ4_XS, plus
-// mixed-layout fallback (Task 26a).
+// mixed-layout fallback. The batched launch takes as many experts as its by-value pointer table holds, so its last
+// entry is read, and the refusals of an empty, an oversized and a null-holding batch are checked before any launch.
 constexpr ggml_type k_dequant_parity_types[] = {
     GGML_TYPE_NVFP4, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS,
 };
@@ -768,7 +769,7 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             ggml_sycl::mem_copy_async(dst_h, src_dev, bytes, q).wait_and_throw();
         };
 
-        constexpr int64_t n_experts    = 4;
+        constexpr int64_t n_experts    = static_cast<int64_t>(GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS);
         constexpr int64_t ne00         = 512;
         constexpr int64_t ne01         = 16;
         constexpr int64_t weight_elems = ne00 * ne01;
@@ -794,14 +795,12 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
                 ggml_quantize_chunk(type, weight_f32.data(), host_bytes.data(), 0, n_experts * ne01, ne00, nullptr);
             require(written == host_bytes.size(), std::string("quantize wrote wrong size for ") + ggml_type_name(type));
 
-            ggml_sycl::mem_handle experts_dev_h     = alloc_dev(total_bytes);
-            ggml_sycl::mem_handle ptrs_dev_h        = alloc_dev(static_cast<size_t>(n_experts) * sizeof(const void *));
-            ggml_sycl::mem_handle batched_dst_h     = alloc_dev(fp16_bytes);
-            ggml_sycl::mem_handle single_dst_h      = alloc_dev(fp16_bytes);
-            auto *                experts_dev_base  = static_cast<uint8_t *>(experts_dev_h.resolve(device).ptr);
-            auto **               ptrs_dev          = static_cast<const void **>(ptrs_dev_h.resolve(device).ptr);
-            auto *                batched_dst       = static_cast<sycl::half *>(batched_dst_h.resolve(device).ptr);
-            auto *                single_dst        = static_cast<sycl::half *>(single_dst_h.resolve(device).ptr);
+            ggml_sycl::mem_handle experts_dev_h    = alloc_dev(total_bytes);
+            ggml_sycl::mem_handle batched_dst_h    = alloc_dev(fp16_bytes);
+            ggml_sycl::mem_handle single_dst_h     = alloc_dev(fp16_bytes);
+            auto *                experts_dev_base = static_cast<uint8_t *>(experts_dev_h.resolve(device).ptr);
+            auto *                batched_dst      = static_cast<sycl::half *>(batched_dst_h.resolve(device).ptr);
+            auto *                single_dst       = static_cast<sycl::half *>(single_dst_h.resolve(device).ptr);
 
             std::vector<const void *> host_ptrs(static_cast<size_t>(n_experts));
             for (int64_t e = 0; e < n_experts; ++e) {
@@ -809,7 +808,6 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             }
 
             sycl::event experts_ev = copy_h2d(experts_dev_h, host_bytes.data(), total_bytes);
-            sycl::event ptrs_ev    = copy_h2d(ptrs_dev_h, host_ptrs.data(), host_ptrs.size() * sizeof(const void *));
             sycl::event fill_b_ev  = ggml_sycl::mem_fill_async(batched_dst_h, 0xA5, fp16_bytes, q);
             sycl::event fill_s_ev  = ggml_sycl::mem_fill_async(single_dst_h, 0x5A, fp16_bytes, q);
 
@@ -817,9 +815,24 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             require(supports, std::string("ggml_sycl_dequant_batch_supports_layout returned false for AOS ") +
                                   ggml_type_name(type));
 
-            const std::optional<sycl::event> batch_ev = ggml_sycl_dequant_batch_to_fp16(
-                q, type, GGML_LAYOUT_AOS, ptrs_dev, static_cast<size_t>(n_experts), batched_dst, weight_elems, ne00, ne01,
-                { experts_ev, ptrs_ev, fill_b_ev });
+            // One pointer past the table, none, or a null one among them: each is refused before anything is queued.
+            std::vector<const void *> too_many(GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS + 1, host_ptrs[0]);
+            require(!ggml_sycl_dequant_batch_to_fp16(q, type, GGML_LAYOUT_AOS, too_many.data(), too_many.size(),
+                                                     batched_dst, weight_elems, ne00, ne01, {}),
+                    std::string("ggml_sycl_dequant_batch_to_fp16 took more experts than its table for ") +
+                        ggml_type_name(type));
+            require(!ggml_sycl_dequant_batch_to_fp16(q, type, GGML_LAYOUT_AOS, host_ptrs.data(), 0, batched_dst,
+                                                     weight_elems, ne00, ne01, {}),
+                    std::string("ggml_sycl_dequant_batch_to_fp16 took an empty batch for ") + ggml_type_name(type));
+            std::vector<const void *> with_null = host_ptrs;
+            with_null.back()                    = nullptr;
+            require(!ggml_sycl_dequant_batch_to_fp16(q, type, GGML_LAYOUT_AOS, with_null.data(), with_null.size(),
+                                                     batched_dst, weight_elems, ne00, ne01, {}),
+                    std::string("ggml_sycl_dequant_batch_to_fp16 took a null source for ") + ggml_type_name(type));
+
+            const std::optional<sycl::event> batch_ev =
+                ggml_sycl_dequant_batch_to_fp16(q, type, GGML_LAYOUT_AOS, host_ptrs.data(), host_ptrs.size(),
+                                                batched_dst, weight_elems, ne00, ne01, { experts_ev, fill_b_ev });
             require(batch_ev.has_value(),
                     std::string("ggml_sycl_dequant_batch_to_fp16 returned nullopt for ") + ggml_type_name(type));
             sycl::event(*batch_ev).wait_and_throw();
@@ -880,7 +893,6 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
 
             ggml_sycl::mem_handle mix_aos_dev_h = alloc_dev(mix_aos_host.size());
             ggml_sycl::mem_handle exp1_soa_dev_h = alloc_dev(q8_expert_size);
-            ggml_sycl::mem_handle mix_ptrs_dev_h = alloc_dev(static_cast<size_t>(n_mix) * sizeof(const void *));
             ggml_sycl::mem_handle fallback_dst_h = alloc_dev(mix_fp16_bytes);
             ggml_sycl::mem_handle ref_dst_h      = alloc_dev(mix_fp16_bytes);
 
@@ -891,14 +903,12 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             q.wait_and_throw();
 
             std::vector<const void *> mix_ptrs = { mix_aos_ptr, exp1_soa_ptr };
-            sycl::event mix_ptrs_ev            = copy_h2d(mix_ptrs_dev_h, mix_ptrs.data(), mix_ptrs.size() * sizeof(const void *));
-            mix_ptrs_ev.wait_and_throw();
 
             auto * fallback_dst = static_cast<sycl::half *>(fallback_dst_h.resolve(device).ptr);
             auto * ref_dst      = static_cast<sycl::half *>(ref_dst_h.resolve(device).ptr);
-            const std::optional<sycl::event> unsupported_soa = ggml_sycl_dequant_batch_to_fp16(
-                q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, static_cast<const void * const *>(mix_ptrs_dev_h.resolve(device).ptr),
-                static_cast<size_t>(n_mix), fallback_dst, weight_elems, ne00, ne01, {});
+            const std::optional<sycl::event> unsupported_soa =
+                ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, mix_ptrs.data(),
+                                                static_cast<size_t>(n_mix), fallback_dst, weight_elems, ne00, ne01, {});
             require(!unsupported_soa.has_value(),
                     "ggml_sycl_dequant_batch_to_fp16 must return nullopt for Q8_0 SOA");
 

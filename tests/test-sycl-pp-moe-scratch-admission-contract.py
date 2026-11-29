@@ -563,13 +563,12 @@ def evaluate(sycl, cache, module, header, doc="", others=""):
                     "return pp_moe_onednn_preflight_scratch(planned, required, &aligned_required);"),
         # ABSENCE: with a general fallback present, refusing costs nothing and
         # the cap is decorative -- the batch simply allocates its own scratch.
-        # Its two temporaries are the packed-row table (Inkling Task 25) and
-        # the per-expert dequant source-pointer table (Roadmap Task 26a), tiny
-        # index/pointer tables, not general scratch fallback.
+        # Its one temporary is the packed-row table (Inkling Task 25), an index of
+        # every routed row's row-map entry and packed scratch row, not scratch.
+        # The batched dequant's source pointers are kernel arguments, not a table.
         "the batched executor keeps no general temporary fallback":
-            batched.count("scoped_unified_queue_temp") == 2
+            batched.count("scoped_unified_queue_temp") == 1
             and "scoped_unified_queue_temp<ggml_sycl::moe_pp_packed_row> packed_rows_dev;" in batched
-            and "scoped_unified_queue_temp<const void *> dequant_src_ptrs_dev;" in batched
             and not any(cohort in batched for cohort in ("moe_pp_batched_f16_weights",
                                                          "moe_pp_batched_f16_acts",
                                                          "moe_pp_batched_f32_out")),

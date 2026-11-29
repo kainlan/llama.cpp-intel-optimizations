@@ -247,13 +247,14 @@ STAGED_RECIPE_CALL = ("const moe_route_capability cap = ggml_sycl_moe_build_devi
                       "invocation_backend, invocation_queue, queue_capability, staged);")
 # The batched prompt executor (llama.cpp-348c), and every place an active expert's weight pointer goes in it: the
 # MXFP4 and NVFP4 repacks into the WOQ slot (the batched ones through repack_srcs, which both build from one loop), the
-# f16 dequants into the f16 slot, and the route log, which records the address. The pointer's writers are counted
+# f16 dequants into the f16 slot (the batched one through dequant_srcs, the kernel's by-value pointer table), and the
+# route log, which records the address. The pointer's writers are counted
 # apart. oneDNN takes only the executor's own slots, in all three of its GEMM calls.
 EXEC_SIG = "auto try_pp_onednn_f16_batched = [&]() -> bool"
 EXEC_PTR_WRITE_RE = r"\bexpert\.ptr\s*=(?!=)"
 EXEC_PTR_USES = (
     "repack_srcs.push_back(expert.ptr);",
-    "host_dequant_ptrs.push_back(expert.ptr);",
+    "dequant_srcs[i] = expert.ptr;",
     "repack_mxfp4_xmx_tiled_to_woq_coalesced(expert.ptr,",
     "repack_mxfp4_soa_to_woq_coalesced(expert.ptr,",
     "dequantize_row_mxfp4_soa_to_fp16_rowmajor(expert.ptr,",
@@ -273,9 +274,16 @@ EXEC_SRCS_USES = (
     "repack_mxfp4_soa_to_woq_coalesced_batched(repack_srcs.data(),",
     "repack_nvfp4_to_woq_nk_batched(repack_srcs.data(),",
 )
+EXEC_DEQUANT_SRCS_USES = (
+    "std::array<const void *, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS> dequant_srcs{};",
+    "first += dequant_srcs.size()) {",
+    "const size_t count = std::min(dequant_srcs.size(), phase_end - first);",
+    "dequant_srcs[i] = expert.ptr;",
+    "ggml_sycl_dequant_batch_to_fp16(profiled_queue, src0->type, phase_layout, dequant_srcs.data(), count,",
+)
 ONEDNN_CALLS = ("DnnlGemmWrapper::gemm_batch_strided(", "DnnlGemmWrapper::woq_gemm_batch_mxfp4(",
                 "DnnlGemmWrapper::woq_gemm_batch_nvfp4(")
-EXPERT_NAMES = ("expert.ptr", "expert_src", "repack_srcs", "active_experts", "route.ptr", "moe_stream")
+EXPERT_NAMES = ("expert.ptr", "expert_src", "repack_srcs", "dequant_srcs", "active_experts", "route.ptr", "moe_stream")
 # The executor's read of a staged slot (llama.cpp-3460): the stage-table key, built as the staged route builds it.
 # Since the window ring (llama.cpp-8epx) the expert loop only defers the HOST expert of an op that reads windows
 # (pp_stream_windowed: a claimed layer's GATE, UP or DOWN op on the f16 arm), and the phase loop reads its slot after
@@ -571,10 +579,11 @@ def executor_reads_through_plain_kernels(sycl: str) -> bool:
         return False
     writes = len(re.findall(EXEC_PTR_WRITE_RE, lam))
     uses_ok = (all(lam.count(u) == 1 for u in EXEC_PTR_USES + EXEC_SRC_USES)
-               and all(lam.count(u) == 1 for u in EXEC_SRCS_USES)
+               and all(lam.count(u) == 1 for u in EXEC_SRCS_USES + EXEC_DEQUANT_SRCS_USES)
                and lam.count("expert.ptr") == writes + len(EXEC_PTR_USES)
                and lam.count("expert_src") == 1 + len(EXEC_SRC_USES)
-               and lam.count("repack_srcs") == len(EXEC_SRCS_USES))
+               and lam.count("repack_srcs") == len(EXEC_SRCS_USES)
+               and lam.count("dequant_srcs") == len(EXEC_DEQUANT_SRCS_USES))
     onednn = [a for name in ONEDNN_CALLS for a in call_args(lam, name)]
     return (uses_ok and writes >= 1 and len(onednn) == len(ONEDNN_CALLS)
             and not any(e in a for a in onednn for e in EXPERT_NAMES))
@@ -655,6 +664,12 @@ def test_served_only_as_plain_kernel_mutants():
                         "const void * expert_src = expert.ptr; ggml_sycl_onednn_read(expert.ptr);"))
     # The dequant reads its source through a name the pin does not follow.
     assert not c(mutate(SYCL, "expert.to_fp16(expert_src,", "expert.to_fp16(expert.lease.resolve(ctx.device).ptr,"))
+    # The batched dequant's table filled through a name the pin does not follow, or handed on to another reader.
+    assert not c(mutate(SYCL, "dequant_srcs[i] = expert.ptr;",
+                        "dequant_srcs[i] = active_experts[first + i].lease.resolve(ctx.device).ptr;"))
+    assert not c(mutate(SYCL, "const size_t count = std::min(dequant_srcs.size(), phase_end - first);",
+                        "const size_t count = std::min(dequant_srcs.size(), phase_end - first); "
+                        "ggml_sycl_onednn_read(dequant_srcs.data());"))
 
 
 def claim_executor_entry_refused_by_its_consumer(sycl: str) -> bool:

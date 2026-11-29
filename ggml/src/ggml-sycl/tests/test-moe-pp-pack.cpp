@@ -18,7 +18,6 @@ using ggml_sycl::moe_pp_pack_row_table;
 using ggml_sycl::moe_pp_packed_layout;
 using ggml_sycl::moe_pp_packed_row;
 using ggml_sycl::moe_pp_phase_uniform_layout;
-using ggml_sycl::moe_pp_validate_ptr_span;
 
 static int g_failures = 0;
 
@@ -389,29 +388,6 @@ static void test_phase_uniform_layout() {
           "projection overload rejects mixed phase");
 }
 
-static void test_validate_ptr_span() {
-    int                             a = 1, b = 2, c = 3;
-    const std::vector<const void *> ptrs = { &a, &b, &c };
-    check(moe_pp_validate_ptr_span(ptrs, 0, 3, 3), "valid full ptr span");
-    check(moe_pp_validate_ptr_span(ptrs, 1, 3, 4), "valid tail ptr span");
-    check(moe_pp_validate_ptr_span(ptrs, 2, 3, 3), "valid single-ptr span");
-
-    const std::vector<const void *> with_null_outside = { nullptr, &b, &c, nullptr };
-    check(moe_pp_validate_ptr_span(with_null_outside, 1, 3, 4), "null outside [begin, end) ignored");
-
-    // Rejections.
-    check(!moe_pp_validate_ptr_span(ptrs, 0, 0, 3), "empty span rejected");
-    check(!moe_pp_validate_ptr_span(ptrs, 2, 1, 3), "inverted span rejected");
-    check(!moe_pp_validate_ptr_span(ptrs, 0, 4, 3), "span exceeding staging capacity rejected");
-    check(!moe_pp_validate_ptr_span(ptrs, 0, 4, 10), "span exceeding vector size rejected");
-    check(!moe_pp_validate_ptr_span(ptrs, 0, 3, 2), "span exceeding tight capacity rejected");
-    check(!moe_pp_validate_ptr_span(with_null_outside, 0, 3, 4), "null at begin rejected");
-    check(!moe_pp_validate_ptr_span(with_null_outside, 1, 4, 4), "null at end-1 rejected");
-
-    const std::vector<const void *> null_mid = { &a, nullptr, &c };
-    check(!moe_pp_validate_ptr_span(null_mid, 0, 3, 3), "null in middle rejected");
-}
-
 int main() {
     test_even_spread();
     test_one_hot_expert();
@@ -423,7 +399,6 @@ int main() {
     test_row_table_one_row();
     test_row_table_rejections();
     test_phase_uniform_layout();
-    test_validate_ptr_span();
     if (g_failures != 0) {
         std::fprintf(stderr, "FAIL: %d check(s) failed\n", g_failures);
         return 1;

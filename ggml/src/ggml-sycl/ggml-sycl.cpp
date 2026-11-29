@@ -102051,10 +102051,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             if (!packed_rows_dev.alloc(*stream, ctx.device, packed_rows.size(), "moe_pp_packed_rows")) {
                 return reject_batched(moe_pp_batched_refusal::PACKED_ROW_STAGING, nullptr);
             }
-            scoped_unified_queue_temp<const void *> dequant_src_ptrs_dev;
-            if (!pp_woq_arm && !dequant_src_ptrs_dev.alloc(*stream, ctx.device, active_count, "moe_pp_dequant_ptrs")) {
-                return reject_batched(moe_pp_batched_refusal::DEQUANT_PTR_STAGING, nullptr);
-            }
 
             // Admission has already refused a zero planned ring depth, so the
             // runtime helper's 0 -> 1 substitution is unreachable from here; it
@@ -102122,21 +102118,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const sycl::event packed_rows_ready =
                 ggml_sycl_safe_memcpy(*stream, packed_rows_dev.get(), packed_rows.data(),
                                       packed_rows.size() * sizeof(ggml_sycl::moe_pp_packed_row), {});
-
-            // Non-windowed f16 arm: all expert pointers are resolved, so stage the pointer table once.
-            std::vector<const void *>  host_dequant_ptrs;
-            std::optional<sycl::event> dequant_ptrs_ready;
-            if (!pp_woq_arm && !pp_stream_windowed) {
-                host_dequant_ptrs.reserve(active_count);
-                for (const pp_onednn_batched_expert & expert : active_experts) {
-                    host_dequant_ptrs.push_back(expert.ptr);
-                }
-                if (ggml_sycl::moe_pp_validate_ptr_span(host_dequant_ptrs, 0, active_count, active_count)) {
-                    dequant_ptrs_ready = ggml_sycl_safe_memcpy(
-                        *stream, dequant_src_ptrs_dev.get(), host_dequant_ptrs.data(),
-                        active_count * sizeof(const void *), {});
-                }
-            }
 
             // The device experts' ready events. A deferred expert's copy is ordered by its window's own barrier, in
             // the phase loop (llama.cpp-8epx): it is not submitted yet.
@@ -102371,70 +102352,59 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 });
             };
 
-            // Batched per-phase f16 dequant: submits one ggml_sycl_profile_submit kernel over all experts in the
-            // phase when the phase has a uniform layout supported by ggml_sycl_dequant_batch_to_fp16.
-            auto try_dequant_phase_batched = [&](size_t       phase_begin,
-                                                 size_t       phase_end,
-                                                 sycl::half * phase_weights,
-                                                 uint32_t &   phase_launches) -> bool {
-                bool batched = false;
-                if (pp_mxfp4_labels || dequant_src_ptrs_dev.get() == nullptr) {
-                    return batched;
+            // The f16 arm's batched dequant of a phase whose experts share a layout with a batched kernel: one launch
+            // per GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS experts, each handed its experts' source pointers as kernel
+            // argument bytes. A deferred expert's ring slot is known only once its window is staged, so a device
+            // table of these pointers would need an upload per window: a copy from host memory, staged through a
+            // pinned allocation, queued between the window's barrier and its dequant, the dequant waiting on it.
+            // Here nothing but the kernels is queued, after the window's barrier and the half's readers on this
+            // in-order queue. Returns where it stopped: phase_end, or the first expert of a launch it could not make
+            // (none of its experts was submitted), which the per-expert dequant takes from there.
+            auto dequant_phase_batched = [&](size_t phase_begin, size_t phase_end, sycl::half * phase_weights,
+                                             uint32_t & phase_launches) -> size_t {
+                if (pp_mxfp4_labels) {
+                    return phase_begin;
                 }
                 layout_mode phase_layout = GGML_LAYOUT_AOS;
                 if (!ggml_sycl::moe_pp_phase_uniform_layout(
                         active_experts, phase_begin, phase_end,
-                        [](const pp_onednn_batched_expert & e) { return e.layout; }, &phase_layout)) {
-                    return batched;
+                        [](const pp_onednn_batched_expert & e) { return e.layout; }, &phase_layout) ||
+                    !ggml_sycl_dequant_batch_supports_layout(src0->type, phase_layout)) {
+                    return phase_begin;
                 }
-                if (!ggml_sycl_dequant_batch_supports_layout(src0->type, phase_layout)) {
-                    return batched;
-                }
-                const size_t             phase_count = phase_end - phase_begin;
-                std::vector<sycl::event> dequant_deps;
-                if (pp_stream_windowed) {
-                    std::vector<const void *> phase_ptrs;
-                    phase_ptrs.reserve(phase_count);
-                    for (size_t i = phase_begin; i < phase_end; ++i) {
-                        phase_ptrs.push_back(active_experts[i].ptr);
+                std::array<const void *, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS> dequant_srcs{};
+                for (size_t first = phase_begin; first < phase_end; first += dequant_srcs.size()) {
+                    const size_t count = std::min(dequant_srcs.size(), phase_end - first);
+                    for (size_t i = 0; i < count; ++i) {
+                        const pp_onednn_batched_expert & expert = active_experts[first + i];
+                        dequant_srcs[i]                         = expert.ptr;
                     }
-                    if (!ggml_sycl::moe_pp_validate_ptr_span(phase_ptrs, 0, phase_count, active_count - phase_begin)) {
-                        return batched;
-                    }
-                    const sycl::event copy_event = ggml_sycl_safe_memcpy(
-                        *stream, dequant_src_ptrs_dev.get() + phase_begin, phase_ptrs.data(),
-                        phase_count * sizeof(const void *), {});
-                    dequant_deps.push_back(copy_event);
-                } else {
-                    if (!dequant_ptrs_ready.has_value() ||
-                        !ggml_sycl::moe_pp_validate_ptr_span(host_dequant_ptrs, phase_begin, phase_end,
-                                                             active_count)) {
-                        return batched;
-                    }
-                    dequant_deps.push_back(*dequant_ptrs_ready);
-                }
+                    sycl::half * const first_weights = phase_weights + (first - phase_begin) * weight_elems;
 
-                ggml_sycl_profile_label dequant_label{};
-                dequant_label.name       = pp_dequant_label_name;
-                dequant_label.category   = "moe.pp.dequant";
-                dequant_label.queue_kind = "compute";
-                dequant_label.metadata   = "phase=expert_dequant_f16;batched=1";
-                dequant_label.device     = ctx.device;
-                dequant_label.bytes      = phase_count * weight_elems * sizeof(sycl::half);
-                (void) ggml_sycl_profile_submit(*stream, dequant_label, [&](sycl::queue & profiled_queue) {
-                    const std::optional<sycl::event> ev = ggml_sycl_dequant_batch_to_fp16(
-                        profiled_queue, src0->type, phase_layout, dequant_src_ptrs_dev.get() + phase_begin,
-                        phase_count, phase_weights, static_cast<int64_t>(weight_elems), ne00, ne01, dequant_deps);
-                    if (ev) {
-                        batched = true;
-                        return *ev;
+                    ggml_sycl_profile_label dequant_label{};
+                    dequant_label.name       = pp_dequant_label_name;
+                    dequant_label.category   = "moe.pp.dequant";
+                    dequant_label.queue_kind = "compute";
+                    dequant_label.metadata   = "phase=expert_dequant_f16;batched=1";
+                    dequant_label.device     = ctx.device;
+                    dequant_label.bytes      = count * weight_elems * sizeof(sycl::half);
+                    bool batched             = false;
+                    (void) ggml_sycl_profile_submit(*stream, dequant_label, [&](sycl::queue & profiled_queue) {
+                        const std::optional<sycl::event> ev = ggml_sycl_dequant_batch_to_fp16(
+                            profiled_queue, src0->type, phase_layout, dequant_srcs.data(), count, first_weights,
+                            static_cast<int64_t>(weight_elems), ne00, ne01, {});
+                        if (ev) {
+                            batched = true;
+                            return *ev;
+                        }
+                        return profiled_queue.ext_oneapi_submit_barrier();
+                    });
+                    if (!batched) {
+                        return first;
                     }
-                    return profiled_queue.ext_oneapi_submit_barrier();
-                });
-                if (batched) {
                     ++phase_launches;
                 }
-                return batched;
+                return phase_end;
             };
 
             // llama.cpp-348c: the phases the GEMMs run in. The WOQ arm, and an f16 arm whose slot holds every active
@@ -102717,11 +102687,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         stream->ext_oneapi_submit_barrier(half_readers[phase.buffer]);
                         half_readers[phase.buffer].clear();
                     }
-                    if (!try_dequant_phase_batched(phase.begin, phase.end, phase_weights, phase_launches)) {
-                        for (size_t i = phase.begin; i < phase.end; ++i) {
-                            dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);
-                            ++phase_launches;
-                        }
+                    const size_t batched_end =
+                        dequant_phase_batched(phase.begin, phase.end, phase_weights, phase_launches);
+                    for (size_t i = batched_end; i < phase.end; ++i) {
+                        dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);
+                        ++phase_launches;
                     }
                 }
                 // llama.cpp-8epx: the window's slots are read only by the dequants above, plain kernels on this
