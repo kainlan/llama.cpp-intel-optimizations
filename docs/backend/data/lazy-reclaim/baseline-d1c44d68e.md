@@ -25,13 +25,16 @@ master moved; they were not repeated for this record. Context 32768 (the model's
 | figure | B50 (`level_zero:1`) | B70 (`level_zero:0`) | source |
 |---|---|---|---|
 | exit code, census score | 0, valid | 0, valid | `baseline-d1c44d68e/mistral-b{50,70}.score.txt` |
-| prompt processing | 1354.85 t/s (4627 tokens, 3415.13 ms) | 3256.27 t/s (4627 tokens, 1420.95 ms) | `.log` |
-| decode | 39.16 t/s (31 runs) | 86.54 t/s (31 runs) | `.log` |
+| prompt processing | 1354.85 t/s (4627 tokens, 3415.13 ms) | 3256.27 t/s (4627 tokens, 1420.95 ms) | `.census.txt` |
+| decode | 39.16 t/s (31 runs) | 86.54 t/s (31 runs) | `.census.txt` |
 | `[EXT-ALLOC]` rows, all with an arena active | 8 | 6 | `.ext-alloc.txt` |
 | zone plan refusals, cascade misses, unattributed refusals | 0, 0, 0 | 0, 0, 0 | `.score.txt` |
-| graph-entry refusal lines | 0 | 0 | `.log` |
+| graph-entry refusal lines | 0 | 0 | `.census.txt` |
 | the 448 MiB compute buffer (458752 KB) | a raw hold spill (`hold_spills_raw=1`), one WARN line | in the arena's KV zone (`hold_spills_kv_zone=1`) | `.score.txt` |
 | peak GPU host backing | 9,737,932 kB | 9,548,992 kB | `.run` |
+
+Each arm's whole log is `baseline-d1c44d68e/mistral-b<card>.census.txt`: the census writes it as `<arm>.log`, a name
+the repository ignores, so it is committed under this one.
 
 The B50 row's raw hold spill is the allocation the plan's Task 22b decides on. The B50's `[EXT-ALLOC]` rows hold two
 more groups than the B70's: the 448 MiB backend buffer (`ggml-sycl.cpp:52973`, 469,762,048 bytes) and one 7,315,200
