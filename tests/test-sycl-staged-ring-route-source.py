@@ -1200,17 +1200,17 @@ SPLIT_OLD_STATS = "moe_route_stats(pp_role, static_cast<int64_t>(row_maps_total)
 
 def claim_mixed_cpu_op_is_split(sycl: str) -> bool:
     """A mixed prompt op of a layer decided for the CPU runs its device experts on the batched executor and its host
-    experts on the CPU island (moe_pp_cpu_split::EXECUTOR_AND_ISLAND). The helper asks the device-part claim only for
-    a mixed op. That claim reads the device experts' one planned layout from the plan and applies the resident
-    claim's checks to it (type, per-expert entries, down never tiled, the executor takes the layout), refuses under
-    the three opt-in layout knobs, and never asks the staged claim's type test. In the executor, the fail-closed
-    tiled guard covers a split op. The expert loop sets a host expert of a split op aside before it builds the
-    executor's record, in a list that lives inside the lambda, so a decline drops it. The op ends through one
-    lambda at both points the executor answers true: a micro-batch with no device row, and the success tail after
-    the done marker holds the device leases. There the island takes the experts set aside, with their leases, and
-    the rows are booked by where they ran, and nowhere else in the executor are host experts handed to the island:
-    it calls enqueue_host_expert_rows and dispatch_host_expert_groups once each, both inside that lambda. The call
-    site still only returns."""
+    experts on the CPU island (moe_pp_cpu_split::EXECUTOR_AND_ISLAND). The helper asks the device-part claim only for a
+    mixed op. That claim reads the device experts' one planned layout from the plan and applies the resident claim's
+    checks to it (type, per-expert entries, down never tiled, the executor takes the layout), refuses on a card whose
+    load planned no oneDNN ring and under the three opt-in layout knobs, and never asks the staged claim's type test. In
+    the executor, the fail-closed tiled guard covers a split op. The expert loop sets a host expert of a split op aside
+    before it builds the executor's record, in a list that lives inside the lambda, so a decline drops it. The op ends
+    through one lambda at both points the executor answers true: a micro-batch with no device row, and the success tail
+    after the done marker holds the device leases. There the island takes the experts set aside, with their leases, and
+    the rows are booked by where they ran, and nowhere else in the executor are host experts handed to the island: it
+    calls enqueue_host_expert_rows and dispatch_host_expert_groups once each, both inside that lambda. The call site
+    still only returns."""
     t = norm(sycl)
     m = body(t, MMID_SIG)
     lam = body(m, EXEC_SIG)
@@ -1294,7 +1294,7 @@ def test_mixed_cpu_op_is_split_mutants():
     assert not c(mutate(SYCL, DEVICE_PART_KNOBS + " ", ""))
     # A tiled down claimed: the executor takes XMX_TILED for gate and up only.
     assert not c(mutate(SYCL, DEVICE_PART_DOWN + " " + DEVICE_PART_RING, DEVICE_PART_RING))
-    # The device part claimed on a card whose plan holds no weight ring for the executor to stage through.
+    # The device part claimed on a card with no planned oneDNN ring: the executor's scratch admission refuses the op.
     assert not c(mutate(SYCL, DEVICE_PART_RING + " " + DEVICE_PART_TAKES, DEVICE_PART_TAKES))
     # A layout the executor does not take.
     assert not c(mutate(SYCL, DEVICE_PART_TAKES + " } static bool ggml_sycl_moe_pp_cpu_island_runs_type",
