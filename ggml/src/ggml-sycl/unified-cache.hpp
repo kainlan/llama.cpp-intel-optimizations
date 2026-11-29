@@ -10311,6 +10311,10 @@ uint64_t unified_cache_stream_dma_file_mapped_refusals() noexcept;
 // correct build reads 0 after one.
 uint64_t unified_cache_unregistered_host_registration_refusals() noexcept;
 
+// How many expert host fallbacks were refused because the only way left was to publish a source the cache does not own
+// in place. A correct planned run reads 0.
+uint64_t unified_cache_direct_stage_in_place_refusals() noexcept;
+
 // A device-bound copy of file-mapped bytes outside a load transaction or a cache materialization
 // (docs/design/sycl-mmap-host-tier.md §5.3 "Gates"). It is noted at the instrumented chokepoints only, once per copy:
 // mem_copy and mem_copy_async (both reach mem_copy_submit, as unified_cache::copy_to_device_async and stream_dma's
