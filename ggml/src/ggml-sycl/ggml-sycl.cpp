@@ -73976,48 +73976,39 @@ std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_m
     return built;
 }
 
+// On return, the replaced leases stay alive behind a barrier on `stream` (a reference: there is always a queue), the
+// queue of every kernel that reads the table, so one queued before the replacement finds its pointers leased. A throw
+// from the barrier or the retain releases both lease sets, and the caller must treat that as a failed replacement.
 static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *            extra,
                                                int                                device,
                                                std::vector<ggml_sycl::mem_handle> leases,
-                                               sycl::queue *                      stream) {
+                                               sycl::queue &                      stream) {
     if (!extra || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
         return;
     }
 
     auto &                                                    w = extra->weight();
     std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
-    std::vector<ggml_sycl::mem_handle>                        old_leases;
-    std::vector<ggml_sycl::mem_handle>                        graph_leases;
-    const bool                                                graph_recording = g_ggml_sycl_graph_recording;
-    {
-        std::lock_guard<std::mutex> lock(w.moe_ptr_table_bundle_mutex[device]);
-        dropped = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
-        ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
-        auto & active_leases = w.moe_expert_ptrs_leases[device];
-        if (graph_recording) {
-            if (!leases.empty()) {
-                graph_leases = leases;
-            }
-            for (auto & lease : leases) {
-                active_leases.push_back(std::move(lease));
-            }
-        } else {
-            if (!active_leases.empty()) {
-                old_leases = active_leases.take_all();
-            }
-            active_leases.assign(std::move(leases));
-        }
-    }
-    dropped.reset();
-    if (graph_recording) {
-        if (!graph_leases.empty()) {
+    std::lock_guard<std::mutex>                               lock(w.moe_ptr_table_bundle_mutex[device]);
+    dropped = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
+    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
+    auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];
+    if (g_ggml_sycl_graph_recording) {
+        if (!leases.empty()) {
+            std::vector<ggml_sycl::mem_handle> graph_leases = leases;
             ggml_sycl::retain_handles_until_event(std::move(graph_leases), sycl::event{});
+        }
+        for (auto & lease : leases) {
+            active_leases.push_back(std::move(lease));
         }
         return;
     }
-    if (!old_leases.empty() && stream) {
-        ggml_sycl::retain_handles_until_event(std::move(old_leases), stream->ext_oneapi_submit_barrier());
+
+    if (!active_leases.empty()) {
+        std::vector<ggml_sycl::mem_handle> old_leases = active_leases.take_all();
+        ggml_sycl::retain_handles_until_event(std::move(old_leases), stream.ext_oneapi_submit_barrier());
     }
+    active_leases.assign(std::move(leases));
 }
 
 void ggml_sycl_retain_moe_ptr_table_leases_until_event(ggml_tensor_extra_gpu * extra, int device, sycl::event event) {
@@ -74314,7 +74305,7 @@ static const void * const * ggml_sycl_upload_moe_transient_ptr_table(
         graph_table_handles.push_back(extra->weight().moe_expert_ptrs_handle[device]);
         ggml_sycl::retain_handles_until_event(std::move(graph_table_handles), sycl::event{});
     }
-    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(leases), &q);
+    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(leases), q);
 
     return static_cast<const void * const *>(extra->moe_ptrs_ptr(device));
 }
@@ -77348,7 +77339,10 @@ bool ggml_sycl_update_moe_ptr_table(ggml_backend_sycl_context &  ctx,
         GGML_SYCL_DEBUG("[MOE-PTR] Host-only pointer table ready for %s; device upload skipped\n",
                         src0->name ? src0->name : "?");
     }
-    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(table_leases), stream);
+    // ctx.stream() is the execution queue, or the device's default queue before the cache exists: never null. Every
+    // path above has already dereferenced it at the cache lookup; the assert states the precondition the setter needs.
+    GGML_ASSERT(stream != nullptr && "MoE pointer-table update has no stream to retain replaced leases behind");
+    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(table_leases), *stream);
 
     // Task 1E: Cache only shared expert IDs at GATE. Pointer tables are rebuilt
     // from the current tensor's canonical mem_handles at upload/dispatch time,

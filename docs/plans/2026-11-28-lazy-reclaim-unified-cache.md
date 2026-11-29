@@ -179,6 +179,12 @@ digraph dependencies {
   the `llama-cli` speed-verdict arms stay without `-v` (round 12, m-3; T24 step 2's QS pairs run `plainv`, which adds
   `-v` through `llama-completion`, inner.sh 13, on both arms of each pair, so they compare like with like).
   `llama-completion` prints WARN lines at its default verbosity.
+  Done on 2026-11-29: census.sh's `GPTOSS` array carries `-v`, and both GPT-OSS arms ran once with it on master
+  `5b4a0af34` (`artifacts/lazy-reclaim-census/5b4a0af34/`; the census doc's section "The GPT-OSS arms again, with
+  WARN lines visible"). A later GPT-OSS census row is compared with those rows, WARN-level items and `-v` timings
+  included, not with L0's or T20's. score.sh changed with it: a failure pattern inside the prompt's own text is cut
+  out of a line before the line is tested (`-v` echoes the prompt on one line), and the `[RAW-GATE]` section counts
+  WARN and ERROR lines only. The old and new scorer agree on all 20 earlier census logs.
 - **Attribution base (round 10d, I-2; round 11, I-A and M-c).** T24's verdicts are whole-master verdicts against
   `9f4b7c0e3`. When one fails, T24 attributes it ("Attribution"): against the attribution base, which is the last
   master commit before the first allocation-changing plan merge, and by a bounded bisect when a commit from outside the
