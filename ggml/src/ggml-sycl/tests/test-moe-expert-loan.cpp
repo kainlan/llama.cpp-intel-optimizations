@@ -112,7 +112,8 @@
 //                           logged at WARN: "[TEST] boundary drain timed out with the reader gated"), and with no graph
 //                           gate set (checked) the three device entries survive that boundary's pass. Once the gate
 //                           opens and the kernel ends, the store drains, the next pass erases the entries and returns
-//                           their room, and the refill re-admits the triplet. The gate opens on every return of the case.
+//                           their room, and the refill re-admits the triplet. The gate opens on every return of the
+//                           case.
 //   refill_returns_an_unengaged_prompts_loan_at_once
 //                           llama.cpp-i4ny: a three-triplet loan, then a prompt whose ring never engaged ends. The
 //                           first decode graph's boundary reads that from the phase, once, and at one triplet per
