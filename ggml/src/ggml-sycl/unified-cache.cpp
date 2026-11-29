@@ -18684,8 +18684,28 @@ void unified_cache_file_mapped_counters_log() {
 }
 
 const char * unified_cache_expert_mapped_parity_mode() {
-    const char * parity_env = std::getenv("GGML_SYCL_EXPERT_MAPPED_PARITY");
-    return parity_env && parity_env[0] != '\0' && parity_env[0] != '0' ? parity_env : nullptr;
+    // Read once per process. Only "1" and "flip" turn the report on. Unset, empty and "0" are off without a word; any
+    // other value is named once, on raw stderr so that llama-cli shows it too, and the report stays off. The line's
+    // tag is not the report's, so a count of report lines never counts it.
+    static const char * const mode = []() -> const char * {
+        const char * value = std::getenv("GGML_SYCL_EXPERT_MAPPED_PARITY");
+        if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+            return nullptr;
+        }
+        if (std::strcmp(value, "1") == 0) {
+            return "1";
+        }
+        if (std::strcmp(value, "flip") == 0) {
+            return "flip";
+        }
+        std::fprintf(stderr,
+                     "[EXPERT-PARITY-IGNORED] GGML_SYCL_EXPERT_MAPPED_PARITY=%s is neither 1 nor flip; the report "
+                     "stays off\n",
+                     value);
+        std::fflush(stderr);
+        return nullptr;
+    }();
+    return mode;
 }
 
 // Whether each device expert of the model in `slot` still holds the bytes a re-admit would read again, so dropping
@@ -18710,19 +18730,22 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     // One expert to read back: its source bytes, how many of them its tensor has (the entry may be padded past them,
     // and the padding is zeros, not file bytes), the events its last writes recorded, and a handle for the copy's
     // source. For an entry with its own owner (direct_alloc_owner) the handle is a copy of that owner, which keeps the
-    // allocation itself alive. That owner can be wider than the entry (a caller's allocation registered with the
-    // entry's pointer inside it), so the read starts at the entry's own address within the owner's resolved view; an
-    // entry whose bytes do not lie inside that view is not read and counts under `not_located`. An entry without its
-    // own owner (an arena range, a pool slot) gets a chunk lease made at its own address, which keeps the chunk mapped
-    // but not the entry's range: once the locks drop the entry can be retired, and a range freed and reused meanwhile
-    // reads back as `differ`, never as a use-after-free. Such an entry always counts under `shared`, the loan's test
-    // for storage the expert does not own alone. A differ on an entry that owns its storage cannot be a reuse, so it is
-    // counted again as `differ_owned`.
+    // allocation itself alive. Every device publisher known today makes that owner start at the entry, but nothing in
+    // the entry says so, so the read is a slice of the owner at the entry's own address within the owner's resolved
+    // view, as a defence. An entry without its own owner (an arena range, a pool slot, a member of a tensor-bulk
+    // stage, which carries a storage_owner and no direct_alloc_owner) gets a handle made at its own address, read only
+    // when it is a chunk lease: the lease keeps the chunk mapped but not the entry's range, so once the locks drop the
+    // entry can be retired, and a range freed and reused meanwhile reads back as `differ`, never as a use-after-free,
+    // because the chunk outlives the read. Such an entry always counts under `shared`, the loan's test for storage the
+    // expert does not own alone. A differ on an entry that owns its storage cannot be a reuse, so it is counted again
+    // as `differ_owned`. An entry neither handle can read whole (no resolved view, an extent of 0, which means unknown,
+    // or one short of the entry's bytes) is not read and counts under `not_located`, so mem_copy_async's own range
+    // check never ends the process.
     struct parity_source {
         const void *             src   = nullptr;
         size_t                   bytes = 0;
         mem_handle               device;
-        uintptr_t                entry_addr = 0;      // where the entry's bytes start, located in `device` later
+        uintptr_t                entry_addr = 0;
         bool                     owner_view = false;  // `device` is the entry's owner, not a view made at entry_addr
         std::shared_ptr<void>    storage;
         std::vector<sycl::event> deps;
@@ -18778,14 +18801,16 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
             }
             alloc_metadata md{};
             parity_source  s{};
-            s.src     = e.src_ptr;
-            s.bytes   = bytes;
+            s.src        = e.src_ptr;
+            s.bytes      = bytes;
             s.owner_view = e.direct_alloc_owner.valid();
             s.device     = s.owner_view ? e.direct_alloc_owner :
                                           make_copy_handle_for_raw_ptr(e.device_ptr, e.layout, device_id_, e.size);
+            // A number kept across the lock drop: never dereferenced and never a key, only compared with or subtracted
+            // from the start of a view resolved from the held handle.
             s.entry_addr = reinterpret_cast<uintptr_t>(e.device_ptr);
             s.storage    = e.storage_owner;
-            s.shared  = e.storage_owner || e.pool_allocated || !e.direct_alloc_owner.owner_metadata(&md) ||
+            s.shared     = e.storage_owner || e.pool_allocated || !e.direct_alloc_owner.owner_metadata(&md) ||
                        md.ptr != e.device_ptr || md.size != e.size || md.cache_backing ||
                        md.tier != alloc_tier::DEVICE_VRAM;
             if (e.has_ready_event) {
@@ -18821,21 +18846,25 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
         sycl::queue & q    = get_dma_queue();
         uint8_t *     host = static_cast<uint8_t *>(stage.resolve().ptr);
         for (const parity_source & s : sources) {
-            // The owner is resolved only now, with no cache lock held; the copy of it keeps the allocation alive.
-            size_t src_offset = 0;
+            // Handles are resolved only now, with no cache lock held. An owner is sliced at the entry's offset within
+            // its resolved view; slice() refuses a range past the owner's own size, and an owner of unknown size.
+            mem_handle read;
             if (s.owner_view) {
-                const resolved_ptr view  = s.device.resolve();
-                const uintptr_t    start = reinterpret_cast<uintptr_t>(view.ptr);
-                const size_t       bound = view.extent != 0 ? view.extent : s.device.size();
-                if (!view.ptr || s.entry_addr < start || s.entry_addr - start > bound ||
-                    s.bytes > bound - (s.entry_addr - start)) {
-                    ++not_located;
-                    continue;
+                const uintptr_t start = reinterpret_cast<uintptr_t>(s.device.resolve().ptr);
+                if (start != 0 && s.entry_addr >= start) {
+                    read = s.device.slice(s.entry_addr - start, s.bytes);
                 }
-                src_offset = s.entry_addr - start;
+            } else if (s.device.kind() == mem_handle_kind::CHUNK_LEASE) {
+                read = s.device;
+            }
+            const resolved_ptr view = read.resolve();
+            if (!view.ptr || view.extent == 0 || view.extent < s.bytes ||
+                (!s.owner_view && reinterpret_cast<uintptr_t>(view.ptr) != s.entry_addr)) {
+                ++not_located;
+                continue;
             }
             try {
-                mem_copy_async(stage, 0, s.device, src_offset, s.bytes, q, s.deps).wait_and_throw();
+                mem_copy_async(stage, 0, read, 0, s.bytes, q, s.deps).wait_and_throw();
             } catch (const sycl::exception & ex) {
                 std::fprintf(stderr, "[EXPERT-PARITY-FAILED] device=%d: the read-back of %zu bytes failed: %s\n",
                              device_id_, s.bytes, ex.what());

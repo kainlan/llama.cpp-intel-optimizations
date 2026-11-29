@@ -10324,12 +10324,13 @@ void unified_cache_file_mapped_load_leave() noexcept;
 void unified_cache_file_mapped_counters_log();
 
 // The mode GGML_SYCL_EXPERT_MAPPED_PARITY asks unified_cache::report_expert_mapped_parity for ("1", "flip"), or null
-// when it is unset, empty or 0. One getenv and nothing else, so the model teardown hook asks it before it touches a
-// cache, and the report asks the same function, so the two cannot disagree on whether it is on.
+// when it is unset, empty, 0 or any other value (named once on stderr). Read once per process and nothing else, so the
+// model teardown hook asks it before it touches a cache, and the report asks the same function, so the two cannot
+// disagree on whether it is on.
 const char * unified_cache_expert_mapped_parity_mode();
 
 // The parity report of the model in `slot`, on every device cache that exists: one [EXPERT-MAPPED-PARITY] line each.
-// Off unless GGML_SYCL_EXPERT_MAPPED_PARITY is set, at the cost of one getenv.
+// Off unless GGML_SYCL_EXPERT_MAPPED_PARITY is 1 or flip, at the cost of reading a value cached once per process.
 void unified_cache_report_expert_mapped_parity(uint32_t slot);
 
 // A cache materialization on this thread: direct_stage_weight, the expert stages and the fills they run. Its copies of
