@@ -25732,6 +25732,14 @@ struct test_loan_fixture {
                     return "the graph gate is set, so the deferred-free pass would erase nothing whatever held the "
                            "entries";
                 }
+                // The boundary drain is 100 ms, and the drain worker takes records in order: on a loaded host the
+                // loan's D2H copies, retained ahead of the views, can outlast it alone. Those copies run on the DMA
+                // queue, not the gated one, so a 2 s drain that still times out is waiting on the views' barrier
+                // behind the reader.
+                if (drain_retained_handles(true, 2000)) {
+                    return "the retained store drained within 2 s more with the reader gated, so the loan's views "
+                           "were not held behind it";
+                }
                 GGML_LOG_WARN("[TEST] boundary drain timed out with the reader gated\n");
                 boundary_pass();
                 if (entries_present() != 3 * lent.size()) {
@@ -27715,10 +27723,10 @@ static std::string test_expert_loan_pointer_table_leases_case(test_loan_fixture:
             return "slot 0 has no device table to read";
         }
         // A survival check that fails returns with the reader still queued, and it then reads expert 2's reclaimed
-        // room. Only the arena keeps that room mapped once the entry is erased.
-        if (!vram_arena_enabled()) {
-            return "the VRAM arena is off, so a reader left queued past a failed survival check could read freed "
-                   "device memory";
+        // room. That room stays mapped once the entry is erased only while this cache's VRAM arena is active.
+        if (!fx.cache->arena_active()) {
+            return "the cache's VRAM arena is not active, so a reader left queued past a failed survival check could "
+                   "read freed device memory";
         }
         reader.close(*stream);
         reader.behind = stream->submit([&](sycl::handler & h) {

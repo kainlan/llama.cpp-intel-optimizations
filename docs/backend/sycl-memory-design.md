@@ -1907,9 +1907,10 @@ that a re-alignment, a re-wrap, a comment or a log string does not trip it.
 Line numbers are read at the commit that gave R5a the table's cached bundle (`llama.cpp-95je`), after the one that moved
 R8, R9 and R10 onto it, on the merge of master ed597d4a0 into that branch. Under `ggml/`, the two commits change, from
 the merge, only gs (the cached bundle's builder, a slot resize in P1, and R5a's and R8-R10's retains) and comments in
-`common.hpp` and `keyed-handle-bag.hpp`. Cites are `gs` =
-`ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines
-drift: re-find each by its function.
+`common.hpp` and `keyed-handle-bag.hpp`. The R5f row is the exception: its four cites are read on `task/lr-t4b`, the
+branch that added the expert loan case's gated reader, after that branch merged master d89a769dd and then lengthened the
+case. Every other row keeps the numbers read at the anchor above. Cites are `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`,
+`uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines drift: re-find each by its function.
 
 **A barrier grade covers a reader only on the barrier's own queue.** A barrier with no wait list completes after every
 command submitted to its queue before it, and orders nothing on another queue. Every one-queue barrier below (P3, P5,
@@ -2028,7 +2029,7 @@ and model boundaries, the premise that `ggml_sycl_drop_lent_expert_views` states
 | R5c | Prompt down dispatch (snapshot gs 103111) | `prompt_down_dispatch_done_set ? prompt_down_dispatch_done : stream->ext_oneapi_submit_barrier()` (gs 103113-103116) | **Event-bound** (barrier fallback) |
 | R5d | Prompt batched dispatch in the dead `else` of `ggml_sycl_mul_mat_id`'s hybrid block: the table reads (gs 100300, 100318) and `mmvq_moe_batched_dispatch` (gs 100411) | None: the call passes no completion event, and the block retains no bundle | **Unreachable** ("Why R5d never runs" below). Made reachable, it needs its own bundle retain. |
 | R5e | Preload probe (gs 79235): a boolean test of `moe_ptrs_ptr`, no kernel | | Not a reader |
-| R5f | Private-test fixtures (gs 27713, 28736 and 32888; the expert loan case's gated reader) | | Test only |
+| R5f | Private-test fixtures (gs 27721, 28744, 32896, 32905; the first is the loan case's gated reader) | | Test only |
 | R6 | MoE join queue (uc 8860, 14473-14490; uh 4940-4946; gs 35151-35177) | It holds only host-task joins of CPU expert jobs; the header forbids device commands on it. The scatter that consumes a join runs on the stream. | Not a table reader; stream barriers order after the scatter |
 | R7 | Kernels that read the table an upload returned, with no snapshot: the prompt grouped-down dispatch (gs 95618), the retained MMVQ route (gs 95909) and the hybrid arm's layout dispatch (gs 99666) | Their operand leases are retained behind a barrier on the stream (gs 95655, 95925, 99790), beside P1's table leases | **Barrier on the stream** |
 | R8 | Decode direct route in `ggml_sycl_mul_mat_id` (gs 94141-94194). `ggml_sycl_moe_decode_direct_table` (gs 74783) returns the extra's table from `moe_fusion_full_local_ptr_table` (gs 74551) or, on a stamp miss or a rewritten table, from an upload (P1: `moe_fusion_build_full_local_ptr_table`, called by `ggml_sycl_moe_decode_direct_decide`, gs 74764). Its `mmvq_moe_batched_dispatch` (gs 94163-94166) hands back its completion event in `direct_event`. | Right after the dispatch, whether or not it succeeded, a block (gs 94173-94180): the table's cached bundle (gs 94176-94178: the bag's leases, the table's own handle and every slot's handle; no compact or missing list), retained with `retain_shared_handles_until_event_or_keep` to `table_done = direct_event_set ? direct_event : ctx.stream()->ext_oneapi_submit_barrier()` (gs 94174-94179) | **Event-bound** (barrier fallback), the slots' experts included, on every exit that returns. On a throw after the dispatcher's first submission and before the block, **none of its own**: open, `llama.cpp-xhqt`. |

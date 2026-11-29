@@ -108,12 +108,13 @@
 //                           The same loan, slot 0 lease-only as above, while a kernel on the stream that reads expert
 //                           2 through slot 0's device table is still queued behind a host_task gate (the cache's DMA
 //                           queue checked apart from the stream, and the retained store drained first). The boundary's
-//                           100 ms drain times out on the barrier the loan retained its dropped views to (checked, and
-//                           logged at WARN: "[TEST] boundary drain timed out with the reader gated"), and with no graph
-//                           gate set (checked) the three device entries survive that boundary's pass. Once the gate
-//                           opens and the kernel ends, the store drains, the next pass erases the entries and returns
-//                           their room, and the refill re-admits the triplet. The gate opens on every return of the
-//                           case.
+//                           100 ms drain times out, and a further 2 s drain times out too, so the store waits on the
+//                           barrier the loan retained its dropped views to and not on the loan's DMA-queue copies
+//                           (checked, and logged at WARN: "[TEST] boundary drain timed out with the reader gated").
+//                           With no graph gate set (checked) the three device entries survive that boundary's pass.
+//                           Once the gate opens and the kernel ends, the store drains, the next pass erases the entries
+//                           and returns their room, and the refill re-admits the triplet. The gate opens on every
+//                           return of the case.
 //   refill_returns_an_unengaged_prompts_loan_at_once
 //                           llama.cpp-i4ny: a three-triplet loan, then a prompt whose ring never engaged ends. The
 //                           first decode graph's boundary reads that from the phase, once, and at one triplet per
