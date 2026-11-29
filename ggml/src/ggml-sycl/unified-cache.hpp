@@ -5079,10 +5079,11 @@ class unified_cache {
 
     // Whether each device expert of the model in `slot` still holds the mapped file bytes a re-admit would read, the
     // precondition for dropping it to the mapping instead of writing it back. Off unless GGML_SYCL_EXPERT_MAPPED_PARITY
-    // is set: 1 compares; flip also flips one byte of the first read-back, so the compare must fail. Each compared
-    // expert is read back over the DMA queue and waited on, so it runs only where nothing computes: the model's
-    // teardown calls it before any weight buffer is freed. It prints one [EXPERT-MAPPED-PARITY] line to stderr, which
-    // partitions the model's device experts, and changes nothing in the cache.
+    // is 1 or flip (any other value is named once on stderr and leaves it off): 1 compares; flip also flips one byte of
+    // the first read-back, so the compare must fail. Each compared expert is read back over the DMA queue and waited
+    // on, so it runs only where nothing computes: the model's teardown calls it before any weight buffer is freed. It
+    // prints one [EXPERT-MAPPED-PARITY] line to stderr, which partitions the model's device experts, and changes
+    // nothing in the cache.
     void report_expert_mapped_parity(uint32_t slot);
 
     // Re-admit one lent triplet to the device, the inverse of loan_expert_triplet(). Each member's host copy must be

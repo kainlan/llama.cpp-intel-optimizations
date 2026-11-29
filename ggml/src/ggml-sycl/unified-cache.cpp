@@ -18730,17 +18730,20 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     // One expert to read back: its source bytes, how many of them its tensor has (the entry may be padded past them,
     // and the padding is zeros, not file bytes), the events its last writes recorded, and a handle for the copy's
     // source. For an entry with its own owner (direct_alloc_owner) the handle is a copy of that owner, which keeps the
-    // allocation itself alive. Every device publisher known today makes that owner start at the entry, but nothing in
-    // the entry says so, so the read is a slice of the owner at the entry's own address within the owner's resolved
-    // view, as a defence. An entry without its own owner (an arena range, a pool slot, a member of a tensor-bulk
-    // stage, which carries a storage_owner and no direct_alloc_owner) gets a handle made at its own address, read only
-    // when it is a chunk lease: the lease keeps the chunk mapped but not the entry's range, so once the locks drop the
-    // entry can be retired, and a range freed and reused meanwhile reads back as `differ`, never as a use-after-free,
-    // because the chunk outlives the read. Such an entry always counts under `shared`, the loan's test for storage the
-    // expert does not own alone. A differ on an entry that owns its storage cannot be a reuse, so it is counted again
-    // as `differ_owned`. An entry neither handle can read whole (no resolved view, an extent of 0, which means unknown,
-    // or one short of the entry's bytes) is not read and counts under `not_located`, so mem_copy_async's own range
-    // check never ends the process.
+    // allocation itself alive. Every function that gives a device entry an owner makes it start at the entry:
+    // ensure_cached and ensure_cached_alloc, each also on its realloc, adopt the raw allocation at the entry's own
+    // pointer; direct_stage_weight, direct_stage_expert and allocate_slot use the owner's resolved pointer as the
+    // entry's; copy_host_triplet_to_device publishes each member at its owner's base. Nothing in the entry says so,
+    // though, so the read is a slice of the owner at the entry's own address within the owner's resolved view, as a
+    // defence. An entry without its own owner (an arena range, a pool slot, a member of a tensor-bulk stage, which
+    // carries a storage_owner and no direct_alloc_owner) gets a handle made at its own address, read only when it is a
+    // chunk lease: the lease keeps the chunk mapped but not the entry's range, so once the locks drop the entry can be
+    // retired, and a range freed and reused meanwhile reads back as `differ`, never as a use-after-free, because the
+    // chunk outlives the read. Such an entry always counts under `shared`, the loan's test for storage the expert does
+    // not own alone. A differ on an entry that owns its storage cannot be a reuse, so it is counted again as
+    // `differ_owned`. An entry neither handle can read whole (no resolved view, an extent of 0, which means unknown, or
+    // one short of the entry's bytes) is not read and counts under `not_located`, so mem_copy_async's own range check
+    // never ends the process.
     struct parity_source {
         const void *             src   = nullptr;
         size_t                   bytes = 0;

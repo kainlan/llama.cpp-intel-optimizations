@@ -10,12 +10,14 @@ before any of that is built:
 - (b) What does the bounce cost: a `memcpy` from the mapping into a pinned `EXPERT_STAGING` stage, then one H2D from
   the stage, with no host wait on an event between the two? Which thread should run it?
 
-Status: **the instruments are built.** Measured so far, by lead runs on builds older than the current read path:
-- the GPT-OSS 20B B50 parity row (built at `5034b7549`);
-- the Inkling-2-Mini B70 parity row and the `flip` control (built at `a86de6f4c`).
+Status: **every planned arm has run once.** Lead runs:
+- the GPT-OSS 20B B50 parity row, on a build of `5034b7549`;
+- the Inkling-2-Mini B70 parity row and the `flip` control, on a build of `a86de6f4c` and again on a build of
+  `6bee32d88`, which carries the current read path;
+- the Qwen3.8 Flash B70 parity row and both bounce rows (B50 and B70), on a build of `6bee32d88`.
 
-Every other measured cell below is lead run pending. Nothing in the tables is an estimate. The scored lines and runner
-records of those runs are committed in `docs/backend/data/lazy-reclaim/t12-parity/`.
+Nothing in the tables is an estimate. The scored lines, answer lines and runner records of every run are committed in
+`docs/backend/data/lazy-reclaim/t12-parity/`, whose README names where the whole logs are kept.
 
 ## What reading already settles (part a, at staging time)
 
@@ -113,11 +115,18 @@ prints one line per device cache. Nothing else triggers it, so no expert is coun
   that throws prints `[EXPERT-PARITY-FAILED]` and ends the process through the backend's fatal exit.
 - Lifetime, and where each read starts:
   - For an entry with its own owner, the handle is a copy of its `direct_alloc_owner`, which keeps the allocation
-    alive. Every device publisher known today makes that owner start at the entry: the direct stages and the slot
-    allocation use the owner's own resolved pointer as the entry's, and a triplet admit uses the owner's base. No
-    publisher of a device entry with a wider owner is known. Nothing in the entry records that, though, so as a
-    defence the report reads through a slice of the owner at the entry's offset within the owner's resolved view.
-    `slice()` refuses a range past the owner's own size, and an owner of unknown size.
+    alive. Every function that gives a device entry a `direct_alloc_owner` makes that owner start at the entry:
+    - `ensure_cached` and `ensure_cached_alloc`, each also on its realloc, adopt the raw allocation at the entry's
+      own pointer (`from_legacy_owned_alloc(unified_cache_adopt_raw_device_allocation(...))`);
+    - `direct_stage_weight`, `direct_stage_expert` and `allocate_slot` use the owner's own resolved pointer as the
+      entry's;
+    - `copy_host_triplet_to_device` publishes each member at its owner's base.
+
+    The only other places that set the field to an owner publish host entries: `direct_stage_expert`'s host fallback
+    (`HOST_PINNED` or `HOST_MMAP`) and `register_host_expert`. No publisher of a device entry with a wider owner is
+    known. Nothing in the entry records that, though, so as a defence the report reads through a slice of the owner at
+    the entry's offset within the owner's resolved view. `slice()` refuses a range past the owner's own size, and an
+    owner of unknown size.
   - Every entry without its own `direct_alloc_owner` gets a handle made at its own address, and is read only when
     that handle is a chunk lease. Such entries are an arena range, a pool slot, or a member of a tensor-bulk stage
     (`direct_stage_expert_tensor`, which sets a `storage_owner` and no `direct_alloc_owner`). The lease keeps the
@@ -247,7 +256,8 @@ measured an arm, its bullet says so, and the figures are in the results table:
   reports `mapped sources=17565.0 MB`: those are the sources of its device weights (`weights=17568.5 MB device` on
   `QS.err` line 3568), dense ones included, and the device experts are among them. Its host experts are pinned copies
   (`pinned/host_cpu=52449.6 MB`, `mapped=0.0 MB`), and the line does not count host experts at all. Its experts are
-  IQ4_NL, so its device experts are AOS and `compared >= 1` is expected. It is a single `=1` run.
+  IQ4_NL, so its device experts are AOS and `compared >= 1` is expected. It is a single `=1` run. Measured: every
+  device expert is compared and equal (see the parity table and the Qwen3.8 paragraph below it).
 - **Inkling-2-Mini on the B70**, `-lm mmap`: a mapping load like the others. Its experts are NVFP4 and BF16, both
   AOS. Measured: every device expert is compared (see the parity table).
 - A load with `-lm none` has no mapping: every device expert counts under `not_mapped`, and the line still prints.
@@ -280,8 +290,8 @@ ctest --test-dir build -R '^sycl-moe-expert-loan$' -V 2>&1 | tee <log>
 
 The bounce on the B70 is the same binary pinned there, with the registration's environment, run from the repository
 root (an ext4 directory, so the cold pass is cold). It runs the whole loan suite on that card, which its registration
-does not; whether to run it is the lead's call, and without it the B70 bounce row stays empty. A run with no
-`[BOUNCE-PROBE]` line measured nothing (without `setvars.sh` the binary prints SKIP and exits 0):
+does not, so its exit code covers every case, not the probe alone: read the probe case's own `PASSED` line. A run with
+no `[BOUNCE-PROBE]` line measured nothing (without `setvars.sh` the binary prints SKIP and exits 0):
 
 ```bash
 source /opt/intel/oneapi/setvars.sh --force; ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_SYCL_STRICT_LEASES=1 timeout 300 ./build/bin/test-moe-expert-loan 2>&1 | tee <log>
@@ -293,38 +303,76 @@ The driver version for each row: `dpkg -l libze-intel-gpu1 | tail -1`.
 
 ### Parity (part a)
 
-| model | card | device_experts | compared | equal | differ (pass: 0) | differ_owned (attribution) | not_aos | not_mapped | no_source / retired / not_ready / unread | shared | driver | verdict |
-|-------|------|----------------|----------|-------|------------------|----------------------------|---------|------------|------------------------------------------|--------|--------|---------|
-| GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | 2304 | 0 | 0 | 0 | 0 | 2304 | 0 | 0 / 0 / 0 / 0 | 0 | 26.44.40734.10 | no verdict: every device expert is `not_aos` (see "What `not_aos` means for the drop") |
-| Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
-| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | 6144 | 6144 | 6144 | 0 | 0 | 0 | 0 | 0 / 0 / 0 / 0 | 1024 | 26.44.40734.10 | qualifies: `compared - shared - differ_owned` = 5120 (bytes compared 19619905536) |
+| model | card | build | device_experts | compared | equal | differ (pass: 0) | differ_owned (attribution) | not_aos | not_mapped | no_source / retired / not_ready / unread | not_located | shared | driver | verdict |
+|-------|------|-------|----------------|----------|-------|------------------|----------------------------|---------|------------|------------------------------------------|-------------|--------|--------|---------|
+| GPT-OSS 20B MXFP4 | B50 (`level_zero:1`) | `5034b7549` | 2304 | 0 | 0 | 0 | 0 | 2304 | 0 | 0 / 0 / 0 / 0 | not printed | 0 | 26.44.40734.10 | no verdict: every device expert is `not_aos` (see "What `not_aos` means for the drop") |
+| Qwen3.8 Flash IQ4_NL | B70 (`level_zero:0`) | `6bee32d88` | 13983 | 13983 | 13983 | 0 | 0 | 0 | 0 | 0 / 0 / 0 / 0 | 0 | 0 | 26.44.40734.10 | qualifies: `compared - shared - differ_owned` = 13983 (bytes compared 12886732800) |
+| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | `a86de6f4c` | 6144 | 6144 | 6144 | 0 | 0 | 0 | 0 | 0 / 0 / 0 / 0 | not printed | 1024 | 26.44.40734.10 | qualifies: `compared - shared - differ_owned` = 5120 (bytes compared 19619905536) |
+| Inkling-2-Mini UD-Q8_K_XL | B70 (`level_zero:0`) | `6bee32d88` | 6144 | 6144 | 6144 | 0 | 0 | 0 | 0 | 0 / 0 / 0 / 0 | 0 | 1024 | 26.44.40734.10 | qualifies: 5120, as at `a86de6f4c` |
 
-Which build each row came from: the GPT-OSS row from a build of `5034b7549`, the Inkling row and the `flip` control
-from a build of `a86de6f4c`. Those builds read every device expert that has its own owner at offset 0 of that owner,
-and print no `not_located` field; the current report reads at the entry's own offset within its owner. For an owner
-that starts at its entry, which every known device publisher makes, the two reads are the same. The wider-owner path
-has not been exercised by any run.
+What the older builds did differently. The builds of `5034b7549` and `a86de6f4c` read every source with one
+`mem_copy_async(stage, 0, s.device, 0, s.bytes, ...)`:
+- an entry with its own owner was read at offset 0 of that owner;
+- an entry without one was read through whatever handle `make_copy_handle_for_raw_ptr` made at its address, a DIRECT
+  handle included;
+- the line had no `not_located` field.
+
+The build of `6bee32d88` reads an owned entry through a slice of its owner at the entry's own offset, and an entry
+without an owner only through a chunk lease that resolves at the entry's address with an extent covering its bytes.
+For an owner that starts at its entry, which every known device publisher makes, the two owned reads are the same.
+The wider-owner path has not been exercised by any run.
+
+The new read rule's first run: on the `6bee32d88` Inkling line, `not_located=0` and `compared` equals
+`device_experts`. So every one of the 1024 `shared` entries, none of which has its own owner, was read through a chunk
+lease at its own address whose extent covered it, and all 1024 were equal to the mapping. Under the rule that reads
+a non-owner only through such a lease, no entry of this model went unread. The `6bee32d88` line is the
+`a86de6f4c` line with `not_located=0` added; every other field is the same.
+
+The Qwen3.8 row, the one the plan's drop for this model waits on. The line says that every one of the 13983 device
+experts on the B70 was AOS (`not_aos=0`), sourced from a live `FILE_MAPPED` reservation (`not_mapped=0`), read whole
+(`not_located=0`, `unread=0`), and byte-equal to the mapping (`differ=0`), and that each owns its storage alone
+(`shared=0`). So each of them, if dropped, could come back from the mapping with exactly these bytes, and the drop
+would give its room back. Its 12886732800 compared bytes average 921600 bytes per expert. What the line does not say:
+- it is the state at model teardown, at the end of this short run: equality at that moment. It says nothing of a
+  later re-layout, requantisation or other write of an expert that a longer run or another workload could make;
+- it covers the experts on the card in this placement only: the default placement on the B70, with `-lm mmap`. It
+  says nothing about the host experts (the line does not count them), another card, or another placement;
+- it is one run on one build.
 
 GPT-OSS 20B B50 row:
 - class: lead run, once, of a build of `5034b7549`, `=1`, `-lm mmap`;
 - line and records: `docs/backend/data/lazy-reclaim/t12-parity/parity-gptoss-b50-5034b7549.line`, `.run` and
   `.chain.out`;
-- the run: `CMD_RC=0`, the answer line present, 0 kernel GPU lines, peak host backing 15.0 GiB;
+- the run: `CMD_RC=0`, the answer line on a line of its own (`parity-gptoss-b50-5034b7549.answer`), 0 kernel GPU
+  lines, peak host backing 15.0 GiB, one `ninja` running when it started;
 - the scoring: one line, `partition ok`, 0 `SKIPPED` and 0 `FAILED` lines, 0 ` differ=[1-9]` lines;
 - driver: `26.44.40734.10-1~26.04~ppa2`, from the arm record (`.chain.out`).
 
-Inkling-2-Mini B70 row:
-- class: lead run, once, of a build of `a86de6f4c`, `=1`, `-lm mmap -c 8192`;
-- line and records: `docs/backend/data/lazy-reclaim/t12-parity/parity-inkling-b70-a86de6f4c.line`, `.run` and
-  `.chain.out`;
-- the run: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.7 GiB;
-- the streams: stdout and stderr were captured into the one linked log, not apart as the Inkling command above
-  writes them. So the answer was not scored with the gate's regex: stderr lines split the output, and the
-  continuation `6, 7, 8, 9, 10,` stands on a line of its own (line 7415), so the digits do run through 10;
+Inkling-2-Mini B70 rows:
+- class: lead runs, once each, of a build of `a86de6f4c` and of a build of `6bee32d88`, `=1`, `-lm mmap -c 8192`;
+- line and records: `docs/backend/data/lazy-reclaim/t12-parity/parity-inkling-b70-<commit>.line`, `.answer`, `.run`
+  and `.chain.out`;
+- the runs: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.7 GiB (`a86de6f4c`) and 13.3 GiB (`6bee32d88`);
+- the streams: each run captured stdout and stderr into one log, not apart as the Inkling command above writes them.
+  So the answer was not scored with the gate's regex: a stderr line follows `1, 2, 3, 4, 5,` on the same line, and
+  the continuation `6, 7, 8, 9, 10,` stands on a line of its own. The `.answer` files hold both lines, so the digits
+  do run through 10;
 - the scoring: one line, `partition ok`, `equal + differ = compared`, 0 `SKIPPED` and 0 `FAILED` lines, 0
   ` differ=[1-9]` lines;
 - driver: `26.44.40734.10-1~26.04~ppa2`, from the arm record (`.chain.out`);
 - its 6144 device experts are 24 layers x 128 experts x 2 tensors (`ffn_gate_up_exps`, `ffn_down_exps`).
+
+Qwen3.8 Flash B70 row:
+- class: lead run, once, of a build of `6bee32d88`, `=1`, `-lm mmap`;
+- line and records: `docs/backend/data/lazy-reclaim/t12-parity/parity-qwen-b70-6bee32d88.line`, `.answer`, `.run`
+  and `.chain.out`;
+- the run: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 61.6 GiB;
+- the answer: the model spent its `-n 48` tokens thinking, and the answer stops after `1`
+  (`parity-qwen-b70-6bee32d88.answer`). The parity line is printed at model teardown, from the device and mapped
+  bytes, and does not depend on the answer;
+- the scoring: one line, `partition ok`, `equal + differ = compared`, 0 `SKIPPED` and 0 `FAILED` lines, 0
+  ` differ=[1-9]` lines;
+- driver: `26.44.40734.10-1~26.04~ppa2`, from the arm record (`.chain.out`).
 
 Why `shared=1024` of 6144: a compared expert counts as `shared` when the cache entry does not own its storage alone.
 That is, it has a `storage_owner` (storage it shares with other entries), it is a pool slot (`pool_allocated`), or its
@@ -336,26 +384,50 @@ allocation. The line does not say which 1024 entries they are. A bulk-staged ten
 experts, and 1024 is eight such tensors, but reading has not established which eight.
 
 Positive control (`flip`, on Inkling-2-Mini on the B70, the cheapest model whose `=1` arm showed `compared >= 1`):
-- class: lead run, once, of a build of `a86de6f4c`;
-- line and records: `docs/backend/data/lazy-reclaim/t12-parity/flip-inkling-b70-a86de6f4c.line`, `.run` and
-  `.chain.out`;
-- the run: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.9 GiB;
-- the streams: merged into the one linked log, as in the `=1` run, so the answer was not scored with the gate's
-  regex (the continuation is on line 7415);
+- class: lead runs, once each, of a build of `a86de6f4c` and of a build of `6bee32d88`;
+- line and records: `docs/backend/data/lazy-reclaim/t12-parity/flip-inkling-b70-<commit>.line`, `.answer`, `.run`
+  and `.chain.out`;
+- the runs: `CMD_RC=0`, 0 kernel GPU lines, peak host backing 13.9 GiB (`a86de6f4c`) and 13.3 GiB (`6bee32d88`);
+- the streams: merged into one log, as in the `=1` runs, so the answer was not scored with the gate's regex (both
+  answer lines are in the `.answer` files);
 - driver: `26.44.40734.10-1~26.04~ppa2`, from the arm record (`.chain.out`);
-- the line is the `=1` line with `equal=6143 differ=1` (`compared=6144`, `differ_owned=0`, so the flipped expert was
-  a `shared` one). The control is met: the compare path sees a one-byte difference.
+- on both builds the line is that build's `=1` line with `equal=6143 differ=1` (`compared=6144`, `differ_owned=0`,
+  so the flipped expert was a `shared` one), with the same partition. The control is met on the current read path:
+  the compare path sees a one-byte difference.
 
 ### Bounce (part b)
 
-| card | bytes | submit_us | gbps | direct_gbps | staged_h2d_delta | cold_us | cold_gbps | resident_before | driver |
-|------|-------|-----------|------|-------------|------------------|---------|-----------|-----------------|--------|
-| B50 (`level_zero:1`) | 4194304 | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
-| B70 (`level_zero:0`) | 4194304 | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending | lead run pending |
+| card | build | bytes | submit_us | direct_submit_us | gbps | direct_gbps | staged_h2d_delta | cold_us | cold_gbps | resident_before | direct_write | driver | binary rc |
+|------|-------|-------|-----------|------------------|------|-------------|------------------|---------|-----------|-----------------|--------------|--------|-----------|
+| B50 (`level_zero:1`) | `6bee32d88` | 4194304 | 412.2 | 3.3 | 9.94 | 26.50 | 0 | 2322.2 | 1.80 | 0/16384 | 1 | 26.44.40734.10 | 0 |
+| B70 (`level_zero:0`) | `6bee32d88` | 4194304 | 405.0 | 3.4 | 10.11 | 26.02 | 0 | 2600.4 | 1.61 | 0/16384 | 1 | 26.44.40734.10 | 1: five other cases failed; the probe case passed |
+
+Both rows:
+- class: lead runs, once each, of a build of `6bee32d88`, with no `ninja` running when each started and a host load
+  of 7.2 (B50) and 9.5 (B70). They are single runs under the host's permanent load: figures for orientation, not
+  baselines;
+- line and records: `docs/backend/data/lazy-reclaim/t12-parity/bounce-<card>-6bee32d88.line`, `.cases`, `.run` and
+  `.chain.out`;
+- `staged_h2d_delta=0` on both, as the decision rule requires, and `resident_before=0/16384` with `direct_write=1`,
+  so the cold figures are cold;
+- `alloc_us` was 1.7 (B50) and 1.4 (B70), and `probed_gbps` 0.00 on both, as in a fixture that loads no model.
+
+The B50 row is the ctest registration's run (`sycl-moe-expert-loan`), which exited 0 with `ALL TESTS PASSED`. The B70
+row is the same binary run by hand on the B70, which exited 1. Five of its 52 cases failed, each with a
+`FAILED: the WEIGHT zone took ...` message about 1 MiB fillers stopping at 16384 (16 GiB), less than the B70's room:
+- `refill_drops_an_unpreparable_triplet`;
+- `refill_returns_a_partial_bulk_refills_leftovers_per_graph`;
+- `refill_returns_a_refused_bulk_refills_loan_per_graph`;
+- `admit_is_busy_while_lent_or_the_zone_is_full`;
+- `evict_room_is_not_an_admit_in_the_same_call`.
+
+Those cases are older than the bounce probe, they are not this spike's, and the failure is tracked as
+`llama.cpp-kkid`. The probe's own case printed `PASSED` (`bounce-b70-6bee32d88.cases`), so its line is a valid B70
+measurement. The arm was not a clean exit.
 
 ### Copy worker verdict
 
-Lead run pending. The candidates, and the rule that picks one:
+The candidates, and the rule that picks one:
 
 - (i) the calling thread: `memcpy`, then an async H2D that depends on nothing but the H2D chain, with no host wait. The
   v1 for a swap boundary that moves a few triplets. This is what the probe measures.
@@ -375,6 +447,20 @@ The rule, in bytes, from the bounce row's own figures:
   measure and no committed file it cites gives. That test belongs to the stream-phase task, which must measure the
   window first.
 
+The rule applied to the two bounce rows:
+- A chunk's link time at the pinned rate is `4194304 / (26.50 x 1e3)` = 158 µs on the B50 and
+  `4194304 / (26.02 x 1e3)` = 161 µs on the B70. `submit_us` is 412.2 and 405.0 µs, about 2.5 times that. So on both
+  cards the submitting thread, not the link, bounds the bounce, and by this rule the stream phase must use (ii).
+- The rows agree with that reading: `gbps` (9.94, 10.11) is close to `4194304 / submit_us` (10.2, 10.4 GB/s), and
+  `submit_us - direct_submit_us` (408.9, 401.6 µs) is nearly all `memcpy`. The H2D submit alone is 3.3 and 3.4 µs.
+- Scaled by bytes: an Inkling expert (3193344 bytes, from its line's `bytes / compared`) costs the submitting thread
+  about 314 µs on the B50 and 308 µs on the B70. A Qwen3.8 expert (921600 bytes, from its line) costs about 89 µs on
+  the B70.
+- Cold, with none of the file's pages cached, a chunk took 2322.2 µs (B50) and 2600.4 µs (B70): 5.6 and 6.4 times the
+  warm submit.
+
+These are single runs under the permanent host load. They orient the stream-phase task; they are not baselines.
+
 ## Decision rules
 
 - `differ == 0` on every model and card where `compared > 0` is the precondition for every drop task, scored with the
@@ -386,10 +472,13 @@ The rule, in bytes, from the bounce row's own figures:
   device bytes really differ from the mapping.
 - A model qualifies for the drop when its `compared - shared - differ_owned > 0`: it has device experts that match
   the mapping and own their storage alone, so dropping one gives its room back. Record in the parity table which
-  models qualify. Inkling-2-Mini on the B70 reads this way:
-  - every device expert was compared, with 0 `differ`, so 5120 of its 6144 qualify;
-  - its 1024 `shared` experts match the mapping but cannot give their room back on their own;
-  - the first rule's "every model and card" still waits on the Qwen3.8 row.
+  models qualify. The measured rows read this way:
+  - Inkling-2-Mini on the B70: every device expert was compared, with 0 `differ`, so 5120 of its 6144 qualify; its
+    1024 `shared` experts match the mapping but cannot give their room back on their own;
+  - Qwen3.8 Flash on the B70: every one of its 13983 device experts was compared, with 0 `differ` and 0 `shared`, so
+    all 13983 qualify;
+  - the first rule holds on every measured row with `compared > 0`: Inkling-2-Mini and Qwen3.8 Flash, both on the
+    B70. Neither model was measured on the B50.
 - `compared > 0` on at least one model and card, and a `flip` run with `compared >= 1` and `differ >= 1`, or the
   probe proves nothing. A model whose device experts are all
   `not_aos` (GPT-OSS) is neither qualified nor disqualified: the drop tasks may not drop its experts on this

@@ -11440,9 +11440,10 @@ void ggml_backend_sycl_model_unloaded(uint32_t slot) {
 }
 
 void ggml_backend_sycl_model_teardown_begin(ggml_sycl_model_token token) {
-    // A read-only diagnostic, so it takes no lifecycle token or module guard: the gate is asked first, and with it
-    // unset nothing else runs. Here, before the owner frees a weight buffer, the model's device experts are still in
-    // the cache and the SYCL_Mapped reservations they were staged from are still held by their buffers.
+    // A read-only diagnostic, so it takes no lifecycle token or module guard: the gate is asked first, and with it off
+    // (anything but 1 or flip) nothing else runs. Here, before the owner frees a weight buffer, the model's device
+    // experts are still in the cache and the SYCL_Mapped reservations they were staged from are still held by their
+    // buffers.
     if (ggml_sycl::unified_cache_expert_mapped_parity_mode() != nullptr) {
         ggml_sycl::unified_cache_report_expert_mapped_parity(token.slot);
     }

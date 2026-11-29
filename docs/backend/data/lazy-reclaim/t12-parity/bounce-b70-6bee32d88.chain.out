@@ -1,0 +1,9 @@
+=== ARM bounce-b70 06:59:06 load=9.47 ninja=0 driver=26.44.40734.10-1~26.04~ppa2
+HEAD=6bee32d88 ninja=0 load=9.47 before: HostBacking_kB: 3271464 MemAvailable: 190258396 kB Shmem: 1844840 kB 
+peak HostBacking_kB=9763572 (2 s samples while the command ran)
+CMD_RC=1
+settled HostBacking_kB: 3390356 MemAvailable: 190131232 kB Shmem: 1844840 kB 
+kernel_gpu_lines=0
+ARM_RESULT bounce-b70 rc=1 kernel_lines=0 tag_lines=1
+[TEST] mapping_bounce_probe ... [BOUNCE-PROBE] bytes=4194304 submit_us=405.0 gbps=10.11 direct_gbps=26.02 staged_h2d_delta=0 cold_us=2600.4 cold_gbps=1.61 direct_submit_us=3.4 alloc_us=1.4 probed_gbps=0.00 resident_before=0/16384 direct_write=1 chunks=16
+CHAIN_STOP at bounce-b70
