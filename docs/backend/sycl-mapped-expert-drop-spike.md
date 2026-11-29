@@ -329,9 +329,10 @@ The new read rule's first run: on the `6bee32d88` Inkling line, `not_located=0` 
 `device_experts`. So every one of the 1024 `shared` entries was read whole, and all 1024 were equal to the mapping.
 Every entry without an owner of its own is among the `shared` ones, and is read only through a chunk lease at its own
 address whose extent covers it; with nothing under `not_located`, every such entry of this model resolved that way.
-The line does not say how many of the 1024 are entries with no owner and how many are owned slots from the arena's
-WEIGHT zone, which count as `shared` too and are read through their owner. The `6bee32d88` line is the `a86de6f4c`
-line with `not_located=0` added; every other field is the same.
+The line does not say how many of the 1024 have no owner and how many have one. An entry with an owner also counts as
+`shared` when it is a pool slot (an arena WEIGHT-zone slot from `allocate_slot`) or when its owner is not exactly its
+own device-VRAM block (the reasons under "Why `shared=1024`" below), and such an entry is read through its owner. The
+`6bee32d88` line is the `a86de6f4c` line with `not_located=0` added; every other field is the same.
 
 The Qwen3.8 row, the one the plan's drop for this model waits on. The line says that every one of the 13983 device
 experts on the B70 was AOS (`not_aos=0`), sourced from a live `FILE_MAPPED` reservation (`not_mapped=0`), read whole

@@ -4506,7 +4506,11 @@ struct unified_cache_entry {
     bool                  host_resident;    // Entry lives in host memory, not device (fallback when VRAM full)
     cache_location        location;         // DEVICE/HOST_PINNED/HOST_MMAP
     int                   owner_device = -1; // Cache/queue owner; callers cannot relabel this capability.
-    bool                  pool_allocated = false;  // True if device_ptr was sub-allocated from layout_pool_
+    // Set by allocate_slot when a pool, not the cache's budget, accounts for device_ptr's bytes, so the entry is not
+    // budget-charged: a sub-allocation from the legacy layout_pool_, which has no direct_alloc_owner, or an exact
+    // allocation from the arena's WEIGHT zone, which has one. It does not say whether the entry has an owner of its
+    // own; the loan and the parity report count it as storage the entry does not own alone.
+    bool                  pool_allocated       = false;  // A pool or the WEIGHT zone accounts for device_ptr's bytes
     bool                  cache_budget_charged = false;  // True if this entry incremented cache used_
     bool                  retired              = false;  // Hidden from routing; erased after in_use_count reaches zero.
     sycl::event           last_write_event;              // Event from last fill/reorder that wrote to device_ptr
