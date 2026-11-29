@@ -104,11 +104,11 @@ memory**. It manages five named zones:
 
 | Zone (`vram_zone_id`) | Purpose | Allocation lifetime |
 |---|---|---|
-| `KV` | KV cache buffers | Per context; reset at context free |
+| `KV` | KV cache buffers | Per context |
 | `WEIGHT` | Model weight cache | Process-scoped; evicted under pressure |
 | `ONEDNN` | oneDNN FP16 scratch | Fixed region per model load |
 | `RUNTIME` | Compute buffers, MoE pools, TP buffers | Per model load; some per-token |
-| `SCRATCH` | Per-token scratch; reset between tokens | Token-scoped |
+| `SCRATCH` | Per-token scratch | Token-scoped (epoch regions; see `sycl-memory-design.md`) |
 
 Plus a host-pinned tier managed by `host_zone_id` (`pinned-pool.hpp:56`), which
 has four named zones distinct from `vram_zone_id`:
@@ -246,6 +246,22 @@ committed, so not yet in `live_model_mask_`) model could be the true owner;
 this is exactly the race the existing `MODEL_TEARDOWN`-always-preserve rule
 guards against. See `llama.cpp-zjz6`'s tracker comment for the full evidence
 chain and the follow-up fix ticket.
+
+**Reclaim is lazy (owner ruling 2026-11-27, design approved 2026-11-28).** This paragraph states the design; it is
+not the lazy ring's reap of section 12.5. Under the design freeing an entry returns no room and writes nothing. An
+entry's room may be reclaimed only when no `mem_handle` and no event-held lease (section 12.6) refers to it and its
+last command's completion event is complete, read without a wait; it is reclaimed in `zone_alloc` on a miss, oldest
+first, only the bytes the request is short of, skipping entries that are not ready, and a miss the ready entries cannot
+cover is refused by name. Besides a zone miss, zone room is reclaimed only by a cache teardown and by a model-scoped
+reclaim. A zone block that is not a cache entry and is not queued goes straight back to free when it is released; that
+is not a reclaim. A RECLAIMABLE entry (a revivable retire in the planned code) is revived with no copy and becomes
+RECLAIMED (generation bumped) only when its room is taken; it is not the terminal RETIRED of a graph epoch (section
+12.2). Each zone answers two figures, its free bytes and the bytes it could free now without a wait (ready deferred zone
+frees, then ready RECLAIMABLE rooms), and every placement or admission decision counts both (owner clarification
+2026-11-28). A request that fits in free plus reclaimable room reclaims its shortfall in the same call. Today's code
+does not do this yet, and the lazy-reclaim plan (`docs/plans/2026-11-28-lazy-reclaim-unified-cache.md`) leaves some
+limits. Both lists, and the terms used here (cache teardown, model-scoped reclaim), are in
+`docs/backend/sycl-memory-design.md`, "Pre-allocate up front, reclaim lazily".
 
 ### 1.3 `mem_handle` (`ggml_sycl::mem_handle`)
 
@@ -780,9 +796,12 @@ triplet's host copy keeps its owner until the refill retires it. A named move
 graph boundary. Its admit brings named host triplets onto the card, mints each
 device copy from the WEIGHT zone at the size direct staging gives the expert, and
 retires the pinned host copy once its last lease drains. Its evict moves named
-resident triplets to pinned host storage through the loan's cache body; the
-device copy's room returns only when a later deferred-free pass reaps the
-retired entry, so an admit in the same call never gets it.
+resident triplets to pinned host storage through the loan's cache body; today the
+device copy's room returns only when a later deferred-free pass reaps the retired
+entry, so an admit in the same call never gets it. Under the lazy-reclaim design
+(section 1.2, "Reclaim is lazy") the admit's own zone miss will reclaim that room
+once the entry is ready, and an evict of a weight whose clean host copy was kept
+will write nothing.
 
 ---
 
