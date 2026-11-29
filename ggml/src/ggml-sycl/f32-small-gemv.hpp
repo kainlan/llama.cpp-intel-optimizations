@@ -15,6 +15,7 @@ struct ggml_sycl_mul_mat_f32_small_gemv_env {
     bool on_device       = false;
     bool src0_aos        = false;
     bool src1_aos        = false;
+    bool multi_plane     = false;
 };
 
 // Element strides and iteration bounds extracted from admitted F32 tensors.
@@ -135,6 +136,11 @@ inline bool ggml_sycl_mul_mat_f32_small_gemv_admits(const ggml_tensor *         
 // single-device non-TP operands. Device-resident AOS F32 weights (including Task D1b's
 // direct weight src1) are admitted and retained via terminal_retention_ticket + pin/unpin.
 // Pure SYCL parallel_for is graph-recordable, so env.recording does not disqualify the route.
+// Non-weight, non-recording multi-plane (ne12 * ne13 >= 2) F32 activation matmuls belong to
+// f32_batched and its per-plane orchestrator fallback (do not hijack f32_batched decline).
 inline bool ggml_sycl_mul_mat_f32_small_gemv_env_admits(const ggml_sycl_mul_mat_f32_small_gemv_env & env) {
+    if (env.multi_plane && !env.has_weight && !env.recording) {
+        return false;
+    }
     return !env.split && !env.tensor_parallel && env.on_device && env.src0_aos && env.src1_aos;
 }

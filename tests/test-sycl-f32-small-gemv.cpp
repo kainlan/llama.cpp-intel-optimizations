@@ -1,5 +1,6 @@
 #include "ggml-sycl/f32-small-gemv.hpp"
 
+#undef NDEBUG
 #include <cassert>
 #include <climits>
 #include <cmath>
@@ -247,6 +248,16 @@ void test_environment_admissibility() {
     {
         auto e = env; e.tensor_parallel = true;
         assert(!ggml_sycl_mul_mat_f32_small_gemv_env_admits(e));
+    }
+    // Multi-plane non-weight, non-recording belongs to f32_batched and its decline fallback
+    {
+        auto e = env; e.multi_plane = true;
+        assert(!ggml_sycl_mul_mat_f32_small_gemv_env_admits(e));
+        e.has_weight = true;
+        assert(ggml_sycl_mul_mat_f32_small_gemv_env_admits(e));
+        e.has_weight = false;
+        e.recording = true;
+        assert(ggml_sycl_mul_mat_f32_small_gemv_env_admits(e));
     }
 }
 

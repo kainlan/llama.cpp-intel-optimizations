@@ -68684,9 +68684,10 @@ static ggml_sycl_mul_mat_f32_small_gemv_env ggml_sycl_mul_mat_f32_small_gemv_env
     env.tensor_parallel = g_sycl_tp_config.enabled || is_tp_sharded_tensor(src0) || is_tp_sharded_tensor(src1);
     env.recording       = ggml_sycl_graph_recording_active() ||
                     ctx.stream()->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
-    env.on_device = on_device;
-    env.src0_aos  = src0_aos;
-    env.src1_aos  = src1_aos;
+    env.on_device   = on_device;
+    env.src0_aos    = src0_aos;
+    env.src1_aos    = src1_aos;
+    env.multi_plane = src1 != nullptr && (src1->ne[2] > 1 || src1->ne[3] > 1);
     return env;
 }
 

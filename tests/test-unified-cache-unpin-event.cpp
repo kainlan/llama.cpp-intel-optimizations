@@ -616,13 +616,23 @@ static bool run_unpin_lease_gate(event_mode mode) {
     }
 
     if (ok) {
-        // Publish the weight's own device allocation as a non-owning READY entry,
-        // exactly as set_tensor does for MoE expert weights.  This is the step the
-        // old test had no equivalent of, and the reason pin_count was always 0.
-        cache->register_ready(key, weight->data, lmode, ggml_nbytes(weight), ggml_sycl::cache_entry_type::DENSE_WEIGHT);
-        if (!cache->is_cached(key, lmode)) {
-            fprintf(stderr, "[gate %s] register_ready did not make the weight cache-resident\n", env_mode);
+        // Allocate a cache-owned slot and publish it READY so the entry carries a
+        // valid retention identity (commit 86efb08160 requires allocate_slot before
+        // register_ready). Copy weight_data into the slot so binbcast reads the
+        // expected weight values from the cache-resident backing.
+        void * slot_ptr = cache->allocate_slot(key, ggml_nbytes(weight), lmode,
+                                               ggml_sycl::cache_entry_type::DENSE_WEIGHT);
+        if (!slot_ptr) {
+            fprintf(stderr, "[gate %s] allocate_slot returned null\n", env_mode);
             ok = false;
+        } else {
+            cache->get_dma_queue().memcpy(slot_ptr, weight_data.data(), ggml_nbytes(weight)).wait();
+            cache->register_ready(key, slot_ptr, lmode, ggml_nbytes(weight),
+                                  ggml_sycl::cache_entry_type::DENSE_WEIGHT);
+            if (!cache->is_cached(key, lmode)) {
+                fprintf(stderr, "[gate %s] register_ready did not make the weight cache-resident\n", env_mode);
+                ok = false;
+            }
         }
     }
     if (ok) {
