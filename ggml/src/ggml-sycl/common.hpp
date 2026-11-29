@@ -2444,6 +2444,9 @@ std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bun
     bool                          include_compact = false,
     bool                          include_missing = false,
     moe_dispatch_bundle_dedup     dedup           = moe_dispatch_bundle_dedup::BY_IDENTITY);
+std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+    const ggml_tensor_extra_gpu * extra,
+    int                           device);
 void ggml_sycl_retain_moe_ptr_table_leases_until_event(ggml_tensor_extra_gpu * extra, int device, sycl::event event);
 const int32_t * ggml_sycl_get_moe_ids_device_ptr(ggml_backend_sycl_context & ctx,
                                                  const ggml_tensor *         ids,
@@ -4040,6 +4043,37 @@ struct ggml_tensor_extra_gpu_weight_ext {
         return moe_ptrs_ptr_raw(dev);
     }
 
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> invalidate_moe_ptr_table_cached_bundle_locked(int dev) {
+        if (!ggml_sycl_valid_device_index(dev)) {
+            return {};
+        }
+        ++moe_ptr_table_bundle_generation[dev];
+        return std::move(moe_ptr_table_cached_bundle[dev]);
+    }
+
+    void invalidate_moe_ptr_table_cached_bundle(int dev) {
+        if (!ggml_sycl_valid_device_index(dev)) {
+            return;
+        }
+        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
+        {
+            std::lock_guard<std::mutex> lock(moe_ptr_table_bundle_mutex[dev]);
+            dropped = invalidate_moe_ptr_table_cached_bundle_locked(dev);
+        }
+        dropped.reset();
+    }
+
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> mark_moe_device_table_stale_locked(int dev) {
+        if (!ggml_sycl_valid_device_index(dev)) {
+            return {};
+        }
+        moe_device_table_valid[dev]          = false;
+        moe_full_local_probe_generation[dev] = 0;
+        moe_full_local_probe_layout[dev]     = GGML_LAYOUT_AOS;
+        moe_full_local_probe_ok[dev]         = false;
+        return invalidate_moe_ptr_table_cached_bundle_locked(dev);
+    }
+
     // Marks `dev`'s device pointer table stale and forgets its full-local probe, so moe_ptrs_ptr() answers nullptr and
     // the next MUL_MAT_ID or preload rebuilds the table instead of trusting a pointer to an expert it no longer holds.
     void mark_moe_device_table_stale(int dev) {
@@ -4050,6 +4084,7 @@ struct ggml_tensor_extra_gpu_weight_ext {
         moe_full_local_probe_generation[dev] = 0;
         moe_full_local_probe_layout[dev]     = GGML_LAYOUT_AOS;
         moe_full_local_probe_ok[dev]         = false;
+        invalidate_moe_ptr_table_cached_bundle(dev);
     }
 
     bool build_moe_ptr_payload_from_handles(int                   dev,
@@ -4490,7 +4525,11 @@ struct ggml_tensor_extra_gpu_weight_ext {
     ggml_sycl::moe_route_table         moe_route_tables[GGML_SYCL_MAX_DEVICES];
     std::vector<ggml_sycl::mem_handle> moe_expert_handles[GGML_SYCL_MAX_DEVICES];
     std::vector<void *>                moe_expert_ptr_payload[GGML_SYCL_MAX_DEVICES];
-    ggml_sycl::moe_lease_bag                        moe_expert_ptrs_leases[GGML_SYCL_MAX_DEVICES];
+    ggml_sycl::moe_lease_bag           moe_expert_ptrs_leases[GGML_SYCL_MAX_DEVICES];
+    mutable std::mutex                 moe_ptr_table_bundle_mutex[GGML_SYCL_MAX_DEVICES];
+    mutable std::shared_ptr<const std::vector<ggml_sycl::mem_handle>>
+                     moe_ptr_table_cached_bundle[GGML_SYCL_MAX_DEVICES];
+    mutable uint64_t moe_ptr_table_bundle_generation[GGML_SYCL_MAX_DEVICES] = { 0 };
 
     // MoE compact pointer list (row-major by id) and missing flag.
     ggml_sycl::mem_handle moe_expert_ptrs_compact_handle[GGML_SYCL_MAX_DEVICES];
@@ -6760,6 +6799,13 @@ struct ggml_backend_sycl_context {
         fattn_seq_id_buffers  seq_ids;
         fattn_operand_stage   operand_stage;
     } fattn_buffers;
+
+    // Reusable per-context Q8_1 scratch slot for NVFP4 resident decode on the context's in-order stream.
+    // Still retained per-node until kernel completion so destruction or growth cannot free an in-flight buffer.
+    ggml_sycl::mem_handle resident_decode_q8_scratch;
+    size_t                resident_decode_q8_scratch_bytes  = 0;
+    int                   resident_decode_q8_scratch_device = -1;
+    sycl::queue *         resident_decode_q8_scratch_queue  = nullptr;
 
     queue_ptr qptrs[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_STREAMS] = { { nullptr } };
 
