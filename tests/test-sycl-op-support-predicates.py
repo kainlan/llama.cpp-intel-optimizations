@@ -1066,25 +1066,40 @@ def test_review_mutations_are_detected() -> None:
 
 # A Q4_1 weight against a one-row activation runs on the device. supports_op names no Q4_1 decline, and both routes
 # ggml_sycl_mul_mat has for that shape end in MMVQ's AOS Q4_1 arm. By default the TG fast path takes a device-resident
-# weight: its entry, and the split and device-access flags it reads, test the weight type only with ggml_is_quantized,
-# so it admits every quantized weight against a one-row F32 activation; a weight type with no reordered MMVQ form
-# (Q4_1 has none) takes its AOS branch, and that branch calls MMVQ in the AOS layout with no test of the type.
+# weight. What is pinned of it, as the code has it:
+#   - the gate, on unless GGML_SYCL_TG_FAST=0;
+#   - the entry, which reads the gate, asks for a one-row F32 activation and an F32 output, tests the weight type only
+#     with ggml_is_quantized, and hands src0 to no helper;
+#   - the split flag's definition and the body of ggml_sycl_mul_mat_src0_is_split it calls, which reads only the
+#     buffer; planner_active's definition; and the device-access flag's definition;
+#   - both reorder predicates, which need a reordered MMVQ form (Q4_1 has none), so Q4_1 takes the AOS branch, which
+#     calls MMVQ in the AOS layout behind no other test.
 # With GGML_SYCL_TG_FAST=0, or when that call declines, the shape reaches the orchestrator. The unified kernel does not
 # serve Q4_1, so ggml_sycl_select_preferred_kernel decides, and its priority walk returns MMVQ_AOS on the MMVQ
-# eligibility alone, which admits every quantized type against an F32 activation. The MMVQ column loop has a Q4_1 arm.
-# That arm has no fused-add form, so the MUL_MAT+ADD fusion must not admit Q4_1, or the add would be dropped. A batched
-# activation (planes in dims 2 and 3) runs the same arm once per plane from ggml_sycl_op_mul_mat's plane loop;
-# MUL_MAT's first check declines a dim-3 mismatch, and its quantized contiguity check a permuted or strided weight.
+# eligibility alone, which admits every quantized type against an F32 activation. The MMVQ column loop has a Q4_1 arm,
+# which calls mul_mat_vec_q4_1_q8_1_sycl. That arm has no fused-add form, so the MUL_MAT+ADD fusion must not admit
+# Q4_1, or the add would be dropped. A batched activation (planes in dims 2 and 3) runs the same arm once per plane
+# from ggml_sycl_op_mul_mat's plane loop; MUL_MAT's first check declines a dim-3 mismatch, and its quantized contiguity
+# check a permuted or strided weight.
+#
+# Where the pin stops, so nobody reads it as a proof of the route: src0_on_device and src0_planned_host, which the
+# device-access flag reads, are defined ahead of the fast path and each hand src0 to a helper, and neither is pinned;
+# the entry check sees src0 as a call's argument, not a dereferenced one such as helper(ctx, *src0); and nothing here
+# checks that no branch earlier in ggml_sycl_mul_mat takes the shape first.
 MMVQ_SOURCE = ROOT / "ggml/src/ggml-sycl/mmvq.cpp"
 UNIFIED_TYPES_SOURCE = ROOT / "ggml/src/ggml-sycl/unified-types.hpp"
+NONFA_STAGE_SOURCE = ROOT / "ggml/src/ggml-sycl/nonfa-stage.hpp"
 # The TG fast path runs from the split flag its entry reads to the orchestrator's select in ggml_sycl_mul_mat.
 _TG_FAST_START = re.compile(r"const\s+bool\s+fast_split\s*=")
 _ORCHESTRATOR_SELECT = "ctx.matmul_orchestrator.select(src0, src1, dst, forced_layout)"
 _TG_FAST_SPLIT = "constboolfast_split=ggml_sycl_mul_mat_src0_is_split(src0,ggml_backend_buffer_is_sycl_split);"
+_SPLIT_HELPER_SIGNATURE = re.compile(r"inline\s+bool\s+ggml_sycl_mul_mat_src0_is_split\s*\([^{]*\)\s*\{")
+_SPLIT_HELPER_BODY = "returnsrc0->buffer!=nullptr&&is_split_buffer(src0->buffer);"
 _TG_FAST_GATE = (
     "staticconstbooltg_fast_disabled=[](){"
     'constchar*env=std::getenv("GGML_SYCL_TG_FAST");returnenv&&std::atoi(env)==0;}();'
 )
+_TG_FAST_PLANNER = "constboolplanner_active=ggml_sycl_planner_authoritative_residency_active(ctx.device);"
 _TG_FAST_ACCESSIBLE = "constboolsrc0_gpu_accessible=src0_on_device||(!planner_active&&!src0_planned_host);"
 _TG_FAST_ENTRY = "if(!tg_fast_disabled&&"
 _TG_FAST_ONE_ROW_TERMS = (
@@ -1119,7 +1134,9 @@ _MMVQ_COLUMN_LOOP = "for(inti=0;i<src1_ncols;i++){"
 _Q4_1_CLAIMS = (
     "supports_op declines a Q4_1 MUL_MAT by shape",
     "the TG fast path's split flag tests more than the buffer",
+    "the split helper the TG fast path's split flag calls tests more than the buffer",
     "the TG fast path is off by default",
+    "the TG fast path's planner flag tests more than the planner",
     "the TG fast path's device-access flag tests more than residency",
     "the TG fast path's entry does not read its gate",
     "the TG fast path's entry does not ask for a one-row F32 activation and an F32 output",
@@ -1159,15 +1176,22 @@ def _type_cases(body: str) -> Set[str]:
     return set(re.findall(r"caseGGML_TYPE_([A-Z0-9_]+):", _compact(body)))
 
 
-def _assert_q4_1_tg_fast_path(full_source: str) -> None:
+def _assert_q4_1_tg_fast_path(full_source: str, nonfa_stage_source: str) -> None:
     start_match = _TG_FAST_START.search(full_source)
     start = start_match.start() if start_match else -1
     end = full_source.find(_ORCHESTRATOR_SELECT, max(start, 0))
     _q4_1_check(0 <= start < end, "anchor: the TG fast path ahead of the orchestrator")
     fast = _compact(full_source[start:end])
-    # The two flags the entry reads besides the gate: a test of the weight type in either narrows the entry.
+    # The flags the entry reads besides the gate, and what they read in turn down to the helpers no src0 reaches: a
+    # test of the weight type in any of them narrows the entry.
     _q4_1_check(fast.startswith(_TG_FAST_SPLIT), "the TG fast path's split flag tests more than the buffer")
+    split_helper = _compact(_function_body(nonfa_stage_source, _SPLIT_HELPER_SIGNATURE))
+    _q4_1_check(
+        split_helper == _SPLIT_HELPER_BODY,
+        "the split helper the TG fast path's split flag calls tests more than the buffer",
+    )
     _q4_1_check(fast.startswith(_TG_FAST_GATE, len(_TG_FAST_SPLIT)), "the TG fast path is off by default")
+    _q4_1_check(fast.count(_TG_FAST_PLANNER) == 1, "the TG fast path's planner flag tests more than the planner")
     _q4_1_check(
         fast.count(_TG_FAST_ACCESSIBLE) == 1, "the TG fast path's device-access flag tests more than residency"
     )
@@ -1217,12 +1241,14 @@ def _assert_q4_1_tg_fast_path(full_source: str) -> None:
     _q4_1_check("return" not in before_call, "the AOS branch returns before its MMVQ call")
 
 
-def _assert_q4_1_one_row_contract(full_source: str, mmvq_source: str, unified_types_source: str) -> None:
+def _assert_q4_1_one_row_contract(
+    full_source: str, mmvq_source: str, unified_types_source: str, nonfa_stage_source: str
+) -> None:
     mul_mat = _compact(_case(_supports_source(full_source), "MUL_MAT", "OUT_PROD"))
     _q4_1_check("GGML_TYPE_Q4_1" not in mul_mat, "supports_op declines a Q4_1 MUL_MAT by shape")
 
     # The default route.
-    _assert_q4_1_tg_fast_path(full_source)
+    _assert_q4_1_tg_fast_path(full_source, nonfa_stage_source)
 
     # The route with GGML_SYCL_TG_FAST=0: the orchestrator walks the priority list unless the unified kernel serves
     # the weight type.
@@ -1261,6 +1287,7 @@ def test_mul_mat_admits_q4_1_against_a_one_row_activation() -> None:
         SUPPORT_SOURCE.read_text(encoding="utf-8"),
         MMVQ_SOURCE.read_text(encoding="utf-8"),
         UNIFIED_TYPES_SOURCE.read_text(encoding="utf-8"),
+        NONFA_STAGE_SOURCE.read_text(encoding="utf-8"),
     )
 
 
@@ -1268,12 +1295,15 @@ def test_q4_1_one_row_mutations_are_detected() -> None:
     full_source = SUPPORT_SOURCE.read_text(encoding="utf-8")
     mmvq_source = MMVQ_SOURCE.read_text(encoding="utf-8")
     unified_source = UNIFIED_TYPES_SOURCE.read_text(encoding="utf-8")
+    stage_source = NONFA_STAGE_SOURCE.read_text(encoding="utf-8")
     # The tree passes, so a rejected mutant is rejected for what it changed.
-    _assert_q4_1_one_row_contract(full_source, mmvq_source, unified_source)
+    _assert_q4_1_one_row_contract(full_source, mmvq_source, unified_source, stage_source)
 
-    def rejected_by(source: str = full_source, mmvq: str = mmvq_source, unified: str = unified_source) -> str:
+    def rejected_by(
+        source: str = full_source, mmvq: str = mmvq_source, unified: str = unified_source, stage: str = stage_source
+    ) -> str:
         try:
-            _assert_q4_1_one_row_contract(source, mmvq, unified)
+            _assert_q4_1_one_row_contract(source, mmvq, unified, stage)
         except AssertionError as exc:
             return str(exc)
         return "accepted"
@@ -1288,6 +1318,8 @@ def test_q4_1_one_row_mutations_are_detected() -> None:
     entry = "if (!tg_fast_disabled && src0_gpu_accessible && src1->ne[1] == 1 && !fast_split &&"
     type_line = "ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&"
     split = "fast_split       = ggml_sycl_mul_mat_src0_is_split(src0, ggml_backend_buffer_is_sycl_split);"
+    split_return = "    return src0->buffer != nullptr && is_split_buffer(src0->buffer);"
+    planner = "const bool planner_active      = ggml_sycl_planner_authoritative_residency_active(ctx.device);"
     accessible = "const bool src0_gpu_accessible = src0_on_device || (!planner_active && !src0_planned_host);"
     gate = 'std::getenv("GGML_SYCL_TG_FAST");\n            return env && std::atoi(env) == 0;'
     has_reorder = "resolved.layout != GGML_LAYOUT_AOS && ggml_sycl_supports_reorder_mmvq(src0->type);"
@@ -1326,6 +1358,7 @@ def test_q4_1_one_row_mutations_are_detected() -> None:
     )
     reorder_type = "ggml_sycl_supports_reorder_mmvq(src0->type)"
     q4_1_test = "src0->type == GGML_TYPE_Q4_1"
+    split_q4_1 = f"    if ({q4_1_test}) {{\n        return true;\n    }}\n"
 
     # Each mutant, and the check that must reject it.
     mutants = [
@@ -1336,9 +1369,19 @@ def test_q4_1_one_row_mutations_are_detected() -> None:
             rejected_by(replace_in(split, split.replace(");", f") || {q4_1_test};"))),
             "the TG fast path's split flag tests more than the buffer",
         ),
+        # The split helper made to call a Q4_1 weight split.
+        (
+            rejected_by(stage=mutate(stage_source, split_return, split_q4_1 + split_return)),
+            "the split helper the TG fast path's split flag calls tests more than the buffer",
+        ),
         (
             rejected_by(replace_in(gate, gate.replace("env && std::atoi", "!env || std::atoi"))),
             "the TG fast path is off by default",
+        ),
+        # The planner flag made to send Q4_1 through the planner's residency test.
+        (
+            rejected_by(replace_in(planner, planner.replace(");", f") || {q4_1_test};"))),
+            "the TG fast path's planner flag tests more than the planner",
         ),
         # The device-access flag narrowed to the reorder types.
         (

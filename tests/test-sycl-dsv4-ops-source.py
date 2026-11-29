@@ -358,8 +358,8 @@ def evaluate(backend, hc, hc_header, hc_kernels, hc_predicates, lid, lid_header,
         re.search(r"if\s*\(\s*span_bytes\s*>\s*ggml_nbytes\s*\(\s*tensor\s*\)\s*\)\s*\{\s*return\s+nullptr\s*;", staged_fn) \
         is not None and "graph_input_stage_lookup(" in staged_fn
     # a miss while recording: a host-pinned pointer would be a GPU read of host memory that goes stale when llama
-    # re-points the input, a non-USM one unreadable; either throws the not-graph-recordable error, the type every
-    # recorder catches, and the recorder runs the work directly
+    # re-points the input, a non-USM one unreadable; either throws the not-graph-recordable error, and the recorder
+    # that catches the throw decides what runs instead (graph-unrecordable-error.hpp)
     staged_call = recordable.find("ggml_sycl_graph_input_staged_ptr(")
     guard = re.search(r"if\s*\(\s*ptr\s*==\s*nullptr\s*\|\|\s*ggml_sycl_get_alloc_type\s*\(\s*ptr\s*\)\s*!=\s*"
                       r"sycl::usm::alloc::device\s*\)\s*\{\s*throw\s+ggml_sycl_graph_unrecordable_error\s*\(",
