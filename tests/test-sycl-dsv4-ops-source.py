@@ -357,10 +357,12 @@ def evaluate(backend, hc, hc_header, hc_kernels, hc_predicates, lid, lid_header,
         re.search(r"if\s*\(\s*span_bytes\s*>\s*ggml_nbytes\s*\(\s*tensor\s*\)\s*\)\s*\{\s*return\s+nullptr\s*;", staged_fn) \
         is not None and "graph_input_stage_lookup(" in staged_fn
     # a miss while recording: a host-pinned pointer would be a GPU read of host memory that goes stale when llama
-    # re-points the input, a non-USM one unreadable; either throws, and the segment runs directly
+    # re-points the input, a non-USM one unreadable; either throws the not-graph-recordable error, the type every
+    # recorder catches, and the recorder runs the work directly
     staged_call = recordable.find("ggml_sycl_graph_input_staged_ptr(")
     guard = re.search(r"if\s*\(\s*ptr\s*==\s*nullptr\s*\|\|\s*ggml_sycl_get_alloc_type\s*\(\s*ptr\s*\)\s*!=\s*"
-                      r"sycl::usm::alloc::device\s*\)\s*\{\s*throw\s+std::runtime_error\s*\(", recordable)
+                      r"sycl::usm::alloc::device\s*\)\s*\{\s*throw\s+ggml_sycl_graph_unrecordable_error\s*\(",
+                      recordable)
     results["a recording miss on a source that is not device memory throws"] = \
         guard is not None and 0 <= staged_call < guard.start()
     results["outside a recording the recordable lookup resolves as every op does"] = \
@@ -517,7 +519,12 @@ if args.self_test:
         ("staging read past the copied bytes", "the staged lookup reads only within the bytes the pre-stage copied",
          with_(staged=mutate(sources["staged"], "if (span_bytes > ggml_nbytes(tensor)) {", "if (false) {"))),
         ("a recording miss bakes whatever resolved", "a recording miss on a source that is not device memory throws",
-         with_(staged=mutate(sources["staged"], "throw std::runtime_error(", "GGML_LOG_WARN(\"%s\", "))),
+         with_(staged=mutate(sources["staged"], "throw ggml_sycl_graph_unrecordable_error(",
+                             "GGML_LOG_WARN(\"%s\", "))),
+        ("a recording miss throws what no whole-graph recorder catches",
+         "a recording miss on a source that is not device memory throws",
+         with_(staged=mutate(sources["staged"], "throw ggml_sycl_graph_unrecordable_error(",
+                             "throw std::runtime_error("))),
         ("a recording miss accepts host memory", "a recording miss on a source that is not device memory throws",
          with_(staged=mutate(sources["staged"], "!= sycl::usm::alloc::device", "== sycl::usm::alloc::unknown"))),
         ("a direct run refused a host source", "outside a recording the recordable lookup resolves as every op does",

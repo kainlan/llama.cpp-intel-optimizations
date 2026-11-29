@@ -16,7 +16,8 @@ cannot reach without a GPU:
     hit allocates and copies nothing;
   - a hit keeps the staging handle in the op's terminal owners (`stage`) and
     does not set staged_raw_host, whose end-of-op wait is the drain removed;
-  - a miss while recording still throws, with the message unchanged;
+  - a miss while recording still throws, now the not-graph-recordable error the whole-graph recorders
+    catch (test-sycl-graph-unrecordable-fallback-source pins its type and message);
   - the helper answers only while this thread records, and asks the pre-stage's
     shared INPUT rule rather than a copy that could drift from it;
   - the helper is the shared one in graph-input-staged.hpp, which every op that
@@ -35,7 +36,7 @@ BINBCAST = ROOT / "ggml" / "src" / "ggml-sycl" / "binbcast.cpp"
 STAGED = ROOT / "ggml" / "src" / "ggml-sycl" / "graph-input-staged.hpp"
 
 HELPER = "ggml_sycl_graph_input_staged_ptr("
-THROW = 'throw std::runtime_error("bin-broadcast raw host staging is not graph-recordable");'
+THROW = "throw ggml_sycl_graph_unrecordable_error("
 
 
 def strip_comments(text: str) -> str:
