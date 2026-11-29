@@ -252,6 +252,12 @@ def nows(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+# A statement the formatter may wrap anywhere, a call's opening parenthesis included: compared with no whitespace at
+# all, so a re-wrap of the code is not a change of the code.
+def squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
 def _raw() -> str:
     if "raw" not in _CACHE:
         _CACHE["raw"] = SOURCE.read_text()
@@ -321,7 +327,7 @@ def test_route_takes_asks_the_column_count_first():
     assert 0 <= cols < gate, \
         "the column count is asked before the admission, so decode leaves on one comparison; the gate is the BF16 " \
         "oneDNN PP admission (GGML_SYCL_ONEDNN_PP=0 is the opt-out)"
-    assert "zone_dequant_f16_region_bytes(src0->ne[0] * n_vecs, act_bytes)" in nows(takes), \
+    assert squash("zone_dequant_f16_region_bytes(src0->ne[0] * n_vecs, act_bytes)") in squash(takes), \
         "the copy's bytes are the dense dequant src1 buffer's own region arithmetic"
 
 
@@ -458,8 +464,9 @@ def test_walk_caps_a_route_demand_and_refuses_only_an_f16_demand():
 
 def test_planner_plans_the_wider_src1_row():
     planner = body_after(_code(), PLANNER)
-    assert ("zone_dense_src1_planned_bytes_per_token(f16_drawable, maxima.dequant_f16_src1_bytes_per_token, "
-            "ggml_sycl_bf16_onednn_scratch_drawable(), maxima.bf16_onednn_src1_bytes_per_token)") in nows(planner), \
+    assert squash("zone_dense_src1_planned_bytes_per_token(f16_drawable, maxima.dequant_f16_src1_bytes_per_token, "
+                  "ggml_sycl_bf16_onednn_scratch_drawable(), maxima.bf16_onednn_src1_bytes_per_token)") \
+        in squash(planner), \
         "the planned src1 row is the wider of the f16 arm's and the BF16 route's, each where its consumer is compiled in"
 
 

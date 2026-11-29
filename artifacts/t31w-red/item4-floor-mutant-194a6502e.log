@@ -1,0 +1,4 @@
+== item4-floor-mutant-194a6502e: test-zone-sizing at 194a6502e (194a6502e test-zone-sizing: pin the next admission over a zone kept short) against <RED>/tree-194a6502e-floor-mutant
+== run
+FAIL: <RED>/tree-194a6502e-floor-mutant/ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:1994: the next admission over a zone kept short is the kept-short plan's, not the live plan's over the planned zone
+== exit 1
