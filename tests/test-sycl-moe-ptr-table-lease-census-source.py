@@ -41,8 +41,10 @@ between tokens:
 A new writer of the bag, a new caller of a table source or a table taker, a new table taker, a dropped retain, a new
 exit in R13's executor, or a cover for R8-R10 or for R13's exception exit in a form these pins read turns this red:
 grade the change in the census, then update the pin it tripped. The forms read are a `retain_handles_until_event` call
-or a snapshot in R8-R10's pinned regions; a catch, or a call of `drain_submitted_phases`, `retain_expert_leases_until`
-or `retain_handles_until_event`, in R13's executor; and an object of R5b's guard type in any function.
+or a dispatch-bundle snapshot, whatever then holds the snapshot's handles, in R8-R10's pinned regions (the caller's
+regions in ggml-sycl.cpp and the three dispatcher bodies in mmvq.cpp); a catch, or a call of `drain_submitted_phases`,
+`retain_expert_leases_until` or `retain_handles_until_event`, in R13's executor; and an object of R5b's guard type in
+any function.
 
 --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
 edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
@@ -52,7 +54,9 @@ LIMITS (named, not pinned):
   - Queue identity is checked through the setter callers' arguments and each decode dispatcher's
     `stream = ctx.stream()` declaration, not per submission, and not for the other readers.
   - The snapshot check matches any retain text within its window: a retain of an empty or of another vector passes.
-  - A retain spelled other than `retain_handles_until_event` (`local_temps.add`, an owner bundle) is not seen.
+  - A retain spelled other than `retain_handles_until_event` (`local_temps.add`, an owner bundle) is not seen as a
+    retain. In R8-R10's pinned regions, such a retain of a snapshot's handles is seen through the snapshot; one of
+    handles taken otherwise (the table's leases copied from the extra) is not.
   - A renamed P10 function, or a writer that reaches the bag through a reference bound elsewhere, is seen only through
     the per-file site count; a writer in a file not read here is not seen at all. A new write through P10's own bag
     reference (P10 has no cover of its own already) is not seen.
@@ -60,8 +64,11 @@ LIMITS (named, not pinned):
     headers only, by a parameter `const T * const *` or `const T * const name[]`, T a plain or qualified type name. A
     reader that gets a table from a function of another file or of another return type (a record, a ring), or of the
     same type spelled otherwise (`auto`, an alias, `const void **`), returned through an out-parameter or carried in a
-    struct member (the bench argument structs in `ggml-sycl-bench.hpp`), is not seen, nor is a taker whose parameter
-    is spelled otherwise (an alias, `const T **`, a template parameter, a template-id pointee).
+    struct member (the bench argument structs in `ggml-sycl-bench.hpp`; `gate_ptrs` and `up_ptrs` of R9's prepack
+    request `mxfp4_moe_gateup_prepack_request`, mmvq.hpp 347-348, built only in mmvq.cpp), is not seen, nor is a taker
+    whose parameter is spelled otherwise (an alias, `const T **`, east const `T const * const *`, an unnamed array
+    `const T * const []`, a template parameter, a template-id pointee) or whose pointee is a built-in type of several
+    words (`long long`, `unsigned long long`; one word after `signed`, `unsigned` or `struct` is read).
     `ggml_sycl_moe_decode_direct_decide`'s out-parameter is today's instance of the out-parameter form. Once such a
     wrapper has a row, a later caller of the wrapper is not seen.
   - A table taker's calls are counted in ggml-sycl.cpp only; a call in another file, or through a function pointer,
@@ -72,8 +79,9 @@ LIMITS (named, not pinned):
     lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
   - A cover that runs as the destructor of an object of a type other than R5b's guard is not seen when that type is
     defined outside the reader, nor when a type defined inside it waits or retains without a catch or a call of the
-    three helpers R13's pin counts (`~guard() { stream->wait(); }`). In R8-R10, a cover other than a retain or a
-    snapshot (a wait, a guard of another type) is not seen.
+    three helpers R13's pin counts (`~guard() { stream->wait(); }`). In R8-R10, a cover other than a
+    `retain_handles_until_event` call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles no
+    snapshot took) is not seen.
   - An assignment to the update function's stream through an alias (`std::swap`, a pointer to it) is not seen.
   - The R5d pin reads braces, not the preprocessor: an `#if` around the inner `if` is not seen.
 """
@@ -549,8 +557,8 @@ def dispatcher_stream(text: str, signature: str, where: str) -> str:
 def check_r8_dispatcher(src):
     text = dispatcher_stream(src["mmvq"], r"\bbool\s+mmvq_moe_batched_dispatch\s*\(\s*ggml_backend_sycl_context\s*&",
                              "mmvq mmvq_moe_batched_dispatch")
-    assert "retain_handles_until_event" not in text, \
-        "mmvq: mmvq_moe_batched_dispatch now retains something (%s, R8)" % REGRADE
+    assert "retain_handles_until_event" not in text and SNAP not in text, \
+        "mmvq: mmvq_moe_batched_dispatch now retains or snapshots something (%s, R8)" % REGRADE
 
 
 def check_r9_r10_dispatchers(src):
@@ -563,10 +571,11 @@ def check_r9_r10_dispatchers(src):
     prepack = glu.find("mxfp4_moe_gateup_prepack_selected_rows_submit")
     assert 0 <= prepack < glu.find("retain_handles_until_event"), \
         "mmvq: the pair GLU dispatcher's retains are no longer in its prepack arm (%s, R9)" % REGRADE
+    assert SNAP not in glu, "mmvq: the pair GLU dispatcher now takes a dispatch-bundle snapshot (%s, R9)" % REGRADE
     down = dispatcher_stream(src["mmvq"], r"\bbool\s+mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4\s*\(",
                              "mmvq cached-Q8 down dispatcher")
-    assert "retain_handles_until_event" not in down, \
-        "mmvq: the cached-Q8 down dispatcher now retains something (%s, R10)" % REGRADE
+    assert "retain_handles_until_event" not in down and SNAP not in down, \
+        "mmvq: the cached-Q8 down dispatcher now retains or snapshots something (%s, R10)" % REGRADE
 
 
 R9_DISPATCH = flex("const bool ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(")
@@ -774,10 +783,10 @@ CHECKS = [
      check_r5d_nesting),
     ("r8-direct", "R8: the decode direct route dispatches the extra's table and returns with no retain (open defect)",
      check_r8_direct),
-    ("r8-dispatcher", "R8: mmvq_moe_batched_dispatch submits on ctx.stream() and retains nothing",
+    ("r8-dispatcher", "R8: mmvq_moe_batched_dispatch submits on ctx.stream() and retains and snapshots nothing",
      check_r8_dispatcher),
     ("r9-r10-dispatchers", "R9/R10: the pair GLU dispatcher retains only in its prepack arm, the cached-Q8 down "
-     "dispatcher not at all (open defect)", check_r9_r10_dispatchers),
+     "dispatcher not at all, and neither snapshots (open defect)", check_r9_r10_dispatchers),
     ("r9-r10-caller", "R9/R10: the decode pair block retains nothing after its dispatches (open defect)",
      check_r9_r10_caller),
     ("r12-owner", "R12: the MMID direct route's table and leases go into its own owner, released by its terminal task",
@@ -810,6 +819,17 @@ R13_SUBMITTED = "            pp_batched_submitted = true;\n"
 R13_ELSE_RETAIN = "            } else {\n                retain_expert_leases_until(done);\n            }\n"
 R13_WOQ_FALLBACK = "            if (pp_woq_arm && !pp_woq_nvfp4 && !mxfp4_repack_batched) {\n"
 NVFP4_REPACK_DECL = "void repack_nvfp4_to_woq_nk_batched(const void * const * srcs,"
+# A cover for R8, R9 or R10 written the way their dispatchers hold their other temporaries: the table's dispatch bundle
+# moved into the dispatcher's own `local_temps`, released after its kernel (the spec reviewer's s9 and s10).
+SNAP_INTO_LOCAL_TEMPS = ("    for (ggml_sycl::mem_handle & held : ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(\n"
+                         "             static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device, false, "
+                         "false)) {\n        local_temps.add(std::move(held));\n    }\n")
+R8_LOCAL_TEMPS = ("    mmvq_deferred_temp_release local_temps(stream);\n"
+                  "    void *                     q8_1_buffer = nullptr;\n")
+R9_LOCAL_TEMPS = ("    mmvq_deferred_temp_release local_temps(stream);\n"
+                  "    auto                       alloc_i32_scratch = [&](int32_t *& ptr, size_t count, const char * "
+                  "cohort) {\n")
+R10_LOCAL_TEMPS = "    mmvq_deferred_temp_release       local_temps(stream);\n"
 
 # (name, [(file, precondition text, replacement)], the check that must catch it). Each is a plausible good-faith edit.
 MUTANTS = [
@@ -952,6 +972,12 @@ MUTANTS = [
        R13_WOQ_FALLBACK + "                sycl::event ev2 = moe_xmx::launch_fused_xmx_moe_q8_0_soa<8, 4>(\n"
        "                    *stream, sycl::event{}, nullptr, nullptr,\n"
        "                    reinterpret_cast<const int8_t * const *>(repack_srcs.data()), true);\n")], "table-takers"),
+    ("r8-dispatcher-snapshots-into-local-temps",
+     [("mmvq", R8_LOCAL_TEMPS, R8_LOCAL_TEMPS.replace("\n", "\n" + SNAP_INTO_LOCAL_TEMPS, 1))], "r8-dispatcher"),
+    ("r9-dispatcher-snapshots-into-local-temps",
+     [("mmvq", R9_LOCAL_TEMPS, R9_LOCAL_TEMPS.replace("\n", "\n" + SNAP_INTO_LOCAL_TEMPS, 1))], "r9-r10-dispatchers"),
+    ("r10-dispatcher-snapshots-into-local-temps",
+     [("mmvq", R10_LOCAL_TEMPS, R10_LOCAL_TEMPS + SNAP_INTO_LOCAL_TEMPS)], "r9-r10-dispatchers"),
 ]
 
 # (name, [(file, precondition text, replacement)]): edits that change nothing the census grades. Every check must pass.

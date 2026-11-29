@@ -1674,11 +1674,13 @@ pointer-table parameter (`const T * const *` or `const T * const name[]`, T a pl
 call of one, those with no caller today included; a new `moe_ptrs_ptr(` site; a new dispatch-bundle snapshot, or one
 whose retain is gone; R5d's block becoming reachable; a break in R12's owner chain or in R13's; a new `return` or
 `throw` in R13's executor after its first repack; a cover for R8, R9, R10 or R13's exception exit in a form the pins
-read, whose row then needs a new grade: a retain or a snapshot in R8-R10, a catch, a drain or a retain in R13's
-executor, or an object of R5b's retention guard type in any function; a setter that can drop replaced leases with no
-barrier. A cover in another form (a guard of another type, a wait) is not seen; the contract's LIMITS name these. Its
-`--self-test` proves each pin against a named mutant, and proves that a re-alignment, a re-wrap, a comment or a log
-string does not trip it.
+read, whose row then needs a new grade; a setter that can drop replaced leases with no barrier. The cover forms read
+are a `retain_handles_until_event` call or a dispatch-bundle snapshot in R8-R10, in the caller or in the dispatcher's
+body, whatever then holds the snapshot's handles; a catch, a drain or a retain in R13's executor; and an object of
+R5b's retention guard type in any function. A cover in another form (a guard of another type, a wait, a
+`local_temps.add` of handles no snapshot took) is not seen; the contract's LIMITS name these. Its `--self-test` proves
+each pin against a named mutant, and proves that a re-alignment, a re-wrap, a comment or a log string does not trip
+it.
 
 Line numbers are read at commit 41744b9cf, a merge of master b0c8d9317 (the commits after it change no file under
 `ggml/`). Cites are `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` =
