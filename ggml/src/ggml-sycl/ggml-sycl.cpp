@@ -112,6 +112,7 @@
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/exit-settle.hpp"
 #include "ggml-sycl/expert-slot.hpp"
+#include "ggml-sycl/f32-small-gemv.hpp"
 #include "ggml-sycl/fattn.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/fusion-alias.hpp"
@@ -68669,6 +68670,223 @@ static bool ggml_sycl_mul_mat_src1_has_reader(const ggml_tensor * src0,
     throw;
 }
 
+static ggml_sycl_mul_mat_f32_small_gemv_env ggml_sycl_mul_mat_f32_small_gemv_env_of(
+    ggml_backend_sycl_context &         ctx,
+    const ggml_tensor *                 src0,
+    const ggml_tensor *                 src1,
+    const ggml_sycl_mul_mat_route_env & route_env,
+    bool                                on_device,
+    bool                                src0_aos,
+    bool                                src1_aos) {
+    ggml_sycl_mul_mat_f32_small_gemv_env env;
+    env.split           = route_env.split;
+    env.has_weight      = route_env.has_weight;
+    env.tensor_parallel = g_sycl_tp_config.enabled || is_tp_sharded_tensor(src0) || is_tp_sharded_tensor(src1);
+    env.recording       = ggml_sycl_graph_recording_active() ||
+                    ctx.stream()->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
+    env.on_device = on_device;
+    env.src0_aos  = src0_aos;
+    env.src1_aos  = src1_aos;
+    return env;
+}
+
+struct f32_small_gemv_kernel;
+
+// Native SYCL sub-group dot/GEMV fast path for small-m (1 <= ne01 <= 16, ne11 == 1) F32 MUL_MAT.
+// Launches one 32-lane sub-group per output (m, i2, i3) directly on ctx.stream() using vectorized
+// sycl::float4 loads when ne00 % 4 == 0 and both rows are 16-byte aligned, bypassing oneDNN.
+[[nodiscard]] static bool ggml_sycl_mul_mat_f32_small_gemv(ggml_backend_sycl_context &           ctx,
+                                                           const ggml_tensor *                   src0,
+                                                           const ggml_tensor *                   src1,
+                                                           const ggml_sycl::resolved_ptr &       src0_r,
+                                                           const ggml_sycl::resolved_ptr &       src1_r,
+                                                           const ggml_sycl::resolved_ptr &       dst_r,
+                                                           const ggml_sycl_f32_small_gemv_geom & geom) {
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const queue_ptr stream = ctx.stream();
+
+    const float * a = static_cast<const float *>(src0_r.ptr);
+    const float * b = static_cast<const float *>(src1_r.ptr);
+    float *       c = static_cast<float *>(dst_r.ptr);
+    if (!stream || !a || !b || !c || geom.total_outputs <= 0) {
+        return false;
+    }
+
+    size_t stream_identity = 0;
+    ggml_sycl_chain_ready_event_if_needed(*stream, src0_r,
+                                          ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                                          GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV);
+    ggml_sycl_chain_ready_event_if_needed(*stream, src1_r,
+                                          ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                                          GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV);
+    ggml_sycl_chain_ready_event_if_needed(*stream, dst_r,
+                                          ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                                          GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV);
+
+    struct small_gemv_pin {
+        ggml_sycl_cache_id key;
+        ggml_layout_mode   layout;
+    };
+    struct small_gemv_pin_guard {
+        small_gemv_pin             pins[2]       = {};
+        int                        pin_count     = 0;
+        int                        unpinned_from = 0;
+        ggml_sycl::unified_cache * cache         = nullptr;
+        sycl::queue *              stream        = nullptr;
+        bool                       submitted     = false;
+        ~small_gemv_pin_guard() noexcept {
+            if (cache && unpinned_from < pin_count) {
+                if (submitted && stream) {
+                    try {
+                        stream->wait();
+                    } catch (...) {
+                    }
+                }
+                for (int i = unpinned_from; i < pin_count; ++i) {
+                    try {
+                        cache->unpin(pins[i].key, pins[i].layout);
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    } pin_guard;
+    pin_guard.stream = stream;
+
+    // Collect any weight lease handles (resolved.retention and/or weight root data_handle) so
+    // device-resident AOS F32 weights remain pinned until kernel completion or for graph replays.
+    std::vector<ggml_sycl::mem_handle> extra_owners;
+    auto                               collect_weight_handle = [&](const ggml_tensor * t) {
+        if (!t || !ggml_sycl_tensor_is_weight(t) || !ggml_sycl_valid_device_index(ctx.device)) {
+            return;
+        }
+        size_t              view_off = 0;
+        const ggml_tensor * root     = ggml_sycl_view_root_and_offset(t, view_off);
+        if (root && root->extra) {
+            const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(root->extra);
+            if (extra->data_handle[ctx.device].valid()) {
+                extra_owners.push_back(extra->data_handle[ctx.device]);
+            }
+        }
+    };
+    collect_weight_handle(src0);
+    collect_weight_handle(src1);
+
+    std::optional<ggml_sycl::terminal_retention_ticket> retention_ticket;
+    if (src0_r.retention || src1_r.retention || dst_r.retention || !extra_owners.empty()) {
+        retention_ticket.emplace(
+            ggml_sycl::terminal_retention_ticket::prepare({ src0_r, src1_r, dst_r }, std::move(extra_owners)));
+    }
+
+    if (!ggml_sycl_should_skip_pin_unpin(ctx.device) &&
+        stream->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording &&
+        ggml_backend_sycl_weights_evictable() &&
+        (ggml_sycl_tensor_is_weight(src0) || ggml_sycl_tensor_is_weight(src1))) {
+        auto try_pin_weight = [&](const ggml_tensor * t) {
+            if (!t || !ggml_sycl_tensor_is_weight(t) || pin_guard.pin_count >= 2) {
+                return;
+            }
+            size_t              view_off = 0;
+            const ggml_tensor * root     = ggml_sycl_view_root_and_offset(t, view_off);
+            if (!root) {
+                return;
+            }
+            if (!pin_guard.cache) {
+                pin_guard.cache = ggml_sycl::get_unified_cache(*stream);
+                if (!pin_guard.cache) {
+                    return;
+                }
+            }
+            const ggml_sycl_cache_id key = ggml_backend_sycl_get_weight_cache_key(root, ctx.device);
+            if (key.valid && pin_guard.cache->is_cached(key, GGML_LAYOUT_AOS) &&
+                pin_guard.cache->pin(key, GGML_LAYOUT_AOS)) {
+                pin_guard.pins[pin_guard.pin_count++] = { key, GGML_LAYOUT_AOS };
+            }
+        };
+        try_pin_weight(src0);
+        try_pin_weight(src1);
+    }
+
+    constexpr int        wg_size = 32;
+    const sycl::range<1> local(wg_size);
+    const sycl::range<1> global(static_cast<size_t>(geom.total_outputs) * wg_size);
+
+    ggml_sycl_profile_label label{};
+    label.name       = "mulmat.f32_small_gemv";
+    label.category   = "mulmat";
+    label.queue_kind = "compute";
+    label.device     = ctx.device;
+    label.bytes      = static_cast<size_t>(geom.total_outputs) * static_cast<size_t>(geom.ne00) * 2 * sizeof(float) +
+                  static_cast<size_t>(geom.total_outputs) * sizeof(float);
+
+    const sycl::event kernel_event = ggml_sycl_profile_submit(*stream, label, [&](sycl::queue & profiled_queue) {
+        sycl::event ev = profiled_queue.submit([&](sycl::handler & h) {
+            h.parallel_for<f32_small_gemv_kernel>(
+                sycl::nd_range<1>(global, local), [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                    const int64_t out_idx = static_cast<int64_t>(item.get_group(0));
+                    if (out_idx >= geom.total_outputs) {
+                        return;
+                    }
+                    const auto sg   = item.get_sub_group();
+                    const int  lane = static_cast<int>(item.get_local_id(0));
+
+                    const int64_t m   = out_idx % geom.ne01;
+                    const int64_t rem = out_idx / geom.ne01;
+                    const int64_t i2  = rem % geom.ne12;
+                    const int64_t i3  = rem / geom.ne12;
+
+                    const float * row_a = a + i3 * geom.sa3 + i2 * geom.sa2 + m * geom.sa1;
+                    const float * row_b = b + i3 * geom.sb3 + i2 * geom.sb2;
+
+                    float      sum     = 0.0f;
+                    const bool vec4_ok = (geom.ne00 % 4 == 0) &&
+                                         (((reinterpret_cast<uintptr_t>(row_a) |
+                                            reinterpret_cast<uintptr_t>(row_b)) &
+                                           15u) == 0);
+                    if (vec4_ok) {
+                        const int64_t        n4 = geom.ne00 / 4;
+                        const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(row_a);
+                        const sycl::float4 * b4 = reinterpret_cast<const sycl::float4 *>(row_b);
+                        for (int64_t k4 = lane; k4 < n4; k4 += wg_size) {
+                            const sycl::float4 va = a4[k4];
+                            const sycl::float4 vb = b4[k4];
+                            sum += va.x() * vb.x() + va.y() * vb.y() + va.z() * vb.z() + va.w() * vb.w();
+                        }
+                    } else {
+                        for (int64_t k = lane; k < geom.ne00; k += wg_size) {
+                            sum += row_a[k] * row_b[k];
+                        }
+                    }
+
+                    const float total = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                    if (lane == 0) {
+                        c[i3 * geom.sd3 + i2 * geom.sd2 + m] = total;
+                    }
+                });
+        });
+        pin_guard.submitted = true;
+        if (retention_ticket.has_value()) {
+            retention_ticket->mark_submitted(*stream);
+        }
+        return ev;
+    });
+
+    if (retention_ticket.has_value()) {
+        retention_ticket->commit(kernel_event);
+    }
+    if (pin_guard.pin_count > 0 && pin_guard.cache) {
+        try {
+            for (; pin_guard.unpinned_from < pin_guard.pin_count; ++pin_guard.unpinned_from) {
+                const auto & p = pin_guard.pins[pin_guard.unpinned_from];
+                pin_guard.cache->unpin_on_event(p.key, p.layout, kernel_event);
+            }
+        } catch (...) {
+            // Fall through to ~small_gemv_pin_guard(), which drains stream and unpins remaining pins.
+        }
+    }
+    return true;
+}
+
 // The facts the batched F32 route reads that are not a function of the tensors (nonfa-stage.hpp), built only for a node
 // the tensors admit. `on_device` is the dispatch's own resolution of src0, src1 and dst. A command graph records when
 // the backend says so or the queue is in its recording state: a primitive the cache has not seen would be created
@@ -83938,6 +84156,18 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
         // parallelism, so none of it applies, and its 32-layer name scan would cost a taken node about 64 snprintf.
         return;
     } else {
+        // Native SYCL small-m (ne01 <= 16, ne11 == 1) F32 dot/GEMV fast path, ordered after f32_batched so
+        // non-recording batched F32 prefill (T >= 2) keeps taking f32_batched, while decode (ne02 * ne03 == 1),
+        // graph-recorded ops, and device-resident AOS F32 weights (e.g. post-D1b src1 query) bypass oneDNN.
+        if (ggml_sycl_f32_small_gemv_geom f32_small_gemv_geom{};
+            ggml_sycl_mul_mat_f32_small_gemv_admits(src0, src1, dst, &f32_small_gemv_geom) &&
+            ggml_sycl_mul_mat_f32_small_gemv_env_admits(ggml_sycl_mul_mat_f32_small_gemv_env_of(
+                ctx, src0, src1, route_env, src0_on_device_r && src1_on_device_r && dst_on_device_r,
+                src0_resolved.layout == GGML_LAYOUT_AOS, src1_resolved.layout == GGML_LAYOUT_AOS)) &&
+            ggml_sycl_mul_mat_f32_small_gemv(ctx, src0, src1, src0_resolved, src1_resolved, dst_resolved,
+                                             f32_small_gemv_geom)) {
+            return;
+        }
         ggml_sycl::test_record_orchestrator_call();
         auto decision = ctx.matmul_orchestrator.select(src0, src1, dst, forced_layout);
         trace_decision("selected", decision);
