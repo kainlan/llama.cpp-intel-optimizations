@@ -95,9 +95,8 @@ dequant. These claims pin that shape:
       through ggml_sycl_moe_pp_batched_claims_staged_type, which is exactly it beside the runtime knobs
       (ggml_sycl_moe_pp_batched_takes_layout at AOS), and the cost model's device-rate seed (moe_exec_dev_gflops_seed)
       asks it before it seeds any type but MXFP4; none of them asks either table term itself. So no type is seeded at
-      the executor's rate while the claim refuses it (IQ1_S, IQ1_M and IQ4_XS have the f16 row and no MMVQ-ID kernel),
-      and (h) holds for the staged claim too: it never takes a type with no MMVQ-ID kernel, so such a type is never
-      admitted on a hybrid layer.
+      the executor's rate while the claim refuses it, and (h) holds for the staged claim too: it never takes a type
+      with no MMVQ-ID kernel, so such a type is never admitted on a hybrid layer.
   (t) the ring is planned only for a model with an expert a ring consumer runs. moe_pp_onednn_ring_serves_type in
       moe-mmvq-tables.hpp is exactly the WOQ and f16 tables over every layout, and asks no runtime knob. The publish
       helper, after it takes the inventory's ring and before it sizes and publishes it, plans no ring (weight slot and
@@ -124,7 +123,11 @@ dequant. These claims pin that shape:
       they disagree, and a child case runs with its parent's --arm. CMakeLists.txt registers the binary twice: --arm
       woq, and --types nvfp4 --arm f16 with GGML_SYCL_MOE_PP_WOQ_NVFP4=0; both carry the model label, which keeps a
       test that loads a planned model onto a card out of the unattended sweep. The hot-expert cases require the
-      executor trace to name at least two GEMM groups (gemm_groups=), so the WOQ GEMM's offsets past expert 0 run.
+      executor trace to name at least two GEMM groups (gemm_groups=), so the WOQ GEMM's offsets past expert 0 run;
+  (w) dispatch-time claim (plan == nullptr) requires a planned PP MoE ring on the device (both planned weight slot
+      bytes > 0 and planned ring depth > 0), so an unringed device stays on MMVQ-ID / hybrid instead of being
+      claimed and immediately declining with SCRATCH_UNPLANNED, while planning-time calls (plan != nullptr) keep
+      reading the plan's own ring decision with no bootstrap circularity.
 
 Comments are stripped and whitespace is squeezed before matching, so a comment cannot satisfy a probe and the
 probes are written with single spaces. Every claim has at least one mutant below that must turn it red.
@@ -1526,6 +1529,35 @@ def claim_v_device_arm(s):
     return fails
 
 
+RING_CLAIM_GUARD = (
+    "if (plan == nullptr && "
+    "(ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0 || "
+    "ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0)) { return false; }"
+)
+
+DEVICE_PART_RING_GUARD = (
+    "if (ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0 || "
+    "ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0) { return false; }"
+)
+
+
+def claim_w_ring_claim_guard(s):
+    fails = []
+    claim = claim_predicate_body(s["sycl"])
+    if claim is None:
+        fails.append("the plan-taking ggml_sycl_moe_pp_onednn_batched_claims_tensor definition was not found")
+    elif RING_CLAIM_GUARD not in claim:
+        fails.append("the dispatch-time claim (plan == nullptr) does not refuse when no PP MoE ring is planned "
+                     "(weight_slot_bytes == 0 || ring_depth == 0)")
+    device_part = one_definition(s["sycl"], "ggml_sycl_moe_pp_onednn_batched_claims_device_part")
+    if device_part is None:
+        fails.append("ggml_sycl_moe_pp_onednn_batched_claims_device_part definition was not found")
+    elif DEVICE_PART_RING_GUARD not in device_part:
+        fails.append("ggml_sycl_moe_pp_onednn_batched_claims_device_part does not refuse when no PP MoE ring is planned "
+                     "(weight_slot_bytes == 0 || ring_depth == 0)")
+    return fails
+
+
 CLAIMS = {
     "a": claim_a_one_table,
     "b": claim_b_table_types,
@@ -1549,6 +1581,7 @@ CLAIMS = {
     "t": claim_t_ring_consumer,
     "u": claim_u_woq_arm,
     "v": claim_v_device_arm,
+    "w": claim_w_ring_claim_guard,
 }
 
 
@@ -1570,10 +1603,13 @@ MUTANTS = [
     ("a", "sycl", "const bool pp_batched_candidate =",
      "const bool pp_batched_candidate = src0->type == GGML_TYPE_MXFP4 &&"),
     ("a", "sycl", "!pp_batched_candidate", "!pp_mxfp4_soa_f16_candidate"),
-    ("b", "tables", "case GGML_TYPE_IQ4_XS:", ""),
+    # Anchored on the f16 table's IQ4_XS + NVFP4 pair: moe_mmvq_batched_dispatch_supports_layout also names IQ4_XS,
+    # and replace() mutates only the first occurrence.
+    ("b", "tables", "case GGML_TYPE_IQ4_XS: case GGML_TYPE_NVFP4:", "case GGML_TYPE_NVFP4:"),
     ("b", "tables", "case GGML_TYPE_MXFP4: return layout == GGML_LAYOUT_SOA;",
      "case GGML_TYPE_MXFP4: return layout == GGML_LAYOUT_AOS;"),
-    ("b", "tables", "case GGML_TYPE_IQ4_XS:", "case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q1_0:"),
+    ("b", "tables", "case GGML_TYPE_IQ4_XS: case GGML_TYPE_NVFP4:",
+     "case GGML_TYPE_IQ4_XS: case GGML_TYPE_NVFP4: case GGML_TYPE_Q1_0:"),
     # Anchored on the f16 table's last SOA case: the MMVQ executor and capability tables answer Q8_0 with the same
     # expression, and replace() mutates only the first occurrence.
     ("b", "tables", "case GGML_TYPE_Q6_K: return layout == GGML_LAYOUT_AOS || layout == GGML_LAYOUT_SOA;",
@@ -1881,6 +1917,12 @@ MUTANTS = [
     # The hot-expert cases without a GEMM-group floor, or the floor read and never checked.
     ("v", "device_test", HOT_GEMM_GROUPS, "c.min_gemm_groups = 0;"),
     ("v", "device_test", GEMM_GROUPS_CHECK, "if (false) {"),
+    # Dispatch-time claim without the ring guard, with plan != nullptr gated too, or missing depth/slot check.
+    ("w", "sycl", RING_CLAIM_GUARD, ""),
+    ("w", "sycl", RING_CLAIM_GUARD, RING_CLAIM_GUARD.replace("plan == nullptr && ", "")),
+    ("w", "sycl", RING_CLAIM_GUARD,
+     "if (plan == nullptr && ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0) "
+     "{ return false; }"),
 ]
 
 
