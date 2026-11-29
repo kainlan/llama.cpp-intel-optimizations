@@ -2431,7 +2431,7 @@ bool ggml_sycl_moe_prepare_compact_list(ggml_backend_sycl_context & ctx,
                                         int64_t                     total_batches,
                                         bool                        allow_alloc);
 // Whether a dispatch bundle snapshot leaves out a handle whose allocation it already holds. The bag holds the leases of
-// the slots the table's latest upload wrote, not of every slot the table names (the cached bundle,
+// the slots the table's latest upload was given, not of every slot the table names (the cached bundle,
 // ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle, adds the slots' own handles for that). A route takes those leases
 // as they are (NONE) and skips comparing every handle with every other, O(n^2) per node. NONE changes no lifetime and
 // keeps the handles BY_IDENTITY would:

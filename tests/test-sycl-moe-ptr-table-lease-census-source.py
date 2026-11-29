@@ -55,7 +55,9 @@ between tokens:
     slots (`moe_expert_handles`) that has identity, so the bundle holds every expert the table names, not only the
     latest upload's;
   - the slots' writers: the count of `moe_expert_handles` code sites in each of ggml-sycl.cpp, common.hpp, common.cpp
-    and mmvq.cpp, and, in each production function that writes a slot, a call that drops the cached bundle;
+    and mmvq.cpp, and none in any other production header; in each production function that writes a slot, a call
+    that drops the cached bundle; and the text of each site outside those functions, from the `;`, `{` or `}` before
+    it to the next one, so a read made a write in place (a copy made a move, a `const &` made mutable) turns this red;
   - R13's exception exit, an open defect: R13's executor retains nothing when a call after its first repack throws
     outside the GEMM stage's try. This pin states today's text on purpose. The fix changes it, and the census row, in
     the same commit.
@@ -84,10 +86,17 @@ LIMITS (named, not pinned):
     dispatch statement itself (a launch after the first one fails, the profiler's record of the event): it leaves
     with work queued and before the retain block.
   - A slot writer is pinned per function: a production function that writes a slot must call one of the functions
-    that drop the cached bundle somewhere in its body, not on the path of each write. A writer in a new function, or
-    through a reference bound elsewhere, is seen through the per-file site count; one in a file not read here is not
-    seen. The builder reads the slots under the bundle mutex, which most slot writes do not take (the bag's writers
-    do); that no slot write runs while the builder reads was not traced.
+    that drop the cached bundle somewhere in its body, not on the path of each write. A writer in a new function is
+    seen through the per-file site count or the header count; one in a production source file other than
+    ggml-sycl.cpp, common.cpp and mmvq.cpp is not seen. A site outside the writers is pinned by its text, not by what
+    its callee does: a callee handed a slot that writes through its parameter (the loan fixture's
+    `leases_device_entry`, test only), or a `const_cast` of a `const &` bound at a pinned site, is not seen.
+  - Two concurrency premises, not traced: the builder reads the slots under the bundle mutex, which most slot writes
+    do not take (the bag's writers do), and no slot write runs while the builder reads; and no other thread writes a
+    slot between a reader's dispatch and its getter call, or the bundle that call builds could miss an expert the
+    dispatched kernel reads. Both rest on slot writes running on the thread that runs the ops or at graph and model
+    boundaries (a loan after synchronize's stream wait, an evict between graphs: the premise comment at the head of
+    ggml_sycl_drop_lent_expert_views).
   - The setter's retain is pinned on the path that returns. Its exception exit is not seen: a throw from the barrier
     submit or from the retain's publication releases the replaced leases and the new ones on the unwinding thread and
     leaves the bag empty, as P3's row grades it.
@@ -820,7 +829,8 @@ def check_bundle_slots(src):
 #   common.hpp 9: writers forget_moe_storage_handle_on_device and take_moe_storage_handle_on_device (3 each), two
 #                 const reads in the payload builders, and the declaration.
 #   common.cpp 1: release_extra_gpu, a writer. mmvq.cpp 1: a const read of the prepack arm's leases.
-SLOT = word("moe_expert_handles") + r"(?!\w)"
+# No other production header names a slot in code. SLOT_READ_FORMS pins the text of every site outside the writers.
+SLOT =word("moe_expert_handles") + r"(?!\w)"
 SLOT_SITES = {"gs": 37, "common_hpp": 9, "common_cpp": 1, "mmvq": 1}
 SLOT_WRITERS = [
     ("gs", "ggml_sycl_drop_lent_expert_views"),
@@ -837,6 +847,27 @@ SLOT_WRITERS = [
 BUNDLE_DROPS = ("invalidate_moe_ptr_table_cached_bundle", "invalidate_moe_ptr_table_cached_bundle_locked",
                 "mark_moe_device_table_stale", "mark_moe_device_table_stale_locked",
                 "ggml_sycl_set_moe_ptr_table_leases")
+# common.hpp is loaded twice, under "common_hpp" and under its header key; SLOT_SITES counts it under the first.
+COMMON_HPP_HEADER = HEADER + FILES["common_hpp"]
+# What precedes a definition's name on its line: indentation, then a return type.
+SLOT_WRITER_HEAD = re.compile(r"[ \t]*(?:[\w:<>]+[ \t*&]+)+")
+
+
+def slot_writer_spans(bare: str, name: str) -> list:
+    """The (open, close) brace offsets of each definition of `name` in `bare` that touches the slots. A definition: a
+    return type at the start of a line, then the name, then a parameter list with no `;`, `{` or `}` (a declaration ends
+    with `;`, and a call follows `(`, `!`, `=` or `return`). common.hpp also defines extra-level wrappers that forward
+    to the writer and touch no slot. The name is found by its literal and the return type checked on its line after, so
+    the regex engine does not try the return type at every line start."""
+    spans = []
+    for m in re.finditer(re.escape(name) + r"\s*\([^;{}]*\)\s*(?:const\s*)?\{", bare):
+        if not SLOT_WRITER_HEAD.fullmatch(bare, bare.rfind("\n", 0, m.start()) + 1, m.start()):
+            continue
+        open_at = m.end() - 1
+        close_at = match_close(bare, open_at)
+        if count(SLOT, bare[open_at:close_at + 1]):
+            spans.append((open_at, close_at))
+    return spans
 
 
 def check_slot_writers(src):
@@ -845,26 +876,101 @@ def check_slot_writers(src):
         got = count(SLOT, bare_of(src[key]))
         if got != want:
             wrong.append("%s has %d, the census counts %d" % (FILES[key], got, want))
+    for key in sorted(k for k in src if k.startswith(HEADER) and k != COMMON_HPP_HEADER):
+        got = count(SLOT, bare_of(src[key]))
+        if got:
+            wrong.append("%s has %d, the census counts none outside common.hpp" % (path_of(key), got))
     assert not wrong, "slot code sites moved: %s. A new writer must drop the cached bundle (add it to SLOT_WRITERS); " \
-        "a new read is counted in the comment above SLOT_SITES; then change the count." % "; ".join(wrong)
+        "a new read is counted in the comment above SLOT_SITES and pinned in SLOT_READ_FORMS; then change the " \
+        "count." % "; ".join(wrong)
     for key, name in SLOT_WRITERS:
-        # A definition: a return type at the start of a line, then the name, then a parameter list with no `;`, `{` or
-        # `}` (a declaration ends with `;`, and a call follows `(`, `!`, `=` or `return`). Of the definitions of that
-        # name, the one that touches the slots: common.hpp also defines extra-level wrappers that forward to it.
-        signature = r"(?m)^[ \t]*(?:[\w:<>]+[ \t*&]+)+" + re.escape(name) + r"\s*\([^;{}]*\)\s*(?:const\s*)?\{"
         bare = bare_of(src[key])
-        bodies = []
-        for m in re.finditer(signature, bare):
-            open_at = m.end() - 1
-            body = bare[open_at:match_close(bare, open_at) + 1]
-            if count(SLOT, body):
-                bodies.append(body)
-        assert len(bodies) == 1, "%s: %d definitions of %s touch the slots, want 1; take it out of SLOT_WRITERS if " \
-            "none does" % (FILES[key], len(bodies), name)
-        body = bodies[0]
+        spans = slot_writer_spans(bare, name)
+        assert len(spans) == 1, "%s: %d definitions of %s touch the slots, want 1; take it out of SLOT_WRITERS if " \
+            "none does" % (FILES[key], len(spans), name)
+        body = bare[spans[0][0]:spans[0][1] + 1]
         assert any(re.search(calls(drop), body) for drop in BUNDLE_DROPS), \
             "%s: %s writes a slot and no longer drops the cached bundle, which then keeps the expert leased after " \
             "its slot let it go" % (FILES[key], name)
+
+
+# The text around each slot site outside SLOT_WRITERS' bodies, from the `;`, `{` or `}` before the site to the next
+# one, with a space kept only between two word characters. A read made a write there (a copy made a move, a `const &`
+# made mutable, an assignment) changes that text, as does a new site. None of these binds a mutable reference to a
+# slot. Per file, in source order; the comment names the definition each sits in.
+SLOT_READ_FORMS = {
+    "gs": [
+        # The loan fixture (test only): it clears and rewrites slots, and drops the bundle.
+        "w.moe_expert_handles[device].clear()",
+        "for(const mem_handle&h:w->moe_expert_handles[device])",
+        "if(e<w.moe_expert_handles[device].size()&&leases_device_entry(w.moe_expert_handles[device][e],layer,slot,"
+        "expert))",
+        "if(e<w.moe_expert_handles[device].size()&&leases_device_entry(w.moe_expert_handles[device][e],layer,slot,"
+        "expert))",
+        "w.moe_expert_handles[device][e]=mem_handle",
+        "e<routes.experts.size()&&e<w.moe_expert_handles[device].size()",
+        "if(!w.moe_expert_handles[device][e].valid())",
+        "routes.experts[e].lease=w.moe_expert_handles[device][e]",
+        # test_moe_ptr_table_does_not_persist_pointer_cache: a fresh extra with no bundle (test only).
+        "extra.weight().moe_expert_handles[0].resize(static_cast<size_t>(tensor.ne[2]))",
+        # test_moe_ptr_table_lease_covers_populated_slots (test only).
+        "extra.build_moe_ptr_payload_from_handles(0,extra.weight().moe_expert_handles[0].size(),ptr_payload,false,"
+        "false)",
+        # ggml_sycl_moe_stream_release_payload.
+        "const std::vector<ggml_sycl::mem_handle>&handles=extra->weight().moe_expert_handles[device]",
+        # The cached bundle's builder.
+        "const auto&slot_handles=w.moe_expert_handles[device]",
+        # The full-local probe.
+        "if(extra->weight().moe_expert_handles[device].size()!=count)",
+        "const ggml_sycl::mem_handle&stored_handle=extra->weight().moe_expert_handles[device][e]",
+        # ggml_sycl_mul_mat_id: two arms, each a bound check and a copy.
+        "if(expert_ptrs_host&&src0_extra&&ctx.device>=0&&ctx.device<GGML_SYCL_MAX_DEVICES&&static_cast<size_t>(i02)"
+        "<src0_extra->weight().moe_expert_handles[ctx.device].size())",
+        "ggml_sycl::mem_handle candidate_handle=src0_extra->weight().moe_expert_handles[ctx.device][static_cast<size_t>"
+        "(i02)]",
+        "else if(expert_ptrs_host&&src0_extra&&ctx.device>=0&&ctx.device<GGML_SYCL_MAX_DEVICES&&static_cast<size_t>"
+        "(i02)<src0_extra->weight().moe_expert_handles[ctx.device].size())",
+        "ggml_sycl::mem_handle candidate_handle=src0_extra->weight().moe_expert_handles[ctx.device][static_cast<size_t>"
+        "(i02)]",
+    ],
+    # The two payload builders' const reads, and the declaration.
+    "common_hpp": [
+        "const auto&handles=moe_expert_handles[dev]",
+        "const auto&handles=moe_expert_handles[dev]",
+        "std::vector<ggml_sycl::mem_handle>moe_expert_handles[GGML_SYCL_MAX_DEVICES]",
+    ],
+    "common_cpp": [],
+    # mxfp4_moe_ptr_table_handle_for_tensor: a const read of the prepack arm's leases.
+    "mmvq": [
+        "const auto&handles=extra->weight_ext->moe_expert_handles[device]",
+    ],
+}
+
+
+def slot_form(text: str) -> str:
+    return re.sub(r" (?!\w)|(?<!\w) ", "", re.sub(r"\s+", " ", text).strip())
+
+
+def check_slot_reads(src):
+    wrong = []
+    for key, want in SLOT_READ_FORMS.items():
+        bare = bare_of(src[key])
+        spans = [span for k, name in SLOT_WRITERS if k == key for span in slot_writer_spans(bare, name)]
+        got = []
+        for m in re.finditer(SLOT, bare):
+            at = m.start()
+            if any(start <= at <= close for start, close in spans):
+                continue
+            begin = max(bare.rfind(ch, 0, at) for ch in ";{}") + 1
+            end = min(x for x in (bare.find(";", at), bare.find("{", at), bare.find("}", at), len(bare)) if x >= 0)
+            got.append((line_of(bare, at), slot_form(bare[begin:end])))
+        if [form for _, form in got] != want:
+            unpinned = [(line, form) for line, form in got if form not in want]
+            wrong.append("%s: %d site(s) outside SLOT_WRITERS, %d pinned; not pinned: %s" % (
+                FILES[key], len(got), len(want), "; ".join("line %d %r" % item for item in unpinned) or
+                "none (order or count)"))
+    assert not wrong, "slot sites outside the writers changed: %s. A write must sit in a function that drops the " \
+        "cached bundle (add it to SLOT_WRITERS); a read's text goes into SLOT_READ_FORMS." % " | ".join(wrong)
 
 
 # R12, the MMID direct route: the retained upload's table handle goes into the route's private table owner beside the
@@ -1057,8 +1163,9 @@ CHECKS = [
      check_decode_readers),
     ("bundle-slots", "the cached dispatch bundle holds every slot handle with identity beside the bag's leases and the "
      "table's handle", check_bundle_slots),
-    ("slot-writers", "the slots' code sites per file are the census, and every production slot writer drops the "
-     "cached bundle", check_slot_writers),
+    ("slot-writers", "the slots' code sites per file are the census, none is in another header, and every production "
+     "slot writer drops the cached bundle", check_slot_writers),
+    ("slot-reads", "each slot site outside the slot writers reads as its pinned text", check_slot_reads),
     ("r8-dispatcher", "R8: mmvq_moe_batched_dispatch submits on ctx.stream() and retains and snapshots nothing",
      check_r8_dispatcher),
     ("r9-r10-dispatchers", "R9/R10: the pair GLU dispatcher retains only in its prepack arm, the cached-Q8 down "
@@ -1119,8 +1226,8 @@ R5A_RETAIN = ("    ggml_sycl::retain_handles_until_event(std::move(retained), ke
               "    ctx.moe_graphs_disabled_once = true;\n")
 R5A_CACHED_RETAIN = ("        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(table_bundle), "
                      "kernel_event);\n")
-R5A_GETTER = ("            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(static_cast<const ggml_tensor_extra_gpu *>("
-              "src0->extra),\n" + " " * 63 + "ctx.device);\n")
+R5A_GETTER = ("            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle("
+              "static_cast<const ggml_tensor_extra_gpu *>(src0->extra),\n" + " " * 63 + "ctx.device);\n")
 R5A_BLOCK = ("    {\n        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> table_bundle =\n" + R5A_GETTER
              + R5A_CACHED_RETAIN + "    }\n")
 R5A_REFUSAL = "    if (!submitted) {\n        refuse(\"the kernel refused the shape\");\n    }\n"
@@ -1147,6 +1254,14 @@ R8_CLONE = ("                    std::vector<ggml_sycl::mem_handle> table_bundle
             "                    ggml_sycl::retain_handles_until_event(std::move(table_bundle), table_done);\n")
 R9_BLOCK_COMMENT = ("                    // As on the decode direct route: a layout release drops the gate and up "
                     "tables' leases and the\n")
+MOE_ROUTE_EPOCH = "inline std::atomic<uint64_t> & moe_route_table_replan_epoch() {\n"
+# ggml_sycl_mul_mat_id's second arm's copy of a slot (the first arm wraps the same expression otherwise).
+MMID_SLOT_COPY = ("                                    ggml_sycl::mem_handle candidate_handle =\n"
+                  "                                        src0_extra->weight().moe_expert_handles[ctx.device]"
+                  "[static_cast<size_t>(i02)];\n")
+PROBE_SLOT_REF = ("        const ggml_sycl::mem_handle & stored_handle = extra->weight().moe_expert_handles[device][e];"
+                  "\n")
+MMVQ_SLOT_READ = "            const auto & handles = extra->weight_ext->moe_expert_handles[device];\n"
 
 # (name, [(file, precondition text, or None for the whole file, replacement)], the check that must catch it). Each is
 # a plausible good-faith edit, or an accident to a file.
@@ -1257,6 +1372,20 @@ MUTANTS = [
     ("new-function-clears-a-slot",
      [("gs", MMID, "static void ggml_sycl_moe_forget_slot(ggml_tensor_extra_gpu * extra, int device, size_t slot) {\n"
        "    extra->weight().moe_expert_handles[device][slot] = {};\n}\n\n" + MMID)], "slot-writers"),
+    # A slot writer in a header the per-file counts do not name: an inline helper that clears a slot.
+    ("header-function-clears-a-slot",
+     [("hdr:ggml/src/ggml-sycl/moe-route-table.hpp", MOE_ROUTE_EPOCH,
+       "inline void moe_route_table_forget_slot(ggml_tensor_extra_gpu * extra, int device, size_t slot) {\n"
+       "    extra->weight().moe_expert_handles[device][slot] = {};\n}\n\n" + MOE_ROUTE_EPOCH)], "slot-writers"),
+    # A read made a write in place, where the site count does not move: ggml_sycl_mul_mat_id's copy of a slot made a
+    # move, which empties the slot with no bundle drop.
+    ("mmid-moves-out-of-a-slot", [("gs", MMID_SLOT_COPY, MMID_SLOT_COPY.replace(
+        "src0_extra->weight().moe_expert_handles[ctx.device][static_cast<size_t>(i02)];",
+        "std::move(src0_extra->weight().moe_expert_handles[ctx.device][static_cast<size_t>(i02)]);"))], "slot-reads"),
+    # The full-local probe's const reference to a slot made mutable: a later write through it is a slot write.
+    ("probe-binds-a-mutable-slot-reference",
+     [("gs", PROBE_SLOT_REF, PROBE_SLOT_REF.replace("const ggml_sycl::mem_handle &", "ggml_sycl::mem_handle &"))],
+     "slot-reads"),
     # R8's dispatch no longer hands out its event: every token then pays a barrier instead of the kernel's event.
     ("r8-event-back-to-null",
      [("gs", "nullptr, 0, &direct_event, &direct_event_set, nullptr);", "nullptr, 0, nullptr, nullptr, nullptr);")],
@@ -1504,6 +1633,9 @@ BENIGN = [
        "            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(\n"
        "                static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);\n"
        "        // Held until the last launch's event.\n" + R5A_CACHED_RETAIN)]),
+    # A slot read re-wrapped: its pinned text keeps a space only between two word characters.
+    ("rewrap-mmvq-slot-read",
+     [("mmvq", MMVQ_SLOT_READ, MMVQ_SLOT_READ.replace("= ", "=\n                "))]),
     # The snapshot's definition re-wrapped with its first parameter on its own line: still the definition, not a read
     # (definition_skip_problem shows the skip itself).
     ("rewrap-snapshot-definition", REWRAP_SNAP_DEFINITION),
