@@ -1674,13 +1674,13 @@ pointer-table parameter (`const T * const *` or `const T * const name[]`, T a pl
 call of one, those with no caller today included; a new `moe_ptrs_ptr(` site; a new dispatch-bundle snapshot, or one
 whose retain is gone; R5d's block becoming reachable; a break in R12's owner chain or in R13's; a new `return` or
 `throw` in R13's executor after its first repack; a cover for R8, R9, R10 or R13's exception exit in a form the pins
-read, whose row then needs a new grade; a setter that can drop replaced leases with no barrier. The cover forms read
-are a `retain_handles_until_event` call or a dispatch-bundle snapshot in R8-R10, in the caller or in the dispatcher's
-body, whatever then holds the snapshot's handles; a catch, a drain or a retain in R13's executor; and an object of
-R5b's retention guard type in any function. A cover in another form (a guard of another type, a wait, a
-`local_temps.add` of handles no snapshot took) is not seen; the contract's LIMITS name these. Its `--self-test` proves
-each pin against a named mutant, and proves that a re-alignment, a re-wrap, a comment or a log string does not trip
-it.
+read, whose row then needs a new grade; a setter that can return having dropped replaced leases with no barrier (its
+exception exit is graded in P3 and not seen by the pins). The cover forms read are a `retain_handles_until_event` call
+or a dispatch-bundle snapshot in R8-R10, in the caller or in the dispatcher's body, whatever then holds the snapshot's
+handles; a catch, a drain or a retain in R13's executor; and an object of R5b's retention guard type in any function.
+A cover in another form (a guard of another type, a wait, a `local_temps.add` of handles no snapshot took) is not
+seen; the contract's LIMITS name these. Its `--self-test` proves each pin against a named mutant, fails when a check has
+none, and proves that a re-alignment, a re-wrap, a comment or a log string does not trip it.
 
 Line numbers are read at commit 41744b9cf, a merge of master b0c8d9317 (the commits after it change no file under
 `ggml/`). Cites are `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` =
@@ -1698,7 +1698,7 @@ its barrier cover.
 |---|---|---|---|
 | P1 | `ggml_sycl_upload_moe_transient_ptr_table` (gs 73803-74025); every `moe_fusion_*` builder, `ggml_sycl_upload_moe_ptr_table_from_batch` and the retained variant funnel here | Each non-staged slot's handle goes into `leases` (gs 73941), which the setter keeps in the extra's `moe_expert_ptrs_leases` (gs 74022). Under graph recording the table's own handle goes to the graph sink (gs 74017-74021). | **Persistent lease** while published |
 | P2 | `ggml_sycl_update_moe_ptr_table` (gs 75978-77052) | One lease per device expert (gs 76278) and the host-route lease (gs 76822), handed to the setter (gs 77035) | **Persistent lease** |
-| P3 | Lease replacement in `ggml_sycl_set_moe_ptr_table_leases` (gs 73710-73736) | The old bag goes to `retain_handles_until_event(old, stream.ext_oneapi_submit_barrier())`. The stream is a `sycl::queue &`; both callers pass `ctx.stream()`. Before this census it was a pointer, and a null stream destroyed the old bag on the spot. | **Barrier on the stream**, on every path |
+| P3 | Lease replacement in `ggml_sycl_set_moe_ptr_table_leases` (gs 73710-73736) | The old bag goes to `retain_handles_until_event(old, stream.ext_oneapi_submit_barrier())`. The stream is a `sycl::queue &`; both callers pass `ctx.stream()`. Before this census it was a pointer, and a null stream destroyed the old bag on the spot. | **Barrier on the stream** on every path that returns. On a throw from the barrier submit (gs 73731-73733) or from the retain's publication (`mem-handle.cpp` 2876-2878, then 2846-2857, before the swap into the store at 2858), **none**: the replaced leases and the new ones are released on the unwinding thread and the bag is left empty. Tracked as an open defect (`llama.cpp-ll1y`) |
 | P4 | Graph recording, in the setter (gs 73720-73729) | Copies of the new leases go to the graph sink (`retain_handles_until_event(..., sycl::event{})` under recording) | Graph lifetime |
 | P5 | Expert move or evict: `ggml_sycl_drop_lent_expert_views` (gs 23093; contract comment gs 23075-23092) | The bag's leases on the withdrawn entry are taken into `retained` (gs 23142-23143); the caller retains them behind a barrier on `ggml_sycl_execution_queue_for_device(device)` (gs 23648-23652), which is null only before the device has a cache, and a loan or evict runs on the cache | **Barrier on the execution queue** (the stream's queue) |
 | P6 | Staged ring slots (gs 73922-73929) | `expert_handles[slot]` is cleared and no lease is taken. The ring's reservation and region gates cover the slot, and `ggml_sycl_moe_stream_release_payload` nulls it. | **None**: ring-owned, by design |
@@ -1860,9 +1860,9 @@ the entries, with no barrier:
 The tiled-target release's own P10 call (gs 77782) strips only the bag: the slots and records still hold those experts.
 A layout release that runs while one of R8-R10's kernels is still queued leaves the experts it reads with whatever
 order their entry's free has ("P10's entry release" above): an arena-owned entry goes back to its zone at once. That
-breaks the rule "hold the handle until the event is done", and it is tracked as an open defect; this census records it
-and does not fix it. Whether such a release can run while one of those kernels is queued was not traced. R5d is
-unreachable at 41744b9cf; made reachable, it needs its own bundle retain.
+breaks the rule "hold the handle until the event is done", and it is tracked as an open defect (`llama.cpp-95je`); this
+census records it and does not fix it. Whether such a release can run while one of those kernels is queued was not
+traced. R5d is unreachable at 41744b9cf; made reachable, it needs its own bundle retain.
 
 R13 bears on the guard too, on one exit: when a call after its first repack throws outside the GEMM stage's try, it
 holds nothing of its own while its repack kernels may still be queued (step 5 of "R13's exits" above). R5b's guard

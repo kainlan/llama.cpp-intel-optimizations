@@ -73704,9 +73704,9 @@ std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bun
     return bundle;
 }
 
-// The table's replaced leases stay alive behind a barrier on `stream`, the queue every kernel that reads the table is
-// submitted on, so a kernel queued before the replacement still finds every pointer it reads leased. The stream is a
-// reference: a replacement with no queue to put the barrier on would drop the old leases while such a kernel runs.
+// On return, the replaced leases stay alive behind a barrier on `stream` (a reference: there is always a queue), the
+// queue of every kernel that reads the table, so one queued before the replacement finds its pointers leased. A throw
+// from the barrier or the retain releases both lease sets, and the caller must treat that as a failed replacement.
 static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *            extra,
                                                int                                device,
                                                std::vector<ggml_sycl::mem_handle> leases,

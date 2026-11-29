@@ -11,8 +11,9 @@ between tokens:
 
   - the setter: its stream is a `sycl::queue &`; outside graph recording, the statement right after `take_all()`, with
     no condition of its own inside `if (!active_leases.empty())`, retains the replaced leases behind a barrier on that
-    stream; under recording, a copy of the new leases goes to the graph sink. Its two callers pass `ctx.stream()`, they
-    are its only callers, and the update function never reassigns its stream after declaring it;
+    stream, on the path that returns; under recording, a copy of the new leases goes to the graph sink. Its two callers
+    pass `ctx.stream()`, they are its only callers, and the update function never reassigns its stream after declaring
+    it;
   - the writers: the count of the lease bag's code sites in each of ggml-sycl.cpp, common.cpp, common.hpp and mmvq.cpp;
   - the table sources: the set of ggml-sycl.cpp functions that return a table (`const void * const *` or
     `moe_retained_pointer_table`), and each one's code-site count, so a new reader that takes a table from an upload,
@@ -22,7 +23,8 @@ between tokens:
     each one's call count in ggml-sycl.cpp, template arguments allowed, those with no caller included, so a new kernel
     fed a table that an existing reader already holds turns this red;
   - the readers: the counts of `moe_ptrs_ptr(` sites and of dispatch-bundle snapshots, each snapshot followed by a
-    retain before the next snapshot;
+    retain in its window, which runs from the snapshot to the next snapshot or to the closing brace of the innermost
+    block that holds it (where its handles leave scope), whichever comes first;
   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
     holds until the terminal host task releases it;
@@ -48,12 +50,18 @@ any function.
 
 --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
 edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
-pass. A case whose precondition text is gone is reported by name; the others still run.
+pass and every check to be the named check of at least one mutant. A case whose precondition text is gone is reported
+by name; the others still run.
 
 LIMITS (named, not pinned):
   - Queue identity is checked through the setter callers' arguments and each decode dispatcher's
     `stream = ctx.stream()` declaration, not per submission, and not for the other readers.
+  - The setter's retain is pinned on the path that returns. Its exception exit is not seen: a throw from the barrier
+    submit or from the retain's publication releases the replaced leases and the new ones on the unwinding thread and
+    leaves the bag empty, as P3's row grades it.
   - The snapshot check matches any retain text within its window: a retain of an empty or of another vector passes.
+    A snapshot whose handles move to an outer block and are retained after its own block closes, or that sits in
+    braces of its own (an initializer list), is reported as not retained.
   - A retain spelled other than `retain_handles_until_event` (`local_temps.add`, an owner bundle) is not seen as a
     retain. In R8-R10's pinned regions, such a retain of a snapshot's handles is seen through the snapshot; one of
     handles taken otherwise (the table's leases copied from the extra) is not.
@@ -111,11 +119,20 @@ _BARE = {}
 
 def bare_of(text: str) -> str:
     """`text` with comments and the insides of string and character literals blanked, every offset kept. Computed once
-    per text: the unmutated files are shared by every self-test case."""
+    per text: the unmutated files are shared by every self-test case, and each case drops its mutated texts after it
+    runs (forget_except)."""
     got = _BARE.get(text)
     if got is None:
         got = _BARE[text] = views(text)[1]
     return got
+
+
+def forget_except(keep: set) -> None:
+    """Drop every memo entry whose text is not in `keep`, so the self-test holds the views of the unmutated texts
+    and of one case at a time."""
+    for memo in (_BARE, _TAKERS):
+        for text in [text for text in memo if text not in keep]:
+            del memo[text]
 
 
 def path_of(key: str) -> str:
@@ -386,13 +403,23 @@ TABLE_TAKERS = {
 # cast is followed by something else.
 _TABLE_TYPE = r"const\s+(?:(?:struct|unsigned|signed)\s+)?\w+(?:\s*::\s*\w+)*\s*\*\s*const"
 TABLE_PARAM = re.compile(_TABLE_TYPE + r"(?:\s*\*(?=\s*(?:\w+\s*){0,2}[,)=\[])|\s+\w+\s*\[)")
+# The C++ keywords. One before the `(` names no function: `for (const void * const * p = ...)`, `sizeof(...)`, the
+# `void(` of a function type.
+KEYWORDS = frozenset("""
+    alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl
+    concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete
+    do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable
+    namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast
+    requires return short signed sizeof static static_assert static_cast struct switch template this thread_local throw
+    true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq
+""".split())
 _TAKERS = {}
 
 
 def takers_in(text: str) -> frozenset:
     """The names of the functions whose parameter lists hold a pointer-table parameter in `text`: from each parameter,
-    the walk back to the unbalanced `(` and the name before it. A `;`, or a `{` it did not close, met first means the
-    type is not a parameter."""
+    the walk back to the unbalanced `(` and the name before it, unless that name is a keyword. A `;`, or a `{` it did
+    not close, met first means the type is not a parameter."""
     got = _TAKERS.get(text)
     if got is not None:
         return got
@@ -408,7 +435,7 @@ def takers_in(text: str) -> frozenset:
             elif char == "(":
                 if parens == 0:
                     name = re.search(r"(\w+)\s*$", bare[max(0, at - 200):at])
-                    if name:
+                    if name and name.group(1) not in KEYWORDS:
                         names.add(name.group(1))
                     break
                 parens -= 1
@@ -474,6 +501,23 @@ def snapshot_sites(bare: str):
     return [m.start() for m in re.finditer(calls(SNAP), bare)]
 
 
+def block_close(bare: str, at: int) -> int:
+    """The offset of the closing brace of the innermost brace block of `bare` that holds offset `at`, or the end of
+    `bare` at file scope. Walks back over balanced blocks to the first unmatched `{`."""
+    depth = 0
+    open_at, close_at = bare.rfind("{", 0, at), bare.rfind("}", 0, at)
+    while open_at >= 0:
+        if close_at > open_at:
+            depth += 1
+            close_at = bare.rfind("}", 0, close_at)
+        elif depth:
+            depth -= 1
+            open_at = bare.rfind("{", 0, open_at)
+        else:
+            return match_close(bare, open_at)
+    return len(bare)
+
+
 def check_snapshot_count(src):
     got = len(snapshot_sites(bare_of(src["gs"])))
     assert got == GS_SNAPSHOT_SITES, \
@@ -483,16 +527,16 @@ def check_snapshot_count(src):
 def check_snapshots_retained(src):
     bare = bare_of(src["gs"])
     sites = snapshot_sites(bare)
-    definition_ends = set(m.end() for m in re.finditer(SNAP_DEFINITION, bare))
+    definitions = [(m.start(), m.end()) for m in re.finditer(SNAP_DEFINITION, bare)]
     bare_reads = []
     for n, begin in enumerate(sites):
-        opens = re.compile(calls(SNAP)).match(bare, begin).end()
-        if any(begin < end <= opens + 8 for end in definition_ends) or re.compile(SNAP_FIXTURE).match(bare, begin):
+        if any(start <= begin < end for start, end in definitions) or re.compile(SNAP_FIXTURE).match(bare, begin):
             continue
-        end = sites[n + 1] if n + 1 < len(sites) else len(bare)
-        if "retain_handles_until_event" not in bare[begin:min(begin + 4000, end)]:
+        end = min(sites[n + 1] if n + 1 < len(sites) else len(bare), block_close(bare, begin))
+        if "retain_handles_until_event" not in bare[begin:end]:
             bare_reads.append(line_of(bare, begin))
-    assert not bare_reads, "gs: snapshot(s) at line(s) %s are not retained before the next snapshot" % bare_reads
+    assert not bare_reads, "gs: snapshot(s) at line(s) %s are not retained before the next snapshot or the end of " \
+        "the block that holds them" % bare_reads
 
 
 # R5d: `const bool moe_hybrid_with_plan` is declared once and read at three more code sites: a log argument, the outer
@@ -758,7 +802,7 @@ def check_moe_ptrs_ptr_count(src):
 
 
 CHECKS = [
-    ("sources", "the four pinned sources exist and are not empty", check_sources),
+    ("sources", "the four pinned sources and the production headers exist and are not empty", check_sources),
     ("setter-ref", "the setter's stream is a sycl::queue &, so a replacement always has a queue for its barrier",
      check_setter_ref),
     ("setter-retain", "outside recording, the statement right after take_all() retains the old leases behind a "
@@ -820,7 +864,8 @@ R13_ELSE_RETAIN = "            } else {\n                retain_expert_leases_un
 R13_WOQ_FALLBACK = "            if (pp_woq_arm && !pp_woq_nvfp4 && !mxfp4_repack_batched) {\n"
 NVFP4_REPACK_DECL = "void repack_nvfp4_to_woq_nk_batched(const void * const * srcs,"
 # A cover for R8, R9 or R10 written the way their dispatchers hold their other temporaries: the table's dispatch bundle
-# moved into the dispatcher's own `local_temps`, released after its kernel (the spec reviewer's s9 and s10).
+# moved into the dispatcher's own `local_temps`, released after its kernel. The dispatcher-body pins read no
+# `local_temps.add`, so they must see this cover through its snapshot.
 SNAP_INTO_LOCAL_TEMPS = ("    for (ggml_sycl::mem_handle & held : ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(\n"
                          "             static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device, false, "
                          "false)) {\n        local_temps.add(std::move(held));\n    }\n")
@@ -830,9 +875,82 @@ R9_LOCAL_TEMPS = ("    mmvq_deferred_temp_release local_temps(stream);\n"
                   "    auto                       alloc_i32_scratch = [&](int32_t *& ptr, size_t count, const char * "
                   "cohort) {\n")
 R10_LOCAL_TEMPS = "    mmvq_deferred_temp_release       local_temps(stream);\n"
+R5A_SUBMIT = "    bool        submitted    = false;\n    sycl::event kernel_event = ggml_sycl_profile_submit("
+LONG_COMMENT = "".join("    // The kernel profile row above times the event it is handed; this comment line explains a "
+                       "detail %02d.\n" % i for i in range(24))
+SNAP_DEF_LINE = ("std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle("
+                 "const ggml_tensor_extra_gpu * extra,\n")
+SETTER_STREAM_PARAM = "                                               sycl::queue &                      stream) {\n"
+R1_FULL_VIEW = "    bool                 ptr_table_full_device_view = false;\n"
+R1_RETAIN = ("            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
+             "                                                  stream->ext_oneapi_submit_barrier());\n")
+R5A_RETAIN = ("    ggml_sycl::retain_handles_until_event(std::move(retained), kernel_event);\n"
+              "    ctx.moe_graphs_disabled_once = true;\n")
+R2_RETAIN = ("            if (!ptr_table_dispatch_bundle.empty()) {\n"
+             "                ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
+             "                                                      completion_event_set ? completion_event :\n"
+             "                                                                             "
+             "stream->ext_oneapi_submit_barrier());\n            }\n")
+R5D_DECL = "    const bool moe_hybrid_with_plan  = ne12 == 1 || selected_hybrid_route;\n"
+PAIR_RETURN = ("            g_moe_decode_route_census.s4_tail_count.fetch_add(1, std::memory_order_relaxed);\n"
+               "        }\n        return;\n")
+R3_READ = ("            expert_ptrs_device = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));\n"
+           "        }\n")
 
-# (name, [(file, precondition text, replacement)], the check that must catch it). Each is a plausible good-faith edit.
+# (name, [(file, precondition text, or None for the whole file, replacement)], the check that must catch it). Each is
+# a plausible good-faith edit, or an accident to a file.
 MUTANTS = [
+    # A header emptied by a truncated write: every taker it declares would leave the census with no other failure.
+    # This one declares none, so nothing else sees it.
+    ("pinned-header-emptied", [("hdr:ggml/src/ggml-sycl/presets.hpp", None, "")], "sources"),
+    # The stream back to a pointer, which a caller can pass null: a replacement could then have no queue to barrier.
+    ("setter-stream-back-to-a-pointer", [("gs", SETTER_STREAM_PARAM, SETTER_STREAM_PARAM.replace("&", "*", 1))],
+     "setter-ref"),
+    # A third publisher of the table's leases, which hands the setter a queue of its own choosing.
+    ("setter-gains-a-third-caller",
+     [("gs", MMID,
+       "static void ggml_sycl_moe_republish_ptr_table_leases(ggml_tensor_extra_gpu * extra, int device,\n"
+       "                                                     std::vector<ggml_sycl::mem_handle> leases,\n"
+       "                                                     sycl::queue &                      queue) {\n"
+       "    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(leases), queue);\n}\n\n" + MMID)],
+     "setter-callers"),
+    # A new read of the extra's table in the vec_q entry, outside R1's two arms.
+    ("mmvq-reads-the-table-a-third-time",
+     [("mmvq", R1_FULL_VIEW, R1_FULL_VIEW + "    const void * const * resident_table =\n"
+       "        src0_extra ? static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device)) : nullptr;\n")],
+     "mmvq-r1-count"),
+    # R1's retain replaced by a use of the bundle: the snapshot's handles go at the end of its scope, with the kernel
+    # still queued.
+    ("r1-retain-replaced-by-a-use", [("mmvq", R1_RETAIN, "            (void) ptr_table_dispatch_bundle;\n")],
+     "mmvq-r1-retain"),
+    # A seventh snapshot, retained in its own function: the count still sees a new reader.
+    ("seventh-snapshot-retained",
+     [("gs", MMID,
+       "static void ggml_sycl_moe_hold_ptr_table_until(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,\n"
+       "                                               sycl::event done) {\n"
+       "    std::vector<ggml_sycl::mem_handle> held = ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(\n"
+       "        static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);\n"
+       "    ggml_sycl::retain_handles_until_event(std::move(held), done);\n}\n\n" + MMID)], "snapshot-count"),
+    # R5a's retain deleted: its snapshot's handles go when the function returns, with the kernel still queued.
+    ("r5a-retain-deleted", [("gs", R5A_RETAIN, R5A_RETAIN.split("\n", 1)[1])], "snapshots-retained"),
+    # R2's retain deleted. Other retains follow it in ggml_sycl_mul_mat_id before R5c's snapshot, so a window bounded
+    # by the function would not see this; the block that holds R2's snapshot ends before them.
+    ("r2-retain-deleted", [("gs", R2_RETAIN, "")], "snapshots-retained"),
+    # A new use of R5d's condition, which could make R5d's read reachable.
+    ("r5d-condition-gains-a-use",
+     [("gs", R5D_DECL, R5D_DECL + "    const bool moe_hybrid_decode     = moe_hybrid_with_plan && ne12 == 1;\n")],
+     "r5d-decl"),
+    # A cover for R9 and R10 in the decode pair block, after both dispatches: the defect pin must trip.
+    ("pair-block-retains-after-its-dispatches",
+     [("gs", PAIR_RETURN, PAIR_RETURN.replace(
+         "        return;\n", "        ggml_sycl::retain_handles_until_event(std::move(decode_pair_leases),\n"
+         "                                              ctx.stream()->ext_oneapi_submit_barrier());\n"
+         "        return;\n"))], "r9-r10-caller"),
+    # A twelfth gs read of the extra's table: R3 reads it a second time.
+    ("gs-reads-the-table-a-twelfth-time",
+     [("gs", R3_READ, R3_READ + "        const void * const * recorded_ptrs_device =\n"
+       "            src0_extra ? static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device)) :\n"
+       "                         nullptr;\n")], "moe-ptrs-ptr-count"),
     ("r5d-made-live",
      [("gs", "        if (moe_hybrid_with_plan) {\n            // Not recordable:",
        "        if (moe_hybrid_with_plan && ne12 == 1) {\n            // Not recordable:")], "r5d-nesting"),
@@ -907,7 +1025,8 @@ MUTANTS = [
      [("gs", "retained_table.table_handle) : std::nullopt;", "retained_table.role_leases.front()) : std::nullopt;")],
      "r12-owner"),
     # A new kernel inside an existing reader, fed the table that reader already holds: R7's retained MMVQ route gains a
-    # pair dispatch after its retain (the spec reviewer's v6), R8 a choice of dispatcher (v7).
+    # pair dispatch after its retain, R8 a choice of dispatcher. Neither calls a table source again, so only the
+    # takers' call counts can see them.
     ("r7-reuses-its-table-in-a-new-kernel",
      [("gs", "                ggml_sycl::retain_handles_until_event(std::move(retained), "
        "ctx.stream()->ext_oneapi_submit_barrier());\n            }\n"
@@ -945,14 +1064,16 @@ MUTANTS = [
        "                ~drain_on_unwind() { if (std::uncaught_exceptions() > 0) { drain(); } }\n"
        "            } drain_guard{ drain_submitted_phases };\n")], "r13-owner"),
     # The same cover spelled as R5b's is: an object of R5b's guard type, armed at the first submission and disarmed
-    # after the success retain (the spec reviewer's r8).
+    # after the success retain. Its destructor is defined outside the executor, where R13's word counts do not look,
+    # so the guard-site pin must see it.
     ("r13-exception-exit-covered-by-the-retention-guard",
      [("gs", R13_SUBMITTED,
        R13_SUBMITTED + "            ggml_sycl_moe_resident_decode_retention unwind_drain;\n"
        "            unwind_drain.submitted = stream;\n"),
       ("gs", R13_ELSE_RETAIN, R13_ELSE_RETAIN + "            unwind_drain.submitted = nullptr;\n")],
      "retention-guards"),
-    # New takers declared with the array spelling and with a typed pointee (the spec reviewer's m7 and m8).
+    # New takers declared with the array spelling and with a typed pointee: the two forms TABLE_PARAM reads besides
+    # `const void * const *`.
     ("new-table-taker-array-spelling",
      [("hdr:ggml/src/ggml-sycl/convert.hpp", NVFP4_REPACK_DECL,
        "void repack_q4_0_to_woq_batched(const void * const srcs[], int n_slots, dpct::queue_ptr stream);\n"
@@ -961,7 +1082,8 @@ MUTANTS = [
      [("hdr:ggml/src/ggml-sycl/convert.hpp", NVFP4_REPACK_DECL,
        "void repack_q4_0_to_woq_batched(const uint8_t * const * srcs, int n_slots, dpct::queue_ptr stream);\n"
        + NVFP4_REPACK_DECL)], "table-takers"),
-    # New calls of R3's typed fused XMX launchers: a plain one (the spec reviewer's m9) and a templated one.
+    # New calls of R3's typed fused XMX launchers, a plain one and a templated one: a taker found by its typed pointee
+    # must have its calls counted, with or without template arguments.
     ("new-call-of-a-typed-xmx-launcher",
      [("gs", R13_WOQ_FALLBACK,
        R13_WOQ_FALLBACK + "                auto [ok2, ev2] = try_fused_xmx_moe_mxfp4_soa(\n"
@@ -1007,7 +1129,8 @@ BENIGN = [
      [("common_cpp", "            extra->weight_ext->moe_expert_ptrs_leases[i].clear();\n",
        "            GGML_SYCL_DEBUG(\"[MOE] release_extra_gpu clears moe_expert_ptrs_leases[%d]\\n\", i);\n"
        "            extra->weight_ext->moe_expert_ptrs_leases[i].clear();\n")]),
-    # Log lines in R12's route that name its kernel and its terminal release (the spec reviewer's b14 and b15).
+    # Log lines in R12's route that name its kernel and its terminal release: each chain link must occur once in code,
+    # so a string that spells it must not count.
     ("log-string-in-r12-names-the-adapter",
      [("gs", "                                ggml_sycl_moe_direct_log_refusal(\n"
        "                                    src0, ne12, \"adapter\",",
@@ -1034,13 +1157,32 @@ BENIGN = [
        "declines.\n" + R13_SUBMITTED)]),
     ("respace-r3-templated-launcher",
      [("gs", "moe_xmx::launch_fused_xmx_moe_q8_0_soa<4, 4>(\n", "moe_xmx::launch_fused_xmx_moe_q8_0_soa< 4, 4 >(\n")]),
+    # A long comment between R5a's snapshot and its retain: the window is bounded by braces, not by a length.
+    ("long-comment-in-r5a", [("gs", R5A_SUBMIT, LONG_COMMENT + R5A_SUBMIT)]),
+    # The snapshot's definition re-wrapped with its first parameter on its own line: still the definition, not a read.
+    ("rewrap-snapshot-definition", [("gs", SNAP_DEF_LINE, SNAP_DEF_LINE.replace("(", "(\n    ", 1))]),
+    # A loop over a table and a sizeof of the table type in a header: a keyword's `(` opens no parameter list.
+    ("header-loops-over-a-table",
+     [("hdr:ggml/src/ggml-sycl/convert.hpp", NVFP4_REPACK_DECL,
+       "inline int count_null_slots(const std::vector<const void *> & table) {\n    int nulls = 0;\n"
+       "    for (const void * const * p = table.data(); p != table.data() + table.size(); ++p) {\n"
+       "        nulls += *p == nullptr;\n    }\n    return nulls;\n}\n\n" + NVFP4_REPACK_DECL)]),
+    ("header-takes-the-size-of-a-table-type",
+     [("hdr:ggml/src/ggml-sycl/convert.hpp", NVFP4_REPACK_DECL,
+       "constexpr size_t repack_table_entry_bytes = sizeof(const void * const *);\n\n" + NVFP4_REPACK_DECL)]),
 ]
 
 
 def apply(real: dict, edits) -> tuple:
-    """(mutated sources, None) or (None, why the precondition is stale)."""
+    """(mutated sources, None) or (None, why the precondition is stale). A precondition of None replaces the whole
+    file, which must be there and not empty."""
     mutated = dict(real)
     for key, old, new in edits:
+        if old is None:
+            if not mutated.get(key):
+                return None, "%s is missing or empty, want its whole text replaced" % path_of(key)
+            mutated[key] = new
+            continue
         found = mutated[key].count(old) if key in mutated else 0
         if found != 1:
             return None, "its precondition text occurs %d times in %s, want 1: %r" % (found, path_of(key), old[:80])
@@ -1051,6 +1193,7 @@ def apply(real: dict, edits) -> tuple:
 def self_test() -> int:
     began = time.monotonic()
     real = load()
+    keep = set(real.values())
     problems = []
     base = evaluate(real)
     for key, why in base.items():
@@ -1065,6 +1208,7 @@ def self_test() -> int:
             problems.append("STALE mutant %s: %s" % (name, stale))
             continue
         failed = [k for k, why in evaluate(mutated).items() if why]
+        forget_except(keep)
         if expect in failed:
             caught += 1
             others = [k for k in failed if k != expect]
@@ -1079,12 +1223,18 @@ def self_test() -> int:
             problems.append("STALE benign case %s: %s" % (name, stale))
             continue
         failed = {k: why for k, why in evaluate(mutated).items() if why}
+        forget_except(keep)
         if failed:
             problems.append("FALSE ALARM on benign case %s: %s" % (
                 name, "; ".join("[%s] %s" % item for item in failed.items())))
         else:
             passed += 1
             print("benign %s passes" % name)
+    expected = set(expect for _, _, expect in MUTANTS)
+    uncovered = [key for key, _, _ in CHECKS if key not in expected]
+    if uncovered:
+        problems.append("check(s) with no mutant expecting them: %s. Add a mutant that each must catch" %
+                        ", ".join(uncovered))
     print("self-test wall time: %.2f s" % (time.monotonic() - began))
     for problem in problems:
         print("FAIL " + problem, file=sys.stderr)
