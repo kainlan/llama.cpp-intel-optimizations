@@ -44,12 +44,213 @@ canonical contract §1 for the formal version):
    host / mmap, LRU eviction), the VRAM arena and its zones, the host pinned
    pool, and all runtime/scratch/KV allocations. Enforces the VRAM budget
    (`min(total*pct, free_at_init)` with the free reading rounded down to
-   64 MiB, less the external headroom) and does ref-counted eviction.
+   64 MiB, less the external headroom) and does ref-counted eviction. When
+   room comes back is set by the next section, which states the design
+   (lazily, on a miss, never at free time) and lists where today's code
+   differs.
 
 3. **`mem_handle`** (`ggml_sycl::mem_handle`) — the *ownership and lifetime
    token*. A lightweight, copyable, ref-counted handle that resolves to the
    current pointer on dereference. Holding a handle guarantees the backing
    allocation cannot be freed or evicted underneath you.
+
+## Pre-allocate up front, reclaim lazily (owner ruling 2026-11-27, design approved 2026-11-28)
+
+Under the design, the unified cache allocates everything it will use up front: the VRAM arena and its zones, the
+host zones and the pinned pool. It gives memory back lazily. A freed cache entry hands back nothing and writes nothing
+at the moment it is freed. Its room is reclaimed, and any write-back done, only when another allocation needs that
+room. The owner stated this on 2026-11-27, after the decode-start probe found the submitting thread spending about
+3.5 s reaping some 11000 retired expert entries right after one swap boundary. That was eager reclamation work on a
+hot path, and nothing needed the room.
+
+This section states the design. Today's code does not do it yet. Today a zone miss reclaims nothing, no reader counts
+reclaimable room, and several paths reclaim eagerly, at a free or at a cache call. "Today's code" at the end of this
+section lists each place where the code differs.
+
+The reclaim rule below governs cache entries (keyed weights and experts, which a later lookup of the same key can
+revive) and queued deferred zone frees. A zone block that is neither goes back to its zone's free room when it is
+released. That is not a reclaim: nothing is walked or waited on. A registered runtime allocation whose last handle drops
+with no pending event is freed by `unified_free_record` ("C2 implementation: host SCRATCH/STAGING zones"). The oneDNN
+Graph scratch is freed by `zone_free` when oneDNN calls its free, while the op that used it may still run; the one
+in-order queue both run on orders its next user after that op ("oneDNN Graph allocations are a cache consumer too",
+branch 1).
+
+**Reclaim rule.** An entry's room may be reclaimed only when all three hold:
+- no `mem_handle` refers to it;
+- no event-held lease (canonical contract section 12.6) refers to it;
+- its last command's completion event is complete, read without a wait.
+
+Nothing else decides whether an entry is ready: not the time of the check, and not the thread that makes it. An entry
+that fails any of the three is not ready and is skipped. It is never waited for.
+
+**On a run with queue profiling.** No read of an event's status is without a wait there. An event is read only with
+the cache locks dropped, in one of two places. The first is a miss at an allowed site: a call that holds no cache
+lock and is on no path a host task or a CPU expert job waits on. The second is the synchronize's boundary record,
+after the synchronize's own device wait. The boundary record is planned and does not exist yet: it notes which queued
+events the synchronize found complete. These reads are the one exception to the rule that a reclaim, retire or free
+path never waits on the host. Every other reclaim takes only completions already observed; that includes the
+synchronize's own deferred-free walk, which frees only what the record observed. Cache teardown alone reads under the
+cache lock, and only after its own device wait has completed every event, so each read returns at once.
+
+**Cache teardown.** Cache teardown is `shutdown_resources`, `release_for_no_live_model` and `note_model_load_abort`.
+It is not the weight-reclaim mode `MODEL_TEARDOWN` and not an arena teardown. Under the design it reclaims every ready
+room after it has waited for the device; that is part of the design, not a deviation. Today `note_model_load_abort` does
+not wait first ("A load abort reads events with no device wait" under "Today's code").
+
+**Model-scoped reclaim.** `reclaim_weight_entries` runs at model events, in three modes. It is part of the design, not
+an eager reap. It first waits for the cache's queues and its event-held handles to drain, at a model boundary (another
+live model's inference may still be running), and it never reclaims a leased entry or one a live model or a live buffer
+owns. Its modes (`weight_reclaim_mode`):
+- `MODEL_TEARDOWN`, at a model free (`llama_model_free` reaches `unified_cache_release_model_slot`) and at a failed
+  load's rollback: clears the model's ownership bit, unpins every attributed entry that no live model or live buffer
+  owns, and reclaims each of those that is unleased. An untagged entry that no buffer owns is kept and stays pinned. An
+  expert's key names the freed model's load (slot, slot generation and load transaction), and a weight with no GGUF
+  identity, or from a GGUF split whose path the loader did not register (its file id is derived from the model), carries
+  the model in its key, so no later lookup can ask for any of them. A dense weight read from a GGUF file whose path the
+  loader registered is keyed by the file and its offset, not by the model, so a later load of the same file computes the
+  same key; reclaiming it at the model free gives up that re-hit ("A model free reclaims dense weights a reload would
+  hit again" under "Limits the lazy-reclaim plan leaves").
+- `LOAD_BOUNDARY`, when a new load starts: reclaims only entries no live model owns. A live model's idle weights stay,
+  and an untagged entry goes only when no model is live.
+- `MID_LOAD_REPLAN`, inside one load: reclaims the entries the same load's earlier plan created (they are not tagged
+  until the load ends), and any other unleased entry no live model owns, so the final plan lays the weight zone out
+  again. The plan is the pre-allocation step, and the reason is fragmentation: keeping the early plan's entries and
+  freeing them piecemeal leaves the zone unable to place later experts although enough bytes are free.
+- `OPTIONAL_LAYOUT_YIELD` is not one of them: it reclaims only through `yield_optional_layouts_begin`.
+
+**Life cycle, under the design.**
+- **LIVE**: at least one handle or lease; the entry owns its room.
+- **RECLAIMABLE**: the last handle and lease dropped. The entry keeps its identity, and a re-hit revives it with no
+  copy. Its room is still held, but it is counted as reclaimable.
+- **RECLAIMED**: the room has gone to a new allocation. The generation is bumped, so a stale handle resolves to null,
+  never to the new tenant.
+
+Terms:
+- In the planned code a RECLAIMABLE entry is a revivable retire: `retired_revivable` on the entry, and a record in the
+  retired-room list that owns its room. Neither exists today. Today no re-hit revives a retired entry; only a loan's
+  own rollback (`restore_expert_entry_at_locked`) un-retires one. "Retired" in one of those planned identifiers means
+  RECLAIMABLE; in prose this document says RECLAIMABLE.
+- RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
+  resurrected.
+- Today's `transition_to_retired_locked` sets this state's precursor, and it is reaped eagerly (see "Today's code").
+- *Reap* (today's code): the deferred-free walk erases a ready retired entry and returns its room, or releases a ready
+  deferred free.
+- *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire.
+- *Re-hit*: a later lookup of the same key.
+
+**Where reclaim happens, under the design.**
+- Inside the cache's zone allocator, on a miss, for every VRAM zone (KV, WEIGHT, ONEDNN, RUNTIME and SCRATCH; KV and
+  WEIGHT share one allocator group, so a miss in either reclaims both) and for the host zones. Staging buffers live in
+  these zones; the host STAGING zone is one of them.
+- The miss takes only the bytes the request is short of: first the group's deferred zone frees whose event is
+  complete (room nobody can revive), then RECLAIMABLE entries oldest first, skipping entries that are not ready. Then
+  the allocation is tried again.
+- If there is still no room, the request is refused by name: the zone, the bytes asked, the reclaimable bytes still
+  pending and the caller's site. It is never served from outside the placement plan.
+- The reclaim of RECLAIMABLE rooms takes no cache lock. `zone_alloc` holds only its allocator group's mutex, and only
+  while it allocates; the reclaim takes the retired-room list's own lock to choose and unlink the ready records, drops
+  it, and then releases each room through its owner. The deferred-free half runs under the deferred-free queue's own
+  mutex, as the existing walk does, and frees each zone block under it. Each release is a `zone_free` and
+  bookkeeping, never a driver call, and neither half needs `rw_mutex_`, so a caller that holds it may still miss and
+  reclaim.
+- Under the design `ggml_backend_sycl_synchronize` reclaims no zone room. Its boundary pass completes evictions,
+  finalizes retires (each finished retire's room is listed as RECLAIMABLE) and releases the deferred frees no zone
+  miss can take: owners outside the arena's zones, tracked raw allocations and deferred host frees. A queued zone free
+  and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone free is reclaimed at a free:
+  no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone room.
+
+**Free and reclaimable (owner clarification 2026-11-28).** Memory is one pool, reused. Under the design, for any
+request the cache answers, per zone, two figures: how much is free (the allocator's free bytes), and how much could be
+freed now without a wait (the zone's allocator group's deferred zone frees and RECLAIMABLE rooms whose rule above
+holds). A third figure, pending, is what the group holds that is not ready yet; it is never counted as room. A reader
+that decides placement or admission counts free plus reclaimable. A request that fits in free plus reclaimable room
+reclaims its shortfall in the same call: the miss above, or, for a reader whose allocation follows, a reclaim before
+it. Lazy freeing never stops a part of the system that needs memory now from getting it; it only means nothing is
+freed before something needs it. Every zone answers free and reclaimable, and the rule covers every entry and every
+queued zone free in every zone: a queued zone free has no identity a re-hit could revive, so the miss takes it before
+a RECLAIMABLE room, but it is not freed at the boundary either. Logs, audits and dumps of the allocator's own state
+keep the free figure alone.
+
+**An immutable weight has a clean copy.**
+- Evicting a weight whose host or file-mapped copy still exists needs no write-back.
+- The lazy-reclaim plan (`docs/plans/2026-11-28-lazy-reclaim-unified-cache.md`) will therefore keep the clean
+  host copy at admit as a RECLAIMABLE host entry, so that a later evict of that expert reuses it with no device-to-host
+  copy.
+
+**Today's code (as of 2026-11-28).** These are the places where the code differs from the design. The change that
+fixes an item deletes it here and rewrites every passage that names it: search this file, the canonical contract and
+`.claude/rules/sycl-backend.md` for the item's title, for "eager reap", and for the section titles "Pre-allocate up
+front, reclaim lazily" and "Reclaim is lazy"; when the last item goes, delete the "today's code still reaps eagerly"
+sentence in `CLAUDE.md`.
+- *No reclaim on a miss, and no reclaimable figure.* A zone miss reclaims nothing: `unified_cache::zone_alloc` and
+  the host zones' `pinned_chunk_pool::zone_alloc` return null. No placement or admission reader counts reclaimable
+  room. The two figures and the same-call reclaim are the design, not today's code.
+- *Eager full reap at synchronize.* `ggml_backend_sycl_synchronize` calls `process_deferred_frees_public()` whenever
+  frees are pending. That call runs `process_deferred_frees_locked`: `finalize_retired_entries_locked` erases every
+  ready retired entry and returns its room, and the deferred walk releases every ready deferred free, zone blocks and
+  zone-managed owners included, whether or not anything needs that room.
+- *Eager reap at cache calls and retires.* With no graph computing, `ensure_cached`, `ensure_cached_alloc`,
+  `allocate_slot`, `remove`, `evict` and `evict_and_flush` each run `process_deferred_frees_locked` before their own
+  work. `retire_expert_entry_exact` and `finish_optional_layout_release` run `finalize_retired_entries_locked`. So a
+  remove and an expert retire reclaim at free time today. Outside the cache and besides the synchronize, three
+  production paths call `process_deferred_frees_public()`, the same full walk: model preload
+  (`ggml_sycl_preload_model_weights`), the between-context refill
+  (`ggml_sycl_run_expert_bulk_refill_between_contexts`), and `ggml_sycl_reject_expert_publication`, which calls
+  `retire_expert_entry_exact` and then the walk.
+- *Write-back of clean weights on a named move's evict.* Each of these copies device bytes to fresh pinned host
+  storage although a clean copy of the weight exists or existed:
+  - The named move's evict (`loan_expert_triplet`) of an expert staged from a file mapping. The lazy-reclaim plan
+    will evict such an expert by pointing it back at its mapping, with no copy.
+  - The named move's evict (`loan_expert_triplet`) of an expert whose host copy was pinned, because the admit retired
+    that copy. The lazy-reclaim plan will keep the admit's copy and revive it.
+- *Mapped experts do not stage.* A layer whose placement plan left its experts mapped is decided for the CPU, and an
+  admit refuses a mapped source ("host copy not pinned"). The 2026-11-28 amendment lets such experts bounce through
+  pinned staging; that path is not built yet.
+- *Raw host fallback in `unified_cache::allocate`.* This is a last-resort `malloc_host` when the pinned pool is empty.
+  Nothing reaches it: its two callers, `unified_cache::allocate_expert` (called only by
+  `unified_cache_allocate_expert`) and the free function `unified_cache_allocate(device_id, size, lifetime, tag)`,
+  have no callers. The lazy-reclaim plan will delete it.
+- *Raw device spill in `unified_alloc`.* With an arena active, a request that misses its zone (or names none) still
+  reaches `unified_cache_malloc_device_tracked` behind the physical gate. The lazy-reclaim plan will make that exit
+  refuse by name, except for the planned hold spill, which the lazy-reclaim plan will price.
+- *Blocking checks in the deferred-free walk.* Reading an event's status on a queue created with profiling enabled
+  blocks until a device-kernel command completes (`event_complete`'s comment; measured by
+  `tests/test-sycl-event-status-blocking-probe.cpp`). `process_deferred_frees_locked`'s walks read readiness with
+  `event_complete`; the host walk and the in-flight-unpin walk then call `wait_and_throw()` on an event they found
+  complete. `finalize_retired_entries_locked` reads its entries' `ready_event` with a direct `get_info` status query,
+  the same blocking query. Every caller holds the cache's `rw_mutex_`. Today the six cache calls run
+  `process_deferred_frees_locked` only with no graph computing; the two retire sites run
+  `finalize_retired_entries_locked`, and its status read, with no such check. The lazy-reclaim plan will replace
+  these reads under the lock with observed completions (see "On a run with queue profiling").
+- *A load abort reads events with no device wait.* `note_model_load_abort`, one of the three cache teardowns, runs
+  `finalize_retired_entries_locked` under `rw_mutex_` without waiting for the device first, and none of the
+  load-rollback sites that reach it through `ggml_sycl_abort_owner_effects_noexcept` waits either. Its status reads can
+  find work still queued, and on a profiling run they block under the lock. The other two wait first:
+  `shutdown_resources` drains every queue (`drain_all_queues_noexcept`) and `release_for_no_live_model` waits on a
+  barrier over every queue (`submit_barrier_all().wait()`) before their walks.
+
+**Limits the lazy-reclaim plan leaves.** These remain after the lazy-reclaim plan lands; each is a follow-up. When the
+lazy-reclaim plan's last change lands, move these items under "Today's code".
+- *A profiling run's miss.* After the lazy-reclaim plan, a profiling run's miss will reclaim only completions already
+  observed; the allowed sites and the boundary record observe them. Those reads can hold their thread, and a miss
+  elsewhere can refuse with ready room listed. A completion source that never blocks for profiling queues would
+  remove both.
+- *A profiling run's room figure.* After the lazy-reclaim plan, on such a run a listed room or a queued zone free will
+  count as reclaimable only once an allowed site's miss or the boundary record has found its event complete. A
+  planner may then read less room than on a run without profiling; the miss itself is not affected.
+- *Write-back of transformed layouts.* After the lazy-reclaim plan, `evict_one`'s asynchronous device-to-host
+  eviction of transformed layouts will still copy the device bytes into a host zone.
+- *Host zones grow on demand.* The host zones and the pinned pool will still grow when a request does not fit
+  (`unified_cache::host_zone_grow`, `unified_cache::grow_scratch_zone`, `pinned_chunk_pool::grow_zone`). Pre-sizing
+  them is the load planner's job, and the lazy-reclaim plan does not change it.
+- *A model free reclaims dense weights a reload would hit again.* The model-scoped reclaim at a model free reclaims a
+  dense weight keyed by its GGUF file and offset, although a later load of the same file computes the same key and would
+  hit it. Under the design such an entry would stay reclaimable until a zone miss needs its room. The loss exists only
+  while the cache outlives the free, that is while another model stays live: with no live model the cache teardown
+  reclaims every room anyway.
+
+Until each item under "Today's code" is fixed, the sections below describe the mechanism as it runs today; those that
+touch an item name it.
 
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
@@ -87,6 +288,11 @@ amendment lets a host-pinned expert be streamed to VRAM for a prompt when the
 cost model says that is faster, and the unified cache is meant to decide
 automatically. Which path runs today is set out under "Two regimes" in the
 subsection below. The 2026-08-16 ruling still stands for where weights live.
+
+**Amendment, 2026-11-28.** The owner extended the 2026-10-19 amendment to experts served from a file mapping: such an
+expert may bounce through pinned staging into the prompt ring, as a host-pinned expert may be staged to VRAM for a
+prompt. That path is not built yet: "Mapped experts do not stage" under "Today's code" in "Pre-allocate up front,
+reclaim lazily". The 2026-08-16 ruling still stands for where weights live.
 
 Scope boundary, so the rule is not over-applied: staging that converts the
 *format* of **device-resident** data (e.g. on-device dequant of MXFP4 into an
@@ -131,27 +337,27 @@ such an item and a ring can exist. `begin_layer` gives a RING decision only to
 such a layer, and `executor_claims` asks again once the ring is reserved. A
 layer that the executor does not claim, or whose ring cannot exist, is decided
 for the CPU. So is a layer the cost model prices for the CPU, a layer of a plan
-that left its experts mapped, and every host layer under
-`GGML_SYCL_MOE_EXEC=cpu`. A prompt op of such a layer whose experts are all on
-the host leaves the hybrid world: the retained per-expert path runs it, with the
-host experts on its CPU island, grouped per expert (`moe_pp_cpu_split_choose`).
-The op keeps the hybrid route, which runs host rows one at a time from their
-host leases, when the island cannot run it: a fused or chunked matrix, a type
-that needs its direct kernel, an expert the plan does not place or places on
-another device, or a load that routes experts to a second device. A mixed op,
-with experts on this device and on the host, is split when the batched executor
-takes its device experts in their planned layout: the executor runs those and
-the island runs the rest, one after the other. Otherwise it keeps the hybrid
-route. The ring never serves some of a layer's host matrices while the rest stay
-hybrid, so no staged copy is wasted on a layer that does not run on the device.
-The `STAGED_RING` resolver route is kept, but the ring stages nothing for it:
-every staged entry's consumer is the executor, so the resolver counts a lookup
-as a handoff (`handed_off` on the trace line) when the executor takes the
-weight, and as a CLAIMED refusal otherwise. Under `ring`, a prompt that refused
-any entry logs one WARN (`report_staged_routes`).
+that left its experts mapped (see "Mapped experts do not stage" under "Today's
+code"), and every host layer under `GGML_SYCL_MOE_EXEC=cpu`. A prompt op of such
+a layer whose experts are all on the host leaves the hybrid world: the retained
+per-expert path runs it, with the host experts on its CPU island, grouped per
+expert (`moe_pp_cpu_split_choose`). The op keeps the hybrid route, which runs
+host rows one at a time from their host leases, when the island cannot run it: a
+fused or chunked matrix, a type that needs its direct kernel, an expert the plan
+does not place or places on another device, or a load that routes experts to a
+second device. A mixed op, with experts on this device and on the host, is split
+when the batched executor takes its device experts in their planned layout: the
+executor runs those and the island runs the rest, one after the other. Otherwise
+it keeps the hybrid route. The ring never serves some of a layer's host matrices
+while the rest stay hybrid, so no staged copy is wasted on a layer that does not
+run on the device. The `STAGED_RING` resolver route is kept, but the ring stages
+nothing for it: every staged entry's consumer is the executor, so the resolver
+counts a lookup as a handoff (`handed_off` on the trace line) when the executor
+takes the weight, and as a CLAIMED refusal otherwise. Under `ring`, a prompt
+that refused any entry logs one WARN (`report_staged_routes`).
 `GGML_SYCL_MOE_EXEC_DECLINE_LAYER` (llama.cpp-ny6i) forces one layer off the
-executor, with the reason `declined`, so a gate can prove the CPU island
-on a layer the executor would claim.
+executor, with the reason `declined`, so a gate can prove the CPU island on a
+layer the executor would claim.
 
 **The ring.** The ring holds one executor window per region, not a layer. The
 executor dequantizes a phase of one role (gate, up or down) at a time, and a
@@ -335,7 +541,14 @@ gives back exactly its bytes; an owner wider than its entry may hold another
 expert. A copy served in place from a file mapping, or one whose owner is wider
 than its entry, is refused "host copy not pinned", REFUSED, and stays on the
 host. A host expert served in place from the loader's `SYCL_Host` chunk under
-`-lm none` is the second kind: its owner is the whole chunk.
+`-lm none` is the second kind: its owner is the whole chunk. The first refusal
+is "Mapped experts do not stage" under "Today's code" ("Pre-allocate up front,
+reclaim lazily"). The second refusal stays a refusal: such an owner is not a
+mapping, so the 2026-11-28 amendment does not cover it.
+Today an admit also retires the host copy it moved from, so a later evict has to
+copy the bytes back; the lazy-reclaim plan will keep that copy as a RECLAIMABLE
+host entry so the evict writes nothing ("Write-back of clean weights on a named
+move's evict" under "Today's code" in "Pre-allocate up front, reclaim lazily").
 
 An evict is the loan's move under the named move's rules. The preparation mints
 pinned host storage for the tensor's bytes per expert, and the loan's cache body
@@ -357,13 +570,18 @@ event as an input, so it never reads the pinned copy before the copy lands. An
 evicted triplet comes back only through a later admit: it is in no ledger, so
 the refill never re-admits it.
 
-An evict's device bytes come back only when `finalize_retired_entries_locked`
+Today an evict's device bytes come back only when `finalize_retired_entries_locked`
 reaps the entries it retired. A named move waits for nothing: the views it
 dropped stay leased until the device queue passes a barrier, the background
 worker then releases them, and a later deferred-free pass erases the entries and
 returns their room to the WEIGHT zone. So an admit in the same call never gets
 an evict's room: in a full zone the admit is BUSY "WEIGHT zone full" beside the
-evict that moved, and moves at a later boundary, after the pass.
+evict that moved, and moves at a later boundary, after the pass. That pass is the
+eager reap of "Pre-allocate up front, reclaim lazily"; under the design the admit's
+own `zone_alloc` miss, at a later boundary, reclaims the evict's entries once their
+last command is complete, read without a wait, and no pass has to run first. The
+same-call BUSY stays: the evict's views are leased until the device queue passes
+its barrier, so no reclaim can take those rooms in the call that made them.
 
 **An expert move's retires stay out of the eviction latch.** The cache's latch (`has_evictions_`) is set by the reap
 of an entry the cache evicts, and it turns off graph replay and persistent TG until the next model load, to guard
@@ -553,8 +771,11 @@ the swap policy (`moe-swap-policy.hpp`) which resident triplet of a block leaves
 for which host triplet, from the route counters, and sends the answer through the
 named move (`moe-swap-driver.hpp` holds the rules, as a pure function of what the
 caller reads). One boundary sends one transaction at most: the evicts, and at the
-next boundary their admits, since an evict's device room comes back only when a
-deferred-free pass reaps the entries it retired. The evict batch is trimmed to
+next boundary their admits, since today an evict's device room comes back only when a
+deferred-free pass reaps the entries it retired (the eager reap listed under "Pre-allocate
+up front, reclaim lazily"; under the design the admit's own miss reclaims that room, with
+no deferred-free pass first, and the admits still wait for the next boundary). The evict
+batch is trimmed to
 the room the host zone can hand out without growing
 (`unified_cache::host_zone_no_growth_room`, read without a wait), the same figure
 the evict's mint is refused past. The driver waits for nothing and holds no lock

@@ -194,9 +194,14 @@ allocation, dispatch or eviction code. Full short form: `.claude/rules/sycl-back
 - Never force eviction, reaping or a zone reset to reclaim memory that has a live handle. Evict only entries
   whose in-use count is zero. A live handle at cleanup whose owner is gone is a leak: fix the missing release.
   Another live model's lease is correct, not leaked. Weight reclaim goes through `weight_entry_reclaimable()`.
+- Reclaim is lazy by design (rulings 2026-11-27, 2026-11-28): nothing is reclaimed or written back when an entry
+  is freed; a request that fits in free plus reclaimable room reclaims its shortfall in the same call. Today's
+  code still reaps eagerly and reclaims nothing on a miss: `docs/backend/sycl-memory-design.md`, "Pre-allocate
+  up front, reclaim lazily".
 - Placement decides the executor (ruling 2026-08-16): an op runs where its data already is, device-resident on
   that GPU and host-pinned on the CPU. No GPU reads of host memory. No weight streaming, except that prompt
-  processing may stage host-pinned experts to VRAM when the cost model says so (ruling 2026-10-19).
+  processing may stage host-pinned experts to VRAM when the cost model says so (ruling 2026-10-19), and
+  file-mapped experts through pinned staging (ruling 2026-11-28).
 - Layout follows residency, and the loaded layout is the answer (rulings 2026-08-16 and 2026-09-18): dispatch
   picks the kernel from the layout the operand is in. A missing kernel for that layout is a gap to close by
   writing the kernel, not by re-routing, converting, refusing or widening a policy.

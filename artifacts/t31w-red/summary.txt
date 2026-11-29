@@ -1,0 +1,32 @@
+item1a-14q-vs-b5b0daaed: glue: the old maxima fold 3 ops into one pair: 160 MiB beside a 65536-byte row
+item1a-14q-vs-b5b0daaed: FAIL: ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:2117: only M is refused: the plan holds M's 120 MiB weight and M's row, not X's weight beside Y's row
+item1a-14q-vs-b5b0daaed: == exit 1
+item1a-14q-control-c922e97f0: PASS: every check of the extracted lines held
+item1a-14q-control-c922e97f0: == exit 0
+item1b-14r-vs-b98615804: FAIL: ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:2250: at 1024 rows every op of both models fits: the merged plan holds nothing
+item1b-14r-vs-b98615804: == exit 1
+item1b-14r-control-c922e97f0: PASS: every check of the extracted lines held
+item1b-14r-control-c922e97f0: == exit 0
+item1c-f1-14p-vs-5f32487b0: glue: the old maxima fold 2 ops into one pair: 112 MiB beside a 28672-byte row
+item1c-f1-14p-vs-5f32487b0: FAIL: ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:1919: while B's load moves the zone plan, A's live context holds ffn_down's (112, 28) MiB at 1024 rows
+item1c-f1-14p-vs-5f32487b0: == exit 1
+item1c-f1-14p-control-c922e97f0: PASS: every check of the extracted lines held
+item1c-f1-14p-control-c922e97f0: == exit 0
+item2-red-109f01b2f: FAIL: <RED>/tree-109f01b2f/ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:2030: after both settled A's live context holds ffn_down's (112, 28) MiB: the zone refuses it
+item2-red-109f01b2f: == exit 1
+item2-green-c937566a8: PASS: zone-sizing structural path-scoped maxima
+item2-green-c937566a8: == exit 0
+item3-red-89a07d76a: FAIL: <RED>/tree-89a07d76a/ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:2337: the loading model, with no context yet, plans no f16 copy: the rebuilt zone supplies every op of its own pair
+item3-red-89a07d76a: == exit 1
+item3-green-4b8781160: PASS: zone-sizing structural path-scoped maxima
+item3-green-4b8781160: == exit 0
+item4-floor-mutant-194a6502e: FAIL: <RED>/tree-194a6502e-floor-mutant/ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:1994: the next admission over a zone kept short is the kept-short plan's, not the live plan's over the planned zone
+item4-floor-mutant-194a6502e: == exit 1
+item4-floor-mutant-e9a0ace45: PASS: zone-sizing structural path-scoped maxima
+item4-floor-mutant-e9a0ace45: == exit 0
+item4-control-194a6502e: PASS: zone-sizing structural path-scoped maxima
+item4-control-194a6502e: == exit 0
+item5-aggregate-mutant-d3f3fcba7: <RED>/tree-d3f3fcba7-aggregate-mutant/ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:1907:23: error: static assertion failed due to requirement '!std::is_aggregate<ggml_sycl::zone_onednn_pp_admission_next_inputs>::value': zone_onednn_pp_admission_next_inputs must not take a positional brace list
+item5-aggregate-mutant-d3f3fcba7: == COMPILE FAILED
+item5-control-d3f3fcba7: PASS: zone-sizing structural path-scoped maxima
+item5-control-d3f3fcba7: == exit 0
