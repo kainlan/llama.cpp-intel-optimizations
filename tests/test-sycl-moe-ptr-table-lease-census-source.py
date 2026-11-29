@@ -89,8 +89,11 @@ LIMITS (named, not pinned):
     that drop the cached bundle somewhere in its body, not on the path of each write. A writer in a new function is
     seen through the per-file site count or the header count; one in a production source file other than
     ggml-sycl.cpp, common.cpp and mmvq.cpp is not seen. A site outside the writers is pinned by its text, not by what
-    its callee does: a callee handed a slot that writes through its parameter (the loan fixture's
-    `leases_device_entry`, test only), or a `const_cast` of a `const &` bound at a pinned site, is not seen.
+    its callee does: a callee handed a slot that came to write through its parameter (today only the loan fixture's
+    `leases_device_entry`, test only, which takes it by `const &`), or a `const_cast` of a `const &` bound at a pinned
+    site, is not seen. The pin is each statement's whole text: renaming any name in it or adding a clause to the
+    condition it sits in turns slot-reads red with no slot touched; check that the new text reads, not writes, and copy
+    it into SLOT_READ_FORMS.
   - Two concurrency premises, not traced: the builder reads the slots under the bundle mutex, which most slot writes
     do not take (the bag's writers do), and no slot write runs while the builder reads; and no other thread writes a
     slot between a reader's dispatch and its getter call, or the bundle that call builds could miss an expert the
@@ -830,7 +833,7 @@ def check_bundle_slots(src):
 #                 const reads in the payload builders, and the declaration.
 #   common.cpp 1: release_extra_gpu, a writer. mmvq.cpp 1: a const read of the prepack arm's leases.
 # No other production header names a slot in code. SLOT_READ_FORMS pins the text of every site outside the writers.
-SLOT =word("moe_expert_handles") + r"(?!\w)"
+SLOT = word("moe_expert_handles") + r"(?!\w)"
 SLOT_SITES = {"gs": 37, "common_hpp": 9, "common_cpp": 1, "mmvq": 1}
 SLOT_WRITERS = [
     ("gs", "ggml_sycl_drop_lent_expert_views"),
