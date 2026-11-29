@@ -28,7 +28,7 @@ Pinned here:
   * the new op sources allocate nothing and never block the host (graph-recordable);
   * the top-k mask reads every source through the staged-input lookup bin-broadcast also uses
     (graph-input-staged.hpp): while recording, the graph pre-stage's device copy of a graph input by the pre-stage's
-    own INPUT rule, else the tensor's own memory only when that is device USM, else a throw before the op submits its
+    own INPUT rule, else the resolved pointer only when that is device USM, else a throw before the op submits its
     own kernel (resolving the source may already have staged it), so a recording never bakes a host pointer and the
     recorder that catches the throw decides what runs instead (graph-unrecordable-error.hpp); the staging handles join
     a terminal retention ticket committed on the kernel's event;

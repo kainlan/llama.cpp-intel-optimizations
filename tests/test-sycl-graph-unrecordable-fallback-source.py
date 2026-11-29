@@ -3,13 +3,13 @@
 
 While a command graph records, an op whose source is host memory with no staged device copy cannot record a kernel
 that reads it: bin-broadcast's raw host staging needs a blocking copy, and ggml_sycl_graph_input_recordable_ptr has no
-raw host staging of its own. Both throw, before the op submits its own kernel; resolving a source may already have
-staged it or its sibling (graph-unrecordable-error.hpp). The segment, keyed-slot, block-graphlet and MoE descriptor
-recorders catch any std::exception and fall back each in its own way, and a dense block range recording lets it fail
-the graph (graph-unrecordable-error.hpp lists each). The two whole-graph recorders (the first recording of a decode
-graph and the legacy re-record) caught only sycl::exception, so the throw reached graph_compute's std::exception
-handler and every decode returned GGML_STATUS_FAILED. Qwen3-14B Q4_0 on the B70 failed this way: a CPU split's host
-output fed a SYCL ADD.
+raw host staging of its own. Both throw, before the op submits its own kernel; resolving the op's sources may already
+have staged the source it throws for or another of them (graph-unrecordable-error.hpp). The segment, keyed-slot,
+block-graphlet and MoE descriptor recorders catch any std::exception and fall back each in its own way, and a dense
+block range recording lets it fail the graph (graph-unrecordable-error.hpp lists each). The two whole-graph recorders
+(the first recording of a decode graph and the legacy re-record) caught only sycl::exception, so the throw reached
+graph_compute's std::exception handler and every decode returned GGML_STATUS_FAILED. Qwen3-14B Q4_0 on the B70 failed
+this way: a CPU split's host output fed a SYCL ADD.
 
 This gate pins the fix, which needs a GPU to run and so is pinned here by its source:
   - the two throw sites throw ggml_sycl_graph_unrecordable_error, a SYCL-free std::runtime_error that is neither

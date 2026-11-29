@@ -63,7 +63,7 @@ static inline void * ggml_sycl_graph_input_staged_ptr(ggml_backend_sycl_context 
 // source.
 //
 // While this thread records: the pre-stage's copy of a graph input (its handle in out_handle, for the caller's
-// terminal owners), else the tensor's own memory when that is device USM. Anything else throws
+// terminal owners), else the resolved pointer when that is device USM. Anything else throws
 // ggml_sycl_graph_unrecordable_error. The caller resolves every source before it submits its own kernel, so the op
 // throws before it submits its own kernel; resolving the source may already have staged it. The recorder that catches
 // the error decides what runs instead (graph-unrecordable-error.hpp lists each recorder): most run that work another
