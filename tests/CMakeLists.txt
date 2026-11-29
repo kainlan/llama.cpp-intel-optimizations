@@ -1083,9 +1083,9 @@ if (Python3_Interpreter_FOUND)
     # bag's writers; the table sources and their callers; the table takers (header functions with a pointer-table
     # parameter) and their calls; the table reads and the readers' snapshots, each retained; R5d's dead read; R12's
     # owner chain; R13's lease chain, its exits and its open exception exit; R5b's retention guard, whose sites are
-    # its one object; and R8-R10's open defect. Text-only. The second test runs --self-test: each named mutant must
-    # fail its own check, every check must be some mutant's, and each benign edit (re-wrap, comment, log string)
-    # must pass.
+    # its one object; and R8-R10's retains of their own snapshots to their kernels. Text-only. The second test runs
+    # --self-test: each named mutant must fail its own check, every check must be some mutant's, and each benign
+    # edit (re-wrap, comment, log string) must pass.
     add_test(NAME test-sycl-moe-ptr-table-lease-census-source
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-lease-census-source.py)
     set_tests_properties(test-sycl-moe-ptr-table-lease-census-source PROPERTIES

@@ -36,18 +36,23 @@ between tokens:
     and `throw` statements after its first repack is the set of exits the census traced;
   - R5b's retention guard, whose destructor drains the stream: the code sites of its type outside its own definition,
     per enclosing definition, are R5b's one object and nothing else, so none sits in R13's executor or R8-R10's readers;
-  - R8, R9 and R10, and R13's exception exit, an open defect: the three default decode readers retain nothing after
-    their kernels, and R13's executor retains nothing when a call after its first repack throws outside the GEMM
-    stage's try. These pins state today's text on purpose. The fix changes them, and the census rows, in the same
-    commit.
+  - R8, R9 and R10, the three default decode readers: in each one's window, from its dispatch to the `if` on the
+    dispatch's result, `table_done` is the dispatch's event, or a barrier on `ctx.stream()` when the dispatcher set
+    none; each table the reader dispatches (R9 has two) has one dispatch-bundle snapshot of its extra, with no compact
+    or missing list and no identity search (`false, false, moe_dispatch_bundle_dedup::NONE`), named and retained to
+    `table_done` on the next statement; the window holds no other snapshot or retain; and the dispatch is handed the
+    event pair that `table_done` reads. Their dispatchers in mmvq.cpp submit on `ctx.stream()`, and retain or snapshot
+    nothing outside R9's prepack arm;
+  - R13's exception exit, an open defect: R13's executor retains nothing when a call after its first repack throws
+    outside the GEMM stage's try. This pin states today's text on purpose. The fix changes it, and the census row, in
+    the same commit.
 
 A new writer of the bag, a new caller of a table source or a table taker, a new table taker, a dropped retain, a new
-exit in R13's executor, or a cover for R8-R10 or for R13's exception exit in a form these pins read turns this red:
-grade the change in the census, then update the pin it tripped. The forms read are a `retain_handles_until_event` call
-or a dispatch-bundle snapshot, whatever then holds the snapshot's handles, in R8-R10's pinned regions (the caller's
-regions in ggml-sycl.cpp and the three dispatcher bodies in mmvq.cpp); a catch, or a call of `drain_submitted_phases`,
-`retain_expert_leases_until` or `retain_handles_until_event`, in R13's executor; and an object of R5b's guard type in
-any function.
+exit in R13's executor, a retain or snapshot added to R8-R10's dispatchers, or a cover for R13's exception exit in a
+form these pins read turns this red: grade the change in the census, then update the pin it tripped. The forms read are
+a `retain_handles_until_event` call or a dispatch-bundle snapshot, whatever then holds the snapshot's handles, in the
+three dispatcher bodies in mmvq.cpp; a catch, or a call of `drain_submitted_phases`, `retain_expert_leases_until` or
+`retain_handles_until_event`, in R13's executor; and an object of R5b's guard type in any function.
 
 --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
 edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
@@ -56,15 +61,20 @@ by name; the others still run.
 
 LIMITS (named, not pinned):
   - Queue identity is checked through the setter callers' arguments and each decode dispatcher's
-    `stream = ctx.stream()` declaration, not per submission, and not for the other readers.
+    `stream = ctx.stream()` declaration, not per submission, and not for the other readers. That the event a decode
+    dispatcher hands back completes after each of its kernels that reads the table was read in mmvq.cpp, and is not
+    pinned.
+  - R8-R10's windows are read as text, not as control flow: a condition or an exit put between a dispatch and its
+    retain is not seen.
   - The setter's retain is pinned on the path that returns. Its exception exit is not seen: a throw from the barrier
     submit or from the retain's publication releases the replaced leases and the new ones on the unwinding thread and
     leaves the bag empty, as P3's row grades it.
-  - The snapshot check matches any retain text within its window: a retain of an empty or of another vector passes.
-    A snapshot whose handles move to an outer block and are retained after its own block closes, or that sits in
-    braces of its own (an initializer list), is reported as not retained.
+  - The snapshot check matches any retain text within its window: a retain of an empty or of another vector passes,
+    except in R8-R10's windows, where each snapshot's retain must move that snapshot. A snapshot whose handles move to
+    an outer block and are retained after its own block closes, or that sits in braces of its own (an initializer
+    list), is reported as not retained.
   - A retain spelled other than `retain_handles_until_event` (`local_temps.add`, an owner bundle) is not seen as a
-    retain. In R8-R10's pinned regions, such a retain of a snapshot's handles is seen through the snapshot; one of
+    retain. In R8-R10's dispatcher bodies, such a retain of a snapshot's handles is seen through the snapshot; one of
     handles taken otherwise (the table's leases copied from the extra) is not.
   - A renamed P10 function, or a writer that reaches the bag through a reference bound elsewhere, is seen only through
     the per-file site count; a writer in a file not read here is not seen at all. A new write through P10's own bag
@@ -88,9 +98,9 @@ LIMITS (named, not pinned):
     lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
   - A cover that runs as the destructor of an object of a type other than R5b's guard is not seen when that type is
     defined outside the reader, nor when a type defined inside it waits or retains without a catch or a call of the
-    three helpers R13's pin counts (`~guard() { stream->wait(); }`). In R8-R10, a cover other than a
-    `retain_handles_until_event` call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles no
-    snapshot took) is not seen.
+    three helpers R13's pin counts (`~guard() { stream->wait(); }`). In R8-R10's dispatcher bodies, a cover other than
+    a `retain_handles_until_event` call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles
+    no snapshot took) is not seen.
   - An assignment to the update function's stream through an alias (`std::swap`, a pointer to it) is not seen.
   - The R5d pin and the snapshot window read braces, not the preprocessor: an `#if` around the inner `if` is not
     seen. An `#if`/`#else` pair of openers after a snapshot in a nested block carries the window past that block, to
@@ -216,7 +226,6 @@ SNAP = "ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle"
 SNAP_DEFINITION = flex("std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(const")
 SNAP_FIXTURE = flex("ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(&extra, 0, true, true)")
 R5D_READ = flex("expert_ptrs_dev = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));")
-R8_TABLE = flex("ggml_sycl_moe_decode_direct_table(ctx, src0, selected_rows, &direct_layout)")
 
 # The setter's whole tail after its recording arm, normalized: the old bag is taken and, as the very next statement,
 # retained behind a barrier on the stream; nothing else touches the bag on that path.
@@ -497,9 +506,10 @@ def check_mmvq_r1_retain(src):
         "mmvq: R1 no longer retains its dispatch bundle behind its kernel"
 
 
-# gs snapshot sites: the definition, one private-test fixture, and the readers R5a, R5b, R2 and R5c.
-GS_SNAPSHOT_SITES = 6
-GS_SNAPSHOT_READERS = 4
+# gs snapshot sites: the definition, one private-test fixture, and the readers R5a, R5b, R2, R5c, R8, R9 (its gate and
+# up tables) and R10.
+GS_SNAPSHOT_SITES = 10
+GS_SNAPSHOT_READERS = 8
 
 
 def snapshot_sites(bare: str):
@@ -598,21 +608,6 @@ def check_r5d_nesting(src):
         "gs: the outer `if (%s)` no longer closes into `} else { sycl::event ids_copy_event;`" % HYBRID
 
 
-def check_r8_direct(src):
-    bare = bare_of(src["gs"])
-    tables = [m for m in re.finditer(R8_TABLE, bare)]
-    assert len(tables) == 1, "gs: R8's table query occurs %d times, want 1" % len(tables)
-    ret = re.compile(r"\breturn\s*;").search(bare, tables[0].end())
-    assert ret, "gs: R8 has no return after its dispatch"
-    region = bare[tables[0].start():ret.end()]
-    assert re.search(r"mmvq_moe_batched_dispatch\(\s*ctx\s*,\s*src0\s*,\s*src1\s*,\s*dst\s*,\s*direct_table\s*,\s*"
-                     r"nullptr\s*,\s*nullptr\s*,\s*nullptr\s*,[^;]*nullptr\s*,\s*0\s*,\s*nullptr\s*,\s*nullptr\s*,\s*"
-                     r"nullptr\s*\)\s*;", region), \
-        "gs: R8 no longer dispatches the extra's table with no completion event (%s)" % REGRADE
-    assert "retain_handles_until_event" not in region and SNAP not in region, \
-        "gs: R8 now retains something between its dispatch and its return (%s)" % REGRADE
-
-
 def dispatcher_stream(text: str, signature: str, where: str) -> str:
     _, body = definition(text, signature, where)
     assert re.search(flex("const queue_ptr stream = ctx.stream();"), body), \
@@ -644,24 +639,52 @@ def check_r9_r10_dispatchers(src):
         "mmvq: the cached-Q8 down dispatcher now retains or snapshots something (%s, R10)" % REGRADE
 
 
+R8_DISPATCH = flex("const bool direct_ok = mmvq_moe_batched_dispatch(")
 R9_DISPATCH = flex("const bool ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(")
 R10_DISPATCH = flex("ok_down = mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4(")
-PAIR_END = flex("if (decode_pair_glu_dispatched) {")
+# The decode readers. Each one's window runs from its dispatch to the `if` on the dispatch's result, so its retain runs
+# whether or not the dispatch reports success: a refused dispatch may already have submitted part of its work.
+# (row, its dispatch, the end of its window, the weights whose extras it snapshots, the event its dispatch sets)
+DECODE_READERS = [
+    ("R8", R8_DISPATCH, flex("if (direct_ok) {"), ["src0"], "direct_event"),
+    ("R9", R9_DISPATCH, flex("if (ok_glu) {"), ["pair.gate_weight", "pair.up_weight"], "glu_event"),
+    ("R10", R10_DISPATCH, flex("if (ok_down) {"), ["pair.down_weight"], "down_event"),
+]
+# A full-local table holds one lease per expert, so a decode reader takes its leases as they are: no compact or missing
+# list, and no identity search on every token.
+SNAP_ARGS = ", ctx.device, false, false, moe_dispatch_bundle_dedup::NONE);"
 
 
-def check_r9_r10_caller(src):
+def check_decode_readers(src):
     bare = bare_of(src["gs"])
-    found = {}
-    for name, anchor in (("R9 dispatch", R9_DISPATCH), ("R10 dispatch", R10_DISPATCH), ("pair end", PAIR_END)):
-        hits = [m for m in re.finditer(anchor, bare)]
-        assert len(hits) == 1, "gs: the %s anchor occurs %d times, want 1" % (name, len(hits))
-        found[name] = hits[0]
-    start, end = found["R9 dispatch"].start(), found["pair end"].start()
-    assert start < found["R10 dispatch"].start() < end, "gs: R9 and R10's dispatches no longer precede the pair end"
-    ret = re.compile(r"\breturn\s*;").search(bare, end)
-    region = bare[start:ret.end() if ret else end]
-    assert "retain_handles_until_event" not in region and SNAP not in region, \
-        "gs: the decode pair block now retains something after its dispatches (%s, R9/R10)" % REGRADE
+    for row, dispatch, end, weights, event in DECODE_READERS:
+        hits = [m for m in re.finditer(dispatch, bare)]
+        assert len(hits) == 1, "gs: %s's dispatch occurs %d times, want 1" % (row, len(hits))
+        close = re.compile(end).search(bare, hits[0].end())
+        assert close, "gs: %s has no `if` on its dispatch's result after the dispatch" % row
+        window = bare[hits[0].start():close.start()]
+        done = flex("const sycl::event table_done = %s_set ? %s : ctx.stream()->ext_oneapi_submit_barrier();" % (
+            event, event))
+        assert re.search(done, window), "gs: %s: no dispatch bundle retained after the dispatch (no table_done on " \
+            "its event or a barrier on ctx.stream())" % row
+        got = count(calls(SNAP), window)
+        assert got == len(weights), "gs: %s takes %d dispatch-bundle snapshots after its dispatch, want %d" % (
+            row, got, len(weights))
+        for weight in weights:
+            extra = "static_cast<const ggml_tensor_extra_gpu *>(%s->extra)" % weight
+            named = re.search(flex("std::vector<ggml_sycl::mem_handle>") + r"\s+(\w+)\s*=\s*" +
+                              flex(SNAP + "(" + extra + SNAP_ARGS), window)
+            assert named, "gs: %s: no named snapshot of %s's dispatch bundle with the decode arguments (%s)" % (
+                row, weight, SNAP_ARGS.strip(", );"))
+            retained = re.compile(r"\s*" + flex("ggml_sycl::retain_handles_until_event(std::move(") + r"\s*" +
+                                  word(named.group(1)) + r"\s*" + flex("), table_done);")).match(window, named.end())
+            assert retained, "gs: %s: the snapshot of %s is not retained to table_done on the next statement" % (
+                row, weight)
+        got = count(calls("retain_handles_until_event"), window)
+        assert got == len(weights), "gs: %s retains %d times after its dispatch, want %d" % (row, got, len(weights))
+        statement = bare[hits[0].start():bare.find(";", hits[0].end()) + 1]
+        assert re.search(flex("&%s, &%s_set" % (event, event)) + r"(?!\w)", statement), \
+            "gs: %s's dispatch is no longer handed &%s, &%s_set, the event pair table_done reads" % (row, event, event)
 
 
 # R12, the MMID direct route: the retained upload's table handle goes into the route's private table owner beside the
@@ -848,14 +871,12 @@ CHECKS = [
     ("r5d-decl", "R5d: moe_hybrid_with_plan is one const, declared once, at 4 code sites", check_r5d_decl),
     ("r5d-nesting", "R5d: its read is in the else of an if nested inside an if on the same const (unreachable)",
      check_r5d_nesting),
-    ("r8-direct", "R8: the decode direct route dispatches the extra's table and returns with no retain (open defect)",
-     check_r8_direct),
+    ("decode-readers", "R8, R9 and R10 each retain a snapshot of each table's dispatch bundle to their dispatch's "
+     "event, or to a barrier on ctx.stream()", check_decode_readers),
     ("r8-dispatcher", "R8: mmvq_moe_batched_dispatch submits on ctx.stream() and retains and snapshots nothing",
      check_r8_dispatcher),
     ("r9-r10-dispatchers", "R9/R10: the pair GLU dispatcher retains only in its prepack arm, the cached-Q8 down "
-     "dispatcher not at all, and neither snapshots (open defect)", check_r9_r10_dispatchers),
-    ("r9-r10-caller", "R9/R10: the decode pair block retains nothing after its dispatches (open defect)",
-     check_r9_r10_caller),
+     "dispatcher not at all, and neither snapshots", check_r9_r10_dispatchers),
     ("r12-owner", "R12: the MMID direct route's table and leases go into its own owner, released by its terminal task",
      check_r12_owner),
     ("r13-owner", "R13: the batched executor's retain of its route leases sits on every traced exit, and its exception "
@@ -916,8 +937,6 @@ R2_RETAIN = ("            if (!ptr_table_dispatch_bundle.empty()) {\n"
              "                                                                             "
              "stream->ext_oneapi_submit_barrier());\n            }\n")
 R5D_DECL = "    const bool moe_hybrid_with_plan  = ne12 == 1 || selected_hybrid_route;\n"
-PAIR_RETURN = ("            g_moe_decode_route_census.s4_tail_count.fetch_add(1, std::memory_order_relaxed);\n"
-               "        }\n        return;\n")
 R3_READ = ("            expert_ptrs_device = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));\n"
            "        }\n")
 
@@ -947,8 +966,8 @@ MUTANTS = [
     # still queued.
     ("r1-retain-replaced-by-a-use", [("mmvq", R1_RETAIN, "            (void) ptr_table_dispatch_bundle;\n")],
      "mmvq-r1-retain"),
-    # A seventh snapshot, retained in its own function: the count still sees a new reader.
-    ("seventh-snapshot-retained",
+    # An eleventh snapshot, retained in its own function: the count still sees a new reader.
+    ("eleventh-snapshot-retained",
      [("gs", MMID,
        "static void ggml_sycl_moe_hold_ptr_table_until(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,\n"
        "                                               sycl::event done) {\n"
@@ -974,12 +993,6 @@ MUTANTS = [
     ("r5d-condition-gains-a-use",
      [("gs", R5D_DECL, R5D_DECL + "    const bool moe_hybrid_decode     = moe_hybrid_with_plan && ne12 == 1;\n")],
      "r5d-decl"),
-    # A cover for R9 and R10 in the decode pair block, after both dispatches: the defect pin must trip.
-    ("pair-block-retains-after-its-dispatches",
-     [("gs", PAIR_RETURN, PAIR_RETURN.replace(
-         "        return;\n", "        ggml_sycl::retain_handles_until_event(std::move(decode_pair_leases),\n"
-         "                                              ctx.stream()->ext_oneapi_submit_barrier());\n"
-         "        return;\n"))], "r9-r10-caller"),
     # A twelfth gs read of the extra's table: R3 reads it a second time.
     ("gs-reads-the-table-a-twelfth-time",
      [("gs", R3_READ, R3_READ + "        const void * const * recorded_ptrs_device =\n"
@@ -994,13 +1007,24 @@ MUTANTS = [
        "            const void * const * gate_table =\n"
        "                moe_fusion_full_local_ptr_table(src0, ctx.device, direct_layout);\n")],
      "table-sources"),
-    ("decode-direct-retain-without-pin-update",
-     [("gs", "(long long) selected_rows);\n                        }\n                    }\n"
-       "                    return;",
-       "(long long) selected_rows);\n                        }\n                    }\n"
-       "                    ggml_sycl::retain_handles_until_event(std::move(direct_retained),\n"
-       "                                                          ctx.stream()->ext_oneapi_submit_barrier());\n"
-       "                    return;")], "r8-direct"),
+    # R8's retain deleted: its snapshot's handles go at the end of their block, with the kernel still queued.
+    ("r8-retain-removed",
+     [("gs", "                    ggml_sycl::retain_handles_until_event(std::move(table_bundle), table_done);\n"
+       "                }\n                if (direct_ok) {\n",
+       "                }\n                if (direct_ok) {\n")], "decode-readers"),
+    # R8's dispatch no longer hands out its event: every token then pays a barrier instead of the kernel's event.
+    ("r8-event-back-to-null",
+     [("gs", "nullptr, 0, &direct_event, &direct_event_set, nullptr);", "nullptr, 0, nullptr, nullptr, nullptr);")],
+     "decode-readers"),
+    # R9's table_done bound to a default event, which is complete at once: the snapshots go before the kernel runs.
+    ("r9-event-replaced",
+     [("gs", "glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier();", "sycl::event{};")],
+     "decode-readers"),
+    # R10's retain made conditional on the dispatch's success: a refused dispatch may already have submitted work.
+    ("r10-retains-only-on-success",
+     [("gs", "                            {\n                                const sycl::event table_done =\n",
+       "                            if (ok_down) {\n                                const sycl::event table_done =\n")],
+     "decode-readers"),
     ("old-leases-cleared-before-retain",
      [("gs", "active_leases.take_all();\n        ggml_sycl::retain_handles_until_event(std::move(old_leases), "
        "stream.ext_oneapi_submit_barrier());",
@@ -1071,9 +1095,9 @@ MUTANTS = [
        "retained_ptrs,\n                    1, 1, 1, layout, nullptr, 0, 0);\n            }\n"
        "            GGML_SYCL_DEBUG(\"[MoE] MMVQ layout=%d returned %s\\n\"")], "table-takers"),
     ("r8-reuses-its-table-in-a-new-kernel",
-     [("gs", "                const bool direct_ok         = mmvq_moe_batched_dispatch(\n"
+     [("gs", "                const bool  direct_ok        = mmvq_moe_batched_dispatch(\n"
        "                    ctx, src0, src1, dst, direct_table,",
-       "                const bool direct_ok         = direct_layout == GGML_LAYOUT_SOA ?\n"
+       "                const bool  direct_ok        = direct_layout == GGML_LAYOUT_SOA ?\n"
        "                    mmvq_moe_batched_dispatch_pair_mxfp4_soa(ctx, src0, src1, dst, direct_table, direct_table, "
        "1, 1, 1,\n                        direct_layout, direct_ids, ids->nb[0], ids->nb[1]) :\n"
        "                    mmvq_moe_batched_dispatch(\n                    ctx, src0, src1, dst, direct_table,")],
@@ -1146,9 +1170,14 @@ BENIGN = [
        "                    const bool ok_glu =\n"
        "                        mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(\n")]),
     ("rewrap-r8-call",
-     [("gs", "                    nullptr, 0, nullptr, nullptr, nullptr);\n                if (direct_ok) {\n",
-       "                    nullptr, 0,\n                    nullptr, nullptr,\n                    nullptr);\n"
-       "                if (direct_ok) {\n")]),
+     [("gs", "                    nullptr, 0, &direct_event, &direct_event_set, nullptr);\n",
+       "                    nullptr, 0,\n                    &direct_event, &direct_event_set,\n"
+       "                    nullptr);\n")]),
+    # A comment between R9's gate snapshot and its retain: the retain is still the next statement.
+    ("comment-between-r9-snapshot-and-retain",
+     [("gs", "                        ggml_sycl::retain_handles_until_event(std::move(gate_bundle), table_done);\n",
+       "                        // Held until the kernel's event, or the barrier.\n"
+       "                        ggml_sycl::retain_handles_until_event(std::move(gate_bundle), table_done);\n")]),
     ("comment-in-setter",
      [("gs", "    auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];\n"
        "    if (g_ggml_sycl_graph_recording) {\n",
