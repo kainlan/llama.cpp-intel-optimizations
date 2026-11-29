@@ -4526,7 +4526,14 @@ struct unified_cache_entry {
     bool                  host_resident;    // Entry lives in host memory, not device (fallback when VRAM full)
     cache_location        location;         // DEVICE/HOST_PINNED/HOST_MMAP
     int                   owner_device = -1; // Cache/queue owner; callers cannot relabel this capability.
-    bool                  pool_allocated = false;  // True if device_ptr was sub-allocated from layout_pool_
+    // Set at allocate_slot, and only there, for an entry placed in a slot of the legacy layout_pool_ or in an exact
+    // slot of the arena's WEIGHT zone. allocate_slot does not add such an entry's size to used_, and
+    // cache_budget_charged starts false. Never cleared: a realloc in ensure_cached or ensure_cached_alloc
+    // replaces the entry's storage and leaves the flag true. So a true flag says where the entry's first storage
+    // came from, not who owns its storage now or how used_ accounts for it. The loan and the parity report count a
+    // true flag as storage the entry does not own alone.
+    // Every other path that builds an entry leaves it false.
+    bool                  pool_allocated       = false;  // allocate_slot placed it in a pool or zone slot
     bool                  cache_budget_charged = false;  // True if this entry incremented cache used_
     bool                  retired              = false;  // Hidden from routing; erased after in_use_count reaches zero.
     sycl::event           last_write_event;              // Event from last fill/reorder that wrote to device_ptr
@@ -5096,6 +5103,15 @@ class unified_cache {
     // Read under direct_stage_mutex_ and rw_mutex_, shared; the move checks again under its own locks, so an entry
     // that changes in between is refused there.
     bool has_expert_source(ggml_sycl_cache_id key, bool to_device) const;
+
+    // Whether each device expert of the model in `slot` still holds the mapped file bytes a re-admit would read, the
+    // precondition for dropping it to the mapping instead of writing it back. Off unless GGML_SYCL_EXPERT_MAPPED_PARITY
+    // is 1 or flip (any other value is named once on stderr and leaves it off): 1 compares; flip also flips one byte of
+    // the first read-back, so the compare must fail. Each compared expert is read back over the DMA queue and waited
+    // on, so it runs only where nothing computes: the model's teardown calls it before any weight buffer is freed. It
+    // prints one [EXPERT-MAPPED-PARITY] line to stderr, which partitions the model's device experts, and changes
+    // nothing in the cache.
+    void report_expert_mapped_parity(uint32_t slot);
 
     // Re-admit one lent triplet to the device, the inverse of loan_expert_triplet(). Each member's host copy must be
     // the one a loan published: a live AOS host-pinned entry under key whose direct_alloc_owner is its whole pinned
@@ -10360,6 +10376,16 @@ void unified_cache_file_mapped_load_leave() noexcept;
 // `[FILE-MAPPED] counters: stream_dma_refusals=%llu device_copies_outside_materialization=%llu`, at WARN, so it
 // survives llama-completion's default log threshold (§5.3 "Where the lead reads both counters").
 void unified_cache_file_mapped_counters_log();
+
+// The mode GGML_SYCL_EXPERT_MAPPED_PARITY asks unified_cache::report_expert_mapped_parity for ("1", "flip"), or null
+// when it is unset, empty, 0 or any other value (named once on stderr). Read once per process and nothing else, so the
+// model teardown hook asks it before it touches a cache, and the report asks the same function, so the two cannot
+// disagree on whether it is on.
+const char * unified_cache_expert_mapped_parity_mode();
+
+// The parity report of the model in `slot`, on every device cache that exists: one [EXPERT-MAPPED-PARITY] line each.
+// Off unless GGML_SYCL_EXPERT_MAPPED_PARITY is 1 or flip, at the cost of reading a value cached once per process.
+void unified_cache_report_expert_mapped_parity(uint32_t slot);
 
 // A cache materialization on this thread: direct_stage_weight, the expert stages and the fills they run. Its copies of
 // mapped bytes are the materialization itself, not a device read of the file, so they are not counted. Thread-local:

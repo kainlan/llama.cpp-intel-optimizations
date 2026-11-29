@@ -1,0 +1,5 @@
+197:251: [TEST] mapping_bounce_probe ... [BOUNCE-PROBE] bytes=4194304 submit_us=412.2 gbps=9.94 direct_gbps=26.50 staged_h2d_delta=0 cold_us=2322.2 cold_gbps=1.80 direct_submit_us=3.3 alloc_us=1.7 probed_gbps=0.00 resident_before=0/16384 direct_write=1 chunks=16
+198:251: PASSED
+211:251: ALL TESTS PASSED
+212:1/1 Test #251: sycl-moe-expert-loan .............   Passed    3.40 sec
+217:100% tests passed, 0 tests failed out of 1
