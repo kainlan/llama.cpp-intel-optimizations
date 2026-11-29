@@ -206,10 +206,6 @@ sentence in `CLAUDE.md`.
 - *Mapped experts do not stage.* A layer whose placement plan left its experts mapped is decided for the CPU, and an
   admit refuses a mapped source ("host copy not pinned"). The 2026-11-28 amendment lets such experts bounce through
   pinned staging; that path is not built yet.
-- *Raw host fallback in `unified_cache::allocate`.* This is a last-resort `malloc_host` when the pinned pool is empty.
-  Nothing reaches it: its two callers, `unified_cache::allocate_expert` (called only by
-  `unified_cache_allocate_expert`) and the free function `unified_cache_allocate(device_id, size, lifetime, tag)`,
-  have no callers. The lazy-reclaim plan will delete it.
 - *Raw device spill in `unified_alloc`.* With an arena active, a request that misses its zone (or names none) still
   reaches `unified_cache_malloc_device_tracked` behind the physical gate. The lazy-reclaim plan will make that exit
   refuse by name, except for the planned hold spill, which the lazy-reclaim plan will price.
@@ -4914,8 +4910,8 @@ With an arena active, a request that does not fit is refused by name and nothing
 weights, and a raw request the device has no room for is one the plan did not make room for. With no arena it evicts
 what the request is short of (`evict_and_flush`), reads the figure again, and refuses if it still does not fit. The
 device pool's new-chunk and pre-grow sites ask `unified_cache_raw_gate_admits` (`device-pool.hpp`) for their whole
-backing size; pool growth is gated, not forbidden, and evicts nothing. The cache's own raw exits for its entries
-(`ensure_cached`, `allocate(tag)`) do not ask the gate. A refusal is never an abort and never a fallback to another
+backing size; pool growth is gated, not forbidden, and evicts nothing. The cache's own raw exit for its entries
+(`ensure_cached`) does not ask the gate. A refusal is never an abort and never a fallback to another
 tier: it is a WARN (DEBUG when the caller suppresses its failure log; ERROR for the hold-induced spill above) naming the
 request, what fits, the device total, the arena, the raw rows outside the arena and the term outside this process's
 accounting. The figure prints at INFO as `[RAW-GATE] device N: arena ... vs device ...` once per device per arena size,

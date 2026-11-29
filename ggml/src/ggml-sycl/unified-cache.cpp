@@ -7660,7 +7660,7 @@ void unified_cache_test_counter_dump() {
 
 // The raw exit's view of the request that caused it. unified_alloc sets the
 // request around its raw call and the tracked wrapper sets the tag; a raw exit
-// reached without either (ensure_cached, allocate(tag)) prints cohort=- with
+// reached without either (ensure_cached) prints cohort=- with
 // its own tag. Thread-local, so a concurrent allocation never sees another's.
 namespace {
 thread_local const alloc_request * g_ext_alloc_request = nullptr;
@@ -26433,7 +26433,7 @@ void unified_cache_note_raw_exit(int dev, size_t size) noexcept {
 }
 
 // Every raw device exit except the arena backing passes through here: unified_alloc
-// (through the tracked wrapper), ensure_cached, ensure_cached_alloc and allocate(tag).
+// (through the tracked wrapper), ensure_cached and ensure_cached_alloc.
 // The arena backing calls sycl_aligned_malloc_device directly and is in neither the
 // line nor the counter.
 void * unified_cache_raw_malloc_device(size_t size, const sycl::queue & queue) {
@@ -28603,182 +28603,6 @@ void * unified_cache::host_zone_alloc(host_zone_id zone, size_t size, size_t ali
     return host_arena_->zone_alloc(zone, size, alignment);
 }
 
-// --- unified_cache::allocate() ---
-// The primary allocation path for Phase 3.  Steps:
-//   1. Check budget: used_ + runtime_reserved + size <= budget_
-//   2. If insufficient, try evict_and_flush
-//   3. Query L0 free VRAM as a second safety guard
-//   4. Allocate on device or fall back to host-pinned
-//   5. Track in managed_allocs_ and adjust budget
-
-unified_cache::vram_alloc_result unified_cache::allocate(size_t size, alloc_lifetime lifetime, const char * tag) {
-    vram_alloc_result result{};
-    if (size == 0) {
-        return result;
-    }
-
-    const char * label                   = tag ? tag : "unified_cache::allocate";
-    bool         host_fallback_counted   = false;
-    auto         note_host_fallback_once = [&]() {
-        if (!host_fallback_counted) {
-            offload_stats_note_host_fallback_attempt(size);
-            if (e2e_tg_profile_enabled()) {
-                e2e_tg_profile_record_cache_event("host_fallback", size, 0.0);
-            }
-            if (sycl_timeline_enabled()) {
-                char timeline_metadata[128];
-                std::snprintf(timeline_metadata, sizeof(timeline_metadata), "bytes=%zu",
-                              static_cast<size_t>(size));
-                GGML_SYCL_TIMELINE_SCOPE("cache", "host_fallback", timeline_metadata);
-            }
-            host_fallback_counted = true;
-        }
-    };
-
-    // Step 1: Check budget headroom (available() = budget_ - used_,
-    // where budget_ = base_budget_ - reserved_, and reserved_ tracks
-    // KV + compute + staging + graph runtime bytes).
-    bool try_device = true;
-    if (size > available()) {
-        // Try eviction to make room.
-        const size_t needed = size - available();
-        const size_t freed  = evict_and_flush(needed);
-        if (size > available()) {
-            GGML_SYCL_DEBUG(
-                "[UNIFIED-CACHE] allocate(%s): budget exhausted after evicting "
-                "%.1f MB (need %.1f MB, avail %.1f MB)\n",
-                label, freed / (1024.0 * 1024.0), size / (1024.0 * 1024.0), available() / (1024.0 * 1024.0));
-            try_device = false;
-            note_host_fallback_once();
-        }
-    }
-
-    // Step 2: Cross-check with L0 free VRAM.
-    if (try_device) {
-        const size_t hw_avail = available_device();
-        if (size > hw_avail) {
-            GGML_SYCL_DEBUG(
-                "[UNIFIED-CACHE] allocate(%s): L0 free VRAM too low "
-                "(need %.1f MB, L0 avail %.1f MB), falling back\n",
-                label, size / (1024.0 * 1024.0), hw_avail / (1024.0 * 1024.0));
-            try_device = false;
-            note_host_fallback_once();
-        }
-    }
-
-    // Step 3: Attempt device allocation.
-    void * ptr = nullptr;
-    if (try_device) {
-        try {
-            ptr = unified_cache_malloc_device_tracked(size, queue_, label);
-        } catch (...) {
-            ptr = nullptr;
-        }
-    }
-
-    if (ptr) {
-        // Device allocation succeeded.
-        result.ptr       = ptr;
-        result.on_device = true;
-        result.size      = size;
-
-        // Track against budget as runtime reservation.
-        used_.fetch_add(size, std::memory_order_relaxed);
-
-        std::lock_guard<std::mutex> lock(managed_allocs_mutex_);
-        managed_allocs_[ptr] = { size, true, false, host_zone_id::COUNT, lifetime };
-        return result;
-    }
-
-    note_host_fallback_once();
-
-    // Step 4: Host-pinned fallback — route through the pre-allocated pinned pool.
-    // All host-pinned memory is pre-allocated at init; zero runtime malloc_host.
-    bool         uses_pinned_pool = false;
-    host_zone_id zone             = host_zone_id::COUNT;
-    if (host_zones_configured()) {
-        zone = host_zone_id::STAGING;
-        ptr  = host_zone_alloc(zone, size, pinned_chunk_pool::DEFAULT_ALIGNMENT);
-    } else {
-        ptr = host_pool_alloc(size, pinned_chunk_pool::DEFAULT_ALIGNMENT);
-    }
-    uses_pinned_pool = (ptr != nullptr);
-    if (!ptr) {
-        // Pool exhausted — last resort: raw malloc_host (should not happen
-        // after pre_allocate_all, but avoids hard failure during init).
-        try {
-            ptr = unified_cache_malloc_host_tracked(size, queue_, label);
-        } catch (...) {
-            ptr = nullptr;
-        }
-    }
-
-    if (!ptr) {
-        GGML_LOG_ERROR(
-            "[UNIFIED-CACHE] allocate(%s): both device and host alloc failed "
-            "(size=%.1f MB)\n",
-            label, size / (1024.0 * 1024.0));
-        return result;
-    }
-
-    result.ptr       = ptr;
-    result.on_device = false;
-    result.size      = size;
-
-    // Host-pinned does NOT consume VRAM budget (it is malloc_host).
-    std::lock_guard<std::mutex> lock(managed_allocs_mutex_);
-    managed_allocs_[ptr] = { size, false, uses_pinned_pool, zone, lifetime };
-    return result;
-}
-
-// --- unified_cache::deallocate() ---
-
-void unified_cache::deallocate(void * ptr, size_t size, alloc_lifetime lifetime) {
-    if (!ptr) {
-        return;
-    }
-    (void) lifetime;  // Used for future per-lifetime diagnostics.
-
-    managed_alloc_entry entry{};
-    {
-        std::lock_guard<std::mutex> lock(managed_allocs_mutex_);
-        auto                        it = managed_allocs_.find(ptr);
-        if (it == managed_allocs_.end()) {
-            GGML_LOG_WARN("[UNIFIED-CACHE] deallocate: unknown pointer %p (size=%zu)\n", ptr, size);
-            return;
-        }
-        entry = it->second;
-        managed_allocs_.erase(it);
-    }
-
-    if (entry.on_device) {
-        // Reverse the budget charge.
-        saturating_sub_used(entry.size);
-    }
-
-    if (!entry.on_device && entry.uses_pinned_pool) {
-        if (entry.host_zone != host_zone_id::COUNT) {
-            host_zone_free(entry.host_zone, ptr);
-        } else {
-            host_pool_free(ptr, entry.size);
-        }
-        return;
-    }
-
-    alloc_metadata tracked{};
-    if (unified_lookup(ptr, &tracked)) {
-        if (release_registered_allocation(tracked) != registered_release_status::RELEASED) {
-            GGML_LOG_ERROR("[UNIFIED-CACHE] deallocate: exact registry release failed ptr=%p size=%zu\n", ptr, entry.size);
-            GGML_ASSERT(false && "unified_cache::deallocate tracked free failed");
-        }
-        return;
-    }
-
-    GGML_LOG_ERROR("[UNIFIED-CACHE] deallocate: pointer missing alloc_handle owner ptr=%p size=%zu on_device=%d\n", ptr,
-                   entry.size, entry.on_device ? 1 : 0);
-    GGML_ASSERT(false && "unified_cache::deallocate pointer missing alloc_handle owner");
-}
-
 // --- Compute Arena ---
 // Pre-reserved VRAM region for compute scratch buffers.
 // In VRAM arena mode this aliases the SCRATCH TLSF zone. Outside arena mode,
@@ -29154,8 +28978,7 @@ bool unified_cache::reserve_scratch_pool(size_t pool_bytes) {
     scratch_pool_region_bytes_ = pool_bytes;
     scratch_pool_reset_regions();
 
-    // Preserve the historical cache-local budget charge from allocate() --
-    // charge what was actually requested from the allocator (total_bytes),
+    // Charge the cache-local budget what was actually requested from the allocator (total_bytes),
     // not the per-epoch capacity a caller asked for.
     used_.fetch_add(total_bytes, std::memory_order_relaxed);
 
@@ -29353,33 +29176,9 @@ void unified_cache::scratch_pool_epoch_boundary() {
     scratch_pool_current_.store(next, std::memory_order_relaxed);
 }
 
-// --- Expert Allocation ---
-
-unified_cache::vram_alloc_result unified_cache::allocate_expert(size_t size) {
-    return allocate(size, alloc_lifetime::SCRATCH, "expert");
-}
-
 // ============================================================================
 // Phase 3: Free-Standing Wrappers
 // ============================================================================
-
-unified_cache::vram_alloc_result unified_cache_allocate(int                           device_id,
-                                                        size_t                        size,
-                                                        unified_cache::alloc_lifetime lifetime,
-                                                        const char *                  tag) {
-    auto * cache = get_unified_cache_for_device(device_id);
-    if (!cache) {
-        return {};
-    }
-    return cache->allocate(size, lifetime, tag);
-}
-
-void unified_cache_deallocate(int device_id, void * ptr, size_t size, unified_cache::alloc_lifetime lifetime) {
-    auto * cache = get_unified_cache_for_device(device_id);
-    if (cache) {
-        cache->deallocate(ptr, size, lifetime);
-    }
-}
 
 bool unified_cache_fill_with_host_copy(int           device_id,
                                        void *        dst,
@@ -30517,14 +30316,6 @@ size_t unified_cache_host_zone_capacity(host_zone_id zone) {
 size_t unified_cache_host_zone_largest_free_block(host_zone_id zone) {
     auto * cache = get_unified_cache_for_device(resolve_effective_device(0));
     return cache ? cache->host_zone_largest_free_block(zone) : 0;
-}
-
-unified_cache::vram_alloc_result unified_cache_allocate_expert(int device_id, size_t size) {
-    auto * cache = get_unified_cache_for_device(device_id);
-    if (!cache) {
-        return {};
-    }
-    return cache->allocate_expert(size);
 }
 
 size_t unified_cache_available_device(int device_id) {

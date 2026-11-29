@@ -1103,7 +1103,7 @@ def test_every_clause_has_a_planted_control():
 def test_canon_census_reads_the_table():
     names = canon_census_names(TREE[CANON])
     for want in ("rw_mutex_", "g_runtime_alloc_mutex", "marked_set_mutex_", "deferred_frees_mutex_",
-                 "managed_allocs_mutex_"):
+                 "direct_stage_mutex_"):
         assert want in names, f"{want} missing from the canon census {sorted(names)}"
 
 

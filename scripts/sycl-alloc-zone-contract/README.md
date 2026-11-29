@@ -23,7 +23,7 @@ Host raw allocator names (S2c): `malloc_host`, `aligned_alloc_host`, `zeMemAlloc
 (qualified only) and the host chain's `unified_cache_raw_malloc_host` / `unified_cache_malloc_host_tracked` are clause (e) names.
 Their six hits in `unified-cache.cpp` are allowlisted (`E-CHAIN-HOST-RAW`, `E-CHAIN-HOST-TRACKED`, `E-HOST-USM-BASE`, and the two
 CACHE_BACKING bootstrap sites `E-BACKING-STAGING`, `E-BACKING-FLAG-SLAB`; canonical contract sections 3, 3.1 and 9.1); the
-seventh, `unified_cache::allocate`'s last-resort fallback, is E-RAW debt with fate `deleted-by-D-disposition`.
+seventh, the dead tag allocator's last-resort fallback, was deleted with that allocator.
 
 Debt that came in from master: `unified-cache.cpp::runtime_registry_claim_ptr_locked`'s G-CATCH entry (master's 93tw) is a
 trace-only `try { report.cohort = it->second.cohort_id; } catch (...) {}` that wraps a `std::string` copy, so it can only swallow a
