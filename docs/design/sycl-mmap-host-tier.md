@@ -497,9 +497,10 @@ None of it refers to a `llama_mmap` page today:
   `unified_alloc` refuses it (`uc:15125-15127`), and `unified_free_record`
   returns without freeing it (`uc:14812-14814`).
 - `cache_location::HOST_MMAP` (`uch:2170`) is derived from that classification
-  when an entry is registered (`uc:8068-8081`, `:8235-8248`). It is also set by
-  the direct-stage last resort "host arena exhausted, raw mmap fallback"
-  (`uc:6504-6545`).
+  when an entry is registered (`uc:8068-8081`, `:8235-8248`). The direct-stage
+  last resort "host arena exhausted, raw mmap fallback" (`uc:6504-6545`) set it
+  too when this was written; that last resort now copies every source into an
+  owned pinned block and publishes `HOST_PINNED`, or refuses (§5.3 table).
 - `alloc_type::MMAP` (`alloc-registry.hpp:26`, commented "mmap'd from GGUF")
   has two meanings in use, neither of them a GGUF mapping:
   - the tiered KV buffer's synthetic, non-USM base (`gs:39636-39644`);

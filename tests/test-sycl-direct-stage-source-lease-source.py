@@ -45,9 +45,11 @@ not tests/, which is test code, and not docs/, which is markdown):
     of it. The copy reads the source only after the caller's ready events (deps). Its
     source handling is pinned whole, from the source's tier lookup through the
     location the publication uses; host_ptr is assigned only its null start and the copy's
-    pointer anywhere in the function, and nothing marks the entry non_owning_external_host. It
-    is a fixed check, not a SITES row: SITES lists functions that build an owner handoff over a
-    cache-entry source, and the fallback builds none, it copies.
+    pointer anywhere in the function, nothing marks the entry non_owning_external_host, and
+    the entry's direct_alloc_owner is assigned the copy's owner (host_alloc_owner) and, on the
+    device path, its own direct_alloc_owner, nothing else. It is a fixed check, not a SITES
+    row: SITES lists functions that build an owner handoff over a cache-entry source, and the
+    fallback builds none, it copies.
   * Each pinned definition occurs exactly once (a wrapped signature or a forward
     declaration is fine), and no #define or #undef names a pinned identifier, so a second
     copy or a macro cannot hide the real one.
@@ -462,13 +464,13 @@ HOST_FALLBACK_BLOCK = (
     "resolved = candidate.resolve(); if (resolved.ptr && !resolved.on_device) { host_alloc_owner "
     "= std::move(candidate); host_ptr = resolved.ptr; mem_handle src_handle = "
     "make_copy_handle_for_raw_ptr(const_cast<void *>(src_ptr), GGML_LAYOUT_AOS, cache_device, "
-    "src_size); mem_copy(host_alloc_owner, src_handle, src_size, *queue, deps); } } if (!host_ptr) "
-    "{ if (host_registration_refuses(\"direct_stage_expert\", src_ptr, src_size, src_view)) { "
-    "return result; } g_direct_stage_in_place_refusals.fetch_add(1, std::memory_order_relaxed); "
-    "GGML_LOG_WARN(\"[DIRECT-STAGE] direct_stage_expert refused: source tier %s cannot be "
-    "published in place: the entry would not own its block; ptr=%p size=%zu\\n\", "
-    "alloc_tier_name(src_tier), src_ptr, src_size); return result; } const cache_location loc = "
-    "cache_location::HOST_PINNED;"
+    "src_size); mem_copy(host_alloc_owner, src_handle, src_size, *queue, deps); } } if "
+    "(!host_ptr) { if (host_registration_refuses(\"direct_stage_expert\", src_ptr, src_size, "
+    "src_view)) { return result; } g_direct_stage_in_place_refusals.fetch_add(1, "
+    "std::memory_order_relaxed); GGML_LOG_WARN(\"[DIRECT-STAGE] direct_stage_expert refused: "
+    "source tier %s cannot be published in place: its pinned copy was refused and an entry over "
+    "the source would not own its block; ptr=%p size=%zu\\n\", alloc_tier_name(src_tier), src_ptr, "
+    "src_size); return result; } const cache_location loc = cache_location::HOST_PINNED;"
 )
 
 HOST_FALLBACK_HOST_PTR_ASSIGNMENTS = (
@@ -477,6 +479,11 @@ HOST_FALLBACK_HOST_PTR_ASSIGNMENTS = (
 
 HOST_FALLBACK_NON_OWNING_ASSIGNMENTS = (
     ""
+)
+
+HOST_FALLBACK_OWNER_ASSIGNMENTS = (
+    "entry.direct_alloc_owner = host_alloc_owner; | entry.direct_alloc_owner = "
+    "direct_alloc_owner;"
 )
 
 # The two ends of the expert host fallback's source handling inside direct_stage_expert, as norm() spells them.
@@ -759,6 +766,7 @@ EXTRACTORS = {
     "HOST_FALLBACK_BLOCK": host_fallback_block,
     "HOST_FALLBACK_HOST_PTR_ASSIGNMENTS": lambda f: assigned(f, D_STAGE_EXPERT, "host_ptr"),
     "HOST_FALLBACK_NON_OWNING_ASSIGNMENTS": lambda f: assigned(f, D_STAGE_EXPERT, "entry.non_owning_external_host"),
+    "HOST_FALLBACK_OWNER_ASSIGNMENTS": lambda f: assigned(f, D_STAGE_EXPERT, "entry.direct_alloc_owner"),
 }
 
 
@@ -914,7 +922,8 @@ def evaluate(files: dict, calls: dict = None) -> list:
     check(RELEASES_CHECK, releases)
     check(DEFINES, defines)
     check(HOST_FALLBACK_CHECK, lambda: pinned(files, "HOST_FALLBACK_BLOCK", "HOST_FALLBACK_HOST_PTR_ASSIGNMENTS",
-                                              "HOST_FALLBACK_NON_OWNING_ASSIGNMENTS"))
+                                              "HOST_FALLBACK_NON_OWNING_ASSIGNMENTS",
+                                              "HOST_FALLBACK_OWNER_ASSIGNMENTS"))
     assert len(results) == CHECK_COUNT
     return results
 
@@ -1240,6 +1249,8 @@ MUTANTS = [
     ("host fallback's copy no longer waits for the source's ready events", UC,
      lambda t: replace_in(t, STAGE_EXPERT, HOST_COPY, HOST_COPY.replace("deps);", "{});")),
      {HOST_FALLBACK_CHECK}),
+    ("host fallback's entry does not own its copy", UC,
+     lambda t: replace_in(t, STAGE_EXPERT, OWNER_FIELD + "\n", ""), {HOST_FALLBACK_CHECK}),
     ("host fallback's entry marked non-owning", UC,
      lambda t: replace_in(t, STAGE_EXPERT, OWNER_FIELD,
                           OWNER_FIELD + "\n            entry.non_owning_external_host = true;"),

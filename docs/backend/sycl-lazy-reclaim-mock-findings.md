@@ -32,6 +32,9 @@ The host-fallback probe also found a defect in production code: with the source'
 handed out a registered host-pinned source's block after a host-fallback entry published in place over it was released;
 from reading, that release frees the source's block (Q7, second source).
 
+Since 2026-11-29 the host fallback copies every source into a pinned block the entry owns and publishes none in place;
+the defect and the run-last rule below are history.
+
 ## The zone-exact test
 
 `ctest --test-dir build -R '^test-sycl-zone-exact-alloc$' -V` was run once. It printed `all ok`, not `VOID`:
@@ -280,7 +283,9 @@ Each item says what kind of case it could mislead.
    plain copy (no fill function, no SoA or reorder fill) and no load transaction. Misleads a case about reviving an
    entry across layouts, SoA expert layouts, or the load-transaction stamp.
 10. **The source comes from the test.** A `sycl::malloc_host` source is unregistered; a registered host-pinned source
-    takes another branch of the host fallback (Q7). Neither is a slice of a registered file mapping. Misleads a case
+    also passes the fallback's registered-row checks first. Since 2026-11-29 both are copied into a pinned block the
+    entry owns; until then the registered source took another branch (Q7). Neither is a slice of a registered file
+    mapping. Misleads a case
     about the host fallback unless it says which source tier it uses.
 11. **`settle()` drains the retained store synchronously** (tests/test-sycl-lazy-reclaim-mock.cpp:59), where, from
     reading, production relies on the background drain worker (`retained_handle_drain_loop`, started at
@@ -309,8 +314,9 @@ Each item says what kind of case it could mislead.
 ## Adding a case
 
 - Write the case as a function `void(unified_cache *, sycl::queue &)` and call it from `main` through `run_case`, above
-  the host-fallback case, which must run last while the in-place release is defective
-  (tests/test-sycl-lazy-reclaim-mock.cpp:544-548).
+  the `host fallback dropped` case, which runs last: it leaves a queued deferred free for the module shutdown's
+  pre-census pass, and `main` asserts one reaches it, so a case that runs a deferred-free pass after it fails that
+  check.
 - Take each key from `next_key()` (line 137), so no case meets another case's published or retired entry; stage with
   `stage_expert` (line 143), take a source from `host_source` (line 153) and fill the zone with `zone_fill` (line 175).
 - To reach the host fallback, close the raw gate with a `raw_gate_closed` guard (line 353), and name the source tier the
@@ -326,5 +332,5 @@ Each item says what kind of case it could mislead.
 Q1 and Q3 are yes, so the retired-entry reclaim cases are written on this binary, and `mem-handle-eviction` is not their
 host. Q4 shows that a reclaim which releases an owner gets the room back synchronously, before its retry. A case that
 needs the host fallback, for example one that retires a host-fallback entry, runs on the mock with the raw gate closed
-as in Q7, and must name the source tier it stages from; until the in-place release is fixed, a new case goes before the
-host-fallback case, which runs last (Q7).
+as in Q7, and must name the source tier it stages from; since 2026-11-29 the fallback copies every source into a pinned
+block the entry owns, so such a case may run anywhere above the last case.

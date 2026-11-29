@@ -10656,7 +10656,7 @@ static std::shared_ptr<mem_handle> make_direct_entry_handle(const unified_cache_
         cache_key, cache_device, entry.device_ptr, entry.layout, entry.location == cache_location::DEVICE, &entry));
 }
 
-// What a host registration or the direct stage's in-place publication learns about a source pointer (design 5efe
+// What a host registration or the direct stage's host fallback learns about a source pointer (design 5efe
 // §4.8, §7 C6): the tier of the registered row it lies in, and by how many bytes [ptr, ptr + size) runs past the end of
 // that row (0 when it fits, or when the row's extent is not known: an exact-base or alloc-registry answer carries no
 // extent).
@@ -10671,8 +10671,9 @@ static bool                   host_registration_refuses(const char *            
                                                         size_t                         size,
                                                         const host_registration_view & view);
 
-// Expert host fallbacks refused because the only way left was to publish a source the cache does not own in place,
-// process-wide. It sits above direct_stage_expert, which counts them, and not beside the registration refusals below.
+// Expert host fallbacks refused, process-wide, because the pinned copy was refused and the only way left was to
+// publish a source the cache does not own in place. Defined before direct_stage_expert, its only writer; beside the
+// registration refusals' counter further down it would need a forward declaration.
 static std::atomic<uint64_t> g_direct_stage_in_place_refusals{ 0 };
 
 uint64_t unified_cache_direct_stage_in_place_refusals() noexcept {
@@ -10872,7 +10873,8 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
                 host_ptr         = resolved.ptr;
                 mem_handle src_handle =
                     make_copy_handle_for_raw_ptr(const_cast<void *>(src_ptr), GGML_LAYOUT_AOS, cache_device, src_size);
-                // The copy reads the source, so it runs behind the events that publish the source.
+                // The copy reads the source, so it runs behind the events that publish the source. mem_copy waits for
+                // the copy, so this thread blocks on those events and on the queue's earlier work.
                 mem_copy(host_alloc_owner, src_handle, src_size, *queue, deps);
             }
         }
@@ -10884,8 +10886,8 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
             }
             g_direct_stage_in_place_refusals.fetch_add(1, std::memory_order_relaxed);
             GGML_LOG_WARN(
-                "[DIRECT-STAGE] direct_stage_expert refused: source tier %s cannot be published in place: the entry "
-                "would not own its block; ptr=%p size=%zu\n",
+                "[DIRECT-STAGE] direct_stage_expert refused: source tier %s cannot be published in place: its pinned "
+                "copy was refused and an entry over the source would not own its block; ptr=%p size=%zu\n",
                 alloc_tier_name(src_tier), src_ptr, src_size);
             return result;
         }
@@ -10920,19 +10922,13 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
             entry.has_write_event  = false;
             auto old = entries_.find(cache_key);
             if (old != entries_.end()) {
-                // Host fallback obeys the same replacement policy as device
-                // publication.  In particular, never overwrite a live or
-                // retired canonical entry merely because device allocation
-                // failed.
-                // A retired entry at this very pointer is refused too, since overwriting it would drop its retirement
-                // uncounted.
-                if (old->second.retired || old->second.device_ptr != host_ptr || old->second.size != src_size ||
-                    old->second.layout != GGML_LAYOUT_AOS) {
-                    if (!can_replace_cache_entry_locked(cache_key, old->second, "direct_stage_expert/host-fallback")) {
-                        return result;
-                    }
-                    release_entry_allocation_locked(old->second);
+                // Host fallback obeys the same replacement policy as device publication: never overwrite a live or
+                // retired canonical entry merely because device allocation failed. host_ptr is a block this call
+                // just allocated, so no entry the policy would let through shares it.
+                if (!can_replace_cache_entry_locked(cache_key, old->second, "direct_stage_expert/host-fallback")) {
+                    return result;
                 }
+                release_entry_allocation_locked(old->second);
             }
             stamp_pending_owner(entry, load_effect_guard);
             entries_[cache_key]    = entry;
@@ -27331,19 +27327,20 @@ bool shutdown_unified_cache() {
     // false) rather than threading a "was this already done" flag through
     // it for one caller's benefit.
     //
-    // The pass also runs each cache's deferred frees, after its drain, for the
-    // same reason. An entry the cache dropped or retired releases its owner
-    // through a deferred free, which holds that owner's allocation control
-    // until a pass runs, and the census would read it as a live external
-    // owner. The drain completes every event the frees queued before it wait
-    // on, so the pass releases each of those; a free the pass itself queues
-    // while finalizing a retired entry can wait on a barrier submitted after
-    // the drain and stay queued, and the census then refuses, retryably. It
-    // releases only frees already queued, never an owner a handle still
-    // holds. It is the pass release_for_no_live_model()
-    // runs at the last model's release. shutdown_resources() runs it again
-    // after its own pool clear, with its has_pending_legacy_promotion_cleanup()
-    // check, and finds only what this pass could not finish.
+    // The pass also runs each cache's deferred-free walk, after its drain, for
+    // the same reason, in every build: only the pool reclaim needs oneDNN. An
+    // entry the cache dropped or retired releases its owner through a
+    // deferred free, which holds that owner's allocation control until a walk
+    // runs, and the census would read it as a live external owner. The drain
+    // completes every event on the cache's own queues, so the walk releases
+    // each free queued behind one of them. A free behind another queue's
+    // event, or behind the barrier the walk itself submits while finalizing a
+    // retired entry, can stay queued, and the census then refuses, retryably.
+    // The walk drops only the deferred free's own reference, never an owner a
+    // handle still holds. It is the walk release_for_no_live_model() runs at
+    // the last model's release. shutdown_resources() runs it again after its
+    // own pool clear, with its has_pending_legacy_promotion_cleanup() check,
+    // and finds only what this pass could not finish.
     //
     // llama.cpp-5ot1: skip this whole pass once SYCL is already shutting down
     // -- shutdown_resources() abandons cleanup on that path anyway (its own
@@ -27400,9 +27397,8 @@ bool shutdown_unified_cache() {
                 // census. THIS cache's pool and deferred-free queue keep
                 // their controls, because the continue below skips its
                 // drain, reclaim and deferred-free pass, so the pre-teardown
-                // census can
-                // refuse exactly as described for a true flag on entry; that
-                // refusal is retryable-safe, and every cache's
+                // census can refuse exactly as described for a true flag on
+                // entry; that refusal is retryable-safe, and every cache's
                 // shutdown_resources() takes its abandon branch whenever it
                 // next runs, not only this one's.
                 g_sycl_shutting_down.store(true, std::memory_order_release);

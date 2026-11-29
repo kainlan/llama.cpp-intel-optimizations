@@ -736,15 +736,15 @@ static bool direct_stage_host_fallback_counts_attempt(sycl::queue & q) {
     const offload_stats_snapshot stats = offload_stats_get();
     const weight_entry *         entry  = result.ok ? cache->lookup_expert(key) : nullptr;
     const bool                   pinned = entry != nullptr && entry->location == cache_location::HOST_PINNED;
-    bool                         same   = result.ok && result.ptr != nullptr && result.ptr != src;
-    for (size_t i = 0; same && i < src_size; ++i) {
-        same = static_cast<const unsigned char *>(result.ptr)[i] == 0x5a;
+    bool                         copy_holds_source = result.ok && result.ptr != nullptr && result.ptr != src;
+    for (size_t i = 0; copy_holds_source && i < src_size; ++i) {
+        copy_holds_source = static_cast<const unsigned char *>(result.ptr)[i] == 0x5a;
     }
     const size_t dropped = cache->drop_expert_entries_for_tensor_layout(
         std::vector<ggml_sycl_cache_id>{ key }, GGML_LAYOUT_AOS, "test-direct-stage-host-fallback-counts-attempt");
 
     TEST_ASSERT(result.ok && result.ptr != src, "direct-stage should fall back to an owned copy, not the source");
-    TEST_ASSERT(same, "direct-stage fallback copy does not hold the source's bytes");
+    TEST_ASSERT(copy_holds_source, "direct-stage fallback copy does not hold the source's bytes");
     TEST_ASSERT(pinned, "direct-stage fallback entry is not a host-pinned block");
     TEST_ASSERT(dropped == 1, "direct-stage fallback entry should be dropped before freeing source");
     TEST_ASSERT(stats.host_fallback_attempt_count == 1, "direct-stage fallback attempt was not counted once");

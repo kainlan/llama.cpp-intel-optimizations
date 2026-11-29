@@ -96,6 +96,11 @@ cache lock, and only after its own device wait has completed every event, so eac
 It is not the weight-reclaim mode `MODEL_TEARDOWN` and not an arena teardown. Under the design it reclaims every ready
 room after it has waited for the device; that is part of the design, not a deviation. Today `note_model_load_abort` does
 not wait first ("A load abort reads events with no device wait" under "Today's code").
+`shutdown_unified_cache()` also runs each cache's deferred-free walk (`process_deferred_frees_public()`) once before its
+pre-teardown census, after draining that cache's queues, in every build: an entry the cache dropped or retired releases
+its owner through a queued deferred free, whose control would otherwise read as live at the census. A free still behind
+an incomplete event there (a failed drain, another queue's event, or a barrier the walk itself submits while
+finalizing a retired entry) stays queued, and the census refuses on it, retryably.
 
 **Model-scoped reclaim.** `reclaim_weight_entries` runs at model events, in three modes. It is part of the design, not
 an eager reap. It first waits for the cache's queues and its event-held handles to drain, at a model boundary (another
@@ -223,7 +228,8 @@ sentence in `CLAUDE.md`.
   load-rollback sites that reach it through `ggml_sycl_abort_owner_effects_noexcept` waits either. Its status reads can
   find work still queued, and on a profiling run they block under the lock. The other two wait first:
   `shutdown_resources` drains every queue (`drain_all_queues_noexcept`) and `release_for_no_live_model` waits on a
-  barrier over every queue (`submit_barrier_all().wait()`) before their walks.
+  barrier over every queue (`submit_barrier_all().wait()`) before their walks. The module shutdown's pre-census walk
+  (see "Cache teardown") drains every queue of its cache first too, but discards a failed drain's result.
 
 **Limits the lazy-reclaim plan leaves.** These remain after the lazy-reclaim plan lands; each is a follow-up. When the
 lazy-reclaim plan's last change lands, move these items under "Today's code".
@@ -1489,16 +1495,9 @@ ticket reproduced on:
   parked DIRECT buffer keeps its own `EXTERNAL_EXACT` allocation control alive
   until reclaimed, and that census refuses shutdown while any such control
   survives, so this pass runs ahead of it rather than relying on
-  `shutdown_resources()`'s own, later reclaim. The same pass, in every build
-  and not only with oneDNN, then runs each cache's deferred frees
-  (`process_deferred_frees_public()`), for the same reason. An entry the cache
-  dropped or retired releases its owner through a queued deferred free. That
-  free's control would otherwise read as live at the census. The pass runs
-  after the drain, so the events the frees queued before it wait on are
-  complete, and it is
-  the pass `release_for_no_live_model()` runs at the last model's release. A
-  free whose event a failed drain left pending stays queued, and the census
-  refuses on it, retryably. The runtime-context-update site
+  `shutdown_resources()`'s own, later reclaim. The same pass also runs each
+  cache's deferred-free walk, in every build (see "Cache teardown" under
+  "Pre-allocate up front, reclaim lazily"). The runtime-context-update site
   reaches it through the free-function wrapper
   `unified_cache_reclaim_onednn_graph_scratch_pool()`; the context-reclaim and
   pre-census sites call the `onednn_graph_scratch_reclaim_pool()` member

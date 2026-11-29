@@ -390,7 +390,7 @@ alloc_request pinned_source_request(sycl::queue & q) {
     return req;
 }
 
-// Stages `src` into the full WEIGHT zone with the raw gate closed, prints which branch of the host fallback served it,
+// Stages `src` into the full WEIGHT zone with the raw gate closed, prints where the host fallback put it,
 // then retires it with no lease and runs one deferred-free pass. Whatever its tier, the source is copied into a pinned
 // block the entry owns: the entry is never the source itself.
 void stage_host_fallback(unified_cache * cache, sycl::queue & q, const void * src, const char * what) {
@@ -575,7 +575,9 @@ void host_fallback_entry_keeps_its_bytes_after_the_source_owner_goes(unified_cac
 // A source published by an event the caller passes in deps: the stage's copy must read the source only after that
 // event, so the entry holds the bytes the event wrote and not the bytes the source held when the stage was called. The
 // event is a gate on a second queue, opened by a thread that first writes the source, since the copy blocks the
-// calling thread until it completes.
+// calling thread until it completes. A correct copy cannot read the old bytes here; a copy that ignores deps reads them
+// only if it runs within the writer's 200 ms head start, so on a loaded host it can pass. The source contract's deps
+// mutant is the check that does not depend on time.
 void host_fallback_copy_waits_for_the_source_ready_event(unified_cache * cache, sycl::queue & q) {
     std::printf("a host-fallback copy reads its source only after the source's ready event:\n");
     zone_fill fill(cache);
@@ -647,11 +649,11 @@ void host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown(u
     CHECK_EQ(dropped, 1, "dropped entry: the layout drop did not drop the entry");
 }
 
+constexpr size_t PINNED_REFUSAL_POOL_MB = 8;  // GGML_SYCL_HOST_RESERVE_MB in the registration
+
 // With the pinned pool exhausted for the copy, a registered host-pinned source is refused by name, not published in
 // place. It runs only under --pinned-refusal, whose registration caps the pinned pool at PINNED_REFUSAL_POOL_MB in
 // 4 MiB chunks, so exhausting the pool pins no more than that.
-constexpr size_t PINNED_REFUSAL_POOL_MB = 8;  // GGML_SYCL_HOST_RESERVE_MB in the registration
-
 void case_host_fallback_refuses_a_pinned_source_by_name(unified_cache * cache, sycl::queue & q) {
     std::printf("a registered host-pinned source, with the pinned pool exhausted, is refused by name:\n");
     zone_fill  fill(cache);
@@ -1014,8 +1016,8 @@ int main(int argc, char ** argv) {
     run_case("full zone", probe_full_zone_stage, cache, q);
     run_case("dma resize", probe_dma_slice_keeps_its_staging_owner_across_a_resize, cache, q);
     run_case("dma handout", probe_dma_handout_keeps_its_buffers_across_a_resize, cache, q);
-    // The fallback copies every source into an owned pinned block, so this case releases only what it owns and may run
-    // anywhere.
+    // The fallback copies every source into an owned pinned block, so this case releases only what it owns. It runs a
+    // deferred-free pass, so it stays above the last case.
     run_case("host fallback", probe_host_fallback_stage, cache, q);
     run_case("host fallback keeps its bytes", host_fallback_entry_keeps_its_bytes_after_the_source_owner_goes, cache,
              q);
