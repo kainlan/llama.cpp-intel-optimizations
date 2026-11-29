@@ -68735,19 +68735,28 @@ struct f32_small_gemv_kernel;
         ggml_sycl::unified_cache * cache         = nullptr;
         sycl::queue *              stream        = nullptr;
         bool                       submitted     = false;
+
+        // Releases the pins the kernel's event did not take over. A destructor cannot rethrow. A drain that threw has
+        // not shown the submitted kernel done, so the pins stay set: a weight left pinned only stays in VRAM, while one
+        // unpinned under a kernel that may still read it could be evicted beneath it.
         ~small_gemv_pin_guard() noexcept {
-            if (cache && unpinned_from < pin_count) {
-                if (submitted && stream) {
-                    try {
-                        stream->wait();
-                    } catch (...) {
-                    }
+            if (!cache || unpinned_from >= pin_count) {
+                return;
+            }
+            if (submitted && stream) {
+                try {
+                    stream->wait();
+                } catch (...) {
+                    GGML_LOG_ERROR("[MUL_MAT] f32 small GEMV: the stream drain failed, %d weight pin(s) stay set\n",
+                                   pin_count - unpinned_from);
+                    return;
                 }
-                for (int i = unpinned_from; i < pin_count; ++i) {
-                    try {
-                        cache->unpin(pins[i].key, pins[i].layout);
-                    } catch (...) {
-                    }
+            }
+            for (int i = unpinned_from; i < pin_count; ++i) {
+                try {
+                    cache->unpin(pins[i].key, pins[i].layout);
+                } catch (...) {
+                    GGML_LOG_ERROR("[MUL_MAT] f32 small GEMV: an unpin failed, the weight's pin stays set\n");
                 }
             }
         }
@@ -68881,6 +68890,9 @@ struct f32_small_gemv_kernel;
                 const auto & p = pin_guard.pins[pin_guard.unpinned_from];
                 pin_guard.cache->unpin_on_event(p.key, p.layout, kernel_event);
             }
+        } catch (const ggml_sycl_fallback_error &) {
+            // A planned refusal is never swallowed; ~small_gemv_pin_guard() drains the stream and unpins on the way.
+            throw;
         } catch (...) {
             // Fall through to ~small_gemv_pin_guard(), which drains stream and unpins remaining pins.
         }
