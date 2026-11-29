@@ -90950,9 +90950,9 @@ static void ggml_sycl_mul_mat_id_bf16_direct(ggml_backend_sycl_context & ctx, gg
         refuse("one token's slots and rows exceed one kernel launch");
     }
 
-    // The table's dispatch bundle (its active expert leases and the table's own allocation) and the ids' storage stay
-    // alive until the kernel is done. A snapshot, as every production pointer-table dispatcher takes: the active
-    // leases stay on the table for the next dispatch from the same cached table.
+    // The table's active expert leases, the table's own allocation and the ids' storage stay alive until the kernel is
+    // done, on the success path. A snapshot: the active leases stay on the table for the next dispatch from the same
+    // cached table. The table's cached bundle, retained after the submit, also holds the experts only a slot holds.
     std::vector<ggml_sycl::mem_handle> retained = ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(
         static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);
     ggml_sycl_append_moe_dispatch_handle(retained, ids_handle);
@@ -90980,6 +90980,17 @@ static void ggml_sycl_mul_mat_id_bf16_direct(ggml_backend_sycl_context & ctx, gg
         submitted = ggml_sycl::moe_bf16_direct_submit(queue, table, src1_dev, ids_dev, dst_dev, shape, &last);
         return last;
     });
+    // The table names every expert its slots hold, and the bag's leases cover only the latest upload's: a layout
+    // release drops the extra's own hold on such an expert with no barrier. So the kernel holds the table's cached
+    // dispatch bundle (the bag's leases, the table's handle and every slot's handle) until kernel_event, the event of
+    // its last launch, which every earlier launch precedes. A refused submit enqueued nothing and left kernel_event
+    // default, already complete, so the bundle is retained on both paths without a barrier.
+    {
+        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> table_bundle =
+            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(static_cast<const ggml_tensor_extra_gpu *>(src0->extra),
+                                                               ctx.device);
+        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(table_bundle), kernel_event);
+    }
     if (!submitted) {
         refuse("the kernel refused the shape");
     }
