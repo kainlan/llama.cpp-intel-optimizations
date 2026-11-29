@@ -5964,12 +5964,13 @@ class unified_cache {
                                                const void *                     ctx,
                                                const std::vector<sycl::event> & deps);
 
+    // A handout of the pool. `buffers` and `owners` are the handout's own copies, both taken under the pool's lock, so
+    // `buffers[i]` and `owners[i]` name the same allocation for the handout's whole life, and a holder keeps its
+    // buffers allocated across a resize, which queues the pool's own owners for a free.
     struct dma_staging_buffers {
-        void ** buffers     = nullptr;
-        size_t  count       = 0;
-        size_t  slice_bytes = 0;
-        // Each buffer's owner, in the order of `buffers`, copied under the pool's lock together with the pointers. A
-        // holder keeps its buffers allocated across a resize, which queues the pool's own owners for a free.
+        std::vector<void *>     buffers;
+        size_t                  count       = 0;
+        size_t                  slice_bytes = 0;
         std::vector<mem_handle> owners;
     };
 
@@ -6025,9 +6026,9 @@ class unified_cache {
         return copy_to_device_async(dst, src, size, {}, nullptr);
     }
 
-    // Queues the DMA staging pool's buffers for a deferred free and empties the pool, as a resize does. Nothing else
-    // releases the pool before shutdown_resources(), and shutdown_unified_cache() refuses while an owner it holds is
-    // live, so a test that builds a pool releases it with this.
+    // Queues the DMA staging pool's buffers for a deferred free and empties the pool, as a resize does. A successful
+    // resize always leaves a pool; only this and a failed resize leave none. shutdown_unified_cache() refuses while an
+    // owner the pool holds is live, so a test that builds a pool releases it with this.
     void release_dma_staging_buffers_for_testing();
 #endif
 
@@ -6762,8 +6763,8 @@ class unified_cache {
                                      const std::vector<sycl::event> & deps,
                                      sycl::queue *                    override_q = nullptr);
     // The same copy over handles: mem_copy_async retains both until the copy's event, so an owning `dst` keeps its
-    // allocation alive while the copy is in flight. The raw form wraps its pointers in non-owning views; its callers
-    // hold the owners.
+    // allocation alive while the copy is in flight. The raw form wraps its pointers in non-owning views and keeps
+    // neither allocation alive; stream_dma passes each staging buffer's owner to this form.
     sycl::event copy_to_device_async(const mem_handle &               dst,
                                      const mem_handle &               src,
                                      size_t                           size,

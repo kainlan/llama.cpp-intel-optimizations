@@ -660,7 +660,7 @@ void dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sy
     {
         unified_cache::dma_staging_buffers pool{};
         CHECK(cache->get_dma_staging_buffers(EXPERT_BYTES, SLOTS, pool), "dma resize: the staging pool was refused");
-        old_slot = pool.buffers != nullptr ? pool.buffers[0] : nullptr;
+        old_slot = pool.count > 0 ? pool.buffers[0] : nullptr;
     }
     const bool registered = old_slot != nullptr && unified_lookup_runtime_allocation(old_slot, &old_row);
     CHECK(registered, "dma resize: the staging buffer has no registry row");
@@ -691,7 +691,7 @@ void dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sy
     {
         unified_cache::dma_staging_buffers bigger{};
         resized = cache->get_dma_staging_buffers(2 * EXPERT_BYTES, SLOTS, bigger) &&
-                  bigger.slice_bytes == 2 * EXPERT_BYTES && bigger.buffers != nullptr;
+                  bigger.slice_bytes == 2 * EXPERT_BYTES && bigger.count > 0;
         new_slot = resized ? bigger.buffers[0] : nullptr;
     }
     CHECK(resized, "dma resize: the larger staging pool was refused");
@@ -738,6 +738,60 @@ void dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sy
     CHECK(!registry_row_live(new_slot, new_row.alloc_id), "dma resize: the released staging pool is still live");
 }
 
+// A handout of the staging pool is held while a larger request resizes the one-slot pool. The pointer the handout
+// gives for its slot must stay the buffer its own owner holds, not become the resized pool's buffer: a holder reads
+// the pointer (a slice kernel's input) while its copy holds the owner, so the two must name one allocation.
+void dma_handout_keeps_its_buffers_across_a_resize(unified_cache * cache, sycl::queue & q) {
+    std::printf("a DMA staging handout keeps its own buffer pointers across a resize of the pool:\n");
+    constexpr size_t SLOTS = 1;
+    cache->process_deferred_frees_public();
+
+    void *         held_slot  = nullptr;
+    void *         held_owned = nullptr;
+    void *         new_slot   = nullptr;
+    alloc_metadata held_row{};
+    alloc_metadata new_row{};
+    {
+        unified_cache::dma_staging_buffers held{};
+        const bool got = cache->get_dma_staging_buffers(EXPERT_BYTES, SLOTS, held) && held.count == SLOTS &&
+                         held.owners.size() == SLOTS && held.owners[0].valid();
+        CHECK(got, "dma handout: the staging pool was refused or handed out no owner");
+        if (!got) {
+            return;
+        }
+        held_owned = held.owners[0].resolve().ptr;
+        CHECK(held_owned != nullptr && unified_lookup_runtime_allocation(held_owned, &held_row),
+              "dma handout: the held owner's buffer has no registry row");
+
+        unified_cache::dma_staging_buffers bigger{};
+
+        const bool resized = cache->get_dma_staging_buffers(2 * EXPERT_BYTES, SLOTS, bigger) &&
+                             bigger.slice_bytes == 2 * EXPERT_BYTES && bigger.count == SLOTS;
+        CHECK(resized, "dma handout: the larger staging pool was refused");
+        new_slot = resized ? bigger.buffers[0] : nullptr;
+        CHECK(new_slot != nullptr && unified_lookup_runtime_allocation(new_slot, &new_row),
+              "dma handout: the larger staging buffer has no registry row");
+
+        held_slot = held.buffers[0];
+        std::printf("  held handout: buffers[0]=%p, owners[0] holds %p; resized pool's slot 0 %p\n", held_slot,
+                    held_owned, new_slot);
+        CHECK(held_slot == held_owned, "dma handout: the held handout's pointer is not the buffer its owner holds");
+        CHECK(held_slot != new_slot, "dma handout: the held handout's pointer moved to the resized pool's buffer");
+    }
+
+    // Both handouts are gone: a pass drops the old buffer, whose free the resize queued, and the release drops the
+    // new pool once the cache's queue is idle.
+    q.wait();
+    cache->process_deferred_frees_public();
+    CHECK(held_owned == nullptr || !registry_row_live(held_owned, held_row.alloc_id),
+          "dma handout: the old staging buffer outlived its handout");
+    cache->release_dma_staging_buffers_for_testing();
+    q.wait();
+    cache->process_deferred_frees_public();
+    CHECK(new_slot == nullptr || !registry_row_live(new_slot, new_row.alloc_id),
+          "dma handout: the released staging pool is still live");
+}
+
 }  // namespace
 
 int main(int, char ** argv) {
@@ -764,6 +818,7 @@ int main(int, char ** argv) {
     run_case("lease event", probe_retired_entry_waits_for_its_lease_event, cache, q);
     run_case("full zone", probe_full_zone_stage, cache, q);
     run_case("dma resize", dma_slice_keeps_its_staging_owner_across_a_resize, cache, q);
+    run_case("dma handout", dma_handout_keeps_its_buffers_across_a_resize, cache, q);
     // A new case goes above this line: this one can leave the pinned pool's free list corrupted while the in-place
     // release is defective, so it runs last.
     run_case("host fallback", probe_host_fallback_stage, cache, q, true);
