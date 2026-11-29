@@ -395,7 +395,8 @@ def test_witness_tag_allocator_returns():
 
 
 def test_witness_live_overload_deleted():
-    assert not claim_cache_has_no_tag_allocator(UC.replace(LIVE_CATEGORY_ALLOCATE, "void unified_cache_gone()"), UH, DOC)
+    gone = UC.replace(LIVE_CATEGORY_ALLOCATE, "void unified_cache_gone()")
+    assert not claim_cache_has_no_tag_allocator(gone, UH, DOC)
 
 
 def test_gate_sits_at_the_raw_exit():
