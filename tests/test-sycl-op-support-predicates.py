@@ -1064,32 +1064,43 @@ def test_review_mutations_are_detected() -> None:
     assert helper_cases != dispatch_cases
 
 
-# A Q4_1 weight against a one-row activation runs on the device. supports_op names no Q4_1 decline, and both routes
-# ggml_sycl_mul_mat has for that shape end in MMVQ's AOS Q4_1 arm. By default the TG fast path takes a device-resident
-# weight. What is pinned of it, as the code has it:
-#   - the gate, on unless GGML_SYCL_TG_FAST=0;
-#   - the entry, which reads the gate, asks for a one-row F32 activation and an F32 output, tests the weight type only
-#     with ggml_is_quantized, and hands src0 to no helper;
-#   - the split flag's definition and the body of ggml_sycl_mul_mat_src0_is_split it calls, which reads only the
-#     buffer; planner_active's definition; and the device-access flag's definition;
-#   - both reorder predicates, which need a reordered MMVQ form (Q4_1 has none), so Q4_1 takes the AOS branch, which
-#     calls MMVQ in the AOS layout behind no other test.
-# With GGML_SYCL_TG_FAST=0, or when that call declines, the shape reaches the orchestrator. The unified kernel does not
-# serve Q4_1, so ggml_sycl_select_preferred_kernel decides, and its priority walk returns MMVQ_AOS on the MMVQ
-# eligibility alone, which admits every quantized type against an F32 activation. The MMVQ column loop has a Q4_1 arm,
-# which calls mul_mat_vec_q4_1_q8_1_sycl. That arm has no fused-add form, so the MUL_MAT+ADD fusion must not admit
-# Q4_1, or the add would be dropped. A batched activation (planes in dims 2 and 3) runs the same arm once per plane
-# from ggml_sycl_op_mul_mat's plane loop; MUL_MAT's first check declines a dim-3 mismatch, and its quantized contiguity
-# check a permuted or strided weight.
+# These checks read the source for why a Q4_1 weight against a one-row activation runs on the device; they run nothing.
+# supports_op's MUL_MAT case must name no GGML_TYPE_Q4_1, and the checks follow two routes through ggml_sycl_mul_mat,
+# the TG fast path and the orchestrator, as far as MMVQ's Q4_1 arm. The TG fast path is the default route. What the
+# checks pin of it:
+#   - the gate's definition, word for word: on unless GGML_SYCL_TG_FAST=0;
+#   - the entry: its condition opens with the gate and holds the one-row F32 activation and F32 output terms, and the
+#     entry's text names the weight's type only inside ggml_is_quantized, written as src0->type, and passes src0 bare
+#     to no call;
+#   - word for word, the split flag's definition and the body of ggml_sycl_mul_mat_src0_is_split it calls, which reads
+#     only the buffer; planner_active's definition; and the device-access flag's definition;
+#   - both reorder predicates, each holding && ggml_sycl_supports_reorder_mmvq(src0->type) and no ||, with no Q4_1 case
+#     in that helper's switch; the branch on them, which tests nothing else and has an else; and that else's MMVQ call
+#     in the AOS layout, with no other if and no return ahead of it.
+# The orchestrator is the route with GGML_SYCL_TG_FAST=0 or when that call declines; the checks find its select after
+# the fast path but do not follow the shape to it. Of it they read that unified_kernel_serves_type names no Q4_1 case,
+# that the MMVQ eligibility's last return admits every quantized type against an F32 activation, and that the priority
+# walk's MMVQ_AOS case returns on use_mmvq_adj alone. In MMVQ, the column loop must appear once in mmvq.cpp, with a Q4_1
+# arm that calls mul_mat_vec_q4_1_q8_1_sycl. That arm has no fused-add form, so ggml_sycl_mmvq_fused_add_supported must
+# name no Q4_1 case: a MUL_MAT+ADD fusion that admitted Q4_1 would drop the add.
 #
 # Where the pin stops, so nobody reads it as a proof of the route: src0_on_device and src0_planned_host, which the
 # device-access flag reads, are defined ahead of the fast path and each hand src0 to a helper, and neither is pinned;
-# the entry check sees src0 as a call's argument, not a dereferenced one such as helper(ctx, *src0); and nothing here
-# checks that no branch earlier in ggml_sycl_mul_mat takes the shape first.
+# the entry check sees src0 only as a bare call argument, not dereferenced or cast, as in helper(ctx, *src0) or
+# helper(ctx, (const ggml_tensor *) src0), and it does not see the weight read through dst, as in dst->src[0]->type or
+# helper(ctx, dst); and nothing here checks that no branch earlier in ggml_sycl_mul_mat takes the shape first. Nor
+# does anything read how select reaches the unified test and the walk, the returns ahead of the walk, the walk's skips
+# ahead of its switch, the kernels ahead of MMVQ_AOS in the priority list, the GGML_SYCL_FORCE_MMQ and
+# GGML_SYCL_FORCE_DMMV overrides that can clear use_mmvq_adj, the eligibility's earlier return for a Q6_K output
+# weight, or how either route's MMVQ call reaches the column loop. The unified, reorder and fused-add switches are read
+# for a Q4_1 case, not for their default, and supports_op's MUL_MAT case for the name GGML_TYPE_Q4_1, not for the type
+# list it consults. Read from the code and not checked here: a batched activation (planes in dims 2 and 3) runs the
+# same arm once per plane from ggml_sycl_op_mul_mat's plane loop; MUL_MAT's first check declines a dim-3 mismatch, and
+# its quantized contiguity check a permuted or strided weight.
 MMVQ_SOURCE = ROOT / "ggml/src/ggml-sycl/mmvq.cpp"
 UNIFIED_TYPES_SOURCE = ROOT / "ggml/src/ggml-sycl/unified-types.hpp"
 NONFA_STAGE_SOURCE = ROOT / "ggml/src/ggml-sycl/nonfa-stage.hpp"
-# The TG fast path runs from the split flag its entry reads to the orchestrator's select in ggml_sycl_mul_mat.
+# The TG fast path, as the checks read it: the text from the first fast_split definition to the orchestrator's select.
 _TG_FAST_START = re.compile(r"const\s+bool\s+fast_split\s*=")
 _ORCHESTRATOR_SELECT = "ctx.matmul_orchestrator.select(src0, src1, dst, forced_layout)"
 _TG_FAST_SPLIT = "constboolfast_split=ggml_sycl_mul_mat_src0_is_split(src0,ggml_backend_buffer_is_sycl_split);"
@@ -1182,8 +1193,8 @@ def _assert_q4_1_tg_fast_path(full_source: str, nonfa_stage_source: str) -> None
     end = full_source.find(_ORCHESTRATOR_SELECT, max(start, 0))
     _q4_1_check(0 <= start < end, "anchor: the TG fast path ahead of the orchestrator")
     fast = _compact(full_source[start:end])
-    # The flags the entry reads besides the gate, and what they read in turn down to the helpers no src0 reaches: a
-    # test of the weight type in any of them narrows the entry.
+    # The flags the entry reads besides the gate, the split helper's body and planner_active's definition (not
+    # src0_on_device or src0_planned_host, see above): a test of the weight type in any of them narrows the entry.
     _q4_1_check(fast.startswith(_TG_FAST_SPLIT), "the TG fast path's split flag tests more than the buffer")
     split_helper = _compact(_function_body(nonfa_stage_source, _SPLIT_HELPER_SIGNATURE))
     _q4_1_check(
@@ -1207,12 +1218,14 @@ def _assert_q4_1_tg_fast_path(full_source: str, nonfa_stage_source: str) -> None
     _q4_1_check(
         condition.count("src0->type") == 1, "the TG fast path's entry tests the weight type beyond ggml_is_quantized"
     )
-    # src0 as any argument of a call: the helper could test the weight's type.
+    # src0 bare as a call's argument, between ( or , and , or ): the helper could test the weight's type. A
+    # dereferenced or cast src0, or the weight read through dst, gets past this (see above).
     _q4_1_check(re.search(r"[(,]src0[,)]", condition) is None, "the TG fast path's entry hands src0 to a helper")
     _q4_1_check(fast[condition_close + 1] == "{", "anchor: the TG fast path's block")
     block = fast[condition_close + 2 : _matching_close(fast, condition_close + 1)]
 
-    # Both reorder predicates need a reordered MMVQ form, which a Q4_1 weight has none of (pinned below).
+    # Each reorder predicate must hold the reorder helper and no ||; that the helper's switch names no Q4_1 case is
+    # checked below.
     for name in ("has_soa_reorder", "has_reorder"):
         declaration = f"constbool{name}="
         statement = ""
@@ -1250,8 +1263,8 @@ def _assert_q4_1_one_row_contract(
     # The default route.
     _assert_q4_1_tg_fast_path(full_source, nonfa_stage_source)
 
-    # The route with GGML_SYCL_TG_FAST=0: the orchestrator walks the priority list unless the unified kernel serves
-    # the weight type.
+    # The route with GGML_SYCL_TG_FAST=0, through the orchestrator: the checks read the unified kernel's types, the MMVQ
+    # eligibility's last return and the walk's MMVQ_AOS case, not how select reaches them.
     unified = _function_body(unified_types_source, _UNIFIED_SERVES_SIGNATURE)
     _q4_1_check(
         "Q4_1" not in _type_cases(unified), "the unified kernel serves Q4_1, so the orchestrator takes it there"
