@@ -6139,6 +6139,12 @@ if (NOT WIN32)
     )
 endif()
 
+# Host-only unit test for native SYCL small-m (ne01 <= 16, ne11 == 1) F32 GEMV admissibility,
+# geometry stride extraction, and strided vec4/scalar dot math (ggml-sycl/f32-small-gemv.hpp).
+llama_build_and_test(test-sycl-f32-small-gemv.cpp)
+set_tests_properties(test-sycl-f32-small-gemv PROPERTIES LABELS "sycl;hostonly")
+target_include_directories(test-sycl-f32-small-gemv PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+
 # A tool's entry function runs under common_tool_entry (common/tool-entry.h), which turns an escaped exception into
 # an error line and status 1. Pure host test: no device, no model.
 llama_build_and_test(test-tool-entry.cpp)
