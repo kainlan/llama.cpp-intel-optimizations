@@ -28,9 +28,10 @@ Pinned here:
   * the new op sources allocate nothing and never block the host (graph-recordable);
   * the top-k mask reads every source through the staged-input lookup bin-broadcast also uses
     (graph-input-staged.hpp): while recording, the graph pre-stage's device copy of a graph input by the pre-stage's
-    own INPUT rule, else the tensor's own memory only when that is device USM, else a throw before anything is
-    submitted, so a recording never bakes a host pointer and the segment runs directly instead; the staging handles
-    join a terminal retention ticket committed on the kernel's event;
+    own INPUT rule, else the resolved pointer only when that is device USM, else a throw before the op submits its
+    own kernel (resolving the source may already have staged it), so a recording never bakes a host pointer and the
+    recorder that catches the throw decides what runs instead (graph-unrecordable-error.hpp); the staging handles join
+    a terminal retention ticket committed on the kernel's event;
   * the top-k mask kernel fills a row with -inf, then passes a group barrier, then writes the kept cells, and nothing
     in it returns before the barrier;
   * the host test's top-k mask controls each require the wrong oracle to differ from the kernel's output, and every
@@ -357,10 +358,12 @@ def evaluate(backend, hc, hc_header, hc_kernels, hc_predicates, lid, lid_header,
         re.search(r"if\s*\(\s*span_bytes\s*>\s*ggml_nbytes\s*\(\s*tensor\s*\)\s*\)\s*\{\s*return\s+nullptr\s*;", staged_fn) \
         is not None and "graph_input_stage_lookup(" in staged_fn
     # a miss while recording: a host-pinned pointer would be a GPU read of host memory that goes stale when llama
-    # re-points the input, a non-USM one unreadable; either throws, and the segment runs directly
+    # re-points the input, a non-USM one unreadable; either throws the not-graph-recordable error, and the recorder
+    # that catches the throw decides what runs instead (graph-unrecordable-error.hpp)
     staged_call = recordable.find("ggml_sycl_graph_input_staged_ptr(")
     guard = re.search(r"if\s*\(\s*ptr\s*==\s*nullptr\s*\|\|\s*ggml_sycl_get_alloc_type\s*\(\s*ptr\s*\)\s*!=\s*"
-                      r"sycl::usm::alloc::device\s*\)\s*\{\s*throw\s+std::runtime_error\s*\(", recordable)
+                      r"sycl::usm::alloc::device\s*\)\s*\{\s*throw\s+ggml_sycl_graph_unrecordable_error\s*\(",
+                      recordable)
     results["a recording miss on a source that is not device memory throws"] = \
         guard is not None and 0 <= staged_call < guard.start()
     results["outside a recording the recordable lookup resolves as every op does"] = \
@@ -517,7 +520,12 @@ if args.self_test:
         ("staging read past the copied bytes", "the staged lookup reads only within the bytes the pre-stage copied",
          with_(staged=mutate(sources["staged"], "if (span_bytes > ggml_nbytes(tensor)) {", "if (false) {"))),
         ("a recording miss bakes whatever resolved", "a recording miss on a source that is not device memory throws",
-         with_(staged=mutate(sources["staged"], "throw std::runtime_error(", "GGML_LOG_WARN(\"%s\", "))),
+         with_(staged=mutate(sources["staged"], "throw ggml_sycl_graph_unrecordable_error(",
+                             "GGML_LOG_WARN(\"%s\", "))),
+        ("a recording miss throws what no whole-graph recorder catches",
+         "a recording miss on a source that is not device memory throws",
+         with_(staged=mutate(sources["staged"], "throw ggml_sycl_graph_unrecordable_error(",
+                             "throw std::runtime_error("))),
         ("a recording miss accepts host memory", "a recording miss on a source that is not device memory throws",
          with_(staged=mutate(sources["staged"], "!= sycl::usm::alloc::device", "== sycl::usm::alloc::unknown"))),
         ("a direct run refused a host source", "outside a recording the recordable lookup resolves as every op does",

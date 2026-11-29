@@ -4526,7 +4526,14 @@ struct unified_cache_entry {
     bool                  host_resident;    // Entry lives in host memory, not device (fallback when VRAM full)
     cache_location        location;         // DEVICE/HOST_PINNED/HOST_MMAP
     int                   owner_device = -1; // Cache/queue owner; callers cannot relabel this capability.
-    bool                  pool_allocated = false;  // True if device_ptr was sub-allocated from layout_pool_
+    // Set at allocate_slot, and only there, for an entry placed in a slot of the legacy layout_pool_ or in an exact
+    // slot of the arena's WEIGHT zone. allocate_slot does not add such an entry's size to used_, and
+    // cache_budget_charged starts false. Never cleared: a realloc in ensure_cached or ensure_cached_alloc
+    // replaces the entry's storage and leaves the flag true. So a true flag says where the entry's first storage
+    // came from, not who owns its storage now or how used_ accounts for it. The loan and the parity report count a
+    // true flag as storage the entry does not own alone.
+    // Every other path that builds an entry leaves it false.
+    bool                  pool_allocated       = false;  // allocate_slot placed it in a pool or zone slot
     bool                  cache_budget_charged = false;  // True if this entry incremented cache used_
     bool                  retired              = false;  // Hidden from routing; erased after in_use_count reaches zero.
     sycl::event           last_write_event;              // Event from last fill/reorder that wrote to device_ptr
@@ -5096,6 +5103,15 @@ class unified_cache {
     // Read under direct_stage_mutex_ and rw_mutex_, shared; the move checks again under its own locks, so an entry
     // that changes in between is refused there.
     bool has_expert_source(ggml_sycl_cache_id key, bool to_device) const;
+
+    // Whether each device expert of the model in `slot` still holds the mapped file bytes a re-admit would read, the
+    // precondition for dropping it to the mapping instead of writing it back. Off unless GGML_SYCL_EXPERT_MAPPED_PARITY
+    // is 1 or flip (any other value is named once on stderr and leaves it off): 1 compares; flip also flips one byte of
+    // the first read-back, so the compare must fail. Each compared expert is read back over the DMA queue and waited
+    // on, so it runs only where nothing computes: the model's teardown calls it before any weight buffer is freed. It
+    // prints one [EXPERT-MAPPED-PARITY] line to stderr, which partitions the model's device experts, and changes
+    // nothing in the cache.
+    void report_expert_mapped_parity(uint32_t slot);
 
     // Re-admit one lent triplet to the device, the inverse of loan_expert_triplet(). Each member's host copy must be
     // the one a loan published: a live AOS host-pinned entry under key whose direct_alloc_owner is its whole pinned
@@ -5964,10 +5980,14 @@ class unified_cache {
                                                const void *                     ctx,
                                                const std::vector<sycl::event> & deps);
 
+    // A handout of the pool. `buffers` and `owners` are the handout's own copies, both taken under the pool's lock, so
+    // `buffers[i]` and `owners[i]` name the same allocation for the handout's whole life, and a holder keeps its
+    // buffers allocated across a resize, which queues the pool's own owners for a free.
     struct dma_staging_buffers {
-        void ** buffers     = nullptr;
-        size_t  count       = 0;
-        size_t  slice_bytes = 0;
+        std::vector<void *>     buffers;
+        size_t                  count       = 0;
+        size_t                  slice_bytes = 0;
+        std::vector<mem_handle> owners;
     };
 
     // Device-resident DMA staging buffer pool (for streaming).
@@ -6021,6 +6041,11 @@ class unified_cache {
     sycl::event copy_to_device_async_for_testing(void * dst, const void * src, size_t size) {
         return copy_to_device_async(dst, src, size, {}, nullptr);
     }
+
+    // Queues the DMA staging pool's buffers for a deferred free and empties the pool, as a resize does. A successful
+    // resize always leaves a pool, and shutdown_unified_cache() refuses while an owner the pool holds is live, so a
+    // test that builds a pool releases it with this.
+    void release_dma_staging_buffers_for_testing();
 #endif
 
     // Defer freeing host allocations until the associated event completes.
@@ -6327,40 +6352,6 @@ class unified_cache {
     // Get size of a persistent scratch buffer (0 if not found)
     size_t get_persistent_scratch_size(const std::string & buffer_name) const;
 
-    // === Unified Allocation API (Phase 3) ===
-    // ALL VRAM allocations during inference should flow through this API.
-    // The cache queries L0 free VRAM before allocating, evicts weights if needed,
-    // and falls back to host-pinned memory when device allocation is unsafe.
-    //
-    // Lifetime categories control eviction eligibility and diagnostics:
-    //   PERSISTENT — weights, KV cache — freed only on model/context destruction
-    //   SCRATCH    — per-graph-compute scratch — reused between tokens
-    //   TEMPORARY  — within a single kernel dispatch
-
-    enum class alloc_lifetime : uint8_t {
-        PERSISTENT = 0,  // Weights, KV cache — model/context lifetime
-        SCRATCH    = 1,  // Per-graph scratch — reused between tokens
-        TEMPORARY  = 2,  // Per-kernel dispatch — freed immediately after
-    };
-
-    struct vram_alloc_result {
-        void * ptr       = nullptr;
-        bool   on_device = false;  // true = VRAM, false = host-pinned USM
-        size_t size      = 0;
-
-        explicit operator bool() const { return ptr != nullptr; }
-    };
-
-    // Primary allocation entry point.  Checks budget (used_ + runtime_reserved +
-    // size <= budget), queries L0 for real free VRAM as safety check, evicts
-    // cached weights when possible, and falls back to host-pinned memory.
-    // Thread-safe.  tag is a debug label for logging.
-    vram_alloc_result allocate(size_t size, alloc_lifetime lifetime, const char * tag = nullptr);
-
-    // Release a buffer obtained from allocate().  Adjusts budget tracking.
-    // Accepts both device and host-pinned pointers (determined automatically).
-    void deallocate(void * ptr, size_t size, alloc_lifetime lifetime);
-
     // === Compute Arena ===
     // Pre-reserved VRAM region for compute scratch buffers.
     // Reserved BEFORE S1-PRELOAD so weights cannot consume all VRAM.
@@ -6454,12 +6445,6 @@ class unified_cache {
         }
         return hwm;
     }
-
-    // === Expert Allocation ===
-    // Allocates from the expert portion of the cache budget.  Falls back to
-    // host-pinned when VRAM is full.  Tracked separately for diagnostics.
-
-    vram_alloc_result allocate_expert(size_t size);
 
     // === Live VRAM Queries ===
     // Query actual free VRAM from Level Zero (not just budget accounting).
@@ -6753,6 +6738,17 @@ class unified_cache {
                                      size_t                           size,
                                      const std::vector<sycl::event> & deps,
                                      sycl::queue *                    override_q = nullptr);
+    // The same copy over handles: mem_copy_async retains both until the copy's event, so an owning `dst` keeps its
+    // allocation alive while the copy is in flight. The raw form wraps its pointers in non-owning views and keeps
+    // neither allocation alive; stream_dma passes each staging buffer's owner to this form.
+    sycl::event copy_to_device_async(const mem_handle &               dst,
+                                     const mem_handle &               src,
+                                     size_t                           size,
+                                     const std::vector<sycl::event> & deps,
+                                     sycl::queue *                    override_q = nullptr);
+    // Queues every DMA staging buffer for a deferred free and empties the pool. Requires dma_staging_mutex_.
+    void        release_dma_staging_buffers_locked();
+
     // See this function's own comment at its definition in unified-cache.cpp
     // for the full BLOCKS-not-polls hazard on a queue that carries profiling,
     // and (llama.cpp-c6ah) a related but SEPARATE hazard in anything that
@@ -7980,20 +7976,6 @@ class unified_cache {
     // to need no separate registry (unlike unified_free_record()'s general
     // mem_handle-keyed routing).
     int scratch_pool_region_of(const void * ptr) const;
-
-    // === Unified allocate() tracking (Phase 3) ===
-    // Track pointers returned by allocate() so deallocate() knows whether
-    // the pointer is device or host-pinned and which budget to adjust.
-    struct managed_alloc_entry {
-        size_t         size             = 0;
-        bool           on_device        = false;
-        bool           uses_pinned_pool = false;
-        host_zone_id   host_zone        = host_zone_id::COUNT;
-        alloc_lifetime lifetime         = alloc_lifetime::SCRATCH;
-    };
-
-    std::unordered_map<void *, managed_alloc_entry> managed_allocs_;
-    std::mutex                                      managed_allocs_mutex_;
 
     // Safety margin subtracted from L0-reported free VRAM to avoid driver OOM.
     static constexpr size_t VRAM_SAFETY_MARGIN = 128 * 1024 * 1024;  // 128 MB
@@ -10101,20 +10083,6 @@ void unified_cache_free_partial_entries(int device);
 // Returns the cache pointer, or nullptr on failure.
 unified_cache * unified_cache_register_for_queue(int device_id, sycl::queue & queue);
 
-// === Unified Allocation API — Free-Standing Wrappers (Phase 3) ===
-// Route to the unified_cache for the given device.  These are the preferred
-// entry points for code outside unified-cache.cpp.
-
-// Allocate VRAM (or host-pinned fallback) through the unified cache.
-// Returns result with ptr, on_device flag, and actual size.
-unified_cache::vram_alloc_result unified_cache_allocate(int                           device_id,
-                                                        size_t                        size,
-                                                        unified_cache::alloc_lifetime lifetime,
-                                                        const char *                  tag = nullptr);
-
-// Free a buffer previously obtained from unified_cache_allocate().
-void unified_cache_deallocate(int device_id, void * ptr, size_t size, unified_cache::alloc_lifetime lifetime);
-
 // Fill an existing unified-cache allocation by copying a host-pinned pattern
 // buffer through mem_handle operands.  This avoids post-load raw device memset
 // commands while preserving allocation/chunk leases for the destination.
@@ -10361,6 +10329,16 @@ void unified_cache_file_mapped_load_leave() noexcept;
 // survives llama-completion's default log threshold (§5.3 "Where the lead reads both counters").
 void unified_cache_file_mapped_counters_log();
 
+// The mode GGML_SYCL_EXPERT_MAPPED_PARITY asks unified_cache::report_expert_mapped_parity for ("1", "flip"), or null
+// when it is unset, empty, 0 or any other value (named once on stderr). Read once per process and nothing else, so the
+// model teardown hook asks it before it touches a cache, and the report asks the same function, so the two cannot
+// disagree on whether it is on.
+const char * unified_cache_expert_mapped_parity_mode();
+
+// The parity report of the model in `slot`, on every device cache that exists: one [EXPERT-MAPPED-PARITY] line each.
+// Off unless GGML_SYCL_EXPERT_MAPPED_PARITY is 1 or flip, at the cost of reading a value cached once per process.
+void unified_cache_report_expert_mapped_parity(uint32_t slot);
+
 // A cache materialization on this thread: direct_stage_weight, the expert stages and the fills they run. Its copies of
 // mapped bytes are the materialization itself, not a device read of the file, so they are not counted. Thread-local:
 // another thread's copy during the materialization is still counted.
@@ -10504,9 +10482,6 @@ size_t unified_cache_host_zone_used(host_zone_id zone);
 size_t unified_cache_host_zone_capacity(host_zone_id zone);
 size_t unified_cache_host_zone_largest_free_block(host_zone_id zone);
 
-// Allocate from expert budget (or host fallback).
-unified_cache::vram_alloc_result unified_cache_allocate_expert(int device_id, size_t size);
-
 // Query actual L0 free VRAM (with safety margin).
 size_t unified_cache_available_device(int device_id);
 
@@ -10565,8 +10540,10 @@ struct moe_inference_buffers {
 
 // Pre-allocate MoE inference buffers for a device.
 // Call during moe_hybrid_init_once() after model architecture is known.
-// Uses unified_cache_allocate() internally — respects budget and falls back to host.
-// Returns true if all buffers were allocated successfully.
+// Each buffer comes from unified_alloc with the CONTROL role, so the cache decides its tier; a refusal is not
+// retried elsewhere. Returns false only when device_id is out of range or the expert pointer tables cannot be
+// allocated: an IDs-staging, compact-pointer or compact-missing-flag buffer that cannot be allocated is logged and
+// left unset, and the call still returns true.
 bool moe_preallocate_inference_buffers(int device_id, const moe_buffer_params & params);
 
 // Get the pre-allocated MoE buffers for a device.

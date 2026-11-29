@@ -248,7 +248,7 @@ def table_violations(src: dict[str, str]) -> list[str]:
     # The fills this task adds are queued, not waited: only commands behind them on the same in-order queue read the
     # table, and the submitting thread takes no new host wait. The runtime branch's own fill predates them.
     fill = "ggml_sycl::mem_fill_async(table_handle, 0, bytes, queue);"
-    swap = "extra->weight().moe_expert_ptrs_handle[device] = std::move(table_handle);"
+    swap = "w.moe_expert_ptrs_handle[device] = std::move(table_handle);"
     if not has(prealloc, fill) or not has(prealloc, swap) or find(prealloc, fill) > find(prealloc, swap):
         found.append("table-zero: a preallocated table is not zeroed before it becomes the weight's table")
     if not has(runtime, "ggml_sycl::mem_fill(table_handle, 0, bytes, queue);") and not has(runtime, fill):

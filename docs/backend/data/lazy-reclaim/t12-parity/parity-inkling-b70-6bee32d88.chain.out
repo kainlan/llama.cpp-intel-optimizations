@@ -1,0 +1,9 @@
+=== ARM parity-inkling-b70 06:54:05 load=6.79 ninja=0 driver=26.44.40734.10-1~26.04~ppa2
+HEAD=6bee32d88 ninja=0 load=6.79 before: HostBacking_kB: 3377092 MemAvailable: 187635740 kB Shmem: 1824288 kB 
+peak HostBacking_kB=13942732 (2 s samples while the command ran)
+CMD_RC=0
+settled HostBacking_kB: 3953876 MemAvailable: 190152968 kB Shmem: 1819128 kB 
+kernel_gpu_lines=0
+ARM_RESULT parity-inkling-b70 rc=0 kernel_lines=0 tag_lines=1
+[EXPERT-MAPPED-PARITY] device=0 compared=6144 equal=6144 differ=0 not_aos=0 not_mapped=0 shared=1024 bytes=19619905536 differ_owned=0 slot=0 device_experts=6144 no_source=0 retired=0 not_ready=0 unread=0 not_located=0
+ARM_PARITY parity-inkling-b70 lines=1 partition=ok  skipped_or_failed=0

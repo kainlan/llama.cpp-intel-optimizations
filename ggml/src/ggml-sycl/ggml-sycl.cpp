@@ -53,6 +53,7 @@
 #include <utility>
 #if !defined(_WIN32)
 #    include <dlfcn.h>
+#    include <fcntl.h>
 #    include <sys/mman.h>
 #    include <sys/resource.h>
 #    include <sys/stat.h>
@@ -11437,6 +11438,16 @@ void ggml_backend_sycl_model_unloaded(uint32_t slot) {
     // Bare slots cannot prove generation/owner identity. Keep this compatibility
     // wrapper fail-closed rather than risking teardown of a reused slot.
     GGML_LOG_WARN("[SYCL] rejected generation-less model teardown for slot %u\n", slot);
+}
+
+void ggml_backend_sycl_model_teardown_begin(ggml_sycl_model_token token) {
+    // A read-only diagnostic, so it takes no lifecycle token or module guard: the gate is asked first, and with it off
+    // (anything but 1 or flip) nothing else runs. Here, before the owner frees a weight buffer, the model's device
+    // experts are still in the cache and the SYCL_Mapped reservations they were staged from are still held by their
+    // buffers.
+    if (ggml_sycl::unified_cache_expert_mapped_parity_mode() != nullptr) {
+        ggml_sycl::unified_cache_report_expert_mapped_parity(token.slot);
+    }
 }
 
 ggml_sycl_lifecycle_result ggml_backend_sycl_model_unloaded_token(ggml_sycl_model_token token) {
@@ -30709,6 +30720,190 @@ std::string test_expert_refill_belongs_to_the_lending_model() {
             test_evict_host_entries(fx, 0, lent_expert));
     }
     return {};
+}
+
+std::string test_expert_mapping_bounce_probe() {
+    // What it costs to bring an expert from the model file's mapping back to the device through pinned staging: the
+    // submitting thread copies each expert-sized chunk from the mapping into an EXPERT_STAGING stage and submits one
+    // H2D from it on the BCS queue, with no host wait between the two. It measures and asserts no speed. It prints
+    // [BOUNCE-PROBE] at WARN:
+    //   bytes            one chunk, about one GPT-OSS 20B MXFP4 expert member (2880 x 2880 at 4.25 bits);
+    //   submit_us        the mean memcpy plus H2D submit per chunk, pages warm;
+    //   gbps             the warm bounce's rate, from the first memcpy to the last H2D's completion;
+    //   direct_gbps      the same H2Ds from the filled stages alone, the pinned rate the bounce is held against;
+    //   staged_h2d_delta the stage-to-device copies that took the copy path's staged branch, which must be none;
+    //   cold_us          the mean memcpy plus submit per chunk on the first pass, with no page of the file cached,
+    //                    and cold_gbps that pass's rate; resident_before says how many were;
+    //   direct_submit_us the mean H2D submit per chunk with no memcpy, for the share of submit_us the copy is;
+    //   alloc_us         the mean time to allocate one stage, outside submit_us;
+    //   probed_gbps      the device's load-time pinned H2D probe, 0 when no load probed it.
+    // The waits on the H2D events are the probe's, to time completion and to compare bytes. Its one assertion: the
+    // device copies of the last chunks equal the file's bytes.
+#    if defined(_WIN32)
+    // No file-mapping tier on this platform.
+    return {};
+#    else
+    constexpr size_t chunk_bytes = 4u << 20;
+    constexpr size_t n_chunks    = 16;
+    constexpr size_t file_bytes  = chunk_bytes * n_chunks;
+    constexpr size_t n_dst       = 4;  // a device ring: the in-order BCS queue orders the reuse of each slot
+
+    test_loan_fixture fx(/*layers=*/1, /*experts=*/1, /*model_id=*/0x626f756e63ull);
+    if (!fx.cache) {
+        return "no unified cache for device 0";
+    }
+    if (!test_ensure_weight_zone(fx.cache, *fx.queue, n_dst * chunk_bytes)) {
+        return "no WEIGHT zone could be reserved";
+    }
+    sycl::queue & bcs = fx.cache->get_bcs_queue();
+
+    // The file's bytes, page aligned so an O_DIRECT write takes them.
+    const size_t         page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    std::vector<uint8_t> image_storage(file_bytes + page);
+    uint8_t * const      image =
+        image_storage.data() + (page - reinterpret_cast<uintptr_t>(image_storage.data()) % page) % page;
+    for (size_t b = 0; b < file_bytes; ++b) {
+        image[b] = static_cast<uint8_t>((b * 131 + (b >> 12) * 7 + 0x5b) & 0xff);
+    }
+    // In the working directory, not /tmp (a tmpfs, whose pages are always resident), and written with O_DIRECT, so no
+    // page of the file is cached when it is mapped and the first pass reads it cold. A file system that refuses
+    // O_DIRECT takes a cached write instead, and resident_before then shows the first pass warm. So does one that opens
+    // the file but refuses or shortens a direct write: O_DIRECT is cleared and the whole file is written again from
+    // offset 0.
+    char path[]       = "./test-bounce-probe-XXXXXX";
+    int  fd           = ::mkostemp(path, O_DIRECT);
+    bool direct_write = fd >= 0;
+    if (fd < 0) {
+        std::strcpy(path, "./test-bounce-probe-XXXXXX");
+        fd = ::mkstemp(path);
+    }
+    if (fd < 0) {
+        return "no file for the bounce probe in the working directory";
+    }
+    // Unlinked at once, so a killed run leaves no 64 MiB file behind: the mapping takes the fd (and dups it), not path.
+    ::unlink(path);
+    size_t written = 0;
+    for (int write_round = 0; write_round < 2 && written < file_bytes; ++write_round) {
+        if (write_round == 1) {
+            const int flags = ::fcntl(fd, F_GETFL);
+            if (!direct_write || flags < 0 || ::fcntl(fd, F_SETFL, flags & ~O_DIRECT) != 0) {
+                break;
+            }
+            direct_write = false;
+            written      = 0;
+        }
+        while (written < file_bytes) {
+            const ssize_t n = ::pwrite(fd, image + written, file_bytes - written, static_cast<off_t>(written));
+            if (n <= 0) {
+                break;
+            }
+            written += static_cast<size_t>(n);
+        }
+    }
+    file_mapping_request req{};
+    req.device      = fx.device;
+    req.fd          = fd;
+    req.file_size   = file_bytes;
+    req.reservation = { 0, file_bytes };
+    req.role        = alloc_role::WEIGHT;
+    req.segments.push_back({ 0, file_bytes });
+    allocation_result mapped = written == file_bytes ? unified_allocate_file_mapping(req) : allocation_result{};
+    ::close(fd);
+    if (written != file_bytes) {
+        return test_loan_fail("the bounce probe's file was written %zu of %zu bytes", written, file_bytes);
+    }
+    if (!mapped) {
+        return test_loan_fail("the file-mapping tier refused the bounce probe's %zu bytes", file_bytes);
+    }
+    const uint8_t * const map     = static_cast<const uint8_t *>(mapped.owner.metadata().ptr);
+    const mem_handle      mapping = mem_handle::from_owned_alloc(std::move(mapped.owner));
+
+    std::vector<unsigned char> residency((file_bytes + page - 1) / page);
+    size_t                     resident_before = 0;
+    if (::mincore(const_cast<uint8_t *>(map), file_bytes, residency.data()) == 0) {
+        for (unsigned char r : residency) {
+            resident_before += r & 1;
+        }
+    } else {
+        resident_before = residency.size();  // unknown: read as warm, never as cold
+    }
+
+    std::vector<mem_handle> dst;
+    for (size_t k = 0; k < n_dst; ++k) {
+        dst.push_back(::ggml_sycl_device_expert_alloc(fx.device, chunk_bytes));
+        if (!dst.back().valid()) {
+            return test_loan_fail("no WEIGHT zone room for device slot %zu of the bounce probe", k);
+        }
+    }
+    auto us_since = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    };
+    std::vector<mem_handle> stages(n_chunks);
+    const auto              alloc_t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < n_chunks; ++i) {
+        if (!alloc_pinned_stage_handle_terminal(chunk_bytes, bcs, fx.device, "bounce-probe", false, &stages[i])) {
+            return test_loan_fail("no pinned EXPERT_STAGING stage of %zu bytes for chunk %zu", chunk_bytes, i);
+        }
+    }
+    const double alloc_us = us_since(alloc_t0) / n_chunks;
+
+    // One pass: per chunk, the memcpy from the mapping into its stage and the H2D submit, timed together; with
+    // `from_mapping` false the stages already hold the chunks and only the H2Ds run. Returns the summed submit time
+    // and the wall time to the last completion, and adds the staged copies to `staged`.
+    uint64_t staged = 0;
+    auto     pass   = [&](bool from_mapping, double & submit_us, double & wall_us) {
+        std::vector<sycl::event> events;
+        events.reserve(n_chunks);
+        const uint64_t staged_before = mem_copy_staged_wait_census_this_thread().staged_h2d;
+        const auto     t0            = std::chrono::steady_clock::now();
+        submit_us                    = 0.0;
+        for (size_t i = 0; i < n_chunks; ++i) {
+            const auto s0 = std::chrono::steady_clock::now();
+            if (from_mapping) {
+                std::memcpy(stages[i].resolve().ptr, map + i * chunk_bytes, chunk_bytes);
+            }
+            events.push_back(mem_copy_async(dst[i % n_dst], stages[i], chunk_bytes, bcs));
+            submit_us += us_since(s0);
+        }
+        staged += mem_copy_staged_wait_census_this_thread().staged_h2d - staged_before;
+        for (sycl::event & e : events) {
+            e.wait_and_throw();
+        }
+        wall_us = us_since(t0);
+    };
+    auto gbps = [](double us) {
+        return us > 0.0 ? static_cast<double>(file_bytes) / (us * 1e3) : 0.0;
+    };
+
+    double cold_submit_us = 0.0, cold_wall_us = 0.0;
+    double warm_submit_us = 0.0, warm_wall_us = 0.0;
+    double direct_submit_us = 0.0, direct_wall_us = 0.0;
+    pass(/*from_mapping=*/true, cold_submit_us, cold_wall_us);
+    pass(/*from_mapping=*/true, warm_submit_us, warm_wall_us);
+
+    // The bounce's bytes: each ring slot holds the last chunk the warm pass sent it.
+    mem_handle readback = ::ggml_sycl_host_expert_alloc(fx.device, chunk_bytes);
+    if (!readback.valid()) {
+        return "no pinned host storage for the bounce probe's readback";
+    }
+    for (size_t k = 0; k < n_dst; ++k) {
+        const size_t chunk = n_chunks - n_dst + k;
+        mem_copy_async(readback, dst[chunk % n_dst], chunk_bytes, *fx.queue).wait_and_throw();
+        if (std::memcmp(readback.resolve().ptr, image + chunk * chunk_bytes, chunk_bytes) != 0) {
+            return test_loan_fail("chunk %zu reached the device unequal to the file's bytes", chunk);
+        }
+    }
+    pass(/*from_mapping=*/false, direct_submit_us, direct_wall_us);
+
+    GGML_LOG_WARN(
+        "[BOUNCE-PROBE] bytes=%zu submit_us=%.1f gbps=%.2f direct_gbps=%.2f staged_h2d_delta=%llu cold_us=%.1f "
+        "cold_gbps=%.2f direct_submit_us=%.1f alloc_us=%.1f probed_gbps=%.2f resident_before=%zu/%zu direct_write=%d "
+        "chunks=%zu\n",
+        chunk_bytes, warm_submit_us / n_chunks, gbps(warm_wall_us), gbps(direct_wall_us), (unsigned long long) staged,
+        cold_submit_us / n_chunks, gbps(cold_wall_us), direct_submit_us / n_chunks, alloc_us,
+        ::ggml_sycl_h2d_probed_gbps(fx.device), resident_before, residency.size(), direct_write ? 1 : 0, n_chunks);
+    return {};
+#    endif
 }
 
 }  // namespace ggml_sycl
@@ -68735,19 +68930,28 @@ struct f32_small_gemv_kernel;
         ggml_sycl::unified_cache * cache         = nullptr;
         sycl::queue *              stream        = nullptr;
         bool                       submitted     = false;
+
+        // Releases the pins the kernel's event did not take over. A destructor cannot rethrow. A drain that threw has
+        // not shown the submitted kernel done, so the pins stay set: a weight left pinned only stays in VRAM, while one
+        // unpinned under a kernel that may still read it could be evicted beneath it.
         ~small_gemv_pin_guard() noexcept {
-            if (cache && unpinned_from < pin_count) {
-                if (submitted && stream) {
-                    try {
-                        stream->wait();
-                    } catch (...) {
-                    }
+            if (!cache || unpinned_from >= pin_count) {
+                return;
+            }
+            if (submitted && stream) {
+                try {
+                    stream->wait();
+                } catch (...) {
+                    GGML_LOG_ERROR("[MUL_MAT] f32 small GEMV: the stream drain failed, %d weight pin(s) stay set\n",
+                                   pin_count - unpinned_from);
+                    return;
                 }
-                for (int i = unpinned_from; i < pin_count; ++i) {
-                    try {
-                        cache->unpin(pins[i].key, pins[i].layout);
-                    } catch (...) {
-                    }
+            }
+            for (int i = unpinned_from; i < pin_count; ++i) {
+                try {
+                    cache->unpin(pins[i].key, pins[i].layout);
+                } catch (...) {
+                    GGML_LOG_ERROR("[MUL_MAT] f32 small GEMV: an unpin failed, the weight's pin stays set\n");
                 }
             }
         }
@@ -68881,6 +69085,9 @@ struct f32_small_gemv_kernel;
                 const auto & p = pin_guard.pins[pin_guard.unpinned_from];
                 pin_guard.cache->unpin_on_event(p.key, p.layout, kernel_event);
             }
+        } catch (const ggml_sycl_fallback_error &) {
+            // A planned refusal is never swallowed; ~small_gemv_pin_guard() drains the stream and unpins on the way.
+            throw;
         } catch (...) {
             // Fall through to ~small_gemv_pin_guard(), which drains stream and unpins remaining pins.
         }
@@ -122313,6 +122520,31 @@ static void ggml_sycl_segment_forward_or_throw(ggml_backend_sycl_context & ctx, 
     ggml_sycl::host_dispatch_fail_closed(ok, counters, ctx.device, node, role);
 }
 
+// Ends a graph's recording when an exception leaves the code between begin_recording() and end_recording(). The
+// caller runs the work directly next, and those submissions must reach the device, not the abandoned graph, without
+// depending on what destroying a graph that is still recording does to its queue. Declared after the recorder scope,
+// so the recording ends before the scope puts the recording state back. open is set right after begin_recording()
+// and cleared right before end_recording().
+struct recording_end_guard {
+    sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph;
+    bool                                                       open = false;
+
+    explicit recording_end_guard(sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph) : graph(graph) {}
+
+    // A copy would end the recording twice.
+    recording_end_guard(const recording_end_guard &)             = delete;
+    recording_end_guard & operator=(const recording_end_guard &) = delete;
+
+    ~recording_end_guard() {
+        if (open) {
+            try {
+                graph.end_recording();
+            } catch (...) {
+            }
+        }
+    }
+};
+
 // Records one decode split into `slot` and runs it, so the split has executed when this returns. A run that fails
 // to record runs directly and stays direct in the slot. Everything a recorded graph baked a pointer to is retained
 // in the slot: what the recording sink collected, the pool scratch freed while recording, the Q8 activation
@@ -122388,19 +122620,7 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
                                               &slot.retained_handles, false);
 
             // A throw mid-recording ends the recording before the recorder puts the state back.
-            struct recording_end_guard {
-                sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph;
-                bool                                                       open = false;
-
-                ~recording_end_guard() {
-                    if (open) {
-                        try {
-                            graph.end_recording();
-                        } catch (...) {
-                        }
-                    }
-                }
-            } end_guard{ seg_graph };
+            recording_end_guard end_guard{ seg_graph };
 
             seg_graph.begin_recording(*stream);
             end_guard.open = true;
@@ -134199,6 +134419,19 @@ normal_dispatch:
                 }
             } recording_guard{ sycl_ctx };
 
+            // Both handlers below run this body, and the graph runs directly. The unrecordable-source error is thrown
+            // while nodes are being recorded, ahead of end_recording, finalize and the submission, so nothing the
+            // re-record recorded ran. A sycl::exception can come from anywhere in the try, the submission and the
+            // replay-futility clear after it included: then the graph may already have run, and the direct run
+            // repeats it. The unwind has already ended a recording still open and put the recording state back.
+            auto run_after_failed_rerecord = [&](const char * what) {
+                GGML_LOG_ERROR("[SYCL-GRAPH] re-record+re-finalize failed: %s, falling back\n", what);
+                g_graph_diag_counters.rerecord_failures.fetch_add(1, std::memory_order_relaxed);
+                // Invalidate and force re-record on next call
+                sycl_exec_graph_clear_active(sycl_ctx, "rerecord-failed");
+                compute_impl_unlocked();
+            };
+
             try {
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()),
                                                         { sycl_ex::property::graph::assume_buffer_outlives_graph{} });
@@ -134214,9 +134447,12 @@ normal_dispatch:
                 // recording's snapshot stays.
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
                                                   sycl_ctx->stream(), &sycl_ctx->graph_retained_handles, false);
+                recording_end_guard      end_guard{ model_sycl_graph };
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                end_guard.open = true;
                 g_graph_memcpy_count_during_recording.store(0, std::memory_order_relaxed);
                 compute_impl();
+                end_guard.open = false;
                 model_sycl_graph.end_recording();
                 {
                     int mc = g_graph_memcpy_count_during_recording.load(std::memory_order_relaxed);
@@ -134251,12 +134487,9 @@ normal_dispatch:
                     sycl_exec_graph_clear_active(sycl_ctx, "replay-futility");
                 }
             } catch (const sycl::exception & exc) {
-                // Unwinding has already put the recording state back.
-                GGML_LOG_ERROR("[SYCL-GRAPH] re-record+re-finalize failed: %s, falling back\n", exc.what());
-                g_graph_diag_counters.rerecord_failures.fetch_add(1, std::memory_order_relaxed);
-                // Invalidate and force re-record on next call
-                sycl_exec_graph_clear_active(sycl_ctx, "rerecord-failed");
-                compute_impl_unlocked();
+                run_after_failed_rerecord(exc.what());
+            } catch (const ggml_sycl_graph_unrecordable_error & exc) {
+                run_after_failed_rerecord(exc.what());
             }
             GGML_SYCL_DEBUG("[SYCL-GRAPH] re-record+update done\n");
         } else if (sycl_ctx->exec_graph) {
@@ -134302,6 +134535,24 @@ normal_dispatch:
                     }
                 }
             } recording_guard{ sycl_ctx };
+
+            // Both handlers below run this body: the graph runs directly, and this context records no more graphs.
+            // The unrecordable-source error is thrown while nodes are being recorded, ahead of end_recording, finalize
+            // and the submission, so nothing the recording recorded ran. A sycl::exception can come from anywhere in
+            // the try, the submission and the replay-futility clear after it included: then the graph may already
+            // have run, and the direct run repeats it. The unwind has already ended a recording still open and put
+            // the recording state back.
+            auto run_after_failed_recording = [&](const char * what) {
+                sycl_ctx->fa_graph_ptrs_valid = false;
+                sycl_ctx->fa_graph_ptrs.clear();
+                GGML_LOG_WARN("[SYCL-GRAPH] recording failed, disabling graphs: %s\n", what);
+                g_graph_diag_counters.full_record_failures.fetch_add(1, std::memory_order_relaxed);
+                sycl_ctx->graphs_disabled = true;
+
+                sycl_exec_graph_clear_active(sycl_ctx, "recording-failed");
+                compute_impl_unlocked();
+                record_completion(false);
+            };
 
             try {
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()),
@@ -134350,11 +134601,14 @@ normal_dispatch:
                 g_sycl_extra_submit_count_during_recording.store(0);
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
                                                   sycl_ctx->stream(), &sycl_ctx->graph_retained_handles, true);
+                recording_end_guard      end_guard{ model_sycl_graph };
                 g_graph_memcpy_count_during_recording.store(0, std::memory_order_relaxed);
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                end_guard.open = true;
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] calling compute_impl...\n");
                 compute_impl();
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] end_recording...\n");
+                end_guard.open = false;
                 model_sycl_graph.end_recording();
                 {
                     int mc = g_graph_memcpy_count_during_recording.load(std::memory_order_relaxed);
@@ -134394,17 +134648,10 @@ normal_dispatch:
 
                 GGML_SYCL_DEBUG("[SYCL-GRAPH] execute done\n");
             } catch (const sycl::exception & exc) {
-                // Unwinding has already put the recording state back.
-                sycl_ctx->fa_graph_ptrs_valid = false;
-                sycl_ctx->fa_graph_ptrs.clear();
-                GGML_LOG_WARN("[SYCL-GRAPH] recording failed, disabling graphs: %s\n", exc.what());
-                g_graph_diag_counters.full_record_failures.fetch_add(1, std::memory_order_relaxed);
-                sycl_ctx->graphs_disabled = true;
-
-                sycl_exec_graph_clear_active(sycl_ctx, "recording-failed");
-                compute_impl_unlocked();
-                record_completion(false);
-
+                run_after_failed_recording(exc.what());
+                return GGML_STATUS_SUCCESS;
+            } catch (const ggml_sycl_graph_unrecordable_error & exc) {
+                run_after_failed_recording(exc.what());
                 return GGML_STATUS_SUCCESS;
             }
         }
@@ -135264,11 +135511,12 @@ static bool ggml_sycl_plan_cpu_work_is_dense_type(const ggml_sycl::placement_ent
 // consults when it declines an op because its data is host-planned, together
 // with supports_op's MUL_MAT allowlist type decline, which holds wherever the
 // plan put the weight. supports_op's other declines are outside this predicate:
-// those by the activation's shape (Q4_1 against a one-row activation, for one)
-// need the graph, which the plan does not carry, and those by op kind (a
-// GET_ROWS of a type with no SYCL gather kernel, for one) are not questions of
-// the MUL_MAT allowlist. The result names the clause that fired (nullptr =
-// none); each clause is a residency decline or the allowlist type decline:
+// those by the activation's shape (an IQ weight against a one-row activation
+// with several planes, for one) need the graph, which the plan does not carry,
+// and those by op kind (a GET_ROWS of a type with no SYCL gather kernel, for
+// one) are not questions of the MUL_MAT allowlist. The result names the clause
+// that fired (nullptr = none); each clause is a residency decline or the
+// allowlist type decline:
 //   "layer"      a dense layer planned on the host (layer_device < 0;
 //                ggml_sycl_op_is_planned_on_host's "layer_device<0").
 //   "kv"         a layer whose KV is planned on the host, using the plan's own
@@ -135881,10 +136129,6 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
                     if (a->ne[2] != b->ne[2] || a->ne[2] > 2) {
                         return false;
                     }
-                }
-                if (a_type == GGML_TYPE_Q4_1 && b->ne[1] == 1) {
-                    // Q4_1 small-n path can exceed error tolerance; prefer fallback.
-                    return false;
                 }
                 if (a_type == GGML_TYPE_IQ4_NL || a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ3_XXS ||
                     a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ2_XXS || a_type == GGML_TYPE_IQ2_XS ||
@@ -138373,6 +138617,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_execution_session_finish_reset") == 0) {
         return (void *) ggml_backend_sycl_execution_session_finish_reset;
+    }
+    if (strcmp(name, "ggml_backend_sycl_model_teardown_begin") == 0) {
+        return (void *) ggml_backend_sycl_model_teardown_begin;
     }
     if (strcmp(name, "ggml_backend_sycl_model_unloaded_token") == 0) {
         return (void *) ggml_backend_sycl_model_unloaded_token;

@@ -8,11 +8,15 @@
 // Usage:
 //   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-lazy-reclaim-mock
 
+#include "alloc-registry.hpp"
 #include "ggml.h"
 #include "mem-handle.hpp"
 #include "sycl-selector-fallback.hpp"
 #include "test-skip.h"
 #include "unified-cache.hpp"
+
+#include <CL/cl.h>
+#include <dlfcn.h>
 
 #include <atomic>
 #include <cstdint>
@@ -518,6 +522,276 @@ void probe_host_fallback_stage(unified_cache * cache, sycl::queue & q) {
     (void) control.owner.reset();
 }
 
+// A row of the pointer registry (alloc_registry) over a block the case owns, removed on every path out of the case.
+struct pointer_registry_row {
+    const void * ptr;
+
+    pointer_registry_row(const void * p, size_t size, alloc_type type) : ptr(p) {
+        alloc_registry::instance().register_alloc(p, size, -1, type);
+    }
+
+    ~pointer_registry_row() { alloc_registry::instance().unregister_alloc(ptr); }
+
+    pointer_registry_row(const pointer_registry_row &)             = delete;
+    pointer_registry_row & operator=(const pointer_registry_row &) = delete;
+};
+
+// An incomplete event the cache can be made to depend on, for a case in which the cache submits a barrier behind it.
+// event_gate cannot be used there: submitting a barrier whose dependencies reach a host_task event blocks the
+// submitting thread until that event completes, so the case would hold itself. This is an OpenCL user event (the mock's
+// device is OpenCL), imported as a SYCL event: a backend event the case completes with open(). The two OpenCL entry
+// points are looked up in the loader the SYCL OpenCL adapter already loaded, which keeps it loaded. The case does not
+// release the user event: the import hands it to the SYCL event. The destructor opens it.
+struct user_event_gate {
+    using create_fn = cl_event (*)(cl_context, cl_int *);
+    using status_fn = cl_int (*)(cl_event, cl_int);
+
+    cl_event    native     = nullptr;
+    status_fn   set_status = nullptr;
+    bool        is_open    = false;
+    sycl::event event;
+
+    explicit user_event_gate(sycl::queue & queue) {
+        void * loader = dlopen("libOpenCL.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        if (loader == nullptr || queue.get_backend() != sycl::backend::opencl) {
+            return;
+        }
+        auto create = reinterpret_cast<create_fn>(dlsym(loader, "clCreateUserEvent"));
+        set_status  = reinterpret_cast<status_fn>(dlsym(loader, "clSetUserEventStatus"));
+        dlclose(loader);
+        if (create == nullptr || set_status == nullptr) {
+            return;
+        }
+        const sycl::context context = queue.get_context();
+        cl_int              err     = CL_SUCCESS;
+
+        native = create(sycl::get_native<sycl::backend::opencl>(context), &err);
+        if (native == nullptr || err != CL_SUCCESS) {
+            native = nullptr;
+            return;
+        }
+        // sycl::make_event<backend::opencl> takes a vector of events in this DPC++ and does not compile for one; this
+        // is the exported function it forwards to.
+        event = sycl::detail::make_event(reinterpret_cast<ur_native_handle_t>(native), context, sycl::backend::opencl);
+    }
+
+    bool valid() const { return native != nullptr; }
+
+    void open() {
+        if (native != nullptr && !is_open) {
+            is_open = true;
+            (void) set_status(native, CL_COMPLETE);
+            event.wait();
+        }
+    }
+
+    ~user_event_gate() { open(); }
+
+    user_event_gate(const user_event_gate &)             = delete;
+    user_event_gate & operator=(const user_event_gate &) = delete;
+};
+
+// The compute half of a DMA stream's slice: here it only orders behind the slice's copy.
+sycl::event dma_slice_after_copy(sycl::queue & queue,
+                                 void *,
+                                 size_t,
+                                 size_t,
+                                 const void *,
+                                 const std::vector<sycl::event> & deps) {
+    return queue.ext_oneapi_submit_barrier(deps);
+}
+
+// Whether allocation `alloc_id` still has its runtime registry row at `ptr`. The release that follows the owner's last
+// reference erases the row, so this reads the owner's liveness without holding a reference to it.
+bool registry_row_live(const void * ptr, uint64_t alloc_id) {
+    alloc_metadata row{};
+    return unified_lookup_runtime_allocation(ptr, &row) && row.alloc_id == alloc_id;
+}
+
+// How many sycl::free calls unified_free_record has made in this process; it counts each one before it makes it.
+uint64_t sycl_free_count() {
+    uint64_t malloc_frees = 0;
+    uint64_t sycl_frees   = 0;
+    unified_cache_test_free_branch_counts(&malloc_frees, &sycl_frees);
+    return sycl_frees;
+}
+
+// A DMA stream's slice copy is held behind a gate while a larger request resizes the one-slot staging pool, which
+// queues the old buffer's free, and a deferred-free pass runs. The old buffer the copy writes must keep its owner until
+// the copy completes, and lose it once the copy is done.
+//
+// The mock's staging buffer is a raw device allocation, and the OpenCL CPU runtime's sycl::free of a buffer a pending
+// command uses waits for that command. So a pass that drops the last owner while the copy is gated would block on the
+// gate this thread holds. The pass runs on a second thread instead, and this thread watches the sycl::free count:
+// unified_free_record counts a sycl::free before it calls it, so a count that moves while the copy is gated is the old
+// buffer's owner dying (nothing else is queued: the pool has one slot, and the case flushes earlier frees first), and
+// a pass that returns with the count unmoved released no owner. Neither outcome depends on timing.
+void probe_dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sycl::queue & q) {
+    std::printf("a DMA slice copy holds its staging buffer's owner across a resize of the pool:\n");
+    constexpr size_t SLOTS = 1;
+    // The source must be one the copy reads directly: an endpoint mem-ops cannot show to be host USM takes its staged
+    // copy, which waits on the copy's dependencies on this thread before it submits, so the gate below would hold the
+    // case itself, not the copy. A pinned-pool block has a runtime row (the source view's extent) but no row in the
+    // pointer registry, and with no host zones its owner does not vouch for it; the case gives it the pointer
+    // registry's HOST_PINNED row a tracked pinned allocation carries.
+    alloc_request    req{};
+    req.queue                               = &q;
+    req.device                              = MOCK_DEVICE;
+    req.size                                = EXPERT_BYTES;
+    req.alignment                           = 256;
+    req.intent.role                         = alloc_role::WEIGHT;
+    req.intent.category                     = runtime_category::EXPERT_CACHE;
+    req.intent.cohort_id                    = "lazy_reclaim_mock_dma_source";
+    req.intent.constraints.must_host_pinned = true;
+    req.intent.constraints.use_pinned_pool  = true;
+    allocation_result src                   = unified_allocate_owner(req);
+    void *            src_ptr               = src ? src.owner.metadata().ptr : nullptr;
+    CHECK(src_ptr != nullptr, "dma resize: the host-pinned source was refused");
+    if (!src_ptr) {
+        return;
+    }
+    std::memset(src_ptr, 0x4B, EXPERT_BYTES);
+    const pointer_registry_row src_row(src_ptr, EXPERT_BYTES, alloc_type::HOST_PINNED);
+
+    // The slot the stream's slice copies into. The pool's handout is dropped at the end of the block, so the case
+    // itself holds no reference to the buffer.
+    void *         old_slot = nullptr;
+    alloc_metadata old_row{};
+    {
+        unified_cache::dma_staging_buffers pool{};
+        CHECK(cache->get_dma_staging_buffers(EXPERT_BYTES, SLOTS, pool), "dma resize: the staging pool was refused");
+        old_slot = pool.count > 0 ? pool.buffers[0] : nullptr;
+    }
+    const bool registered = old_slot != nullptr && unified_lookup_runtime_allocation(old_slot, &old_row);
+    CHECK(registered, "dma resize: the staging buffer has no registry row");
+    if (!registered) {
+        return;
+    }
+    cache->process_deferred_frees_public();
+
+    user_event_gate g(q);
+    CHECK(g.valid(), "dma resize: no OpenCL user event for the gate");
+    if (!g.valid()) {
+        return;
+    }
+
+    cache_ptr_view view{};
+    view.ptr      = src_ptr;
+    view.size     = EXPERT_BYTES;
+    view.location = cache_location::HOST_PINNED;
+    unified_cache::dma_stream_result streamed =
+        cache->stream_dma(view, EXPERT_BYTES, EXPERT_BYTES, SLOTS, dma_slice_after_copy, nullptr, { g.event });
+    CHECK(streamed.ok && streamed.slices == 1, "dma resize: the stream did not submit its one slice");
+
+    // The new pool's slot: the case releases the pool at its end, because shutdown_unified_cache() refuses while
+    // an owner the pool holds is live. The handout is dropped at the end of the block, as above.
+    void *         new_slot = nullptr;
+    alloc_metadata new_row{};
+    bool           resized = false;
+    {
+        unified_cache::dma_staging_buffers bigger{};
+        resized = cache->get_dma_staging_buffers(2 * EXPERT_BYTES, SLOTS, bigger) &&
+                  bigger.slice_bytes == 2 * EXPERT_BYTES && bigger.count > 0;
+        new_slot = resized ? bigger.buffers[0] : nullptr;
+    }
+    CHECK(resized, "dma resize: the larger staging pool was refused");
+    CHECK(new_slot != nullptr && unified_lookup_runtime_allocation(new_slot, &new_row),
+          "dma resize: the larger staging buffer has no registry row");
+
+    const uint64_t    frees_before = sycl_free_count();
+    std::atomic<bool> pass_done{ false };
+    std::thread       pass([&] {
+        cache->process_deferred_frees_public();
+        pass_done.store(true);
+    });
+    while (!pass_done.load() && sycl_free_count() == frees_before) {
+        std::this_thread::yield();
+    }
+    const uint64_t frees_in_pass     = sycl_free_count() - frees_before;
+    const bool     freed_while_gated = frees_in_pass != 0;
+    if (freed_while_gated) {
+        g.open();  // the blocked free waits for the copy
+    }
+    pass.join();
+    const bool live_while_gated = !freed_while_gated && registry_row_live(old_slot, old_row.alloc_id);
+    std::printf(
+        "  old slot %p alloc_id=%llu: resized=%d, a pass with the copy gated: sycl::free calls %llu, owner live=%d\n",
+        old_slot, static_cast<unsigned long long>(old_row.alloc_id), resized ? 1 : 0,
+        static_cast<unsigned long long>(frees_in_pass), live_while_gated ? 1 : 0);
+    CHECK(live_while_gated, "dma resize: the old staging buffer's owner died while its slice copy was gated");
+
+    g.open();
+    if (streamed.ok) {
+        streamed.event.wait_and_throw();
+    }
+    CHECK(drain_retained_handles(true), "dma resize: the retained store did not drain after the copy");
+    cache->process_deferred_frees_public();
+    const bool live_after = registry_row_live(old_slot, old_row.alloc_id);
+    std::printf("  after the copy, a drain and a pass: owner live=%d\n", live_after ? 1 : 0);
+    CHECK(!live_after, "dma resize: the old staging buffer's owner outlived its copy");
+
+    // The release queues the pool's free behind a barrier on the cache's queue; once the queue is idle, a pass
+    // drops it.
+    cache->release_dma_staging_buffers_for_testing();
+    q.wait();
+    cache->process_deferred_frees_public();
+    CHECK(!registry_row_live(new_slot, new_row.alloc_id), "dma resize: the released staging pool is still live");
+}
+
+// A handout of the staging pool is held while a larger request resizes the one-slot pool. The pointer the handout
+// gives for its slot must stay the buffer its own owner holds, not become the resized pool's buffer: a holder reads
+// the pointer (a slice kernel's input) while its copy holds the owner, so the two must name one allocation.
+void probe_dma_handout_keeps_its_buffers_across_a_resize(unified_cache * cache, sycl::queue & q) {
+    std::printf("a DMA staging handout keeps its own buffer pointers across a resize of the pool:\n");
+    constexpr size_t SLOTS = 1;
+    cache->process_deferred_frees_public();
+
+    void *         held_slot  = nullptr;
+    void *         held_owned = nullptr;
+    void *         new_slot   = nullptr;
+    alloc_metadata held_row{};
+    alloc_metadata new_row{};
+    {
+        unified_cache::dma_staging_buffers held{};
+        const bool got = cache->get_dma_staging_buffers(EXPERT_BYTES, SLOTS, held) && held.count == SLOTS &&
+                         held.owners.size() == SLOTS && held.owners[0].valid();
+        CHECK(got, "dma handout: the staging pool was refused or handed out no owner");
+        if (!got) {
+            return;
+        }
+        held_owned = held.owners[0].resolve().ptr;
+        CHECK(held_owned != nullptr && unified_lookup_runtime_allocation(held_owned, &held_row),
+              "dma handout: the held owner's buffer has no registry row");
+
+        unified_cache::dma_staging_buffers bigger{};
+
+        const bool resized = cache->get_dma_staging_buffers(2 * EXPERT_BYTES, SLOTS, bigger) &&
+                             bigger.slice_bytes == 2 * EXPERT_BYTES && bigger.count == SLOTS;
+        CHECK(resized, "dma handout: the larger staging pool was refused");
+        new_slot = resized ? bigger.buffers[0] : nullptr;
+        CHECK(new_slot != nullptr && unified_lookup_runtime_allocation(new_slot, &new_row),
+              "dma handout: the larger staging buffer has no registry row");
+
+        held_slot = held.buffers[0];
+        std::printf("  held handout: buffers[0]=%p, owners[0] holds %p; resized pool's slot 0 %p\n", held_slot,
+                    held_owned, new_slot);
+        CHECK(held_slot == held_owned, "dma handout: the held handout's pointer is not the buffer its owner holds");
+        CHECK(held_slot != new_slot, "dma handout: the held handout's pointer moved to the resized pool's buffer");
+    }
+
+    // Both handouts are gone: a pass drops the old buffer, whose free the resize queued, and the release drops the
+    // new pool once the cache's queue is idle.
+    q.wait();
+    cache->process_deferred_frees_public();
+    CHECK(held_owned == nullptr || !registry_row_live(held_owned, held_row.alloc_id),
+          "dma handout: the old staging buffer outlived its handout");
+    cache->release_dma_staging_buffers_for_testing();
+    q.wait();
+    cache->process_deferred_frees_public();
+    CHECK(new_slot == nullptr || !registry_row_live(new_slot, new_row.alloc_id),
+          "dma handout: the released staging pool is still live");
+}
+
 }  // namespace
 
 int main(int, char ** argv) {
@@ -543,6 +817,8 @@ int main(int, char ** argv) {
 
     run_case("lease event", probe_retired_entry_waits_for_its_lease_event, cache, q);
     run_case("full zone", probe_full_zone_stage, cache, q);
+    run_case("dma resize", probe_dma_slice_keeps_its_staging_owner_across_a_resize, cache, q);
+    run_case("dma handout", probe_dma_handout_keeps_its_buffers_across_a_resize, cache, q);
     // A new case goes above this line: this one can leave the pinned pool's free list corrupted while the in-place
     // release is defective, so it runs last.
     run_case("host fallback", probe_host_fallback_stage, cache, q, true);

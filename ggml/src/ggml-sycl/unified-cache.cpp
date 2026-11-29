@@ -7660,7 +7660,7 @@ void unified_cache_test_counter_dump() {
 
 // The raw exit's view of the request that caused it. unified_alloc sets the
 // request around its raw call and the tracked wrapper sets the tag; a raw exit
-// reached without either (ensure_cached, allocate(tag)) prints cohort=- with
+// reached without either (ensure_cached) prints cohort=- with
 // its own tag. Thread-local, so a concurrent allocation never sees another's.
 namespace {
 thread_local const alloc_request * g_ext_alloc_request = nullptr;
@@ -15371,9 +15371,10 @@ size_t unified_cache::evict_one(size_t /* new_size */) {
                                                             host_pool_alloc(entry_size, 64);
 
                 if (host_dst) {
-                    // Issue async D2H copy through smart handles so host-pinned
-                    // ownership and source leases are retained until the event
-                    // completes.
+                    // Async D2H copy over non-owning views, which the copy's event retains. Neither end needs an owner:
+                    // the entry turns EVICTING below with this event as its eviction_event, and
+                    // finalize_evictions_locked() frees host_dst and releases the device block only once
+                    // event_complete(entry.eviction_event) is true. That check guards both ends.
                     sycl::queue & dq = get_dma_queue();
                     sycl::event   evt;
                     try {
@@ -15592,13 +15593,21 @@ sycl::event unified_cache::copy_to_device_async(void *                          
     const int     device_id  = get_device_id_from_queue(q);
     mem_handle    dst_handle = make_copy_handle_for_raw_ptr(dst, GGML_LAYOUT_AOS, device_id, size);
     mem_handle    src_handle = make_copy_handle_for_raw_ptr(const_cast<void *>(src), GGML_LAYOUT_AOS, device_id, size);
+    return copy_to_device_async(dst_handle, src_handle, size, deps, &q);
+}
 
+sycl::event unified_cache::copy_to_device_async(const mem_handle &               dst,
+                                                const mem_handle &               src,
+                                                size_t                           size,
+                                                const std::vector<sycl::event> & deps,
+                                                sycl::queue *                    override_q) {
+    sycl::queue & q = override_q ? *override_q : queue_;
     if (copy_to_device_sync_enabled()) {
-        sycl::event event = mem_copy_async(dst_handle, src_handle, size, q, deps);
+        sycl::event event = mem_copy_async(dst, src, size, q, deps);
         event.wait_and_throw();
         return submit_barrier_all();
     }
-    return mem_copy_async(dst_handle, src_handle, size, q, deps);
+    return mem_copy_async(dst, src, size, q, deps);
 }
 
 // NOTE for any NEW caller: this BLOCKS rather than polls on a queue that
@@ -18920,37 +18929,68 @@ void unified_cache::unpin_on_event(const ggml_sycl_cache_id & key_id,
     }
 }
 
+void unified_cache::release_dma_staging_buffers_locked() {
+    for (size_t i = 0; i < dma_staging_buffers_.size(); ++i) {
+        if (i < dma_staging_allocs_.size() && dma_staging_allocs_[i].ptr != nullptr) {
+            enqueue_deferred_free(dma_staging_allocs_[i]);
+            continue;
+        }
+        void * ptr = dma_staging_buffers_[i];
+        if (!ptr) {
+            continue;
+        }
+        enqueue_deferred_free(ptr, dma_slice_bytes_);
+    }
+    dma_staging_allocs_.clear();
+    dma_staging_buffers_.clear();
+    dma_slice_bytes_  = 0;
+    dma_buffer_count_ = 0;
+}
+
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+void unified_cache::release_dma_staging_buffers_for_testing() {
+    std::lock_guard<std::mutex> lock(dma_staging_mutex_);
+    release_dma_staging_buffers_locked();
+    dma_reserved_bytes_ = 0;
+}
+#endif
+
 bool unified_cache::get_dma_staging_buffers(size_t slice_bytes, size_t count, dma_staging_buffers & out) {
     out = {};
     if (slice_bytes == 0 || count == 0) {
         return false;
     }
+    // The handout copies the pointers and their owners under the pool's lock, so a resize on another thread can
+    // neither move the pointers a holder reads nor pair one pool's pointers with another pool's owners. Every slot
+    // carries an owner, so the slice copies always hold one: a handout without a valid owner for each slot is refused.
+    // That cannot happen today, since each slot is built through unified_allocate_owner() and from_owned_alloc(),
+    // and a pool missing any slot is dropped whole below.
+    const auto hand_out = [&](size_t handed_slice_bytes) {
+        if (dma_staging_buffers_.size() < count || dma_staging_allocs_.size() < count) {
+            return false;
+        }
+        out.buffers.assign(dma_staging_buffers_.begin(), dma_staging_buffers_.begin() + count);
+        out.owners.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (!dma_staging_allocs_[i].owner.valid()) {
+                out = {};
+                return false;
+            }
+            out.owners.push_back(dma_staging_allocs_[i].owner);
+        }
+        out.count       = count;
+        out.slice_bytes = handed_slice_bytes;
+        return true;
+    };
     std::lock_guard<std::mutex> lock(dma_staging_mutex_);
     if (!dma_staging_buffers_.empty()) {
         if (dma_buffer_count_ >= count && dma_slice_bytes_ >= slice_bytes) {
-            out.buffers     = dma_staging_buffers_.data();
-            out.count       = count;
-            out.slice_bytes = slice_bytes;
-            return true;
+            return hand_out(slice_bytes);
         }
         GGML_SYCL_DEBUG(
             "[UNIFIED-CACHE] DMA staging pool mismatch: have=%zu x %.1f MB, need=%zu x %.1f MB; reallocating\n",
             dma_buffer_count_, dma_slice_bytes_ / (1024.0 * 1024.0), count, slice_bytes / (1024.0 * 1024.0));
-        for (size_t i = 0; i < dma_staging_buffers_.size(); ++i) {
-            if (i < dma_staging_allocs_.size() && dma_staging_allocs_[i].ptr != nullptr) {
-                enqueue_deferred_free(dma_staging_allocs_[i]);
-                continue;
-            }
-            void * ptr = dma_staging_buffers_[i];
-            if (!ptr) {
-                continue;
-            }
-            enqueue_deferred_free(ptr, dma_slice_bytes_);
-        }
-        dma_staging_allocs_.clear();
-        dma_staging_buffers_.clear();
-        dma_slice_bytes_  = 0;
-        dma_buffer_count_ = 0;
+        release_dma_staging_buffers_locked();
     }
 
     const size_t old_reserved = dma_reserved_bytes_;
@@ -19006,10 +19046,7 @@ bool unified_cache::get_dma_staging_buffers(size_t slice_bytes, size_t count, dm
     dma_buffer_count_   = count;
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] DMA staging pool allocated: %zu x %.1f MB\n", count,
                     slice_bytes / (1024.0 * 1024.0));
-    out.buffers     = dma_staging_buffers_.data();
-    out.count       = count;
-    out.slice_bytes = dma_slice_bytes_;
-    return true;
+    return hand_out(dma_slice_bytes_);
 }
 
 // llama.cpp-5efe C4: stream_dma's refusals of a file-mapped source, process-wide.
@@ -19066,6 +19103,243 @@ void unified_cache_file_mapped_counters_log() {
     GGML_LOG_WARN("[FILE-MAPPED] counters: stream_dma_refusals=%llu device_copies_outside_materialization=%llu\n",
                   static_cast<unsigned long long>(unified_cache_stream_dma_file_mapped_refusals()),
                   static_cast<unsigned long long>(unified_cache_file_mapped_device_copies_outside_materialization()));
+}
+
+const char * unified_cache_expert_mapped_parity_mode() {
+    // Read once per process. Only "1" and "flip" turn the report on. Unset, empty and "0" are off without a word; any
+    // other value is named once, on raw stderr so that llama-cli shows it too, and the report stays off. The line's
+    // tag is not the report's, so a count of report lines never counts it.
+    static const char * const mode = []() -> const char * {
+        const char * value = std::getenv("GGML_SYCL_EXPERT_MAPPED_PARITY");
+        if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+            return nullptr;
+        }
+        if (std::strcmp(value, "1") == 0) {
+            return "1";
+        }
+        if (std::strcmp(value, "flip") == 0) {
+            return "flip";
+        }
+        std::fprintf(stderr,
+                     "[EXPERT-PARITY-IGNORED] GGML_SYCL_EXPERT_MAPPED_PARITY=%s is neither 1 nor flip; the report "
+                     "stays off\n",
+                     value);
+        std::fflush(stderr);
+        return nullptr;
+    }();
+    return mode;
+}
+
+// Whether each device expert of the model in `slot` still holds the bytes a re-admit would read again, so dropping
+// it would lose nothing. Those bytes are the entry's src_ptr: S1-PRELOAD stages an expert from its tensor's bytes,
+// which on a load that maps files lie in a SYCL_Mapped buffer's FILE_MAPPED reservation, and a re-stage passes the
+// same pointer. The model's teardown calls this before it frees a weight buffer, so every reservation and every entry
+// is still live. Each read-back is waited on: only a diagnostic run (the gate on) waits, at teardown, never a decode,
+// reclaim or free path, and it refuses to read back while a graph computes.
+//
+// It prints exactly one [EXPERT-MAPPED-PARITY] line, even when it compares nothing, and partitions the model's device
+// experts: device_experts = compared + not_aos + not_mapped + no_source + retired + not_ready + unread + not_located.
+// The line goes to stderr directly, not through the log callback: llama-cli's default threshold drops every WARN, and
+// a scored line must be printed exactly once in every tool.
+void unified_cache::report_expert_mapped_parity(uint32_t slot) {
+    const char * parity_env = unified_cache_expert_mapped_parity_mode();
+    if (!parity_env) {
+        return;
+    }
+    const bool     flip = std::strcmp(parity_env, "flip") == 0;
+    const uint32_t bit  = slot < MODEL_SLOT_COUNT ? 1u << slot : 0u;
+
+    // One expert to read back: its source bytes, how many of them its tensor has (the entry may be padded past them,
+    // and the padding is zeros, not file bytes), the events its last writes recorded, and a handle for the copy's
+    // source. For an entry with its own owner (direct_alloc_owner) the handle is a copy of that owner, which keeps the
+    // allocation itself alive. Every function that gives a device entry an owner makes it start at the entry:
+    // ensure_cached and ensure_cached_alloc, each also on its realloc, adopt the raw allocation at the entry's own
+    // pointer; direct_stage_weight, direct_stage_expert and allocate_slot use the owner's resolved pointer as the
+    // entry's; copy_host_triplet_to_device publishes each member at its owner's base. Nothing in the entry says so,
+    // though, so the read is a slice of the owner at the entry's own address within the owner's resolved view, as a
+    // defence. An entry without its own owner (an arena range, a layout_pool_ slot, a tensor-bulk stage member, which
+    // carries a storage_owner and no direct_alloc_owner) gets a handle made at its own address, read only when it is a
+    // chunk lease: the lease keeps the chunk mapped but not the entry's range, so once the locks drop the entry can be
+    // retired, and a range freed and reused meanwhile reads back as `differ`, never as a use-after-free, because the
+    // chunk outlives the read. Such an entry always counts under `shared`, the loan's test for storage the expert does
+    // not own alone. A differ on an entry that owns its storage alone cannot be a reuse, so it is counted again as
+    // `differ_owned`. An entry neither handle can read whole (no resolved view, an extent of 0, which means unknown, or
+    // one short of the entry's bytes) is not read and counts under `not_located`, so mem_copy_async's own range check
+    // never ends the process.
+    struct parity_source {
+        const void *             src   = nullptr;
+        size_t                   bytes = 0;
+        mem_handle               device;
+        uintptr_t                entry_addr = 0;
+        bool                     owner_view = false;  // `device` is the entry's owner, not a view made at entry_addr
+        std::shared_ptr<void>    storage;
+        std::vector<sycl::event> deps;
+        bool                     shared = false;
+    };
+
+    std::vector<parity_source> sources;
+    uint64_t                   device_experts = 0;
+    uint64_t                   retired        = 0;
+    uint64_t                   not_ready      = 0;
+    uint64_t                   no_source      = 0;
+    uint64_t                   not_mapped     = 0;
+    uint64_t                   not_aos        = 0;
+    size_t                     stage_bytes    = 0;
+    {
+        // Each source is copied out under both locks, which are dropped before anything is copied. The read-back is
+        // ordered only after the ready and write events captured here, not after anything written later. The reasons
+        // are tested in this order, so each device expert lands in exactly one count.
+        std::shared_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
+        std::shared_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
+        std::lock(direct_lock, cache_lock);
+        const auto & registry = alloc_registry::instance();
+        for (const auto & [key, e] : entries_) {
+            if (key.type != cache_entry_type::MOE_EXPERT || (e.owner_mask & bit) == 0 ||
+                e.location != cache_location::DEVICE || e.host_resident) {
+                continue;
+            }
+            ++device_experts;
+            if (e.retired) {
+                ++retired;
+                continue;
+            }
+            if (!e.device_ptr || e.state == cache_entry_state::FAILED || e.state == cache_entry_state::EVICTING) {
+                ++not_ready;
+                continue;
+            }
+            if (!e.src_ptr) {
+                ++no_source;  // the cache cannot name the bytes a re-admit would read
+                continue;
+            }
+            // The source must lie wholly inside one live FILE_MAPPED reservation: a pinned or pageable copy (a load
+            // that maps no file) is not a mapping the expert could be dropped to.
+            const size_t bytes   = key.id.nbytes != 0 && key.id.nbytes <= e.size ? key.id.nbytes : e.size;
+            const auto   mapping = registry.lookup_copy(e.src_ptr);
+            const size_t offset  = mapping ? reinterpret_cast<uintptr_t>(e.src_ptr) - mapping->base : 0;
+            if (!mapping || mapping->type != alloc_type::FILE_MAPPED || bytes > mapping->size - offset) {
+                ++not_mapped;
+                continue;
+            }
+            if (e.layout != GGML_LAYOUT_AOS) {
+                ++not_aos;
+                continue;
+            }
+            alloc_metadata md{};
+            parity_source  s{};
+            s.src        = e.src_ptr;
+            s.bytes      = bytes;
+            s.owner_view = e.direct_alloc_owner.valid();
+            s.device     = s.owner_view ? e.direct_alloc_owner :
+                                          make_copy_handle_for_raw_ptr(e.device_ptr, e.layout, device_id_, e.size);
+            // A number kept across the lock drop: never dereferenced and never a key, only compared with or subtracted
+            // from the start of a view resolved from the held handle.
+            s.entry_addr = reinterpret_cast<uintptr_t>(e.device_ptr);
+            s.storage    = e.storage_owner;
+            s.shared     = e.storage_owner || e.pool_allocated || !e.direct_alloc_owner.owner_metadata(&md) ||
+                       md.ptr != e.device_ptr || md.size != e.size || md.cache_backing ||
+                       md.tier != alloc_tier::DEVICE_VRAM;
+            if (e.has_ready_event) {
+                s.deps.push_back(e.ready_event);
+            }
+            if (e.has_write_event) {
+                s.deps.push_back(e.last_write_event);
+            }
+            stage_bytes = std::max(stage_bytes, bytes);
+            sources.push_back(std::move(s));
+        }
+    }
+
+    uint64_t   compared     = 0;
+    uint64_t   equal        = 0;
+    uint64_t   differ       = 0;
+    uint64_t   differ_owned = 0;
+    uint64_t   shared       = 0;
+    uint64_t   bytes        = 0;
+    uint64_t   not_located  = 0;
+    mem_handle stage;
+    if (!sources.empty() && unified_cache_is_graph_compute_active()) {
+        std::fprintf(stderr,
+                     "[EXPERT-PARITY-SKIPPED] device=%d slot=%u: a graph is computing, so no expert is read back\n",
+                     device_id_, slot);
+    } else if (!sources.empty() && !alloc_pinned_stage_handle_terminal(stage_bytes, get_dma_queue(), device_id_,
+                                                                       "expert-mapped-parity", false, &stage)) {
+        std::fprintf(stderr,
+                     "[EXPERT-PARITY-SKIPPED] device=%d slot=%u: no pinned stage of %zu bytes for the read-back\n",
+                     device_id_, slot, stage_bytes);
+    } else if (!sources.empty()) {
+        // One pinned stage serves every read-back: each is waited on before the next reuses it.
+        sycl::queue & q    = get_dma_queue();
+        uint8_t *     host = static_cast<uint8_t *>(stage.resolve().ptr);
+        for (const parity_source & s : sources) {
+            // Handles are resolved only now, with no cache lock held. An owner is sliced at the entry's offset within
+            // its resolved view; slice() refuses a range past the owner's own size, and an owner of unknown size.
+            mem_handle read;
+            if (s.owner_view) {
+                const uintptr_t start = reinterpret_cast<uintptr_t>(s.device.resolve().ptr);
+                if (start != 0 && s.entry_addr >= start) {
+                    read = s.device.slice(s.entry_addr - start, s.bytes);
+                }
+            } else if (s.device.kind() == mem_handle_kind::CHUNK_LEASE) {
+                read = s.device;
+            }
+            const resolved_ptr view = read.resolve();
+            if (!view.ptr || view.extent == 0 || view.extent < s.bytes ||
+                (!s.owner_view && reinterpret_cast<uintptr_t>(view.ptr) != s.entry_addr)) {
+                ++not_located;
+                continue;
+            }
+            try {
+                mem_copy_async(stage, 0, read, 0, s.bytes, q, s.deps).wait_and_throw();
+            } catch (const sycl::exception & ex) {
+                std::fprintf(stderr, "[EXPERT-PARITY-FAILED] device=%d: the read-back of %zu bytes failed: %s\n",
+                             device_id_, s.bytes, ex.what());
+                ggml_sycl_fatal_exit(ggml_sycl_fatal_exit_code(ex.what()), "report_expert_mapped_parity");
+            }
+            if (flip && compared == 0) {
+                host[0] ^= 0xff;  // the positive control: the first compare must now fail
+            }
+            ++compared;
+            if (std::memcmp(host, s.src, s.bytes) == 0) {
+                ++equal;
+            } else {
+                ++differ;
+                differ_owned += s.shared ? 0 : 1;
+            }
+            shared += s.shared ? 1 : 0;
+            bytes += s.bytes;
+        }
+    }
+    const uint64_t unread = static_cast<uint64_t>(sources.size()) - compared - not_located;
+    std::fprintf(stderr,
+                 "[EXPERT-MAPPED-PARITY] device=%d compared=%llu equal=%llu differ=%llu not_aos=%llu not_mapped=%llu "
+                 "shared=%llu bytes=%llu differ_owned=%llu slot=%u device_experts=%llu no_source=%llu retired=%llu "
+                 "not_ready=%llu unread=%llu not_located=%llu\n",
+                 device_id_, (unsigned long long) compared, (unsigned long long) equal, (unsigned long long) differ,
+                 (unsigned long long) not_aos, (unsigned long long) not_mapped, (unsigned long long) shared,
+                 (unsigned long long) bytes, (unsigned long long) differ_owned, slot,
+                 (unsigned long long) device_experts, (unsigned long long) no_source, (unsigned long long) retired,
+                 (unsigned long long) not_ready, (unsigned long long) unread, (unsigned long long) not_located);
+    std::fflush(stderr);
+}
+
+void unified_cache_report_expert_mapped_parity(uint32_t slot) {
+    if (!unified_cache_expert_mapped_parity_mode()) {
+        return;
+    }
+    // A snapshot, so no read-back runs under the cache map's lock: the caches are reported one after another, and the
+    // shared pointers keep each alive meanwhile.
+    std::vector<std::shared_ptr<unified_cache>> reported;
+    {
+        std::shared_lock<std::shared_mutex> read_lock(g_cache_rw_mutex);
+        for (auto & [device_id, cache] : unified_cache_device_caches()) {
+            if (cache) {
+                reported.push_back(cache);
+            }
+        }
+    }
+    for (const auto & cache : reported) {
+        cache->report_expert_mapped_parity(slot);
+    }
 }
 
 unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view &           src,
@@ -19190,14 +19464,21 @@ unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view 
         try {
             if (copy_fn) {
                 copy_evt = copy_fn(queue_, staging.buffers[slot], cur, offset, src.ptr, src.size, ctx, copy_deps);
-            } else if (src.location == cache_location::HOST_MMAP) {
-                // Avoid direct queue_.memcpy from mmap'd pointers (can trigger device loss).
-                GGML_SYCL_DEBUG("[UNIFIED-CACHE] DMA stream staging mmap slice offset=%zu size=%zu\n", offset, cur);
-                copy_evt = copy_to_device_async(staging.buffers[slot], static_cast<const char *>(src.ptr) + offset, cur,
-                                                copy_deps);
             } else {
-                copy_evt = copy_to_device_async(staging.buffers[slot], static_cast<const char *>(src.ptr) + offset, cur,
-                                                copy_deps);
+                // Through the handle helper, never a direct queue_.memcpy: it stages a pointer that is not USM, and a
+                // direct memcpy from a mapping can lose the device.
+                if (src.location == cache_location::HOST_MMAP) {
+                    GGML_SYCL_DEBUG("[UNIFIED-CACHE] DMA stream staging mmap slice offset=%zu size=%zu\n", offset, cur);
+                }
+                // The copy holds the slot's owner until its event (mem_copy_async retains both ends), so a resize that
+                // queues the pool's free while this slice is in flight cannot release the buffer under it. The handout
+                // gives every slot a valid owner. The source stays a non-owning view: it is the caller's buffer, held
+                // by the caller for the stream.
+                const char * slice_src = static_cast<const char *>(src.ptr) + offset;
+                const int    device_id = get_device_id_from_queue(queue_);
+                mem_handle   src_handle =
+                    make_copy_handle_for_raw_ptr(const_cast<char *>(slice_src), GGML_LAYOUT_AOS, device_id, cur);
+                copy_evt = copy_to_device_async(staging.owners[slot], src_handle, cur, copy_deps);
             }
             // The first successful copy is already asynchronous work. Publish
             // that transition before attempting the paired compute submit.
@@ -26433,7 +26714,7 @@ void unified_cache_note_raw_exit(int dev, size_t size) noexcept {
 }
 
 // Every raw device exit except the arena backing passes through here: unified_alloc
-// (through the tracked wrapper), ensure_cached, ensure_cached_alloc and allocate(tag).
+// (through the tracked wrapper), ensure_cached and ensure_cached_alloc.
 // The arena backing calls sycl_aligned_malloc_device directly and is in neither the
 // line nor the counter.
 void * unified_cache_raw_malloc_device(size_t size, const sycl::queue & queue) {
@@ -27220,7 +27501,8 @@ bool shutdown_unified_cache() {
 }
 
 // ============================================================================
-// Phase 3: Unified Allocation API
+// unified_cache: device query, the test-only ensure_cached_alloc seam,
+// host arena and zones, compute arena, scratch pool
 // ============================================================================
 
 // --- unified_cache::available_device() ---
@@ -28603,182 +28885,6 @@ void * unified_cache::host_zone_alloc(host_zone_id zone, size_t size, size_t ali
     return host_arena_->zone_alloc(zone, size, alignment);
 }
 
-// --- unified_cache::allocate() ---
-// The primary allocation path for Phase 3.  Steps:
-//   1. Check budget: used_ + runtime_reserved + size <= budget_
-//   2. If insufficient, try evict_and_flush
-//   3. Query L0 free VRAM as a second safety guard
-//   4. Allocate on device or fall back to host-pinned
-//   5. Track in managed_allocs_ and adjust budget
-
-unified_cache::vram_alloc_result unified_cache::allocate(size_t size, alloc_lifetime lifetime, const char * tag) {
-    vram_alloc_result result{};
-    if (size == 0) {
-        return result;
-    }
-
-    const char * label                   = tag ? tag : "unified_cache::allocate";
-    bool         host_fallback_counted   = false;
-    auto         note_host_fallback_once = [&]() {
-        if (!host_fallback_counted) {
-            offload_stats_note_host_fallback_attempt(size);
-            if (e2e_tg_profile_enabled()) {
-                e2e_tg_profile_record_cache_event("host_fallback", size, 0.0);
-            }
-            if (sycl_timeline_enabled()) {
-                char timeline_metadata[128];
-                std::snprintf(timeline_metadata, sizeof(timeline_metadata), "bytes=%zu",
-                              static_cast<size_t>(size));
-                GGML_SYCL_TIMELINE_SCOPE("cache", "host_fallback", timeline_metadata);
-            }
-            host_fallback_counted = true;
-        }
-    };
-
-    // Step 1: Check budget headroom (available() = budget_ - used_,
-    // where budget_ = base_budget_ - reserved_, and reserved_ tracks
-    // KV + compute + staging + graph runtime bytes).
-    bool try_device = true;
-    if (size > available()) {
-        // Try eviction to make room.
-        const size_t needed = size - available();
-        const size_t freed  = evict_and_flush(needed);
-        if (size > available()) {
-            GGML_SYCL_DEBUG(
-                "[UNIFIED-CACHE] allocate(%s): budget exhausted after evicting "
-                "%.1f MB (need %.1f MB, avail %.1f MB)\n",
-                label, freed / (1024.0 * 1024.0), size / (1024.0 * 1024.0), available() / (1024.0 * 1024.0));
-            try_device = false;
-            note_host_fallback_once();
-        }
-    }
-
-    // Step 2: Cross-check with L0 free VRAM.
-    if (try_device) {
-        const size_t hw_avail = available_device();
-        if (size > hw_avail) {
-            GGML_SYCL_DEBUG(
-                "[UNIFIED-CACHE] allocate(%s): L0 free VRAM too low "
-                "(need %.1f MB, L0 avail %.1f MB), falling back\n",
-                label, size / (1024.0 * 1024.0), hw_avail / (1024.0 * 1024.0));
-            try_device = false;
-            note_host_fallback_once();
-        }
-    }
-
-    // Step 3: Attempt device allocation.
-    void * ptr = nullptr;
-    if (try_device) {
-        try {
-            ptr = unified_cache_malloc_device_tracked(size, queue_, label);
-        } catch (...) {
-            ptr = nullptr;
-        }
-    }
-
-    if (ptr) {
-        // Device allocation succeeded.
-        result.ptr       = ptr;
-        result.on_device = true;
-        result.size      = size;
-
-        // Track against budget as runtime reservation.
-        used_.fetch_add(size, std::memory_order_relaxed);
-
-        std::lock_guard<std::mutex> lock(managed_allocs_mutex_);
-        managed_allocs_[ptr] = { size, true, false, host_zone_id::COUNT, lifetime };
-        return result;
-    }
-
-    note_host_fallback_once();
-
-    // Step 4: Host-pinned fallback — route through the pre-allocated pinned pool.
-    // All host-pinned memory is pre-allocated at init; zero runtime malloc_host.
-    bool         uses_pinned_pool = false;
-    host_zone_id zone             = host_zone_id::COUNT;
-    if (host_zones_configured()) {
-        zone = host_zone_id::STAGING;
-        ptr  = host_zone_alloc(zone, size, pinned_chunk_pool::DEFAULT_ALIGNMENT);
-    } else {
-        ptr = host_pool_alloc(size, pinned_chunk_pool::DEFAULT_ALIGNMENT);
-    }
-    uses_pinned_pool = (ptr != nullptr);
-    if (!ptr) {
-        // Pool exhausted — last resort: raw malloc_host (should not happen
-        // after pre_allocate_all, but avoids hard failure during init).
-        try {
-            ptr = unified_cache_malloc_host_tracked(size, queue_, label);
-        } catch (...) {
-            ptr = nullptr;
-        }
-    }
-
-    if (!ptr) {
-        GGML_LOG_ERROR(
-            "[UNIFIED-CACHE] allocate(%s): both device and host alloc failed "
-            "(size=%.1f MB)\n",
-            label, size / (1024.0 * 1024.0));
-        return result;
-    }
-
-    result.ptr       = ptr;
-    result.on_device = false;
-    result.size      = size;
-
-    // Host-pinned does NOT consume VRAM budget (it is malloc_host).
-    std::lock_guard<std::mutex> lock(managed_allocs_mutex_);
-    managed_allocs_[ptr] = { size, false, uses_pinned_pool, zone, lifetime };
-    return result;
-}
-
-// --- unified_cache::deallocate() ---
-
-void unified_cache::deallocate(void * ptr, size_t size, alloc_lifetime lifetime) {
-    if (!ptr) {
-        return;
-    }
-    (void) lifetime;  // Used for future per-lifetime diagnostics.
-
-    managed_alloc_entry entry{};
-    {
-        std::lock_guard<std::mutex> lock(managed_allocs_mutex_);
-        auto                        it = managed_allocs_.find(ptr);
-        if (it == managed_allocs_.end()) {
-            GGML_LOG_WARN("[UNIFIED-CACHE] deallocate: unknown pointer %p (size=%zu)\n", ptr, size);
-            return;
-        }
-        entry = it->second;
-        managed_allocs_.erase(it);
-    }
-
-    if (entry.on_device) {
-        // Reverse the budget charge.
-        saturating_sub_used(entry.size);
-    }
-
-    if (!entry.on_device && entry.uses_pinned_pool) {
-        if (entry.host_zone != host_zone_id::COUNT) {
-            host_zone_free(entry.host_zone, ptr);
-        } else {
-            host_pool_free(ptr, entry.size);
-        }
-        return;
-    }
-
-    alloc_metadata tracked{};
-    if (unified_lookup(ptr, &tracked)) {
-        if (release_registered_allocation(tracked) != registered_release_status::RELEASED) {
-            GGML_LOG_ERROR("[UNIFIED-CACHE] deallocate: exact registry release failed ptr=%p size=%zu\n", ptr, entry.size);
-            GGML_ASSERT(false && "unified_cache::deallocate tracked free failed");
-        }
-        return;
-    }
-
-    GGML_LOG_ERROR("[UNIFIED-CACHE] deallocate: pointer missing alloc_handle owner ptr=%p size=%zu on_device=%d\n", ptr,
-                   entry.size, entry.on_device ? 1 : 0);
-    GGML_ASSERT(false && "unified_cache::deallocate pointer missing alloc_handle owner");
-}
-
 // --- Compute Arena ---
 // Pre-reserved VRAM region for compute scratch buffers.
 // In VRAM arena mode this aliases the SCRATCH TLSF zone. Outside arena mode,
@@ -29154,8 +29260,7 @@ bool unified_cache::reserve_scratch_pool(size_t pool_bytes) {
     scratch_pool_region_bytes_ = pool_bytes;
     scratch_pool_reset_regions();
 
-    // Preserve the historical cache-local budget charge from allocate() --
-    // charge what was actually requested from the allocator (total_bytes),
+    // Charge the cache-local budget what was actually requested from the allocator (total_bytes),
     // not the per-epoch capacity a caller asked for.
     used_.fetch_add(total_bytes, std::memory_order_relaxed);
 
@@ -29353,33 +29458,9 @@ void unified_cache::scratch_pool_epoch_boundary() {
     scratch_pool_current_.store(next, std::memory_order_relaxed);
 }
 
-// --- Expert Allocation ---
-
-unified_cache::vram_alloc_result unified_cache::allocate_expert(size_t size) {
-    return allocate(size, alloc_lifetime::SCRATCH, "expert");
-}
-
 // ============================================================================
-// Phase 3: Free-Standing Wrappers
+// Free-Standing Wrappers
 // ============================================================================
-
-unified_cache::vram_alloc_result unified_cache_allocate(int                           device_id,
-                                                        size_t                        size,
-                                                        unified_cache::alloc_lifetime lifetime,
-                                                        const char *                  tag) {
-    auto * cache = get_unified_cache_for_device(device_id);
-    if (!cache) {
-        return {};
-    }
-    return cache->allocate(size, lifetime, tag);
-}
-
-void unified_cache_deallocate(int device_id, void * ptr, size_t size, unified_cache::alloc_lifetime lifetime) {
-    auto * cache = get_unified_cache_for_device(device_id);
-    if (cache) {
-        cache->deallocate(ptr, size, lifetime);
-    }
-}
 
 bool unified_cache_fill_with_host_copy(int           device_id,
                                        void *        dst,
@@ -30517,14 +30598,6 @@ size_t unified_cache_host_zone_capacity(host_zone_id zone) {
 size_t unified_cache_host_zone_largest_free_block(host_zone_id zone) {
     auto * cache = get_unified_cache_for_device(resolve_effective_device(0));
     return cache ? cache->host_zone_largest_free_block(zone) : 0;
-}
-
-unified_cache::vram_alloc_result unified_cache_allocate_expert(int device_id, size_t size) {
-    auto * cache = get_unified_cache_for_device(device_id);
-    if (!cache) {
-        return {};
-    }
-    return cache->allocate_expert(size);
 }
 
 size_t unified_cache_available_device(int device_id) {

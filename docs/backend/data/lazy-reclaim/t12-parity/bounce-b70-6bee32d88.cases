@@ -1,0 +1,12 @@
+51:[TEST] refill_drops_an_unpreparable_triplet ... [MOE-EXEC] loan device 0: 4 triplets, 12 MiB lent to the ring (OK)
+55:FAILED: the WEIGHT zone took 16 GiB of 1 MiB fillers and still had room
+88:[TEST] refill_returns_a_partial_bulk_refills_leftovers_per_graph ... [MOE-EXEC] loan device 0: 3 triplets, 9 MiB lent to the ring (OK)
+89:FAILED: the WEIGHT zone took 16384 1 MiB fillers, not between 3 and 16383
+90:[TEST] refill_returns_a_refused_bulk_refills_loan_per_graph ... [MOE-EXEC] loan device 0: 3 triplets, 9 MiB lent to the ring (OK)
+91:FAILED: the WEIGHT zone took 16384 1 MiB fillers, not between 3 and 16383
+101:[TEST] admit_is_busy_while_lent_or_the_zone_is_full ... [MOE-EXEC] loan device 0: 1 triplets, 3 MiB lent to the ring (OK)
+103:FAILED: the WEIGHT zone took 16384 fillers of 1048576 bytes
+141:[TEST] evict_room_is_not_an_admit_in_the_same_call ... FAILED: the WEIGHT zone took 16384 fillers of 1048576 bytes
+168:[TEST] mapping_bounce_probe ... [BOUNCE-PROBE] bytes=4194304 submit_us=405.0 gbps=10.11 direct_gbps=26.02 staged_h2d_delta=0 cold_us=2600.4 cold_gbps=1.61 direct_submit_us=3.4 alloc_us=1.4 probed_gbps=0.00 resident_before=0/16384 direct_write=1 chunks=16
+169:PASSED
+182:SOME TESTS FAILED

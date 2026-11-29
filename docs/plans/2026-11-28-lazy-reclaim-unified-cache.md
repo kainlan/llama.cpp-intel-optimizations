@@ -97,7 +97,7 @@ on each merge commit.
 | Track | Tasks | Description |
 |-------|-------|-------------|
 | A | 1 | Docs: intent, life cycle, reclaim rule, staging extension, open deviations |
-| C | 2, 3, 4a, 4b, 4c, 5a, 5b, 5c, 6, 7, 8a, 8b, 8c, 8d, 8e, 8f, 10, 8g, 9, 11 | Lease proof, then the RECLAIMABLE state (revivable retire), reclaim on a miss, the free + reclaimable room figure and its readers, guard removal, a profiling run's miss, lazy synchronize |
+| C | 2, 3, 4a, 4b, 4c, 4d, 4e, 4f, 5a, 5b, 5c, 6, 7, 8a, 8b, 8c, 8d, 8e, 8f, 10, 8g, 9, 11 | Lease proof, then the RECLAIMABLE state (revivable retire), reclaim on a miss, the free + reclaimable room figure and its readers, guard removal, a profiling run's miss, lazy synchronize |
 | B | 12, 13a, 14a, 14b, 16a, 16b, 13b, 15, 17a, 17b | Evict as a drop to the file mapping, admit from the mapping, ring staging, pricing |
 | D | 18a, 18b, 18c, 19a | Keep clean copies; a batch keeps its own kept copies from its mints' reclaim |
 | E | 20, 21 (one per census row), 22a, 23 | Census, sizing fixes, the raw device exit refuses by name, the dead host fallback goes |
@@ -114,11 +114,12 @@ digraph dependencies {
     "L0" -> "L0b";
     "4a" -> "4b";
     "4a" -> "4c";
+    "4c" -> "4d"; "4d" -> "4e"; "4e" -> "4f";
     "3" -> "5b";
     "3" -> "5c"; "5a" -> "5c";
     "3" -> "6"; "4a" -> "6"; "4b" -> "6"; "5b" -> "6"; "5c" -> "6";
     "3" -> "7"; "6" -> "7";
-    "3" -> "8a"; "4c" -> "8a"; "6" -> "8a"; "7" -> "8a";
+    "3" -> "8a"; "4c" -> "8a"; "4d" -> "8a"; "4e" -> "8a"; "4f" -> "8a"; "6" -> "8a"; "7" -> "8a";
     "6" -> "8b"; "8a" -> "8b";
     "8a" -> "8c"; "8b" -> "8c";
     "8a" -> "8d"; "8b" -> "8d"; "8c" -> "8d";
@@ -155,10 +156,22 @@ digraph dependencies {
   which is `M0b`), T1 (`fb46a3c4e`, docs only) and T5a (`5b4a0af34`, one source contract and its self-test; the
   gate-registration audit's floor rose from 295 to 325 with it). Lead step L0b is done: its record is
   `docs/backend/data/lazy-reclaim/baseline-d1c44d68e.md` (L0b below).
+- **Master `00e5a2f77` (2026-11-29, one chained gate on `eaef30754`).** Five merges, built and gated once on their
+  common tip: `5b3fd74b2` (a stale needle in `test-sycl-moe-mixed-direct-source`, test only), T12 (`3bcf490fc`),
+  llama.cpp-378f from outside the plan (`4ccbbd6e2`, Qwen3-14B Q4_0 decode), T23 (`ef9378e74`) and T5b
+  (`00e5a2f77`). Two merges before them came from outside the plan and after the attribution base: the roadmap
+  Wave 1 merge `ed597d4a0` (it rewrote the pointer-table swap, added the F32 small GEMV route and the staged ring
+  route's ring-plan check, and left three source gates red) and `eaef30754` (the fix for two of those gates). T24's
+  attribution list (step 1) names both.
+- **Qwen3.8's text references changed with Wave 1.** On the B70, the QD arm (deep prompt, `-n 640`) gives
+  `622b3687e2` and the QS arm gives `9702765b89` on the wave master and on `00e5a2f77` alike (the base tree and the
+  merged tree, run on the same day). Every tree up to `fff40b5db` gave `4c9e55fa81` and `faacbed8de`. Both texts are
+  coherent and diverge a few hundred characters into the generation. A gate that compares a Qwen3.8 text with a
+  reference takes the reference from the branch's own base, run in the same session, not from a stored value.
 - **T12's parity instrument (round 10d).** T12's parity line did not appear on its first device run because llama-cli
   sets its log threshold to ERROR (tools/cli/cli.cpp:36), which drops every GGML_LOG_WARN; the report now prints on raw
-  stderr, from a model-teardown hook that runs before the model's buffers are freed (task/lr-t12 5034b7549, in review).
-  T12's section is corrected when that lands.
+  stderr, from a model-teardown hook that runs before the model's buffers are freed. T12 merged as `3bcf490fc`; its
+  rows are in `docs/backend/sycl-mapped-expert-drop-spike.md` and `docs/backend/data/lazy-reclaim/t12-parity/`.
 - **Track B's vehicle (round 11, I-B.2).** T15 and every task that depends on it (T15b, T17a, T17b, T18b, T18c, T19a)
   start only when T12's rows show a model that qualifies for the drop (T12 fact 2) and that evicts in a lead-runnable
   arm. A gate whose vehicle cannot show the effect is not a gate. From T12's rows so far (task/lr-t12, its spike doc):
@@ -167,7 +180,8 @@ digraph dependencies {
     (`moe_expert_role_is_triplet`, `moe-stream-plan.hpp` 85-87), so no swap block is eligible and it evicts nothing;
   - GPT-OSS 20B on the B50 gets no verdict (`compared=0`: every device expert is `not_aos`);
   - QS (Qwen3.8 on the B70, T24's pipeline with `GGML_SYCL_MOE_SWAP=1 GGML_SYCL_MOE_SPREAD_PLACEMENT=1`) is the
-    vehicle if T12 qualifies Qwen3.8. That arm has not run.
+    vehicle: T12 qualifies Qwen3.8 on the B70 (13983 of 13983 device experts compared, all equal, none sharing
+    storage). Whether that arm evicts has not been scored.
   If no model qualifies and evicts, T15 and its dependents stop and wait for the layout-aware comparison
   (llama.cpp-0689). That leaves standing T13a, T13b, T14a, T14b, T16a, T16b and T18a (the cache's re-home, the mapped
   admit and the ring's bounce, which T12's fact 1 gates and which need no drop claim) and Tracks A, C and D. T24 then
@@ -188,9 +202,10 @@ digraph dependencies {
 - **Attribution base (round 10d, I-2; round 11, I-A and M-c).** T24's verdicts are whole-master verdicts against
   `9f4b7c0e3`. When one fails, T24 attributes it ("Attribution"): against the attribution base, which is the last
   master commit before the first allocation-changing plan merge, and by a bounded bisect when a commit from outside the
-  plan is not an ancestor of that base. The lead records the base's sha here at that merge:
-  `<attribution base: recorded by the lead at the first allocation-changing plan merge>`. T2 and T3, merged, change no
-  allocation.
+  plan is not an ancestor of that base. The base is `a9ace4b7e`, recorded on 2026-11-29: the first parent of
+  `fff40b5db`, T4a's merge. T4a is the first plan merge that changes when memory is released: a replaced pointer
+  table's leases now wait behind a barrier on the stream, where a null stream used to drop them at once. T1, T2, T3
+  and T5a, merged before it, change no allocation.
 - **T4c gates T8a (round 10, llama.cpp-95je).** Three decode readers relied on the pointer table's lease bag alone,
   which P10 drops with no barrier. T4c makes each retain its own bundle. It must merge before the first task in which
   a zone miss reclaims retired room (T8a), because phase materialization clears the graph flag during a graph
@@ -572,16 +587,17 @@ Two ordering facts:
 
 | File/Directory | Tasks | Conflict Risk |
 |----------------|-------|---------------|
-| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
+| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 4d (R13's row and exits; after 4c), 4e (row P3 and the census intro; after 4d), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
 | `docs/design/sycl-canonical-memory-architecture.md` | 1, 8a, 9, 18b, 22a, 23 | Low: disjoint lines (T1 184 and 773-785, T22a section 3, the L4 row 1598 for 8a and 23), except the L4 row, where T8a reorders the per-device cache locks to the code's nesting and inserts `retired_room_mutex_`, and T23 drops `managed_allocs_mutex_` (no dependency orders them: whichever merges second rebases over the other's edit of the same line and keeps T8a's order), and except T1's deviation list after 184, one line each for 9, 18b and 22a (unordered among themselves: rebase over the neighbour's one-line change) |
 | `.claude/rules/sycl-backend.md`, `CLAUDE.md` | 1 | None (CLAUDE.md only on the lead's yes) |
 | `ggml/src/ggml-sycl/unified-cache.cpp` | 5b, 5c (the expert host fallback, uc 10432-10593), 6, 7, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 11, 12, 13a, 14b, 15b (uc 37225-37336), 18a, 18b, 18c, 21-d (llama.cpp-75zh, `moe_preallocate_inference_buffers` uc 30172, request 30209), 22a, 22b, 23 | **High.** One worktree per task, merged in dependency order. At most 2 concurrent, T21-d counted among them (round 10, M-2), and only when their functions are disjoint: deferred-free/retire/zone code (C) vs loan/admit code (B, D) vs `unified_alloc`/`allocate` (E) vs the load-time planners (15b, 21-d). Rebase before review. |
 | `ggml/src/ggml-sycl/unified-cache.hpp` | 5b, 5c (the refusal counter's declaration), 6, 7, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 12, 13a, 15b (beside uh 2606), 18a, 18b, 18c, 22b, 23 | High: same rule as uc |
-| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 8a (step 12: the comment at gs 48456-48460, and nothing else), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14a (probe case), 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
-| `ggml/src/ggml-sycl/ggml-sycl-test.hpp` | 4b, 8c, 12, 13a, 13b, 14a, 14b, 18a, 18b, 19a | Medium: append-only declarations |
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 4d (the batched executor's lease hold, inside the one lambda), 4e (the lease setter, its restore guard and its private seam), 8a (step 12: the comment at gs 48456-48460, and nothing else), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14a (probe case), 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
+| `ggml/src/ggml-sycl/ggml-sycl-test.hpp` | 4b, 4e, 8c, 12, 13a, 13b, 14a, 14b, 18a, 18b, 19a | Medium: append-only declarations |
 | `ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp` | 4b, 8c (header lines and one `run_case`), 12, 13a, 13b, 14a, 14b, 18a, 18b, 18c, 19a | Medium: append-only `run_case` lines |
+| `tests/test-sycl-moe-exec-window-source.py`, `tests/test-sycl-moe-pp-batched-types-source.py` (existing contracts of the batched executor) | 4d (regrades the drain claims; `test-sycl-moe-gate-up-role-source.py` is run, not edited) | None (single task) |
 | `ggml/src/ggml-sycl/tests/test-mem-handle-eviction.cpp` | 2; 7 only if T3's findings move its cases there | Low |
-| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 5c (`stage_host_fallback` and the probe), 6 (and `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8a rewrites and 8b and 8g extend; round 10c), 7, 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (T8a's `lazy_drain`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
+| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6 (and `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8a rewrites and 8b and 8g extend; round 10c), 7, 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (T8a's `lazy_drain`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
 | `tests/test-sycl-lazy-reclaim-refusal-source.py` | 8d (creates), 10, 8g, 9, 11 | Sequential (8d → 10 → 8g → 9 → 11) |
 | `ggml/src/ggml-sycl/mem-ops.cpp`, `mem-ops.hpp` | 14a (5b reads mem-ops.hpp) | None |
 | `ggml/src/ggml-sycl/queue-profiling.hpp` | 6 (include only) | None |
@@ -593,7 +609,7 @@ Two ordering facts:
 | `ggml/src/ggml-sycl/expert-prefetch.cpp` | 21-f (llama.cpp-dyrs, `ExpertPredictor::predict_pregate` 860, request 931) | None |
 | `docs/design/sycl-mmap-host-tier.md` | 16b (the ring bounce named a materialization in the Gates list, 4238-4256; round 10, M-7) | None |
 | `ggml/src/ggml-sycl/zone-sizing.hpp/.cpp` | 21 instances, 22b | Low: one T21 per row, each its own function |
-| `scripts/sycl-alloc-zone-contract/debt.json`, `allowlist.json`, `README.md` | 6, 21, 22a, 23 | High but mechanical: re-key on merge; never hand-merge, re-run the checker; README 22-26 is 23 → 22a |
+| `scripts/sycl-alloc-zone-contract/debt.json`, `allowlist.json`, `README.md` | 4d (one allowlist entry), 6, 21, 22a, 23 | High but mechanical: re-key on merge; never hand-merge, re-run the checker; README 22-26 is 23 → 22a |
 | `scripts/check-sycl-alloc-zone-contract.py` | 22a | None |
 | `tests/test-sycl-raw-gate-source.py` | 22a, 22b, 23 | Sequential (23 → 22a → 22b) |
 | `tests/test-sycl-moe-expert-loan-source.py`, `tests/test-sycl-moe-expert-admit-source.py` | 9 (loan-source only), 13a, 13b, 14b, 18b, 18c | Medium: each adds its own pins. T18b and T18c merge after T13a, T13b and T14b (the graph orders them). T9, T13a, T13b and T14b all edit the loan-source gate with no edge between T9 and the other three: whichever merges second rebases over the other's pins and re-runs the gate (round-4 M5) |
@@ -615,7 +631,7 @@ Two ordering facts:
 | `tests/test-sycl-lifecycle-source-contract.py` | 8c (the retirement release check and one mutant) | None |
 | `tests/test-sycl-moe-stream-enqueue-source.py` | 16a, 16b | Sequential (16a → 16b): disjoint pins |
 | `tests/test-sycl-mem-copy-mapped-bounce-source.py`, `tests/test-sycl-moe-stream-bounce-source.py` | 14a, 16b (each creates its own) | None |
-| New single-task source contracts: `test-sycl-mem-handle-eviction-gate-source.py` (2), `test-sycl-moe-ptr-table-lease-census-source.py` (4a, then 4c, sequential), `test-sycl-direct-stage-source-lease-source.py` (5a; 5c adds a pinned block and its table row), `test-sycl-model-reclaim-release-source.py` (6, round 10c), `test-sycl-mem-copy-mapped-bounce-source.py` (14a), `test-sycl-<cohort>-zone-source.py` (each T21), `test-sycl-moe-swap-driver-source.py` (15, read) | as listed | None |
+| New single-task source contracts: `test-sycl-mem-handle-eviction-gate-source.py` (2), `test-sycl-moe-ptr-table-lease-census-source.py` (4a, then 4c, 4d, 4e, sequential), `test-sycl-direct-stage-source-lease-source.py` (5a; 5c adds a pinned block and its table row), `test-sycl-model-reclaim-release-source.py` (6, round 10c), `test-sycl-mem-copy-mapped-bounce-source.py` (14a), `test-sycl-<cohort>-zone-source.py` (each T21), `test-sycl-moe-swap-driver-source.py` (15, read) | as listed | None |
 | `ggml/src/ggml-sycl/CMakeLists.txt` (test registrations) | 2, 3, 5c (the mock's pinned-refusal registration, after T3's block; round 10d), 8g (the mock's profiling registration, after T3's block), 16a | Low: disjoint blocks |
 | New docs: `docs/backend/sycl-lazy-reclaim-mock-findings.md`, `sycl-mapped-expert-drop-spike.md`, `sycl-raw-exit-census.md`, `artifacts/lazy-reclaim-census/`, `docs/backend/data/lazy-reclaim/` | 3, 12, 20 (its census reads uc, uh and gs and edits none), L0 (done: `baseline-9f4b7c0e3.md`), L0b (`baseline-<M0b>.md`; round 10d, M-2), 24 (`README.md`) | None |
 
@@ -1594,6 +1610,9 @@ Co-Authored-By line.
 ---
 
 ### Task 23: Delete the dead tag allocator chain and its raw host fallback
+> **Status (2026-11-29, llama.cpp-v4pe): merged as `ef9378e74`.** The chain, its three free wrappers,
+> `managed_allocs_` and the class-scoped `alloc_lifetime` are gone; the host-fallback counter has nine sites, and four
+> debt entries of the alloc-zone contract went with the code.
 
 **Track:** fallbacks
 **Depends on:** T20, T1 (T1 writes the open-deviation item this task deletes). The call graph shows no caller, so
@@ -2487,7 +2506,15 @@ T6's counter RED below reuses this binary if Q1 and Q7 are yes. T5b's staging RE
 
 ---
 
-### Task 4a: Pointer-table leases: audit census, a typed stream, and a source contract
+### Task 4a: Pointer-table leases: audit census, a typed stream, and a source contract: merged
+
+**Merged (2026-11-29).** llama.cpp-fycz is closed; master moved to `fff40b5db` with it. The delivered code is the
+authority over the draft below: the lease setter takes `sycl::queue & stream` and always retires the old leases behind
+that stream's barrier; `tests/test-sycl-moe-ptr-table-lease-census-source.py` counts 23 checks, and its self-test 39
+mutants and 15 benign cases; the census is the section "Pointer-table lease census" in
+`docs/backend/sycl-memory-design.md`. Two defects it records stay open: rows R8-R10 (Task 4c, llama.cpp-95je) and the
+exception exits of the setter and of reader R13 (llama.cpp-ll1y, which must merge before T8a).
+
 **Track:** C  **Depends on:** none
 **File scope:**
 - Modify `ggml/src/ggml-sycl/ggml-sycl.cpp`: `ggml_sycl_set_moe_ptr_table_leases` gs:73707-73735 and its two callers, gs:74021 and gs:77031.
@@ -2880,6 +2907,29 @@ loan's barrier (gs:23650) and the reader are on the same in-order queue, and the
 task starts (step 0). T4a's final text (`task/lr-t4a`, tip 964540550 when this was written, still under review)
 rewrote the contract's R13 bullet, added the R5b retention-guard bullet and LIMITS text for R8-R10, and counts 23
 checks, 26 mutants and 11 benign cases; the 21 checks and the RED's 19 below are df8940db1's.
+**Status (2026-11-29):** T4a merged at `fff40b5db` with 23 checks, 39 mutants and 15 benign cases. This task started
+on that commit (`task/lr-t4c`); its step 0 re-derives every cite and count there.
+**Status (2026-11-29, after the first review round; these rulings override the text below where they differ):**
+- **The premise "a full-local table holds one lease per expert" is false** (it is stated twice below, in the snapshot
+  paragraph and in the per-token cost bullet). The lease bag is replaced by each upload (appended under graph
+  recording) and holds only the slots that upload was given. The kernel's table names every slot. A reader that
+  retained the bag alone, or a snapshot of it, held fewer experts than its kernel can read.
+- **The readers retain the table's cached dispatch bundle, not a snapshot.** R8, R9 and R10 each call
+  `ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle` after their dispatch and pass it to
+  `retain_shared_handles_until_event_or_keep`, bound to their kernel's event, as the last statement of the window,
+  on success and on refusal alike. The snapshot with `moe_dispatch_bundle_dedup::NONE` described below is superseded:
+  it copied one handle per expert per token.
+- **The cached bundle holds every slot's expert.** Its builder takes the bag's leases, the table's handle and every
+  slot handle that has identity, under the bundle mutex. Every writer of a slot drops the cached bundle or marks it
+  stale; the census contract pins a drop in each slot writer and counts the slot sites per file.
+- **R5a (the BF16 direct reader) is in scope**, with the same retain bound to its last launch's event. Without it
+  the task's guarantee would be false for a model with BF16 experts (`Inkling-2-Mini-UD-Q8_K_XL.gguf` has 8 such
+  tensors, which is also the device vehicle for this reader).
+- **Not covered, by ruling:** an exception that leaves one of the four readers after work is queued and before the
+  retain block. The code before this task had the same exposure. It is Task 4f (llama.cpp-xhqt), which must merge
+  before T8a.
+- The branch merged master `ed597d4a0` (roadmap Wave 1, an outside merge that rewrote parts of the same code) and
+  re-derived every cite there.
 **Track:** C  **Depends on:** 4a (this task edits T4a's census contract and its doc rows)
 
 **Why it exists (round 10, the lead's addendum; T4a's spec review).** P10,
@@ -3278,6 +3328,1338 @@ kernels (llama.cpp-95je)`. Paths: `ggml/src/ggml-sycl/ggml-sycl.cpp`,
 
 ---
 
+### Tasks 4d and 4e: what llama.cpp-ll1y asks for, and where its text is wrong
+
+> Added 2026-11-29. Drafted against master `ed597d4a0` and reviewed in two rounds (round 2: PASS, its Minor items
+> applied). Both tasks follow Task 4c in the same census contract and doc section; master has moved since (the
+> merges after `ed597d4a0`), so every cite is re-derived at the implementer's HEAD.
+
+**Why llama.cpp-ll1y is two tasks.** The ticket holds two behaviours, and each one is a full sitting. They touch
+different code and need different tests.
+- **4d** is the batched executor (R13). It gets a scope guard local to one lambda, one new destructor `catch (...)`
+  that needs a G-CATCH allowlist entry, and a contract-only RED. No host fixture can reach the executor.
+- **4e** is the lease setter (P3). It gets a restore guard with a reservation, a private-test seam, and a behavioural
+  RED in the host mock on `opencl:cpu`.
+
+The two tasks do not depend on each other's code. Both edit the same census contract
+(`tests/test-sycl-moe-ptr-table-lease-census-source.py`) and the same doc section, so they merge one after the other.
+This plan orders 4d, then 4e, and the second one rebases those two files onto the first. 4d closes llama.cpp-ll1y.
+4e has its own ticket, llama.cpp-4zsk (created 2026-11-29), so one implementer owns one ticket.
+
+**Where the ticket is wrong (the code at ed597d4a0 wins).**
+1. Every line number in the ticket and its comments is from an older tip: df8940db1, 964540550 or 38bc3c2d4. At
+   ed597d4a0 the code is here:
+   - the executor lambda: gs 101206-102960; its repacks: gs 102030, 102041 and 102046;
+   - the setter: gs 73982-74012; its two callers: gs 74308 and 77345;
+   - the publication: mem-handle.cpp 2947-2987, with the test throw at 2955-2959;
+   - the by-value retain: mem-handle.cpp 3002-3004;
+   - `retain_handles_until_event_or_keep`: mem-handle.hpp 983;
+   - `keep_handles_after_failed_wait`: mem-handle.hpp 995 (c-zm9b says 991).
+2. "After the first repack kernel is queued" is too narrow.
+   - The executor's first submission is the packed-row upload (gs 101916).
+   - The f16 arm has no repack. Its dequants read expert storage: one at a time (gs 102150), or batched through the
+     staged device table `dequant_src_ptrs_dev` (gs 102217-102218, `ggml_sycl_dequant_batch_to_fp16`, which the
+     contract already counts under R13 at contract 395-397).
+   - The same exception exit exists on that arm, so 4d arms the hold at the first submission.
+3. "As R5b's guard and R12's catch already do", "no host wait": both of those wait on the host.
+   - R5b's destructor calls `submitted->wait_and_throw()` (gs 91756). R12's catch calls
+     `exact_queue->wait_and_throw()` (gs 97670).
+   - The pattern that does not wait is `moe_bf16_grouped_hold` (gs 91145-91194; its comment starts at 91136). 4d
+     follows that pattern.
+   - c-a758's fix-time note suggests reusing R5b's guard type. That would add a host wait to a prompt dispatch.
+     4d does not use the type, so `GUARD_SITES` does not change.
+4. The executor's own retain is a by-value publication: `retain_expert_leases_until` (gs 102341-102352) passes its
+   local to mem-handle.cpp 3002-3004.
+   - A throw in that publication releases the leases on the unwinding thread. This happens on the success path and
+     on the drain path.
+   - c-a758 item 3 lists "the retain's own allocation", but the description's list of covered exits treats both
+     paths as safe.
+5. The ticket does not list the scratch slot. On the exception exit, the claim's destructor records a plain marker
+   (gs 1950, 2011-2022). The executor's own comment (gs 102353-102359) says that marker can complete before a GEMM
+   that still writes the slot. 4d's drain covers this on the exception exit too.
+6. c-zm9b's order ("barrier before `take_all()`, publish with `_or_keep`") does not, alone, leave the bag holding old
+   and new.
+   - The new leases are the setter's by-value parameter (gs 73984), and they die on any throw.
+   - Once the old leases have been taken out, nothing puts them back in the bag.
+   - 4e adds a restore guard that works in room reserved beforehand.
+7. The setter has changed since the ticket was written (gz5k, Wave 1).
+   - It now holds `moe_ptr_table_bundle_mutex[device]` across the barrier and the publication (gs 73992-74011).
+   - It now invalidates the cached dispatch bundle first (gs 73993).
+8. "A host-only RED is not writable" holds for R13. It is false for the setter: the host mock, a private seam and the
+   publication test hook drive the setter's publication throw on `opencl:cpu` (4e).
+9. c-qy8d's caller lines are at 38bc3c2d4. At ed597d4a0:
+   - upload stale guard: gs 74159-74172; update guard: 76374-76423, commit at 77360; the update's device copy:
+     77321-77323;
+   - MMID handler: gs 104227-104258; `ggml_sycl_compute_forward_impl` handlers: gs 107673-107713.
+   - The behaviour c-qy8d describes reads the same at ed597d4a0. I re-read every site listed here. The wrapper list
+     (its 74063-74389 and MMID 95975/96009/96454) was not re-traced.
+10. The ticket's "resolved operands the route leases were copied from (gs 93823)" was not traced at ed597d4a0.
+
+---
+
+### Task 4d: The prompt batched executor holds its expert leases to a barrier on every exit, exceptions included (llama.cpp-ll1y)
+**Status (drafted 2026-11-29, revised after review round 1):** written against master ed597d4a0 (the Wave 1 merge).
+Every `gs` cite (`ggml/src/ggml-sycl/ggml-sycl.cpp`) and every test and contract cite is at that sha. Task 4c is being
+reworked on top of ed597d4a0, so the census contract's absolute counts move with it: step 0 re-counts them at the 4c
+tip this task starts from, and this task's deltas are 0 checks, +6 mutants and +2 benign cases. Measured examples
+(review round 1, pure-Python, read-only):
+
+| Tree | Checks | Mutants | Benign |
+|---|---|---|---|
+| ed597d4a0 | 23 | 39 | 15 |
+| ed597d4a0 + this task | 23 | 45 | 17 |
+| 4c at bd6d14387 | 22 | 41 | 16 |
+| bd6d14387 + this task | 22 | 47 | 18 |
+
+Checked by the drafter in revision round 1, in a scratch copy of ed597d4a0 outside the repository (pure-Python, no
+build). The GREEN edits and the contract edits were applied as this section writes them; the census mutants and benign
+cases, which the steps describe in prose, were written from those descriptions.
+- GREEN tree: the census passes 23/23 and its self-test catches 45/45 mutants with 17/17 benign cases; the
+  exec-window and pp-batched-types pair passes (236 tests); gate-up-role passes, and its self-test catches 47 mutants.
+- RED tree (contract edits only): the census fails at `[r13-owner]` alone, with the message quoted under RED; the
+  pytest pair reports exactly the 7 failures steps 8 and 9 list.
+- clang-format-19, with ed597d4a0's `.clang-format` and `--lines` over the two edited ranges, leaves both GREEN blocks
+  as written.
+- The alloc-zone contract on the GREEN tree reports 4 findings: the three z7c2 fixes and the hold's destructor, at
+  `lambda in pp_onednn_batched_lease_hold::~pp_onednn_batched_lease_hold`. With the allowlist entry below added, the
+  three z7c2 findings remain, so on a master with z7c2 the contract passes.
+
+**Track:** C  **Depends on:** 4a (merged: fff40b5db, whose census contract and doc rows this edits); 4c (the same
+contract docstring and checks); llama.cpp-z7c2 (branch `task/z7c2`), merged into master before this task starts: it
+fixes the three `G-CATCH` findings the alloc-zone contract reports at ed597d4a0 (gs 68743 and 68749 in
+`small_gemv_pin_guard::~small_gemv_pin_guard`, gs 68884 in `ggml_sycl_mul_mat_f32_small_gemv`) and the
+staged-ring-route mutant that fails there.  **Must merge before:** Task 8a (llama.cpp-0qj1). A zone miss there
+reclaims in-graph, so room released under a queued dequant or repack is handed out sooner.
+
+**File scope** (lines at ed597d4a0):
+- `ggml/src/ggml-sycl/ggml-sycl.cpp`:
+  - 101909-101911: the first-submission mark. The hold's type is defined right after `pp_batched_submitted = true;`,
+    then `gemm_events` and the hold are declared. It cannot go earlier: see the gate-up-role entry below.
+  - 102297: the old `gemm_events` declaration, which is removed. The `reserve` at 102298 stays.
+  - 102339-102365: `retain_expert_leases_until` and `drain_submitted_phases` become forwards to the hold.
+- `tests/test-sycl-moe-ptr-table-lease-census-source.py`:
+  - docstring 32-49 (the R13 bullets, as 4c leaves them);
+  - LIMITS 85-86 (R13's exit bullet) and 89-93 (the bullet on covers and "the three helpers");
+  - the R13 comment above the chain at 719-723;
+  - `R13_CHAIN` and the counts at 724-763; `check_r13_owner` at 766-783;
+  - the `r13-owner` title at 879-880;
+  - R13 mutants at 1104-1126, and new benign cases.
+- `tests/test-sycl-moe-exec-window-source.py`: `DRAIN` at 564-566, the claim
+  `claim_deferred_slot_and_draining_declines` at 591-607, and its drain mutants at 637-642.
+- `tests/test-sycl-moe-pp-batched-types-source.py`: claim (r) in the docstring at 84-90, the failure-path constants at
+  243-252, `claim_r_failure_drain` at 1316-1356, and claim (r)'s mutants at 1801-1809.
+- `tests/test-sycl-moe-gate-up-role-source.py`: no edit expected. Its pin S5 (381-384, with `QUEUE_CALL` at 183-186)
+  fails if the executor's text before `pp_batched_submitted = true;` calls `ext_oneapi_submit_barrier(` or
+  `finish_or_release(`. The hold's type holds both calls, which is why it is defined after the mark. It must stay
+  green, so it is in the run list and in the commit's path list.
+- `scripts/sycl-alloc-zone-contract/allowlist.json`: one new `G-CATCH` entry beside `E-MOE-BF16-GROUPED-HOLD`.
+- `docs/backend/sycl-memory-design.md`:
+  - 1896-1901, the census intro sentence on covers;
+  - 1993, row R13;
+  - 2019-2060, "R13's exits" steps 1-5;
+  - 2088-2092, the open-defect paragraph.
+- `docs/backend/sycl-static-storage-inventory.csv`, only if `--check` reports it stale (the edit shifts function
+  spans).
+
+**Description: what is wrong, by exit.** The executor is the lambda `try_pp_onednn_f16_batched` (gs 101206-102960). It
+is called once (gs 102961) inside `ggml_sycl_mul_mat_id`, a function-try-block (gs 93795).
+- **Where the leases live.** Each expert's route lease moves into the expert (gs 101528). The expert moves into
+  `active_experts` (gs 101546), a local declared at gs 101385. A deferred expert's lease is the ring slot's
+  `staged->aos`, set during the phase loop (gs 102444).
+- **What reads expert storage.**
+  - WOQ arm: the three batched repacks (gs 102030, 102041, 102046), or the per-slot fallback (gs 102071, 102075).
+  - f16 arm: the single dequant (gs 102150), and the batched dequant through `dequant_src_ptrs_dev`
+    (gs 102217-102218).
+  - All of them submit on the context's stream, which the lambda captures as `stream` (`const queue_ptr stream =
+    ctx.stream();`, gs 96069). The GEMMs read only scratch.
+- **The first submission** is the packed-row upload (gs 101916), just after `batched_scratch_claim.mark_used();
+  pp_batched_submitted = true;` (gs 101909-101911).
+- **Covered exits (traced at ed597d4a0).**
+  - Success: retains the leases to the `done` marker (gs 102883, then 102890 or 102903).
+  - A GEMM-stage throw or a declined scratchpad: goes to `gemm_stage_failed` (gs 102368-102404), which calls
+    `drain_submitted_phases` (gs 102377).
+  - The deferred-expert declines: drain first (gs 102425, 102432, 102437).
+  - The drain (gs 102360-102364) puts a barrier behind the GEMMs already submitted, retains the leases to it, and then
+    finishes the claim.
+- **The open exit.** Any exception from a call after the first submission, outside the GEMM stage's try
+  (gs 102538-102597), leaves the lambda with no retain. Among those calls:
+  - the dequant-pointer staging copy (gs 101928) and the ready-events barrier (gs 101937);
+  - every repack launch, and the profile markers under `GGML_SYCL_MXFP4_PP_PROFILE`;
+  - the activation gather (gs 102114) and the two dequants;
+  - `window_begin` (gs 102491) and its barrier (gs 102501);
+  - the barrier after the GEMMs (gs 102605); under `GGML_SYCL_MOE_PP_ONEDNN_F16_BATCHED_COMPARE` (gs 102626-102630),
+    the debug compare's statements outside its readback try (the try is gs 102655-102669): its host vectors
+    (gs 102640-102643) and its CPU reference after the try (gs 102670-102688); and the log-entry copies (gs 102800);
+  - the scatter (gs 102822), the `done` marker (gs 102883) and the two releases (gs 102888-102889);
+  - the drain's own barrier and the retain's own publication (gs 102341-102364).
+- **What happens on that exit.**
+  - `active_experts` dies with the lambda, and every lease goes on the unwinding thread while a dequant or repack may
+    still be queued.
+  - The claim's destructor then runs `finish_or_release()` (gs 1950, 2011-2022). That is a plain marker, which the
+    comment at gs 102353-102356 says can complete before a GEMM still writing the slot.
+  - The exception then reaches the MMID handler (gs 104227):
+    - a resource-exhaustion error goes to `ggml_sycl_try_dispatch_resource_exhaustion_fallback` (gs 61706), and the
+      graph goes on;
+    - any other sycl error is a fatal exit (gs 104257);
+    - a `std::bad_alloc` or `std::system_error` passes the MMID handler and reaches `ggml_sycl_compute_forward_impl`'s
+      `std::exception` handler (gs 107705-107713): a fatal exit outside graph recording.
+- **The rule this breaks.** "Hold the mem_handle until the SYCL event is done with the allocation" (CLAUDE.md, SYCL
+  Memory Ownership).
+- **The fix.** A guard object, `lease_hold`, armed at the first submission. Its type is defined right after
+  `pp_batched_submitted = true;`, and the object is declared after `active_experts`, the claim and `gemm_events`.
+  - Its destructor runs the drain on any exit that has not held the leases: a barrier behind the submitted GEMMs, the
+    leases published to it with `_or_keep`, and the claim finished after it.
+  - If the barrier or the publication throws there, it keeps the leases with `keep_handles_after_failed_wait`. It
+    does not finish the claim then: the claim's own destructor records its plain marker or releases the slot unused
+    (gs 1950, 2011-2022), as it does today.
+  - There is no host wait. The pattern is `moe_bf16_grouped_hold` (gs 91145-91194). It is not R5b's guard (gs 91744,
+    which waits).
+- **What callers see.** The exception goes on unchanged; the hold catches only its own drain's failure. Callers see
+  the same handlers as today. The only difference is that the leases outlive the queued kernels.
+- **Not traced:** whether a decline before the first submission can drop a lease whose expert staging copy (a
+  `ready_events` entry, gs 101936-101937) is still queued. That exit lies before the hold is armed, and it is outside
+  this row.
+
+**Acceptance Criteria:**
+- [ ] Step 0, on the 4c tip this task starts from, before any edit:
+  - `PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/check-sycl-alloc-zone-contract.py --root .` prints
+    `PASS: no new violation, no stale debt, no stale allowlist entry` (rc 0). If it prints `FAIL: <n> finding(s)`,
+    stop and report: the worktree was cut from a master without the z7c2 fix.
+  - Run the census contract and its self-test, and record the check, mutant and benign counts. The deltas below are
+    against those counts.
+- [ ] RED (contracts first), on the unfixed tree:
+  - The regraded census contract fails at `[r13-owner]` only, with "gs: R13's first submission mark, then the hold's
+    type occurs 0 times, want 1". Command:
+    `PATH=/home/kainlan/miniconda3/bin:$PATH python3 tests/test-sycl-moe-ptr-table-lease-census-source.py`.
+  - The regraded exec-window and pp-batched-types contracts fail, as Implementation Guide RED steps 8 and 9 say.
+    Command: `PATH=/home/kainlan/miniconda3/bin:$PATH python3 -m pytest -q -p no:cacheprovider
+    tests/test-sycl-moe-exec-window-source.py tests/test-sycl-moe-pp-batched-types-source.py`.
+- [ ] GREEN:
+  - The census command prints `<N>/<N> checks passed` and `PASS`. N is unchanged from step 0, because this task adds
+    no check.
+  - `... --self-test` passes, with 6 more mutants and 2 more benign cases than step 0 (for example 45 mutants and 17
+    benign on ed597d4a0 + this task). Each new mutant fails at `r13-owner`. The renamed `r13-second-unwind-cover`
+    fails at `r13-owner`. The renamed retention-guard mutant fails at `retention-guards` and at `r13-owner` too, and
+    the self-test counts it caught.
+  - The pytest command above passes.
+  - `PATH=/home/kainlan/miniconda3/bin:$PATH python3 tests/test-sycl-moe-gate-up-role-source.py` passes, and so does
+    the same command with `--self-test` (47 mutants on ed597d4a0 + this task, review round 1).
+- [ ] `ctest --test-dir build -R 'moe-ptr-table-lease-census' --output-on-failure` passes (host-only text contract).
+- [ ] The alloc-zone contract passes (rc 0) with the new allowlist entry:
+  `PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/check-sycl-alloc-zone-contract.py --root .`. Without the
+  new allowlist entry the contract reports one finding, whose key names
+  `lambda in pp_onednn_batched_lease_hold::~pp_onednn_batched_lease_hold`.
+- Not edited, and checked unaffected in review round 1: staged-ring-route (it pins only the drain's call sites; it
+  passes on a master with z7c2, whose `0117976a1` fixes the mutant that fails at ed597d4a0), pp-pack, pp-moe-scratch
+  (with its self-test), and pp-moe-scratch-admission (main check).
+- [ ] `GGML_SYCL_WITNESS_CHECKS=1 PATH=/home/kainlan/miniconda3/bin:$PATH python3
+  tests/test-sycl-lifecycle-source-contract.py` passes.
+- [ ] `PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/audit-sycl-static-storage.py --check; echo rc=$?`
+  prints `rc=0`. If it does not, regenerate with the script (no flag) and commit the CSV.
+- [ ] `ctest --test-dir build -R '^test-sycl-gate-registration-(audit|census)$' --output-on-failure` passes. No ctest
+  is added, so the audit's floor does not move.
+- [ ] Formatting: `git-clang-format-19 --diff --staged` in the task's own worktree prints "clang-format did not modify
+  any files". Never `-i`.
+- [ ] `./scripts/sycl-build.sh` builds in the task's worktree (implementer). The lambda-local struct compiles in the
+  SYCL TU.
+- [ ] The census doc's row R13 reads **Event-bound** on every exit, and the open-defect paragraph is replaced (see
+  "Census and contract updates").
+- [ ] **Lead, GPU, once each, on the branch tip**, under `GPU.lock`, with GPU host backing sampled before each run and
+  about 5 s after it (`source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib`):
+  - The GPT-OSS 20B B50 chat gate of CLAUDE.md, verbatim and with no `-c`, under `timeout 900`.
+    `grep -cx '1, 2, 3, 4, 5'` on its stdout prints 1.
+  - **The long real-text MoE prompt arm** (memory: "verification rounds carry a long real-text prompt arm"). This
+    route is prompt-only, so the short gate may not reach it.
+    - Command, from the tree `<X>`: `ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 <X>/build/bin/llama-cli -m
+      /models/gpt-oss-20b-mxfp4.gguf -st --simple-io --no-display-prompt --chat-template-kwargs
+      '{"reasoning_effort":"medium"}' --reasoning-format none --reasoning-budget 0 -f
+      <X>/docs/backend/data/lazy-reclaim/deep-prompt.txt -n 256 --seed 42 --temp 0 -v 2>&1 | tee <log>`.
+    - It passes when it exits 0 with generated text that reads as sense.
+    - Proof that it reached the executor: `grep -c '\[PP-MOE\] device=0 ' <log>` is at least 1.
+      - That line is `GGML_LOG_INFO`, printed once per (device, type, layout) when this executor takes a node
+        (gs 102934-102940).
+      - `llama-cli`'s threshold is ERROR (tools/cli/cli.cpp 36). It drops INFO and WARN lines unless the run carries
+        `-v`, which is why only this arm carries it.
+      - `device=0` is the index after the selector's filtering.
+      - If the count is 0, the arm is "not verified": the vehicle never reached R13. It is never a pass.
+    - `grep -c 'prompt batched executor: .* expert leases could not be held' <log>` prints 0. That is the hold's ERROR
+      line, which prints at any verbosity. A non-zero count means the exception path ran.
+    - Report pp and tg in t/s from `grep -oE 'Prompt: [0-9.]+ t/s \| Generation: [0-9.]+ t/s' <log>`.
+  - The Mistral count gate on the B70 (`level_zero:0`). The output starts `1, 2, 3, 4, 5, 6, 7, 8, 9, 10`. The edit
+    compiles into the shared TU.
+  - After the runs, `journalctl -k --since "1 hour ago" --no-pager | grep -iE 'GT reset|guc_id|CAT error'` is empty.
+  - If a default-context run fails, one `-c 4096` run of the same command may follow as the all-VRAM control. It only
+    separates placement from this change. It is never the gate.
+- No device RED is written. The exception exit needs a throw injected inside the executor while it runs on a GPU with
+  a model graph, and no hook exists there. The contract and its mutants prove the hold's text. The lead's gates prove
+  that the success path still gives the right tokens.
+
+**Implementation Guide:**
+
+*Step 0.* Rebase onto the 4c tip. Re-find every line below by its function: lines drift. Run the alloc-zone contract on
+the unedited worktree: it must print `PASS: no new violation, no stale debt, no stale allowlist entry`. If it reports a
+finding, stop and report: the worktree was cut from a master without the z7c2 fix. Run the census contract and its
+self-test, and record the counts.
+
+*RED, the contracts first.* Edit `tests/test-sycl-moe-ptr-table-lease-census-source.py` as in steps 1-7, then run it
+on the unfixed tree. It must fail only at `[r13-owner]`. Then regrade the two other contracts the change turns red
+(steps 8 and 9), run them with the pytest command under Acceptance RED, and run gate-up-role as step 10 says.
+
+1. Replace `R13_CHAIN` (contract 725-750 at ed597d4a0). Against ed597d4a0's chain, seven links are new: the scratch
+   claim, the mark-then-type link, the hold's four members, and the hold-armed link. The "lease retain" and "drain"
+   links change to the forwards. The hold's type is defined right after `pp_batched_submitted = true;`, so its links
+   come after the scratch claim and before the pointer vector. Links are read in the bare view, where comments and
+   literals are blanked, through `flex()`, so re-wrapping and comments do not move them. `chain()` (contract 701-712)
+   wants each link exactly once, each after the one before it.
+```python
+R13_CHAIN = [
+    ("holder of the leases", flex("std::vector<pp_onednn_batched_expert> active_experts;")),
+    ("route lease into the expert", flex("expert.lease = std::move(route.lease);")),
+    ("scratch claim", flex("pp_moe_onednn_scratch_claim batched_scratch_claim;")),
+    ("first submission mark, then the hold's type",
+     flex("pp_batched_submitted = true; struct pp_onednn_batched_lease_hold {")),
+    ("hold destructor", flex("~pp_onednn_batched_lease_hold() { if (held) { return; } try { drain(); } catch (...) { "
+                             "take_leases(); const size_t count = leases.size(); const bool kept = "
+                             "ggml_sycl::keep_handles_after_failed_wait(leases);")),
+    ("hold gathering", flex("void take_leases() { for (pp_onednn_batched_expert & expert : experts) { if "
+                            "(expert.lease.valid()) { leases.push_back(std::move(expert.lease)); } } }")),
+    ("hold publication", flex("void hold_until(const sycl::event & until) { if (held) { return; } take_leases(); "
+                              "ggml_sycl::retain_handles_until_event_or_keep(leases, until); held = true; }")),
+    ("hold drain", flex("void drain() { const sycl::event drained = gemm_events.empty() ? "
+                        "queue.ext_oneapi_submit_barrier() : queue.ext_oneapi_submit_barrier(gemm_events); "
+                        "hold_until(drained); claim.finish_or_release(); }")),
+    ("hold armed after its type",
+     flex("}; std::vector<sycl::event> gemm_events; pp_onednn_batched_lease_hold lease_hold(*stream, active_experts, "
+          "gemm_events, batched_scratch_claim);")),
+    ("pointer vector", flex("std::vector<const void *> repack_srcs;")),
+    ("NVFP4 repack", flex("repack_nvfp4_to_woq_nk_batched(repack_srcs.data(),")),
+    ("XMX_TILED repack", flex("repack_mxfp4_xmx_tiled_to_woq_coalesced_batched(repack_srcs.data(),")),
+    ("SOA repack", flex("repack_mxfp4_soa_to_woq_coalesced_batched(repack_srcs.data(),")),
+    ("lease retain", flex("auto retain_expert_leases_until = [&](const sycl::event & until) { "
+                          "lease_hold.hold_until(until); };")),
+    ("drain", flex("auto drain_submitted_phases = [&]() { lease_hold.drain(); };")),
+    ("drain before the GEMM stage's throws", flex("drain_submitted_phases(); if (tiled_claimed_op) {")),
+    ("GEMM stage's catch", flex("} catch (const std::exception & e) { return gemm_stage_failed(e.what()); }")),
+    ("declined scratchpad", flex("if (gemm_declined) { return gemm_stage_failed(")),
+    ("done marker",
+     flex("sycl::event done = ggml_sycl_submit_marker<pp_moe_prompt_down_dispatch_done_marker>(*stream);")),
+    ("retain right after the prompt-down release",
+     flex("const bool released = ggml_sycl_release_moe_tensor_layout(src0, ctx.device, GGML_LAYOUT_SOA); "
+          "retain_expert_leases_until(done);")),
+    ("retain without the release", flex("} else { retain_expert_leases_until(done); }")),
+    ("success return", flex("return true; #else return false; #endif")),
+]
+```
+2. Replace the count block (contract 751-763):
+   - The exit count stays `R13_EXITS = 27`. The hold's own `return`s sit before the NVFP4 repack, outside the counted
+     region, and the two forwards have none.
+   - Replace the word counts with:
+```python
+# Word counts in the lambda: its catch clauses are the GEMM stage's, the compare readback's and the lease hold's
+# destructor's; retain_expert_leases_until is defined once and called by the two success branches; the by-value
+# publication is gone; the hold publishes once with _or_keep and keeps once; drain_submitted_phases is defined once and
+# called by the GEMM stage's failure and resolve_deferred_expert's three declines. A second cover, or a cover removed,
+# changes one of these.
+R13_WORDS = (("catch", 3), ("retain_expert_leases_until", 3), ("retain_handles_until_event", 0),
+             ("retain_handles_until_event_or_keep", 1), ("keep_handles_after_failed_wait", 1),
+             ("drain_submitted_phases", 5))
+```
+3. In `check_r13_owner` (contract 766-783):
+   - Find the region's start by the link's name, not by index 3: `names = [name for name, _ in R13_CHAIN]` and
+     `region = body[links[names.index("NVFP4 repack")].start():links[-1].start()]`.
+   - Count `R13_WORDS` with `count(word(name) + r"(?!\w)", body)`. The `(?!\w)` keeps `retain_handles_until_event`
+     from matching `retain_handles_until_event_or_keep`.
+   - The message's "(R13's exception exit is an open defect)" becomes "(the lease hold covers every exit; a second
+     cover or a removed one needs a regrade)".
+4. Retitle `r13-owner` (contract 879-880) to: "R13: the batched executor's lease hold, armed at the first submission,
+   holds the route leases to a barrier on every exit, and the success path retains them to the done marker".
+5. Mutants. Replace the two at contract 1109-1126 and add six. The precondition text must occur exactly once in gs
+   (`apply`, contract 1239-1241). Copy each anchor from the formatted GREEN source: clang-format's alignment and
+   wrapping decide the spaces and the line breaks.
+   - `r13-second-unwind-cover` replaces `r13-exception-exit-covered`. It uses the same `drain_on_unwind` struct,
+     appended after the drain forward as clang-format-19 writes it, on three lines:
+     `"            auto drain_submitted_phases = [&]() {\n                lease_hold.drain();\n            };\n"`. It
+     fails at `r13-owner`: `drain_submitted_phases` goes from 5 to 6.
+   - `r13-second-cover-by-the-retention-guard` is the same edit as today's
+     `r13-exception-exit-covered-by-the-retention-guard`, under the new name. Its anchors (`R13_SUBMITTED`,
+     `R13_ELSE_RETAIN`, contract 903-904) are unchanged. It fails at `retention-guards`. It also fails at `r13-owner`,
+     because the guard object it inserts after `pp_batched_submitted = true;` splits the "first submission mark, then
+     the hold's type" link. The mutant is still valid: the self-test counts a mutant caught when its named check is
+     among the failures and prints the others as "(also ...)" (contract 1282-1285). Its comment now says that a second
+     cover in R5b's form adds a host wait to a prompt dispatch.
+   - `r13-hold-not-armed`: the declaration line, with its 12-space indent and its newline,
+     `pp_onednn_batched_lease_hold lease_hold(*stream, active_experts, gemm_events, batched_scratch_claim);`, becomes
+     `""`. Fails at `r13-owner`.
+   - `r13-hold-before-the-gemm-events`: the two declaration lines swap order, so `gemm_events` dies before the
+     destructor reads it. Fails at `r13-owner`.
+   - `r13-hold-releases-when-the-drain-fails`: insert `leases.clear();\n` between `take_leases();\n` and
+     `const size_t count = leases.size();\n` in the destructor's handler (anchor both lines, with their 24-space
+     indent: `take_leases();` alone also occurs in `hold_until`). Fails at `r13-owner`.
+   - `r13-hold-publishes-by-value`: `ggml_sycl::retain_handles_until_event_or_keep(leases, until);` becomes
+     `ggml_sycl::retain_handles_until_event(std::move(leases), until);`. The BF16 hold publishes with
+     `(leases, event)` (gs 91183), so the anchor is unique. Fails at `r13-owner`.
+   - `r13-hold-held-before-publication`: `held = true;` moves above the publication in `hold_until` (anchor the
+     publication line and `held = true;` together: `held = true;` alone occurs twice in gs today, at 25547 and 91185).
+     Fails at `r13-owner`.
+   - `r13-hold-drain-ignores-the-gemms`: `queue.ext_oneapi_submit_barrier(gemm_events)` becomes
+     `queue.ext_oneapi_submit_barrier()`. This anchor is unique: the post-GEMM barrier is spelled `stream->`
+     (gs 102605). Fails at `r13-owner`.
+6. Benign cases (new):
+   - `r13-hold-declaration-rewrapped`: the declaration split after `active_experts,`.
+   - `r13-comment-in-the-hold`: a comment line above `take_leases();` in `hold_until`.
+7. Docstring, the R13 comment and LIMITS.
+   - The comment above `R13_LAMBDA` (contract 719-723) becomes:
+```python
+# R13, the prompt oneDNN batched executor (the WOQ repacks and the f16 dequants), inside the batched executor lambda
+# of ggml_sycl_mul_mat_id. Each card expert's route lease moves into `active_experts`, a local of the lambda, and the
+# repacks read a host vector of their pointers. A lease hold, whose type is defined right after the first-submission
+# mark and whose object is declared after it, covers every exit: its drain retains the leases to a barrier on the
+# stream before every decline and GEMM-stage failure, and its destructor runs the same drain on any other exit, an
+# exception included; the success path retains them to the done marker, right after the prompt-down release when that
+# runs. Bodies are pinned whole where the cover is their whole job.
+```
+   - Replace the R13 bullet, and the "R13's exception exit, an open defect" bullet that 4c leaves, with:
+     > R13, the prompt oneDNN batched executor (the WOQ repacks and the f16 dequants): its experts' route leases move
+     > into `active_experts`. A lease hold, whose type is defined right after the first-submission mark and whose
+     > object is declared after `active_experts`, the scratch claim and `gemm_events`, retains them on any exit that
+     > has not held them, an exception included: to a barrier behind the submitted GEMMs, published with `_or_keep`,
+     > and kept with `keep_handles_after_failed_wait` when that throws. The success path retains them to the done
+     > marker, after the prompt-down release. The count of the executor's `return` and `throw` statements after its
+     > first repack is the set of exits the census traced.
+   - In "The forms read are ...", the R13 clause becomes "a catch, or a call of `drain_submitted_phases`,
+     `retain_expert_leases_until`, `retain_handles_until_event`, `retain_handles_until_event_or_keep` or
+     `keep_handles_after_failed_wait`, in R13's executor".
+   - LIMITS, R13's exit bullet (contract 85-86): "an exception from a call is the open exit the census records"
+     becomes "an exception from a call unwinds through the lease hold, which the chain pins by its text; that the
+     hold's room suffices rests on `active_experts` not growing after the first submission (its only `push_back` is
+     at gs 101546, before it), which is not pinned".
+   - LIMITS, the bullet on covers (contract 89-93 at ed597d4a0; 99-104 at the 4c tip bd6d14387): "a catch or a call
+     of the three helpers R13's pin counts" becomes "a catch or a call of a name R13_WORDS counts". After this task
+     the pin counts six names, not three helpers.
+8. Regrade `tests/test-sycl-moe-exec-window-source.py`. It reads the normalized source (`norm`, tests/sycl_gate.py
+   254-264: comments stripped, whitespace collapsed), so the three-line forward reads as one line.
+   - Replace `DRAIN` (564-566) and add `HOLD_DRAIN` after it:
+```python
+DRAIN = "auto drain_submitted_phases = [&]() { lease_hold.drain(); };"
+HOLD_DRAIN = ("void drain() { const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() : "
+              "queue.ext_oneapi_submit_barrier(gemm_events); hold_until(drained); claim.finish_or_release(); }")
+```
+   - In `claim_deferred_slot_and_draining_declines` (591-607), after `and lam.count(DRAIN) == 1`, add
+     `and lam.count(HOLD_DRAIN) == 1` on its own line (on the same line it would pass 120 columns).
+     `lam.count("const sycl::event drained =") == 1` still holds: only the hold's drain declares it.
+   - Re-anchor the two drain mutants (637-642):
+```python
+    # The drain without its barrier, or releasing the claim before the leases are held.
+    assert not c(mutate(SYCL, "const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() "
+                              ": queue.ext_oneapi_submit_barrier(gemm_events);",
+                        "const sycl::event drained = sycl::event();"))
+    assert not c(mutate(SYCL, "hold_until(drained); claim.finish_or_release(); }",
+                        "claim.finish_or_release(); hold_until(drained); }"))
+```
+   - RED on the unfixed tree: `test_deferred_slot_and_draining_declines` fails (`DRAIN` and `HOLD_DRAIN` occur 0
+     times), and `test_deferred_slot_and_draining_declines_mutants` fails at the first re-anchored `mutate`, whose
+     precondition text is not in the source yet (`mutate`, tests/sycl_gate.py 315-319).
+9. Regrade `tests/test-sycl-moe-pp-batched-types-source.py`. It reads the comment-stripped, whitespace-squeezed source
+   (`load`, 387-399) and does not add the comma spacing `norm` adds.
+   - Replace the constants at 243-252:
+```python
+# The GEMM stage's failure path: its head, the drain helper, which forwards to the lease hold's drain, and that drain:
+# the barrier on the GEMMs already submitted, the leases held to it, and the scratch claim's release.
+FAIL_HEAD = "auto gemm_stage_failed = [&](const char * what) -> bool {"
+DRAIN_HEAD = "auto drain_submitted_phases = [&]() {"
+DRAIN_CALL = "drain_submitted_phases(); if (tiled_claimed_op) {"
+HOLD_DRAIN_HEAD = "void drain() {"
+FAIL_BARRIER = ("const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() : "
+                "queue.ext_oneapi_submit_barrier(gemm_events);")
+FAIL_RETAIN = "hold_until(drained);"
+CLAIM_RELEASE = "claim.finish_or_release();"
+LEASE_HELPER = "auto retain_expert_leases_until = [&](const sycl::event & until) {"
+HOLD_TAKE_HEAD = "void take_leases() {"
+HOLD_UNTIL_HEAD = "void hold_until(const sycl::event & until) {"
+```
+   - Replace `claim_r_failure_drain` (1316-1356) with:
+```python
+def claim_r_failure_drain(s):
+    fails = []
+    lam = lambda_body(s["sycl"]) or ""
+    at = lam.find(FAIL_HEAD)
+    if at < 0:
+        return ["the lambda has no gemm_stage_failed helper"]
+    fail_body = lam[at:match_close(lam, at + len(FAIL_HEAD) - 1)]
+    # The drain is one helper, which the failure path calls once, before its XMX_TILED throw.
+    drain_at = lam.find(DRAIN_HEAD)
+    if drain_at < 0 or drain_at > at:
+        return ["the lambda has no drain_submitted_phases helper defined ahead of gemm_stage_failed"]
+    if fail_body.count("drain_submitted_phases();") != 1 or DRAIN_CALL not in fail_body:
+        fails.append("a failed GEMM stage does not drain exactly once, before its XMX_TILED throw")
+    if "ext_oneapi_submit_barrier" in fail_body:
+        fails.append("a failed GEMM stage keeps a barrier of its own beside the shared drain")
+    # The helper forwards to the lease hold's drain, which an unwind of the executor runs too.
+    if lam[drain_at:match_close(lam, drain_at + len(DRAIN_HEAD) - 1)] != DRAIN_HEAD + " lease_hold.drain(); }":
+        fails.append("drain_submitted_phases does not forward to the lease hold's drain")
+    hold_at = lam.find(HOLD_DRAIN_HEAD)
+    if hold_at < 0 or hold_at > drain_at or lam.count(HOLD_DRAIN_HEAD) != 1:
+        return fails + ["the lambda has no lease hold whose drain is defined once, ahead of drain_submitted_phases"]
+    body = lam[hold_at:match_close(lam, hold_at + len(HOLD_DRAIN_HEAD) - 1)]
+    barrier, retain, release = body.find(FAIL_BARRIER), body.find(FAIL_RETAIN), body.find(CLAIM_RELEASE)
+    if barrier < 0:
+        fails.append("a failed GEMM stage does not barrier on the GEMMs it already submitted")
+    if retain < 0:
+        fails.append("a failed GEMM stage does not hold the experts' leases until that barrier")
+    if body.count(CLAIM_RELEASE) != 1:
+        fails.append("a failed GEMM stage does not finish or release its scratch claim exactly once")
+    elif barrier >= 0 and release < barrier:
+        fails.append("a failed GEMM stage releases its scratch claim before the barrier on its GEMMs")
+    elif retain >= 0 and release < retain:
+        fails.append("a failed GEMM stage releases its scratch claim before it holds the experts' leases")
+    helper_at = lam.find(LEASE_HELPER)
+    helper = lam[helper_at:match_close(lam, helper_at + len(LEASE_HELPER) - 1)] if helper_at >= 0 else ""
+    if helper != LEASE_HELPER + " lease_hold.hold_until(until); }":
+        fails.append("retain_expert_leases_until does not forward to the lease hold's hold_until")
+    take_at, until_at = lam.find(HOLD_TAKE_HEAD), lam.find(HOLD_UNTIL_HEAD)
+    take = lam[take_at:match_close(lam, take_at + len(HOLD_TAKE_HEAD) - 1)] if take_at >= 0 else ""
+    until = lam[until_at:match_close(lam, until_at + len(HOLD_UNTIL_HEAD) - 1)] if until_at >= 0 else ""
+    for needle in ("for (pp_onednn_batched_expert & expert : experts) {",
+                   "leases.push_back(std::move(expert.lease));"):
+        if needle not in take:
+            fails.append(f"the lease hold does not gather every expert's lease (`{needle}`)")
+    if "ggml_sycl::retain_handles_until_event_or_keep(leases, until);" not in until:
+        fails.append("the lease hold does not hold the leases until its event, whole when the publication throws")
+    if helper_at > drain_at:
+        fails.append("retain_expert_leases_until is defined after the drain that calls it")
+    if lam.count("retain_expert_leases_until(done);") != 2:
+        fails.append("the two success branches do not hold the leases through retain_expert_leases_until(done)")
+    if lam.count("retain_handles_until_event_or_keep(") != 1 or lam.count("retain_handles_until_event(") != 0:
+        fails.append("the lambda holds leases outside the lease hold")
+    return fails
+```
+     `match_close` (418) returns the index just past the matching bracket, so each slice ends at its `}` and the
+     forward's slice is `auto drain_submitted_phases = [&]() { lease_hold.drain(); }`. `void drain() {` occurs nowhere
+     else in the lambda (the only other `void drain()` in gs, at 95036, is outside it and spelled
+     `void drain() noexcept override {`).
+   - Re-anchor claim (r)'s mutants (1801-1809). Ids at ed597d4a0 are `r-108` to `r-113`; `r-108`, `r-109`, `r-110` and
+     `r-113` lose their anchors today. Three re-anchor through the new constants; one changes text:
+```python
+    # No barrier on the GEMMs; the scratch released before the barrier; the leases not held; the hold holds none.
+    ("r", "sycl", FAIL_BARRIER, "const sycl::event drained = queue.ext_oneapi_submit_barrier();"),
+    ("r", "sycl", FAIL_BARRIER + " " + FAIL_RETAIN + " " + CLAIM_RELEASE,
+     CLAIM_RELEASE + " " + FAIL_BARRIER + " " + FAIL_RETAIN),
+    ("r", "sycl", FAIL_RETAIN, ""),
+    # The failure path no longer drains, or keeps its own copy of the drain beside the helper.
+    ("r", "sycl", DRAIN_CALL, "if (tiled_claimed_op) {"),
+    ("r", "sycl", DRAIN_CALL, FAIL_BARRIER + " " + DRAIN_CALL),
+    ("r", "sycl", "ggml_sycl::retain_handles_until_event_or_keep(leases, until);", ""),
+```
+     The runner replaces the first occurrence in the whole squeezed file (1931-1934). Each anchor is unique in gs after
+     the GREEN edit: `hold_until(drained);` and the `queue.` barrier occur only in the hold's drain, and the BF16 hold
+     publishes with `(leases, event)` (gs 91183).
+   - In the docstring's claim (r) (84-90), replace "One helper holds the leases, for this path and for both success
+     branches, and one helper drains (drain_submitted_phases), for this path and for a deferred expert the phase loop
+     declines (llama.cpp-8epx)." with "The executor's lease hold holds the leases, with `_or_keep`, for this path and
+     for both success branches (retain_expert_leases_until forwards to its hold_until), and its drain is the one drain
+     (drain_submitted_phases forwards to it), for this path, for a deferred expert the phase loop declines, and for an
+     exception that unwinds the executor."
+   - RED on the unfixed tree: `test_claim_holds[r]` fails, and the mutants `r-108`, `r-109`, `r-110` and `r-113` fail
+     with "mutant anchor missing".
+10. `tests/test-sycl-moe-gate-up-role-source.py` needs no edit. Run it on the unfixed tree and again after GREEN, with
+    and without `--self-test`. It must pass both times. If it fails at `[pin S5]` after GREEN, the hold's type has
+    moved above `pp_batched_submitted = true;`.
+
+Run the census contract on the unfixed tree: `[r13-owner]` fails at the "first submission mark, then the hold's type"
+link. Record the line.
+
+*GREEN.* Three edits in gs, inside the lambda.
+
+1. Define the hold right after the first-submission mark and arm it there. Replace gs 101909-101911
+   (`batched_scratch_claim.mark_used();`, its comment, and `pp_batched_submitted = true;`) with the block below: the
+   mark, then the hold's type, then `gemm_events` and the hold.
+   - The type goes after the mark, not after `struct pp_onednn_batched_expert` (gs 101361-101371): gate-up-role's pin
+     S5 (tests/test-sycl-moe-gate-up-role-source.py 381-384) fails on any `ext_oneapi_submit_barrier(` or
+     `finish_or_release(` (its `QUEUE_CALL`, 183-186) in the executor's text before `pp_batched_submitted = true;`,
+     and the hold's drain holds both. Measured in review round 1 with the type after the expert struct:
+     `FAIL [pin S5]: the executor calls the queue before its first-submission mark: ...
+     queue.ext_oneapi_submit_barrier(`.
+   - The type still precedes the NVFP4 repack (gs 102030 today), so `R13_EXITS` stays 27 and the destruction order is
+     the same.
+   - It is a local class, so it can name the local expert type. The constructor reserves room for every lease:
+     `active_experts` is complete by then (its only growth is gs 101546), so `take_leases` never allocates.
+```cpp
+            batched_scratch_claim.mark_used();
+            // Every decline from here on follows device work this dispatch submitted (see pp_batched_submitted).
+            pp_batched_submitted = true;
+            // The expert leases and the scratch slot this dispatch's submissions may still read, held from the first
+            // submission on. drain() submits a barrier behind every GEMM submitted so far (the oneDNN GEMMs are not
+            // ordered with this queue, so a plain barrier would not order the slot), retains every expert's lease to it
+            // and then finishes the claim, whose marker follows the barrier; hold_until() retains the leases to an
+            // event the caller chose. The leases are held once. The destructor drains on any exit that has not held
+            // them, an exception included, and lets nothing escape: the publication leaves `leases` whole when it
+            // throws (retain_handles_until_event_or_keep), so when the barrier or the publication throws the leases
+            // are kept (keep_handles_after_failed_wait parks them, or leaks them when they cannot be parked), never
+            // released under a dequant or repack that may still read them. Nothing here waits. The constructor
+            // reserves room for every lease before the first submission, so gathering them never allocates.
+            struct pp_onednn_batched_lease_hold {
+                sycl::queue &                           queue;
+                std::vector<pp_onednn_batched_expert> & experts;
+                const std::vector<sycl::event> &        gemm_events;
+                pp_moe_onednn_scratch_claim &           claim;
+                std::vector<ggml_sycl::mem_handle>      leases;
+                bool                                    held = false;
+
+                pp_onednn_batched_lease_hold(sycl::queue &                           submit_queue,
+                                             std::vector<pp_onednn_batched_expert> & active,
+                                             const std::vector<sycl::event> &        submitted_gemms,
+                                             pp_moe_onednn_scratch_claim &           scratch_claim) :
+                    queue(submit_queue),
+                    experts(active),
+                    gemm_events(submitted_gemms),
+                    claim(scratch_claim) {
+                    leases.reserve(experts.size());
+                }
+
+                pp_onednn_batched_lease_hold(const pp_onednn_batched_lease_hold &)             = delete;
+                pp_onednn_batched_lease_hold & operator=(const pp_onednn_batched_lease_hold &) = delete;
+
+                ~pp_onednn_batched_lease_hold() {
+                    if (held) {
+                        return;
+                    }
+                    try {
+                        drain();
+                    } catch (...) {
+                        // A destructor cannot rethrow without terminating, and keeping the leases is noexcept.
+                        take_leases();
+                        const size_t count = leases.size();
+                        const bool   kept  = ggml_sycl::keep_handles_after_failed_wait(leases);
+                        // A throw from the claim's finish comes after the publication took the leases: none to keep.
+                        if (count != 0) {
+                            GGML_LOG_ERROR(
+                                "[MoE] prompt batched executor: %zu expert leases could not be held until "
+                                "a barrier; they are %s\n",
+                                count, kept ? "kept, not released" : "released: no memory was left to keep them");
+                        }
+                    }
+                }
+
+                // Moves each expert's lease into `leases`, in the room the constructor reserved.
+                void take_leases() {
+                    for (pp_onednn_batched_expert & expert : experts) {
+                        if (expert.lease.valid()) {
+                            leases.push_back(std::move(expert.lease));
+                        }
+                    }
+                }
+
+                void hold_until(const sycl::event & until) {
+                    if (held) {
+                        return;
+                    }
+                    take_leases();
+                    ggml_sycl::retain_handles_until_event_or_keep(leases, until);
+                    held = true;
+                }
+
+                void drain() {
+                    const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() :
+                                                                      queue.ext_oneapi_submit_barrier(gemm_events);
+                    hold_until(drained);
+                    claim.finish_or_release();
+                }
+            };
+            // Declared after active_experts and the claim, and after the GEMM events its drain reads, so an unwind runs
+            // the drain while all three still exist.
+            std::vector<sycl::event>     gemm_events;
+            pp_onednn_batched_lease_hold lease_hold(*stream, active_experts, gemm_events, batched_scratch_claim);
+```
+   Then delete `std::vector<sycl::event> gemm_events;` at gs 102297. Keep `gemm_events.reserve(...)` at gs 102298 and
+   its comment, which now sit after an earlier declaration.
+
+   Every call here exists:
+   - `ggml_sycl::retain_handles_until_event_or_keep(std::vector<mem_handle> &, sycl::event)`: mem-handle.hpp 983,
+     cpp 3018-3020.
+   - `ggml_sycl::keep_handles_after_failed_wait(std::vector<mem_handle> &) noexcept`: mem-handle.hpp 995,
+     cpp 3030-3050.
+   - `pp_moe_onednn_scratch_claim::finish_or_release()`: gs 2011-2022.
+   - `mem_handle::valid()`: mem-handle.hpp 522.
+   - `sycl::queue::ext_oneapi_submit_barrier()`, with or without a wait list, as the drain calls it today
+     (gs 102361-102362).
+   - A `mem_handle` moves without throwing (static_assert, mem-handle.cpp 241-243).
+
+2. Replace the two helpers (gs 102339-102365, from the comment above `retain_expert_leases_until` through the drain's
+   closing `};`) with forwards. Their call sites stay as they are: gs 102377, 102425, 102432, 102437, 102890 and
+   102903. clang-format-19 writes each forward on three lines, as below; the contracts read them through `flex`,
+   `norm` or `squeeze`, so the line breaks do not matter to them, but a literal mutant anchor must use this form.
+```cpp
+            // Holds every active expert's lease until `until` completes: the dequants and the repacks read each expert
+            // through its lease, so the lease outlives them. Both success branches use it.
+            auto retain_expert_leases_until = [&](const sycl::event & until) {
+                lease_hold.hold_until(until);
+            };
+            // A failure after some phases ran leaves their dequants and GEMMs in flight: the hold's drain puts a
+            // barrier behind the GEMMs already submitted, holds the leases to it and only then finishes the claim. A
+            // barrier that cannot be submitted means a broken queue: it throws, as any submission here does, and the
+            // hold's destructor keeps the leases. The GEMM stage's failure and a deferred expert's decline take it.
+            auto drain_submitted_phases = [&]() {
+                lease_hold.drain();
+            };
+```
+
+3. Leave the success path's text alone (gs 102883-102904): `batched_scratch_claim.record(done);` then
+   `retain_expert_leases_until(done);`.
+
+What each exit now does:
+- **Success:** the claim records `done`, and `hold_until(done)` publishes the leases. `held` becomes true and the
+  destructor does nothing.
+- **A decline or a GEMM-stage failure:** the drain runs as before. The only change is that its publication leaves the
+  vector whole when it throws.
+- **An exception anywhere after the declaration:** the destructor drains, which means a barrier behind the submitted
+  GEMMs, the leases published, and the claim finished after the barrier. Then the exception goes on.
+- **The drain itself throws in the destructor:**
+  - From the barrier or the publication: the handler keeps the leases and logs at ERROR. It does not finish the
+    claim, so the claim's own destructor records its plain marker or releases the slot unused (gs 1950, 2011-2022), as
+    it does today.
+  - From the claim's finish, after the publication took the leases: there is nothing to keep, and the handler logs
+    nothing.
+- **Order of the unwind:** the hold runs first, then `gemm_events`, `dequant_src_ptrs_dev`, `packed_rows_dev` (their
+  releases are queue-ordered), the claim (now inactive) and `active_experts` (now empty of leases).
+- **A throw on the success path's own publication:** this leaves `held` false and the leases in `leases`. The
+  destructor drains again, and keeps them if that throws too.
+
+*Allowlist.* Add to `scripts/sycl-alloc-zone-contract/allowlist.json` `entries`, beside `E-MOE-BF16-GROUPED-HOLD`.
+- Clause (g)'s guarded form does not fit here: `catch (const ggml_sycl_fallback_error &) { throw; }` would terminate
+  inside a destructor. So this is an allowlist entry, like the two existing destructor entries
+  (`E-MOE-BF16-GROUPED-HOLD`, `E-MOE-RESIDENT-DECODE-RETENTION-DRAIN`).
+- The plan's G-CATCH line ("no new `catch (...)` unless a rethrow of `ggml_sycl_fallback_error` precedes it") cannot
+  be met in a destructor. That is why the entry is needed.
+- Moving a handler to the allowlist is the lead's decision (README "sanctioned-internal" paragraph; plan 1151 and
+  1508). The implementer drafts the entry and the lead confirms it.
+- The `function` key is the one below. `enclosing()` (scripts/check-sycl-alloc-zone-contract.py 778-807) names a
+  member of a struct inside a lambda as `lambda in <Struct>::<method>`, and review round 1 measured this key: without
+  the entry, the contract reports one finding, whose key names
+  `lambda in pp_onednn_batched_lease_hold::~pp_onednn_batched_lease_hold`.
+```json
+{
+  "id": "E-MOE-PP-BATCHED-LEASE-HOLD",
+  "code": "G-CATCH",
+  "file": "ggml-sycl.cpp",
+  "function": "lambda in pp_onednn_batched_lease_hold::~pp_onednn_batched_lease_hold",
+  "count": 1,
+  "reason": "The prompt batched MUL_MAT_ID executor's lease hold drains from its destructor on any exit that has not held its experts' leases, so no lease is released under a submitted dequant or repack; that exit is often the unwinding of the executor's own ggml_sycl_fallback_error refusal or of an exception from a later submission. When the drain completes, the scratch claim is finished behind the barrier on the submitted GEMMs. The try body is drain: one barrier submission (the runtime's sycl::exception), retain_handles_until_event_or_keep (the retained store's lock and allocation, or the graph sink's insert, and it leaves the leases whole when it throws) and the scratch claim's finish (its marker, which it catches itself, and the slot-state lock). None of them raises a planned refusal or throws a ggml_sycl_fallback_error, and a rethrow out of a destructor would std::terminate. When the barrier or the publication throws, the handler does not finish the claim: the claim's own destructor then records its plain marker, or releases the slot unused, as it does with no hold. The handler does not wait: keep_handles_after_failed_wait, which cannot throw, parks the leases in the store's unwaitable list (or leaks them when they cannot be parked), and the handler says so at ERROR when there were leases to keep; only when that allocation fails too are the leases released with the hold's vector, which the handler reports at ERROR. Permanent."
+}
+```
+Then run, in this order: the census contract and its self-test; the exec-window and pp-batched-types pytest pair;
+gate-up-role with and without `--self-test`; the alloc-zone gate; the lifecycle contract; the static-storage
+`--check`; the gate-registration pair; and the build.
+
+**Census and contract updates** (`docs/backend/sycl-memory-design.md`; cite the sha you read at, in the row):
+- **Row R13** (doc 1993).
+  - Reader column: add the f16 arm. Each expert's pointer goes to its dequant, singly or through the staged device
+    table `dequant_src_ptrs_dev` (`ggml_sycl_dequant_batch_to_fp16`).
+  - Holder column: "Each expert's route lease (a deferred expert's ring-slot lease), kept in `active_experts` and held
+    by `lease_hold`, whose type is defined and whose object is declared right after the first-submission mark. On
+    success the leases are retained to the done marker. On any other exit, an exception included, they are retained
+    to a barrier behind the submitted GEMMs."
+  - Grade: **Event-bound** on every exit, through the route's own expert leases; not the bag. When the barrier or the
+    publication itself throws on an exception exit, **kept** (parked, or leaked), never released; the scratch slot is
+    then settled by the claim's own destructor, as before this task.
+- **"R13's exits"** (doc 2019-2060).
+  - Step 1: the WOQ arm reads no ring window, and the f16 arm's deferred experts carry ring-slot leases.
+  - Step 4: the drain is now `lease_hold.drain()`.
+  - Step 5 becomes "The exception exit": any exception after the first submission unwinds through `lease_hold`'s
+    destructor, which drains as step 4 does, and keeps the leases if the drain throws.
+- **Doc 2088-2092:** replace the open-defect paragraph with one sentence. R13 holds its leases on every exit through
+  its lease hold, with no host wait, where R5b's guard and R12's catch drain with a host wait.
+- **Census intro** (doc 1896-1901, as 4c leaves it): "a cover for ... R13's exception exit in a form the pins read"
+  becomes "a change to R13's lease hold". The cover forms read in R13's executor add `_or_keep` and
+  `keep_handles_after_failed_wait`.
+- **Census contract:** the deltas against step 0 are 0 checks, +6 mutants (plus 2 renamed) and +2 benign cases. Re-count
+  at the 4c tip this task starts from. Measured examples are in the Status table (for example bd6d14387 + this task:
+  22 checks, 47 mutants, 18 benign). `R13_EXITS` stays 27. The R13 word counts are as given above. `GUARD_SITES` is
+  unchanged.
+- **Other contracts:** exec-window and pp-batched-types are regraded as in RED steps 8 and 9 (no new test, no new
+  mutant: two exec-window mutants and four pp-batched-types mutants are re-anchored). gate-up-role is unchanged.
+
+**Commit:** one path-scoped commit.
+```
+git commit -m "sycl(moe): hold the prompt batched executor's expert leases to a barrier on every exit" \
+  -m "A lease hold armed at the first submission drains on any exit that has not held the leases, an exception
+included: a barrier behind the submitted GEMMs, the leases published with _or_keep and kept when that throws, the
+scratch claim finished after the barrier. No host wait. Census row R13 regraded; the census, exec-window and
+pp-batched-types contracts pin the hold." \
+  -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" -- \
+  ggml/src/ggml-sycl/ggml-sycl.cpp tests/test-sycl-moe-ptr-table-lease-census-source.py \
+  tests/test-sycl-moe-exec-window-source.py tests/test-sycl-moe-pp-batched-types-source.py \
+  tests/test-sycl-moe-gate-up-role-source.py \
+  scripts/sycl-alloc-zone-contract/allowlist.json docs/backend/sycl-memory-design.md
+```
+- `tests/test-sycl-moe-gate-up-role-source.py` is expected unchanged. A tracked path with no change in the path list
+  commits nothing for that path, so naming it costs nothing and catches an edit made to it.
+- Add `docs/backend/sycl-static-storage-inventory.csv` if it was regenerated.
+- Use the implementer's own model line if it runs on another model.
+- Write the message to a file and use `-F` if it carries backticks (memory: "backticks in -m vanish").
+
+**Gotchas:**
+- **G-CATCH.** This task adds exactly one `catch (...)`, in the hold's destructor, covered by the allowlist entry
+  above. Add no other handler. The forwards and the declaration have none.
+- **Destruction order is the fix.**
+  - The hold's type is defined right after `pp_batched_submitted = true;` (gs 101911), and its object is declared
+    after the type. That puts it after `active_experts` (gs 101385), after `batched_scratch_claim` (gs 101777) and
+    after `gemm_events`, which is declared between the type and the hold.
+  - `gemm_events` must be declared before the hold. A local declared later is destroyed earlier, and the destructor
+    reads all three.
+  - One mutant pins the order against `gemm_events`: `r13-hold-before-the-gemm-events`. The order against
+    `active_experts` and the claim is pinned by the chain's link order (holder, scratch claim, then the mark-then-type
+    and hold-armed links).
+- **Where the type goes.** Not after `struct pp_onednn_batched_expert`: gate-up-role's pin S5 fails on the hold's
+  barrier and claim calls before the first-submission mark. Not below the first repack either (next bullet).
+- **Do not reuse R5b's guard type** (gs 91744). Its destructor waits on the host (gs 91756), and `GUARD_SITES` pins it
+  to R5b's function.
+- **Do not reuse `moe_bf16_grouped_hold`** (gs 91145) either.
+  - It needs the leases in a `std::vector<mem_handle>` from construction on. Here they stay in `active_experts`
+    because the log entries read `&expert.lease` (gs 102800) and deferred experts get their lease in the phase loop
+    (gs 102444).
+  - Its marker is not ordered after the oneDNN GEMMs, so the claim would record an event that can finish before a
+    GEMM writes the slot.
+- **Exit count.** The hold is defined after the first-submission mark and before the NVFP4 repack, so its `return`s
+  fall outside the counted region. Do not move the struct below the first repack, or `R13_EXITS` changes.
+- **Nothing under the cache lock.** The drain runs a barrier, a store publication and the claim's finish: the same
+  calls as today's drain, on the same thread.
+- **Static storage:** none added. The inventory keys on function spans, so regenerate the CSV if `--check` says stale.
+- **Gate registration:** no ctest added.
+- **Comments** give reasons, not ticket ids. The ids in the comments this task replaces (gs 102353-102359) go with
+  them. Keep lines at 120 columns or less.
+- **C++17.** The hold has an explicit constructor. Use no designated initializers.
+- **Lifecycle census:** it counts `catch (...)` only as lower bounds elsewhere (lifecycle contract 940, 1093, 1515),
+  so it is unaffected. Run it anyway, together with the alloc-zone gate, on the branch tip before the merge build
+  (memory: "implementer sweeps miss the ctest-registered contracts").
+
+---
+
+### Task 4e: A pointer-table lease replacement that throws keeps the old and the new leases in the bag (llama.cpp-4zsk)
+**Status (drafted 2026-11-29, revised after review round 1):** written against master ed597d4a0. Every cite is at that
+sha. The census contract's absolute counts move with 4c's rework and with 4d: step 0 re-counts them on the tree this
+task starts from (4c's and 4d's merge), and this task's deltas are 0 checks, +5 mutants and 0 benign cases. Measured
+example (review round 1, pure-Python, composed on 4c at bd6d14387): 4c + 4d gives 22 checks, 47 mutants, 18 benign;
+4c + 4d + this task gives 22 checks, 52 mutants, 18 benign. This task's absolute pins are untouched by 4c: callers
+3 to 5, `BAG_SITES` (gs) 16 to 17, reads 9 to 10, `SETTER_BAG_USES` 7. Only their contract line numbers shift, by
+about +10 at bd6d14387.
+**Track:** C  **Depends on:** 4a (merged, fff40b5db), 4c and 4d. The dependency on 4c and 4d is about files only:
+the same contract and doc section. This task needs none of their code. Also llama.cpp-z7c2 (branch `task/z7c2`),
+merged into master before this task starts: it fixes the three `G-CATCH` findings the alloc-zone contract reports at
+ed597d4a0. Task 5b adds two cases to the mock ("dma resize", "dma handout") before this task starts.  **Must merge
+before:** Task 8a (llama.cpp-0qj1).
+
+**File scope** (lines at ed597d4a0):
+- `ggml/src/ggml-sycl/ggml-sycl.cpp`:
+  - 73979-74012, the setter's comment and body;
+  - the new `moe_lease_bag_restore_on_throw`, just above the setter's comment (after gs 73977);
+  - the private seam, after gs 74012.
+- `ggml/src/ggml-sycl/ggml-sycl-test.hpp`: the seam's declaration, after 65 (beside the other pointer-table private
+  tests).
+- `tests/test-sycl-lazy-reclaim-mock.cpp` (Task 5b edits it first, so re-derive every line below):
+  - an `#include "ggml-sycl-test.hpp"` (includes at 11-15);
+  - one case, inside the anonymous namespace (29-521 at ed597d4a0), before its closing `}  // namespace`;
+  - its `run_case` line before the "host fallback" case, which stays last (546-548 at ed597d4a0).
+- `tests/test-sycl-moe-ptr-table-lease-census-source.py` (lines at ed597d4a0; about +10 at the 4c tip bd6d14387):
+  - LIMITS 60-62;
+  - `SETTER_TAIL` and `SETTER_BAG_USES` at 226-236;
+  - `check_setter_retain` at 244-252;
+  - the setter site count at 271-275;
+  - the bag-site comment and `BAG_SITES` at 286-299;
+  - the setter mutants at 1022-1031;
+  - the benign `comment-in-setter` at 1170-1175.
+- `docs/backend/sycl-memory-design.md`: row P3 (1922) and the census intro (1898-1899).
+- `docs/backend/sycl-static-storage-inventory.csv`, only if `--check` reports it stale.
+
+**Description: what is wrong, by exit.** `ggml_sycl_set_moe_ptr_table_leases` (gs 73982-74012).
+- **What it does today.**
+  - It takes the extra's bundle mutex (gs 73992) and invalidates the cached dispatch bundle (gs 73993).
+  - It appends the table's own handle to the new leases (gs 73994). That append can allocate (gs 73906-73917).
+  - Outside recording, it takes the old bag out with `take_all()` and publishes it by value behind a stream barrier
+    (gs 74007-74010). Then it assigns the new leases (gs 74011).
+- **Which steps can throw.** `take_all` and `assign` cannot (keyed-handle-bag.hpp 71-82: a vector move and an index
+  drop). These can:
+  - the lock;
+  - the append;
+  - the barrier (`sycl::exception`);
+  - the by-value publication: `publish_handles_until_event`, mem-handle.cpp 2947-2987, through 3002-3004. Before its
+    swap into the store (2981) it runs `call_once` (2969), `owner_control_ids` (2971), the gates vector (2976) and the
+    store lock (2979).
+- **What a throw does today.**
+  - From the barrier: `old_leases` (a local) and the parameter die together. The parameter may already have been
+    move-constructed from `old_leases`, since argument order is unspecified.
+  - From the publication: its by-value parameter dies.
+  - Either way, the replaced leases go on the unwinding thread while kernels queued before the replacement may still
+    read the old table. The new leases go with the setter's parameter, and the bag is left empty.
+  - The comment at gs 73980-73981 states this as the contract ("releases both lease sets").
+- **What each caller sees today, re-read at ed597d4a0.**
+  - **Upload**, `ggml_sycl_upload_moe_transient_ptr_table` (gs 74089). Its setter call is at gs 74308.
+    - It has no catch. Its `moe_ptr_table_stale_on_throw` guard (gs 74159-74172) marks the device table stale on
+      unwind, but only when the payload changed.
+    - When the payload did not change, the table stays valid, its slots still name their experts, and the bag is
+      empty. A later reader then runs with only `moe_expert_handles` behind it.
+    - The device copy of a changed payload is already queued (gs 74282) when the setter runs.
+  - **Update**, `ggml_sycl_update_moe_ptr_table` (gs 76285). Its setter call is at gs 77345.
+    - `update_guard` (gs 76374-76423) is not committed yet (the commit is at gs 77360). On unwind it restores the old
+      `moe_expert_handles`, the old payload and `moe_device_table_valid`, and invalidates the cached bundle
+      (gs 76393-76402).
+    - The new payload's device copy may already be queued (gs 77321-77323). The device table can then hold the new
+      pointers while the host state reverts, and with the bag empty the new experts are leased by nothing that
+      covers the table.
+  - **Further up.** A `sycl::exception` reaches MMID's handler (gs 104227), which goes to the resource-exhaustion
+    fallback (gs 61706) or a fatal exit (gs 104257). A `std::bad_alloc` or `std::system_error` reaches
+    `ggml_sycl_compute_forward_impl`'s `std::exception` handler (gs 107705-107713): it is rethrown under recording and
+    is a fatal exit outside recording.
+  - Not traced: whether a reader runs between such a throw and the next successful update, under the CPU fallback.
+- **What changes with the fix.**
+  - A throw from the barrier or the publication leaves the bag holding the old leases and the new ones. This
+    over-holds until the next successful replacement, which retains them all behind its own barrier. Nothing is
+    released early.
+  - A throw from the lock or the reserve comes before anything leaves the bag. The bag keeps the old leases, and the
+    new ones go with the caller's vector.
+  - The exception still reaches every caller unchanged: the restore is a guard, not a handler. Callers observe the
+    same handlers as above.
+  - With either caller's guard, a table left valid or restored now has every expert it may name in the bag.
+
+**Acceptance Criteria:**
+- [ ] Step 0, on the tree this task starts from, before any edit:
+  - `PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/check-sycl-alloc-zone-contract.py --root .` prints
+    `PASS: no new violation, no stale debt, no stale allowlist entry` (rc 0). If it prints `FAIL: <n> finding(s)`,
+    stop and report: the worktree was cut from a master without the z7c2 fix.
+  - Run the census contract and its self-test, and record the counts.
+- [ ] RED, behavioural:
+  - Add the seam (declaration and definition) and the mock case, leaving the setter as it is.
+  - Build with `./scripts/sycl-build.sh test-sycl-lazy-reclaim-mock`. That build configures the worktree. After it,
+    confirm that the mock's compile line carries `GGML_SYCL_RETAINED_PUBLICATION_TESTING`:
+    `python3 -c "import json;print([('RETAINED_PUBLICATION_TESTING' in e['command']) for e in json.load(open('build/compile_commands.json')) if 'lazy-reclaim-mock' in e['file']])"`
+    prints `[True]`.
+    - Before that build the worktree has no `build/compile_commands.json`, and the command raises
+      `FileNotFoundError`.
+    - The definition reaches the mock through `ggml-sycl-private-fixtures`' INTERFACE definitions
+      (ggml/src/ggml-sycl/CMakeLists.txt 9049-9070). `test-sycl-retained-reap`, which links the same target, carries
+      it in the shared build's compile line. The mock's own entry is not in the shared build's
+      `compile_commands.json` (that configure predates it), so the check is run on the worktree's own build.
+  - Then run `source /opt/intel/oneapi/setvars.sh --force; ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$'
+    --output-on-failure`. The registration pins `ONEAPI_DEVICE_SELECTOR=opencl:cpu`, has label `hostonly`, and runs
+    no GPU.
+  - The new case prints `publication not armed: threw=0 bag=2` and passes its control.
+  - It prints `publication armed to throw: threw=1 bag=0` and fails with these FAIL lines:
+    - "a new lease is not in the bag after the replacement" (twice);
+    - "an old lease left the bag when its publication threw" (twice);
+    - "the bag's size after the replacement" (got 0, want 4).
+  - Every other case still passes.
+- [ ] RED, the contract: with the seam in, the edited pins below fail on the unfixed setter at `[setter-retain]` only.
+- [ ] GREEN:
+  - The mock passes: `publication armed to throw: threw=1 bag=4`, and `test-sycl-lazy-reclaim-mock: all ok`.
+  - The contract prints `<N>/<N> checks passed` and `PASS`. N is unchanged.
+  - `--self-test` passes, with 5 more mutants than step 0 (for example 52 on bd6d14387 + 4d + this task), two
+    re-anchored mutants and one re-anchored benign case.
+  - `ctest --test-dir build -R 'moe-ptr-table-lease-census' --output-on-failure` passes.
+- [ ] The alloc-zone contract passes (rc 0) with no allowlist change:
+  `PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/check-sycl-alloc-zone-contract.py --root .`. This task
+  adds no `catch (...)`: the restore is a guard, and the seam's `catch (const std::bad_alloc &)` is not a clause (g)
+  handler (README clause (g)).
+- [ ] The lifecycle contract (`GGML_SYCL_WITNESS_CHECKS=1`), the static-storage `--check` and the gate-registration
+  pair pass, as in 4d.
+- [ ] `sycl-retained-publication-no-export` passes: `ctest --test-dir build -R '^sycl-retained-publication-no-export$'
+  --output-on-failure`. The seam calls the hook only under `GGML_SYCL_RETAINED_PUBLICATION_TESTING`.
+- [ ] `git-clang-format-19 --diff --staged` is clean in the task's worktree, and `./scripts/sycl-build.sh` builds.
+- [ ] Row P3 is regraded (see "Census and contract updates").
+- [ ] **Lead, GPU, once each, on the branch tip.** These are 4d's gates, verbatim: the GPT-OSS B50 chat gate, the long
+  real-text arm with `-v` scored by `\[PP-MOE\] device=0 ` (INFO, shown only with `-v`), the Mistral B70 gate, and the
+  journal check. The setter runs at the end of every table upload and update (gs 74308, 77345), so a run that builds
+  or refreshes a table exercises its success path.
+  - **Plus one paired decode A/B on the B50.** The setter now reserves once per setter call. How many setter calls a
+    decode token makes was not traced:
+    - the pair-GLU decode path calls the update only when the table query misses (gs 96340-96357; the comment at
+      96286-96292 says "no per-token rebuild");
+    - graph preload (`graph_preload_moe_experts`) calls the update at gs 79225; how often it runs was not traced;
+    - the counter `ptr_table_entry_calls` (gs 4565, bumped at 76299) counts update entries, not the upload's setter
+      calls. It prints in the `[MOE-ROUTE-CENSUS]` line on stderr every 200th MMID call under
+      `GGML_SYCL_MOE_ROUTE_TABLE_DEBUG=1` (gs 4598-4604, 4638-4653). If the lead wants the count, it comes from a
+      separate run with that knob, never from an A/B arm, because the knob changes what the arm runs.
+    - Arms: A is a build of this task's parent commit, B is the branch tip. Use two worktrees, each built the same way.
+    - Order: A, B, B, A. Record `uptime` and the builder count beside each run (memory: "an A/B reference must be the
+      branch's own base").
+    - Each run: `ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 <X>/build/bin/llama-bench -m
+      /models/gpt-oss-20b-mxfp4.gguf -p 512 -n 128`, under `GPU.lock`, with host backing sampled before and after.
+    - Verdict per `docs/backend/sycl-perf-baselines.md`: a B50 TG move of a few percent is real.
+    - If B's mean TG is below A's mean by more than the gap between the two A runs, that blocks the merge. It is
+      reported, not absorbed. The fallback design is in Gotchas.
+
+**Implementation Guide:**
+
+*Step 0.* Rebase onto 4d's merge. Re-find every line by its function. Run the alloc-zone contract on the unedited
+worktree: it must print `PASS: no new violation, no stale debt, no stale allowlist entry`. If it reports a finding,
+stop and report: the worktree was cut from a master without the z7c2 fix. Run the census contract and its self-test,
+and record the counts. The compile-line check waits for the RED build, which configures the worktree.
+
+*RED, behavioural.*
+
+1. The seam's declaration in `ggml/src/ggml-sycl/ggml-sycl-test.hpp`, after line 65:
+```cpp
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_RETAINED_PUBLICATION_TESTING)
+// The pointer-table lease setter on a bare weight extra, on `queue`: one call with `old_leases` fills the lease bag, a
+// second replaces it with `new_leases`, its publication of the replaced leases armed to throw when `fail_publication`
+// and `old_leases` is not empty. True when the second call threw; *bag_after gets a copy of each handle the bag holds
+// after it.
+bool test_moe_ptr_table_replace_leases(std::vector<mem_handle>   old_leases,
+                                       std::vector<mem_handle>   new_leases,
+                                       sycl::queue &             queue,
+                                       bool                      fail_publication,
+                                       std::vector<mem_handle> * bag_after);
+#endif
+```
+2. The seam's definition in gs, after the setter (gs 74012). The setter is `static`, so the seam has to live in the
+   same file.
+```cpp
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_RETAINED_PUBLICATION_TESTING)
+namespace ggml_sycl {
+bool test_moe_ptr_table_replace_leases(std::vector<mem_handle>   old_leases,
+                                       std::vector<mem_handle>   new_leases,
+                                       sycl::queue &             queue,
+                                       bool                      fail_publication,
+                                       std::vector<mem_handle> * bag_after) {
+    // The hook fires on the next publication of a non-empty vector, so it is armed only when the second call publishes
+    // the leases the first one put in the bag.
+    const bool            arm = fail_publication && !old_leases.empty();
+    ggml_tensor_extra_gpu extra{};
+    ggml_sycl_set_moe_ptr_table_leases(&extra, 0, std::move(old_leases), queue);
+    if (arm) {
+        fail_next_retained_handle_publication_for_test();
+    }
+    bool threw = false;
+    try {
+        ggml_sycl_set_moe_ptr_table_leases(&extra, 0, std::move(new_leases), queue);
+    } catch (const std::bad_alloc &) {
+        threw = true;
+    }
+    bag_after->clear();
+    for (const mem_handle & lease : extra.weight().moe_expert_ptrs_leases[0]) {
+        bag_after->push_back(lease);
+    }
+    return threw;
+}
+}  // namespace ggml_sycl
+#endif
+```
+   Every call here exists:
+   - the setter: gs 73982;
+   - `fail_next_retained_handle_publication_for_test()`: mem-handle.hpp 1022-1030, cpp 3084-3088. Its throw is
+     `std::bad_alloc`, at cpp 2955-2959, before the graph-lifetime branch at 2961-2967. The setter is not recording
+     here, and the mock installs no sink, so the store path is the one reached.
+   - `ggml_tensor_extra_gpu extra{}` as the existing seams build it (gs 8567);
+   - `weight()`: common.hpp 4938;
+   - the bag's const iteration: keyed-handle-bag.hpp 37-39.
+
+   The bare extra's table handle has no identity, so the setter's append is a no-op (gs 73908-73910). The first call
+   finds the bag empty, so it publishes nothing and the hook is still armed for the second call.
+
+3. The mock case in `tests/test-sycl-lazy-reclaim-mock.cpp`. Task 5b adds two cases to this file first ("dma resize",
+   "dma handout"), so re-derive every line here. Add `#include "ggml-sycl-test.hpp"` to the includes. Then add this
+   case inside the anonymous namespace (29-521 at ed597d4a0), before its closing `}  // namespace`. `main` (523 at
+   ed597d4a0) is outside that namespace, so a case placed just above `main` would get external linkage and a
+   `-Wmissing-declarations` warning.
+```cpp
+// A lease-bag replacement whose publication throws keeps every lease in the bag. Through the private seam, the
+// pointer-table lease setter fills a bare extra's bag with two old leases, then replaces them with two new ones: once
+// as a control, with no throw, which leaves the new leases alone in the bag; once with the publication of the old
+// leases armed to throw, which must leave the old and the new leases in the bag. Each lease owns one WEIGHT block.
+void case_lease_bag_replacement_keeps_both_sets_on_a_throw(unified_cache * cache, sycl::queue & q) {
+    std::printf("a lease-bag replacement whose publication throws keeps the old and the new leases:\n");
+    (void) cache;
+    const auto make_lease = []() -> mem_handle {
+        allocation_result block = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::WEIGHT, GRAIN, GRAIN);
+        return block ? mem_handle::from_owned_alloc(std::move(block.owner)) : mem_handle{};
+    };
+    const auto holds = [](const std::vector<mem_handle> & bag, const mem_handle & lease) {
+        for (const mem_handle & held : bag) {
+            if (held.stable_identity_equal(lease)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const bool fail : { false, true }) {
+        const std::vector<mem_handle> old_leases = { make_lease(), make_lease() };
+        const std::vector<mem_handle> new_leases = { make_lease(), make_lease() };
+        bool                          made       = true;
+        for (const std::vector<mem_handle> * set : { &old_leases, &new_leases }) {
+            for (const mem_handle & lease : *set) {
+                made = made && lease.valid();
+            }
+        }
+        CHECK(made, "lease bag: a WEIGHT block for a lease could not be allocated");
+        if (!made) {
+            return;
+        }
+        std::vector<mem_handle> bag;
+        const bool              threw = test_moe_ptr_table_replace_leases(old_leases, new_leases, q, fail, &bag);
+        std::printf("  publication %s: threw=%d bag=%zu\n", fail ? "armed to throw" : "not armed", threw ? 1 : 0,
+                    bag.size());
+        CHECK_EQ(threw ? 1 : 0, fail ? 1 : 0, "lease bag: the replacement threw unless its publication was armed");
+        for (const mem_handle & lease : new_leases) {
+            CHECK(holds(bag, lease), "lease bag: a new lease is not in the bag after the replacement");
+        }
+        for (const mem_handle & lease : old_leases) {
+            CHECK(holds(bag, lease) == fail, fail ? "lease bag: an old lease left the bag when its publication threw" :
+                                                    "lease bag: an old lease stayed in the bag after the replacement");
+        }
+        CHECK_EQ(bag.size(), fail ? 4 : 2, "lease bag: the bag's size after the replacement");
+    }
+}
+```
+   In `main`, register it before the "host fallback" case, which stays last: above the "A new case goes above this
+   line" comment (mock 546 at ed597d4a0; re-derive the line after Task 5b), add
+   `run_case("lease bag", case_lease_bag_replacement_keeps_both_sets_on_a_throw, cache, q);`
+
+   Every call here exists:
+   - `unified_cache_zone_allocate_owner`: unified-cache.hpp 10478, noexcept; the mock's `zone_fill` uses it the same
+     way at mock 185-190.
+   - `mem_handle::from_owned_alloc(alloc_owner &&, ggml_layout_mode = GGML_LAYOUT_AOS)`: mem-handle.hpp 478.
+   - `stable_identity_equal`: mem-handle.hpp 617, cpp 1656.
+   - `valid()`: mem-handle.hpp 522.
+
+   Why it fails before the fix: with the hook armed, today's setter takes the old leases out (gs 74008) and
+   publishes them by value. The hook throws, and both the publication's parameter and the setter's die. The bag is
+   empty, so `bag=0`, and five checks fail. The control arm passes today, which shows that the seam reaches the
+   setter's replacement.
+
+   `run_case` (mock 212-231) then settles the store and checks that every WEIGHT byte is back.
+   - The control arm's old leases are behind a barrier on `q`, which `settle()` drains.
+   - Every other copy dies with the loop iteration.
+   - `zone_fill`'s owners are released the same way and pass the same check. Not traced: whether an owned
+     allocation's release lands before `run_case` reads the zone, other than by that precedent.
+
+*RED, the contract.* Edit the pins as in "Census and contract updates" below, then run the contract on the unfixed
+setter, with the seam already in. Only `[setter-retain]` fails: the reserve pin, the tail and the restore type's count
+(0 against 3) are all in that check. The caller count (5) and `BAG_SITES` (17) pass because the seam is in. Without
+those two edits the seam alone fails the caller check (5 against the pinned 3) and the bag-site count (17 against 16).
+That is why those two edits land with the seam.
+
+*GREEN.*
+
+1. Add the restore guard above the setter's comment (after gs 73977). Every move lands in room reserved before
+   anything leaves the bag, and a `mem_handle` move does not throw (mem-handle.cpp 241-243), so nothing here allocates
+   or throws. `take_all` and `assign` are vector moves (keyed-handle-bag.hpp 71-82). The bag allows several handles on
+   one key (keyed-handle-bag.hpp 10-11), so the table's handle, held twice after a restore, is legal.
+```cpp
+// Puts a replaced lease bag back together when the replacement throws. The new leases and the old ones go back into
+// the bag wherever the throw left them: still in the bag (the barrier threw before they were taken) or taken out for
+// their publication, which leaves them whole when it throws. Every move lands in room the setter reserved before
+// anything left the bag, and a mem_handle moves without throwing, so the restore neither allocates nor throws. A guard,
+// not a handler: the throw goes on to the caller as it was raised.
+struct moe_lease_bag_restore_on_throw {
+    ggml_sycl::moe_lease_bag &           bag;
+    std::vector<ggml_sycl::mem_handle> & fresh;
+    std::vector<ggml_sycl::mem_handle> & taken;
+    bool                                 dismissed = false;
+
+    ~moe_lease_bag_restore_on_throw() {
+        if (dismissed) {
+            return;
+        }
+        std::vector<ggml_sycl::mem_handle> held = bag.take_all();
+        for (ggml_sycl::mem_handle & lease : held) {
+            fresh.push_back(std::move(lease));
+        }
+        for (ggml_sycl::mem_handle & lease : taken) {
+            fresh.push_back(std::move(lease));
+        }
+        taken.clear();
+        bag.assign(std::move(fresh));
+    }
+};
+```
+2. Replace the setter's comment and body (gs 73979-74012). The recording arm (gs 73996-74005) is unchanged.
+```cpp
+// On return, the replaced leases stay alive behind a barrier on `stream` (a reference: there is always a queue), the
+// queue of every kernel that reads the table, so one queued before the replacement finds its pointers leased. A throw
+// releases no lease on the unwinding thread. From the barrier or the publication it leaves the bag holding the old
+// leases and the new ones: an over-hold until the next replacement retains them all behind its own barrier. From the
+// lock or the reserve, before anything leaves the bag, it leaves the bag as it was, and the new leases go with the
+// caller's vector. The throw goes on to the caller as it was raised.
+static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *            extra,
+                                               int                                device,
+                                               std::vector<ggml_sycl::mem_handle> leases,
+                                               sycl::queue &                      stream) {
+    if (!extra || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+
+    auto &                                                    w = extra->weight();
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
+    std::lock_guard<std::mutex>                               lock(w.moe_ptr_table_bundle_mutex[device]);
+    dropped              = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
+    auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];
+    // Room for the table's handle and for every old lease beside the new ones, made before anything leaves the bag, so
+    // the restore below puts them all back without allocating.
+    leases.reserve(leases.size() + 1 + active_leases.size());
+    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
+    if (g_ggml_sycl_graph_recording) {
+        if (!leases.empty()) {
+            std::vector<ggml_sycl::mem_handle> graph_leases = leases;
+            ggml_sycl::retain_handles_until_event(std::move(graph_leases), sycl::event{});
+        }
+        for (auto & lease : leases) {
+            active_leases.push_back(std::move(lease));
+        }
+        return;
+    }
+
+    if (!active_leases.empty()) {
+        std::vector<ggml_sycl::mem_handle> old_leases;
+        moe_lease_bag_restore_on_throw     restore{ active_leases, leases, old_leases };
+        const sycl::event                  replaced = stream.ext_oneapi_submit_barrier();
+        old_leases                                  = active_leases.take_all();
+        ggml_sycl::retain_handles_until_event_or_keep(old_leases, replaced);
+        restore.dismissed = true;
+    }
+    active_leases.assign(std::move(leases));
+}
+```
+   Each throwing step, in order:
+   - **The lock or the reserve:** nothing has left the bag, the restore is not armed, and the bag keeps the old
+     leases.
+   - **The append:** it no longer allocates, because the room is reserved.
+   - **The barrier:** the restore takes the old leases out of the bag and puts them back beside the new ones.
+   - **The publication:** `_or_keep` leaves `old_leases` whole (mem-handle.hpp 978-983; the swap is the last step,
+     mem-handle.cpp 2981), and the restore puts them back beside the new ones.
+   - **Order of destruction:** `restore` is declared after `old_leases`, so it runs while `old_leases` still exists.
+     `leases` is a parameter and outlives both.
+   - **The recording arm** (P4) is out of scope. Its `push_back` may allocate, and the graph sink already holds a copy
+     of every new lease (gs 73998-73999), so a throw there releases nothing early.
+
+**Census and contract updates:**
+- **Row P3** (doc 1922), grade column:
+  - "**Barrier on the stream** on every path that returns.
+  - On a throw from the barrier submit or the publication, **kept in the bag**: `moe_lease_bag_restore_on_throw` puts
+    the old leases and the new ones back, in room reserved before anything left the bag. The bag over-holds until the
+    next replacement retains it all behind that replacement's barrier.
+  - A throw from the lock or the reserve comes before anything leaves the bag: the bag keeps the old leases, and the
+    new ones go with the caller's vector.
+  - Not traced: whether anything queued before the setter, other than the table copy, reads through the new leases
+    (the upload's ready-event dependencies)."
+  - Remove "Tracked as an open defect (`llama.cpp-ll1y`)".
+- **Census intro** (doc 1898-1899): "a setter that can return having dropped replaced leases with no barrier (its
+  exception exit is graded in P3 and not seen by the pins)" becomes "a setter that can return or throw having dropped
+  replaced leases (its restore guard and its reserve are pinned by text)".
+- **Contract changes:**
+  - `SETTER_TAIL` (contract 228-230) becomes the normalized tail after the recording arm. Confirm it by printing
+    `norm(text)` after GREEN.
+    ```
+    "return; } if (!active_leases.empty()) { std::vector<ggml_sycl::mem_handle> old_leases; "
+    "moe_lease_bag_restore_on_throw restore{ active_leases, leases, old_leases }; const sycl::event replaced = "
+    "stream.ext_oneapi_submit_barrier(); old_leases = active_leases.take_all(); "
+    "ggml_sycl::retain_handles_until_event_or_keep(old_leases, replaced); restore.dismissed = true; } "
+    "active_leases.assign(std::move(leases)); }"
+    ```
+  - Its comment says: the old bag is taken after the barrier, under a restore guard armed before the barrier, and is
+    published with `_or_keep`. The guard is dismissed only after the publication.
+  - `SETTER_BAG_USES = 7`: the reference, the reserve's `size()`, the recording arm's `push_back`, `empty()`, the
+    restore's binding, `take_all()` and `assign()`.
+  - New pin `SETTER_RESERVE`, asserted in `check_setter_retain` on `norm(text)`:
+    `"leases.reserve(leases.size() + 1 + active_leases.size()); ggml_sycl_append_moe_dispatch_handle(leases,
+    extra->weight().moe_expert_ptrs_handle[device]); if (g_ggml_sycl_graph_recording) {"`. It means the room is made
+    before the append and before the arms.
+  - New pin `RESTORE_DEF = r"struct\s+moe_lease_bag_restore_on_throw\s*\{"`. `check_setter_retain` asserts that the
+    body's `norm()` equals the struct above.
+  - Also assert that `count(word("moe_lease_bag_restore_on_throw"), bare_of(src["gs"])) == 3`: the struct, its
+    destructor's name and the setter's object. The restore writes the bag through a bound reference, which
+    `BAG_SITES` cannot see (LIMITS), so a second user of the type trips this count instead.
+  - `check_setter_callers` (contract 271-275): the count goes from 3 to 5, and the message names the seam
+    `test_moe_ptr_table_replace_leases` as a private-test caller. It publishes nothing outside the mock and gets no P
+    row.
+  - `BAG_SITES` (contract 299): `"gs"` goes from 16 to 17. The comment above it adds "the lease-bag replacement
+    seam's read" to the reads, so reads go from 9 to 10.
+  - LIMITS (contract 60-62) becomes: "The setter's exception exit is pinned by text: the reserve before the append,
+    the restore guard armed before the barrier and dismissed after the `_or_keep` publication, and the restore's body.
+    That the restore never allocates rests on that reserve and on `mem_handle`'s nothrow move, not on a measurement.
+    The mock measures the publication's throw only, because the barrier's has no injection point."
+- **Mutants**, each failing at `setter-retain` unless named otherwise:
+  - `old-leases-cleared-before-retain`, re-anchored: insert `old_leases.clear();\n` between the `take_all()` line and
+    the `_or_keep` line.
+  - `retain-under-another-condition`, re-anchored: wrap the `_or_keep` line in `if (stream.is_in_order()) { ... }`.
+  - `setter-publishes-by-value` (new): the `_or_keep` line becomes
+    `ggml_sycl::retain_handles_until_event(std::move(old_leases), replaced);`.
+  - `setter-restore-armed-after-the-barrier` (new): the restore's declaration line moves below the barrier line.
+  - `setter-restore-dismissed-before-the-publication` (new): `restore.dismissed = true;` moves above the `_or_keep`
+    line.
+  - `setter-no-room-reserved` (new): the reserve line is deleted.
+  - `restore-drops-the-taken-leases` (new): the second `for` loop of the restore's destructor is deleted.
+
+  That is two re-anchored and five new: +5 mutants against step 0, with checks and benign cases unchanged. Re-count at
+  the tree this task starts from and state the figures in the commit. Measured example (review round 1): bd6d14387 +
+  4d + this task gives 22 checks, 52 mutants, 18 benign.
+- **Benign `comment-in-setter`**, re-anchored: a comment line between
+  `ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);\n` and
+  `    if (g_ggml_sycl_graph_recording) {\n`.
+
+**Commit:** one path-scoped commit.
+```
+git commit -F <msg-file> -- ggml/src/ggml-sycl/ggml-sycl.cpp ggml/src/ggml-sycl/ggml-sycl-test.hpp \
+  tests/test-sycl-lazy-reclaim-mock.cpp tests/test-sycl-moe-ptr-table-lease-census-source.py \
+  docs/backend/sycl-memory-design.md
+```
+- Message: "sycl(moe): a pointer-table lease replacement that throws keeps the old and the new leases". Body: "The
+  setter reserves room for the old leases beside the new ones before anything leaves the bag, submits the barrier
+  under a restore guard, publishes the old leases with _or_keep, and on a throw from the barrier or the publication
+  the guard puts both sets back in the bag without allocating. A private seam and a host mock case (opencl:cpu) drive
+  the publication's throw through the retained-publication test hook. Census row P3 regraded."
+- Then the trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, or the implementer's own model line.
+- Add `docs/backend/sycl-static-storage-inventory.csv` if it was regenerated.
+
+**Gotchas:**
+- **G-CATCH.** Add no `catch (...)`. The restore is a guard: the in-tree idiom is `pop_unless_indexed`
+  (keyed-handle-bag.hpp 54-67, "a guard's, not a handler's"). The seam catches `std::bad_alloc` only, and only around
+  the hooked call.
+- **The hook is global.**
+  - Two calls consume it: a publication of a non-empty vector (mem-handle.cpp 2955-2959; the early return for an
+    empty one is at 2951-2953, before it), and `terminal_retention_ticket::commit` (mem-handle.cpp 2468-2472).
+    Between the seam's arming and its second setter call nothing commits a ticket, so the setter's publication is the
+    consumer.
+  - A seam that arms it and never publishes leaves it armed for a later case. That is why the seam arms it only when
+    `old_leases` is not empty.
+  - Do not add a second arm-and-call to the case.
+- **The mock's last case.** "host fallback" must stay last (mock 546-548 at ed597d4a0; Task 5b moves the lines). The
+  new `run_case` goes above that comment, and the case itself inside the anonymous namespace.
+- **Under the bundle mutex, not the cache lock.**
+  - The restore runs under `moe_ptr_table_bundle_mutex[device]`, which guards the bag. It allocates nothing and
+    releases nothing.
+  - The publication already ran under that mutex. The lock order, bundle mutex then store lock, is unchanged.
+  - Moving the publication out of the mutex, as `ggml_sycl_retain_moe_ptr_table_leases_until_event` does
+    (gs 74014-74038), is a separate change. Do not fold it in.
+- **The reserve's cost and the fallback.** The reserve reallocates `leases` once per setter call. The upload reserves
+  only `slots.size()` (gs 74142). How many setter calls a decode token makes was not traced (see the A/B criterion).
+  - If the B50 decode A/B shows a real TG loss, the fallback is: assign the new leases first, publish the old ones
+    with `_or_keep`, and on a throw park them with `keep_handles_after_failed_wait` instead of restoring them. That
+    needs no reserve.
+  - That design leaves the old leases outside the bag. Their release then waits on the store's next graph release
+    (mem-handle.hpp 989-994), whose ordering against the queue was not traced. So it is the second choice, and choosing
+    it is the lead's call.
+- **Naming and form.** The ggml naming rules apply. C++17: `restore{ active_leases, leases, old_leases }` is positional
+  aggregate init (an aggregate may declare a destructor), with no designated initializers. Keep lines at 120 columns
+  or less. Comments give reasons, not ticket ids.
+- **Static storage:** none added. Regenerate the CSV only if `--check` reports it stale.
+- **Gate registration:** no ctest added. The case lives in an existing one.
+
+### Task 4f: The four pointer-table decode readers hold their bundle when an exception leaves after work is queued (llama.cpp-xhqt)
+
+> **Status (2026-11-29): ticketed, section not written.** Found by Task 4c's spec review. This section is drafted,
+> to the same standard as Tasks 4d and 4e, against Task 4c's merged tip, and reviewed before an implementer starts.
+
+**Track:** C  **Depends on:** 4c (the readers' retain blocks), 4d and 4e (the same census contract and doc section;
+file order only). Must merge before 8a.
+
+**What is known (from the review, cites at `task/lr-t4c` 8b6da64d6).** R5a (BF16 direct, gs 90977-90993), R8 (decode
+direct, gs 94163-94180), R9 (pair GLU, gs 96773-96806) and R10 (cached-Q8 down, gs 96941-96959) call the cached-bundle
+getter and retain AFTER their dispatch. A throw after the dispatcher's first submission and before the block (a later
+launch, the Q8 publish, the profiler's record, the getter's allocation, the retain's own publication) leaves with a
+kernel queued and nothing retained. `ggml_sycl_mul_mat_id`'s function-try-block sends a resource-exhaustion error to
+the CPU fallback and the graph goes on, so a later layout release can clear the slots and the bag with no barrier
+while that kernel is still queued. The code before Task 4c had the same exposure on every exit. The fix's shape is
+Task 4d's: take the bundle before the dispatch and hold it in a scope guard that retains to the kernel's event on a
+returning exit and to a barrier on the stream when unwinding, with no host wait on the returning path.
+
 ### Task 5a: Source contract: a fill whose source is a cache entry holds its lease until the fill's event
 
 > **Merged (2026-11-29), llama.cpp-y8mz closed.** Master `5b4a0af34`. The delivered test,
@@ -3343,6 +4725,24 @@ acceptance text this section carried. They are withdrawn. The contract goes beyo
 
 ### Task 5b: Cache-internal copies take owning handles where an owner exists
 **Track:** C2b  **Depends on:** 3 (mock harness)
+
+> **Status (2026-11-29, llama.cpp-j4fb): merged as `00e5a2f77`** (branch commits `f8eaf8259`, `c46a480d8`,
+> `19b565c7c`). What the reviews established, which overrides the text below where they disagree:
+> - *The defect is latent on the base.* The resize does not drop the staging buffer while a copy is in flight: it moves
+>   the owner into a deferred entry through the event-less `enqueue_deferred_free(const managed_alloc_ref &)`, whose
+>   event is `submit_barrier_all()`, a barrier on every queue that orders behind the copy, and the pass releases the
+>   entry only when that event is complete. The defect appears only when the free is keyed on an event that does not
+>   cover the copy: this task's mutant (b), or Task 6's per-slot events under a concurrent resize.
+> - *The owners are handed out by `get_dma_staging_buffers`*, under `dma_staging_mutex_`, not taken under a second lock
+>   in `stream_dma`. Ruling: the handout also owns a snapshot of the pointers, so `buffers[i]` and `owners[i]` of one
+>   handout name the same allocation for its whole life; a resize on another thread between two slices can no longer
+>   pair an old owner with a new or freed pointer in `slice_fn`.
+> - *No unowned arm.* The raw fallback in `stream_dma` is deleted; `get_dma_staging_buffers` returns false when it
+>   cannot hand out an owner for every slot (it cannot happen today: a pool with a missing slot is dropped whole).
+> - *The resize's free loop is now `release_dma_staging_buffers_locked`*, also reachable from a private-testing
+>   accessor, because `shutdown_unified_cache` refuses to shut down while a staging-pool owner is alive.
+> - *Left for Task 6:* the `copy_fn` arm of `stream_dma` writes `staging.buffers[slot]` through a caller-supplied
+>   function that takes a raw destination; it holds no owner of its own.
 **File scope:**
 - Modify `ggml/src/ggml-sycl/unified-cache.cpp`:
   - `copy_to_device_async` uc:15183-15217;
@@ -3371,8 +4771,8 @@ covered by T6's `dma_staging_last_events_`, which makes the resize's free wait o
 keep the bytes; neither alone does.
 
 **Acceptance Criteria:**
-- [ ] The new mock case `dma_slice_keeps_its_staging_owner_across_a_resize` passes on this task's tree (implementer,
-  host-only).
+- [ ] The new mock case `probe_dma_slice_keeps_its_staging_owner_across_a_resize` passes on this task's tree
+  (implementer, host-only).
 - [ ] RED, as a mutant (round 10, I-7). The criterion is restated at `9f4b7c0e3`; the old "fails on fdc64e955" is
   withdrawn. On the base tree the case passes even without the fix: the resize's free (uc 18556) goes through the
   event-less `enqueue_deferred_free(const managed_alloc_ref &)` (uc 16965-16989), whose `submit_barrier_all()` orders
@@ -3820,6 +5220,17 @@ pinned site block and its table row:
 ---
 
 ### Task 6: Each retire records its last command's event; the event-less deferred frees go
+
+> **Facts from Task 5b's review (2026-11-29) that this task must absorb before it is started:**
+> - Step 5 and mutant (b) point at "the resize's free at uc 18556". That loop now lives in
+>   `release_dma_staging_buffers_locked`, which a private-testing accessor also calls.
+> - `dma_staging_last_events_` is read by a resize at resize time. A stream on another thread that got its handout
+>   before the resize submits its later slice kernels after that read, so the per-slot event does not cover them. The
+>   handout's owners do (Task 5b's snapshot ruling): the task must say which of the two keeps a staging buffer alive
+>   under a slice kernel, and its RED must include a slice submitted after a concurrent resize.
+> - The `copy_fn` arm of `stream_dma` is named by neither section. It writes the staging buffer through a
+>   caller-supplied function with a raw destination. This task owns it: the write and the slice kernel that reads it
+>   are covered by the handout's owner for the length of the `stream_dma` call, and by the slot's event after it.
 **Track:** C2c  **Depends on:** 3, 4a, 4b, 5b (T5b rewrites the DMA streaming loop this task records slot events in;
 step 5 below edits the loop as T5b left it), 5c (round 10, b0p5: RED 1 stages through the host fallback, and this task
 edits `release_entry_allocation_locked`)
@@ -11917,6 +13328,10 @@ Facts that contradict the brief:
 ---
 
 ### Task 12: Spike: a device AOS expert's bytes equal its mapped file range, and a no-wait mapping→pinned→device copy
+> **Status (2026-11-29, llama.cpp-srr3): merged as `3bcf490fc`.** Lead rows: Qwen3.8 on the B70, 13983 of 13983 device
+> experts compared, all equal; Inkling-2-Mini on the B70, 6144 of 6144, 1024 sharing storage; GPT-OSS 20B on the B50, no
+> verdict (its device experts are not in the file's layout). The bounce probe: about 0.4 ms per 4 MiB chunk, nearly
+> all of it the memcpy on the submitting thread.
 
 **Track:** B  **Depends on:** none
 

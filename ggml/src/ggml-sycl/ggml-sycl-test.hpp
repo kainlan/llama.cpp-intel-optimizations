@@ -762,6 +762,10 @@ std::string test_expert_admit_belongs_to_the_host_copys_model();
 std::string test_expert_evict_host_copy_belongs_to_the_device_entrys_model();
 std::string test_expert_evict_host_copy_takes_the_sources_pending_load();
 std::string test_expert_refill_belongs_to_the_lending_model();
+// The bounce that brings an expert from the model file's mapping back to the device: a memcpy into a pinned
+// EXPERT_STAGING stage and one H2D from it, timed per expert-sized chunk with the file's pages cold and warm, against
+// the same H2Ds from the filled stages alone. It prints [BOUNCE-PROBE] at WARN and asserts only that the bytes arrive.
+std::string test_expert_mapping_bounce_probe();
 #endif
 
 }  // namespace ggml_sycl

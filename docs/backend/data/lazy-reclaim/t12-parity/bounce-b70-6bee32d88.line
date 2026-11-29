@@ -1,0 +1,1 @@
+[BOUNCE-PROBE] bytes=4194304 submit_us=405.0 gbps=10.11 direct_gbps=26.02 staged_h2d_delta=0 cold_us=2600.4 cold_gbps=1.61 direct_submit_us=3.4 alloc_us=1.4 probed_gbps=0.00 resident_before=0/16384 direct_write=1 chunks=16
