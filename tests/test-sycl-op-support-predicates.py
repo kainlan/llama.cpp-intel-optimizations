@@ -1065,10 +1065,10 @@ def test_review_mutations_are_detected() -> None:
 
 
 # These checks read the source for why a Q4_1 weight against a one-row activation runs on the device; they run nothing.
-# supports_op's MUL_MAT case must name no GGML_TYPE_Q4_1, and the checks follow two routes through ggml_sycl_mul_mat,
-# the TG fast path and the orchestrator, as far as MMVQ's Q4_1 arm. The TG fast path is the default route. What the
-# checks pin of it:
-#   - the gate's definition, word for word: on unless GGML_SYCL_TG_FAST=0;
+# supports_op's MUL_MAT case must name no GGML_TYPE_Q4_1, and the checks read pieces of two routes through
+# ggml_sycl_mul_mat, the TG fast path and the orchestrator, and MMVQ's Q4_1 arm. The TG fast path is the default route.
+# What the checks pin of it:
+#   - the gate's definition, word for word: on unless GGML_SYCL_TG_FAST is set and atoi reads 0;
 #   - the entry: its condition opens with the gate and holds the one-row F32 activation and F32 output terms, and the
 #     entry's text names the weight's type only inside ggml_is_quantized, written as src0->type, and passes src0 bare
 #     to no call;
