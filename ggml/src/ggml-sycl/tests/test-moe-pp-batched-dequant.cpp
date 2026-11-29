@@ -75,13 +75,17 @@
 // registration runs --arm woq; the second runs --types nvfp4 --arm f16 under GGML_SYCL_MOE_PP_WOQ_NVFP4=0, so NVFP4's
 // cases run its f16 arm as well.
 #include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
+#include "common.hpp"
+#include "convert.hpp"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
 #include "ggml.h"
+#include "mem-ops.hpp"
 #include "moe-planned-model-fixture.hpp"  // the planned model's shape, experts, inventory and lifecycle
-#include "moe-pp-pack.hpp"  // moe_pp_gemm_row_align: the GEMM row rounding the rectangle is measured against
+#include "moe-pp-pack.hpp"  // moe_pp_gemm_row_align, moe_pp_phase_uniform_layout
+#include "unified-cache.hpp"
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -95,6 +99,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -721,6 +726,226 @@ bool type_list_known(const std::string & list) {
     return true;
 }
 
+// Multi-expert batched-vs-single-expert bit-exactness check across NVFP4, Q4_0, Q8_0, IQ3_XXS, and IQ4_XS, plus
+// mixed-layout fallback (Task 26a).
+constexpr ggml_type k_dequant_parity_types[] = {
+    GGML_TYPE_NVFP4, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS,
+};
+
+bool run_dequant_parity_checks(const std::string & types_filter) {
+    try {
+        std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> sycl_backend(
+            ggml_backend_sycl_init(0), &ggml_backend_free);
+        require(sycl_backend != nullptr, "SYCL backend init failed for dequant parity check");
+        ggml_sycl::unified_cache * cache = ggml_sycl::get_unified_cache_for_device(0);
+        require(cache != nullptr, "SYCL unified cache unavailable for device 0");
+        sycl::queue & q      = cache->get_queue();
+        const int     device = ggml_sycl_get_device_id_from_queue(q);
+
+        auto alloc_dev = [&](size_t bytes) -> ggml_sycl::mem_handle {
+            ggml_sycl::alloc_request req{};
+            req.queue                          = &q;
+            req.device                         = device;
+            req.size                           = bytes;
+            req.intent.role                    = ggml_sycl::alloc_role::COMPUTE;
+            req.intent.category                = ggml_sycl::runtime_category::COMPUTE;
+            req.intent.constraints.must_device = true;
+            ggml_sycl::mem_handle h            = ggml_sycl::unified_allocate(req);
+            const ggml_sycl::resolved_ptr r    = h.resolve(device);
+            require(h.valid() && r.on_device && r.ptr != nullptr, "device compute allocation failed in dequant parity");
+            return h;
+        };
+
+        auto copy_h2d = [&](const ggml_sycl::mem_handle & dst_dev, const void * src_host, size_t bytes) -> sycl::event {
+            ggml_sycl::mem_handle src_h =
+                ggml_sycl_memcpy_handle_for_raw_ptr(src_host, -1, GGML_LAYOUT_AOS, false, false, bytes);
+            return ggml_sycl::mem_copy_async(dst_dev, src_h, bytes, q);
+        };
+
+        auto copy_d2h = [&](void * dst_host, const ggml_sycl::mem_handle & src_dev, size_t bytes) {
+            ggml_sycl::mem_handle dst_h =
+                ggml_sycl_memcpy_handle_for_raw_ptr(dst_host, -1, GGML_LAYOUT_AOS, false, false, bytes);
+            ggml_sycl::mem_copy_async(dst_h, src_dev, bytes, q).wait_and_throw();
+        };
+
+        constexpr int64_t n_experts    = 4;
+        constexpr int64_t ne00         = 512;
+        constexpr int64_t ne01         = 16;
+        constexpr int64_t weight_elems = ne00 * ne01;
+        constexpr size_t  fp16_bytes   = static_cast<size_t>(n_experts) * static_cast<size_t>(weight_elems) * sizeof(sycl::half);
+
+        std::mt19937                          rng(2601);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        bool                                  all_ok = true;
+
+        for (ggml_type type : k_dequant_parity_types) {
+            if (!filter_takes_type(types_filter, type)) {
+                continue;
+            }
+            const size_t expert_bytes = ggml_row_size(type, ne00) * static_cast<size_t>(ne01);
+            const size_t total_bytes  = static_cast<size_t>(n_experts) * expert_bytes;
+
+            std::vector<float> weight_f32(static_cast<size_t>(n_experts) * static_cast<size_t>(weight_elems));
+            for (float & v : weight_f32) {
+                v = dist(rng);
+            }
+            std::vector<uint8_t> host_bytes(total_bytes);
+            const size_t         written =
+                ggml_quantize_chunk(type, weight_f32.data(), host_bytes.data(), 0, n_experts * ne01, ne00, nullptr);
+            require(written == host_bytes.size(), std::string("quantize wrote wrong size for ") + ggml_type_name(type));
+
+            ggml_sycl::mem_handle experts_dev_h     = alloc_dev(total_bytes);
+            ggml_sycl::mem_handle ptrs_dev_h        = alloc_dev(static_cast<size_t>(n_experts) * sizeof(const void *));
+            ggml_sycl::mem_handle batched_dst_h     = alloc_dev(fp16_bytes);
+            ggml_sycl::mem_handle single_dst_h      = alloc_dev(fp16_bytes);
+            auto *                experts_dev_base  = static_cast<uint8_t *>(experts_dev_h.resolve(device).ptr);
+            auto **               ptrs_dev          = static_cast<const void **>(ptrs_dev_h.resolve(device).ptr);
+            auto *                batched_dst       = static_cast<sycl::half *>(batched_dst_h.resolve(device).ptr);
+            auto *                single_dst        = static_cast<sycl::half *>(single_dst_h.resolve(device).ptr);
+
+            std::vector<const void *> host_ptrs(static_cast<size_t>(n_experts));
+            for (int64_t e = 0; e < n_experts; ++e) {
+                host_ptrs[static_cast<size_t>(e)] = experts_dev_base + static_cast<size_t>(e) * expert_bytes;
+            }
+
+            sycl::event experts_ev = copy_h2d(experts_dev_h, host_bytes.data(), total_bytes);
+            sycl::event ptrs_ev    = copy_h2d(ptrs_dev_h, host_ptrs.data(), host_ptrs.size() * sizeof(const void *));
+            sycl::event fill_b_ev  = ggml_sycl::mem_fill_async(batched_dst_h, 0xA5, fp16_bytes, q);
+            sycl::event fill_s_ev  = ggml_sycl::mem_fill_async(single_dst_h, 0x5A, fp16_bytes, q);
+
+            const bool supports = ggml_sycl_dequant_batch_supports_layout(type, GGML_LAYOUT_AOS);
+            require(supports, std::string("ggml_sycl_dequant_batch_supports_layout returned false for AOS ") +
+                                  ggml_type_name(type));
+
+            const std::optional<sycl::event> batch_ev = ggml_sycl_dequant_batch_to_fp16(
+                q, type, GGML_LAYOUT_AOS, ptrs_dev, static_cast<size_t>(n_experts), batched_dst, weight_elems, ne00, ne01,
+                { experts_ev, ptrs_ev, fill_b_ev });
+            require(batch_ev.has_value(),
+                    std::string("ggml_sycl_dequant_batch_to_fp16 returned nullopt for ") + ggml_type_name(type));
+            sycl::event(*batch_ev).wait_and_throw();
+
+            fill_s_ev.wait_and_throw();
+            for (int64_t e = 0; e < n_experts; ++e) {
+                const std::optional<sycl::event> single_ev = ggml_sycl_dequant_single_to_fp16(
+                    q, type, GGML_LAYOUT_AOS, host_ptrs[static_cast<size_t>(e)], single_dst + e * weight_elems,
+                    weight_elems, ne00, ne01);
+                require(single_ev.has_value(),
+                        std::string("ggml_sycl_dequant_single_to_fp16 returned nullopt for ") + ggml_type_name(type));
+                sycl::event(*single_ev).wait_and_throw();
+            }
+
+            std::vector<uint16_t> batched_bits(static_cast<size_t>(n_experts) * static_cast<size_t>(weight_elems));
+            std::vector<uint16_t> single_bits(static_cast<size_t>(n_experts) * static_cast<size_t>(weight_elems));
+            copy_d2h(batched_bits.data(), batched_dst_h, fp16_bytes);
+            copy_d2h(single_bits.data(), single_dst_h, fp16_bytes);
+
+            size_t mismatches = 0;
+            for (size_t i = 0; i < batched_bits.size(); ++i) {
+                if (batched_bits[i] != single_bits[i]) {
+                    ++mismatches;
+                }
+            }
+            std::fprintf(stderr, "DEQUANT_PARITY type=%s experts=%lld ne00=%lld ne01=%lld mismatches=%zu -> %s\n",
+                         ggml_type_name(type), static_cast<long long>(n_experts), static_cast<long long>(ne00),
+                         static_cast<long long>(ne01), mismatches, mismatches == 0 ? "PASS" : "FAIL");
+            if (mismatches != 0) {
+                all_ok = false;
+            }
+        }
+
+        if (filter_takes_type(types_filter, GGML_TYPE_Q8_0)) {
+            const std::vector<layout_mode> uniform_phase = { GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, GGML_LAYOUT_AOS };
+            const std::vector<layout_mode> mixed_phase   = { GGML_LAYOUT_AOS, GGML_LAYOUT_SOA, GGML_LAYOUT_AOS,
+                                                             GGML_LAYOUT_SOA };
+            layout_mode                    detected      = GGML_LAYOUT_SOA;
+            require(ggml_sycl::moe_pp_phase_uniform_layout(uniform_phase, 0, uniform_phase.size(), &detected) &&
+                        detected == GGML_LAYOUT_AOS,
+                    "moe_pp_phase_uniform_layout failed on uniform AOS phase");
+            require(!ggml_sycl::moe_pp_phase_uniform_layout(mixed_phase, 0, mixed_phase.size(), &detected),
+                    "moe_pp_phase_uniform_layout accepted mixed AOS/SOA phase");
+            require(!ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q8_0, GGML_LAYOUT_SOA),
+                    "ggml_sycl_dequant_batch_supports_layout unexpectedly claimed Q8_0 SOA");
+
+            constexpr int64_t  n_mix          = 2;
+            const size_t       q8_expert_size = ggml_row_size(GGML_TYPE_Q8_0, ne00) * static_cast<size_t>(ne01);
+            const size_t       mix_fp16_bytes = static_cast<size_t>(n_mix) * static_cast<size_t>(weight_elems) * sizeof(sycl::half);
+            std::vector<float> mix_f32(static_cast<size_t>(n_mix) * static_cast<size_t>(weight_elems));
+            for (float & v : mix_f32) {
+                v = dist(rng);
+            }
+            std::vector<uint8_t> mix_aos_host(static_cast<size_t>(n_mix) * q8_expert_size);
+            const size_t         mix_written = ggml_quantize_chunk(GGML_TYPE_Q8_0, mix_f32.data(), mix_aos_host.data(), 0,
+                                                                   n_mix * ne01, ne00, nullptr);
+            require(mix_written == mix_aos_host.size(), "Q8_0 mixed-layout quantize wrote wrong size");
+
+            ggml_sycl::mem_handle mix_aos_dev_h = alloc_dev(mix_aos_host.size());
+            ggml_sycl::mem_handle exp1_soa_dev_h = alloc_dev(q8_expert_size);
+            ggml_sycl::mem_handle mix_ptrs_dev_h = alloc_dev(static_cast<size_t>(n_mix) * sizeof(const void *));
+            ggml_sycl::mem_handle fallback_dst_h = alloc_dev(mix_fp16_bytes);
+            ggml_sycl::mem_handle ref_dst_h      = alloc_dev(mix_fp16_bytes);
+
+            copy_h2d(mix_aos_dev_h, mix_aos_host.data(), mix_aos_host.size()).wait_and_throw();
+            auto * mix_aos_ptr  = static_cast<uint8_t *>(mix_aos_dev_h.resolve(device).ptr);
+            void * exp1_soa_ptr = exp1_soa_dev_h.resolve(device).ptr;
+            reorder_q8_0_aos_to_soa_sycl(mix_aos_ptr + q8_expert_size, exp1_soa_ptr, ne00, ne01, &q);
+            q.wait_and_throw();
+
+            std::vector<const void *> mix_ptrs = { mix_aos_ptr, exp1_soa_ptr };
+            sycl::event mix_ptrs_ev            = copy_h2d(mix_ptrs_dev_h, mix_ptrs.data(), mix_ptrs.size() * sizeof(const void *));
+            mix_ptrs_ev.wait_and_throw();
+
+            auto * fallback_dst = static_cast<sycl::half *>(fallback_dst_h.resolve(device).ptr);
+            auto * ref_dst      = static_cast<sycl::half *>(ref_dst_h.resolve(device).ptr);
+            const std::optional<sycl::event> unsupported_soa = ggml_sycl_dequant_batch_to_fp16(
+                q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, static_cast<const void * const *>(mix_ptrs_dev_h.resolve(device).ptr),
+                static_cast<size_t>(n_mix), fallback_dst, weight_elems, ne00, ne01, {});
+            require(!unsupported_soa.has_value(),
+                    "ggml_sycl_dequant_batch_to_fp16 must return nullopt for Q8_0 SOA");
+
+            ggml_sycl::mem_fill_async(fallback_dst_h, 0xA5, mix_fp16_bytes, q).wait_and_throw();
+            ggml_sycl::mem_fill_async(ref_dst_h, 0x5A, mix_fp16_bytes, q).wait_and_throw();
+
+            const layout_mode mix_layouts[2] = { GGML_LAYOUT_AOS, GGML_LAYOUT_SOA };
+            for (int64_t e = 0; e < n_mix; ++e) {
+                const std::optional<sycl::event> ev = ggml_sycl_dequant_single_to_fp16(
+                    q, GGML_TYPE_Q8_0, mix_layouts[e], mix_ptrs[static_cast<size_t>(e)], fallback_dst + e * weight_elems,
+                    weight_elems, ne00, ne01);
+                require(ev.has_value(), "ggml_sycl_dequant_single_to_fp16 failed in mixed-layout fallback");
+                sycl::event(*ev).wait_and_throw();
+
+                const std::optional<sycl::event> ref_ev = ggml_sycl_dequant_single_to_fp16(
+                    q, GGML_TYPE_Q8_0, GGML_LAYOUT_AOS, mix_aos_ptr + static_cast<size_t>(e) * q8_expert_size,
+                    ref_dst + e * weight_elems, weight_elems, ne00, ne01);
+                require(ref_ev.has_value(), "ggml_sycl_dequant_single_to_fp16 failed for AOS reference");
+                sycl::event(*ref_ev).wait_and_throw();
+            }
+
+            std::vector<uint16_t> fb_bits(static_cast<size_t>(n_mix) * static_cast<size_t>(weight_elems));
+            std::vector<uint16_t> ref_bits(static_cast<size_t>(n_mix) * static_cast<size_t>(weight_elems));
+            copy_d2h(fb_bits.data(), fallback_dst_h, mix_fp16_bytes);
+            copy_d2h(ref_bits.data(), ref_dst_h, mix_fp16_bytes);
+
+            size_t mix_mismatches = 0;
+            for (size_t i = 0; i < fb_bits.size(); ++i) {
+                if (fb_bits[i] != ref_bits[i]) {
+                    ++mix_mismatches;
+                }
+            }
+            std::fprintf(stderr, "DEQUANT_PARITY mixed_layout_fallback=Q8_0_AOS+SOA mismatches=%zu -> %s\n",
+                         mix_mismatches, mix_mismatches == 0 ? "PASS" : "FAIL");
+            if (mix_mismatches != 0) {
+                all_ok = false;
+            }
+        }
+
+        q.wait_and_throw();
+        return all_ok;
+    } catch (const sycl::exception & e) {
+        std::fprintf(stderr, "FAIL: dequant parity SYCL exception: %s\n", e.what());
+        return false;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -873,15 +1098,25 @@ int main(int argc, char ** argv) {
             }
             ran_slot += k_fused_other_cases;
         }
-        const int total = ran_slot + ran_children;
+        // Run direct batched-vs-single dequant parity after all child-process cases and model fixtures,
+        // so parent Level Zero / unified_cache state is never initialized before fork()/execl().
+        int ran_parity = 0;
+        if (std::any_of(std::begin(k_dequant_parity_types), std::end(k_dequant_parity_types), runs_type)) {
+            if (!run_dequant_parity_checks(types)) {
+                ++failed;
+            }
+            ran_parity = 1;
+        }
+        const int total = ran_slot + ran_children + ran_parity;
         if (failed != 0) {
             std::fprintf(stderr, "FAIL: %d of %d cases failed\n", failed, total);
             return 1;
         }
         std::fprintf(stderr,
                      "PASS: batched MoE prompt executor, %d cases (%d at the slot's own grouping, %d in child "
-                     "processes)%s%s, NVFP4 on the %s arm\n",
-                     total, ran_slot, ran_children, types.empty() ? "" : ", types ", types.c_str(), arm);
+                     "processes%s)%s%s, NVFP4 on the %s arm\n",
+                     total, ran_slot, ran_children, ran_parity ? ", 1 dequant parity" : "",
+                     types.empty() ? "" : ", types ", types.c_str(), arm);
         return 0;
     } catch (const sycl::exception & e) {
         std::fprintf(stderr, "SKIP: no usable SYCL GPU: %s\n", e.what());

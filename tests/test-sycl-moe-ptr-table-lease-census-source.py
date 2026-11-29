@@ -225,6 +225,11 @@ UPLOAD_SIG = r"static\s+const\s+void\s*\*\s*const\s*\*\s*ggml_sycl_upload_moe_tr
 SNAP = "ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle"
 SNAP_DEFINITION = flex("std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(const")
 SNAP_FIXTURE = flex("ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(&extra, 0, true, true)")
+CACHED_SNAP = "ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle"
+CACHED_SNAP_DEFINITION = flex(
+    "std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(const")
+CACHED_SNAP_INNER = flex(
+    "ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(extra, device, false, false, moe_dispatch_bundle_dedup::NONE)")
 R5D_READ = flex("expert_ptrs_dev = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));")
 
 # The setter's whole tail after its recording arm, normalized: the old bag is taken and, as the very next statement,
@@ -396,6 +401,9 @@ TABLE_TAKERS = {
     # A table of graph-node descriptors for the retained-activation flush, read on the host: no expert storage,
     # outside the census.
     "ggml_sycl_cpu_retained_flush_selective": 1,
+    # R13: batched per-phase F16 dequant helper called inside try_pp_onednn_f16_batched's try_dequant_phase_batched;
+    # reads a transient staged pointer table whose expert pointers are owned by active_experts leases retained by R13.
+    "ggml_sycl_dequant_batch_to_fp16": 1,
     # No caller in ggml-sycl.cpp. A first caller is a new reader.
     "ggml_sycl_moe_down_sum_xmx_direct_final_mxfp4": 0,
     "mmvq_moe_batched_dispatch_down_sum_from_cached_q8_mxfp4": 0,
@@ -542,17 +550,25 @@ def check_snapshot_count(src):
 
 
 def snapshot_readers(bare: str) -> list:
-    """The snapshot sites of `bare` that read a table: every site but the one inside a match of SNAP_DEFINITION (the
-    definition, however its parameters wrap) and the private-test fixture's."""
+    """The snapshot sites of `bare` that read a table: every direct snapshot site except SNAP_DEFINITION, the
+    private-test fixture, and the cached-bundle builder's inner call, plus every non-definition call of
+    ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle (R5b)."""
     definitions = [(m.start(), m.end()) for m in re.finditer(SNAP_DEFINITION, bare)]
     fixture = re.compile(SNAP_FIXTURE)
-    return [at for at in snapshot_sites(bare)
-            if not any(start <= at < end for start, end in definitions) and not fixture.match(bare, at)]
+    cached_inner = re.compile(CACHED_SNAP_INNER)
+    direct = [at for at in snapshot_sites(bare)
+              if not any(start <= at < end for start, end in definitions)
+              and not fixture.match(bare, at)
+              and not cached_inner.match(bare, at)]
+    cached_defs = [(m.start(), m.end()) for m in re.finditer(CACHED_SNAP_DEFINITION, bare)]
+    cached_calls = [m.start() for m in re.finditer(calls(CACHED_SNAP), bare)
+                    if not any(start <= m.start() < end for start, end in cached_defs)]
+    return sorted(direct + cached_calls)
 
 
 def check_snapshots_retained(src):
     bare = bare_of(src["gs"])
-    sites = snapshot_sites(bare)
+    sites = sorted(snapshot_sites(bare) + [m.start() for m in re.finditer(calls(CACHED_SNAP), bare)])
     readers = set(snapshot_readers(bare))
     bare_reads, unbalanced = [], []
     for n, begin in enumerate(sites):
@@ -563,7 +579,8 @@ def check_snapshots_retained(src):
             unbalanced.append(line_of(bare, begin))
             continue
         end = min(sites[n + 1] if n + 1 < len(sites) else len(bare), close)
-        if "retain_handles_until_event" not in bare[begin:end]:
+        window = bare[begin:end]
+        if "retain_handles_until_event" not in window and "retain_shared_handles_until_event_or_keep" not in window:
             bare_reads.append(line_of(bare, begin))
     assert not unbalanced, "gs: the braces after the snapshot(s) at line(s) %s do not balance (an unclosed `{`, or " \
         "an #if/#else pair of openers), so the window has no end" % unbalanced
@@ -755,8 +772,9 @@ R13_CHAIN = [
     ("success return", flex("return true; #else return false; #endif")),
 ]
 # `return` and `throw` statements from the first repack to the success return, nested lambdas' included: the drained
-# declines and GEMM-stage failures, and the lambdas' own returns. Each is an exit the census traced.
-R13_EXITS = 17
+# declines and GEMM-stage failures, and the lambdas' own returns (17 prior + 2 in dequant_single_expert + 8 in
+# try_dequant_phase_batched; none of the 10 lambda-local returns exit try_pp_onednn_f16_batched).
+R13_EXITS = 27
 # Today's text of the open exception exit, as word counts in the lambda: its only catch clauses are the GEMM stage's
 # and the compare readback's; retain_expert_leases_until is defined once and called by the drain and the two success
 # branches; retain_handles_until_event is called only inside that helper; drain_submitted_phases is defined once and
@@ -1189,9 +1207,9 @@ BENIGN = [
        "static void ggml_sycl_note_fusion_query_miss(const char * name) {\n"
        "    GGML_SYCL_DEBUG(\"[MOE] moe_fusion_full_local_ptr_table(%s) missed\\n\", name);\n}\n\n" + MMID)]),
     ("log-string-names-the-bag",
-     [("common_cpp", "            extra->weight_ext->moe_expert_ptrs_leases[i].clear();\n",
-       "            GGML_SYCL_DEBUG(\"[MOE] release_extra_gpu clears moe_expert_ptrs_leases[%d]\\n\", i);\n"
-       "            extra->weight_ext->moe_expert_ptrs_leases[i].clear();\n")]),
+     [("common_cpp", "                old_leases = extra->weight_ext->moe_expert_ptrs_leases[i].take_all();\n",
+       "                GGML_SYCL_DEBUG(\"[MOE] release_extra_gpu clears moe_expert_ptrs_leases[%d]\\n\", i);\n"
+       "                old_leases = extra->weight_ext->moe_expert_ptrs_leases[i].take_all();\n")]),
     # Log lines in R12's route that name its kernel and its terminal release: each chain link must occur once in code,
     # so a string that spells it must not count.
     ("log-string-in-r12-names-the-adapter",

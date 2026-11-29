@@ -1283,7 +1283,7 @@ def self_test(s: dict) -> int:
         ("R", "mem_cpp", "the reaper does not stamp the sleep's end",
          sub(r"\n\s*t_slept = clock::now\(\);", "")),
         ("R", "mem_cpp", "a publication counts as a reaper wait",
-         sub(r"(\n(\s*)std::vector<uint64_t>(\s+)ids = owner_control_ids\(handles\);)",
+         sub(r"(\n(\s*)std::vector<uint64_t>(\s+)ids = [^\n]*owner_control_ids\(handles\);)",
              r"\1\n\2g_retained_drain_census_records.fetch_add(1, std::memory_order_relaxed);")),
         ("R", "mem_cpp", "the take does not zero the gate count",
          sub(r"g_retained_drain_census_gates\.exchange\(0, std::memory_order_relaxed\)",
