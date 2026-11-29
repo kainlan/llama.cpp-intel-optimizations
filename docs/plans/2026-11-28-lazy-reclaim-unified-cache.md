@@ -149,10 +149,12 @@ digraph dependencies {
 }
 ```
 
-- **Ready at once:** T1, T4a, T5a and T12. Done (round 10): T20 (llama.cpp-kq3y, 39f67045e) and the lead's
-  baseline capture L0 (62cfb591f). Merged (round 11): T2 (`d672fb0f6`) and T3 (`63a6dd53c`), both tests and docs only;
-  master is `63a6dd53c`. Lead step L0b waits for llama.cpp-t31w on master; t31w's merge gate runs L0b's Mistral rows
-  and its QS/QD md5 check on that merge commit (`M0b`; L0b below).
+- **Ready at once:** T4a and T12 (each in its review loop on 2026-11-29). Done (round 10): T20
+  (llama.cpp-kq3y, 39f67045e) and the lead's baseline capture L0 (62cfb591f). Merged (round 11): T2 (`d672fb0f6`) and
+  T3 (`63a6dd53c`), both tests and docs only. Merged (2026-11-29): llama.cpp-t31w from outside the plan (`d1c44d68e`,
+  which is `M0b`), T1 (`fb46a3c4e`, docs only) and T5a (`5b4a0af34`, one source contract and its self-test; the
+  gate-registration audit's floor rose from 295 to 325 with it). Lead step L0b is done: its record is
+  `docs/backend/data/lazy-reclaim/baseline-d1c44d68e.md` (L0b below).
 - **T12's parity instrument (round 10d).** T12's parity line did not appear on its first device run because llama-cli
   sets its log threshold to ERROR (tools/cli/cli.cpp:36), which drops every GGML_LOG_WARN; the report now prints on raw
   stderr, from a model-teardown hook that runs before the model's buffers are freed (task/lr-t12 5034b7549, in review).
@@ -694,378 +696,27 @@ base is now master `9f4b7c0e3` (see the header). `S=/home/kainlan/.claude/tmp/cl
 
 ---
 
-### Task 1: Document pre-allocate-and-reclaim-lazily as the design, with today's deviations as open items
+### Task 1: Document pre-allocate-and-reclaim-lazily as the design, with today's deviations as open items: merged
 
-> **In review (round 10).** The delivered doc text is the authority over the verbatim blocks below, which stated
-> planned code as current; the lead sent the implementer wording fixes. When T1 merges, these blocks are replaced by a
-> pointer to the delivered docs. One fact the delivered limits text must state (round 10, for the lead to pass on):
-> after T8c, `host_zone_alloc`'s miss reclaims before `unified_alloc` grows the zone (uc 21590-21640 at 9f4b7c0e3);
-> the growth stays. Ruling 14's single rule (A-1) is also wording the lead passes to T1, not an edit here.
-> Round 10c (C1, C2, corrections from T1's quality re-review): the scope has three kinds, not two (cache entries and
-> queued deferred zone frees are governed; a registered allocation released with nothing pending, and the oneDNN Graph
-> scratch's direct `zone_free` at its free callback, go back to free and are not reclaims; never "runtime zone
-> allocation"); `MODEL_TEARDOWN`'s reason is per key kind (Ruling 14, item 3), and the delivered limits text must state
-> the second limit in "Limits the plan leaves" (a model free gives up a dense GGUF weight's re-hit, llama.cpp-68sm).
-> The model-scoped reclaim returns its room in the same call, after a wait (T6 step 8).
-> Round 10b: T1's quality review r1 ruled the rule's scope (I1: entries and queued zone frees; a plain runtime release
-> into the pool is free at once and not a deviation) and the three moments (I2: zone miss, cache teardown,
-> model-scoped reclaim), in `$S/lazy-reclaim-exec/t1-q1-rulings.md`. The blocks below follow them where edited.
+**Merged (2026-11-29).** llama.cpp-qume is closed; master moved to `fb46a3c4e` with it. The verbatim blocks that stood
+here stated planned code as current and the review loop corrected the delivered text instead, so they are removed:
+the delivered docs are the authority.
 
-**Track:** docs
-**Depends on:** none (lands first). T9, T13b, T18b (through T13b), T22a and T23 wait for it: each deletes or rewords
-its own open-deviation item in T1's prose when it lands (round-2 review I3), and T22a's raw-gate edit also rebases on it.
+- `docs/backend/sycl-memory-design.md`, section "Pre-allocate up front, reclaim lazily (owner ruling 2026-11-27,
+  design approved 2026-11-28)". Its paragraphs, by their lead words: "Reclaim rule", "On a run with queue profiling",
+  "Cache teardown", "Model-scoped reclaim", "Life cycle, under the design", "Where reclaim happens, under the design",
+  "Free and reclaimable (owner clarification 2026-11-28)", "An immutable weight has a clean copy", "Today's code (as of
+  2026-11-28)" and "Limits the lazy-reclaim plan leaves". The same file's "Amendment, 2026-11-28" extends the
+  2026-10-19 amendment to file-mapped experts.
+- `docs/design/sycl-canonical-memory-architecture.md`, the paragraph "Reclaim is lazy (owner ruling 2026-11-27, design
+  approved 2026-11-28)".
+- `.claude/rules/sycl-backend.md` and one bullet in `CLAUDE.md` ("Reclaim is lazy by design").
 
-**File scope:**
-- `docs/backend/sycl-memory-design.md`:
-  - 42-47: primitive 2, the unified cache;
-  - insert after 52, before the `## Placement decides the executor` heading at 54;
-  - 82-89: the 2026-10-19 amendment; insert after 89;
-  - 130-135: the CPU-decided layers;
-  - 332-338: the admit's source;
-  - 360-366: the evict's room;
-  - 555-557: the swap driver's one transaction per boundary.
-- `docs/design/sycl-canonical-memory-architecture.md`:
-  - insert after 184, after "Reset does not override ownership";
-  - 773-785: the named-move paragraph.
-- `.claude/rules/sycl-backend.md`: 131-136.
-- `CLAUDE.md`: 197-199. This one needs the lead's explicit yes. See Gotchas.
-
-**Description:**
-- Record the owner's intent of 2026-11-27, approved as a design on 2026-11-28, as the target model of the unified cache.
-  - Pre-allocate up front.
-  - A free gives back nothing and writes nothing.
-  - Room is reclaimed lazily: in `zone_alloc` on a miss, oldest first, only the bytes needed.
-  - An entry's life cycle is LIVE → RECLAIMABLE (revivable, no copy) → RECLAIMED (generation bumped). The code names
-    RECLAIMABLE a revivable retire (`retired_revivable`, the retired-room list); the prose maps the two (Ruling 1).
-- Add the 2026-11-28 staging extension to the 2026-10-19 amendment.
-- Mark each passage that describes today's eager mechanism as an open deviation, so the docs stay true about the code
-  and also say where it is going.
-
-**Acceptance Criteria:**
-- [ ] The new section exists, under the exact heading
-  `## Pre-allocate up front, reclaim lazily (owner ruling 2026-11-27, design approved 2026-11-28)`.
-  - It states the reclaim rule, the three states and where reclaim happens.
-  - It states the owner's two figures (free, reclaimable) in the "Free and reclaimable" paragraph.
-  - It lists seven open deviations, each naming its functions and what in the plan removes it.
-  - It uses RECLAIMABLE for the revivable state, says once that the code calls it a revivable retire, and keeps
-    RETIRED only where it quotes a code identifier or canonical section 12.2.
-- [ ] The 2026-11-28 amendment paragraph follows the 2026-10-19 one. The 2026-08-16 heading text is unchanged: four
-  tests cite it in docstrings.
-- [ ] Every replaced passage below is in the file verbatim, and no sentence states a target behaviour as current.
-- [ ] No phrase that a test or script pins was removed. For each sentence you delete, check:
-  `grep -rnF -- '<phrase>' tests scripts .claude` must return nothing.
-  - Checked at fdc64e955: none of the phrases in the replaced passages are pinned.
-  - "Placement decides the executor" is pinned as a heading reference, and it stays.
-- [ ] The pure-Python doc readers pass. They are safe for any agent:
-  `for t in test-sycl-raw-gate-source test-sycl-moe-device-weight-cpu-fallback-source test-sycl-lifecycle-source-contract test-sycl-marked-set-lock-order-gate test-sycl-raw-mmap-allowlist-source test-sycl-owner-allocation-migration test-sycl-context-tenant-plan-source; do python3 tests/$t.py || echo "FAIL $t"; done`
-  should print no FAIL line. Also run `GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py`.
-- [ ] `python3 scripts/check-sycl-alloc-zone-contract.py --root .` passes. It reads the canonical doc's section 3
-  allowlist table.
-
-**Implementation Guide:**
-
-This is a docs-only task, so the RED step is a check of the phrases, not a test. Before you write anything, confirm
-that the new terms are absent:
-`grep -cF 'reclaim lazily' docs/backend/sycl-memory-design.md` should print `0`, and so should
-`grep -cF 'Amendment, 2026-11-28' docs/backend/sycl-memory-design.md`.
-Both counts must become non-zero after the edit. Then make these edits.
-
-**1. Lines 42-47 (primitive 2).** Replace the whole numbered item with:
-
-```
-2. **Unified cache** (`ggml_sycl::unified_cache`) — the sole *allocator and
-   owner* of backend memory. Holds the tiered weight cache (device VRAM / pinned
-   host / mmap, LRU eviction), the VRAM arena and its zones, the host pinned
-   pool, and all runtime/scratch/KV allocations. Enforces the VRAM budget
-   (`min(total*pct, free_at_init)` with the free reading rounded down to
-   64 MiB, less the external headroom) and does ref-counted eviction. When
-   room comes back is set by the next section: lazily, on a miss, never at
-   free time; today's eager paths are listed there as open items.
-```
-
-**2. Insert after line 52, before the `## Placement decides the executor` heading.**
-
-```
-## Pre-allocate up front, reclaim lazily (owner ruling 2026-11-27, design approved 2026-11-28)
-
-The unified cache allocates everything it will use up front: the VRAM arena and its zones, the host zones and the
-pinned pool. It gives memory back lazily. A freed entry hands back nothing and writes nothing at the moment it is
-freed. Its room is reclaimed, and any write-back done, only when another allocation needs that room. The owner stated
-this on 2026-11-27, after the decode-start probe found the submitting thread spending about 3.5 s reaping some 11000
-retired expert entries right after one swap boundary. That was eager reclamation work on a hot path, and nothing
-needed the room.
-
-**Reclaim rule.** An entry's room may be reclaimed only when all three hold:
-- no `mem_handle` refers to it;
-- no event-bound lease (canonical contract section 12.6) refers to it;
-- its last command's completion event is complete, read without a wait. On a run with queue profiling no read is
-  without a wait. There an event is read only with the reclaim locks dropped, at an allowed site's miss or by the
-  synchronize's boundary record after its wait (T8g, T9), the one exception to Ruling 7. Every other reclaim takes only
-  completions already observed; that includes the synchronize's own deferred-free walk, which frees only what the
-  record observed. Teardown alone reads under the cache lock, and only after its own device wait has completed every
-  event, so each read returns at once.
-
-Nothing else decides: not when the reclaim runs, and not which thread runs it. An entry that fails any of the three is
-not ready and is skipped. It is never waited for.
-
-**Life cycle.**
-- **LIVE**: at least one handle or lease; the entry owns its room.
-- **RECLAIMABLE**: the last handle dropped. The entry keeps its identity, and a re-hit revives it with no copy. Its
-  room is still held, but it is counted as reclaimable.
-- **RECLAIMED**: the room has gone to a new allocation. The generation is bumped, so a stale handle resolves to null,
-  never to the new tenant.
-
-Words:
-- The code calls a RECLAIMABLE entry a revivable retire: `retired_revivable` on the entry, and a record in the
-  retired-room list that owns its room. "Retired" in an identifier means that; in prose this document says
-  RECLAIMABLE.
-- RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
-  resurrected.
-- Today's `transition_to_retired_locked` is this state's precursor. It cannot be revived, and it is reaped eagerly
-  (below).
-
-**Where reclaim happens.**
-- Inside the cache's zone allocator, on a miss, for every VRAM zone (KV, WEIGHT, ONEDNN, RUNTIME and SCRATCH; KV and
-  WEIGHT share one allocator group, so a miss in either reclaims both) and for the host zones. Staging buffers are
-  allocations inside these zones, not a zone of their own.
-- The miss takes only the bytes the request is short of: first the group's deferred zone frees whose event is
-  complete (room nobody can revive), then RECLAIMABLE entries oldest first, skipping entries that are not ready. Then
-  the allocation is tried again.
-- If there is still no room, the request is refused by name: the zone, the bytes asked, the reclaimable bytes still
-  pending and the caller's site. It is never served from outside the plan.
-- The reclaim of RECLAIMABLE rooms takes no cache lock. `zone_alloc` holds only its allocator group's mutex, and only
-  while it allocates; the reclaim takes the retired-room list's own lock to choose and unlink the ready records, drops
-  it, and then releases each room through its owner. The deferred-free half runs under the deferred-free queue's own
-  mutex, as the existing walk does, and frees each zone block under it. Each release is a `zone_free` and
-  bookkeeping, never a driver call, and neither half needs `rw_mutex_`, so a caller that holds it may still miss and
-  reclaim.
-- `ggml_backend_sycl_synchronize` reclaims no zone room. Its boundary pass completes evictions, finalizes retires
-  (listing their rooms) and releases the deferred frees no zone miss can take: owners outside the arena's zones, tracked
-  raw allocations and deferred host frees. A queued zone free and a RECLAIMABLE room wait for the miss that needs them.
-  No entry and no queued zone free is reclaimed at a free: no walk outside a zone miss, a cache teardown or a
-  model-scoped reclaim returns zone room. A zone block that is neither an entry nor a queued free goes back to free
-  when it is released, which is not a reclaim: a registered allocation whose last handle drops with no pending event
-  (`unified_free_record`), and the oneDNN Graph scratch, which its free callback returns with `zone_free` while the
-  single in-order queue orders the next user after the op that used it. Neither was ever reclaimable; each moves from
-  in use to free. A model-scoped reclaim returns the room it queued in the same call, after waiting each queued free's
-  own event. Cache teardown (the last release of a device's model, and shutdown) reclaims every ready room after it
-  has waited for the device.
-
-**Free and reclaimable (owner clarification 2026-11-28).** Memory is one pool, reused. For any request the cache
-answers, per zone, two figures: how much is free (the allocator's free bytes), and how much could be freed now without
-a wait (the zone's allocator group's deferred zone frees and RECLAIMABLE rooms whose rule above holds). A third figure,
-pending, is what the group holds that is not ready yet; it is never counted as room. A reader that decides placement
-or admission counts free plus reclaimable. A request that freeing would meet frees that room in the same call: the
-miss above, or, for a reader whose allocation follows, a reclaim before it. Lazy freeing never stops a part of the
-system that needs memory now from getting it; it only means nothing is freed before something needs it. Every zone
-answers free and reclaimable, and the rule covers every entry and every queued zone free in every zone: a queued zone
-free has no identity a re-hit could revive, so the miss takes it before a RECLAIMABLE room, but it is not freed at the
-boundary either. A runtime allocation released with nothing pending is free at once, not reclaimable. Logs, audits and dumps of the allocator's own state keep
-the free figure alone.
-
-**An immutable weight has a clean copy.**
-- Evicting a weight whose host or file-mapped copy still exists needs no write-back.
-- The lazy-reclaim plan therefore keeps the clean host copy at admit as a RECLAIMABLE host entry, so that a later
-  evict of that expert reuses it with no device-to-host copy.
-
-**Open deviations (today's code). Each item's owning task deletes or rewords it when it lands:**
-- *Eager full reap at synchronize.* `ggml_backend_sycl_synchronize` calls `process_deferred_frees_public()` whenever
-  frees are pending. That call runs `process_deferred_frees_locked`: `finalize_retired_entries_locked` erases every
-  ready retired entry and returns its room, and the deferred walk releases every ready deferred free, zone blocks and
-  zone-managed owners included, whether or not anything needs that room.
-- *Write-back of clean weights on evict.* Each of these copies device bytes to the host although a clean copy of the
-  weight exists or existed:
-  - `evict_one`'s asynchronous device-to-host eviction of transformed layouts copies the device bytes into a host zone.
-    The plan does not remove it; it is a follow-up.
-  - The named move's evict (`loan_expert_triplet`) of an expert staged from a file mapping copies the device bytes to
-    fresh pinned host storage. The plan drops such an expert to its mapping instead.
-  - The named move's evict (`loan_expert_triplet`) of an expert whose host copy was pinned copies the device bytes to
-    fresh pinned host storage, because the admit dropped that copy. The plan keeps the admit's copy and revives it.
-- *Raw host fallback in `unified_cache::allocate`.* This is a last-resort `malloc_host` when the pinned pool is empty.
-  The function has no caller, and the plan deletes it.
-- *Raw device spill in `unified_alloc`.* With an arena active, a request that misses its zone (or names none) still
-  reaches `unified_cache_malloc_device_tracked` behind the physical gate. The plan makes that exit refuse by name,
-  except for the planned hold spill, which the plan prices.
-- *A profiling run's miss reclaims only observed completions.* On a profiling run, a miss reclaims only completions
-  already observed; the allowed sites and the boundary observe them. Reading an event's status on a queue created
-  with profiling enabled blocks until a device-kernel command completes (`event_complete`'s comment; measured by
-  `tests/test-sycl-event-status-blocking-probe.cpp`), so those reads can hold their thread, and a miss elsewhere can
-  refuse with ready room listed. A completion source that never blocks for profiling queues would remove both; it is
-  a follow-up of the plan.
-- *A profiling run's room figure counts only observed completions.* On such a run a listed room or a queued zone free
-  will count as reclaimable only once an allowed site's miss or the synchronize's boundary record has found its
-  event complete. A planner may then read less room than on a run without profiling; the miss itself is not affected.
-- *Blocking checks in the deferred-free walk.* `process_deferred_frees_locked`'s walks read readiness with
-  `event_complete`, the same query, and the host walk then calls `wait_and_throw()` on an event it found complete.
-  Every caller holds the cache's `rw_mutex_`, and the plan lets the walk run while a graph computes. On a profiling
-  queue a blocking read there could wait for a command queued behind a CPU expert job that itself needs `rw_mutex_`,
-  which would hang. The plan therefore makes every walk under the lock read only observed completions on a profiling
-  run: the synchronize's boundary record, after its wait and with the locks dropped, observes the queued deferred frees
-  and stamps each one it finds complete, and the boundary walk frees what is stamped. Teardown's walk alone reads with
-  `event_complete`, after its own device wait, when every event is already complete.
-
-Until each item lands, the sections below describe the mechanism as it runs today and point back here.
-```
-
-**3. Insert after line 89, after "The 2026-08-16 ruling still stands for where weights live.", as its own paragraph.**
-
-```
-**Amendment, 2026-11-28.** The owner extended the 2026-10-19 amendment to experts served from a file mapping: such an
-expert may bounce through pinned staging into the prompt ring, as a host-pinned expert may be staged to VRAM for a
-prompt. Today a layer whose plan left its experts mapped is still decided for the CPU (below), and an admit refuses a
-mapped source ("host copy not pinned"); both are open items of the lazy-reclaim plan, not the rule. The 2026-08-16
-ruling still stands for where weights live.
-```
-
-**4. Lines 133-134.** Replace "So is a layer the cost model prices for the CPU, a layer of a plan that left its experts
-mapped, and every host layer under" with:
-
-```
-So is a layer the cost model prices for the CPU, a layer of a plan that left its experts mapped (today: the
-2026-11-28 amendment lets such experts bounce through pinned staging, which is not built yet), and every host layer under
-```
-
-**5. Lines 332-338.** Replace them with the text below. The refusal strings stay as they are: `tests/test-sycl-moe-swap-driver.cpp`
-and the loan/admit source tests pin "host copy not pinned".
-
-```
-admit's source is a whole pinned host copy that is a slice of a host zone. Whole
-means its owner has the entry's base and the entry's size, so retiring the entry
-gives back exactly its bytes; an owner wider than its entry may hold another
-expert. A copy served in place from a file mapping, or one whose owner is wider
-than its entry, is refused "host copy not pinned", REFUSED, and stays on the
-host. A host expert served in place from the loader's `SYCL_Host` chunk under
-`-lm none` is the second kind: its owner is the whole chunk. Both refusals are
-open items: the 2026-11-28 amendment lets a mapped expert bounce through pinned
-staging. Today an admit also retires the host copy it moved from, so a later evict
-has to copy the bytes back; the lazy-reclaim plan keeps that copy as a RECLAIMABLE
-host entry so the evict writes nothing ("Pre-allocate up front, reclaim lazily").
-```
-
-**6. Lines 360-366.** Replace them with:
-
-```
-Today an evict's device bytes come back only when `finalize_retired_entries_locked`
-reaps the entries it retired. A named move waits for nothing: the views it
-dropped stay leased until the device queue passes a barrier, the background
-worker then releases them, and a later deferred-free pass erases the entries and
-returns their room to the WEIGHT zone. So an admit in the same call never gets
-an evict's room: in a full zone the admit is BUSY "WEIGHT zone full" beside the
-evict that moved, and moves at a later boundary, after the pass. That pass is the
-eager reap of "Pre-allocate up front, reclaim lazily"; under the design the admit's
-own `zone_alloc` miss, at a later boundary, reclaims the evict's entries once their
-last command is complete, read without a wait, and no pass has to run first. The
-same-call BUSY stays: the evict's views are leased until the device queue passes
-its barrier, so no reclaim can take those rooms in the call that made them.
-```
-   (Round 8, M7: this agrees with T9's later rewrite of the same passage, which keeps the same-call BUSY.)
-
-**7. Lines 555-557.** Replace "One boundary sends one transaction at most: the evicts, and at the next boundary their
-admits, since an evict's device room comes back only when a deferred-free pass reaps the entries it retired." with:
-
-```
-One boundary sends one transaction at most: the evicts, and at the
-next boundary their admits, since today an evict's device room comes back only when a
-deferred-free pass reaps the entries it retired (the eager reap listed under "Pre-allocate
-up front, reclaim lazily"; reclaim on the admit's miss removes the extra boundary).
-```
-
-**8. Canonical: insert after line 184, after "...must not purge ownership records or force reclamation.", as its own
-paragraph.**
-
-```
-**Reclaim is lazy (owner ruling 2026-11-27, design approved 2026-11-28).** A free returns no room and writes nothing.
-An entry's room may be reclaimed only when no `mem_handle` and no event-bound lease (section 12.6) refers to it and its
-last command's completion event is complete, read without a wait; it is reclaimed in `zone_alloc` on a miss, oldest
-first, only the bytes the request is short of, skipping entries that are not ready, and a miss the ready entries cannot
-cover is refused by name. The reclaim of RECLAIMABLE rooms takes no cache lock: it unlinks ready records under the
-retired-room list's own lock and releases their rooms after it; a ready deferred zone free, which the miss takes first,
-is freed under the deferred-free queue's own mutex. A RECLAIMABLE entry (the code's revivable retire) is revived with no copy and
-becomes RECLAIMED (generation bumped) only when its room is taken; it is not the terminal RETIRED of a graph epoch
-(section 12.2). Each zone answers two figures, its free bytes and the bytes it could free now without a wait (ready
-deferred zone frees, then ready RECLAIMABLE rooms), and every placement or admission decision counts both (owner
-clarification 2026-11-28). Today's open deviations from this, listed in `docs/backend/sycl-memory-design.md`,
-"Pre-allocate up front, reclaim lazily", are:
-- the eager reap at synchronize;
-- the write-back of clean weights on evict;
-- the raw device spill under an arena;
-- a profiling run's miss, which reclaims only observed completions;
-- a profiling run's room figure, which counts only observed completions.
-```
-   One deviation per line, so that each owning task (T9, T18b, T22a) deletes or rewords its own line without editing a
-   neighbour's. The memory design's list has seven items; the canonical list carries the five a reader of the contract
-   needs (the dead raw host fallback and the walk's own blocking reads stay in the design document only).
-
-**9. Canonical lines 782-785.** Replace "Its evict moves named resident triplets to pinned host storage through the loan's
-cache body; the device copy's room returns only when a later deferred-free pass reaps the retired entry, so an admit in
-the same call never gets it." with:
-
-```
-Its evict moves named
-resident triplets to pinned host storage through the loan's cache body; today the
-device copy's room returns only when a later deferred-free pass reaps the retired
-entry, so an admit in the same call never gets it. Under lazy reclaim (section 1.2,
-"Reclaim is lazy") the admit's own zone miss reclaims that room once the entry is
-ready, and an evict of a weight whose clean host copy was kept writes nothing.
-```
-
-**10. `.claude/rules/sycl-backend.md` lines 131-136.** Replace the paragraph with:
-
-```
-One item below has two newer amendments that the moved text does not carry. The item "PLACEMENT
-DECIDES THE EXECUTOR" forbids weight streaming. The ruling of 2026-10-19 amended that for prompt
-processing: a host-pinned expert may be staged to VRAM for a prompt when the executor cost model
-says that is faster. The ruling of 2026-11-28 extends it to file-mapped experts, which may bounce
-through pinned staging into the prompt ring. The 2026-08-16 ruling still decides where weights
-live. The unified cache pre-allocates and reclaims lazily (owner ruling 2026-11-27): read
-"Pre-allocate up front, reclaim lazily", "Placement decides the executor" and "The executor cost
-model and the prefill ring" in `docs/backend/sycl-memory-design.md` before you change any of these paths.
-```
-
-**11. `CLAUDE.md` lines 197-199.** Propose this to the lead and edit only on an explicit yes:
-
-```
-- Placement decides the executor (ruling 2026-08-16): an op runs where its data already is, device-resident on
-  that GPU and host-pinned on the CPU. No GPU reads of host memory. No weight streaming, except that prompt
-  processing may stage host-pinned experts to VRAM when the cost model says so (ruling 2026-10-19), and
-  file-mapped experts through pinned staging (ruling 2026-11-28). The cache pre-allocates and reclaims lazily
-  (ruling 2026-11-27): no reclaim or write-back at free time.
-```
-
-**Commit:**
-`git commit -- docs/backend/sycl-memory-design.md docs/design/sycl-canonical-memory-architecture.md .claude/rules/sycl-backend.md`
-(add `CLAUDE.md` only with the lead's yes). Message:
-
-```
-docs: the unified cache pre-allocates and reclaims lazily; list today's eager paths as open items
-
-State the owner's 2026-11-27 intent, approved as the design on 2026-11-28: a free returns nothing and writes
-nothing, room is reclaimed in zone_alloc on a miss once no handle or event-bound lease names the entry and its
-last command is complete, and an entry moves LIVE -> RECLAIMABLE (revivable) -> RECLAIMED. Add the
-2026-11-28 staging extension to the 2026-10-19 amendment. Mark the eager reap at synchronize, the write-back
-of clean weights on evict, the dead raw host fallback, the raw device spill, a profiling run's miss, which
-reclaims only observed completions, a profiling run's room figure, which counts only observed completions, and
-the blocking checks in the deferred-free walk, as the seven open deviations where the docs describe them, so the prose stays true about today's code. State the owner's 2026-11-28 clarification: each
-zone answers its free and its reclaimable bytes, and placement counts both.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-```
-
-**Gotchas:**
-- Docs only: no build, no GPU work. Implementers never run GPU work, and build only their own targets.
-- Do not rename the `## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)` heading. Four tests
-  cite it in docstrings, and `.claude/rules/sycl-backend.md` cites it.
-- Keep every refusal string quoted in the docs ("host copy not pinned", "WEIGHT zone full") exactly as it is. The C++
-  and the swap-driver tests pin those strings.
-- Name functions, not line numbers, in the doc prose: lines rot.
-- Comments and docs give reasons, never ticket ids. The text above carries none.
-- `CLAUDE.md` needs the lead's yes. The memory note says to raise a disagreement between the docs and the intent with
-  the owner, not to settle it silently. These edits record the intent and leave each mechanism described as it is.
-- Before a merge, run `python3 scripts/check-sycl-alloc-zone-contract.py --root <tree>` and
-  `GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py`.
-- The static-storage inventory cannot go stale from docs, but check anyway:
-  `python3 scripts/audit-sycl-static-storage.py --check`.
-- The commit is path-scoped. The message ends with exactly the Co-Authored-By line.
+**What later tasks do with it.** T9, T13b, T18b (through T13b), T22a and T23 each delete or reword their own item under
+"Today's code (as of 2026-11-28)" when they land, and T22a's raw-gate edit rebases on the delivered text. Each finds
+its item by the item's words in the delivered doc: the line numbers this section used to give are gone. A task whose
+change removes a limit also edits "Limits the lazy-reclaim plan leaves". Doc prose names functions, not line numbers,
+and gives reasons, never ticket ids.
 
 ---
 
@@ -3622,6 +3273,12 @@ kernels (llama.cpp-95je)`. Paths: `ggml/src/ggml-sycl/ggml-sycl.cpp`,
 ---
 
 ### Task 5a: Source contract: a fill whose source is a cache entry holds its lease until the fill's event
+
+> **Merged (2026-11-29), llama.cpp-y8mz closed.** Master `5b4a0af34`. The delivered test,
+> `tests/test-sycl-direct-stage-source-lease-source.py`, is the authority over the text below: 18 checks and an
+> 84-case self-test, registered as `test-sycl-direct-stage-source-lease-source` and `...-self-test`. A task that
+> changes a pinned lease site (T5b, T5c, T6) updates the pin in the same commit.
+
 **Track:** C2b  **Depends on:** none
 **File scope:**
 - Create `tests/test-sycl-direct-stage-source-lease-source.py`.
@@ -16702,7 +16359,23 @@ fixes), so its figures would describe the defect; T24 step 2b compares its md5 w
 **History, not references.** Before round 9 T24 compared with figures measured at `fdc64e955` (QS decode 14.84 t/s and
 a drafted host-backing drop). No check reads them.
 
-### Lead step L0b: the two Mistral census rows, on the first master commit that holds t31w (round 10, I-4)
+### Lead step L0b: the two Mistral census rows, on the first master commit that holds t31w (round 10, I-4): done
+
+**Done (2026-11-29).** The record is `docs/backend/data/lazy-reclaim/baseline-d1c44d68e.md`, with its logs under
+`baseline-d1c44d68e/` beside it. That file is the authority; the figures below are copied from it.
+- Step 1: both Mistral arms scored valid on `d1c44d68e` (the rows in step 1 below).
+- Step 2 (tag `QM0`, run once on master `fb46a3c4e`, which differs from `d1c44d68e` in five documentation files): exit
+  0. The stay-mapped WARN printed twice (`QM0.err` 258 and 3513: a 57344.0 MB pinned plan against the 32768.0 MB
+  budget, 51811.5 and 52510.3 MB of experts back to the mapping). The ring-unavailable WARN printed once (`QM0.err`
+  9853). The log has 38 `[MOE-EXEC] layer <n>:` lines, layers 9 to 46, every one `cpu (... ring-unavailable)`, and no
+  `[MOE-EXEC-TRACE] stage window` line. Prompt 120.76 t/s over 4065 tokens, decode 16.23 t/s, peak GPU host backing
+  12,557,952 kB; text md5 `293c823cf0`, recorded and not scored. So T24 step 2d's premise holds: this arm reaches a
+  mapped host expert that the ring cannot stage, and its "Expected, when L0b recorded the stay-mapped line and the
+  ring-unavailable line" branch is the one that applies.
+- Step 3: both md5s equal L0's, so L0's references stand.
+- Step 4: the record lists the plan merges between the two captures (T2, T3) and why each is allocation-neutral for
+  the Mistral rows, and one outside commit for T24's attribution list: `8329b3191` (llama.cpp-o1hw, the CPU dispatch
+  path's Q1_0 and NVFP4 recipe tasks), which came in with the Inkling branch and was not in the tree L0 measured.
 
 **Who:** the lead, once. Graph node `L0b`, edge `L0b -> 24`. Not an implementer task. t31w's merge gate (round 11)
 runs, once each on its merge commit, which is `M0b`, the arms of steps 1 and 3; L0b reads them from that gate's record

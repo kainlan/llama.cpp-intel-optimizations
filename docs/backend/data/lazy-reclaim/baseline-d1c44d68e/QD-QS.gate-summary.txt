@@ -1,0 +1,10 @@
+QD exit=CMD_RC=0 md5=4c9e55fa81
+common_perf_print:        eval time =   14231.17 ms /   301 runs   (   47.28 ms per token,    21.15 tokens per second)
+common_perf_print: prompt eval time =   21170.50 ms /  4065 tokens (    5.21 ms per token,   192.01 tokens per second)
+HEAD=d1c44d68e ninja=0 load=3.10 before: HostBacking_kB: 3319268 MemAvailable: 190865980 kB Shmem: 1816000 kB 
+peak HostBacking_kB=64850912 (2 s samples while the command ran)
+QS exit=CMD_RC=0 md5=faacbed8de
+common_perf_print:        eval time =    8467.65 ms /   127 runs   (   66.67 ms per token,    15.00 tokens per second)
+common_perf_print: prompt eval time =    2534.86 ms /   349 tokens (    7.26 ms per token,   137.68 tokens per second)
+HEAD=d1c44d68e ninja=0 load=9.51 before: HostBacking_kB: 3295132 MemAvailable: 190907156 kB Shmem: 1819720 kB 
+peak HostBacking_kB=77269660 (2 s samples while the command ran)
