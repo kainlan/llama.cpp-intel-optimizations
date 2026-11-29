@@ -14,12 +14,15 @@ This gate pins the fix, which needs a GPU to run and so is pinned here by its so
   - the two throw sites throw ggml_sycl_graph_unrecordable_error, a SYCL-free std::runtime_error that is neither
     ggml_sycl_fallback_error (which must still reach graph_compute's handler) nor sycl::exception, and whose message
     names the op and the source tensor;
+  - bin-broadcast throws ahead of its weight cache stage and its staging allocation, so a failing recording takes no
+    staging block and a failed allocation cannot return the host pointer into the recording;
   - both whole-graph recorders catch it next to sycl::exception and give both one shared failure body, which runs
     the graph directly (compute_impl_unlocked); neither widens its catch to std::exception or `...`;
   - the first-recording body turns graphs off for the context and logs at WARN with the exception's message;
   - both whole-graph recorders end the recording when an exception leaves the node loop, before the recorder scope
     puts the recording state back, so the direct run submits to the device and not into the abandoned graph. The
-    guard is the one file-scope recording_end_guard the keyed segment recorder already used.
+    guard is the one file-scope recording_end_guard the keyed segment recorder already used, and it cannot be copied,
+    since a copy would end the recording twice.
 
 Every claim is checked against the tree, and a fixed table of mutants (each a one-place edit of the tree's text) must
 each be rejected by the claim it targets, on every run.
@@ -47,6 +50,13 @@ FIRST_ANCHOR = "full_record_attempts.fetch_add("
 REREC_ANCHOR = "rerecord_attempts.fetch_add("
 FIRST_WARN = 'GGML_LOG_WARN("[SYCL-GRAPH] recording failed, disabling graphs: %s\\n", what);'
 REREC_ERROR = 'GGML_LOG_ERROR("[SYCL-GRAPH] re-record+re-finalize failed: %s, falling back\\n", what);'
+# A copy of the guard would end the recording twice.
+GUARD_NO_COPY = (
+    "recording_end_guard(const recording_end_guard &) = delete;",
+    "recording_end_guard & operator=(const recording_end_guard &) = delete;",
+)
+GUARD_COPYABLE = "recording_end_guard must delete its copy constructor and copy assignment"
+BINBCAST_THROW_LATE = "the recording throw must come before the weight cache stage and the staging allocation"
 
 
 def ws(text: str) -> str:
@@ -167,6 +177,8 @@ def guard_problems(texts: dict) -> list:
     body = ws(block_at(code, bare, bare.index("{", defs[0])))
     if not re.search(r"~recording_end_guard\(\) \{ if \(open\) \{ try \{ graph\.end_recording\(\); \}", body):
         problems.append("recording_end_guard's destructor must end the recording when it is open")
+    if any(decl not in body for decl in GUARD_NO_COPY):
+        problems.append(GUARD_COPYABLE)
     if "recording_end_guard end_guard{ seg_graph };" not in ws(code):
         problems.append("the keyed segment recorder no longer uses recording_end_guard")
     return problems
@@ -199,14 +211,22 @@ def binbcast_problems(texts: dict) -> list:
     problems = []
     if "throw std::runtime_error" in lam:
         problems.append("stage_raw_host_source still throws std::runtime_error")
-    m = re.search(r"if \(g_ggml_sycl_graph_recording\) \{ throw %s\(([^;]*)\); \}" % ERROR_TYPE, lam)
+    # Either spelling of the recording test: ggml_sycl_graph_recording_this_thread() returns the same thread_local flag.
+    # A trace may come ahead of the throw.
+    m = re.search(r"if \((?:g_ggml_sycl_graph_recording|ggml_sycl_graph_recording_this_thread\(\))\) \{ "
+                  r"(?:ggml_sycl_binbcast_tracef\([^;]*\); )?throw %s\(([^;]*)\); \}" % ERROR_TYPE, lam)
     if not m:
-        problems.append("stage_raw_host_source must throw %s under if (g_ggml_sycl_graph_recording)" % ERROR_TYPE)
+        problems.append("stage_raw_host_source must throw %s under its recording test" % ERROR_TYPE)
     else:
         if "ggml_op_name(dst->op)" not in m.group(1) or "tensor->name" not in m.group(1):
             problems.append("the recording throw's message must name the op and the source tensor")
         if lam.find(".wait();", m.end()) < 0:
             problems.append("the recording throw must come before the direct path's staging copy wait")
+        # Ahead of the weight cache stage and the staging allocation, so a failing recording takes no staging block
+        # and a failed allocation cannot return the host pointer into the recording.
+        stages = [lam.find(call) for call in ("unified_cache_direct_stage_weight(", "unified_allocate(")]
+        if min(stages) < 0 or m.start() > min(stages):
+            problems.append(BINBCAST_THROW_LATE)
     return problems
 
 
@@ -267,8 +287,26 @@ def replace_in_rerec_site(texts: dict, old: str, new: str) -> dict:
 UNRECORDABLE_CATCH = "catch (const %s & exc) {" % ERROR_TYPE
 SLOT_GUARD_COMMENT = ("            // A throw mid-recording ends the recording before the recorder puts the state "
                       "back.\n")
+BINBCAST_THROW = "            throw %s(" % ERROR_TYPE
+BINBCAST_THROW_END = '"graph-recordable");\n'
+BINBCAST_COPY = "        ggml_sycl_graph_safe_memcpy(*main_stream, staged_result.ptr, source_ptr, span_bytes).wait();\n"
 
-# (name, the claim it must turn red, the edit). Each edit is one place in the tree's text.
+
+def binbcast_throw_moved_back(texts: dict) -> dict:
+    """The tree with bin-broadcast's recording throw moved back behind the staging allocation, under its old test."""
+    raw = texts[BINBCAST_REL]
+    start = raw.index(BINBCAST_THROW)
+    end = raw.index(BINBCAST_THROW_END, start) + len(BINBCAST_THROW_END)
+    assert raw.count(BINBCAST_COPY) == 1, "mutant precondition: one staging copy in %s" % BINBCAST_REL
+    rest = raw[:start] + raw[end:]
+    out = dict(texts)
+    out[BINBCAST_REL] = rest.replace(
+        BINBCAST_COPY, "        if (g_ggml_sycl_graph_recording) {\n" + raw[start:end] + "        }\n" + BINBCAST_COPY)
+    return out
+
+
+# (name, the claim it must turn red, the edit[, the one problem it must report]). Each edit is one place in the tree's
+# text, or one move.
 MUTANTS = (
     ("the first recording loses its unrecordable handler", 3,
      lambda t: replace_in_first_site(t, UNRECORDABLE_CATCH, "catch (const sycl::errc & exc) {")),
@@ -289,6 +327,8 @@ MUTANTS = (
      lambda t: replace_once(t, BINBCAST_REL, "throw %s(" % ERROR_TYPE, "throw std::runtime_error(")),
     ("bin-broadcast's message drops the tensor name", 1,
      lambda t: replace_once(t, BINBCAST_REL, '(tensor ? tensor->name : "(null)") +', '"?" +')),
+    ("bin-broadcast's recording throw moves back behind the staging allocation", 1, binbcast_throw_moved_back,
+     BINBCAST_THROW_LATE),
     ("the recordable-pointer helper throws std::runtime_error again", 2,
      lambda t: replace_once(t, STAGED_REL, "throw %s(" % ERROR_TYPE, "throw std::runtime_error(")),
     ("the unrecordable error derives from the fallback error", 0,
@@ -302,6 +342,10 @@ MUTANTS = (
     ("the keyed segment recorder stops using the shared guard", 5,
      lambda t: replace_once(t, SYCL_REL, "recording_end_guard end_guard{ seg_graph };",
                             "bool end_guard_open = false;")),
+    ("recording_end_guard becomes copyable again", 5,
+     lambda t: replace_once(t, SYCL_REL, "recording_end_guard(const recording_end_guard &)",
+                            "recording_end_guard(recording_end_guard &&)"),
+     GUARD_COPYABLE),
 )
 
 
@@ -311,7 +355,7 @@ def main() -> None:
         with gate(name):
             problems = claim(texts)
             assert not problems, "; ".join(problems)
-    for name, target, edit in MUTANTS:
+    for name, target, edit, *expect in MUTANTS:
         with gate("mutant rejected: " + name):
             mutant = edit(texts)
             claim_name, claim = CLAIMS[target]
@@ -320,6 +364,9 @@ def main() -> None:
             except AssertionError as error:
                 problems = [str(error)]
             assert problems, "claim %r accepts the mutant" % claim_name
+            if expect:
+                assert problems == expect, "claim %r rejects the mutant for %s, not for %r" % (claim_name, problems,
+                                                                                             expect[0])
     finish("SYCL graph-unrecordable fallback source gate: PASS", min_checks=len(CLAIMS) + len(MUTANTS))
 
 

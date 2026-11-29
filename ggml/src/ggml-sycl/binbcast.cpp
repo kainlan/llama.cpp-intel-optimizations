@@ -876,6 +876,13 @@ inline void ggml_sycl_op_bin_bcast(ggml_backend_sycl_context & ctx,
             ggml_sycl_binbcast_tracef("graph-input-miss tensor=%s bytes=%zu device=%d flags=0x%x",
                                       tensor ? tensor->name : "(null)", span_bytes, device,
                                       tensor ? (unsigned) tensor->flags : 0u);
+            // Raw host staging needs a blocking copy, which a recording cannot hold. The throw comes ahead of the
+            // weight cache stage and the staging allocation, so a failing recording takes no staging block, and a
+            // failed allocation cannot hand the recording the host pointer.
+            throw ggml_sycl_graph_unrecordable_error(std::string(ggml_op_name(dst->op)) + ": source " +
+                                                     (tensor ? tensor->name : "(null)") +
+                                                     " is host memory with no staged copy, so it is not "
+                                                     "graph-recordable");
         }
 
         if (ggml_sycl_tensor_is_weight(tensor) && !g_ggml_sycl_graph_recording && span_bytes <= 1024ull * 1024ull) {
@@ -928,12 +935,6 @@ inline void ggml_sycl_op_bin_bcast(ggml_backend_sycl_context & ctx,
                                   span_bytes, device, source_ptr, staged_result.ptr);
         GGML_SYCL_DEBUG("[SYCL-BINBCAST] staging raw host tensor=%s bytes=%zu device=%d src=%p dst=%p\n",
                         tensor ? tensor->name : "(null)", span_bytes, device, source_ptr, staged_result.ptr);
-        if (g_ggml_sycl_graph_recording) {
-            throw ggml_sycl_graph_unrecordable_error(std::string(ggml_op_name(dst->op)) + ": source " +
-                                                     (tensor ? tensor->name : "(null)") +
-                                                     " is host memory with no staged copy, so it is not "
-                                                     "graph-recordable");
-        }
         ggml_sycl_graph_safe_memcpy(*main_stream, staged_result.ptr, source_ptr, span_bytes).wait();
         ggml_sycl_binbcast_tracef("stage-copied tensor=%s dst=%p", tensor ? tensor->name : "(null)", staged_result.ptr);
         staged_raw_host = true;

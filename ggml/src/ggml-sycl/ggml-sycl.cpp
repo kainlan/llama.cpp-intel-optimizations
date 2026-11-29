@@ -121776,6 +121776,12 @@ struct recording_end_guard {
     sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph;
     bool                                                       open = false;
 
+    explicit recording_end_guard(sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph) : graph(graph) {}
+
+    // A copy would end the recording twice.
+    recording_end_guard(const recording_end_guard &)             = delete;
+    recording_end_guard & operator=(const recording_end_guard &) = delete;
+
     ~recording_end_guard() {
         if (open) {
             try {
@@ -133660,9 +133666,11 @@ normal_dispatch:
                 }
             } recording_guard{ sycl_ctx };
 
-            // A re-record that failed, in the runtime or because an op met a source no recorded kernel can read, left
-            // no executable graph, and nothing it recorded ran, so the graph runs directly. The unwind has already
-            // ended the recording and put the recording state back.
+            // Both handlers below run this body, and the graph runs directly. The unrecordable-source error is thrown
+            // while nodes are being recorded, ahead of end_recording, finalize and the submission, so nothing the
+            // re-record recorded ran. A sycl::exception can come from anywhere in the try, the submission and the
+            // replay-futility clear after it included: then the graph may already have run, and the direct run
+            // repeats it. The unwind has already ended a recording still open and put the recording state back.
             auto run_after_failed_rerecord = [&](const char * what) {
                 GGML_LOG_ERROR("[SYCL-GRAPH] re-record+re-finalize failed: %s, falling back\n", what);
                 g_graph_diag_counters.rerecord_failures.fetch_add(1, std::memory_order_relaxed);
@@ -133775,9 +133783,12 @@ normal_dispatch:
                 }
             } recording_guard{ sycl_ctx };
 
-            // A recording that failed, in the runtime or because an op met a source no recorded kernel can read, left
-            // no executable graph, and nothing it recorded ran, so the graph runs directly and this context records no
-            // more graphs. The unwind has already ended the recording and put the recording state back.
+            // Both handlers below run this body: the graph runs directly, and this context records no more graphs.
+            // The unrecordable-source error is thrown while nodes are being recorded, ahead of end_recording, finalize
+            // and the submission, so nothing the recording recorded ran. A sycl::exception can come from anywhere in
+            // the try, the submission and the replay-futility clear after it included: then the graph may already
+            // have run, and the direct run repeats it. The unwind has already ended a recording still open and put
+            // the recording state back.
             auto run_after_failed_recording = [&](const char * what) {
                 sycl_ctx->fa_graph_ptrs_valid = false;
                 sycl_ctx->fa_graph_ptrs.clear();
