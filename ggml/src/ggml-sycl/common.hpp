@@ -2430,9 +2430,11 @@ bool ggml_sycl_moe_prepare_compact_list(ggml_backend_sycl_context & ctx,
                                         const ggml_tensor *         src0,
                                         int64_t                     total_batches,
                                         bool                        allow_alloc);
-// Whether a dispatch bundle snapshot leaves out a handle whose allocation it already holds. A full-local table holds one
-// lease per expert, so a route that dispatches from it alone takes its leases as they are (NONE) and skips comparing
-// every handle with every other, O(n^2) per node. NONE changes no lifetime and keeps the handles BY_IDENTITY would:
+// Whether a dispatch bundle snapshot leaves out a handle whose allocation it already holds. The bag holds the leases of
+// the slots the table's latest upload wrote, not of every slot the table names (the cached bundle,
+// ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle, adds the slots' own handles for that). A route takes those leases
+// as they are (NONE) and skips comparing every handle with every other, O(n^2) per node. NONE changes no lifetime and
+// keeps the handles BY_IDENTITY would:
 // each lease is a different expert's slice, and a slice's identity includes its offset and size, so no two leases
 // compare equal even when every slice is of one buffer. The one handle NONE takes twice is the table's own, which
 // ggml_sycl_set_moe_ptr_table_leases adds to the leases and the snapshot appends again after them: one extra

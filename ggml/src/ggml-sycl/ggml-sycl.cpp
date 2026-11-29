@@ -73965,9 +73965,21 @@ std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_m
         return w.moe_ptr_table_cached_bundle[device];
     }
 
-    auto built = std::make_shared<const std::vector<ggml_sycl::mem_handle>>(
-        ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(extra, device, false, false,
-                                                         moe_dispatch_bundle_dedup::NONE));
+    // The bag holds only the latest upload's slots, while the table can name an expert an earlier upload put there:
+    // moe_fusion_full_local_ptr_table validates the slots, not the bag. So the bundle also takes every slot handle
+    // that has identity, and a kernel that retains it holds every expert its table names, whatever a layout release
+    // then clears in place. A slot the latest upload wrote is held twice, one extra reference to what the bag keeps
+    // alive. Every writer of a slot drops this cached bundle, so it never holds an expert its slot let go.
+    auto handles =
+        ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(extra, device, false, false, moe_dispatch_bundle_dedup::NONE);
+    const auto & slot_handles = w.moe_expert_handles[device];
+    handles.reserve(handles.size() + slot_handles.size());
+    for (const ggml_sycl::mem_handle & slot_handle : slot_handles) {
+        if (ggml_sycl_mem_handle_has_identity(slot_handle)) {
+            handles.push_back(slot_handle);
+        }
+    }
+    auto built = std::make_shared<const std::vector<ggml_sycl::mem_handle>>(std::move(handles));
     if (built->empty()) {
         return built;
     }
@@ -74131,6 +74143,7 @@ static const void * const * ggml_sycl_upload_moe_transient_ptr_table(
     auto & ptr_payload    = extra->weight().moe_expert_ptr_payload[device];
     if (expert_handles.size() != static_cast<size_t>(n_experts)) {
         expert_handles.assign(static_cast<size_t>(n_experts), ggml_sycl::mem_handle{});
+        extra->weight().invalidate_moe_ptr_table_cached_bundle(device);
     }
     if (ptr_payload.size() != static_cast<size_t>(n_experts)) {
         ptr_payload.assign(static_cast<size_t>(n_experts), nullptr);
@@ -94141,16 +94154,18 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     static_cast<int>(src0->ne[2]), ids->ne[0], direct_layout, direct_ids, ids->nb[0], ids->nb[1],
                     nullptr, 0, &direct_event, &direct_event_set, nullptr);
                 // A layout release drops the table's leases and the extra's own holds on its experts with no barrier,
-                // so the kernel holds a snapshot of the table's dispatch bundle until its event, or, when the
-                // dispatcher set none, until a barrier on the stream it submits on. A refused dispatch may already
-                // have submitted part of its work, so the retain does not depend on the result.
+                // so the kernel holds the table's cached dispatch bundle (the bag's leases, the table's handle and
+                // every slot's handle) until its event, or, when the dispatcher set none, until a barrier on the
+                // stream it submits on. A refused dispatch may already have submitted part of its work, so the retain
+                // does not depend on the result. The bundle is null only for an extra with no table, and the retain
+                // takes a null or empty bundle as nothing to hold.
                 {
                     const sycl::event table_done =
                         direct_event_set ? direct_event : ctx.stream()->ext_oneapi_submit_barrier();
-                    std::vector<ggml_sycl::mem_handle> table_bundle = ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(
-                        static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device, false, false,
-                        moe_dispatch_bundle_dedup::NONE);
-                    ggml_sycl::retain_handles_until_event(std::move(table_bundle), table_done);
+                    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> table_bundle =
+                        ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+                            static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);
+                    ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(table_bundle), table_done);
                 }
                 if (direct_ok) {
                     if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
@@ -96764,20 +96779,19 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         t_s3_end_for_s4 = t_s3_end;
                     }
                     // As on the decode direct route: a layout release drops the gate and up tables' leases and the
-                    // extras' own holds on their experts with no barrier, so the kernel holds a snapshot of each
-                    // table's dispatch bundle until it is done, whether or not the dispatch reports success.
+                    // extras' own holds on their experts with no barrier, so the kernel holds each table's cached
+                    // dispatch bundle until it is done, whether or not the dispatch reports success.
                     {
                         const sycl::event table_done =
                             glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier();
-                        std::vector<ggml_sycl::mem_handle> gate_bundle =
-                            ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(
-                                static_cast<const ggml_tensor_extra_gpu *>(pair.gate_weight->extra), ctx.device, false,
-                                false, moe_dispatch_bundle_dedup::NONE);
-                        ggml_sycl::retain_handles_until_event(std::move(gate_bundle), table_done);
-                        std::vector<ggml_sycl::mem_handle> up_bundle = ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(
-                            static_cast<const ggml_tensor_extra_gpu *>(pair.up_weight->extra), ctx.device, false, false,
-                            moe_dispatch_bundle_dedup::NONE);
-                        ggml_sycl::retain_handles_until_event(std::move(up_bundle), table_done);
+                        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> gate_bundle =
+                            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+                                static_cast<const ggml_tensor_extra_gpu *>(pair.gate_weight->extra), ctx.device);
+                        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(gate_bundle), table_done);
+                        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> up_bundle =
+                            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+                                static_cast<const ggml_tensor_extra_gpu *>(pair.up_weight->extra), ctx.device);
+                        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(up_bundle), table_done);
                     }
                     if (ok_glu) {
                         ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_mmid_skip, pair.up_dst, ctx.device);
@@ -96920,16 +96934,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                 decode_q8_handles_ok ? &decode_down_storage.handle : nullptr,
                                 down_ids_host_for_cached_q8, down_ids_host_count_for_cached_q8,
                                 down_ptr_table_build_deps, &down_event, &down_event_set);
-                            // As for the gate and up tables above: the kernel holds a snapshot of the down table's
-                            // dispatch bundle until it is done, whether or not the dispatch reports success.
+                            // As for the gate and up tables above: the kernel holds the down table's cached dispatch
+                            // bundle until it is done, whether or not the dispatch reports success.
                             {
                                 const sycl::event table_done =
                                     down_event_set ? down_event : ctx.stream()->ext_oneapi_submit_barrier();
-                                std::vector<ggml_sycl::mem_handle> down_bundle =
-                                    ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(
-                                        static_cast<const ggml_tensor_extra_gpu *>(pair.down_weight->extra), ctx.device,
-                                        false, false, moe_dispatch_bundle_dedup::NONE);
-                                ggml_sycl::retain_handles_until_event(std::move(down_bundle), table_done);
+                                std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> down_bundle =
+                                    ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+                                        static_cast<const ggml_tensor_extra_gpu *>(pair.down_weight->extra),
+                                        ctx.device);
+                                ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(down_bundle),
+                                                                                     table_done);
                             }
                             if (ok_down) {
                                 ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_mmid_skip, pair.down_dst,
