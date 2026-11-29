@@ -1164,6 +1164,8 @@ DEVICE_PART_ENTRIES = ("if (!moe_pp_batched_has_expert_entries(weight->type, pla
                        "return false; }")
 DEVICE_PART_DOWN = ("if (planned_layout == GGML_LAYOUT_XMX_TILED && "
                     "moe_classify_tensor(weight->name) == MOE_TENSOR_DOWN) { return false; }")
+DEVICE_PART_RING = ("if (ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0 || "
+                    "ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0) { return false; }")
 DEVICE_PART_TAKES = "return ggml_sycl_moe_pp_batched_takes_layout(weight->type, planned_layout);"
 CPU_SPLIT_TAKES_PART = ("f.executor_takes_part = f.counts.host > 0 && f.counts.on_target > 0 && "
                         "ggml_sycl_moe_pp_onednn_batched_claims_device_part(plan, weight, device);")
@@ -1229,7 +1231,7 @@ def claim_mixed_cpu_op_is_split(sycl: str) -> bool:
             and h != "" and ordered(h, CPU_SPLIT_FACTS, CPU_SPLIT_TAKES_PART, CPU_SPLIT_CHOOSE)
             and dp != "" and "claims_staged_type(" not in dp
             and ordered(dp, DEVICE_PART_TYPE, DEVICE_PART_KNOBS, DEVICE_PART_LAYOUT, DEVICE_PART_ENTRIES,
-                        DEVICE_PART_DOWN, DEVICE_PART_TAKES))
+                        DEVICE_PART_DOWN, DEVICE_PART_RING, DEVICE_PART_TAKES))
 
 
 def test_mixed_cpu_op_is_split():
@@ -1291,7 +1293,9 @@ def test_mixed_cpu_op_is_split_mutants():
     # The split taken under a layout knob it has not run under.
     assert not c(mutate(SYCL, DEVICE_PART_KNOBS + " ", ""))
     # A tiled down claimed: the executor takes XMX_TILED for gate and up only.
-    assert not c(mutate(SYCL, DEVICE_PART_DOWN + " " + DEVICE_PART_TAKES, DEVICE_PART_TAKES))
+    assert not c(mutate(SYCL, DEVICE_PART_DOWN + " " + DEVICE_PART_RING, DEVICE_PART_RING))
+    # The device part claimed on a card whose plan holds no weight ring for the executor to stage through.
+    assert not c(mutate(SYCL, DEVICE_PART_RING + " " + DEVICE_PART_TAKES, DEVICE_PART_TAKES))
     # A layout the executor does not take.
     assert not c(mutate(SYCL, DEVICE_PART_TAKES + " } static bool ggml_sycl_moe_pp_cpu_island_runs_type",
                         "return true; } static bool ggml_sycl_moe_pp_cpu_island_runs_type"))
