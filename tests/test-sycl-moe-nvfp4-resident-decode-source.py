@@ -77,6 +77,7 @@ SYCL_DIR = ROOT / "ggml/src/ggml-sycl"
 FILES = {
     "sycl": SYCL_DIR / "ggml-sycl.cpp",
     "common": SYCL_DIR / "common.hpp",
+    "common_cpp": SYCL_DIR / "common.cpp",
     "mmvq_cpp": SYCL_DIR / "mmvq.cpp",
     "mmvq_hpp": SYCL_DIR / "mmvq.hpp",
     "mem_cpp": SYCL_DIR / "mem-handle.cpp",
@@ -151,9 +152,18 @@ SNAPSHOT_APPEND = ("constautoappend=[&](constggml_sycl::mem_handle&handle){"
                    "if(dedup==moe_dispatch_bundle_dedup::BY_IDENTITY){"
                    "ggml_sycl_append_moe_dispatch_handle(bundle,handle);}"
                    "elseif(ggml_sycl_mem_handle_has_identity(handle)){bundle.push_back(handle);}};")
+CACHED_BUNDLE_DEF = ("std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> "
+                     "ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(const ggml_tensor_extra_gpu * extra, "
+                     "int device) {")
+CACHED_BUNDLE_CALL = "ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle("
+INVALIDATE_BUNDLE_HEAD = "void invalidate_moe_ptr_table_cached_bundle(int dev) {"
+INVALIDATE_BUNDLE_LOCKED_HEAD = ("std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> "
+                               "invalidate_moe_ptr_table_cached_bundle_locked(int dev) {")
+RETAIN_SHARED_BUNDLE = "retention.shared_bundle = " + CACHED_BUNDLE_CALL
 RETAIN_IDS = "retention.handles.push_back(std::move(ids_handle));"
 RETAIN_Q8 = "retention.handles.push_back(std::move(q8_handle));"
 RESIDENT_ENTRY = "mmvq_submit_q1_nvfp4_aos_id_resident("
+RETAIN_SHARED_CALL = "ggml_sycl::retain_shared_handles_until_event_or_keep(retention.shared_bundle, kernel_event);"
 RETAIN_CALL = "ggml_sycl::retain_handles_until_event_or_keep(retention.handles, kernel_event);"
 RETENTION = "ggml_sycl_moe_resident_decode_retention"
 RETENTION_HEAD = f"struct {RETENTION} {{"
@@ -161,39 +171,55 @@ RETENTION_DTOR = ("~ggml_sycl_moe_resident_decode_retention(){if(submitted!=null
                   "catch(...){")
 # A drain that threw proves nothing about the work: the handles are kept, as the store keeps a failed wait's.
 KEEP = "keep_handles_after_failed_wait"
+KEEP_SHARED = "keep_shared_handles_after_failed_wait"
 KEEP_CALL = f"constboolkept=ggml_sycl::{KEEP}(handles);"
+KEEP_SHARED_CALL = f"constboolkept_shared=ggml_sycl::{KEEP_SHARED}(shared_bundle);"
 KEEP_DECL = f"bool {KEEP}(std::vector<mem_handle> & handles) noexcept;"
+KEEP_SHARED_DECL = f"bool {KEEP_SHARED}(std::shared_ptr<const std::vector<mem_handle>> & bundle) noexcept;"
 KEEP_HEAD = f"bool {KEEP}(std::vector<mem_handle> & handles) noexcept {{"
+KEEP_SHARED_HEAD = f"bool {KEEP_SHARED}(std::shared_ptr<const std::vector<mem_handle>> & bundle) noexcept {{"
 # Every throw in the parking (an allocation, the store's lock, a length error) leaves the handles whole, so the keep
 # catches them all: a narrower handler lets the rest reach noexcept and terminate.
 KEEP_PARK = "try{retained_park_unwaitable(handles);returntrue;}catch(...){}"
+KEEP_SHARED_PARK = "try{retained_park_unwaitable_shared(bundle);returntrue;}catch(...){}"
 KEEP_LEAK = "if(new(std::nothrow)std::vector<mem_handle>(std::move(handles))!=nullptr){"
+KEEP_SHARED_LEAK = "if(new(std::nothrow)std::shared_ptr<conststd::vector<mem_handle>>(std::move(bundle))!=nullptr){"
 # The drain runs on every exit that did not publish (a submit that threw, a refusal after the quantize, a publication
 # that threw), so its log names that exit, not one of its causes.
 RETENTION_LOG = "a node exited without publishing its handles and the drain "
 PARK_HEAD = "void retained_park_unwaitable(std::vector<mem_handle> & handles) {"
+PARK_SHARED_HEAD = "void retained_park_unwaitable_shared(std::shared_ptr<const std::vector<mem_handle>> & bundle) {"
 RETENTION_NO_COPY = (f"{RETENTION}(const {RETENTION} &) = delete;",
                      f"{RETENTION} & operator=(const {RETENTION} &) = delete;")
 ARM = "retention.submitted = stream;"
 DISARM = "retention.submitted = nullptr;"
 # The protocol, whitespace removed: everything the kernels read joins the retention, which is armed right before the
 # entry and disarmed only once the publication has returned; dst's ready event is the event the entry filled.
-RETENTION_BEFORE = (f"{RETENTION}retention;retention.handles=ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle("
-                    "static_cast<constggml_tensor_extra_gpu*>(src0->extra),ctx.device,false,false,"
-                    "moe_dispatch_bundle_dedup::NONE);retention.handles.push_back(std::move(ids_handle));"
+RETENTION_BEFORE = (f"{RETENTION}retention;retention.shared_bundle={CACHED_BUNDLE_CALL}"
+                    "static_cast<constggml_tensor_extra_gpu*>(src0->extra),ctx.device);"
+                    "retention.handles.reserve(2);retention.handles.push_back(std::move(ids_handle));"
                     "retention.handles.push_back(std::move(q8_handle));sycl::eventkernel_event;"
                     "retention.submitted=stream;if(!mmvq_submit_q1_nvfp4_aos_id_resident(*stream,ctx.device,")
 RETENTION_AFTER = ('&kernel_event)){refuse("thekernelentryrefusedashapethepredicatetook");}'
+                   "ggml_sycl::retain_shared_handles_until_event_or_keep(retention.shared_bundle,kernel_event);"
                    "ggml_sycl::retain_handles_until_event_or_keep(retention.handles,kernel_event);"
+                   "retention.shared_bundle.reset();"
                    "retention.submitted=nullptr;ggml_sycl_set_tensor_ready_event(dst,ctx.device,kernel_event,stream);"
                    "ctx.moe_graphs_disabled_once=true;")
 OR_KEEP_DECL = "void retain_handles_until_event_or_keep(std::vector<mem_handle> & handles, sycl::event event);"
+OR_KEEP_SHARED_DECL = ("void retain_shared_handles_until_event_or_keep("
+                       "std::shared_ptr<const std::vector<mem_handle>> bundle, sycl::event event);")
 OR_KEEP_HEAD = "void retain_handles_until_event_or_keep(std::vector<mem_handle> & handles, sycl::event event) {"
-PUBLISH_HEAD = "static void publish_handles_until_event(std::vector<mem_handle> & handles, sycl::event event) {"
-PUBLISH_PUSH = ("state.queue.push_back({{},std::move(event),std::move(ids),std::move(gates)});"
-                "state.queue.back().handles.swap(handles);}")
+OR_KEEP_SHARED_HEAD = ("void retain_shared_handles_until_event_or_keep("
+                       "std::shared_ptr<const std::vector<mem_handle>> bundle, sycl::event event) {")
+PUBLISH_HEAD = ("static void publish_handles_until_event(std::vector<mem_handle> & handles, sycl::event event, "
+                "std::shared_ptr<const std::vector<mem_handle>> * shared_bundle = nullptr) {")
+PUBLISH_PUSH = ("state.queue.push_back({{},std::move(event),std::move(ids),std::move(gates),{}});"
+                "state.queue.back().handles.swap(handles);if(has_shared){"
+                "state.queue.back().shared_handles.swap(*shared_bundle);}")
 PUBLISH_GRAPH = "retain_handles_for_current_graph(handles); return;"
 GRAPH_HEAD = "void retain_handles_for_current_graph(std::vector<mem_handle> & handles) {"
+GRAPH_SHARED_HEAD = "void retain_shared_handles_for_current_graph(std::shared_ptr<const std::vector<mem_handle>> & bundle) {"
 GRAPH_SINK = ("if(g_graph_retained_handle_sink){"
               "g_graph_retained_handle_sink->insert(g_graph_retained_handle_sink->end(),"
               "std::make_move_iterator(handles.begin()),std::make_move_iterator(handles.end()));"
@@ -205,7 +231,8 @@ MAKE_ROOM_BODY = ("constsize_tneeded=vec.size()+extra;if(needed>vec.capacity()){
 NOTHROW_MOVE = "std::is_nothrow_move_constructible<mem_handle>::value"
 # The sink (the recording's own, and a ticket's view of it) and the two parallel store vectors; a reserve of one of them
 # to its own size() plus n is the quadratic one.
-RETAINED_VECTORS = ("g_graph_retained_handle_sink", "graph_sink_", "graph_unwaitable", "graph_unwaitable_ids")
+RETAINED_VECTORS = ("g_graph_retained_handle_sink", "graph_sink_", "graph_unwaitable",
+                    "graph_unwaitable_ids", "graph_unwaitable_shared")
 SELF_SIZE_RESERVE = re.compile(r"([A-Za-z_][\w.>-]*?)(?:\.|->)reserve\(\s*\1(?:\.|->)size\(\)\s*\+")
 # A terminal retention ticket makes room at prepare for every handle its commit will move into the recording's sink,
 # so the commit does not allocate: after the helper, the capacity is at least the size plus the publication.
@@ -221,6 +248,13 @@ GRAPH_UNWAITABLE = ("retained_store_locklock(state);"
                     "std::make_move_iterator(handles.end()));"
                     "state.graph_unwaitable_ids.insert(state.graph_unwaitable_ids.end(),ids.begin(),ids.end());"
                     "handles.clear();")
+SCRATCH_REUSE = ("if (ctx.resident_decode_q8_scratch.valid() && ctx.resident_decode_q8_scratch_device == ctx.device && "
+                 "ctx.resident_decode_q8_scratch_queue == stream && "
+                 "ctx.resident_decode_q8_scratch_bytes >= geometry.q8_bytes) {")
+SCRATCH_CONTEXT_FIELDS = ("ggml_sycl::mem_handle resident_decode_q8_scratch;",
+                          "size_t resident_decode_q8_scratch_bytes = 0;",
+                          "int resident_decode_q8_scratch_device = -1;",
+                          "sycl::queue * resident_decode_q8_scratch_queue = nullptr;")
 SCRATCH_REQUEST = ("ggml_sycl::alloc_request req{};", "req.intent.constraints.must_device = true;",
                    "req.intent.constraints.prefer_vram_zone = ggml_sycl::vram_zone_id::SCRATCH;",
                    "req.intent.constraints.forbid_vram_zone_spill = true;",
@@ -474,15 +508,21 @@ def route_body(s):
 
 
 def claim_d_route_body(s):
-    sycl, common = s["sycl"], s["common"]
+    sycl, common, common_cpp = s["sycl"], s["common"], s["common_cpp"]
     body = route_body(s)
     if body is None:
         return [f"{ROUTE_FN} is not defined exactly once"]
     fails = []
-    for needed in (ROUTE_ASK, TABLE_CALL, IDS_CALL, SNAPSHOT_CALL, SNAPSHOT_NO_DEDUP, RETAIN_IDS, RETAIN_Q8,
-                   RESIDENT_ENTRY, RETAIN_CALL, *OPERAND_CALLS, *SCRATCH_REQUEST):
+    for needed in (ROUTE_ASK, TABLE_CALL, IDS_CALL, CACHED_BUNDLE_CALL, RETAIN_IDS, RETAIN_Q8,
+                   RESIDENT_ENTRY, RETAIN_SHARED_CALL, RETAIN_CALL, SCRATCH_REUSE, *OPERAND_CALLS,
+                   *SCRATCH_REQUEST):
         if needed not in body:
             fails.append(f"{ROUTE_FN} does not contain {needed}")
+    for field in SCRATCH_CONTEXT_FIELDS:
+        if common.count(field) != 1:
+            fails.append(f"common.hpp does not declare {field!r} once on ggml_backend_sycl_context")
+    if "ctx.resident_decode_q8_scratch = q8_handle;" not in body:
+        fails.append(f"{ROUTE_FN} does not store newly allocated Q8_1 scratch into ctx.resident_decode_q8_scratch")
     if body.count(RESIDENT_ENTRY) != 1 or len(re.findall(r"\bmmvq_submit_q1_nvfp4_aos_id_resident\(", sycl)) != 1:
         fails.append("the resident entry is not submitted exactly once, from the route")
     # The decline lambda's own `return false;` is the one a decline goes through; any other is a silent decline.
@@ -490,13 +530,13 @@ def claim_d_route_body(s):
     for forbidden in ROUTE_FORBIDDEN:
         if forbidden.lower() in lowered:
             fails.append(f"{ROUTE_FN} contains {forbidden!r}")
-    order = [body.find(ROUTE_ASK), body.find(TABLE_CALL), body.find(SNAPSHOT_CALL), body.find(RESIDENT_ENTRY),
-             body.find(RETAIN_CALL)]
-    if min(order) >= 0 and not order[0] < order[1] < order[2] < order[3] < order[4]:
-        fails.append("the predicate, the table, the bundle snapshot, the submit and the retention are out of order")
+    order = [body.find(ROUTE_ASK), body.find(TABLE_CALL), body.find(CACHED_BUNDLE_CALL), body.find(RESIDENT_ENTRY),
+             body.find(RETAIN_SHARED_CALL), body.find(RETAIN_CALL)]
+    if min(order) >= 0 and not order[0] < order[1] < order[2] < order[3] < order[4] < order[5]:
+        fails.append("the predicate, the table, the cached bundle, the submit and the retentions are out of order")
     retains = [body.find(RETAIN_IDS), body.find(RETAIN_Q8)]
     if min(retains) >= 0 and min(order) >= 0 and not (order[2] < min(retains) and max(retains) < order[3]):
-        fails.append("the ids' storage and the scratch do not join the snapshot before the submit")
+        fails.append("the ids' storage and the scratch do not join the retention before the submit")
 
     # The table: one helper, shared with the BF16 route, publishes on a miss only from this card's own buffer and not
     # again at a storage generation where the publish failed or an expert still did not resolve after it. A table
@@ -532,11 +572,62 @@ def claim_d_route_body(s):
     if operand is None or tight(operand) != OPERAND_HELPER_BODY:
         fails.append(f"{OPERAND_HELPER} does not answer only an on-device pointer, resolved without materializing")
 
-    # The bundle: taken without the identity dedup, which this table's one-lease-per-expert shape does not need.
+    # The bundle: cached per device on weight_ext and built via snapshot without identity dedup on cache miss.
     snapshot = braced_body(sycl, SNAPSHOT_DEF) if defined_once(sycl, SNAPSHOT_DEF) else None
     if snapshot is None or SNAPSHOT_APPEND not in tight(snapshot) or \
             snapshot.count("ggml_sycl_append_moe_dispatch_handle(") != 1:
         fails.append("the bundle snapshot does not skip the identity dedup when asked for none")
+    cached_bundle = braced_body(sycl, CACHED_BUNDLE_DEF) if defined_once(sycl, CACHED_BUNDLE_DEF) else None
+    cached_bundle_tight = tight(cached_bundle or "")
+    if cached_bundle is None or cached_bundle.count("moe_ptr_table_bundle_mutex[device]") != 1 or \
+            "moe_ptr_table_cached_bundle[device]" not in cached_bundle or \
+            SNAPSHOT_CALL not in cached_bundle or \
+            "device, false, false, moe_dispatch_bundle_dedup::NONE)" not in cached_bundle or \
+            "std::lock_guard<std::mutex>lock(w.moe_ptr_table_bundle_mutex[device]);" not in cached_bundle_tight or \
+            cached_bundle_tight.index("moe_ptr_table_bundle_mutex[device]") > cached_bundle_tight.index(SNAPSHOT_CALL) or \
+            "}std::" in cached_bundle_tight:
+        fails.append("the cached dispatch bundle helper does not hold the table mutex across lookup, snapshot, and store")
+    inv_bundle_locked = braced_body(common, INVALIDATE_BUNDLE_LOCKED_HEAD) if defined_once(common, INVALIDATE_BUNDLE_LOCKED_HEAD) else None
+    if inv_bundle_locked is None or "moe_ptr_table_bundle_generation[dev]" not in inv_bundle_locked or \
+            "moe_ptr_table_cached_bundle[dev]" not in inv_bundle_locked:
+        fails.append("common.hpp does not define invalidate_moe_ptr_table_cached_bundle_locked(int dev)")
+    inv_bundle = braced_body(common, INVALIDATE_BUNDLE_HEAD) if defined_once(common, INVALIDATE_BUNDLE_HEAD) else None
+    if inv_bundle is None or "moe_ptr_table_bundle_mutex[dev]" not in inv_bundle or \
+            "invalidate_moe_ptr_table_cached_bundle_locked(dev)" not in inv_bundle:
+        fails.append("common.hpp does not define invalidate_moe_ptr_table_cached_bundle(int dev) via locked helper")
+    stale_body = braced_body(common, "void mark_moe_device_table_stale(int dev) {") or ""
+    if "invalidate_moe_ptr_table_cached_bundle(dev);" not in stale_body:
+        fails.append("mark_moe_device_table_stale does not invalidate the cached dispatch bundle")
+    set_leases_body = function_body(sycl, "static void ggml_sycl_set_moe_ptr_table_leases(") or ""
+    if "moe_ptr_table_bundle_mutex[device]" not in set_leases_body or \
+            "invalidate_moe_ptr_table_cached_bundle_locked(device);" not in set_leases_body:
+        fails.append("ggml_sycl_set_moe_ptr_table_leases does not invalidate the cached dispatch bundle under lock")
+    retain_leases_body = function_body(sycl, "void ggml_sycl_retain_moe_ptr_table_leases_until_event(") or ""
+    if "moe_ptr_table_bundle_mutex[device]" not in retain_leases_body or \
+            "invalidate_moe_ptr_table_cached_bundle_locked(device);" not in retain_leases_body:
+        fails.append("ggml_sycl_retain_moe_ptr_table_leases_until_event does not invalidate the cached dispatch bundle under lock")
+    ensure_table_body = function_body(sycl, "static bool ggml_sycl_ensure_moe_ptr_table(") or ""
+    if "moe_ptr_table_bundle_mutex[device]" not in ensure_table_body or \
+            "invalidate_moe_ptr_table_cached_bundle_locked(device);" not in ensure_table_body:
+        fails.append("ggml_sycl_ensure_moe_ptr_table does not invalidate the cached dispatch bundle under lock")
+    release_layout_body = function_body(sycl, "static bool ggml_sycl_release_moe_ptr_table_leases_for_layout(") or ""
+    if "moe_ptr_table_bundle_mutex[device]" not in release_layout_body or \
+            ("invalidate_moe_ptr_table_cached_bundle_locked(device)" not in release_layout_body and
+             "mark_moe_device_table_stale_locked(device)" not in release_layout_body):
+        fails.append("ggml_sycl_release_moe_ptr_table_leases_for_layout does not invalidate the cached dispatch bundle under lock")
+    release_extra_body = function_body(common_cpp, "void release_extra_gpu(") or ""
+    if "moe_ptr_table_bundle_mutex[i]" not in release_extra_body or \
+            "invalidate_moe_ptr_table_cached_bundle_locked(i);" not in release_extra_body:
+        fails.append("release_extra_gpu does not invalidate the cached dispatch bundle under lock")
+    dtor_body = function_body(sycl, "ggml_backend_sycl_context::~ggml_backend_sycl_context(") or ""
+    if "resident_decode_q8_scratch = {};" not in dtor_body and "resident_decode_q8_scratch={};" not in tight(dtor_body):
+        fails.append("~ggml_backend_sycl_context does not reset resident_decode_q8_scratch")
+    graph_compute_body = function_body(sycl, "static ggml_status ggml_backend_sycl_graph_compute(") or ""
+    fallback_catch = braced_body(graph_compute_body, "catch (const ggml_sycl_fallback_error & error) {") or ""
+    for scratch_reset in ("resident_decode_q8_scratch={};", "resident_decode_q8_scratch_bytes=0;",
+                          "resident_decode_q8_scratch_device=-1;", "resident_decode_q8_scratch_queue=nullptr;"):
+        if scratch_reset not in tight(fallback_catch):
+            fails.append(f"ggml_sycl_fallback_error recovery does not reset {scratch_reset}")
     return fails
 
 
@@ -687,15 +778,19 @@ def claim_j_retention(s):
                      "go, naming a drain that throws instead of rethrowing it")
     # A drain that threw has not shown the work done, so the handles are kept, never let go in the catch.
     caught = dtor[len(RETENTION_DTOR):]
-    if (not 0 <= caught.find(KEEP_CALL) < caught.find("GGML_LOG_ERROR(") or "GGML_LOG_WARN(" in caught or
+    if (not 0 <= caught.find(KEEP_CALL) < caught.find("GGML_LOG_ERROR(") or
+            not 0 <= caught.find(KEEP_SHARED_CALL) < caught.find("GGML_LOG_ERROR(") or
+            "GGML_LOG_WARN(" in caught or
             "handles.clear()" in dtor or "handles={}" in dtor or "handles.swap(" in dtor):
         fails.append("the retention's destructor lets its handles go after a drain that threw instead of keeping "
-                     f"them through {KEEP} and naming it at ERROR")
+                     f"them through {KEEP} and {KEEP_SHARED} and naming it at ERROR")
     if tight(RETENTION_LOG) not in caught or "failedsubmit" in caught:
         fails.append("the retention's destructor names one cause of the drain instead of the exit it runs on: a node "
                      "that exited without publishing its handles")
     if mem_hpp.count(KEEP_DECL) != 1:
         fails.append(f"mem-handle.hpp does not declare {KEEP} on the caller's vector, noexcept")
+    if mem_hpp.count(KEEP_SHARED_DECL) != 1:
+        fails.append(f"mem-handle.hpp does not declare {KEEP_SHARED} on the caller's shared_ptr, noexcept")
     keep_body = (braced_body(mem_cpp, KEEP_HEAD) or "") if defined_once(mem_cpp, KEEP_HEAD) else ""
     keep = tight(keep_body)
     # A whole-word throw: the leak's std::nothrow is not one.
@@ -703,16 +798,22 @@ def claim_j_retention(s):
             keep.count("catch(") != 1 or re.search(r"\bthrow\b", keep_body)):
         fails.append(f"{KEEP} does not park the handles as a failed wait's are parked, catching every throw of the "
                      "parking without rethrowing it, and leak them, never release them, when they cannot be parked")
+    keep_shared_body = (braced_body(mem_cpp, KEEP_SHARED_HEAD) or "") if defined_once(mem_cpp, KEEP_SHARED_HEAD) else ""
+    keep_shared = tight(keep_shared_body)
+    if (KEEP_SHARED_PARK not in keep_shared or KEEP_SHARED_LEAK not in keep_shared or
+            keep_shared.find(KEEP_SHARED_PARK) > keep_shared.find(KEEP_SHARED_LEAK) or
+            keep_shared.count("catch(") != 1 or re.search(r"\bthrow\b", keep_shared_body)):
+        fails.append(f"{KEEP_SHARED} does not park or leak the shared bundle cleanly")
     for needed in RETENTION_NO_COPY:
         if needed not in struct:
             fails.append(f"the retention can be copied: it lacks {needed}")
     tb = tight(body)
     if tb.count(RETENTION_BEFORE) != 1:
-        fails.append("the route does not gather the bundle, the ids' storage and the scratch into the retention and "
-                     "arm it right before the entry")
+        fails.append("the route does not gather the cached bundle, the ids' storage and the scratch into the retention "
+                     "and arm it right before the entry")
     if tb.count(RETENTION_AFTER) != 1:
-        fails.append("the route does not publish the retention's own vector right after the entry, disarm only once "
-                     "the publication returned, and then publish the kernel's event as dst's ready event")
+        fails.append("the route does not publish the retention's shared bundle and handles right after the entry, disarm "
+                     "only once both publications returned, and then publish the kernel's event as dst's ready event")
     if body.count("retention.submitted") != 2 or body.count("retention.handles") != 4:
         fails.append("the retention is armed, disarmed, filled or published other than in the protocol")
     note = comment_block(s["sycl_raw"], RETENTION_HEAD)
@@ -723,14 +824,20 @@ def claim_j_retention(s):
     # The publication leaves the caller's vector as it was when it throws.
     if mem_hpp.count(OR_KEEP_DECL) != 1:
         fails.append("mem-handle.hpp does not declare retain_handles_until_event_or_keep on the caller's vector")
+    if mem_hpp.count(OR_KEEP_SHARED_DECL) != 1:
+        fails.append("mem-handle.hpp does not declare retain_shared_handles_until_event_or_keep")
     if tight(braced_body(mem_cpp, OR_KEEP_HEAD) or "x") != "publish_handles_until_event(handles,std::move(event));":
         fails.append("retain_handles_until_event_or_keep does not publish the caller's own vector")
+    or_keep_shared = braced_body(mem_cpp, OR_KEEP_SHARED_HEAD) if defined_once(mem_cpp, OR_KEEP_SHARED_HEAD) else None
+    if or_keep_shared is None or "for (" in or_keep_shared or "push_back" in or_keep_shared or \
+            "publish_handles_until_event(" not in or_keep_shared:
+        fails.append("retain_shared_handles_until_event_or_keep copies mem_handles or does not publish bundle directly")
     publish = braced_body(mem_cpp, PUBLISH_HEAD) if defined_once(mem_cpp, PUBLISH_HEAD) else None
     if publish is None:
         fails.append("publish_handles_until_event does not take the caller's vector by reference")
     else:
         if PUBLISH_PUSH not in tight(publish):
-            fails.append("the record does not enter the store empty and take the handles by a swap under the lock")
+            fails.append("the record does not enter the store empty and take the handles/shared_handles by a swap under the lock")
         if PUBLISH_GRAPH not in publish or "std::move(handles)" in publish:
             fails.append("the publication moves the handles out before it can no longer throw")
     graph = braced_body(mem_cpp, GRAPH_HEAD) if defined_once(mem_cpp, GRAPH_HEAD) else None
@@ -745,6 +852,9 @@ def claim_j_retention(s):
         fails.append("the store's parking inserts into one store vector before both have grown")
     elif not 0 <= park.find("owner_control_ids(handles)") < park.find("retained_store_lock"):
         fails.append("the store's parking reads the owner ids under the store lock")
+    park_shared = braced_body(mem_cpp, PARK_SHARED_HEAD) if defined_once(mem_cpp, PARK_SHARED_HEAD) else None
+    if park_shared is None or f"{MAKE_ROOM}(state.graph_unwaitable_shared" not in park_shared:
+        fails.append("retained_park_unwaitable_shared does not grow graph_unwaitable_shared via retained_vector_make_room")
     if tight(mem_cpp).count(f"static_assert({NOTHROW_MOVE},") != 1:
         fails.append("nothing holds that a mem_handle moves without throwing, which a range insert with no effects on "
                      "a throw relies on")
@@ -759,7 +869,7 @@ def claim_l_growth(s):
         fails.append(f"{MAKE_ROOM} does not reserve only when the capacity is short, and then to the larger of the "
                      "need and twice the capacity")
     # prepare reserves its own fresh owners vector once; its view of the sink is covered by the scan below.
-    for head in (GRAPH_HEAD, PUBLISH_HEAD, PARK_HEAD, KEEP_HEAD):
+    for head in (GRAPH_HEAD, PUBLISH_HEAD, PARK_HEAD, PARK_SHARED_HEAD, KEEP_HEAD, KEEP_SHARED_HEAD):
         if "reserve(" in (braced_body(mem_cpp, head) or "reserve("):
             fails.append(f"{head.split('(')[0]} reserves a retained-handle vector itself")
     park = tight(braced_body(mem_cpp, PARK_HEAD) or "")
@@ -894,12 +1004,21 @@ MUTANTS = [
     ("d", "sycl", OPERAND_HELPER_HEAD, "return resolved.on_device ? resolved.ptr : nullptr;", "return resolved.ptr;"),
     ("d", "sycl", ROUTE_FN_HEAD, OPERAND_CALLS[0], "ggml_sycl_resolve_tensor_ptr(src1)"),
     ("d", "sycl", ROUTE_FN_HEAD, OPERAND_CALLS[1], "ggml_sycl_resolve_tensor_ptr(dst)"),
-    ("d", "sycl", ROUTE_FN_HEAD, "moe_dispatch_bundle_dedup::NONE", "moe_dispatch_bundle_dedup::BY_IDENTITY"),
+    ("d", "sycl", CACHED_BUNDLE_DEF, "moe_dispatch_bundle_dedup::NONE", "moe_dispatch_bundle_dedup::BY_IDENTITY"),
     ("d", "sycl", SNAPSHOT_DEF, "if (dedup == moe_dispatch_bundle_dedup::BY_IDENTITY) {", "if (true) {"),
+    ("d", "common", "void mark_moe_device_table_stale(int dev) {", "invalidate_moe_ptr_table_cached_bundle(dev);", ""),
+    ("d", "sycl", "static void ggml_sycl_set_moe_ptr_table_leases(", "invalidate_moe_ptr_table_cached_bundle_locked(device);", "std::shared_ptr<const std::vector<ggml_sycl::mem_handle>>{};"),
+    ("d", "common_cpp", "void release_extra_gpu(", "invalidate_moe_ptr_table_cached_bundle_locked(i);", "std::shared_ptr<const std::vector<ggml_sycl::mem_handle>>{};"),
+    ("d", "sycl", "catch (const ggml_sycl_fallback_error & error) {", "cleanup_ctx->resident_decode_q8_scratch = {};", ""),
+    ("d", "sycl", ROUTE_FN_HEAD, "ctx.resident_decode_q8_scratch_bytes >= geometry.q8_bytes", "true"),
+    ("d", "sycl", ROUTE_FN_HEAD, "ctx.resident_decode_q8_scratch_device == ctx.device", "true"),
+    ("d", "sycl", ROUTE_FN_HEAD, "ctx.resident_decode_q8_scratch_queue == stream", "true"),
+    ("d", "sycl", "ggml_backend_sycl_context::~ggml_backend_sycl_context(", "resident_decode_q8_scratch = {};", ""),
+    ("d", "sycl", ROUTE_FN_HEAD, RETAIN_SHARED_CALL, ""),
     ("d", "sycl", ROUTE_FN_HEAD, RETAIN_CALL, ""),
     ("d", "sycl", ROUTE_FN_HEAD, RETAIN_Q8, ""),
     ("d", "sycl", ROUTE_FN_HEAD, RETAIN_IDS, ""),
-    ("d", "sycl", ROUTE_FN_HEAD, SNAPSHOT_CALL, "(void) ("),
+    ("d", "sycl", ROUTE_FN_HEAD, CACHED_BUNDLE_CALL, "(void) ("),
     ("d", "sycl", ROUTE_FN_HEAD, "req.intent.constraints.forbid_vram_zone_spill = true;", ""),
     ("d", "sycl", ROUTE_FN_HEAD, "ggml_sycl::vram_zone_id::SCRATCH;", "ggml_sycl::vram_zone_id::COUNT;"),
     ("d", "sycl", ROUTE_FN_HEAD, RESIDENT_ENTRY, "ctx.stream()->wait(); " + RESIDENT_ENTRY),
@@ -941,7 +1060,9 @@ MUTANTS = [
     ("j", "sycl", ROUTE_FN_HEAD, (ARM, RETAIN_CALL), ("", ARM + " " + RETAIN_CALL)),
     ("j", "sycl", ROUTE_FN_HEAD, ARM, ARM + " " + DISARM),
     # A publication that throws: disarmed before it, its handles would go under a running kernel.
-    ("j", "sycl", ROUTE_FN_HEAD, RETAIN_CALL + " " + DISARM, DISARM + " " + RETAIN_CALL),
+    ("j", "sycl", ROUTE_FN_HEAD, RETAIN_CALL + " retention.shared_bundle.reset(); " + DISARM,
+     DISARM + " " + RETAIN_CALL + " retention.shared_bundle.reset();"),
+    ("j", "sycl", ROUTE_FN_HEAD, RETAIN_SHARED_CALL, ""),
     ("j", "sycl", ROUTE_FN_HEAD, RETAIN_CALL,
      "ggml_sycl::retain_handles_until_event(std::move(retention.handles), kernel_event);"),
     # A taken node that drains: never disarmed, or a wait after the disarm.
@@ -957,15 +1078,19 @@ MUTANTS = [
     # A drain that threw, and the handles go anyway: released in the catch, or left to the vector's destructor.
     ("j", "sycl", RETENTION_HEAD, f"ggml_sycl::{KEEP}(handles);", "(handles.clear(), true);"),
     ("j", "sycl", RETENTION_HEAD, f"ggml_sycl::{KEEP}(handles);", "true;"),
+    ("j", "sycl", RETENTION_HEAD, f"ggml_sycl::{KEEP_SHARED}(shared_bundle);", "true;"),
     ("j", "sycl", RETENTION_HEAD, "GGML_LOG_ERROR(", "GGML_LOG_WARN("),
     ("j", "sycl", RETENTION_HEAD, RETENTION_LOG, "the drain after a failed submit "),
     # A keep that lets a throw of the parking other than an allocation's reach noexcept, or rethrows one.
     ("j", "mem_cpp", KEEP_HEAD, "catch (...) {", "catch (const std::bad_alloc &) {"),
     ("j", "mem_cpp", KEEP_HEAD, "catch (...) {", "catch (...) { throw;"),
     ("j", "mem_hpp", None, KEEP_DECL, KEEP_DECL.replace(" noexcept;", ";")),
+    ("j", "mem_hpp", None, KEEP_SHARED_DECL, KEEP_SHARED_DECL.replace(" noexcept;", ";")),
     ("j", "mem_cpp", KEEP_HEAD, "retained_park_unwaitable(handles);", "handles.clear();"),
     ("j", "mem_cpp", KEEP_HEAD, "new (std::nothrow) std::vector<mem_handle>(std::move(handles)) != nullptr",
      "(handles.clear(), true)"),
+    ("j", "mem_cpp", OR_KEEP_SHARED_HEAD, "publish_handles_until_event(",
+     "for (const auto & h : *bundle) { (void) h; } publish_handles_until_event("),
     ("j", "mem_cpp", PUBLISH_HEAD, "state.queue.push_back({ {}, std::move(event)",
      "state.queue.push_back({ std::move(handles), std::move(event)"),
     ("j", "mem_cpp", PUBLISH_HEAD, "state.queue.back().handles.swap(handles);", ""),

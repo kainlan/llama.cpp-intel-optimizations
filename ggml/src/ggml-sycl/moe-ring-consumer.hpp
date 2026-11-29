@@ -14,7 +14,8 @@
 // (ggml_sycl_inventory_ring_has_consumer in ggml-sycl.cpp), and the ring's room comes out of the device's weight
 // capacity. The rule is by use, not by model or type name. A ring is dropped only when all four of these hold:
 //   (a) every weight that uses it reaches the batched executor's resident claim alone (the types
-//       moe_pp_ring_uses_of_type answers with MOE_PP_RING_USE_RESIDENT alone: today NVFP4, IQ1_S, IQ1_M and IQ4_XS);
+//       moe_pp_ring_uses_of_type answers with MOE_PP_RING_USE_RESIDENT alone: today NVFP4 alone, since
+//       IQ1_S, IQ1_M and IQ4_XS gained MMVQ-ID kernels and STAGED use in Track C Task H1);
 //   (b) every one has another device route for a resident prompt node (today the MMID direct route,
 //       moe_mmid_direct_route_runs_type);
 //   (c) the plan made with the ring leaves at least one expert of those weights on the host;
@@ -42,11 +43,10 @@
 // and the zones asked for again with the ring leave less WEIGHT room than that plan was packed against: the device is
 // then planned once more with the ring (moe_pp_ring_kept_plan_again).
 //
-// Today the drop set is NVFP4 alone: one IQ1_S, IQ1_M or IQ4_XS weight beside NVFP4 ones keeps the ring, because the
-// ring is the only device prompt route of a resident layer of those types (decode stays refused for them), and a drop
-// would leave a node the executor's claim admits with no kernel to run it. A model whose experts of those types
-// overflow a card therefore still pays the ring's room. A ring with any STAGED or SOA_EXPERT use, or with any weight
-// that has no other device route, is sized, published and kept exactly as before.
+// Today the resident-only drop set is NVFP4 alone: IQ1_S, IQ1_M and IQ4_XS now have MMVQ-ID kernels and reach
+// STAGED use (MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED), so a ring with any of them (even beside NVFP4) is
+// kept as staged. A ring with any STAGED or SOA_EXPERT use, or with any weight that has no other device route, is
+// sized, published and kept exactly as before.
 //
 // Host-only: the plan is data, so tests/test-sycl-moe-ring-consumer.cpp checks the answer on synthetic plans.
 

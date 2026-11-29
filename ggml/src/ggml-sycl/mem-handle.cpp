@@ -48,11 +48,11 @@ bool valid_cache_device_id(int device) {
 }
 
 struct retained_handle_record {
-    std::vector<mem_handle> handles;
-    sycl::event             event;
+    std::vector<mem_handle>                        handles;
+    sycl::event                                    event;
     // handles[i].owner_control_id(), read when the record is published, so a
     // reap matches under the store mutex without asking any handle.
-    std::vector<uint64_t>   ids;
+    std::vector<uint64_t>                          ids;
     // The futures of every CPU expert job a device command may still wait on, from
     // every live ring when the record is published (cpu_job_signal_gates_outstanding,
     // llama.cpp-42zj). The drain worker sleeps on them before its driver wait on the
@@ -60,17 +60,19 @@ struct retained_handle_record {
     // keep the job from starting. A record behind none of those jobs sleeps on them
     // too, by design: its handles are released later, never earlier, so lifetime
     // stays safe and only memory is held a little longer.
-    std::vector<std::shared_future<void>> gates;
+    std::vector<std::shared_future<void>>          gates;
+    std::shared_ptr<const std::vector<mem_handle>> shared_handles;
 };
 
 struct retained_handle_state {
-    std::mutex                         mutex;
-    std::condition_variable            cv;
-    std::deque<retained_handle_record> queue;
-    std::vector<mem_handle>            graph_unwaitable;
-    std::vector<uint64_t>              graph_unwaitable_ids;  // same indexing as graph_unwaitable
-    size_t                             active     = 0;
-    size_t                             publishers = 0;
+    std::mutex                                                  mutex;
+    std::condition_variable                                     cv;
+    std::deque<retained_handle_record>                          queue;
+    std::vector<mem_handle>                                     graph_unwaitable;
+    std::vector<uint64_t>                                       graph_unwaitable_ids;  // same indexing as graph_unwaitable
+    std::vector<std::shared_ptr<const std::vector<mem_handle>>> graph_unwaitable_shared;
+    size_t                                                      active     = 0;
+    size_t                                                      publishers = 0;
     // The record the drain worker has popped and not finished with, as the
     // reap sees it: its owner-control identities and a copy of its event,
     // published at the pop. in_hand_valid clears in the critical section that
@@ -78,10 +80,11 @@ struct retained_handle_state {
     // decrements `active` after they are dropped -- so once it is clear the
     // handles are either gone or visible in graph_unwaitable. in_hand_seq
     // numbers the pops, so a reaper can tell the same record from the next.
-    std::vector<uint64_t>              in_hand_ids;
-    sycl::event                        in_hand_event;
-    bool                               in_hand_valid = false;
-    uint64_t                           in_hand_seq   = 0;
+    std::vector<uint64_t>                                       in_hand_ids;
+    std::shared_ptr<const std::vector<mem_handle>>              in_hand_shared_handles;
+    sycl::event                                                 in_hand_event;
+    bool                                                        in_hand_valid = false;
+    uint64_t                                                    in_hand_seq   = 0;
 };
 
 // The detached drain worker can still be waiting while process shutdown tears down
@@ -263,6 +266,17 @@ void retained_park_unwaitable(std::vector<mem_handle> & handles) {
     handles.clear();
 }
 
+void retained_park_unwaitable_shared(std::shared_ptr<const std::vector<mem_handle>> & bundle) {
+    if (!bundle || bundle->empty()) {
+        bundle.reset();
+        return;
+    }
+    auto &              state = *g_retained_handles_state;
+    retained_store_lock lock(state);
+    retained_vector_make_room(state.graph_unwaitable_shared, size_t{ 1 });
+    state.graph_unwaitable_shared.push_back(std::move(bundle));
+}
+
 // Takes every handle out of `handles` on success. On a throw `handles` and every store vector are as they were.
 // The sink is one vector: a range insert at its end has no effects when its allocation throws, and it moves the
 // handles only after that allocation, so it needs no reserve of its own. Without a sink the handles are parked.
@@ -281,6 +295,21 @@ void retain_handles_for_current_graph(std::vector<mem_handle> & handles) {
     retained_park_unwaitable(handles);
 }
 
+void retain_shared_handles_for_current_graph(std::shared_ptr<const std::vector<mem_handle>> & bundle) {
+    if (!bundle || bundle->empty()) {
+        bundle.reset();
+        return;
+    }
+
+    if (g_graph_retained_handle_sink) {
+        retained_vector_make_room(*g_graph_retained_handle_sink, bundle->size());
+        g_graph_retained_handle_sink->insert(g_graph_retained_handle_sink->end(), bundle->begin(), bundle->end());
+        bundle.reset();
+        return;
+    }
+    retained_park_unwaitable_shared(bundle);
+}
+
 void retained_handle_drain_loop() {
     for (;;) {
         retained_handle_record record;
@@ -291,18 +320,20 @@ void retained_handle_drain_loop() {
             record = std::move(state.queue.front());
             state.queue.pop_front();
             ++state.active;
-            state.in_hand_ids   = record.ids;
-            state.in_hand_event = record.event;
-            state.in_hand_valid = true;
+            state.in_hand_ids            = record.ids;
+            state.in_hand_shared_handles = record.shared_handles;
+            state.in_hand_event          = record.event;
+            state.in_hand_valid          = true;
             ++state.in_hand_seq;
         }
 #if defined(GGML_SYCL_PRIVATE_TESTING)
         retained_drain_test_pause_at(RETAINED_DRAIN_TEST_POINT_AFTER_POP);
 #endif
 
-        sycl::event done_event;
-        const char * failure = nullptr;
-        std::string  failure_text;
+        sycl::event                                    done_event;
+        std::shared_ptr<const std::vector<mem_handle>> done_shared_handles;
+        const char *                                   failure = nullptr;
+        std::string                                    failure_text;
         try {
             struct event_wait_watchdog_guard {
                 event_wait_watchdog_guard() {
@@ -347,30 +378,48 @@ void retained_handle_drain_loop() {
             // freed early. What the exception says is not read: the record
             // was retained as event-bound, and a failed wait parks it
             // whatever the reason.
+            const size_t failed_count =
+                record.ids.size() + (record.shared_handles ? record.shared_handles->size() : 0);
             size_t parked = 0;
             {
                 auto &              state = *g_retained_handles_state;
                 retained_store_lock lock(state);
+                retained_vector_make_room(state.graph_unwaitable, record.handles.size());
+                retained_vector_make_room(state.graph_unwaitable_ids, record.ids.size());
+                if (record.shared_handles) {
+                    retained_vector_make_room(state.graph_unwaitable_shared, size_t{ 1 });
+                }
                 state.graph_unwaitable.insert(state.graph_unwaitable.end(),
                                               std::make_move_iterator(record.handles.begin()),
                                               std::make_move_iterator(record.handles.end()));
                 state.graph_unwaitable_ids.insert(state.graph_unwaitable_ids.end(), record.ids.begin(),
                                                   record.ids.end());
+                if (record.shared_handles) {
+                    state.graph_unwaitable_shared.push_back(std::move(record.shared_handles));
+                }
                 record.handles.clear();
                 // Parked and no longer in hand, in one critical section: a
                 // reaper that sees in_hand_valid clear finds them here.
                 state.in_hand_valid = false;
                 std::swap(done_event, state.in_hand_event);
+                std::swap(done_shared_handles, state.in_hand_shared_handles);
                 parked = state.graph_unwaitable.size();
+                for (const auto & bundle : state.graph_unwaitable_shared) {
+                    if (bundle) {
+                        parked += bundle->size();
+                    }
+                }
             }
             // Logged after unlock: the log callback is arbitrary code, and the
             // store mutex is the last lock in the §12.5 order.
             GGML_LOG_WARN(
                 "[MEM-HANDLE] event-bound lease wait failed (%s); its %zu leases are kept for graph lifetime "
                 "(%zu parked) rather than freed early\n",
-                failure, record.ids.size(), parked);
+                failure, failed_count, parked);
         }
         record.handles.clear();
+        record.shared_handles.reset();
+        done_shared_handles.reset();
 #if defined(GGML_SYCL_PRIVATE_TESTING)
         retained_drain_test_pause_at(RETAINED_DRAIN_TEST_POINT_AFTER_DROP);
 #endif
@@ -382,6 +431,7 @@ void retained_handle_drain_loop() {
             if (state.in_hand_valid) {
                 state.in_hand_valid = false;
                 std::swap(done_event, state.in_hand_event);
+                std::swap(done_shared_handles, state.in_hand_shared_handles);
             }
         }
         g_retained_handles_state->cv.notify_all();
@@ -2494,17 +2544,30 @@ bool drain_retained_handles(bool wait_all, uint32_t timeout_ms) {
 size_t graph_retained_handle_count() {
     auto &              state = *g_retained_handles_state;
     retained_store_lock lock(state);
-    return state.graph_unwaitable.size();
+    size_t              total = state.graph_unwaitable.size();
+    for (const auto & bundle : state.graph_unwaitable_shared) {
+        if (bundle) {
+            total += bundle->size();
+        }
+    }
+    return total;
 }
 
 void release_graph_retained_handles() {
-    std::vector<mem_handle> released;
-    size_t                  n = 0;
+    std::vector<mem_handle>                                     released;
+    std::vector<std::shared_ptr<const std::vector<mem_handle>>> released_shared;
+    size_t                                                      n = 0;
     {
         auto &              state = *g_retained_handles_state;
         retained_store_lock lock(state);
         n = state.graph_unwaitable.size();
+        for (const auto & bundle : state.graph_unwaitable_shared) {
+            if (bundle) {
+                n += bundle->size();
+            }
+        }
         released.swap(state.graph_unwaitable);
+        released_shared.swap(state.graph_unwaitable_shared);
         state.graph_unwaitable_ids.clear();
     }
     GGML_SYCL_DEBUG("[MEM-HANDLE] released %zu command-graph retained leases\n", n);
@@ -2587,6 +2650,39 @@ bool retained_ids_match(const std::vector<uint64_t> & owner_ids,
     return any;
 }
 
+bool retained_handles_match(const std::vector<uint64_t> &   owner_ids,
+                            const std::vector<mem_handle> * handles,
+                            std::vector<uint8_t> *          marks) {
+    if (!handles) {
+        return false;
+    }
+    bool any = false;
+    for (const mem_handle & h : *handles) {
+        const uint64_t id = h.owner_control_id();
+        if (id == 0) {
+            continue;
+        }
+        for (size_t i = 0; i < owner_ids.size(); ++i) {
+            if (owner_ids[i] == id) {
+                any = true;
+                if (!marks) {
+                    return true;
+                }
+                (*marks)[i] = 1;
+            }
+        }
+    }
+    return any;
+}
+
+bool retained_record_matches(const std::vector<uint64_t> &  owner_ids,
+                             const retained_handle_record & record,
+                             std::vector<uint8_t> *         marks) {
+    const bool id_match     = retained_ids_match(owner_ids, record.ids, marks);
+    const bool shared_match = retained_handles_match(owner_ids, record.shared_handles.get(), marks);
+    return id_match || shared_match;
+}
+
 }  // namespace
 
 retained_reap_result release_retained_referencing(const retained_reap_request & request) {
@@ -2620,28 +2716,33 @@ retained_reap_result release_retained_referencing(const retained_reap_request & 
         }
     };
 
-    auto &                              state = *g_retained_handles_state;
-    std::vector<retained_handle_record> matched;
-    std::vector<mem_handle>             unwaitable;
-    std::vector<uint64_t>               in_hand_ids;
-    sycl::event                         in_hand_event;
-    uint64_t                            in_hand_seq   = 0;
-    bool                                in_hand_match = false;
+    auto &                                                      state = *g_retained_handles_state;
+    std::vector<retained_handle_record>                         matched;
+    std::vector<mem_handle>                                     unwaitable;
+    std::vector<std::shared_ptr<const std::vector<mem_handle>>> unwaitable_shared;
+    std::vector<uint64_t>                                       in_hand_ids;
+    std::shared_ptr<const std::vector<mem_handle>>              in_hand_shared_handles;
+    sycl::event                                                 in_hand_event;
+    uint64_t                                                    in_hand_seq   = 0;
+    bool                                                        in_hand_match = false;
     if (any_owner) {
         retained_store_lock lock(state);
         for (auto it = state.queue.begin(); it != state.queue.end();) {
-            if (retained_ids_match(owner_ids, it->ids, nullptr)) {
+            if (retained_record_matches(owner_ids, *it, nullptr)) {
                 matched.push_back(std::move(*it));
                 it = state.queue.erase(it);
             } else {
                 ++it;
             }
         }
-        if (state.in_hand_valid && retained_ids_match(owner_ids, state.in_hand_ids, nullptr)) {
-            in_hand_match = true;
-            in_hand_ids   = state.in_hand_ids;
-            in_hand_event = state.in_hand_event;
-            in_hand_seq   = state.in_hand_seq;
+        if (state.in_hand_valid &&
+            (retained_ids_match(owner_ids, state.in_hand_ids, nullptr) ||
+             retained_handles_match(owner_ids, state.in_hand_shared_handles.get(), nullptr))) {
+            in_hand_match          = true;
+            in_hand_ids            = state.in_hand_ids;
+            in_hand_shared_handles = state.in_hand_shared_handles;
+            in_hand_event          = state.in_hand_event;
+            in_hand_seq            = state.in_hand_seq;
         }
         // Records out of the queue in this call's hands are still retained:
         // hold drain_retained_handles(true) waiters until they are dropped or
@@ -2662,7 +2763,7 @@ retained_reap_result release_retained_referencing(const retained_reap_request & 
     for (size_t r = 0; r < matched.size(); ++r) {
         const bool done = retained_event_complete(matched[r].event);
         if (!complete && !done) {
-            (void) retained_ids_match(owner_ids, matched[r].ids, &pending);
+            (void) retained_record_matches(owner_ids, matched[r], &pending);
             keep[r] = 1;
             kept.push_back(std::move(matched[r]));
             ++result.entries_pending;
@@ -2713,6 +2814,7 @@ retained_reap_result release_retained_referencing(const retained_reap_request & 
             ++result.in_hand_yields;
         } else if (in_hand_match && still_in_hand()) {
             (void) retained_ids_match(owner_ids, in_hand_ids, &pending);
+            (void) retained_handles_match(owner_ids, in_hand_shared_handles.get(), &pending);
             ++result.entries_pending;
         }
         // After the yield: a record the worker parked is in graph_unwaitable.
@@ -2729,10 +2831,23 @@ retained_reap_result release_retained_referencing(const retained_reap_request & 
                 ++h;
             }
         }
+        for (size_t s = 0; s < state.graph_unwaitable_shared.size();) {
+            if (!retained_handles_match(owner_ids, state.graph_unwaitable_shared[s].get(),
+                                        complete ? nullptr : &pending)) {
+                ++s;
+            } else if (complete) {
+                unwaitable_shared.push_back(std::move(state.graph_unwaitable_shared[s]));
+                state.graph_unwaitable_shared.erase(state.graph_unwaitable_shared.begin() + (std::ptrdiff_t) s);
+            } else {
+                ++result.entries_pending;
+                ++s;
+            }
+        }
         for (retained_handle_record & record : kept) {
             state.queue.push_back(std::move(record));
         }
     }
+    in_hand_shared_handles.reset();
     if (!kept.empty()) {
         state.cv.notify_all();
     }
@@ -2757,12 +2872,14 @@ retained_reap_result release_retained_referencing(const retained_reap_request & 
             }
         }
         record.handles.clear();
+        record.shared_handles.reset();
         ++result.entries_dropped;
     }
-    result.entries_dropped += unwaitable.size();
-    result.unwaitable_dropped += unwaitable.size();
+    result.entries_dropped += unwaitable.size() + unwaitable_shared.size();
+    result.unwaitable_dropped += unwaitable.size() + unwaitable_shared.size();
     matched.clear();
     unwaitable.clear();
+    unwaitable_shared.clear();
     {
         retained_store_lock lock(state);
         GGML_ASSERT(state.publishers > 0);
@@ -2824,11 +2941,14 @@ bool retained_store_mutex_held() {
 }
 #endif
 
-// Takes every handle out of `handles` on success. On a throw `handles` is as it was: the record enters the store with
-// an empty vector and takes the handles by a swap that cannot throw, so a caller that still owns submitted work can
-// drain it before the handles go.
-static void publish_handles_until_event(std::vector<mem_handle> & handles, sycl::event event) {
-    if (handles.empty()) {
+// Takes every handle out of `handles` (and/or `shared_bundle`) on success. On a throw both are as they were: the
+// record enters the store with empty containers and takes them by swap that cannot throw, so a caller that still owns
+// submitted work can drain it before the handles go.
+static void publish_handles_until_event(std::vector<mem_handle> &                        handles,
+                                        sycl::event                                    event,
+                                        std::shared_ptr<const std::vector<mem_handle>> * shared_bundle = nullptr) {
+    const bool has_shared = shared_bundle != nullptr && *shared_bundle && !(*shared_bundle)->empty();
+    if (handles.empty() && !has_shared) {
         return;
     }
 
@@ -2839,13 +2959,16 @@ static void publish_handles_until_event(std::vector<mem_handle> & handles, sycl:
 #endif
 
     if (graph_lifetime_retention_active()) {
+        if (has_shared) {
+            retain_shared_handles_for_current_graph(*shared_bundle);
+        }
         retain_handles_for_current_graph(handles);
         return;
     }
 
     std::call_once(g_retained_drain_worker_once, start_retained_handle_drain_worker);
 
-    std::vector<uint64_t> ids = owner_control_ids(handles);
+    std::vector<uint64_t> ids = handles.empty() ? std::vector<uint64_t>{} : owner_control_ids(handles);
 
     // Every record takes the gates of every CPU expert job a device command may still wait on, whether or not its
     // own event stands behind one: the drain worker must not reach a driver wait in front of a job that has not
@@ -2854,8 +2977,11 @@ static void publish_handles_until_event(std::vector<mem_handle> & handles, sycl:
     {
         auto &              state = *g_retained_handles_state;
         retained_store_lock lock(state);
-        state.queue.push_back({ {}, std::move(event), std::move(ids), std::move(gates) });
+        state.queue.push_back({ {}, std::move(event), std::move(ids), std::move(gates), {} });
         state.queue.back().handles.swap(handles);
+        if (has_shared) {
+            state.queue.back().shared_handles.swap(*shared_bundle);
+        }
     }
     g_retained_handles_state->cv.notify_one();
 }
@@ -2893,6 +3019,14 @@ void retain_handles_until_event_or_keep(std::vector<mem_handle> & handles, sycl:
     publish_handles_until_event(handles, std::move(event));
 }
 
+void retain_shared_handles_until_event_or_keep(std::shared_ptr<const std::vector<mem_handle>> bundle, sycl::event event) {
+    if (!bundle || bundle->empty()) {
+        return;
+    }
+    std::vector<mem_handle> empty;
+    publish_handles_until_event(empty, std::move(event), &bundle);
+}
+
 bool keep_handles_after_failed_wait(std::vector<mem_handle> & handles) noexcept {
     if (handles.empty()) {
         return true;
@@ -2910,6 +3044,24 @@ bool keep_handles_after_failed_wait(std::vector<mem_handle> & handles) noexcept 
     // allocation constructs nothing, so `handles` is still whole when this returns false.
     if (new (std::nothrow) std::vector<mem_handle>(std::move(handles)) != nullptr) {
         GGML_LOG_ERROR("[MEM-HANDLE] could not park handles after a failed wait; they are leaked, never released\n");
+        return true;
+    }
+    return false;
+}
+
+bool keep_shared_handles_after_failed_wait(std::shared_ptr<const std::vector<mem_handle>> & bundle) noexcept {
+    if (!bundle || bundle->empty()) {
+        bundle.reset();
+        return true;
+    }
+    try {
+        retained_park_unwaitable_shared(bundle);
+        return true;
+    } catch (...) {
+    }
+    if (new (std::nothrow) std::shared_ptr<const std::vector<mem_handle>>(std::move(bundle)) != nullptr) {
+        GGML_LOG_ERROR(
+            "[MEM-HANDLE] could not park shared bundle after a failed wait; it is leaked, never released\n");
         return true;
     }
     return false;

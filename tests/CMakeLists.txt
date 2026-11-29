@@ -313,6 +313,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-host-mem-plan.cpp)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    if (GGML_CPU AND NOT GGML_BACKEND_DL)
+        llama_build_and_test(test-inkling2-mix-repeat.cpp LABEL hostonly)
+        target_include_directories(test-inkling2-mix-repeat PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/models)
+    endif()
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
@@ -6183,6 +6187,12 @@ if (NOT WIN32)
         TIMEOUT 300
     )
 endif()
+
+# Host-only unit test for native SYCL small-m (ne01 <= 16, ne11 == 1) F32 GEMV admissibility,
+# geometry stride extraction, and strided vec4/scalar dot math (ggml-sycl/f32-small-gemv.hpp).
+llama_build_and_test(test-sycl-f32-small-gemv.cpp)
+set_tests_properties(test-sycl-f32-small-gemv PROPERTIES LABELS "sycl;hostonly")
+target_include_directories(test-sycl-f32-small-gemv PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
 
 # A tool's entry function runs under common_tool_entry (common/tool-entry.h), which turns an escaped exception into
 # an error line and status 1. Pure host test: no device, no model.

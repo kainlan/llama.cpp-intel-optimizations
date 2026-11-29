@@ -188,7 +188,8 @@ void dequantize_row_q8_0_soa_to_fp16_rowmajor(
     sycl::half * dst,
     int blocks_per_row,
     int nrows,
-    dpct::queue_ptr stream);
+    dpct::queue_ptr stream,
+    sycl::event * out_event = nullptr);
 
 // llama.cpp-nz1k (prefill L2b phase 1): stage the Q8_0 SOA d plane
 // ([nrows][K/32] f16, located at ggml_sycl_q8_0_soa_scale_plane_offset_bytes
@@ -208,7 +209,8 @@ void dequantize_row_mxfp4_soa_to_fp16_rowmajor(
     sycl::half * dst,
     int blocks_per_row,
     int nrows,
-    dpct::queue_ptr stream);
+    dpct::queue_ptr stream,
+    sycl::event * out_event = nullptr);
 
 // Repack MXFP4 SOA -> WOQ: de-interleave the intra-block j/j+16 nibble
 // packing into sequential nibble order and transpose expert-row-major into
@@ -382,5 +384,37 @@ void reorder_q4_0_coalesced_to_soa_sycl(
     int64_t ne00,
     int64_t ne01,
     dpct::queue_ptr stream);
+
+// True if ggml_sycl_dequant_batch_to_fp16 supports (type, layout).
+bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout);
+
+// Dequantizes n_experts identically-shaped experts from src_ptrs_device[e] into
+// dst_base + e * weight_elems in a single SYCL kernel launch. Returns an
+// engaged event on success, or std::nullopt if (type, layout) has no batched
+// kernel (caller falls back to the per-expert loop).
+std::optional<sycl::event> ggml_sycl_dequant_batch_to_fp16(
+    sycl::queue &                    stream,
+    ggml_type                        type,
+    layout_mode                      layout,
+    const void * const *             src_ptrs_device,
+    size_t                           n_experts,
+    sycl::half *                     dst_base,
+    int64_t                          weight_elems,
+    int64_t                          ne00,
+    int64_t                          ne01,
+    const std::vector<sycl::event> & deps);
+
+// Dequantizes one ne00 x ne01 expert matrix from src_device into fp16 at dst,
+// returning the real kernel sycl::event directly without ext_oneapi_get_last_event(),
+// or std::nullopt if (type, layout) is unsupported.
+std::optional<sycl::event> ggml_sycl_dequant_single_to_fp16(
+    sycl::queue & stream,
+    ggml_type     type,
+    layout_mode   layout,
+    const void *  src_device,
+    sycl::half *  dst,
+    int64_t       weight_elems,
+    int64_t       ne00,
+    int64_t       ne01);
 
 #endif  // GGML_SYCL_CONVERT_HPP
