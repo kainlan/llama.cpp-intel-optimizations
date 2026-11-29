@@ -46,6 +46,6 @@ at model teardown, from the device and mapped bytes, and does not depend on the 
 
 `bounce-b70-6bee32d88` exited 1 (`CMD_RC=1`, `SOME TESTS FAILED`): five of the binary's 52 cases failed on the B70.
 Every one failed with a `FAILED: the WEIGHT zone took ...` message about 1 MiB fillers, which stop at 16384
-(16 GiB). Its `.cases` file lists them. Those cases are older than the bounce probe; the one named in `llama.cpp-kkid`
-is `evict_room_is_not_an_admit_in_the_same_call`. The probe's own case printed `PASSED`, so its line is a valid
-measurement. The ctest registration pins the B50, where the same binary exits 0.
+(16 GiB). Its `.cases` file lists them. Those cases are older than the bounce probe, and `llama.cpp-kkid` tracks all
+five. The probe's own case printed `PASSED`, so its line is a valid measurement. The ctest registration pins the B50,
+where the same binary exits 0.

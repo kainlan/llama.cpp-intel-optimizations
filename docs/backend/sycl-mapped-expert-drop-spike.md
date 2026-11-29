@@ -128,11 +128,14 @@ prints one line per device cache. Nothing else triggers it, so no expert is coun
     the entry's offset within the owner's resolved view. `slice()` refuses a range past the owner's own size, and an
     owner of unknown size.
   - Every entry without its own `direct_alloc_owner` gets a handle made at its own address, and is read only when
-    that handle is a chunk lease. Such entries are an arena range, a pool slot, or a member of a tensor-bulk stage
+    that handle is a chunk lease. Such entries are an arena range, a slot from the legacy layout pool (which
+    `allocate_slot` uses only when the cache has no placement plan), or a member of a tensor-bulk stage
     (`direct_stage_expert_tensor`, which sets a `storage_owner` and no `direct_alloc_owner`). The lease keeps the
     chunk mapped but not the entry's range. If the entry is retired after the locks drop and its range reused, the
     read-back reads the new bytes and counts `differ`. It is never a use-after-free, because the chunk the lease
-    holds outlives the read. Every such entry counts under `shared`.
+    holds outlives the read. Every such entry counts under `shared`. The converse does not hold: a slot
+    `allocate_slot` takes from the arena's WEIGHT zone has its own owner and is read through a slice of it, yet it is
+    marked `pool_allocated` and so also counts under `shared`.
   - An entry neither handle can read whole counts under `not_located` and is not read. That covers no resolved view,
     an extent of 0 (unknown), an extent short of the entry's bytes, or a handle that is not a chunk lease. So the
     copy's own range check (`require_resolved_range`, which aborts) is never reached with a range it would refuse.
@@ -323,10 +326,12 @@ For an owner that starts at its entry, which every known device publisher makes,
 The wider-owner path has not been exercised by any run.
 
 The new read rule's first run: on the `6bee32d88` Inkling line, `not_located=0` and `compared` equals
-`device_experts`. So every one of the 1024 `shared` entries, none of which has its own owner, was read through a chunk
-lease at its own address whose extent covered it, and all 1024 were equal to the mapping. Under the rule that reads
-a non-owner only through such a lease, no entry of this model went unread. The `6bee32d88` line is the
-`a86de6f4c` line with `not_located=0` added; every other field is the same.
+`device_experts`. So every one of the 1024 `shared` entries was read whole, and all 1024 were equal to the mapping.
+Every entry without an owner of its own is among the `shared` ones, and is read only through a chunk lease at its own
+address whose extent covers it; with nothing under `not_located`, every such entry of this model resolved that way.
+The line does not say how many of the 1024 are entries with no owner and how many are owned slots from the arena's
+WEIGHT zone, which count as `shared` too and are read through their owner. The `6bee32d88` line is the `a86de6f4c`
+line with `not_located=0` added; every other field is the same.
 
 The Qwen3.8 row, the one the plan's drop for this model waits on. The line says that every one of the 13983 device
 experts on the B70 was AOS (`not_aos=0`), sourced from a live `FILE_MAPPED` reservation (`not_mapped=0`), read whole
@@ -380,8 +385,9 @@ That is, it has a `storage_owner` (storage it shares with other entries), it is 
 when S1-PRELOAD stages a whole expert tensor into one allocation (`direct_stage_expert_tensor`).
 `register_host_expert[_owned]` sets one too, but only on host entries (`HOST_PINNED` or `HOST_MMAP`), which the line
 does not count. Each entry is still compared once, over its own bytes, however many members share the
-allocation. The line does not say which 1024 entries they are. A bulk-staged tensor contributes all 128 of its
-experts, and 1024 is eight such tensors, but reading has not established which eight.
+allocation. The line does not say which 1024 entries they are, nor which of the three reasons applies to each, so
+it does not say how many have an owner of their own. A bulk-staged tensor contributes all 128 of its experts, and
+1024 is eight such tensors, but reading has not established that they are bulk-staged, or which eight.
 
 Positive control (`flip`, on Inkling-2-Mini on the B70, the cheapest model whose `=1` arm showed `compared >= 1`):
 - class: lead runs, once each, of a build of `a86de6f4c` and of a build of `6bee32d88`;
@@ -421,9 +427,9 @@ row is the same binary run by hand on the B70, which exited 1. Five of its 52 ca
 - `admit_is_busy_while_lent_or_the_zone_is_full`;
 - `evict_room_is_not_an_admit_in_the_same_call`.
 
-Those cases are older than the bounce probe, they are not this spike's, and the failure is tracked as
-`llama.cpp-kkid`. The probe's own case printed `PASSED` (`bounce-b70-6bee32d88.cases`), so its line is a valid B70
-measurement. The arm was not a clean exit.
+Those cases are older than the bounce probe, they are not this spike's, and `llama.cpp-kkid` tracks all five. The
+probe's own case printed `PASSED` (`bounce-b70-6bee32d88.cases`), so its line is a valid B70 measurement. The arm was
+not a clean exit.
 
 ### Copy worker verdict
 
@@ -449,8 +455,9 @@ The rule, in bytes, from the bounce row's own figures:
 
 The rule applied to the two bounce rows:
 - A chunk's link time at the pinned rate is `4194304 / (26.50 x 1e3)` = 158 µs on the B50 and
-  `4194304 / (26.02 x 1e3)` = 161 µs on the B70. `submit_us` is 412.2 and 405.0 µs, about 2.5 times that. So on both
-  cards the submitting thread, not the link, bounds the bounce, and by this rule the stream phase must use (ii).
+  `4194304 / (26.02 x 1e3)` = 161 µs on the B70. `submit_us` is 412.2 µs on the B50, 2.60 times its chunk time
+  (412.2 / 158.3), and 405.0 µs on the B70, 2.51 times (405.0 / 161.2). So on both cards the submitting thread, not
+  the link, bounds the bounce, and by this rule the stream phase must use (ii).
 - The rows agree with that reading: `gbps` (9.94, 10.11) is close to `4194304 / submit_us` (10.2, 10.4 GB/s), and
   `submit_us - direct_submit_us` (408.9, 401.6 µs) is nearly all `memcpy`. The H2D submit alone is 3.3 and 3.4 µs.
 - Scaled by bytes: an Inkling expert (3193344 bytes, from its line's `bytes / compared`) costs the submitting thread
