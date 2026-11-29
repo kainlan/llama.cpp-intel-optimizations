@@ -45,6 +45,26 @@ The fix this gate pins: the inputs are terms in the owner table llama.cpp-ihk6 b
       the same way, before the fit check, rather than left out of the plan its buffers are sized from;
   D12. each reader of the published n_ubatch asks for its own half: the Q8_1 claim and ensure read the Q8_1 half, the
       f16 ensure reads the f16 half.
+  D13. the f16 figures follow the n_ubatch and the zone: the oneDNN PP scratch supplies a per-layer weight only while
+      its pair fits the zone, so the f16 setter keeps the owner's every-n_ubatch inputs and its pair inputs beside the
+      load's n_ubatch and stores the figures they give at that n_ubatch, and the re-plan derives them at the owner's
+      planned n_ubatch, both through one helper (planned_dequant_f16_figures_locked) that reads the owner's inputs and
+      the device's admission as the table holds it (zone_dequant_f16_planned_for_owner); no setter, re-plan or release
+      looks up a cache, so the leaf mutex never waits on the cache lock; the plan-at-n_ubatch readers take the inputs
+      (the Q8_1 row merged, each accepted owner's f16 inputs apart) and the table's admission in one snapshot under
+      the leaf mutex (planned_dense_scratch_snapshot_of), and plan each owner's f16 inputs at their n_ubatch before
+      they merge the figures (zone_dequant_f16_planned_at_merged).
+  D14. a zone sizing re-plans every model on the device for the ONEDNN plan it is about to store before it reads the
+      RUNTIME requirement: ensure_planned_arena_zones moves the table's admission to the one it will store
+      (planned_dense_scratch_admission_move with zone_onednn_pp_admission_next over its own members) before
+      runtime_floor, and a guard settles it on every exit; each restore of the zone plan moves before it stores and
+      settles after; move and settle are the only writers of the table's admission and its open moves, take the leaf
+      mutex alone and look up no cache; each move opens its own slot (zone_onednn_pp_admission_moves_open), returns
+      it, and the settle paired with it closes that one alone, since a sizing from the oneDNN pair's reserve can be
+      open beside a load's; a device re-plan walks the owners (for_each_owner) and leaves a rejected one as its
+      rejection stored it; while moves are open an owner with a live context plans for the admission held and every
+      open move's, one with none for the open moves' alone, and the settle names on a WARN, after the lock, a live
+      owner whose plan the stored zone raised.
 
 The table itself is unit-tested in ggml/src/ggml-sycl/tests/test-planned-load-terms.cpp; this gate pins how the
 backend reaches it. Every claim is checked on COMMENT-STRIPPED, whitespace-normalized text and has a mutant that must
@@ -158,7 +178,9 @@ DROP_SIG_T = "bool drop(lifecycle::SlotToken owner)"
 Q8_SET_SIG = ("bool unified_cache_set_planned_mmq_src1_scratch(int device_id, lifecycle::SlotToken owner, "
               "size_t bytes_per_token, uint32_t n_ubatch)")
 F16_SET_SIG = ("bool unified_cache_set_planned_dequant_f16_scratch(int device_id, lifecycle::SlotToken owner, "
-               "size_t max_weight_bytes, size_t src1_bytes_per_token, uint32_t n_ubatch)")
+               "const zone_dequant_f16_inputs & inputs, uint32_t n_ubatch)")
+INPUTS_LOCKED_SIG = ("static bool planned_dequant_f16_inputs_locked(int device_id, lifecycle::SlotToken owner, "
+                     "zone_dequant_f16_inputs * inputs)")
 Q8_STORE_SIG = "static bool planned_mmq_src1_scratch_store_locked(int device_id, lifecycle::SlotToken owner,"
 F16_STORE_SIG = "static bool planned_dequant_f16_scratch_store_locked(int device_id, lifecycle::SlotToken owner,"
 PUBLISH_SIG = "static void planned_load_terms_publish_locked()"
@@ -167,6 +189,31 @@ REPLAN_SIG = ("bool unified_cache_replan_planned_dense_scratch(int device_id, li
               "uint64_t context, uint32_t n_ubatch, uint32_t * owner_n_ubatch)")
 REPLAN_LOCKED_SIG = ("static bool planned_dense_scratch_replan_locked(int device_id, lifecycle::SlotToken owner, "
                      "bool * stored)")
+FIGURES_LOCKED_SIG = ("static bool planned_dequant_f16_figures_locked(int device_id, lifecycle::SlotToken owner, "
+                      "uint32_t n_ubatch, size_t * weight_bytes, size_t * src1_bytes_per_token)")
+REPLAN_DEVICE_SIG = "static bool planned_dense_scratch_replan_device_locked(int device_id)"
+OWNER_BYTES_SIG = "static size_t planned_dequant_f16_owner_bytes_locked(int device_id, lifecycle::SlotToken owner)"
+PAIR_BOUND_SIG = ("bool unified_cache_get_onednn_pp_pair_bound(int device_id, size_t * bound, "
+                  "size_t * planned_weights, size_t * planned_activations)")
+MOVE_SIG = ("static size_t planned_dense_scratch_admission_move(int device_id, "
+            "const zone_onednn_pp_admission & next)")
+SETTLE_SIG = ("static void planned_dense_scratch_admission_settle(int device_id, size_t move, "
+              "const zone_onednn_pp_admission_stamped & stored, planned_dense_scratch_settle_cause cause)")
+SETTLE_GUARD_SIG = "struct planned_dense_scratch_admission_settle_on_exit {"
+SETTLE_CAUSE_SIG = "enum class planned_dense_scratch_settle_cause {"
+SNAPSHOT_SIG = "static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(int device_id)"
+BYTES_AT_FOR_SIG = ("static bool planned_dense_scratch_bytes_at_for(const planned_dense_scratch_snapshot & snapshot, "
+                    "uint32_t n_ubatch, size_t * out)")
+BYTES_AT_SIG = "bool unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_ubatch, size_t * out)"
+FIT_SIG = "bool unified_cache_dense_scratch_runtime_fit(int device_id,"
+ENSURE_SIG = "bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal * refusal,"
+TERMS_RESTORE_SIG = "void load_published_terms::restore(int device, uint32_t groups) const noexcept"
+RECORD_RESTORE_SIG = "void load_published_record::restore(int device) const noexcept"
+# What looks up a device's cache or reads one: none of it may run under the table's leaf mutex, which the cache's
+# own sizing takes while it holds g_cache_rw_mutex.
+CACHE_READS = ("get_unified_cache_for_device(", "get_existing_unified_cache_for_device(", "onednn_pp_admission(",
+               "onednn_pp_admission_stamped(", "onednn_pp_admission_with(", "unified_cache_get_onednn_pp_pair_bound(",
+               "zone_capacity(", "onednn_zone_plan_load(")
 RELEASE_SIG = "bool unified_cache_release_planned_dense_scratch_context(int device_id, uint64_t context)"
 ROOM_SIG = ("bool unified_cache_planned_dense_scratch_context_room(int device_id, lifecycle::SlotToken owner, "
             "uint64_t context)")
@@ -203,14 +250,44 @@ DENSE_READS = (("MMQ_SRC1_BYTES_PER_TOKEN", "q8_flag"), ("DENSE_SCRATCH_N_UBATCH
                ("DEQUANT_F16_WEIGHT_BYTES", "f16_flag"), ("DEQUANT_F16_SRC1_BYTES_PER_TOKEN", "f16_flag"),
                ("DENSE_SCRATCH_N_UBATCH", "f16_flag"))
 
+# The plan-at-n_ubatch readers' snapshot: the Q8_1 row a figure is derived from at an n_ubatch, merged over the
+# accepted owners (D13).
+SNAPSHOT_READS = (("q8_per_token", "MMQ_SRC1_BYTES_PER_TOKEN", "q8_flag"),)
+# The snapshot's f16 inputs: each owner's whose f16 figure was accepted, kept apart, at most one per model slot. Never a
+# per-slot maximum, and never one model's pairs added to another's: either pairs one model's weight with another
+# model's row.
+SNAPSHOT_F16 = ("owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {",
+                "if (snapshot.n_f16 < lifecycle::model_slot_count && owners.get(device_id, owner, f16_flag, &rejected) "
+                "&& rejected == 0 && planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {",
+                "snapshot.f16[snapshot.n_f16++] = inputs;")
+# The readers plan each owner's f16 inputs at their n_ubatch and merge the figures, for the rung asked and every rung
+# the fit searches.
+READERS_PLAN_EACH_OWNER = ("zone_dequant_f16_planned_at_merged(snapshot.f16, snapshot.n_f16, snapshot.admission, "
+                           "n_ubatch, &f16_weights, &f16_per_tok);")
+FIT_SEARCHES_EACH_OWNER = ("zone_dense_scratch_largest_ubatch(snapshot.q8_per_token, snapshot.f16, snapshot.n_f16, "
+                           "snapshot.admission, other, zone_bytes, n_ubatch)")
+
+# The dense f16 dequant pairs' terms, slot by slot (zone_dequant_f16_pairs).
+F16_PAIR_TERMS = tuple(f"DEQUANT_F16_PAIR_{i}_{half}" for i in range(4) for half in ("WEIGHT_BYTES",
+                                                                                    "SRC1_BYTES_PER_TOKEN"))
+# The inputs the f16 figures are derived from at an n_ubatch (D13).
+F16_INPUT_TERMS = ("DEQUANT_F16_ALWAYS_WEIGHT_BYTES", "DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN") + F16_PAIR_TERMS
+
 DENSE_TERMS = ("MMQ_SRC1_BYTES_PER_TOKEN", "DEQUANT_F16_WEIGHT_BYTES", "DEQUANT_F16_SRC1_BYTES_PER_TOKEN",
-               "DENSE_SCRATCH_N_UBATCH", "DENSE_SCRATCH_LOAD_N_UBATCH", "MMQ_SRC1_REJECTED", "DEQUANT_F16_REJECTED")
+               "DENSE_SCRATCH_N_UBATCH", "DENSE_SCRATCH_LOAD_N_UBATCH", "MMQ_SRC1_REJECTED",
+               "DEQUANT_F16_REJECTED") + F16_INPUT_TERMS
 
 # The published dense values: each one's only writer is planned_dense_scratch_publish_locked.
 DENSE_ATOMICS = ("g_planned_mmq_src1_scratch_bytes", "g_planned_dequant_f16_src0_bytes",
-                 "g_planned_dequant_f16_src1_bytes", "g_planned_mmq_src1_bytes_per_token",
-                 "g_planned_dequant_f16_weight_bytes_max", "g_planned_dequant_f16_src1_bytes_per_token",
-                 "g_planned_dense_scratch_n_ubatch", "g_planned_dense_scratch_invalid")
+                 "g_planned_dequant_f16_src1_bytes", "g_planned_dense_scratch_n_ubatch",
+                 "g_planned_dense_scratch_invalid")
+
+# The merged inputs once published beside the plan for the plan-at-n_ubatch readers: a reader that loaded them and
+# then the admission from the cache could pair inputs and an admission of two different table states. The readers
+# take both in one snapshot under the leaf mutex instead, so none of these may come back.
+RETIRED_INPUT_ATOMICS = ("g_planned_mmq_src1_bytes_per_token", "g_planned_dequant_f16_weight_bytes_max",
+                         "g_planned_dequant_f16_src1_bytes_per_token", "g_planned_dequant_f16_pair_weight_bytes_max",
+                         "g_planned_dequant_f16_pair_src1_bytes_per_token")
 
 
 def _writes(text: str, name: str) -> int:
@@ -232,7 +309,13 @@ def claim_table_carries_the_dense_terms_all_or_nothing(table: str) -> bool:
     enum = body(t, "enum class planned_load_term")
     s = body(t, SET_MANY_SIG)
     d = body(t, DROP_SIG_T)
+    pair_arrays = [f"constexpr planned_load_term planned_load_term_dequant_f16_pair_{half}"
+                   f"[planned_load_term_dequant_f16_pair_count] = {{ "
+                   + " ".join(f"planned_load_term::DEQUANT_F16_PAIR_{i}_{term}," for i in range(4)) + " };"
+                   for half, term in (("weight", "WEIGHT_BYTES"), ("src1", "SRC1_BYTES_PER_TOKEN"))]
     return (bool(enum) and all(re.search(rf"\b{n}\b", enum) for n in DENSE_TERMS)
+            and "constexpr int planned_load_term_dequant_f16_pair_count = 4;" in t
+            and all(a in t for a in pair_arrays)
             and "size_t values[planned_load_term_count] = {};" in t
             and re.search(r"\bDEQUANT_F16_REJECTED, COUNT, \}", enum) is not None
             and "constexpr int planned_load_term_count = static_cast<int>(planned_load_term::COUNT);" in t
@@ -288,12 +371,35 @@ def claim_q8_setter_is_the_owner_store(cache: str) -> bool:
         + LOAD_N_UBATCH_SET)
 
 
+# The f16 setter records the load's n_ubatch together with the inputs a re-plan derives the f16 figures from (D13):
+# the every-n_ubatch inputs, and each pair slot's weight and row.
+F16_INPUTS = ("{ planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, inputs.weight_bytes },",
+              "{ planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, inputs.src1_bytes_per_token },",
+              "{ planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH, n_ubatch },")
+F16_PAIR_INPUTS = ("for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {",
+                   "terms[3 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], "
+                   "inputs.pairs.pair[i].weight_bytes };",
+                   "terms[4 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], "
+                   "inputs.pairs.pair[i].src1_bytes_per_token };")
+F16_INPUTS_SET = "g_planned_load_terms.owners.set(device_id, owner, terms, n_terms, replaced)"
+
+
 def claim_f16_setter_is_the_owner_store(cache: str) -> bool:
-    """The f16 dequant setter, the same way."""
-    return _setter_is_owner_store(
+    """The f16 dequant setter, the same way. In one locked store it keeps the owner's every-n_ubatch inputs, its pair
+    inputs and the load's n_ubatch (D13), then validates and stores the f16 figures those inputs give at the load's
+    n_ubatch against the admission the table holds (planned_dequant_f16_figures_locked), the figures a re-plan and the
+    plan-at-n_ubatch readers derive, never the every-n_ubatch inputs taken as the figures."""
+    b = body(norm(cache), F16_SET_SIG)
+    return (_setter_is_owner_store(
         cache, F16_SET_SIG,
-        "planned_dequant_f16_scratch_store_locked(device_id, owner, max_weight_bytes, src1_bytes_per_token, n_ubatch, "
-        "&planned, replaced) && " + LOAD_N_UBATCH_SET)
+        F16_INPUTS_SET + " && planned_dequant_f16_figures_locked(device_id, owner, n_ubatch, &weights, &per_token) && "
+        "planned_dequant_f16_scratch_store_locked(device_id, owner, weights, per_token, n_ubatch, &planned, nullptr);")
+        and ordered(b, "constexpr int n_terms = 3 + 2 * planned_load_term_dequant_f16_pair_count;",
+                    "planned_load_term_value terms[n_terms] = {", *F16_INPUTS, "};", *F16_PAIR_INPUTS,
+                    "const bool stored")
+        and b.count("{ planned_load_term::") == len(F16_INPUTS)
+        and "static_assert(planned_load_term_dequant_f16_pair_count == zone_dequant_f16_pairs::slots," in norm(cache)
+        and not any(s in b for s in CACHE_READS))
 
 
 # ---- D3: validate on the merge, then store ------------------------------------------------------------------------
@@ -368,7 +474,50 @@ def claim_dense_plan_is_published_from_the_merge(cache: str) -> bool:
             and "g_planned_dense_scratch_n_ubatch[device_id][0].store(q8_n_ubatch <= UINT32_MAX ? "
                 "static_cast<uint32_t>(q8_n_ubatch) : 0," in dense
             and "g_planned_dense_scratch_n_ubatch[device_id][1].store(f16_n_ubatch <= UINT32_MAX ? "
-                "static_cast<uint32_t>(f16_n_ubatch) : 0," in dense)
+                "static_cast<uint32_t>(f16_n_ubatch) : 0," in dense
+            # D13: the merged inputs are not published for the plan-at-n_ubatch readers; they read the snapshot.
+            and not any(re.search(rf"\b{a}\b", t) for a in RETIRED_INPUT_ATOMICS))
+
+
+def claim_readers_take_one_snapshot_under_the_leaf(cache: str) -> bool:
+    """The plan-at-n_ubatch readers (the explicit micro-batch's room and the runtime fit) take the inputs (the Q8_1
+    row merged over the accepted owners, each accepted owner's f16 inputs apart) and the table's admission for the
+    device in one snapshot under the leaf mutex, so the inputs and the admission are of one table state, and size each
+    half at their n_ubatch from it, the f16 half planned owner by owner and then merged. The fit takes the snapshot,
+    and releases the leaf mutex, before it looks up the device's cache, for both the rung asked and the largest rung
+    that fits."""
+    t = norm(cache)
+    snap = body(t, SNAPSHOT_SIG)
+    at_for = body(t, BYTES_AT_FOR_SIG)
+    at = body(t, BYTES_AT_SIG)
+    fit = body(t, FIT_SIG)
+    reads = [f"snapshot.{field} = owners.merged_accepted(device_id, planned_load_term::{term}, {flag});"
+             for field, term, flag in SNAPSHOT_READS]
+    return (bool(snap) and bool(at_for) and bool(at) and bool(fit)
+            and ordered(snap, "const planned_load_term q8_flag = planned_load_term::MMQ_SRC1_REJECTED;",
+                        "const planned_load_term f16_flag = planned_load_term::DEQUANT_F16_REJECTED;", LOCK,
+                        "snapshot.invalid = g_planned_dense_scratch_invalid[device_id][0].load(", *reads,
+                        *SNAPSHOT_F16, "snapshot.admission = g_planned_load_terms.admission[device_id];",
+                        "return snapshot;")
+            and "merged_accepted(device_id, planned_load_term::DEQUANT_F16" not in snap
+            and "zone_dequant_f16_pairs_add(" not in snap
+            and "g_planned_load_terms.moves" not in snap and not any(s in snap for s in CACHE_READS)
+            and ordered(at_for, "if (snapshot.invalid) { return false; }", READERS_PLAN_EACH_OWNER,
+                        "return zone_dense_scratch_total_bytes(snapshot.q8_per_token, f16_weights, f16_per_tok, "
+                        "n_ubatch, out);")
+            and "return planned_dense_scratch_bytes_at_for(planned_dense_scratch_snapshot_of(device_id), n_ubatch, "
+                "out);" in at
+            and ordered(fit, "const planned_dense_scratch_snapshot snapshot = planned_dense_scratch_snapshot_of("
+                             "device_id);",
+                        "if (!planned_dense_scratch_bytes_at_for(snapshot, n_ubatch, &need)) {",
+                        "unified_cache * cache = get_unified_cache_for_device(device_id);",
+                        FIT_SEARCHES_EACH_OWNER)
+            and fit.count("planned_dense_scratch_snapshot_of(") == 1 and LOCK not in fit
+            and fit.count("planned_dense_scratch_bytes_at_for(snapshot,")
+            == fit.count("planned_dense_scratch_bytes_at_for(")
+            # The two readers of the snapshot: unified_cache_planned_dense_scratch_bytes_at and
+            # unified_cache_dense_scratch_runtime_fit, both checked above. A new reader changes this count.
+            and t.count("planned_dense_scratch_snapshot_of(device_id)") == 2)
 
 
 # ---- D5: the runtime re-plan --------------------------------------------------------------------------------------
@@ -379,17 +528,30 @@ def claim_replan_rederives_the_owners_own_inputs(cache: str) -> bool:
     read 0) before it records the publishing context's n_ubatch; the locked helper then reads only the owner's own
     inputs and feeds both plan stores; an owner that planned nothing on the device re-derives nothing. The device-wide
     flag refuses no owner's re-plan. A store that changed the table is published even when the other store was
-    refused, so the table and the published atomics never disagree."""
+    refused, so the table and the published atomics never disagree. The f16 figures (D13) come from the one helper
+    the setter uses: the owner's own four inputs, at the n_ubatch the store sizes, against the admission the table
+    holds and, while a zone sizing moves it, the one it will store, by whether the owner has a live context."""
     t = norm(cache)
     b = body(t, REPLAN_SIG)
     h = body(t, REPLAN_LOCKED_SIG)
+    fig = body(t, FIGURES_LOCKED_SIG)
     gets = ("planned_load_term::DENSE_SCRATCH_N_UBATCH, &owner_n_ubatch)", "owner_n_ubatch == 0 ||",
-            "planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, &q8_per_token)",
-            "planned_load_term::DEQUANT_F16_WEIGHT_BYTES, &f16_weights)",
-            "planned_load_term::DEQUANT_F16_SRC1_BYTES_PER_TOKEN, &f16_per_token)")
-    return (bool(b) and bool(h)
-            and ordered(b, LOCK, "if (planned_dense_scratch_owner_rejected_locked(device_id, owner, nullptr, nullptr)) "
-                                 "{ return false; }",
+            "planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, &q8_per_token)")
+    inp = body(t, INPUTS_LOCKED_SIG)
+    inp_gets = ("planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, &inputs->weight_bytes)",
+                "planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, &inputs->src1_bytes_per_token)",
+                "for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {",
+                "zone_dequant_f16_pair & pair = inputs->pairs.pair[i];",
+                "planned_load_term_dequant_f16_pair_weight[i], &pair.weight_bytes)",
+                "planned_load_term_dequant_f16_pair_src1[i], &pair.src1_bytes_per_token)", "return true;")
+    fig_gets = ("zone_dequant_f16_inputs inputs;",
+                "if (!planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) { return false; }")
+    return (bool(b) and bool(h) and bool(fig) and bool(inp)
+            and ordered(inp, *inp_gets) and inp.count("owners.get(device_id, owner,") == 4
+            and "owners.get(" not in fig
+            and ordered(b, LOCK,
+                        "if (planned_dense_scratch_owner_rejected_locked(device_id, owner, nullptr, nullptr)) "
+                        "{ return false; }",
                         "if (!g_planned_load_terms.owners.set_context_n_ubatch(device_id, owner, context, n_ubatch)) "
                         "{ return false; }",
                         "bool stored = false;",
@@ -397,16 +559,25 @@ def claim_replan_rederives_the_owners_own_inputs(cache: str) -> bool:
                         "if (stored) { " + PUBLISH_CALL + " }", "return planned;")
             and b.count(PUBLISH_CALL) == 1
             and ordered(h, "*stored = false;", *gets,
+                        "const uint32_t next_n_ubatch = static_cast<uint32_t>(planned_n_ubatch);",
+                        "if (!planned_dequant_f16_figures_locked(device_id, owner, next_n_ubatch, &f16_weights, "
+                        "&f16_per_token)) { return false; }",
                         "const bool q8_stored = planned_mmq_src1_scratch_store_locked(device_id, owner, "
                         "q8_per_token, next_n_ubatch, &q8, nullptr);",
                         "const bool f16_stored = q8_stored && planned_dequant_f16_scratch_store_locked("
                         "device_id, owner, f16_weights, f16_per_token, next_n_ubatch, &f16, nullptr);",
                         "*stored = q8_stored;", "return f16_stored && q8 && f16;")
-            and LOCK not in h and PUBLISH_CALL not in h
-            and h.count("g_planned_load_terms.owners.get(device_id, owner,") == 4
+            and ordered(fig, *fig_gets,
+                        "zone_dequant_f16_planned_for_owner(inputs, g_planned_load_terms.admission[device_id], "
+                        "g_planned_load_terms.moves[device_id], owners.context_live(device_id, owner), n_ubatch, "
+                        "weight_bytes, src1_bytes_per_token);",
+                        "return true;")
+            and LOCK not in h + fig + inp and PUBLISH_CALL not in h + fig + inp
+            and h.count("g_planned_load_terms.owners.get(device_id, owner,") == 2
+            and "planned_load_term::DEQUANT_F16_WEIGHT_BYTES," not in h + fig + inp
+            and not any(s in b + h + fig + inp for s in CACHE_READS)
             and "g_planned_dense_scratch_invalid" not in b + h
-            and ".merged(" not in h and "_bytes_per_token[device_id]" not in h
-            and "_weight_bytes_max[device_id]" not in h)
+            and ".merged(" not in h + fig + inp and ".merged_accepted(" not in h + fig + inp)
 
 
 def claim_owner_plans_at_its_live_contexts_largest(cache: str, table: str, sycl: str) -> bool:
@@ -440,11 +611,13 @@ def claim_owner_plans_at_its_live_contexts_largest(cache: str, table: str, sycl:
             and ordered(h, "const size_t planned_n_ubatch = g_planned_load_terms.owners.planned_n_ubatch(device_id, "
                            "owner);", "if (planned_n_ubatch == 0 || planned_n_ubatch > UINT32_MAX) { return false; }",
                         "const uint32_t next_n_ubatch = static_cast<uint32_t>(planned_n_ubatch);")
-            and ordered(rel, LOCK, "if (!g_planned_load_terms.owners.drop_context(device_id, context, &owner)) "
-                                   "{ return false; }", "bool stored = false;",
+            and ordered(rel, LOCK,
+                        "if (!g_planned_load_terms.owners.drop_context(device_id, context, &owner)) "
+                        "{ return false; }", "bool stored = false;",
                         "if (!planned_dense_scratch_owner_rejected_locked(device_id, owner, nullptr, nullptr)) { "
                         "(void) planned_dense_scratch_replan_locked(device_id, owner, &stored); }",
                         "if (stored) { " + PUBLISH_CALL + " }", "return true;")
+            and not any(s in rel for s in CACHE_READS)
             and ordered(dtor, "(void) ggml_sycl::unified_cache_release_planned_scratch_hold(device, "
                               "planned_scratch_owner);",
                         "(void) ggml_sycl::unified_cache_release_planned_dense_scratch_context(device, "
@@ -640,6 +813,194 @@ def claim_readers_ask_for_their_own_half(sycl: str) -> bool:
             and t.count(any_read) == sum(x.count(any_read) for x in (claim, q8, f16, replan)))
 
 
+# ---- D14: a zone sizing re-plans every model for the plan it will store, before the RUNTIME read ------------------
+
+# The ensure's own members, each set by its field's name (zone_onednn_pp_admission_next_inputs), all six right before
+# the call, so none is left at its default and nothing between them changes one.
+MOVE_INPUT_CAPACITY = "next_inputs.capacity_bytes = zone_capacity(vram_zone_id::ONEDNN);"
+MOVE_INPUT_ZONE = "next_inputs.planned_zone_bytes = onednn_zone;"
+MOVE_INPUT_GIVE_BACK = "next_inputs.give_back = options.give_back != nullptr;"
+MOVE_IN_ENSURE = ("zone_onednn_pp_admission_next_inputs next_inputs; "
+                  "next_inputs.arena_active = arena_active(); " + MOVE_INPUT_GIVE_BACK + " "
+                  "next_inputs.stored = onednn_zone_plan_load(); next_inputs.live = live_plan; "
+                  + MOVE_INPUT_CAPACITY + " " + MOVE_INPUT_ZONE + " "
+                  "const size_t admission_move = planned_dense_scratch_admission_move(dev_id, "
+                  "zone_onednn_pp_admission_next(next_inputs));")
+SETTLE_GUARD = "const planned_dense_scratch_admission_settle_on_exit settle_on_exit{ *this, dev_id, admission_move };"
+# The move's argument that a zone the reserve rounds up admits no less needs the zone floored at the live pair.
+ZONE_FLOOR_WITNESS = "GGML_SYCL_WITNESS(onednn_zone >= live_plan.bare_bytes, "
+RUNTIME_READ = "unified_cache_get_planned_runtime_zone_requirement(dev_id, &planned_runtime_scratch)"
+REPLAN_DEVICE_CALL = "if (planned_dense_scratch_replan_device_locked(device_id)) { " + PUBLISH_CALL + " }"
+# Every writer of the plan a cache's ONEDNN zone was sized from.
+ZONE_PLAN_WRITERS = ("onednn_zone_plan_keep_and_store(", "onednn_zone_plan_keep_short_and_store(",
+                     "onednn_zone_plan_store(", "onednn_zone_plan_put_back(")
+# Every write of the table's admission, its generation or its open moves: an assignment to any of them, the open and
+# the close of a move, or the settle helper that takes the admission and its generation by reference.
+_TABLE_ADMISSION_WRITE = re.compile(r"g_planned_load_terms\.(?:admission|admission_generation|moves)\[[^\]]*\]\s*=(?!=)"
+                                    r"|zone_onednn_pp_admission_moves_(?:open|close)\("
+                                    r"|zone_onednn_pp_admission_settle\(")
+MOVES_REF = "g_planned_load_terms.moves["
+# The settle each caller makes, with the cause its WARN is worded by: the ensure's guard ends a zone sizing, and each
+# restore puts a zone plan back without sizing a zone.
+GUARD_SETTLE = ("planned_dense_scratch_admission_settle(device_id, move, cache.onednn_pp_admission_stamped(), "
+                "planned_dense_scratch_settle_cause::ZONE_SIZING);")
+RESTORE_SETTLE = ("planned_dense_scratch_admission_settle(device, move, cache->onednn_pp_admission_stamped(), "
+                  "planned_dense_scratch_settle_cause::ZONE_PLAN_RESTORE);")
+
+
+def claim_zone_sizing_moves_the_admission_first(cache: str) -> bool:
+    """A zone sizing moves the table's admission to the one it is about to store before it reads the RUNTIME
+    requirement, from its own members (no cache lookup: the constructor's sizing holds g_cache_rw_mutex), and a guard
+    settles it on every exit; every write of the stored zone plan in the sizing comes after the move. Each restore of
+    the zone plan moves for the plan it puts back before the store and settles after. Move and settle are the only
+    writers of the table's admission and its open moves, take the leaf mutex alone, re-plan every owner the device
+    holds but a rejected one and republish, and look up no cache, nor does any helper they call under the leaf (the
+    owner's f16 bytes, the re-plan and its figures and rejection, both publishes); the move opens a slot of its own and
+    returns it, and every settle closes the move its own move returned, no other; the open moves are read only by the
+    figures helper. The settle measures each owner's f16 plan before it commits and names a live owner whose plan rose
+    on a WARN after the lock, worded by the cause its caller passes (the two claim_*_settle_warns_* claims). The
+    ensure checks that the zone it asks for holds the live pair before it moves."""
+    t = norm(cache)
+    ens = body(t, ENSURE_SIG)
+    move = body(t, MOVE_SIG)
+    settle = body(t, SETTLE_SIG)
+    guard = body(t, SETTLE_GUARD_SIG)
+    dev = body(t, REPLAN_DEVICE_SIG)
+    terms_restore = body(t, TERMS_RESTORE_SIG)
+    record_restore = body(t, RECORD_RESTORE_SIG)
+    fig = body(t, FIGURES_LOCKED_SIG)
+    # Every helper the move and the settle reach with the leaf held, besides the device re-plan itself.
+    leaf_helpers = [body(t, sig) for sig in (OWNER_BYTES_SIG, REPLAN_LOCKED_SIG, FIGURES_LOCKED_SIG,
+                                             REJECTED_LOCKED_SIG, PUBLISH_SIG, DENSE_PUBLISH_SIG)]
+    if not all((ens, move, settle, guard, dev, terms_restore, record_restore, fig, *leaf_helpers)):
+        return False
+    moved_at = ens.find(MOVE_IN_ENSURE)
+    writers_after_move = all(ens.find(w) < 0 or ens.find(w) > moved_at for w in ZONE_PLAN_WRITERS)
+    writers_scoped = all(
+        t.count(w) - t.count("unified_cache::" + w) == sum(x.count(w) for x in (ens, terms_restore, record_restore))
+        for w in ZONE_PLAN_WRITERS)
+    admission_writes = _TABLE_ADMISSION_WRITE.findall(t)
+    return (moved_at >= 0 and writers_after_move and writers_scoped
+            and ordered(ens, MOVE_IN_ENSURE, SETTLE_GUARD, "const size_t runtime_floor = "
+                        "unified_cache_runtime_zone_floor_bytes();", RUNTIME_READ)
+            and ens.count("planned_dense_scratch_admission_move(") == 1 and ens.count(SETTLE_GUARD) == 1
+            and ens.count(ZONE_FLOOR_WITNESS) == 1 and ordered(ens, ZONE_FLOOR_WITNESS, MOVE_IN_ENSURE)
+            and ordered(guard, "const unified_cache & cache;", "int device_id;", "size_t move;",
+                        "~planned_dense_scratch_admission_settle_on_exit() { " + GUARD_SETTLE + " }")
+            and ordered(terms_restore, "unified_cache * const cache = get_existing_unified_cache_for_device(device);",
+                        "const size_t move = planned_dense_scratch_admission_move(device, "
+                        "cache->onednn_pp_admission_with(onednn_zone_plan));",
+                        "cache->onednn_zone_plan_store(onednn_zone_plan);", RESTORE_SETTLE)
+            and ordered(record_restore, "unified_cache * const cache = get_existing_unified_cache_for_device(device);",
+                        "const size_t move = planned_dense_scratch_admission_move(device, "
+                        "cache->onednn_pp_admission_with(prior.onednn_zone_plan));",
+                        "cache->onednn_zone_plan_put_back(written.onednn_zone_plan, prior.onednn_zone_plan);",
+                        RESTORE_SETTLE)
+            # The move's definition and its three callers: the ensure, load_published_terms::restore and
+            # load_published_record::restore. The settle's definition and its three callers: the ensure's guard
+            # (~planned_dense_scratch_admission_settle_on_exit) and the same two restores. All checked above; a new
+            # caller changes these counts.
+            and t.count("planned_dense_scratch_admission_move(") == 4
+            and t.count("planned_dense_scratch_admission_settle(") == 4
+            and ordered(move, "if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) { "
+                        "return zone_onednn_pp_admission_moves::slots; }", LOCK,
+                        "const size_t move = zone_onednn_pp_admission_moves_open("
+                        "g_planned_load_terms.moves[device_id], next);", REPLAN_DEVICE_CALL, "return move;")
+            and ordered(settle, "if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) { return; }", LOCK,
+                        "before[owner.slot] = planned_dequant_f16_owner_bytes_locked(device_id, owner);",
+                        "(void) zone_onednn_pp_admission_settle(g_planned_load_terms.admission[device_id], "
+                        "g_planned_load_terms.admission_generation[device_id], stored);",
+                        "zone_onednn_pp_admission_moves_close(g_planned_load_terms.moves[device_id], move);",
+                        REPLAN_DEVICE_CALL,
+                        "const size_t after = planned_dequant_f16_owner_bytes_locked(device_id, owner);",
+                        "if (owners.context_live(device_id, owner) && after > before[owner.slot]) {",
+                        "}); } for (size_t i = 0; i < n_raised; ++i) {", "GGML_LOG_WARN(", "raised[i].owner.slot",
+                        "raised[i].before", "raised[i].after")
+            and move.count(LOCK) == 1 and settle.count(LOCK) == 1
+            and not any(s in x for x in (move, settle, dev, *leaf_helpers) for s in CACHE_READS)
+            # The three writes: the move's zone_onednn_pp_admission_moves_open, the settle's
+            # zone_onednn_pp_admission_settle and its zone_onednn_pp_admission_moves_close. A new writer changes this.
+            and len(admission_writes) == 3
+            and len(admission_writes) == len(_TABLE_ADMISSION_WRITE.findall(move + settle))
+            and move.count("zone_onednn_pp_admission_moves_open(") == 1
+            and settle.count("zone_onednn_pp_admission_moves_close(") == 1
+            # The three references to the open moves: the move's open, the settle's close and the figures helper's
+            # read (planned_dequant_f16_figures_locked). A new reader or writer changes this count.
+            and t.count(MOVES_REF) == sum(x.count(MOVES_REF) for x in (move, settle, fig)) == 3
+            and ordered(dev, "bool changed = false;",
+                        "g_planned_load_terms.owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {",
+                        "bool stored = false;",
+                        "if (!planned_dense_scratch_owner_rejected_locked(device_id, owner, nullptr, nullptr)) { "
+                        "(void) planned_dense_scratch_replan_locked(device_id, owner, &stored); }",
+                        "changed = changed || stored;", "return changed;")
+            and LOCK not in dev and PUBLISH_CALL not in dev)
+
+
+SETTLE_WARN_IF = "if (cause == planned_dense_scratch_settle_cause::ZONE_SIZING) {"
+SETTLE_WARN_ELSE = "} else {"
+# Both WARNs name the device, the owner by slot and generation, and its plan before and after the rise.
+SETTLE_WARN_ARGS = ("device_id, raised[i].owner.slot, (unsigned long long) raised[i].owner.generation, "
+                    "raised[i].before / (1024.0 * 1024.0), raised[i].after / (1024.0 * 1024.0));")
+_C_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def settle_warn_branches(cache: str) -> tuple[str, str]:
+    """The settle's two WARN branches as norm() text: the one under ZONE_SIZING and the else after it. Both empty
+    unless the settle's WARNs are that one if/else with one GGML_LOG_WARN in each branch."""
+    settle = body(norm(cache), SETTLE_SIG)
+    at = settle.find(SETTLE_WARN_IF)
+    if at < 0:
+        return "", ""
+    sizing = body(settle[at:], SETTLE_WARN_IF)
+    tail = settle[at + len(SETTLE_WARN_IF) - 1 + len(sizing) - 1:]
+    other = body(tail, SETTLE_WARN_ELSE) if tail.startswith(SETTLE_WARN_ELSE) else ""
+    if (not sizing or not other or settle.count("GGML_LOG_WARN(") != 2
+            or sizing.count("GGML_LOG_WARN(") != 1 or other.count("GGML_LOG_WARN(") != 1):
+        return "", ""
+    return sizing, other
+
+
+def warn_message(branch: str) -> str:
+    """The format string of a branch's WARN: its adjacent string literals joined, so a re-wrap moves no pin."""
+    return "".join(_C_STRING.findall(branch))
+
+
+def claim_sizing_settle_warns_of_a_rise_after_the_runtime_zone(cache: str) -> bool:
+    """A zone sizing's settle words its WARN as what happened: the plan stored refuses more than the zone sizing planned
+    for, and the owner's plan rose after the RUNTIME zone was sized. The ensure's guard is the one caller that passes
+    ZONE_SIZING, and the branch under it names the owner and both figures and no restore."""
+    t = norm(cache)
+    sizing, _ = settle_warn_branches(cache)
+    msg = warn_message(sizing)
+    return (body(t, SETTLE_GUARD_SIG).count(GUARD_SETTLE) == 1
+            # The settle's branch and the guard's call; a new caller that settles as a sizing changes this count.
+            and t.count("planned_dense_scratch_settle_cause::ZONE_SIZING") == 2
+            and SETTLE_WARN_ARGS in sizing
+            and "the ONEDNN zone plan stored refuses more than the zone sizing planned for" in msg
+            and "model slot %u generation %llu has a live context" in msg
+            and msg.endswith("rose from %.1f MB to %.1f MB after the RUNTIME zone was sized\\n")
+            and "restore" not in msg)
+
+
+def claim_restore_settle_warns_that_no_runtime_zone_was_sized(cache: str) -> bool:
+    """A restore's settle words its WARN as what happened: the zone plan the restore put back refuses more than the
+    restore planned for, and a restore sizes no RUNTIME zone. Both restores pass ZONE_PLAN_RESTORE, the cause has no
+    third value (the else branch is the restore's), and that branch names the owner and both figures and no sizing."""
+    t = norm(cache)
+    _, restore = settle_warn_branches(cache)
+    msg = warn_message(restore)
+    return (body(t, TERMS_RESTORE_SIG).count(RESTORE_SETTLE) == 1
+            and body(t, RECORD_RESTORE_SIG).count(RESTORE_SETTLE) == 1
+            # The two restores' calls; the settle's else branch does not name the cause.
+            and t.count("planned_dense_scratch_settle_cause::ZONE_PLAN_RESTORE") == 2
+            and body(t, SETTLE_CAUSE_SIG) == "{ ZONE_SIZING, ZONE_PLAN_RESTORE, }"
+            and SETTLE_WARN_ARGS in restore
+            and "the ONEDNN zone plan a restore put back refuses more than the restore planned for" in msg
+            and "model slot %u generation %llu has a live context" in msg
+            and msg.endswith("rose from %.1f MB to %.1f MB; a restore sizes no RUNTIME zone for it\\n")
+            and "zone sizing" not in msg and "was sized" not in msg)
+
+
 # ---- positive runs --------------------------------------------------------------------------------------------------
 
 
@@ -667,8 +1028,24 @@ def test_dense_plan_is_published_from_the_merge():
     assert claim_dense_plan_is_published_from_the_merge(CACHE)
 
 
+def test_readers_take_one_snapshot_under_the_leaf():
+    assert claim_readers_take_one_snapshot_under_the_leaf(CACHE)
+
+
 def test_replan_rederives_the_owners_own_inputs():
     assert claim_replan_rederives_the_owners_own_inputs(CACHE)
+
+
+def test_zone_sizing_moves_the_admission_first():
+    assert claim_zone_sizing_moves_the_admission_first(CACHE)
+
+
+def test_sizing_settle_warns_of_a_rise_after_the_runtime_zone():
+    assert claim_sizing_settle_warns_of_a_rise_after_the_runtime_zone(CACHE)
+
+
+def test_restore_settle_warns_that_no_runtime_zone_was_sized():
+    assert claim_restore_settle_warns_that_no_runtime_zone_was_sized(CACHE)
 
 
 def test_owner_plans_at_its_live_contexts_largest():
@@ -844,8 +1221,8 @@ def test_mutant_dense_publish_sizing_q8_at_the_f16_n_ubatch_fails():
 def test_mutant_replan_from_the_merged_inputs_fails():
     assert not claim_replan_rederives_the_owners_own_inputs(
         _once(CACHE, "planned_mmq_src1_scratch_store_locked(device_id, owner, q8_per_token,",
-              "planned_mmq_src1_scratch_store_locked(device_id, owner, "
-              "g_planned_mmq_src1_bytes_per_token[device_id].load(std::memory_order_acquire),",
+              "planned_mmq_src1_scratch_store_locked(device_id, owner, g_planned_load_terms.owners.merged_accepted("
+              "device_id, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, planned_load_term::MMQ_SRC1_REJECTED),",
               within=REPLAN_LOCKED_SIG))
 
 
@@ -932,6 +1309,11 @@ def test_mutant_release_not_re_planning_fails():
               within=RELEASE_SIG), TABLE, SYCL)
 
 
+def test_mutant_release_looking_up_the_cache_under_the_leaf_mutex_fails():
+    assert not claim_owner_plans_at_its_live_contexts_largest(
+        _once(CACHE, LOCK, LOCK + " (void) get_unified_cache_for_device(device_id);", within=RELEASE_SIG), TABLE, SYCL)
+
+
 def test_mutant_release_not_republishing_fails():
     assert not claim_owner_plans_at_its_live_contexts_largest(
         _once(CACHE, "if (stored) { planned_load_terms_publish_locked(); }", "", within=RELEASE_SIG), TABLE, SYCL)
@@ -950,7 +1332,339 @@ def test_mutant_q8_setter_not_recording_the_load_n_ubatch_fails():
 
 def test_mutant_f16_setter_not_recording_the_load_n_ubatch_fails():
     assert not claim_f16_setter_is_the_owner_store(
-        _once(CACHE, "&planned, replaced) && " + LOAD_N_UBATCH_SET, "&planned, replaced);", within=F16_SET_SIG))
+        _once(CACHE, "{ planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH, n_ubatch },", "", within=F16_SET_SIG))
+
+
+def test_mutant_f16_setter_not_storing_its_inputs_fails():
+    assert not claim_f16_setter_is_the_owner_store(
+        _once(CACHE, F16_INPUTS_SET + " &&", "", within=F16_SET_SIG))
+
+
+def test_mutant_f16_setter_dropping_the_pair_inputs_fails():
+    assert not claim_f16_setter_is_the_owner_store(
+        _once(CACHE, "terms[3 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], "
+              "inputs.pairs.pair[i].weight_bytes };",
+              "terms[3 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], 0 };", within=F16_SET_SIG))
+
+
+def test_mutant_f16_setter_storing_its_every_n_ubatch_inputs_as_the_figures_fails():
+    # The setter this one replaced: it stored the every-n_ubatch inputs while the plan readers derived pair figures.
+    assert not claim_f16_setter_is_the_owner_store(
+        _once(CACHE, "planned_dequant_f16_scratch_store_locked(device_id, owner, weights, per_token,",
+              "planned_dequant_f16_scratch_store_locked(device_id, owner, max_weight_bytes, src1_bytes_per_token,",
+              within=F16_SET_SIG))
+
+
+def test_mutant_f16_setter_reading_the_cache_admission_fails():
+    assert not claim_f16_setter_is_the_owner_store(
+        _once(CACHE, "bool planned = false;",
+              "bool planned = false; (void) get_unified_cache_for_device(device_id);", within=F16_SET_SIG))
+
+
+def test_mutant_replan_sizing_the_f16_figures_as_stored_fails():
+    assert not claim_replan_rederives_the_owners_own_inputs(
+        _once(CACHE, "zone_dequant_f16_planned_for_owner(inputs, g_planned_load_terms.admission[device_id],",
+              "*weight_bytes = inputs.weight_bytes; *src1_bytes_per_token = inputs.src1_bytes_per_token; "
+              "(void) (inputs, g_planned_load_terms.admission[device_id],", within=FIGURES_LOCKED_SIG))
+
+
+def test_mutant_replan_deriving_the_f16_figures_at_another_n_ubatch_fails():
+    assert not claim_replan_rederives_the_owners_own_inputs(
+        _once(CACHE, "planned_dequant_f16_figures_locked(device_id, owner, next_n_ubatch,",
+              "planned_dequant_f16_figures_locked(device_id, owner, static_cast<uint32_t>(owner_n_ubatch),",
+              within=REPLAN_LOCKED_SIG))
+
+
+def test_mutant_f16_figures_from_the_cache_admission_fails():
+    assert not claim_replan_rederives_the_owners_own_inputs(
+        _once(CACHE, "zone_dequant_f16_planned_for_owner(inputs, g_planned_load_terms.admission[device_id],",
+              "zone_dequant_f16_planned_for_owner(inputs, get_unified_cache_for_device(device_id)->"
+              "onednn_pp_admission(),", within=FIGURES_LOCKED_SIG))
+
+
+def test_mutant_f16_figures_ignoring_the_move_fails():
+    assert not claim_replan_rederives_the_owners_own_inputs(
+        _once(CACHE, "g_planned_load_terms.moves[device_id], owners.context_live",
+              "zone_onednn_pp_admission_moves{}, owners.context_live", within=FIGURES_LOCKED_SIG))
+
+
+def test_mutant_f16_figures_planning_every_owner_as_live_fails():
+    assert not claim_replan_rederives_the_owners_own_inputs(
+        _once(CACHE, "owners.context_live(device_id, owner), n_ubatch,", "true, n_ubatch,",
+              within=FIGURES_LOCKED_SIG))
+
+
+def test_mutant_replan_looking_up_the_cache_under_the_leaf_mutex_fails():
+    assert not claim_replan_rederives_the_owners_own_inputs(
+        _once(CACHE, LOCK, LOCK + " (void) get_unified_cache_for_device(device_id);", within=REPLAN_SIG))
+
+
+def test_mutant_snapshot_dropping_the_f16_inputs_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.f16[snapshot.n_f16++] = inputs;", "(void) inputs;", within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_inputs_from_a_rejected_owner_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "owners.get(device_id, owner, f16_flag, &rejected) &&", "", within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_past_the_model_slots_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.n_f16 < lifecycle::model_slot_count &&", "", within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_merging_the_pairs_slot_by_slot_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.f16[snapshot.n_f16++] = inputs;",
+              "(void) inputs; snapshot.n_f16 = 1; snapshot.f16[0].pairs.pair[0].weight_bytes = "
+              "owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_PAIR_0_WEIGHT_BYTES, f16_flag);",
+              within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_adding_the_owners_pairs_together_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.f16[snapshot.n_f16++] = inputs;",
+              "for (const zone_dequant_f16_pair & pair : inputs.pairs.pair) { "
+              "zone_dequant_f16_pairs_add(snapshot.f16[0].pairs, pair.weight_bytes, pair.src1_bytes_per_token); } "
+              "snapshot.n_f16 = 1;", within=SNAPSHOT_SIG))
+
+
+def test_mutant_room_planning_one_owner_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.f16, snapshot.n_f16, snapshot.admission, n_ubatch,",
+              "snapshot.f16, 1, snapshot.admission, n_ubatch,", within=BYTES_AT_FOR_SIG))
+
+
+def test_mutant_fit_search_planning_one_owner_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.f16, snapshot.n_f16, snapshot.admission, other,",
+              "snapshot.f16, 1, snapshot.admission, other,", within=FIT_SIG))
+
+
+def test_mutant_figures_reading_one_pair_slot_fails():
+    assert not claim_replan_rederives_the_owners_own_inputs(
+        _once(CACHE, "for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {",
+              "for (int i = 0; i < 1; ++i) {", within=INPUTS_LOCKED_SIG))
+
+
+def test_mutant_snapshot_reading_the_owners_figures_for_the_inputs_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)",
+              "owners.get(device_id, owner, planned_load_term::DEQUANT_F16_WEIGHT_BYTES, &inputs.weight_bytes)",
+              within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_outside_the_leaf_mutex_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(_once(CACHE, LOCK, "", within=SNAPSHOT_SIG))
+
+
+def test_mutant_snapshot_reading_the_cache_admission_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.admission = g_planned_load_terms.admission[device_id];",
+              "snapshot.admission = get_unified_cache_for_device(device_id)->onednn_pp_admission();",
+              within=SNAPSHOT_SIG))
+
+
+def test_mutant_fit_taking_a_second_snapshot_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "unified_cache * cache = get_unified_cache_for_device(device_id);",
+              "unified_cache * cache = get_unified_cache_for_device(device_id); (void) "
+              "planned_dense_scratch_snapshot_of(device_id);", within=FIT_SIG))
+
+
+def test_mutant_retired_input_atomic_back_fails():
+    assert not claim_dense_plan_is_published_from_the_merge(
+        _once(CACHE, "static void planned_dense_scratch_publish_locked(int device_id) {",
+              "static std::atomic<size_t> g_planned_dequant_f16_pair_weight_bytes_max[GGML_SYCL_MAX_DEVICES]; "
+              "static void planned_dense_scratch_publish_locked(int device_id) {"))
+
+
+def test_mutant_zone_sizing_moving_after_the_runtime_read_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(_once(CACHE, MOVE_IN_ENSURE, "", within=ENSURE_SIG),
+              "size_t planned_runtime_scratch = 0;", MOVE_IN_ENSURE + " size_t planned_runtime_scratch = 0;",
+              within=ENSURE_SIG))
+
+
+def test_mutant_zone_sizing_without_the_settle_guard_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(_once(CACHE, SETTLE_GUARD, "", within=ENSURE_SIG))
+
+
+def test_mutant_zone_sizing_reading_the_stored_plan_for_the_move_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, MOVE_IN_ENSURE,
+              "const size_t admission_move = planned_dense_scratch_admission_move(dev_id, onednn_pp_admission());",
+              within=ENSURE_SIG))
+
+
+def test_mutant_zone_sizing_moving_a_give_back_as_a_rebuild_fails():
+    # A give-back keeps a zone too small for the live pair as built and stores nothing; moved as a sizing that may
+    # rebuild, it would admit the live pair over a zone nobody builds.
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, MOVE_INPUT_GIVE_BACK, "next_inputs.give_back = false;", within=ENSURE_SIG))
+
+
+def test_mutant_zone_sizing_swapping_the_two_zone_sizes_fails():
+    # The zone's capacity now and the zone the reserve is asked for are both sizes; swapped, the move would plan a
+    # kept zone over the size asked for and a rebuild over the zone it replaces.
+    swapped = _once(_once(CACHE, MOVE_INPUT_CAPACITY, "next_inputs.capacity_bytes = onednn_zone;", within=ENSURE_SIG),
+                    MOVE_INPUT_ZONE, "next_inputs.planned_zone_bytes = zone_capacity(vram_zone_id::ONEDNN);",
+                    within=ENSURE_SIG)
+    assert not claim_zone_sizing_moves_the_admission_first(swapped)
+
+
+def test_mutant_zone_sizing_without_the_zone_floor_witness_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, ZONE_FLOOR_WITNESS + '"the planned ONEDNN zone is below the live plan\'s pair");', "",
+              within=ENSURE_SIG))
+
+
+def test_mutant_zone_plan_written_outside_a_move_fails():
+    # The pair-bound accessor reads the stored plan; one that also stored a plan would move the admission with no
+    # move open and no settle after.
+    read = "const zone_onednn_pp_admission admission = cache->onednn_pp_admission();"
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, read, read + " cache->onednn_zone_plan_store(zone_onednn_plan{});", within=PAIR_BOUND_SIG))
+
+
+# A helper the settle calls with the leaf held that looked up a cache would take g_cache_rw_mutex under the leaf, the
+# order the cache's own sizing takes the other way round.
+LEAF_CACHE_READ = "(void) get_existing_unified_cache_for_device(0);"
+
+
+def test_mutant_owner_bytes_reading_a_cache_under_the_leaf_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, OWNER_BYTES_SIG + " {", OWNER_BYTES_SIG + " { " + LEAF_CACHE_READ))
+
+
+def test_mutant_publish_reading_a_cache_under_the_leaf_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, PUBLISH_SIG + " {", PUBLISH_SIG + " { " + LEAF_CACHE_READ))
+
+
+def test_mutant_dense_publish_reading_a_cache_under_the_leaf_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, DENSE_PUBLISH_SIG + " {", DENSE_PUBLISH_SIG + " { " + LEAF_CACHE_READ))
+
+
+def test_mutant_terms_restore_without_the_move_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "const size_t move = planned_dense_scratch_admission_move(device, "
+              "cache->onednn_pp_admission_with(onednn_zone_plan));",
+              "const size_t move = zone_onednn_pp_admission_moves::slots;", within=TERMS_RESTORE_SIG))
+
+
+def test_mutant_record_restore_without_the_settle_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(_once(CACHE, RESTORE_SETTLE, "", within=RECORD_RESTORE_SIG))
+
+
+def test_mutant_move_looking_up_the_cache_under_the_leaf_mutex_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, LOCK, LOCK + " (void) get_unified_cache_for_device(device_id);", within=MOVE_SIG))
+
+
+def test_mutant_move_not_re_planning_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(_once(CACHE, REPLAN_DEVICE_CALL, "", within=MOVE_SIG))
+
+
+def test_mutant_settle_leaving_the_move_open_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "zone_onednn_pp_admission_moves_close(g_planned_load_terms.moves[device_id], move);", "",
+              within=SETTLE_SIG))
+
+
+def test_mutant_settle_closing_every_open_move_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "zone_onednn_pp_admission_moves_close(g_planned_load_terms.moves[device_id], move);",
+              "g_planned_load_terms.moves[device_id] = zone_onednn_pp_admission_moves{};", within=SETTLE_SIG))
+
+
+def test_mutant_move_writing_one_shared_slot_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "const size_t move = zone_onednn_pp_admission_moves_open(g_planned_load_terms.moves[device_id], "
+              "next);", "g_planned_load_terms.moves[device_id].next[0] = next; "
+              "g_planned_load_terms.moves[device_id].open[0] = true; const size_t move = 0;", within=MOVE_SIG))
+
+
+def test_mutant_guard_settling_a_move_it_did_not_open_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, GUARD_SETTLE, GUARD_SETTLE.replace("(device_id, move,", "(device_id, 0,"),
+              within=SETTLE_GUARD_SIG))
+
+
+def test_mutant_restore_settling_a_move_it_did_not_open_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, RESTORE_SETTLE,
+              RESTORE_SETTLE.replace("(device, move,", "(device, zone_onednn_pp_admission_moves::slots,"),
+              within=RECORD_RESTORE_SIG))
+
+
+def test_mutant_restore_settle_warning_as_a_zone_sizing_fails():
+    # The wording before the cause: a restore's rise reported as one that came after a RUNTIME zone was sized, when a
+    # restore sizes none.
+    assert not claim_restore_settle_warns_that_no_runtime_zone_was_sized(
+        _once(CACHE, '"%.1f MB to %.1f MB; a restore sizes no RUNTIME zone for it\\n"',
+              '"%.1f MB to %.1f MB after the RUNTIME zone was sized\\n"', within=SETTLE_SIG))
+
+
+def test_mutant_sizing_settle_warning_as_a_restore_fails():
+    assert not claim_sizing_settle_warns_of_a_rise_after_the_runtime_zone(
+        _once(CACHE, '"%.1f MB after the RUNTIME zone was sized\\n"',
+              '"%.1f MB; a restore sizes no RUNTIME zone for it\\n"', within=SETTLE_SIG))
+
+
+def test_mutant_guard_settling_as_a_restore_fails():
+    assert not claim_sizing_settle_warns_of_a_rise_after_the_runtime_zone(
+        _once(CACHE, GUARD_SETTLE, GUARD_SETTLE.replace("::ZONE_SIZING", "::ZONE_PLAN_RESTORE"),
+              within=SETTLE_GUARD_SIG))
+
+
+def test_mutant_restore_settling_as_a_zone_sizing_fails():
+    assert not claim_restore_settle_warns_that_no_runtime_zone_was_sized(
+        _once(CACHE, RESTORE_SETTLE, RESTORE_SETTLE.replace("::ZONE_PLAN_RESTORE", "::ZONE_SIZING"),
+              within=RECORD_RESTORE_SIG))
+
+
+def test_mutant_settle_cause_with_a_third_value_fails():
+    # A third cause would take the else branch and be told a restore put the zone plan back.
+    assert not claim_restore_settle_warns_that_no_runtime_zone_was_sized(
+        _once(CACHE, "ZONE_PLAN_RESTORE, };", "ZONE_PLAN_RESTORE, CACHE_CONSTRUCTION, };"))
+
+
+def test_mutant_settle_warning_on_a_context_less_owner_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "if (owners.context_live(device_id, owner) && after > before[owner.slot]) {",
+              "if (after > before[owner.slot]) {", within=SETTLE_SIG))
+
+
+def test_mutant_a_third_writer_of_the_table_admission_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "*stored = false;", "*stored = false; g_planned_load_terms.moves[device_id] = {};",
+              within=REPLAN_LOCKED_SIG))
+
+
+def test_mutant_settle_writing_the_admission_whatever_its_generation_fails():
+    # Last writer wins: a settle that read the zone before a later sizing would replace that sizing's admission.
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "(void) zone_onednn_pp_admission_settle(g_planned_load_terms.admission[device_id], "
+              "g_planned_load_terms.admission_generation[device_id], stored);",
+              "g_planned_load_terms.admission[device_id] = stored.admission;", within=SETTLE_SIG))
+
+
+def test_mutant_guard_reading_the_admission_and_its_generation_apart_fails():
+    # Two reads: a sizing between them pairs an older admission with a newer generation, which no later settle replaces.
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "cache.onednn_pp_admission_stamped()",
+              "zone_onednn_pp_admission_stamped{ cache.onednn_pp_admission(), "
+              "cache.onednn_pp_admission_stamped().generation }", within=SETTLE_GUARD_SIG))
+
+
+def test_mutant_device_replan_re_planning_a_rejected_owner_fails():
+    assert not claim_zone_sizing_moves_the_admission_first(
+        _once(CACHE, "if (!planned_dense_scratch_owner_rejected_locked(device_id, owner, nullptr, nullptr)) { "
+              "(void) planned_dense_scratch_replan_locked(device_id, owner, &stored); }",
+              "(void) planned_dense_scratch_replan_locked(device_id, owner, &stored);", within=REPLAN_DEVICE_SIG))
 
 
 def test_mutant_merge_helper_back_fails():

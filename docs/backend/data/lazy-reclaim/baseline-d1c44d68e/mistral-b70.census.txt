@@ -1,0 +1,859 @@
+0.00.004.173 I llama_completion: llama backend init
+0.00.296.352 W [SYCL] Device 0 alloc caps: raw=32002.9 MB, safe=30352.4 MB, host_unified=no
+0.00.296.896 I llama_completion: load the model and apply lora adapter, if any
+0.00.958.974 W [PLACE-4-WOQ] dense oneDNN WOQ alternates: device=0 eligible=225 added=225 skipped_capacity=0 no_layout_bytes=0 charged=4450.0 MB remaining=15250.1 MB
+0.00.978.095 W [PLACE-4-WOQ] dense oneDNN WOQ alternates: device=0 eligible=225 added=225 skipped_capacity=0 no_layout_bytes=0 charged=4450.0 MB remaining=15250.1 MB
+0.01.316.704 W load_tensors: [LOAD-PLAN] compute slot on device 0: probe bound 112.0 MiB reserved in RUNTIME, admitted 112.0 MiB (1 of 1 recorded); measured at n_ctx 32768 ubatch 512, the context and micro-batch this load was told (the training context and ubatch 512 where it was told none); measure 9 ms probe, 7 ms admitted
+0.01.323.253 W [LOAD-PLAN] late check on device 0: compute term equal (112.0 MiB), early reservation stands
+0.31.114.592 W [HOSTMEM] phase=load-end | process: rss_anon=0.27 rss_file=4.09 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 4.00 GB zones(used/cap GB): dev0{pool=4.00 GB chunks=2 WEIGHT=0.00/0.06 KV=0.00/0.06 STAGING=0.10/0.22 SCRATCH=0.00/0.13} | ledger: sycl_host_buffers=0.00 host_expert_copy_cumulative=0.00 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=176.70 Shmem=1.80 AnonPages=58.36 Cached=125.16 Slab=7.14 kernel_other(driver BOs)=5.74 GB
+0.31.139.492 W [MOE-EXEC] h2d probe device 0: 25.2 GB/s (probed, not stored; iterations 23.8-25.2)
+0.31.139.505 W [FILE-MAPPED] counters: stream_dma_refusals=0 device_copies_outside_materialization=0
+[SYCL-REPORT] planned_host load_txn=1 weight_host_bytes=0 multi_device=0
+[SYCL-REPORT] moe_zero_gpu_expert_tensors dev=0 load_txn=1 moe_tensors=0 zero_gpu_expert_tensors=0
+[SYCL-REPORT] zone_figures dev=0 point=load_end zone=ONEDNN capacity=1205862400 used=0 available=1205862400 largest_free=1205862400
+0.31.324.261 W [SYCL-PLAN] tuning cache disabled: n_ubatch=0 (/home/kainlan/.cache/llama.cpp/sycl-tuning/IntelR_ArcTM_Pro_B70_Graphics-ubatch.json)
+0.31.327.752 W [ATTN-HOST] staging not planned (host dispatch off)
+[SYCL] buffer-scoped provenance: minted first buffer owner id=0x8000000000000d24 slot=4294967294
+[SYCL-REPORT] landing dev=0 buft=SYCL0 size=117440512 origin="arena RUNTIME zone" tier=device-vram
+[SYCL-REPORT] zone_figures dev=0 point=after_backend_buffer zone=RUNTIME capacity=536870912 used=125698304 available=411172608 largest_free=411172608
+[SYCL-REPORT] zone_figures dev=0 point=after_backend_buffer zone=SCRATCH capacity=536870912 used=0 available=536870912 largest_free=536870912
+0.31.329.224 W [SYCL] buffer-scoped provenance: minted first buffer owner id=0x8000000000000d24 slot=4294967294
+0.31.329.242 W [SCRATCH-STATS] device=0 compute_buffer=SYCL0 size=112.0 MB zone=runtime planned_compute_term=112.0 MiB
+[SYCL-REPORT] landing dev=0 buft=SYCL0 size=234881024 origin="arena RUNTIME zone" tier=device-vram
+[SYCL-REPORT] zone_figures dev=0 point=after_backend_buffer zone=RUNTIME capacity=536870912 used=251396352 available=285474560 largest_free=277216768
+[SYCL-REPORT] zone_figures dev=0 point=after_backend_buffer zone=SCRATCH capacity=536870912 used=0 available=536870912 largest_free=536870912
+0.31.337.126 W [SCRATCH-STATS] device=0 compute_buffer=SYCL0 size=224.0 MB zone=runtime planned_compute_term=112.0 MiB
+[SYCL-REPORT] landing dev=0 buft=SYCL0 size=469762048 origin="arena RUNTIME zone" tier=device-vram
+[SYCL-REPORT] zone_figures dev=0 point=after_backend_buffer zone=RUNTIME capacity=536870912 used=33030400 available=503840512 largest_free=479067392
+[SYCL-REPORT] zone_figures dev=0 point=after_backend_buffer zone=SCRATCH capacity=536870912 used=0 available=536870912 largest_free=536870912
+0.31.341.228 W [SCRATCH] device 0: the RUNTIME-zone request 'backend-buffer-runtime-zone' (448.0 MB) was held back so the planned dense scratch can still be materialized (hold 168.0 MB, zone free 480.5 MB) and was placed in the arena's KV zone; later ones are counted, not logged (see hold_spills_raw / hold_spills_kv_zone in [SCRATCH-STATS])
+0.31.341.242 W [SCRATCH-STATS] device=0 compute_buffer=SYCL0 size=448.0 MB zone=kv planned_compute_term=112.0 MiB
+0.31.342.697 W [SYCL-PLAN] auto n_ubatch=2048 for n_ctx=32768 n_batch=2048 (tried 512,1024,2048; ladder exhausted); pass -ub N to override
+0.31.342.713 I cmn          init: llama threadpool init, n_threads = 4
+[SYCL] buffer-scoped provenance: registered first tensor name=embd owner=0x8000000000000d2a offset=0 nbytes=32768 device=0
+0.31.343.409 W [SYCL] buffer-scoped provenance: registered first tensor name=embd owner=0x8000000000000d2a offset=0 nbytes=32768 device=0
+0.31.343.418 W [SYCL] tensor usage UNKNOWN: name=embd type=f32 ne=[4096,2,1,1]
+0.31.343.424 W [SYCL] tensor usage UNKNOWN: name=node_1 type=f32 ne=[4096,2,1,1]
+0.31.343.429 W [SYCL] tensor usage UNKNOWN: name=node_2 type=f32 ne=[4096,2,1,1]
+0.31.343.440 W [SYCL] tensor usage UNKNOWN: name=norm-0 type=f32 ne=[4096,2,1,1]
+0.31.343.451 W [SYCL] tensor usage UNKNOWN: name=Qcur-0 type=f32 ne=[4096,2,1,1]
+0.31.343.465 W [SYCL] tensor usage UNKNOWN: name=Vcur-0 type=f32 ne=[1024,2,1,1]
+0.31.343.474 W [SYCL] tensor usage UNKNOWN: name=Kcur-0 type=f32 ne=[1024,2,1,1]
+0.31.343.535 W [SYCL] tensor usage UNKNOWN: name=Qcur-0 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.343.543 W [SYCL] tensor usage UNKNOWN: name=node_25 type=f32 ne=[128,32,2,1]
+0.31.343.553 W [SYCL] tensor usage UNKNOWN: name=attn_out-0 type=f32 ne=[4096,2,1,1]
+0.31.343.558 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-0 type=f32 ne=[4096,2,1,1]
+0.31.343.574 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-0 type=f32 ne=[14336,2,1,1]
+0.31.343.580 W [SYCL] tensor usage UNKNOWN: name=ffn_up-0 type=f32 ne=[14336,2,1,1]
+0.31.343.586 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-0 type=f32 ne=[14336,2,1,1]
+0.31.343.591 W [SYCL] tensor usage UNKNOWN: name=ffn_out-0 type=f32 ne=[4096,2,1,1]
+0.31.343.597 W [SYCL] tensor usage UNKNOWN: name=l_out-0 type=f32 ne=[4096,2,1,1]
+0.31.343.604 W [SYCL] tensor usage UNKNOWN: name=norm-1 type=f32 ne=[4096,2,1,1]
+0.31.343.615 W [SYCL] tensor usage UNKNOWN: name=Qcur-1 type=f32 ne=[4096,2,1,1]
+0.31.343.629 W [SYCL] tensor usage UNKNOWN: name=Vcur-1 type=f32 ne=[1024,2,1,1]
+0.31.343.639 W [SYCL] tensor usage UNKNOWN: name=Kcur-1 type=f32 ne=[1024,2,1,1]
+0.31.343.689 W [SYCL] tensor usage UNKNOWN: name=Qcur-1 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.343.696 W [SYCL] tensor usage UNKNOWN: name=node_57 type=f32 ne=[128,32,2,1]
+0.31.343.706 W [SYCL] tensor usage UNKNOWN: name=attn_out-1 type=f32 ne=[4096,2,1,1]
+0.31.343.711 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-1 type=f32 ne=[4096,2,1,1]
+0.31.343.727 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-1 type=f32 ne=[14336,2,1,1]
+0.31.343.733 W [SYCL] tensor usage UNKNOWN: name=ffn_up-1 type=f32 ne=[14336,2,1,1]
+0.31.343.739 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-1 type=f32 ne=[14336,2,1,1]
+0.31.343.744 W [SYCL] tensor usage UNKNOWN: name=ffn_out-1 type=f32 ne=[4096,2,1,1]
+0.31.343.751 W [SYCL] tensor usage UNKNOWN: name=l_out-1 type=f32 ne=[4096,2,1,1]
+0.31.343.757 W [SYCL] tensor usage UNKNOWN: name=norm-2 type=f32 ne=[4096,2,1,1]
+0.31.343.767 W [SYCL] tensor usage UNKNOWN: name=Qcur-2 type=f32 ne=[4096,2,1,1]
+0.31.343.783 W [SYCL] tensor usage UNKNOWN: name=Vcur-2 type=f32 ne=[1024,2,1,1]
+0.31.343.793 W [SYCL] tensor usage UNKNOWN: name=Kcur-2 type=f32 ne=[1024,2,1,1]
+0.31.343.838 W [SYCL] tensor usage UNKNOWN: name=Qcur-2 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.343.845 W [SYCL] tensor usage UNKNOWN: name=node_89 type=f32 ne=[128,32,2,1]
+0.31.343.855 W [SYCL] tensor usage UNKNOWN: name=attn_out-2 type=f32 ne=[4096,2,1,1]
+0.31.343.861 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-2 type=f32 ne=[4096,2,1,1]
+0.31.343.878 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-2 type=f32 ne=[14336,2,1,1]
+0.31.343.884 W [SYCL] tensor usage UNKNOWN: name=ffn_up-2 type=f32 ne=[14336,2,1,1]
+0.31.343.890 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-2 type=f32 ne=[14336,2,1,1]
+0.31.343.897 W [SYCL] tensor usage UNKNOWN: name=ffn_out-2 type=f32 ne=[4096,2,1,1]
+0.31.343.903 W [SYCL] tensor usage UNKNOWN: name=l_out-2 type=f32 ne=[4096,2,1,1]
+0.31.343.908 W [SYCL] tensor usage UNKNOWN: name=norm-3 type=f32 ne=[4096,2,1,1]
+0.31.343.919 W [SYCL] tensor usage UNKNOWN: name=Qcur-3 type=f32 ne=[4096,2,1,1]
+0.31.343.934 W [SYCL] tensor usage UNKNOWN: name=Vcur-3 type=f32 ne=[1024,2,1,1]
+0.31.343.944 W [SYCL] tensor usage UNKNOWN: name=Kcur-3 type=f32 ne=[1024,2,1,1]
+0.31.343.991 W [SYCL] tensor usage UNKNOWN: name=Qcur-3 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.343.998 W [SYCL] tensor usage UNKNOWN: name=node_121 type=f32 ne=[128,32,2,1]
+0.31.344.008 W [SYCL] tensor usage UNKNOWN: name=attn_out-3 type=f32 ne=[4096,2,1,1]
+0.31.344.014 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-3 type=f32 ne=[4096,2,1,1]
+0.31.344.031 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-3 type=f32 ne=[14336,2,1,1]
+0.31.344.037 W [SYCL] tensor usage UNKNOWN: name=ffn_up-3 type=f32 ne=[14336,2,1,1]
+0.31.344.044 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-3 type=f32 ne=[14336,2,1,1]
+0.31.344.050 W [SYCL] tensor usage UNKNOWN: name=ffn_out-3 type=f32 ne=[4096,2,1,1]
+0.31.344.056 W [SYCL] tensor usage UNKNOWN: name=l_out-3 type=f32 ne=[4096,2,1,1]
+0.31.344.062 W [SYCL] tensor usage UNKNOWN: name=norm-4 type=f32 ne=[4096,2,1,1]
+0.31.344.073 W [SYCL] tensor usage UNKNOWN: name=Qcur-4 type=f32 ne=[4096,2,1,1]
+0.31.344.088 W [SYCL] tensor usage UNKNOWN: name=Vcur-4 type=f32 ne=[1024,2,1,1]
+0.31.344.098 W [SYCL] tensor usage UNKNOWN: name=Kcur-4 type=f32 ne=[1024,2,1,1]
+0.31.344.146 W [SYCL] tensor usage UNKNOWN: name=Qcur-4 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.344.153 W [SYCL] tensor usage UNKNOWN: name=node_153 type=f32 ne=[128,32,2,1]
+0.31.344.163 W [SYCL] tensor usage UNKNOWN: name=attn_out-4 type=f32 ne=[4096,2,1,1]
+0.31.344.169 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-4 type=f32 ne=[4096,2,1,1]
+0.31.344.187 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-4 type=f32 ne=[14336,2,1,1]
+0.31.344.193 W [SYCL] tensor usage UNKNOWN: name=ffn_up-4 type=f32 ne=[14336,2,1,1]
+0.31.344.199 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-4 type=f32 ne=[14336,2,1,1]
+0.31.344.205 W [SYCL] tensor usage UNKNOWN: name=ffn_out-4 type=f32 ne=[4096,2,1,1]
+0.31.344.211 W [SYCL] tensor usage UNKNOWN: name=l_out-4 type=f32 ne=[4096,2,1,1]
+0.31.344.217 W [SYCL] tensor usage UNKNOWN: name=norm-5 type=f32 ne=[4096,2,1,1]
+0.31.344.228 W [SYCL] tensor usage UNKNOWN: name=Qcur-5 type=f32 ne=[4096,2,1,1]
+0.31.344.244 W [SYCL] tensor usage UNKNOWN: name=Vcur-5 type=f32 ne=[1024,2,1,1]
+0.31.344.254 W [SYCL] tensor usage UNKNOWN: name=Kcur-5 type=f32 ne=[1024,2,1,1]
+0.31.344.300 W [SYCL] tensor usage UNKNOWN: name=Qcur-5 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.344.307 W [SYCL] tensor usage UNKNOWN: name=node_185 type=f32 ne=[128,32,2,1]
+0.31.344.318 W [SYCL] tensor usage UNKNOWN: name=attn_out-5 type=f32 ne=[4096,2,1,1]
+0.31.344.324 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-5 type=f32 ne=[4096,2,1,1]
+0.31.344.341 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-5 type=f32 ne=[14336,2,1,1]
+0.31.344.347 W [SYCL] tensor usage UNKNOWN: name=ffn_up-5 type=f32 ne=[14336,2,1,1]
+0.31.344.354 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-5 type=f32 ne=[14336,2,1,1]
+0.31.344.360 W [SYCL] tensor usage UNKNOWN: name=ffn_out-5 type=f32 ne=[4096,2,1,1]
+0.31.344.366 W [SYCL] tensor usage UNKNOWN: name=l_out-5 type=f32 ne=[4096,2,1,1]
+0.31.344.373 W [SYCL] tensor usage UNKNOWN: name=norm-6 type=f32 ne=[4096,2,1,1]
+0.31.344.385 W [SYCL] tensor usage UNKNOWN: name=Qcur-6 type=f32 ne=[4096,2,1,1]
+0.31.344.401 W [SYCL] tensor usage UNKNOWN: name=Vcur-6 type=f32 ne=[1024,2,1,1]
+0.31.344.411 W [SYCL] tensor usage UNKNOWN: name=Kcur-6 type=f32 ne=[1024,2,1,1]
+0.31.344.458 W [SYCL] tensor usage UNKNOWN: name=Qcur-6 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.344.465 W [SYCL] tensor usage UNKNOWN: name=node_217 type=f32 ne=[128,32,2,1]
+0.31.344.475 W [SYCL] tensor usage UNKNOWN: name=attn_out-6 type=f32 ne=[4096,2,1,1]
+0.31.344.481 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-6 type=f32 ne=[4096,2,1,1]
+0.31.344.498 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-6 type=f32 ne=[14336,2,1,1]
+0.31.344.504 W [SYCL] tensor usage UNKNOWN: name=ffn_up-6 type=f32 ne=[14336,2,1,1]
+0.31.344.510 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-6 type=f32 ne=[14336,2,1,1]
+0.31.344.517 W [SYCL] tensor usage UNKNOWN: name=ffn_out-6 type=f32 ne=[4096,2,1,1]
+0.31.344.523 W [SYCL] tensor usage UNKNOWN: name=l_out-6 type=f32 ne=[4096,2,1,1]
+0.31.344.530 W [SYCL] tensor usage UNKNOWN: name=norm-7 type=f32 ne=[4096,2,1,1]
+0.31.344.541 W [SYCL] tensor usage UNKNOWN: name=Qcur-7 type=f32 ne=[4096,2,1,1]
+0.31.344.556 W [SYCL] tensor usage UNKNOWN: name=Vcur-7 type=f32 ne=[1024,2,1,1]
+0.31.344.567 W [SYCL] tensor usage UNKNOWN: name=Kcur-7 type=f32 ne=[1024,2,1,1]
+0.31.344.614 W [SYCL] tensor usage UNKNOWN: name=Qcur-7 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.344.621 W [SYCL] tensor usage UNKNOWN: name=node_249 type=f32 ne=[128,32,2,1]
+0.31.344.631 W [SYCL] tensor usage UNKNOWN: name=attn_out-7 type=f32 ne=[4096,2,1,1]
+0.31.344.638 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-7 type=f32 ne=[4096,2,1,1]
+0.31.344.659 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-7 type=f32 ne=[14336,2,1,1]
+0.31.344.666 W [SYCL] tensor usage UNKNOWN: name=ffn_up-7 type=f32 ne=[14336,2,1,1]
+0.31.344.673 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-7 type=f32 ne=[14336,2,1,1]
+0.31.344.679 W [SYCL] tensor usage UNKNOWN: name=ffn_out-7 type=f32 ne=[4096,2,1,1]
+0.31.344.685 W [SYCL] tensor usage UNKNOWN: name=l_out-7 type=f32 ne=[4096,2,1,1]
+0.31.344.691 W [SYCL] tensor usage UNKNOWN: name=norm-8 type=f32 ne=[4096,2,1,1]
+0.31.344.703 W [SYCL] tensor usage UNKNOWN: name=Qcur-8 type=f32 ne=[4096,2,1,1]
+0.31.344.719 W [SYCL] tensor usage UNKNOWN: name=Vcur-8 type=f32 ne=[1024,2,1,1]
+0.31.344.730 W [SYCL] tensor usage UNKNOWN: name=Kcur-8 type=f32 ne=[1024,2,1,1]
+0.31.344.776 W [SYCL] tensor usage UNKNOWN: name=Qcur-8 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.344.783 W [SYCL] tensor usage UNKNOWN: name=node_281 type=f32 ne=[128,32,2,1]
+0.31.344.794 W [SYCL] tensor usage UNKNOWN: name=attn_out-8 type=f32 ne=[4096,2,1,1]
+0.31.344.800 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-8 type=f32 ne=[4096,2,1,1]
+0.31.344.817 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-8 type=f32 ne=[14336,2,1,1]
+0.31.344.823 W [SYCL] tensor usage UNKNOWN: name=ffn_up-8 type=f32 ne=[14336,2,1,1]
+0.31.344.829 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-8 type=f32 ne=[14336,2,1,1]
+0.31.344.836 W [SYCL] tensor usage UNKNOWN: name=ffn_out-8 type=f32 ne=[4096,2,1,1]
+0.31.344.842 W [SYCL] tensor usage UNKNOWN: name=l_out-8 type=f32 ne=[4096,2,1,1]
+0.31.344.848 W [SYCL] tensor usage UNKNOWN: name=norm-9 type=f32 ne=[4096,2,1,1]
+0.31.344.859 W [SYCL] tensor usage UNKNOWN: name=Qcur-9 type=f32 ne=[4096,2,1,1]
+0.31.344.875 W [SYCL] tensor usage UNKNOWN: name=Vcur-9 type=f32 ne=[1024,2,1,1]
+0.31.344.885 W [SYCL] tensor usage UNKNOWN: name=Kcur-9 type=f32 ne=[1024,2,1,1]
+0.31.344.931 W [SYCL] tensor usage UNKNOWN: name=Qcur-9 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.344.939 W [SYCL] tensor usage UNKNOWN: name=node_313 type=f32 ne=[128,32,2,1]
+0.31.344.950 W [SYCL] tensor usage UNKNOWN: name=attn_out-9 type=f32 ne=[4096,2,1,1]
+0.31.344.962 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-9 type=f32 ne=[4096,2,1,1]
+0.31.344.980 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-9 type=f32 ne=[14336,2,1,1]
+0.31.344.986 W [SYCL] tensor usage UNKNOWN: name=ffn_up-9 type=f32 ne=[14336,2,1,1]
+0.31.344.992 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-9 type=f32 ne=[14336,2,1,1]
+0.31.344.999 W [SYCL] tensor usage UNKNOWN: name=ffn_out-9 type=f32 ne=[4096,2,1,1]
+0.31.345.006 W [SYCL] tensor usage UNKNOWN: name=l_out-9 type=f32 ne=[4096,2,1,1]
+0.31.345.012 W [SYCL] tensor usage UNKNOWN: name=norm-10 type=f32 ne=[4096,2,1,1]
+0.31.345.024 W [SYCL] tensor usage UNKNOWN: name=Qcur-10 type=f32 ne=[4096,2,1,1]
+0.31.345.039 W [SYCL] tensor usage UNKNOWN: name=Vcur-10 type=f32 ne=[1024,2,1,1]
+0.31.345.050 W [SYCL] tensor usage UNKNOWN: name=Kcur-10 type=f32 ne=[1024,2,1,1]
+0.31.345.097 W [SYCL] tensor usage UNKNOWN: name=Qcur-10 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.345.105 W [SYCL] tensor usage UNKNOWN: name=node_345 type=f32 ne=[128,32,2,1]
+0.31.345.115 W [SYCL] tensor usage UNKNOWN: name=attn_out-10 type=f32 ne=[4096,2,1,1]
+0.31.345.122 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-10 type=f32 ne=[4096,2,1,1]
+0.31.345.140 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-10 type=f32 ne=[14336,2,1,1]
+0.31.345.146 W [SYCL] tensor usage UNKNOWN: name=ffn_up-10 type=f32 ne=[14336,2,1,1]
+0.31.345.152 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-10 type=f32 ne=[14336,2,1,1]
+0.31.345.158 W [SYCL] tensor usage UNKNOWN: name=ffn_out-10 type=f32 ne=[4096,2,1,1]
+0.31.345.164 W [SYCL] tensor usage UNKNOWN: name=l_out-10 type=f32 ne=[4096,2,1,1]
+0.31.345.171 W [SYCL] tensor usage UNKNOWN: name=norm-11 type=f32 ne=[4096,2,1,1]
+0.31.345.182 W [SYCL] tensor usage UNKNOWN: name=Qcur-11 type=f32 ne=[4096,2,1,1]
+0.31.345.198 W [SYCL] tensor usage UNKNOWN: name=Vcur-11 type=f32 ne=[1024,2,1,1]
+0.31.345.208 W [SYCL] tensor usage UNKNOWN: name=Kcur-11 type=f32 ne=[1024,2,1,1]
+0.31.345.257 W [SYCL] tensor usage UNKNOWN: name=Qcur-11 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.345.264 W [SYCL] tensor usage UNKNOWN: name=node_377 type=f32 ne=[128,32,2,1]
+0.31.345.275 W [SYCL] tensor usage UNKNOWN: name=attn_out-11 type=f32 ne=[4096,2,1,1]
+0.31.345.281 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-11 type=f32 ne=[4096,2,1,1]
+0.31.345.298 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-11 type=f32 ne=[14336,2,1,1]
+0.31.345.305 W [SYCL] tensor usage UNKNOWN: name=ffn_up-11 type=f32 ne=[14336,2,1,1]
+0.31.345.311 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-11 type=f32 ne=[14336,2,1,1]
+0.31.345.317 W [SYCL] tensor usage UNKNOWN: name=ffn_out-11 type=f32 ne=[4096,2,1,1]
+0.31.345.323 W [SYCL] tensor usage UNKNOWN: name=l_out-11 type=f32 ne=[4096,2,1,1]
+0.31.345.329 W [SYCL] tensor usage UNKNOWN: name=norm-12 type=f32 ne=[4096,2,1,1]
+0.31.345.340 W [SYCL] tensor usage UNKNOWN: name=Qcur-12 type=f32 ne=[4096,2,1,1]
+0.31.345.355 W [SYCL] tensor usage UNKNOWN: name=Vcur-12 type=f32 ne=[1024,2,1,1]
+0.31.345.365 W [SYCL] tensor usage UNKNOWN: name=Kcur-12 type=f32 ne=[1024,2,1,1]
+0.31.345.411 W [SYCL] tensor usage UNKNOWN: name=Qcur-12 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.345.418 W [SYCL] tensor usage UNKNOWN: name=node_409 type=f32 ne=[128,32,2,1]
+0.31.345.429 W [SYCL] tensor usage UNKNOWN: name=attn_out-12 type=f32 ne=[4096,2,1,1]
+0.31.345.435 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-12 type=f32 ne=[4096,2,1,1]
+0.31.345.452 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-12 type=f32 ne=[14336,2,1,1]
+0.31.345.458 W [SYCL] tensor usage UNKNOWN: name=ffn_up-12 type=f32 ne=[14336,2,1,1]
+0.31.345.465 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-12 type=f32 ne=[14336,2,1,1]
+0.31.345.471 W [SYCL] tensor usage UNKNOWN: name=ffn_out-12 type=f32 ne=[4096,2,1,1]
+0.31.345.477 W [SYCL] tensor usage UNKNOWN: name=l_out-12 type=f32 ne=[4096,2,1,1]
+0.31.345.484 W [SYCL] tensor usage UNKNOWN: name=norm-13 type=f32 ne=[4096,2,1,1]
+0.31.345.495 W [SYCL] tensor usage UNKNOWN: name=Qcur-13 type=f32 ne=[4096,2,1,1]
+0.31.345.510 W [SYCL] tensor usage UNKNOWN: name=Vcur-13 type=f32 ne=[1024,2,1,1]
+0.31.345.521 W [SYCL] tensor usage UNKNOWN: name=Kcur-13 type=f32 ne=[1024,2,1,1]
+0.31.345.567 W [SYCL] tensor usage UNKNOWN: name=Qcur-13 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.345.574 W [SYCL] tensor usage UNKNOWN: name=node_441 type=f32 ne=[128,32,2,1]
+0.31.345.585 W [SYCL] tensor usage UNKNOWN: name=attn_out-13 type=f32 ne=[4096,2,1,1]
+0.31.345.591 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-13 type=f32 ne=[4096,2,1,1]
+0.31.345.609 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-13 type=f32 ne=[14336,2,1,1]
+0.31.345.615 W [SYCL] tensor usage UNKNOWN: name=ffn_up-13 type=f32 ne=[14336,2,1,1]
+0.31.345.621 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-13 type=f32 ne=[14336,2,1,1]
+0.31.345.628 W [SYCL] tensor usage UNKNOWN: name=ffn_out-13 type=f32 ne=[4096,2,1,1]
+0.31.345.634 W [SYCL] tensor usage UNKNOWN: name=l_out-13 type=f32 ne=[4096,2,1,1]
+0.31.345.641 W [SYCL] tensor usage UNKNOWN: name=norm-14 type=f32 ne=[4096,2,1,1]
+0.31.345.655 W [SYCL] tensor usage UNKNOWN: name=Qcur-14 type=f32 ne=[4096,2,1,1]
+0.31.345.671 W [SYCL] tensor usage UNKNOWN: name=Vcur-14 type=f32 ne=[1024,2,1,1]
+0.31.345.681 W [SYCL] tensor usage UNKNOWN: name=Kcur-14 type=f32 ne=[1024,2,1,1]
+0.31.345.730 W [SYCL] tensor usage UNKNOWN: name=Qcur-14 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.345.737 W [SYCL] tensor usage UNKNOWN: name=node_473 type=f32 ne=[128,32,2,1]
+0.31.345.747 W [SYCL] tensor usage UNKNOWN: name=attn_out-14 type=f32 ne=[4096,2,1,1]
+0.31.345.753 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-14 type=f32 ne=[4096,2,1,1]
+0.31.345.771 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-14 type=f32 ne=[14336,2,1,1]
+0.31.345.777 W [SYCL] tensor usage UNKNOWN: name=ffn_up-14 type=f32 ne=[14336,2,1,1]
+0.31.345.783 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-14 type=f32 ne=[14336,2,1,1]
+0.31.345.790 W [SYCL] tensor usage UNKNOWN: name=ffn_out-14 type=f32 ne=[4096,2,1,1]
+0.31.345.797 W [SYCL] tensor usage UNKNOWN: name=l_out-14 type=f32 ne=[4096,2,1,1]
+0.31.345.803 W [SYCL] tensor usage UNKNOWN: name=norm-15 type=f32 ne=[4096,2,1,1]
+0.31.345.815 W [SYCL] tensor usage UNKNOWN: name=Qcur-15 type=f32 ne=[4096,2,1,1]
+0.31.345.831 W [SYCL] tensor usage UNKNOWN: name=Vcur-15 type=f32 ne=[1024,2,1,1]
+0.31.345.841 W [SYCL] tensor usage UNKNOWN: name=Kcur-15 type=f32 ne=[1024,2,1,1]
+0.31.345.889 W [SYCL] tensor usage UNKNOWN: name=Qcur-15 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.345.897 W [SYCL] tensor usage UNKNOWN: name=node_505 type=f32 ne=[128,32,2,1]
+0.31.345.907 W [SYCL] tensor usage UNKNOWN: name=attn_out-15 type=f32 ne=[4096,2,1,1]
+0.31.345.914 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-15 type=f32 ne=[4096,2,1,1]
+0.31.345.931 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-15 type=f32 ne=[14336,2,1,1]
+0.31.345.938 W [SYCL] tensor usage UNKNOWN: name=ffn_up-15 type=f32 ne=[14336,2,1,1]
+0.31.345.945 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-15 type=f32 ne=[14336,2,1,1]
+0.31.345.951 W [SYCL] tensor usage UNKNOWN: name=ffn_out-15 type=f32 ne=[4096,2,1,1]
+0.31.345.958 W [SYCL] tensor usage UNKNOWN: name=l_out-15 type=f32 ne=[4096,2,1,1]
+0.31.345.964 W [SYCL] tensor usage UNKNOWN: name=norm-16 type=f32 ne=[4096,2,1,1]
+0.31.345.977 W [SYCL] tensor usage UNKNOWN: name=Qcur-16 type=f32 ne=[4096,2,1,1]
+0.31.345.993 W [SYCL] tensor usage UNKNOWN: name=Vcur-16 type=f32 ne=[1024,2,1,1]
+0.31.346.003 W [SYCL] tensor usage UNKNOWN: name=Kcur-16 type=f32 ne=[1024,2,1,1]
+0.31.346.052 W [SYCL] tensor usage UNKNOWN: name=Qcur-16 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.346.060 W [SYCL] tensor usage UNKNOWN: name=node_537 type=f32 ne=[128,32,2,1]
+0.31.346.099 W [SYCL] tensor usage UNKNOWN: name=attn_out-16 type=f32 ne=[4096,2,1,1]
+0.31.346.105 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-16 type=f32 ne=[4096,2,1,1]
+0.31.346.123 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-16 type=f32 ne=[14336,2,1,1]
+0.31.346.129 W [SYCL] tensor usage UNKNOWN: name=ffn_up-16 type=f32 ne=[14336,2,1,1]
+0.31.346.136 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-16 type=f32 ne=[14336,2,1,1]
+0.31.346.143 W [SYCL] tensor usage UNKNOWN: name=ffn_out-16 type=f32 ne=[4096,2,1,1]
+0.31.346.149 W [SYCL] tensor usage UNKNOWN: name=l_out-16 type=f32 ne=[4096,2,1,1]
+0.31.346.155 W [SYCL] tensor usage UNKNOWN: name=norm-17 type=f32 ne=[4096,2,1,1]
+0.31.346.166 W [SYCL] tensor usage UNKNOWN: name=Qcur-17 type=f32 ne=[4096,2,1,1]
+0.31.346.182 W [SYCL] tensor usage UNKNOWN: name=Vcur-17 type=f32 ne=[1024,2,1,1]
+0.31.346.193 W [SYCL] tensor usage UNKNOWN: name=Kcur-17 type=f32 ne=[1024,2,1,1]
+0.31.346.242 W [SYCL] tensor usage UNKNOWN: name=Qcur-17 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.346.249 W [SYCL] tensor usage UNKNOWN: name=node_569 type=f32 ne=[128,32,2,1]
+0.31.346.260 W [SYCL] tensor usage UNKNOWN: name=attn_out-17 type=f32 ne=[4096,2,1,1]
+0.31.346.267 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-17 type=f32 ne=[4096,2,1,1]
+0.31.346.285 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-17 type=f32 ne=[14336,2,1,1]
+0.31.346.292 W [SYCL] tensor usage UNKNOWN: name=ffn_up-17 type=f32 ne=[14336,2,1,1]
+0.31.346.298 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-17 type=f32 ne=[14336,2,1,1]
+0.31.346.305 W [SYCL] tensor usage UNKNOWN: name=ffn_out-17 type=f32 ne=[4096,2,1,1]
+0.31.346.312 W [SYCL] tensor usage UNKNOWN: name=l_out-17 type=f32 ne=[4096,2,1,1]
+0.31.346.318 W [SYCL] tensor usage UNKNOWN: name=norm-18 type=f32 ne=[4096,2,1,1]
+0.31.346.331 W [SYCL] tensor usage UNKNOWN: name=Qcur-18 type=f32 ne=[4096,2,1,1]
+0.31.346.347 W [SYCL] tensor usage UNKNOWN: name=Vcur-18 type=f32 ne=[1024,2,1,1]
+0.31.346.357 W [SYCL] tensor usage UNKNOWN: name=Kcur-18 type=f32 ne=[1024,2,1,1]
+0.31.346.407 W [SYCL] tensor usage UNKNOWN: name=Qcur-18 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.346.414 W [SYCL] tensor usage UNKNOWN: name=node_601 type=f32 ne=[128,32,2,1]
+0.31.346.425 W [SYCL] tensor usage UNKNOWN: name=attn_out-18 type=f32 ne=[4096,2,1,1]
+0.31.346.432 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-18 type=f32 ne=[4096,2,1,1]
+0.31.346.450 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-18 type=f32 ne=[14336,2,1,1]
+0.31.346.457 W [SYCL] tensor usage UNKNOWN: name=ffn_up-18 type=f32 ne=[14336,2,1,1]
+0.31.346.463 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-18 type=f32 ne=[14336,2,1,1]
+0.31.346.470 W [SYCL] tensor usage UNKNOWN: name=ffn_out-18 type=f32 ne=[4096,2,1,1]
+0.31.346.476 W [SYCL] tensor usage UNKNOWN: name=l_out-18 type=f32 ne=[4096,2,1,1]
+0.31.346.483 W [SYCL] tensor usage UNKNOWN: name=norm-19 type=f32 ne=[4096,2,1,1]
+0.31.346.496 W [SYCL] tensor usage UNKNOWN: name=Qcur-19 type=f32 ne=[4096,2,1,1]
+0.31.346.512 W [SYCL] tensor usage UNKNOWN: name=Vcur-19 type=f32 ne=[1024,2,1,1]
+0.31.346.524 W [SYCL] tensor usage UNKNOWN: name=Kcur-19 type=f32 ne=[1024,2,1,1]
+0.31.346.575 W [SYCL] tensor usage UNKNOWN: name=Qcur-19 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.346.583 W [SYCL] tensor usage UNKNOWN: name=node_633 type=f32 ne=[128,32,2,1]
+0.31.346.594 W [SYCL] tensor usage UNKNOWN: name=attn_out-19 type=f32 ne=[4096,2,1,1]
+0.31.346.614 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-19 type=f32 ne=[4096,2,1,1]
+0.31.346.631 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-19 type=f32 ne=[14336,2,1,1]
+0.31.346.637 W [SYCL] tensor usage UNKNOWN: name=ffn_up-19 type=f32 ne=[14336,2,1,1]
+0.31.346.646 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-19 type=f32 ne=[14336,2,1,1]
+0.31.346.652 W [SYCL] tensor usage UNKNOWN: name=ffn_out-19 type=f32 ne=[4096,2,1,1]
+0.31.346.659 W [SYCL] tensor usage UNKNOWN: name=l_out-19 type=f32 ne=[4096,2,1,1]
+0.31.346.665 W [SYCL] tensor usage UNKNOWN: name=norm-20 type=f32 ne=[4096,2,1,1]
+0.31.346.678 W [SYCL] tensor usage UNKNOWN: name=Qcur-20 type=f32 ne=[4096,2,1,1]
+0.31.346.693 W [SYCL] tensor usage UNKNOWN: name=Vcur-20 type=f32 ne=[1024,2,1,1]
+0.31.346.703 W [SYCL] tensor usage UNKNOWN: name=Kcur-20 type=f32 ne=[1024,2,1,1]
+0.31.346.750 W [SYCL] tensor usage UNKNOWN: name=Qcur-20 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.346.757 W [SYCL] tensor usage UNKNOWN: name=node_665 type=f32 ne=[128,32,2,1]
+0.31.346.768 W [SYCL] tensor usage UNKNOWN: name=attn_out-20 type=f32 ne=[4096,2,1,1]
+0.31.346.775 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-20 type=f32 ne=[4096,2,1,1]
+0.31.346.793 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-20 type=f32 ne=[14336,2,1,1]
+0.31.346.799 W [SYCL] tensor usage UNKNOWN: name=ffn_up-20 type=f32 ne=[14336,2,1,1]
+0.31.346.806 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-20 type=f32 ne=[14336,2,1,1]
+0.31.346.812 W [SYCL] tensor usage UNKNOWN: name=ffn_out-20 type=f32 ne=[4096,2,1,1]
+0.31.346.818 W [SYCL] tensor usage UNKNOWN: name=l_out-20 type=f32 ne=[4096,2,1,1]
+0.31.346.824 W [SYCL] tensor usage UNKNOWN: name=norm-21 type=f32 ne=[4096,2,1,1]
+0.31.346.837 W [SYCL] tensor usage UNKNOWN: name=Qcur-21 type=f32 ne=[4096,2,1,1]
+0.31.346.852 W [SYCL] tensor usage UNKNOWN: name=Vcur-21 type=f32 ne=[1024,2,1,1]
+0.31.346.862 W [SYCL] tensor usage UNKNOWN: name=Kcur-21 type=f32 ne=[1024,2,1,1]
+0.31.346.910 W [SYCL] tensor usage UNKNOWN: name=Qcur-21 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.346.918 W [SYCL] tensor usage UNKNOWN: name=node_697 type=f32 ne=[128,32,2,1]
+0.31.346.928 W [SYCL] tensor usage UNKNOWN: name=attn_out-21 type=f32 ne=[4096,2,1,1]
+0.31.346.934 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-21 type=f32 ne=[4096,2,1,1]
+0.31.346.951 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-21 type=f32 ne=[14336,2,1,1]
+0.31.346.958 W [SYCL] tensor usage UNKNOWN: name=ffn_up-21 type=f32 ne=[14336,2,1,1]
+0.31.346.964 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-21 type=f32 ne=[14336,2,1,1]
+0.31.346.971 W [SYCL] tensor usage UNKNOWN: name=ffn_out-21 type=f32 ne=[4096,2,1,1]
+0.31.346.977 W [SYCL] tensor usage UNKNOWN: name=l_out-21 type=f32 ne=[4096,2,1,1]
+0.31.346.983 W [SYCL] tensor usage UNKNOWN: name=norm-22 type=f32 ne=[4096,2,1,1]
+0.31.346.995 W [SYCL] tensor usage UNKNOWN: name=Qcur-22 type=f32 ne=[4096,2,1,1]
+0.31.347.011 W [SYCL] tensor usage UNKNOWN: name=Vcur-22 type=f32 ne=[1024,2,1,1]
+0.31.347.021 W [SYCL] tensor usage UNKNOWN: name=Kcur-22 type=f32 ne=[1024,2,1,1]
+0.31.347.116 W [SYCL] tensor usage UNKNOWN: name=Qcur-22 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.347.132 W [SYCL] tensor usage UNKNOWN: name=node_729 type=f32 ne=[128,32,2,1]
+0.31.347.162 W [SYCL] tensor usage UNKNOWN: name=attn_out-22 type=f32 ne=[4096,2,1,1]
+0.31.347.178 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-22 type=f32 ne=[4096,2,1,1]
+0.31.347.239 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-22 type=f32 ne=[14336,2,1,1]
+0.31.347.254 W [SYCL] tensor usage UNKNOWN: name=ffn_up-22 type=f32 ne=[14336,2,1,1]
+0.31.347.270 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-22 type=f32 ne=[14336,2,1,1]
+0.31.347.287 W [SYCL] tensor usage UNKNOWN: name=ffn_out-22 type=f32 ne=[4096,2,1,1]
+0.31.347.302 W [SYCL] tensor usage UNKNOWN: name=l_out-22 type=f32 ne=[4096,2,1,1]
+0.31.347.319 W [SYCL] tensor usage UNKNOWN: name=norm-23 type=f32 ne=[4096,2,1,1]
+0.31.347.350 W [SYCL] tensor usage UNKNOWN: name=Qcur-23 type=f32 ne=[4096,2,1,1]
+0.31.347.418 W [SYCL] tensor usage UNKNOWN: name=Vcur-23 type=f32 ne=[1024,2,1,1]
+0.31.347.449 W [SYCL] tensor usage UNKNOWN: name=Kcur-23 type=f32 ne=[1024,2,1,1]
+0.31.347.570 W [SYCL] tensor usage UNKNOWN: name=Qcur-23 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.347.589 W [SYCL] tensor usage UNKNOWN: name=node_761 type=f32 ne=[128,32,2,1]
+0.31.347.622 W [SYCL] tensor usage UNKNOWN: name=attn_out-23 type=f32 ne=[4096,2,1,1]
+0.31.347.639 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-23 type=f32 ne=[4096,2,1,1]
+0.31.347.693 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-23 type=f32 ne=[14336,2,1,1]
+0.31.347.710 W [SYCL] tensor usage UNKNOWN: name=ffn_up-23 type=f32 ne=[14336,2,1,1]
+0.31.347.730 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-23 type=f32 ne=[14336,2,1,1]
+0.31.347.747 W [SYCL] tensor usage UNKNOWN: name=ffn_out-23 type=f32 ne=[4096,2,1,1]
+0.31.347.764 W [SYCL] tensor usage UNKNOWN: name=l_out-23 type=f32 ne=[4096,2,1,1]
+0.31.347.784 W [SYCL] tensor usage UNKNOWN: name=norm-24 type=f32 ne=[4096,2,1,1]
+0.31.347.872 W [SYCL] tensor usage UNKNOWN: name=Qcur-24 type=f32 ne=[4096,2,1,1]
+0.31.347.917 W [SYCL] tensor usage UNKNOWN: name=Vcur-24 type=f32 ne=[1024,2,1,1]
+0.31.347.947 W [SYCL] tensor usage UNKNOWN: name=Kcur-24 type=f32 ne=[1024,2,1,1]
+0.31.348.064 W [SYCL] tensor usage UNKNOWN: name=Qcur-24 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.348.080 W [SYCL] tensor usage UNKNOWN: name=node_793 type=f32 ne=[128,32,2,1]
+0.31.348.111 W [SYCL] tensor usage UNKNOWN: name=attn_out-24 type=f32 ne=[4096,2,1,1]
+0.31.348.127 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-24 type=f32 ne=[4096,2,1,1]
+0.31.348.175 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-24 type=f32 ne=[14336,2,1,1]
+0.31.348.192 W [SYCL] tensor usage UNKNOWN: name=ffn_up-24 type=f32 ne=[14336,2,1,1]
+0.31.348.210 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-24 type=f32 ne=[14336,2,1,1]
+0.31.348.227 W [SYCL] tensor usage UNKNOWN: name=ffn_out-24 type=f32 ne=[4096,2,1,1]
+0.31.348.243 W [SYCL] tensor usage UNKNOWN: name=l_out-24 type=f32 ne=[4096,2,1,1]
+0.31.348.260 W [SYCL] tensor usage UNKNOWN: name=norm-25 type=f32 ne=[4096,2,1,1]
+0.31.348.292 W [SYCL] tensor usage UNKNOWN: name=Qcur-25 type=f32 ne=[4096,2,1,1]
+0.31.348.339 W [SYCL] tensor usage UNKNOWN: name=Vcur-25 type=f32 ne=[1024,2,1,1]
+0.31.348.370 W [SYCL] tensor usage UNKNOWN: name=Kcur-25 type=f32 ne=[1024,2,1,1]
+0.31.348.490 W [SYCL] tensor usage UNKNOWN: name=Qcur-25 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.348.509 W [SYCL] tensor usage UNKNOWN: name=node_825 type=f32 ne=[128,32,2,1]
+0.31.348.541 W [SYCL] tensor usage UNKNOWN: name=attn_out-25 type=f32 ne=[4096,2,1,1]
+0.31.348.557 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-25 type=f32 ne=[4096,2,1,1]
+0.31.348.711 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-25 type=f32 ne=[14336,2,1,1]
+0.31.348.728 W [SYCL] tensor usage UNKNOWN: name=ffn_up-25 type=f32 ne=[14336,2,1,1]
+0.31.348.744 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-25 type=f32 ne=[14336,2,1,1]
+0.31.348.758 W [SYCL] tensor usage UNKNOWN: name=ffn_out-25 type=f32 ne=[4096,2,1,1]
+0.31.348.775 W [SYCL] tensor usage UNKNOWN: name=l_out-25 type=f32 ne=[4096,2,1,1]
+0.31.348.792 W [SYCL] tensor usage UNKNOWN: name=norm-26 type=f32 ne=[4096,2,1,1]
+0.31.348.826 W [SYCL] tensor usage UNKNOWN: name=Qcur-26 type=f32 ne=[4096,2,1,1]
+0.31.348.874 W [SYCL] tensor usage UNKNOWN: name=Vcur-26 type=f32 ne=[1024,2,1,1]
+0.31.348.906 W [SYCL] tensor usage UNKNOWN: name=Kcur-26 type=f32 ne=[1024,2,1,1]
+0.31.349.031 W [SYCL] tensor usage UNKNOWN: name=Qcur-26 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.349.048 W [SYCL] tensor usage UNKNOWN: name=node_857 type=f32 ne=[128,32,2,1]
+0.31.349.081 W [SYCL] tensor usage UNKNOWN: name=attn_out-26 type=f32 ne=[4096,2,1,1]
+0.31.349.098 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-26 type=f32 ne=[4096,2,1,1]
+0.31.349.148 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-26 type=f32 ne=[14336,2,1,1]
+0.31.349.167 W [SYCL] tensor usage UNKNOWN: name=ffn_up-26 type=f32 ne=[14336,2,1,1]
+0.31.349.184 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-26 type=f32 ne=[14336,2,1,1]
+0.31.349.202 W [SYCL] tensor usage UNKNOWN: name=ffn_out-26 type=f32 ne=[4096,2,1,1]
+0.31.349.219 W [SYCL] tensor usage UNKNOWN: name=l_out-26 type=f32 ne=[4096,2,1,1]
+0.31.349.234 W [SYCL] tensor usage UNKNOWN: name=norm-27 type=f32 ne=[4096,2,1,1]
+0.31.349.268 W [SYCL] tensor usage UNKNOWN: name=Qcur-27 type=f32 ne=[4096,2,1,1]
+0.31.349.314 W [SYCL] tensor usage UNKNOWN: name=Vcur-27 type=f32 ne=[1024,2,1,1]
+0.31.349.344 W [SYCL] tensor usage UNKNOWN: name=Kcur-27 type=f32 ne=[1024,2,1,1]
+0.31.349.463 W [SYCL] tensor usage UNKNOWN: name=Qcur-27 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.349.482 W [SYCL] tensor usage UNKNOWN: name=node_889 type=f32 ne=[128,32,2,1]
+0.31.349.512 W [SYCL] tensor usage UNKNOWN: name=attn_out-27 type=f32 ne=[4096,2,1,1]
+0.31.349.530 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-27 type=f32 ne=[4096,2,1,1]
+0.31.349.578 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-27 type=f32 ne=[14336,2,1,1]
+0.31.349.596 W [SYCL] tensor usage UNKNOWN: name=ffn_up-27 type=f32 ne=[14336,2,1,1]
+0.31.349.613 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-27 type=f32 ne=[14336,2,1,1]
+0.31.349.630 W [SYCL] tensor usage UNKNOWN: name=ffn_out-27 type=f32 ne=[4096,2,1,1]
+0.31.349.649 W [SYCL] tensor usage UNKNOWN: name=l_out-27 type=f32 ne=[4096,2,1,1]
+0.31.349.666 W [SYCL] tensor usage UNKNOWN: name=norm-28 type=f32 ne=[4096,2,1,1]
+0.31.349.700 W [SYCL] tensor usage UNKNOWN: name=Qcur-28 type=f32 ne=[4096,2,1,1]
+0.31.349.749 W [SYCL] tensor usage UNKNOWN: name=Vcur-28 type=f32 ne=[1024,2,1,1]
+0.31.349.779 W [SYCL] tensor usage UNKNOWN: name=Kcur-28 type=f32 ne=[1024,2,1,1]
+0.31.349.901 W [SYCL] tensor usage UNKNOWN: name=Qcur-28 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.349.918 W [SYCL] tensor usage UNKNOWN: name=node_921 type=f32 ne=[128,32,2,1]
+0.31.349.949 W [SYCL] tensor usage UNKNOWN: name=attn_out-28 type=f32 ne=[4096,2,1,1]
+0.31.349.966 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-28 type=f32 ne=[4096,2,1,1]
+0.31.350.016 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-28 type=f32 ne=[14336,2,1,1]
+0.31.350.035 W [SYCL] tensor usage UNKNOWN: name=ffn_up-28 type=f32 ne=[14336,2,1,1]
+0.31.350.052 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-28 type=f32 ne=[14336,2,1,1]
+0.31.350.071 W [SYCL] tensor usage UNKNOWN: name=ffn_out-28 type=f32 ne=[4096,2,1,1]
+0.31.350.087 W [SYCL] tensor usage UNKNOWN: name=l_out-28 type=f32 ne=[4096,2,1,1]
+0.31.350.105 W [SYCL] tensor usage UNKNOWN: name=norm-29 type=f32 ne=[4096,2,1,1]
+0.31.350.141 W [SYCL] tensor usage UNKNOWN: name=Qcur-29 type=f32 ne=[4096,2,1,1]
+0.31.350.404 W [SYCL] tensor usage UNKNOWN: name=Vcur-29 type=f32 ne=[1024,2,1,1]
+0.31.350.434 W [SYCL] tensor usage UNKNOWN: name=Kcur-29 type=f32 ne=[1024,2,1,1]
+0.31.350.549 W [SYCL] tensor usage UNKNOWN: name=Qcur-29 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.350.568 W [SYCL] tensor usage UNKNOWN: name=node_953 type=f32 ne=[128,32,2,1]
+0.31.350.597 W [SYCL] tensor usage UNKNOWN: name=attn_out-29 type=f32 ne=[4096,2,1,1]
+0.31.350.615 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-29 type=f32 ne=[4096,2,1,1]
+0.31.350.664 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-29 type=f32 ne=[14336,2,1,1]
+0.31.350.679 W [SYCL] tensor usage UNKNOWN: name=ffn_up-29 type=f32 ne=[14336,2,1,1]
+0.31.350.696 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-29 type=f32 ne=[14336,2,1,1]
+0.31.350.713 W [SYCL] tensor usage UNKNOWN: name=ffn_out-29 type=f32 ne=[4096,2,1,1]
+0.31.350.729 W [SYCL] tensor usage UNKNOWN: name=l_out-29 type=f32 ne=[4096,2,1,1]
+0.31.350.746 W [SYCL] tensor usage UNKNOWN: name=norm-30 type=f32 ne=[4096,2,1,1]
+0.31.350.777 W [SYCL] tensor usage UNKNOWN: name=Qcur-30 type=f32 ne=[4096,2,1,1]
+0.31.350.824 W [SYCL] tensor usage UNKNOWN: name=Vcur-30 type=f32 ne=[1024,2,1,1]
+0.31.350.853 W [SYCL] tensor usage UNKNOWN: name=Kcur-30 type=f32 ne=[1024,2,1,1]
+0.31.350.971 W [SYCL] tensor usage UNKNOWN: name=Qcur-30 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.350.989 W [SYCL] tensor usage UNKNOWN: name=node_985 type=f32 ne=[128,32,2,1]
+0.31.351.019 W [SYCL] tensor usage UNKNOWN: name=attn_out-30 type=f32 ne=[4096,2,1,1]
+0.31.351.036 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-30 type=f32 ne=[4096,2,1,1]
+0.31.351.084 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-30 type=f32 ne=[14336,2,1,1]
+0.31.351.102 W [SYCL] tensor usage UNKNOWN: name=ffn_up-30 type=f32 ne=[14336,2,1,1]
+0.31.351.117 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-30 type=f32 ne=[14336,2,1,1]
+0.31.351.136 W [SYCL] tensor usage UNKNOWN: name=ffn_out-30 type=f32 ne=[4096,2,1,1]
+0.31.351.152 W [SYCL] tensor usage UNKNOWN: name=l_out-30 type=f32 ne=[4096,2,1,1]
+0.31.351.168 W [SYCL] tensor usage UNKNOWN: name=norm-31 type=f32 ne=[4096,2,1,1]
+0.31.351.202 W [SYCL] tensor usage UNKNOWN: name=Qcur-31 type=f32 ne=[4096,2,1,1]
+0.31.351.249 W [SYCL] tensor usage UNKNOWN: name=Vcur-31 type=f32 ne=[1024,2,1,1]
+0.31.351.281 W [SYCL] tensor usage UNKNOWN: name=Kcur-31 type=f32 ne=[1024,2,1,1]
+0.31.351.402 W [SYCL] tensor usage UNKNOWN: name=Qcur-31 (view) (permuted) (copy) type=f16 ne=[128,2,32,1]
+0.31.351.420 W [SYCL] tensor usage UNKNOWN: name=node_1017 type=f32 ne=[128,32,2,1]
+0.31.351.451 W [SYCL] tensor usage UNKNOWN: name=attn_out-31 type=f32 ne=[4096,2,1,1]
+0.31.351.469 W [SYCL] tensor usage UNKNOWN: name=node_1020 type=f32 ne=[4096,1,1,1]
+0.31.351.485 W [SYCL] tensor usage UNKNOWN: name=node_1021 type=f32 ne=[4096,1,1,1]
+0.31.351.504 W [SYCL] tensor usage UNKNOWN: name=ffn_inp-31 type=f32 ne=[4096,1,1,1]
+0.31.351.554 W [SYCL] tensor usage UNKNOWN: name=ffn_gate-31 type=f32 ne=[14336,1,1,1]
+0.31.351.571 W [SYCL] tensor usage UNKNOWN: name=ffn_up-31 type=f32 ne=[14336,1,1,1]
+0.31.351.587 W [SYCL] tensor usage UNKNOWN: name=ffn_swiglu-31 type=f32 ne=[14336,1,1,1]
+0.31.351.605 W [SYCL] tensor usage UNKNOWN: name=ffn_out-31 type=f32 ne=[4096,1,1,1]
+0.31.351.622 W [SYCL] tensor usage UNKNOWN: name=l_out-31 type=f32 ne=[4096,1,1,1]
+0.31.351.638 W [SYCL] tensor usage UNKNOWN: name=norm type=f32 ne=[4096,1,1,1]
+0.31.351.674 W [SYCL] tensor usage UNKNOWN: name=result_output type=f32 ne=[32000,1,1,1]
+0.31.352.205 W [CACHE-LOOKUP] MISS: model=0 hash=0x72b50fc00040 aux=0x72b50fc00040 layout=0 id_to_key_size=291 entries_size=516
+0.31.405.717 W [CACHE-LOOKUP] MISS: model=0 hash=0x72b513c08040 aux=0x72b513c08040 layout=0 id_to_key_size=291 entries_size=516
+0.31.406.315 W [CACHE-LOOKUP] MISS: model=0 hash=0x72b513c0a040 aux=0x72b513c0a040 layout=0 id_to_key_size=291 entries_size=516
+[SYCL] GGML_SYCL_F16 build: attention Q/accumulators are f16
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=35 alloc_count_device=2 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=unknown cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+0.31.440.249 I 
+0.31.440.294 I system_info: n_threads = 4 (n_threads_batch = 4) / 24 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.31.440.295 I 
+0.31.445.927 I sampler seed: 4294967295
+0.31.445.933 I sampler params: 
+	repeat_last_n = 64, repeat_penalty = 1.000, frequency_penalty = 0.000, presence_penalty = 0.000
+	dry_multiplier = 0.000, dry_base = 1.750, dry_allowed_length = 2, dry_penalty_last_n = 64
+	top_k = 40, top_p = 0.950, min_p = 0.050, xtc_probability = 0.000, xtc_threshold = 0.100, typical_p = 1.000, top_n_sigma = -1.000, temp = 0.000
+	mirostat = 0, mirostat_lr = 0.100, mirostat_ent = 5.000, adaptive_target = -1.000, adaptive_decay = 0.900
+0.31.445.940 I sampler chain: logits -> ?penalties -> ?dry -> ?top-n-sigma -> top-k -> ?typical -> top-p -> min-p -> ?xtc -> temp-ext -> greedy 
+0.31.445.941 I generate: n_ctx = 32768, n_batch = 2048, n_predict = 32, n_keep = 1
+0.31.445.941 I 
+ # SYCL Backend Memory Design (unified cache + mem_handle)
+
+**This is the key design constraint of this fork's SYCL backend. Do not forget it.**
+
+Every GPU, host-pinned, staging, scratch, graph-temporary, KV, oneDNN, and
+weight-layout allocation in the SYCL backend flows through **one allocator**
+(the unified cache) and is owned by **one lifetime token** (`mem_handle`). No
+code in the backend calls `sycl::malloc_device` / `sycl::malloc_host` /
+`sycl::free` directly, keys anything by a raw device pointer, or stores a raw
+`void*` as the source of truth for an allocation.
+
+This doc is the narrative onboarding for that design. The authoritative,
+enforceable version — with the exact allowlist of permitted allocation and
+pointer-resolution entry points, and the migration inventory of not-yet-compliant
+sites — is
+[`docs/design/sycl-canonical-memory-architecture.md`](../design/sycl-canonical-memory-architecture.md).
+Code lives in `ggml/src/ggml-sycl/{unified-cache.hpp,unified-cache.cpp,mem-handle.hpp,mem-handle.cpp}`.
+
+## Why
+
+GPU memory on this hardware is scarce and multi-tiered (device VRAM → pinned
+host → mmap). Weights, KV, and scratch compete for it, and the cache must be
+free to **move an allocation between tiers** (evict a weight to host, promote it
+back) at any time. If any consumer held a raw VRAM pointer, that move would
+leave it dangling — `DEVICE_LOST` or silent corruption. So the invariant is:
+
+> The cache owns **placement**. The handle owns **lifetime**. A raw pointer is
+> only a **transient view**, resolved from a handle for one immediate use
+> (a kernel submit, a oneDNN call, a scoped CPU access) and never stored.
+
+## The three primitives
+
+Every memory decision in the backend reduces to one of these three (see the
+canonical contract §1 for the formal version):
+
+1. **Planner** (`compute_placement_plan` → `placement_plan`) — the sole
+   authority for *deciding where memory lives*. Runs once at model-load time and
+   produces a plan covering dense weights, MoE experts, KV cache (per slot,
+   where the layer that executes the slot lives), and oneDNN scratch, assigning
+   each to a device and a VRAM zone.
+
+2. **Unified cache** (`ggml_sycl::unified_cache`) — the sole *allocator and
+   owner* of backend memory. Holds the tiered weight cache (device VRAM / pinned
+   host / mmap, LRU eviction), the VRAM arena and its zones, the host pinned
+   pool, and all runtime/scratch/KV allocations. Enforces the VRAM budget
+   (`min(total*pct, free_at_init)` with the free reading rounded down to
+   64 MiB, less the external headroom) and does ref-counted eviction.
+
+3. **`mem_handle`** (`ggml_sycl::mem_handle`) — the *ownership and lifetime
+   token*. A lightweight, copyable, ref-counted handle that resolves to the
+   current pointer on dereference. Holding a handle guarantees the backing
+   allocation cannot be freed or evicted underneath you.
+
+## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
+
+The division of labour between the planner and the dispatcher is fixed, and it
+runs in exactly one direction:
+
+> **The planning pass decides where data lives. Inference then executes each op
+> where its data already is.** A `mem_handle` can point at a specific GPU's VRAM
+> or at system host pinned memory; if the operand is in a device's VRAM, that
+> device runs the op — if it is in host pinned memory, the **CPU** runs the op.
+
+Placement is chosen for fit and for where execution will be most optimal — e.g.
+**dense weights fill VRAM first, before MoE experts are placed there** — and
+that decision is made in the planning pass and revised only by the plan
+transaction at a graph boundary (the loan, the refill and the named move,
+below), which republishes the plan the next graph reads. The dispatcher never
+re-litigates it at op time. Two symmetric failure modes are therefore forbidden:
+
+- **No GPU "zero-copy" reads of host memory.** Feeding a host-pinned pointer to
+  a GPU kernel is slower than CPU dispatch (measured: CPU AOS 18–30 GB/s vs GPU
+  zero-copy 11.3 GB/s) and breaks the tier abstraction.
+- **No weight streaming.** Copying host-resident weights into device scratch
+  per dispatch so the GPU can run the op is the same violation paid twice — a
+  PCIe copy *plus* scratch pressure. The answer to "this expert is
+  host-resident" is CPU expert dispatch (the `CpuExpertPool` machinery, live in
+  `ggml_sycl_mul_mat_id`), overlapped with GPU work via `sycl::depends_on`
+  (~9.7 µs cross-device latency). If a VRAM-starved configuration is too slow on
+  CPU, the fix is placement (budget, eviction priority), never a streaming path.
+
+**Amendment, 2026-10-19.** The owner amended the "no weight streaming" bullet
+above for prompt processing: *"Our unified cache is meant to intelligently
+handle everything automatically, if it's faster to stream host pinned weights to
+vram it should do that. No idea is too complicated for us to consider."* The
+amendment lets a host-pinned expert be streamed to VRAM for a prompt when the
+cost model says that is faster, and the unified cache is meant to decide
+automatically. Which path runs today is set out under "Two regimes" in the
+subsection below. The 2026-08-16 ruling still stands for where weights live.
+
+Scope boundary, so the rule is not over-applied: staging that converts the
+*format* of **device-resident** data (e.g. on-device dequant of MXFP4 into an
+f16 scratch for oneDNN) is not a placement violation — the bytes never cross the
+host/device boundary. The rule governs *residency*, not layout conversion. Even
+so, such conversion scratch belongs to planned zones (see "Path-scoped zone
+sizing"), not ad-hoc per-dispatch transients.
+
+Conformance is auditable, not aspirational: `llama.cpp-v4jk` tracks the standing
+audit that no dispatch route can receive a host-resident operand and stage it to
+device (the routes themselves carry no residency branch — the diversion must be
+proven structural, upstream, where `requires_host_staging` and the HOST tier are
+modelled).
+
+### The executor cost model and the prefill ring (owner ruling 2026-10-19)
+
+The 2026-08-16 ruling still decides where weights live. Placement assigns each
+expert to a device or to host-pinned memory, and a prompt does not move that
+assignment. The 2026-10-19 amendment governs how a host-resident expert is
+computed, and the executor cost model decides that per layer.
+
+**Decision unit.** The decision is made per layer per micro-batch.
+`moe_exec_weigh` (`moe-exec-cost.hpp`) prices two options for the layer's
+host-resident experts: `t_cpu`, computing them on the CPU where they live, and
+`t_ring`, staging them through the prefill ring and computing them on the
+device. `moe_exec_decision_log` prints one `[MOE-EXEC]` line when a layer's
+recorded choice changes. The regimes below say what each choice does.
+
+**Two regimes.** In decode, host-resident experts compute on the CPU. In prompt
+processing, the path depends on `GGML_SYCL_MOE_EXEC`. Under `auto`, the default,
+a layer's host-resident experts are staged through the ring when the cost model
+chooses the ring.[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=38 alloc_count_device=4 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=pp cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ Under `ring`, they are staged on every layer the batched
+executor claims whole, whatever the cost model prices. Under `cpu`, nothing is
+staged. `moe_stream_stage_now` is the one predicate. Task 10
+(llama.cpp-3460) lifted ruling c-3skf (llama.cpp-xod7), under which `auto` only
+recorded the choice. The ring serves one consumer, the batched prompt executor
+(llama.cpp-348c), and only a layer that executor claims whole. The ring's index
+build asks the library claim once per (layer, role) and records the answer on
+each host item: it stages as one AOS slot, and its consumer is the executor.
+`moe_stream_executor_claims` holds for a layer when every host matrix of it is
+such an item and a ring can exist. `begin_layer` gives a RING decision only to
+such a layer, and `executor_claims` asks again once the ring is reserved. A
+layer that the executor does not claim, or whose ring cannot exist, is decided
+for the CPU. So is a layer the cost model prices for the CPU, a layer of a plan
+that left its experts mapped, and every host layer under
+`GGML_SYCL_MOE_EXEC=cpu`. A prompt op of such a layer whose experts are all on
+the host leaves the hybrid world: the retained per-expert path runs it, with the
+host experts on its CPU island, grouped per expert (`moe_pp_cpu_split_choose`).
+The op keeps the hybrid route, which runs host rows one at a time from their
+host leases, when the island cannot run it: a fused or chunked matrix, a type
+that needs its direct kernel, an expert the plan does not place or places on
+another device, or a load that routes experts to a second device. A mixed op,
+with experts on this device and on the host, is split when the batched executor
+takes its device experts in their planned layout: the executor runs those and
+the island runs the rest, one after the other. Otherwise it keeps the hybrid
+route. The ring never serves some of a layer's host matrices while the rest stay
+hybrid, so no staged copy is wasted on a layer that does not run on the device.
+The `STAGED_RING` resolver route is kept, but the ring stages nothing for it:
+every staged entry's consumer is the executor, so the resolver counts a lookup
+as a handoff (`handed_off` on the trace line) when the executor takes the
+weight, and as a CLAIMED refusal otherwise. Under `ring`, a prompt that refused
+any entry logs one WARN (`report_staged_routes`).
+`GGML_SYCL_MOE_EXEC_DECLINE_LAYER` (llama.cpp-ny6i) forces one layer off the
+executor, with the reason `declined`, so a gate can prove the CPU island
+on a layer the executor would claim.
+
+**The ring.** The ring holds one executor window per region, not a layer. The
+executor dequantizes a phase of one role (gate, up or down) at a time, and a
+phase holds `G_plan` experts: the planned f16 weight slot over one expert's f16
+bytes, halved when two fit (the executor's own two-buffer rule, capped by
+`GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX`). `moe_stream_ring_size` is given
+`window_slots`, the smaller of `G_plan` and the most host matrices one role of
+one layer has (`role_items_max`), and sizes two regions of that many slots, each
+slot one matrix of the largest streamable size. `host_matrices_per_layer_max`,
+the slot need of the heaviest whole layer, sizes nothing; it selects the
+ring-unavailable rule for a layer with no host matrix of a streamable type and appears in the ring-unavailable WARN
+beside `window_slots`. The sizing refuses the ring,
+leaving none, when its bytes exceed an eleventh of the device's expert bytes
+counted with the bytes lent to the ring (`bytes > (resident_expert_bytes +
+lent_bytes) / 11`). That is a tenth of what the device's expert set keeps once the
+ring's own loan has left it, and it is the same before the loan and after it.
+Every slot is AOS: the ring does no SOA staging and no reorder.
+
+The windows are the epochs. `moe_stream_phase::window_begin` stages the window the
+executor is about to dequantize, unless the previous call prefetched it, into the
+current region, and then prefetches the next window into the other region, so
+that copy overlaps this window's dequants. A layer's first window of a
+micro-batch is *exposed*: no earlier window hides its copy, and no window
+prefetches across layers. Reuse of a region is ordered on the device behind the
+dequants of the window it last held (`window_done`, the region's read gate) and
+behind the event that ended its previous use, chained through
+`current_region_gate`, so the host never waits.
+
+`moe_stream_ring::reserve` takes the ring's slots from the WEIGHT zone, one
+allocation per slot. Each slot first calls `unified_cache_zone_allocate_owner`.
+If the zone refuses, a second attempt goes through `unified_allocate_owner`, as
+an `EXPERT_STAGING` allocation in the `moe_stream_ring` cohort that prefers the
+WEIGHT zone and forbids a spill. Each resulting `alloc_owner` is wrapped with
+`mem_handle::from_owned_alloc`, and `moe_stream_ring::acquire_slot` hands out
+each slot as its own `mem_handle`, so no raw pointer is kept.
+
+**The copy queue.** The ring copies on the cache's BCS queue
+(`unified_cache::get_bcs_queue`, which falls back to the DMA queue and then to
+the compute queue), and the load-time H2D probe times the same queue, so the rate
+that prices the ring's copy term is the rate the ring sees. No Level Zero
+copy-engine queue was built. The Task 4 spike (llama.cpp-efck, c-0cu6) timed a
+64 MiB pinned copy on either cache queue at 2.5 to 3.5 ms while a one-work-group
+or full-EU spin kernel held the compute queue for 89 to 131 ms, on both cards:
+every row `overlap=yes` and `staged_h2d=0`. The corrected engine counters of a
+later run (c-2oac) show the BCS class busy and the CCS class at 0 on five of eight
+rows, for either queue: under the v2 Level Zero adapter the copies from either
+queue already run on the blitter and overlap compute, so the
+`GGML_SYCL_COPY_ENGINE` knob was descoped (llama.cpp-a64a).
+
+**The planned room.** At default placement the routed experts fill the WEIGHT
+zone, and a loan cannot fund a slot larger than every lendable matrix, so the
+ring's room is planned and the loan is the fallback. The single-device planner
+holds the room before it packs the routed experts (`hold_moe_stream_ring_room`,
+the last term after the KV room and the PP-alternate charges). The room is the
+ring's own size: `moe_stream_plan_ring_geometry`, which the phase and the fit
+size the ring with, under the planned f16 weight slot, the executor's group cap
+and nothing lent, over the host experts the pack is predicted to leave. Holding
+the room can push more experts to the host and widen the ring, so the planner
+packs again with the room held until the ring fits in it, for at most 8 rounds.
+A run that has not settled by then holds the 8th round's ring, which no pack
+with that room held was checked against; the line says so, the phase's ring can
+then be larger, and the loan funds the rest. The room is held whole or not at
+all. In a settled run it cannot exceed what is left, because with nothing left
+for the experts the ring's cap refuses the ring first. In a run that has not
+settled, a partial room would send every expert to[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=38 alloc_count_device=2 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=pp cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+0.32.588.970 W [SYCL-ZERO-ALLOC-CHECK] graph_compute: runtime allocation detected during pp phase: +8.0 MB (total 4759.5 MB, baseline 4751.5 MB). Expected zero new allocations during steady-state inference.
+ the host for a ring the cap
+then refuses. The room comes out of the WEIGHT zone's remaining bytes and
+counts in the plan's `vram_bytes`, which the WOQ guard keeps free. It is
+accounting, not an allocation: the ring still reserves its slots at each prompt
+and releases them at its end. The runtime KV re-derivation keeps the room in
+the plan's accounting (`refresh_kv_byte_totals`), and the oneDNN scratch ring's
+budget room, which reads `vram_bytes`, leaves it alone. The runtime KV fit does
+not: it reads the zone's live free bytes (`ggml_sycl_kv_capacity_live`), and
+the ring holds no slots between prompts, so there the room counts as KV
+headroom. KV has priority at runtime, as in the planner's order of dense
+weights, then KV, then experts. A context whose KV exceeds the load plan's KV
+plus its KV room therefore takes the ring's room. The prompt's reserve is then
+refused, and the loan and the "reserve refused" line are what remain; no
+plan-time line says why, and on Qwen3.8 the loan finds nothing to lend. The
+room needs no padding: the ring allocates each slot at
+`MOE_STREAM_RING_SLOT_ALIGN`, which is the zone allocator's 256-byte grain, the
+slot is a multiple of it, and the allocator keeps no header in the zone. Only
+the single-device planner holds a room. A multi-device plan holds none, so there
+the ring still depends on the loan. One
+`[SYCL-PLAN] MoE window ring room` line per placement pass that sizes a ring
+names the room and the experts it displaced, as a WARN when it displaced any or
+did not settle. None is held, with a WARN, when the eleventh-of-the-expert-bytes
+cap above refuses the ring once the room is held, or when the room exceeds what
+is left; the ring then needs the loan below. The staged-type mask the room is
+sized over is the type half of the executor'
+
+Summarize the design described above in five short bullet points.[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=37 alloc_count_device=1 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=pp cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+0.32.867.688 W [SYCL-ZERO-ALLOC-CHECK] graph_compute: runtime allocation detected during pp phase: +134.1 MB (total 4885.6 MB, baseline 4751.5 MB). Expected zero new allocations during steady-state inference.
+
+0.32.876.342 W [HOSTMEM] phase=pp-to-tg-before-refresh | process: rss_anon=0.46 rss_file=4.23 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 6.00 GB zones(used/cap GB): dev0{pool=6.00 GB chunks=3 WEIGHT=0.00/0.06 KV=0.00/0.06 STAGING=0.00/0.22 SCRATCH=0.19/2.13} | ledger: sycl_host_buffers=0.19 host_expert_copy_cumulative=0.00 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=175.14 Shmem=1.73 AnonPages=58.13 Cached=125.05 Slab=7.04 kernel_other(driver BOs)=7.60 GB
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=35 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=35 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=unknown cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+1[EXT-ALLOC] dev=0 arena=1 bytes=4 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=4
+[EXT-ALLOC] dev=0 arena=1 bytes=4 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=8
+[EXT-ALLOC] dev=0 arena=1 bytes=8 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=16
+[EXT-ALLOC] dev=0 arena=1 bytes=8 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=24
+[EXT-ALLOC] dev=0 arena=1 bytes=9728 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=9752
+[EXT-ALLOC] dev=0 arena=1 bytes=4 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=9756
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=12 alloc_count_device=6 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=6 raw_device_alloc_bytes=9756 host_fallback_attempts=0 host_fallback_bytes=0
+.[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ The[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ ring[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ is[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ a[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ single[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+-[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+device path[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+,[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ not a[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ multi[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+-[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+device one[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+.[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+2[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+.[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ The ring[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ is[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ a[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ single[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+-[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+layer[SYCL-OFFLOAD-STATS] tag=graph_compute device=0 wait_count=0 wait_count_forced=0 wait_count_fallback=0 alloc_count_host=6 alloc_count_device=0 alloc_count_shared=0 alloc_count_file_mapped=0 pool_hit_count=0 pool_miss_count=0 phase=tg cross_domain_transfer_count=0 cross_domain_transfer_count_pp=0 cross_domain_transfer_count_tg=0 transfer_bytes_h2d=0 transfer_bytes_h2d_pp=0 transfer_bytes_h2d_tg=0 transfer_bytes_d2h=0 transfer_bytes_d2h_pp=0 transfer_bytes_d2h_tg=0 dispatch_count_cpu=0 dispatch_count_gpu=0 dispatch_count_gpu_island=0 dispatch_count_cpu_pp=0 dispatch_count_cpu_tg=0 dispatch_count_gpu_pp=0 dispatch_count_gpu_tg=0 dispatch_count_gpu_island_pp=0 dispatch_count_gpu_island_tg=0 transition_wait_count=0 transition_wait_count_pp=0 transition_wait_count_tg=0 transition_wait_elided_count=0 transition_wait_elided_count_pp=0 transition_wait_elided_count_tg=0 host_alloc_call_count=0 host_alloc_bytes=0 host_alloc_calls_unified_alloc_host=0 host_alloc_bytes_unified_alloc_host=0 host_alloc_calls_unified_cache_host_chunk=0 host_alloc_bytes_unified_cache_host_chunk=0 host_alloc_calls_host_malloc=0 host_alloc_bytes_host_malloc=0 host_alloc_calls_other=0 host_alloc_bytes_other=0
+[UNIFIED-CACHE-STATS] tag=graph_compute device=0 raw_device_alloc_calls=0 raw_device_alloc_bytes=0 host_fallback_attempts=0 host_fallback_bytes=0
+ path,
+
+0.33.227.404 I common_perf_print:    sampling time =       1.37 ms
+0.33.227.405 I common_perf_print:    samplers time =       0.68 ms /  4659 tokens
+0.33.227.407 I common_perf_print:        load time =   30681.86 ms
+0.33.227.408 I common_perf_print: prompt eval time =    1420.95 ms /  4627 tokens (    0.31 ms per token,  3256.27 tokens per second)
+0.33.227.409 I common_perf_print:        eval time =     358.22 ms /    31 runs   (   11.56 ms per token,    86.54 tokens per second)
+0.33.227.409 I common_perf_print:       total time =    1787.16 ms /  4658 tokens
+0.33.227.409 I common_perf_print: unaccounted time =       6.62 ms /   0.4 %      (total - sampling - prompt eval - eval) / (total)
+0.33.227.409 I common_perf_print:    graphs reused =         30
+0.33.227.409 I common_perf_print:   graph reallocs =          0    /     0        (same size) / (changed size)
+0.33.229.424 W [SYCL-FUSION] alias gate: declined 0 of 648 fused-kernel checks (RMS_NORM+MUL 0/200, ADD+RMS_NORM 0/255, MUL_MAT+ADD 0/193)
+0.33.229.491 W [SCRATCH-STATS] device=0 cohort=mmq-src1-q8 uses=399 allocs=3 op_growths=0 capacity=32256.2 KB planned=32256.2 KB peak_demand=15.8 KB
+0.33.229.493 W [SCRATCH-STATS] device=0 cohort=mul-mat-dequant-f16-src0 uses=473 allocs=1 op_growths=0 capacity=114688.0 KB planned=114688.0 KB peak_demand=114688.0 KB
+0.33.229.493 W [SCRATCH-STATS] device=0 cohort=mul-mat-dequant-f16-src1 uses=473 allocs=1 op_growths=0 capacity=57344.0 KB planned=57344.0 KB peak_demand=57344.0 KB
+0.33.229.495 W [SCRATCH-STATS] device=0 hold_spills_raw=0 hold_spills_raw_bytes=0.0 KB hold_spills_kv_zone=1 hold_spills_kv_zone_bytes=458752.0 KB hold_spills_kv_zone_full=0 hold_spills_kv_zone_full_bytes=0.0 KB
+0.33.351.904 W [FILE-MAPPED] counters: stream_dma_refusals=0 device_copies_outside_materialization=0
+[SYCL] model slot 0 released: 291 registry rows, 516 cache entries reclaimed
+0.33.363.418 W [SYCL] model slot 0 released: 291 registry rows, 516 cache entries reclaimed
+[SYCL-COUNTER] dev=0 name=ext_alloc_count value=6
+[SYCL-COUNTER] dev=0 name=ext_alloc_arena value=6
+[SYCL-COUNTER] dev=0 name=zone_cascade_miss value=0
+[SYCL-COUNTER] dev=0 name=zone_unconverted_miss value=0
+[SYCL-COUNTER] dev=0 name=zone_plan_refusal value=0
+[SYCL-COUNTER] dev=0 name=refusal_unattributed value=0
+[SYCL-COUNTER] dev=0 name=refusal_late value=0
+[SYCL-COUNTER] dev=0 name=onednn_scratchpad_over_plan_declined value=0
+[SYCL-COUNTER] dev=0 name=late_term_shrink_admitted value=0
+[SYCL-COUNTER] dev=0 name=arena_policy_refusal value=0
+[SYCL-COUNTER] dev=0 name=stream_dma_non_device_arrivals value=0
+[SYCL-COUNTER] dev=0 name=onednn_pp_record_mode_acquires value=0
+[SYCL-COUNTER] dev=0 name=set_rows_stage_arrivals value=0
+[SYCL-COUNTER] dev=0 name=set_rows_stage_record_mode_acquires value=0
+[SYCL-COUNTER] dev=0 name=load_row_op_time_arrivals value=not_captured
+[SYCL-COUNTER] dev=0 name=onednn_sdpa_admitted value=96
+[SYCL-COUNTER] dev=0 name=onednn_sdpa_executed value=96
+[SYCL-COUNTER] dev=0 name=onednn_sdpa_fallback_after_admit value=0
+[SYCL-COUNTER] dev=0 name=moe_table_reach_zero_gpu_expert value=0
+[SYCL-COUNTER] dev=0 name=onednn_graph_compile_live_draws value=0
+[SYCL-COUNTER] dev=0 name=onednn_graph_callback_unmarked_mallocs value=not_captured
+[SYCL-COUNTER] dev=0 name=onednn_fa_plan_calls value=0
+[SYCL-COUNTER] dev=0 name=onednn_graph_mask_declined value=0
+[SYCL-COUNTER] dev=0 name=onednn_graph_route_declined value=0
+[SYCL-COUNTER] dev=0 name=onednn_graph_decline_at_entry value=0
+[SYCL-COUNTER] dev=0 name=onednn_graph_scratch_barrier_failed value=0
+[SYCL-COUNTER] dev=0 name=zone_available{WEIGHT}@first_decode value=15513813248
+[SYCL-COUNTER] dev=0 name=zone_largest_free{WEIGHT}@first_decode value=15513813248
+[SYCL-COUNTER] dev=0 name=zone_available{RUNTIME}@context_txn value=487325184
+[SYCL-COUNTER] dev=0 name=zone_largest_free{RUNTIME}@context_txn value=479067392
+[SYCL-COUNTER] dev=0 name=zone_capacity{ONEDNN}@context_txn value=1205862400
+[SYCL-COUNTER] dev=0 name=onednn_pp_a_bytes@context_txn value=not_captured
+[SYCL-COUNTER] dev=0 name=weight_host_tiered_bytes{load_1}@last_load_end value=0
+[SYCL-COUNTER] dev=0 name=weight_host_tiered_bytes{load_2}@last_load_end value=not_captured
+[SYCL-COUNTER] dev=0 name=weight_planned_device_bytes{load_1}@last_load_end value=4108181504
+[SYCL-COUNTER] dev=0 name=weight_planned_device_bytes{load_2}@last_load_end value=not_captured
+[SYCL-COUNTER] dev=0 name=weight_live_bytes@last_load_end value=not_captured
+[SYCL-COUNTER] end devices=1
+0.33.367.491 W [UNIFIED-CACHE] SCRATCH zone use: device=0 high-water=0.01 MB of 0.00 MB with 1 allocations live, largest request=0.01 MB, requests placed=2; zone misses (placements the zone refused, each spilled to raw device memory or refused by its caller): requests=0 bytes=0.00 MB largest=0.00 MB
+0.33.367.492 W [UNIFIED-CACHE] oneDNN Graph scratch high-water: 472.9 MB
+CMD_RC=0

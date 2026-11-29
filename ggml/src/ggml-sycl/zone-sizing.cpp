@@ -209,12 +209,18 @@ path_scoped_maxima zone_scoped_maxima(const std::vector<zone_tensor_desc> & inve
         maxima.dequant_f16_weight_bytes = std::max(maxima.dequant_f16_weight_bytes, tensor.dequant_f16_weight_bytes);
         maxima.dequant_f16_src1_bytes_per_token =
             std::max(maxima.dequant_f16_src1_bytes_per_token, tensor.dequant_f16_src1_bytes_per_token);
-        if (tensor.dequant_f16_if_unsupplied_weight_bytes != 0 &&
-            zone_dequant_f16_planned_when_unsupplied(tensor.pp_scratch_type_enabled, onednn_eligible)) {
-            maxima.dequant_f16_weight_bytes =
-                std::max(maxima.dequant_f16_weight_bytes, tensor.dequant_f16_if_unsupplied_weight_bytes);
-            maxima.dequant_f16_src1_bytes_per_token = std::max(maxima.dequant_f16_src1_bytes_per_token,
-                                                               tensor.dequant_f16_if_unsupplied_src1_bytes_per_token);
+        // A weight the scratch is planned to supply goes to the pairs, by its row width, and counts only at a
+        // micro-batch where the scratch refuses its pair; every other marked weight counts at every micro-batch.
+        if (tensor.dequant_f16_if_unsupplied_weight_bytes != 0) {
+            if (zone_dequant_f16_planned_when_unsupplied(tensor.pp_scratch_type_enabled, onednn_eligible)) {
+                maxima.dequant_f16_weight_bytes =
+                    std::max(maxima.dequant_f16_weight_bytes, tensor.dequant_f16_if_unsupplied_weight_bytes);
+                maxima.dequant_f16_src1_bytes_per_token = std::max(
+                    maxima.dequant_f16_src1_bytes_per_token, tensor.dequant_f16_if_unsupplied_src1_bytes_per_token);
+            } else {
+                zone_dequant_f16_pairs_add(maxima.dequant_f16_pairs, tensor.dequant_f16_if_unsupplied_weight_bytes,
+                                           tensor.dequant_f16_if_unsupplied_src1_bytes_per_token);
+            }
         }
         maxima.bf16_onednn_src1_bytes_per_token =
             std::max(maxima.bf16_onednn_src1_bytes_per_token, tensor.bf16_onednn_src1_bytes_per_token);
@@ -238,6 +244,192 @@ bool zone_onednn_plan_same(const zone_onednn_plan & a, const zone_onednn_plan & 
 
 bool zone_dequant_f16_planned_when_unsupplied(bool pp_scratch_type_enabled, bool pair_eligible) {
     return !(pp_scratch_type_enabled && pair_eligible);
+}
+
+bool zone_dequant_f16_pair_unsupplied(const zone_onednn_pp_admission & admission,
+                                      size_t                           pair_weight_bytes,
+                                      size_t                           pair_src1_bytes_per_token,
+                                      uint32_t                         n_ubatch) {
+    if (pair_weight_bytes == 0) {
+        return false;
+    }
+    if (n_ubatch != 0 && pair_src1_bytes_per_token > SIZE_MAX / n_ubatch) {
+        return true;
+    }
+    // The runtime asks for an op over a full micro-batch exactly this pair's shape: the weight's f16 copy and the
+    // micro-batch's rows of its f16 activations (ggml_sycl_onednn_pp_scratch_supplies).
+    return !zone_onednn_pp_scratch_supplies(true, true, admission.arena_active, admission.pair_bound_bytes,
+                                            admission.planned_weights_bytes, admission.planned_activations_bytes,
+                                            pair_weight_bytes, pair_src1_bytes_per_token * n_ubatch);
+}
+
+void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
+                                 const zone_onednn_pp_admission & admission,
+                                 uint32_t                         n_ubatch,
+                                 size_t *                         weight_bytes,
+                                 size_t *                         src1_bytes_per_token) {
+    size_t w = inputs.weight_bytes;
+    size_t r = inputs.src1_bytes_per_token;
+    for (const zone_dequant_f16_pair & pair : inputs.pairs.pair) {
+        if (zone_dequant_f16_pair_unsupplied(admission, pair.weight_bytes, pair.src1_bytes_per_token, n_ubatch)) {
+            w = std::max(w, pair.weight_bytes);
+            r = std::max(r, pair.src1_bytes_per_token);
+        }
+    }
+    if (weight_bytes) {
+        *weight_bytes = w;
+    }
+    if (src1_bytes_per_token) {
+        *src1_bytes_per_token = r;
+    }
+}
+
+void zone_dequant_f16_planned_at_merged(const zone_dequant_f16_inputs *  inputs,
+                                        size_t                           count,
+                                        const zone_onednn_pp_admission & admission,
+                                        uint32_t                         n_ubatch,
+                                        size_t *                         weight_bytes,
+                                        size_t *                         src1_bytes_per_token) {
+    size_t w = 0;
+    size_t r = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t model_w = 0;
+        size_t model_r = 0;
+        zone_dequant_f16_planned_at(inputs[i], admission, n_ubatch, &model_w, &model_r);
+        w = std::max(w, model_w);
+        r = std::max(r, model_r);
+    }
+    if (weight_bytes) {
+        *weight_bytes = w;
+    }
+    if (src1_bytes_per_token) {
+        *src1_bytes_per_token = r;
+    }
+}
+
+void zone_dequant_f16_pairs_add(zone_dequant_f16_pairs & pairs, size_t weight_bytes, size_t src1_bytes_per_token) {
+    if (weight_bytes == 0) {
+        return;
+    }
+    constexpr size_t        n  = zone_dequant_f16_pairs::slots;
+    zone_dequant_f16_pair * p  = pairs.pair;
+    // The first slot not wider than the row: the row's own, or where it goes.
+    size_t                  at = 0;
+    while (at < n && p[at].weight_bytes != 0 && p[at].src1_bytes_per_token > src1_bytes_per_token) {
+        ++at;
+    }
+    if (at == n) {
+        // Narrower than every slot of a full set: its weight joins the last slot's.
+        p[n - 1].weight_bytes = std::max(p[n - 1].weight_bytes, weight_bytes);
+        return;
+    }
+    if (p[at].weight_bytes != 0 && p[at].src1_bytes_per_token == src1_bytes_per_token) {
+        p[at].weight_bytes = std::max(p[at].weight_bytes, weight_bytes);
+        return;
+    }
+    // A new width: the narrower slots move down one, and the narrowest of a full set folds its weight into the slot
+    // that is last now, whose row is wider.
+    const zone_dequant_f16_pair dropped = p[n - 1];
+    for (size_t i = n - 1; i > at; --i) {
+        p[i] = p[i - 1];
+    }
+    p[at].weight_bytes         = weight_bytes;
+    p[at].src1_bytes_per_token = src1_bytes_per_token;
+    p[n - 1].weight_bytes      = std::max(p[n - 1].weight_bytes, dropped.weight_bytes);
+}
+
+size_t zone_onednn_pp_admission_moves_open(zone_onednn_pp_admission_moves & moves,
+                                           const zone_onednn_pp_admission & next) {
+    for (size_t i = 0; i < zone_onednn_pp_admission_moves::slots; ++i) {
+        if (!moves.open[i]) {
+            moves.next[i] = next;
+            moves.open[i] = true;
+            return i;
+        }
+    }
+    ++moves.overflow;
+    return zone_onednn_pp_admission_moves::slots;
+}
+
+void zone_onednn_pp_admission_moves_close(zone_onednn_pp_admission_moves & moves, size_t token) {
+    if (token < zone_onednn_pp_admission_moves::slots) {
+        moves.open[token] = false;
+    } else if (token == zone_onednn_pp_admission_moves::slots && moves.overflow > 0) {
+        --moves.overflow;
+    }
+}
+
+bool zone_onednn_pp_admission_settle(zone_onednn_pp_admission &               held,
+                                     uint64_t &                               held_generation,
+                                     const zone_onednn_pp_admission_stamped & read) {
+    if (read.generation < held_generation) {
+        return false;
+    }
+    held            = read.admission;
+    held_generation = read.generation;
+    return true;
+}
+
+void zone_dequant_f16_planned_for_owner(const zone_dequant_f16_inputs &        inputs,
+                                        const zone_onednn_pp_admission &       held,
+                                        const zone_onednn_pp_admission_moves & moves,
+                                        bool                                   context_live,
+                                        uint32_t                               n_ubatch,
+                                        size_t *                               weight_bytes,
+                                        size_t *                               src1_bytes_per_token) {
+    size_t w       = 0;
+    size_t r       = 0;
+    bool   planned = false;
+    auto   fold    = [&](const zone_onednn_pp_admission & admission) {
+        size_t aw = 0;
+        size_t ar = 0;
+        zone_dequant_f16_planned_at(inputs, admission, n_ubatch, &aw, &ar);
+        w       = std::max(w, aw);
+        r       = std::max(r, ar);
+        planned = true;
+    };
+    for (size_t i = 0; i < zone_onednn_pp_admission_moves::slots; ++i) {
+        if (moves.open[i]) {
+            fold(moves.next[i]);
+        }
+    }
+    if (moves.overflow > 0) {
+        // A bound of zero leaves every pair with a weight out of it: what no move's admission can refuse more than.
+        zone_onednn_pp_admission refuses_every_pair;
+        refuses_every_pair.arena_active = true;
+        fold(refuses_every_pair);
+    }
+    if (!planned || context_live) {
+        fold(held);
+    }
+    if (weight_bytes) {
+        *weight_bytes = w;
+    }
+    if (src1_bytes_per_token) {
+        *src1_bytes_per_token = r;
+    }
+}
+
+zone_onednn_pp_admission zone_onednn_pp_admission_of(const zone_onednn_plan & plan, size_t capacity_bytes) {
+    zone_onednn_pp_admission admission;
+    admission.arena_active     = true;
+    admission.pair_bound_bytes = zone_onednn_pp_pair_bound(capacity_bytes, plan.bare_bytes, plan.graph_floor_bytes);
+    admission.planned_weights_bytes     = plan.weights_bytes;
+    admission.planned_activations_bytes = plan.activations_bytes;
+    return admission;
+}
+
+zone_onednn_pp_admission zone_onednn_pp_admission_next(const zone_onednn_pp_admission_next_inputs & in) {
+    // Every outcome that keeps the zone needs it to hold the kept pair, which is at least the live one, so a zone that
+    // cannot hold the live pair is rebuilt for it, kept as built by a give-back that stores nothing, or refused.
+    const bool zone_holds_live = in.capacity_bytes >= in.live.bare_bytes;
+    if (!in.arena_active || (!zone_holds_live && !in.give_back)) {
+        return zone_onednn_pp_admission_of(in.live, in.planned_zone_bytes);
+    }
+    if (!zone_holds_live) {
+        return zone_onednn_pp_admission_of(in.stored, in.capacity_bytes);
+    }
+    return zone_onednn_pp_admission_of(zone_onednn_plan_keep(in.stored, in.live), in.capacity_bytes);
 }
 
 bool zone_mmq_src1_row_bytes(int64_t ne10, size_t * out) {
@@ -677,24 +869,28 @@ bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
     return true;
 }
 
-uint32_t zone_dense_scratch_largest_ubatch(size_t   mmq_bytes_per_token,
-                                           size_t   f16_weight_bytes,
-                                           size_t   f16_src1_bytes_per_token,
-                                           size_t   other_runtime_bytes,
-                                           size_t   capacity_bytes,
-                                           uint32_t search_max) {
+uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_bytes_per_token,
+                                           const zone_dequant_f16_inputs *  f16,
+                                           size_t                           f16_count,
+                                           const zone_onednn_pp_admission & admission,
+                                           size_t                           other_runtime_bytes,
+                                           size_t                           capacity_bytes,
+                                           uint32_t                         search_max) {
     constexpr uint32_t k_row_group = 32;
     if (other_runtime_bytes >= capacity_bytes) {
         return 0;
     }
     const size_t avail = capacity_bytes - other_runtime_bytes;
     uint32_t     ub    = search_max / k_row_group * k_row_group;
-    // The total is monotonic in n_ubatch, so step down from the bound until it fits. A hopeless zone (the weight
-    // copy alone is too big) walks the whole range, at most search_max / 32 cheap steps, once per transaction.
+    // The total is monotonic in n_ubatch (a pair, once refused, stays refused at every wider micro-batch), so
+    // step down from the bound until it fits. A hopeless zone (the weight copy alone is too big) walks the whole range,
+    // at most search_max / 32 cheap steps, once per transaction.
     for (; ub >= k_row_group; ub -= k_row_group) {
-        size_t total = 0;
-        if (zone_dense_scratch_total_bytes(mmq_bytes_per_token, f16_weight_bytes, f16_src1_bytes_per_token, ub,
-                                           &total) &&
+        size_t f16_weights = 0;
+        size_t f16_per_tok = 0;
+        size_t total       = 0;
+        zone_dequant_f16_planned_at_merged(f16, f16_count, admission, ub, &f16_weights, &f16_per_tok);
+        if (zone_dense_scratch_total_bytes(mmq_bytes_per_token, f16_weights, f16_per_tok, ub, &total) &&
             total <= avail) {
             return ub;
         }

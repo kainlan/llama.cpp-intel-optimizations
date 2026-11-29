@@ -253,6 +253,7 @@ EXEC_SIG = "auto try_pp_onednn_f16_batched = [&]() -> bool"
 EXEC_PTR_WRITE_RE = r"\bexpert\.ptr\s*=(?!=)"
 EXEC_PTR_USES = (
     "repack_srcs.push_back(expert.ptr);",
+    "host_dequant_ptrs.push_back(expert.ptr);",
     "repack_mxfp4_xmx_tiled_to_woq_coalesced(expert.ptr,",
     "repack_mxfp4_soa_to_woq_coalesced(expert.ptr,",
     "dequantize_row_mxfp4_soa_to_fp16_rowmajor(expert.ptr,",
@@ -261,6 +262,7 @@ EXEC_PTR_USES = (
 )
 EXEC_SRC_USES = (
     "dequantize_row_q8_0_soa_to_fp16_rowmajor(expert_src,",
+    "ggml_sycl_dequant_single_to_fp16(profiled_queue, src0->type, expert.layout, expert_src,",
     "expert.to_fp16(expert_src,",
 )
 EXEC_SRCS_USES = (

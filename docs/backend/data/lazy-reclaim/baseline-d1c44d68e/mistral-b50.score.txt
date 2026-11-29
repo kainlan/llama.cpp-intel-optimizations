@@ -1,0 +1,21 @@
+VALID=1
+rc=0 end=1 kernel_gpu_lines=0 guard=0 bad=0 ext_alloc_lines=8 ext_alloc_count=8 ext_alloc_match=1
+counter ext_alloc_count=8
+counter ext_alloc_arena=8
+counter zone_plan_refusal=0
+counter zone_cascade_miss=0
+counter zone_unconverted_miss=0
+counter refusal_unattributed=0
+-- ext-alloc groups (arena tag cohort site role category zone : count bytes)
+1 unified_alloc:device backend-buffer-runtime-zone ggml-sycl.cpp:52973 1 1 3 : 1 469762048
+1 unified_alloc:device common.hpp:7472 common.hpp:7472 3 2 5 : 6 9756
+1 unified_alloc:device ggml-sycl.cpp:124084 ggml-sycl.cpp:124084 1 1 1 : 1 7315200
+-- zone refusal lines
+-- raw gate lines
+-- host fallbacks
+-- graph-time host fallbacks (OFFLOAD_STATS, per graph)
+-- hold spills
+      1 [SCRATCH-STATS] device=0 hold_spills_raw=1 hold_spills_raw_bytes=458752.0 KB hold_spills_kv_zone=0 hold_spills_kv_zone_bytes=0.0 KB hold_spills_kv_zone_full=0 hold_spills_kv_zone_full_bytes=0.0 KB
+hold_spill_raw_warn_lines=1
+unified_alloc_failed_lines=0
+KERNEL_RESET_LINES=0

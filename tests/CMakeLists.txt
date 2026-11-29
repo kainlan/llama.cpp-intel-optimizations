@@ -313,6 +313,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-host-mem-plan.cpp)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    if (GGML_CPU AND NOT GGML_BACKEND_DL)
+        llama_build_and_test(test-inkling2-mix-repeat.cpp LABEL hostonly)
+        target_include_directories(test-inkling2-mix-repeat PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/models)
+    endif()
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
@@ -1078,6 +1082,23 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-retention-source.py)
     set_tests_properties(test-sycl-moe-ptr-table-retention-source PROPERTIES
         LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 30)
+    # The pointer-table lease census in sycl-memory-design.md, pinned in source. The setter retains the replaced
+    # leases behind a barrier on its stream on the path that returns (the doc grades its exception exit). Counted: the
+    # bag's writers; the table sources and their callers; the table takers (header functions with a pointer-table
+    # parameter) and their calls; the table reads and the readers' snapshots, each retained; R5d's dead read; R12's
+    # owner chain; R13's lease chain, its exits and its open exception exit; R5b's retention guard, whose sites are
+    # its one object; and R8-R10's open defect. Text-only. The second test runs --self-test: each named mutant must
+    # fail its own check, every check must be some mutant's, and each benign edit (re-wrap, comment, log string)
+    # must pass.
+    add_test(NAME test-sycl-moe-ptr-table-lease-census-source
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-lease-census-source.py)
+    set_tests_properties(test-sycl-moe-ptr-table-lease-census-source PROPERTIES
+        LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 30)
+    add_test(NAME test-sycl-moe-ptr-table-lease-census-source-self-test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-lease-census-source.py
+                --self-test)
+    set_tests_properties(test-sycl-moe-ptr-table-lease-census-source-self-test PROPERTIES
+        LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 120)
     # The in-flight-kernel lease cases of test-mem-handle-eviction run on the cards they are registered on or
     # fail: no skip path, a device-USM gate opened from a second queue, and a ctest that fails any skipped case.
     # Text-only, no device.
@@ -1091,6 +1112,20 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-mem-handle-eviction-gate-source.py
             --self-test)
     set_tests_properties(test-sycl-mem-handle-eviction-gate-source-self-test PROPERTIES
+        LABELS "sycl;handle;source;source-contract;hostonly;python" TIMEOUT 120)
+    # A direct-stage fill from a cache-entry source must hold the source's lease to the
+    # fill's event, or a reclaim could free it under the copy. Text-only, no device.
+    add_test(NAME test-sycl-direct-stage-source-lease-source
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-direct-stage-source-lease-source.py)
+    set_tests_properties(test-sycl-direct-stage-source-lease-source PROPERTIES
+        LABELS "sycl;handle;source;source-contract;hostonly;python" TIMEOUT 30)
+    # The same contract's positive control: it builds mutants of the real source and
+    # requires each to fail at its named checks, so a stale pin cannot pass silently.
+    # It rescans the backend for every mutant, hence the longer limit.
+    add_test(NAME test-sycl-direct-stage-source-lease-source-self-test
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-direct-stage-source-lease-source.py --self-test)
+    set_tests_properties(test-sycl-direct-stage-source-lease-source-self-test PROPERTIES
         LABELS "sycl;handle;source;source-contract;hostonly;python" TIMEOUT 120)
     # An over-capacity CPU expert dispatch must fall back, not abort (llama.cpp-sfal).
     # Run WITH --self-test: a text-only check whose anchors stop matching real code
@@ -6164,6 +6199,12 @@ if (NOT WIN32)
         TIMEOUT 300
     )
 endif()
+
+# Host-only unit test for native SYCL small-m (ne01 <= 16, ne11 == 1) F32 GEMV admissibility,
+# geometry stride extraction, and strided vec4/scalar dot math (ggml-sycl/f32-small-gemv.hpp).
+llama_build_and_test(test-sycl-f32-small-gemv.cpp)
+set_tests_properties(test-sycl-f32-small-gemv PROPERTIES LABELS "sycl;hostonly")
+target_include_directories(test-sycl-f32-small-gemv PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
 
 # A tool's entry function runs under common_tool_entry (common/tool-entry.h), which turns an escaped exception into
 # an error line and status 1. Pure host test: no device, no model.

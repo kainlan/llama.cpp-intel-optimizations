@@ -53,8 +53,9 @@ THE CONTRACT.  With comments blanked:
      its caller's site and chains a barrier when it is unfinished.
   E. The shared helper is called only by the per-op chain, binbcast's two sources, the
      two mmvq weight checks, the split mul_mat weight check, the f16 dequant arm's SOA
-     plane (a MUL_MAT weight read, so it shares MUL_MAT_WEIGHT) and the batched F32
-     mul_mat route's three operands (one site, MUL_MAT_F32_BATCHED); each call other
+     plane (a MUL_MAT weight read, so it shares MUL_MAT_WEIGHT), the batched F32
+     mul_mat route's three operands (one site, MUL_MAT_F32_BATCHED) and the small-m
+     F32 GEMV route's three operands (one site, MUL_MAT_F32_SMALL_GEMV); each call other
      than the per-op chain's passes the identity of the very queue it chains on, and
      each call names its own site.
   D. Every other ggml_sycl_should_add_dependency call names its own site.
@@ -368,7 +369,8 @@ HELPER_CALLS = (
     # ggml_sycl_dequant_f16_from_loaded_layout, the plane a CHUNK_LEASE handle owns: a MUL_MAT weight read.
     ("ggml-sycl.cpp", SITE + "MUL_MAT_WEIGHT"),
     # ggml_sycl_mul_mat_f32_batched: src0, src1 and dst, each resolved by the dispatch, before its one gemm().
-) + (("ggml-sycl.cpp", SITE + "MUL_MAT_F32_BATCHED"),) * 3
+    # ggml_sycl_mul_mat_f32_small_gemv: src0, src1 and dst, each resolved by the dispatch, before its one parallel_for.
+) + (("ggml-sycl.cpp", SITE + "MUL_MAT_F32_BATCHED"),) * 3 + (("ggml-sycl.cpp", SITE + "MUL_MAT_F32_SMALL_GEMV"),) * 3
 
 
 def check_helper_calls(s: dict) -> None:
@@ -781,6 +783,11 @@ def self_test(s: dict) -> int:
          within("static bool ggml_sycl_mul_mat_f32_batched(",
                 r"(dst_r,\s*ggml_sycl_chain_same_queue_identity\([^()]*\),\s*)" + SITE + r"MUL_MAT_F32_BATCHED\)",
                 r"\1" + SITE + "MUL_MAT_WEIGHT)")),
+        ("E", "backend", "small-m F32 GEMV route drops an identity", drop_identity("MUL_MAT_F32_SMALL_GEMV")),
+        ("E", "backend", "small-m F32 GEMV route identity of another device's stream",
+         within("static bool ggml_sycl_mul_mat_f32_small_gemv(",
+                r"ggml_sycl_chain_same_queue_identity\(\*stream,(\s*&\w+\),\s*)" + SITE + r"MUL_MAT_F32_SMALL_GEMV\)",
+                r"ggml_sycl_chain_same_queue_identity(*ctx.stream(ctx.device, 1),\1" + SITE + "MUL_MAT_F32_SMALL_GEMV)")),
         ("E", "add_id", "an added helper call with no site",
          sub(r"(  collect_ready_deps\(src0\);\n)", r"\1  ggml_sycl_chain_ready_event_if_needed(q, ggml_sycl_resolve(src0.raw(), ctx.device));\n")),
         ("D", "moe_xmx", "an untagged status query", sub(r",(\s*)" + SITE + r"MOE_XMX\)", ")")),

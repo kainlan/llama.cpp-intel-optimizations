@@ -1530,21 +1530,37 @@ void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> str
         }
 
         if (has_weight_ext) {
-            extra->weight_ext->moe_expert_ptrs_handle[i]        = {};
-            extra->weight_ext->moe_expert_ptrs_size[i]          = 0;
-            extra->weight_ext->moe_expert_ptrs_from_prealloc[i] = false;
-            extra->weight_ext->moe_device_table_valid[i]        = false;
-            extra->weight_ext->moe_expert_handles[i].clear();
-            extra->weight_ext->moe_expert_ptrs_leases[i].clear();
-            extra->weight_ext->moe_hybrid_decode[i].reset();
-            extra->weight_ext->moe_hybrid_decode_stamp[i] = {};
+            std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped_bundle;
+            ggml_sycl::mem_handle                                   old_ptrs_handle;
+            std::vector<ggml_sycl::mem_handle>                        old_expert_handles;
+            std::vector<ggml_sycl::mem_handle>                        old_leases;
+            ggml_sycl::mem_handle                                   old_compact_handle;
+            ggml_sycl::mem_handle                                   old_missing_handle;
+            {
+                std::lock_guard<std::mutex> lock(extra->weight_ext->moe_ptr_table_bundle_mutex[i]);
+                dropped_bundle  = extra->weight_ext->invalidate_moe_ptr_table_cached_bundle_locked(i);
+                old_ptrs_handle = std::move(extra->weight_ext->moe_expert_ptrs_handle[i]);
+                extra->weight_ext->moe_expert_ptrs_size[i]          = 0;
+                extra->weight_ext->moe_expert_ptrs_from_prealloc[i] = false;
+                extra->weight_ext->moe_device_table_valid[i]        = false;
+                old_expert_handles.swap(extra->weight_ext->moe_expert_handles[i]);
+                old_leases = extra->weight_ext->moe_expert_ptrs_leases[i].take_all();
+                extra->weight_ext->moe_hybrid_decode_stamp[i] = {};
 
-            extra->weight_ext->moe_expert_ptrs_compact_handle[i]        = {};
-            extra->weight_ext->moe_expert_ptrs_compact_size[i]          = 0;
-            extra->weight_ext->moe_expert_ptrs_compact_capacity[i]      = 0;
-            extra->weight_ext->moe_expert_ptrs_compact_from_prealloc[i] = false;
-            extra->weight_ext->moe_expert_ptrs_missing_handle[i]        = {};
-            extra->weight_ext->moe_expert_ptrs_missing_from_prealloc[i] = false;
+                old_compact_handle = std::move(extra->weight_ext->moe_expert_ptrs_compact_handle[i]);
+                extra->weight_ext->moe_expert_ptrs_compact_size[i]          = 0;
+                extra->weight_ext->moe_expert_ptrs_compact_capacity[i]      = 0;
+                extra->weight_ext->moe_expert_ptrs_compact_from_prealloc[i] = false;
+                old_missing_handle = std::move(extra->weight_ext->moe_expert_ptrs_missing_handle[i]);
+                extra->weight_ext->moe_expert_ptrs_missing_from_prealloc[i] = false;
+            }
+            dropped_bundle.reset();
+            extra->weight_ext->moe_hybrid_decode[i].reset();
+            old_leases.clear();
+            old_expert_handles.clear();
+            old_ptrs_handle    = {};
+            old_compact_handle = {};
+            old_missing_handle = {};
         }
     }
 

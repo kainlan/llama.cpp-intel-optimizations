@@ -39,6 +39,9 @@ Columns follow the `[EXT-ALLOC]` line:
 
 Every row is `arena=1` and `tag=unified_alloc:device`. Across every arm the scorer found 0 arena=0 rows, 0 `[RAW-GATE]`
 lines, 0 host fallbacks, 0 graph-time host fallbacks, 0 raw hold spills and 0 `unified_alloc failed` lines.
+For the two GPT-OSS arms that sentence was weaker than it reads: `llama-cli` dropped every WARN line of this run, so
+only the `[EXT-ALLOC]` rows and the counters were visible there. "The GPT-OSS arms again, with WARN lines visible"
+below reran both arms with `-v` and confirms the zeros.
 
 | Arm (model, card) | Result | Site (function) | role | cat | zone | count | bytes |
 |---|---|---|---|---|---|---|---|
@@ -99,6 +102,55 @@ so this mismatch is not a trace fault.
 
 This was the last arm. The amended rule stops on a signal, so the census ended here, and nothing was left unrun.
 
+## The GPT-OSS arms again, with WARN lines visible (master `5b4a0af34`, 2026-11-29)
+
+`llama-cli` sets its log threshold to ERROR (`tools/cli/cli.cpp`, `params.verbosity = LOG_LEVEL_ERROR`), so it drops
+every WARN line. `llama-completion` keeps WARN. The two GPT-OSS arms above ran through `llama-cli` with no `-v`, and
+their logs hold no line with a level prefix at all (0 WARN, 0 ERROR, 0 INFO in 4014 and 1054 lines). Their
+`[EXT-ALLOC]` rows and `[SYCL-COUNTER]` dump print on raw stderr, so the rows in the table were complete. Everything
+the backend prints through the logger was missing: `[RAW-GATE]` refusals, host fallbacks, the hold-spill warning,
+`unified_alloc` failures, the placement lines.
+
+Both arms ran once more with `-v` added and nothing else changed (same prompt, same environment, each once, under
+GPU.lock, no build beside them, 0 kernel reset lines). The tree is master `5b4a0af34`, not `fdc64e955`: it also holds
+llama.cpp-t31w and the commits merged between the two, so this is a later reference row, not a repeat of the same
+tree.
+
+| figure | gptoss-b50 | gptoss-b70 |
+|---|---|---|
+| exit code, census score | 0, valid | 0, valid |
+| `[EXT-ALLOC]` rows, all `arena=1` | 76: the same four groups, counts and bytes as above | 17: the same four groups, counts and bytes as above |
+| WARN lines, ERROR lines | 616, 0 | 360, 0 |
+| `[RAW-GATE]` WARN or ERROR lines | 0 | 0 |
+| host fallbacks, graph-time host fallbacks | 0, 0 | 0, 0 |
+| raw hold-spill warnings, `unified_alloc` failure lines | 0, 0 | 0, 0 |
+| zone refusal lines | 0 | 0 |
+| `[SYCL-ZERO-ALLOC-CHECK]` lines, all in the prompt phase | 250: +26.5 MB (25 lines) and +26.6 MB (225) over a 335.1 MB baseline | 10: +26.5 MB growing to +30.5 MB over a 3418.2 MB baseline |
+| KV placement at the default context (131072) | 12 full-attention layers' KV on the host (3072.0 MB), their attention on the CPU; "Largest all-VRAM context is about -c 7936" | no `KV overflow` line and no CPU-attention line |
+| prompt processing, decode (with `-v`, orientation only) | 139.08 t/s (4057 tokens), 23.53 t/s (48 tokens) | 1182.55 t/s (4057 tokens), 57.14 t/s (48 tokens) |
+| peak GPU host backing | 17,966,396 kB | 14,129,924 kB |
+
+The sites moved with the tree: gs 74653 is now gs 74657, and uc 30209 is now uc 30597.
+
+What the WARN lines add:
+- The zeros of the first run hold for GPT-OSS with the lines visible. No disposition changes.
+- The zero-allocation check fires 250 times on the B50 and 10 times on the B70, every time in the prompt phase. It
+  reports 26 to 31 MB over its baseline, and the `[EXT-ALLOC]` rows of a whole arm total under 0.3 MB, so the rows do
+  not account for it. What it counts is open on llama.cpp-vr1q.
+- On the B50 the default context puts the KV of all 12 full-attention layers on the host: the cost model refuses them
+  the device room (`[PLACEMENT] KV context room ... refused all 12 full-attention layer(s) by cost`, printed on both
+  cards), and on the B50 the overflow then goes to the host tier (`[SYCL-PLAN] KV overflow re-placed to host tier`).
+  The B50's prompt rate here, 139 t/s against the B70's 1183, goes with that placement; no arm isolated its share.
+  It is a placement result, not a raw exit.
+
+With `-v`, `llama-cli` also prints INFO and DEBUG lines, and echoes the whole prompt as one line. The scorer was
+changed for that, with no arm rerun: a failure pattern inside the prompt's own text is cut out before the line is
+tested (the prompt's prose names `DEVICE_LOST`), and the `[RAW-GATE]` section counts WARN and ERROR lines only (the
+gate also prints one INFO accounting line per run, reported as `raw_gate_info_lines`). The changed scorer gives the
+same score as the old one on all 20 earlier census logs, and counts each of three synthetic failure lines.
+
+From here on a GPT-OSS census row is compared against this run, not against the `fdc64e955` rows.
+
 ## Dispositions (one T21 instance per site, or a named exemption)
 
 | Id | Site | Disposition |
@@ -117,3 +169,7 @@ No row is proposed for exemption. T22a's only exemption stays the marked hold sp
 
 `artifacts/lazy-reclaim-census/fdc64e955/`: per arm, the `score.txt`, the `ext-alloc.txt` (extracted lines) and the
 `.run` capture. Full logs stay in the lead scratchpad until this doc is reviewed.
+
+`artifacts/lazy-reclaim-census/5b4a0af34/`: the two GPT-OSS arms with `-v`. The same three files per arm, plus
+`warn-lines.txt`: every WARN and ERROR line of the log, grouped (lines equal after each number is replaced), as
+count, level and the group's first line.

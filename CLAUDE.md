@@ -146,6 +146,8 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 ./build/bin/llama-bench \
   search for the message or `ggml-sycl\.cpp:[0-9]+:`. A probe with no positive control proves nothing.
 - **`llama-bench` traps.** It discards every log line unless you pass `-v`, so confirm a "before" capture is
   non-empty. `GGML_LOG_INFO` is dropped at default verbosity in every tool: emit a must-see diagnostic at WARN.
+  `llama-cli` drops WARN as well (its threshold is ERROR), so a GPT-OSS run shows backend WARN lines only with
+  `-v`; the gate itself stays without it.
   `-p 0 -n 4` does no prompt processing. Several `-m` values load models one after another, never together.
 - Models are in `/models/`; the default benchmark model is `mistral-7b-v0.1.Q4_0.gguf`. Detail for this
   section: `docs/backend/sycl-verification-traps.md`. Automated runner: `scripts/sycl-canonical-gates.sh`.
@@ -194,9 +196,14 @@ allocation, dispatch or eviction code. Full short form: `.claude/rules/sycl-back
 - Never force eviction, reaping or a zone reset to reclaim memory that has a live handle. Evict only entries
   whose in-use count is zero. A live handle at cleanup whose owner is gone is a leak: fix the missing release.
   Another live model's lease is correct, not leaked. Weight reclaim goes through `weight_entry_reclaimable()`.
+- Reclaim is lazy by design (rulings 2026-11-27, 2026-11-28): nothing is reclaimed or written back when an entry
+  is freed; a request that fits in free plus reclaimable room reclaims its shortfall in the same call. Today's
+  code still reaps eagerly and reclaims nothing on a miss: `docs/backend/sycl-memory-design.md`, "Pre-allocate
+  up front, reclaim lazily".
 - Placement decides the executor (ruling 2026-08-16): an op runs where its data already is, device-resident on
   that GPU and host-pinned on the CPU. No GPU reads of host memory. No weight streaming, except that prompt
-  processing may stage host-pinned experts to VRAM when the cost model says so (ruling 2026-10-19).
+  processing may stage host-pinned experts to VRAM when the cost model says so (ruling 2026-10-19), and
+  file-mapped experts through pinned staging (ruling 2026-11-28).
 - Layout follows residency, and the loaded layout is the answer (rulings 2026-08-16 and 2026-09-18): dispatch
   picks the kernel from the layout the operand is in. A missing kernel for that layout is a gap to close by
   writing the kernel, not by re-routing, converting, refusing or widening a policy.

@@ -68,14 +68,18 @@ inline bool moe_mmvq_batched_dispatch_supports_layout(enum ggml_type type, enum 
         // (Q4_0-shaped, qi=4, vdr=2), and the IQ3 and IQ2 types, whose dense tuples
         // (qi = QI3_x / 2 or QI2_x / 2, vdr=1) take their grid-table vec_dots behind
         // generic-signature adaptors (IQ2_S's is already generic). Q2_0 (phase 4) is the
-        // Q1_0 tuple shape: qi = QK2_0 / 32 q8_1 chunks, vdr = 1, generic vec_dot. IQ4_XS,
-        // IQ1_S and IQ1_M stay refused until their _id variants exist.
+        // Q1_0 tuple shape: qi = QK2_0 / 32 q8_1 chunks, vdr = 1, generic vec_dot. IQ1_S,
+        // IQ1_M and IQ4_XS (Track C Task H1 / llama.cpp-w4qk) use their dense QK_K tuples
+        // (IQ1_S with an iq1s_grid_gpu adaptor; IQ1_M and IQ4_XS already generic).
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
@@ -105,12 +109,15 @@ inline bool moe_mmvq_batched_dispatch_supports_type(enum ggml_type type) {
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
@@ -195,12 +202,15 @@ inline bool moe_mmvq_capability_supports_layout(enum ggml_type type, enum ggml_l
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_Q4_0:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
@@ -318,8 +328,7 @@ inline bool moe_type_has_immutable_host_recipe(ggml_type type) {
 // a device through its MMVQ id kernel (the dispatch table above), and listing it here also needs
 // test-moe-pp-batched-dequant to run it against the CPU, as it runs every listed type. The float types need no
 // dequant and keep their own routes.
-// IQ1_S, IQ1_M and IQ4_XS are in although they have no MMVQ id kernel: the f16 arm needs only the dequant,
-// so for IQ4_XS this executor is the only device route for prompts (decode stays refused).
+// IQ1_S, IQ1_M and IQ4_XS are in for prompts and now also have MMVQ-ID decode kernels (Track C Task H1).
 // test-moe-pp-batched-dequant runs every listed type on a device except IQ1_S, IQ2_XXS and IQ2_XS, which need an
 // importance matrix to quantize (ggml_quantize_requires_imatrix), so the fixture cannot make their weights.
 //
@@ -454,12 +463,12 @@ inline bool moe_pp_batched_supports_layout(enum ggml_type        type,
 //   - an MMVQ-ID kernel (moe_mmvq_admission_supports_type): a layer the executor does not take at dispatch (a CPU
 //     decision, no ring, the decline knob) runs the hybrid path, and supports_op, which decides before that, admits no
 //     other type on a hybrid layer (ggml_sycl_moe_pp_batched_admits_op).
-// IQ1_S, IQ1_M and IQ4_XS have the f16 row but no MMVQ-ID kernel, so they are left out until one exists
-// (llama.cpp-w4qk). MXFP4 has no f16 row at AOS: the ring stages nothing of it, so its layer stays hybrid. NVFP4 has
-// both, and is still left out with Q1_0 by a third term: their host experts run an immutable host recipe with its own
-// planned workspace (moe_type_has_immutable_host_recipe), so a layer with an NVFP4 host expert keeps the route it has
-// (the B50's host route, the CPU island's refusal), and only a prompt whose every NVFP4 expert is on the device runs
-// this executor.
+// IQ1_S, IQ1_M and IQ4_XS gained MMVQ-ID kernels in Track C Task H1 (llama.cpp-w4qk), so they now reach the staged
+// claim alongside the other IQ types. MXFP4 has no f16 row at AOS: the ring stages nothing of it, so its layer stays
+// hybrid. NVFP4 has both, and is still left out with Q1_0 by a third term: their host experts run an immutable host
+// recipe with its own planned workspace (moe_type_has_immutable_host_recipe), so a layer with an NVFP4 host expert
+// keeps the route it has (the B50's host route, the CPU island's refusal), and only a prompt whose every NVFP4 expert
+// is on the device runs this executor.
 inline bool moe_pp_batched_takes_staged_type(enum ggml_type type) {
     return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && moe_mmvq_admission_supports_type(type) &&
            moe_pp_batched_f16_supports_layout(type, GGML_LAYOUT_AOS);
@@ -667,6 +676,7 @@ enum class moe_pp_batched_refusal : uint8_t {
     SCRATCH_SLOT,        // a ring slot could not be acquired
     SCRATCH_SLOT_SIZE,   // an acquired slot is smaller than planned
     PACKED_ROW_STAGING,  // the node's packed-row table (gather and scatter rows) did not fit
+    DEQUANT_PTR_STAGING, // the phase expert pointer table (batched f16 dequant) did not fit
     GEMM,                // the batched GEMM failed after the experts were staged
     ROW_MAP_STAGING,     // not the executor's: the op's prompt row-map staging, allocated before it runs, did not fit
     COUNT,               // not a cause: the number of causes
@@ -720,6 +730,8 @@ inline const char * moe_pp_batched_refusal_name(moe_pp_batched_refusal refusal) 
             return "scratch-slot-size";
         case moe_pp_batched_refusal::PACKED_ROW_STAGING:
             return "packed-row-staging";
+        case moe_pp_batched_refusal::DEQUANT_PTR_STAGING:
+            return "dequant-ptr-staging";
         case moe_pp_batched_refusal::GEMM:
             return "gemm";
         case moe_pp_batched_refusal::ROW_MAP_STAGING:
@@ -749,6 +761,7 @@ inline bool moe_pp_batched_refusal_after_claim(moe_pp_batched_refusal refusal) {
         case moe_pp_batched_refusal::SCRATCH_SLOT:
         case moe_pp_batched_refusal::SCRATCH_SLOT_SIZE:
         case moe_pp_batched_refusal::PACKED_ROW_STAGING:
+        case moe_pp_batched_refusal::DEQUANT_PTR_STAGING:
         case moe_pp_batched_refusal::GEMM:
             return true;
         default:

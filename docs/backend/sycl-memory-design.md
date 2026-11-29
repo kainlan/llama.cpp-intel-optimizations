@@ -44,12 +44,213 @@ canonical contract §1 for the formal version):
    host / mmap, LRU eviction), the VRAM arena and its zones, the host pinned
    pool, and all runtime/scratch/KV allocations. Enforces the VRAM budget
    (`min(total*pct, free_at_init)` with the free reading rounded down to
-   64 MiB, less the external headroom) and does ref-counted eviction.
+   64 MiB, less the external headroom) and does ref-counted eviction. When
+   room comes back is set by the next section, which states the design
+   (lazily, on a miss, never at free time) and lists where today's code
+   differs.
 
 3. **`mem_handle`** (`ggml_sycl::mem_handle`) — the *ownership and lifetime
    token*. A lightweight, copyable, ref-counted handle that resolves to the
    current pointer on dereference. Holding a handle guarantees the backing
    allocation cannot be freed or evicted underneath you.
+
+## Pre-allocate up front, reclaim lazily (owner ruling 2026-11-27, design approved 2026-11-28)
+
+Under the design, the unified cache allocates everything it will use up front: the VRAM arena and its zones, the
+host zones and the pinned pool. It gives memory back lazily. A freed cache entry hands back nothing and writes nothing
+at the moment it is freed. Its room is reclaimed, and any write-back done, only when another allocation needs that
+room. The owner stated this on 2026-11-27, after the decode-start probe found the submitting thread spending about
+3.5 s reaping some 11000 retired expert entries right after one swap boundary. That was eager reclamation work on a
+hot path, and nothing needed the room.
+
+This section states the design. Today's code does not do it yet. Today a zone miss reclaims nothing, no reader counts
+reclaimable room, and several paths reclaim eagerly, at a free or at a cache call. "Today's code" at the end of this
+section lists each place where the code differs.
+
+The reclaim rule below governs cache entries (keyed weights and experts, which a later lookup of the same key can
+revive) and queued deferred zone frees. A zone block that is neither goes back to its zone's free room when it is
+released. That is not a reclaim: nothing is walked or waited on. A registered runtime allocation whose last handle drops
+with no pending event is freed by `unified_free_record` ("C2 implementation: host SCRATCH/STAGING zones"). The oneDNN
+Graph scratch is freed by `zone_free` when oneDNN calls its free, while the op that used it may still run; the one
+in-order queue both run on orders its next user after that op ("oneDNN Graph allocations are a cache consumer too",
+branch 1).
+
+**Reclaim rule.** An entry's room may be reclaimed only when all three hold:
+- no `mem_handle` refers to it;
+- no event-held lease (canonical contract section 12.6) refers to it;
+- its last command's completion event is complete, read without a wait.
+
+Nothing else decides whether an entry is ready: not the time of the check, and not the thread that makes it. An entry
+that fails any of the three is not ready and is skipped. It is never waited for.
+
+**On a run with queue profiling.** No read of an event's status is without a wait there. An event is read only with
+the cache locks dropped, in one of two places. The first is a miss at an allowed site: a call that holds no cache
+lock and is on no path a host task or a CPU expert job waits on. The second is the synchronize's boundary record,
+after the synchronize's own device wait. The boundary record is planned and does not exist yet: it notes which queued
+events the synchronize found complete. These reads are the one exception to the rule that a reclaim, retire or free
+path never waits on the host. Every other reclaim takes only completions already observed; that includes the
+synchronize's own deferred-free walk, which frees only what the record observed. Cache teardown alone reads under the
+cache lock, and only after its own device wait has completed every event, so each read returns at once.
+
+**Cache teardown.** Cache teardown is `shutdown_resources`, `release_for_no_live_model` and `note_model_load_abort`.
+It is not the weight-reclaim mode `MODEL_TEARDOWN` and not an arena teardown. Under the design it reclaims every ready
+room after it has waited for the device; that is part of the design, not a deviation. Today `note_model_load_abort` does
+not wait first ("A load abort reads events with no device wait" under "Today's code").
+
+**Model-scoped reclaim.** `reclaim_weight_entries` runs at model events, in three modes. It is part of the design, not
+an eager reap. It first waits for the cache's queues and its event-held handles to drain, at a model boundary (another
+live model's inference may still be running), and it never reclaims a leased entry or one a live model or a live buffer
+owns. Its modes (`weight_reclaim_mode`):
+- `MODEL_TEARDOWN`, at a model free (`llama_model_free` reaches `unified_cache_release_model_slot`) and at a failed
+  load's rollback: clears the model's ownership bit, unpins every attributed entry that no live model or live buffer
+  owns, and reclaims each of those that is unleased. An untagged entry that no buffer owns is kept and stays pinned. An
+  expert's key names the freed model's load (slot, slot generation and load transaction), and a weight with no GGUF
+  identity, or from a GGUF split whose path the loader did not register (its file id is derived from the model), carries
+  the model in its key, so no later lookup can ask for any of them. A dense weight read from a GGUF file whose path the
+  loader registered is keyed by the file and its offset, not by the model, so a later load of the same file computes the
+  same key; reclaiming it at the model free gives up that re-hit ("A model free reclaims dense weights a reload would
+  hit again" under "Limits the lazy-reclaim plan leaves").
+- `LOAD_BOUNDARY`, when a new load starts: reclaims only entries no live model owns. A live model's idle weights stay,
+  and an untagged entry goes only when no model is live.
+- `MID_LOAD_REPLAN`, inside one load: reclaims the entries the same load's earlier plan created (they are not tagged
+  until the load ends), and any other unleased entry no live model owns, so the final plan lays the weight zone out
+  again. The plan is the pre-allocation step, and the reason is fragmentation: keeping the early plan's entries and
+  freeing them piecemeal leaves the zone unable to place later experts although enough bytes are free.
+- `OPTIONAL_LAYOUT_YIELD` is not one of them: it reclaims only through `yield_optional_layouts_begin`.
+
+**Life cycle, under the design.**
+- **LIVE**: at least one handle or lease; the entry owns its room.
+- **RECLAIMABLE**: the last handle and lease dropped. The entry keeps its identity, and a re-hit revives it with no
+  copy. Its room is still held, but it is counted as reclaimable.
+- **RECLAIMED**: the room has gone to a new allocation. The generation is bumped, so a stale handle resolves to null,
+  never to the new tenant.
+
+Terms:
+- In the planned code a RECLAIMABLE entry is a revivable retire: `retired_revivable` on the entry, and a record in the
+  retired-room list that owns its room. Neither exists today. Today no re-hit revives a retired entry; only a loan's
+  own rollback (`restore_expert_entry_at_locked`) un-retires one. "Retired" in one of those planned identifiers means
+  RECLAIMABLE; in prose this document says RECLAIMABLE.
+- RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
+  resurrected.
+- Today's `transition_to_retired_locked` sets this state's precursor, and it is reaped eagerly (see "Today's code").
+- *Reap* (today's code): the deferred-free walk erases a ready retired entry and returns its room, or releases a ready
+  deferred free.
+- *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire.
+- *Re-hit*: a later lookup of the same key.
+
+**Where reclaim happens, under the design.**
+- Inside the cache's zone allocator, on a miss, for every VRAM zone (KV, WEIGHT, ONEDNN, RUNTIME and SCRATCH; KV and
+  WEIGHT share one allocator group, so a miss in either reclaims both) and for the host zones. Staging buffers live in
+  these zones; the host STAGING zone is one of them.
+- The miss takes only the bytes the request is short of: first the group's deferred zone frees whose event is
+  complete (room nobody can revive), then RECLAIMABLE entries oldest first, skipping entries that are not ready. Then
+  the allocation is tried again.
+- If there is still no room, the request is refused by name: the zone, the bytes asked, the reclaimable bytes still
+  pending and the caller's site. It is never served from outside the placement plan.
+- The reclaim of RECLAIMABLE rooms takes no cache lock. `zone_alloc` holds only its allocator group's mutex, and only
+  while it allocates; the reclaim takes the retired-room list's own lock to choose and unlink the ready records, drops
+  it, and then releases each room through its owner. The deferred-free half runs under the deferred-free queue's own
+  mutex, as the existing walk does, and frees each zone block under it. Each release is a `zone_free` and
+  bookkeeping, never a driver call, and neither half needs `rw_mutex_`, so a caller that holds it may still miss and
+  reclaim.
+- Under the design `ggml_backend_sycl_synchronize` reclaims no zone room. Its boundary pass completes evictions,
+  finalizes retires (each finished retire's room is listed as RECLAIMABLE) and releases the deferred frees no zone
+  miss can take: owners outside the arena's zones, tracked raw allocations and deferred host frees. A queued zone free
+  and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone free is reclaimed at a free:
+  no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone room.
+
+**Free and reclaimable (owner clarification 2026-11-28).** Memory is one pool, reused. Under the design, for any
+request the cache answers, per zone, two figures: how much is free (the allocator's free bytes), and how much could be
+freed now without a wait (the zone's allocator group's deferred zone frees and RECLAIMABLE rooms whose rule above
+holds). A third figure, pending, is what the group holds that is not ready yet; it is never counted as room. A reader
+that decides placement or admission counts free plus reclaimable. A request that fits in free plus reclaimable room
+reclaims its shortfall in the same call: the miss above, or, for a reader whose allocation follows, a reclaim before
+it. Lazy freeing never stops a part of the system that needs memory now from getting it; it only means nothing is
+freed before something needs it. Every zone answers free and reclaimable, and the rule covers every entry and every
+queued zone free in every zone: a queued zone free has no identity a re-hit could revive, so the miss takes it before
+a RECLAIMABLE room, but it is not freed at the boundary either. Logs, audits and dumps of the allocator's own state
+keep the free figure alone.
+
+**An immutable weight has a clean copy.**
+- Evicting a weight whose host or file-mapped copy still exists needs no write-back.
+- The lazy-reclaim plan (`docs/plans/2026-11-28-lazy-reclaim-unified-cache.md`) will therefore keep the clean
+  host copy at admit as a RECLAIMABLE host entry, so that a later evict of that expert reuses it with no device-to-host
+  copy.
+
+**Today's code (as of 2026-11-28).** These are the places where the code differs from the design. The change that
+fixes an item deletes it here and rewrites every passage that names it: search this file, the canonical contract and
+`.claude/rules/sycl-backend.md` for the item's title, for "eager reap", and for the section titles "Pre-allocate up
+front, reclaim lazily" and "Reclaim is lazy"; when the last item goes, delete the "today's code still reaps eagerly"
+sentence in `CLAUDE.md`.
+- *No reclaim on a miss, and no reclaimable figure.* A zone miss reclaims nothing: `unified_cache::zone_alloc` and
+  the host zones' `pinned_chunk_pool::zone_alloc` return null. No placement or admission reader counts reclaimable
+  room. The two figures and the same-call reclaim are the design, not today's code.
+- *Eager full reap at synchronize.* `ggml_backend_sycl_synchronize` calls `process_deferred_frees_public()` whenever
+  frees are pending. That call runs `process_deferred_frees_locked`: `finalize_retired_entries_locked` erases every
+  ready retired entry and returns its room, and the deferred walk releases every ready deferred free, zone blocks and
+  zone-managed owners included, whether or not anything needs that room.
+- *Eager reap at cache calls and retires.* With no graph computing, `ensure_cached`, `ensure_cached_alloc`,
+  `allocate_slot`, `remove`, `evict` and `evict_and_flush` each run `process_deferred_frees_locked` before their own
+  work. `retire_expert_entry_exact` and `finish_optional_layout_release` run `finalize_retired_entries_locked`. So a
+  remove and an expert retire reclaim at free time today. Outside the cache and besides the synchronize, three
+  production paths call `process_deferred_frees_public()`, the same full walk: model preload
+  (`ggml_sycl_preload_model_weights`), the between-context refill
+  (`ggml_sycl_run_expert_bulk_refill_between_contexts`), and `ggml_sycl_reject_expert_publication`, which calls
+  `retire_expert_entry_exact` and then the walk.
+- *Write-back of clean weights on a named move's evict.* Each of these copies device bytes to fresh pinned host
+  storage although a clean copy of the weight exists or existed:
+  - The named move's evict (`loan_expert_triplet`) of an expert staged from a file mapping. The lazy-reclaim plan
+    will evict such an expert by pointing it back at its mapping, with no copy.
+  - The named move's evict (`loan_expert_triplet`) of an expert whose host copy was pinned, because the admit retired
+    that copy. The lazy-reclaim plan will keep the admit's copy and revive it.
+- *Mapped experts do not stage.* A layer whose placement plan left its experts mapped is decided for the CPU, and an
+  admit refuses a mapped source ("host copy not pinned"). The 2026-11-28 amendment lets such experts bounce through
+  pinned staging; that path is not built yet.
+- *Raw host fallback in `unified_cache::allocate`.* This is a last-resort `malloc_host` when the pinned pool is empty.
+  Nothing reaches it: its two callers, `unified_cache::allocate_expert` (called only by
+  `unified_cache_allocate_expert`) and the free function `unified_cache_allocate(device_id, size, lifetime, tag)`,
+  have no callers. The lazy-reclaim plan will delete it.
+- *Raw device spill in `unified_alloc`.* With an arena active, a request that misses its zone (or names none) still
+  reaches `unified_cache_malloc_device_tracked` behind the physical gate. The lazy-reclaim plan will make that exit
+  refuse by name, except for the planned hold spill, which the lazy-reclaim plan will price.
+- *Blocking checks in the deferred-free walk.* Reading an event's status on a queue created with profiling enabled
+  blocks until a device-kernel command completes (`event_complete`'s comment; measured by
+  `tests/test-sycl-event-status-blocking-probe.cpp`). `process_deferred_frees_locked`'s walks read readiness with
+  `event_complete`; the host walk and the in-flight-unpin walk then call `wait_and_throw()` on an event they found
+  complete. `finalize_retired_entries_locked` reads its entries' `ready_event` with a direct `get_info` status query,
+  the same blocking query. Every caller holds the cache's `rw_mutex_`. Today the six cache calls run
+  `process_deferred_frees_locked` only with no graph computing; the two retire sites run
+  `finalize_retired_entries_locked`, and its status read, with no such check. The lazy-reclaim plan will replace
+  these reads under the lock with observed completions (see "On a run with queue profiling").
+- *A load abort reads events with no device wait.* `note_model_load_abort`, one of the three cache teardowns, runs
+  `finalize_retired_entries_locked` under `rw_mutex_` without waiting for the device first, and none of the
+  load-rollback sites that reach it through `ggml_sycl_abort_owner_effects_noexcept` waits either. Its status reads can
+  find work still queued, and on a profiling run they block under the lock. The other two wait first:
+  `shutdown_resources` drains every queue (`drain_all_queues_noexcept`) and `release_for_no_live_model` waits on a
+  barrier over every queue (`submit_barrier_all().wait()`) before their walks.
+
+**Limits the lazy-reclaim plan leaves.** These remain after the lazy-reclaim plan lands; each is a follow-up. When the
+lazy-reclaim plan's last change lands, move these items under "Today's code".
+- *A profiling run's miss.* After the lazy-reclaim plan, a profiling run's miss will reclaim only completions already
+  observed; the allowed sites and the boundary record observe them. Those reads can hold their thread, and a miss
+  elsewhere can refuse with ready room listed. A completion source that never blocks for profiling queues would
+  remove both.
+- *A profiling run's room figure.* After the lazy-reclaim plan, on such a run a listed room or a queued zone free will
+  count as reclaimable only once an allowed site's miss or the boundary record has found its event complete. A
+  planner may then read less room than on a run without profiling; the miss itself is not affected.
+- *Write-back of transformed layouts.* After the lazy-reclaim plan, `evict_one`'s asynchronous device-to-host
+  eviction of transformed layouts will still copy the device bytes into a host zone.
+- *Host zones grow on demand.* The host zones and the pinned pool will still grow when a request does not fit
+  (`unified_cache::host_zone_grow`, `unified_cache::grow_scratch_zone`, `pinned_chunk_pool::grow_zone`). Pre-sizing
+  them is the load planner's job, and the lazy-reclaim plan does not change it.
+- *A model free reclaims dense weights a reload would hit again.* The model-scoped reclaim at a model free reclaims a
+  dense weight keyed by its GGUF file and offset, although a later load of the same file computes the same key and would
+  hit it. Under the design such an entry would stay reclaimable until a zone miss needs its room. The loss exists only
+  while the cache outlives the free, that is while another model stays live: with no live model the cache teardown
+  reclaims every room anyway.
+
+Until each item under "Today's code" is fixed, the sections below describe the mechanism as it runs today; those that
+touch an item name it.
 
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
@@ -87,6 +288,11 @@ amendment lets a host-pinned expert be streamed to VRAM for a prompt when the
 cost model says that is faster, and the unified cache is meant to decide
 automatically. Which path runs today is set out under "Two regimes" in the
 subsection below. The 2026-08-16 ruling still stands for where weights live.
+
+**Amendment, 2026-11-28.** The owner extended the 2026-10-19 amendment to experts served from a file mapping: such an
+expert may bounce through pinned staging into the prompt ring, as a host-pinned expert may be staged to VRAM for a
+prompt. That path is not built yet: "Mapped experts do not stage" under "Today's code" in "Pre-allocate up front,
+reclaim lazily". The 2026-08-16 ruling still stands for where weights live.
 
 Scope boundary, so the rule is not over-applied: staging that converts the
 *format* of **device-resident** data (e.g. on-device dequant of MXFP4 into an
@@ -131,27 +337,27 @@ such an item and a ring can exist. `begin_layer` gives a RING decision only to
 such a layer, and `executor_claims` asks again once the ring is reserved. A
 layer that the executor does not claim, or whose ring cannot exist, is decided
 for the CPU. So is a layer the cost model prices for the CPU, a layer of a plan
-that left its experts mapped, and every host layer under
-`GGML_SYCL_MOE_EXEC=cpu`. A prompt op of such a layer whose experts are all on
-the host leaves the hybrid world: the retained per-expert path runs it, with the
-host experts on its CPU island, grouped per expert (`moe_pp_cpu_split_choose`).
-The op keeps the hybrid route, which runs host rows one at a time from their
-host leases, when the island cannot run it: a fused or chunked matrix, a type
-that needs its direct kernel, an expert the plan does not place or places on
-another device, or a load that routes experts to a second device. A mixed op,
-with experts on this device and on the host, is split when the batched executor
-takes its device experts in their planned layout: the executor runs those and
-the island runs the rest, one after the other. Otherwise it keeps the hybrid
-route. The ring never serves some of a layer's host matrices while the rest stay
-hybrid, so no staged copy is wasted on a layer that does not run on the device.
-The `STAGED_RING` resolver route is kept, but the ring stages nothing for it:
-every staged entry's consumer is the executor, so the resolver counts a lookup
-as a handoff (`handed_off` on the trace line) when the executor takes the
-weight, and as a CLAIMED refusal otherwise. Under `ring`, a prompt that refused
-any entry logs one WARN (`report_staged_routes`).
+that left its experts mapped (see "Mapped experts do not stage" under "Today's
+code"), and every host layer under `GGML_SYCL_MOE_EXEC=cpu`. A prompt op of such
+a layer whose experts are all on the host leaves the hybrid world: the retained
+per-expert path runs it, with the host experts on its CPU island, grouped per
+expert (`moe_pp_cpu_split_choose`). The op keeps the hybrid route, which runs
+host rows one at a time from their host leases, when the island cannot run it: a
+fused or chunked matrix, a type that needs its direct kernel, an expert the plan
+does not place or places on another device, or a load that routes experts to a
+second device. A mixed op, with experts on this device and on the host, is split
+when the batched executor takes its device experts in their planned layout: the
+executor runs those and the island runs the rest, one after the other. Otherwise
+it keeps the hybrid route. The ring never serves some of a layer's host matrices
+while the rest stay hybrid, so no staged copy is wasted on a layer that does not
+run on the device. The `STAGED_RING` resolver route is kept, but the ring stages
+nothing for it: every staged entry's consumer is the executor, so the resolver
+counts a lookup as a handoff (`handed_off` on the trace line) when the executor
+takes the weight, and as a CLAIMED refusal otherwise. Under `ring`, a prompt
+that refused any entry logs one WARN (`report_staged_routes`).
 `GGML_SYCL_MOE_EXEC_DECLINE_LAYER` (llama.cpp-ny6i) forces one layer off the
-executor, with the reason `declined`, so a gate can prove the CPU island
-on a layer the executor would claim.
+executor, with the reason `declined`, so a gate can prove the CPU island on a
+layer the executor would claim.
 
 **The ring.** The ring holds one executor window per region, not a layer. The
 executor dequantizes a phase of one role (gate, up or down) at a time, and a
@@ -335,7 +541,14 @@ gives back exactly its bytes; an owner wider than its entry may hold another
 expert. A copy served in place from a file mapping, or one whose owner is wider
 than its entry, is refused "host copy not pinned", REFUSED, and stays on the
 host. A host expert served in place from the loader's `SYCL_Host` chunk under
-`-lm none` is the second kind: its owner is the whole chunk.
+`-lm none` is the second kind: its owner is the whole chunk. The first refusal
+is "Mapped experts do not stage" under "Today's code" ("Pre-allocate up front,
+reclaim lazily"). The second refusal stays a refusal: such an owner is not a
+mapping, so the 2026-11-28 amendment does not cover it.
+Today an admit also retires the host copy it moved from, so a later evict has to
+copy the bytes back; the lazy-reclaim plan will keep that copy as a RECLAIMABLE
+host entry so the evict writes nothing ("Write-back of clean weights on a named
+move's evict" under "Today's code" in "Pre-allocate up front, reclaim lazily").
 
 An evict is the loan's move under the named move's rules. The preparation mints
 pinned host storage for the tensor's bytes per expert, and the loan's cache body
@@ -357,13 +570,18 @@ event as an input, so it never reads the pinned copy before the copy lands. An
 evicted triplet comes back only through a later admit: it is in no ledger, so
 the refill never re-admits it.
 
-An evict's device bytes come back only when `finalize_retired_entries_locked`
+Today an evict's device bytes come back only when `finalize_retired_entries_locked`
 reaps the entries it retired. A named move waits for nothing: the views it
 dropped stay leased until the device queue passes a barrier, the background
 worker then releases them, and a later deferred-free pass erases the entries and
 returns their room to the WEIGHT zone. So an admit in the same call never gets
 an evict's room: in a full zone the admit is BUSY "WEIGHT zone full" beside the
-evict that moved, and moves at a later boundary, after the pass.
+evict that moved, and moves at a later boundary, after the pass. That pass is the
+eager reap of "Pre-allocate up front, reclaim lazily"; under the design the admit's
+own `zone_alloc` miss, at a later boundary, reclaims the evict's entries once their
+last command is complete, read without a wait, and no pass has to run first. The
+same-call BUSY stays: the evict's views are leased until the device queue passes
+its barrier, so no reclaim can take those rooms in the call that made them.
 
 **An expert move's retires stay out of the eviction latch.** The cache's latch (`has_evictions_`) is set by the reap
 of an entry the cache evicts, and it turns off graph replay and persistent TG until the next model load, to guard
@@ -553,8 +771,11 @@ the swap policy (`moe-swap-policy.hpp`) which resident triplet of a block leaves
 for which host triplet, from the route counters, and sends the answer through the
 named move (`moe-swap-driver.hpp` holds the rules, as a pure function of what the
 caller reads). One boundary sends one transaction at most: the evicts, and at the
-next boundary their admits, since an evict's device room comes back only when a
-deferred-free pass reaps the entries it retired. The evict batch is trimmed to
+next boundary their admits, since today an evict's device room comes back only when a
+deferred-free pass reaps the entries it retired (the eager reap listed under "Pre-allocate
+up front, reclaim lazily"; under the design the admit's own miss reclaims that room, with
+no deferred-free pass first, and the admits still wait for the next boundary). The evict
+batch is trimmed to
 the room the host zone can hand out without growing
 (`unified_cache::host_zone_no_growth_room`, read without a wait), the same figure
 the evict's mint is refused past. The driver waits for nothing and holds no lock
@@ -1656,6 +1877,219 @@ is the short form; this is the why):
   streaming the weight into device scratch to dodge that is the same violation
   plus a copy. Let `resolve()` report residency and route accordingly. See
   "Placement decides the executor" above for the full rule and its scope.
+
+### Pointer-table lease census
+
+An MoE expert pointer table is a kernel ABI payload of raw device pointers, so the rule above applies to it: every
+expert it names stays leased until each kernel that reads the table is done. The guard that keeps reclaim off while a
+graph executes (`g_graph_compute_active`) may go only where that holds. This census grades, against the code, every
+path that publishes or drops the leases of a weight extra's expert pointer table, and every kernel that reads expert
+storage through a table of pointers, wherever the table is built: the extra's table, a record built from the extra's
+leases (R11), or a host vector built from a route's own expert leases (R13). The secondary card's ring table
+(`ring.dev_ptrs`, which `mmvq_submit_mxfp4_soa_batched` reads on the opt-in multi-GPU route, gs 88697-88726) is another
+table and outside this census.
+
+`tests/test-sycl-moe-ptr-table-lease-census-source.py` pins it. Any of these turns it red: a new lease-bag site; a new
+function that returns a table, or a new call of one; a new function declared in a production header with a
+pointer-table parameter (`const T * const *` or `const T * const name[]`, T a plain or qualified type name), or a new
+call of one, those with no caller today included; a new `moe_ptrs_ptr(` site; a new dispatch-bundle snapshot, or one
+whose retain is gone; R5d's block becoming reachable; a break in R12's owner chain or in R13's; a new `return` or
+`throw` in R13's executor after its first repack; a cover for R8, R9, R10 or R13's exception exit in a form the pins
+read, whose row then needs a new grade; a setter that can return having dropped replaced leases with no barrier (its
+exception exit is graded in P3 and not seen by the pins). The cover forms read are a `retain_handles_until_event` call
+or a dispatch-bundle snapshot in R8-R10, in the caller or in the dispatcher's body, whatever then holds the snapshot's
+handles; a catch, a drain or a retain in R13's executor; and an object of R5b's retention guard type in any function.
+A cover in another form (a guard of another type, a wait, a `local_temps.add` of handles no snapshot took) is not
+seen; the contract's LIMITS name these. Its `--self-test` proves each pin against a named mutant, fails when a check has
+none, and proves that a re-alignment, a re-wrap, a comment or a log string does not trip it.
+
+Line numbers are read at commit dd9280323, a merge of master 390da7af5 (the commits after it change no file under
+`ggml/`). Cites are `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` =
+`unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines drift: re-find each by its function.
+
+**A barrier grade covers a reader only on the barrier's own queue.** A barrier with no wait list completes after every
+command submitted to its queue before it, and orders nothing on another queue. Every one-queue barrier below (P3, P5,
+R1, R3, R7, R11, and the fallbacks of R2 and R5c) goes on `ctx.stream()` (`ggml_backend_sycl_context::stream()` in
+`common.hpp`: the device's execution queue, or its default queue before the cache exists) or on
+`ggml_sycl_execution_queue_for_device(device)`, which is the same execution queue, and every reader row submits its
+kernel on `ctx.stream()` (R12 through `exact_queue = ctx.stream()`, gs 97009). A reader moved to another queue loses
+its barrier cover.
+
+| # | Publication path | What holds the leases | Grade |
+|---|---|---|---|
+| P1 | `ggml_sycl_upload_moe_transient_ptr_table` (gs 73807-74029); every `moe_fusion_*` builder, `ggml_sycl_upload_moe_ptr_table_from_batch` and the retained variant funnel here | Each non-staged slot's handle goes into `leases` (gs 73945), which the setter keeps in the extra's `moe_expert_ptrs_leases` (gs 74026). Under graph recording the table's own handle goes to the graph sink (gs 74021-74025). | **Persistent lease** while published |
+| P2 | `ggml_sycl_update_moe_ptr_table` (gs 75982-77056) | One lease per device expert (gs 76282) and the host-route lease (gs 76826), handed to the setter (gs 77039) | **Persistent lease** |
+| P3 | Lease replacement in `ggml_sycl_set_moe_ptr_table_leases` (gs 73714-73740) | The old bag goes to `retain_handles_until_event(old, stream.ext_oneapi_submit_barrier())`. The stream is a `sycl::queue &`; both callers pass `ctx.stream()`. Before this census it was a pointer, and a null stream destroyed the old bag on the spot. | **Barrier on the stream** on every path that returns. On a throw from the barrier submit (gs 73735-73737) or from the retain's publication (`mem-handle.cpp` 2876-2878, then 2846-2857, before the swap into the store at 2858), **none**: the replaced leases and the new ones are released on the unwinding thread and the bag is left empty. Tracked as an open defect (`llama.cpp-ll1y`) |
+| P4 | Graph recording, in the setter (gs 73724-73733) | Copies of the new leases go to the graph sink (`retain_handles_until_event(..., sycl::event{})` under recording) | Graph lifetime |
+| P5 | Expert move or evict: `ggml_sycl_drop_lent_expert_views` (gs 23097; contract comment gs 23079-23096) | The bag's leases on the withdrawn entry are taken into `retained` (gs 23146-23147); the caller retains them behind a barrier on `ggml_sycl_execution_queue_for_device(device)` (gs 23652-23656), which is null only before the device has a cache, and a loan or evict runs on the cache | **Barrier on the execution queue** (the stream's queue) |
+| P6 | Staged ring slots (gs 73926-73933) | `expert_handles[slot]` is cleared and no lease is taken. The ring's reservation and region gates cover the slot, and `ggml_sycl_moe_stream_release_payload` nulls it. | **None**: ring-owned, by design |
+| P7 | Recording-time table write, `mmvq.cpp` 22296-22320 | The payload is built from `moe_expert_handles`; the `mem_copy_async` into the table handle retains `{table, host payload}` to the graph sink | Persistent (handles on the extra) |
+| P8 | Retained upload: `ggml_sycl_upload_moe_retained_ptr_table_from_batch` (gs 74089-74119) | It publishes through `ggml_sycl_upload_moe_ptr_table_from_batch`, that is P1, and returns the extra's table handle and the batch's card operand leases (`role_leases`). Its consumers hold them: the prompt fusion executor's owner bundle (gs 94740-94770) and R12's private table owner. `ggml_sycl_retain_moe_terminal_bundle` (gs 74121-74147) is unused: no file calls it. | **Held by the consumer**, beside P1's leases |
+| P9 | Optional-layout yield (uc 12928, 12953) | `readers_done = submit_barrier_all()` becomes each retired entry's `last_write_event` | Barrier on all queues |
+| P10 | Phase-layout lease release: `ggml_sycl_release_moe_ptr_table_leases_for_layout` (gs 77388-77419); its callers are under the table | The bag's leases of that layout are removed in place (`remove_if`, gs 77401) and destroyed; the table is marked stale. What then frees the entries, and when, is in "P10's entry release" below. | **None** of its own. A queued kernel is covered only by a lease held elsewhere ("P10's callers and cover" below). R8, R9 and R10 hold none. |
+| P11 | Load-time replan: `ggml_sycl_release_stale_materialization_handles` (gs 48064; the clear at 48082), called by the S1 preload (gs 48466) | The bag is cleared in place | None; it runs inside the model's own load, before that model computes a graph. |
+| P12 | Extra teardown: `release_extra_gpu` (`common.cpp` 1538) | The bag is cleared in place | None; the last reference to a weight's extra goes after the contexts that ran its model (`common.cpp` 1462-1463). |
+
+**P10's callers and cover.** P10 is called by `ggml_sycl_release_moe_tensor_layout` (gs 77519), by the subset release
+`ggml_sycl_release_moe_expert_layout_subset` (gs 77436) and by the tiled-target release in phase materialization (gs
+77786). Among their callers is the prompt-down transient SOA release inside `ggml_sycl_mul_mat_id` (gs 100257, 102422).
+A kernel queued before a P10 release is covered only by a lease held elsewhere: its own bundle or operand retain (R1,
+R2, R3, R5a-R5c, R7); its own record (R11); its own owner (R12, and the prompt fusion executor's owner bundle); or, for
+the prompt-down release in the batched executor, the op's expert leases, which R13's repacks read on the WOQ arm and
+the dequants on the f16 arm: they stay in `active_experts` across the release and are then retained to the done marker
+(gs 102421-102423). R8, R9 and R10 hold none; the closing paragraph says what does cover them. R13's exception exit
+leaves before that retain ("R13's exits" below).
+
+**P10's entry release.** Once the bag lets go, `drop_expert_entries_for_tensor_layout` (uc 13065) drops each entry of
+that layout whose in-use count is zero (uc 13116) and that is not still being filled, through
+`release_entry_allocation_locked` (uc 17236-17304). Its arms, in order, decide when the memory can be reused:
+
+- an entry with no pointer: nothing to free (uc 17238-17240);
+- an entry already released through its owner, or a non-owning external host view: nothing is freed here (uc
+  17242-17244);
+- a `storage_owner` view: nothing is freed (uc 17246-17250); the base owner frees when its last view drops;
+- an owner-backed entry (`direct_alloc_owner`) with a write event: the free is deferred on that event (uc 17259), which
+  orders it after the entry's writer, not after a reader;
+- an owner-backed entry without one: the free is deferred on `submit_barrier_all()` (uc 17260, 17350-17374), a barrier
+  on each of the cache's queues, the compute queue included (uc 17197-17234), so it orders after every command
+  already queued on those queues;
+- a host-resident entry: returned to the host zone or pool at once (uc 17265-17272);
+- an arena-owned entry with no owner: returned to its zone at once (`zone_free(arena_zone)`, the WEIGHT zone by
+  default, uc 17274-17278);
+- a layout-pool entry: only its budget charge is returned (uc 17281-17284); the pool block is not freed here;
+- a `pool_allocated` or budget-charged entry that reaches this point has lost its owner, and each asserts (uc
+  17286-17298);
+- any other entry, a legacy one: `enqueue_deferred_free(ptr, size)` (uc 17303) defers the free on
+  `submit_barrier_all()` (uc 17306-17348), and skips a layout-pool or arena pointer.
+
+Phase materialization (`ggml_sycl_materialize_moe_tensor_phase_layout`, gs 77748) calls the release right before it
+restages (gs 77885), stages on the cache's BCS queue (gs 77893), and turns the graph-compute gate off around its
+staging (gs 77895-77909).
+
+Test only: `ggml_sycl_retain_moe_ptr_table_leases_until_event` (gs 73742), whose callers are the private tests at gs
+8730 and 8747; a private-test fixture's `drop_records` (gs 25015); and
+`extra.weight().moe_expert_ptrs_leases[0].clear()` (gs 32578) in
+`test_moe_ptr_table_dispatch_bundle_retains_table_compact_missing` (gs 32475).
+
+| # | Reader | Retention after its kernel | Grade |
+|---|---|---|---|
+| R1 | MMVQ batched decode, `ggml_sycl_mul_mat_id_vec_q`: `mmvq.cpp` 22286 (recording) and 22348 (direct), `expert_ptrs = moe_ptrs_ptr(ctx.device)`; compact list `mmvq.cpp` 22533-22536 | `ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(..., used_compact_dispatch, used_compact_missing)`, then `retain_handles_until_event(bundle, stream->ext_oneapi_submit_barrier())` (`mmvq.cpp` 23089-23096) | **Barrier on the stream** |
+| R2 | Prompt batched dispatch in the non-hybrid arm of `ggml_sycl_mul_mat_id` (snapshot gs 100369, kernel gs 100376) | `retain_handles_until_event(bundle, completion_event_set ? completion_event : stream->ext_oneapi_submit_barrier())` (gs 100386-100388) | **Event-bound** (barrier fallback) |
+| R3 | XMX MoE (gs 85606; its fused kernels take that table at gs 86262, 86328 and 86380) | Operand leases are retained to `stream->ext_oneapi_submit_barrier()` (gs 86178-86183) and owned scratch to `done` (gs 85788). The table handle is a persistent prealloc on the extra, and its expert leases are P1's. | **Barrier on the stream** |
+| R4 | Compact build on the direct route (`mmvq.cpp` 17969) | The compact handle is a persistent extra allocation (`common.hpp` 4496-4501) | Persistent |
+| R5a | BF16 direct MoE (snapshot gs 90598) | `retain_handles_until_event(retained, kernel_event)` (gs 90628) | **Event-bound** |
+| R5b | Resident decode (snapshot gs 91523) | `retain_handles_until_event_or_keep(retention.handles, kernel_event)` (gs 91539); a guard drains the stream on an early exit (gs 91528-91531) | **Event-bound** |
+| R5c | Prompt down dispatch (snapshot gs 102577) | `prompt_down_dispatch_done_set ? prompt_down_dispatch_done : stream->ext_oneapi_submit_barrier()` (gs 102579-102582) | **Event-bound** (barrier fallback) |
+| R5d | Prompt batched dispatch in the dead `else` of `ggml_sycl_mul_mat_id`'s hybrid block: the table reads (gs 99855, 99873) and `mmvq_moe_batched_dispatch` (gs 99966) | None: the call passes no completion event, and the block retains no bundle | **Unreachable** ("Why R5d never runs" below). Made reachable, it needs its own bundle retain. |
+| R5e | Preload probe (gs 78889): a boolean test of `moe_ptrs_ptr`, no kernel | | Not a reader |
+| R5f | Private-test fixtures (gs 28567, 32535 and 32544) | | Test only |
+| R6 | MoE join queue (uc 8860, 14473-14490; uh 4940-4946; gs 35139-35165) | It holds only host-task joins of CPU expert jobs; the header forbids device commands on it. The scatter that consumes a join runs on the stream. | Not a table reader; stream barriers order after the scatter |
+| R7 | Kernels that read the table an upload returned, with no snapshot: the prompt grouped-down dispatch (gs 95200), the retained MMVQ route (gs 95491) and the hybrid arm's layout dispatch (gs 99221) | Their operand leases are retained behind a barrier on the stream (gs 95237, 95507, 99345), beside P1's table leases | **Barrier on the stream** |
+| R8 | Decode direct route in `ggml_sycl_mul_mat_id` (gs 93739-93776). `ggml_sycl_moe_decode_direct_table` (gs 74488) returns the extra's table from `moe_fusion_full_local_ptr_table` (gs 74256) or, on a stamp miss or a rewritten table, from an upload (P1: `moe_fusion_build_full_local_ptr_table`, called by `ggml_sycl_moe_decode_direct_decide`, gs 74469). Its `mmvq_moe_batched_dispatch` (gs 93759) gets no completion event. | Nothing after the kernel | **None of its own**: only the extra's holders cover it, and two layout releases clear them in place with no barrier (closing paragraph) |
+| R9 | Decode pair GLU in `ggml_sycl_mul_mat_id`: the gate and up tables from `moe_fusion_full_local_ptr_table` (gs 95899, 95902; re-queried at gs 95987, 96021) go to `mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa` (gs 96355; `mmvq.cpp` 19071) | The caller retains nothing; the dispatcher retains only in its opt-in prepack arm (below) | **None of its own** by default: as R8 |
+| R10 | Decode cached-Q8 down in `ggml_sycl_mul_mat_id`: the down table from `moe_fusion_full_local_ptr_table` (gs 96412; re-queried at 96467) goes to `mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4` (gs 96508; `mmvq.cpp` 20572-21254) | Nothing: neither the dispatcher nor the caller retains the table | **None of its own**: as R8 |
+| R11 | Hybrid decode event-chained route (`ggml_sycl_moe_hybrid_decode_event_chained`, gs 92608): the table of its own record (`moe_hybrid_decode_record`, gs 91852-91880), copied into planned scratch (gs 92815) and dispatched by `mmvq_moe_batched_dispatch` (gs 92821) | The record holds every expert's lease; a replaced or patched record's handles are retained behind a barrier on `ctx.stream()` (gs 92487, 92509, 92529, 92566) | **Barrier on the stream**, through its own record. Not the bag, so a P10 release does not touch it. |
+| R12 | MMID direct route in `ggml_sycl_mul_mat_id`: the extra's table from `ggml_sycl_upload_moe_retained_ptr_table_from_batch(..., skip_host=true)` (gs 96970-96975) goes to `mmvq_submit_q1_nvfp4_aos_id_admitted` (gs 97174; `mmvq.cpp` 24545) | Its private table owner holds the table handle and each card operand's lease until the route's terminal host task releases its admission bundle ("R12's owner" below) | **Event-bound**, through its own owner; not the bag, so a P10 release does not touch it |
+| R13 | Prompt oneDNN WOQ repack in the batched executor of `ggml_sycl_mul_mat_id`: a host vector of the experts' pointers (gs 101615-101619) goes to the NVFP4, XMX_TILED or SOA batched repack (gs 101633, 101644, 101649), which copies it by value into kernel arguments (`convert.cpp` 2789-2792, 2657-2660, 2053-2056) | Each expert's route lease, kept in `active_experts` and retained to a drain barrier on a decline or GEMM failure, or to the done marker ("R13's exits" below) | **None of its own** on its exception exit. Every other exit: **event-bound**, through the route's own expert leases; not the bag |
+
+**Why R5d never runs.** `const bool moe_hybrid_with_plan` is declared once (gs 97515). The outer
+`if (moe_hybrid_with_plan) {` (gs 97794-100171) opens a second `if (moe_hybrid_with_plan) {` (gs 97801-99497), so that
+`if`'s `} else {` ("Standard (non-hybrid) per-expert dispatch", gs 99497-100169) never runs.
+
+**R9's prepack arm.** The pair GLU dispatcher retains the tables' leases only in its gate/up prepack arm (`mmvq.cpp`
+19595-19640), taken only when `GGML_SYCL_MOE_GATEUP_PREPACK` is set non-zero (`mmvq.cpp` 1014-1016, read at 19457).
+
+**R12's owner, traced to its release.**
+
+1. `canonical_allocation_integration::bind` copies each card operand's lease into a counted owner, and `retain` does
+   the same for the table handle (gs 96990-97001; `mem-handle.cpp` 1129-1167); `graph_private_table_owner::create`
+   holds them all (gs 97003-97006).
+2. `workspace_admission_authority_issuer::direct` (gs 97070; uc 578-610) moves the owner into the authority's state;
+   `unified_cache_admit_moe_mmid_workspace` (gs 97080) moves that into the admitted bundle's `common_authority_` (mw
+   1650), and the bundle moves into `completion->bundle` (gs 97091).
+3. Before any kernel is submitted, `mark_possible_submit()` (gs 97120; mw 957-979) also parks the authority in each
+   workspace slot's `quarantine_authority`.
+4. On success, the host task submitted after `last` (the kernel, the output copy and the host scatter) calls
+   `terminal_release()`, which releases only once the terminal armed with `last` is ready (mw 1011-1055), and then
+   empties `completion->bundle` (gs 97233-97270).
+5. On failure: before the mark no kernel exists, and the owner drops with the route's locals or inside the admission.
+   After the mark, the catch drains the queue (gs 97292) before recovery (gs 97299). A refused release or a failed
+   drain leaves the owner in the quarantined slots until `recover_quarantined` frees them (mw 1752).
+
+**R13's exits, traced from the first repack to the retain.** The executor is the lambda `try_pp_onednn_f16_batched`
+(gs 100828-102493).
+
+1. The leases. The WOQ arm reads no ring window (`pp_stream_windowed` needs `!pp_woq_arm`, gs 101050-101052), so
+   each of its experts is a card expert: the route's lease, a copy of the resolved operand's (gs 94284), moves into
+   the expert (gs 101150) and the expert into `active_experts` (gs 101168), a local of the lambda (gs 101007).
+2. The queue. Each repack is given `ctx.stream()` (gs 101634, 101646, 101651) and submits on it (`convert.cpp` 2077,
+   2097, 2677, 2697, 2802; the shape-gate fallbacks pass it on, 2037 and 2646), after copying the vector by value into
+   its kernel arguments (`convert.cpp` 2053-2056, 2657-2660, 2789-2792; the fallbacks' own copies at 1606-1609 and
+   2322-2325). The lambda's `stream` is that queue (gs 95691).
+3. Success. `done` (gs 102416) is `ggml_sycl_submit_marker` on that queue: a `single_task` on an in-order queue, else
+   a barrier with no wait list (`common.hpp` 847-855). Either completes after every command queued before it there,
+   the repacks included. The prompt-down release (gs 102421-102422) runs while `active_experts` still holds the
+   leases, and `retain_expert_leases_until(done)` (gs 102423, or 102436 when no release runs) moves each valid lease
+   into `retain_handles_until_event` (gs 101876-101887).
+4. Failure and decline. An exception in the GEMM stage's try (gs 102071-102130) and a declined scratchpad (gs
+   102135-102136) both go to `gemm_stage_failed`, which drains (gs 101912) before its throws (gs 101925, 101936) and
+   its `return false` (gs 101938). The drain (gs 101895-101900) retains the leases to a barrier: a plain one when no
+   GEMM was submitted, which completes after every command queued before it, or one on `gemm_events`, each of which
+   was submitted with `{ deps_in }` (gs 102097, 102106, 102116), a plain barrier submitted after the repacks (gs
+   102072). The deferred-expert declines (gs 101960-101972, 102032) drain the same way; the WOQ arm never takes them.
+5. The open exit. Any other exception after the first repack kernel is queued leaves the lambda before a retain. The
+   calls that can throw there are many; among them:
+   - a later launch of the repack itself: each MXFP4 repack submits two kernels, and the NVFP4 one submits one kernel
+     per launch, one launch per 128 experts (`convert.cpp` 2786, 2802-2811);
+   - the profile markers under `GGML_SYCL_MXFP4_PP_PROFILE` (gs 101653-101655, 102139-102140), and the kernel
+     profiler's record inside each `ggml_sycl_profile_submit` under `GGML_SYCL_KERNEL_PROFILE`
+     (`sycl-kernel-profiler.hpp` 141);
+   - the activation gather (gs 101716) and the barrier after the GEMMs (gs 102138);
+   - the compare block's allocations and host calls outside its own try (gs 102159-102330), and the log-entry copies
+     (gs 102332-102335);
+   - the scatter (gs 102354), the done marker (gs 102416) and the releases (gs 102421-102422);
+   - the drain's own barrier (gs 101896-101897), and the retain's own allocations (`mem-handle.cpp` 2848-2858).
+
+   The unwind destroys `active_experts` with the lambda, and the resolved operands (gs 93827) with the body of
+   `ggml_sycl_mul_mat_id`, a function-try-block, before its handler runs. A resource-exhaustion error reaches that
+   handler, which runs the CPU fallback (gs 103770-103771). The handler returns only when the fallback recovers (gs
+   61666-61669): the leases are gone while the repack kernels may still be queued, and the graph goes on. Otherwise it
+   throws `ggml_sycl_fallback_error` (gs 61675), which fails the graph through `ggml_backend_sycl_graph_compute`'s
+   catch (gs 107206-107207, 134373), whose queue waits come after the leases are gone. Outside graph recording, any
+   other error ends the process (gs 103790, 107245). Whether another holder still holds each entry on that exit was not
+   traced.
+
+R8, R9 and R10 submit on `ctx.stream()` (`mmvq.cpp` 17676, 19129, 20617). The pair GLU and cached-Q8 down dispatchers
+also run in the retained prompt fusion executor (gs 94794, 94821). That caller passes P8's retained tables and holds
+their handles and role leases in its owner bundle (gs 94740-94770) until its terminal event, so it is not a reader of
+the bag.
+
+Three rows decide whether the guard can go: R8, R9 and R10, the default decode readers that hold nothing of their own.
+The extra holds the experts they read in three places, each a counted `mem_handle`: the slot's handle in
+`moe_expert_handles`, "the canonical table view and lifetime source" (`common.hpp` 4436-4437; stored at gs 73934); the
+expert's storage records (`moe_expert_storage_handles`); and the bag, which holds only the latest upload's slots (gs
+73945). `drop_expert_entries_for_tensor_layout` skips an entry whose in-use count is not zero (uc 13116), so an entry
+stays while any of them holds it. The defect is in two layout releases, which empty all three in place and then drop
+the entries, with no barrier:
+
+- `ggml_sycl_release_moe_tensor_layout` (gs 77507): the bag through P10 (gs 77519), the slot and the records through
+  `forget_moe_storage_handle_on_device` (gs 77534; `common.hpp` 4303-4347), then the drop (gs 77560);
+- the subset release `ggml_sycl_release_moe_expert_layout_subset` (gs 77421): the bag through P10 (gs 77436), then
+  `take_moe_storage_handle_on_device` (gs 77458; `common.hpp` 4349-4394), which empties the slot and moves the record
+  into a loop local that dies before the drop (gs 77485).
+
+The tiled-target release's own P10 call (gs 77786) strips only the bag: the slots and records still hold those experts.
+A layout release that runs while one of R8-R10's kernels is still queued leaves the experts it reads with whatever
+order their entry's free has ("P10's entry release" above): an arena-owned entry goes back to its zone at once. That
+breaks the rule "hold the handle until the event is done", and it is tracked as an open defect (`llama.cpp-95je`); this
+census records it and does not fix it. Whether such a release can run while one of those kernels is queued was not
+traced. R5d is unreachable at dd9280323; made reachable, it needs its own bundle retain.
+
+R13 bears on the guard too, on one exit: when a call after its first repack throws outside the GEMM stage's try, it
+holds nothing of its own while its repack kernels may still be queued (step 5 of "R13's exits" above). R5b's guard
+drains the stream on an early exit, and R12's catch drains the queue before recovery; R13's executor does neither. That
+breaks the same rule, and it is tracked as an open defect (`llama.cpp-ll1y`); this census records it and does not fix
+it.
 
 ## Epoch-refcounted transient zones (llama.cpp-2757 / iiff Option C)
 

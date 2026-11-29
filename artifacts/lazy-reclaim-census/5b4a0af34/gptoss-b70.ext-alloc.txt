@@ -1,0 +1,17 @@
+[EXT-ALLOC] dev=0 arena=1 bytes=18432 tag=unified_alloc:device cohort=moe_expert_ptr_tables site=unified-cache.cpp:30597 role=7 category=6 prefer_vram_zone=5 total_external=18432
+[EXT-ALLOC] dev=0 arena=1 bytes=8192 tag=unified_alloc:device cohort=moe_ids_staging site=unified-cache.cpp:30597 role=7 category=6 prefer_vram_zone=5 total_external=26624
+[EXT-ALLOC] dev=0 arena=1 bytes=16384 tag=unified_alloc:device cohort=moe_compact_ptrs site=unified-cache.cpp:30597 role=7 category=6 prefer_vram_zone=5 total_external=43008
+[EXT-ALLOC] dev=0 arena=1 bytes=4 tag=unified_alloc:device cohort=moe_compact_missing site=unified-cache.cpp:30597 role=7 category=6 prefer_vram_zone=5 total_external=43012
+[EXT-ALLOC] dev=0 arena=1 bytes=12960 tag=unified_alloc:device cohort=mmvq.cpp:2024 site=mmvq.cpp:2024 role=6 category=2 prefer_vram_zone=5 total_external=55972
+[EXT-ALLOC] dev=0 arena=1 bytes=184320 tag=unified_alloc:device cohort=mmvq.cpp:2067 site=mmvq.cpp:2067 role=6 category=2 prefer_vram_zone=5 total_external=240292
+[EXT-ALLOC] dev=0 arena=1 bytes=23040 tag=unified_alloc:device cohort=mmvq.cpp:2067 site=mmvq.cpp:2067 role=6 category=2 prefer_vram_zone=5 total_external=263332
+[EXT-ALLOC] dev=0 arena=1 bytes=4 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=263336
+[EXT-ALLOC] dev=0 arena=1 bytes=4 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=263340
+[EXT-ALLOC] dev=0 arena=1 bytes=8 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=263348
+[EXT-ALLOC] dev=0 arena=1 bytes=8 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=263356
+[EXT-ALLOC] dev=0 arena=1 bytes=1536 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=264892
+[EXT-ALLOC] dev=0 arena=1 bytes=8 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=264900
+[EXT-ALLOC] dev=0 arena=1 bytes=8 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=264908
+[EXT-ALLOC] dev=0 arena=1 bytes=8192 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=273100
+[EXT-ALLOC] dev=0 arena=1 bytes=4 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=273104
+[EXT-ALLOC] dev=0 arena=1 bytes=8704 tag=unified_alloc:device cohort=common.hpp:7472 site=common.hpp:7472 role=3 category=2 prefer_vram_zone=5 total_external=281808

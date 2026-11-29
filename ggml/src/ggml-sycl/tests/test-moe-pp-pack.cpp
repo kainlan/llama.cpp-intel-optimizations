@@ -17,6 +17,8 @@ using ggml_sycl::moe_pp_pack_gemm_groups;
 using ggml_sycl::moe_pp_pack_row_table;
 using ggml_sycl::moe_pp_packed_layout;
 using ggml_sycl::moe_pp_packed_row;
+using ggml_sycl::moe_pp_phase_uniform_layout;
+using ggml_sycl::moe_pp_validate_ptr_span;
 
 static int g_failures = 0;
 
@@ -337,6 +339,79 @@ static void test_row_table_rejections() {
           "a slot base whose last row is INT32_MAX - 1 is accepted");
 }
 
+static void test_phase_uniform_layout() {
+    enum test_layout { LAYOUT_AOS = 0, LAYOUT_SOA = 1, LAYOUT_TILED = 2 };
+    const std::vector<test_layout> all_aos = { LAYOUT_AOS, LAYOUT_AOS, LAYOUT_AOS, LAYOUT_AOS };
+    test_layout                    out     = LAYOUT_TILED;
+    check(moe_pp_phase_uniform_layout(all_aos, 0, 4, &out) && out == LAYOUT_AOS, "uniform whole phase");
+
+    // Different layouts outside [1, 4) must not taint the sub-range [1, 4).
+    const std::vector<test_layout> surrounded = { LAYOUT_SOA, LAYOUT_AOS, LAYOUT_AOS, LAYOUT_AOS, LAYOUT_TILED };
+    out                                       = LAYOUT_TILED;
+    check(moe_pp_phase_uniform_layout(surrounded, 1, 4, &out) && out == LAYOUT_AOS, "uniform sub-phase");
+    check(moe_pp_phase_uniform_layout(surrounded, 0, 1, &out) && out == LAYOUT_SOA, "single-expert phase");
+
+    // Projection overload over struct items.
+    struct expert_item {
+        int         id;
+        test_layout layout;
+    };
+    const std::vector<expert_item> items = {
+        { 0, LAYOUT_SOA },
+        { 1, LAYOUT_SOA },
+        { 2, LAYOUT_AOS },
+    };
+    out = LAYOUT_TILED;
+    check(moe_pp_phase_uniform_layout(
+              items, 0, 2, [](const expert_item & e) { return e.layout; }, &out) &&
+              out == LAYOUT_SOA,
+          "projection overload accepts uniform phase");
+
+    // Rejections must return false and leave out untouched.
+    const test_layout sentinel = LAYOUT_TILED;
+    out                        = sentinel;
+    check(!moe_pp_phase_uniform_layout(all_aos, 0, 4, static_cast<test_layout *>(nullptr)), "null out rejected");
+    check(!moe_pp_phase_uniform_layout(all_aos, 0, 0, &out) && out == sentinel, "empty [0, 0) rejected");
+    check(!moe_pp_phase_uniform_layout(all_aos, 2, 2, &out) && out == sentinel, "empty [2, 2) rejected");
+    check(!moe_pp_phase_uniform_layout(all_aos, 3, 1, &out) && out == sentinel, "inverted [3, 1) rejected");
+    check(!moe_pp_phase_uniform_layout(all_aos, 0, 5, &out) && out == sentinel, "out-of-bounds end rejected");
+    check(!moe_pp_phase_uniform_layout(all_aos, 4, 5, &out) && out == sentinel, "out-of-bounds range rejected");
+    check(!moe_pp_phase_uniform_layout(std::vector<test_layout>{}, 0, 1, &out) && out == sentinel,
+          "empty vector rejected");
+
+    const std::vector<test_layout> mixed_first = { LAYOUT_AOS, LAYOUT_SOA, LAYOUT_AOS };
+    const std::vector<test_layout> mixed_last  = { LAYOUT_AOS, LAYOUT_AOS, LAYOUT_SOA };
+    check(!moe_pp_phase_uniform_layout(mixed_first, 0, 3, &out) && out == sentinel, "mixed at index 1 rejected");
+    check(!moe_pp_phase_uniform_layout(mixed_last, 0, 3, &out) && out == sentinel, "mixed at last index rejected");
+    check(!moe_pp_phase_uniform_layout(
+              items, 1, 3, [](const expert_item & e) { return e.layout; }, &out) &&
+              out == sentinel,
+          "projection overload rejects mixed phase");
+}
+
+static void test_validate_ptr_span() {
+    int                             a = 1, b = 2, c = 3;
+    const std::vector<const void *> ptrs = { &a, &b, &c };
+    check(moe_pp_validate_ptr_span(ptrs, 0, 3, 3), "valid full ptr span");
+    check(moe_pp_validate_ptr_span(ptrs, 1, 3, 4), "valid tail ptr span");
+    check(moe_pp_validate_ptr_span(ptrs, 2, 3, 3), "valid single-ptr span");
+
+    const std::vector<const void *> with_null_outside = { nullptr, &b, &c, nullptr };
+    check(moe_pp_validate_ptr_span(with_null_outside, 1, 3, 4), "null outside [begin, end) ignored");
+
+    // Rejections.
+    check(!moe_pp_validate_ptr_span(ptrs, 0, 0, 3), "empty span rejected");
+    check(!moe_pp_validate_ptr_span(ptrs, 2, 1, 3), "inverted span rejected");
+    check(!moe_pp_validate_ptr_span(ptrs, 0, 4, 3), "span exceeding staging capacity rejected");
+    check(!moe_pp_validate_ptr_span(ptrs, 0, 4, 10), "span exceeding vector size rejected");
+    check(!moe_pp_validate_ptr_span(ptrs, 0, 3, 2), "span exceeding tight capacity rejected");
+    check(!moe_pp_validate_ptr_span(with_null_outside, 0, 3, 4), "null at begin rejected");
+    check(!moe_pp_validate_ptr_span(with_null_outside, 1, 4, 4), "null at end-1 rejected");
+
+    const std::vector<const void *> null_mid = { &a, nullptr, &c };
+    check(!moe_pp_validate_ptr_span(null_mid, 0, 3, 3), "null in middle rejected");
+}
+
 int main() {
     test_even_spread();
     test_one_hot_expert();
@@ -347,6 +422,8 @@ int main() {
     test_row_table_three_experts();
     test_row_table_one_row();
     test_row_table_rejections();
+    test_phase_uniform_layout();
+    test_validate_ptr_span();
     if (g_failures != 0) {
         std::fprintf(stderr, "FAIL: %d check(s) failed\n", g_failures);
         return 1;

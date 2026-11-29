@@ -367,6 +367,14 @@
       "reason": "keep_handles_after_failed_wait is noexcept: it keeps the handles of work a wait that threw could not show done, for a caller that must not throw (the NVFP4 resident decode retention's destructor and the BF16 grouped arm's hold's). Its try body is one retained_park_unwaitable, a store operation of this file that takes the owner ids, the store's lock and room in both store vectors before it moves any handle, so it has no planned-refusal path and throws no ggml_sycl_fallback_error, and whatever it throws (std::bad_alloc, the lock's std::system_error, a reserve's std::length_error) leaves the handles whole; a rethrow would reach noexcept and std::terminate. The handler catches every such throw and the handles are then leaked through a nothrow-allocated vector, never released, which the function says at ERROR; only when that allocation fails too does it return false with the handles whole, and its caller reports at ERROR that they are released. Permanent."
     },
     {
+      "id": "E-MEM-HANDLE-KEEP-SHARED-AFTER-FAILED-WAIT",
+      "code": "G-CATCH",
+      "file": "mem-handle.cpp",
+      "function": "keep_shared_handles_after_failed_wait",
+      "count": 1,
+      "reason": "keep_shared_handles_after_failed_wait is noexcept: it keeps a shared immutable handle bundle of work a wait that threw could not show done, for a caller that must not throw (the NVFP4 resident decode retention's destructor). Its try body is one retained_park_unwaitable_shared, a store operation of this file that takes the store's lock and room in the unwaitable shared list before moving the shared_ptr, so it has no planned-refusal path and throws no ggml_sycl_fallback_error, and whatever it throws (std::bad_alloc, the lock's std::system_error, a reserve's std::length_error) leaves the shared_ptr whole; a rethrow would reach noexcept and std::terminate. The handler catches every such throw and the shared_ptr is then leaked through a nothrow-allocated shared_ptr, never released, which the function says at ERROR; only when that allocation fails too does it return false with the bundle whole, and its caller reports at ERROR that it is released. Permanent."
+    },
+    {
       "id": "E-L4-TENANT-CLAIM-DROP",
       "code": "G-CATCH",
       "file": "tenant-claim-scope.hpp",

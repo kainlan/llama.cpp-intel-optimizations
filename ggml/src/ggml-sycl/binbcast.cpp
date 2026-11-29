@@ -31,8 +31,8 @@
 // barrier, or an empty `single_task` marker).  REUSE instead returns the
 // binbcast kernel's own event, which carries the identical completion guarantee
 // for both consumers -- dst readiness publication and the weight-cache pin
-// release -- without adding a submission.  Opt-in via
-// `GGML_SYCL_BINBCAST_EVENT_MODE=reuse`.
+// release -- without adding a submission.  Default (`REUSE` when unset, empty,
+// or unrecognized); opt-out via `GGML_SYCL_BINBCAST_EVENT_MODE=barrier|safe`.
 enum class ggml_sycl_binbcast_event_mode {
     BARRIER,
     SAFE,
@@ -100,7 +100,7 @@ static void ggml_sycl_binbcast_tracef(const char * fmt, ...) {
 static ggml_sycl_binbcast_event_mode ggml_sycl_get_binbcast_event_mode() {
     const char * env = std::getenv("GGML_SYCL_BINBCAST_EVENT_MODE");
     if (!env || env[0] == '\0') {
-        return ggml_sycl_binbcast_event_mode::BARRIER;
+        return ggml_sycl_binbcast_event_mode::REUSE;
     }
     if (std::strcmp(env, "safe") == 0) {
         return ggml_sycl_binbcast_event_mode::SAFE;
@@ -111,7 +111,7 @@ static ggml_sycl_binbcast_event_mode ggml_sycl_get_binbcast_event_mode() {
     if (std::strcmp(env, "reuse") == 0) {
         return ggml_sycl_binbcast_event_mode::REUSE;
     }
-    return ggml_sycl_binbcast_event_mode::BARRIER;
+    return ggml_sycl_binbcast_event_mode::REUSE;
 }
 
 // Where the completion event handed to the binbcast post-op consumers comes from.

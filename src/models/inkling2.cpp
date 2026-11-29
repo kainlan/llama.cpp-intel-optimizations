@@ -183,7 +183,13 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     }
     states = ggml_rms_norm(ctx0, states, 1e-6f);
 
-    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+    // at n_tokens == 1, a contiguous F32 query of shape [n_embd, q_rows, 1, 1] already matches the repeat target
+    const bool can_elide_repeat = n_tokens == 1 && query->type == GGML_TYPE_F32 && query->ne[0] == n_embd &&
+                                  query->ne[2] == 1 && query->ne[3] == 1 && ggml_is_contiguous(query);
+    ggml_tensor * queries =
+        can_elide_repeat ?
+            query :
+            ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);

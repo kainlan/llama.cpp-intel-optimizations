@@ -1,0 +1,4 @@
+== item4-floor-mutant-e9a0ace45: test-zone-sizing at e9a0ace45 (e9a0ace45 sycl: one formula for the ONEDNN pair bound) against <RED>/tree-e9a0ace45-floor-mutant
+== run
+PASS: zone-sizing structural path-scoped maxima
+== exit 0

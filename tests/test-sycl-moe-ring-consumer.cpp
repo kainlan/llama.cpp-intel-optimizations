@@ -382,29 +382,26 @@ int main() {
                ring_weights(w), { w.size(), true, true, 1, true });
     }
 
-    // The resident-only types the MMID direct route does not run (IQ1_S, IQ1_M and IQ4_XS today) keep the ring with
-    // their experts on the host: the ring is their resident layers' only device prompt route (decode stays refused), so
-    // without it a node the executor's claim admits would have no kernel. Their host experts are not counted.
+    // IQ1_S, IQ1_M and IQ4_XS now have MMVQ-ID decode kernels (Track C Task H1) and reach the staged claim too,
+    // so like IQ4_NL their ring is kept (resident_only is false) regardless of host-tiered experts.
     for (const ggml_type type : { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS }) {
         const std::vector<weight_spec> w    = triplet_weights(type, 2);
         const std::string              name = ggml_type_name(type);
         const placement_plan           tiered =
             make_plan(w, [&](size_t i, int) { return w[i].layer == 0 ? on_device(0) : on_host(); });
-        expect(name +
-                   " with host experts keeps the ring: the ring is its resident layers' only device prompt route, "
-                   "so dropping it would leave an admitted node with no kernel",
-               tiered, ring_weights(w), { w.size(), true, false, 0, false });
+        expect(name + " with host experts keeps the ring: now staged alongside its MMVQ-ID kernel", tiered,
+               ring_weights(w), { w.size(), false, false, 0, false });
     }
 
-    // A ring with an NVFP4 weight beside an IQ4_XS one keeps the ring: the IQ4_XS layer has no device prompt route
-    // without it, whatever the NVFP4 layer's host experts.
+    // A ring with an NVFP4 weight beside an IQ4_XS one keeps the ring: IQ4_XS has STAGED use, so resident_only is
+    // false whatever the NVFP4 layer's host experts.
     {
         std::vector<weight_spec> w = inkling_weights(1);
         w.push_back({ "blk.1.ffn_down_exps.weight", GGML_TYPE_IQ4_XS, expert_tensor_role::DOWN, 1 });
         const placement_plan mixed =
             make_plan(w, [&](size_t i, int) { return w[i].type == GGML_TYPE_NVFP4 ? on_host() : on_device(0); });
         expect("an iq4_xs weight beside nvfp4 ones keeps the ring", mixed, ring_weights(w),
-               { w.size(), true, false, 0, false });
+               { w.size(), false, false, 0, false });
     }
 
     // Qwen: IQ4_NL reaches the staged claim too, so its ring is not asked about however many experts are on the host.
