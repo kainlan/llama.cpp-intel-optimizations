@@ -14,8 +14,9 @@ using ggml_sycl_top_k_mask::elem_stride;
 // records, a source is read from the device copy the graph pre-stage made of it for this token, over the
 // ggml_nbytes(src) the pre-stage copied from the tensor's own data, which is the span the kernel addresses; the
 // staging handle joins `owners`, the op's terminal owners. A source with no such copy must be device memory already,
-// or the lookup throws before anything is submitted and the segment runs directly instead (graph-input-staged.hpp).
-// Outside a recording the tensor resolves as it does for any other op.
+// or the lookup throws, before the op submits its own kernel (resolving the source may already have staged it), and
+// the recorder that catches the throw decides what runs instead (graph-unrecordable-error.hpp). Outside a recording
+// the tensor resolves as it does for any other op.
 template <typename T>
 static T * top_k_mask_src_ptr(ggml_backend_sycl_context &          ctx,
                               ggml_sycl::sycl_tensor               src,

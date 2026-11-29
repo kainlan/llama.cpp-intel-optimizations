@@ -23,6 +23,7 @@
 #include "graph-prologue-memo.hpp"
 #include "graph-safe-memcpy-width.hpp"
 #include "graph-segment-cache.hpp"
+#include "graph-unrecordable-error.hpp"
 #include "kv-offload.hpp"
 #include "layer-streaming.hpp"
 #include "mem-handle.hpp"

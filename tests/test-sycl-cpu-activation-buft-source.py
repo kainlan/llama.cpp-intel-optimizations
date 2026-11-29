@@ -8,8 +8,8 @@
 # supports the source buffer", inserts NO split-input copy, and a SYCL op reads
 # a CPU-produced activation straight out of pinned host memory -- a GPU
 # zero-copy read the placement ruling forbids, which binbcast refuses
-# mid-recording ("bin-broadcast raw host staging is not graph-recordable") and
-# every other consumer performs silently.
+# mid-recording (it throws ggml_sycl_graph_unrecordable_error naming the op
+# and the source) and every other consumer performs silently.
 #
 # The fix is an identity, not a code path: the CPU backend's compute buffer
 # gets its own buft (a clone of the host buft with its own .get_name, the

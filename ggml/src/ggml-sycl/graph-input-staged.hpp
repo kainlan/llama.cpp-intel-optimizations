@@ -63,12 +63,16 @@ static inline void * ggml_sycl_graph_input_staged_ptr(ggml_backend_sycl_context 
 // source.
 //
 // While this thread records: the pre-stage's copy of a graph input (its handle in out_handle, for the caller's
-// terminal owners), else the tensor's own memory when that is device USM. Anything else throws std::runtime_error, and
-// the caller resolves every source before it submits anything, so the recorder drops the segment to direct dispatch
-// with nothing half-recorded. That covers a miss on a host input (a second tensor over a range the pre-stage staged
-// once gets no entry of its own): its host-pinned pointer would have the GPU read host memory, which placement
-// forbids, and a recording would keep reading it after llama re-points the input's data; a pointer outside USM the
-// GPU cannot read at all.
+// terminal owners), else the resolved pointer when that is device USM. Anything else throws
+// ggml_sycl_graph_unrecordable_error. The caller resolves every source before it submits its own kernel, so the op
+// throws before it submits its own kernel; resolving the source may already have staged it. The recorder that catches
+// the error decides what runs instead (graph-unrecordable-error.hpp lists each recorder): most run that work another
+// way, the whole graph, the split, one segment or one MoE node, directly or through another recorder, but a dense
+// block range recording has no direct path once a range has run, so there the error fails the graph.
+//
+// That covers a miss on a host input (a second tensor over a range the pre-stage staged once gets no entry of its
+// own): its host-pinned pointer would have the GPU read host memory, which placement forbids, and a recording would
+// keep reading it after llama re-points the input's data; a pointer outside USM the GPU cannot read at all.
 //
 // Outside a recording: the resolved pointer, as every op resolves it.
 static inline void * ggml_sycl_graph_input_recordable_ptr(ggml_backend_sycl_context & ctx,
@@ -90,8 +94,9 @@ static inline void * ggml_sycl_graph_input_recordable_ptr(ggml_backend_sycl_cont
     }
     void * ptr = ggml_sycl_resolve_tensor_ptr(tensor, device);
     if (ptr == nullptr || ggml_sycl_get_alloc_type(ptr) != sycl::usm::alloc::device) {
-        throw std::runtime_error(std::string(op_name) + ": source " + tensor->name +
-                                 " is not device memory and has no staged copy, so it is not graph-recordable");
+        throw ggml_sycl_graph_unrecordable_error(std::string(op_name) + ": source " + tensor->name +
+                                                 " is not device memory and has no staged copy, so it is not "
+                                                 "graph-recordable");
     }
     return ptr;
 }

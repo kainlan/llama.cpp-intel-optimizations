@@ -3299,6 +3299,18 @@ if (NOT WIN32)
         LABELS "sycl;python;source-assert"
         TIMEOUT 120
     )
+    # An op that meets a source no recorded kernel can read makes a whole-graph recording run the graph directly
+    # instead of failing graph_compute. main()-only, like the gate above.
+    llama_test_cmd(
+        ${LLAMA_PYTHON3}
+        NAME test-sycl-graph-unrecordable-fallback-source
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-graph-unrecordable-fallback-source.py
+    )
+    set_tests_properties(test-sycl-graph-unrecordable-fallback-source PROPERTIES
+        LABELS "sycl;python;source-assert"
+        TIMEOUT 120
+    )
     llama_test_pytest(
         ${LLAMA_PYTHON3}
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-kernel-profiler-source-copy.py

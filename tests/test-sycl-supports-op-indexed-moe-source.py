@@ -187,7 +187,7 @@ def expected_pre_guard_decisions():
         ("statement", "ggml_typea_type=a->type"),
         ("if", "ggml_is_quantized(a_type)&&(ggml_is_permuted(a)||!ggml_is_contiguous(a))", reject),
         ("if", "a_type==GGML_TYPE_Q4_0", (("if", "a->ne[2]!=b->ne[2]||a->ne[2]>2", reject),)),
-        ("if", "a_type==GGML_TYPE_Q4_1&&b->ne[1]==1", reject),
+        # No Q4_1 decline: MMVQ's AOS Q4_1 arm serves a one-row activation (test-sycl-op-support-predicates).
         ("if", "a_type==GGML_TYPE_IQ4_NL||a_type==GGML_TYPE_IQ4_XS||a_type==GGML_TYPE_IQ3_XXS||a_type==GGML_TYPE_IQ3_S||a_type==GGML_TYPE_IQ2_XXS||a_type==GGML_TYPE_IQ2_XS||a_type==GGML_TYPE_IQ2_S||a_type==GGML_TYPE_IQ1_S||a_type==GGML_TYPE_IQ1_M", (("if", "b->ne[1]==1&&ggml_nrows(b)>1", reject),)),
         ("statement", "ggml_typesrc0_type=op->src[0]->type"),
         # llama.cpp-9qjy: a BF16 WEIGHT runs natively from the BF16 bytes the planner placed, so BF16 is admitted

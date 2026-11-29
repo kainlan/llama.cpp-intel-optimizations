@@ -122453,6 +122453,31 @@ static void ggml_sycl_segment_forward_or_throw(ggml_backend_sycl_context & ctx, 
     ggml_sycl::host_dispatch_fail_closed(ok, counters, ctx.device, node, role);
 }
 
+// Ends a graph's recording when an exception leaves the code between begin_recording() and end_recording(). The
+// caller runs the work directly next, and those submissions must reach the device, not the abandoned graph, without
+// depending on what destroying a graph that is still recording does to its queue. Declared after the recorder scope,
+// so the recording ends before the scope puts the recording state back. open is set right after begin_recording()
+// and cleared right before end_recording().
+struct recording_end_guard {
+    sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph;
+    bool                                                       open = false;
+
+    explicit recording_end_guard(sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph) : graph(graph) {}
+
+    // A copy would end the recording twice.
+    recording_end_guard(const recording_end_guard &)             = delete;
+    recording_end_guard & operator=(const recording_end_guard &) = delete;
+
+    ~recording_end_guard() {
+        if (open) {
+            try {
+                graph.end_recording();
+            } catch (...) {
+            }
+        }
+    }
+};
+
 // Records one decode split into `slot` and runs it, so the split has executed when this returns. A run that fails
 // to record runs directly and stays direct in the slot. Everything a recorded graph baked a pointer to is retained
 // in the slot: what the recording sink collected, the pool scratch freed while recording, the Q8 activation
@@ -122528,19 +122553,7 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
                                               &slot.retained_handles, false);
 
             // A throw mid-recording ends the recording before the recorder puts the state back.
-            struct recording_end_guard {
-                sycl_ex::command_graph<sycl_ex::graph_state::modifiable> & graph;
-                bool                                                       open = false;
-
-                ~recording_end_guard() {
-                    if (open) {
-                        try {
-                            graph.end_recording();
-                        } catch (...) {
-                        }
-                    }
-                }
-            } end_guard{ seg_graph };
+            recording_end_guard end_guard{ seg_graph };
 
             seg_graph.begin_recording(*stream);
             end_guard.open = true;
@@ -134339,6 +134352,19 @@ normal_dispatch:
                 }
             } recording_guard{ sycl_ctx };
 
+            // Both handlers below run this body, and the graph runs directly. The unrecordable-source error is thrown
+            // while nodes are being recorded, ahead of end_recording, finalize and the submission, so nothing the
+            // re-record recorded ran. A sycl::exception can come from anywhere in the try, the submission and the
+            // replay-futility clear after it included: then the graph may already have run, and the direct run
+            // repeats it. The unwind has already ended a recording still open and put the recording state back.
+            auto run_after_failed_rerecord = [&](const char * what) {
+                GGML_LOG_ERROR("[SYCL-GRAPH] re-record+re-finalize failed: %s, falling back\n", what);
+                g_graph_diag_counters.rerecord_failures.fetch_add(1, std::memory_order_relaxed);
+                // Invalidate and force re-record on next call
+                sycl_exec_graph_clear_active(sycl_ctx, "rerecord-failed");
+                compute_impl_unlocked();
+            };
+
             try {
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()),
                                                         { sycl_ex::property::graph::assume_buffer_outlives_graph{} });
@@ -134354,9 +134380,12 @@ normal_dispatch:
                 // recording's snapshot stays.
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
                                                   sycl_ctx->stream(), &sycl_ctx->graph_retained_handles, false);
+                recording_end_guard      end_guard{ model_sycl_graph };
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                end_guard.open = true;
                 g_graph_memcpy_count_during_recording.store(0, std::memory_order_relaxed);
                 compute_impl();
+                end_guard.open = false;
                 model_sycl_graph.end_recording();
                 {
                     int mc = g_graph_memcpy_count_during_recording.load(std::memory_order_relaxed);
@@ -134391,12 +134420,9 @@ normal_dispatch:
                     sycl_exec_graph_clear_active(sycl_ctx, "replay-futility");
                 }
             } catch (const sycl::exception & exc) {
-                // Unwinding has already put the recording state back.
-                GGML_LOG_ERROR("[SYCL-GRAPH] re-record+re-finalize failed: %s, falling back\n", exc.what());
-                g_graph_diag_counters.rerecord_failures.fetch_add(1, std::memory_order_relaxed);
-                // Invalidate and force re-record on next call
-                sycl_exec_graph_clear_active(sycl_ctx, "rerecord-failed");
-                compute_impl_unlocked();
+                run_after_failed_rerecord(exc.what());
+            } catch (const ggml_sycl_graph_unrecordable_error & exc) {
+                run_after_failed_rerecord(exc.what());
             }
             GGML_SYCL_DEBUG("[SYCL-GRAPH] re-record+update done\n");
         } else if (sycl_ctx->exec_graph) {
@@ -134442,6 +134468,24 @@ normal_dispatch:
                     }
                 }
             } recording_guard{ sycl_ctx };
+
+            // Both handlers below run this body: the graph runs directly, and this context records no more graphs.
+            // The unrecordable-source error is thrown while nodes are being recorded, ahead of end_recording, finalize
+            // and the submission, so nothing the recording recorded ran. A sycl::exception can come from anywhere in
+            // the try, the submission and the replay-futility clear after it included: then the graph may already
+            // have run, and the direct run repeats it. The unwind has already ended a recording still open and put
+            // the recording state back.
+            auto run_after_failed_recording = [&](const char * what) {
+                sycl_ctx->fa_graph_ptrs_valid = false;
+                sycl_ctx->fa_graph_ptrs.clear();
+                GGML_LOG_WARN("[SYCL-GRAPH] recording failed, disabling graphs: %s\n", what);
+                g_graph_diag_counters.full_record_failures.fetch_add(1, std::memory_order_relaxed);
+                sycl_ctx->graphs_disabled = true;
+
+                sycl_exec_graph_clear_active(sycl_ctx, "recording-failed");
+                compute_impl_unlocked();
+                record_completion(false);
+            };
 
             try {
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()),
@@ -134490,11 +134534,14 @@ normal_dispatch:
                 g_sycl_extra_submit_count_during_recording.store(0);
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
                                                   sycl_ctx->stream(), &sycl_ctx->graph_retained_handles, true);
+                recording_end_guard      end_guard{ model_sycl_graph };
                 g_graph_memcpy_count_during_recording.store(0, std::memory_order_relaxed);
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                end_guard.open = true;
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] calling compute_impl...\n");
                 compute_impl();
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] end_recording...\n");
+                end_guard.open = false;
                 model_sycl_graph.end_recording();
                 {
                     int mc = g_graph_memcpy_count_during_recording.load(std::memory_order_relaxed);
@@ -134534,17 +134581,10 @@ normal_dispatch:
 
                 GGML_SYCL_DEBUG("[SYCL-GRAPH] execute done\n");
             } catch (const sycl::exception & exc) {
-                // Unwinding has already put the recording state back.
-                sycl_ctx->fa_graph_ptrs_valid = false;
-                sycl_ctx->fa_graph_ptrs.clear();
-                GGML_LOG_WARN("[SYCL-GRAPH] recording failed, disabling graphs: %s\n", exc.what());
-                g_graph_diag_counters.full_record_failures.fetch_add(1, std::memory_order_relaxed);
-                sycl_ctx->graphs_disabled = true;
-
-                sycl_exec_graph_clear_active(sycl_ctx, "recording-failed");
-                compute_impl_unlocked();
-                record_completion(false);
-
+                run_after_failed_recording(exc.what());
+                return GGML_STATUS_SUCCESS;
+            } catch (const ggml_sycl_graph_unrecordable_error & exc) {
+                run_after_failed_recording(exc.what());
                 return GGML_STATUS_SUCCESS;
             }
         }
@@ -135404,11 +135444,12 @@ static bool ggml_sycl_plan_cpu_work_is_dense_type(const ggml_sycl::placement_ent
 // consults when it declines an op because its data is host-planned, together
 // with supports_op's MUL_MAT allowlist type decline, which holds wherever the
 // plan put the weight. supports_op's other declines are outside this predicate:
-// those by the activation's shape (Q4_1 against a one-row activation, for one)
-// need the graph, which the plan does not carry, and those by op kind (a
-// GET_ROWS of a type with no SYCL gather kernel, for one) are not questions of
-// the MUL_MAT allowlist. The result names the clause that fired (nullptr =
-// none); each clause is a residency decline or the allowlist type decline:
+// those by the activation's shape (an IQ weight against a one-row activation
+// with several planes, for one) need the graph, which the plan does not carry,
+// and those by op kind (a GET_ROWS of a type with no SYCL gather kernel, for
+// one) are not questions of the MUL_MAT allowlist. The result names the clause
+// that fired (nullptr = none); each clause is a residency decline or the
+// allowlist type decline:
 //   "layer"      a dense layer planned on the host (layer_device < 0;
 //                ggml_sycl_op_is_planned_on_host's "layer_device<0").
 //   "kv"         a layer whose KV is planned on the host, using the plan's own
@@ -136021,10 +136062,6 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
                     if (a->ne[2] != b->ne[2] || a->ne[2] > 2) {
                         return false;
                     }
-                }
-                if (a_type == GGML_TYPE_Q4_1 && b->ne[1] == 1) {
-                    // Q4_1 small-n path can exceed error tolerance; prefer fallback.
-                    return false;
                 }
                 if (a_type == GGML_TYPE_IQ4_NL || a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ3_XXS ||
                     a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ2_XXS || a_type == GGML_TYPE_IQ2_XS ||
