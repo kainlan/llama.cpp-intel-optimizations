@@ -10495,8 +10495,9 @@ struct moe_inference_buffers {
 // Pre-allocate MoE inference buffers for a device.
 // Call during moe_hybrid_init_once() after model architecture is known.
 // Each buffer comes from unified_alloc with the CONTROL role, so the cache decides its tier; a refusal is not
-// retried elsewhere. Returns false only when the expert pointer tables cannot be allocated: an IDs-staging or
-// compact buffer that cannot be allocated is logged and left unset, and the call still returns true.
+// retried elsewhere. Returns false only when device_id is out of range or the expert pointer tables cannot be
+// allocated: an IDs-staging, compact-pointer or compact-missing-flag buffer that cannot be allocated is logged and
+// left unset, and the call still returns true.
 bool moe_preallocate_inference_buffers(int device_id, const moe_buffer_params & params);
 
 // Get the pre-allocated MoE buffers for a device.

@@ -365,10 +365,10 @@ The `ggml_sycl_pool_leg` in ggml-sycl.cpp is a best-fit buffer pool (similar to 
    SCRATCH-zone block through `unified_allocate_owner()` (`must_device`), and when the zone has no room, a host-pinned
    pool block (`must_host_pinned`, `use_pinned_pool`). If both fail it returns null.
 2. With the arena off, a miss in its free list takes a SCRATCH-zone block through `unified_cache_zone_allocate_owner()`
-   when the device cache's arena is active, and otherwise a COMPUTE request through `unified_allocate_owner()`. If
-   that fails it returns null.
+   when the device cache's arena is active; when it is not, or that zone call fails, it makes a COMPUTE request through
+   `unified_allocate_owner()`. If that fails it returns null.
 
-This is already partially integrated but not fully. The pool_leg still holds device pointers that the cache does not know about (between alloc and free from pool_leg's perspective).
+Every block pool_leg hands out is owned by a `mem_handle` from the unified cache's owner API, held in `arena_handles`, `active_handles` or the free-list slot, so the cache tracks each one. With the arena off, a block parked in pool_leg's free list stays charged to the cache while it is idle.
 
 ### 4.3 KV Cache Allocation
 
