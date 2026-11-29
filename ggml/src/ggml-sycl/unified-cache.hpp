@@ -3195,15 +3195,20 @@ bool     unified_cache_set_planned_mmq_src1_scratch(int                  device_
                                                     size_t               bytes_per_token,
                                                     uint32_t             n_ubatch);
 size_t unified_cache_get_planned_mmq_src1_scratch_bytes(int device_id);
-// llama.cpp-479i: plan the per-context dense f16 dequant buffers (src0 copy + src1 copy) from
-// the inventory maxima (zone_scoped_maxima().dequant_f16_weight_bytes / _src1_bytes_per_token) at
-// n_ubatch. Folded into unified_cache_get_planned_runtime_zone_requirement(). False on overflow or a refused owner.
-// Owner-keyed and validated like the Q8_1 plan (llama.cpp-45qo).
-bool     unified_cache_set_planned_dequant_f16_scratch(int                  device_id,
-                                                       lifecycle::SlotToken owner,
-                                                       size_t               max_weight_bytes,
-                                                       size_t               src1_bytes_per_token,
-                                                       uint32_t             n_ubatch);
+// Plans the per-context dense f16 dequant buffers (src0 copy + src1 copy) from the inventory maxima
+// (zone_scoped_maxima().dequant_f16_weight_bytes / _src1_bytes_per_token) at n_ubatch, so the RUNTIME zone is sized
+// for them: folded into unified_cache_get_planned_runtime_zone_requirement(). False on overflow or a refused owner.
+// Owner-keyed and validated like the Q8_1 plan above, so one model's figures neither replace nor invalidate another
+// live model's. `inputs.pairs` are the weights the oneDNN PP scratch is planned to supply, one per activation row width
+// (path_scoped_maxima::dequant_f16_pairs): kept with the owner, and each counted at the n_ubatch a reader asks about,
+// not the load's, wherever the device's oneDNN PP admission refuses that pair there (zone_dequant_f16_planned_at). The
+// admission is the one the dense plan table holds, not a read of the zone: the fit and the plan-at-n_ubatch query read
+// the one the last settle took, and the re-plan reads it with the ones open zone sizings will store, by the owner rule
+// of zone_dequant_f16_planned_for_owner. That equals the zone's own admission only while no sizing is open.
+bool     unified_cache_set_planned_dequant_f16_scratch(int                             device_id,
+                                                       lifecycle::SlotToken            owner,
+                                                       const zone_dequant_f16_inputs & inputs,
+                                                       uint32_t                        n_ubatch);
 // Both buffers' bytes together (what the RUNTIME zone requirement folds in), and each alone: the graph walk
 // ensures each buffer at max(its own plan, the graph's demand).
 size_t unified_cache_get_planned_dequant_f16_scratch_bytes(int device_id);
@@ -3216,7 +3221,12 @@ size_t unified_cache_get_planned_dequant_f16_buffer_bytes(int device_id, bool sr
 // as it is. `owner_n_ubatch` (optional) receives the owner's planned n_ubatch. False when the owner planned nothing on
 // the device, when the owner's own figure for either buffer was rejected (its inputs for that buffer read 0, so it
 // refuses while it is live; another owner's rejection does not refuse it), when the model has no room for another
-// context's value (unified_cache_planned_dense_scratch_context_room), or when a figure overflows.
+// context's value (unified_cache_planned_dense_scratch_context_room), or when a figure overflows. The f16 figures at
+// that n_ubatch count the owner's pair inputs where the device's oneDNN PP admission refuses their pair: the admission
+// as the table holds it (the one the last settle took, and the ones open zone sizings will store), not a read of the
+// zone. While no sizing is open that is the admission the op arm and the graph-entry walk read from the zone, so each
+// op at that n_ubatch is supplied by the scratch or held by the plan. Takes the table's leaf mutex alone and looks up
+// no cache: not to be called with the leaf mutex held.
 bool     unified_cache_replan_planned_dense_scratch(int                  device_id,
                                                     lifecycle::SlotToken owner,
                                                     uint64_t             context,
@@ -3242,7 +3252,11 @@ bool     unified_cache_planned_dense_scratch_owner_rejected(int                 
                                                             lifecycle::SlotToken owner,
                                                             bool *               q8_rejected,
                                                             bool *               f16_rejected);
-// The plan's total bytes at `n_ubatch` without changing the published plan (a probe asks this).
+// The plan's total bytes at `n_ubatch` without changing the published plan (a probe asks this): the f16 half is each
+// model's plan at `n_ubatch`, its pairs counted where the admission the table holds for the device refuses them there,
+// merged as the publish merges the models' figures. It reads the held admission alone, not the ones open zone sizings
+// will store, so it matches the re-plan's figures at the same n_ubatch only while no sizing is open. Takes the owner
+// table's leaf mutex, never the cache lock.
 bool     unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_ubatch, size_t * out);
 // llama.cpp-p6i0: the load's planned compute term, the bytes the scheduler's compute buffer occupies in the RUNTIME
 // zone (zone_compute_term_bytes over the probe measure's chunks), a named RUNTIME consumer folded into
@@ -3282,7 +3296,13 @@ bool             unified_cache_drop_planned_load_terms(lifecycle::SlotToken owne
 // Whether the dense scratch at `n_ubatch` fits the RUNTIME zone's CAPACITY beside the other n_ubatch-independent
 // planned consumers. Capacity, not free space: free space depends on which compute buffers are live, capacity is
 // the fact the plan can be held to. `largest_ubatch` (optional) receives n_ubatch when it fits, else the largest
-// multiple of 32 below it that does (0 when none). `needed` / `capacity` are optional diagnostics.
+// multiple of 32 below it that does (0 when none). Each micro-batch is judged with the f16 copies the oneDNN PP scratch
+// refuses at that micro-batch (unified_cache_planned_dense_scratch_bytes_at), so the auto-ubatch ladder judges a rung
+// with the copies its prompt graphs draw. `needed` / `capacity` are optional diagnostics.
+// Locks: it takes the dense plan table's leaf mutex (g_planned_load_terms.mutex) for its snapshot and releases it, then
+// looks the device's cache up, which takes g_cache_rw_mutex shared, or exclusive to create the cache. So the caller
+// holds neither: not the leaf, and not g_cache_rw_mutex in either mode (taking a std::shared_mutex again on a thread
+// that holds it is undefined, shared included).
 bool     unified_cache_dense_scratch_runtime_fit(int        device_id,
                                                  uint32_t   n_ubatch,
                                                  size_t *   needed,
@@ -5697,6 +5717,18 @@ class unified_cache {
     uint64_t         zone_room_epoch(vram_zone_id zone) const noexcept;
     void   dump_live_zone_allocations(vram_zone_id zone, const char * where, size_t max_entries = 32) const;
 
+    // What the oneDNN PP scratch admits on this cache's ONEDNN zone when `plan` describes it: the plan's halves and its
+    // pair bound over the zone's capacity (zone_onednn_pp_admission_of); none while the cache has no arena. Takes no
+    // lock.
+    zone_onednn_pp_admission         onednn_pp_admission_with(const zone_onednn_plan & plan) const;
+    // What it admits now: onednn_pp_admission_with the stored plan. The op arm and the graph-entry walk read it
+    // (unified_cache_get_onednn_pp_pair_bound). Takes onednn_zone_plan_mutex_ alone.
+    zone_onednn_pp_admission         onednn_pp_admission() const;
+    // What it admits now with the generation of the zone state it was read from (zone_onednn_pp_admission_stamped): the
+    // plan and the generation together, the zone's capacity after them. Each zone sizing or restore of the plan settles
+    // the dense scratch plan on it (zone_onednn_pp_admission_settle). Takes onednn_zone_plan_mutex_ alone.
+    zone_onednn_pp_admission_stamped onednn_pp_admission_stamped() const;
+
     const vram_zone & get_zone(vram_zone_id zone) const { return arena_zones_[static_cast<int>(zone)]; }
 
     // Number of chunks.  Usually 1 (a single sycl::malloc_device covers the
@@ -7117,11 +7149,25 @@ class unified_cache {
     // no floor for the bound to keep free, and a Graph scratch the pair leaves no room for takes the DIRECT path under
     // its cap, as one that misses any full ONEDNN zone does.
     //
-    // onednn_zone_plan_mutex_ guards the plan alone. Each of the five accessors (the load, the put-back and the store
-    // declared above, the two below) takes it alone and calls only the pure rules of zone-sizing.hpp while it holds it,
-    // so it is a leaf: nothing is taken under it, and it may be taken under any lock.
+    // onednn_zone_plan_mutex_ guards the plan and its generation alone. Each of the seven accessors (the load, the
+    // put-back, the store and the stamped admission declared above, the three below) takes it alone and calls only the
+    // pure rules of zone-sizing.hpp and the generation count while it holds it, so it is a leaf: nothing is taken under
+    // it, and it may be taken under any lock.
     mutable std::mutex onednn_zone_plan_mutex_;
     zone_onednn_plan   onednn_zone_plan_{};
+    // The generation of the zone's state, which a settle reads with the admission (onednn_pp_admission_stamped) so it
+    // never puts back an admission older than the one the table holds (zone_onednn_pp_admission_settle). Every write of
+    // the plan takes the next one, and so does a teardown or reserve of the arena by the zone sizing that stores no
+    // plan after it (onednn_zone_generation_bump), each after the zone changed. They come from one process-wide count,
+    // and the cache takes one when it is built, so a device's next cache starts above every generation its last one
+    // handed out.
+    uint64_t           onednn_zone_generation_ = onednn_zone_generation_next();
+
+    // The next generation of the process-wide count. Takes no lock.
+    static uint64_t onednn_zone_generation_next();
+    // The zone's state takes the next generation without a plan written: after a teardown or reserve of the arena that
+    // stores no plan. Takes onednn_zone_plan_mutex_ alone.
+    void            onednn_zone_generation_bump();
 
     // Keeps the larger plan (zone_onednn_plan_keep) as the zone plan, in ONE critical section: the zone was found
     // sufficient for `plan` and kept as built. Takes onednn_zone_plan_mutex_ alone.
