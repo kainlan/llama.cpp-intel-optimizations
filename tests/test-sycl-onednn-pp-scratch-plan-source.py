@@ -366,24 +366,48 @@ def evaluate(backend, cache, cache_hpp, zone_sizing, model, header, common, disp
             "std::max(bare_plan_bytes," in pure_norm
         results["the pure bound never exceeds the capacity (min with the capacity)"] = \
             "std::min(capacity_bytes," in pure_norm
+    # The accessor answers through the cache's admission member, the one the dense scratch plan's owner table settles
+    # on, so the op arm's verdict and the plan's figures come from one formula: the member pairs the cache's own plan
+    # with its real ONEDNN capacity, and the pure admission bounds it by the same pure bound the reserve asks.
+    admission_with = function_body(
+        cache, r"zone_onednn_pp_admission unified_cache::onednn_pp_admission_with\(const zone_onednn_plan & plan\)"
+               r" const\s*\{")
+    admission_member = function_body(
+        cache, r"zone_onednn_pp_admission unified_cache::onednn_pp_admission\(\) const\s*\{")
+    admission_of = function_body(
+        zone_sizing, r"zone_onednn_pp_admission zone_onednn_pp_admission_of\(const zone_onednn_plan & plan,\s*"
+                     r"size_t capacity_bytes\)\s*\{")
+    # The pure admission is the one statement of the pure bound over a plan: the accessor reads that admission, and
+    # the helper the reserve and the graph room ask is that admission's bound, never a second statement of the formula.
+    of_norm = " ".join((admission_of or "").split())
+    bound_for_norm = " ".join((bound_for or "").split())
+    pure_call = "zone_onednn_pp_pair_bound(capacity_bytes, plan.bare_bytes, plan.graph_floor_bytes)"
+    helper_body = "return zone_onednn_pp_admission_of(plan, capacity_bytes).pair_bound_bytes;"
     if pair_bound is not None:
+        with_norm = " ".join((admission_with or "").split())
         results["the accessor reads the arena's real ONEDNN zone capacity"] = \
-            "vram_zone_id::ONEDNN" in pair_bound and "arena_active()" in pair_bound
-        results["the accessor answers through the shared bound helper"] = "onednn_pp_pair_bound_for(" in pair_bound
+            "arena_active()" in pair_bound and "arena_active() ?" in with_norm and \
+            "zone_onednn_pp_admission_of(plan, zone_capacity(vram_zone_id::ONEDNN))" in with_norm
+        results["the accessor answers through the admission's pure bound"] = \
+            "cache->onednn_pp_admission()" in pair_bound and pure_call in of_norm
         # The plan is the one stored on the cache whose ONEDNN capacity the accessor bounds, never another cache's,
         # read once: the bound and the planned halves it reports describe the same plan.
         pair_bound_norm = " ".join(pair_bound.split())
         results["the accessor bounds by its own cache's plan"] = \
-            "const zone_onednn_plan zone_plan = cache->onednn_zone_plan_load();" in pair_bound_norm and \
-            "onednn_pp_pair_bound_for(zone_plan, cache->zone_capacity(" in pair_bound_norm
+            "const zone_onednn_pp_admission admission = cache->onednn_pp_admission();" in pair_bound_norm and \
+            "return onednn_pp_admission_with(onednn_zone_plan_load());" in " ".join((admission_member or "").split())
         results["the accessor reports the planned halves from the read its bound comes from"] = \
-            pair_bound.count("onednn_zone_plan_load(") == 1 and \
-            "*planned_weights = zone_plan.weights_bytes;" in pair_bound_norm and \
-            "*planned_activations = zone_plan.activations_bytes;" in pair_bound_norm
+            pair_bound.count("onednn_pp_admission(") == 1 and "onednn_zone_plan_load(" not in pair_bound and \
+            "*bound = admission.pair_bound_bytes;" in pair_bound_norm and \
+            "*planned_weights = admission.planned_weights_bytes;" in pair_bound_norm and \
+            "*planned_activations = admission.planned_activations_bytes;" in pair_bound_norm and \
+            "admission.planned_weights_bytes = plan.weights_bytes;" in of_norm and \
+            "admission.planned_activations_bytes = plan.activations_bytes;" in of_norm
     if bound_for is not None:
-        results["the helper reads the stored plan's bare plan and floor together"] = \
-            "plan.bare_bytes" in bound_for and "plan.graph_floor_bytes" in bound_for
-        results["the helper answers through the pure bound"] = "zone_onednn_pp_pair_bound(" in bound_for
+        # The plan and the capacity it is passed, whole, so the bare plan and the floor come from the one plan.
+        results["the helper is the admission's bound over the plan it is passed"] = helper_body in bound_for_norm
+        results["the helper does not restate the pure bound"] = \
+            "zone_onednn_pp_pair_bound(" not in bound_for and pure_call in of_norm
         results["the helper does not read a live planner figure or recompute the floor"] = \
             "onednn_graph_scratch_zone_floor_bytes" not in bound_for and \
             "unified_cache_get_planned_onednn_scratchpad_bytes" not in bound_for and \
@@ -749,6 +773,7 @@ if args.self_test and not failed:
     enabled_sig = r"bool onednn_pp_unified_scratch_enabled\(ggml_type type\)"
     adapter_sig = r"std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory\("
     bound_sig = r"static size_t onednn_pp_pair_bound_for\(const zone_onednn_plan"
+    HELPER_ADMISSION = "zone_onednn_pp_admission_of(plan, capacity_bytes).pair_bound_bytes"
     ensure_sig = r"bool unified_cache::ensure_planned_arena_zones\("
     reserve_sig = r"bool unified_cache::reserve_onednn_scratch\("
     route_a_sig = r"static bool ggml_sycl_mul_mat_unified_pp_dequant_route\("
@@ -873,8 +898,15 @@ if args.self_test and not failed:
                          "unified_cache_get_onednn_pp_pair_bound(", "unified_cache_get_onednn_zone_capacity("),
           cache, cache_hpp)),
         ("accessor reports another zone", "the accessor reads the arena's real ONEDNN zone capacity",
-         (backend, mutate_in_func(cache, r"bool unified_cache_get_onednn_pp_pair_bound\(",
+         (backend, mutate_in_func(cache, r"zone_onednn_pp_admission unified_cache::onednn_pp_admission_with\(",
                                   "vram_zone_id::ONEDNN", "vram_zone_id::RUNTIME"), cache_hpp)),
+        ("accessor admits with no arena", "the accessor reads the arena's real ONEDNN zone capacity",
+         (backend, mutate_in_func(cache, r"zone_onednn_pp_admission unified_cache::onednn_pp_admission_with\(",
+                                  "arena_active() ?", "true ?"), cache_hpp)),
+        ("pure admission skips the pure bound", "the accessor answers through the admission's pure bound",
+         (backend, cache, cache_hpp,
+          mutate_in_func(zone_sizing, r"zone_onednn_pp_admission zone_onednn_pp_admission_of\(",
+                         "zone_onednn_pp_pair_bound(capacity_bytes,", "std::min(capacity_bytes,"))),
         ("bound drops the floor term", "the pure bound subtracts the floor from the capacity",
          (backend, cache, cache_hpp,
           mutate_in_func(zone_sizing, r"size_t zone_onednn_pp_pair_bound\(",
@@ -887,34 +919,57 @@ if args.self_test and not failed:
          (backend, cache, cache_hpp,
           mutate_in_func(zone_sizing, r"size_t zone_onednn_pp_pair_bound\(", "std::min(capacity_bytes,",
                          "std::max(capacity_bytes,"))),
-        ("accessor skips the shared helper", "the accessor answers through the shared bound helper",
+        ("accessor skips the admission", "the accessor answers through the admission's pure bound",
          (backend, mutate_in_func(cache, r"bool unified_cache_get_onednn_pp_pair_bound\(",
-                                  "onednn_pp_pair_bound_for(", "XXXX("), cache_hpp)),
-        ("helper recomputes the floor at the site", "the helper does not read a live planner figure or recompute the floor",
-         (backend, mutate_in_func(cache, bound_sig, "plan.graph_floor_bytes",
-                                  "onednn_graph_scratch_zone_floor_bytes(0, 0, 0, 0, 0)"), cache_hpp)),
-        ("helper reads the live plan as the floor", "the helper does not read a live planner figure or recompute the floor",
-         (backend, mutate_in_func(cache, bound_sig, "plan.graph_floor_bytes",
-                                  "unified_cache_get_planned_onednn_scratchpad_bytes(device_id)"), cache_hpp)),
+                                  "cache->onednn_pp_admission()",
+                                  "cache->onednn_pp_admission_with(zone_onednn_plan{})"),
+          cache_hpp)),
+        # The helper's one statement, and what a second statement of the formula beside it would look like.
+        ("helper restates the pure bound", "the helper does not restate the pure bound",
+         (backend, mutate_in_func(cache, bound_sig, HELPER_ADMISSION,
+                                  "zone_onednn_pp_pair_bound(capacity_bytes, plan.bare_bytes, plan.graph_floor_bytes)"),
+          cache_hpp)),
+        ("helper recomputes the floor at the site",
+         "the helper does not read a live planner figure or recompute the floor",
+         (backend, mutate_in_func(cache, bound_sig, HELPER_ADMISSION,
+                                  "zone_onednn_pp_pair_bound(capacity_bytes, plan.bare_bytes, "
+                                  "onednn_graph_scratch_zone_floor_bytes(0, 0, 0, 0, 0))"), cache_hpp)),
+        ("helper reads the live plan as the floor",
+         "the helper does not read a live planner figure or recompute the floor",
+         (backend, mutate_in_func(cache, bound_sig, HELPER_ADMISSION,
+                                  "zone_onednn_pp_pair_bound(capacity_bytes, plan.bare_bytes, "
+                                  "unified_cache_get_planned_onednn_scratchpad_bytes(0))"), cache_hpp)),
         ("helper reads the live bare plan", "the helper does not read a live planner figure or recompute the floor",
-         (backend, mutate_in_func(cache, bound_sig, "plan.bare_bytes",
-                                  "unified_cache_get_planned_onednn_scratchpad_bytes_stored(device_id)"), cache_hpp)),
-        ("helper ignores the plan's bare plan", "the helper reads the stored plan's bare plan and floor together",
-         (backend, mutate_in_func(cache, bound_sig, "plan.bare_bytes", "0"), cache_hpp)),
+         (backend, mutate_in_func(cache, bound_sig, HELPER_ADMISSION,
+                                  "zone_onednn_pp_pair_bound(capacity_bytes, "
+                                  "unified_cache_get_planned_onednn_scratchpad_bytes_stored(0), "
+                                  "plan.graph_floor_bytes)"), cache_hpp)),
+        ("helper ignores the plan it is passed", "the helper is the admission's bound over the plan it is passed",
+         (backend, mutate_in_func(cache, bound_sig, "admission_of(plan,", "admission_of(zone_onednn_plan(),"),
+          cache_hpp)),
+        ("helper reads another field of the admission",
+         "the helper is the admission's bound over the plan it is passed",
+         (backend, mutate_in_func(cache, bound_sig, ".pair_bound_bytes", ".planned_weights_bytes"), cache_hpp)),
         ("accessor bounds by another cache's plan", "the accessor bounds by its own cache's plan",
          (backend, mutate_in_func(cache, r"bool unified_cache_get_onednn_pp_pair_bound\(",
-                                  "zone_plan = cache->onednn_zone_plan_load();",
-                                  "zone_plan = get_unified_cache_for_device(0)->onednn_zone_plan_load();"),
+                                  "admission = cache->onednn_pp_admission();",
+                                  "admission = get_unified_cache_for_device(0)->onednn_pp_admission();"),
+          cache_hpp)),
+        ("admission member bounds by a plan it was not given", "the accessor bounds by its own cache's plan",
+         (backend, mutate_in_func(cache, r"zone_onednn_pp_admission unified_cache::onednn_pp_admission\(\) const",
+                                  "onednn_pp_admission_with(onednn_zone_plan_load())",
+                                  "onednn_pp_admission_with(zone_onednn_plan{})"),
           cache_hpp)),
         ("accessor reads the halves from a second load",
          "the accessor reports the planned halves from the read its bound comes from",
          (backend, mutate_in_func(cache, r"bool unified_cache_get_onednn_pp_pair_bound\(",
-                                  "*planned_weights = zone_plan.weights_bytes;",
-                                  "*planned_weights = cache->onednn_zone_plan_load().weights_bytes;"),
+                                  "*planned_weights = admission.planned_weights_bytes;",
+                                  "*planned_weights = cache->onednn_pp_admission().planned_weights_bytes;"),
           cache_hpp)),
         ("accessor drops the activations half", "the accessor reports the planned halves from the read its bound comes from",
          (backend, mutate_in_func(cache, r"bool unified_cache_get_onednn_pp_pair_bound\(",
-                                  "*planned_activations = zone_plan.activations_bytes;", "*planned_activations = 0;"),
+                                  "*planned_activations = admission.planned_activations_bytes;",
+                                  "*planned_activations = 0;"),
           cache_hpp)),
         ("kept-zone exit describes the zone by the live plan", KEPT_ZONE_EXITS_CHECK,
          (backend, mutate_in_func(cache, ensure_sig, "onednn_zone_plan_keep_and_store(live_plan)",

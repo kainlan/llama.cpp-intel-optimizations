@@ -13,11 +13,14 @@
 // to have the same key and nothing moves at commit. An owner's contribution leaves only by its own key: the load's
 // rollback, or the slot's release at teardown.
 //
-// The dense scratch plan's inputs live here too (llama.cpp-45qo): the Q8_1 src1 bytes per token, the f16 dequant
-// weight maximum and src1 bytes per token, the n_ubatch they are sized at, and a flag per buffer for a figure the
-// sizing rejected. unified-cache.cpp sizes each buffer's plan from the merge of each input over the owners whose figure
-// for that buffer was accepted (merged_accepted): one model's overflow does not invalidate the plan of a model already
-// running (llama.cpp-kpjw), and the rejected owner adds nothing to that buffer's plan while it is live.
+// The dense scratch plan's inputs live here too, so they are kept and dropped by owner like the terms above: the Q8_1
+// src1 bytes per token, the f16 dequant weight maximum and src1 bytes per token, the n_ubatch they are sized at, and a
+// flag per buffer for a figure the sizing rejected. unified-cache.cpp sizes each buffer's plan from the merge of each
+// input over the owners whose figure for that buffer was accepted (merged_accepted): one model's overflow does not
+// invalidate the plan of a model already running, and the rejected owner adds nothing to that buffer's plan while it
+// is live. The f16 figures depend on the n_ubatch, because the oneDNN PP scratch supplies a weight's copies only while
+// the pair it asks for fits the zone it was planned in, so the owner also keeps the inputs they are derived from, and a
+// re-plan at another n_ubatch derives them again.
 //
 // An owner's planned n_ubatch is the largest of the values its live backend contexts last published, each context's
 // own entry replaced by its own later publish, or the load's n_ubatch when no context is live (planned_n_ubatch).
@@ -48,16 +51,45 @@ enum class planned_load_term {
     COMPUTE,                           // the scheduler's compute buffer (llama.cpp-p6i0)
     STATE,                             // the context memory on the device's plain buffer type (llama.cpp-p6i0)
     MMQ_SRC1_BYTES_PER_TOKEN,          // the dense Q8_1 src1 buffer's bytes per token (llama.cpp-479i)
-    DEQUANT_F16_WEIGHT_BYTES,          // the dense f16 dequant src0 copy: the largest weight it holds
-    DEQUANT_F16_SRC1_BYTES_PER_TOKEN,  // the dense f16 dequant src1 copy's bytes per token
-    DENSE_SCRATCH_N_UBATCH,            // the n_ubatch both dense scratch plans are sized at (llama.cpp-kpjw)
-    DENSE_SCRATCH_LOAD_N_UBATCH,       // the n_ubatch the load planned at: the plan's with no live context
-    MMQ_SRC1_REJECTED,                 // 1: the Q8_1 src1 figure overflowed its sizing
-    DEQUANT_F16_REJECTED,              // 1: the f16 dequant figure overflowed its sizing
-    COUNT,                             // not a term: the number of terms, so a term added above is counted with it
+    DEQUANT_F16_WEIGHT_BYTES,          // the dense f16 dequant src0 copy: the largest weight it holds at the n_ubatch
+    DEQUANT_F16_SRC1_BYTES_PER_TOKEN,  // the dense f16 dequant src1 copy's bytes per token at the n_ubatch
+    // The two figures above are derived per n_ubatch from these (zone_dequant_f16_planned_at): the inputs that count at
+    // every n_ubatch, and the pairs of the weights the oneDNN PP scratch is planned to supply, one per activation row
+    // width (zone_dequant_f16_pairs), each counted only where the scratch refuses it.
+    DEQUANT_F16_ALWAYS_WEIGHT_BYTES,
+    DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,
+    DEQUANT_F16_PAIR_0_WEIGHT_BYTES,
+    DEQUANT_F16_PAIR_0_SRC1_BYTES_PER_TOKEN,
+    DEQUANT_F16_PAIR_1_WEIGHT_BYTES,
+    DEQUANT_F16_PAIR_1_SRC1_BYTES_PER_TOKEN,
+    DEQUANT_F16_PAIR_2_WEIGHT_BYTES,
+    DEQUANT_F16_PAIR_2_SRC1_BYTES_PER_TOKEN,
+    DEQUANT_F16_PAIR_3_WEIGHT_BYTES,
+    DEQUANT_F16_PAIR_3_SRC1_BYTES_PER_TOKEN,
+    DENSE_SCRATCH_N_UBATCH,       // the n_ubatch both dense scratch plans are sized at: the owner's planned n_ubatch
+    DENSE_SCRATCH_LOAD_N_UBATCH,  // the n_ubatch the load planned at: the plan's with no live context
+    MMQ_SRC1_REJECTED,            // 1: the Q8_1 src1 figure overflowed its sizing
+    DEQUANT_F16_REJECTED,         // 1: the f16 dequant figure overflowed its sizing
+    COUNT,                        // not a term: the number of terms, so a term added above is counted with it
 };
 
 constexpr int planned_load_term_count = static_cast<int>(planned_load_term::COUNT);
+
+// The dense f16 dequant pairs' terms, slot by slot (zone_dequant_f16_pairs::slots of them, which the cache asserts).
+constexpr int planned_load_term_dequant_f16_pair_count = 4;
+
+constexpr planned_load_term planned_load_term_dequant_f16_pair_weight[planned_load_term_dequant_f16_pair_count] = {
+    planned_load_term::DEQUANT_F16_PAIR_0_WEIGHT_BYTES,
+    planned_load_term::DEQUANT_F16_PAIR_1_WEIGHT_BYTES,
+    planned_load_term::DEQUANT_F16_PAIR_2_WEIGHT_BYTES,
+    planned_load_term::DEQUANT_F16_PAIR_3_WEIGHT_BYTES,
+};
+constexpr planned_load_term planned_load_term_dequant_f16_pair_src1[planned_load_term_dequant_f16_pair_count] = {
+    planned_load_term::DEQUANT_F16_PAIR_0_SRC1_BYTES_PER_TOKEN,
+    planned_load_term::DEQUANT_F16_PAIR_1_SRC1_BYTES_PER_TOKEN,
+    planned_load_term::DEQUANT_F16_PAIR_2_SRC1_BYTES_PER_TOKEN,
+    planned_load_term::DEQUANT_F16_PAIR_3_SRC1_BYTES_PER_TOKEN,
+};
 
 // One term and the value an owner stores for it.
 struct planned_load_term_value {
@@ -244,6 +276,36 @@ class planned_load_terms {
             }
         }
         return out != 0 ? out : c->values[static_cast<int>(planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH)];
+    }
+
+    // Whether `owner` holds a contribution on `device` with at least one backend context's n_ubatch recorded there: a
+    // model with a live context on the device, whose graphs run under whatever the device's zones admit now. False for
+    // an owner that holds nothing there or an argument out of range.
+    bool context_live(int device, lifecycle::SlotToken owner) const {
+        const planned_load_term_contribution * c = owned(device, owner);
+        if (c == nullptr) {
+            return false;
+        }
+        for (const planned_context_n_ubatch & entry : c->contexts) {
+            if (entry.context != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Call `f(owner)` for each owner holding a contribution on `device`, in slot order: the owners a device-wide
+    // re-plan walks. Nothing for a device out of range.
+    template <typename F> void for_each_owner(int device, F && f) const {
+        if (!device_in_range(device)) {
+            return;
+        }
+        for (uint32_t slot = 0; slot < lifecycle::model_slot_count; ++slot) {
+            const uint64_t generation = contributions_[device][slot].generation;
+            if (generation != 0) {
+                f(lifecycle::SlotToken{ slot, generation });
+            }
+        }
     }
 
     // `owner`'s own value of `term` on `device`, into `*out`. False, writing 0, when the owner holds no contribution

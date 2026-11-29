@@ -16298,12 +16298,15 @@ static ggml_sycl_dense_scratch_planned ggml_sycl_plan_load_dense_scratch(int    
     const bool                      f16_drawable = ggml_sycl_dequant_f16_scratch_drawable();
     planned.mmq_src1 =
         ggml_sycl::unified_cache_set_planned_mmq_src1_scratch(device, owner, maxima.mmq_src1_bytes_per_token, n_ubatch);
-    planned.dequant_f16 = ggml_sycl::unified_cache_set_planned_dequant_f16_scratch(
-        device, owner, f16_drawable ? maxima.dequant_f16_weight_bytes : 0,
-        ggml_sycl::zone_dense_src1_planned_bytes_per_token(f16_drawable, maxima.dequant_f16_src1_bytes_per_token,
-                                                           ggml_sycl_bf16_onednn_scratch_drawable(),
-                                                           maxima.bf16_onednn_src1_bytes_per_token),
-        n_ubatch);
+    ggml_sycl::zone_dequant_f16_inputs f16;
+    if (f16_drawable) {
+        f16.weight_bytes = maxima.dequant_f16_weight_bytes;
+        f16.pairs        = maxima.dequant_f16_pairs;
+    }
+    f16.src1_bytes_per_token = ggml_sycl::zone_dense_src1_planned_bytes_per_token(
+        f16_drawable, maxima.dequant_f16_src1_bytes_per_token, ggml_sycl_bf16_onednn_scratch_drawable(),
+        maxima.bf16_onednn_src1_bytes_per_token);
+    planned.dequant_f16 = ggml_sycl::unified_cache_set_planned_dequant_f16_scratch(device, owner, f16, n_ubatch);
     return planned;
 }
 
@@ -16781,7 +16784,8 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
         owned ? " -- sizing overflowed, nothing planned" : " -- no staged load owns it, nothing planned";
     // The dense f16 dequant buffers (src0 and src1 copies) are planned the same way, from the inventory maxima the
     // adapter marked (dense Q8_0 weights, and Q4_0 / MXFP4 weights the oneDNN PP scratch will not supply), in the same
-    // RUNTIME zone (ggml_sycl_plan_load_dense_scratch).
+    // RUNTIME zone (ggml_sycl_plan_load_dense_scratch). The weights the scratch is planned to supply are kept as pair
+    // figures: the runtime-context transaction counts them at a context's n_ubatch where the zone refuses their pair.
     {
         const uint32_t                        dense_n_ubatch = ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch);
         const ggml_sycl_dense_scratch_planned dense_planned =

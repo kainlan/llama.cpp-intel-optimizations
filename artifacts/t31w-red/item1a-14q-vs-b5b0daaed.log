@@ -1,0 +1,7 @@
+== item1a-14q-vs-b5b0daaed: <RED>/test-zone-sizing@c922e97f0.cpp lines 2080-2144 against b5b0daaed's zone-sizing (b5b0daaed sycl: a zone sizing re-plans every model on the device before it sizes RUNTIME)
+== glue: glue-a.hpp
+glued: zone_dequant_f16_inputs x1, zone_dequant_f16_pairs_add x1, zone_dequant_f16_planned_at x1, blocks closed after line 2144: 1
+== run
+glue: the old maxima fold 3 ops into one pair: 160 MiB beside a 65536-byte row
+FAIL: ggml/src/ggml-sycl/tests/test-zone-sizing.cpp:2117: only M is refused: the plan holds M's 120 MiB weight and M's row, not X's weight beside Y's row
+== exit 1
