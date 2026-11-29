@@ -750,8 +750,9 @@ R13_CHAIN = [
     ("success return", flex("return true; #else return false; #endif")),
 ]
 # `return` and `throw` statements from the first repack to the success return, nested lambdas' included: the drained
-# declines and GEMM-stage failures, and the lambdas' own returns (17 prior + 2 in dequant_single_expert + 6 in
-# dequant_phase_batched; none of the 8 lambda-local returns exit try_pp_onednn_f16_batched).
+# declines and GEMM-stage failures, and the lambdas' own returns: 14 in the executor's own body, gemm_stage_failed and
+# resolve_deferred_expert, 4 in dequant_expert_f16 and 7 in dequant_phase_batched, its layout lambda's one included.
+# None of those 11 exits try_pp_onednn_f16_batched.
 R13_EXITS = 25
 # Today's text of the open exception exit, as word counts in the lambda: its only catch clauses are the GEMM stage's
 # and the compare readback's; retain_expert_leases_until is defined once and called by the drain and the two success

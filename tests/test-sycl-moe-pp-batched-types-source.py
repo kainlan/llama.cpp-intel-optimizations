@@ -1581,6 +1581,10 @@ DEQUANT_TABLE = "struct dequant_src_table { const void * ptr[GGML_SYCL_DEQUANT_B
 DEQUANT_TABLE_BOUND = "static_assert(sizeof(dequant_src_table) <= 1024,"
 DEQUANT_REFUSE_N = "n_experts == 0 || n_experts > GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS"
 DEQUANT_TABLE_FILL = "if (srcs[e] == nullptr) { return std::nullopt; } table.ptr[e] = srcs[e];"
+# The batched entry's declaration up to its sources, a mutant's anchor (`const void * const * srcs,` alone is in six
+# declarations of convert.hpp).
+DEQUANT_DECL = ("ggml_sycl_dequant_batch_to_fp16(sycl::queue & stream, ggml_type type, layout_mode layout, "
+                "const void * const * srcs,")
 # What the dequant may not do between a window's barrier and its kernels: copy, allocate, build a heap vector, wait.
 DEQUANT_FORBIDDEN = ("memcpy", "mem_copy", "scoped_unified_queue_temp", "unified_alloc", "std::vector", "wait(",
                      "wait_and_throw", "pp_stream_windowed")
@@ -2019,6 +2023,10 @@ MUTANTS = [
     ("x", "sycl", DEQUANT_COUNT, "const size_t count = phase_end - first;"),
     ("x", "sycl", DEQUANT_CHUNK, "for (size_t first = phase_begin; first < phase_end; first = phase_end) {"),
     ("x", "sycl", DEQUANT_DST, "sycl::half * const first_weights = phase_weights;"),
+    # Every launch handed the phase's start instead of its own destination, or a second launch of the same experts.
+    ("x", "sycl", DEQUANT_CALL, DEQUANT_CALL.replace("count, first_weights,", "count, phase_weights,")),
+    ("x", "sycl", DEQUANT_DECLINE, DEQUANT_DECLINE + " (void) ggml_sycl_dequant_batch_to_fp16(*stream, src0->type, "
+     "phase_layout, dequant_srcs.data(), count, first_weights, static_cast<int64_t>(weight_elems), ne00, ne01, {});"),
     # A declined launch leaving its experts to nobody, or the per-expert loop redoing the batched ones.
     ("x", "sycl", DEQUANT_DECLINE, "++phase_launches;"),
     ("x", "sycl", DEQUANT_CALLER, DEQUANT_CALLER.replace("size_t i = batched_end;", "size_t i = phase.begin;")),
@@ -2029,6 +2037,8 @@ MUTANTS = [
     ("x", "convert", DEQUANT_REFUSE_N, "n_experts == 0"),
     ("x", "convert", DEQUANT_TABLE_FILL, "table.ptr[e] = srcs[e];"),
     ("x", "convert", DEQUANT_TABLE_FILL, "if (srcs[e] == nullptr) { return std::nullopt; }"),
+    # The declaration naming a device table of sources again.
+    ("x", "convert_h", DEQUANT_DECL, DEQUANT_DECL.replace("* srcs,", "* src_ptrs_device,")),
 ]
 
 

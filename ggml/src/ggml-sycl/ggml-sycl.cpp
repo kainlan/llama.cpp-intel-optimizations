@@ -102357,9 +102357,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // argument bytes. A deferred expert's ring slot is known only once its window is staged, so a device
             // table of these pointers would need an upload per window: a copy from host memory, staged through a
             // pinned allocation, queued between the window's barrier and its dequant, the dequant waiting on it.
-            // Here nothing but the kernels is queued, after the window's barrier and the half's readers on this
-            // in-order queue. Returns where it stopped: phase_end, or the first expert of a launch it could not make
-            // (none of its experts was submitted), which the per-expert dequant takes from there.
+            // Here no copy is queued: each launch queues its kernel, after the window's barrier and the half's readers
+            // on this in-order queue, and a launch it cannot make queues an empty barrier in its place. Returns where
+            // it stopped: phase_end, or the first expert of a launch it could not make (none of its experts was
+            // submitted), which the per-expert dequant takes from there.
             auto dequant_phase_batched = [&](size_t phase_begin, size_t phase_end, sycl::half * phase_weights,
                                              uint32_t & phase_launches) -> size_t {
                 if (pp_mxfp4_labels) {

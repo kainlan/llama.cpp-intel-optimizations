@@ -247,9 +247,9 @@ STAGED_RECIPE_CALL = ("const moe_route_capability cap = ggml_sycl_moe_build_devi
                       "invocation_backend, invocation_queue, queue_capability, staged);")
 # The batched prompt executor (llama.cpp-348c), and every place an active expert's weight pointer goes in it: the
 # MXFP4 and NVFP4 repacks into the WOQ slot (the batched ones through repack_srcs, which both build from one loop), the
-# f16 dequants into the f16 slot (the batched one through dequant_srcs, the kernel's by-value pointer table), and the
-# route log, which records the address. The pointer's writers are counted
-# apart. oneDNN takes only the executor's own slots, in all three of its GEMM calls.
+# f16 dequants into the f16 slot (the batched one through dequant_srcs, a host array that
+# ggml_sycl_dequant_batch_to_fp16 copies into its kernel's arguments), and the route log, which records the address.
+# The pointer's writers are counted apart. oneDNN takes only the executor's own slots, in all three of its GEMM calls.
 EXEC_SIG = "auto try_pp_onednn_f16_batched = [&]() -> bool"
 EXEC_PTR_WRITE_RE = r"\bexpert\.ptr\s*=(?!=)"
 EXEC_PTR_USES = (
