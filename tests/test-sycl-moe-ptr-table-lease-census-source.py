@@ -24,7 +24,8 @@ between tokens:
     fed a table that an existing reader already holds turns this red;
   - the readers: the counts of `moe_ptrs_ptr(` sites and of dispatch-bundle snapshots, each snapshot followed by a
     retain in its window, which runs from the snapshot to the next snapshot or to the closing brace of the innermost
-    block that holds it (where its handles leave scope), whichever comes first; a block that never closes fails;
+    block that holds it (where its handles leave scope), whichever comes first; a block that no brace closes before
+    the end of the file fails;
   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
     holds until the terminal host task releases it;
@@ -91,9 +92,10 @@ LIMITS (named, not pinned):
     `retain_handles_until_event` call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles no
     snapshot took) is not seen.
   - An assignment to the update function's stream through an alias (`std::swap`, a pointer to it) is not seen.
-  - The R5d pin and the snapshot window read braces, not the preprocessor: an `#if` around the inner `if`, or an
-    `#if`/`#else` pair of openers in a snapshot's block (the window then runs past the block), is not seen. A block
-    whose braces never balance (an unclosed opener in a function at file scope) fails the snapshot check.
+  - The R5d pin and the snapshot window read braces, not the preprocessor: an `#if` around the inner `if` is not
+    seen. An `#if`/`#else` pair of openers after a snapshot in a nested block carries the window past that block, to
+    a brace of an enclosing one, and is not seen. In a function body at file scope the pair, like any unclosed
+    opener, leaves no brace to close the body before the end of the file and fails the snapshot check.
 """
 import re
 import sys
@@ -506,8 +508,9 @@ def snapshot_sites(bare: str):
 
 def block_close(bare: str, at: int) -> int:
     """The offset of the closing brace of the innermost brace block of `bare` that holds offset `at`, the end of
-    `bare` at file scope, or -1 when that block's braces never balance. Walks back over balanced blocks to the first
-    unmatched `{`."""
+    `bare` at file scope, or -1 when no brace closes that block before the end of `bare`. Walks back over balanced
+    blocks to the first unmatched `{`. An extra opener inside a nested block is not -1: the brace that closes the
+    enclosing block closes it instead."""
     depth = 0
     open_at, close_at = bare.rfind("{", 0, at), bare.rfind("}", 0, at)
     while open_at >= 0:
@@ -961,6 +964,12 @@ MUTANTS = [
     # the check must fail rather than read to the end of the file, where other retains lie.
     ("unclosed-opener-after-r5a-snapshot", [("gs", R5A_SUBMIT, "    if (shape.n_tokens > 0) {\n" + R5A_SUBMIT)],
      "snapshots-retained"),
+    # The same imbalance spelled as an #if/#else pair of openers, which LIMITS says fails in a function body at file
+    # scope (after a snapshot in a nested block it is not seen).
+    ("ifdef-pair-of-openers-after-r5a-snapshot",
+     [("gs", R5A_SUBMIT, "#ifdef GGML_SYCL_MOE_BF16_DIRECT_TRACE\n    if (ggml_sycl_kernel_profile_enabled()) {\n"
+       "#else\n    if (!ggml_sycl_kernel_profile_enabled()) {\n#endif\n        ctx.moe_graphs_disabled_once = true;\n"
+       "    }\n" + R5A_SUBMIT)], "snapshots-retained"),
     # A new use of R5d's condition, which could make R5d's read reachable.
     ("r5d-condition-gains-a-use",
      [("gs", R5D_DECL, R5D_DECL + "    const bool moe_hybrid_decode     = moe_hybrid_with_plan && ne12 == 1;\n")],
