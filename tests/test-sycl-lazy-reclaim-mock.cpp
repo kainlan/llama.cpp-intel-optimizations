@@ -1020,7 +1020,7 @@ int main(int argc, char ** argv) {
     run_case("host fallback keeps its bytes", host_fallback_entry_keeps_its_bytes_after_the_source_owner_goes, cache,
              q);
     run_case("host fallback ready event", host_fallback_copy_waits_for_the_source_ready_event, cache, q);
-    // Last: a later case's deferred-free pass would release what this case leaves for the shutdown below.
+    // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
     run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
              q);
     std::printf("end: WEIGHT available %zu (start %zu), retired pending %zu, graph-retained handles %zu\n",
@@ -1029,6 +1029,10 @@ int main(int argc, char ** argv) {
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), g_weight_start,
              "end: the WEIGHT zone did not get every byte back");
 
+    // The cases above leave queued frees and no pass runs after them, so the shutdown's pre-census pass must release
+    // them before its census; with none queued here, that pass would go unexercised.
+    CHECK(cache->has_pending_deferred_frees(),
+          "end: no queued free reaches the shutdown, so its pre-census pass is not exercised");
     const bool shut  = shutdown_unified_cache();
     const bool clean = unified_cache_shutdown_state_clean();
     uint64_t   census[4];

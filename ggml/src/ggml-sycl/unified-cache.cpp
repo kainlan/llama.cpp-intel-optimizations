@@ -27335,9 +27335,12 @@ bool shutdown_unified_cache() {
     // same reason. An entry the cache dropped or retired releases its owner
     // through a deferred free, which holds that owner's allocation control
     // until a pass runs, and the census would read it as a live external
-    // owner. The drain completes every event those frees wait on, so the pass
-    // releases each one; it releases only frees already queued, never an
-    // owner a handle still holds. It is the pass release_for_no_live_model()
+    // owner. The drain completes every event the frees queued before it wait
+    // on, so the pass releases each of those; a free the pass itself queues
+    // while finalizing a retired entry can wait on a barrier submitted after
+    // the drain and stay queued, and the census then refuses, retryably. It
+    // releases only frees already queued, never an owner a handle still
+    // holds. It is the pass release_for_no_live_model()
     // runs at the last model's release. shutdown_resources() runs it again
     // after its own pool clear, with its has_pending_legacy_promotion_cleanup()
     // check, and finds only what this pass could not finish.
@@ -27391,12 +27394,13 @@ bool shutdown_unified_cache() {
                 // touching invalid queue/context state. The flag is
                 // process-global: every cache after this one in the loop is
                 // still probed and, if valid, drained and reclaimed, but its
-                // pooled mem_handle releases now abandon rather than free --
-                // abandon_control() unregisters and deletes the control, so
-                // those caches leave nothing behind for the census. THIS
-                // cache's pool is the one that keeps its parked
-                // EXTERNAL_EXACT controls, because the continue below skips
-                // its drain and reclaim, so the pre-teardown census can
+                // pooled and queued mem_handle releases now abandon rather
+                // than free -- abandon_control() unregisters and deletes the
+                // control, so those caches leave nothing behind for the
+                // census. THIS cache's pool and deferred-free queue keep
+                // their controls, because the continue below skips its
+                // drain, reclaim and deferred-free pass, so the pre-teardown
+                // census can
                 // refuse exactly as described for a true flag on entry; that
                 // refusal is retryable-safe, and every cache's
                 // shutdown_resources() takes its abandon branch whenever it

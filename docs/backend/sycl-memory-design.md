@@ -1494,7 +1494,8 @@ ticket reproduced on:
   (`process_deferred_frees_public()`), for the same reason. An entry the cache
   dropped or retired releases its owner through a queued deferred free. That
   free's control would otherwise read as live at the census. The pass runs
-  after the drain, so the events those frees wait on are complete, and it is
+  after the drain, so the events the frees queued before it wait on are
+  complete, and it is
   the pass `release_for_no_live_model()` runs at the last model's release. A
   free whose event a failed drain left pending stays queued, and the census
   refuses on it, retryably. The runtime-context-update site
