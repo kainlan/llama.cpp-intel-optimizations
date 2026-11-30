@@ -589,10 +589,11 @@ def test_mutant_r4_leaf():
 # as GPT-OSS's prompt attention, runs a leaf with no rel rows and no per-cell add, as before Inkling Task 30h-1
 # (llama.cpp-ork9).
 LEAF_SIG = "static void flash_attn_xmx_v2_f16_kernel_leaf("
-LEAF_FLAG = re.compile(r",\s*bool\s+has_rel\s*=\s*false\s*>$")
+# No default: a call site that leaves the flag out does not compile, rather than silently dropping a rel op's bias.
+LEAF_FLAG = re.compile(r",\s*bool\s+has_rel\s*>$")
 
 
-# (a) The leaf's template parameters end with the rel flag.
+# (a) The leaf's template parameters end with the rel flag, which has no default.
 def leaf_template_params(text: str) -> str:
     sig = text.find(LEAF_SIG)
     start = text.rfind("template <", 0, sig)
@@ -614,11 +615,18 @@ def test_mutant_r4_leaf_rel_flag_dropped():
     assert m != text and not leaf_has_rel_flag(m)
 
 
-# (b) The rows are declared once, std::array of TM rows in the has_rel instantiation and an empty struct in the other,
-# and every other use of the rows, of the op's rel args or of a fattn_rel_ name sits inside one of the two
+def test_mutant_r4_leaf_rel_flag_defaulted():
+    text = src("fattn-xmx-f16-v2.hpp")
+    params = leaf_template_params(text)
+    m = text.replace(params, LEAF_FLAG.sub(", bool has_rel = false>", params, count=1), 1)
+    assert m != text and not leaf_has_rel_flag(m)
+
+
+# (b) The rows are declared once, 30h-1's array of TM rows in the has_rel instantiation and an empty struct in the
+# other, and every other use of the rows, of the op's rel args or of a fattn_rel_ name sits inside one of the two
 # `if constexpr (has_rel)` blocks, the lookup's and the add's. The declaration's span starts at the empty struct.
-LEAF_REL_DECL = re.compile(
-    r"std::conditional_t<\s*has_rel\s*,\s*std::array<\s*fattn_rel_row\s*,\s*TM\s*>\s*,\s*fattn_rel_no_rows\s*>\s+rel_rows\s*;")
+LEAF_REL_DECL = re.compile(r"std::conditional_t<\s*has_rel\s*,\s*fattn_rel_row\[\s*TM\s*\]\s*,\s*"
+                           r"fattn_rel_no_rows\s*>\s+rel_rows\s*;")
 LEAF_REL_DECL_SPAN = re.compile(r"\bstruct\s+fattn_rel_no_rows\s*\{\s*\}\s*;\s*\[\[maybe_unused\]\]\s*" +
                                 LEAF_REL_DECL.pattern)
 LEAF_REL_USE = re.compile(r"\brel_rows\b|\brel\b|\bfattn_rel_\w+")
@@ -660,7 +668,7 @@ LEAF_REL_MUTANTS = {
     "flag runtime": lambda t: LEAF_REL_IF.sub("if (rel.table != nullptr) {", t),
     "flag true": lambda t: LEAF_REL_IF.sub("if constexpr (true) {", t),
     # TM rows held by the instantiation that never reads them
-    "rows full": lambda t: LEAF_REL_DECL.sub("std::array<fattn_rel_row, TM> rel_rows;", t, count=1),
+    "rows full": lambda t: LEAF_REL_DECL.sub("fattn_rel_row rel_rows[TM];", t, count=1),
     # a type-only declaration hoisted out of the blocks: TM rows in every instantiation under another name
     "rel_spare": lambda t: leaf_after_decl(t, "fattn_rel_row rel_spare[TM];"),
 }
@@ -720,6 +728,11 @@ def leaf_launch_mutant(text: str, old: str, new: str) -> str:
     return text.replace(launcher, launcher.replace(old, new), 1)
 
 
+def leaf_launch_mutant_re(text: str, pattern: str, new: str) -> str:
+    launcher = body(text, LAUNCHERS["leaf"][1])
+    return text.replace(launcher, re.sub(pattern, new, launcher), 1)
+
+
 LEAF_LAUNCH_MUTANTS = {
     # every op on the rel instantiation
     "hard true": lambda t: leaf_launch_mutant(t, "std::false_type{}", "std::true_type{}"),
@@ -729,7 +742,7 @@ LEAF_LAUNCH_MUTANTS = {
     # the tag picked, then ignored by the launch
     "flag ignored": lambda t: leaf_launch_mutant(t, "if constexpr (has_rel)", "if constexpr (true)"),
     # a rel op on the instantiation without the arm
-    "rel arm unflagged": lambda t: leaf_launch_mutant(t, "kv_v8, true>", "kv_v8, false>"),
+    "rel arm unflagged": lambda t: leaf_launch_mutant_re(t, r"\bkv_v8\s*,\s*true\s*>", "kv_v8, false>"),
 }
 
 
@@ -753,7 +766,7 @@ def test_r4_leaf_launch_no_rel_capture():
 def test_mutant_r4_leaf_launch_no_rel_capture():
     text = src("fattn-xmx-f16-v2.hpp")
     other = leaf_launch_arms(text)[False]
-    for name, new in (("rel passed", other.replace("fattn_rel_args{}, item,", "rel, item,", 1)),
+    for name, new in (("rel passed", re.sub(r"\bfattn_rel_args\{\}\s*,\s*item\s*,", "rel, item,", other, count=1)),
                       ("rel named", other.replace("flash_attn_xmx_v2_f16_kernel_leaf<", "(void) rel; "
                                                   "flash_attn_xmx_v2_f16_kernel_leaf<", 1))):
         m = text.replace(other, new, 1)
@@ -938,6 +951,39 @@ def test_mutant_r6_lookup_true():
     new = re.sub(r"return\s+false;\s*\}$", "return true;\n}", screen, count=1)
     m = FATTN.replace(screen, new, 1)
     assert m != FATTN and not force_screen_ok(m)
+
+
+# The D=64 batched-PP XMX-v2 dispatch (ncols 32, afloat) sits inside `if constexpr (D == 64)`: the runtime guard
+# can_use_xmx_v2_d64_batched_pp is false for any other D, and the constexpr keeps dispatch_ncols from compiling the
+# D=128 and D=256 leaves nothing runs, which has_rel would otherwise double. Inkling Task 30h-1b (llama.cpp-ldk4)
+D64_PP_DISPATCH = re.compile(r"\bDISPATCH_NCOLS_CTX_ACC\(\s*32\s*,\s*launch_fattn_xmx_v2_f16\s*,\s*afloat\s*\)\s*;")
+D64_CONSTEXPR = re.compile(r"\bif\s+constexpr\s*\(\s*D\s*==\s*64\s*\)\s*\{")
+
+
+def d64_pp_dispatch_compiled_for_d64(fattn: str) -> bool:
+    dispatch = body(fattn, "static void ggml_sycl_flash_attn_ext_dispatch_ncols(")
+    calls = list(D64_PP_DISPATCH.finditer(dispatch))
+    if len(calls) != 1:
+        return False
+    call = calls[0].start()
+    return any(m.end() <= call < block_close(dispatch, m.end() - 1) for m in D64_CONSTEXPR.finditer(dispatch))
+
+
+def test_r3_d64_pp_dispatch_compiled_for_d64():
+    assert d64_pp_dispatch_compiled_for_d64(FATTN)
+
+
+# The wrapper dropped: the D=128 and D=256 ncols=32 afloat leaves compile again.
+def test_mutant_r3_d64_pp_dispatch_unwrapped():
+    dispatch = body(FATTN, "static void ggml_sycl_flash_attn_ext_dispatch_ncols(")
+    call = D64_PP_DISPATCH.search(dispatch).start()
+    wraps = [m for m in D64_CONSTEXPR.finditer(dispatch) if m.end() <= call < block_close(dispatch, m.end() - 1)]
+    new = dispatch
+    if wraps:
+        w = wraps[-1]
+        new = dispatch[:w.start()] + "if (true) {" + dispatch[w.end():]
+    m = FATTN.replace(dispatch, new, 1)
+    assert m != FATTN and not d64_pp_dispatch_compiled_for_d64(m)
 
 
 def test_mutant_r3_d512_no_assert():

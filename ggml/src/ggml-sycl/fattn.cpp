@@ -3301,19 +3301,24 @@ static void ggml_sycl_flash_attn_ext_dispatch_ncols(ggml_backend_sycl_context & 
     // kernel ahead of ESIMD for PP, while decode/TG stayed faster on ESIMD/VEC.
     // The v2 launcher still owns the per-device matrix/SLM fit check; rejection
     // falls through to ESIMD without requiring an environment override.
-    if (can_use_xmx_v2_d64_batched_pp()) {
-        bool v2_dispatched = false;
-        // D=64 batched PP is bandwidth/occupancy limited on Xe.  Microbenchmarks
-        // for GPT-OSS-like sinks/softcap shapes show the build-time afloat
-        // accumulator keeps public-layout error below 2e-4.  NCOLS=32 reuses
-        // each K/V tile across a wider query block and cuts pp512+sinks+softcap
-        // latency from ~7.8 ms/layer (f32,ncols16) to ~1.9 ms/layer.
-        GGML_SYCL_KTRACE("fattn_xmx_v2_f16_pp", " D=%d ncols=32 ne01=%d prec=%d acc=afloat", D, ne01,
-                         (int) params.prec);
-        DISPATCH_NCOLS_CTX_ACC(32, launch_fattn_xmx_v2_f16, afloat);
-        dispatch_debug_kernel(v2_dispatched ? "xmx_v2_f16_pp_ncols32" : "xmx_v2_f16_pp_ncols32_rejected");
-        if (v2_dispatched) {
-            return;
+    // can_use_xmx_v2_d64_batched_pp is false for any D but 64, and the constexpr
+    // keeps the D=128 and D=256 ncols=32 leaves, which nothing runs, out of the
+    // build. Inkling Task 30h-1b (llama.cpp-ldk4)
+    if constexpr (D == 64) {
+        if (can_use_xmx_v2_d64_batched_pp()) {
+            bool v2_dispatched = false;
+            // D=64 batched PP is bandwidth/occupancy limited on Xe.  Microbenchmarks
+            // for GPT-OSS-like sinks/softcap shapes show the build-time afloat
+            // accumulator keeps public-layout error below 2e-4.  NCOLS=32 reuses
+            // each K/V tile across a wider query block and cuts pp512+sinks+softcap
+            // latency from ~7.8 ms/layer (f32,ncols16) to ~1.9 ms/layer.
+            GGML_SYCL_KTRACE("fattn_xmx_v2_f16_pp", " D=%d ncols=32 ne01=%d prec=%d acc=afloat", D, ne01,
+                             (int) params.prec);
+            DISPATCH_NCOLS_CTX_ACC(32, launch_fattn_xmx_v2_f16, afloat);
+            dispatch_debug_kernel(v2_dispatched ? "xmx_v2_f16_pp_ncols32" : "xmx_v2_f16_pp_ncols32_rejected");
+            if (v2_dispatched) {
+                return;
+            }
         }
     }
 

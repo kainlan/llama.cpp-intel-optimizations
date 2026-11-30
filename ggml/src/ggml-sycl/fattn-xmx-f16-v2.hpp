@@ -589,6 +589,10 @@ inline sycl::half fp8_e4m3_to_half_v2(uint8_t bits) {
 // sets it only when every K/V row starts on a 16-byte bound
 // (fattn_xmx_v2_kv_rows_v8); the SLM contents are bit-identical to the scalar
 // copy's.
+//
+// has_rel: the leaf holds its sub-group's TM rel rows, looks them up and adds the
+// bias per cell; without it the leaf has no rel rows and no add. The launcher
+// sets it exactly for an op with a rel table. Inkling Task 30h-1b (llama.cpp-ldk4)
 // =============================================================================
 
 template <int  D,
@@ -600,9 +604,9 @@ template <int  D,
           int  TM,
           int  TK,
           int  TN,
-          bool f32_sv  = false,
-          bool kv_v8   = false,
-          bool has_rel = false>
+          bool f32_sv,
+          bool kv_v8,
+          bool has_rel>
 static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
                                               const char * __restrict__ K_base,
                                               const char * __restrict__ V_base,
@@ -707,11 +711,10 @@ static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
 
     // Inkling's rel bias rows of this sub-group's TM queries and this Q head; a row past ne01 is the empty row, which
     // adds nothing (fattn-rel.hpp). Inkling Task 30h-1 (llama.cpp-ork9)
-    // Only the has_rel instantiation, which the launcher runs for an op with a rel table, holds TM rows, looks them up
-    // and adds them; the other one's rel_rows is an empty struct. Inkling Task 30h-1b (llama.cpp-ldk4)
+    // has_rel only (see the leaf's header); rel_rows is an empty struct otherwise.
     struct fattn_rel_no_rows {};
 
-    [[maybe_unused]] std::conditional_t<has_rel, std::array<fattn_rel_row, TM>, fattn_rel_no_rows> rel_rows;
+    [[maybe_unused]] std::conditional_t<has_rel, fattn_rel_row[TM], fattn_rel_no_rows> rel_rows;
     if constexpr (has_rel) {
 #    pragma unroll
         for (int r = 0; r < TM; ++r) {
@@ -1246,7 +1249,7 @@ static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
 }
 
 // =============================================================================
-// Leaf launch helper — one instantiation per compile-time variant.
+// Leaf launch helper: two leaf instantiations per compile-time variant, with and without the rel arm (has_rel).
 // =============================================================================
 
 template <int  D,
@@ -1293,7 +1296,7 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
     const int      nb31 = params.nb31, nb32 = params.nb32;
     const int64_t  nb33 = params.nb33;
 
-    // Inkling's rel bias (fattn-rel.hpp); rel.table == nullptr adds nothing. Inkling Task 30h-1 (llama.cpp-ork9)
+    // Inkling's rel bias (fattn-rel.hpp); rel.table picks the leaf's instantiation below. Inkling Task 30h-1 (llama.cpp-ork9)
     const fattn_rel_args rel = params.rel;
 
     // The kv_v8 leaf stores K and V to SLM as dwords, so its accessor holds
@@ -1307,9 +1310,9 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
     static_assert(slm_bytes % sizeof(slm_elem_t) == 0, "the SLM layout fills whole accessor elements");
     constexpr size_t slm_elems = slm_bytes / sizeof(slm_elem_t);
 
-    // The leaf's rel arm is compiled only into its has_rel instantiation, run for an op with a rel table; an op
-    // without one runs the leaf with no rel rows and no per-cell add, and its kernel, which passes an empty
-    // fattn_rel_args built in the kernel, captures no rel arguments. Inkling Task 30h-1b (llama.cpp-ldk4)
+    // An op with a rel table runs the leaf's has_rel instantiation; any other op runs the one with no rel rows and no
+    // per-cell add, whose kernel builds an empty fattn_rel_args itself and so captures no rel args. The arms are two
+    // lambdas because one lambda naming rel under if constexpr may still capture it. Inkling Task 30h-1b (llama.cpp-ldk4)
     const auto run_leaf = [&](auto rel_tag) {
         constexpr bool          has_rel = decltype(rel_tag)::value;
         ggml_sycl_profile_label profile_label =

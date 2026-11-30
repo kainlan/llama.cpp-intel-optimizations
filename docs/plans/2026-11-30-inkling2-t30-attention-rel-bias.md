@@ -2379,11 +2379,11 @@ here is not proof; the lead's A/B in 30j is.
     constant) removes the cost entirely; a runtime `if (rel.table)` hoist does not, since the rows stay live.
   - Do it then, not now; the helper API stays.
   - **Executed (Inkling Task 30h-1b, llama.cpp-ldk4).** The pre-push ABBA showed GPT-OSS B50 pp512 -1.5% at d4096 and
-    -0.5% at d0. 30h-1b took the compile-time route instead of trimming the rows: the leaf's last template flag
-    `has_rel` holds the TM rows, their lookup and the per-cell add, and `launch_fattn_xmx_v2_f16_leaf` runs the
-    `has_rel` instantiation only for an op with a rel table. The other instantiation holds no rows, adds nothing and
-    captures no rel arguments, which removes the cost entirely; the row trim above is not needed. A/B result: recorded
-    in llama.cpp-ldk4 by the lead.
+    -0.5% at d0. 30h-1b took the compile-time route: the rows, their lookup and the per-cell add compile only into
+    the leaf's `has_rel` instantiation, which `launch_fattn_xmx_v2_f16_leaf` runs only for an op with a rel table;
+    the other instantiation is the pre-30h-1 leaf body and captures no rel args. A diagnosis A/B of the first commit
+    measured +1.3% at d4096; the verdict A/B is in llama.cpp-ldk4. The row trim above no longer concerns ops
+    without rel; it remains an option for the rel instantiation's own cost, which 30j measures.
 - There is no S4 `-inf` tile skip in this kernel; the design's note about one has nothing to attach to. If one is
   added later, it must read the mask only: the bias never makes a dead cell alive.
 - `q_abs >= ne01` rows are set to `-FLT_MAX` before the bias (`:908-911`); `fattn_rel_row_at` also returns an empty
