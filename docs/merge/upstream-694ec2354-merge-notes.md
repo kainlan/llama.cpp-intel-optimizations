@@ -43,7 +43,7 @@ After resolution the tree differs from fork master in exactly two places:
    `fattn.cpp` `ggml_sycl_fattn_d512_has_paged_or_multiseq_sources` and the
    FA entry point, and the two graph-level screens in `ggml-sycl.cpp`, the
    fast-path check and `[PERSISTENT-TG] FLASH_ATTN unsupported extras`).
-   (Renamed `ggml_sycl_fattn_has_rows_rel_or_paged_sources` by llama.cpp-t30b-1, 2026-11-30.)
+   (Renamed `ggml_sycl_fattn_has_rows_rel_or_paged_sources` by Inkling Task 30b-1 (llama.cpp-54kg), 2026-11-30.)
    Upstream now writes `n_kv_max` into slot 4
    (`ggml_flash_attn_ext_set_n_kv_max`, called by qwen4exp's sparse attention
    at `src/llama-graph.cpp:2697`). Left in slot 4, every sparse-FA node would

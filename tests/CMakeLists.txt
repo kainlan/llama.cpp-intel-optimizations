@@ -6012,8 +6012,9 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
-# llama.cpp-t30b: FlashAttention's src[5..8] are K/V rows and Inkling's rel bias. No SYCL reader takes them for a
-# block table or sequence lengths, and one screen declines them on the D=512 and DPAS routes. Text only.
+# Inkling Task 30b-1 (llama.cpp-54kg): FlashAttention's src[5..8] are K/V rows and Inkling's rel bias. No SYCL
+# reader takes them for a block table or sequence lengths, and one screen declines them on the D=512 and DPAS routes.
+# Text only.
 if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-fattn-src-slots-source

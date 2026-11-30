@@ -2242,7 +2242,7 @@ static bool ggml_sycl_fattn_has_rows_rel_or_paged_sources(const ggml_tensor * ds
 // One planner input cannot be read from `dst` alone: `multi_seq`
 // (params.n_seqs > 1) is a live continuous-batching fact recomputed from
 // q_seq_ids/kv_seq_ids tensor CONTENT on every call, not from graph shape.
-// Whether a node carries q_seq_ids/kv_seq_ids/paged block tables AT ALL is
+// Whether a node carries K/V rows (src[5]), the rel bias (src[6..8]) or the paged layout (op_params[5]) AT ALL is
 // instead an exact graph-structural fact -- decided once by the model's
 // graph-builder and unchanged call to call -- so declining outright whenever
 // any of src[5..8] is present is exact, not an approximation of a moving
@@ -2314,7 +2314,7 @@ static bool ggml_sycl_fattn_d512_onednn_admissible(const ggml_tensor * dst) {
     if (params.logit_softcap != 0.0f) {
         params.scale /= params.logit_softcap;
     }
-    params.use_paged_attn   = false;  // block_table/seq_lens already excluded above
+    params.use_paged_attn   = false;  // src[5..8] and op_params[5] declined above
     params.use_paged_layout = false;  // excluded above
 
     params.ne00 = Q->ne[0];
@@ -2374,9 +2374,9 @@ bool ggml_sycl_fa_d512_decode_esimd_enabled() {
 // dispatch-time reality can't disagree.
 //
 // Declined outright rather than planned (same rationale as the oneDNN
-// helper's src[5..8] exclusion): paged/multi-seq sources, since the new
-// D=512 launcher (submit_fattn_tile_d512, fattn-tile.hpp) doesn't implement
-// paged-block-table or continuous-batching seq-id skipping -- can be
+// helper's src[5..8] exclusion): K/V rows, the rel bias and the paged layout,
+// none of which the D=512 launcher (submit_fattn_tile_d512, fattn-tile.hpp)
+// implements -- can be
 // relaxed in a follow-up if a shape needs it. A non-integer GQA ratio is
 // also declined here rather than left to submit_fattn_tile_d512's own
 // GGML_ASSERT(ne02 % ne12 == 0) -- decline, not assert, for anything
