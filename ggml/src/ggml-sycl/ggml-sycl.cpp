@@ -40285,7 +40285,9 @@ struct ggml_sycl_moe_stream_call {
 // `layer`'s `role` weight tensor in the graph being computed, or null. The pair registry files a weight by a name
 // prefix, and "ffn_gate" matches a fused "ffn_gate_up_exps" too, so the weight is the registered one whose name
 // classifies as `role` (expert_tensor_role_from_tensor_name): a fused gate_up weight answers GATE_UP, never GATE
-// (Task 29f1). The ring's library claim and its host lease both ask here.
+// (Task 29f1). The ring's library claim and its host lease both ask here. A GroveMoE layer's chunk weights are scanned
+// after its expert weights and take their slots, so its GATE, UP and DOWN questions answer null, never the chunk
+// tensor.
 static const ggml_tensor * ggml_sycl_moe_stream_layer_weight(int layer, ggml_sycl::expert_tensor_role role) {
     const auto it = g_moe_gate_up_pairs.find(layer);
     if (it == g_moe_gate_up_pairs.end()) {
@@ -92447,9 +92449,10 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_sycl::place
     if (!weight || !ggml_sycl_moe_pp_batched_takes_type(weight->type)) {
         return false;
     }
-    // A fused gate_up weight (MOE_TENSOR_GATE_UP) is one plain matrix per expert to this executor, resident or staged:
-    // the ring's windows stage its host matrices as a fourth role (moe_expert_role_is_streamable, Task 29d), and the
-    // WOQ arm repacks them per window (Task 29f2). A weight the classifier does not name is claimed by neither.
+    // A fused gate_up weight (MOE_TENSOR_GATE_UP) is one plain matrix per expert to this executor, resident or staged.
+    // The ring will stage its host matrices as a fourth role once Task 29d (llama.cpp-3o4f) lands, and the WOQ arm
+    // repacks them per window (Task 29f2). Until then the ring's index counts a GATE_UP host entry as untriplet
+    // (n_untriplet), so its layer is not claimed. A weight the classifier does not name is claimed by neither.
     const moe_tensor_type role = moe_classify_tensor(weight->name ? weight->name : "");
     if (role == MOE_TENSOR_UNKNOWN) {
         return false;
@@ -94763,11 +94766,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             ctx.moe_stream->begin_layer(stream_call.layer, *stream_call.plan, ctx.device, *ctx.stream(),
                                         stream_call.op);
             ggml_sycl_moe_stream_release_payload(ctx);
-            // The index and the decision are the ones begin_layer just built, for the layer begin_layer was given. A node
-            // on its second pass on the direct MMID route (ggml_sycl_mul_mat_id_with_direct_reentry) runs where it ran
-            // before the executor claimed it: the suppression reaches the staged claim as it reaches the resident one.
+            // The index and the decision are the ones begin_layer just built, for the layer begin_layer was given.
+            // A node on its second pass on the direct MMID route (mmid_second_pass) runs where it ran before the
+            // executor claimed it: the suppression reaches the staged claim as it reaches the resident one.
             pp_onednn_batched_claims_staged_layer =
-                src0 != g_mmid_direct_reentry.suppressed_weight && ctx.moe_stream->executor_claims(stream_call.layer);
+                !mmid_second_pass && ctx.moe_stream->executor_claims(stream_call.layer);
             pp_cpu_split = ggml_sycl_moe_pp_cpu_split_for_op(*stream_call.plan, src0, ctx.device,
                                                              ctx.moe_stream->cpu_decided(stream_call.layer));
         }

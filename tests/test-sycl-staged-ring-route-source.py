@@ -880,10 +880,10 @@ def test_executor_reads_staged_slots_mutants():
 STAGED_LAYER_DECL = "bool pp_onednn_batched_claims_staged_layer = false;"
 STAGED_LAYER_BEGIN = ("if (ids->ne[1] > 1 && ggml_sycl_moe_stream_prepare(ctx, src0, ids, stream_call)) { "
                       "ctx.moe_stream->begin_layer(")
-STAGED_LAYER_SET = ("pp_onednn_batched_claims_staged_layer = src0 != g_mmid_direct_reentry.suppressed_weight && "
+STAGED_LAYER_SET = ("pp_onednn_batched_claims_staged_layer = !mmid_second_pass && "
                     "ctx.moe_stream->executor_claims(stream_call.layer);")
 # The assignment's head, ahead of the phase's answer: the suppression on a node's second pass (Task 29f1).
-STAGED_LAYER_ASSIGN = "pp_onednn_batched_claims_staged_layer = src0 != g_mmid_direct_reentry.suppressed_weight && "
+STAGED_LAYER_ASSIGN = "pp_onednn_batched_claims_staged_layer = !mmid_second_pass && "
 # The release site stays directly after begin_layer (claim_staged_pointer_released_with_ring); the bool follows it,
 # and the CPU split after the bool, inside the same block, the claim's own (stream_call lives at function scope since
 # llama.cpp-8epx).

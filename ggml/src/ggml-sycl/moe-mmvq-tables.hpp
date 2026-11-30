@@ -540,9 +540,9 @@ inline bool moe_mmid_direct_route_runs_type(enum ggml_type type) {
 // expert planned there, in a layout its tables take, ggml_sycl_moe_pp_onednn_batched_claims_tensor, or a layer the
 // executor takes with its host experts read from the stream ring, pp_onednn_batched_claims_staged_layer), and a PP MoE
 // oneDNN ring weight slot planned on the device. Without the slot every dispatch of the executor declines
-// (SCRATCH_UNPLANNED), so the route keeps the node. Decode never steps aside: the executor runs prompts only. A node the
-// executor declines before its first submission runs again with both claims suppressed, and the route takes it then
-// (ggml_sycl_mul_mat_id_with_direct_reentry in ggml-sycl.cpp).
+// (SCRATCH_UNPLANNED), so the route keeps the node. Decode never steps aside: the executor runs prompts only. A node
+// the executor declines before its first submission runs again with both claims suppressed, and the route takes it
+// then (ggml_sycl_mul_mat_id_with_direct_reentry in ggml-sycl.cpp).
 inline bool moe_mmid_direct_defers_to_executor(bool prompt, bool executor_claims, size_t ring_weight_slot_bytes) {
     return prompt && executor_claims && ring_weight_slot_bytes > 0;
 }
