@@ -976,9 +976,9 @@ static void ggml_sycl_fattn_operand_stage_retire_all(ggml_backend_sycl_context::
 //     its sink at once, with no wait: its nodes never ran, and the segment and keyed-slot recorders wait for the queue
 //     before they begin (moe_graph_segment_record_drain()), as the whole-graph recorder's input copies do when it has
 //     an input to copy (each copy blocks, on an in-order queue), so no earlier command still reads the allocation. The
-//     dense range recorder's first recording and the MoE block recorder do not wait first: a failed recording of
-//     theirs can release an allocation that a command submitted before it still reads. A reuse submitted to that
-//     in-order queue is still ordered after that command; a reuse on another queue is not.
+//     dense range recorder's first recording, the MoE block recorder and a whole-graph recording with no input to copy
+//     do not wait first (llama.cpp-9nc0): a failed recording of theirs can release an allocation an earlier command
+//     still reads. A reuse on that in-order queue is still ordered after that command; a reuse on another queue is not.
 //   - otherwise (another thread records the queue, or this thread records another queue): the allocation stays
 //     retired until a later reserve where they agree. A slot left behind by a change of stream at the start of a
 //     recording is the one case, and the next reserve that does not record hands it on.
