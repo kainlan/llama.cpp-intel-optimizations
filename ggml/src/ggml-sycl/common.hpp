@@ -345,10 +345,6 @@ ggml_sycl::mem_handle ggml_sycl_get_staged_handle_device(const void *       src,
                                                          ggml_sycl_cache_id cache_id = ggml_sycl_cache_id{});
 void                  ggml_sycl_clear_staging_cache();
 
-// Internal getters for seq_ids host pointers (set by llama layer, used by fattn)
-const int32_t * ggml_sycl_get_seq_ids_host_q(size_t * count);
-const int32_t * ggml_sycl_get_seq_ids_host_kv(size_t * count);
-
 enum class ggml_sycl_layout_ptr_event : uint8_t {
     HOST_CACHE_TARGET_HIT,
     HOST_CACHE_AOS_HIT,
@@ -6770,22 +6766,6 @@ struct ggml_backend_sycl_context {
         sycl::queue *         alloc_queue = nullptr;
     };
 
-    // Device copies of a multi-sequence batch's sequence ids and sequence boundary offsets.
-    struct fattn_seq_id_buffers {
-        int32_t *             q_seq_ids_dev        = nullptr;
-        int32_t *             kv_seq_ids_dev       = nullptr;
-        size_t                q_seq_ids_size       = 0;  // bytes
-        size_t                kv_seq_ids_size      = 0;  // bytes
-        int32_t *             seq_q_offsets_dev    = nullptr;
-        int32_t *             seq_kv_offsets_dev   = nullptr;
-        size_t                seq_offsets_capacity = 0;  // bytes, of each offsets buffer
-        ggml_sycl::mem_handle q_seq_ids_owner;
-        ggml_sycl::mem_handle kv_seq_ids_owner;
-        ggml_sycl::mem_handle seq_q_offsets_owner;
-        ggml_sycl::mem_handle seq_kv_offsets_owner;
-        sycl::queue *         alloc_queue = nullptr;
-    };
-
     // Device copies of the operands that resolve to memory that is not device USM: the sinks, and a mask that is not a
     // staged graph input. One slot per operand, reused by every FlashAttention op of the context.
     struct fattn_operand_stage {
@@ -6802,7 +6782,6 @@ struct ggml_backend_sycl_context {
 
     struct fattn_context_buffers {
         fattn_v2_auto_buffers v2_auto;
-        fattn_seq_id_buffers  seq_ids;
         fattn_operand_stage   operand_stage;
     } fattn_buffers;
 

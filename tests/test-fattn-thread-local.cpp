@@ -1,7 +1,7 @@
 // Device test: FlashAttention's device buffers belong to the backend context.
 //
-// The sequence-id buffers and the operand-staging slots (sinks and mask) are members of the backend context. This
-// test reserves both groups on a context from a worker thread and checks, for each group, that
+// The operand-staging slots (sinks and mask) are members of the backend context. This test reserves them on a
+// context from a worker thread and checks, for each group of buffers it lists, that
 //   - the allocations are still held after that thread has exited (a thread's end releases nothing),
 //   - a second reserve of the same size reuses every buffer,
 //   - a larger reserve replaces every buffer, one freed for one allocated,
@@ -36,16 +36,13 @@ int main() {
 #else
 
 extern "C" {
-int           ggml_sycl_test_seq_id_buffer_allocs();
-bool          ggml_sycl_test_seq_id_buffers_touch(ggml_backend_t backend, size_t bytes, sycl::queue * stream);
-size_t        ggml_sycl_test_seq_id_buffer_ids(ggml_backend_t backend, uint64_t * ids, size_t capacity);
 int           ggml_sycl_test_fattn_operand_stage_allocs();
 bool          ggml_sycl_test_fattn_operand_stage_touch(ggml_backend_t backend, size_t bytes, sycl::queue * stream);
 size_t        ggml_sycl_test_fattn_operand_stage_ids(ggml_backend_t backend, uint64_t * ids, size_t capacity);
 sycl::queue * ggml_sycl_test_fattn_context_stream(ggml_backend_t backend);
 }
 
-static const size_t MAX_PER_CONTEXT = 4;
+static const size_t MAX_PER_CONTEXT = 2;
 static const size_t SMALL_BYTES     = 64 * sizeof(float);
 static const size_t LARGE_BYTES     = 16 * SMALL_BYTES;
 
@@ -60,8 +57,6 @@ struct buffer_group {
 };
 
 static const buffer_group BUFFER_GROUPS[] = {
-    { "seq-id buffers",        ggml_sycl_test_seq_id_buffers_touch,      ggml_sycl_test_seq_id_buffer_allocs,
-     ggml_sycl_test_seq_id_buffer_ids,       4 },
     { "operand-staging slots", ggml_sycl_test_fattn_operand_stage_touch, ggml_sycl_test_fattn_operand_stage_allocs,
      ggml_sycl_test_fattn_operand_stage_ids, 2 },
 };
@@ -254,7 +249,7 @@ int main(int, char ** argv) {
         }
     }
 
-    printf("Context-owned seq-id buffers and operand-staging slots released with the backend\n");
+    printf("Context-owned operand-staging slots released with the backend\n");
     return 0;
 }
 

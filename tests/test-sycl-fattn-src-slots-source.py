@@ -11,7 +11,9 @@ took them for a block table would run the paged kernels with positions as block 
       ggml-sycl.cpp;
   P2. the FA graph snapshot and graph_fa_ptrs_match carry no block table and no sequence lengths;
   P3. the unbuilt tests/test-ggml-flash-attn-ext.cpp is gone and nothing in the tree calls a seq-id or paged setter;
-  P4. the two D=512 routes and DPAS decline through one screen, which tests src[5..8] and op_params[5].
+  P4. the two D=512 routes and DPAS decline through one screen, which tests src[5..8] and op_params[5];
+  P5. no sequence-id name is bound to src[5..8], and the sequence-id buffer group is gone (Inkling Task 30b-2,
+      llama.cpp-qb76): fattn.cpp read src[5] and src[6] as q_seq_ids and kv_seq_ids, and src[6] is the rel bias table.
 """
 import os
 import re
@@ -46,6 +48,7 @@ FATTN = strip_comments((SYCL_DIR / "fattn.cpp").read_text())
 SYCL = strip_comments((SYCL_DIR / "ggml-sycl.cpp").read_text())
 COMMON = strip_comments((SYCL_DIR / "common.hpp").read_text())
 
+SEQ_BINDING = re.compile(r"\b(q_seq_ids|kv_seq_ids)\w*\s*=\s*[^;]*->src\[[5-8]\]")
 PAGED_BINDING = re.compile(r"\b(block_table\w*|seq_lens\w*|\w*n_seqs)\s*=\s*[^;]*->src\[[5-8]\]")
 SNAP_SIG = "struct fa_graph_ptr_snapshot {"
 MATCH_SIG = "static bool graph_fa_ptrs_match("
@@ -68,6 +71,14 @@ def squash(s: str) -> str:
 
 def no_paged_binding(*texts: str) -> bool:
     return not any(PAGED_BINDING.search(t) for t in texts)
+
+
+def no_seq_binding(*texts: str) -> bool:
+    return not any(SEQ_BINDING.search(t) for t in texts)
+
+
+def seq_group_gone(common: str, fattn: str) -> bool:
+    return "fattn_seq_id_buffers" not in common and "ggml_sycl_fattn_seq_ids_" not in fattn
 
 
 def snapshot_has_no_paged(common: str, sycl: str) -> bool:
@@ -117,6 +128,12 @@ def test_p4_one_screen():
     assert one_screen(FATTN)
 
 
+def test_p5_no_seq_id_binding():
+    """P5. no sequence-id name is bound to src[5..8], and the seq-id buffer group is gone."""
+    assert no_seq_binding(FATTN, SYCL)
+    assert seq_group_gone(COMMON, FATTN)
+
+
 def test_mutant_p1():
     assert not no_paged_binding(FATTN + " const ggml_tensor * block_table = dst->src[7]; ", SYCL)
     assert not no_paged_binding(FATTN, SYCL + " const ggml_tensor * seq_lens = node->src[8]; ")
@@ -148,6 +165,16 @@ def test_mutant_p4():
     dpas = body(FATTN, "bool ggml_sycl_fattn_dpas_supported(")
     m = FATTN.replace(dpas, dpas.replace("if (" + HELPER + "(dst))", "if (!" + HELPER + "(dst))", 1), 1)
     assert m != FATTN and not one_screen(m)
+
+
+def test_mutant_p5():
+    assert not no_seq_binding(FATTN + " const ggml_tensor * kv_seq_ids = dst->src[6]; ", SYCL)
+    assert not no_seq_binding(FATTN, SYCL + " const ggml_tensor * q_seq_ids = node->src[5]; ")
+    assert not no_seq_binding(FATTN + " params.kv_seq_ids = (const int32_t *) dst->src[6]->data; ", SYCL)
+    # The off fields fattn.cpp still writes are not a binding.
+    assert no_seq_binding(" params.q_seq_ids = nullptr; params.kv_seq_ids = nullptr; ")
+    assert not seq_group_gone(COMMON + " struct fattn_seq_id_buffers { }; ", FATTN)
+    assert not seq_group_gone(COMMON, FATTN + " static void ggml_sycl_fattn_seq_ids_free_all() { } ")
 
 
 if __name__ == "__main__":

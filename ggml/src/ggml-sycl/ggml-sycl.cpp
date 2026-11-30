@@ -61530,9 +61530,9 @@ ggml_backend_sycl_context::~ggml_backend_sycl_context() {
         fattn_xmx_v2_cache = nullptr;
     }
 
-    // The staged FlashAttention operands, the sequence-id buffers and the auto-V2 buffers end with the context that
-    // owns them. The queues were waited on above and the executable graph is destroyed, so no queued kernel and no
-    // recorded graph still reads them.
+    // The staged FlashAttention operands and the auto-V2 buffers end with the context that owns them. The queues were
+    // waited on above and the executable graph is destroyed, so no queued kernel and no recorded graph still reads
+    // them.
     ggml_sycl_fattn_release_context_buffers(*this);
 }
 
@@ -139073,67 +139073,6 @@ ggml_backend_t ggml_backend_sycl_init(int device) {
         GGML_LOG_ERROR("%s: backend construction failed\n", __func__);
     }
     return nullptr;
-}
-
-// ============================================================================
-// Flash Attention seq_ids host pointer support
-// ============================================================================
-// Thread-local storage for seq_ids host pointers
-// These are set by llama layer before graph execution and used by fattn kernel
-// The pointers must be valid SYCL_Host buffer memory (USM accessible from GPU)
-struct ggml_sycl_seq_ids_cache {
-    ggml_sycl::mem_handle q_handle;
-    size_t                q_count = 0;
-    ggml_sycl::mem_handle kv_handle;
-    size_t                kv_count = 0;
-};
-
-static thread_local ggml_sycl_seq_ids_cache g_sycl_seq_ids_cache;
-
-static const int32_t * ggml_sycl_seq_ids_host_ptr(const ggml_sycl::mem_handle & handle) {
-    if (!handle.valid()) {
-        return nullptr;
-    }
-    auto resolved = handle.resolve();
-    return static_cast<const int32_t *>(resolved.ptr);
-}
-
-void ggml_backend_sycl_set_seq_ids_host(const int32_t * q_seq_ids,
-                                        size_t          q_count,
-                                        const int32_t * kv_seq_ids,
-                                        size_t          kv_count) {
-    g_sycl_seq_ids_cache.q_handle =
-        q_seq_ids ? ggml_sycl::mem_handle::from_direct(const_cast<int32_t *>(q_seq_ids), GGML_LAYOUT_AOS,
-                                                       /*on_device=*/false, ggml_sycl::mem_handle::HOST_DEVICE) :
-                    ggml_sycl::mem_handle{};
-    g_sycl_seq_ids_cache.q_count = q_count;
-    g_sycl_seq_ids_cache.kv_handle =
-        kv_seq_ids ? ggml_sycl::mem_handle::from_direct(const_cast<int32_t *>(kv_seq_ids), GGML_LAYOUT_AOS,
-                                                        /*on_device=*/false, ggml_sycl::mem_handle::HOST_DEVICE) :
-                     ggml_sycl::mem_handle{};
-    g_sycl_seq_ids_cache.kv_count = kv_count;
-}
-
-void ggml_backend_sycl_clear_seq_ids_host(void) {
-    g_sycl_seq_ids_cache.q_handle  = {};
-    g_sycl_seq_ids_cache.q_count   = 0;
-    g_sycl_seq_ids_cache.kv_handle = {};
-    g_sycl_seq_ids_cache.kv_count  = 0;
-}
-
-// Internal getter for fattn.cpp to access the cached host pointers
-const int32_t * ggml_sycl_get_seq_ids_host_q(size_t * count) {
-    if (count) {
-        *count = g_sycl_seq_ids_cache.q_count;
-    }
-    return ggml_sycl_seq_ids_host_ptr(g_sycl_seq_ids_cache.q_handle);
-}
-
-const int32_t * ggml_sycl_get_seq_ids_host_kv(size_t * count) {
-    if (count) {
-        *count = g_sycl_seq_ids_cache.kv_count;
-    }
-    return ggml_sycl_seq_ids_host_ptr(g_sycl_seq_ids_cache.kv_handle);
 }
 
 // ==============================================================================
