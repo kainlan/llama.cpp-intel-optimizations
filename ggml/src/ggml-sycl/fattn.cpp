@@ -1005,9 +1005,9 @@ void ggml_sycl_fattn_release_context_buffers(ggml_backend_sycl_context & ctx) {
 }
 
 #    if defined(GGML_SYCL_PRIVATE_TESTING)
-// Test hooks. For each counted group: the number of live allocations over every context, a way to reserve the
-// group on a context without a graph, and the allocator ids of what the context holds, which tell a reused buffer
-// from a reallocated one.
+// Test hooks for the counted group (the operand-staging slots): the number of live allocations over every context, a
+// way to reserve the group on a context without a graph, and the allocator ids of what the context holds, which tell
+// a reused buffer from a reallocated one.
 static ggml_backend_sycl_context * ggml_sycl_test_fattn_context(ggml_backend_t backend) {
     return backend ? static_cast<ggml_backend_sycl_context *>(backend->context) : nullptr;
 }

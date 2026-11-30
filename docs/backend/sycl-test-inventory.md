@@ -238,7 +238,7 @@ Evidence keys used in the table:
 | `tests/test-cold-start.cpp` | **host-only** | H |
 | `tests/test-dmmv-q4-0-coalesced.cpp` | **GPU serial** | G: `ggml_backend_graph_compute` at line 308; `ggml_backend_sycl_init` at line 739 |
 | `tests/test-dmmv-q6k-coalesced.cpp` | **GPU serial** | G: `ggml_backend_graph_compute` at line 81; `ggml_backend_sycl_init` at line 171 |
-| `tests/test-fattn-thread-local.cpp` | **GPU serial** | G: `ggml_backend_sycl_init` at line 206; the device's unified cache is created at line 216; a second SYCL queue on the cache queue's context and device at line 231; lines 128–195 reserve device buffers on the backend context |
+| `tests/test-fattn-thread-local.cpp` | **GPU serial** | G: `ggml_backend_sycl_init` at line 201; the device's unified cache is created at line 211; a second SYCL queue on the cache queue's context and device at line 226; lines 123–190 reserve device buffers on the backend context |
 | `tests/test-ggml-sycl-soa.cpp` | **GPU serial** | G: backend graph computes begin at lines 115/315; SYCL backend initialization begins at lines 174/244 |
 | `tests/test-layout-bytes.cpp` | **GPU serial** | G: lines 32–38 pin a Level Zero selector and initialize the SYCL backend |
 | `tests/test-mmq-q6k-gpu.cpp` | **GPU serial** | G: `ggml_backend_sycl_init` at line 89; `ggml_backend_graph_compute` at line 384 |

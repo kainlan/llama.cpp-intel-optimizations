@@ -15,12 +15,12 @@ every tool frees it before the model, so the buffers end before the last model's
   C1. no thread_local and no static object in fattn.cpp has a type that holds a cache allocation (a mem_handle, an
       alloc_owner, an alloc_handle, or a struct of fattn.cpp or common.hpp that holds one): a static outlives every
       model as a thread_local does; a host-only thread_local such as a std::vector<int32_t> stays legal;
-  C2. ggml_backend_sycl_context declares the two groups and one member that holds them, and each buffer's owner is
-      a ggml_sycl::mem_handle held by value, never a pointer to one;
+  C2. ggml_backend_sycl_context declares the two groups and one member that holds them and no other group, and each
+      buffer's owner is a ggml_sycl::mem_handle held by value, never a pointer to one;
   C3. the users reach the buffers through the context they were passed: the op (staged operands, auto-V2) and the
       auto-V2 pre-allocation;
   C4. one function releases the two groups, each through the function that releases every owner of that group,
-      all of them unconditionally (no early return, no branch);
+      all of them unconditionally (no early return, no branch); its groups are exactly the member's (C2);
   C5. a buffer is released by resetting its handle, whose destructor is the release: fattn.cpp never news a
       mem_handle and never deletes an owner, and the counted release ends in that reset whatever it counted;
   C6. the context's destructor calls that function exactly once, after it has waited for its queues (so no queued
@@ -150,6 +150,10 @@ STAGE_FREE_SIG = ("static void ggml_sycl_fattn_operand_stage_free_all(ggml_backe
                   "stage) {")
 RELEASE_CALL = "ggml_sycl_fattn_release_context_buffers(*this);"
 MEMBER_DECL = "} fattn_buffers;"
+# The member's declarations, exactly: a group added to it is a group C2b and C4 must also cover.
+GROUP_MEMBER = re.compile(r"\b\w+ \w+;")
+GROUP_MEMBERS = ("fattn_v2_auto_buffers v2_auto;", "fattn_operand_stage operand_stage;")
+RELEASED_MEMBER = re.compile(r"\bctx\.fattn_buffers\.(\w+)\b")
 HANDLE_BY_VALUE = re.compile(r"\bggml_sycl::mem_handle (\w+);")
 HANDLE_POINTER = re.compile(r"\bmem_handle\s*\*")
 
@@ -206,11 +210,16 @@ def owning_thread_locals(fattn: str, common: str) -> list:
 
 
 def context_declares_groups(common: str) -> bool:
-    """C2a: the context holds the two groups in one member."""
+    """C2a: the context holds the two groups, and no other, in one member."""
     ctx = body(common, CONTEXT_SIG)
     groups = body(ctx, GROUPS_SIG)
     return (bool(groups) and ctx.count(GROUPS_SIG) == 1 and (groups + " fattn_buffers;") in ctx and
-            "fattn_v2_auto_buffers v2_auto;" in groups and "fattn_operand_stage operand_stage;" in groups)
+            sorted(GROUP_MEMBER.findall(groups)) == sorted(GROUP_MEMBERS))
+
+
+def member_names(members: tuple) -> list:
+    """The member names of the group declarations, `v2_auto` for `fattn_v2_auto_buffers v2_auto;`."""
+    return sorted(decl.rstrip(";").split()[-1] for decl in members)
 
 
 def owners_held_by_value(common: str) -> bool:
@@ -241,11 +250,16 @@ def passes_owner_to_a_release(group_body: str, owner: str) -> bool:
     return re.search(r"_(?:free|release_owner)\([^()]*\b" + re.escape(owner) + r"\);", group_body) is not None
 
 
-def release_reaches_every_owner(fattn: str) -> bool:
+def release_reaches_every_owner(fattn: str, members: tuple = GROUP_MEMBERS) -> bool:
     """C4: one function releases the two groups, each group's function releases every owner of the group, and
-    none of them returns early or branches."""
+    none of them returns early or branches. The groups are C2a's: the members the GROUP_RELEASES calls name and the
+    members the release body reaches are both exactly the member's declarations."""
     b = body(fattn, RELEASE_SIG)
     if not b or fattn.count(RELEASE_SIG) != 1 or CONTROL_FLOW.search(b):
+        return False
+    names = member_names(members)
+    named = sorted(m for call, _, _ in GROUP_RELEASES for m in RELEASED_MEMBER.findall(call))
+    if named != names or sorted(RELEASED_MEMBER.findall(b)) != names:
         return False
     for call, sig, owners in GROUP_RELEASES:
         group_body = body(fattn, sig)
@@ -419,6 +433,12 @@ def test_mutant_group_dropped_from_the_member():
         assert not context_declares_groups(m)
 
 
+def test_mutant_extra_group_in_the_member():
+    m = _mutate(COMMON, "fattn_operand_stage operand_stage;",
+                "fattn_operand_stage operand_stage; fattn_extra_buffers extra;")
+    assert not context_declares_groups(m)
+
+
 def test_mutant_owner_by_pointer():
     # Each mutation is made inside its own group, so it cannot land on another struct's handle.
     for sig, owner in ((V2_AUTO_SIG, "block_table_owner"), (STAGE_SIG, "owner")):
@@ -444,6 +464,19 @@ def test_mutant_release_skips_a_group():
     for call, _, _ in GROUP_RELEASES:
         m = _mutate(FATTN, release, _mutate(release, call, ""))
         assert not release_reaches_every_owner(m), call
+
+
+def test_mutant_group_the_release_never_reaches():
+    # The member declares a group that no release call names: C4 must not pass on GROUP_RELEASES alone.
+    assert not release_reaches_every_owner(FATTN, GROUP_MEMBERS + ("fattn_extra_buffers extra;",))
+    assert not release_reaches_every_owner(FATTN, GROUP_MEMBERS[:1])
+
+
+def test_mutant_release_of_a_group_the_member_lacks():
+    # The release frees a group that the member does not declare: C4's groups and C2a's are one set.
+    release = body(FATTN, RELEASE_SIG)
+    m = _mutate(FATTN, release, "{ ggml_sycl_fattn_extra_free_all(ctx.fattn_buffers.extra); " + release[1:])
+    assert not release_reaches_every_owner(m)
 
 
 def test_mutant_group_release_skips_an_owner():
