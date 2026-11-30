@@ -2837,6 +2837,33 @@ if __name__ == "__main__":
 **RED.** The switch contract first: S1, S2, S3 and S4 fail on the 30h-2 tree. Then the fused arm in the alloc test:
 it compiles, and fails only if the fused graph is not small.
 
+**Executed (Inkling Task 30i, llama.cpp-akc9): what was done differently.**
+1. S1 as written above is false on every tree: `build_output` keeps its `ggml_get_rows(ctx0, cur, inp_out_ids)`
+   (`src/models/inkling2.cpp:422`), which is not the bias. S1 reads `build_layer` only and also requires the table to
+   be what `build_attn` gets (`"table, sinks"`). Its mutant puts the gather inside `build_layer`; a second mutant
+   passes `kq_b`. On the 30h-2 tree S1-S4 fail (4 failed, 1 passed); after the switch, 5 passed.
+2. `attn` was not a local but a member of `llama_model_inkling2::graph` in `src/models/models.h`. With no reader left,
+   the member and its assignment in `build_inputs` are removed, so `models.h` joins the commit.
+3. In the FA-off gather (`llama-graph.cpp`, the rel `build_attn`), the local `n_tokens` would hide
+   `llm_graph_context::n_tokens`; it is `n_tps = rel_table->ne[2] / n_stream`. Same ops in the same order as the old
+   gather in `inkling2.cpp`. The F16 cast of the biased mask is gone because that branch no longer runs under FA.
+4. `build_attn_mha` calls `ggml_flash_attn_ext_set_n_kv_max` right after `ggml_flash_attn_ext_add_sinks`; the rel bias
+   is attached between the two.
+5. The comment on `set_input_kv_pos` names `set_input_attn_mask`; there is no `set_input_kq_mask`.
+6. Lines over 120 columns are wrapped: the input class comment in `llama-graph.h`, the `rel.table` reshape and the FA
+   return in the rel overload, and the moved `self_rel_pos_swa` line. The new struct and members put two spaces
+   before `//` (clang-format's form). The plan's `git grep '"kq_b"'` finds the FA-off gather and 30a's dense baseline
+   node in `tests/test-inkling2-rel-attn-alloc.cpp`, nothing else.
+7. Format: the new widest parameter type (`const llm_graph_attn_rel *`) moved the name column of `build_attn_mha`'s
+   definition and `build_attn_iswa_impl`. Both lists take clang-format-19's form (owner ruling: re-aligning a whole
+   list for a new widest type is the file's style). `clang-format-19 --dry-run` counts, base to now: `llama-graph.cpp`
+   1237 to 1194, `llama-graph.h` 846 to 844, `llama-kv-cache.h` 131 to 131, `llama-kv-cache.cpp` 541 to 541,
+   `inkling2.cpp` 249 to 245, `models.h` 1165 to 1163, the alloc test 0 to 0.
+
+Measured (host, gallocr): `fused (llama.cpp-akc9): compute buffer 1088.9 MiB`, 93.2x smaller than dense (101479.0
+MiB). The FA auto probe builds an FA graph, which now carries rel ops; SYCL admits them after 30h-2, so it prints
+`Flash Attention enabled`, and a device that declined one would print the "executes on CPU" WARN and keep FA on.
+
 **GREEN / verification (implementer):**
 
 ```bash
