@@ -169,7 +169,7 @@ Terms:
   reclaim.
 - Under the design `ggml_backend_sycl_synchronize` reclaims no zone room. Its boundary pass completes evictions,
   finalizes retires (each finished retire's room is listed as RECLAIMABLE) and releases the deferred frees no zone
-  miss can take: owners outside the arena's zones, tracked raw allocations and deferred host frees. A queued zone free
+  miss can take: owners outside the arena's zones and deferred host frees. A queued zone free
   and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone free is reclaimed at a free:
   no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone room.
 
@@ -1990,8 +1990,11 @@ that layout whose in-use count is zero (uc 13116) and that is not still being fi
 - a layout-pool entry: only its budget charge is returned (uc 17281-17284); the pool block is not freed here;
 - a `pool_allocated` or budget-charged entry that reaches this point has lost its owner, and each asserts (uc
   17286-17298);
-- any other entry, a legacy one: `enqueue_deferred_free(ptr, size, event)` defers the free on the entry's last write,
-  or a complete event when it has none, and skips a layout-pool or arena pointer. No producer reaches this arm.
+- any other entry: no producer makes one (every published entry has an owner, a storage owner, a host, arena or
+  layout-pool home, or owns nothing), so the last arm logs an ERROR and asserts. An entry of a new kind fails there
+  rather than be freed behind a complete event under a reader that holds no lease. There is no deferred free of a bare
+  pointer: every free queued for the walk names its owner (managed) or its zone, and the walk asserts on one with
+  neither. A free with no event is one whose probe or barrier threw; the walk releases it at its next pass.
 
 Phase materialization (`ggml_sycl_materialize_moe_tensor_phase_layout`, gs 78094) calls the release right before it
 restages (gs 78231), stages on the cache's BCS queue (gs 78239), and turns the graph-compute gate off around its
