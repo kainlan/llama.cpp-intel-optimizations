@@ -28,6 +28,10 @@ between tokens:
     the cached bundle's getter by the shared retain, in its window, which runs from the site to the next site of the
     same kind or to the closing brace of the innermost block that holds it (where its handles leave scope), whichever
     comes first; a block that no brace closes before the end of the file fails;
+  - R1, the prompt MMVQ entry `ggml_sycl_mul_mat_id_vec_q`, dispatches only the table its one caller uploads: the
+    caller returns before the call when the upload gave it no table, the entry refuses a null table before anything is
+    queued and never replaces the one it is handed, and mmvq.cpp has no `moe_ptrs_ptr(` site and no call of the update
+    function;
   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
     holds until the terminal host task releases it;
@@ -68,15 +72,16 @@ between tokens:
     that drops the cached bundle; and the text of each site outside those functions, from the `;`, `{` or `}` before
     it to the next one, so a read made a write in place (a copy made a move, a `const &` made mutable) turns this red.
 
-A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a dropped
-retain, a new exit in R13's executor, a condition or an exit put before R5a's or one of R8-R10's hold statements, a
-hold taken after the dispatch, on another weight or in a block of its own, a retain or snapshot added to R8-R10's
-dispatchers, or a change to R13's lease hold or to the decode readers' hold type turns this red: grade the change in
-the census, then update the pin it tripped. The forms read are a `retain_handles_until_event` call or a
-dispatch-bundle snapshot, whatever then holds the snapshot's handles, in the three dispatcher bodies in mmvq.cpp; a
-catch, or a call of `drain_submitted_phases`, `retain_expert_leases_until`, `retain_handles_until_event`,
-`retain_handles_until_event_or_keep` or `keep_handles_after_failed_wait`, in R13's executor; and an object of R5b's
-guard type or of the decode readers' hold type in any function.
+A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a table read
+or built in mmvq.cpp, a call of the MMVQ entry without its caller's null check, a dropped retain, a new exit in R13's
+executor, a condition or an exit put before R5a's or one of R8-R10's hold statements, a hold taken after the dispatch,
+on another weight or in a block of its own, a retain or snapshot added to R8-R10's dispatchers, or a change to R13's
+lease hold or to the decode readers' hold type turns this red: grade the change in the census, then update the pin it
+tripped. The forms read are a `retain_handles_until_event` call or a dispatch-bundle snapshot, whatever then holds the
+snapshot's handles, in the three dispatcher bodies in mmvq.cpp; a catch, or a call of `drain_submitted_phases`,
+`retain_expert_leases_until`, `retain_handles_until_event`, `retain_handles_until_event_or_keep` or
+`keep_handles_after_failed_wait`, in R13's executor; and an object of R5b's guard type or of the decode readers' hold
+type in any function.
 
 --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
 edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
@@ -114,8 +119,8 @@ LIMITS (named, not pinned):
     could miss an expert the dispatched kernel reads. The reader's own thread writes none before the dispatch
     returns: the hold directly precedes the dispatch, and the dispatchers write no slot (mmvq.cpp's one slot site is
     a pinned read). One it writes after that, with the kernel still queued, changes nothing the kernel reads: every
-    write of the table's contents (P1's and P2's uploads, P7's, the in-place fill of ggml_sycl_ensure_moe_ptr_table)
-    is queued on ctx.stream(), the in-order stream the kernel is on, so it runs after the kernel; a table moved to a
+    write of the table's contents (P1's and P2's uploads, the in-place fill of ggml_sycl_ensure_moe_ptr_table) is
+    queued on ctx.stream(), the in-order stream the kernel is on, so it runs after the kernel; a table moved to a
     new allocation retires the old one behind a barrier on that stream; and a slot cleared with no upload leaves the
     table naming what the bundle holds. Both premises rest on slot writes running on the thread that runs the ops or
     at graph and model boundaries (a loan after synchronize's stream wait, an evict between graphs: the premise
@@ -597,16 +602,64 @@ def check_table_takers(src):
         "outside the census above needs only its count)" % ("; ".join(wrong), DOC)
 
 
-# R1: ggml_sycl_mul_mat_id_vec_q reads the extra's table in its recording arm and its direct arm.
-MMVQ_MOE_PTRS_PTR_SITES = 2
+# R1: ggml_sycl_mul_mat_id_vec_q dispatches the table its one caller uploads from its admitted batch. mmvq.cpp reads no
+# extra's table itself and builds none: no `moe_ptrs_ptr(` site and no call of the update function. Its four sites of
+# the table's handle are reads, in mxfp4_moe_ptr_table_handle_for_tensor (the prepack arm's lease copy). The
+# record-built write (P7) and the update call that sat under `use_ptr_table && !retained_expert_ptrs` could not run
+# (the caller returns before the call when it has no table) and are gone.
+MMVQ_MOE_PTRS_PTR_SITES = 0
+MMVQ_TABLE_FORMS = {"ggml_sycl_update_moe_ptr_table": 0, "moe_expert_ptrs_handle": 4}
 
 
 def check_mmvq_r1_count(src):
     bare = bare_of(src["mmvq"])
-    got = count(flex("->moe_ptrs_ptr(ctx.device)"), bare)
     total = count(calls("moe_ptrs_ptr"), bare)
-    assert got == MMVQ_MOE_PTRS_PTR_SITES and total == MMVQ_MOE_PTRS_PTR_SITES, \
-        "mmvq: %d moe_ptrs_ptr( code sites, the census counts %d (R1). %s" % (total, MMVQ_MOE_PTRS_PTR_SITES, NEW_SITE)
+    assert total == MMVQ_MOE_PTRS_PTR_SITES, \
+        "mmvq: %d moe_ptrs_ptr( code sites, the census counts %d: R1 reads only its caller's table. %s" % (
+            total, MMVQ_MOE_PTRS_PTR_SITES, NEW_SITE)
+    wrong = ["%s has %d, the census counts %d" % (name, count(word(name) + r"(?!\w)", bare), want)
+             for name, want in MMVQ_TABLE_FORMS.items() if count(word(name) + r"(?!\w)", bare) != want]
+    assert not wrong, "mmvq: %s. A table built or written in mmvq.cpp is a P row and needs its readers' cover; a " \
+        "new read of the table's handle needs a row: grade it in %s, then change the count" % ("; ".join(wrong), DOC)
+
+
+# R1's table is required. In gs, the one call of the MMVQ entry is handed the table the upload before it returned,
+# after a null check that returns, with no assignment to it between. In mmvq, the entry refuses a null table before
+# it reads the stream, and binds expert_ptrs to the table once, never assigning it again.
+R1_UPLOAD = flex("const void * const * retained_ptrs = ggml_sycl_upload_moe_ptr_table_from_batch(")
+R1_NULL_CHECK = flex("if (!retained_ptrs) { return false; }")
+R1_CALL = flex("ggml_sycl_mul_mat_id_vec_q(ctx, src0, src1, ids, dst, &layout, retained_ptrs,")
+VECQ_SIG = word("bool") + r"\s+ggml_sycl_mul_mat_id_vec_q\s*\(\s*ggml_backend_sycl_context\s*&"
+VECQ_REFUSAL = flex("if (!retained_expert_ptrs) {")
+VECQ_TABLE = flex("const void * const * expert_ptrs = retained_expert_ptrs;")
+VECQ_STREAM = flex("const queue_ptr stream = ctx.stream();")
+
+
+def check_r1_table_required(src):
+    bare = bare_of(src["gs"])
+    call = list(re.finditer(R1_CALL, bare))
+    assert len(call) == 1, "gs: the MMVQ entry's call handed retained_ptrs occurs %d times, want 1" % len(call)
+    uploads = [m for m in re.finditer(R1_UPLOAD, bare) if m.start() < call[0].start()]
+    assert uploads, "gs: no `retained_ptrs` upload before the MMVQ entry's call"
+    between = bare[uploads[-1].end():call[0].start()]
+    check = re.search(R1_NULL_CHECK, between)
+    assert check, "gs: the MMVQ entry's caller no longer returns before the call when the upload gave no table"
+    assert not re.search(r"(?<![\w.>])retained_ptrs\s*=(?!=)", between[check.end():]), \
+        "gs: retained_ptrs is assigned between its null check and the MMVQ entry's call"
+    _, body = definition(src["mmvq"], VECQ_SIG, "mmvq MMVQ entry")
+    refusal = re.search(VECQ_REFUSAL, body)
+    stream = re.search(VECQ_STREAM, body)
+    assert refusal and stream and refusal.start() < stream.start(), \
+        "mmvq: the MMVQ entry no longer refuses a null table before it reads the stream"
+    refusal_close = match_close(body, refusal.end() - 1)
+    assert re.search(flex("return false;"), body[refusal.end():refusal_close]), \
+        "mmvq: the MMVQ entry's null-table check no longer returns false"
+    tables = list(re.finditer(VECQ_TABLE, body))
+    assert len(tables) == 1, "mmvq: the MMVQ entry binds expert_ptrs to its caller's table %d times, want 1" % len(
+        tables)
+    assigned = re.search(r"(?<![\w.>])expert_ptrs\s*=(?!=)", body[tables[0].end():])
+    assert not assigned, "mmvq: the MMVQ entry assigns expert_ptrs after binding it to its caller's table: a table " \
+        "it builds or reads itself has no row"
 
 
 def check_mmvq_r1_retain(src):
@@ -1322,7 +1375,10 @@ CHECKS = [
      check_table_sources),
     ("table-takers", "the header functions with a table parameter, and their gs calls, are the census",
      check_table_takers),
-    ("mmvq-r1-count", "mmvq reads the extra's table at R1's two counted sites", check_mmvq_r1_count),
+    ("mmvq-r1-count", "mmvq reads no extra's table and builds none; its table-handle reads are the census count",
+     check_mmvq_r1_count),
+    ("r1-table-required", "R1's caller returns before the MMVQ entry's call when it has no table, and the entry "
+     "refuses a null one and never replaces it", check_r1_table_required),
     ("mmvq-r1-retain", "mmvq retains R1's dispatch bundle behind its kernel", check_mmvq_r1_retain),
     ("snapshot-count", "gs dispatch-bundle snapshot sites, and the snapshot and getter sites that read a table, are "
      "the census counts", check_snapshot_count),
@@ -1433,7 +1489,13 @@ SETTER_PUBLISH = "        ggml_sycl::retain_handles_until_event_or_keep(old_leas
 SETTER_DISMISS = "        restore.dismissed = true;\n"
 RESTORE_TAKEN_LOOP = ("        for (ggml_sycl::mem_handle & lease : taken) {\n"
                       "            fresh.push_back(std::move(lease));\n        }\n")
-R1_FULL_VIEW = "    bool                 ptr_table_full_device_view = false;\n"
+R1_TABLE_DECLS = ("    const sycl::event    table_event     = retained_table_event ? *retained_table_event : "
+                  "sycl::event{};\n")
+R1_REFUSAL = ("    if (!retained_expert_ptrs) {\n"
+              "        mmvq_moe_trace(src0, \"missing_ptr_table\", ctx.device, (int) layout, forced_layout != nullptr, "
+              "batch_size, -1,\n"
+              "                       host_weights, false, false, false);\n        return false;\n    }\n")
+R1_CALLER_CHECK = "            if (!retained_ptrs) {\n                return false;\n            }\n"
 R1_RETAIN = ("            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
              "                                                  stream->ext_oneapi_submit_barrier());\n")
 R5A_RETAIN = ("    ggml_sycl::retain_handles_until_event(std::move(retained), kernel_event);\n"
@@ -1481,11 +1543,25 @@ MUTANTS = [
        "                                                     sycl::queue &                      queue) {\n"
        "    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(leases), queue);\n}\n\n" + MMID)],
      "setter-callers"),
-    # A new read of the extra's table in the vec_q entry, outside R1's two arms.
-    ("mmvq-reads-the-table-a-third-time",
-     [("mmvq", R1_FULL_VIEW, R1_FULL_VIEW + "    const void * const * resident_table =\n"
+    # A read of the extra's own table in the vec_q entry, beside its caller's.
+    ("mmvq-reads-the-extras-table",
+     [("mmvq", R1_TABLE_DECLS, R1_TABLE_DECLS + "    const void * const * resident_table =\n"
        "        src0_extra ? static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device)) : nullptr;\n")],
      "mmvq-r1-count"),
+    # The vec_q entry rebuilds the extra's table before its kernel, as the removed arm did.
+    ("mmvq-rebuilds-the-table",
+     [("mmvq", R1_TABLE_DECLS, R1_TABLE_DECLS + "    sycl::event rebuilt;\n"
+       "    if (!ggml_sycl_update_moe_ptr_table(ctx, src0, ids, layout, &rebuilt)) {\n        return false;\n    }\n")],
+     "mmvq-r1-count"),
+    # The entry's null-table refusal deleted: a call with no table would reach the kernel with none.
+    ("vec-q-null-table-refusal-removed", [("mmvq", R1_REFUSAL, "")], "r1-table-required"),
+    # The entry replaces its caller's table with one it reads itself.
+    ("vec-q-replaces-the-callers-table",
+     [("mmvq", R1_TABLE_DECLS, R1_TABLE_DECLS + "    if (host_weights) {\n"
+       "        expert_ptrs = static_cast<const void * const *>(src0_extra->weight_ext->moe_ptrs_view(ctx.device));\n"
+       "    }\n")], "r1-table-required"),
+    # The caller drops its null check and calls the entry with whatever the upload returned.
+    ("r1-caller-drops-its-null-check", [("gs", R1_CALLER_CHECK, "")], "r1-table-required"),
     # R1's retain replaced by a use of the bundle: the snapshot's handles go at the end of its scope, with the kernel
     # still queued.
     ("r1-retain-replaced-by-a-use", [("mmvq", R1_RETAIN, "            (void) ptr_table_dispatch_bundle;\n")],
@@ -1855,6 +1931,9 @@ MUTANTS = [
 
 # (name, [(file, precondition text, replacement)]): edits that change nothing the census grades. Every check must pass.
 BENIGN = [
+    # A comment after R1's caller's null check that spells an assignment to the table: comments are blanked.
+    ("comment-after-r1-null-check",
+     [("gs", R1_CALLER_CHECK, R1_CALLER_CHECK + "            // retained_ptrs = the table the upload above built\n")]),
     ("realign-r5d-read",
      [("gs", "                    expert_ptrs_dev    = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(",
        "                    expert_ptrs_dev = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(")]),

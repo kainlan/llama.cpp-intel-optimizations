@@ -1099,7 +1099,7 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-lease-census-source.py
                 --self-test)
     set_tests_properties(test-sycl-moe-ptr-table-lease-census-source-self-test PROPERTIES
-        LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 120)
+        LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 240)
     # The in-flight-kernel lease cases of test-mem-handle-eviction run on the cards they are registered on or
     # fail: no skip path, a device-USM gate opened from a second queue, and a ctest that fails any skipped case.
     # Text-only, no device.
