@@ -486,6 +486,7 @@ static const rel_case CASES[] = {
     // the bias sits after the softcap and outside the ALiBi slope
     { "softcap-alibi    n_kv 1536 n_q 7",        1536, 7,   1, true,  1529, 2.0f, 8.0f },
     { "softcap-alibi-tiled n_kv 1536 n_q 512",   1536, 512, 1, true,  1024, 2.0f, 8.0f },
+    { "softcap-alibi-decode n_kv 1536 n_q 1",    1536, 1,   1, true,  1535, 2.0f, 8.0f },
 };
 
 static void test_cpu_kernel() {
