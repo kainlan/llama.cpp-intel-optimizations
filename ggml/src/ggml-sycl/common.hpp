@@ -8469,6 +8469,7 @@ struct ggml_backend_sycl_context {
         // catch it and force a re-record instead.
         int64_t      mask_ne[GGML_MAX_DIMS]  = { 0, 0, 0, 0 };
         int64_t      sinks_ne[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
+
         // Inkling Task 30f (llama.cpp-vuw7): the rel bias table and positions (src[6..8]). q_pos's shape follows Q's.
         const void * rel_table                    = nullptr;
         const void * rel_q_pos                    = nullptr;

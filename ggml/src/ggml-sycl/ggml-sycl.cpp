@@ -80132,6 +80132,7 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const ggml_tensor * V     = node->src[2];
         const ggml_tensor * mask  = node->src[3];
         const ggml_tensor * sinks = node->src[4];
+
         // Inkling Task 30f (llama.cpp-vuw7): the rel bias table and positions. q_pos's shape follows Q's.
         const ggml_tensor * rel_table  = node->src[6];
         const ggml_tensor * rel_q_pos  = node->src[7];
@@ -80143,9 +80144,6 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const void * dst_ptr    = resolve_for_graph(node);
         const void * mask_ptr   = resolve_for_graph(mask);
         const void * sinks_ptr  = resolve_for_graph(sinks);
-        const void * rel_table_ptr  = resolve_for_graph(rel_table);
-        const void * rel_q_pos_ptr  = resolve_for_graph(rel_q_pos);
-        const void * rel_kv_pos_ptr = resolve_for_graph(rel_kv_pos);
         auto         dims_match = [](const int64_t recorded[GGML_MAX_DIMS], const ggml_tensor * tensor) {
             for (int d = 0; d < GGML_MAX_DIMS; ++d) {
                 const int64_t current = tensor ? tensor->ne[d] : 0;
@@ -80155,6 +80153,10 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
             }
             return true;
         };
+
+        const void * rel_table_ptr  = resolve_for_graph(rel_table);
+        const void * rel_q_pos_ptr  = resolve_for_graph(rel_q_pos);
+        const void * rel_kv_pos_ptr = resolve_for_graph(rel_kv_pos);
         if (q_ptr != snap.q || k_ptr != snap.k || v_ptr != snap.v || dst_ptr != snap.dst || mask_ptr != snap.mask ||
             sinks_ptr != snap.sinks || !dims_match(snap.q_ne, Q) || !dims_match(snap.k_ne, K) ||
             !dims_match(snap.v_ne, V) || !dims_match(snap.dst_ne, node) ||

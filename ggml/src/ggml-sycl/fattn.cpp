@@ -2501,8 +2501,9 @@ static void ggml_sycl_fattn_dpas_dispatch(ggml_backend_sycl_context & ctx,
 }
 
 // The routes that add Inkling's rel bias (ggml_flash_attn_ext_set_rel_bias). Each arm task widens it: Inkling Task 30f
-// none, 30g-1 single-query F16 K/V at D <= 256 (ESIMD decode and VEC), 30h-2 every route this check admits. A route
-// that does not add the bias is closed to a rel op at dispatch, or its launcher refuses one.
+// (llama.cpp-vuw7) none, Inkling Task 30g-1 (llama.cpp-j0tt) single-query F16 K/V at D <= 256 (ESIMD decode and VEC),
+// Inkling Task 30h-2 (llama.cpp-baft) every route this check admits. A route that does not add the bias is closed to a
+// rel op at dispatch, or its launcher refuses one.
 static bool ggml_sycl_fattn_rel_routes_ready(const ggml_tensor * dst) {
     (void) dst;
     return false;
@@ -2871,7 +2872,7 @@ static void ggml_sycl_flash_attn_ext_dispatch_ncols(ggml_backend_sycl_context & 
     // ---- GGML_SYCL_FA_FORCE_PATH: override all shape-based kernel selection ----
     {
         const char * force = ggml_sycl_fattn_force_path();  // read once per process
-        // no rel bias arm on a forced route (llama.cpp-7bwl); Inkling Task 30g-2 opens the decode arms
+        // no rel bias arm on a forced route (llama.cpp-7bwl); Inkling Task 30g-2 (llama.cpp-bd21) opens the decode arms
         if (force && params.rel.table == nullptr) {
             bool force_known = false;
 
@@ -3779,6 +3780,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
         snap.dst   = params.dst;
         snap.mask  = params.mask;
         snap.sinks = params.sinks;
+
         // Inkling Task 30f (llama.cpp-vuw7): the rel bias operands, so a replay cannot read a stale table or positions
         snap.rel_table  = params.rel.table;
         snap.rel_q_pos  = params.rel.q_pos;
@@ -3794,6 +3796,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
             // extents -- see graph_fa_ptrs_match's dims_match calls.
             snap.mask_ne[i]  = mask ? mask->ne[i] : 0;
             snap.sinks_ne[i] = sinks ? sinks->ne[i] : 0;
+
             snap.rel_table_ne[i]  = rel_table ? rel_table->ne[i] : 0;
             snap.rel_kv_pos_ne[i] = rel_kv_pos ? rel_kv_pos->ne[i] : 0;
         }
@@ -3866,7 +3869,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     // the two admissibility helpers.
     if (D == 512) {
         // no rel bias arm (llama.cpp-7bwl); the supports screen declines a rel op here
-        GGML_ASSERT(params.rel.table == nullptr);
+        GGML_ASSERT(params.rel.table == nullptr && "D=512: no rel bias arm (llama.cpp-7bwl)");
         // llama.cpp-dyi3 ROUND 2 FIX / llama.cpp-86a7: this whole D=512
         // branch (gemma4's global-attention layers) is a SEPARATE code path from
         // ggml_sycl_flash_attn_ext_dispatch_ncols<D,...> -- ncols<D> is

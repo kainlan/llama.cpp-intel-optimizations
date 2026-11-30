@@ -419,7 +419,8 @@ template <int D, int ncols, bool use_logit_softcap, typename Q_type>
 void launch_fattn_tile_f16(
     const fattn_params & params,
     dpct::queue_ptr stream) {
-    GGML_ASSERT(params.rel.table == nullptr && "launch_fattn_tile_f16: no rel bias arm (Inkling Task 30h-2)");
+    GGML_ASSERT(params.rel.table == nullptr &&
+                "launch_fattn_tile_f16: no rel bias arm until Inkling Task 30h-2 (llama.cpp-baft)");
 
 #if SYCL_JOINT_MATRIX_AVAILABLE
     using config = fattn_tile_f16_config<D>;

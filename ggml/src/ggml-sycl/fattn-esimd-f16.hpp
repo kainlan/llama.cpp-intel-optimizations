@@ -94,7 +94,7 @@ template <int D, int ncols, bool use_logit_softcap, typename Q_type> class fattn
 template <int D, bool use_logit_softcap, typename Q_type>
 void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue & stream) {
     GGML_ASSERT(params.rel.table == nullptr &&
-                "launch_fattn_esimd_f16_optimized: no rel bias arm (Inkling Task 30g-1)");
+                "launch_fattn_esimd_f16_optimized: no rel bias arm until Inkling Task 30g-1 (llama.cpp-j0tt)");
     const int ne01 = params.ne01;  // Number of query tokens
     const int ne02 = params.ne02;  // Number of heads
     const int ne03 = params.ne03;  // Batch size

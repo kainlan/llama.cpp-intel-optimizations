@@ -1,10 +1,14 @@
-"""Source contract: Inkling's rel bias reaches only SYCL routes that add it (Inkling Task 30f, llama.cpp-vuw7, to 30h).
+"""Source contract: Inkling's rel bias reaches only SYCL routes that add it.
 
+Inkling Task 30f (llama.cpp-vuw7) writes it; each arm task through Inkling Task 30h-2 (llama.cpp-baft) widens it.
 Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU step); this checks the wiring:
-  R2. ggml_sycl_flash_attn_ext_supported admits a rel op only through ggml_sycl_fattn_rel_routes_ready(dst);
-  R3. the routes with no rel arm are closed to a rel op at dispatch (oneDNN, ESIMD batched, XMX-v1, paged V2);
+  R2. ggml_sycl_flash_attn_ext_supported declines a rel op unless ggml_sycl_fattn_rel_routes_ready(dst), and while
+      no launcher is ARMED that predicate returns false and nothing else;
+  R3. the routes with no rel arm are closed to a rel op at dispatch (oneDNN, ESIMD batched, XMX-v1, the forced route,
+      paged V2) or refuse one first (the D=512 block);
   R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first;
-  R5. (from Inkling Task 30h-2) every launcher the supports check can reach is ARMED and the predicate is true.
+  R5. (from Inkling Task 30h-2, llama.cpp-baft) every launcher the supports check can reach is ARMED and the predicate
+      is true.
 """
 import re
 from pathlib import Path
@@ -59,7 +63,8 @@ LAUNCHERS = {
 }
 # no rel bias arm in Task 30 (llama.cpp-7bwl)
 NEVER_ARMED = ("esimd_batched", "xmx_v1")
-# Widened by each arm task: 30f (), 30g-1 esimd vec, 30g-2 + m1n64 gqa gqa_split, 30h-1 + leaf, 30h-2 + tile.
+# Widened by each arm task: 30f (), 30g-1 (llama.cpp-j0tt) esimd vec, 30g-2 (llama.cpp-bd21) + m1n64 gqa gqa_split,
+# 30h-1 (llama.cpp-ork9) + leaf, 30h-2 (llama.cpp-baft) + tile.
 ARMED = ()
 # Only the plain refusal counts: `== nullptr)` or `== nullptr && "message")`. A weakened assert (`|| true`) is none.
 REFUSAL = re.compile(r"GGML_ASSERT\(\s*params\.rel\.table\s*==\s*nullptr\s*(\)|&&\s*\")")
@@ -92,14 +97,29 @@ def test_sources_found():
             assert body(text, k), f"{k} not found in {file}"
 
 
+# The decline itself, not only its condition: the branch returns false.
+SUPPORTS_GATE = re.compile(r"ggml_flash_attn_ext_has_rel_bias\(dst\)\s*&&\s*"
+                           r"!ggml_sycl_fattn_rel_routes_ready\(dst\)\s*\)\s*\{\s*return\s+false;")
+ROUTES_READY_SIG = "static bool ggml_sycl_fattn_rel_routes_ready("
+
+
 def supports_gate(fattn: str) -> bool:
-    supported = body(fattn, "bool ggml_sycl_flash_attn_ext_supported(")
-    return bool(re.search(r"ggml_flash_attn_ext_has_rel_bias\(dst\)\s*&&\s*!ggml_sycl_fattn_rel_routes_ready\(dst\)",
-                          supported))
+    return bool(SUPPORTS_GATE.search(body(fattn, "bool ggml_sycl_flash_attn_ext_supported(")))
+
+
+def routes_ready_returns(fattn: str) -> list:
+    return re.findall(r"\breturn\b[^;]*;", body(fattn, ROUTES_READY_SIG))
 
 
 def test_r2_supports_gate():
     assert supports_gate(FATTN)
+
+
+# "None yet": while no launcher is ARMED, the predicate returns false and nothing else. Inkling Task 30h-2
+# (llama.cpp-baft) makes it admit the armed shapes and removes this pin.
+def test_r2_routes_ready_none_yet():
+    if ARMED == ():
+        assert routes_ready_returns(FATTN) == ["return false;"]
 
 
 # The exact closing condition of each route lambda: ESIMD batched returns false on a rel op before any other test,
@@ -110,6 +130,12 @@ LAMBDA_CLOSURES = (
     ("auto can_use_xmx_v1_runtime", re.compile(r"return\s+params\.rel\.table\s*==\s*nullptr\s*&&")),
 )
 FORCE_CLOSURE = re.compile(r"if\s*\(\s*force\s*&&\s*params\.rel\.table\s*==\s*nullptr\s*\)\s*\{")
+# Anchored on the branch's own if: a dead guard elsewhere that spells the same terms closes nothing.
+ONEDNN_CLOSURE = re.compile(r"if\s*\(\s*!safe_decode\s*&&\s*g_sycl_fa_onednn_enabled\s*&&\s*"
+                            r"!g_sycl_paged_v2_enabled\s*&&\s*params\.rel\.table\s*==\s*nullptr\s*\)\s*\{")
+PAGED_V2_CLOSURE = re.compile(r"if\s*\(\s*g_sycl_paged_v2_enabled\s*&&\s*"
+                              r"should_use_paged_attention_v2\(max_context_len\)\s*&&\s*"
+                              r"params\.rel\.table\s*==\s*nullptr\s*\)\s*\{")
 
 
 def closures(fattn: str) -> list:
@@ -120,11 +146,9 @@ def closures(fattn: str) -> list:
             missing.append(lam)
     if not FORCE_CLOSURE.search(dispatch):
         missing.append("force")
-    if not re.search(r"g_sycl_fa_onednn_enabled\s*&&\s*!g_sycl_paged_v2_enabled\s*&&\s*"
-                     r"params\.rel\.table\s*==\s*nullptr", dispatch):
+    if not ONEDNN_CLOSURE.search(dispatch):
         missing.append("oneDNN")
-    if not re.search(r"should_use_paged_attention_v2\(max_context_len\)\s*&&\s*params\.rel\.table\s*==\s*nullptr",
-                     fattn):
+    if not PAGED_V2_CLOSURE.search(fattn):
         missing.append("paged V2")
     # D=512 has its own block in the entry, outside dispatch_ncols; its first statement refuses a rel op
     if not REFUSAL.match(body(fattn, "if (D == 512) {")[1:].lstrip()):
@@ -149,9 +173,36 @@ def test_mutant_r2():
     assert not supports_gate(FATTN.replace("!ggml_sycl_fattn_rel_routes_ready(dst)", "false", 1))
 
 
+def test_mutant_r2_returns_true():
+    m = re.sub(r"(!ggml_sycl_fattn_rel_routes_ready\(dst\)\s*\)\s*\{\s*return\s+)false;", r"\1true;", FATTN, count=1)
+    assert m != FATTN and not supports_gate(m)
+
+
+def test_mutant_r2_routes_ready_true():
+    ready = body(FATTN, ROUTES_READY_SIG)
+    m = FATTN.replace(ready, ready.replace("return false;", "return true;", 1), 1)
+    assert m != FATTN and routes_ready_returns(m) != ["return false;"]
+
+
 def test_mutant_r3():
     m = FATTN.replace("!g_sycl_paged_v2_enabled && params.rel.table == nullptr", "!g_sycl_paged_v2_enabled", 1)
     assert "oneDNN" in closures(m)
+
+
+def test_mutant_r3_paged_v2_open():
+    m = FATTN.replace("should_use_paged_attention_v2(max_context_len) && params.rel.table == nullptr)",
+                      "should_use_paged_attention_v2(max_context_len))", 1)
+    assert m != FATTN and closures(m) == ["paged V2"]
+
+
+# The oneDNN branch reopened, with its closure terms moved to a dead guard just above it.
+def test_mutant_r3_onednn_dead_guard():
+    arm = "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled && params.rel.table == nullptr) {"
+    dead = ("const bool unused_guard = g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled && "
+            "params.rel.table == nullptr; (void) unused_guard; "
+            "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled) {")
+    m = FATTN.replace(arm, dead, 1)
+    assert m != FATTN and closures(m) == ["oneDNN"]
 
 
 def test_mutant_r3_esimd_batched_flipped():
@@ -170,7 +221,8 @@ def test_mutant_r3_force_open():
 
 
 def test_mutant_r3_d512_no_assert():
-    m = re.sub(r"(if \(D == 512\) \{)\s*GGML_ASSERT\(params\.rel\.table == nullptr\);", r"\1", FATTN, count=1)
+    m = re.sub(r"(if \(D == 512\) \{)\s*GGML_ASSERT\(params\.rel\.table == nullptr && \"[^\"]*\"\);", r"\1", FATTN,
+               count=1)
     assert m != FATTN and "D=512" in closures(m)
 
 
@@ -182,7 +234,8 @@ def test_mutant_r4_gqa_split_no_assert():
     assert m != text and not REFUSAL.search(body(m, sig)[:400])
 
 
-# The R4 mutant that stays valid after Inkling Task 30h-2 arms tile: XMX-v1 never gets an arm (llama.cpp-7bwl).
+# The R4 mutant that stays valid after Inkling Task 30h-2 (llama.cpp-baft) arms tile: XMX-v1 never gets an arm
+# (llama.cpp-7bwl).
 def test_mutant_r4_xmx_v1_no_assert():
     file, sig, _ = LAUNCHERS["xmx_v1"]
     text = src(file)
@@ -199,17 +252,19 @@ def test_mutant_refusal_weakened():
     weak = "GGML_ASSERT(params.rel.table == nullptr || true"
     m = text.replace(launcher, launcher.replace("GGML_ASSERT(params.rel.table == nullptr", weak, 1), 1)
     assert m != text and REFUSAL.search(launcher[:400]) and not REFUSAL.search(body(m, sig)[:400])
-    d512 = FATTN.replace("GGML_ASSERT(params.rel.table == nullptr);",
-                         "GGML_ASSERT(params.rel.table == nullptr || true);", 1)
+    d512 = FATTN.replace('GGML_ASSERT(params.rel.table == nullptr && "D=512',
+                         'GGML_ASSERT(params.rel.table == nullptr || true && "D=512', 1)
     assert d512 != FATTN and "D=512" in closures(d512)
 
 
-# Checks that the tile launcher's refusal is what R4 sees. When Inkling Task 30h-2 arms tile and removes the refusal,
-# this mutant no longer removes anything: retarget it at a launcher that still refuses (esimd_batched or xmx_v1).
+# Checks that the tile launcher's refusal is what R4 sees. When Inkling Task 30h-2 (llama.cpp-baft) arms tile and
+# removes the refusal, this mutant no longer removes anything: retarget it at a launcher that still refuses
+# (esimd_batched or xmx_v1).
 def test_mutant_r4():
     file, sig, _ = LAUNCHERS["tile"]
-    text = src(file).replace("params.rel.table == nullptr", "true", 1)
-    assert not REFUSAL.search(body(text, sig)[:400])
+    text = src(file)
+    m = text.replace("params.rel.table == nullptr", "true", 1)
+    assert m != text and not REFUSAL.search(body(m, sig)[:400])
 
 
 if __name__ == "__main__":
