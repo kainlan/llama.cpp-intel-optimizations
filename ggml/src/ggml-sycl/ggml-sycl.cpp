@@ -16828,8 +16828,8 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
     // below are planning state the abort of a refused load puts back.
     ggml_sycl::unified_cache_set_planned_pp_moe_onednn_kv_zone_slots(ctx->device, false, false);
     // Carry one scratch row's bytes and the expert counts into the backend, so the runtime-context transaction can
-    // re-plan the ring for the context's own micro-batch (ggml_sycl_replan_pp_moe_onednn_ring()) instead of leaving it
-    // fixed at the micro-batch this load-time plan used. That micro-batch, by the rule the publish above sized the
+    // re-plan the ring for a context whose micro-batch is larger than the one this load-time plan used
+    // (ggml_sycl_replan_pp_moe_onednn_ring()). That micro-batch, by the rule the publish above sized the
     // slots at, is recorded as the ring's initially-planned n_ubatch: the re-plan's "already planned for this n_ubatch"
     // idempotence check (unified_cache_get_planned_pp_moe_onednn_n_ubatch()) would otherwise start every fresh model
     // load believing nothing was planned yet. It is also recorded as the load's: the micro-batch the zone is sized for,
@@ -22063,7 +22063,9 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
 
     // llama.cpp-ibj0: the PP MoE oneDNN scratch ring was sized at model load
     // for the loader's own inventory.n_ubatch (512, src/llama-model.cpp); a
-    // runtime n_ubatch that differs must re-plan it here, in the same
+    // runtime n_ubatch larger than the one the load sized the ring for must
+    // re-plan it here; a smaller one keeps the load's ring
+    // (pp_moe_onednn_context_ring_n_ubatch, below). The re-plan runs in the same
     // transaction that re-plans KV and the non-FA attention scratch above,
     // or the first prefill refuses the under-sized ring and llama_decode
     // returns -3 with nothing printed at default verbosity. Recorded BEFORE
@@ -22167,9 +22169,10 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     }
     // The ring is re-planned for the micro-batch the load sized it for (its planning micro-batch, or the explicit one it
     // placed) when this context's own is no larger: the load decided the ring's size, and a smaller ring derived from
-    // this context would be a second source for it. The re-plan then finds the ring already planned at that size, so no
-    // context of the load releases it for a smaller one the next context must admit again, into a zone with no slack
-    // beyond its terms (Task 29i: Inkling's tg128 context after pp512 on the B50).
+    // this context would be a second source for it. While the live ring is the load's and no KV re-fit re-admits it, the
+    // re-plan then finds the ring already planned at that size, so no context of the load releases it for a smaller one
+    // the next context must admit again, into a zone with no slack beyond its terms (Task 29i: Inkling's tg128 context
+    // after pp512 on the B50).
     const uint32_t ring_n_ubatch = ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(
         ggml_sycl::unified_cache_get_planned_pp_moe_onednn_load_n_ubatch(ctx->device), next_kv_info.n_ubatch);
     // llama.cpp-jumy: RELEASE_REFUSED is a transient failure to release the

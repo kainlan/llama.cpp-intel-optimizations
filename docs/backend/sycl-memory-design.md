@@ -4245,10 +4245,10 @@ reused model, or a caller that named none), so no load-time amount is safe.
 
 **The rule: decide at context time, after KV.** The transaction admits KV first.
 `ggml_sycl_replan_pp_moe_onednn_ring()` then places and admits the ring for the
-runtime `n_ubatch`, or keeps the load's ring when the runtime `n_ubatch` is no
-larger than the one the load sized it for (see "Every context of the load" under
-the explicit micro-batch placement below), through `pp_moe_onednn_admit_ring()`
-(`moe-scratch-admission.cpp`, a pure function):
+runtime `n_ubatch` through `pp_moe_onednn_admit_ring()`
+(`moe-scratch-admission.cpp`, a pure function), unless the runtime `n_ubatch` is
+no larger than the one the load sized it for, when it keeps the load's ring (see
+"Every context of the load" under the explicit micro-batch placement below):
 
 - The weight slot(s) stay in the RUNTIME zone. If they do not fit, no `-ub` fits.
 - Each ubatch-scaled slot kind stays in the RUNTIME zone if it still fits there,
@@ -4527,8 +4527,9 @@ so the bytes, not the count, decide whether the line prints.
 
 Every context of the load whose micro-batch is at or below the one the load
 sized the ring for re-plans the ring for that micro-batch
-(`pp_moe_onednn_context_ring_n_ubatch()`), so it keeps the load's ring: the
-placed micro-batch, or the load's planning micro-batch when it placed none.
+(`pp_moe_onednn_context_ring_n_ubatch()`), so, while the live ring is the
+load's and no KV re-fit re-admits it, it keeps the load's ring: the placed
+micro-batch, or the load's planning micro-batch when it placed none.
 The load decided the ring's size, and a ring released for a smaller context
 would have to be re-admitted by the next one, into a zone with no slack
 beyond its terms. The zone keeps the bytes a smaller ring would free, and no
