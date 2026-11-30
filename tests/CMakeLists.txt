@@ -316,6 +316,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     if (GGML_CPU AND NOT GGML_BACKEND_DL)
         llama_build_and_test(test-inkling2-mix-repeat.cpp LABEL hostonly)
         target_include_directories(test-inkling2-mix-repeat PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/models)
+        # llama.cpp-t30a: Inkling's rel-bias attention at n_kv 1M, sized by gallocr; no compute, no device
+        llama_build_and_test(test-inkling2-rel-attn-alloc.cpp LABEL hostonly LINK ggml)
     endif()
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
