@@ -1176,6 +1176,82 @@ void case_lease_bag_replacement_keeps_both_sets_on_a_throw(unified_cache * cache
     }
 }
 
+// Stages one zone-served expert with no lease, waits for its fill and retires it. The finalize inside the retire
+// queues the block's owner as a deferred free behind the fill's event, and no pass runs, so the room stays taken.
+// Returns the WEIGHT zone's free bytes before the stage, or SIZE_MAX when the setup failed.
+size_t queue_a_retired_experts_zone_free(unified_cache * cache, sycl::queue & q, const char * arm) {
+    char        msg[192];
+    host_source src(q, 0x2D);
+    std::snprintf(msg, sizeof(msg), "lazy reclaim %s: malloc_host for the source failed", arm);
+    CHECK(src.ptr != nullptr, msg);
+    if (!src.ptr) {
+        return SIZE_MAX;
+    }
+    const size_t             before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id key    = next_key();
+    direct_stage_result      staged = stage_expert(cache, q, key, src.ptr, nullptr);
+    std::snprintf(msg, sizeof(msg), "lazy reclaim %s: the expert was not staged into the WEIGHT zone", arm);
+    CHECK(staged.ok && cache->vram_owns(staged.ptr), msg);
+    if (!staged.ok) {
+        return SIZE_MAX;
+    }
+    staged.event.wait_and_throw();
+    const expert_retire_status status = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, arm);
+    std::snprintf(msg, sizeof(msg), "lazy reclaim %s: the retire with no lease did not withdraw the entry", arm);
+    CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::WITHDRAWN), msg);
+    std::snprintf(msg, sizeof(msg), "lazy reclaim %s: the retire gave the room back before the reclaim", arm);
+    CHECK(cache->zone_available(vram_zone_id::WEIGHT) < before, msg);
+    std::snprintf(msg, sizeof(msg), "lazy reclaim %s: the retire queued no free", arm);
+    CHECK(cache->has_pending_deferred_frees(), msg);
+    return before;
+}
+
+// The three model-scoped reclaims, one per mode.
+void reclaim_at_a_model_teardown(unified_cache * cache) {
+    (void) cache->release_model_slot(0);
+}
+
+void reclaim_at_a_load_boundary(unified_cache * cache) {
+    cache->set_live_model_mask(0);  // a dead model's room
+    cache->reset_model_weight_entries(weight_reclaim_mode::LOAD_BOUNDARY);
+}
+
+void reclaim_at_a_mid_load_replan(unified_cache * cache) {
+    cache->reset_model_weight_entries(weight_reclaim_mode::MID_LOAD_REPLAN);
+}
+
+// A model-scoped reclaim returns the room queued when it is called, in the same call, in each of its three modes: a
+// retired expert's zone free is queued before the call, and no pass runs in between.
+void lazy_model_reclaim_returns_its_zone_frees(unified_cache * cache, sycl::queue & q) {
+    std::printf("a model-scoped reclaim returns the zone frees queued when it is called, in the same call:\n");
+
+    struct reclaim_arm {
+        const char * name;
+        void (*call)(unified_cache *);
+    };
+
+    const reclaim_arm arms[] = {
+        { "model-teardown",  reclaim_at_a_model_teardown  },
+        { "load-boundary",   reclaim_at_a_load_boundary   },
+        { "mid-load-replan", reclaim_at_a_mid_load_replan },
+    };
+    for (const reclaim_arm & arm : arms) {
+        const size_t before = queue_a_retired_experts_zone_free(cache, q, arm.name);
+        if (before == SIZE_MAX) {
+            continue;
+        }
+        arm.call(cache);
+        const size_t after = cache->zone_available(vram_zone_id::WEIGHT);
+        std::printf("  %s: WEIGHT available before the stage %zu, when the call returns %zu\n", arm.name, before,
+                    after);
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "lazy reclaim %s: the call did not return the zone free queued before it",
+                      arm.name);
+        CHECK_EQ(after, before, msg);
+        cache->process_deferred_frees_public();  // a failed arm leaves its free to this pass, not to the next arm
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1216,6 +1292,7 @@ int main(int argc, char ** argv) {
     run_case("dma resize", probe_dma_slice_keeps_its_staging_owner_across_a_resize, cache, q);
     run_case("dma handout", probe_dma_handout_keeps_its_buffers_across_a_resize, cache, q);
     run_case("dma slice after resize", dma_slice_submitted_after_a_resize_keeps_its_staging_owner, cache, q);
+    run_case("lazy model reclaim", lazy_model_reclaim_returns_its_zone_frees, cache, q);
     // The fallback copies every source into an owned pinned block, so this case releases only what it owns. It runs a
     // deferred-free pass, so it stays above the last case.
     run_case("host fallback", probe_host_fallback_stage, cache, q);

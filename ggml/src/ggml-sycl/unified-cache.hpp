@@ -6716,6 +6716,7 @@ class unified_cache {
         vram_zone_id      zone         = vram_zone_id::COUNT;
         bool              has_event    = false;
         sycl::event       event;
+        uint64_t          sequence = 0;  // enqueue order, unique per cache: its identity across a dropped lock
     };
 
     struct deferred_host_free_entry {
@@ -7000,6 +7001,14 @@ class unified_cache {
     // release_model_slot().  `slot` is meaningful only for MODEL_TEARDOWN.
     // Returns the number of entries erased.
     size_t reclaim_weight_entries(weight_reclaim_mode mode, uint32_t slot);
+    // The walk's release of one deferred free, under rw_mutex_ and deferred_frees_mutex_. It reads no event (the
+    // caller decided readiness), and false keeps the free queued: a raw tracked free with no event gets the walk's
+    // barrier first.
+    bool   release_deferred_free_entry_locked(deferred_free_entry & entry);
+    // A model-scoped reclaim's same-call release. It waits; call it holding none of this cache's locks (a model free
+    // holds g_cache_rw_mutex shared): reclaim_weight_entries, or a cache teardown that waited the device. It copies
+    // (sequence, event) of each queued free with an event, waits each copy, and releases those still queued as copied.
+    void   wait_then_release_queued_frees();
 
     // Free allocations detached from entries_, after rw_mutex_ has been dropped.
     void free_stale_weight_allocs(const std::vector<stale_weight_alloc> & to_free);
@@ -7991,6 +8000,7 @@ class unified_cache {
     // entry or a potentially destroyed cache from mem_handle's destructor.
     mutable std::mutex                    deferred_frees_mutex_;
     std::vector<deferred_free_entry>      deferred_frees_;
+    uint64_t                              deferred_free_sequence_ = 0;  // guarded by deferred_frees_mutex_
     std::vector<deferred_host_free_entry> deferred_host_frees_;
     std::atomic<size_t>                   retired_pending_count_{ 0 };
     // The keys of the retired entries entries_ still holds: what finalize_retired_entries_locked() walks, so the
@@ -9369,6 +9379,10 @@ void configure_host_zones_for_plan_for_testing(unified_cache * cache, int device
 // How often unified_free_record reached ::free and sycl::free, so a test can tell a file mapping that was
 // unmapped from one that fell through to another branch.
 void unified_cache_test_free_branch_counts(uint64_t * malloc_free, uint64_t * sycl_free) noexcept;
+
+// How many times a model-scoped reclaim has copied the queued frees it then waits and releases, so a test can tell
+// that the copy is taken.
+uint64_t unified_cache_test_model_release_snapshots() noexcept;
 #endif
 namespace detail {
 // Narrow compatibility bridge for allocation sites still returning alloc_handle.
