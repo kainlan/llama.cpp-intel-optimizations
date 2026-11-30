@@ -2369,9 +2369,14 @@ here is not proof; the lead's A/B in 30j is.
 
 **Gotchas.**
 - `rel_rows[TM]` costs registers: 24 bytes per row on each lane. At TM=16 that is 384 bytes, which could spill and
-  slow every prompt, not only Inkling's.
-  - If the lead's A/B (30j) shows a regression on Mistral or GPT-OSS pp512, the fix is to keep only
-    `const float * row` and `int32_t q_pos` per row, and the sequence's `kv_pos` pointer once.
+  slow every prompt that reaches the leaf, not only Inkling's.
+  - Which prompts reach it (30h-1 quality review, llama.cpp-ork9): GPT-OSS's D=64 prompt FA takes the leaf by default
+    (`can_use_xmx_v2_d64_batched_pp`, ncols 32, TM 8: 192 bytes per lane). Mistral's prompt FA runs on oneDNN by
+    default and never reaches it. The A/B that can show this cost is GPT-OSS pp512 on the B50 and the B70.
+  - If the lead's A/B (30j, and the pre-push merged-tree ABBA) shows a GPT-OSS pp512 regression, the fix is to keep only
+    `const float * row` and `int32_t q_pos` per row, and the sequence's `kv_pos` pointer once. That also lets
+    `kv_pos[kv]` load once per cell instead of TM times. Only a compile-time arm (a template bool or a specialization
+    constant) removes the cost entirely; a runtime `if (rel.table)` hoist does not, since the rows stay live.
   - Do it then, not now; the helper API stays.
 - There is no S4 `-inf` tile skip in this kernel; the design's note about one has nothing to attach to. If one is
   added later, it must read the mask only: the bias never makes a dead cell alive.
