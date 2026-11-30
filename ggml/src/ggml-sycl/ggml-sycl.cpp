@@ -74379,10 +74379,11 @@ struct moe_lease_bag_restore_on_throw {
 
 // On return, the replaced leases stay alive behind a barrier on `stream` (a reference: there is always a queue), the
 // queue of every kernel that reads the table, so one queued before the replacement finds its pointers leased. A throw
-// releases no lease on the unwinding thread. From the barrier or the publication it leaves the bag holding the old
-// leases and the new ones: an over-hold until the next replacement retains them all behind its own barrier. From the
-// lock or the reserve, before anything leaves the bag, it leaves the bag as it was, and the new leases go with the
-// caller's vector. The throw goes on to the caller as it was raised.
+// from the barrier or the publication releases no lease on the unwinding thread: it leaves the bag holding the old
+// leases and the new ones, an over-hold until the next replacement retains them all behind its own barrier. A throw
+// from the lock, the reserve or the table handle's append comes before anything leaves the bag: the bag keeps the old
+// leases, and the new ones are released with this by-value parameter. Under graph recording nothing leaves the bag,
+// and a throw releases the new leases not yet appended to it. The throw goes on to the caller as it was raised.
 static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *            extra,
                                                int                                device,
                                                std::vector<ggml_sycl::mem_handle> leases,

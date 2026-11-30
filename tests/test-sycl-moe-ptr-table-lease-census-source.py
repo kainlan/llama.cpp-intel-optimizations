@@ -1231,11 +1231,13 @@ CHECKS = [
     ("sources", "the four pinned sources and the production headers exist and are not empty", check_sources),
     ("setter-ref", "the setter's stream is a sycl::queue &, so a replacement always has a queue for its barrier",
      check_setter_ref),
-    ("setter-retain", "outside recording, the statement right after take_all() retains the old leases behind a "
-     "barrier on the stream, with no condition", check_setter_retain),
+    ("setter-retain", "outside recording, room is reserved before the append, a restore guard is armed before the "
+     "stream barrier, the statement right after take_all() publishes the old leases with _or_keep behind that barrier "
+     "with no condition, the guard is dismissed after it, and the guard's body is the census's", check_setter_retain),
     ("setter-recording", "under graph recording, the setter hands a copy of the new leases to the graph sink",
      check_setter_recording),
-    ("setter-callers", "the setter's two callers hand it ctx.stream(), and they are its only callers",
+    ("setter-callers", "the setter's two callers hand it ctx.stream(), and they and the lease-bag replacement seam "
+     "are its only callers",
      check_setter_callers),
     ("update-stream", "ggml_sycl_update_moe_ptr_table never reassigns its stream after declaring it",
      check_update_stream),
