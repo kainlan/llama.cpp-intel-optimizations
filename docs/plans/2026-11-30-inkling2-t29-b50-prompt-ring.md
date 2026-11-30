@@ -1871,15 +1871,23 @@ Before any device run:
 
    ```bash
    ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/llama-cli -m /models/Inkling-2-Mini-UD-Q8_K_XL.gguf \
-     -st --simple-io --no-display-prompt -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 \
-     --temp 0 -v 2>&1 | tee inkling/t29-b50-plan/plan.log
+     -c 8192 -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"none"}' \
+     -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 96 --seed 42 --temp 0 -v \
+     > inkling/t29-b50-plan/plan.out 2> inkling/t29-b50-plan/plan.err
    ```
+
+   **Executed form (lead, 2026-11-30).** The command first written here had no effort setting and `-n 48`; it spent its
+   48 tokens thinking and never printed the answer line. `--reasoning-budget 0` does not suit Inkling's template: the
+   forced end of thinking is followed by another `<|content_thinking|>`, and the model loops on empty thinking pairs. The
+   template's own control is the `reasoning_effort` kwarg (`"none"` is effort 0.0). `-c 8192` stands until Task 30
+   (llama.cpp-akc9) makes the 1M default load. stdout and stderr go apart so a backend line cannot land in the answer.
 
    Required:
    - no `ring dropped` line;
    - a held window-ring room near 382 MB (G 64);
    - no `[PLACEMENT] routed host experts stay mapped`;
-   - `[MOE-EXEC] summary` showing the NVFP4 host layers decided RING, not CPU;
+   - `[MOE-EXEC] summary` showing the NVFP4 host layers decided RING, not CPU. Read it from step 6's long prompt: the
+     count prompt is one short ubatch, and the cost model rightly sends all of it to the CPU (executed: 0 ring, 68 cpu);
    - no `RING_UNAVAILABLE`.
 
    Read the `GGML_SCHED_DEBUG=2` split print once for a host layer's `.scale` MUL (29f2's gotcha). The BF16 layers
@@ -1888,8 +1896,8 @@ Before any device run:
 4. **Correctness gates**, once each:
    - Mistral on the B70 (CLAUDE.md command): output starts `1, 2, 3, 4, 5, 6, 7, 8, 9, 10` and stops at 10.
    - GPT-OSS B50 count gate (CLAUDE.md command, `timeout 900`): `grep -cx '1, 2, 3, 4, 5'` is 1.
-   - The Inkling count gate on the B50, the B70 and both cards (the step 3 command per selector): `grep -cx '1, 2, 3,
-     4, 5'` is 1. No kernel fault line, and `journalctl -k --since "1 hour ago" --no-pager | grep -iE 'GT reset|guc_id|GPU hang|xe.*reset'`
+   - The Inkling count gate on the B50, the B70 and both cards (the step 3 command per selector, without `-v`):
+     `grep -cx '1, 2, 3, 4, 5'` on stdout is 1. No kernel fault line, and `journalctl -k --since "1 hour ago" --no-pager | grep -iE 'GT reset|guc_id|GPU hang|xe.*reset'`
      is empty.
 
 5. **Real-text perplexity**, B50, base and new, once each. The text is the lead's
