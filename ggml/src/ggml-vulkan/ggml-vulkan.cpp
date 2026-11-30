@@ -16776,6 +16776,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (op->src[5] != nullptr) {
                     return false;
                 }
+                // a rel bias (ggml_flash_attn_ext_set_rel_bias) is not supported
+                if (ggml_flash_attn_ext_has_rel_bias(op)) {
+                    return false;
+                }
                 bool coopmat2 = device->coopmat2;
                 uint32_t HSK = op->src[1]->ne[0];
                 uint32_t HSV = op->src[2]->ne[0];

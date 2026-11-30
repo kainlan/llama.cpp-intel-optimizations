@@ -841,6 +841,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
 
+        // a head split cuts src[0] by heads and would leave the rel bias table (src[6], indexed by query head) whole
+        GGML_ASSERT(!ggml_flash_attn_ext_has_rel_bias(tensor) &&
+                    "meta backend: a head-split FLASH_ATTN_EXT with a rel bias is not supported");
         GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2);
         const bool kv_split = src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_2 &&
                 src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_2;
