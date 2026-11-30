@@ -84,8 +84,9 @@ pass and every check to be the named check of at least one mutant. A case whose 
 by name; the others still run.
 
 LIMITS (named, not pinned):
-  - Queue identity is checked through the setter callers' arguments and each decode dispatcher's
-    `stream = ctx.stream()` declaration, not per submission, and not for the other readers. That the event a decode
+  - Queue identity is checked through the setter callers' arguments, each decode dispatcher's `stream = ctx.stream()`
+    declaration and each decode reader's hold (its `*ctx.stream()` argument, and the hold's binding of the queue it is
+    handed), not per submission, and not for the other readers. That the event a decode
     dispatcher hands back completes after each of its kernels that reads the table was read in mmvq.cpp, and is not
     pinned. Nor is R5a's in moe-bf16-direct.cpp: each token chunk's launch depends on the one before it and the last
     one's event is the one handed out, and a refused submit enqueues nothing and leaves the event default.
@@ -110,11 +111,15 @@ LIMITS (named, not pinned):
   - Two concurrency premises, not traced: the builder reads the slots under the bundle mutex, which most slot writes
     do not take (the bag's writers do), and no slot write runs while the builder reads; and no other thread writes a
     slot between a reader's hold declaration and its dispatch's last read of the table, or the bundle the hold took
-    could miss an expert the dispatched kernel reads. The reader's own thread writes none there: the hold directly
-    precedes the dispatch, and the dispatchers write no slot (mmvq.cpp's one slot site is a pinned read). Both rest
-    on slot writes running on the thread that runs the ops or at graph and model boundaries (a loan after
-    synchronize's stream wait, an evict between graphs: the premise comment at the head of
-    ggml_sycl_drop_lent_expert_views).
+    could miss an expert the dispatched kernel reads. The reader's own thread writes none before the dispatch
+    returns: the hold directly precedes the dispatch, and the dispatchers write no slot (mmvq.cpp's one slot site is
+    a pinned read). One it writes after that, with the kernel still queued, changes nothing the kernel reads: every
+    write of the table's contents (P1's and P2's uploads, P7's, the in-place fill of ggml_sycl_ensure_moe_ptr_table)
+    is queued on ctx.stream(), the in-order stream the kernel is on, so it runs after the kernel; a table moved to a
+    new allocation retires the old one behind a barrier on that stream; and a slot cleared with no upload leaves the
+    table naming what the bundle holds. Both premises rest on slot writes running on the thread that runs the ops or
+    at graph and model boundaries (a loan after synchronize's stream wait, an evict between graphs: the premise
+    comment at the head of ggml_sycl_drop_lent_expert_views).
   - The setter's exception exit is pinned by text: the reserve before the append, the restore guard armed before the
     barrier and dismissed after the `_or_keep` publication, and the restore's body. That the restore never allocates
     rests on that reserve and on `mem_handle`'s nothrow move, not on a measurement. The mock measures the
@@ -155,6 +160,9 @@ LIMITS (named, not pinned):
     and a new throwing call is not seen.
   - R13's pins say that each retain is there, not that the leases are still held when it runs: a clear or reset of a
     lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
+  - The decode readers' pins say that each hold is declared and handed its event, not that it still holds the bundle
+    when it is handed it: a write of a hold's members in the window (`table_hold.held = true;`,
+    `table_hold.bundle.reset();`) is not seen.
   - `moe_ptr_table_bundle_hold`, R5a's and R8-R10's cover, is pinned by `bundle-hold`. Any other cover that runs as
     the destructor of an object of a type other than R5b's guard is not seen when that type is defined outside the
     reader, nor when a type defined inside it waits or retains without a catch or a call of a name R13_WORDS counts
@@ -1241,9 +1249,9 @@ def check_retention_guards(src):
 HOLD_DEF = flex("struct moe_ptr_table_bundle_hold {")
 HOLD_SITES = {"ggml_sycl_mul_mat_id_bf16_direct": 1, "ggml_sycl_mul_mat_id": 4}
 HOLD_FORMS = [
-    ("its constructor takes the table's cached bundle",
-     flex("bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(static_cast<const ggml_tensor_extra_gpu *>("
-          "weight->extra), device))")),
+    ("its constructor binds the queue it is handed and takes the table's cached bundle",
+     flex("queue(submit_queue), bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(static_cast<"
+          "const ggml_tensor_extra_gpu *>(weight->extra), device))")),
     ("it cannot be copied", flex("moe_ptr_table_bundle_hold(const moe_ptr_table_bundle_hold &) = delete;")),
     ("its destructor holds to a barrier on any exit that has not held",
      flex("~moe_ptr_table_bundle_hold() { if (held) { return; } try { hold_until(queue.ext_oneapi_submit_barrier()); "
@@ -1342,8 +1350,8 @@ CHECKS = [
     ("retention-guards", "R5b's retention guard type has one object, in R5b's function, and no site in any other "
      "definition", check_retention_guards),
     ("bundle-hold", "the decode readers' hold takes the cached bundle at construction, publishes a copy, holds to a "
-     "barrier from its destructor and keeps the bundle when that throws, with no host wait; its sites are the five "
-     "readers' holds", check_bundle_hold),
+     "barrier from its destructor and keeps the bundle when that throws, with no host wait; its sites are the four "
+     "readers' five holds", check_bundle_hold),
     ("moe-ptrs-ptr-count", "gs moe_ptrs_ptr( code sites are the census count", check_moe_ptrs_ptr_count),
 ]
 
@@ -1654,6 +1662,11 @@ MUTANTS = [
     ("new-hold-in-another-function",
      [("gs", MMID, "static void ggml_sycl_moe_hold_table(ggml_backend_sycl_context & ctx, const ggml_tensor * src0) {\n"
        "    moe_ptr_table_bundle_hold held(src0, ctx.device, *ctx.stream());\n}\n\n" + MMID)], "bundle-hold"),
+    # The hold bound to another queue than the one it is handed: its destructor's barrier no longer stands behind the
+    # reader's queued work.
+    ("hold-barrier-on-another-queue",
+     [("gs", "        queue(submit_queue),\n        bundle(",
+       "        queue(dpct::get_in_order_queue()),\n        bundle(")], "bundle-hold"),
     # R8's hold taken after its dispatch: the bundle is taken after the kernel is queued.
     ("r8-hold-taken-after-the-dispatch",
      [("gs", R8_HOLD, ""), ("gs", "nullptr, 0, &direct_event, &direct_event_set, nullptr);\n",

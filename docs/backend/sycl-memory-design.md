@@ -2029,10 +2029,14 @@ mutex either; whether one does was not traced. Most slot writes do not take the 
 that no slot write runs while a builder reads was not traced. Nor was a second window: that no other thread writes a
 slot between a reader's call of the cached bundle's getter, which R5a, R5b and R8-R10 make before their dispatch, and
 the dispatch's last read of the table, or the bundle that call built could miss an expert the dispatched kernel reads.
-For R5a and R8-R10 the reader's own thread writes none there: each hold directly precedes its dispatch, and the
-dispatchers write no slot. Both rest on slot writes running on the thread that runs the ops or at graph
-and model boundaries, the premise that `ggml_sycl_drop_lent_expert_views` states for a loan and an evict
-(gs 23104-23105).
+For R5a and R8-R10 the reader's own thread writes none before the dispatch returns: each hold directly precedes its
+dispatch, and the dispatchers write no slot. One it writes after that, with the kernel still queued, changes nothing the
+kernel reads: every write of the table's contents (P1's and P2's uploads, P7's, and the in-place fill of
+`ggml_sycl_ensure_moe_ptr_table`) is queued on `ctx.stream()`, the in-order stream the kernel is on, so it runs after
+the kernel; a table moved to a new allocation retires the old one behind a barrier on that stream; and a slot cleared
+with no upload leaves the table naming what the bundle holds. Both premises rest on slot writes running on the thread
+that runs the ops or at graph and model boundaries, the premise that `ggml_sycl_drop_lent_expert_views` states for a
+loan and an evict (gs 23104-23105).
 
 | # | Reader | Retention after its kernel | Grade |
 |---|---|---|---|
