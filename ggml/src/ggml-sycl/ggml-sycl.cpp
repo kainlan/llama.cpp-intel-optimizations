@@ -90619,7 +90619,7 @@ static void mxfp4_pp_batched_profile_print_and_reset() {
         // Timing comes from the gemm_begin/end bracket around the whole
         // dispatch loop (one combined span for every group), NOT from
         // gemm_events' own profiling info -- see mxfp4_pp_dispatch_record's
-        // declaration comment / the gemm_events declaration comment at the
+        // declaration comment / the comment after gemm_events' reserve at the
         // push site for why those per-group timestamps are a documented-
         // unreliable barrier artifact on the shipped 2-D arm. gemm_
         // group_count is still used here, for the 2-D/3-D label split.
@@ -91019,8 +91019,8 @@ static void mxfp4_pp_batched_profile_print_and_reset() {
     // repack/stage/gemm-block intervals. NOTE the gemm dispatch is one
     // OPAQUE interval here (gemm_profile_begin/end), not sub-divided per
     // group or per expert-execute -- gemm_events' own per-group timestamps
-    // are a documented-unreliable barrier artifact (see the gemm_events
-    // declaration comment), so idle time INSIDE the gemm block is invisible
+    // are a documented-unreliable barrier artifact (see the comment after
+    // gemm_events' reserve), so idle time INSIDE the gemm block is invisible
     // to this instrument; only idle time AROUND it (before/after, relative
     // to repack/stage) is measured. A small idle reading around a large
     // remaining "other" would itself point at that blind spot.

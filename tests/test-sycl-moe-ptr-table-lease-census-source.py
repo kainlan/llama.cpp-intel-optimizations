@@ -35,9 +35,9 @@ between tokens:
     declared after `active_experts`, the scratch claim and `gemm_events`, retains them on any exit that has not held
     them, an exception included: to a barrier behind the submitted GEMMs, published with `_or_keep`, and kept with
     `keep_handles_after_failed_wait` when that throws; its constructor reserves room for every lease, so gathering them
-    in its destructor never allocates. The success path retains them to the done marker, after the prompt-down release.
-    The count of the executor's `return` and `throw` statements after its first repack is the set of exits the census
-    traced;
+    in its destructor never allocates, and no call grows `active_experts` after the mark. The success path retains them
+    to the done marker, after the prompt-down release. The count of the executor's `return` and `throw` statements after
+    its first repack is the set of exits the census traced;
   - R5b's retention guard, whose destructor drains the stream: the code sites of its type outside its own definition,
     per enclosing definition, are R5b's one object and nothing else, so none sits in R13's executor or R8-R10's readers;
   - R8, R9 and R10, the three default decode readers: in each one's window, from the end of its dispatch statement to
@@ -131,8 +131,10 @@ LIMITS (named, not pinned):
     is not seen.
   - R13's exit count counts the executor's own `return` and `throw` statements, not calls that can throw: an exception
     from a call unwinds through the lease hold, which the chain pins by its text; that the hold's room suffices rests
-    on `active_experts` not growing after the first submission (its only `push_back` is at gs 101977, before it),
-    which is not pinned, and a new throwing call is not seen.
+    on `active_experts` not growing after the first submission (its only `push_back` is in the per-expert route loop,
+    before the first-submission mark), which is pinned as no `push_back`, `emplace_back`, `emplace`, `insert`,
+    `resize` or `assign` called on `active_experts` by name after the mark: growth through a reference to it, through
+    another function or by assigning the whole vector is not seen, and a new throwing call is not seen.
   - R13's pins say that each retain is there, not that the leases are still held when it runs: a clear or reset of a
     lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
   - A cover that runs as the destructor of an object of a type other than R5b's guard is not seen when that type is
@@ -1084,11 +1086,15 @@ R13_EXITS = 25
 # Word counts in the lambda: its catch clauses are the GEMM stage's, the compare readback's and the lease hold's
 # destructor's; retain_expert_leases_until is defined once and called by the two success branches; the by-value
 # publication is gone; the hold publishes once with _or_keep and keeps once; drain_submitted_phases is defined once and
-# called by the GEMM stage's failure and resolve_deferred_expert's three declines. A second cover, or a cover removed,
-# changes one of these.
+# called by the GEMM stage's failure and resolve_deferred_expert's three declines; lease_hold is named by its
+# declaration and the two forwards only, so no other statement marks it held or takes its leases. A second cover, a
+# cover removed or the hold disarmed changes one of these.
 R13_WORDS = (("catch", 3), ("retain_expert_leases_until", 3), ("retain_handles_until_event", 0),
              ("retain_handles_until_event_or_keep", 1), ("keep_handles_after_failed_wait", 1),
-             ("drain_submitted_phases", 5))
+             ("drain_submitted_phases", 5), ("lease_hold", 3))
+# A call that can add an element to `active_experts`. The hold's constructor reserves room for the experts there at the
+# first-submission mark, so every such call must come before the mark; a reserve, a clear or a sort is not one.
+R13_GROWTH = word("active_experts") + r"\s*\.\s*(?:push_back|emplace_back|emplace|insert|resize|assign)(?!\w)"
 
 
 def check_r13_owner(src):
@@ -1105,8 +1111,16 @@ def check_r13_owner(src):
     got = tuple(count(word(name) + r"(?!\w)", body) for name in words)
     want = tuple(times for _, times in R13_WORDS)
     assert got == want, "gs: the batched executor's words %s occur %s times, the census counts %s (the lease hold " \
-        "covers every exit; a second cover or a removed one needs a regrade). Regrade R13 in %s and update this pin" % (
-            words, got, want, DOC)
+        "covers every exit; a second cover, a removed one or a disarmed hold needs a regrade). Regrade R13 in %s and " \
+        "update this pin" % (words, got, want, DOC)
+    mark = links[names.index("first submission mark, then the hold's type")].start()
+    growth = [m.start() for m in re.finditer(R13_GROWTH, body)]
+    assert any(at < mark for at in growth), "gs: no call grows active_experts before the batched executor's first " \
+        "submission mark: the experts are added some other way, so R13_GROWTH no longer reads them. Update it"
+    late = [at for at in growth if at >= mark]
+    assert not late, "gs: growth calls on active_experts after the batched executor's first submission mark: %d. The " \
+        "lease hold reserved room for the experts there, so gathering a later expert's lease in its noexcept " \
+        "destructor can allocate. Grow it before the mark, or regrade R13 in %s" % (len(late), DOC)
     assert bare.count("try_pp_onednn_f16_batched") == 2, \
         "gs: try_pp_onednn_f16_batched is no longer defined once and called once"
 
@@ -1611,6 +1625,14 @@ MUTANTS = [
     # The constructor reserving nothing: gathering the leases in the noexcept destructor can then allocate, and a
     # failed allocation there ends the process.
     ("r13-hold-reserves-nothing", [("gs", R13_HOLD_RESERVE, "")], "r13-owner"),
+    # The hold disarmed before the done marker, the way R5b's guard is disarmed after its retain: an exception after
+    # it unwinds with no drain, and the leases go with active_experts while a dequant or repack may still read them.
+    ("r13-hold-disarmed", [("gs", R13_DONE, "            lease_hold.held = true;\n" + R13_DONE)], "r13-owner"),
+    # An expert added after the first submission: the hold's room, reserved at its construction for the experts there,
+    # no longer fits every lease, and gathering them in the noexcept destructor can allocate.
+    ("r13-experts-grow-after-the-mark",
+     [("gs", R13_HOLD_ARMED, R13_HOLD_ARMED + "            active_experts.push_back(active_experts.back());\n")],
+     "r13-owner"),
     # New takers declared with the array spelling and with a typed pointee: the two forms TABLE_PARAM reads besides
     # `const void * const *`.
     ("new-table-taker-array-spelling",
@@ -1718,6 +1740,9 @@ BENIGN = [
      [("gs", R13_HOLD_TAKE + R13_HOLD_PUBLISH,
        "                    // Every lease the experts still hold, a deferred expert's ring slot included.\n"
        + R13_HOLD_TAKE + R13_HOLD_PUBLISH)]),
+    # A reserve of the experts after R13's lease hold is armed: it adds no expert, so the growth pin passes it.
+    ("r13-experts-reserved-after-the-mark",
+     [("gs", R13_HOLD_ARMED, R13_HOLD_ARMED + "            active_experts.reserve(active_experts.size());\n")]),
     # A long comment between R5a's snapshot and its retain: the window is bounded by braces, not by a length.
     ("long-comment-in-r5a", [("gs", R5A_SUBMIT, LONG_COMMENT + R5A_SUBMIT)]),
     # A comment between R5a's cached bundle and its retain, and the getter's arguments re-wrapped onto a line of their
