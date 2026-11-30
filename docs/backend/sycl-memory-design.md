@@ -141,9 +141,12 @@ it, that is a host wait at a model boundary, not a wait on a reclaim path that n
 
 Terms:
 - In the planned code a RECLAIMABLE entry is a revivable retire: `retired_revivable` on the entry, and a record in the
-  retired-room list that owns its room. Neither exists today. Today no re-hit revives a retired entry; only a loan's
-  own rollback (`restore_expert_entry_at_locked`) un-retires one. "Retired" in one of those planned identifiers means
-  RECLAIMABLE; in prose this document says RECLAIMABLE.
+  retired-room list that owns its room. The mark exists: `retire_expert_entry_exact` with
+  `expert_retire_revival::REVIVABLE` keeps the device entry direct staging published, with its room, until the next
+  deferred-free pass, a model-scoped reclaim or the shutdown releases it. No production caller asks for it yet, and the
+  list does not exist. Today no re-hit revives a retired entry; only a loan's own rollback
+  (`restore_expert_entry_at_locked`) un-retires one. "Retired" in one of those planned identifiers means RECLAIMABLE;
+  in prose this document says RECLAIMABLE.
 - RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
   resurrected.
 - Today's `transition_to_retired_locked` sets this state's precursor, and it is reaped eagerly (see "Today's code").
@@ -205,10 +208,10 @@ sentence in `CLAUDE.md`.
   zone-managed owners included, whether or not anything needs that room.
 - *Eager reap at cache calls and retires.* With no graph computing, `ensure_cached`, `ensure_cached_alloc`,
   `allocate_slot`, `remove`, `evict` and `evict_and_flush` each run `process_deferred_frees_locked` before their own
-  work. `retire_expert_entry_exact` and `finish_optional_layout_release` run `finalize_retired_entries_locked`. So a
-  remove and an expert retire reclaim at free time today. Outside the cache and besides the synchronize, three
-  production paths call `process_deferred_frees_public()`, the same full walk: model preload
-  (`ggml_sycl_preload_model_weights`), the between-context refill
+  work. `retire_expert_entry_exact` (unless a revivable retire kept its entry) and `finish_optional_layout_release` run
+  `finalize_retired_entries_locked`. So a remove and an expert retire reclaim at free time today. Outside the cache and
+  besides the synchronize, three production paths call `process_deferred_frees_public()`, the same full walk: model
+  preload (`ggml_sycl_preload_model_weights`), the between-context refill
   (`ggml_sycl_run_expert_bulk_refill_between_contexts`), and `ggml_sycl_reject_expert_publication`, which calls
   `retire_expert_entry_exact` and then the walk.
 - *Write-back of clean weights on a named move's evict.* Each of these copies device bytes to fresh pinned host

@@ -11976,7 +11976,6 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
                                                               ggml_layout_mode      layout,
                                                               const char *          reason,
                                                               expert_retire_revival revival) {
-    GGML_UNUSED(revival);
     if (!key.valid) {
         return expert_retire_status::INVALID;
     }
@@ -11990,7 +11989,9 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
     // temporary vector after withdrawal has begun.
     std::shared_ptr<mem_handle> released_mirror_handle;
     size_t                      retired_count  = 0;
+    size_t                      kept_count     = 0;
     bool                        removed_mirror = false;
+    const unified_cache_key     direct_key     = make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout);
     {
         std::unique_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
         std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
@@ -12010,6 +12011,14 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
             }
             if (transition_to_retired_locked(pair.first, pair.second)) {
                 retired_count++;
+                // Only the device entry direct staging published is kept: a re-stage of this key finds it there. A
+                // host copy (a loan's, or the host fallback's under the same key) is finalized as before.
+                pair.second.retired_revivable =
+                    revival == expert_retire_revival::REVIVABLE && pair.first == direct_key &&
+                    pair.second.location == cache_location::DEVICE && pair.second.device_ptr != nullptr;
+                if (pair.second.retired_revivable) {
+                    kept_count++;
+                }
             }
             remap_or_erase_id_mapping_locked(key, pair.first);
         }
@@ -12019,7 +12028,10 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
     // lock held, then attempt immediate reclamation. Live external leases and
     // incomplete ready events leave the retired entry for deferred GC.
     released_mirror_handle.reset();
-    {
+    // This finalize would release a kept entry that nothing holds. When one is kept it is skipped, and every retired
+    // entry waits for the next deferred-free pass, a model-scoped reclaim or the shutdown, which release each once,
+    // through its owner.
+    if (kept_count == 0) {
         std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_);
         (void) finalize_retired_entries_locked();
     }
