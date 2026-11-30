@@ -6003,17 +6003,6 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
-# Inkling Task 30d (llama.cpp-x9fc): every non-CPU, non-SYCL backend's supports_op declines a FLASH_ATTN_EXT that
-# carries a rel bias (src[6..8]), and the meta backend refuses to head-split one. None of those backends is compiled
-# here, so text is the only check. Host-only: no device, no model.
-if (Python3_Interpreter_FOUND)
-    llama_test_pytest(${Python3_EXECUTABLE}
-        NAME test-flash-attn-rel-bias-decline-source
-        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-flash-attn-rel-bias-decline-source.py
-        LABEL "python;source-assert"
-        TIMEOUT 120)
-endif()
-
 # FlashAttention's persistent device buffers (the staged sinks and mask, the sequence-id buffers, the auto-V2 partition
 # buffers) are members of the backend context, which every tool frees before the model: no thread_local in fattn.cpp
 # holds a cache allocation, every owner is a mem_handle by value, and the context's destructor releases them once,
@@ -6036,6 +6025,17 @@ if (Python3_Interpreter_FOUND)
         NAME test-sycl-fattn-src-slots-source
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-fattn-src-slots-source.py
         LABEL "sycl;python;source-assert"
+        TIMEOUT 120)
+endif()
+
+# Inkling Task 30d (llama.cpp-x9fc): every non-CPU, non-SYCL backend's supports_op declines a FLASH_ATTN_EXT that
+# carries a rel bias (src[6..8]), and the meta backend refuses to head-split one. None of those backends is compiled
+# here, so text is the only check. Host-only: no device, no model.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-flash-attn-rel-bias-decline-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-flash-attn-rel-bias-decline-source.py
+        LABEL "python;source-assert"
         TIMEOUT 120)
 endif()
 
