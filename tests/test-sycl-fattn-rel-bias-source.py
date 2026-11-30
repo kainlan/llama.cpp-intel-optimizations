@@ -626,9 +626,9 @@ def test_mutant_r3_force_screen_true():
 
 # R6. The forced names that take a rel op: those whose kernels add the bias. A listed XMX-v2 name (decode or leaf)
 # whose kernel declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2 (llama.cpp-baft).
-# The decode names are Inkling Task 30g-2's (llama.cpp-bd21); xmx-v2 xmx-v2-tm16 xmx-v2-tm8, the XMX-v2 leaf's, are
-# Inkling Task 30h-1's (llama.cpp-ork9); 30h-2 adds tile. Never onednn or xmx-v1: their kernels get no rel arm
-# (llama.cpp-7bwl).
+# Inkling Task 30g-2 (llama.cpp-bd21) added the decode names, and Inkling Task 30h-1 (llama.cpp-ork9) the XMX-v2
+# leaf's xmx-v2 xmx-v2-tm16 xmx-v2-tm8; Inkling Task 30h-2 (llama.cpp-baft) adds tile. Never onednn or xmx-v1: their
+# kernels get no rel arm (llama.cpp-7bwl).
 FORCE_TAKES_REL_SIG = "static bool ggml_sycl_fattn_force_path_takes_rel("
 FORCE_NAMES_TAKE_REL = {
     "vec", "esimd", "xmx-v2-decode", "xmx-v2-m1n64", "xmx-v2-decode-gqa", "xmx-v2-gqa",
