@@ -1163,63 +1163,17 @@ static inline int64_t ggml_fa_rel_bucket(int32_t q_pos, int32_t kv_pos, int64_t 
 6. New `tests/test-flash-attn-rel-bias-decline-source.py`. A text contract, because none of those backends is
    compiled in this build:
 
-```python
-"""Source contract: every non-CPU, non-SYCL backend's supports_op declines a FLASH_ATTN_EXT that carries a rel bias.
-
-Host-only: reads sources. None of these backends is compiled on this host, so text is the only check.
-llama.cpp-t30d. A backend that admits the op would ignore src[6..8] and return attention without the bias.
-"""
-import re
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[1]
-CALL = "ggml_flash_attn_ext_has_rel_bias(op)"
-# file -> the text that opens its FLASH_ATTN_EXT support decision; the call must appear within WINDOW chars after it
-SITES = {
-    "ggml/src/ggml-cann/ggml-cann.cpp": "case GGML_OP_FLASH_ATTN_EXT:\n            {\n                // K/V row lists",
-    "ggml/src/ggml-cuda/ggml-cuda.cu": "case GGML_OP_FLASH_ATTN_EXT:\n            return",
-    "ggml/src/ggml-et/ggml-et.cpp": "case GGML_OP_FLASH_ATTN_EXT:\n            if (",
-    "ggml/src/ggml-metal/ggml-metal-device.m": "case GGML_OP_FLASH_ATTN_EXT:\n            // K/V row lists",
-    "ggml/src/ggml-opencl/ggml-opencl.cpp": "case GGML_OP_FLASH_ATTN_EXT: {\n            // K/V row lists",
-    "ggml/src/ggml-openvino/ggml-openvino.cpp": "case GGML_OP_FLASH_ATTN_EXT: {\n        float scale",
-    "ggml/src/ggml-vulkan/ggml-vulkan.cpp": "case GGML_OP_FLASH_ATTN_EXT:\n            {\n                // K/V row lists",
-    "ggml/src/ggml-webgpu/ggml-webgpu.cpp": "// conservative support checks for whether the more resource-intensive",
-    "ggml/src/ggml-zdnn/ggml-zdnn.cpp": "case GGML_OP_FLASH_ATTN_EXT:\n            return",
-    "ggml/src/ggml-hexagon/ggml-hexagon.cpp": "static bool ggml_backend_hexagon_device_supports_op(",
-    "ggml/src/ggml-cpu/spacemit/ime.cpp": "// K/V row lists are handled by the generic CPU path",
-}
-WINDOW = 700
-
-
-def declines(text: str, anchor: str) -> bool:
-    i = text.find(anchor)
-    return i >= 0 and CALL in text[i:i + WINDOW]
-
-
-def test_every_site_declines():
-    missing = [f for f, a in SITES.items() if not declines((ROOT / f).read_text(), a)]
-    assert not missing, f"FLASH_ATTN_EXT with a rel bias is not declined in: {missing}"
-
-
-def test_meta_backend_refuses_a_head_split():
-    meta = (ROOT / "ggml/src/ggml-backend-meta.cpp").read_text()
-    body = meta[meta.find("auto handle_flash_attn_ext"):][:1500]
-    assert "ggml_flash_attn_ext_has_rel_bias(tensor)" in body
-
-
-def test_mutant_one_site():
-    f, a = next(iter(SITES.items()))
-    text = (ROOT / f).read_text().replace(CALL, "false")
-    assert not declines(text, a)
-
-
-if __name__ == "__main__":
-    import sys
-
-    import pytest
-
-    sys.exit(pytest.main([__file__, "-q"]))
-```
+   The committed `tests/test-flash-attn-rel-bias-decline-source.py` is the contract; this plan no longer carries a
+   copy of it (the 30d reviews grew it past the first draft). What it checks:
+   - `SITES` maps each backend file to the text that opens its FLASH_ATTN_EXT support decision. Within `WINDOW`
+     (700) characters after it, the call `ggml_flash_attn_ext_has_rel_bias(op)` must appear in a declining form:
+     `if (CALL)`, the IME override's `|| CALL)`, or `!CALL &&` in a support expression (CUDA, ET, WebGPU, zDNN).
+   - `RETURN_FORMS`: a site whose function does not return bool must decline with that function's type. Today
+     that is OpenVINO only (`return {false, "`, since `ggml_openvino_op_support` has no bool constructor).
+   - Six tests: `test_every_site_declines`, `test_decline_returns_the_functions_type`,
+     `test_meta_backend_refuses_a_head_split`, and three mutants, `test_mutant_one_site` (the call replaced by
+     `false`), `test_mutant_inverted_polarity` (every site's call negated) and `test_mutant_bare_return_false`
+     (OpenVINO's aggregate return replaced by `return false;`).
 
    Register it next to 30b-1's contract block in `tests/CMakeLists.txt`, with `NAME test-flash-attn-rel-bias-decline-source`
    and `LABEL "python;source-assert"` (it is not SYCL).
@@ -1237,7 +1191,9 @@ struct rel_case {
     const char * name;
     int64_t      n_kv, n_q, ne3;
     bool         sinks;
-    int32_t      q_base;  // position of query 0 of stream 0; stream s adds s
+    int32_t      q_base;    // position of query 0 of stream 0; stream s adds s
+    float        softcap;   // FA's logit_softcap; 0 = off
+    float        max_bias;  // FA's ALiBi max_bias; 0 = off (slope 1)
 };
 
 // The test's own bucket rule, written from the API comment, not shared with the kernel.
@@ -1433,12 +1389,15 @@ static std::vector<float> run_dense(const rel_shape & s, const host_data & h, bo
 }
 
 static const rel_case CASES[] = {
-    { "decode-split-kv  n_kv 1536 n_q 1",         1536, 1,   1, true,  1535 },
-    { "decode-ne3-2     n_kv 4096 n_q 1",         4096, 1,   2, true,  4095 },
-    { "one-chunk        n_kv 4096 n_q 7",         4096, 7,   1, true,  4089 },
-    { "one-chunk-ne3-2  n_kv 1536 n_q 7 nosink",  1536, 7,   2, false, 1529 },
-    { "tiled            n_kv 1536 n_q 512",       1536, 512, 1, true,  1024 },
-    { "beyond-extent    n_kv 1536 n_q 7",         1536, 7,   1, true,  2000 },
+    { "decode-split-kv  n_kv 1536 n_q 1",        1536, 1,   1, true,  1535, 0.0f, 0.0f },
+    { "decode-ne3-2     n_kv 4096 n_q 1",        4096, 1,   2, true,  4095, 0.0f, 0.0f },
+    { "one-chunk        n_kv 4096 n_q 7",        4096, 7,   1, true,  4089, 0.0f, 0.0f },
+    { "one-chunk-ne3-2  n_kv 1536 n_q 7 nosink", 1536, 7,   2, false, 1529, 0.0f, 0.0f },
+    { "tiled            n_kv 1536 n_q 512",      1536, 512, 1, true,  1024, 0.0f, 0.0f },
+    { "beyond-extent    n_kv 1536 n_q 7",        1536, 7,   1, true,  2000, 0.0f, 0.0f },
+    // the bias sits after the softcap and outside the ALiBi slope
+    { "softcap-alibi    n_kv 1536 n_q 7",        1536, 7,   1, true,  1529, 2.0f, 8.0f },
+    { "softcap-alibi-tiled n_kv 1536 n_q 512",   1536, 512, 1, true,  1024, 2.0f, 8.0f },
 };
 
 static void test_cpu_kernel() {
@@ -1468,6 +1427,10 @@ static void test_cpu_kernel() {
    - The mask is in the FA layout `[n_kv, n_q, 1, ne3]`; the dense side folds it into `bias`.
    - `run_dense`'s F32 bias is 72 MiB at the tiled case (1536 × 512 × 24 × 4 B), and its `kq` is as large. Those
      are the largest buffers.
+   - The two softcap-alibi cases (added in review) take `run_dense_capped` in the committed test: softcap(scale·kq),
+     then the rel bias, then `soft_max_ext(kq, mask, 1, max_bias)`, the order the API states. Their FA call passes
+     `max_bias` and `softcap`; the other cases pass 0 for both. The tiled twin exists because the one-chunk and
+     tiled arms add the bias separately, and a mutant in either arm fails only its own case.
 
 **RED.** Commit the decline contract and the numeric cases first.
 - The numeric cases abort on 30c's assert. That assert is RED evidence the bias was not computed: record the abort
@@ -1480,7 +1443,7 @@ static void test_cpu_kernel() {
 cd "$WT" && PATH=$HOME/miniconda3/bin:$PATH ./scripts/sycl-build.sh --dev test-flash-attn-rel-bias
 source /opt/intel/oneapi/setvars.sh --force
 ctest --test-dir build -R '^(test-flash-attn-rel-bias|test-flash-attn-rel-bias-decline-source)$' --output-on-failure -V
-# expect six "nmse" lines, each < 1e-6, then "PASS"; the decline contract: 3 passed
+# expect eight "nmse" lines, each < 1e-6, then "PASS"; the decline contract: 6 passed
 clang-format-19 --dry-run -Werror tests/test-flash-attn-rel-bias.cpp
 clang-format-19 --dry-run ggml/src/ggml-cpu/ops.cpp 2>&1 | grep -c 'ops.cpp:'   # compare with the base count
 ```
@@ -1491,7 +1454,7 @@ clang-format-19 --dry-run ggml/src/ggml-cpu/ops.cpp 2>&1 | grep -c 'ops.cpp:'   
   predicates change, re-check the names.
 - The NMSE floor: K/V are F16 on both sides, and the dense side runs `soft_max_ext` in F32 on an F32 mask.
   - If a case misses `1e-6` with a nonzero table while the zero-table control is bit-equal, the arm is fine and the
-    floor is the two softmax formulations. Report the six numbers to the lead; do not loosen the threshold yourself.
+    floor is the two softmax formulations. Report the eight numbers to the lead; do not loosen the threshold yourself.
   - A failing control means the arm changed a score it should not have touched.
 - `ggml_soft_max_add_sinks` and a per-head mask (`ne2 = n_head`) in `soft_max_ext` are what Inkling's FA-off path
   uses today (`llama-graph.cpp:3265`), so the dense side is the real FA-off arithmetic.
