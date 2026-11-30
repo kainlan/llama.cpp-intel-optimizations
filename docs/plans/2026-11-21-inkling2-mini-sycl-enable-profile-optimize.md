@@ -6522,7 +6522,9 @@ into planned, cache-owned scratch is allowed for prompts; the F16 arm is scaffol
 is the target; AoS stays the only layout; decode is untouched. `MOE_TENSOR_GATE_UP` is its own role: every
 role-indexed array grows with it, every switch names it with no default arm, and the pair-GLU does not apply to it.
 NVFP4 is not staged: `moe_pp_batched_takes_staged_type` excludes it through `moe_type_has_immutable_host_recipe`,
-and the B50 host route, the CPU-island refusal and the host recipe pools do not change. No new host wait, no
+and the B50 host route, the CPU-island refusal and the host recipe pools do not change. *Withdrawn for the prompt
+executor on 2026-11-30 (Task 29, `docs/plans/2026-11-30-inkling2-t29-b50-prompt-ring.md`, "Ruling change"): NVFP4 is
+staged; the CPU decode recipe, the host recipe pools, the CPU-island refusal, AoS and decode stay.* No new host wait, no
 allocation outside the unified cache, and the leases and the ring claim are held until the done event. The ring
 order (R5): option A, as its own step 1d after steps a, b and c (below). The route seam: the direct route steps aside
 for a prompt node only when the claim holds and the device has a planned ring weight slot; a decline the executor
@@ -8747,7 +8749,7 @@ tests for the lead.
 
 **Gotchas.**
 - `pp_stream_windowed` (`:100927-100929`) stays false for the WOQ arm. NVFP4 is never staged
-  (`moe_type_has_immutable_host_recipe`).
+  (`moe_type_has_immutable_host_recipe`). *(Superseded by Task 29: a windowed NVFP4 op runs the WOQ arm.)*
 - The phase loop (`:101619-101630`) gives the WOQ arm one phase. Do not split it.
 - The scale pointer is `sycl::half *`. Offsets are in halves in the GEMM call and in bytes in the dense layout's
   `scale_base`: compute it once and name the unit.

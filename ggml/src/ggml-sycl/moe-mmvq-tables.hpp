@@ -281,8 +281,9 @@ namespace ggml_sycl {
 // Q1_0 and NVFP4 host experts run an immutable recipe: a HOST_CPU recipe whose host workspace is planned for the
 // micro-batch (plan_moe_host_workspace) and checked exactly by validate_moe_execution_recipe, never the pinned buffer
 // pool the other host experts share. The prompt CPU island does not run them for that reason
-// (ggml_sycl_moe_pp_cpu_island_runs_type), and the ring does not stage them (moe_pp_batched_takes_staged_type). On a
-// device they need nothing of their own: the capability query answers the MMVQ_COMPAT id kernel for them, but more
+// (ggml_sycl_moe_pp_cpu_island_runs_type), and, for NVFP4, the ring stages them for the prompt executor all the same
+// (moe_pp_batched_takes_staged_type, Task 29c): immutability is the host recipe's, not a staging rule. On a device
+// they need nothing of their own: the capability query answers the MMVQ_COMPAT id kernel for them, but more
 // narrowly than for other MMVQ id types (only an expert local to the submitting card, in AOS, with a block-aligned K),
 // and validate_moe_execution_recipe checks the direct kernel's recipe by its kernel, not by this type test. They are
 // also the types the MMID direct route in ggml_sycl_mul_mat_id runs on the primary card, so the planner's MMID
@@ -465,13 +466,12 @@ inline bool moe_pp_batched_supports_layout(enum ggml_type        type,
 //     other type on a hybrid layer (ggml_sycl_moe_pp_batched_admits_op).
 // IQ1_S, IQ1_M and IQ4_XS gained MMVQ-ID kernels in Track C Task H1 (llama.cpp-w4qk), so they now reach the staged
 // claim alongside the other IQ types. MXFP4 has no f16 row at AOS: the ring stages nothing of it, so its layer stays
-// hybrid. NVFP4 has both, and is still left out with Q1_0 by a third term: their host experts run an immutable host
-// recipe with its own planned workspace (moe_type_has_immutable_host_recipe), so a layer with an NVFP4 host expert
-// keeps the route it has (the B50's host route, the CPU island's refusal), and only a prompt whose every NVFP4 expert
-// is on the device runs this executor.
+// hybrid. NVFP4 has both and is staged (owner ruling 2026-11-30, Inkling plan Task 29, withdrawing the 2026-11-24
+// "NVFP4 is not staged"): the executor's WOQ arm repacks a staged NVFP4 slot per window. Its host experts still run
+// the immutable host recipe for decode and the CPU island still refuses them (moe_type_has_immutable_host_recipe,
+// which this helper does not ask). Q1_0 has no f16 row, so it is never staged.
 inline bool moe_pp_batched_takes_staged_type(enum ggml_type type) {
-    return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && moe_mmvq_admission_supports_type(type) &&
-           moe_pp_batched_f16_supports_layout(type, GGML_LAYOUT_AOS);
+    return moe_mmvq_admission_supports_type(type) && moe_pp_batched_f16_supports_layout(type, GGML_LAYOUT_AOS);
 }
 
 // Whether an expert of `type` has a consumer of the PP MoE oneDNN scratch ring, in any layout: the batched prompt

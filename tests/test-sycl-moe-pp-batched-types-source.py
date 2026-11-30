@@ -90,9 +90,9 @@ dequant. These claims pin that shape:
       hold_until), and its drain is the one drain (drain_submitted_phases forwards to it), for this path, for a
       deferred expert the phase loop declines, and for an exception that unwinds the executor.
   (s) one type question for a host-staged weight (llama.cpp-3460): moe_pp_batched_takes_staged_type in
-      moe-mmvq-tables.hpp is exactly a type without an immutable host recipe (moe_type_has_immutable_host_recipe:
-      Q1_0 and NVFP4, whose host experts keep their own planned workspace, so NVFP4 is never staged although it has
-      an f16 row), an MMVQ-ID kernel (moe_mmvq_admission_supports_type) and an f16 row at AOS. The staged claim asks it
+      moe-mmvq-tables.hpp is exactly an MMVQ-ID kernel (moe_mmvq_admission_supports_type) and an f16 row at AOS. The
+      immutable host recipe (moe_type_has_immutable_host_recipe: Q1_0, NVFP4) is not asked, since 2026-11-30 (Task
+      29c); Q1_0 has no f16 row. The staged claim asks it
       through ggml_sycl_moe_pp_batched_claims_staged_type, which is exactly it beside the runtime knobs
       (ggml_sycl_moe_pp_batched_takes_layout at AOS), and the cost model's device-rate seed (moe_exec_dev_gflops_seed)
       asks it before it seeds any type but MXFP4; none of them asks either table term itself. So no type is seeded at
@@ -256,8 +256,7 @@ LEASE_HELPER = "auto retain_expert_leases_until = [&](const sycl::event & until)
 HOLD_TAKE_HEAD = "void take_leases() {"
 HOLD_UNTIL_HEAD = "void hold_until(const sycl::event & until) {"
 STAGED_TYPE = "moe_pp_batched_takes_staged_type"
-STAGED_TYPE_BODY = ("{ return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && "
-                    "moe_mmvq_admission_supports_type(type) && "
+STAGED_TYPE_BODY = ("{ return moe_mmvq_admission_supports_type(type) && "
                     "moe_pp_batched_f16_supports_layout(type, GGML_LAYOUT_AOS); }")
 CLAIMS_STAGED_TYPE = "ggml_sycl_moe_pp_batched_claims_staged_type"
 CLAIMS_STAGED_TYPE_BODY = ("{ return moe_pp_batched_takes_staged_type(type) && "
@@ -1379,8 +1378,7 @@ def claim_s_staged_type(s):
     if helper is None:
         return [f"{STAGED_TYPE} is not defined exactly once in moe-mmvq-tables.hpp"]
     if helper != STAGED_TYPE_BODY:
-        fails.append(f"{STAGED_TYPE} is not exactly a type without an immutable host recipe, an MMVQ-ID kernel and "
-                     "an f16 row at AOS")
+        fails.append(f"{STAGED_TYPE} is not exactly an MMVQ-ID kernel and an f16 row at AOS")
     claim = claim_predicate_body(s["sycl"])
     if claim is None:
         return fails + ["the plan-taking ggml_sycl_moe_pp_onednn_batched_claims_tensor definition was not found"]
@@ -1920,7 +1918,8 @@ MUTANTS = [
     ("r", "sycl", "ggml_sycl::retain_handles_until_event_or_keep(leases, until);", ""),
     ("s", "tables", "moe_mmvq_admission_supports_type(type) && moe_pp_batched_f16_supports_layout(",
      "moe_pp_batched_f16_supports_layout("),
-    ("s", "tables", "return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && ", "return "),
+    ("s", "tables", "{ return moe_mmvq_admission_supports_type(type) && ",
+     "{ return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && moe_mmvq_admission_supports_type(type) && "),
     ("s", "tables", "&& moe_pp_batched_f16_supports_layout(type, GGML_LAYOUT_AOS); }",
      "&& moe_pp_batched_f16_supports_layout(type, GGML_LAYOUT_SOA); }"),
     ("s", "sycl", STAGED_CLAIM_HEAD, "planned = plan != nullptr && moe_mmvq_admission_supports_type(weight->type) && "),

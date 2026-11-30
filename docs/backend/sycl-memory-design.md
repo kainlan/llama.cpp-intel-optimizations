@@ -3912,7 +3912,8 @@ The rule is the header comment of `moe-ring-consumer.hpp`: its clauses (a) to
 dry run apply it and what was measured. The ring uses of a type come from
 `moe_pp_ring_uses_of_type` in `moe-mmvq-tables.hpp`, and (b)'s other device
 route is the MMID direct route (`moe_mmid_direct_route_runs_type`, Q1_0 and
-NVFP4), so the drop set today is NVFP4 alone. A model whose IQ1_S, IQ1_M or
+NVFP4), so the drop set was NVFP4 alone until Task 29c (2026-11-30) made NVFP4
+a staged type; it is empty today. A model whose IQ1_S, IQ1_M or
 IQ4_XS experts overflow a card therefore still pays the ring's room; that is a
 known cost, owed as a follow-up in the Inkling plan.
 
