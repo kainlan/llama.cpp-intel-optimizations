@@ -5952,7 +5952,8 @@ if (Python3_Interpreter_FOUND)
         NAME test-sycl-staged-ring-route-source
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-staged-ring-route-source.py
         LABEL "sycl;python;source-assert"
-        TIMEOUT 120)
+        # The contract takes about 100 to 140 s under the host's permanent load (60 to 100), past a 120 s limit.
+        TIMEOUT 300)
 endif()
 
 # A staging allocation the card does not grant on the MoE prompt path of ggml_sycl_mul_mat_id refuses the op by name
