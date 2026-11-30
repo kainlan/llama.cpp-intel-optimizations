@@ -16336,7 +16336,8 @@ static uint64_t ggml_sycl_moe_stream_staged_types() {
 }
 
 // Whether NVFP4 prompt experts take the batched executor's WOQ arm: the window ring's per-expert unit for them is the
-// WOQ planes (moe_stream_expert_unit_bytes). Defined beside the two switches it reads, after their #if.
+// WOQ planes (moe_stream_expert_unit_bytes). Defined after the #if GGML_SYCL_DNNL block (its #endif) that holds the
+// two switches it reads.
 static bool ggml_sycl_moe_stream_nvfp4_woq();
 
 // The planner's per-tensor view of an inventory: the stage publishes it, and the plan dry run builds its own.
@@ -90032,10 +90033,11 @@ static bool ggml_sycl_moe_pp_woq_enabled() {
 
 // NVFP4's own WOQ switch (moe_pp_batched_woq_arm_runs): GGML_SYCL_MOE_PP_WOQ_NVFP4, read once, default on, and the
 // oneDNN version, since an oneDNN older than 3.13 computes woq_gemm_batch_nvfp4's transposed sub-byte weights wrong.
-// Off, NVFP4's prompt experts run the f16 arm in the same planned slot. It is asked for an NVFP4 op and by the window
-// sizing (ggml_sycl_moe_stream_nvfp4_woq, Task 29e), which the inventory intake asks on every load, so the WARN below
-// prints at most once, on the first load under GGML_SYCL_MOE_PP_WOQ, of any model's type. It is under the oneDNN
-// guard, as the wrapper it asks is: a build without oneDNN runs neither arm.
+// Off, NVFP4's prompt experts run the f16 arm in the same planned slot. Only ggml_sycl_moe_stream_nvfp4_woq asks it
+// (Inkling Task 29e (llama.cpp-bkc8)), for an NVFP4 op and for the window sizing, which the inventory intake asks on
+// every load, so the WARN below prints at most once, on the first model load with GGML_SYCL_MOE_PP_WOQ on, whatever
+// the model's expert types. It is under the oneDNN guard, as the wrapper it asks is: a build without oneDNN runs
+// neither arm.
 static bool ggml_sycl_moe_pp_woq_nvfp4_enabled() {
     static const bool enabled = []() {
         const char * env = std::getenv("GGML_SYCL_MOE_PP_WOQ_NVFP4");
@@ -91202,9 +91204,11 @@ static void mxfp4_pp_batched_profile_record_graph_total(double graph_us) {
 #endif
 
 // Whether the batched executor runs NVFP4 prompt experts on the WOQ arm (moe_pp_batched_woq_arm_runs:
-// GGML_SYCL_MOE_PP_WOQ and GGML_SYCL_MOE_PP_WOQ_NVFP4, the oneDNN version included). The window ring's sizing asks it
-// (Task 29e): the stream phase and the auto-ubatch fit through ggml_sycl_moe_stream_set_window, the planner through
-// its kv intake. A build without oneDNN runs neither arm.
+// GGML_SYCL_MOE_PP_WOQ and GGML_SYCL_MOE_PP_WOQ_NVFP4, the oneDNN version included), the one spelling of that
+// decision (Inkling Task 29e (llama.cpp-bkc8)): the executor's pp_woq_arm asks it for an NVFP4 op, and the window
+// ring's sizing asks it, the stream phase and the auto-ubatch fit through ggml_sycl_moe_stream_set_window and the
+// planner through its kv intake, so the window is sized for the arm that runs. A build without oneDNN runs neither
+// arm.
 static bool ggml_sycl_moe_stream_nvfp4_woq() {
 #if GGML_SYCL_DNNL
     return ggml_sycl_moe_pp_woq_enabled() && ggml_sycl_moe_pp_woq_nvfp4_enabled();
@@ -101947,12 +101951,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const bool pp_woq_enabled = ggml_sycl_moe_pp_woq_enabled();
             // The WOQ arm is MXFP4's and NVFP4's (moe_pp_batched_woq_arm_runs): MXFP4's under GGML_SYCL_MOE_PP_WOQ,
             // NVFP4's under that and its own switch as well. Every other type the tables take, and either of those two
-            // with its switch off, runs the f16 arm. Here NVFP4's switch is asked only for an NVFP4 op, the one type
-            // that reads it; the window sizing asks it too (ggml_sycl_moe_stream_nvfp4_woq), and its oneDNN-version
-            // WARN still prints at most once.
+            // with its switch off, runs the f16 arm. NVFP4's term is ggml_sycl_moe_stream_nvfp4_woq, the one spelling
+            // the window ring's sizing and the planner read too (Inkling Task 29e (llama.cpp-bkc8)), so the window is
+            // sized for the arm this op runs.
             const bool pp_woq_arm =
                 moe_pp_batched_woq_arm_runs(src0->type, route_layout, pp_woq_enabled,
-                                            src0->type == GGML_TYPE_NVFP4 && ggml_sycl_moe_pp_woq_nvfp4_enabled());
+                                            src0->type == GGML_TYPE_NVFP4 && ggml_sycl_moe_stream_nvfp4_woq());
             // NVFP4's WOQ arm: a GEMM over the experts' stored-order nibbles and f16 scales, in dense planes
             // (moe_pp_woq_nvfp4_dense_planes), where MXFP4's has one planned slot per expert.
             const bool pp_woq_nvfp4 = pp_woq_arm && src0->type == GGML_TYPE_NVFP4;

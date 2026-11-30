@@ -8,7 +8,7 @@
 #include "expert-slot.hpp"
 #include "moe-exec-cost.hpp"
 #include "moe-exec-policy.hpp"
-#include "moe-mmvq-tables.hpp"  // moe_pp_batched_f16_window_experts: the window the ring is sized to
+#include "moe-mmvq-tables.hpp"  // the window: moe_pp_batched_f16_window_experts, moe_pp_woq_nvfp4_expert_slot_bytes
 #include "moe-stream-ring.hpp"
 #include "moe-swap-driver.hpp"  // moe_swap_plan_view: what moe_swap_plan_view_build fills
 #include "unified-cache.hpp"
@@ -245,21 +245,20 @@ struct moe_stream_window_hints {
     // loan-invariant.
     size_t lent_bytes        = 0;
     // NVFP4 experts take the executor's WOQ arm (GGML_SYCL_MOE_PP_WOQ and GGML_SYCL_MOE_PP_WOQ_NVFP4 both on): their
-    // unit in the planned slot is the dense WOQ planes, not f16 (moe_stream_expert_unit_bytes, Task 29e).
+    // unit in the planned slot is the dense WOQ planes, not f16 (moe_stream_expert_unit_bytes, Inkling Task 29e
+    // (llama.cpp-bkc8)).
     bool   nvfp4_woq         = false;
 };
 
 // One expert's unit in the executor's planned weight slot for `item`'s matrix: the bytes one phase holds per expert.
 // The f16 arm dequantizes ncols x nrows halves. NVFP4 on the WOQ arm repacks into a nibble plane and an f16 scale
-// plane, each rounded to 256 bytes, as the load plans the slot (src/llama-model.cpp, the WOQ branch) and the executor
-// lays it out (moe_pp_woq_nvfp4_dense_planes).
+// plane, each rounded to 256 bytes (moe_pp_woq_nvfp4_expert_slot_bytes), as the load plans the slot
+// (src/llama-model.cpp, the WOQ branch) and the executor lays it out (moe_pp_woq_nvfp4_dense_planes).
 static inline size_t moe_stream_expert_unit_bytes(const moe_stream_item & item, const moe_stream_window_hints & h) {
     const size_t k = static_cast<size_t>(item.ncols);
     const size_t n = static_cast<size_t>(item.nrows);
     if (h.nvfp4_woq && item.type == GGML_TYPE_NVFP4) {
-        const size_t nibbles = (n * (k / 2) + 255) / 256 * 256;
-        const size_t scales  = ((k / moe_pp_woq_nvfp4_scale_group) * n * 2 + 255) / 256 * 256;
-        return nibbles + scales;
+        return moe_pp_woq_nvfp4_expert_slot_bytes(k, n);
     }
     return k * n * 2;
 }

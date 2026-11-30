@@ -3320,6 +3320,7 @@ def _window_helper_pinned(raw_cpp: str) -> bool:
         and helper.count(re.sub(r"\s+", "", _WINDOW_CAP_FILL)) == 1
         and helper.count(re.sub(r"\s+", "", _WINDOW_LENT_FILL)) == 1
         and helper.count(re.sub(r"\s+", "", _WINDOW_WOQ_FILL)) == 1
+        and helper.count("op.window.nvfp4_woq=") == 1  # the one assignment: no override after the fill
         and flat.count("ggml_sycl_moe_stream_set_window(") == 3  # the definition, prepare and the fit
         and flat.count(re.sub(r"\s+", "", _WINDOW_PREPARE_FILL)) == 1
         and flat.count(re.sub(r"\s+", "", _RING_WINDOW_FILL)) == 1
@@ -3337,9 +3338,10 @@ def test_both_ring_sizings_read_one_window_helper():
         (_WINDOW_CAP_FILL, "op.window.group_cap = 0;"),
         (_WINDOW_LENT_FILL, ""),
         (_WINDOW_WOQ_FILL, "op.window.nvfp4_woq = false;"),
+        (_WINDOW_WOQ_FILL, _WINDOW_WOQ_FILL + " op.window.nvfp4_woq = false;"),
         (_WINDOW_PREPARE_FILL, ""),
     ],
-    ids=["no-slot", "no-cap", "no-lent-bytes", "no-woq-unit", "prepare-skips-window"],
+    ids=["no-slot", "no-cap", "no-lent-bytes", "no-woq-unit", "woq-unit-overridden", "prepare-skips-window"],
 )
 def test_the_window_helper_pin_has_a_mutation_witness(old, new):
     mutated = _mutate_raw_ws_tolerant(GGML_SYCL_CPP, old, new)

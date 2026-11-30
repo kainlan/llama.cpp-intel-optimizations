@@ -558,7 +558,8 @@ static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &    
                 // slot layout byte-for-byte: nibbles (k*n/2 bytes) then the
                 // scales, each 256-aligned. NVFP4's scales are f16, one per
                 // kNvfp4ScaleGroup elements; every other type keeps MXFP4's
-                // e8m0 scales ((k/kMxfp4BlockSize)*n bytes).
+                // e8m0 scales ((k/kMxfp4BlockSize)*n bytes). NVFP4's copy of moe_pp_woq_nvfp4_expert_slot_bytes
+                // (ggml-sycl/moe-mmvq-tables.hpp), which this file cannot include.
                 const size_t nibble_bytes = llama_model_sycl_align_up(n * (k / 2), 256);
                 const size_t scale_bytes =
                     tensor.type == GGML_TYPE_NVFP4 ?

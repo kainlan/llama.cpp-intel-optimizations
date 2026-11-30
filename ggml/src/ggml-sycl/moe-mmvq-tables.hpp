@@ -436,6 +436,16 @@ inline bool moe_pp_woq_nvfp4_dense_planes(size_t k, size_t n, size_t active, moe
     return true;
 }
 
+// One NVFP4 expert's share of the WOQ arm's planned slot, a K x N matrix: its nibble plane and its f16 scale plane,
+// each rounded to 256 bytes, so `active` experts' dense planes (moe_pp_woq_nvfp4_dense_planes) never pass `active`
+// times it. The window ring's sizing reads it (moe_stream_expert_unit_bytes, Inkling Task 29e (llama.cpp-bkc8)).
+// src/llama-model.cpp plans the slot with its own copy of this formula, since it cannot include this header.
+inline size_t moe_pp_woq_nvfp4_expert_slot_bytes(size_t k, size_t n) {
+    const size_t nibbles = (n * (k / 2) + 255) / 256 * 256;
+    const size_t scales  = ((k / moe_pp_woq_nvfp4_scale_group) * n * 2 + 255) / 256 * 256;
+    return nibbles + scales;
+}
+
 // The one question both gates ask. woq_enabled is GGML_SYCL_MOE_PP_WOQ; aos_enabled is
 // GGML_SYCL_MOE_PP_F16_BATCHED_AOS, which set to 0 drops every non-MXFP4 entry (the SOA ones too, despite
 // the name) and so restricts the executor to MXFP4 as it was before llama.cpp-348c. This function's WOQ branch counts

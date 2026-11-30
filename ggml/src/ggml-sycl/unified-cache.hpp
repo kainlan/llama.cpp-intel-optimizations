@@ -813,7 +813,8 @@ struct placement_kv_info {
     // copies the inventory in; a test sets them directly. Mask 0 sizes no ring and holds no room.
     uint64_t              moe_stream_staged_types  = 0;
     size_t                moe_stream_group_cap     = 0;
-    // NVFP4's prompt experts take the WOQ arm, so the window ring's per-expert unit is its planes (Task 29e).
+    // NVFP4's prompt experts take the WOQ arm, so the window ring's per-expert unit is its planes (Inkling Task 29e
+    // (llama.cpp-bkc8)).
     bool                  moe_stream_nvfp4_woq     = false;
     // GGML_SYCL_MOE_SPREAD_PLACEMENT: the single-device planner walks the routed experts in the spread order when they
     // do not all fit; a multi-device plan ignores it and keeps the layer-first order. The backend fills it where it

@@ -1120,9 +1120,10 @@ void test_fused_gate_up_is_a_ring_role() {
           fi.role_items_max == 128);
 }
 
-// Task 29e: the window's per-expert unit is the executor arm's. NVFP4 on the WOQ arm takes align256(n*k/2) +
-// align256((k/16)*n*2) bytes of the planned slot (src/llama-model.cpp, the WOQ slot), not n*k*2. Inkling's layer: 128
-// host experts of a 2304 x 2304 gate_up and a 1152 x 2304 down, the slot 128 x 3,317,760, and 8.6 GB resident.
+// Inkling Task 29e (llama.cpp-bkc8): the window's per-expert unit is the executor arm's. NVFP4 on the WOQ arm takes
+// align256(n*k/2) + align256((k/16)*n*2) bytes of the planned slot (src/llama-model.cpp, the WOQ slot), not n*k*2.
+// Inkling's layer: 128 host experts of a 2304 x 2304 gate_up and a 1152 x 2304 down, the slot 128 x 3,317,760, and
+// 8.6 GB resident.
 void test_nvfp4_window_unit_is_its_woq_planes() {
     placement_plan plan{};
     for (int e = 0; e < 128; ++e) {
@@ -1154,6 +1155,12 @@ void test_nvfp4_window_unit_is_its_woq_planes() {
     moe_stream_item q4 = gate_up;
     q4.type            = GGML_TYPE_Q4_0;
     CHECK(ggml_sycl::moe_stream_expert_unit_bytes(q4, hints) == 10616832);  // another type keeps the f16 arm's unit
+    // Inkling's planes are already 256-aligned; a 128 x 5 matrix's are not: 320 nibble bytes round to 512 and 80 scale
+    // bytes to 256, so each plane's rounding is checked (400 unrounded, 576 or 592 with one plane unrounded).
+    moe_stream_item small = gate_up;
+    small.ncols           = 128;
+    small.nrows           = 5;
+    CHECK(ggml_sycl::moe_stream_expert_unit_bytes(small, hints) == 768);
 
     hints.nvfp4_woq    = false;
     const auto f16_geo = ggml_sycl::moe_stream_plan_ring_geometry(plan, 0, nullptr, claims_all, hints);

@@ -107,12 +107,14 @@ dequant. These claims pin that shape:
       BF16 (the BF16 direct route) plans none, so its RUNTIME zone carries no ring nobody would use.
   (u) the WOQ arm a dispatch runs is one header question: moe_pp_batched_woq_arm_runs (moe-mmvq-tables.hpp) is the
       type's WOQ row under GGML_SYCL_MOE_PP_WOQ and, for NVFP4, its own switch, and the executor's pp_woq_arm is that
-      call alone. The claim does not move with it: moe_pp_batched_supports_layout takes the WOQ row for MXFP4 only, so
-      NVFP4 is claimed through its f16 row under the AOS knob whichever arm then runs it. NVFP4's switch
-      (ggml_sycl_moe_pp_woq_nvfp4_enabled) reads GGML_SYCL_MOE_PP_WOQ_NVFP4 once, asks the oneDNN version
-      (DnnlGemmWrapper::woq_nvfp4_library_ok) and WARNs when the version alone turns the arm off; it is defined under
-      #if GGML_SYCL_DNNL, as the wrapper is, and catalogued. Its repack and its GEMM each run under pp_woq_nvfp4 and
-      take the dense planes from moe_pp_woq_nvfp4_dense_planes, asked once; the MXFP4 WOQ GEMM stays under pp_woq_arm.
+      call alone, its NVFP4 term asked of ggml_sycl_moe_stream_nvfp4_woq, which the window ring's sizing reads too
+      (Inkling Task 29e (llama.cpp-bkc8)). The claim does not move with it: moe_pp_batched_supports_layout takes the
+      WOQ row for MXFP4 only, so NVFP4 is claimed through its f16 row under the AOS knob whichever arm then runs it.
+      NVFP4's switch (ggml_sycl_moe_pp_woq_nvfp4_enabled) reads GGML_SYCL_MOE_PP_WOQ_NVFP4 once, asks the oneDNN
+      version (DnnlGemmWrapper::woq_nvfp4_library_ok) and WARNs when the version alone turns the arm off; it is defined
+      under #if GGML_SYCL_DNNL, as the wrapper is, and catalogued. Its repack and its GEMM each run under pp_woq_nvfp4
+      and take the dense planes from moe_pp_woq_nvfp4_dense_planes, asked once; the MXFP4 WOQ GEMM stays under
+      pp_woq_arm.
       The NVFP4 GEMM's operands are pinned whole and in order (each group's planes lo nibble planes and lo scale planes
       in), its first scale plane sits at the dense layout's scale_offset_bytes, and the repack writes from the same two
       bases. After the helper fills the planes the admission asserts that they are its own per-expert sizes and end
@@ -265,13 +267,14 @@ STAGED_CLAIM_HEAD = "planned = plan != nullptr && ggml_sycl_moe_pp_batched_claim
 SEED_GATE = "if (!moe_pp_batched_takes_staged_type(t)) { return MOE_EXEC_DEV_GFLOPS_PER_ROW_SEED; }"
 # The WOQ table's rows: MXFP4's repack reads its SOA or XMX_TILED planes, NVFP4's reads its AOS blocks.
 WOQ_ROWS = {"GGML_TYPE_MXFP4": ["GGML_LAYOUT_SOA", "GGML_LAYOUT_XMX_TILED"], "GGML_TYPE_NVFP4": ["GGML_LAYOUT_AOS"]}
-# Which arm a dispatch runs, asked of the header, and the claim's WOQ branch, which stays MXFP4's alone. NVFP4's
-# switch is asked only for an NVFP4 op, so its oneDNN-version WARN never prints for another type's model.
+# Which arm a dispatch runs, asked of the header, and the claim's WOQ branch, which stays MXFP4's alone. NVFP4's term
+# is ggml_sycl_moe_stream_nvfp4_woq, the one spelling the window ring's sizing reads too (Inkling Task 29e
+# (llama.cpp-bkc8)), asked only for an NVFP4 op.
 WOQ_ARM_FN = "moe_pp_batched_woq_arm_runs"
 WOQ_ARM_BODY = ("{ return woq_enabled && moe_pp_batched_woq_supports_layout(type, layout) && "
                 "(type != GGML_TYPE_NVFP4 || nvfp4_woq_enabled); }")
 WOQ_ARM_LINE = ("const bool pp_woq_arm = moe_pp_batched_woq_arm_runs(src0->type, route_layout, pp_woq_enabled, "
-                "src0->type == GGML_TYPE_NVFP4 && ggml_sycl_moe_pp_woq_nvfp4_enabled());")
+                "src0->type == GGML_TYPE_NVFP4 && ggml_sycl_moe_stream_nvfp4_woq());")
 WOQ_NVFP4_LINE = "const bool pp_woq_nvfp4 = pp_woq_arm && src0->type == GGML_TYPE_NVFP4;"
 WOQ_CLAIM_BRANCH = ("if (woq_enabled && type == GGML_TYPE_MXFP4 && moe_pp_batched_woq_supports_layout(type, layout)) "
                     "{ return true; }")
@@ -1959,8 +1962,8 @@ MUTANTS = [
     # The arm asked of the table again, or with NVFP4's switch forced on or dropped from the header.
     ("u", "sycl", WOQ_ARM_LINE,
      "const bool pp_woq_arm = pp_woq_enabled && moe_pp_batched_woq_supports_layout(src0->type, route_layout);"),
-    ("u", "sycl", WOQ_ARM_LINE, WOQ_ARM_LINE.replace("ggml_sycl_moe_pp_woq_nvfp4_enabled()", "true")),
-    # NVFP4's switch asked for every type again, which logs its version WARN on an MXFP4 or Q4_0 model.
+    ("u", "sycl", WOQ_ARM_LINE, WOQ_ARM_LINE.replace("ggml_sycl_moe_stream_nvfp4_woq()", "true")),
+    # NVFP4's term asked for every type, no longer NVFP4's alone.
     ("u", "sycl", WOQ_ARM_LINE, WOQ_ARM_LINE.replace("src0->type == GGML_TYPE_NVFP4 && ", "")),
     ("u", "tables", WOQ_ARM_BODY, "{ return woq_enabled && moe_pp_batched_woq_supports_layout(type, layout); }"),
     # The claim moves with the WOQ switch for NVFP4.
