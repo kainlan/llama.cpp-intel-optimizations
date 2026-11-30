@@ -330,6 +330,8 @@ def check_roles(s: Sources) -> None:
     if min(at) < 0 or at != sorted(at):
         raise ContractError("FAIL [pin G4]: the claim does not admit every classified role, GATE_UP staged or not, "
                             "before it reads the plan")
+    if "MOE_TENSOR_GATE_UP" in claim:
+        raise ContractError("FAIL [pin G4]: the claim refuses a fused gate_up weight")
     # G5
     if squash(BUNDLE_ROLE) not in block(be, BUNDLE_FN, "G5", "the gate/up XMX bundle"):
         raise ContractError("FAIL [pin G5]: the gate/up XMX bundle admits a role other than GATE and UP")
@@ -556,6 +558,12 @@ def self_test(raws: dict[str, str]) -> int:
                   "role == MOE_TENSOR_DOWN;\n"
                   "    if (!triplet_role && !(role == MOE_TENSOR_GATE_UP && !host_staged)) {\n"
                   "        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;")])
+    expect_fail("claim-refuses-fused-beside-unknown", "G4", B,
+                [("    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;",
+                  "    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    if (role == MOE_TENSOR_GATE_UP && host_staged) {\n        return false;\n    }\n"
                   "    layout_mode planned_layout = GGML_LAYOUT_AOS;")])
     expect_fail("claim-admits-unknown", "G4", B,
                 [("    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"

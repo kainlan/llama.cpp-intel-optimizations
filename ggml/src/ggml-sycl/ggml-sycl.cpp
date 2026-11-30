@@ -92499,11 +92499,12 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_sycl::place
 }
 
 // A MUL_MAT_ID node's second pass on the direct MMID route (ggml_sycl_mul_mat_id_with_direct_reentry), per thread:
-// the first pass names the node it asks a second pass for, and the second pass runs with the batched executor's claim
-// on that node's weight suppressed, so the node takes the route it took before the executor claimed it.
+// the first pass names the node it asks a second pass for, and the second pass runs with both of the batched
+// executor's claims on that node's weight suppressed (the resident claim and the staged layer's,
+// pp_onednn_batched_claims_staged_layer), so the node takes the route it took before the executor claimed it.
 struct ggml_sycl_mmid_direct_reentry {
     const ggml_tensor * requested         = nullptr;  // the executor declined this node before its first submission
-    const ggml_tensor * suppressed_weight = nullptr;  // the weight the executor does not claim during the second pass
+    const ggml_tensor * suppressed_weight = nullptr;  // the weight whose executor claims are suppressed (second pass)
 };
 
 static thread_local ggml_sycl_mmid_direct_reentry g_mmid_direct_reentry;
@@ -104814,7 +104815,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
 // row-map copy, and its ready guard submits a queue sync event as dst's ready event on the way out. Neither writes
 // dst, and the second pass publishes its own. By then the first pass has unwound, so the executor's ring slot claim
 // and its experts' leases are released, while the host ids snapshot stays in the graph-local ids cache and the prompt
-// admission in its cache: the second pass reads both again with no device wait. It runs with the executor's claim on
+// admission in its cache: the second pass reads both again with no device wait. It runs with the executor's claims on
 // the node's weight suppressed, so the node takes the route it took before the executor claimed it. One retry, never
 // a loop: the second pass cannot ask.
 static void ggml_sycl_mul_mat_id_with_direct_reentry(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
