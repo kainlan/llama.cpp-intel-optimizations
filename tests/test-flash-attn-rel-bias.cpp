@@ -204,7 +204,9 @@ struct rel_case {
     const char * name;
     int64_t      n_kv, n_q, ne3;
     bool         sinks;
-    int32_t      q_base;  // position of query 0 of stream 0; stream s adds s
+    int32_t      q_base;    // position of query 0 of stream 0; stream s adds s
+    float        softcap;   // FA's logit_softcap; 0 = off
+    float        max_bias;  // FA's ALiBi max_bias; 0 = off (slope 1)
 };
 
 // The test's own bucket rule, written from the API comment, not shared with the kernel.
@@ -224,10 +226,12 @@ struct host_data {
 
 // Every 97th cell is empty (kv_pos -1) and masked, except cell 13, which stays unmasked so that an empty cell's last
 // column is read. A cell after the query is masked (causal), except the last cell, which gets position q + 3 and
-// stays unmasked so that a negative distance is read. Every query sees at least cell 13.
+// stays unmasked so that a negative distance is read. Every query sees at least cell 13. With ALiBi (max_bias > 0) an
+// unmasked cell's mask is a finite value in (-2, 0], so slope*mask differs from mask; otherwise it is 0.
 static host_data make_data(const rel_shape & s, const rel_case & c, bool zero_table, uint32_t seed) {
     std::mt19937                          rng(seed);
-    std::uniform_real_distribution<float> u1(-1.0f, 1.0f), u2(-2.0f, 2.0f);
+    std::mt19937                          rng_mask(seed + 1);  // its own stream: the other inputs do not move
+    std::uniform_real_distribution<float> u1(-1.0f, 1.0f), u2(-2.0f, 2.0f), u3(0.0f, 2.0f);
     host_data                             h;
     h.q.resize(s.D * s.n_q * s.n_head * s.ne3);
     h.k.resize(s.D * s.n_kv * s.n_head_kv * s.ne3);
@@ -267,7 +271,8 @@ static host_data make_data(const rel_shape & s, const rel_case & c, bool zero_ta
             for (int64_t j = 0; j < s.n_kv; ++j) {
                 const int32_t kvp                     = h.kv_pos[sq * s.n_kv + j];
                 const bool    alive                   = j == 13 || j == s.n_kv - 1 || (kvp >= 0 && kvp <= qp);
-                h.mask[(sq * s.n_q + i) * s.n_kv + j] = ggml_fp32_to_fp16(alive ? 0.0f : -INFINITY);
+                const float   live                    = c.max_bias > 0.0f ? -u3(rng_mask) : 0.0f;
+                h.mask[(sq * s.n_q + i) * s.n_kv + j] = ggml_fp32_to_fp16(alive ? live : -INFINITY);
             }
         }
     }
@@ -330,7 +335,7 @@ static void upload_all(ggml_context * cin, const host_data & h) {
 }
 
 // FA with the rel bias (with_rel) or without it
-static std::vector<float> run_fa(const rel_shape & s, const host_data & h, bool sinks, bool with_rel) {
+static std::vector<float> run_fa(const rel_shape & s, const host_data & h, const rel_case & c, bool with_rel) {
     return run(
         [&](ggml_context * cin, ggml_context * cg) {
             ggml_tensor * q = ggml_new_tensor_4d(cin, GGML_TYPE_F32, s.D, s.n_q, s.n_head, s.ne3);
@@ -349,8 +354,9 @@ static std::vector<float> run_fa(const rel_shape & s, const host_data & h, bool 
             ggml_set_name(qp, "qp");
             ggml_tensor * kp = ggml_new_tensor_2d(cin, GGML_TYPE_I32, s.n_kv, s.ne3);
             ggml_set_name(kp, "kp");
-            ggml_tensor * out = ggml_flash_attn_ext(cg, q, k, v, m, 1.0f / std::sqrt((float) s.D), 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(out, sinks ? sk : nullptr);
+            ggml_tensor * out =
+                ggml_flash_attn_ext(cg, q, k, v, m, 1.0f / std::sqrt((float) s.D), c.max_bias, c.softcap);
+            ggml_flash_attn_ext_add_sinks(out, c.sinks ? sk : nullptr);
             if (with_rel) {
                 ggml_flash_attn_ext_set_rel_bias(out, t, qp, kp);
             }
@@ -360,9 +366,67 @@ static std::vector<float> run_fa(const rel_shape & s, const host_data & h, bool 
         [&](ggml_context * cin) { upload_all(cin, h); });
 }
 
+// The dense side with softcap and ALiBi, in the order the API states: softcap(scale*kq), then the rel bias, then
+// slope*mask. The bias is gathered per head into an F32 tensor and added with ggml_add, and soft_max_ext (scale 1)
+// adds slope*mask, so the slope multiplies the mask and not the bias.
+static std::vector<float> run_dense_capped(const rel_shape & s, const host_data & h, const rel_case & c) {
+    std::vector<float> rel(s.n_kv * s.n_q * s.n_head * s.ne3);
+    for (int64_t sq = 0; sq < s.ne3; ++sq) {
+        for (int64_t hd = 0; hd < s.n_head; ++hd) {
+            for (int64_t i = 0; i < s.n_q; ++i) {
+                const int32_t qp  = h.q_pos[sq * s.n_q + i];
+                const float * row = &h.table[((sq * s.n_q + i) * s.n_head + hd) * s.n_bucket];
+                for (int64_t j = 0; j < s.n_kv; ++j) {
+                    rel[((sq * s.n_head + hd) * s.n_q + i) * s.n_kv + j] =
+                        row[ref_bucket(qp, h.kv_pos[sq * s.n_kv + j], s.n_bucket)];
+                }
+            }
+        }
+    }
+    return run(
+        [&](ggml_context * cin, ggml_context * cg) {
+            ggml_tensor * q = ggml_new_tensor_4d(cin, GGML_TYPE_F32, s.D, s.n_q, s.n_head, s.ne3);
+            ggml_set_name(q, "q");
+            ggml_tensor * k = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.D, s.n_kv, s.n_head_kv, s.ne3);
+            ggml_set_name(k, "k");
+            ggml_tensor * v = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.D, s.n_kv, s.n_head_kv, s.ne3);
+            ggml_set_name(v, "v");
+            ggml_tensor * m = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.n_kv, s.n_q, 1, s.ne3);
+            ggml_set_name(m, "m");
+            ggml_tensor * sk = ggml_new_tensor_1d(cin, GGML_TYPE_F32, s.n_head);
+            ggml_set_name(sk, "s");
+            ggml_tensor * r = ggml_new_tensor_4d(cin, GGML_TYPE_F32, s.n_kv, s.n_q, s.n_head, s.ne3);
+            ggml_set_name(r, "rel");
+            const float   scale = 1.0f / std::sqrt((float) s.D);
+            ggml_tensor * kq    = ggml_mul_mat(cg, k, q);  // [n_kv, n_q, n_head, ne3]
+            if (c.softcap != 0.0f) {
+                // softcap first, as FA applies it: softcap * tanh(scale * kq / softcap)
+                kq = ggml_scale(cg, ggml_tanh(cg, ggml_scale(cg, kq, scale / c.softcap)), c.softcap);
+            } else {
+                kq = ggml_scale(cg, kq, scale);
+            }
+            kq = ggml_add(cg, kq, r);                             // then the rel bias
+            kq = ggml_soft_max_ext(cg, kq, m, 1.0f, c.max_bias);  // then slope*mask
+            if (c.sinks) {
+                ggml_soft_max_add_sinks(kq, sk);
+            }
+            ggml_tensor * vt  = ggml_cont(cg, ggml_permute(cg, v, 1, 0, 2, 3));  // [n_kv, D, n_head_kv, ne3]
+            ggml_tensor * kqv = ggml_mul_mat(cg, vt, kq);                        // [D, n_q, n_head, ne3]
+            return ggml_cont(cg, ggml_permute(cg, kqv, 0, 2, 1, 3));             // [D, n_head, n_q, ne3] as FA's dst
+        },
+        [&](ggml_context * cin) {
+            upload_all(cin, h);
+            set_named(cin, "rel", rel.data());
+        });
+}
+
 // The dense construction Inkling used before Inkling Task 30i: the bias gathered per head into an F32 mask, softmax
-// outside FA.
-static std::vector<float> run_dense(const rel_shape & s, const host_data & h, bool sinks) {
+// outside FA. With softcap or ALiBi the case takes run_dense_capped.
+static std::vector<float> run_dense(const rel_shape & s, const host_data & h, const rel_case & c) {
+    if (c.softcap != 0.0f || c.max_bias != 0.0f) {
+        return run_dense_capped(s, h, c);
+    }
+    const bool         sinks = c.sinks;
     std::vector<float> bias(s.n_kv * s.n_q * s.n_head * s.ne3);
     for (int64_t sq = 0; sq < s.ne3; ++sq) {
         for (int64_t hd = 0; hd < s.n_head; ++hd) {
@@ -407,12 +471,14 @@ static std::vector<float> run_dense(const rel_shape & s, const host_data & h, bo
 // The names say which CPU path the shape selects (ggml_compute_forward_flash_attn_ext_f16: use_split_kv_path for
 // neq1 == 1 && neq3 == 1 && nek1 >= 512, use_tiled for neq1 >= the Q tile); the test cannot observe the path.
 static const rel_case CASES[] = {
-    { "decode-split-kv  n_kv 1536 n_q 1",        1536, 1,   1, true,  1535 },
-    { "decode-ne3-2     n_kv 4096 n_q 1",        4096, 1,   2, true,  4095 },
-    { "one-chunk        n_kv 4096 n_q 7",        4096, 7,   1, true,  4089 },
-    { "one-chunk-ne3-2  n_kv 1536 n_q 7 nosink", 1536, 7,   2, false, 1529 },
-    { "tiled            n_kv 1536 n_q 512",      1536, 512, 1, true,  1024 },
-    { "beyond-extent    n_kv 1536 n_q 7",        1536, 7,   1, true,  2000 },
+    { "decode-split-kv  n_kv 1536 n_q 1",        1536, 1,   1, true,  1535, 0.0f, 0.0f },
+    { "decode-ne3-2     n_kv 4096 n_q 1",        4096, 1,   2, true,  4095, 0.0f, 0.0f },
+    { "one-chunk        n_kv 4096 n_q 7",        4096, 7,   1, true,  4089, 0.0f, 0.0f },
+    { "one-chunk-ne3-2  n_kv 1536 n_q 7 nosink", 1536, 7,   2, false, 1529, 0.0f, 0.0f },
+    { "tiled            n_kv 1536 n_q 512",      1536, 512, 1, true,  1024, 0.0f, 0.0f },
+    { "beyond-extent    n_kv 1536 n_q 7",        1536, 7,   1, true,  2000, 0.0f, 0.0f },
+    // the bias sits after the softcap and outside the ALiBi slope
+    { "softcap-alibi    n_kv 1536 n_q 7",        1536, 7,   1, true,  1529, 2.0f, 8.0f },
 };
 
 static void test_cpu_kernel() {
@@ -421,13 +487,13 @@ static void test_cpu_kernel() {
     for (const rel_case & c : CASES) {
         const rel_shape s = { 128, c.n_q, 24, 8, c.n_kv, c.ne3, 1025 };
         const host_data h = make_data(s, c, false, 1234);
-        const double    e = nmse(run_fa(s, h, c.sinks, true), run_dense(s, h, c.sinks));
+        const double    e = nmse(run_fa(s, h, c, true), run_dense(s, h, c));
         std::printf("%-40s nmse %.3e\n", c.name, e);
         CHECK(e < 1e-6);
         // control: a zero table adds exactly 0.0f, so FA with it is bit-equal to FA without it
         const host_data h0 = make_data(s, c, true, 1234);
-        const auto      a0 = run_fa(s, h0, c.sinks, true);
-        const auto      b0 = run_fa(s, h0, c.sinks, false);
+        const auto      a0 = run_fa(s, h0, c, true);
+        const auto      b0 = run_fa(s, h0, c, false);
         CHECK(a0.size() == b0.size() && std::memcmp(a0.data(), b0.data(), a0.size() * sizeof(float)) == 0);
     }
     ggml_backend_free(g_cpu);
