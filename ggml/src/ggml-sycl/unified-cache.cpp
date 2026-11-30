@@ -17342,6 +17342,7 @@ void unified_cache::enqueue_deferred_free(void * ptr, size_t size) {
 
     {
         std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
+        entry.sequence = ++deferred_free_sequence_;
         deferred_frees_.push_back(entry);
     }
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free: ptr=%p size=%zu\n", ptr, size);
@@ -17368,6 +17369,7 @@ void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle) {
 
     {
         std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
+        entry.sequence = ++deferred_free_sequence_;
         deferred_frees_.push_back(entry);
     }
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred managed free: ptr=%p size=%zu\n", handle.ptr, handle.size);
@@ -17393,6 +17395,7 @@ void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle, cons
 
     {
         std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
+        entry.sequence = ++deferred_free_sequence_;
         deferred_frees_.push_back(entry);
     }
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred managed free after event: ptr=%p size=%zu alloc_id=%llu\n", handle.ptr,
@@ -17419,6 +17422,7 @@ void unified_cache::enqueue_deferred_zone_free(vram_zone_id zone, void * ptr, si
 
     {
         std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
+        entry.sequence = ++deferred_free_sequence_;
         deferred_frees_.push_back(entry);
     }
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred zone free after event: zone=%s ptr=%p size=%zu\n", arena_zone_name(zone),
@@ -17654,59 +17658,7 @@ void unified_cache::process_deferred_frees_locked() {
             GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free pending: ptr=%p size=%zu\n", entry.ptr, entry.size);
             return false;
         }
-
-        if (entry.ptr) {
-            const bool is_arena = vram_owns(entry.ptr);
-            const bool is_pool  = !is_arena && layout_pool_ && layout_pool_->owns(entry.ptr);
-            if (entry.zone_managed) {
-                if (entry.zone != vram_zone_id::COUNT) {
-                    zone_free(entry.zone, entry.ptr);
-                }
-            } else if (is_arena) {
-                // Arena entries: just remove from deferred list, no sycl::free needed.
-                GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip arena ptr=%p size=%zu\n", entry.ptr, entry.size);
-            } else if (entry.managed) {
-                if (entry.handle.owner.valid()) {
-                    entry.handle.owner = {};
-                } else {
-                    if (release_registered_pointer(entry.handle.ptr, entry.handle.device) !=
-                        registered_release_status::RELEASED) {
-                        GGML_LOG_ERROR("[UNIFIED-CACHE] deferred managed free failed ptr=%p size=%zu\n", entry.ptr,
-                                       entry.size);
-                        GGML_ASSERT(false && "deferred managed release failed");
-                    }
-                }
-            } else if (!is_pool) {
-                if (!entry.has_event) {
-                    // Instead of queue_.wait() under rw_mutex_ (deadlock risk),
-                    // submit a barrier event and defer to the next cycle.
-                    try {
-                        entry.event     = submit_barrier_all();
-                        entry.has_event = true;
-                    } catch (...) {
-                        // If barrier submission fails, fall back to skipping
-                    }
-                    GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free: added barrier for ptr=%p\n", entry.ptr);
-                    return false;
-                }
-                alloc_metadata tracked{};
-                if (unified_lookup(entry.ptr, &tracked)) {
-                    if (release_registered_allocation(tracked) != registered_release_status::RELEASED) {
-                        GGML_LOG_ERROR("[UNIFIED-CACHE] deferred tracked free failed ptr=%p size=%zu\n", entry.ptr,
-                                       entry.size);
-                        GGML_ASSERT(false && "deferred tracked free failed");
-                    }
-                } else {
-                    GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip non-owned ptr=%p size=%zu\n", entry.ptr,
-                                    entry.size);
-                }
-            }
-            // Pool entries: used_ stays at chunk level, memory stays in pool
-            GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free done: ptr=%p size=%zu pool=%d\n", entry.ptr, entry.size,
-                            is_pool ? 1 : 0);
-        }
-
-        return true;
+        return release_deferred_free_entry_locked(entry);
     });
 
     ggml_sycl::vector_compact_visit(deferred_host_frees_, [](deferred_host_free_entry & entry) {
@@ -17800,6 +17752,136 @@ void unified_cache::process_deferred_frees_locked() {
         }
         pin_it = inflight_unpins_.erase(pin_it);
     }
+}
+
+bool unified_cache::release_deferred_free_entry_locked(deferred_free_entry & entry) {
+    if (entry.ptr) {
+        const bool is_arena = vram_owns(entry.ptr);
+        const bool is_pool  = !is_arena && layout_pool_ && layout_pool_->owns(entry.ptr);
+        if (entry.zone_managed) {
+            if (entry.zone != vram_zone_id::COUNT) {
+                zone_free(entry.zone, entry.ptr);
+            }
+        } else if (is_arena) {
+            // Arena entries: just remove from deferred list, no sycl::free needed.
+            GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip arena ptr=%p size=%zu\n", entry.ptr, entry.size);
+        } else if (entry.managed) {
+            if (entry.handle.owner.valid()) {
+                entry.handle.owner = {};
+            } else {
+                if (release_registered_pointer(entry.handle.ptr, entry.handle.device) !=
+                    registered_release_status::RELEASED) {
+                    GGML_LOG_ERROR("[UNIFIED-CACHE] deferred managed free failed ptr=%p size=%zu\n", entry.ptr,
+                                   entry.size);
+                    GGML_ASSERT(false && "deferred managed release failed");
+                }
+            }
+        } else if (!is_pool) {
+            if (!entry.has_event) {
+                // Instead of queue_.wait() under rw_mutex_ (deadlock risk),
+                // submit a barrier event and defer to the next cycle.
+                try {
+                    entry.event     = submit_barrier_all();
+                    entry.has_event = true;
+                } catch (const ggml_sycl_fallback_error &) {
+                    throw;
+                } catch (...) {
+                    // If barrier submission fails, fall back to skipping
+                }
+                GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free: added barrier for ptr=%p\n", entry.ptr);
+                return false;
+            }
+            alloc_metadata tracked{};
+            if (unified_lookup(entry.ptr, &tracked)) {
+                if (release_registered_allocation(tracked) != registered_release_status::RELEASED) {
+                    GGML_LOG_ERROR("[UNIFIED-CACHE] deferred tracked free failed ptr=%p size=%zu\n", entry.ptr,
+                                   entry.size);
+                    GGML_ASSERT(false && "deferred tracked free failed");
+                }
+            } else {
+                GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip non-owned ptr=%p size=%zu\n", entry.ptr,
+                                entry.size);
+            }
+        }
+        // Pool entries: used_ stays at chunk level, memory stays in pool
+        GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free done: ptr=%p size=%zu pool=%d\n", entry.ptr, entry.size,
+                        is_pool ? 1 : 0);
+    }
+
+    return true;
+}
+
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+static std::atomic<uint64_t> g_test_model_release_snapshots{ 0 };
+
+uint64_t unified_cache_test_model_release_snapshots() noexcept {
+    return g_test_model_release_snapshots.load(std::memory_order_acquire);
+}
+#endif
+
+void unified_cache::wait_then_release_queued_frees() {
+    // One queued free with an event, as the wait sees it: its sequence and a copy of its event. The free itself stays
+    // queued, so a zone miss on any thread and every room figure still see it while this call waits.
+    struct queued_free_wait {
+        uint64_t     sequence = 0;
+        sycl::event  event;
+        void *       ptr    = nullptr;
+        vram_zone_id zone   = vram_zone_id::COUNT;
+        bool         waited = false;
+    };
+
+    std::vector<queued_free_wait> snapshot;
+    {
+        std::lock_guard<std::mutex> deferred_lock(deferred_frees_mutex_);
+        snapshot.reserve(deferred_frees_.size());
+        for (const deferred_free_entry & entry : deferred_frees_) {
+            if (!entry.has_event) {
+                continue;  // the walk's: it releases a free with no event, or arms its barrier first
+            }
+            queued_free_wait w;
+            w.sequence = entry.sequence;
+            w.event    = entry.event;
+            w.ptr      = entry.ptr;
+            w.zone     = entry.zone;
+            snapshot.push_back(w);
+        }
+    }
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    g_test_model_release_snapshots.fetch_add(1, std::memory_order_acq_rel);
+#endif
+    if (snapshot.empty()) {
+        return;
+    }
+    // The proof: when a wait returns, the command that event belongs to, on whatever queue, has completed. Each event
+    // is a submitted command's, so each wait ends when that command does. No cache lock is held here, and no event
+    // status is read.
+    for (queued_free_wait & w : snapshot) {
+        try {
+            w.event.wait_and_throw();
+            w.waited = true;
+        } catch (const ggml_sycl_fallback_error &) {
+            throw;
+        } catch (...) {
+            GGML_LOG_WARN(
+                "[UNIFIED-CACHE] model-scoped reclaim: the wait for a queued free threw, so it stays queued "
+                "(ptr=%p zone=%d)\n",
+                w.ptr, static_cast<int>(w.zone));
+        }
+    }
+    std::sort(snapshot.begin(), snapshot.end(),
+              [](const queued_free_wait & a, const queued_free_wait & b) { return a.sequence < b.sequence; });
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);  // L4: rw_mutex_, then deferred_frees_mutex_, as the walk
+    std::lock_guard<std::mutex>         deferred_lock(deferred_frees_mutex_);
+    ggml_sycl::vector_compact_visit(deferred_frees_, [this, &snapshot](deferred_free_entry & entry) {
+        const auto found =
+            std::lower_bound(snapshot.begin(), snapshot.end(), entry.sequence,
+                             [](const queued_free_wait & w, uint64_t sequence) { return w.sequence < sequence; });
+        if (found == snapshot.end() || found->sequence != entry.sequence || !found->waited || !entry.has_event ||
+            !(entry.event == found->event)) {
+            return false;  // queued after the snapshot, its wait threw, or the walk re-armed it: it stays queued
+        }
+        return release_deferred_free_entry_locked(entry);
+    });
 }
 
 bool unified_cache::has_pending_deferred_frees() const {
@@ -18777,6 +18859,10 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
             }
         }
     }
+
+    // A model-scoped reclaim returns the room queued when it is called in the same call: it waits
+    // each queued free's own event, then releases those frees. No release or enqueue follows this call.
+    wait_then_release_queued_frees();
 
     // Intentional re-arm, not a stray reset: the flag is scoped to the current
     // weight population, and this is a model load/unload boundary.  See the
