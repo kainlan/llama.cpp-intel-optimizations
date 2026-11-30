@@ -1120,6 +1120,51 @@ void test_fused_gate_up_is_a_ring_role() {
           fi.role_items_max == 128);
 }
 
+// Task 29e: the window's per-expert unit is the executor arm's. NVFP4 on the WOQ arm takes align256(n*k/2) +
+// align256((k/16)*n*2) bytes of the planned slot (src/llama-model.cpp, the WOQ slot), not n*k*2. Inkling's layer: 128
+// host experts of a 2304 x 2304 gate_up and a 1152 x 2304 down, the slot 128 x 3,317,760, and 8.6 GB resident.
+void test_nvfp4_window_unit_is_its_woq_planes() {
+    placement_plan plan{};
+    for (int e = 0; e < 128; ++e) {
+        plan.entries.push_back({ "blk.0.ffn_gate_up_exps.weight", 2985984, 2985984, 0, placement_priority::MOE_UP, 0, e,
+                                 expert_tensor_role::GATE_UP, false, -1 });
+        plan.entries.back().type  = GGML_TYPE_NVFP4;
+        plan.entries.back().ne[0] = 2304;
+        plan.entries.back().ne[1] = 2304;
+        plan.entries.push_back({ "blk.0.ffn_down_exps.weight", 1492992, 1492992, 0, placement_priority::MOE_UP, 0, e,
+                                 expert_tensor_role::DOWN, false, -1 });
+        plan.entries.back().type  = GGML_TYPE_NVFP4;
+        plan.entries.back().ne[0] = 1152;
+        plan.entries.back().ne[1] = 2304;
+    }
+    // The device's resident expert set the ring's cap reads: one entry standing for 8.6 GB.
+    plan.entries.push_back({ "blk.1.ffn_down_exps.weight", 8600000000ull, 8600000000ull, 0, placement_priority::MOE_UP,
+                             1, 0, expert_tensor_role::DOWN, true, 0 });
+    plan.build_index();
+
+    moe_stream_item gate_up{};
+    gate_up.type  = GGML_TYPE_NVFP4;
+    gate_up.ncols = 2304;
+    gate_up.nrows = 2304;
+    ggml_sycl::moe_stream_window_hints hints;
+    hints.weight_slot_bytes = 128ull * 3317760ull;                               // 424,673,280
+    CHECK(ggml_sycl::moe_stream_expert_unit_bytes(gate_up, hints) == 10616832);  // f16: 2304 x 2304 x 2
+    hints.nvfp4_woq = true;
+    CHECK(ggml_sycl::moe_stream_expert_unit_bytes(gate_up, hints) == 3317760);   // 2,654,208 + 663,552
+    moe_stream_item q4 = gate_up;
+    q4.type            = GGML_TYPE_Q4_0;
+    CHECK(ggml_sycl::moe_stream_expert_unit_bytes(q4, hints) == 10616832);  // another type keeps the f16 arm's unit
+
+    hints.nvfp4_woq    = false;
+    const auto f16_geo = ggml_sycl::moe_stream_plan_ring_geometry(plan, 0, nullptr, claims_all, hints);
+    CHECK(f16_geo.slot_bytes == 2985984 && f16_geo.region_slots == 20 && f16_geo.bytes == 119439360);
+    hints.nvfp4_woq = true;
+    ggml_sycl::moe_stream_plan_index woq_idx;
+    const auto woq_geo = ggml_sycl::moe_stream_plan_ring_geometry(plan, 0, nullptr, claims_all, hints, &woq_idx);
+    CHECK(woq_idx.window_experts == 64 && woq_idx.window_slots == 64);
+    CHECK(woq_geo.slot_bytes == 2985984 && woq_geo.region_slots == 64 && woq_geo.bytes == 382205952);
+}
+
 }  // namespace
 
 int main() {
@@ -1219,6 +1264,7 @@ int main() {
     test_window_sizing();
     test_kn_per_expert_sums_the_roles();
     test_fused_gate_up_is_a_ring_role();
+    test_nvfp4_window_unit_is_its_woq_planes();
     test_mapped_host_experts_are_not_staged();
     test_ring_cap_is_loan_invariant();
     test_a_lent_triplet_on_a_mapping_load_is_staged();

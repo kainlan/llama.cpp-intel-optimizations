@@ -234,20 +234,40 @@ static inline bool moe_stream_rate_measured(double rate) {
 }  // namespace detail
 
 // What the ring's sizing needs from the batched executor (W3 of docs/plans/2026-10-24-prefill-window-ring.md): the
-// planned f16 weight slot it dequantizes a phase into, and the group cap it honours. A phase holds G_plan experts, the
-// executor's own two-buffer rule and cap (moe_pp_batched_f16_window_experts). 0 slot bytes (a dense model, or before
-// the load publishes the inventory globals) means no window and no ring.
+// planned weight slot it dequantizes (f16 arm) or repacks (NVFP4's WOQ arm) a phase into, and the group cap it honours.
+// A phase holds G_plan experts, the executor's own two-buffer rule and cap (moe_pp_batched_f16_window_experts) over the
+// arm's per-expert unit (moe_stream_expert_unit_bytes). 0 slot bytes (a dense model, or before the load publishes the
+// inventory globals) means no window and no ring.
 struct moe_stream_window_hints {
     size_t weight_slot_bytes = 0;  // unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device)
     size_t group_cap         = 0;  // ggml_sycl_moe_pp_f16_group_experts_max(); 0 = none
     // Device bytes of the triplets lent to the ring on this device, counted back as resident so the cap is
     // loan-invariant.
     size_t lent_bytes        = 0;
+    // NVFP4 experts take the executor's WOQ arm (GGML_SYCL_MOE_PP_WOQ and GGML_SYCL_MOE_PP_WOQ_NVFP4 both on): their
+    // unit in the planned slot is the dense WOQ planes, not f16 (moe_stream_expert_unit_bytes, Task 29e).
+    bool   nvfp4_woq         = false;
 };
 
-// The experts one executor phase holds for an expert of `expert_f16_bytes`: G_plan above, 0 when the slot holds none.
-static inline uint32_t moe_stream_window_experts(const moe_stream_window_hints & h, size_t expert_f16_bytes) {
-    const size_t g = moe_pp_batched_f16_window_experts(h.weight_slot_bytes, expert_f16_bytes, h.group_cap);
+// One expert's unit in the executor's planned weight slot for `item`'s matrix: the bytes one phase holds per expert.
+// The f16 arm dequantizes ncols x nrows halves. NVFP4 on the WOQ arm repacks into a nibble plane and an f16 scale
+// plane, each rounded to 256 bytes, as the load plans the slot (src/llama-model.cpp, the WOQ branch) and the executor
+// lays it out (moe_pp_woq_nvfp4_dense_planes).
+static inline size_t moe_stream_expert_unit_bytes(const moe_stream_item & item, const moe_stream_window_hints & h) {
+    const size_t k = static_cast<size_t>(item.ncols);
+    const size_t n = static_cast<size_t>(item.nrows);
+    if (h.nvfp4_woq && item.type == GGML_TYPE_NVFP4) {
+        const size_t nibbles = (n * (k / 2) + 255) / 256 * 256;
+        const size_t scales  = ((k / moe_pp_woq_nvfp4_scale_group) * n * 2 + 255) / 256 * 256;
+        return nibbles + scales;
+    }
+    return k * n * 2;
+}
+
+// The experts one executor phase holds for an expert of `expert_unit_bytes` (moe_stream_expert_unit_bytes): G_plan
+// above, 0 when the slot holds none.
+static inline uint32_t moe_stream_window_experts(const moe_stream_window_hints & h, size_t expert_unit_bytes) {
+    const size_t g = moe_pp_batched_f16_window_experts(h.weight_slot_bytes, expert_unit_bytes, h.group_cap);
     return g > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(g);
 }
 
@@ -275,10 +295,11 @@ static inline moe_stream_plan_index moe_stream_plan_index_build(
     std::unordered_set<uint64_t> host_experts;
 
     std::unordered_map<uint64_t, bool> claims;  // (layer, role) keyed with expert 0 -> the executor claims it staged
-    // One expert's f16 bytes, the executor's dequant unit: one matrix, ne0 x ne1 x 2 (the executor's f16_expert_bytes,
-    // fed to moe_pp_batched_f16_plan_groups), the largest over the streamable items. Never the product of a layer's
-    // per-dimension maxima: gate/up and down are transposed shapes, and that product is not one matrix.
-    size_t                             expert_f16_bytes = 0;
+    // One expert's unit in the executor's planned slot, the arm's (moe_stream_expert_unit_bytes): one matrix, ne0 x ne1
+    // x 2 on the f16 arm (the executor's f16_expert_bytes, fed to moe_pp_batched_f16_plan_groups), NVFP4's WOQ planes
+    // on the WOQ arm, the largest over the streamable items. Never the product of a layer's per-dimension maxima:
+    // gate/up and down are transposed shapes, and that product is not one matrix.
+    size_t                             expert_unit_bytes = 0;
     for (const placement_entry & e : plan.entries) {
         if (e.expert_id < 0 || e.layer_id < 0) {
             continue;
@@ -359,8 +380,7 @@ static inline moe_stream_plan_index moe_stream_plan_index_build(
         li.matrix_bytes_max  = std::max(li.matrix_bytes_max, e.src_size);
         idx.matrix_bytes_max = std::max(idx.matrix_bytes_max, e.src_size);
         // A streamable item has a non-zero shape (a zeroed one stages NONE), so this is never 0 where a window exists.
-        expert_f16_bytes =
-            std::max(expert_f16_bytes, static_cast<size_t>(item.ncols) * static_cast<size_t>(item.nrows) * 2);
+        expert_unit_bytes    = std::max(expert_unit_bytes, moe_stream_expert_unit_bytes(item, hints));
     }
     for (const auto & kv : idx.layers) {
         idx.host_matrices_per_layer_max =
@@ -369,7 +389,7 @@ static inline moe_stream_plan_index moe_stream_plan_index_build(
             idx.role_items_max = std::max(idx.role_items_max, static_cast<uint32_t>(kv.second.role_items[r]));
         }
     }
-    idx.window_experts = moe_stream_window_experts(hints, expert_f16_bytes);
+    idx.window_experts = moe_stream_window_experts(hints, expert_unit_bytes);
     idx.window_slots   = std::min(idx.role_items_max, idx.window_experts);
     return idx;
 }

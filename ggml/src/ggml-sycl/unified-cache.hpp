@@ -808,10 +808,13 @@ struct placement_kv_info {
     // zone before it packs the routed experts. moe_stream_staged_types has bit t set when the batched prompt
     // executor takes a host-staged expert of ggml_type t, which is the type half of its staged claim: only a claimed
     // matrix takes a ring slot. moe_stream_group_cap is the executor's group cap
-    // (GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX, 0 = none), which bounds the ring's window. The backend fills both
-    // where it copies the inventory in; a test sets them directly. Mask 0 sizes no ring and holds no room.
+    // (GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX, 0 = none), which bounds the ring's window. moe_stream_nvfp4_woq picks
+    // the window's per-expert unit for NVFP4 (moe_stream_expert_unit_bytes). The backend fills all three where it
+    // copies the inventory in; a test sets them directly. Mask 0 sizes no ring and holds no room.
     uint64_t              moe_stream_staged_types  = 0;
     size_t                moe_stream_group_cap     = 0;
+    // NVFP4's prompt experts take the WOQ arm, so the window ring's per-expert unit is its planes (Task 29e).
+    bool                  moe_stream_nvfp4_woq     = false;
     // GGML_SYCL_MOE_SPREAD_PLACEMENT: the single-device planner walks the routed experts in the spread order when they
     // do not all fit; a multi-device plan ignores it and keeps the layer-first order. The backend fills it where it
     // copies the inventory in; a test sets it directly.
