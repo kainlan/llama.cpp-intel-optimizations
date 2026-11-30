@@ -7,7 +7,7 @@ Pins, on comment-stripped uc and uh:
     erase, and keeps no copied owner test: no push into to_free, no free_stale_weight_allocs, no stale_weight_alloc;
   - reclaim_weight_entries calls wait_then_release_queued_frees() once, after that release and after its last
     direct_stage_mutex_ block, with no release or enqueue between that call and its one return; its first
-    audit.largest_free read comes after that call;
+    audit.largest_free assignment comes after that call and reads zone_largest_free(vram_zone_id::WEIGHT) itself;
   - the only callers are reclaim_weight_entries and the two cache teardowns that wait first;
   - every push into deferred_frees_ stamps the free's sequence first;
   - the function copies (sequence, event) under deferred_frees_mutex_, waits nothing inside that scope and takes no
@@ -146,11 +146,14 @@ def check_reclaim(uc: str, uh: str, errors: list) -> None:
     if owner < 0 or at < owner:
         errors.append("the release does not follow the owner releases")
     # An erased owner-backed entry's block returns only in the release call: an audit read before it under-reports.
-    audit_read = re.search(r"\baudit\.largest_free\s*=", reclaim)
+    # The assignment must make the read itself: a value read into a local before the call under-reports the same way.
+    audit_read = re.search(r"\baudit\.largest_free\s*=([^;]*);", reclaim)
     if not audit_read:
         errors.append("reclaim_weight_entries reads no largest free block for the audit")
     elif audit_read.start() < at:
         errors.append("the audit reads the largest free block before the same-call release")
+    elif not re.fullmatch(r"\s*zone_largest_free\(\s*vram_zone_id::WEIGHT\s*\)\s*", audit_read.group(1)):
+        errors.append("the audit's largest free block is not read from the weight zone where it is assigned")
     tables = reclaim.rfind("std::unique_lock<std::shared_mutex> lock(direct_stage_mutex_);")
     tables_open = reclaim.rfind("{", 0, tables)
     if tables < 0 or at < tables_open + len(block_at(reclaim, tables_open)):
@@ -317,6 +320,8 @@ def mutants() -> dict:
             "    for (queued_free_wait & w : snapshot) {\n", 1),
         "the copied owner test": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
             OWNER_RELEASE, "to_free.push_back(entry.device_ptr);"), 1),
+        "a push into to_free beside the owner release": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
+            OWNER_RELEASE, OWNER_RELEASE + "\n            to_free.push_back(entry.device_ptr);"), 1),
         "a guarded owner release": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
             OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid()) " + OWNER_RELEASE), 1),
         "an owner release in its own block": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
@@ -325,6 +330,11 @@ def mutants() -> dict:
         "an owner release under a braceless guard": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
             OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid())\n                " + OWNER_RELEASE), 1),
         "an audit read before the release": lambda u: re.sub(AUDIT_READ_BLOCK, r"\3\1\2", u, count=1, flags=re.S),
+        "no audit read": lambda u: re.sub(AUDIT_READ_BLOCK, r"\1\2", u, count=1, flags=re.S),
+        "an audit read carried in a local from before the release": lambda u: re.sub(
+            r"(\baudit\.largest_free\s*=\s*)zone_largest_free\(vram_zone_id::WEIGHT\);", r"\1largest_before_release;",
+            u.replace(call, "    const size_t largest_before_release = zone_largest_free(vram_zone_id::WEIGHT);\n"
+                      + call, 1), count=1),
         "the owner arm drops the write event": lambda u: u.replace(
             OWNER_ARM, "enqueue_deferred_free(ref, sycl::event{});", 1),
         "a retire behind a barrier on every queue": lambda u: u.replace(
