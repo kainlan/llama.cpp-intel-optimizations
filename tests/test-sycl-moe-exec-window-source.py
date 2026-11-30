@@ -562,9 +562,9 @@ def test_exposed_is_a_layers_first_window_mutants():
 
 # ---- a deferred expert's slot, and the declines that drain -----------------------------------------------------------
 
-DRAIN = ("auto drain_submitted_phases = [&]() { const sycl::event drained = gemm_events.empty() ? "
-         "stream->ext_oneapi_submit_barrier() : stream->ext_oneapi_submit_barrier(gemm_events); "
-         "retain_expert_leases_until(drained); batched_scratch_claim.finish_or_release(); };")
+DRAIN = "auto drain_submitted_phases = [&]() { lease_hold.drain(); };"
+HOLD_DRAIN = ("void drain() { const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() : "
+              "queue.ext_oneapi_submit_barrier(gemm_events); hold_until(drained); claim.finish_or_release(); }")
 RESOLVE_SIG = ("auto resolve_deferred_expert = [&](pp_onednn_batched_expert & expert, "
                "std::vector<sycl::event> & window_ready) -> bool {")
 DRAINED_DECLINE = "drain_submitted_phases(); return reject_batched("
@@ -604,6 +604,7 @@ def claim_deferred_slot_and_draining_declines(sycl: str) -> bool:
             and res.count("reject_batched(") == res.count(DRAINED_DECLINE) == 3
             and res.count("->find(") == 1 and lam.count("->find(") == 1
             and lam.count(DRAIN) == 1 and gemm_fail.count("drain_submitted_phases();") == 1
+            and lam.count(HOLD_DRAIN) == 1
             and lam.count("const sycl::event drained =") == 1
             and ordered(lam, DRAIN, GEMM_FAIL_SIG, RESOLVE_SIG, PHASE_LOOP))
 
@@ -636,11 +637,11 @@ def test_deferred_slot_and_draining_declines_mutants():
     # The tag check dropped.
     assert not c(mutate(SYCL, RESOLVE_STEPS[6], ""))
     # The drain without its barrier, or releasing the claim before the leases are held.
-    assert not c(mutate(SYCL, "const sycl::event drained = gemm_events.empty() ? stream->ext_oneapi_submit_barrier() "
-                              ": stream->ext_oneapi_submit_barrier(gemm_events);",
+    assert not c(mutate(SYCL, "const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() "
+                              ": queue.ext_oneapi_submit_barrier(gemm_events);",
                         "const sycl::event drained = sycl::event();"))
-    assert not c(mutate(SYCL, "retain_expert_leases_until(drained); batched_scratch_claim.finish_or_release(); };",
-                        "batched_scratch_claim.finish_or_release(); retain_expert_leases_until(drained); };"))
+    assert not c(mutate(SYCL, "hold_until(drained); claim.finish_or_release(); }",
+                        "claim.finish_or_release(); hold_until(drained); }"))
     # The GEMM stage's failure keeping its own copy of the drain instead of the one helper.
     assert not c(mutate(SYCL, GEMM_FAIL_SIG + " ", GEMM_FAIL_SIG + " const sycl::event drained = sycl::event(); "))
     # A matrix the ring could not take asserted instead of declined.

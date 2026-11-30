@@ -85,9 +85,10 @@ dequant. These claims pin that shape:
       (a plain barrier, after the dequants, when there are none), holds every expert's lease until that barrier,
       and only then finishes or releases its scratch claim, whose release marker follows the barrier in queue order.
       The oneDNN primitive is not ordered with the queue (llama.cpp-dboi), so without the barrier a GEMM still
-      running could write the slot after the next dispatch claims it. One helper holds the leases, for this path
-      and for both success branches, and one helper drains (drain_submitted_phases), for this path and for a
-      deferred expert the phase loop declines (llama.cpp-8epx).
+      running could write the slot after the next dispatch claims it. The executor's lease hold holds the leases,
+      with `_or_keep`, for this path and for both success branches (retain_expert_leases_until forwards to its
+      hold_until), and its drain is the one drain (drain_submitted_phases forwards to it), for this path, for a
+      deferred expert the phase loop declines, and for an exception that unwinds the executor.
   (s) one type question for a host-staged weight (llama.cpp-3460): moe_pp_batched_takes_staged_type in
       moe-mmvq-tables.hpp is exactly a type without an immutable host recipe (moe_type_has_immutable_host_recipe:
       Q1_0 and NVFP4, whose host experts keep their own planned workspace, so NVFP4 is never staged although it has
@@ -241,16 +242,19 @@ RING_PUT_BACK_SLOT = "g_tensor_inventory_pp_moe_onednn_weight_slot_bytes = inven
 # The device test's capped cases: one Q4_0 case per cap, each in its own process.
 GROUP_CAPS = "constexpr int k_group_caps[] = { 1, 3 };"
 GROUP_EXACT = "groups != want_groups || group_experts != size_t(group_cap) || buffers != 2"
-# The GEMM stage's failure path: its head, the barrier on the GEMMs already submitted, the leases held to it, and the
-# scratch claim's release.
+# The GEMM stage's failure path: its head, the drain helper, which forwards to the lease hold's drain, and that drain:
+# the barrier on the GEMMs already submitted, the leases held to it, and the scratch claim's release.
 FAIL_HEAD = "auto gemm_stage_failed = [&](const char * what) -> bool {"
 DRAIN_HEAD = "auto drain_submitted_phases = [&]() {"
 DRAIN_CALL = "drain_submitted_phases(); if (tiled_claimed_op) {"
-FAIL_BARRIER = ("const sycl::event drained = gemm_events.empty() ? stream->ext_oneapi_submit_barrier() : "
-                "stream->ext_oneapi_submit_barrier(gemm_events);")
-FAIL_RETAIN = "retain_expert_leases_until(drained);"
-CLAIM_RELEASE = "batched_scratch_claim.finish_or_release();"
+HOLD_DRAIN_HEAD = "void drain() {"
+FAIL_BARRIER = ("const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() : "
+                "queue.ext_oneapi_submit_barrier(gemm_events);")
+FAIL_RETAIN = "hold_until(drained);"
+CLAIM_RELEASE = "claim.finish_or_release();"
 LEASE_HELPER = "auto retain_expert_leases_until = [&](const sycl::event & until) {"
+HOLD_TAKE_HEAD = "void take_leases() {"
+HOLD_UNTIL_HEAD = "void hold_until(const sycl::event & until) {"
 STAGED_TYPE = "moe_pp_batched_takes_staged_type"
 STAGED_TYPE_BODY = ("{ return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && "
                     "moe_mmvq_admission_supports_type(type) && "
@@ -1321,7 +1325,7 @@ def claim_r_failure_drain(s):
     if at < 0:
         return ["the lambda has no gemm_stage_failed helper"]
     fail_body = lam[at:match_close(lam, at + len(FAIL_HEAD) - 1)]
-    # The drain is one helper (llama.cpp-8epx), which the failure path calls once, before its XMX_TILED throw.
+    # The drain is one helper, which the failure path calls once, before its XMX_TILED throw.
     drain_at = lam.find(DRAIN_HEAD)
     if drain_at < 0 or drain_at > at:
         return ["the lambda has no drain_submitted_phases helper defined ahead of gemm_stage_failed"]
@@ -1329,7 +1333,13 @@ def claim_r_failure_drain(s):
         fails.append("a failed GEMM stage does not drain exactly once, before its XMX_TILED throw")
     if "ext_oneapi_submit_barrier" in fail_body:
         fails.append("a failed GEMM stage keeps a barrier of its own beside the shared drain")
-    body = lam[drain_at:match_close(lam, drain_at + len(DRAIN_HEAD) - 1)]
+    # The helper forwards to the lease hold's drain, which an unwind of the executor runs too.
+    if lam[drain_at:match_close(lam, drain_at + len(DRAIN_HEAD) - 1)] != DRAIN_HEAD + " lease_hold.drain(); }":
+        fails.append("drain_submitted_phases does not forward to the lease hold's drain")
+    hold_at = lam.find(HOLD_DRAIN_HEAD)
+    if hold_at < 0 or hold_at > drain_at or lam.count(HOLD_DRAIN_HEAD) != 1:
+        return fails + ["the lambda has no lease hold whose drain is defined once, ahead of drain_submitted_phases"]
+    body = lam[hold_at:match_close(lam, hold_at + len(HOLD_DRAIN_HEAD) - 1)]
     barrier, retain, release = body.find(FAIL_BARRIER), body.find(FAIL_RETAIN), body.find(CLAIM_RELEASE)
     if barrier < 0:
         fails.append("a failed GEMM stage does not barrier on the GEMMs it already submitted")
@@ -1343,17 +1353,23 @@ def claim_r_failure_drain(s):
         fails.append("a failed GEMM stage releases its scratch claim before it holds the experts' leases")
     helper_at = lam.find(LEASE_HELPER)
     helper = lam[helper_at:match_close(lam, helper_at + len(LEASE_HELPER) - 1)] if helper_at >= 0 else ""
-    for needle in ("for (pp_onednn_batched_expert & expert : active_experts) {",
-                   "leases.push_back(std::move(expert.lease));",
-                   "ggml_sycl::retain_handles_until_event(std::move(leases), until);"):
-        if needle not in helper:
-            fails.append(f"retain_expert_leases_until does not hold every expert's lease until its event (`{needle}`)")
+    if helper != LEASE_HELPER + " lease_hold.hold_until(until); }":
+        fails.append("retain_expert_leases_until does not forward to the lease hold's hold_until")
+    take_at, until_at = lam.find(HOLD_TAKE_HEAD), lam.find(HOLD_UNTIL_HEAD)
+    take = lam[take_at:match_close(lam, take_at + len(HOLD_TAKE_HEAD) - 1)] if take_at >= 0 else ""
+    until = lam[until_at:match_close(lam, until_at + len(HOLD_UNTIL_HEAD) - 1)] if until_at >= 0 else ""
+    for needle in ("for (pp_onednn_batched_expert & expert : experts) {",
+                   "leases.push_back(std::move(expert.lease));"):
+        if needle not in take:
+            fails.append(f"the lease hold does not gather every expert's lease (`{needle}`)")
+    if "ggml_sycl::retain_handles_until_event_or_keep(leases, until);" not in until:
+        fails.append("the lease hold does not hold the leases until its event, whole when the publication throws")
     if helper_at > drain_at:
         fails.append("retain_expert_leases_until is defined after the drain that calls it")
     if lam.count("retain_expert_leases_until(done);") != 2:
         fails.append("the two success branches do not hold the leases through retain_expert_leases_until(done)")
-    if lam.count("retain_handles_until_event(") != 1:
-        fails.append("the lambda holds leases outside retain_expert_leases_until")
+    if lam.count("retain_handles_until_event_or_keep(") != 1 or lam.count("retain_handles_until_event(") != 0:
+        fails.append("the lambda holds leases outside the lease hold")
     return fails
 
 
@@ -1893,15 +1909,15 @@ MUTANTS = [
     ("q", "device_test", "true, group_cap) ? 0 : 1;", "true, group_cap) ? 0 : 0;"),
     ("q", "device_test", 'if (!run_child_case("--group-cap", cap)) { ++failed; }',
      'if (!run_child_case("--group-cap", cap)) { }'),
-    # No barrier on the GEMMs; the scratch released before the barrier; the leases not held; the helper holds none.
-    ("r", "sycl", FAIL_BARRIER, "const sycl::event drained = stream->ext_oneapi_submit_barrier();"),
+    # No barrier on the GEMMs; the scratch released before the barrier; the leases not held; the hold holds none.
+    ("r", "sycl", FAIL_BARRIER, "const sycl::event drained = queue.ext_oneapi_submit_barrier();"),
     ("r", "sycl", FAIL_BARRIER + " " + FAIL_RETAIN + " " + CLAIM_RELEASE,
      CLAIM_RELEASE + " " + FAIL_BARRIER + " " + FAIL_RETAIN),
     ("r", "sycl", FAIL_RETAIN, ""),
     # The failure path no longer drains, or keeps its own copy of the drain beside the helper.
     ("r", "sycl", DRAIN_CALL, "if (tiled_claimed_op) {"),
     ("r", "sycl", DRAIN_CALL, FAIL_BARRIER + " " + DRAIN_CALL),
-    ("r", "sycl", "ggml_sycl::retain_handles_until_event(std::move(leases), until);", ""),
+    ("r", "sycl", "ggml_sycl::retain_handles_until_event_or_keep(leases, until);", ""),
     ("s", "tables", "moe_mmvq_admission_supports_type(type) && moe_pp_batched_f16_supports_layout(",
      "moe_pp_batched_f16_supports_layout("),
     ("s", "tables", "return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && ", "return "),

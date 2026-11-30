@@ -30,11 +30,13 @@ between tokens:
   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
     holds until the terminal host task releases it;
-  - R13, the prompt oneDNN WOQ repack: its experts' route leases move into the batched executor's `active_experts`; a
-    drain that retains what `active_experts` holds to a barrier sits before each decline and GEMM-stage failure, and a
-    retain of what it holds to the done marker sits on the success path, after the prompt-down release. The pins say
-    that each retain is there, not that the leases are still held when it runs. The count of the executor's `return`
-    and `throw` statements after its first repack is the set of exits the census traced;
+  - R13, the prompt oneDNN batched executor (the WOQ repacks and the f16 dequants): its experts' route leases move
+    into `active_experts`. A lease hold, whose type is defined right after the first-submission mark and whose object
+    is declared after `active_experts`, the scratch claim and `gemm_events`, retains them on any exit that has not held
+    them, an exception included: to a barrier behind the submitted GEMMs, published with `_or_keep`, and kept with
+    `keep_handles_after_failed_wait` when that throws. The success path retains them to the done marker, after the
+    prompt-down release. The count of the executor's `return` and `throw` statements after its first repack is the set
+    of exits the census traced;
   - R5b's retention guard, whose destructor drains the stream: the code sites of its type outside its own definition,
     per enclosing definition, are R5b's one object and nothing else, so none sits in R13's executor or R8-R10's readers;
   - R8, R9 and R10, the three default decode readers: in each one's window, from the end of its dispatch statement to
@@ -57,18 +59,16 @@ between tokens:
   - the slots' writers: the count of `moe_expert_handles` code sites in each of ggml-sycl.cpp, common.hpp, common.cpp
     and mmvq.cpp, and none in any other production header; in each production function that writes a slot, a call
     that drops the cached bundle; and the text of each site outside those functions, from the `;`, `{` or `}` before
-    it to the next one, so a read made a write in place (a copy made a move, a `const &` made mutable) turns this red;
-  - R13's exception exit, an open defect: R13's executor retains nothing when a call after its first repack throws
-    outside the GEMM stage's try. This pin states today's text on purpose. The fix changes it, and the census row, in
-    the same commit.
+    it to the next one, so a read made a write in place (a copy made a move, a `const &` made mutable) turns this red.
 
 A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a dropped
 retain, a new exit in R13's executor, a condition or an exit put before R5a's or one of R8-R10's retains, a retain
-or snapshot added to R8-R10's dispatchers, or a cover for R13's exception exit in a form these pins read turns this
-red: grade the change in the census, then update the pin it tripped. The forms read are
-a `retain_handles_until_event` call or a dispatch-bundle snapshot, whatever then holds the snapshot's handles, in the
-three dispatcher bodies in mmvq.cpp; a catch, or a call of `drain_submitted_phases`, `retain_expert_leases_until` or
-`retain_handles_until_event`, in R13's executor; and an object of R5b's guard type in any function.
+or snapshot added to R8-R10's dispatchers, or a change to R13's lease hold turns this red: grade the change in the
+census, then update the pin it tripped. The forms read are a `retain_handles_until_event` call or a dispatch-bundle
+snapshot, whatever then holds the snapshot's handles, in the three dispatcher bodies in mmvq.cpp; a catch, or a call
+of `drain_submitted_phases`, `retain_expert_leases_until`, `retain_handles_until_event`,
+`retain_handles_until_event_or_keep` or `keep_handles_after_failed_wait`, in R13's executor; and an object of R5b's
+guard type in any function.
 
 --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
 edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
@@ -129,12 +129,14 @@ LIMITS (named, not pinned):
   - A table taker's calls are counted in ggml-sycl.cpp only; a call in another file, or through a function pointer,
     is not seen.
   - R13's exit count counts the executor's own `return` and `throw` statements, not calls that can throw: an exception
-    from a call is the open exit the census records, and a new throwing call is not seen.
+    from a call unwinds through the lease hold, which the chain pins by its text; that the hold's room suffices rests
+    on `active_experts` not growing after the first submission (its only `push_back` is at gs 101977, before it),
+    which is not pinned, and a new throwing call is not seen.
   - R13's pins say that each retain is there, not that the leases are still held when it runs: a clear or reset of a
     lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
   - A cover that runs as the destructor of an object of a type other than R5b's guard is not seen when that type is
-    defined outside the reader, nor when a type defined inside it waits or retains without a catch or a call of the
-    three helpers R13's pin counts (`~guard() { stream->wait(); }`). In R8-R10's dispatcher bodies, a cover other than
+    defined outside the reader, nor when a type defined inside it waits or retains without a catch or a call of a
+    name R13_WORDS counts (`~guard() { stream->wait(); }`). In R8-R10's dispatcher bodies, a cover other than
     a `retain_handles_until_event` call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles
     no snapshot took) is not seen.
   - An assignment to the update function's stream through an alias (`std::swap`, a pointer to it) is not seen.
@@ -1021,27 +1023,40 @@ def check_r12_owner(src):
     chain(bare_of(src["gs"]), R12_CHAIN, "R12")
 
 
-# R13, the prompt oneDNN WOQ repack, inside the batched executor lambda of ggml_sycl_mul_mat_id. Each card expert's
-# route lease moves into `active_experts`, a local of the lambda, and the repacks read a host vector of their pointers.
-# A drain retains the leases to a barrier on the stream before every decline and GEMM-stage failure; the success path
-# retains them to the done marker, right after the prompt-down release when that runs. Bodies are pinned whole where
-# the cover is their whole job.
+# R13, the prompt oneDNN batched executor (the WOQ repacks and the f16 dequants), inside the batched executor lambda
+# of ggml_sycl_mul_mat_id. Each card expert's route lease moves into `active_experts`, a local of the lambda, and the
+# repacks read a host vector of their pointers. A lease hold, whose type is defined right after the first-submission
+# mark and whose object is declared after it, covers every exit: its drain retains the leases to a barrier on the
+# stream before every decline and GEMM-stage failure, and its destructor runs the same drain on any other exit, an
+# exception included; the success path retains them to the done marker, right after the prompt-down release when that
+# runs. Bodies are pinned whole where the cover is their whole job.
 R13_LAMBDA = flex("auto try_pp_onednn_f16_batched = [&]() -> bool {")
 R13_CHAIN = [
     ("holder of the leases", flex("std::vector<pp_onednn_batched_expert> active_experts;")),
     ("route lease into the expert", flex("expert.lease = std::move(route.lease);")),
+    ("scratch claim", flex("pp_moe_onednn_scratch_claim batched_scratch_claim;")),
+    ("first submission mark, then the hold's type",
+     flex("pp_batched_submitted = true; struct pp_onednn_batched_lease_hold {")),
+    ("hold destructor", flex("~pp_onednn_batched_lease_hold() { if (held) { return; } try { drain(); } catch (...) { "
+                             "take_leases(); const size_t count = leases.size(); const bool kept = "
+                             "ggml_sycl::keep_handles_after_failed_wait(leases);")),
+    ("hold gathering", flex("void take_leases() { for (pp_onednn_batched_expert & expert : experts) { if "
+                            "(expert.lease.valid()) { leases.push_back(std::move(expert.lease)); } } }")),
+    ("hold publication", flex("void hold_until(const sycl::event & until) { if (held) { return; } take_leases(); "
+                              "ggml_sycl::retain_handles_until_event_or_keep(leases, until); held = true; }")),
+    ("hold drain", flex("void drain() { const sycl::event drained = gemm_events.empty() ? "
+                        "queue.ext_oneapi_submit_barrier() : queue.ext_oneapi_submit_barrier(gemm_events); "
+                        "hold_until(drained); claim.finish_or_release(); }")),
+    ("hold armed after its type",
+     flex("}; std::vector<sycl::event> gemm_events; pp_onednn_batched_lease_hold lease_hold(*stream, active_experts, "
+          "gemm_events, batched_scratch_claim);")),
     ("pointer vector", flex("std::vector<const void *> repack_srcs;")),
     ("NVFP4 repack", flex("repack_nvfp4_to_woq_nk_batched(repack_srcs.data(),")),
     ("XMX_TILED repack", flex("repack_mxfp4_xmx_tiled_to_woq_coalesced_batched(repack_srcs.data(),")),
     ("SOA repack", flex("repack_mxfp4_soa_to_woq_coalesced_batched(repack_srcs.data(),")),
     ("lease retain", flex("auto retain_expert_leases_until = [&](const sycl::event & until) { "
-                          "std::vector<ggml_sycl::mem_handle> leases; leases.reserve(active_experts.size()); "
-                          "for (pp_onednn_batched_expert & expert : active_experts) { if (expert.lease.valid()) { "
-                          "leases.push_back(std::move(expert.lease)); } } if (!leases.empty()) { "
-                          "ggml_sycl::retain_handles_until_event(std::move(leases), until); } };")),
-    ("drain", flex("auto drain_submitted_phases = [&]() { const sycl::event drained = gemm_events.empty() ? "
-                   "stream->ext_oneapi_submit_barrier() : stream->ext_oneapi_submit_barrier(gemm_events); "
-                   "retain_expert_leases_until(drained); batched_scratch_claim.finish_or_release(); };")),
+                          "lease_hold.hold_until(until); };")),
+    ("drain", flex("auto drain_submitted_phases = [&]() { lease_hold.drain(); };")),
     ("drain before the GEMM stage's throws", flex("drain_submitted_phases(); if (tiled_claimed_op) {")),
     ("GEMM stage's catch", flex("} catch (const std::exception & e) { return gemm_stage_failed(e.what()); }")),
     ("declined scratchpad", flex("if (gemm_declined) { return gemm_stage_failed(")),
@@ -1059,32 +1074,32 @@ R13_CHAIN = [
 # gemm_stage_failed 1, resolve_deferred_expert 4, dequant_expert_f16 4, dequant_phase_batched 7 (its layout lambda's
 # one included), the activation-copy and scatter submit lambdas 1 each, and the two compare-switch readers 1 each.
 R13_EXITS = 25
-# Today's text of the open exception exit, as word counts in the lambda: its only catch clauses are the GEMM stage's
-# and the compare readback's; retain_expert_leases_until is defined once and called by the drain and the two success
-# branches; retain_handles_until_event is called only inside that helper; drain_submitted_phases is defined once and
-# called by the GEMM stage's failure and resolve_deferred_expert's three declines. A cover for that exit (a catch, a
-# guard that holds the drain or the retain, another retain) changes one of these.
-R13_CATCHES = 2
-R13_LEASE_RETAINS = 4
-R13_HANDLE_RETAINS = 1
-R13_DRAINS = 5
+# Word counts in the lambda: its catch clauses are the GEMM stage's, the compare readback's and the lease hold's
+# destructor's; retain_expert_leases_until is defined once and called by the two success branches; the by-value
+# publication is gone; the hold publishes once with _or_keep and keeps once; drain_submitted_phases is defined once and
+# called by the GEMM stage's failure and resolve_deferred_expert's three declines. A second cover, or a cover removed,
+# changes one of these.
+R13_WORDS = (("catch", 3), ("retain_expert_leases_until", 3), ("retain_handles_until_event", 0),
+             ("retain_handles_until_event_or_keep", 1), ("keep_handles_after_failed_wait", 1),
+             ("drain_submitted_phases", 5))
 
 
 def check_r13_owner(src):
     bare = bare_of(src["gs"])
     _, body = definition(src["gs"], R13_LAMBDA, "gs batched executor")
     links = chain(body, R13_CHAIN, "R13")
-    region = body[links[3].start():links[-1].start()]
+    names = [name for name, _ in R13_CHAIN]
+    region = body[links[names.index("NVFP4 repack")].start():links[-1].start()]
     exits = count(word("return") + r"(?!\w)", region) + count(word("throw") + r"(?!\w)", region)
     assert exits == R13_EXITS, "gs: the batched executor has %d return and throw statements between R13's first " \
         "repack and its success return, the census traced %d: a new one is a new exit. Say what holds each expert's " \
         "lease until the repack kernels are done, regrade R13 in %s, then update this count" % (exits, R13_EXITS, DOC)
-    names = ("catch", "retain_expert_leases_until", "retain_handles_until_event", "drain_submitted_phases")
-    got = tuple(count(word(name) + r"(?!\w)", body) for name in names)
-    want = (R13_CATCHES, R13_LEASE_RETAINS, R13_HANDLE_RETAINS, R13_DRAINS)
-    assert got == want, "gs: the batched executor's words %s occur %s times, the census counts %s (R13's exception " \
-        "exit is an open defect). If you covered that exit, regrade R13 in %s and update this pin" % (
-            names, got, want, DOC)
+    words = tuple(name for name, _ in R13_WORDS)
+    got = tuple(count(word(name) + r"(?!\w)", body) for name in words)
+    want = tuple(times for _, times in R13_WORDS)
+    assert got == want, "gs: the batched executor's words %s occur %s times, the census counts %s (the lease hold " \
+        "covers every exit; a second cover or a removed one needs a regrade). Regrade R13 in %s and update this pin" % (
+            words, got, want, DOC)
     assert bare.count("try_pp_onednn_f16_batched") == 2, \
         "gs: try_pp_onednn_f16_batched is no longer defined once and called once"
 
@@ -1188,8 +1203,8 @@ CHECKS = [
      "dispatcher not at all, and neither snapshots", check_r9_r10_dispatchers),
     ("r12-owner", "R12: the MMID direct route's table and leases go into its own owner, released by its terminal task",
      check_r12_owner),
-    ("r13-owner", "R13: the batched executor's retain of its route leases sits on every traced exit, and its exception "
-     "exit retains nothing (open defect)", check_r13_owner),
+    ("r13-owner", "R13: the batched executor's lease hold, armed at the first submission, holds the route leases to a "
+     "barrier on every exit, and the success path retains them to the done marker", check_r13_owner),
     ("retention-guards", "R5b's retention guard type has one object, in R5b's function, and no site in any other "
      "definition", check_retention_guards),
     ("moe-ptrs-ptr-count", "gs moe_ptrs_ptr( code sites are the census count", check_moe_ptrs_ptr_count),
@@ -1215,6 +1230,17 @@ R13_SOA_INDENT = " " * 62
 R13_SUBMITTED = "            pp_batched_submitted = true;\n"
 R13_ELSE_RETAIN = "            } else {\n                retain_expert_leases_until(done);\n            }\n"
 R13_WOQ_FALLBACK = "            if (pp_woq_arm && !pp_woq_nvfp4 && !mxfp4_repack_batched) {\n"
+# The lease hold's lines, as clang-format writes them.
+R13_GEMM_EVENTS_DECL = "            std::vector<sycl::event>     gemm_events;\n"
+R13_HOLD_ARMED = ("            pp_onednn_batched_lease_hold lease_hold(*stream, active_experts, gemm_events, "
+                  "batched_scratch_claim);\n")
+R13_HOLD_TAKE_ON_FAILURE = "                        take_leases();\n"
+R13_HOLD_COUNT = "                        const size_t count = leases.size();\n"
+R13_HOLD_TAKE = "                    take_leases();\n"
+R13_HOLD_PUBLISH = "                    ggml_sycl::retain_handles_until_event_or_keep(leases, until);\n"
+R13_HOLD_HELD = "                    held = true;\n"
+R13_DRAIN_FORWARD = ("            auto drain_submitted_phases = [&]() {\n"
+                     "                lease_hold.drain();\n            };\n")
 NVFP4_REPACK_DECL = "void repack_nvfp4_to_woq_nk_batched(const void * const * srcs,"
 # A cover for R8, R9 or R10 written the way their dispatchers hold their other temporaries: the table's dispatch bundle
 # moved into the dispatcher's own `local_temps`, released after its kernel. The dispatcher-body pins read no
@@ -1538,24 +1564,42 @@ MUTANTS = [
      [("gs", R13_DONE,
        "            if (packed_rows.empty()) {\n                return false;\n            }\n" + R13_DONE)],
      "r13-owner"),
-    # A cover for the exception exit, by a guard that drains on unwind: the defect pin must trip.
-    ("r13-exception-exit-covered",
-     [("gs", "                retain_expert_leases_until(drained);\n"
-       "                batched_scratch_claim.finish_or_release();\n            };\n",
-       "                retain_expert_leases_until(drained);\n"
-       "                batched_scratch_claim.finish_or_release();\n            };\n"
-       "            struct drain_on_unwind {\n                std::function<void()> drain;\n"
+    # A second cover beside the lease hold, a guard that drains on unwind: the word counts must trip.
+    ("r13-second-unwind-cover",
+     [("gs", R13_DRAIN_FORWARD,
+       R13_DRAIN_FORWARD + "            struct drain_on_unwind {\n                std::function<void()> drain;\n"
        "                ~drain_on_unwind() { if (std::uncaught_exceptions() > 0) { drain(); } }\n"
        "            } drain_guard{ drain_submitted_phases };\n")], "r13-owner"),
-    # The same cover spelled as R5b's is: an object of R5b's guard type, armed at the first submission and disarmed
-    # after the success retain. Its destructor is defined outside the executor, where R13's word counts do not look,
-    # so the guard-site pin must see it.
-    ("r13-exception-exit-covered-by-the-retention-guard",
+    # A second cover spelled as R5b's is: an object of R5b's guard type, armed at the first submission and disarmed
+    # after the success retain. Its destructor waits on the host, which would add a host wait to a prompt dispatch. It
+    # is defined outside the executor, where R13's word counts do not look, so the guard-site pin must see it (the
+    # object also splits the chain's mark-then-type link).
+    ("r13-second-cover-by-the-retention-guard",
      [("gs", R13_SUBMITTED,
        R13_SUBMITTED + "            ggml_sycl_moe_resident_decode_retention unwind_drain;\n"
        "            unwind_drain.submitted = stream;\n"),
       ("gs", R13_ELSE_RETAIN, R13_ELSE_RETAIN + "            unwind_drain.submitted = nullptr;\n")],
      "retention-guards"),
+    # The hold never armed: an exception after the first submission unwinds with no drain.
+    ("r13-hold-not-armed", [("gs", R13_HOLD_ARMED, "")], "r13-owner"),
+    # The hold declared before the GEMM events its destructor's drain reads: an unwind destroys them first.
+    ("r13-hold-before-the-gemm-events",
+     [("gs", R13_GEMM_EVENTS_DECL + R13_HOLD_ARMED, R13_HOLD_ARMED + R13_GEMM_EVENTS_DECL)], "r13-owner"),
+    # The destructor's handler releasing the leases a failed drain left it, under a dequant or repack that may still
+    # read them.
+    ("r13-hold-releases-when-the-drain-fails",
+     [("gs", R13_HOLD_TAKE_ON_FAILURE + R13_HOLD_COUNT,
+       R13_HOLD_TAKE_ON_FAILURE + "                        leases.clear();\n" + R13_HOLD_COUNT)], "r13-owner"),
+    # The hold publishing by value: a publication that throws releases the leases on the unwinding thread.
+    ("r13-hold-publishes-by-value",
+     [("gs", "ggml_sycl::retain_handles_until_event_or_keep(leases, until);",
+       "ggml_sycl::retain_handles_until_event(std::move(leases), until);")], "r13-owner"),
+    # The hold marked held before its publication: a publication that throws leaves the destructor nothing to drain.
+    ("r13-hold-held-before-publication",
+     [("gs", R13_HOLD_PUBLISH + R13_HOLD_HELD, R13_HOLD_HELD + R13_HOLD_PUBLISH)], "r13-owner"),
+    # The hold's barrier not on the submitted GEMMs, which the oneDNN primitive does not order with the queue.
+    ("r13-hold-drain-ignores-the-gemms",
+     [("gs", "queue.ext_oneapi_submit_barrier(gemm_events)", "queue.ext_oneapi_submit_barrier()")], "r13-owner"),
     # New takers declared with the array spelling and with a typed pointee: the two forms TABLE_PARAM reads besides
     # `const void * const *`.
     ("new-table-taker-array-spelling",
@@ -1654,6 +1698,15 @@ BENIGN = [
        "declines.\n" + R13_SUBMITTED)]),
     ("respace-r3-templated-launcher",
      [("gs", "moe_xmx::launch_fused_xmx_moe_q8_0_soa<4, 4>(\n", "moe_xmx::launch_fused_xmx_moe_q8_0_soa< 4, 4 >(\n")]),
+    # R13's lease hold declared with its arguments re-wrapped, and a comment inside its publication.
+    ("r13-hold-declaration-rewrapped",
+     [("gs", R13_HOLD_ARMED,
+       "            pp_onednn_batched_lease_hold lease_hold(*stream, active_experts,\n"
+       "                                                    gemm_events, batched_scratch_claim);\n")]),
+    ("r13-comment-in-the-hold",
+     [("gs", R13_HOLD_TAKE + R13_HOLD_PUBLISH,
+       "                    // Every lease the experts still hold, a deferred expert's ring slot included.\n"
+       + R13_HOLD_TAKE + R13_HOLD_PUBLISH)]),
     # A long comment between R5a's snapshot and its retain: the window is bounded by braces, not by a length.
     ("long-comment-in-r5a", [("gs", R5A_SUBMIT, LONG_COMMENT + R5A_SUBMIT)]),
     # A comment between R5a's cached bundle and its retain, and the getter's arguments re-wrapped onto a line of their
