@@ -3,9 +3,11 @@
 //
 // The plan: 5 layers x 8 experts, Q4_0 gate/up/down, resident on device 0 unless noted.
 //   layers 0-2: experts 1, 5 and 6 on the host;
-//   layer 1:    also a fused host GATE_UP entry for expert 1 (a shape the ring cannot stage);
+//   layer 1:    also a fused host GATE_UP entry for expert 1, whose bytes are no whole number of its rows (the ring
+//               cannot stage it);
 //   layer 3:    no host expert (the phase skips it);
-//   layer 4:    only a fused host GATE_UP for expert 2 (host experts present, no item).
+//   layer 4:    only a fused host GATE_UP for expert 2, whose bytes are no whole number of its rows (the ring cannot
+//               stage it: one item, staged NONE).
 //
 // A second plan mixes in host experts of a type with no AOS->SOA reorder (IQ3_XXS).
 //
@@ -701,14 +703,15 @@ int main() {
     const moe_stream_layer_info * l1 = layer_info(idx, 1);
     CHECK(l1 != nullptr);
     if (l1) {
-        CHECK(l1->items.size() == 9 && l1->n_untriplet == 1);
+        CHECK(l1->items.size() == 10 && l1->n_untriplet == 0 && l1->n_streamable == 9);
         CHECK(l1->n_host_experts == 3);  // expert 1's fused entry is the same expert
         CHECK(l1->host_bytes == 9 * src_bytes() + kFused);
     }
     const moe_stream_layer_info * l4 = layer_info(idx, 4);
     CHECK(l4 != nullptr);
     if (l4) {
-        CHECK(l4->items.empty() && l4->n_host_experts == 1 && l4->n_untriplet == 1);
+        CHECK(l4->items.size() == 1 && l4->items[0].staging == moe_stream_staging::NONE && l4->n_host_experts == 1 &&
+              l4->n_untriplet == 0);
     }
     CHECK(idx.host_matrices_per_layer_max == 9);
     CHECK(idx.matrix_bytes_max == src_bytes());
@@ -767,7 +770,8 @@ int main() {
         const moe_stream_layer_info * c2 = layer_info(claimed, 2);
         CHECK(c0 != nullptr && c1 != nullptr && c2 != nullptr);
         if (c0 && c1 && c2) {
-            CHECK(c0->items.size() == 9 && c1->items.size() == 9 && c2->items.size() == 9);
+            // Layer 1 also lists its fused GATE_UP entry (Task 29d), which no slot holds, so it stages NONE.
+            CHECK(c0->items.size() == 9 && c1->items.size() == 10 && c2->items.size() == 9);
             for (const moe_stream_item & it : c0->items) {
                 const bool gate = it.role == expert_tensor_role::GATE;
                 CHECK(it.staging == (gate ? moe_stream_staging::AOS_ONLY : moe_stream_staging::NONE));
@@ -833,9 +837,10 @@ int main() {
             CHECK(ggml_sycl::moe_stream_executor_claims(*p2, ring_geo));
             // No ring can exist: the claim is refused whatever the items say.
             CHECK(!ggml_sycl::moe_stream_executor_claims(*c0, no_ring));
-            // A host entry the ring cannot stage (layer 1's fused GATE_UP) keeps the whole layer hybrid.
+            // A fused GATE_UP entry whose bytes are no whole number of its rows (the ring cannot stage it; layer 1's)
+            // keeps the whole layer hybrid.
             CHECK(!ggml_sycl::moe_stream_executor_claims(*c1, ring_geo));
-            // Host experts with no item (layer 4: only a fused entry).
+            // Host experts whose only item stages NONE (layer 4: only a fused entry the ring cannot stage).
             CHECK(!ggml_sycl::moe_stream_executor_claims(*c4, ring_geo));
             // One unclaimed role (layer 0's up and down) keeps the layer hybrid, and so does no claim at all.
             CHECK(!ggml_sycl::moe_stream_executor_claims(*p0, ring_geo));
@@ -878,7 +883,7 @@ int main() {
             return std::string(ggml_sycl::moe_stream_ring_unavailable_rule(ix, *li, g, in_order, refused));
         };
         // A layer the executor does not claim wins over every later rule, the ring and the queue included: no claim at
-        // all, a host entry the ring cannot stage, host experts with no item, one role unclaimed.
+        // all, a host entry the ring cannot stage, host experts whose only item stages NONE, one role unclaimed.
         CHECK(rule(unclaimed, layer_info(unclaimed, 0), no_ring, false, true) == "executor does not claim");
         CHECK(rule(idx, layer_info(idx, 1), ring_geo, true, false) == "executor does not claim");
         CHECK(rule(idx, layer_info(idx, 4), ring_geo, true, false) == "executor does not claim");
@@ -962,7 +967,7 @@ int main() {
         }
         const moe_stream_plan_index   mapped_fused = index_of(mapped_fused_plan, claims_all);
         const moe_stream_layer_info * mf1          = layer_info(mapped_fused, 1);
-        CHECK(mf1 != nullptr && mf1->n_mapped_host == 9 && mf1->n_untriplet == 1);
+        CHECK(mf1 != nullptr && mf1->n_mapped_host == 9 && mf1->n_untriplet == 0);
         CHECK(rule(mapped_fused, mf1, ring_geo, true, false) == "executor does not claim");
         // The helper the rule asks first, directly: true only where the backing alone refuses the layer.
         const moe_stream_layer_info * m0 = layer_info(mapped, 0);
@@ -1030,11 +1035,12 @@ int main() {
         using ggml_sycl::moe_stream_window_id;
         const expert_tensor_role     g = expert_tensor_role::GATE;
         const expert_tensor_role     u = expert_tensor_role::UP;
-        const expert_tensor_role     d = expert_tensor_role::DOWN;
+        const expert_tensor_role     d  = expert_tensor_role::DOWN;
+        const expert_tensor_role     gu = expert_tensor_role::GATE_UP;
         std::unordered_set<uint32_t> ids_seen;
         size_t                       n_ids = 0;
         for (int l : { 0, 1, 47, 511 }) {
-            for (expert_tensor_role r : { g, u, d }) {
+            for (expert_tensor_role r : { g, u, d, gu }) {
                 for (size_t p : { size_t(0), size_t(1), size_t(4095) }) {
                     const uint32_t w = moe_stream_window_id(l, r, p);
                     CHECK(w != UINT32_MAX);
@@ -1046,6 +1052,7 @@ int main() {
         CHECK(ids_seen.size() == n_ids);
         CHECK(moe_stream_window_id(2, u, 0) != moe_stream_window_id(2, g, 0));
         CHECK(moe_stream_window_id(2, u, 1) != moe_stream_window_id(3, u, 1));
+        CHECK(moe_stream_window_id(2, gu, 0) != moe_stream_window_id(2, d, 0));
     }
 
     // ---- an item one slot holds as AOS, read in place (c-hmey) ----

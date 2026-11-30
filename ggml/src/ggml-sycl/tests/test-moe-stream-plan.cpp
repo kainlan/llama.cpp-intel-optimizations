@@ -50,7 +50,8 @@ placement_plan make_plan() {
             }
         }
     }
-    // Entries that must never reach a list: a dense host tensor (expert_id -1) and a fused host GATE_UP for expert 1.
+    // Entries the 7a reference never lists: a dense host tensor (expert_id -1), which production does not list either,
+    // and a fused host GATE_UP for expert 1, which production lists since Task 29d (see the comparison in main).
     plan.entries.push_back({ "blk.1.attn_q.weight", kSrc, kDst, 0, placement_priority::ATTENTION, 1, -1,
                              expert_tensor_role::UNKNOWN, false, -1 });
     plan.entries.push_back({ "blk.1.ffn_gate_up_exps.weight", kSrc, kDst, 0, placement_priority::MOE_UP, 1, 1,
@@ -63,9 +64,9 @@ placement_plan make_plan() {
 // which also carries each entry's type, shape and staging. This one is the bare form Task 7a specified, kept here so
 // the ordering and the host-only predicate stay testable on a hand-built plan with no device and no kernels.
 //
-// A gate/up/down entry of `layer` that is planned for the host. Fused GATE_UP and CHUNK_* host entries are deliberately
-// NOT listed: the stream list is gate/up/down triplets, the only shape the ring stages. Host entries carry
-// target_device -1 (the planner sets it at placement time), so they serve any device.
+// A gate/up/down entry of `layer` that is planned for the host. Fused GATE_UP host entries are listed by production
+// since Task 29d and not by this 7a reference, which stays the bare triplet list; CHUNK_* entries are listed by
+// neither. Host entries carry target_device -1 (the planner sets it at placement time), so they serve any device.
 bool host_triplet_entry(const ggml_sycl::placement_entry & e, int layer) {
     if (e.expert_id < 0 || e.layer_id != layer || e.on_device) {
         return false;
@@ -1063,6 +1064,62 @@ void test_kn_per_expert_sums_the_roles() {
     }
 }
 
+// Task 29d: a fused GATE_UP host matrix is a ring role. A claimed NVFP4 entry one AOS slot holds (2304 x 2304,
+// 2,985,984 bytes) stages AOS_ONLY for the executor, counts under role_items[3], and the layer is claimed once its
+// down is too.
+void test_fused_gate_up_is_a_ring_role() {
+    placement_plan plan{};
+    for (int e = 0; e < 128; ++e) {
+        plan.entries.push_back({ "blk.0.ffn_gate_up_exps.weight", 2985984, 2985984, 0, placement_priority::MOE_UP, 0, e,
+                                 expert_tensor_role::GATE_UP, false, -1 });
+        plan.entries.back().type  = GGML_TYPE_NVFP4;
+        plan.entries.back().ne[0] = 2304;
+        plan.entries.back().ne[1] = 2304;
+        plan.entries.push_back({ "blk.0.ffn_down_exps.weight", 1492992, 1492992, 0, placement_priority::MOE_UP, 0, e,
+                                 expert_tensor_role::DOWN, false, -1 });
+        plan.entries.back().type  = GGML_TYPE_NVFP4;
+        plan.entries.back().ne[0] = 1152;
+        plan.entries.back().ne[1] = 2304;
+    }
+    plan.build_index();
+    const ggml_sycl::moe_stream_plan_index idx =
+        ggml_sycl::moe_stream_plan_index_build(plan, 0, nullptr, claims_all, ggml_sycl::moe_stream_window_hints());
+    const auto it = idx.layers.find(0);
+    CHECK(it != idx.layers.end());
+    if (it == idx.layers.end()) {
+        return;
+    }
+    const ggml_sycl::moe_stream_layer_info & li = it->second;
+    CHECK(li.n_untriplet == 0 && li.items.size() == 256 && li.n_streamable == 256);
+    CHECK(li.role_items[0] == 0 && li.role_items[1] == 0 && li.role_items[2] == 128 && li.role_items[3] == 128);
+    CHECK(li.items[0].role == expert_tensor_role::GATE_UP &&
+          li.items[0].staging == ggml_sycl::moe_stream_staging::AOS_ONLY &&
+          li.items[0].consumer == ggml_sycl::moe_stream_consumer::EXECUTOR);
+    CHECK(li.matrix_bytes_max == 2985984 && idx.role_items_max == 128);
+    CHECK(ggml_sycl::moe_stream_layer_claimed(li));
+    // CHUNK_* stays a role the ring cannot stage.
+    placement_plan chunk         = plan;
+    chunk.entries[0].expert_role = expert_tensor_role::CHUNK_GATE;
+    chunk.build_index();
+    const auto ci =
+        ggml_sycl::moe_stream_plan_index_build(chunk, 0, nullptr, claims_all, ggml_sycl::moe_stream_window_hints());
+    CHECK(ci.layers.count(0) == 1 && ci.layers.at(0).n_untriplet == 1 &&
+          !ggml_sycl::moe_stream_layer_claimed(ci.layers.at(0)));
+    // The window bound counts the fourth role: with every down resident, GATE_UP alone sets role_items_max.
+    placement_plan fused_only = plan;
+    for (ggml_sycl::placement_entry & e : fused_only.entries) {
+        if (e.expert_role == expert_tensor_role::DOWN) {
+            e.on_device     = true;
+            e.target_device = 0;
+        }
+    }
+    fused_only.build_index();
+    const auto fi = ggml_sycl::moe_stream_plan_index_build(fused_only, 0, nullptr, claims_all,
+                                                           ggml_sycl::moe_stream_window_hints());
+    CHECK(fi.layers.count(0) == 1 && fi.layers.at(0).role_items[2] == 0 && fi.layers.at(0).role_items[3] == 128 &&
+          fi.role_items_max == 128);
+}
+
 }  // namespace
 
 int main() {
@@ -1123,8 +1180,9 @@ int main() {
     // The reference above is checked against production: moe_stream_plan_index_build lists, for every layer with a
     // host expert, the same (expert_id, role) sequence as the STREAM_ALL reference, and omits layer 3 (no host
     // experts). The null library_claims makes the production staging NONE for every item, and the hand-built entries'
-    // zeroed type and shape would force it too; only the list is compared. The comparison fails on a dropped role, a
-    // reordered expert, or a fused GATE_UP host entry listed as a triplet (layer 1 would then have 10 items, not 9).
+    // zeroed type and shape would force it too; only the list is compared. The comparison fails on a dropped role or a
+    // reordered expert among the triplet items, and on a fused GATE_UP host entry not listed or listed out of place:
+    // production lists layer 1's fused entry for expert 1 too (Task 29d), one item past the triplets, last.
     const ggml_sycl::moe_stream_plan_index idx =
         ggml_sycl::moe_stream_plan_index_build(plan, 0, nullptr, nullptr, ggml_sycl::moe_stream_window_hints());
     for (int l = 0; l < kLayers; ++l) {
@@ -1138,15 +1196,29 @@ int main() {
         if (it == idx.layers.end()) {
             continue;
         }
-        CHECK(it->second.items.size() == ref.size());
-        for (size_t i = 0; i < ref.size() && i < it->second.items.size(); ++i) {
-            CHECK(it->second.items[i].expert_id == ref[i].expert_id);
-            CHECK(it->second.items[i].role == ref[i].role);
+        std::vector<moe_stream_item> triplet_items;
+        for (const moe_stream_item & item : it->second.items) {
+            if (ggml_sycl::detail::moe_expert_role_is_triplet(item.role)) {
+                triplet_items.push_back(item);
+            }
+        }
+        CHECK(triplet_items.size() == ref.size());
+        for (size_t i = 0; i < ref.size() && i < triplet_items.size(); ++i) {
+            CHECK(triplet_items[i].expert_id == ref[i].expert_id);
+            CHECK(triplet_items[i].role == ref[i].role);
+        }
+        // Task 29d: production lists layer 1's fused GATE_UP host entry too, after its triplets (plan.entries order).
+        const size_t fused = it->second.items.size() - triplet_items.size();
+        CHECK(fused == (l == 1 ? 1u : 0u) && it->second.n_untriplet == 0);
+        if (l == 1 && fused == 1) {
+            CHECK(it->second.items.back().role == expert_tensor_role::GATE_UP &&
+                  it->second.items.back().expert_id == 1);
         }
     }
 
     test_window_sizing();
     test_kn_per_expert_sums_the_roles();
+    test_fused_gate_up_is_a_ring_role();
     test_mapped_host_experts_are_not_staged();
     test_ring_cap_is_loan_invariant();
     test_a_lent_triplet_on_a_mapping_load_is_staged();

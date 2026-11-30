@@ -86,6 +86,32 @@ static inline bool moe_expert_role_is_triplet(expert_tensor_role r) {
     return r == expert_tensor_role::GATE || r == expert_tensor_role::UP || r == expert_tensor_role::DOWN;
 }
 
+// The roles the ring stages for the batched executor: gate, up, down and a fused gate_up (Task 29d), each one plain
+// matrix per expert. CHUNK_* is not one. Loans move whole gate/up/down triplets and keep asking the triplet predicate.
+static inline bool moe_expert_role_is_streamable(expert_tensor_role r) {
+    return moe_expert_role_is_triplet(r) || r == expert_tensor_role::GATE_UP;
+}
+
+// The streamable roles moe_stream_role_slot numbers: the size of moe_stream_layer_info::role_items and the role factor
+// of moe_stream_window_id.
+static constexpr int MOE_STREAM_ROLE_SLOTS = 4;
+
+// The index of a gate/up/down/gate_up role in moe_stream_layer_info::role_items. Only streamable items reach it.
+static inline int moe_stream_role_slot(expert_tensor_role role) {
+    switch (role) {
+        case expert_tensor_role::GATE:
+            return 0;
+        case expert_tensor_role::UP:
+            return 1;
+        case expert_tensor_role::DOWN:
+            return 2;
+        case expert_tensor_role::GATE_UP:
+            return 3;
+        default:
+            GGML_ABORT("moe_stream_role_slot: role %d is not gate, up, down or gate_up", static_cast<int>(role));
+    }
+}
+
 }  // namespace detail
 
 // One staged matrix: the slot its reader reads, the event after which that slot holds the matrix, and `layout`, the
@@ -142,19 +168,19 @@ static inline bool moe_stream_item_aos_fits(const moe_stream_item & item, size_t
 
 // One layer's host expert entries, read in the one scan of the plan a micro-batch makes (c-7soh).
 struct moe_stream_layer_info {
-    std::vector<moe_stream_item>              items;     // host gate/up/down entries in plan.entries order, typed
+    std::vector<moe_stream_item>              items;     // host gate/up/down/gate_up entries, plan.entries order, typed
     std::vector<std::pair<ggml_type, size_t>> host_mix;  // (type, AOS bytes) over every host expert entry
     size_t  host_bytes       = 0;  // AOS bytes of every host expert entry of the layer, fused ones included
     int     n_host_experts   = 0;  // distinct expert ids with a host entry
-    int     n_untriplet      = 0;  // host expert entries the ring cannot stage (fused GATE_UP, CHUNK_*)
+    int     n_untriplet      = 0;  // host expert entries of a role the ring never stages (CHUNK_*)
     int     n_mapped_host    = 0;  // items the executor would stage but for the plan leaving them in their mapping
     int     n_streamable     = 0;  // items the ring gives slots, one each: staging AOS_ONLY
     size_t  matrix_bytes_max = 0;  // the largest one streamable matrix's slot bytes: the unit the ring stages
     int64_t K                = 0;  // the largest ne[0] over the host expert entries
     int64_t N                = 0;  // the largest ne[1] over the host expert entries
-    // Streamable items per role, GATE, UP, DOWN (detail::moe_stream_role_slot): one role is what an executor window
-    // reads from, so the most items one role has bounds the window.
-    int     role_items[3]    = { 0, 0, 0 };
+    // Streamable items per role, GATE, UP, DOWN, GATE_UP (detail::moe_stream_role_slot): one role is what an executor
+    // window reads from, so the most items one role has bounds the window.
+    int     role_items[detail::MOE_STREAM_ROLE_SLOTS]            = {};
     // The largest ne0 x ne1 of one host matrix per expert role, indexed by expert_tensor_role (UNKNOWN unused): what
     // moe_stream_layer_kn_per_expert sums for the cost model (Task 29a).
     int64_t role_kn[static_cast<int>(expert_tensor_role::COUNT)] = {};
@@ -203,20 +229,6 @@ static inline void moe_stream_mix_add(std::vector<std::pair<ggml_type, size_t>> 
 
 static inline bool moe_stream_rate_measured(double rate) {
     return std::isfinite(rate) && rate > 0.0;
-}
-
-// The index of a gate/up/down role in moe_stream_layer_info::role_items. Only triplet items reach it.
-static inline int moe_stream_role_slot(expert_tensor_role role) {
-    switch (role) {
-        case expert_tensor_role::GATE:
-            return 0;
-        case expert_tensor_role::UP:
-            return 1;
-        case expert_tensor_role::DOWN:
-            return 2;
-        default:
-            GGML_ABORT("moe_stream_role_slot: role %d is not gate, up or down", static_cast<int>(role));
-    }
 }
 
 }  // namespace detail
@@ -294,7 +306,7 @@ static inline moe_stream_plan_index moe_stream_plan_index_build(
         if (host_experts.insert(moe_stream_table_key(e.layer_id, e.expert_id, expert_tensor_role::UNKNOWN)).second) {
             ++li.n_host_experts;
         }
-        if (!detail::moe_expert_role_is_triplet(e.expert_role)) {
+        if (!detail::moe_expert_role_is_streamable(e.expert_role)) {
             ++li.n_untriplet;
             continue;
         }
@@ -353,7 +365,7 @@ static inline moe_stream_plan_index moe_stream_plan_index_build(
     for (const auto & kv : idx.layers) {
         idx.host_matrices_per_layer_max =
             std::max(idx.host_matrices_per_layer_max, static_cast<uint32_t>(kv.second.n_streamable));
-        for (int r = 0; r < 3; ++r) {
+        for (int r = 0; r < detail::MOE_STREAM_ROLE_SLOTS; ++r) {
             idx.role_items_max = std::max(idx.role_items_max, static_cast<uint32_t>(kv.second.role_items[r]));
         }
     }
@@ -422,8 +434,8 @@ static inline uint32_t moe_stream_ring_slots_kept(const moe_stream_ring_geometry
 
 // True iff the batched executor takes every host matrix of the layer from the ring (W2): the layer has items, each one
 // staged AOS_ONLY for the executor (the index build's record of the claim), and no host entry is one the ring cannot
-// stage (fused GATE_UP, CHUNK_*). The geometry-free half of moe_stream_executor_claims, which the ring-unavailable rule
-// asks right after moe_stream_layer_mapped_only.
+// stage (CHUNK_*). The geometry-free half of moe_stream_executor_claims, which the ring-unavailable rule asks right
+// after moe_stream_layer_mapped_only.
 static inline bool moe_stream_layer_claimed(const moe_stream_layer_info & li) {
     if (li.n_untriplet != 0 || li.items.empty()) {
         return false;
@@ -437,9 +449,10 @@ static inline bool moe_stream_layer_claimed(const moe_stream_layer_info & li) {
 }
 
 // True iff only the plan's backing keeps the layer from the executor: every item the ring does not stage is one the
-// plan left in its mapping and the executor would claim, and no fused entry refuses the layer, so pinning those
-// experts would make moe_stream_layer_claimed true. A layer the executor refuses for another reason (a type or role it
-// does not claim, a fused entry) answers false even when it also has mapped items, since pinning would not cure it.
+// plan left in its mapping and the executor would claim, and no host entry the ring cannot stage (CHUNK_*) refuses the
+// layer, so pinning those experts would make moe_stream_layer_claimed true. A layer the executor refuses for another
+// reason (a type or role it does not claim, a host entry the ring cannot stage) answers false even when it also has
+// mapped items, since pinning would not cure it.
 static inline bool moe_stream_layer_mapped_only(const moe_stream_layer_info & li) {
     return li.n_mapped_host != 0 && li.n_untriplet == 0 &&
            li.items.size() == static_cast<size_t>(li.n_streamable) + static_cast<size_t>(li.n_mapped_host);
@@ -580,10 +593,13 @@ static inline bool moe_stream_window_exposed(int layer, int prev_layer) {
 }
 
 // The id moe_stream_region_reads keys a region's window by: one per (layer, role, phase), never UINT32_MAX. A role has
-// fewer than 4096 phases, and MAX_LAYERS layers x 3 roles x 4096 phases fit 32 bits.
+// fewer than 4096 phases, and MAX_LAYERS layers x 4 roles x 4096 phases fit 32 bits.
 static inline uint32_t moe_stream_window_id(int layer, expert_tensor_role role, size_t phase) {
+    constexpr uint32_t roles = static_cast<uint32_t>(detail::MOE_STREAM_ROLE_SLOTS);
+    static_assert(static_cast<uint32_t>(moe_exec_decision_log::MAX_LAYERS) <= UINT32_MAX / (roles * 4096u),
+                  "moe_stream_window_id: MAX_LAYERS x the role slots x 4096 phases must fit 32 bits");
     GGML_ASSERT(layer >= 0 && layer < moe_exec_decision_log::MAX_LAYERS && phase < 4096);
-    return static_cast<uint32_t>(layer) * 3u * 4096u +
+    return static_cast<uint32_t>(layer) * roles * 4096u +
            static_cast<uint32_t>(detail::moe_stream_role_slot(role)) * 4096u + static_cast<uint32_t>(phase);
 }
 
