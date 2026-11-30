@@ -1491,8 +1491,8 @@ MUTANTS = [
        "        static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);\n"
        "    ggml_sycl::retain_handles_until_event(std::move(held), done);\n}\n\n" + MMID)], "snapshot-count"),
     # A new caller of the cached bundle's getter, retained in its own function: the reader count still sees it. The
-    # bundle is named before its retain, as R5a's and R8-R10's are: a retain that wraps the getter call lies before
-    # the getter's window, and snapshots-retained reports it.
+    # bundle is named before its retain, as R5b's is and as moe_ptr_table_bundle_hold's member is: a retain that
+    # wraps the getter call lies before the getter's window, and snapshots-retained reports it.
     ("new-cached-bundle-caller-retained",
      [("gs", MMID,
        "static void ggml_sycl_moe_hold_cached_bundle_until(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,\n"
