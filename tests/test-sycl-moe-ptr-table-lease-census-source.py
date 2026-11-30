@@ -105,7 +105,9 @@ LIMITS (named, not pinned):
   - The setter's exception exit is pinned by text: the reserve before the append, the restore guard armed before the
     barrier and dismissed after the `_or_keep` publication, and the restore's body. That the restore never allocates
     rests on that reserve and on `mem_handle`'s nothrow move, not on a measurement. The mock measures the
-    publication's throw only, because the barrier's has no injection point.
+    publication's throw only, because the barrier's has no injection point. The bundle mutex the setter takes, and
+    under which the restore runs, is not pinned: a setter that no longer takes it, or releases it before its arms,
+    passes.
   - The snapshot check matches any retain text of its kind within its window: a retain of an empty or of another
     vector or bundle passes, except in R5a's and R8-R10's windows, whose retain block is pinned whole. R5a's snapshot
     is graded like any other: its window spans the cached bundle's block. A snapshot whose handles move to
