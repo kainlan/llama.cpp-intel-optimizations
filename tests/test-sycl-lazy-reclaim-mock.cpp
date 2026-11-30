@@ -1305,6 +1305,39 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "release once: the room is not back");
 }
 
+// An owner-backed entry that records no write still frees behind a barrier on every queue: ensure_cached's entries
+// record their copy only in ready_event, and graph kernels take their pointer through lookup() with no lease, so the
+// barrier is their readers' only cover. ensure_cached_alloc, a test seam, publishes such an entry (an owner, no write
+// event, no copy). A model-scoped reclaim erases it and returns its owner in the same call, after that barrier.
+void model_reclaim_frees_an_entry_with_no_write_behind_a_barrier(unified_cache * cache, sycl::queue & q) {
+    std::printf("an owner-backed entry with no recorded write is freed behind a barrier by a model-scoped reclaim:\n");
+    drain_deferred_frees(cache, q, "no-write barrier");
+    host_source src(q, 0x5A);
+    CHECK(src.ptr != nullptr, "no-write barrier: malloc_host for the source failed");
+    if (!src.ptr) {
+        return;
+    }
+    const ggml_sycl_cache_id key        = next_key();
+    bool                     needs_fill = false;
+    void * ptr = cache->ensure_cached_alloc(key, src.ptr, EXPERT_BYTES, EXPERT_BYTES, cache_entry_type::DENSE_WEIGHT,
+                                            -1, -1, GGML_LAYOUT_AOS, false, &needs_fill);
+    CHECK(ptr != nullptr && cache->lookup(key, GGML_LAYOUT_AOS) == ptr,
+          "no-write barrier: ensure_cached_alloc published no entry");
+    if (!ptr) {
+        return;
+    }
+    const uint64_t before = unified_cache_test_barrier_all_submissions();
+    reclaim_at_a_load_boundary(cache);
+    const uint64_t barriers = unified_cache_test_barrier_all_submissions() - before;
+    const bool     kept     = cache->lookup(key, GGML_LAYOUT_AOS) != nullptr;
+    const bool     queued   = cache->has_pending_deferred_frees();
+    std::printf("  load boundary: barrier-all submissions %llu, entry kept %d, free queued %d\n",
+                static_cast<unsigned long long>(barriers), kept ? 1 : 0, queued ? 1 : 0);
+    CHECK(!kept, "no-write barrier: the load boundary kept the entry");
+    CHECK_EQ(barriers, 1, "no-write barrier: the erase did not queue the owner behind a barrier on every queue");
+    CHECK(!queued, "no-write barrier: the owner, queued behind its barrier, is still queued after the call");
+}
+
 // A retire of an expert whose last write is done frees behind no barrier on every queue. The host fallback's owned
 // pinned copy is such an expert: the stage waits for its copy, so its entry records a complete write event.
 void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, sycl::queue & q) {
@@ -1381,6 +1414,7 @@ int main(int argc, char ** argv) {
     run_case("dma slice after resize", dma_slice_submitted_after_a_resize_keeps_its_staging_owner, cache, q);
     run_case("lazy model reclaim", lazy_model_reclaim_returns_its_zone_frees, cache, q);
     run_case("release once", model_reclaim_releases_a_direct_staged_block_once, cache, q);
+    run_case("no-write barrier", model_reclaim_frees_an_entry_with_no_write_behind_a_barrier, cache, q);
     run_case("no barrier", retire_of_a_host_fallback_expert_submits_no_barrier, cache, q);
     // The fallback copies every source into an owned pinned block, so this case releases only what it owns. It runs a
     // deferred-free pass, so it stays above the last case.
