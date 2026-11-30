@@ -2459,6 +2459,29 @@ def test_mutant_r5():
 
 **RED.** R5 plus `ARMED` first; R4 fails for `tile` and R5 fails.
 
+**Executed (Inkling Task 30h-2, llama.cpp-baft): what was done differently.**
+- The tile arm is compile-time from the start, not the runtime arm of item 1 (owner decision). 30h-1's runtime arm in
+  the XMX-v2 leaf cost GPT-OSS D=64 prompt FA on the B50 although GPT-OSS has no rel table; 30h-1b fixed it with a
+  compile-time flag (numbers: 30h-1's gotcha note above and llama.cpp-ldk4). `flash_attn_tile_f16_kernel` takes a
+  `bool has_rel` template parameter with no default. The row (an empty struct without the flag), its lookup and the
+  per-cell add exist only under `if constexpr (has_rel)`. `launch_fattn_tile_f16` runs the `has_rel` instantiation
+  exactly for an op with a rel table, through `run_tile` with one lambda per arm, so the other kernel captures no rel
+  args.
+- The contract pins the tile arm as 30h-1b pinned the leaf: the flag without a default, the add's and the lookup's
+  places under `if constexpr (has_rel)`, every rel use inside those blocks, the launcher's pick and the non-rel
+  kernel's capture, each with mutants. The leaf's flag, launch and capture helpers are generalized so tile reuses
+  them.
+- R5's mutant edits the predicate's own body: the plan's `FATTN.replace("return true;", ...)` hits the first
+  `return true;` in `fattn.cpp`, which is not the predicate's. R2's decode-only pin and its two mutants are deleted
+  (R5 replaces them). R6's early-tile mutant becomes a dropped-tile mutant; the tile refusal mutant now targets ESIMD
+  batched.
+- `routes_ready`'s comment cites llama.cpp-7bwl for "ticket R", and says DPAS and D=512 decline a rel op in the
+  supports check (through `ggml_sycl_fattn_has_rows_rel_or_paged_sources`), not in the predicate.
+- Also touched: `tests/test-sycl-window-path-submit-census-source.py` (the tile submit is now keyed
+  `launch_fattn_tile_f16/run_tile`) and the static-storage inventory CSV (line numbers only).
+- The test-backend-ops generator emits 33 cases with `n_bucket=1025` (20 + 4 + 5 + 1 + 3); the tracker's "32" is a
+  miscount.
+
 **GREEN / verification (implementer):** pytest (30g-2's count plus this task's new pins), then build `ggml-sycl test-backend-ops`.
 
 **Gotchas.**
