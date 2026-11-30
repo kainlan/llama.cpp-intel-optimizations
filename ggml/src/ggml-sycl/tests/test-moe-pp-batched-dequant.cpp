@@ -48,8 +48,9 @@
 // of all N and dequantizes it in two launches, the second at the first's end with the next experts' pointers
 // (dequant_phase_batched). Every block's scale is 1 and every activation is -2, -1, 1 or 2, so each weight and each
 // dot product is a small integer, exact in f16 and f32 in any summation order. Beyond what every case checks, the
-// success line must name the AOS layout the batched kernels take, and every output must equal, bit for bit, the
-// reference built from each routed expert's own bytes (ggml's Q4_0 row decode, then an integer dot product).
+// success line must name the AOS layout the batched kernels take, the batched dequant must have taken every expert
+// (the executor trace's batched_dequant=), and every output must equal, bit for bit, the reference built from each
+// routed expert's own bytes (ggml's Q4_0 row decode, then an integer dot product).
 //
 // NVFP4 runs four cases more on its plain fixture, with the activation broadcast, for the GEMM shapes its WOQ arm
 // batches: one expert takes every token while the other 31 share the rest, at 64, 128 and 192 tokens, so one GEMM
@@ -776,9 +777,10 @@ bool run_skew_case(lifecycle_fixture & life, ggml_backend_t cpu, int n_tokens, s
 }
 
 // Runs the wide-phase case with `n_experts` experts on a fixture of its own and checks, beyond what run_case checks,
-// that the phase ran in the AOS layout the batched kernels take, so its dequant was ceil(n_experts / 128) launches (the
-// second at the first's end, with the next experts' pointers), and that every output equals exact_reference bit for
-// bit. A launch with the wrong destination or the wrong experts' pointers leaves some expert's rows wrong.
+// that the phase ran in the AOS layout the batched kernels take and that the batched dequant took every expert (the
+// executor trace's batched_dequant=), so its dequant was ceil(n_experts / 128) launches (the second at the first's
+// end, with the next experts' pointers), and that every output equals exact_reference bit for bit. A launch with the
+// wrong destination or the wrong experts' pointers leaves some expert's rows wrong.
 bool run_wide_phase_case(int n_experts, ggml_backend_t cpu, std::mt19937 & rng) {
     const size_t slot =
         moe_planned_fixture::planned_woq_slot_bytes(GGML_TYPE_Q4_0, k_wide_in, k_wide_out) * size_t(n_experts);
@@ -795,6 +797,10 @@ bool run_wide_phase_case(int n_experts, ggml_backend_t cpu, std::mt19937 & rng) 
     const bool         passed = run_case(life, cpu, c, true, 0, &got);
     const size_t       aos    = g_log.count_since(from, { "[MOE-PP-ONEDNN-F16-BATCHED] tensor=", " layout=aos " });
 
+    // Every expert went through the batched dequant's launches. A declined launch hands the rest to the per-expert
+    // dequant, whose output is the same, so only this count shows that the chunk loop ran past 128 experts.
+    const size_t batched_dequant = g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=");
+
     // Bits, not values: the reference is exact, so a sign of zero or a last bit that differs is a different result.
     size_t mismatches  = got.size() == ref.size() ? 0 : ref.size();
     int    first_wrong = -1;  // the expert whose row holds the first mismatch
@@ -808,14 +814,16 @@ bool run_wide_phase_case(int n_experts, ggml_backend_t cpu, std::mt19937 & rng) 
         }
     }
     std::fprintf(stderr,
-                 "WIDE_PHASE type=q4_0 experts=%d per_launch=%zu aos_lines=%zu outputs=%zu mismatches=%zu "
-                 "first_wrong_expert=%d -> %s\n",
-                 n_experts, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS, aos, ref.size(), mismatches, first_wrong,
-                 !passed         ? "FAIL: case" :
-                 aos != 1        ? "FAIL: layout" :
-                 mismatches != 0 ? "FAIL: not-bit-exact" :
-                                   "PASS");
-    return passed && aos == 1 && mismatches == 0;
+                 "WIDE_PHASE type=q4_0 experts=%d per_launch=%zu aos_lines=%zu batched_dequant=%zu outputs=%zu "
+                 "mismatches=%zu first_wrong_expert=%d -> %s\n",
+                 n_experts, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS, aos, batched_dequant, ref.size(), mismatches,
+                 first_wrong,
+                 !passed                              ? "FAIL: case" :
+                 aos != 1                             ? "FAIL: layout" :
+                 batched_dequant != size_t(n_experts) ? "FAIL: per-expert-dequant" :
+                 mismatches != 0                      ? "FAIL: not-bit-exact" :
+                                                        "PASS");
+    return passed && aos == 1 && batched_dequant == size_t(n_experts) && mismatches == 0;
 }
 
 // Runs one case in a child process: this binary again, as `<flag> <value> --arm <this process's arm>`, so a setting the

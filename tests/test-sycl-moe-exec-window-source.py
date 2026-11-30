@@ -34,7 +34,8 @@ each claim with mutants that must turn it red (its positive controls):
   - a deferred expert the window did not stage (the ring could not take the matrix) is declined, never aborted
     (llama.cpp-9433), and every decline in the phase loop first drains the phases already submitted;
   - the [PP-MOE] first-run line counts the windows the dispatch began, and the executor trace line its misses
-    (Task 6's gate sums misses=) and the GEMM row groups it ran (gemm_groups=, the pack's groups);
+    (Task 6's gate sums misses=), the GEMM row groups it ran (gemm_groups=, the pack's groups) and the experts the
+    f16 arm's batched dequant launches took (batched_dequant=);
   - the prose that named the retired staging (moe_stream_phase::stage, reuse_after_readers, stage()) is gone.
 """
 import importlib.util
@@ -680,15 +681,18 @@ PP_MOE_FMT = ("\"[PP-MOE] device=%d type=%s layout=%s arm=%s experts=%zu groups=
               "windows=%zu\\n\"")
 PP_MOE_ARGS = "phases.size(), planned_weight, pp_windows);"
 EXEC_TRACE_FMT = ("\"[MOE-EXEC-TRACE] executor device %d tensor=%s experts=%zu staged=%zu arm=%s misses=%u "
-                  "gemm_groups=%zu\"")
-EXEC_TRACE_ARGS = "pp_staged_experts, pp_woq_arm ? \"woq\" : \"f16\", pp_window_misses, gemm_groups.size());"
+                  "gemm_groups=%zu batched_dequant=%zu\"")
+EXEC_TRACE_ARGS = ("pp_staged_experts, pp_woq_arm ? \"woq\" : \"f16\", pp_window_misses, gemm_groups.size(), "
+                   "pp_batched_dequant_experts);")
 
 
 def claim_trace_lines(sycl: str) -> bool:
     """The [PP-MOE] first-run line names the windows the dispatch began (0 on a layer the executor does not claim), and
-    the executor trace line the misses of its windows, which Task 6's gate sums (RE_TRACE_MISSES), and the GEMM row
-    groups it ran (the pack's groups, not the f16 arm's phases), which the device test's hot-expert cases bound. Both
-    counters start at zero once per dispatch."""
+    the executor trace line the misses of its windows, which Task 6's gate sums (RE_TRACE_MISSES), the GEMM row
+    groups it ran (the pack's groups, not the f16 arm's phases), which the device test's hot-expert cases bound, and
+    the active experts the f16 arm's batched dequant launches took (batched_dequant=; the per-expert dequant took the
+    rest), which the device test's wide-phase case requires to be every expert. Both counters start at zero once per
+    dispatch."""
     n = norm(sycl)
     lam = body(n, EXEC_SIG)
     return (n.count(PP_MOE_FMT) == 1 and n.count(EXEC_TRACE_FMT) == 1 and lam.count(COUNTERS) == 1
@@ -704,11 +708,15 @@ def test_trace_lines():
 
 def test_trace_lines_mutants():
     c = claim_trace_lines
-    assert not c(mutate(SYCL, " misses=%u gemm_groups=%zu\"", " gemm_groups=%zu\""))
+    assert not c(mutate(SYCL, " misses=%u gemm_groups=%zu batched_dequant=%zu\"",
+                        " gemm_groups=%zu batched_dequant=%zu\""))
     assert not c(mutate(SYCL, EXEC_TRACE_ARGS, EXEC_TRACE_ARGS.replace("pp_window_misses", "0u")))
     # The GEMM groups dropped from the line, or counted as the f16 arm's phases.
-    assert not c(mutate(SYCL, " gemm_groups=%zu\"", "\""))
+    assert not c(mutate(SYCL, " gemm_groups=%zu batched_dequant=%zu\"", " batched_dequant=%zu\""))
     assert not c(mutate(SYCL, EXEC_TRACE_ARGS, EXEC_TRACE_ARGS.replace("gemm_groups.size()", "phases.size()")))
+    # The batched dequant's experts dropped from the line, or printed as every active expert.
+    assert not c(mutate(SYCL, " batched_dequant=%zu\"", "\""))
+    assert not c(mutate(SYCL, EXEC_TRACE_ARGS, EXEC_TRACE_ARGS.replace("pp_batched_dequant_experts", "active_count")))
     assert not c(mutate(SYCL, " windows=%zu\\n\"", "\\n\""))
     assert not c(mutate(SYCL, PP_MOE_ARGS, PP_MOE_ARGS.replace("pp_windows", "phases.size()")))
 

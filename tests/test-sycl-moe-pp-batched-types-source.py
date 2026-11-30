@@ -1563,8 +1563,9 @@ def claim_w_ring_claim_guard(s):
 # GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS per launch, a phase's experts in launches of that many. A deferred expert's ring
 # slot is known only after its window is staged, so a device table of those pointers needs an upload per window: a
 # copy from a host vector, which mem_copy stages through a pinned allocation, queued between the window's barrier and
-# its dequant, with the dequant waiting on it. Qwen3.8's prompt on the B70 lost a fifth of its speed when that upload
-# came in. The executor keeps one copy, the packed-row table's, once per op.
+# its dequant, with the dequant waiting on it. With that upload, Qwen3.8's prompt on the B70 (IQ4_NL experts, a
+# 4065-token prompt) ran at 154-155 t/s; without it, at 207 t/s. The executor keeps one copy, the packed-row table's,
+# once per op.
 DEQUANT_CAP = "constexpr size_t GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS = 128;"
 DEQUANT_PHASE = "auto dequant_phase_batched = [&]("
 DEQUANT_SRCS = "std::array<const void *, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS> dequant_srcs{};"
@@ -1577,7 +1578,15 @@ DEQUANT_CALL = ("ggml_sycl_dequant_batch_to_fp16( profiled_queue, src0->type, ph
 DEQUANT_DECLINE = "if (!batched) { return first; } ++phase_launches;"
 DEQUANT_CALLER = ("const size_t batched_end = dequant_phase_batched(phase.begin, phase.end, phase_weights, "
                   "phase_launches); for (size_t i = batched_end; i < phase.end; ++i) {")
-DEQUANT_TABLE = "struct dequant_src_table { const void * ptr[GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS];"
+# After the per-expert dequant, the phase loop adds the experts the batched launches took (from the phase's start to
+# where dequant_phase_batched stopped) to the executor trace's batched_dequant=. A declined launch leaves its experts
+# to the per-expert dequant, whose output is the same, so the wide-phase device case reads that count and fails
+# unless it is every expert.
+DEQUANT_COUNTED = "pp_batched_dequant_experts += batched_end - phase.begin;"
+WIDE_DEQUANT_READ = 'g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=")'
+WIDE_DEQUANT_CHECK = 'batched_dequant != size_t(n_experts) ? "FAIL: per-expert-dequant" :'
+WIDE_DEQUANT_PASS = "return passed && aos == 1 && batched_dequant == size_t(n_experts) && mismatches == 0;"
+DEQUANT_TABLE ="struct dequant_src_table { const void * ptr[GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS];"
 DEQUANT_TABLE_BOUND = "static_assert(sizeof(dequant_src_table) <= 1024,"
 DEQUANT_REFUSE_N = "n_experts == 0 || n_experts > GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS"
 DEQUANT_TABLE_FILL = "if (srcs[e] == nullptr) { return std::nullopt; } table.ptr[e] = srcs[e];"
@@ -1627,6 +1636,13 @@ def claim_x_dequant_srcs_by_value(s):
             fails.append("dequant_phase_batched does not make exactly one ggml_sycl_dequant_batch_to_fp16 call")
     if lam.count(DEQUANT_CALLER) != 1:
         fails.append("the phase loop does not run the per-expert dequant from where dequant_phase_batched stopped")
+    if lam.count(DEQUANT_COUNTED) != 1 or not 0 <= lam.find(DEQUANT_CALLER) < lam.find(DEQUANT_COUNTED):
+        fails.append(f"the phase loop does not count, once and after the per-expert dequant, the experts the batched "
+                     f"launches took (`{DEQUANT_COUNTED}`)")
+    wide = one_definition(s["device_test"], "run_wide_phase_case") or ""
+    for term in (WIDE_DEQUANT_READ, WIDE_DEQUANT_CHECK, WIDE_DEQUANT_PASS):
+        if term not in wide:
+            fails.append(f"run_wide_phase_case does not fail unless the batched dequant took every expert (`{term}`)")
     if DEQUANT_CAP not in s["convert_h"]:
         fails.append(f"convert.hpp does not declare `{DEQUANT_CAP}`")
     for key in ("convert", "convert_h"):
@@ -2030,6 +2046,11 @@ MUTANTS = [
     # A declined launch leaving its experts to nobody, or the per-expert loop redoing the batched ones.
     ("x", "sycl", DEQUANT_DECLINE, "++phase_launches;"),
     ("x", "sycl", DEQUANT_CALLER, DEQUANT_CALLER.replace("size_t i = batched_end;", "size_t i = phase.begin;")),
+    # The trace counting the whole phase as batched, whatever its launches took; the wide-phase case without the
+    # verdict on that count, or passing whatever the count is.
+    ("x", "sycl", DEQUANT_COUNTED, "pp_batched_dequant_experts += phase.end - phase.begin;"),
+    ("x", "device_test", WIDE_DEQUANT_CHECK, ""),
+    ("x", "device_test", WIDE_DEQUANT_PASS, WIDE_DEQUANT_PASS.replace(" && batched_dequant == size_t(n_experts)", "")),
     # The cap past the measured 2 KiB argument ceiling, the bound gone, a launch past the table, a source unchecked
     # or never copied.
     ("x", "convert_h", DEQUANT_CAP, "constexpr size_t GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS = 256;"),

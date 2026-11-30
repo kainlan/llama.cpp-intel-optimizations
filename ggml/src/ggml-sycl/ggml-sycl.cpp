@@ -101529,6 +101529,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             size_t     pp_staged_experts    = 0;
             size_t     pp_windows           = 0;
             uint32_t   pp_window_misses     = 0;
+            // Active experts the f16 arm's batched dequant launches took, over all phases (the executor trace).
+            size_t     pp_batched_dequant_experts = 0;
             const auto warn_batched_refusal = [&](moe_pp_batched_refusal refusal, const char * detail) {
                 if ((pp_f16_batched_trace || moe_pp_batched_refusal_after_claim(refusal) || pp_staged_experts > 0 ||
                      pp_onednn_batched_claims_staged_layer) &&
@@ -102761,6 +102763,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);
                         ++phase_launches;
                     }
+                    pp_batched_dequant_experts += batched_end - phase.begin;
                 }
                 // llama.cpp-8epx: the window's slots are read only by the dequants above, plain kernels on this
                 // in-order queue (c-las5), so a barrier behind them is the window's read gate: the ring's next refill
@@ -103189,13 +103192,15 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // window_begin's count, 0 for an exposed window). The tensor name carries the layer and the role.
             // gemm_groups= is the GEMM row groups the dispatch ran (moe_pp_pack_gemm_groups), not the f16 arm's phases
             // (the success line's groups=), so a test can tell a dispatch whose later groups start past expert 0.
+            // batched_dequant= is the active experts the f16 arm's batched dequant launches took (0 on the WOQ arm).
+            // The per-expert dequant takes the rest with the same output, so only this count shows the launches ran.
             if (ggml_sycl_moe_exec_config().trace >= 1) {
                 char exec_line[256];
                 std::snprintf(exec_line, sizeof(exec_line),
                               "[MOE-EXEC-TRACE] executor device %d tensor=%s experts=%zu staged=%zu arm=%s misses=%u "
-                              "gemm_groups=%zu",
+                              "gemm_groups=%zu batched_dequant=%zu",
                               ctx.device, src0->name, active_count, pp_staged_experts, pp_woq_arm ? "woq" : "f16",
-                              pp_window_misses, gemm_groups.size());
+                              pp_window_misses, gemm_groups.size(), pp_batched_dequant_experts);
                 ggml_sycl_moe_exec_trace_sink(nullptr, exec_line);
             }
             return true;

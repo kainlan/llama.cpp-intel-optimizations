@@ -744,12 +744,14 @@ ring-unavailable line)
   carries the fields of the WARN decision line.
 - `[MOE-EXEC-TRACE] stage window layer %d role %s phase %zu: %d items %zu bytes`: one per window `stage_window` ran,
   the matrices it copied and their bytes, for the window itself and for the prefetch it issued.
-- `[MOE-EXEC-TRACE] executor device %d tensor=%s experts=%zu staged=%zu arm=%s misses=%u gemm_groups=%zu`: one per
-  MUL_MAT_ID dispatch of the batched prompt executor. `experts` are the active ones, `staged` how many it read from ring
-  slots, `arm` is `woq` or `f16`, `misses` how many of its windows' experts were not staged ahead, summed over the
-  dispatch's windows (an exposed window adds 0), and `gemm_groups` the GEMM row groups it ran
-  (`moe_pp_pack_gemm_groups`: experts of similar row counts), not the f16 arm's phase groups that the success line's
-  `groups=` counts. `scripts/sycl-moe-exec-gate.sh` scores `misses`; `test-moe-pp-batched-dequant` reads `gemm_groups`.
+- `[MOE-EXEC-TRACE] executor device %d tensor=%s experts=%zu staged=%zu arm=%s misses=%u gemm_groups=%zu
+  batched_dequant=%zu`: one per MUL_MAT_ID dispatch of the batched prompt executor. `experts` are the active ones,
+  `staged` how many it read from ring slots, `arm` is `woq` or `f16`, `misses` how many of its windows' experts were
+  not staged ahead, summed over the dispatch's windows (an exposed window adds 0), `gemm_groups` the GEMM row groups it
+  ran (`moe_pp_pack_gemm_groups`: experts of similar row counts), not the f16 arm's phase groups that the success
+  line's `groups=` counts, and `batched_dequant` how many active experts the f16 arm's batched dequant launches took;
+  the per-expert dequant took the rest (0 on the WOQ arm). `scripts/sycl-moe-exec-gate.sh` scores `misses`;
+  `test-moe-pp-batched-dequant` reads `gemm_groups` and `batched_dequant`.
 - `[MOE-EXEC-TRACE] staged route device %d: served=%zu handed_off=%zu refused=%zu`: per prompt, when any lookup
   happened. `handed_off` counts the entries the executor reads, `refused` the staged copies nobody reads.
 - `[MOE-EXEC-TRACE] staged route refusals device %d: <cause>(<detail>)=<n> ...`: after it, when `refused` is not 0.
