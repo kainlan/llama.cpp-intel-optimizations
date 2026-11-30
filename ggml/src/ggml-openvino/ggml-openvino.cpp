@@ -1890,6 +1890,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_FLASH_ATTN_EXT: {
+        if (ggml_flash_attn_ext_has_rel_bias(op)) {
+            return {false, "FLASH_ATTN_EXT with a rel bias (ggml_flash_attn_ext_set_rel_bias) is not supported"};
+        }
         float scale = 1.0f;
         float max_bias = 0.0f;
         float logit_softcap = 0.0f;

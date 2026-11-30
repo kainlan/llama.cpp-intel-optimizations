@@ -3128,6 +3128,11 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
         return false;
     }
 
+    // a FLASH_ATTN_EXT with a rel bias (ggml_flash_attn_ext_set_rel_bias) is not supported
+    if (ggml_flash_attn_ext_has_rel_bias(op)) {
+        return false;
+    }
+
     bool supp = false;
     if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
         supp = true;

@@ -321,7 +321,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         if (NOT WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
             llama_build_and_test(test-inkling2-rel-attn-alloc.cpp LABEL hostonly LINK ggml)
         endif()
-        # Inkling Task 30c (llama.cpp-39ed) and Inkling Task 30d: ggml_flash_attn_ext_set_rel_bias, its asserts and the CPU kernel; no device.
+        # Inkling Task 30c (llama.cpp-39ed) and Inkling Task 30d (llama.cpp-x9fc): ggml_flash_attn_ext_set_rel_bias, its asserts and the CPU kernel; no device.
         # The death cases fork a child (POSIX), so not on Windows.
         if (NOT WIN32)
             llama_build_and_test(test-flash-attn-rel-bias.cpp LABEL hostonly LINK ggml)
@@ -6025,6 +6025,17 @@ if (Python3_Interpreter_FOUND)
         NAME test-sycl-fattn-src-slots-source
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-fattn-src-slots-source.py
         LABEL "sycl;python;source-assert"
+        TIMEOUT 120)
+endif()
+
+# Inkling Task 30d (llama.cpp-x9fc): every non-CPU, non-SYCL backend's supports_op declines a FLASH_ATTN_EXT that
+# carries a rel bias (src[6..8]), and the meta backend refuses to head-split one. None of those backends is compiled
+# here, so text is the only check. Host-only: no device, no model.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-flash-attn-rel-bias-decline-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-flash-attn-rel-bias-decline-source.py
+        LABEL "python;source-assert"
         TIMEOUT 120)
 endif()
 

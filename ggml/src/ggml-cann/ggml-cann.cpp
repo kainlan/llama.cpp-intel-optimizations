@@ -2683,6 +2683,10 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                 if (op->src[5] != nullptr) {
                     return false;
                 }
+                // a rel bias (ggml_flash_attn_ext_set_rel_bias) is not supported
+                if (ggml_flash_attn_ext_has_rel_bias(op)) {
+                    return false;
+                }
 #ifdef ASCEND_310P
                 // FA not support on 310p device
                 return false;
