@@ -1379,8 +1379,10 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
     CHECK(!queued_after_pass, "no barrier: one pass left the retire's free queued: its event did not read complete");
 }
 
-// Stages one zone-served expert with no lease and waits for its fill. Returns its pointer, or nullptr when the setup
-// failed (the CHECK names it).
+// Stages one zone-served expert with no lease, waits for its fill and drains the retained store. The fill's copy
+// retains its destination handle, which holds the block's owner, until the background drain worker reaps it after
+// the copy's event; a deferred-free pass does not drain that store. Without the drain, the room a pass returns would
+// depend on when the worker ran. Returns the expert's pointer, or nullptr when the setup failed (the CHECK names it).
 void * stage_a_zone_expert(unified_cache *            cache,
                            sycl::queue &              q,
                            const ggml_sycl_cache_id & key,
@@ -1394,7 +1396,10 @@ void * stage_a_zone_expert(unified_cache *            cache,
         return nullptr;
     }
     staged.event.wait_and_throw();
-    return staged.ptr;
+    const bool drained = drain_retained_handles(true);
+    std::snprintf(msg, sizeof(msg), "%s: the fill's retained handles did not drain", name);
+    CHECK(drained, msg);
+    return drained ? staged.ptr : nullptr;
 }
 
 // A revivable retire withdraws the expert from lookup and keeps its entry, its room and its identity: no finalize, no
