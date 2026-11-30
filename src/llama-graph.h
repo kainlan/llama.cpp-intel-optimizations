@@ -1347,19 +1347,18 @@ struct llm_graph_context {
     // attention
     //
 
-    ggml_tensor * build_attn_mha(
-            ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v,       // [n_embd_head_v, n_head_v, n_tokens] (v_trans = false)
-            ggml_tensor * kq_b,
-            ggml_tensor * kq_mask,
-            ggml_tensor * kv_rows, // [n_kv, n_stream], k and v are shared by the streams
-            ggml_tensor * sinks,   // [n_head_q]
-            ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
-                int64_t   n_kv_max,
-                  float   kq_scale,
-                    int   il,
-            const llm_graph_attn_rel * rel = nullptr) const;
+    ggml_tensor * build_attn_mha(ggml_tensor * q,  // [n_embd_head_q, n_head_q, n_tokens]
+                                 ggml_tensor * k,  // [n_embd_head_k, n_head_k, n_tokens]
+                                 ggml_tensor * v,  // [n_embd_head_v, n_head_v, n_tokens] (v_trans = false)
+                                 ggml_tensor * kq_b,
+                                 ggml_tensor * kq_mask,
+                                 ggml_tensor * kv_rows,  // [n_kv, n_stream], k and v are shared by the streams
+                                 ggml_tensor * sinks,    // [n_head_q]
+                                 ggml_tensor * v_mla,    // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+                                 int64_t       n_kv_max,
+                                 float         kq_scale,
+                                 int           il,
+                                 const llm_graph_attn_rel * rel = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

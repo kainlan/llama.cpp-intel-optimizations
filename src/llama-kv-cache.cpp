@@ -2295,8 +2295,8 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
-// the position of each cell of the K/V view per stream, -1 for an empty cell; the stream of a row is the one of its
-// first token, as in set_input_attn_mask
+// the position of each cell of the K/V view per stream, -1 for an empty cell; a stream reads the cells of its first
+// token's sequence (every token of a stream is in the same KV stream; set_input_attn_mask looks them up per token)
 void llama_kv_cache::set_input_kv_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv     = dst->ne[0];

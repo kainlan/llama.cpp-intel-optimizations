@@ -1498,7 +1498,6 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
         res &= ggml_nelements(self_q_pos) == params.ubatch.n_tokens;
         res &= self_kv_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
         res &= self_kv_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
-        res &= self_kv_pos->ne[1] == self_q_pos->ne[1] && self_kv_pos_swa->ne[1] == self_q_pos->ne[1];
         res &= self_q_pos->ne[1] == (params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq);
     }
 
@@ -3231,7 +3230,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(ggml_tensor *              q,
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         if (rel) {
-            GGML_ASSERT(kv_rows == nullptr);
+            GGML_ASSERT(kv_rows == nullptr && "the rel bias has no kv_rows form");
             ggml_flash_attn_ext_set_rel_bias(cur, rel->table, rel->q_pos, rel->kv_pos);
         }
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
