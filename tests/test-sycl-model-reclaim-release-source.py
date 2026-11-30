@@ -7,10 +7,11 @@ Pins, on comment-stripped uc and uh:
     no release or enqueue between that call and its one return;
   - the only callers are reclaim_weight_entries and the two cache teardowns that wait first;
   - every push into deferred_frees_ stamps the free's sequence first;
-  - the function copies (sequence, event) under deferred_frees_mutex_ and waits nothing inside that scope; it waits
-    each copy with no cache lock held, reads no event status, and, under rw_mutex_ and deferred_frees_mutex_,
-    releases through the walk's own body only a free whose sequence is in the copy, whose wait returned and whose
-    event is the one waited on. The walk releases through the same body.
+  - the function copies (sequence, event) under deferred_frees_mutex_, waits nothing inside that scope and takes no
+    free out of deferred_frees_ before its release; it waits each copy with no cache lock held, reads no event
+    status, and, under rw_mutex_ and deferred_frees_mutex_, releases through the walk's own body only a free whose
+    sequence is in the copy, whose wait returned and whose event is the one waited on. The walk releases through the
+    same body.
 """
 import re
 import sys
@@ -78,7 +79,8 @@ def check_reclaim(uc: str, errors: list) -> None:
         return
     at = reclaim.find(call)
     tables = reclaim.rfind("std::unique_lock<std::shared_mutex> lock(direct_stage_mutex_);")
-    if tables < 0 or at < tables:
+    tables_open = reclaim.rfind("{", 0, tables)
+    if tables < 0 or at < tables_open + len(block_at(reclaim, tables_open)):
         errors.append("the release does not follow the direct-stage table block")
     if len(re.findall(r"\breturn\b", reclaim)) != 1:
         errors.append("reclaim_weight_entries has a return that can skip the release")
@@ -107,6 +109,9 @@ def check_release(uc: str, errors: list) -> None:
         errors.append("the snapshot does not copy each free's sequence and event")
     if "wait" in scope.replace("queued_free_wait", ""):
         errors.append("%s waits inside the snapshot's deferred_frees_mutex_ scope" % RELEASE)
+    if re.search(r"deferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])|std::move\(\s*entry\b",
+                 fn[:fn.find("lock(rw_mutex_)")]):
+        errors.append("%s takes frees out of deferred_frees_ before it releases them" % RELEASE)
     wait = fn.find(WAIT)
     rw = fn.find("lock(rw_mutex_)")
     release = fn.find(BODY + "(")
@@ -177,6 +182,11 @@ def mutants() -> dict:
         "a failed wait marked waited": lambda u: u.replace(CATCH, CATCH_MARKED, 1),
         "a silent catch": lambda u: re.sub(SILENT_CATCH, r"\1", u, count=1),
         "an enqueue that stamps no sequence": lambda u: u.replace("        " + STAMP + "\n", "", 1),
+        "release inside the direct-stage table block": lambda u: u.replace(call, "", 1).replace(
+            "        if (!keep_direct_tables) {\n", call + "        if (!keep_direct_tables) {\n", 1),
+        "a snapshot that takes the frees out": lambda u: u.replace(
+            "            snapshot.push_back(w);\n        }\n", "            snapshot.push_back(w);\n        }\n"
+            "        deferred_frees_.clear();\n", 1),
     }
 
 

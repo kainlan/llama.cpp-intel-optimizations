@@ -105,7 +105,11 @@ finalizing a retired entry) stays queued, and the census refuses on it, retryabl
 **Model-scoped reclaim.** `reclaim_weight_entries` runs at model events, in three modes. It is part of the design, not
 an eager reap. It first waits for the cache's queues and its event-held handles to drain, at a model boundary (another
 live model's inference may still be running), and it never reclaims a leased entry or one a live model or a live buffer
-owns. Its modes (`weight_reclaim_mode`):
+owns. Last, with no cache lock held, it waits the event of each deferred free queued when it reaches that step (its own,
+another model's, and barriers on the compute queue included) and releases those frees, so the room queued when it is
+called comes back in the same call. The frees stay queued while it waits, so every room figure and a concurrent miss see
+them; a free with no event is left to the deferred walk. Like the drain before it, that is a host wait at a model
+boundary, not a wait on a reclaim path that needs room. Its modes (`weight_reclaim_mode`):
 - `MODEL_TEARDOWN`, at a model free (`llama_model_free` reaches `unified_cache_release_model_slot`) and at a failed
   load's rollback: clears the model's ownership bit, unpins every attributed entry that no live model or live buffer
   owns, and reclaims each of those that is unleased. An untagged entry that no buffer owns is kept and stays pinned. An
