@@ -61,7 +61,8 @@ LAUNCHERS = {
 NEVER_ARMED = ("esimd_batched", "xmx_v1")
 # Widened by each arm task: 30f (), 30g-1 esimd vec, 30g-2 + m1n64 gqa gqa_split, 30h-1 + leaf, 30h-2 + tile.
 ARMED = ()
-REFUSAL = re.compile(r"GGML_ASSERT\(\s*params\.rel\.table\s*==\s*nullptr")
+# Only the plain refusal counts: `== nullptr)` or `== nullptr && "message")`. A weakened assert (`|| true`) is none.
+REFUSAL = re.compile(r"GGML_ASSERT\(\s*params\.rel\.table\s*==\s*nullptr\s*(\)|&&\s*\")")
 
 
 def armed(name: str) -> bool:
@@ -179,6 +180,28 @@ def test_mutant_r4_gqa_split_no_assert():
     launcher = body(text, sig)
     m = text.replace(launcher, launcher.replace("GGML_ASSERT(params.rel.table == nullptr", "GGML_ASSERT(true", 1), 1)
     assert m != text and not REFUSAL.search(body(m, sig)[:400])
+
+
+# The R4 mutant that stays valid after Inkling Task 30h-2 arms tile: XMX-v1 never gets an arm (llama.cpp-7bwl).
+def test_mutant_r4_xmx_v1_no_assert():
+    file, sig, _ = LAUNCHERS["xmx_v1"]
+    text = src(file)
+    launcher = body(text, sig)
+    m = text.replace(launcher, launcher.replace("GGML_ASSERT(params.rel.table == nullptr", "GGML_ASSERT(true", 1), 1)
+    assert m != text and not REFUSAL.search(body(m, sig)[:400])
+
+
+# A weakened refusal is no refusal: `|| true` in a launcher's assert and in the D=512 block's assert.
+def test_mutant_refusal_weakened():
+    file, sig, _ = LAUNCHERS["vec"]
+    text = src(file)
+    launcher = body(text, sig)
+    weak = "GGML_ASSERT(params.rel.table == nullptr || true"
+    m = text.replace(launcher, launcher.replace("GGML_ASSERT(params.rel.table == nullptr", weak, 1), 1)
+    assert m != text and REFUSAL.search(launcher[:400]) and not REFUSAL.search(body(m, sig)[:400])
+    d512 = FATTN.replace("GGML_ASSERT(params.rel.table == nullptr);",
+                         "GGML_ASSERT(params.rel.table == nullptr || true);", 1)
+    assert d512 != FATTN and "D=512" in closures(d512)
 
 
 # Checks that the tile launcher's refusal is what R4 sees. When Inkling Task 30h-2 arms tile and removes the refusal,
