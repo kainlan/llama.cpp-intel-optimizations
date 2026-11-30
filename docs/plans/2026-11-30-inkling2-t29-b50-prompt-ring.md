@@ -1797,6 +1797,43 @@ git commit -F <msgfile> -- tests/test-sycl-layout-choice.cpp
 
 ---
 
+### Task 29i: A context no larger than the load keeps the load's ring (llama.cpp-0c4a)
+
+**Added 2026-11-30 after S1.** This task was not in the first plan. On the B50, Inkling-2-Mini's `llama-bench -p 512 -n 128`
+fails to activate the tg128 context, with "runtime context update rejected" and result=19. The context transaction picked
+the ring's micro-batch with `placement_explicit_ubatch_ring_n_ubatch`, which keeps the load's ring only for a placed
+explicit `-ub`. Under the default plan, tg128 re-planned at 128: it released the 512 ring the load had sized RUNTIME for,
+then admitted a 128 ring against free minus pending, 459571680 B (438.3 MB), while it needed 538.3 MB. 193 MB of RUNTIME
+was live and named by no planned term; that holder is llama.cpp-tyol.
+
+**Track:** C (alone). **Depends on:** none (it touches the context transaction, not the ring roles).
+**File scope:** `ggml/src/ggml-sycl/moe-scratch-admission.{hpp,cpp}` (the rule),
+`ggml/src/ggml-sycl/unified-cache.{hpp,cpp}` (the load record, a RING-group term of `load_published_terms`),
+`ggml/src/ggml-sycl/ggml-sycl.cpp` (the two load publishes write the record; the transaction asks the rule),
+`docs/backend/sycl-memory-design.md`, `ggml/src/ggml-sycl/tests/test-pp-moe-ring-admission.cpp`,
+`tests/test-sycl-layout-choice.cpp`, the Python contracts that pin the transaction and the RING group, and the
+static-storage inventory.
+
+**Rule:** `pp_moe_onednn_context_ring_n_ubatch(load_n_ubatch, n_ubatch)` returns `load_n_ubatch` when
+`0 < n_ubatch <= load_n_ubatch`, otherwise `n_ubatch`. A larger context re-plans as before, and a 0 keeps the existing
+skip. Keeping the ring adds no reservation: the RUNTIME zone was sized for it at load, and zones never shrink (ruling
+2026-10-09 is met; the 512 constant itself is llama.cpp-ojj2).
+
+**Load record:** `unified_cache_{set,get}_planned_pp_moe_onednn_load_n_ubatch`. Exactly two writers, the inventory
+intake and `ggml_sycl_publish_load_ubatch_scratch`, so a placed `-ub` records its own value. A failed load restores it,
+and the last release clears it.
+
+**RED:** `test_inkling_b50_tg_context_keeps_the_load_ring` in test-pp-moe-ring-admission. It fails against a stubbed rule,
+and it replays the log's admission arithmetic.
+
+**Gate (lead, GPU):** B50 Inkling `llama-bench -p 512 -n 128` rc=0, with no "runtime context update rejected" line.
+Then the Mistral B70 and GPT-OSS B50 gates, and the device tests test-sycl-plan-dry-run and sycl-runtime-alloc.
+
+**Not closed by this task:** a re-admit after a larger context moved the ring, or after a KV re-fit re-admits it, still
+meets the unnamed RUNTIME (llama.cpp-tyol).
+
+---
+
 ### Task 29h (lead): End-to-end validation
 
 See the section below. It is owned by the lead and spawns no implementer.
