@@ -446,13 +446,20 @@ int main() {
         expect("mxfp4 (gpt-oss) all on device 0 keeps the ring", resident, r, { w.size(), false, false, 0, false });
     }
 
-    // A ring with one staged weight beside resident-only ones keeps today's behaviour: the staged weight's host experts
-    // are what the ring serves.
+    // A ring with one staged weight beside resident-only ones (synthetic: none today) keeps today's behaviour: the
+    // staged weight's host experts are what the ring serves. (a) asks every weight, not any.
     {
         std::vector<weight_spec> w = inkling_weights(1);
         w.push_back({ "blk.1.ffn_down_exps.weight", GGML_TYPE_IQ4_NL, expert_tensor_role::DOWN, 1 });
         const placement_plan mixed = make_plan(w, [](size_t, int) { return on_host(); });
         expect("a staged weight beside nvfp4 ones keeps the ring", mixed, ring_weights(w),
+               { w.size(), false, false, 0, false });
+        auto r = ring_weights(w);
+        for (size_t i = 0; i + 1 < r.size(); ++i) {
+            r[i].uses                      = MOE_PP_RING_USE_RESIDENT;
+            r[i].other_device_prompt_route = true;
+        }
+        expect("a staged weight beside resident-only ones keeps the ring", mixed, r,
                { w.size(), false, false, 0, false });
     }
 
@@ -468,6 +475,17 @@ int main() {
             make_plan(w, [&](size_t i, int) { return w[i].type == GGML_TYPE_Q1_0 ? on_host() : on_device(0); });
         expect("a q1_0 weight on the host beside resident nvfp4 keeps the ring", beside, ring_weights(w),
                { 2, false, false, 0, false });
+        // The same beside resident-only weights (synthetic: none today): the Q1_0 weight is skipped, so the two
+        // resident-only weights alone are asked about, and none of their experts is on the host.
+        auto r = ring_weights(w);
+        for (size_t i = 0; i < r.size(); ++i) {
+            if (w[i].type == GGML_TYPE_NVFP4) {
+                r[i].uses                      = MOE_PP_RING_USE_RESIDENT;
+                r[i].other_device_prompt_route = true;
+            }
+        }
+        expect("a q1_0 weight on the host beside resident-only weights is skipped", beside, r,
+               { 2, true, true, 0, false });
     }
 
     // No ring weight, a device with no ring published, and an empty plan: the empty plan places no expert on a device,
