@@ -17362,6 +17362,7 @@ void unified_cache::enqueue_deferred_free(void * ptr, size_t size) {
 
     {
         std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
+        entry.sequence = ++deferred_free_sequence_;
         deferred_frees_.push_back(entry);
     }
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free: ptr=%p size=%zu\n", ptr, size);
@@ -17388,6 +17389,7 @@ void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle) {
 
     {
         std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
+        entry.sequence = ++deferred_free_sequence_;
         deferred_frees_.push_back(entry);
     }
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred managed free: ptr=%p size=%zu\n", handle.ptr, handle.size);
@@ -17413,6 +17415,7 @@ void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle, cons
 
     {
         std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
+        entry.sequence = ++deferred_free_sequence_;
         deferred_frees_.push_back(entry);
     }
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred managed free after event: ptr=%p size=%zu alloc_id=%llu\n", handle.ptr,
@@ -17439,6 +17442,7 @@ void unified_cache::enqueue_deferred_zone_free(vram_zone_id zone, void * ptr, si
 
     {
         std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
+        entry.sequence = ++deferred_free_sequence_;
         deferred_frees_.push_back(entry);
     }
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred zone free after event: zone=%s ptr=%p size=%zu\n", arena_zone_name(zone),
@@ -17674,59 +17678,7 @@ void unified_cache::process_deferred_frees_locked() {
             GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free pending: ptr=%p size=%zu\n", entry.ptr, entry.size);
             return false;
         }
-
-        if (entry.ptr) {
-            const bool is_arena = vram_owns(entry.ptr);
-            const bool is_pool  = !is_arena && layout_pool_ && layout_pool_->owns(entry.ptr);
-            if (entry.zone_managed) {
-                if (entry.zone != vram_zone_id::COUNT) {
-                    zone_free(entry.zone, entry.ptr);
-                }
-            } else if (is_arena) {
-                // Arena entries: just remove from deferred list, no sycl::free needed.
-                GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip arena ptr=%p size=%zu\n", entry.ptr, entry.size);
-            } else if (entry.managed) {
-                if (entry.handle.owner.valid()) {
-                    entry.handle.owner = {};
-                } else {
-                    if (release_registered_pointer(entry.handle.ptr, entry.handle.device) !=
-                        registered_release_status::RELEASED) {
-                        GGML_LOG_ERROR("[UNIFIED-CACHE] deferred managed free failed ptr=%p size=%zu\n", entry.ptr,
-                                       entry.size);
-                        GGML_ASSERT(false && "deferred managed release failed");
-                    }
-                }
-            } else if (!is_pool) {
-                if (!entry.has_event) {
-                    // Instead of queue_.wait() under rw_mutex_ (deadlock risk),
-                    // submit a barrier event and defer to the next cycle.
-                    try {
-                        entry.event     = submit_barrier_all();
-                        entry.has_event = true;
-                    } catch (...) {
-                        // If barrier submission fails, fall back to skipping
-                    }
-                    GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free: added barrier for ptr=%p\n", entry.ptr);
-                    return false;
-                }
-                alloc_metadata tracked{};
-                if (unified_lookup(entry.ptr, &tracked)) {
-                    if (release_registered_allocation(tracked) != registered_release_status::RELEASED) {
-                        GGML_LOG_ERROR("[UNIFIED-CACHE] deferred tracked free failed ptr=%p size=%zu\n", entry.ptr,
-                                       entry.size);
-                        GGML_ASSERT(false && "deferred tracked free failed");
-                    }
-                } else {
-                    GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip non-owned ptr=%p size=%zu\n", entry.ptr,
-                                    entry.size);
-                }
-            }
-            // Pool entries: used_ stays at chunk level, memory stays in pool
-            GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free done: ptr=%p size=%zu pool=%d\n", entry.ptr, entry.size,
-                            is_pool ? 1 : 0);
-        }
-
-        return true;
+        return release_deferred_free_entry_locked(entry);
     });
 
     ggml_sycl::vector_compact_visit(deferred_host_frees_, [](deferred_host_free_entry & entry) {
@@ -17820,6 +17772,139 @@ void unified_cache::process_deferred_frees_locked() {
         }
         pin_it = inflight_unpins_.erase(pin_it);
     }
+}
+
+bool unified_cache::release_deferred_free_entry_locked(deferred_free_entry & entry) {
+    if (entry.ptr) {
+        const bool is_arena = vram_owns(entry.ptr);
+        const bool is_pool  = !is_arena && layout_pool_ && layout_pool_->owns(entry.ptr);
+        if (entry.zone_managed) {
+            if (entry.zone != vram_zone_id::COUNT) {
+                zone_free(entry.zone, entry.ptr);
+            }
+        } else if (is_arena) {
+            // Arena entries: just remove from deferred list, no sycl::free needed.
+            GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip arena ptr=%p size=%zu\n", entry.ptr, entry.size);
+        } else if (entry.managed) {
+            if (entry.handle.owner.valid()) {
+                entry.handle.owner = {};
+            } else {
+                if (release_registered_pointer(entry.handle.ptr, entry.handle.device) !=
+                    registered_release_status::RELEASED) {
+                    GGML_LOG_ERROR("[UNIFIED-CACHE] deferred managed free failed ptr=%p size=%zu\n", entry.ptr,
+                                   entry.size);
+                    GGML_ASSERT(false && "deferred managed release failed");
+                }
+            }
+        } else if (!is_pool) {
+            if (!entry.has_event) {
+                // Instead of queue_.wait() under rw_mutex_ (deadlock risk),
+                // submit a barrier event and defer to the next cycle.
+                try {
+                    entry.event     = submit_barrier_all();
+                    entry.has_event = true;
+                } catch (const ggml_sycl_fallback_error &) {
+                    throw;
+                } catch (...) {
+                    // If barrier submission fails, fall back to skipping
+                }
+                GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free: added barrier for ptr=%p\n", entry.ptr);
+                return false;
+            }
+            alloc_metadata tracked{};
+            if (unified_lookup(entry.ptr, &tracked)) {
+                if (release_registered_allocation(tracked) != registered_release_status::RELEASED) {
+                    GGML_LOG_ERROR("[UNIFIED-CACHE] deferred tracked free failed ptr=%p size=%zu\n", entry.ptr,
+                                   entry.size);
+                    GGML_ASSERT(false && "deferred tracked free failed");
+                }
+            } else {
+                GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip non-owned ptr=%p size=%zu\n", entry.ptr,
+                                entry.size);
+            }
+        }
+        // Pool entries: used_ stays at chunk level, memory stays in pool
+        GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free done: ptr=%p size=%zu pool=%d\n", entry.ptr, entry.size,
+                        is_pool ? 1 : 0);
+    }
+
+    return true;
+}
+
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+static std::atomic<uint64_t> g_test_model_release_snapshots{ 0 };
+
+uint64_t unified_cache_test_model_release_snapshots() noexcept {
+    return g_test_model_release_snapshots.load(std::memory_order_acquire);
+}
+#endif
+
+void unified_cache::wait_then_release_queued_frees() {
+    // One queued free with an event, as the wait sees it: its sequence and a copy of its event. The free itself stays
+    // queued, so a zone miss on any thread and every room figure still see it while this call waits.
+    struct queued_free_wait {
+        uint64_t     sequence = 0;
+        sycl::event  event;
+        void *       ptr    = nullptr;
+        vram_zone_id zone   = vram_zone_id::COUNT;
+        bool         waited = false;
+    };
+
+    std::vector<queued_free_wait> snapshot;
+    {
+        std::lock_guard<std::mutex> deferred_lock(deferred_frees_mutex_);
+        snapshot.reserve(deferred_frees_.size());
+        for (const deferred_free_entry & entry : deferred_frees_) {
+            if (!entry.has_event) {
+                continue;  // the walk's: it releases a free with no event, or arms its barrier first
+            }
+            queued_free_wait w;
+            w.sequence = entry.sequence;
+            w.event    = entry.event;
+            w.ptr      = entry.ptr;
+            w.zone     = entry.zone;
+            snapshot.push_back(w);
+        }
+    }
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    g_test_model_release_snapshots.fetch_add(1, std::memory_order_acq_rel);
+#endif
+    if (snapshot.empty()) {
+        return;
+    }
+    // The proof: when a wait returns, the command that event belongs to, on whatever queue, has completed. Each event
+    // is a submitted command's, so each wait ends when that command does. None of this cache's locks is held here
+    // (unified_cache_release_model_slot holds g_cache_rw_mutex shared), and no event status is read. Unlike the walk's
+    // callers, which skip the walk while any graph is in flight, this does not read that flag: a model boundary is not
+    // quiescent for other models' graphs. A free's event covers its readers there too, since a leased reader holds its
+    // entry to its own kernel's event, and an entry read with no lease frees behind a barrier on the cache's queues.
+    for (queued_free_wait & w : snapshot) {
+        try {
+            w.event.wait_and_throw();
+            w.waited = true;
+        } catch (const ggml_sycl_fallback_error &) {
+            throw;
+        } catch (...) {
+            GGML_LOG_WARN(
+                "[UNIFIED-CACHE] model-scoped reclaim: the wait for a queued free threw, so it stays queued "
+                "(ptr=%p zone=%d)\n",
+                w.ptr, static_cast<int>(w.zone));
+        }
+    }
+    std::sort(snapshot.begin(), snapshot.end(),
+              [](const queued_free_wait & a, const queued_free_wait & b) { return a.sequence < b.sequence; });
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);  // L4: rw_mutex_, then deferred_frees_mutex_, as the walk
+    std::lock_guard<std::mutex>         deferred_lock(deferred_frees_mutex_);
+    ggml_sycl::vector_compact_visit(deferred_frees_, [this, &snapshot](deferred_free_entry & entry) {
+        const auto found =
+            std::lower_bound(snapshot.begin(), snapshot.end(), entry.sequence,
+                             [](const queued_free_wait & w, uint64_t sequence) { return w.sequence < sequence; });
+        if (found == snapshot.end() || found->sequence != entry.sequence || !found->waited || !entry.has_event ||
+            !(entry.event == found->event)) {
+            return false;  // queued after the snapshot, its wait threw, or the walk re-armed it: it stays queued
+        }
+        return release_deferred_free_entry_locked(entry);
+    });
 }
 
 bool unified_cache::has_pending_deferred_frees() const {
@@ -18037,29 +18122,6 @@ static bool weight_entry_reclaimable(const unified_cache_entry & entry,
     return true;
 }
 
-void unified_cache::free_stale_weight_allocs(const std::vector<stale_weight_alloc> & to_free) {
-    for (const stale_weight_alloc & alloc : to_free) {
-        if (!alloc.ptr) {
-            continue;
-        }
-        if (alloc.host_resident || alloc.location == cache_location::HOST_PINNED) {
-            if (host_zones_configured()) {
-                host_zone_free(host_zone_id::WEIGHT, alloc.ptr);
-            } else {
-                host_pool_free(alloc.ptr, alloc.size);
-            }
-            continue;
-        }
-        if (vram_owns(alloc.ptr)) {
-            zone_free(vram_zone_id::WEIGHT, alloc.ptr);
-        } else if (layout_pool_ && layout_pool_->owns(alloc.ptr)) {
-            saturating_sub_used(alloc.size);
-        } else {
-            enqueue_deferred_free(alloc.ptr, alloc.size);
-        }
-    }
-}
-
 void unified_cache::set_live_model_mask(uint32_t mask) {
     std::unique_lock<std::shared_mutex> lock(rw_mutex_);
     live_model_mask_ = mask;
@@ -18118,11 +18180,10 @@ size_t unified_cache::note_buffer_owner_dead(uint64_t owner_id) {
             // non_owning_external_host -- and release_entry_allocation_locked()
             // is the single place that knows all four.
             //
-            // Copying reclaim_weight_entries()' three-field test here omitted
-            // direct_alloc_owner, which is exactly what direct_stage_weight()
-            // sets.  Such an entry was pushed to the stale list, reached
-            // enqueue_deferred_free(ptr, size) -- the overload that builds a
-            // managed_alloc_ref with NO owner -- while erasing the entry
+            // A copied three-field test here omitted direct_alloc_owner,
+            // which is exactly what direct_stage_weight() sets.  Such an
+            // entry was pushed to a stale list, reached the deferred free
+            // that builds a managed_alloc_ref with NO owner, while erasing the entry
             // simultaneously destroyed direct_alloc_owner and released the
             // allocation for real.  The drain then found a managed record whose
             // owner was invalid and whose pointer was already gone, and aborted
@@ -18421,7 +18482,6 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
     zone_audit_site_visit audit("weight-reclaim", weight_reclaim_mode_name(mode),
                                 ggml_sycl_get_device_id_from_queue(queue_));
 
-    std::vector<stale_weight_alloc> to_free;
     const bool                      trace_reset           = moe_direct_trace_enabled();
     const size_t                    weight_used_before    = zone_used(vram_zone_id::WEIGHT);
     const size_t                    weight_avail_before   = zone_available(vram_zone_id::WEIGHT);
@@ -18710,11 +18770,10 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
                 entry.pinned = false;
                 entries_unpinned++;
             }
-            if (entry.device_ptr && !entry.storage_owner && !entry.non_owning_external_host &&
-                !entry.allocation_released_via_owner) {
-                to_free.push_back(
-                    { entry.device_ptr, entry.size, entry.location, entry.host_resident, entry.pool_allocated });
-            }
+            // release_entry_allocation_locked() knows the four ways an entry is owned: it queues an owner-backed
+            // entry's owner and releases an unowned block once. A copied three-field test omitted direct_alloc_owner:
+            // the erase returned such a block through its owner, then a zone_free or a host free named its pointer.
+            release_entry_allocation_locked(entry);
             if (entry.device_ptr) {
                 bytes_erased += entry.size;
             }
@@ -18752,11 +18811,6 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
         layer_weights_.clear();
         layer_layouts_.clear();
     }
-    if (audit.active()) {
-        audit.largest_free       = zone_largest_free(vram_zone_id::WEIGHT);
-        audit.largest_free_valid = true;
-    }
-    free_stale_weight_allocs(to_free);
     // llama.cpp-ltzq: restore the escalation acdb192d4 traded away, without
     // reintroducing its abort.  A lease held on an entry no live model owns is
     // a leak by construction, not legitimate concurrency, so it is worth saying
@@ -18796,6 +18850,16 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
                                                                            : std::next(it);
             }
         }
+    }
+
+    // A model-scoped reclaim returns the room queued when it is called in the same call: it waits
+    // each queued free's own event, then releases those frees. No release or enqueue follows this call.
+    wait_then_release_queued_frees();
+    // Read after the same-call release: an erased owner-backed entry's block returns only in that call, so a read
+    // before it reports the zone without that room.
+    if (audit.active()) {
+        audit.largest_free       = zone_largest_free(vram_zone_id::WEIGHT);
+        audit.largest_free_valid = true;
     }
 
     // Intentional re-arm, not a stray reset: the flag is scoped to the current
@@ -31423,16 +31487,32 @@ bool unified_cache::arena_record_allocation_locked(vram_zone_id zone, void * ptr
     return true;
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+static std::atomic<uint64_t> g_test_zone_free_refusals{ 0 };
+
+uint64_t unified_cache_test_zone_free_refusals() noexcept {
+    return g_test_zone_free_refusals.load(std::memory_order_relaxed);
+}
+#endif
+
 bool unified_cache::arena_unregister_exact_if_unleased_locked(vram_zone_id   zone,
                                                               void *         ptr,
                                                               vram_zone_id & record_zone) noexcept {
     allocator_group & group = arena_allocator_groups_[arena_allocator_group_index(zone)];
     const auto found = group.allocations.find(ptr);
-    if (found == group.allocations.end() || found->second.allocation_id == 0) return false;
+    if (found == group.allocations.end() || found->second.allocation_id == 0) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        g_test_zone_free_refusals.fetch_add(1, std::memory_order_relaxed);
+#endif
+        return false;
+    }
     const allocator_group_record & exact = found->second;
     const auto authority = arena_authority_snapshot(exact.zone);
     if (!authority || !authority->unregister_allocation_if_unleased(static_cast<int>(exact.zone), exact.allocation_id,
                                                                     exact.offset)) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        g_test_zone_free_refusals.fetch_add(1, std::memory_order_relaxed);
+#endif
         return false;
     }
     // The zone whose counter the block was charged to. The caller may name the other zone of an allocator KV and

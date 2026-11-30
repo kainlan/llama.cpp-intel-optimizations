@@ -2449,6 +2449,62 @@ std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bun
 std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
     const ggml_tensor_extra_gpu * extra,
     int                           device);
+
+// What a pointer-table reader's kernel reads through the extra's table: the table's cached dispatch bundle (the bag's
+// leases, the table's own handle and every slot's handle). A layout release drops the bag and clears the slots with no
+// barrier, so a reader takes the bundle after the last write of its table's slots and before its first read of the
+// table, while it still names every expert the kernel will read, and holds it until the kernel is done:
+// hold_until(event) publishes it until the dispatch's event, or a barrier on the stream. The destructor holds it to a
+// barrier on any exit that has not held it, above all an exception or a refusal that leaves after work reading the
+// table was queued, and lets nothing escape. The publication gets a copy and leaves the bundle as it was when it
+// throws, so when the barrier or the publication throws the bundle is kept (keep_shared_handles_after_failed_wait parks
+// it, or leaks it when it cannot be parked); only when that fails too is it released with this object, which the
+// handler reports at ERROR. The bundle is null only for an extra with no weight extension; hold_until and the
+// destructor take a null or empty bundle as nothing to hold. Nothing here waits. Its readers are in ggml-sycl.cpp (the
+// decode routes and the planned prompt batch) and in mmvq.cpp (the prompt MMVQ entry), so it lives beside the getter.
+struct moe_ptr_table_bundle_hold {
+    sycl::queue &                                             queue;
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> bundle;
+    bool                                                      held = false;
+
+    moe_ptr_table_bundle_hold(const ggml_tensor * weight, int device, sycl::queue & submit_queue) :
+        queue(submit_queue),
+        bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+            static_cast<const ggml_tensor_extra_gpu *>(weight->extra),
+            device)) {}
+
+    moe_ptr_table_bundle_hold(const moe_ptr_table_bundle_hold &)             = delete;
+    moe_ptr_table_bundle_hold & operator=(const moe_ptr_table_bundle_hold &) = delete;
+
+    ~moe_ptr_table_bundle_hold() {
+        if (held) {
+            return;
+        }
+        try {
+            hold_until(queue.ext_oneapi_submit_barrier());
+        } catch (...) {
+            // A destructor cannot rethrow without terminating, and keeping the bundle is noexcept.
+            const size_t count = bundle ? bundle->size() : 0;
+            const bool   kept  = ggml_sycl::keep_shared_handles_after_failed_wait(bundle);
+            if (count > 0) {
+                GGML_LOG_ERROR(
+                    "[MoE] pointer-table reader: a table's %zu bundle handles could not be held until a barrier; "
+                    "they are %s\n",
+                    count, kept ? "kept, not released" : "released: no memory was left to keep them");
+            }
+        }
+    }
+
+    void hold_until(const sycl::event & until) {
+        if (held) {
+            return;
+        }
+        // A copy, not a move: when the publication throws, this object still owns the bundle for its destructor.
+        ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until);
+        held = true;
+    }
+};
+
 void ggml_sycl_retain_moe_ptr_table_leases_until_event(ggml_tensor_extra_gpu * extra, int device, sycl::event event);
 const int32_t * ggml_sycl_get_moe_ids_device_ptr(ggml_backend_sycl_context & ctx,
                                                  const ggml_tensor *         ids,

@@ -711,7 +711,6 @@
     {"code": "G-CATCH", "key": "unified-cache.cpp::is_host_accessible_ptr::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "unified-cache.cpp::lambda in unified_alloc::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "unified-cache.cpp::lambda in unified_cache::process_deferred_frees_locked::catch_clause:all#0"},
-    {"code": "G-CATCH", "key": "unified-cache.cpp::lambda in unified_cache::process_deferred_frees_locked::catch_clause:all#1"},
     {"code": "G-CATCH", "key": "unified-cache.cpp::lambda in unified_cache::reserve_onednn_scratch::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "unified-cache.cpp::lifecycle_abort_placement_plan::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "unified-cache.cpp::lifecycle_erase_placement_plan::catch_clause:all#0"},

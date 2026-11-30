@@ -589,35 +589,35 @@ Two ordering facts:
 
 | File/Directory | Tasks | Conflict Risk |
 |----------------|-------|---------------|
-| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 4d (R13's row and exits; after 4c), 4e (row P3 and the census intro; after 4d), 4f (rows R5a, R8, R9 and R10; after 4e), 4g (rows R1, R2 and R5c; after 4f), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
+| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 4d (R13's row and exits; after 4c), 4e (row P3 and the census intro; after 4d), 4f (rows R5a, R8, R9 and R10; after 4e), 4g (rows R1, R2 and R5c; after 4f), 6b (the no-wait rule's two paragraphs and "Model-scoped reclaim"), 6d (three bullets of the arms of `release_entry_allocation_locked`), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
 | `docs/design/sycl-canonical-memory-architecture.md` | 1, 8a, 9, 18b, 22a, 23 | Low: disjoint lines (T1 184 and 773-785, T22a section 3, the L4 row 1598 for 8a and 23), except the L4 row, where T8a reorders the per-device cache locks to the code's nesting and inserts `retired_room_mutex_`, and T23 drops `managed_allocs_mutex_` (no dependency orders them: whichever merges second rebases over the other's edit of the same line and keeps T8a's order), and except T1's deviation list after 184, one line each for 9, 18b and 22a (unordered among themselves: rebase over the neighbour's one-line change) |
 | `.claude/rules/sycl-backend.md`, `CLAUDE.md` | 1 | None (CLAUDE.md only on the lead's yes) |
 | `ggml/src/ggml-sycl/unified-cache.cpp` | 5b, 5c (the expert host fallback, uc 10432-10593), 6a, 6b, 6c, 6d (sequential: 6b, 6c, 6d; 6a any time before 6d), 7, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 11, 12, 13a, 14b, 15b (uc 37225-37336), 18a, 18b, 18c, 21-d (llama.cpp-75zh, `moe_preallocate_inference_buffers` uc 30172, request 30209), 22a, 22b, 23 | **High.** One worktree per task, merged in dependency order. At most 2 concurrent, T21-d counted among them (round 10, M-2), and only when their functions are disjoint: deferred-free/retire/zone code (C) vs loan/admit code (B, D) vs `unified_alloc`/`allocate` (E) vs the load-time planners (15b, 21-d). Rebase before review. |
 | `ggml/src/ggml-sycl/unified-cache.hpp` | 5b, 5c (the refusal counter's declaration), 6a, 6b, 6c, 6d, 7, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 12, 13a, 15b (beside uh 2606), 18a, 18b, 18c, 22b, 23 | High: same rule as uc |
-| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 4d (the batched executor's lease hold, inside the one lambda), 4e (the lease setter, its restore guard and its private seam), 4f (the hold type `moe_ptr_table_bundle_hold` and the decode readers R5a, R8, R9 and R10; after 4e), 4g (R2 and R5c; R1 is in `mmvq.cpp`; after 4f), 8a (step 12: the comment at gs 48456-48460, and nothing else), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14a (probe case), 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 4d (the batched executor's lease hold, inside the one lambda), 4e (the lease setter, its restore guard and its private seam), 4f (the hold type `moe_ptr_table_bundle_hold` and the decode readers R5a, R8, R9 and R10; after 4e), 4g (R2's hold; the hold type `moe_ptr_table_bundle_hold` leaves for `common.hpp`; R5c is not edited; R1 is in `mmvq.cpp`; after 4f), 8a (step 12: the comment at gs 48456-48460, and nothing else), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14a (probe case), 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
 | `ggml/src/ggml-sycl/ggml-sycl-test.hpp` | 4b, 4e, 8c, 12, 13a, 13b, 14a, 14b, 18a, 18b, 19a | Medium: append-only declarations |
 | `ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp` | 4b, 8c (header lines and one `run_case`), 12, 13a, 13b, 14a, 14b, 18a, 18b, 18c, 19a | Medium: append-only `run_case` lines |
 | `tests/test-sycl-moe-exec-window-source.py`, `tests/test-sycl-moe-pp-batched-types-source.py` (existing contracts of the batched executor) | 4d (regrades the drain claims; `test-sycl-moe-gate-up-role-source.py` is run, not edited) | None (single task) |
 | `ggml/src/ggml-sycl/tests/test-mem-handle-eviction.cpp` | 2; 7 only if T3's findings move its cases there | Low |
-| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6a, 6b, 6c, 6d (one case each, above the three host-fallback cases; 6b's is `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8a rewrites and 8b and 8g extend; round 10c), 7, 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (T8a's `lazy_drain`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
+| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6a, 6b, 6c, 6d (one case each, in that order, above `host fallback`; 6b's is `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8a rewrites and 8b and 8g extend; round 10c), 7, 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (T8a's `lazy_drain`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
 | `tests/test-sycl-lazy-reclaim-refusal-source.py` | 8d (creates), 10, 8g, 9, 11 | Sequential (8d → 10 → 8g → 9 → 11) |
 | `ggml/src/ggml-sycl/mem-ops.cpp`, `mem-ops.hpp` | 14a (5b reads mem-ops.hpp) | None |
 | `ggml/src/ggml-sycl/queue-profiling.hpp` | 6d (include only) | None |
 | `ggml/src/ggml-sycl/moe-stream-plan.hpp`, `moe-stream-plan.cpp` | 15, 16a, 16b (the bounce arm and the window trace's `bounced` count), 19a (read) | Sequential (16a → 16b → 13b → 15) |
 | `ggml/src/ggml-sycl/moe-swap-driver.hpp`, `moe-swap-policy.hpp` | 15, 17a; 8c and 19a read it | Sequential (15 → 17a) |
 | `ggml/include/ggml-sycl.h`, `ubatch-tuning-cache.cpp`, `tuning-cache-io.hpp` | 17b | None |
-| `ggml/src/ggml-sycl/common.hpp` | 17b, 21-b (llama.cpp-6v2m, `ggml_sycl_runtime_scratch_ensure` common.hpp 6474, request 7472) | Low: disjoint functions |
-| `ggml/src/ggml-sycl/mmvq.cpp` | 21-c (llama.cpp-c5lx, the MXFP4 decode reuse buffers, requests 2024 and 2067); 4c reads it | None |
+| `ggml/src/ggml-sycl/common.hpp` | 4g (the hold type `moe_ptr_table_bundle_hold` arrives from gs), 17b, 21-b (llama.cpp-6v2m, `ggml_sycl_runtime_scratch_ensure` common.hpp 6474, request 7472) | Low: disjoint functions |
+| `ggml/src/ggml-sycl/mmvq.cpp` | 4g (the MMVQ entry `ggml_sycl_mul_mat_id_vec_q`: its own table build goes, R1 holds its caller's bundle), 21-c (llama.cpp-c5lx, the MXFP4 decode reuse buffers, requests 2024 and 2067); 4c reads it | Low: disjoint functions |
 | `ggml/src/ggml-sycl/expert-prefetch.cpp` | 21-f (llama.cpp-dyrs, `ExpertPredictor::predict_pregate` 860, request 931) | None |
 | `docs/design/sycl-mmap-host-tier.md` | 16b (the ring bounce named a materialization in the Gates list, 4238-4256; round 10, M-7) | None |
 | `ggml/src/ggml-sycl/zone-sizing.hpp/.cpp` | 21 instances, 22b | Low: one T21 per row, each its own function |
-| `scripts/sycl-alloc-zone-contract/debt.json`, `allowlist.json`, `README.md` | 4d (one allowlist entry), 4f (one allowlist entry), 6b (one debt key), 6d (four debt keys), 21, 22a, 23 | High but mechanical: re-key on merge; never hand-merge, re-run the checker; README 22-26 is 23 → 22a |
+| `scripts/sycl-alloc-zone-contract/debt.json`, `allowlist.json`, `README.md` | 4d (one allowlist entry), 4f (one allowlist entry), 4g (4f's entry follows the hold type to `common.hpp`), 6b (one debt key), 6d (four debt keys), 21, 22a, 23 | High but mechanical: re-key on merge; never hand-merge, re-run the checker; README 22-26 is 23 → 22a |
 | `scripts/check-sycl-alloc-zone-contract.py` | 22a | None |
 | `tests/test-sycl-raw-gate-source.py` | 22a, 22b, 23 | Sequential (23 → 22a → 22b) |
 | `tests/test-sycl-moe-expert-loan-source.py`, `tests/test-sycl-moe-expert-admit-source.py` | 9 (loan-source only), 13a, 13b, 14b, 18b, 18c | Medium: each adds its own pins. T18b and T18c merge after T13a, T13b and T14b (the graph orders them). T9, T13a, T13b and T14b all edit the loan-source gate with no edge between T9 and the other three: whichever merges second rebases over the other's pins and re-runs the gate (round-4 M5) |
 | `tests/test-sycl-moe-swap-driver.cpp`, `test-moe-expert-move-validate.cpp` | 15, 17a | Sequential (15 → 17a) |
 | `docs/backend/sycl-static-storage-inventory.csv` | any C++ task that adds or removes static storage: 5c (the refusal counter), 6a-6d (line drift and their private-testing counters; each part regenerates), 8g (`reclaim_wait_allowed_depth` and the profiling skip counter, moved from Task 6 by its review round 1), 9 (`group_names`), 23 (deletions) (round 10, F6) | Generated: regenerate on the merged tree with `python3 scripts/audit-sycl-static-storage.py`; `--check` must pass |
-| `tests/CMakeLists.txt` | 2, 4a, 5a, 6b (the model-reclaim release contract; round 10c), 8d, 14a, 16b, 17b, 21 instances, 22a | Medium: append-only registrations; resolve by keeping both blocks |
+| `tests/CMakeLists.txt` | 2, 4a, 4g (the census self-test's TIMEOUT and the registration's comment), 5a, 6b (the model-reclaim release contract; round 10c), 8d, 14a, 16b, 17b, 21 instances, 22a | Medium: append-only registrations; resolve by keeping both blocks |
 | `ggml/src/ggml-sycl/tests/test-moe-stream-phase.cpp` | 16a, 16b, 17b | Sequential (16a → 16b; 17b lands after them through 13b → 15 → 17a) |
 | `ggml/src/ggml-sycl/tests/test-moe-stream-plan.cpp` | 16a | None |
 | `tests/test-tuning-cache-io.cpp` | 17b | None |
@@ -635,7 +635,7 @@ Two ordering facts:
 | `tests/test-sycl-mem-copy-mapped-bounce-source.py`, `tests/test-sycl-moe-stream-bounce-source.py` | 14a, 16b (each creates its own) | None |
 | New single-task source contracts: `test-sycl-mem-handle-eviction-gate-source.py` (2), `test-sycl-moe-ptr-table-lease-census-source.py` (4a, then 4c, 4d, 4e, 4f, 4g, sequential), `test-sycl-direct-stage-source-lease-source.py` (5a; 5c adds a pinned block and its table row), `test-sycl-model-reclaim-release-source.py` (6b creates, then 6c and 6d extend, sequential; round 10c), `test-sycl-mem-copy-mapped-bounce-source.py` (14a), `test-sycl-<cohort>-zone-source.py` (each T21), `test-sycl-moe-swap-driver-source.py` (15, read) | as listed | None |
 | `ggml/src/ggml-sycl/CMakeLists.txt` (test registrations) | 2, 3, 5c (the mock's pinned-refusal registration, after T3's block; round 10d), 8g (the mock's profiling registration, after T3's block), 16a | Low: disjoint blocks |
-| New docs: `docs/backend/sycl-lazy-reclaim-mock-findings.md`, `sycl-mapped-expert-drop-spike.md`, `sycl-raw-exit-census.md`, `artifacts/lazy-reclaim-census/`, `docs/backend/data/lazy-reclaim/` | 3, 12, 20 (its census reads uc, uh and gs and edits none), L0 (done: `baseline-9f4b7c0e3.md`), L0b (`baseline-<M0b>.md`; round 10d, M-2), 24 (`README.md`) | None |
+| New docs: `docs/backend/sycl-lazy-reclaim-mock-findings.md`, `sycl-mapped-expert-drop-spike.md`, `sycl-raw-exit-census.md`, `artifacts/lazy-reclaim-census/`, `docs/backend/data/lazy-reclaim/` | 3, 6d (the findings doc's item 8), 12, 20 (its census reads uc, uh and gs and edits none), L0 (done: `baseline-9f4b7c0e3.md`), L0b (`baseline-<M0b>.md`; round 10d, M-2), 24 (`README.md`) | None |
 
 No task edits `ggml/src/ggml-sycl/mem-handle.cpp` or `mem-handle.hpp`: T4a and T4b work in gs and the loan fixture,
 and T7 only reads `mem_handle`. There is no T2 → T4 → T10 chain: T2 is independent, and T10 depends on T4a and T4b for
@@ -5600,40 +5600,2780 @@ exception path is shown by the contract alone, as in Task 4d.
 - The stub names only exception exits. The device plan adds R8's own arm (3b): no arm in the stub's era reached R8,
   and the GPT-OSS gate cannot, because MXFP4 is a dedicated route.
 
-### Task 4g: The prompt pointer-table readers R1, R2 and R5c hold their table's bundle from before their dispatch, on every exit (llama.cpp-9c1l)
+### Task 4g: The prompt pointer-table readers R1 and R2 hold their table's bundle from before their first read of the table, on every exit; R5c reads no table (llama.cpp-9c1l)
+**Status (drafted 2026-11-30, re-based the same day after review rv-t4g-plan-a1):** written against BASE, the merge of
+Task 4f into master: commit 0fe0ee6115, whose parents are master 1b41c2e968 and `task/lr-t4f`'s tip 187ef30698. That
+tip is 4f's reviewed 9063b15343 plus one commit that changes only
+`tests/test-sycl-moe-gateup-bundle4-layout-source.py`: it locates the decode pair's ids bridge by regex, because 4f's
+hold realigned `const bool ok_glu = ...` in gs, which the old contract matched as a literal. This task edits neither
+that contract nor the line. The merge conflicted only in the static-storage CSV, which it regenerated (1737 rows).
+If the `master:` line below names another commit, run Step 0 on it before the first edit.
+master: 0fe0ee6115
 
-> **Status (2026-11-29): ticketed, section not written.** Found by Task 4f's draft and its review. This section is
-> drafted, to the same standard as Tasks 4d, 4e and 4f, against Task 4f's merged tip, and reviewed before an
-> implementer starts.
+BASE differs from 9063b15343 in three of
+the files this task edits, all changed on master since 4f's fork point (289fe51c01):
+`docs/backend/sycl-memory-design.md` (9 lines added above every doc line File scope cites, so those cites are BASE's, +9
+from 9063b15343's), `tests/CMakeLists.txt` (12 lines added below the census registration, whose lines do not move) and
+the CSV, which this task regenerates in any case. gs, `mmvq.cpp`, `common.hpp`, the three test `.py` files and the
+allowlist are byte for byte 9063b15343's, so every code cite holds at both. Every cite below is at BASE unless it says
+"state A" (after this task's first commit pair) or "state B" (after both pairs). `gs` =
+`ggml/src/ggml-sycl/ggml-sycl.cpp`; "the census" = `tests/test-sycl-moe-ptr-table-lease-census-source.py`; "the doc" =
+`docs/backend/sycl-memory-design.md`.
 
-**Track:** C  **Depends on:** 4f (the hold type `moe_ptr_table_bundle_hold`, the census check `bundle-hold`, and file
-order). Must merge before 8a.
+**Measured on scratch trees**, copies of BASE, by applying this section's blocks in order. There was no build, no
+ctest, no GPU and no model. **The C++ was not compiled.** Every Python contract ran with miniconda's `python3` first on
+`PATH`; a load figure is the one-minute load average when the run started.
+- `git apply --check` passes for all thirteen blocks, each at its base, in the order they appear. Applied in that
+  order to a fresh copy of BASE, with the CSV regenerated at the end (the result equals the patches directory's CSV
+  patch, applied), they reproduce the scratch trees at A-RED, state A, B-RED and state B byte for byte.
+- clang-format-19 `--style=file --lines` over every edited C++ range rewrites nothing:
+  - state A: mmvq.cpp 22187:22193, 22288:22289, 22398:22399;
+  - state B: mmvq.cpp 22397:22404, 22974:22977, 22983:22983; common.hpp 2456:2511; gs 101236:101242, 101247:101253
+    and the junction 91309:91313 where the type left.
+  
+  The code below is that text.
+- BASE: the census prints `26/26 checks passed`. `--self-test` prints
+  `PASS (83/83 mutants caught, 23/23 benign cases pass, unmutated tree passes)` in 45.50 s (load 12.80). The
+  canonical AoS handles contract `15 passed`, the retention contract `21/21`, alloc-zone `PASS`, lifecycle `PASS`,
+  static-storage `--check` rc 0.
+- Pair A (the unreachable table build):
+  - RED: the census prints `25/27 checks passed` (rc 1). The canonical AoS handles contract prints
+    `1 failed, 14 passed` (rc 1). `--self-test` fails, as RED should: the unmutated tree fails the two checks, in
+    168.33 s (load 50.31).
+  - GREEN:
+    - census `27/27`; `--self-test` `87/87`, `24/24`, in 60.54 s (load 115.65);
+    - canonical AoS handles `15 passed`; the retention contract `21/21`;
+    - alloc-zone `PASS: no new violation, no stale debt, no stale allowlist entry`;
+    - lifecycle `PASS`;
+    - static-storage `--check` rc 0, so the CSV does not change.
+- Pair B (the holds):
+  - RED: the census prints `24/28 checks passed`; the retention contract prints `19/21` (rc 1 for both). The canonical
+    AoS handles contract `15 passed`. `--self-test` fails on the unmutated tree, in 50.71 s (load 28.67).
+  - GREEN:
+    - census `28/28`; retention `21/21`; canonical AoS handles `15 passed`; lifecycle `PASS`;
+    - `--self-test` `107/107`, `28/28`, in 64.36 s (load 35.48). It prints
+      `caught r1-table-read-before-the-hold at r1-hold`;
+    - alloc-zone `PASS` with the moved allowlist entry. With 4f's entry unchanged it reports 2 findings, and with no
+      entry 1 finding (quoted under GREEN B);
+    - static-storage `--check` reports the CSV stale (rc 1); after regenerating it, rc 0.
+- Sweeps at BASE and state B: every `tests/test-sycl-*.py` and `tests/test-llama-*.py` (338), the three other
+  `tests/*.py` that read `tests/CMakeLists.txt` or name an edited test file, and nine other contracts that read an
+  edited file. No rc differs between the two trees; every nonzero rc is accounted for (Sweeps, below).
+- `lazy-reclaim-plan/task-4g-9c1l-patches/` holds the patches as an aid while that directory lasts. The `A-*.patch`
+  files take BASE to state A, and the `B-*.patch` files take state A to state B (verified: applied in order, they
+  reproduce both trees byte for byte). This section is the authoritative text.
 
-**What is known (from Task 4f's draft and review, cites at `task/lr-t4c` add75e6f6).** Three prompt readers of a
-weight extra's expert pointer table take or retain their dispatch bundle after the dispatch. An exit after the first
-submission leaves queued work that reads the table with nothing of the reader's own holding the experts, and a later
-layout release then drops the bag and clears the slots with no barrier.
-- **R2**, the planned-batch MMVQ route in `ggml_sycl_mul_mat_id` (gs 101020-101041), snapshots before the dispatch
-  and retains after it. Its `if (!batched_ok) { return false; }` (gs 101033-101035) drops the snapshot unretained
-  after `mmvq_moe_batched_dispatch` may have queued the compact-list build, which reads the table (mmvq.cpp 17980).
-  The dispatcher returns false after that build at mmvq.cpp 18018-18717. Read from the code, not yet shown by a run:
-  that a compact-list kernel is queued before each of those returns.
-- **R1**, `ggml_sycl_mul_mat_id_vec_q`'s prompt arm (mmvq.cpp 23101-23108), snapshots and retains, to a barrier,
-  after its kernel. A throw between the submit and that block leaves the kernel unheld.
-- **R5c**, the prompt-down completion step (gs 103316-103325), snapshots after the prompt-down dispatch. A throw
-  before that step leaves the dispatch unheld.
+| Tree | Checks | Mutants | Benign |
+|---|---|---|---|
+| BASE (measured) | 26 | 83 | 23 |
+| state A (measured) | 27 | 87 | 24 |
+| state B (measured) | 28 | 107 | 28 |
 
-R2's and R5c's snapshots are the bag and the table's handle only, not the cached bundle with the slots that R5a and
-R8 to R10 hold after Task 4c. The fix's shape is Task 4f's: the hold declared directly before each dispatch, handed
-the dispatch's event or a barrier on every returning exit (R2's early return included), and holding to a barrier
-from its destructor otherwise, with no host wait. R1 lives in `mmvq.cpp`, so the hold type moves to a header both
-files see, or R1 gets a hold of the same form of its own: the section decides. Census pins and mutants as in 4f;
-rows R1, R2 and R5c in `docs/backend/sycl-memory-design.md` are regraded.
+**Track:** C  **Depends on:** 4f (llama.cpp-xhqt), merged. This task uses 4f's code:
+- the hold type `moe_ptr_table_bundle_hold`;
+- the census checks `decode-readers` (and its helpers `decode_holds_before` and `decode_hold_statement`),
+  `snapshot-count` and `bundle-hold`;
+- the allowlist entry `E-MOE-PTR-TABLE-BUNDLE-HOLD`.
 
-The same function holds llama.cpp-xstp's leftover: the table write built from storage records in
-`ggml_sycl_mul_mat_id_vec_q` (under `use_ptr_table && !retained_expert_ptrs`) cannot run, because the one caller
-returns before the call when it has no table. The section decides whether that block's removal, its census pin and
-the regrade of rows P7 and R1 land in this task or in a commit of their own before it.
+**Must merge before:** Task 8a (llama.cpp-0qj1). From 8a on, a zone miss reclaims room in the middle of a graph. A
+layout release that drops an expert under a queued prompt kernel then has its room handed out sooner.
+**Open traces that are not this task** (each under "Not checked"): llama.cpp-tawc (R4, the compact list and its
+missing flag), llama.cpp-gk8d (R7, the caller's operand leases), llama.cpp-ck2i (R1's dead `use_ptr_table` terms),
+llama.cpp-h8o0 (the recording retention of the bundle published at R1's refusal at 22590), llama.cpp-q2je (R1's
+missing-flag readback, a host wait) and llama.cpp-km62 (R5c's exception gap).
+
+**File scope** (lines at BASE):
+- `ggml/src/ggml-sycl/mmvq.cpp`, `ggml_sycl_mul_mat_id_vec_q` (22053), R1:
+  - pair A:
+    - a null-table refusal between the `quant_layout_unsupported` refusal (ends 22186) and the comment
+      `// MXFP4 MoE supports SoA/Coalesced` (22187);
+    - delete the stale comment at 22240-22247;
+    - delete the unreachable block at 22289-22422 (from `sycl::event table_event` through the `}` that closes
+      `if (use_ptr_table && !retained_expert_ptrs) {`, 22292); two `const` lines replace it;
+    - `compact_ready` at 22531-22532;
+  - pair B:
+    - the hold before `allow_compact_alloc` (22530);
+    - the hand-off before R1's snapshot block (23101-23108), whose retain then takes the hand-off's event.
+- `ggml/src/ggml-sycl/common.hpp` (pair B): the type `moe_ptr_table_bundle_hold` goes after the cached-bundle
+  getter's declaration (2453-2455), before `ggml_sycl_retain_moe_ptr_table_leases_until_event` (2456).
+- `ggml/src/ggml-sycl/ggml-sycl.cpp` (pair B):
+  - the type's comment and definition leave 91314-91367;
+  - R2, in `try_pp_planned_local_batched` (101204): its snapshot (101284-101285), its dispatch (101292-101296), its
+    `if (!batched_ok)` (101297-101299) and its retain block (101301-101305).
+- `tests/test-sycl-moe-ptr-table-lease-census-source.py`:
+  - pair A: the docstring (bullets 28-30, the "A new writer" paragraph 71-79, LIMITS 111-122);
+    `MMVQ_MOE_PTRS_PTR_SITES` and `check_mmvq_r1_count` (600-609); a new check after it; `CHECKS` (1325); the mutant
+    constants (1436); the mutants at 1484-1488; one benign case (1857).
+  - pair B:
+    - docstring 28-34, 58-62, 71-79, 86-171;
+    - `check_mmvq_r1_retain` (612-620) is deleted;
+    - `GS_SNAPSHOT_*` and their comment (622-626), the `snapshot-count` message (652-662) and two docstrings (664-668,
+      682-685);
+    - `decode_holds_before`, `decode_hold_statement` and `check_decode_readers` (811-887);
+    - the hold's comment, `HOLD_SITES` and `check_bundle_hold` (1244-1285);
+    - `CHECKS` (1306-1356);
+    - mutant constants (1436-1449);
+    - mutants (1484-1520, 1642-1663);
+    - `BENIGN` (1857).
+- `tests/test-sycl-canonical-aos-expert-handles-source.py` (pair A): the count at 475.
+- `tests/test-sycl-moe-ptr-table-retention-source.py` (pair B): gates L44 and L49 (54-66).
+- `tests/CMakeLists.txt`: the census self-test's `TIMEOUT` (1102, pair A) and the census registration's comment
+  (1086-1093, pair B).
+- `scripts/sycl-alloc-zone-contract/allowlist.json` (pair B): `E-MOE-PTR-TABLE-BUNDLE-HOLD` (361-368).
+- `docs/backend/sycl-memory-design.md`:
+  - the census red-list paragraph (1906-1925);
+  - the line-base sentence (1926-1935);
+  - row P7 (1954);
+  - "P10's callers and cover" (1961-1970);
+  - the premise paragraph (2028-2049);
+  - rows R1 (2052), R2 (2053), R5a (2056), R5c (2058) and R8-R10 (2064-2066);
+  - the submit paragraph (2151-2159);
+  - "Before the retains" (2185-2205).
+- `docs/backend/sycl-static-storage-inventory.csv` (pair B): regenerate it.
+
+Not edited:
+- `mmvq.hpp`, `mem-handle.{hpp,cpp}`: every call the hold makes already exists.
+- R5c's code: it reads no table (Description).
+- R8's dispatcher `mmvq_moe_batched_dispatch`, which R2 calls: read only.
+
+**Description.**
+
+*The three rows.* The stub groups R1, R2 and R5c as prompt readers that take or retain their bundle after their
+dispatch. The code shows two of them read the table and one does not.
+
+*R1, the prompt MMVQ entry `ggml_sycl_mul_mat_id_vec_q` (mmvq.cpp 22053).*
+- **Its caller.** Its one caller is the retained MMVQ route in `ggml_sycl_mul_mat_id`, `try_mmvq_layout` (gs
+  96386-96408), and it runs only when `ne12 != 1`. That route:
+  - uploads the table from its admitted batch (`ggml_sycl_upload_moe_ptr_table_from_batch`, gs 96389-96391);
+  - returns at gs 96392-96394 when the upload gave no table;
+  - passes the table as `retained_expert_ptrs` (gs 96397-96398).
+  
+  No other file calls the entry (searched in `ggml/`, `tests/` and `scripts/`). The `mmvq.hpp` declaration (72) is
+  the only other site.
+- **What reads the table.**
+  - The compact-list build, `ggml_sycl_build_moe_compact_list(*stream, compact_ptrs, expert_ptrs, ...)` (22558-22560),
+    reads it when the compact storage is ready.
+  - The kernels in the type switch (22606-22909) read the compact list or the table.
+  - Every submission is on `stream`, which is `ctx.stream()` (22229).
+- **What it holds today.** After the kernels, R1 snapshots the bag's leases and the table's handle, plus the compact
+  list and its missing flag (`ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(..., used_compact_dispatch,
+  used_compact_missing)`). It retains them to `stream->ext_oneapi_submit_barrier()` (23101-23108). It never holds the
+  slots' handles.
+- **Its exits after the compact build is queued, at BASE.**
+  - `return false` at 22638: the Q8_0 SOA operand refusal.
+  - `return false` at 22685 and 22700: the MXFP4 SOA host-payload refusals.
+  - Each of the three leaves the build queued, and nothing of R1's own holds what the build reads.
+  - Two other refusals queue no read of the table first:
+    - at 22580, the build has finished, because the synchronous `mem_copy` of the missing flag at 22575 waits on the
+      host;
+    - at 22590, under recording with no compact buffer, no build was queued.
+  - An exception leaves after the build or a kernel is queued, and R1 holds nothing of its own for it. The throws:
+    - each kernel submit;
+    - `kernel_deps.push_back`;
+    - `local_temps.release_after` (23098);
+    - the snapshot's allocations;
+    - the retain's publication, which takes the vector by move.
+  - The `GGML_ASSERT` at 22671 and the `GGML_ABORT`s at 22876, 22906 and 22912 end the process.
+- **The caller's own retain.** The caller retains the batch's operand leases (row R7) only when the entry returns
+  true (gs 96399-96405). Whether R1's work queued before a refusal or an exception reads an operand the table does
+  not name is not this task's: llama.cpp-gk8d.
+
+*R2, the planned prompt batch, `try_pp_planned_local_batched` (gs 101204; called at 101338-101341).*
+- **When it runs.** With the cross-card expert path active and more than one routable device, or with
+  `GGML_SYCL_MOE_SINGLE_GPU_PP_PLANNED_BATCHED=1` (gs 101332-101335). The cross-card path (`g_moe_multi_gpu_active`,
+  read at gs 101151) is on only with the opt-in `GGML_SYCL_MOE_MULTI_GPU=1` and a plan that puts MoE handles on a
+  secondary card (gs 6811-6812, 6870-6877). Also only with an expert cache and a placement plan, and for a layout
+  MMVQ's batched dispatch supports (101205-101208).
+- **What it does.**
+  - It uploads the table from the retained batch (101276-101282).
+  - It snapshots the bag's leases and the table's handle (101284-101285). That is not the cached bundle, so the slots'
+    handles are missing.
+  - It calls R8's dispatcher, `mmvq_moe_batched_dispatch` (101292-101296).
+  - `if (!batched_ok) { return false; }` (101297-101299) leaves with the snapshot dropped.
+  - Only on success does it retain the snapshot, by move, to `completion_event` or a barrier on its local `stream`
+    (101301-101305). That `stream` is `ctx.stream()` (gs 96589).
+- **The dispatcher.** It submits on `ctx.stream()` (mmvq.cpp 17682):
+  - it quantizes first (17760/17763);
+  - when `can_use_direct_ids && !prefer_grouped_i8 && layout != GGML_LAYOUT_XMX_TILED` and the compact storage is
+    ready (17967-17973), it queues the compact-list build, which reads the table:
+    `ggml_sycl_build_moe_compact_list(*stream, compact_ptrs, expert_ptrs_device, ...)` at 17979-17981.
+  
+  After that build it can still return false, each time through `log_dispatch_reject` (which returns `reject(...)`,
+  false; 17656-17666) in the type switch:
+  - `int-max-bound` (18018 and 18056);
+  - `submit-precondition` (18032 and 18063);
+  - `q8-0-soa-submit` (18088);
+  - `mxfp4-dpas-submit` (18403);
+  - `type-unsupported` (18717).
+  
+  **Established from the code:** on each of those paths the compact build is queued before the false return, so the
+  refused dispatch leaves a queued kernel that reads the table. **Not shown by a run:** that any run takes one of
+  those paths.
+- **Exceptions.** Between the first submission and the retain, these can throw:
+  - the dispatcher's own throwing calls (4f's R8 list: `kernel_deps.push_back` 17982, the kernel submits, the validate
+    vector 18741);
+  - the barrier;
+  - the retain's publication.
+
+*R5c, the prompt-down completion step: not a table reader.*
+- **What it is.** `retain_pp_dispatch_until_done` (gs 103593-103634) runs after the per-expert prompt path's dispatch
+  (gs 104730), and from that path's `catch (const ggml_sycl_fallback_error &)` (104774, 104781).
+- **What the path reads.**
+  - Each expert runs as `ggml_sycl_mul_mat(ctx, &src0_row, ...)` (104573) on a view of that expert's own storage
+    (`install_expert_slice_storage`, 104584).
+  - Each expert's lease goes into `pp_gpu_leases` (104587).
+  - The path's other kernels copy activations and results (104260, 104510, 104664).
+  - Nothing between 103636 and 104730 reads `moe_ptrs_ptr`, an uploaded table or `expert_ptrs_dev` (searched).
+- **What the step retains.** It retains `pp_gpu_leases` and a snapshot of the bag and the table's handle to the
+  prompt-down marker, or to a barrier on `stream` (`ctx.stream()`), before `release_prompt_down_soa_once(true)`
+  (103633), a P10 release of the transient SOA layout. That is a retain ahead of its own release, not a table reader's
+  cover.
+- **No hold.** A hold would hold a bundle no kernel of R5c reads through a table. The row is regraded "Not a table
+  reader", and its snapshot stays as the census counts it.
+- **Its exception gap is its own ticket.** An exception other than `ggml_sycl_fallback_error` (a `sycl::exception`
+  from a submit, a `bad_alloc`) that leaves the per-expert path skips the step. The expert leases in `pp_gpu_leases`
+  then go with their scope while the experts' kernels may still be queued. That is an expert-lease gap, not a table
+  read, and this task does not trace it (llama.cpp-km62).
+
+*The decision on the type: one type, moved to `common.hpp`.*
+- **Why `common.hpp`.** It declares the cached bundle's getter (2453-2455), which the hold's constructor calls. It
+  forward-declares `ggml_tensor_extra_gpu` (2409), which is all the constructor's `static_cast` from `void *` needs. It
+  includes `mem-handle.hpp` (29), which declares `retain_shared_handles_until_event_or_keep` (987) and
+  `keep_shared_handles_after_failed_wait` (996, noexcept). It uses `GGML_LOG_ERROR` already. Both readers' files
+  include it: gs, and `mmvq.cpp` directly (`mmvq.cpp` 3).
+- **Why not `mmvq.hpp`.** gs includes it too, but it is the MMVQ entry points' header. The hold belongs beside the
+  getter it wraps.
+- **Why not a second type in `mmvq.cpp`.** It would duplicate the destructor's handler, its allowlist entry and its
+  census pins.
+- **Cost.** The member functions are defined in the class, so they are inline. A TU that includes `common.hpp` and
+  never names the type emits none of them and references none of their callees.
+- **What moves with it:**
+  - the census's `bundle-hold` reads the definition in `common.hpp` and counts sites per (file, enclosing definition)
+    across every source and header the census reads;
+  - the getter's other callers are now counted outside gs too, so `snapshot-count` no longer counts the constructor's
+    call;
+  - `GS_SNAPSHOT_SITES` goes from 6 to 5 and `GS_SNAPSHOT_READERS` from 5 to 3: R2's snapshot and the constructor's
+    getter call leave gs;
+  - `HOLD_SITES` becomes `{(gs, bf16_direct): 1, (gs, ggml_sycl_mul_mat_id): 5, (mmvq, vec_q): 1}`;
+  - the allowlist entry's `file` becomes `common.hpp`. Measured: with `ggml-sycl.cpp` it is stale and the
+    destructor's `catch (...)` is new, 2 findings;
+  - the static-storage CSV is regenerated, because function spans move. The type holds no static.
+  - The hold's ERROR line becomes `[MoE] pointer-table reader: a table's %zu bundle handles could not be held until a
+    barrier; they are %s`, because R1 and R2 are not decode readers.
+
+*The decision on llama.cpp-xstp's leftover: removed in this task, as its own RED and GREEN pair before the holds.*
+- **The block is unreachable.** The block at mmvq.cpp 22292-22422 runs only under
+  `use_ptr_table && !retained_expert_ptrs`. The entry's one caller returns before the call when its upload gave no
+  table (gs 96392-96394), and assigns nothing to `retained_ptrs` between (96389-96397). So `retained_expert_ptrs` is
+  never null there.
+- **What it held.** The recording arm's table write from the storage records (row P7) and the direct arm's call of
+  `ggml_sycl_update_moe_ptr_table`, with its mixed-pointer and full-device-view checks.
+- **Why before the holds.** Removing it first makes R1's table the caller's alone. R1's hold then has a single table
+  to hold, and its census pin can say that `expert_ptrs` is never reassigned. Pair A pins exactly that, with the entry
+  refusing a null table before anything is queued (`r1-table-required`). Pair B then adds the holds on a body with one
+  table source.
+- **Why its own pair.** The two changes are separate behaviours, each with its own contract going red and then green.
+- **What else goes.** `ptr_table_full_device_view` was set only in the block, so `compact_ready` loses that term.
+
+*What pair B does.* It uses Task 4f's shape: the hold takes the table's cached bundle (the bag's leases, the table's
+handle and every slot's handle) before the first queued read of the table, and holds it to an event on every exit.
+- **R1.**
+  - The hold is declared directly before `allow_compact_alloc`, in the body's own block, after the stream is read. No
+    read of `expert_ptrs` comes between its binding and the hold, and the entry names `retained_expert_ptrs` only at
+    its null refusal, its `use_ptr_table` term and that binding (`r1-hold`).
+  - After the kernels, one barrier on `stream` (`table_done`) is handed to the hold.
+  - The compact-list snapshot, which the bundle does not hold, is retained to that same barrier.
+  - The five refusals between the hold and the hand-off, and any exception there, leave through the hold's destructor,
+    which holds the bundle to a barrier on `ctx.stream()`.
+  - The success path submits one barrier, as before.
+- **R2.**
+  - The hold is declared directly before its dispatch statement.
+  - Right after the dispatch, before `if (!batched_ok)`, a block hands the hold
+    `table_done = completion_event_set ? completion_event : ctx.stream()->ext_oneapi_submit_barrier()`. That is R8's
+    statement, read by the same census check.
+  - Its snapshot and its success-only retain are deleted: the bundle holds what they held, and the slots.
+  - A refused dispatch sets no event, so it pays one barrier. That is the price of holding a compact build it may have
+    queued.
+- **No host wait.** Nothing this task adds waits on the host, and no raw pointer is stored. R1's window keeps one
+  host wait it had before: the synchronous readback of the missing flag (22575-22577), filed as llama.cpp-q2je.
+
+*Under graph recording.* R1 also runs while a graph is recorded:
+- `allow_compact_alloc` is false;
+- the refusal at 22590 is a recording refusal;
+- its barrier and the hold's publication are recorded. `retain_shared_handles_until_event_or_keep` sends a recorded
+  publication to the graph's retention, as the vector retain did (`publish_handles_until_event`, mem-handle.cpp
+  2947-2967).
+
+That was read in the code; no run shows it. When that recording's retention releases a bundle published at the
+refusal at 22590 was not traced: llama.cpp-h8o0. R2 does not run under recording (gs 96583-96588 throws for host routing
+under recording, and R2 requires a placement plan); that was not traced to the end.
+
+**Acceptance criteria:**
+- [ ] Step 0, on the tree this task starts from (master with 4f merged), before any edit:
+  - the census prints `26/26 checks passed`, and `--self-test` prints `83/83` and `23/23`. If a count differs, re-derive
+    the expected counts below by the same deltas (pair A: +1 check, +4 mutants, +1 benign; pair B: +1 check, +20
+    mutants, +4 benign);
+  - the alloc-zone contract prints `PASS: no new violation, no stale debt, no stale allowlist entry`;
+  - every line in File scope is re-derived with `cat <file> | grep -n '<anchor>'`.
+- [ ] A-RED (contracts only): the census prints `25/27 checks passed`, rc 1, failing exactly `[mmvq-r1-count]` and
+  `[r1-table-required]` with the messages under "A-RED". The canonical AoS handles contract prints
+  `1 failed, 14 passed` at `assert 5 == 2`. The census self-test's registration in `tests/CMakeLists.txt` carries
+  `TIMEOUT 240`.
+- [ ] A-GREEN:
+  - census `27/27`; `--self-test` `87/87` and `24/24`;
+  - the canonical AoS handles contract passes (15);
+  - `--check` of the static-storage audit is rc 0 with the CSV unchanged;
+  - alloc-zone and lifecycle pass;
+  - mmvq.cpp has no `moe_ptrs_ptr(` site, no call of `ggml_sycl_update_moe_ptr_table`, and two calls of
+    `ggml_sycl_build_moe_layout_ptr_payload(`;
+  - the entry refuses a null table before `const queue_ptr stream`.
+- [ ] B-RED (contracts only):
+  - the census prints `24/28 checks passed`, rc 1, failing exactly `[r1-hold]`, `[snapshot-count]`, `[prompt-readers]`
+    and `[bundle-hold]` (messages under "B-RED");
+  - the retention contract prints `19/21`, failing L44 and L49.
+- [ ] B-GREEN:
+  - census `28/28`; `--self-test` `107/107` and `28/28`, each new mutant failing at the check the table names;
+  - retention `21/21`.
+- [ ] R1's hold:
+  - it is declared once, in the entry's own block, directly before `allow_compact_alloc`, on `src0` and
+    `*ctx.stream()`;
+  - no read of `expert_ptrs` comes between its binding and the hold, and the body names `retained_expert_ptrs` exactly
+    three times: the null refusal, the `use_ptr_table` term and the binding;
+  - between it and the hand-off there are exactly five `return false;` and no other exit, and no getter, shared retain
+    or `hold_until`;
+  - the hand-off (`table_done` = one barrier on `stream`, then `table_hold.hold_until(table_done);`) is in the body's
+    own block;
+  - the compact-list snapshot is retained to `table_done`, and `return true;` is the last statement (`[r1-hold]`).
+- [ ] R2's hold:
+  - it is declared directly before `const bool batched_ok = mmvq_moe_batched_dispatch(`;
+  - its hand-off block is the last statement before `if (!batched_ok) {`;
+  - R2 holds no snapshot (`[prompt-readers]`, `[snapshot-count]`).
+- [ ] The type has one definition, in `common.hpp`. Its code sites are R5a's 1, `ggml_sycl_mul_mat_id`'s 5 and the MMVQ
+  entry's 1. Outside gs, only its constructor calls the getter (`[bundle-hold]`).
+- [ ] The alloc-zone contract passes with the entry's `file` set to `common.hpp`. With 4f's entry it reports 2 findings,
+  and with none 1, at `common.hpp::moe_ptr_table_bundle_hold::~moe_ptr_table_bundle_hold` (measured).
+- [ ] `GGML_SYCL_WITNESS_CHECKS=1 PATH=/home/kainlan/miniconda3/bin:$PATH python3
+  tests/test-sycl-lifecycle-source-contract.py` passes after each pair.
+- [ ] After pair B, `PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/audit-sycl-static-storage.py` regenerates
+  the CSV, and `--check; echo rc=$?` then prints `rc=0`.
+- [ ] Build: `./scripts/sycl-build.sh` passes in the task's worktree, after each pair. This is the first compile of the
+  moved type and of R1's hold.
+- [ ] ctest, host-only. This lists 5 tests, and the same regex with `--output-on-failure` passes:
+  ```
+  ctest --test-dir build -N -R '^test-sycl-(moe-ptr-table-lease-census-source(-self-test)?|moe-ptr-table-retention-source|alloc-zone-contract|canonical-aos-expert-handles-source)$'
+  ```
+  Never an unanchored regex: it also selects the alloc-zone mutation shards.
+- [ ] Formatting: `git-clang-format-19 --diff 0fe0ee6115 -- ggml/src/ggml-sycl/mmvq.cpp ggml/src/ggml-sycl/common.hpp
+  ggml/src/ggml-sycl/ggml-sycl.cpp` prints "clang-format did not modify any files" (the sha on the Status's `master:`
+  line). Never `-i`.
+- [ ] The doc:
+  - rows P7, R1, R2 and R5c are regraded as below;
+  - R5a and R8-R10 cite the type at `common.hpp`;
+  - no line names `llama.cpp-9c1l` as open.
+- [ ] The lead gates pass as scored under "What the lead runs".
+
+**Implementation guide.**
+
+*RED.* No behavioural RED can be written for either pair, for these reasons:
+- **Pair A.** It removes code no caller can reach. No test can drive a call of the entry with a null table: the one
+  caller refuses before the call.
+- **Pair B.** The holds act on an exception, or on a refusal after a queued compact build:
+  - R1 and R2 need a model graph and real prompt kernels to reach that window, as in Task 4f;
+  - R1 is an exported entry point, but its body reads the unified cache, the placement plan and a weight extra with a
+    pointer table, which the host mock does not build;
+  - and nothing can observe a release under a queued kernel without a device.
+
+RED is therefore the regraded contracts, as in Tasks 4c to 4f. Every new check gets mutants that must fail at it.
+Make the contract edits of a pair, run them on the unfixed code, then make the pair's code edits.
+
+The diffs below are unified diffs at BASE (pair A) and at state A (pair B), with `a/` and `b/` paths. Their context
+lines are the anchors: apply each by its context, and re-derive a line number with `cat <file> | grep -n` before you
+trust it. Save each block to a file and run `git apply --check` and then `git apply`. All thirteen pass `--check` at
+their base, in the order they appear (measured). Every command runs from the worktree root with
+`PATH=/home/kainlan/miniconda3/bin:$PATH`. The census needs no argument; `--self-test` runs its mutants.
+
+**Step 0.** On the tree this task starts from:
+```
+PATH=/home/kainlan/miniconda3/bin:$PATH python3 tests/test-sycl-moe-ptr-table-lease-census-source.py | tail -2
+# 26/26 checks passed
+# moe ptr-table lease census source contract: PASS
+PATH=/home/kainlan/miniconda3/bin:$PATH python3 tests/test-sycl-moe-ptr-table-lease-census-source.py --self-test | tail -1
+# moe ptr-table lease census self-test: PASS (83/83 mutants caught, 23/23 benign cases pass, unmutated tree passes)
+PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/check-sycl-alloc-zone-contract.py --root . | tail -1
+# PASS: no new violation, no stale debt, no stale allowlist entry
+```
+
+#### Pair A: the MMVQ entry builds no table of its own (xstp's leftover)
+
+**A-RED.** Two contract edits and the census self-test's `TIMEOUT`, then run both contracts on the unfixed code.
+
+1. **The census** (`tests/test-sycl-moe-ptr-table-lease-census-source.py`):
+   - The docstring names R1's contract and the new red cases. LIMITS drops P7 from the in-order premise's list of
+     table writes.
+   - `MMVQ_MOE_PTRS_PTR_SITES` goes from 2 to 0. A new `MMVQ_TABLE_FORMS` pins zero calls of
+     `ggml_sycl_update_moe_ptr_table` in `mmvq.cpp`, and the four reads of `moe_expert_ptrs_handle` that remain (all
+     in `mxfp4_moe_ptr_table_handle_for_tensor`).
+   - A new check, `r1-table-required`:
+     - in gs, the one call of the entry follows the upload, then a null check that returns, with no assignment to
+       `retained_ptrs` between;
+     - in `mmvq.cpp`, the entry refuses a null table before `const queue_ptr stream = ctx.stream();`;
+     - it binds `expert_ptrs` to its caller's table once and never assigns it again.
+   - Four new mutants and one renamed (table below), and one benign case.
+```diff
+--- a/tests/test-sycl-moe-ptr-table-lease-census-source.py
++++ b/tests/test-sycl-moe-ptr-table-lease-census-source.py
+@@ -28,6 +28,10 @@
+     the cached bundle's getter by the shared retain, in its window, which runs from the site to the next site of the
+     same kind or to the closing brace of the innermost block that holds it (where its handles leave scope), whichever
+     comes first; a block that no brace closes before the end of the file fails;
++  - R1, the prompt MMVQ entry `ggml_sycl_mul_mat_id_vec_q`, dispatches only the table its one caller uploads: the
++    caller returns before the call when the upload gave it no table, the entry refuses a null table before anything is
++    queued and never replaces the one it is handed, and mmvq.cpp has no `moe_ptrs_ptr(` site and no call of the update
++    function;
+   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
+   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
+     holds until the terminal host task releases it;
+@@ -68,15 +72,16 @@
+     that drops the cached bundle; and the text of each site outside those functions, from the `;`, `{` or `}` before
+     it to the next one, so a read made a write in place (a copy made a move, a `const &` made mutable) turns this red.
+ 
+-A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a dropped
+-retain, a new exit in R13's executor, a condition or an exit put before R5a's or one of R8-R10's hold statements, a
+-hold taken after the dispatch, on another weight or in a block of its own, a retain or snapshot added to R8-R10's
+-dispatchers, or a change to R13's lease hold or to the decode readers' hold type turns this red: grade the change in
+-the census, then update the pin it tripped. The forms read are a `retain_handles_until_event` call or a
+-dispatch-bundle snapshot, whatever then holds the snapshot's handles, in the three dispatcher bodies in mmvq.cpp; a
+-catch, or a call of `drain_submitted_phases`, `retain_expert_leases_until`, `retain_handles_until_event`,
+-`retain_handles_until_event_or_keep` or `keep_handles_after_failed_wait`, in R13's executor; and an object of R5b's
+-guard type or of the decode readers' hold type in any function.
++A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a table read
++or built in mmvq.cpp, a call of the MMVQ entry without its caller's null check, a dropped retain, a new exit in R13's
++executor, a condition or an exit put before R5a's or one of R8-R10's hold statements, a hold taken after the dispatch,
++on another weight or in a block of its own, a retain or snapshot added to R8-R10's dispatchers, or a change to R13's
++lease hold or to the decode readers' hold type turns this red: grade the change in the census, then update the pin it
++tripped. The forms read are a `retain_handles_until_event` call or a dispatch-bundle snapshot, whatever then holds the
++snapshot's handles, in the three dispatcher bodies in mmvq.cpp; a catch, or a call of `drain_submitted_phases`,
++`retain_expert_leases_until`, `retain_handles_until_event`, `retain_handles_until_event_or_keep` or
++`keep_handles_after_failed_wait`, in R13's executor; and an object of R5b's guard type or of the decode readers' hold
++type in any function.
+ 
+ --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
+ edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
+@@ -114,8 +119,8 @@
+     could miss an expert the dispatched kernel reads. The reader's own thread writes none before the dispatch
+     returns: the hold directly precedes the dispatch, and the dispatchers write no slot (mmvq.cpp's one slot site is
+     a pinned read). One it writes after that, with the kernel still queued, changes nothing the kernel reads: every
+-    write of the table's contents (P1's and P2's uploads, P7's, the in-place fill of ggml_sycl_ensure_moe_ptr_table)
+-    is queued on ctx.stream(), the in-order stream the kernel is on, so it runs after the kernel; a table moved to a
++    write of the table's contents (P1's and P2's uploads, the in-place fill of ggml_sycl_ensure_moe_ptr_table) is
++    queued on ctx.stream(), the in-order stream the kernel is on, so it runs after the kernel; a table moved to a
+     new allocation retires the old one behind a barrier on that stream; and a slot cleared with no upload leaves the
+     table naming what the bundle holds. Both premises rest on slot writes running on the thread that runs the ops or
+     at graph and model boundaries (a loan after synchronize's stream wait, an evict between graphs: the premise
+@@ -597,16 +602,64 @@
+         "outside the census above needs only its count)" % ("; ".join(wrong), DOC)
+ 
+ 
+-# R1: ggml_sycl_mul_mat_id_vec_q reads the extra's table in its recording arm and its direct arm.
+-MMVQ_MOE_PTRS_PTR_SITES = 2
++# R1: ggml_sycl_mul_mat_id_vec_q dispatches the table its one caller uploads from its admitted batch. mmvq.cpp reads no
++# extra's table itself and builds none: no `moe_ptrs_ptr(` site and no call of the update function. Its four sites of
++# the table's handle are reads, in mxfp4_moe_ptr_table_handle_for_tensor (the prepack arm's lease copy). The
++# record-built write (P7) and the update call that sat under `use_ptr_table && !retained_expert_ptrs` could not run
++# (the caller returns before the call when it has no table) and are gone.
++MMVQ_MOE_PTRS_PTR_SITES = 0
++MMVQ_TABLE_FORMS = {"ggml_sycl_update_moe_ptr_table": 0, "moe_expert_ptrs_handle": 4}
+ 
+ 
+ def check_mmvq_r1_count(src):
+     bare = bare_of(src["mmvq"])
+-    got = count(flex("->moe_ptrs_ptr(ctx.device)"), bare)
+     total = count(calls("moe_ptrs_ptr"), bare)
+-    assert got == MMVQ_MOE_PTRS_PTR_SITES and total == MMVQ_MOE_PTRS_PTR_SITES, \
+-        "mmvq: %d moe_ptrs_ptr( code sites, the census counts %d (R1). %s" % (total, MMVQ_MOE_PTRS_PTR_SITES, NEW_SITE)
++    assert total == MMVQ_MOE_PTRS_PTR_SITES, \
++        "mmvq: %d moe_ptrs_ptr( code sites, the census counts %d: R1 reads only its caller's table. %s" % (
++            total, MMVQ_MOE_PTRS_PTR_SITES, NEW_SITE)
++    wrong = ["%s has %d, the census counts %d" % (name, count(word(name) + r"(?!\w)", bare), want)
++             for name, want in MMVQ_TABLE_FORMS.items() if count(word(name) + r"(?!\w)", bare) != want]
++    assert not wrong, "mmvq: %s. A table built or written in mmvq.cpp is a P row and needs its readers' cover; a " \
++        "new read of the table's handle needs a row: grade it in %s, then change the count" % ("; ".join(wrong), DOC)
++
++
++# R1's table is required. In gs, the one call of the MMVQ entry is handed the table the upload before it returned,
++# after a null check that returns, with no assignment to it between. In mmvq, the entry refuses a null table before
++# it reads the stream, and binds expert_ptrs to the table once, never assigning it again.
++R1_UPLOAD = flex("const void * const * retained_ptrs = ggml_sycl_upload_moe_ptr_table_from_batch(")
++R1_NULL_CHECK = flex("if (!retained_ptrs) { return false; }")
++R1_CALL = flex("ggml_sycl_mul_mat_id_vec_q(ctx, src0, src1, ids, dst, &layout, retained_ptrs,")
++VECQ_SIG = word("bool") + r"\s+ggml_sycl_mul_mat_id_vec_q\s*\(\s*ggml_backend_sycl_context\s*&"
++VECQ_REFUSAL = flex("if (!retained_expert_ptrs) {")
++VECQ_TABLE = flex("const void * const * expert_ptrs = retained_expert_ptrs;")
++VECQ_STREAM = flex("const queue_ptr stream = ctx.stream();")
++
++
++def check_r1_table_required(src):
++    bare = bare_of(src["gs"])
++    call = list(re.finditer(R1_CALL, bare))
++    assert len(call) == 1, "gs: the MMVQ entry's call handed retained_ptrs occurs %d times, want 1" % len(call)
++    uploads = [m for m in re.finditer(R1_UPLOAD, bare) if m.start() < call[0].start()]
++    assert uploads, "gs: no `retained_ptrs` upload before the MMVQ entry's call"
++    between = bare[uploads[-1].end():call[0].start()]
++    check = re.search(R1_NULL_CHECK, between)
++    assert check, "gs: the MMVQ entry's caller no longer returns before the call when the upload gave no table"
++    assert not re.search(r"(?<![\w.>])retained_ptrs\s*=(?!=)", between[check.end():]), \
++        "gs: retained_ptrs is assigned between its null check and the MMVQ entry's call"
++    _, body = definition(src["mmvq"], VECQ_SIG, "mmvq MMVQ entry")
++    refusal = re.search(VECQ_REFUSAL, body)
++    stream = re.search(VECQ_STREAM, body)
++    assert refusal and stream and refusal.start() < stream.start(), \
++        "mmvq: the MMVQ entry no longer refuses a null table before it reads the stream"
++    refusal_close = match_close(body, refusal.end() - 1)
++    assert re.search(flex("return false;"), body[refusal.end():refusal_close]), \
++        "mmvq: the MMVQ entry's null-table check no longer returns false"
++    tables = list(re.finditer(VECQ_TABLE, body))
++    assert len(tables) == 1, "mmvq: the MMVQ entry binds expert_ptrs to its caller's table %d times, want 1" % len(
++        tables)
++    assigned = re.search(r"(?<![\w.>])expert_ptrs\s*=(?!=)", body[tables[0].end():])
++    assert not assigned, "mmvq: the MMVQ entry assigns expert_ptrs after binding it to its caller's table: a table " \
++        "it builds or reads itself has no row"
+ 
+ 
+ def check_mmvq_r1_retain(src):
+@@ -1322,7 +1375,10 @@
+      check_table_sources),
+     ("table-takers", "the header functions with a table parameter, and their gs calls, are the census",
+      check_table_takers),
+-    ("mmvq-r1-count", "mmvq reads the extra's table at R1's two counted sites", check_mmvq_r1_count),
++    ("mmvq-r1-count", "mmvq reads no extra's table and builds none; its table-handle reads are the census count",
++     check_mmvq_r1_count),
++    ("r1-table-required", "R1's caller returns before the MMVQ entry's call when it has no table, and the entry "
++     "refuses a null one and never replaces it", check_r1_table_required),
+     ("mmvq-r1-retain", "mmvq retains R1's dispatch bundle behind its kernel", check_mmvq_r1_retain),
+     ("snapshot-count", "gs dispatch-bundle snapshot sites, and the snapshot and getter sites that read a table, are "
+      "the census counts", check_snapshot_count),
+@@ -1433,7 +1489,13 @@
+ SETTER_DISMISS = "        restore.dismissed = true;\n"
+ RESTORE_TAKEN_LOOP = ("        for (ggml_sycl::mem_handle & lease : taken) {\n"
+                       "            fresh.push_back(std::move(lease));\n        }\n")
+-R1_FULL_VIEW = "    bool                 ptr_table_full_device_view = false;\n"
++R1_TABLE_DECLS = ("    const sycl::event    table_event     = retained_table_event ? *retained_table_event : "
++                  "sycl::event{};\n")
++R1_REFUSAL = ("    if (!retained_expert_ptrs) {\n"
++              "        mmvq_moe_trace(src0, \"missing_ptr_table\", ctx.device, (int) layout, forced_layout != nullptr, "
++              "batch_size, -1,\n"
++              "                       host_weights, false, false, false);\n        return false;\n    }\n")
++R1_CALLER_CHECK = "            if (!retained_ptrs) {\n                return false;\n            }\n"
+ R1_RETAIN = ("            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
+              "                                                  stream->ext_oneapi_submit_barrier());\n")
+ R5A_RETAIN = ("    ggml_sycl::retain_handles_until_event(std::move(retained), kernel_event);\n"
+@@ -1481,11 +1543,25 @@
+        "                                                     sycl::queue &                      queue) {\n"
+        "    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(leases), queue);\n}\n\n" + MMID)],
+      "setter-callers"),
+-    # A new read of the extra's table in the vec_q entry, outside R1's two arms.
+-    ("mmvq-reads-the-table-a-third-time",
+-     [("mmvq", R1_FULL_VIEW, R1_FULL_VIEW + "    const void * const * resident_table =\n"
++    # A read of the extra's own table in the vec_q entry, beside its caller's.
++    ("mmvq-reads-the-extras-table",
++     [("mmvq", R1_TABLE_DECLS, R1_TABLE_DECLS + "    const void * const * resident_table =\n"
+        "        src0_extra ? static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device)) : nullptr;\n")],
+      "mmvq-r1-count"),
++    # The vec_q entry rebuilds the extra's table before its kernel, as the removed arm did.
++    ("mmvq-rebuilds-the-table",
++     [("mmvq", R1_TABLE_DECLS, R1_TABLE_DECLS + "    sycl::event rebuilt;\n"
++       "    if (!ggml_sycl_update_moe_ptr_table(ctx, src0, ids, layout, &rebuilt)) {\n        return false;\n    }\n")],
++     "mmvq-r1-count"),
++    # The entry's null-table refusal deleted: a call with no table would reach the kernel with none.
++    ("vec-q-null-table-refusal-removed", [("mmvq", R1_REFUSAL, "")], "r1-table-required"),
++    # The entry replaces its caller's table with one it reads itself.
++    ("vec-q-replaces-the-callers-table",
++     [("mmvq", R1_TABLE_DECLS, R1_TABLE_DECLS + "    if (host_weights) {\n"
++       "        expert_ptrs = static_cast<const void * const *>(src0_extra->weight_ext->moe_ptrs_view(ctx.device));\n"
++       "    }\n")], "r1-table-required"),
++    # The caller drops its null check and calls the entry with whatever the upload returned.
++    ("r1-caller-drops-its-null-check", [("gs", R1_CALLER_CHECK, "")], "r1-table-required"),
+     # R1's retain replaced by a use of the bundle: the snapshot's handles go at the end of its scope, with the kernel
+     # still queued.
+     ("r1-retain-replaced-by-a-use", [("mmvq", R1_RETAIN, "            (void) ptr_table_dispatch_bundle;\n")],
+@@ -1855,6 +1931,9 @@
+ 
+ # (name, [(file, precondition text, replacement)]): edits that change nothing the census grades. Every check must pass.
+ BENIGN = [
++    # A comment after R1's caller's null check that spells an assignment to the table: comments are blanked.
++    ("comment-after-r1-null-check",
++     [("gs", R1_CALLER_CHECK, R1_CALLER_CHECK + "            // retained_ptrs = the table the upload above built\n")]),
+     ("realign-r5d-read",
+      [("gs", "                    expert_ptrs_dev    = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(",
+        "                    expert_ptrs_dev = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(")]),
+```
+2. **The canonical AoS handles contract** (`tests/test-sycl-canonical-aos-expert-handles-source.py`, 474-475) counts
+   the calls of `ggml_sycl_build_moe_layout_ptr_payload(` in `mmvq.cpp`. Three of the five are in the removed block
+   (the recording arm's at 22307, and the direct arm's two at 22360 and 22377). Two stay in the entry: the MXFP4 SOA
+   check of a host-weight payload (22680 at BASE) and the debug payload read (22815).
+```diff
+--- a/tests/test-sycl-canonical-aos-expert-handles-source.py
++++ b/tests/test-sycl-canonical-aos-expert-handles-source.py
+@@ -472,7 +472,9 @@
+     assert "build_moe_layout_ptr_payload_from_handles" in wrapper
+ 
+     mmvq = MMVQ.read_text()
+-    assert mmvq.count("ggml_sycl_build_moe_layout_ptr_payload(") == 5
++    # mmvq.cpp's two calls are both in the MMVQ entry: the MXFP4 SOA check of a host-weight payload and the debug
++    # payload read. The entry builds no table of its own, so the three that built or checked one are gone.
++    assert mmvq.count("ggml_sycl_build_moe_layout_ptr_payload(") == 2
+     assert "build_moe_ptr_payload_from_handles" not in mmvq
+     declaration = MMVQ_HEADER.read_text()
+     declaration = declaration[declaration.index("bool ggml_sycl_build_moe_layout_ptr_payload"):]
+```
+3. **The census self-test's `TIMEOUT`** (`tests/CMakeLists.txt`, 1102) goes from 120 to 240. Its 87 mutants took
+   88.86 s at a load near 62 (the plan review's measure; 60.54 s here, at a load near 116 when it started), and pair B
+   takes it to 107. It goes in A-RED, the first commit that grows the mutant count. At A-RED itself the self-test
+   fails, as RED should, after 168.33 s (load near 50 at its start): under `TIMEOUT 120` ctest would report a timeout,
+   not that failure. The comment that says why comes with pair B's edit of the same registration.
+```diff
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1099,7 +1099,7 @@
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-lease-census-source.py
+                 --self-test)
+     set_tests_properties(test-sycl-moe-ptr-table-lease-census-source-self-test PROPERTIES
+-        LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 120)
++        LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 240)
+     # The in-flight-kernel lease cases of test-mem-handle-eviction run on the cards they are registered on or
+     # fail: no skip path, a device-USM gate opened from a second queue, and a ctest that fails any skipped case.
+     # Text-only, no device.
+```
+
+Run, measured on the unfixed code:
+```
+PATH=/home/kainlan/miniconda3/bin:$PATH python3 tests/test-sycl-moe-ptr-table-lease-census-source.py; echo rc=$?
+PATH=/home/kainlan/miniconda3/bin:$PATH python3 -m pytest -q tests/test-sycl-canonical-aos-expert-handles-source.py; echo rc=$?
+```
+```
+FAIL [mmvq-r1-count] mmvq reads no extra's table and builds none; its table-handle reads are the census count
+     line 617: assert total == MMVQ_MOE_PTRS_PTR_SITES, \ -- AssertionError: mmvq: 2 moe_ptrs_ptr( code sites, the census counts 0: R1 reads only its caller's table. [...]  [total=2, MMVQ_MOE_PTRS_PTR_SITES=0]
+FAIL [r1-table-required] R1's caller returns before the MMVQ entry's call when it has no table, and the entry refuses a null one and never replaces it
+     line 652: assert refusal and stream and refusal.start() < stream.start(), \ -- AssertionError: mmvq: the MMVQ entry no longer refuses a null table before it reads the stream
+25/27 checks passed
+rc=1
+```
+```
+>       assert mmvq.count("ggml_sycl_build_moe_layout_ptr_payload(") == 2
+E       assert 5 == 2
+FAILED tests/test-sycl-canonical-aos-expert-handles-source.py::test_logical_consumers_and_publishers_fail_closed
+1 failed, 14 passed in 2.24s
+rc=1
+```
+The other 25 checks pass on the unfixed code: `mmvq-r1-retain` still finds R1's retain, and `r1-table-required`'s gs
+half (the caller's null check) already holds.
+
+**A-GREEN.** `mmvq.cpp`, in `ggml_sycl_mul_mat_id_vec_q`:
+1. **The refusal.** Between the `quant_layout_unsupported` refusal (ends 22186) and the comment
+   `// MXFP4 MoE supports SoA/Coalesced` (22187), refuse a null table. The trace reason `missing_ptr_table` is the
+   removed direct arm's. It is placed before `use_ptr_table` is derived, so `use_ptr_table`
+   (`retained_expert_ptrs || ...`) is true from here on (see "Not checked").
+2. **The stale comment.** Delete 22240-22247 ("Previously returned false here..."). It describes the mixed-pointer
+   check in the removed block.
+3. **The block.** Replace 22289-22422 with the two `const` lines. The `table_event` and `has_table_event` bindings
+   become `const`, because nothing assigns them any more.
+4. **`compact_ready`.** It loses `!ptr_table_full_device_view &&`, which only the removed block could set true.
+```diff
+--- a/ggml/src/ggml-sycl/mmvq.cpp
++++ b/ggml/src/ggml-sycl/mmvq.cpp
+@@ -22184,6 +22184,13 @@
+                        -1, host_weights, false, false, false);
+         return false;
+     }
++    // The pointer table is the caller's: it uploads the table from its admitted batch and returns before this call
++    // when it has none. Nothing here builds a table, so a call without one is refused before anything is queued.
++    if (!retained_expert_ptrs) {
++        mmvq_moe_trace(src0, "missing_ptr_table", ctx.device, (int) layout, forced_layout != nullptr, batch_size, -1,
++                       host_weights, false, false, false);
++        return false;
++    }
+     // MXFP4 MoE supports SoA/Coalesced layouts via unified cache staging + device ptr tables.
+     // Enable ptr_table when host weights need staging OR when MoE reorder dispatch
+     // needs the expert cache to produce reordered per-expert data from AOS base tensor.
+@@ -22237,14 +22244,6 @@
+     }
+     mmvq_moe_trace(src0, "candidate", ctx.device, (int) layout, forced_layout != nullptr, batch_size, -1, host_weights,
+                    use_ptr_table, placement_plan_active, plan_has_host_experts);
+-    // Previously returned false here when (placement_plan_active && use_ptr_table).
+-    // The mixed-ptr check at ~3870-3886 is the architecturally correct gate: it
+-    // inspects actual expert pointer residency after ggml_sycl_update_moe_ptr_table
+-    // builds the table (with skip_cpu_routed_experts already honoring the plan),
+-    // and falls back only when pointers are actually mixed — not merely because
+-    // a plan exists.  Blanket-disabling MMVQ under a plan forced every 20B MoE
+-    // MUL_MAT_ID through the hybrid dispatch_cpu_compute path, which had
+-    // task-construction bugs (l144i diagnostic) producing garbled output.
+ 
+     // Quantize src1 to Q8_1 format - need to handle all rows (ne11 * ne12)
+     const int64_t ne10_padded   = GGML_PAD(ne10, QK8_1);
+@@ -22286,140 +22285,8 @@
+ 
+     const void * const * expert_ptrs = retained_expert_ptrs;
+     std::vector<void *>  expert_ptr_payload;
+-    sycl::event          table_event                = retained_table_event ? *retained_table_event : sycl::event{};
+-    bool                 has_table_event            = retained_table_event != nullptr;
+-    bool                 ptr_table_full_device_view = false;
+-    if (use_ptr_table && !retained_expert_ptrs) {
+-        if (g_ggml_sycl_graph_recording) {
+-            if (src0_extra && ctx.device >= 0 && ctx.device < GGML_SYCL_MAX_DEVICES) {
+-                expert_ptrs = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));
+-            }
+-            if (!expert_ptrs) {
+-                GGML_SYCL_DEBUG("[MMVQ] Missing expert pointer table during graph recording for %s\n", src0->name);
+-                ctx.moe_graphs_disabled_once = true;
+-                mmvq_moe_trace(src0, "graph_missing_ptr_table", ctx.device, (int) layout, forced_layout != nullptr,
+-                               batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
+-                               plan_has_host_experts);
+-                return false;
+-            }
+-            if (src0_extra) {
+-                const size_t count = static_cast<size_t>(ne02 > 0 ? ne02 : 1);
+-                if (!ggml_sycl_build_moe_layout_ptr_payload(src0, src0_extra, ctx.device, count,
+-                                                            expert_ptr_payload, layout,
+-                                                            /*require_all=*/false,
+-                                                            /*require_device=*/false)) {
+-                    GGML_SYCL_DEBUG("[MMVQ] Empty expert pointer table during graph recording for %s\n", src0->name);
+-                    ctx.moe_graphs_disabled_once = true;
+-                    mmvq_moe_trace(src0, "graph_empty_ptr_table", ctx.device, (int) layout, forced_layout != nullptr,
+-                                   batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
+-                                   plan_has_host_experts);
+-                    return false;
+-                }
+-                ggml_sycl::mem_handle table_src = ggml_sycl::mem_handle::from_direct(
+-                    expert_ptr_payload.data(), GGML_LAYOUT_AOS, false, ggml_sycl::mem_handle::HOST_DEVICE, expert_ptr_payload.size() * sizeof(void *));
+-                // src0_extra is const here, so weight() (non-const, lazily
+-                // allocating) isn't callable -- but moe_ptrs_ptr(ctx.device)
+-                // above already returned non-null, which per its forwarder
+-                // means weight_ext is already set, so this direct deref is safe.
+-                table_event     = ggml_sycl::mem_copy_async(
+-                    src0_extra->weight_ext->moe_expert_ptrs_handle[ctx.device], table_src,
+-                    expert_ptr_payload.size() * sizeof(void *), *stream);
+-                has_table_event = true;
+-            }
+-        } else {
+-            const bool plan_device_only =
+-                placement_plan_active && !plan_has_host_experts && layout != GGML_LAYOUT_MXFP4_I8;
+-            const auto coverage =
+-                plan_device_only ? moe_ptr_table_coverage::AUTO_RESOLVED_VIEW : moe_ptr_table_coverage::SELECTED_IDS;
+-            // Host-resident storage is not itself a CPU-route decision. When the
+-            // placement plan says selected experts belong on this device, the
+-            // pointer table must be derived from materialized mem_handles. Only
+-            // skip missing slots when the plan actually contains host experts.
+-            const bool skip_cpu_routed_experts = plan_has_host_experts;
+-            // force_cache_aos=host_weights ensures experts are staged to GPU memory even for AoS layout.
+-            // This is critical for mmap'd weights which cannot be accessed directly by GPU kernels.
+-            // XMX kernels cannot consume host-routed experts, so selected experts must be staged instead of skipped.
+-            GGML_SYCL_DEBUG("[MMVQ] About to call ggml_sycl_update_moe_ptr_table layout=%d\n", (int) layout);
+-            if (!ggml_sycl_update_moe_ptr_table(ctx, src0, ids, layout, &table_event, coverage, nullptr,
+-                                                /*skip_device_copy=*/false,
+-                                                /*force_cache_aos=*/host_weights,
+-                                                /*skip_cpu_routed_experts=*/skip_cpu_routed_experts,
+-                                                /*exact_layout_required=*/layout == GGML_LAYOUT_MXFP4_I8)) {
+-                GGML_SYCL_DEBUG("[MMVQ] Failed to update expert pointer table for %s\n", src0->name);
+-                mmvq_moe_trace(src0, "update_ptr_table_failed", ctx.device, (int) layout, forced_layout != nullptr,
+-                               batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
+-                               plan_has_host_experts);
+-                return false;
+-            }
+-            GGML_SYCL_DEBUG("[MMVQ] ggml_sycl_update_moe_ptr_table succeeded\n");
+-            has_table_event = true;
+-            if (src0_extra && ctx.device >= 0 && ctx.device < GGML_SYCL_MAX_DEVICES) {
+-                expert_ptrs = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));
+-                if (coverage == moe_ptr_table_coverage::AUTO_RESOLVED_VIEW) {
+-                    const size_t count = static_cast<size_t>(ne02 > 0 ? ne02 : 1);
+-                    const bool full_payload = ggml_sycl_build_moe_layout_ptr_payload(
+-                        src0, src0_extra, ctx.device, count, expert_ptr_payload, layout,
+-                        /*require_all=*/true,
+-                        /*require_device=*/true);
+-                    ptr_table_full_device_view = full_payload &&
+-                        expert_ptr_payload.size() == static_cast<size_t>(ne02) &&
+-                        std::all_of(expert_ptr_payload.begin(), expert_ptr_payload.end(), [](const void * ptr) {
+-                            return ptr && ggml_sycl_get_alloc_type(ptr) == sycl::usm::alloc::device;
+-                        });
+-                }
+-                // T4 Gap 2a: previously gated on placement_plan_active only; the
+-                // planner-inactive + host_weights + mixed-ptrs triangle (e.g. VRAM
+-                // budget exhaustion with mmap'd MXFP4 experts) also needs to bail
+-                // so the caller can retry with CPU dispatch. Fire whenever the
+-                // pointer table is mixed, regardless of planner state.
+-                if (placement_plan_active || host_weights) {
+-                    const size_t count = static_cast<size_t>(ne02 > 0 ? ne02 : 1);
+-                    if (!ggml_sycl_build_moe_layout_ptr_payload(src0, src0_extra, ctx.device, count,
+-                                                                expert_ptr_payload, layout,
+-                                                                /*require_all=*/false,
+-                                                                /*require_device=*/false)) {
+-                        GGML_SYCL_DEBUG("[MMVQ] No valid expert pointer payload for %s, falling back\n",
+-                                        src0->name ? src0->name : "?");
+-                        return false;
+-                    }
+-                    bool   mixed_ptrs      = false;
+-                    size_t ptr_count       = 0;
+-                    size_t non_device_ptrs = 0;
+-                    size_t null_ptrs       = 0;
+-                    for (const void * ptr : expert_ptr_payload) {
+-                        ptr_count++;
+-                        if (!ptr) {
+-                            null_ptrs++;
+-                            continue;
+-                        }
+-                        if (ggml_sycl_get_alloc_type(ptr) != sycl::usm::alloc::device) {
+-                            non_device_ptrs++;
+-                            mixed_ptrs = true;
+-                        }
+-                    }
+-                    if (mixed_ptrs) {
+-                        GGML_SYCL_DEBUG(
+-                            "[MMVQ] Incomplete device expert pointer table for %s (plan=%d host=%d mixed=%d null=%zu); "
+-                            "falling back to hybrid dispatch\n",
+-                            src0->name ? src0->name : "?", placement_plan_active ? 1 : 0, host_weights ? 1 : 0,
+-                            mixed_ptrs ? 1 : 0, null_ptrs);
+-                        mmvq_moe_trace(src0, "mixed_expert_ptrs", ctx.device, (int) layout, forced_layout != nullptr,
+-                                       batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
+-                                       plan_has_host_experts, ptr_count, non_device_ptrs, null_ptrs);
+-                        return false;
+-                    }
+-                }
+-            }
+-            if (!expert_ptrs) {
+-                GGML_SYCL_DEBUG("[MMVQ] Missing expert pointer table for %s\n", src0->name);
+-                mmvq_moe_trace(src0, "missing_ptr_table", ctx.device, (int) layout, forced_layout != nullptr,
+-                               batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
+-                               plan_has_host_experts);
+-                return false;
+-            }
+-            GGML_SYCL_DEBUG("[MMVQ] expert_ptrs=%p\n", (void *) expert_ptrs);
+-        }
+-    }
++    const sycl::event    table_event     = retained_table_event ? *retained_table_event : sycl::event{};
++    const bool           has_table_event = retained_table_event != nullptr;
+ 
+     const void * src0_d = nullptr;
+     if (!use_ptr_table) {
+@@ -22528,8 +22395,8 @@
+     const int64_t q8_nb12 = ne11 * q8_1_row_size;
+ 
+     const bool allow_compact_alloc = !g_ggml_sycl_graph_recording;
+-    const bool compact_ready       = !ptr_table_full_device_view && expert_ptrs &&
+-                               ggml_sycl_moe_prepare_compact_list(ctx, src0, total_batches, allow_compact_alloc);
++    const bool compact_ready =
++        expert_ptrs && ggml_sycl_moe_prepare_compact_list(ctx, src0, total_batches, allow_compact_alloc);
+     const void * const * dispatch_ptrs = expert_ptrs;
+     const int32_t *      dispatch_ids  = ids_d;
+     sycl::event          compact_build_event;
+```
+The diff is after `clang-format-19 --style=file --lines=22187:22193 --lines=22288:22289 --lines=22398:22399` on
+state A, which rewrote nothing. `expert_ptr_payload` stays: the MXFP4 SOA check (22680) and the debug read (22815) use
+it. `ggml_sycl_get_alloc_type` and `<algorithm>` keep other users in the file; the alloc-zone contract and the build
+check the rest.
+
+**The doc** (`docs/backend/sycl-memory-design.md`):
+- the census red-list paragraph names the new red cases;
+- row P7 becomes **Removed**;
+- the premise paragraph and "Before the retains" drop P7's write;
+- row R1 states its one table source and its null refusal.
+
+Pair A changes no cite's base: R1's compact-list and retain cites stay at the doc's existing line base, and its grade
+is unchanged. Pair B re-cites R1 at the branch tip and adds that base to the line-base sentence.
+```diff
+--- a/docs/backend/sycl-memory-design.md
++++ b/docs/backend/sycl-memory-design.md
+@@ -1906,20 +1906,21 @@
+ function that returns a table, or a new call of one; a new function declared in a production header with a pointer-table
+ parameter (`const T * const *` or `const T * const name[]`, T a plain or qualified type name), or a new call of one,
+ those with no caller today included; a new `moe_ptrs_ptr(` site; a new dispatch-bundle snapshot or call of the cached
+-bundle, or one whose retain of its kind is gone; R5d's block becoming reachable; a break in R12's owner chain or in
+-R13's; a new `return` or `throw` in R13's executor after its first repack; in R5a, R8, R9 or R10, a
+-`moe_ptr_table_bundle_hold` no longer declared directly before the dispatch, on the weight whose table it reads, a hold
+-statement that no longer hands each hold its dispatch's event (R8-R10: or a barrier on `ctx.stream()`), a condition or
+-an exit put before that statement, or a reader back on a snapshot of its own; a change to that hold's type, or a new
+-site of it; an R5a submit that no longer returns its submitter's own event; a retain or snapshot added to one of
+-R8-R10's dispatchers in `mmvq.cpp`; a cached bundle that no longer takes the slots' handles; a new function that writes
+-a slot, or a slot writer that no longer drops the cached bundle; a change to R13's lease hold, whose row then needs a
+-new grade; a setter that can return or throw having dropped replaced leases (its restore guard and its reserve are
+-pinned by text). The cover forms read are a `retain_handles_until_event` call or a dispatch-bundle snapshot in the
+-bodies of R8-R10's dispatchers, whatever then holds the snapshot's handles; a catch, a drain, a retain, a publication
+-with `retain_handles_until_event_or_keep` or a `keep_handles_after_failed_wait` in R13's executor; and an object of
+-R5b's retention guard type or of `moe_ptr_table_bundle_hold` in any function. A cover in another form (a guard of
+-another type, a wait, a `local_temps.add` of handles no snapshot took) is not seen; the contract's LIMITS name these.
++bundle, or one whose retain of its kind is gone; a table read or built in `mmvq.cpp`, or a call of the MMVQ entry (R1)
++that is not behind its caller's null check, or an entry that no longer refuses a null table; R5d's block becoming
++reachable; a break in R12's owner chain or in R13's; a new `return` or `throw` in R13's executor after its first repack;
++in R5a, R8, R9 or R10, a `moe_ptr_table_bundle_hold` no longer declared directly before the dispatch, on the weight
++whose table it reads, a hold statement that no longer hands each hold its dispatch's event (R8-R10: or a barrier on
++`ctx.stream()`), a condition or an exit put before that statement, or a reader back on a snapshot of its own; a change
++to that hold's type, or a new site of it; an R5a submit that no longer returns its submitter's own event; a retain or
++snapshot added to one of R8-R10's dispatchers in `mmvq.cpp`; a cached bundle that no longer takes the slots' handles; a
++new function that writes a slot, or a slot writer that no longer drops the cached bundle; a change to R13's lease hold,
++whose row then needs a new grade; a setter that can return or throw having dropped replaced leases (its restore guard
++and its reserve are pinned by text). The cover forms read are a `retain_handles_until_event` call or a dispatch-bundle
++snapshot in the bodies of R8-R10's dispatchers, whatever then holds the snapshot's handles; a catch, a drain, a retain,
++a publication with `retain_handles_until_event_or_keep` or a `keep_handles_after_failed_wait` in R13's executor; and an
++object of R5b's retention guard type or of `moe_ptr_table_bundle_hold` in any function. A cover in another form (a guard
++of another type, a wait, a `local_temps.add` of handles no snapshot took) is not seen; the contract's LIMITS name these.
+ Its `--self-test` proves each pin against a named mutant, fails when a check has none, and proves that a re-alignment, a
+ re-wrap, a comment or a log string does not trip it.
+ 
+@@ -1951,7 +1952,7 @@
+ | P4 | Graph recording, in the setter (gs 74008-74017) | Copies of the new leases go to the graph sink (`retain_handles_until_event(..., sycl::event{})` under recording) | Graph lifetime |
+ | P5 | Expert move or evict: `ggml_sycl_drop_lent_expert_views` (gs 23098; contract comment gs 23080-23097) | The slot's handle (gs 23138-23140) and, under the bundle mutex, the bag's leases on the withdrawn entry (gs 23149-23151) are taken into `retained`, and the cached bundle is dropped (gs 23152-23154, or the stale mark at 23189-23191); the caller retains them behind a barrier on `ggml_sycl_execution_queue_for_device(device)` (gs 23661-23665), which is null only before the device has a cache, and a loan or evict runs on the cache | **Barrier on the execution queue** (the stream's queue) |
+ | P6 | Staged ring slots (gs 74221-74228) | `expert_handles[slot]` is cleared and no lease is taken. The ring's reservation and region gates cover the slot, and `ggml_sycl_moe_stream_release_payload` nulls it. | **None**: ring-owned, by design |
+-| P7 | Recording-time table write, `mmvq.cpp` 22305-22329 | The payload is built from the experts' storage records at the layout (`ggml_sycl_build_moe_layout_ptr_payload`, gs 74087; `resolve_moe_storage_record`, `common.hpp` 4250-4288); the slots are read only for their count. The `mem_copy_async` into the table handle retains `{table, host payload}` to the graph sink | Persistent (handles on the extra) |
++| P7 | Removed. A recording-time table write built from the experts' storage records sat in `ggml_sycl_mul_mat_id_vec_q` under `use_ptr_table && !retained_expert_ptrs`, with the update call (P2) in its other arm. Neither could run: the entry's one caller returns before the call when its upload gave it no table. The entry now refuses a null table before anything is queued and builds none (`llama.cpp-9c1l`) | | **Removed** |
+ | P8 | Retained upload: `ggml_sycl_upload_moe_retained_ptr_table_from_batch` (gs 74384-74414) | It publishes through `ggml_sycl_upload_moe_ptr_table_from_batch`, that is P1, and returns the extra's table handle and the batch's card operand leases (`role_leases`). Its consumers hold them: the prompt fusion executor's owner bundle (gs 95158-95188) and R12's private table owner. `ggml_sycl_retain_moe_terminal_bundle` (gs 74416-74442) is unused: no file calls it. | **Held by the consumer**, beside P1's leases |
+ | P9 | Optional-layout yield (uc 12928, 12953) | `readers_done = submit_barrier_all()` becomes each retired entry's `last_write_event` | Barrier on all queues |
+ | P10 | Phase-layout lease release: `ggml_sycl_release_moe_ptr_table_leases_for_layout` (gs 77707-77765); its callers are under the table | Under the bundle mutex, the bag's leases of that layout are taken out and the rest put back (gs 77721-77751), and the stale mark drops the cached bundle (gs 77752); after the lock both are destroyed (gs 77754-77755). What then frees the entries, and when, is in "P10's entry release" below. | **None** of its own. A queued kernel is covered only by a lease held elsewhere ("P10's callers and cover" below). |
+@@ -2040,7 +2041,7 @@
+ the dispatch's last read of the table, or the bundle that call built could miss an expert the dispatched kernel reads.
+ For R5a and R8-R10 the reader's own thread writes none before the dispatch returns: each hold directly precedes its
+ dispatch, and the dispatchers write no slot. One it writes after that, with the kernel still queued, changes nothing the
+-kernel reads: every write of the table's contents (P1's and P2's uploads, P7's, and the in-place fill of
++kernel reads: every write of the table's contents (P1's and P2's uploads and the in-place fill of
+ `ggml_sycl_ensure_moe_ptr_table`) is queued on `ctx.stream()`, the in-order stream the kernel is on, so it runs after
+ the kernel; a table moved to a new allocation retires the old one behind a barrier on that stream; and a slot cleared
+ with no upload leaves the table naming what the bundle holds. Both premises rest on slot writes running on the thread
+@@ -2049,7 +2050,7 @@
+ 
+ | # | Reader | Retention after its kernel | Grade |
+ |---|---|---|---|
+-| R1 | MMVQ batched decode, `ggml_sycl_mul_mat_id_vec_q`: `mmvq.cpp` 22295 (recording) and 22357 (direct), `expert_ptrs = moe_ptrs_ptr(ctx.device)`; compact list `mmvq.cpp` 22542-22545 | `ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(..., used_compact_dispatch, used_compact_missing)`, then `retain_handles_until_event(bundle, stream->ext_oneapi_submit_barrier())` (`mmvq.cpp` 23101-23108) | **Barrier on the stream** |
++| R1 | Prompt MMVQ entry, `ggml_sycl_mul_mat_id_vec_q`, called only by the retained MMVQ route of `ggml_sycl_mul_mat_id` (R7), which runs only when `ne12 != 1`: it dispatches the table that route uploaded from its admitted batch (`retained_expert_ptrs`), refuses a null one, and reads or builds no table of its own (P7, removed); compact list `mmvq.cpp` 22542-22545 | `ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(..., used_compact_dispatch, used_compact_missing)`, then `retain_handles_until_event(bundle, stream->ext_oneapi_submit_barrier())` (`mmvq.cpp` 23101-23108) | **Barrier on the stream** |
+ | R2 | Prompt batched dispatch in the non-hybrid arm of `ggml_sycl_mul_mat_id` (snapshot gs 100814, kernel gs 100821) | `retain_handles_until_event(bundle, completion_event_set ? completion_event : stream->ext_oneapi_submit_barrier())` (gs 100831-100833) | **Event-bound** (barrier fallback) |
+ | R3 | XMX MoE (gs 85964; its fused kernels take that table at gs 86620, 86686 and 86738) | Operand leases are retained to `stream->ext_oneapi_submit_barrier()` (gs 86536-86541) and owned scratch to `done` (gs 86146). The table handle is a persistent prealloc on the extra, and its expert leases are P1's. | **Barrier on the stream** |
+ | R4 | Compact build on the direct route (`mmvq.cpp` 17975) | The compact handle is a persistent extra allocation (`common.hpp` 4540-4545) | Persistent |
+@@ -2195,11 +2196,11 @@
+ at 1850; `moe-bf16-direct.cpp` not at all) nor anything between a hold's declaration and its dispatch writes a slot (the
+ hold directly precedes the dispatch), no other thread writes one there (a premise, not traced, named after the
+ slot-writer table above), and every slot writer drops the cached bundle, so the bundle a reader holds was built from the
+-slots its kernel's table was uploaded from. P7's recording-time write is the one table write taken from the storage
+-records, not the slots; that a record and its slot name the same entry was not traced. Each handle in the bundle is a
+-counted holder, so a drop that runs before the kernel is done skips the entries it holds (uc 13116). Whether a layout
+-release can run while one of those kernels is queued was not traced; if one does, the held bundle still holds every
+-expert that kernel's table names. R5d is still unreachable; made reachable, it needs its own bundle retain.
++slots its kernel's table was uploaded from. The one table write that was taken from the storage records, not the slots
++(P7's), could not run and is removed; that a record and its slot name the same entry was not traced. Each handle in the
++bundle is a counted holder, so a drop that runs before the kernel is done skips the entries it holds (uc 13116). Whether
++a layout release can run while one of those kernels is queued was not traced; if one does, the held bundle still holds
++every expert that kernel's table names. R5d is still unreachable; made reachable, it needs its own bundle retain.
+ 
+ R13 holds its leases on every exit through its lease hold, and R5a and R8-R10 hold their tables' bundles through
+ `moe_ptr_table_bundle_hold`, both with no host wait, where R5b's guard and R12's catch drain with a host wait.
+```
+
+Measured on state A:
+```
+census:            27/27 checks passed / moe ptr-table lease census source contract: PASS
+--self-test:       PASS (87/87 mutants caught, 24/24 benign cases pass, unmutated tree passes)   (60.54 s)
+canonical AoS:     15 passed
+retention:         21/21 checks passed
+alloc-zone:        PASS: no new violation, no stale debt, no stale allowlist entry
+lifecycle (GGML_SYCL_WITNESS_CHECKS=1):  lifecycle source contract: PASS
+static storage:    python3 scripts/audit-sycl-static-storage.py --check; echo rc=$?   ->  rc=0 (the CSV has no mmvq.cpp row)
+```
+
+**Pair A's mutants** (each fails at its check on state A, measured):
+
+| Mutant | Edit | Check |
+|---|---|---|
+| `mmvq-reads-the-extras-table` (was `mmvq-reads-the-table-a-third-time`) | a `moe_ptrs_ptr(ctx.device)` read after the table bindings | `mmvq-r1-count` |
+| `mmvq-rebuilds-the-table` | a `ggml_sycl_update_moe_ptr_table` call after the bindings | `mmvq-r1-count` |
+| `vec-q-null-table-refusal-removed` | the entry's null refusal deleted | `r1-table-required` |
+| `vec-q-replaces-the-callers-table` | `expert_ptrs` reassigned from `moe_ptrs_view` | `r1-table-required` |
+| `r1-caller-drops-its-null-check` | gs's `if (!retained_ptrs) { return false; }` deleted | `r1-table-required` |
+
+The new benign case is `comment-after-r1-null-check`: a comment spelling `retained_ptrs = ...` after the caller's
+check. It passes, because comments are blanked.
+
+#### Pair B: R1 and R2 hold their table's cached bundle; the type moves to `common.hpp`
+
+**B-RED.** Two contract edits and the census's registration, then run both contracts on state A.
+
+1. **The census.**
+   - **Docstring.** The R1 bullet, the hold bullet, "A new writer" and LIMITS name the prompt readers' holds:
+     - R1's five refusals;
+     - R2's hand-off before its `if`;
+     - R5c as no reader;
+     - the type in `common.hpp`.
+   - **`mmvq-r1-retain` gives way to `r1-hold`.** R1's own retain survives, now to `table_done`, and `r1-hold` reads
+     it in its window. `r1-hold` reads the entry's body:
+     - exactly one `moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());`, in the body's own block,
+       directly followed by `const bool allow_compact_alloc`;
+     - after `const queue_ptr stream = ctx.stream();`, and no use of `expert_ptrs` between its binding and the hold;
+     - `retained_expert_ptrs` named exactly `R1_PARAM_SITES = 3` times in the body (the null refusal, the
+       `use_ptr_table` term and the binding to `expert_ptrs`), so the caller's table is not read under its parameter's
+       name either before the hold;
+     - between the hold and the hand-off, exactly five `return false;`, no `return true`, `throw`, `goto` or
+       `co_return`, and no getter, shared retain or `hold_until`;
+     - the hand-off (`const sycl::event table_done = stream->ext_oneapi_submit_barrier();
+       table_hold.hold_until(table_done);`), in the body's own block;
+     - then the snapshot retain to `table_done`, and `return true;` as the body's last statement.
+   - **`prompt-readers`** (new) reads R2. 4f's `check_decode_readers` body becomes `check_held_readers(src,
+     readers)`, which both checks call with their own rows; R2's row has R8's shape:
+     - the hold directly before `const bool batched_ok = mmvq_moe_batched_dispatch(`;
+     - the dispatch handed `&completion_event` and `&completion_event_set`;
+     - the block `{ const sycl::event table_done = completion_event_set ? completion_event :
+       ctx.stream()->ext_oneapi_submit_barrier(); table_hold.hold_until(table_done); }` as the statement right after
+       the dispatch, and the last one before `if (!batched_ok) {`;
+     - no snapshot in R2.
+     
+     It is its own check, so a failure names the prompt reader and `decode-readers` keeps 4f's four rows.
+   - **`snapshot-count`.** `GS_SNAPSHOT_SITES` goes from 6 to 5 and `GS_SNAPSHOT_READERS` from 5 to 3. The getter's
+     calls are now counted in every file the census reads, and outside gs only the hold's constructor may call it.
+   - **`bundle-hold`** reads the definition in `common.hpp`. `HOLD_SITES` is keyed by (file, enclosing definition):
+     `{(gs, ggml_sycl_mul_mat_id_bf16_direct): 1, (gs, ggml_sycl_mul_mat_id): 5, (mmvq,
+     ggml_sycl_mul_mat_id_vec_q): 1}`. The 4f mutants of the type's text now edit `common_hpp`.
+   - **Mutants and benign cases.** 22 new mutants, 2 removed and 1 retargeted (table below), and 4 benign cases.
+```diff
+--- a/tests/test-sycl-moe-ptr-table-lease-census-source.py
++++ b/tests/test-sycl-moe-ptr-table-lease-census-source.py
+@@ -28,10 +28,17 @@
+     the cached bundle's getter by the shared retain, in its window, which runs from the site to the next site of the
+     same kind or to the closing brace of the innermost block that holds it (where its handles leave scope), whichever
+     comes first; a block that no brace closes before the end of the file fails;
+-  - R1, the prompt MMVQ entry `ggml_sycl_mul_mat_id_vec_q`, dispatches only the table its one caller uploads: the
+-    caller returns before the call when the upload gave it no table, the entry refuses a null table before anything is
+-    queued and never replaces the one it is handed, and mmvq.cpp has no `moe_ptrs_ptr(` site and no call of the update
+-    function;
++  - R1, the prompt MMVQ entry `ggml_sycl_mul_mat_id_vec_q`, dispatches only the table its one caller uploads: the caller
++    returns before the call when the upload gave it no table, the entry refuses a null table before anything is queued
++    and never replaces the one it is handed, and mmvq.cpp has no `moe_ptrs_ptr(` site and no call of the update
++    function. The entry takes the table's cached bundle into its one `moe_ptr_table_bundle_hold`, declared in the body's
++    own block after the stream is read, directly before the compact build's `allow_compact_alloc`, with no read of
++    `expert_ptrs` between its binding and the hold, and names `retained_expert_ptrs` only at its null refusal, its
++    `use_ptr_table` term and that binding. From the hold to the hand-off the entry has five `return false;` (the
++    refusals the census traced, which leave through the hold's destructor) and no `return true;`, `throw`, `goto` or
++    `co_return`, and calls no getter, shared retain or `hold_until`. The hand-off, `table_done` bound to a barrier on
++    the stream and then `table_hold.hold_until(table_done);`, is in the body's own block; after it the snapshot of the
++    compact list is retained to `table_done`, and `return true;` is the last statement;
+   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
+   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
+     holds until the terminal host task releases it;
+@@ -59,11 +66,19 @@
+     `table_hold.hold_until(kernel_event);`, under the same rules for what precedes it and what else the window holds;
+     the submit statement's lambda hands the submitter `&last` and returns `last`, so `kernel_event` is the submitter's
+     own event. R5a's snapshot and its retain after the refusal stay as they were;
+-  - the decode readers' hold, `moe_ptr_table_bundle_hold`: one definition, whose constructor takes the table's cached
+-    bundle, whose `hold_until` publishes a copy of it with `retain_shared_handles_until_event_or_keep` and only then
+-    marks it held, and whose destructor, on any exit that has not held, an exception included, holds it to a barrier
+-    on its queue and keeps it with `keep_shared_handles_after_failed_wait` when that throws; no host wait in it, one
+-    handler; its code sites outside its definition are R5a's one and ggml_sycl_mul_mat_id's four;
++  - R2, the planned prompt batch, the way R8 is held: its dispatch statement is directly preceded by its hold, on `src0`
++    and `ctx.stream()`, and in its window, from the end of that statement to `if (!batched_ok) {`, the last statement is
++    a block opened by a bare `{` that binds `table_done` to `completion_event`, or to a barrier on `ctx.stream()` when
++    the dispatcher set none, and hands it to `table_hold.hold_until`, under the same rules for what precedes it and what
++    else the window holds; the dispatch is handed `&completion_event, &completion_event_set`;
++  - the table readers' hold, `moe_ptr_table_bundle_hold`: one definition, in common.hpp, whose constructor takes the
++    table's cached bundle, whose `hold_until` publishes a copy of it with `retain_shared_handles_until_event_or_keep`
++    and only then marks it held, and whose destructor, on any exit that has not held, an exception included, holds it to
++    a barrier on its queue and keeps it with `keep_shared_handles_after_failed_wait` when that throws; no host wait in
++    it, one handler; its code sites outside its definition, per file and enclosing definition, are R5a's one,
++    ggml_sycl_mul_mat_id's five (R8's, R9's two, R10's and R2's) and the MMVQ entry's one (R1's), in every source and
++    production header read here; common.hpp calls the cached bundle's getter only in the hold's constructor, beside the
++    getter's declaration, and mmvq.cpp, common.cpp and the other headers do not call it;
+   - the cached bundle's builder: after the bag's leases and the table's handle, it takes every handle in the extra's
+     slots (`moe_expert_handles`) that has identity, so the bundle holds every expert the table names, not only the
+     latest upload's;
+@@ -74,14 +89,15 @@
+ 
+ A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a table read
+ or built in mmvq.cpp, a call of the MMVQ entry without its caller's null check, a dropped retain, a new exit in R13's
+-executor, a condition or an exit put before R5a's or one of R8-R10's hold statements, a hold taken after the dispatch,
+-on another weight or in a block of its own, a retain or snapshot added to R8-R10's dispatchers, or a change to R13's
+-lease hold or to the decode readers' hold type turns this red: grade the change in the census, then update the pin it
+-tripped. The forms read are a `retain_handles_until_event` call or a dispatch-bundle snapshot, whatever then holds the
+-snapshot's handles, in the three dispatcher bodies in mmvq.cpp; a catch, or a call of `drain_submitted_phases`,
+-`retain_expert_leases_until`, `retain_handles_until_event`, `retain_handles_until_event_or_keep` or
+-`keep_handles_after_failed_wait`, in R13's executor; and an object of R5b's guard type or of the decode readers' hold
+-type in any function.
++executor or between R1's hold and its hand-off, a condition or an exit put before R2's, R5a's or one of R8-R10's hold
++statements, a hold taken after the dispatch or the compact build, on another weight or in a block of its own, a retain
++or snapshot added to R8-R10's dispatchers, or a change to R13's lease hold or to the table readers' hold type turns this
++red: grade the change in the census, then update the pin it tripped. The forms read are a `retain_handles_until_event`
++call or a dispatch-bundle snapshot, whatever then holds the snapshot's handles, in the three dispatcher bodies in
++mmvq.cpp; a catch, or a call of `drain_submitted_phases`, `retain_expert_leases_until`, `retain_handles_until_event`,
++`retain_handles_until_event_or_keep` or `keep_handles_after_failed_wait`, in R13's executor; an object of R5b's guard
++type in any function of ggml-sycl.cpp; and an object of the table readers' hold type in any function of ggml-sycl.cpp,
++mmvq.cpp, common.cpp, common.hpp or another production header.
+ 
+ --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
+ edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
+@@ -90,15 +106,24 @@
+ 
+ LIMITS (named, not pinned):
+   - Queue identity is checked through the setter callers' arguments, each decode dispatcher's `stream = ctx.stream()`
+-    declaration and each decode reader's hold (its `*ctx.stream()` argument, and the hold's binding of the queue it is
+-    handed), not per submission, and not for the other readers. That the event a decode
+-    dispatcher hands back completes after each of its kernels that reads the table was read in mmvq.cpp, and is not
+-    pinned. Nor is R5a's in moe-bf16-direct.cpp: each token chunk's launch depends on the one before it and the last
+-    one's event is the one handed out, and a refused submit enqueues nothing and leaves the event default.
+-  - R5a's and R8-R10's windows are read for braces and exit words, not as control flow: a `?:` that picks another
+-    event inside the hold statement is not seen. A call that throws between a dispatch and its hold statement, or
+-    inside the dispatch statement itself (a launch after the first one fails, the profiler's record of the event),
+-    leaves through the holds' destructors, which `bundle-hold` pins: a throw is covered, not traced.
++    declaration and each held reader's hold (its `*ctx.stream()` argument, and the hold's binding of the queue it is
++    handed), not per submission, and not for the other readers. R1's hold is on `*ctx.stream()` and its hand-off's
++    barrier on `stream`, the entry's `ctx.stream()` read before the hold; that both name the one queue `ctx.stream()`
++    returns (common.hpp) was read, and is not pinned. That the event a decode dispatcher, or R2's, hands back completes
++    after each of its kernels that reads the table was read in mmvq.cpp, and is not pinned. Nor is R5a's in
++    moe-bf16-direct.cpp: each token chunk's launch depends on the one before it and the last one's event is the one
++    handed out, and a refused submit enqueues nothing and leaves the event default.
++  - R2's, R5a's and R8-R10's windows, and R1's from its hold to its hand-off, are read for braces and exit words, not as
++    control flow: a `?:` that picks another event inside the hold statement is not seen. In R1's window only `return
++    false;`, `return true;`, `throw`, `goto` and `co_return` are read: a `return` of anything else, such as those of the
++    environment-reading lambdas of the validation block, is not counted, and neither is a new exit that returns a
++    computed value. A call that throws between a dispatch and its hold statement, or anywhere in R1's window, or inside
++    the dispatch statement itself (a launch after the first one fails, the profiler's record of the event), leaves
++    through the holds' destructors, which `bundle-hold` pins: a throw is covered, not traced.
++  - R1 also runs under graph recording, where its hold's barrier and publication are recorded:
++    `retain_shared_handles_until_event_or_keep`, like the vector retain the entry's success path used before, hands the
++    bundle to the recorded graph's retention (`publish_handles_until_event`, mem-handle.cpp). That was read, and is not
++    pinned. R2 and R5c do not run under recording.
+   - R5a's snapshot retain after the refusal publishes its vector by value, so a throw from it drops the snapshot's
+     copies. The bag's leases and the table's handle stay under the held bundle; the ids' handle is the ids tensor's
+     own storage, freed only by its buffer context's destructor after that buffer's stream wait. Two premises, not
+@@ -113,30 +138,30 @@
+     site, is not seen. The pin is each statement's whole text: renaming any name in it or adding a clause to the
+     condition it sits in turns slot-reads red with no slot touched; check that the new text reads, not writes, and copy
+     it into SLOT_READ_FORMS.
+-  - Two concurrency premises, not traced: the builder reads the slots under the bundle mutex, which most slot writes
+-    do not take (the bag's writers do), and no slot write runs while the builder reads; and no other thread writes a
+-    slot between a reader's hold declaration and its dispatch's last read of the table, or the bundle the hold took
+-    could miss an expert the dispatched kernel reads. The reader's own thread writes none before the dispatch
+-    returns: the hold directly precedes the dispatch, and the dispatchers write no slot (mmvq.cpp's one slot site is
+-    a pinned read). One it writes after that, with the kernel still queued, changes nothing the kernel reads: every
+-    write of the table's contents (P1's and P2's uploads, the in-place fill of ggml_sycl_ensure_moe_ptr_table) is
+-    queued on ctx.stream(), the in-order stream the kernel is on, so it runs after the kernel; a table moved to a
+-    new allocation retires the old one behind a barrier on that stream; and a slot cleared with no upload leaves the
+-    table naming what the bundle holds. Both premises rest on slot writes running on the thread that runs the ops or
+-    at graph and model boundaries (a loan after synchronize's stream wait, an evict between graphs: the premise
+-    comment at the head of ggml_sycl_drop_lent_expert_views).
++  - Two concurrency premises, not traced: the builder reads the slots under the bundle mutex, which most slot writes do
++    not take (the bag's writers do), and no slot write runs while the builder reads; and no other thread writes a slot
++    between a reader's hold declaration and its dispatch's last read of the table, or the bundle the hold took could
++    miss an expert the dispatched kernel reads. The reader's own thread writes none before the dispatch returns: the
++    hold directly precedes the dispatch (in R1, the compact build), and the dispatchers and the MMVQ entry write no slot
++    (mmvq.cpp's one slot site is a pinned read). One it writes after that, with the kernel still queued, changes nothing
++    the kernel reads: every write of the table's contents (P1's and P2's uploads, the in-place fill of
++    ggml_sycl_ensure_moe_ptr_table) is queued on ctx.stream(), the in-order stream the kernel is on, so it runs after
++    the kernel; a table moved to a new allocation retires the old one behind a barrier on that stream; and a slot
++    cleared with no upload leaves the table naming what the bundle holds. Both premises rest on slot writes running on
++    the thread that runs the ops or at graph and model boundaries (a loan after synchronize's stream wait, an evict
++    between graphs: the premise comment at the head of ggml_sycl_drop_lent_expert_views).
+   - The setter's exception exit is pinned by text: the reserve before the append, the restore guard armed before the
+     barrier and dismissed after the `_or_keep` publication, and the restore's body. That the restore never allocates
+     rests on that reserve and on `mem_handle`'s nothrow move, not on a measurement. The mock measures the
+     publication's throw only, because the barrier's has no injection point. The bundle mutex the setter takes, and
+     under which the restore runs, is not pinned: a setter that no longer takes it, or releases it before its arms,
+     passes.
+-  - The snapshot check matches any retain text of its kind within its window: a retain of an empty or of another
+-    vector or bundle passes, except in R5a's and R8-R10's windows, which hold no retain and whose hold statement is
++  - The snapshot check matches any retain text of its kind within its window: a retain of an empty or of another vector
++    or bundle passes, except in R2's, R5a's and R8-R10's windows, which hold no retain and whose hold statement is
+     pinned whole. R5a's snapshot is graded like any other. A snapshot whose handles move to an outer block and are
+     retained after its own block closes, or that sits in braces of its own (an initializer list), is reported as not
+-    retained, as is a getter call written inside its retain's argument list: the retain's name lies before the
+-    getter's window.
++    retained, as is a getter call written inside its retain's argument list: the retain's name lies before the getter's
++    window.
+   - A retain spelled other than `retain_handles_until_event` (`local_temps.add`, an owner bundle) is not seen as a
+     retain. In R8-R10's dispatcher bodies, such a retain of a snapshot's handles is seen through the snapshot; one of
+     handles taken otherwise (the table's leases copied from the extra) is not.
+@@ -165,15 +190,14 @@
+     and a new throwing call is not seen.
+   - R13's pins say that each retain is there, not that the leases are still held when it runs: a clear or reset of a
+     lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
+-  - The decode readers' pins say that each hold is declared and handed its event, not that it still holds the bundle
+-    when it is handed it: a write of a hold's members in the window (`table_hold.held = true;`,
++  - The held readers' pins (R1, R2, R5a and R8-R10) say that each hold is declared and handed its event, not that it
++    still holds the bundle when it is handed it: a write of a hold's members in the window (`table_hold.held = true;`,
+     `table_hold.bundle.reset();`) is not seen.
+-  - `moe_ptr_table_bundle_hold`, R5a's and R8-R10's cover, is pinned by `bundle-hold`. Any other cover that runs as
+-    the destructor of an object of a type other than R5b's guard is not seen when that type is defined outside the
+-    reader, nor when a type defined inside it waits or retains without a catch or a call of a name R13_WORDS counts
+-    (`~guard() { stream->wait(); }`). In R8-R10's dispatcher bodies, a cover other than
+-    a `retain_handles_until_event` call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles
+-    no snapshot took) is not seen.
++  - `moe_ptr_table_bundle_hold`, R1's, R2's, R5a's and R8-R10's cover, is pinned by `bundle-hold`. Any other cover that
++    runs as the destructor of an object of a type other than R5b's guard is not seen when that type is defined outside
++    the reader, nor when a type defined inside it waits or retains without a catch or a call of a name R13_WORDS counts
++    (`~guard() { stream->wait(); }`). In R8-R10's dispatcher bodies, a cover other than a `retain_handles_until_event`
++    call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles no snapshot took) is not seen.
+   - An assignment to the update function's stream through an alias (`std::swap`, a pointer to it) is not seen.
+   - The R5d pin and the snapshot window read braces, not the preprocessor: an `#if` around the inner `if` is not
+     seen. An `#if`/`#else` pair of openers after a snapshot in a nested block carries the window past that block, to
+@@ -662,21 +686,12 @@
+         "it builds or reads itself has no row"
+ 
+ 
+-def check_mmvq_r1_retain(src):
+-    bare = bare_of(src["mmvq"])
+-    start = re.search(flex("std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle ="), bare)
+-    end = re.search(flex("struct mmvq_stream_segment"), bare[start.end():]) if start else None
+-    assert start and end, "mmvq: R1's dispatch bundle snapshot is gone"
+-    region = bare[start.start():start.end() + end.start()]
+-    assert re.search(flex("ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle)"), region), \
+-        "mmvq: R1 no longer retains its dispatch bundle behind its kernel"
+-
+-
+ # gs snapshot sites: the definition, one private-test fixture, the cached bundle builder's inner call, and the readers
+-# R5a, R2 and R5c. The readers also count each call of the cached bundle's getter: R5b's, and the one in
+-# moe_ptr_table_bundle_hold's constructor, which R5a, R8, R9 (its gate and up tables) and R10 reach through their holds.
+-GS_SNAPSHOT_SITES = 6
+-GS_SNAPSHOT_READERS = 5
++# R5a and R5c. The readers also count each gs call of the cached bundle's getter: R5b's. The getter call in
++# moe_ptr_table_bundle_hold's constructor, which R1, R2, R5a, R8, R9 (its gate and up tables) and R10 reach through
++# their holds, is in common.hpp, where bundle-hold reads it.
++GS_SNAPSHOT_SITES = 5
++GS_SNAPSHOT_READERS = 3
+ 
+ 
+ def snapshot_sites(bare: str):
+@@ -709,16 +724,15 @@
+         "gs: %d snapshot sites, the census counts %d. %s" % (got, GS_SNAPSHOT_SITES, NEW_SITE)
+     readers = snapshot_readers(bare)
+     assert len(readers) == GS_SNAPSHOT_READERS, \
+-        "gs: %d snapshot and cached-bundle getter sites read a table (lines %s), the census counts %d: R5a, R2 and " \
+-        "R5c's snapshots, R5b's getter call and moe_ptr_table_bundle_hold's. %s" % (
++        "gs: %d snapshot and cached-bundle getter sites read a table (lines %s), the census counts %d: R5a's and " \
++        "R5c's snapshots and R5b's getter call. %s" % (
+             len(readers), [line_of(bare, at) for at in readers], GS_SNAPSHOT_READERS, NEW_SITE)
+ 
+ 
+ def snapshot_readers(bare: str) -> list:
+     """The snapshot sites of `bare` that read a table: every direct snapshot site except SNAP_DEFINITION, the
+     private-test fixture, and the cached-bundle builder's inner call, plus every non-definition call of
+-    ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle (R5b's, and the one in moe_ptr_table_bundle_hold's
+-    constructor that R5a, R8, R9 and R10 reach)."""
++    ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle in gs (R5b's; the hold's is in common.hpp)."""
+     definitions = [(m.start(), m.end()) for m in re.finditer(SNAP_DEFINITION, bare)]
+     fixture = re.compile(SNAP_FIXTURE)
+     cached_inner = re.compile(CACHED_SNAP_INNER)
+@@ -734,8 +748,8 @@
+ 
+ def check_snapshots_retained(src):
+     """A snapshot's window runs to the next snapshot site, and must hold a vector retain; a getter call's runs to the
+-    next getter site, and must hold the shared retain. The hold's constructor call sits in the hold's own struct,
+-    whose closing brace ends its window, and hold_until's shared retain lies inside it."""
++    next getter site, and must hold the shared retain. The hold's constructor call is in common.hpp, read by
++    bundle-hold, not here."""
+     bare = bare_of(src["gs"])
+     readers = set(snapshot_readers(bare))
+     bare_reads, unbalanced = [], []
+@@ -862,13 +876,13 @@
+ 
+ 
+ def decode_holds_before(holds) -> re.Pattern:
+-    """The hold declarations a decode reader's dispatch statement follows directly: one per table, in order, and
++    """The hold declarations a held reader's dispatch statement follows directly: one per table, in order, and
+     nothing between the last of them and the dispatch."""
+     return re.compile(r"\s*".join(flex(HOLD_DECL % hold) for hold in holds) + r"\s*$")
+ 
+ 
+ def decode_hold_statement(event: str, holds, has_set: bool) -> re.Pattern:
+-    """The statement that holds a decode reader's bundles on the paths that return. With a `_set` flag it is a block
++    """The statement that holds a held reader's bundles on the paths that return. With a `_set` flag it is a block
+     opened by a bare `{` that binds table_done to the dispatch's event, or to a barrier on ctx.stream(), and hands
+     table_done to each hold. Without one (R5a) it is each hold handed the event itself."""
+     if has_set:
+@@ -883,9 +897,10 @@
+     return re.compile(r"\s*".join(parts))
+ 
+ 
+-def check_decode_readers(src):
++def check_held_readers(src, readers):
++    """Each of `readers` (rows as DECODE_READERS lays them out) holds its tables' bundles as DECODE_READERS says."""
+     bare = bare_of(src["gs"])
+-    for row, dispatch, end, holds, event, handed, has_set in DECODE_READERS:
++    for row, dispatch, end, holds, event, handed, has_set in readers:
+         hits = [m for m in re.finditer(dispatch, bare)]
+         assert len(hits) == 1, "gs: %s's dispatch occurs %d times, want 1" % (row, len(hits))
+         # The statement ends at the `;` after the call's closing parenthesis: a lambda argument holds `;` of its own.
+@@ -939,6 +954,95 @@
+             "vector retain and hold_until %s times, want %s" % (row, got, want)
+ 
+ 
++def check_decode_readers(src):
++    check_held_readers(src, DECODE_READERS)
++
++
++# R2, the planned prompt batch, dispatches the table its own upload wrote just before, through R8's dispatcher, and
++# holds it as R8 does: its hold directly before its dispatch statement, and the hold statement, which binds table_done
++# to the dispatch's event or a barrier, the last statement before the `if` on the dispatch's result. The hold does not
++# depend on the result: a refused dispatch may already have queued its compact-list build, which reads the table.
++R2_DISPATCH = flex("const bool batched_ok = mmvq_moe_batched_dispatch(")
++PROMPT_READERS = [
++    ("R2", R2_DISPATCH, flex("if (!batched_ok) {"), [("table_hold", "src0")], "completion_event", None, True),
++]
++
++
++def check_prompt_readers(src):
++    check_held_readers(src, PROMPT_READERS)
++
++
++# R1, the prompt MMVQ entry. Its compact-list build and its kernels read the caller's table, so the table's cached
++# bundle goes into one hold, declared in the body's own block after the stream is read and directly before the compact
++# build's `allow_compact_alloc`, with no read of expert_ptrs between its binding and the hold, and names
++# retained_expert_ptrs only at its null refusal, its use_ptr_table term and that binding. From the hold to the hand-off,
++# the five refusals the census traced (`return false;`: no host copy of an expert's weights, a recording with no compact
++# buffer, a Q8_0 SOA refusal and two MXFP4 host-payload refusals) leave through the hold's destructor, whose barrier
++# stands behind whatever they queued. The hand-off binds table_done to one barrier on the stream after the kernels and
++# hands it to the hold, in the body's own block; after it the snapshot of the compact list and its missing flag, which a
++# growth of the compact storage replaces with no barrier, is retained to table_done, and `return true;` is the body's
++# last statement.
++R1_HOLD_DECL = flex(HOLD_DECL % ("table_hold", "src0") +
++                    " const bool allow_compact_alloc = !g_ggml_sycl_graph_recording;")
++R1_HAND_OFF = flex("const sycl::event table_done = stream->ext_oneapi_submit_barrier(); "
++                   "table_hold.hold_until(table_done);")
++R1_SNAPSHOT_RETAIN = flex("ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle), table_done);")
++R1_REFUSALS = 5
++R1_PARAM_SITES = 3
++R1_OTHER_EXITS = re.compile(r"(?<!\w)(?:throw|goto|co_return)(?!\w)|(?<!\w)return\s+true\s*;")
++
++
++def check_r1_hold(src):
++    _, body = definition(src["mmvq"], VECQ_SIG, "mmvq MMVQ entry")
++    holds = list(re.finditer(word(HOLD) + r"(?!\w)", body))
++    assert len(holds) == 1, "mmvq: the MMVQ entry names %s %d times, want 1 (R1's hold)" % (HOLD, len(holds))
++    at = holds[0].start()
++    decl = re.compile(R1_HOLD_DECL).match(body, at)
++    assert decl, "mmvq: R1's hold is not `%s` directly followed by the compact build's `allow_compact_alloc`: the " \
++        "bundle is taken on another weight or stream, or after work that reads the table is queued" % (
++            HOLD_DECL % ("table_hold", "src0"))
++    depth = body.count("{", 0, at) - body.count("}", 0, at)
++    assert depth == 1, "mmvq: R1's hold sits in a block of its own (depth %d), which ends before the kernels" % depth
++    stream = re.search(VECQ_STREAM, body)
++    assert stream and stream.end() <= at, "mmvq: R1's hold is taken before the entry reads its stream"
++    table = re.search(VECQ_TABLE, body)
++    early = [line_of(body, m.start()) for m in re.finditer(word("expert_ptrs") + r"(?!\w)", body)
++             if table and table.end() <= m.start() < at]
++    assert table and not early, "mmvq: expert_ptrs is read between its binding and R1's hold (body lines %s), so " \
++        "work that reads the table may be queued before the bundle is taken" % early
++    params = count(word("retained_expert_ptrs") + r"(?!\w)", body)
++    assert params == R1_PARAM_SITES, "mmvq: the MMVQ entry names retained_expert_ptrs %d times, want %d (the null " \
++        "refusal, the use_ptr_table term and the binding to expert_ptrs): a read of the caller's table by another " \
++        "name can queue work on it before R1's hold" % (params, R1_PARAM_SITES)
++    handoffs = list(re.finditer(R1_HAND_OFF, body))
++    assert len(handoffs) == 1, "mmvq: R1's hand-off (table_done bound to a barrier on the stream, then " \
++        "table_hold.hold_until(table_done)) occurs %d times, want 1" % len(handoffs)
++    hand = handoffs[0]
++    depth = body.count("{", 0, hand.start()) - body.count("}", 0, hand.start())
++    assert depth == 1, "mmvq: R1's hand-off runs under a condition or a loop (depth %d), so a path that skips it " \
++        "leaves the hold to its destructor's barrier and its snapshot unretained" % depth
++    window = body[decl.end():hand.start()]
++    refusals = count(flex("return false;"), window)
++    others = [line_of(body, decl.end() + m.start()) for m in R1_OTHER_EXITS.finditer(window)]
++    assert refusals == R1_REFUSALS and not others, "mmvq: R1 has %d `return false;` and other exits at body lines %s " \
++        "between its hold and its hand-off; the census traced %d refusals and no other exit: trace the new one (what " \
++        "it leaves queued, and the barrier the hold's destructor adds), then update R1_REFUSALS" % (
++            refusals, others, R1_REFUSALS)
++    got = tuple(count(calls(name), window) for name in (CACHED_SNAP, RETAIN_SHARED, "hold_until"))
++    assert got == (0, 0, 0), "mmvq: R1's window calls the cached bundle getter, the shared retain and hold_until %s " \
++        "times, want (0, 0, 0)" % (got,)
++    tail = body[hand.end():]
++    retained = list(re.finditer(R1_SNAPSHOT_RETAIN, tail))
++    assert len(retained) == 1, "mmvq: after R1's hand-off, the snapshot of the compact list is retained to " \
++        "table_done %d times, want 1" % len(retained)
++    exits = list(EXIT_WORDS.finditer(tail))
++    last = re.compile(flex("return true; }") + r"\s*$")
++    assert len(exits) == 1 and last.match(tail, exits[0].start()), "mmvq: after R1's hand-off, `return true;` is not " \
++        "the one exit and the body's last statement"
++    assert tail.count("{", 0, exits[0].start()) == tail.count("}", 0, exits[0].start()), \
++        "mmvq: the braces between R1's hand-off and its `return true;` do not balance"
++
++
+ # The cached bundle's builder takes the bag's leases and the table's handle (the inner snapshot), then every handle in
+ # the extra's slots that has identity: the bag holds only the latest upload's slots, and a full-local table can name an
+ # expert an earlier upload put there.
+@@ -1294,13 +1398,19 @@
+         "count" % (GUARD, got, GUARD_SITES, DOC)
+ 
+ 
+-# The decode readers' hold: one definition whose constructor takes the table's cached bundle, whose hold_until
+-# publishes a copy (so a throw leaves the bundle whole) and only then marks it held, and whose destructor holds to a
+-# barrier on any exit that has not held, keeping the bundle when that throws. Nothing in it waits. Its code sites
+-# outside its definition, per enclosing column-0 definition, are R5a's one hold and the four in ggml_sycl_mul_mat_id
+-# (R8's, R9's two and R10's).
++# The table readers' hold, defined in common.hpp beside the cached bundle's getter: one definition whose constructor
++# takes the table's cached bundle, whose hold_until publishes a copy (so a throw leaves the bundle whole) and only then
++# marks it held, and whose destructor holds to a barrier on any exit that has not held, keeping the bundle when that
++# throws. Nothing in it waits. Its code sites outside its definition, per file and enclosing column-0 definition, in
++# every source and production header read here, are R5a's one hold, the five in ggml_sycl_mul_mat_id (R8's, R9's two,
++# R10's and R2's) and R1's in the MMVQ entry. Outside ggml-sycl.cpp, which snapshot-count reads, the getter's sites are
++# common.hpp's two, its declaration and the hold's constructor's call, and none in any other file.
+ HOLD_DEF = flex("struct moe_ptr_table_bundle_hold {")
+-HOLD_SITES = {"ggml_sycl_mul_mat_id_bf16_direct": 1, "ggml_sycl_mul_mat_id": 4}
++HOLD_SITES = {("gs", "ggml_sycl_mul_mat_id_bf16_direct"): 1, ("gs", "ggml_sycl_mul_mat_id"): 5,
++              ("mmvq", "ggml_sycl_mul_mat_id_vec_q"): 1}
++CACHED_SNAP_DECL = flex("std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> "
++                        "ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(const ggml_tensor_extra_gpu * extra, "
++                        "int device);")
+ HOLD_FORMS = [
+     ("its constructor binds the queue it is handed and takes the table's cached bundle",
+      flex("queue(submit_queue), bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(static_cast<"
+@@ -1318,24 +1428,38 @@
+ 
+ 
+ def check_bundle_hold(src):
+-    bare = bare_of(src["gs"])
+-    defs = [m for m in re.finditer(HOLD_DEF, bare)]
+-    assert len(defs) == 1, "gs: the definition of %s occurs %d times, want 1" % (HOLD, len(defs))
+-    def_end = match_close(bare, defs[0].end() - 1)
+-    body = bare[defs[0].start():def_end + 1]
++    hpp = bare_of(src["common_hpp"])
++    defs = [m for m in re.finditer(HOLD_DEF, hpp)]
++    assert len(defs) == 1, "common.hpp: the definition of %s occurs %d times, want 1" % (HOLD, len(defs))
++    def_start, def_end = defs[0].start(), match_close(hpp, defs[0].end() - 1)
++    body = hpp[def_start:def_end + 1]
+     for what, form in HOLD_FORMS:
+-        assert re.search(form, body), "gs: %s: %s no longer reads as pinned" % (HOLD, what)
++        assert re.search(form, body), "common.hpp: %s: %s no longer reads as pinned" % (HOLD, what)
+     got = tuple(count(calls(name), body) for name in (RETAIN_SHARED, "wait", "wait_and_throw", "catch"))
+-    assert got == (1, 0, 0, 1), "gs: %s calls the shared retain, wait, wait_and_throw and catch %s times, want " \
+-        "(1, 0, 0, 1): one publication, no host wait, one handler" % (HOLD, got)
+-    sites = {}
+-    for m in re.finditer(word(HOLD) + r"(?!\w)", bare):
+-        if not defs[0].start() <= m.start() <= def_end:
+-            where = enclosing_definition(bare, m.start())
+-            sites[where] = sites.get(where, 0) + 1
+-    assert sites == HOLD_SITES, "gs: %s's code sites outside its definition are %s per enclosing definition, the " \
+-        "census counts %s: a new hold is a new reader; add it to DECODE_READERS and to the rows in %s" % (
+-            HOLD, sites, HOLD_SITES, DOC)
++    assert got == (1, 0, 0, 1), "common.hpp: %s calls the shared retain, wait, wait_and_throw and catch %s times, " \
++        "want (1, 0, 0, 1): one publication, no host wait, one handler" % (HOLD, got)
++    sites, getters = {}, {}
++    for key, source in src.items():
++        if key == COMMON_HPP_HEADER:
++            continue  # common.hpp, read under "common_hpp"
++        bare = bare_of(source)
++        inside = (def_start, def_end) if key == "common_hpp" else (-1, -2)
++        for m in re.finditer(word(HOLD) + r"(?!\w)", bare):
++            if not inside[0] <= m.start() <= inside[1]:
++                where = (key, enclosing_definition(bare, m.start()))
++                sites[where] = sites.get(where, 0) + 1
++        if key != "gs":
++            decls = [(d.start(), d.end()) for d in re.finditer(CACHED_SNAP_DECL, bare)]
++            for m in re.finditer(calls(CACHED_SNAP), bare):
++                if not inside[0] <= m.start() <= inside[1] and not any(a <= m.start() < b for a, b in decls):
++                    getters[path_of(key)] = getters.get(path_of(key), 0) + 1
++    assert sites == HOLD_SITES, "%s's code sites outside its definition are %s per file and enclosing definition, " \
++        "the census counts %s: a new hold is a new reader; add it to DECODE_READERS, PROMPT_READERS or R1's check " \
++        "and to the rows in %s" % (HOLD, sites, HOLD_SITES, DOC)
++    declared = count(CACHED_SNAP_DECL, hpp)
++    assert declared == 1 and not getters, "the cached bundle's getter is declared %d times in common.hpp, want 1, " \
++        "and called outside ggml-sycl.cpp other than by the hold's constructor %s: a new caller is a new reader; " \
++        "give it a row in %s and a cover" % (declared, getters, DOC)
+ 
+ 
+ # gs `moe_ptrs_ptr(` code sites. The 12:
+@@ -1379,7 +1503,9 @@
+      check_mmvq_r1_count),
+     ("r1-table-required", "R1's caller returns before the MMVQ entry's call when it has no table, and the entry "
+      "refuses a null one and never replaces it", check_r1_table_required),
+-    ("mmvq-r1-retain", "mmvq retains R1's dispatch bundle behind its kernel", check_mmvq_r1_retain),
++    ("r1-hold", "R1: the MMVQ entry takes its table's cached bundle into a hold before its compact build, leaves "
++     "through the five traced refusals before its hand-off, and hands the hold and the compact list's snapshot one "
++     "barrier after its kernels, in the body's own block", check_r1_hold),
+     ("snapshot-count", "gs dispatch-bundle snapshot sites, and the snapshot and getter sites that read a table, are "
+      "the census counts", check_snapshot_count),
+     ("snapshots-retained", "every gs dispatch-bundle snapshot is retained before the next or the end of its block, "
+@@ -1390,6 +1516,9 @@
+     ("decode-readers", "R5a, R8, R9 and R10 each take each table's cached dispatch bundle into a hold declared "
+      "directly before the dispatch, and hand it the dispatch's event (R8-R10: or a barrier on ctx.stream()) in a "
+      "statement that every path from the dispatch reaches", check_decode_readers),
++    ("prompt-readers", "R2 takes its table's cached dispatch bundle into a hold declared directly before its dispatch, "
++     "and hands it the dispatch's event or a barrier on ctx.stream() in a statement that every path from the dispatch "
++     "reaches", check_prompt_readers),
+     ("bundle-slots", "the cached dispatch bundle holds every slot handle with identity beside the bag's leases and the "
+      "table's handle", check_bundle_slots),
+     ("slot-writers", "the slots' code sites per file are the census, none is in another header, and every production "
+@@ -1405,9 +1534,10 @@
+      "barrier on every exit, and the success path retains them to the done marker", check_r13_owner),
+     ("retention-guards", "R5b's retention guard type has one object, in R5b's function, and no site in any other "
+      "definition", check_retention_guards),
+-    ("bundle-hold", "the decode readers' hold takes the cached bundle at construction, publishes a copy, holds to a "
+-     "barrier from its destructor and keeps the bundle when that throws, with no host wait; its sites are the four "
+-     "readers' five holds", check_bundle_hold),
++    ("bundle-hold", "the table readers' hold, in common.hpp, takes the cached bundle at construction, publishes a "
++     "copy, holds to a barrier from its destructor and keeps the bundle when that throws, with no host wait; its sites "
++     "are the seven holds of R1, R2, R5a and R8-R10, and outside ggml-sycl.cpp only its constructor calls the getter",
++     check_bundle_hold),
+     ("moe-ptrs-ptr-count", "gs moe_ptrs_ptr( code sites are the census count", check_moe_ptrs_ptr_count),
+ ]
+ 
+@@ -1496,18 +1626,36 @@
+               "batch_size, -1,\n"
+               "                       host_weights, false, false, false);\n        return false;\n    }\n")
+ R1_CALLER_CHECK = "            if (!retained_ptrs) {\n                return false;\n            }\n"
+-R1_RETAIN = ("            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
+-             "                                                  stream->ext_oneapi_submit_barrier());\n")
++R1_RETAIN = "            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle), table_done);\n"
++R1_HOLD = "    moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
++R1_COMPACT = ("    const bool                allow_compact_alloc = !g_ggml_sycl_graph_recording;\n"
++              "    const bool                compact_ready =\n"
++              "        expert_ptrs && ggml_sycl_moe_prepare_compact_list(ctx, src0, total_batches, "
++              "allow_compact_alloc);\n")
++R1_HAND_OFF_LINES = ("    const sycl::event table_done = stream->ext_oneapi_submit_barrier();\n"
++                     "    table_hold.hold_until(table_done);\n")
++R1_DISPATCH_PTRS = "    const void * const * dispatch_ptrs = expert_ptrs;\n"
++R1_HAND_OFF_COMMENT = ("    // One barrier after the kernel holds both: table_hold's bundle, and the snapshot of the "
++                       "compact list and its\n")
++# R2's hold line is the tail of R8's, which is indented further: anchor it with R2's dispatch line.
++R2_HOLD = "            moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
++R2_DISPATCH_LINE = "            const bool                batched_ok = mmvq_moe_batched_dispatch(\n"
++R2_CALL_END = "                &completion_event_set, dispatch_deps.empty() ? nullptr : &dispatch_deps);\n"
++R2_BLOCK_OPEN = "            {\n                const sycl::event table_done =\n"
++R2_BLOCK = (R2_BLOCK_OPEN + "                    completion_event_set ? completion_event : "
++            "ctx.stream()->ext_oneapi_submit_barrier();\n"
++            "                table_hold.hold_until(table_done);\n            }\n")
++R5C_RETAIN = ("                if (!ptr_table_dispatch_bundle.empty()) {\n"
++              "                    ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
++              "                                                          prompt_down_dispatch_done_set ?\n"
++              "                                                              prompt_down_dispatch_done :\n"
++              "                                                              stream->ext_oneapi_submit_barrier());\n"
++              "                }\n")
+ R5A_RETAIN = ("    ggml_sycl::retain_handles_until_event(std::move(retained), kernel_event);\n"
+               "    ctx.moe_graphs_disabled_once = true;\n")
+ R5A_REFUSAL = "    if (!submitted) {\n        refuse(\"the kernel refused the shape\");\n    }\n"
+ R5A_LAMBDA_RETURN = ("        submitted = ggml_sycl::moe_bf16_direct_submit(queue, table, src1_dev, ids_dev, dst_dev, "
+                      "shape, &last);\n        return last;\n")
+-R2_RETAIN = ("            if (!ptr_table_dispatch_bundle.empty()) {\n"
+-             "                ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
+-             "                                                      completion_event_set ? completion_event :\n"
+-             "                                                                             "
+-             "stream->ext_oneapi_submit_barrier());\n            }\n")
+ R5D_DECL = "    const bool moe_hybrid_with_plan  = ne12 == 1 || selected_hybrid_route;\n"
+ R3_READ = ("            expert_ptrs_device = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));\n"
+            "        }\n")
+@@ -1565,9 +1713,82 @@
+     # R1's retain replaced by a use of the bundle: the snapshot's handles go at the end of its scope, with the kernel
+     # still queued.
+     ("r1-retain-replaced-by-a-use", [("mmvq", R1_RETAIN, "            (void) ptr_table_dispatch_bundle;\n")],
+-     "mmvq-r1-retain"),
+-    # A seventh snapshot, retained in its own function: the count still sees a new reader.
+-    ("seventh-snapshot-retained",
++     "r1-hold"),
++    # R1's hold gone, and its hand-off with it: nothing of R1's own holds the table's leases or slots, and a layout
++    # release frees an expert under the queued kernel.
++    ("r1-hold-removed", [("mmvq", R1_HOLD, ""), ("mmvq", "    table_hold.hold_until(table_done);\n", "")], "r1-hold"),
++    # R1's hold taken on the activations: their extra has no table, so it holds nothing.
++    ("r1-hold-on-the-activations",
++     [("mmvq", R1_HOLD, R1_HOLD.replace("table_hold(src0,", "table_hold(src1,"))], "r1-hold"),
++    # R1's hold in a block of its own: it ends, holding to a barrier with nothing queued, before the compact build.
++    ("r1-hold-in-its-own-block", [("mmvq", R1_HOLD, "    {\n    " + R1_HOLD + "    }\n")], "r1-hold"),
++    # R1's hold taken after the compact build: the build that reads the table is queued before the bundle is taken.
++    ("r1-hold-after-the-compact-build", [("mmvq", R1_HOLD + R1_COMPACT, R1_COMPACT + R1_HOLD)], "r1-hold"),
++    # R1's hold handed the compact build's event, which completes before the kernels that read the table.
++    ("r1-hand-off-to-the-build-event",
++     [("mmvq", "    table_hold.hold_until(table_done);\n", "    table_hold.hold_until(compact_build_event);\n")],
++     "r1-hold"),
++    # R1's hold handed a default event, complete at once: the bundle goes before the kernels run.
++    ("r1-hand-off-to-a-default-event",
++     [("mmvq", R1_HAND_OFF_LINES,
++       R1_HAND_OFF_LINES.replace("stream->ext_oneapi_submit_barrier()", "sycl::event{}"))], "r1-hold"),
++    # A second hold_until in R1's window, at the compact build: the hold is marked held before the kernels are queued.
++    ("r1-held-at-the-compact-build",
++     [("mmvq", R1_DISPATCH_PTRS, "    table_hold.hold_until(compact_build_event);\n" + R1_DISPATCH_PTRS)], "r1-hold"),
++    # The compact build reads the caller's table by its parameter name before R1's hold is taken.
++    ("r1-table-read-before-the-hold",
++     [("mmvq", R1_HOLD,
++       "    (void) ggml_sycl_build_moe_compact_list(*stream, nullptr, retained_expert_ptrs, ids_d, n_ids, num_tokens, "
++       "ne02, ids_nb0, ids_nb1, nullptr, {});\n" + R1_HOLD)], "r1-hold"),
++    # A sixth refusal between R1's hold and its hand-off: an exit the census did not trace.
++    ("r1-sixth-refusal",
++     [("mmvq", R1_DISPATCH_PTRS, R1_DISPATCH_PTRS + "    if (!dispatch_ptrs) {\n        return false;\n    }\n")],
++     "r1-hold"),
++    # An early success before R1's hand-off: the compact list's snapshot is not retained on that path.
++    ("r1-returns-true-before-the-hand-off",
++     [("mmvq", R1_HAND_OFF_COMMENT,
++       "    if (!have_kernel_event) {\n        return true;\n    }\n" + R1_HAND_OFF_COMMENT)],
++     "r1-hold"),
++    # R1's hand-off made conditional: a path that skips it leaves the compact list's snapshot unretained.
++    ("r1-hand-off-under-a-condition",
++     [("mmvq", R1_HAND_OFF_LINES,
++       "    if (have_kernel_event) {\n    " + R1_HAND_OFF_LINES.replace("\n    ", "\n        ") + "    }\n")],
++     "r1-hold"),
++    # R2's hold taken after its dispatch: the bundle is taken after the kernels are queued.
++    ("r2-hold-taken-after-the-dispatch", [("gs", R2_HOLD + R2_DISPATCH_LINE, R2_DISPATCH_LINE),
++                                          ("gs", R2_CALL_END, R2_CALL_END + R2_HOLD)],
++     "prompt-readers"),
++    # R2's hold statement deleted: the hold holds to its destructor's barrier at the end of the block, which also
++    # covers the kernels, but at a barrier the dispatch's event makes needless; the pin is on the form.
++    ("r2-hold-until-removed", [("gs", R2_BLOCK, "")], "prompt-readers"),
++    # R2's hold statement made conditional on the dispatch's success: a refused dispatch may already have queued its
++    # compact-list build, and leaves its hold to the destructor's barrier.
++    ("r2-retains-only-on-success",
++     [("gs", R2_BLOCK_OPEN, R2_BLOCK_OPEN.replace("            {\n", "            if (batched_ok) {\n"))],
++     "prompt-readers"),
++    # R2's table_done bound to a default event, which is complete at once: the bundle goes before the kernels run.
++    ("r2-event-replaced",
++     [("gs", "completion_event_set ? completion_event : ctx.stream()->ext_oneapi_submit_barrier();", "sycl::event{};")],
++     "prompt-readers"),
++    # An exit between R2's dispatch and its hold statement.
++    ("r2-returns-before-its-hold",
++     [("gs", R2_CALL_END, R2_CALL_END + "            if (!completion_event_set && dispatch_deps.empty()) {\n"
++       "                return false;\n            }\n")], "prompt-readers"),
++    # R2 back on a per-dispatch snapshot of the bag and the table's handle, which misses the slots' own handles.
++    ("r2-back-on-the-snapshot",
++     [("gs", R2_HOLD + R2_DISPATCH_LINE, R2_DISPATCH_LINE),
++      ("gs", R2_BLOCK, "            {\n                std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle =\n"
++       "                    ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(src0_extra, ctx.device);\n"
++       "                ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
++       "                                                      completion_event_set ? completion_event :\n"
++       "                                                                             "
++       "stream->ext_oneapi_submit_barrier());\n            }\n")], "prompt-readers"),
++    # R2's dispatch no longer handed the event pair table_done reads: the event stays default and the flag clear.
++    ("r2-dispatch-not-handed-the-event",
++     [("gs", "&completion_event,\n                &completion_event_set,", "nullptr,\n                nullptr,")],
++     "prompt-readers"),
++    # A sixth snapshot, retained in its own function: the count still sees a new reader.
++    ("sixth-snapshot-retained",
+      [("gs", MMID,
+        "static void ggml_sycl_moe_hold_ptr_table_until(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,\n"
+        "                                               sycl::event done) {\n"
+@@ -1588,9 +1809,9 @@
+      "snapshot-count"),
+     # R5a's retain deleted: its snapshot's handles go when the function returns, with the kernel still queued.
+     ("r5a-retain-deleted", [("gs", R5A_RETAIN, R5A_RETAIN.split("\n", 1)[1])], "snapshots-retained"),
+-    # R2's retain deleted. Other retains follow it in ggml_sycl_mul_mat_id before R5c's snapshot, so a window bounded
+-    # by the function would not see this; the block that holds R2's snapshot ends before them.
+-    ("r2-retain-deleted", [("gs", R2_RETAIN, "")], "snapshots-retained"),
++    # R5c's retain deleted. The prompt-down marker's other retains precede it in its lambda; the block that holds R5c's
++    # snapshot holds no other retain.
++    ("r5c-retain-deleted", [("gs", R5C_RETAIN, "")], "snapshots-retained"),
+     # An opener left unclosed after R5a's snapshot, in a function at file scope: its block's braces never balance, and
+     # the check must fail rather than read to the end of the file, where other retains lie.
+     ("unclosed-opener-after-r5a-snapshot", [("gs", R5A_SUBMIT, "    if (shape.n_tokens > 0) {\n" + R5A_SUBMIT)],
+@@ -1716,32 +1937,48 @@
+      "decode-readers"),
+     # The hold's destructor releases the bundle when its barrier or publication throws, instead of keeping it.
+     ("hold-destructor-releases-when-the-hold-throws",
+-     [("gs", "ggml_sycl::keep_shared_handles_after_failed_wait(bundle)", "true")], "bundle-hold"),
++     [("common_hpp", "ggml_sycl::keep_shared_handles_after_failed_wait(bundle)", "true")], "bundle-hold"),
+     # The publication moves the bundle out: a throw from it leaves the destructor nothing to keep.
+     ("hold-publishes-by-move",
+-     [("gs", HOLD_PUBLISH, HOLD_PUBLISH.replace("(bundle, until)", "(std::move(bundle), until)"))], "bundle-hold"),
++     [("common_hpp", HOLD_PUBLISH, HOLD_PUBLISH.replace("(bundle, until)", "(std::move(bundle), until)"))],
++     "bundle-hold"),
+     # Held is set before the publication: a publication that throws leaves the destructor believing it held.
+     ("hold-marks-held-before-publishing",
+-     [("gs", HOLD_PUBLISH,
++     [("common_hpp", HOLD_PUBLISH,
+        "held = true;\n        ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until);\n")],
+      "bundle-hold"),
+     # The destructor holds to a default event, complete at once: an exception releases the bundle under the kernel.
+-    ("hold-destructor-holds-to-a-default-event", [("gs", HOLD_BARRIER, "hold_until(sycl::event{});")], "bundle-hold"),
+-    # A host wait in the destructor's handler, which leaves every pinned form intact: only the count sees it.
+-    ("hold-destructor-waits-on-the-host", [("gs", HOLD_KEEP_LINE, HOLD_KEEP_LINE + "            queue.wait();\n")],
++    ("hold-destructor-holds-to-a-default-event", [("common_hpp", HOLD_BARRIER, "hold_until(sycl::event{});")],
+      "bundle-hold"),
++    # A host wait in the destructor's handler, which leaves every pinned form intact: only the count sees it.
++    ("hold-destructor-waits-on-the-host",
++     [("common_hpp", HOLD_KEEP_LINE, HOLD_KEEP_LINE + "            queue.wait();\n")], "bundle-hold"),
+     # A second handler in the constructor, which leaves every pinned form intact: only the count sees it.
+     ("hold-gets-a-second-handler",
+-     [("gs", HOLD_CTOR_END, HOLD_CTOR_END.replace(
++     [("common_hpp", HOLD_CTOR_END, HOLD_CTOR_END.replace(
+          "device)) {}\n", "device)) {\n        try {\n        } catch (...) {\n        }\n    }\n"))], "bundle-hold"),
+     # A hold in a new function: a new reader the census does not grade.
+     ("new-hold-in-another-function",
+      [("gs", MMID, "static void ggml_sycl_moe_hold_table(ggml_backend_sycl_context & ctx, const ggml_tensor * src0) {\n"
+        "    moe_ptr_table_bundle_hold held(src0, ctx.device, *ctx.stream());\n}\n\n" + MMID)], "bundle-hold"),
++    # A hold in a new mmvq.cpp function: a reader in another file than the one the old site count read.
++    ("new-hold-in-an-mmvq-function",
++     [("mmvq", "struct mmvq_stream_segment {\n",
++       "static void mmvq_moe_hold_table(ggml_backend_sycl_context & ctx, const ggml_tensor * src0) {\n"
++       "    moe_ptr_table_bundle_hold held(src0, ctx.device, *ctx.stream());\n}\n\nstruct mmvq_stream_segment {\n")],
++     "bundle-hold"),
++    # A new call of the cached bundle's getter in mmvq.cpp, retained: a reader the gs-only snapshot count cannot see.
++    ("getter-called-in-mmvq",
++     [("mmvq", "struct mmvq_stream_segment {\n",
++       "static void mmvq_moe_retain_table(const ggml_tensor * src0, int device, sycl::event done) {\n"
++       "    auto held = ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(\n"
++       "        static_cast<const ggml_tensor_extra_gpu *>(src0->extra), device);\n"
++       "    ggml_sycl::retain_shared_handles_until_event_or_keep(held, done);\n}\n\nstruct mmvq_stream_segment {\n")],
++     "bundle-hold"),
+     # The hold bound to another queue than the one it is handed: its destructor's barrier no longer stands behind the
+     # reader's queued work.
+     ("hold-barrier-on-another-queue",
+-     [("gs", "        queue(submit_queue),\n        bundle(",
++     [("common_hpp", "        queue(submit_queue),\n        bundle(",
+        "        queue(dpct::get_in_order_queue()),\n        bundle(")], "bundle-hold"),
+     # R8's hold taken after its dispatch: the bundle is taken after the kernel is queued.
+     ("r8-hold-taken-after-the-dispatch",
+@@ -1931,6 +2168,22 @@
+ 
+ # (name, [(file, precondition text, replacement)]): edits that change nothing the census grades. Every check must pass.
+ BENIGN = [
++    # R2's hold re-wrapped, with a comment between it and its dispatch.
++    ("comment-and-rewrap-at-r2-hold",
++     [("gs", R2_HOLD + R2_DISPATCH_LINE,
++       "            moe_ptr_table_bundle_hold table_hold(\n                src0, ctx.device, *ctx.stream());\n"
++       "            // Taken before the dispatch.\n" + R2_DISPATCH_LINE)]),
++    # R1's hold re-wrapped, with a comment between it and the compact build.
++    ("comment-and-rewrap-at-r1-hold",
++     [("mmvq", R1_HOLD, "    moe_ptr_table_bundle_hold table_hold(\n        src0, ctx.device, *ctx.stream());\n"
++       "    // Taken before the compact build.\n")]),
++    # R1's hand-off re-wrapped, and a log line in its window whose string says `return false;`: strings are blanked.
++    ("rewrap-r1-hand-off",
++     [("mmvq", R1_HAND_OFF_LINES, "    const sycl::event table_done =\n        stream->ext_oneapi_submit_barrier();\n"
++       "    table_hold.hold_until(table_done);\n")]),
++    ("log-string-in-r1-says-return-false",
++     [("mmvq", R1_DISPATCH_PTRS,
++       R1_DISPATCH_PTRS + "    GGML_SYCL_DEBUG(\"[MMVQ] a refusal below does return false;\\n\");\n")]),
+     # A comment after R1's caller's null check that spells an assignment to the table: comments are blanked.
+     ("comment-after-r1-null-check",
+      [("gs", R1_CALLER_CHECK, R1_CALLER_CHECK + "            // retained_ptrs = the table the upload above built\n")]),
+```
+2. **The retention contract** (`tests/test-sycl-moe-ptr-table-retention-source.py`, gates L44 and L49):
+   - L44's section now starts at R2's hold;
+   - L49 orders the dispatch, the hand-off's event, `hold_until` and the `if`.
+```diff
+--- a/tests/test-sycl-moe-ptr-table-retention-source.py
++++ b/tests/test-sycl-moe-ptr-table-retention-source.py
+@@ -51,18 +51,23 @@
+ with gate('L42 assert "ggml_sycl_append_moe_dispatch_handle(leases, extra->moe_expert_ptrs_handle[device]'):
+     assert "ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);" in set_helper
+ 
++# The planned prompt batch (R2) holds its table's cached bundle in a moe_ptr_table_bundle_hold taken directly before
++# its dispatch, and hands it the dispatch's event, or a barrier, before the `if` on the result. The lease census pins
++# the form whole; this pins the order.
+ with gate('L44 planned_dispatch = section('):
+     planned_dispatch = section(
+         SYCL,
+-        "std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle =",
++        "moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
++        "            const bool                batched_ok = mmvq_moe_batched_dispatch(",
+         "const std::vector<expert_dispatch_entry>              no_entries;",
+     )
+ with gate('L49 ordered('):
+     ordered(
+         planned_dispatch,
+-        "ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(src0_extra, ctx.device)",
+-        "mmvq_moe_batched_dispatch",
+-        "ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle)",
++        "mmvq_moe_batched_dispatch(",
++        "completion_event_set ? completion_event : ctx.stream()->ext_oneapi_submit_barrier();",
++        "table_hold.hold_until(table_done);",
++        "if (!batched_ok) {",
+     )
+ 
+ with gate('L56 prompt_down = section('):
+```
+3. **The census's registration comment** (`tests/CMakeLists.txt`, 1086-1093). It names the holds of R1, R2, R5a and
+   R8-R10, and says why the self-test's `TIMEOUT` is 240. The `TIMEOUT` itself went to 240 in A-RED, the first commit
+   that grows the mutant count. At state B the 107 mutants took 64.36 s, at a load near 35 when they started (the
+   plan review measured 57.18 s near 18, and 106 mutants 93.08 s near 58); the host's permanent load is about 60.
+```diff
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1087,10 +1087,11 @@
+     # bag's writers; the table sources and their callers; the table takers (header functions with a pointer-table
+     # parameter) and their calls; the table reads and the readers' snapshots, each retained; R5d's dead read; R12's
+     # owner chain; R13's lease chain, its exits and its lease hold; R5b's retention guard, whose sites are
+-    # its one object; R5a's and R8-R10's retains of the table's cached bundle to their kernels; the cached bundle's
+-    # builder, which takes every slot's handle; each slot writer's drop of that bundle; and the text of every other slot
+-    # site. Text-only. The second test runs --self-test: each named mutant must fail its own check, every check must be
+-    # some mutant's, and each benign edit (re-wrap, comment, log string) must pass.
++    # its one object; the holds of the table's cached bundle in R1, R2, R5a and R8-R10, taken before the dispatch and
++    # handed the kernels' event or a barrier; the cached bundle's builder, which takes every slot's handle; each slot
++    # writer's drop of that bundle; and the text of every other slot site. Text-only. The second test runs --self-test:
++    # each named mutant must fail its own check, every check must be some mutant's, and each benign edit (re-wrap,
++    # comment, log string) must pass. It applies over a hundred mutants, so its TIMEOUT leaves room for a loaded host.
+     add_test(NAME test-sycl-moe-ptr-table-lease-census-source
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-lease-census-source.py)
+     set_tests_properties(test-sycl-moe-ptr-table-lease-census-source PROPERTIES
+```
+
+Run, measured on state A:
+```
+FAIL [r1-hold] R1: the MMVQ entry takes its table's cached bundle into a hold before its compact build, leaves through the five traced refusals before its hand-off, and hands the hold and the compact list's snapshot one barrier after its kernels, in the body's own block
+     line 998: [...] AssertionError: mmvq: the MMVQ entry names moe_ptr_table_bundle_hold 0 times, want 1 (R1's hold)  [HOLD='moe_ptr_table_bundle_hold']
+FAIL [snapshot-count] gs dispatch-bundle snapshot sites, and the snapshot and getter sites that read a table, are the census counts
+     line 723: assert got == GS_SNAPSHOT_SITES, \ -- AssertionError: gs: 6 snapshot sites, the census counts 5. [...]  [got=6, GS_SNAPSHOT_SITES=5]
+FAIL [prompt-readers] R2 takes its table's cached dispatch bundle into a hold declared directly before its dispatch, and hands it the dispatch's event or a barrier on ctx.stream() in a statement that every path from the dispatch reaches
+     line 914: [...] AssertionError: gs: R2: the dispatch is not directly preceded by moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());, so a bundle is taken after work is queued, on another weight or stream, or not at all  [...]
+FAIL [bundle-hold] the table readers' hold, in common.hpp, takes the cached bundle at construction, publishes a copy, holds to a barrier from its destructor and keeps the bundle when that throws, with no host wait; its sites are the seven holds of R1, R2, R5a and R8-R10, and outside ggml-sycl.cpp only its constructor calls the getter
+     line 1433: assert len(defs) == 1, [...] -- AssertionError: common.hpp: the definition of moe_ptr_table_bundle_hold occurs 0 times, want 1  [HOLD='moe_ptr_table_bundle_hold']
+24/28 checks passed
+rc=1
+```
+```
+FAIL L44 planned_dispatch = section(
+     line 18: start = source.index(begin) -- ValueError: substring not found
+FAIL L49 ordered(
+     line 66: planned_dispatch, -- NameError: name 'planned_dispatch' is not defined
+19/21 checks passed
+rc=1
+```
+
+**B-GREEN.**
+
+1. **`common.hpp`:** the type, after the getter's declaration (2453-2455). Its body is 4f's, unchanged. The comment
+   now names a reader's first read of the table, a refusal and both files' readers. The ERROR text says
+   `pointer-table reader`, not `decode reader`.
+```diff
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -2453,6 +2453,62 @@
+ std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+     const ggml_tensor_extra_gpu * extra,
+     int                           device);
++
++// What a pointer-table reader's kernel reads through the extra's table: the table's cached dispatch bundle (the bag's
++// leases, the table's own handle and every slot's handle). A layout release drops the bag and clears the slots with no
++// barrier, so a reader takes the bundle after the last write of its table's slots and before its first read of the
++// table, while it still names every expert the kernel will read, and holds it until the kernel is done:
++// hold_until(event) publishes it until the dispatch's event, or a barrier on the stream. The destructor holds it to a
++// barrier on any exit that has not held it, above all an exception or a refusal that leaves after work reading the
++// table was queued, and lets nothing escape. The publication gets a copy and leaves the bundle as it was when it
++// throws, so when the barrier or the publication throws the bundle is kept (keep_shared_handles_after_failed_wait parks
++// it, or leaks it when it cannot be parked); only when that fails too is it released with this object, which the
++// handler reports at ERROR. The bundle is null only for an extra with no weight extension; hold_until and the
++// destructor take a null or empty bundle as nothing to hold. Nothing here waits. Its readers are in ggml-sycl.cpp (the
++// decode routes and the planned prompt batch) and in mmvq.cpp (the prompt MMVQ entry), so it lives beside the getter.
++struct moe_ptr_table_bundle_hold {
++    sycl::queue &                                             queue;
++    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> bundle;
++    bool                                                      held = false;
++
++    moe_ptr_table_bundle_hold(const ggml_tensor * weight, int device, sycl::queue & submit_queue) :
++        queue(submit_queue),
++        bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
++            static_cast<const ggml_tensor_extra_gpu *>(weight->extra),
++            device)) {}
++
++    moe_ptr_table_bundle_hold(const moe_ptr_table_bundle_hold &)             = delete;
++    moe_ptr_table_bundle_hold & operator=(const moe_ptr_table_bundle_hold &) = delete;
++
++    ~moe_ptr_table_bundle_hold() {
++        if (held) {
++            return;
++        }
++        try {
++            hold_until(queue.ext_oneapi_submit_barrier());
++        } catch (...) {
++            // A destructor cannot rethrow without terminating, and keeping the bundle is noexcept.
++            const size_t count = bundle ? bundle->size() : 0;
++            const bool   kept  = ggml_sycl::keep_shared_handles_after_failed_wait(bundle);
++            if (count > 0) {
++                GGML_LOG_ERROR(
++                    "[MoE] pointer-table reader: a table's %zu bundle handles could not be held until a barrier; "
++                    "they are %s\n",
++                    count, kept ? "kept, not released" : "released: no memory was left to keep them");
++            }
++        }
++    }
++
++    void hold_until(const sycl::event & until) {
++        if (held) {
++            return;
++        }
++        // A copy, not a move: when the publication throws, this object still owns the bundle for its destructor.
++        ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until);
++        held = true;
++    }
++};
++
+ void ggml_sycl_retain_moe_ptr_table_leases_until_event(ggml_tensor_extra_gpu * extra, int device, sycl::event event);
+ const int32_t * ggml_sycl_get_moe_ids_device_ptr(ggml_backend_sycl_context & ctx,
+                                                  const ggml_tensor *         ids,
+```
+2. **gs:**
+   - delete the type and its comment (91314-91367); the blank line before the BF16 route's comment stays;
+   - in R2, delete the snapshot (101284-101285) and the success-only retain (101301-101305);
+   - declare the hold directly before the dispatch, and put the hand-off block right after it, before
+     `if (!batched_ok)`.
+   
+   The column alignment of `const bool batched_ok` follows the hold's declaration, as clang-format aligns
+   consecutive declarations.
+```diff
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -91311,60 +91311,6 @@
+     return ggml_sycl_moe_direct_own_vram_buffer(src0->buffer, device);
+ }
+ 
+-// What a decode reader's kernel reads through a full-local pointer table: the table's cached dispatch bundle (the
+-// bag's leases, the table's own handle and every slot's handle). A layout release drops the bag and clears the slots
+-// with no barrier, so the bundle is taken before the dispatch, while it still names every expert the kernel will
+-// read, and is held until the kernel is done: hold_until(event) publishes it until the dispatch's event, or a barrier
+-// on the stream when the dispatcher set none. The destructor holds it to a barrier on any exit that has not held it,
+-// above all an exception that leaves after the dispatcher queued work, and lets nothing escape. The publication gets
+-// a copy and leaves the bundle as it was when it throws, so when the barrier or the publication throws the bundle is
+-// kept (keep_shared_handles_after_failed_wait parks it, or leaks it when it cannot be parked); only when that fails
+-// too is it released with this object, which the handler reports at ERROR. The bundle is null only for an extra with
+-// no weight extension; hold_until and the destructor take a null or empty bundle as nothing to hold. Nothing here
+-// waits.
+-struct moe_ptr_table_bundle_hold {
+-    sycl::queue &                                             queue;
+-    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> bundle;
+-    bool                                                      held = false;
+-
+-    moe_ptr_table_bundle_hold(const ggml_tensor * weight, int device, sycl::queue & submit_queue) :
+-        queue(submit_queue),
+-        bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+-            static_cast<const ggml_tensor_extra_gpu *>(weight->extra),
+-            device)) {}
+-
+-    moe_ptr_table_bundle_hold(const moe_ptr_table_bundle_hold &)             = delete;
+-    moe_ptr_table_bundle_hold & operator=(const moe_ptr_table_bundle_hold &) = delete;
+-
+-    ~moe_ptr_table_bundle_hold() {
+-        if (held) {
+-            return;
+-        }
+-        try {
+-            hold_until(queue.ext_oneapi_submit_barrier());
+-        } catch (...) {
+-            // A destructor cannot rethrow without terminating, and keeping the bundle is noexcept.
+-            const size_t count = bundle ? bundle->size() : 0;
+-            const bool   kept  = ggml_sycl::keep_shared_handles_after_failed_wait(bundle);
+-            if (count > 0) {
+-                GGML_LOG_ERROR(
+-                    "[MoE] decode reader: a pointer table's %zu bundle handles could not be held until a "
+-                    "barrier; they are %s\n",
+-                    count, kept ? "kept, not released" : "released: no memory was left to keep them");
+-            }
+-        }
+-    }
+-
+-    void hold_until(const sycl::event & until) {
+-        if (held) {
+-            return;
+-        }
+-        // A copy, not a move: when the publication throws, this object still owns the bundle for its destructor.
+-        ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until);
+-        held = true;
+-    }
+-};
+-
+ // Every BF16 MUL_MAT_ID that reaches ggml_sycl_mul_mat_id runs here, on this device: the experts from the full-local
+ // table at AOS, the ids from their own device storage, src1 and dst read and written in place. BF16 has no MMVQ-ID,
+ // workspace or prompt-executor route, so nothing after this route in ggml_sycl_mul_mat_id can compute the op: an op
+@@ -101281,29 +101227,34 @@
+                 return false;
+             }
+ 
+-            std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle =
+-                ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(src0_extra, ctx.device);
+             bool                     completion_event_set = false;
+             sycl::event              completion_event;
+             std::vector<sycl::event> dispatch_deps;
+             if (expert_ptrs_event_set) {
+                 dispatch_deps.push_back(expert_ptrs_event);
+             }
+-            const bool batched_ok = mmvq_moe_batched_dispatch(
++            // The upload above wrote the table's slots. A layout release drops the table's leases and the extra's own
++            // holds on its experts with no barrier, so the kernels hold the table's cached dispatch bundle (the bag's
++            // leases, the table's handle and every slot's handle), taken here before the dispatch, until their event,
++            // or, when the dispatcher set none or an exception leaves after it queued work, until a barrier on the
++            // stream it submits on.
++            moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());
++            const bool                batched_ok = mmvq_moe_batched_dispatch(
+                 ctx, src0, src1, dst, expert_ptrs_dev, gpu_expert_ids.data(), gpu_iid1s.data(), gpu_id_slots.data(),
+                 static_cast<int>(gpu_expert_ids.size()), static_cast<int>(n_as), n_ids, route_layout, ids_d, ids_nb0,
+                 ids_nb1, ids_host.data(), static_cast<int64_t>(ids_host.size()), &completion_event,
+                 &completion_event_set, dispatch_deps.empty() ? nullptr : &dispatch_deps);
++            // A refused dispatch may already have queued its compact-list build, which reads the table, so the hold
++            // does not depend on the result.
++            {
++                const sycl::event table_done =
++                    completion_event_set ? completion_event : ctx.stream()->ext_oneapi_submit_barrier();
++                table_hold.hold_until(table_done);
++            }
+             if (!batched_ok) {
+                 return false;
+             }
+ 
+-            if (!ptr_table_dispatch_bundle.empty()) {
+-                ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),
+-                                                      completion_event_set ? completion_event :
+-                                                                             stream->ext_oneapi_submit_barrier());
+-            }
+-
+             const std::vector<expert_dispatch_entry>              no_entries;
+             const std::vector<std::vector<expert_dispatch_entry>> no_secondary_entries;
+             ggml_sycl_moe_row_agg_log_routed(src0, ctx.device, n_ids, ids->ne[1], route_layout,
+```
+3. **`mmvq.cpp`:**
+   - R1's hold goes directly before `allow_compact_alloc`, and the next two declarations realign to it;
+   - after `local_temps.release_after(kernel_event)`'s block, one barrier `table_done` is handed to the hold;
+   - the compact-list snapshot's retain takes `table_done` in place of its own barrier, so the success path still
+     submits one barrier.
+```diff
+--- a/ggml/src/ggml-sycl/mmvq.cpp
++++ b/ggml/src/ggml-sycl/mmvq.cpp
+@@ -22394,8 +22394,14 @@
+     const int64_t q8_nb11 = q8_1_row_size;
+     const int64_t q8_nb12 = ne11 * q8_1_row_size;
+ 
+-    const bool allow_compact_alloc = !g_ggml_sycl_graph_recording;
+-    const bool compact_ready =
++    // The caller's upload wrote the table's slots before this call, and nothing here writes them. A layout release
++    // drops the table's leases and the extra's own holds on its experts with no barrier, so the compact-list build and
++    // the kernel, which read the table, hold its cached dispatch bundle (the bag's leases, the table's handle and every
++    // slot's handle), taken here before the first of them is queued, until a barrier after the kernel, or, on a refusal
++    // or an exception after the build was queued, until a barrier on the stream.
++    moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());
++    const bool                allow_compact_alloc = !g_ggml_sycl_graph_recording;
++    const bool                compact_ready =
+         expert_ptrs && ggml_sycl_moe_prepare_compact_list(ctx, src0, total_batches, allow_compact_alloc);
+     const void * const * dispatch_ptrs = expert_ptrs;
+     const int32_t *      dispatch_ids  = ids_d;
+@@ -22965,13 +22971,16 @@
+         local_temps.release_after(kernel_event);
+     }
+ 
++    // One barrier after the kernel holds both: table_hold's bundle, and the snapshot of the compact list and its
++    // missing flag this dispatch used, which a growth of the compact storage replaces with no barrier.
++    const sycl::event table_done = stream->ext_oneapi_submit_barrier();
++    table_hold.hold_until(table_done);
+     if (use_ptr_table && src0_extra && ctx.device >= 0 && ctx.device < GGML_SYCL_MAX_DEVICES) {
+         std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle =
+             ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(const_cast<ggml_tensor_extra_gpu *>(src0_extra), ctx.device,
+                                                              used_compact_dispatch, used_compact_missing);
+         if (!ptr_table_dispatch_bundle.empty()) {
+-            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),
+-                                                  stream->ext_oneapi_submit_barrier());
++            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle), table_done);
+         }
+     }
+ 
+```
+   Formatting, measured: `clang-format-19 --style=file` with
+   - `--lines=22397:22404 --lines=22974:22977 --lines=22983:22983` on `mmvq.cpp`,
+   - `--lines=2456:2511` on `common.hpp`,
+   - `--lines=101236:101242 --lines=101247:101253` (and 91309:91313) on gs
+   
+   rewrites nothing.
+4. **The allowlist** (`scripts/sycl-alloc-zone-contract/allowlist.json`, `E-MOE-PTR-TABLE-BUNDLE-HOLD`). The file
+   becomes `common.hpp`, and the reason names the prompt readers, the compact-list build and the MMVQ entry's
+   refusals.
+```diff
+--- a/scripts/sycl-alloc-zone-contract/allowlist.json
++++ b/scripts/sycl-alloc-zone-contract/allowlist.json
+@@ -361,10 +361,10 @@
+     {
+       "id": "E-MOE-PTR-TABLE-BUNDLE-HOLD",
+       "code": "G-CATCH",
+-      "file": "ggml-sycl.cpp",
++      "file": "common.hpp",
+       "function": "moe_ptr_table_bundle_hold::~moe_ptr_table_bundle_hold",
+       "count": 1,
+-      "reason": "The decode pointer-table readers' hold (BF16 direct, decode direct, pair GLU, cached-Q8 down) holds a table's cached dispatch bundle to a barrier on the reader's stream from its destructor on any exit that has not held it, so no expert the queued kernel reads through the table is released by a layout release while it runs; that exit is the unwinding of an exception from a later launch, the Q8 publish, the profiler's record, or the reader's own getter or publication, or of the BF16 route's ggml_sycl_fallback_error refusal after its hold has already held (then the destructor returns at once). The try body is hold_until: one barrier submission (the runtime's sycl::exception) and retain_shared_handles_until_event_or_keep (the retained store's call_once, gates vector, lock and record, or the graph sink's insert), which is handed a copy of the bundle, so a throw leaves the hold's own reference whole. None of them raises a planned refusal or throws a ggml_sycl_fallback_error, and a rethrow out of a destructor would std::terminate. The handler does not wait: keep_shared_handles_after_failed_wait, which cannot throw, parks the bundle in the store's unwaitable list (or leaks it when it cannot be parked), and the handler says so at ERROR when the bundle held handles; only when that allocation fails too is the bundle released with the hold, which the handler reports at ERROR. Permanent."
++      "reason": "The pointer-table readers' hold, defined beside the cached bundle's getter (the decode readers: BF16 direct, decode direct, pair GLU, cached-Q8 down; the prompt readers: the planned prompt batch and the prompt MMVQ entry), holds a table's cached dispatch bundle to a barrier on the reader's stream from its destructor on any exit that has not held it, so no expert the queued kernel reads through the table is released by a layout release while it runs; that exit is the unwinding of an exception from a later launch, the Q8 publish, the profiler's record, the compact-list build, or the reader's own getter or publication, or of the BF16 route's ggml_sycl_fallback_error refusal after its hold has already held (then the destructor returns at once), or a refusal of the prompt MMVQ entry that returns false after its hold and before its hand-off. The try body is hold_until: one barrier submission (the runtime's sycl::exception) and retain_shared_handles_until_event_or_keep (the retained store's call_once, gates vector, lock and record, or the graph sink's insert), which is handed a copy of the bundle, so a throw leaves the hold's own reference whole. None of them raises a planned refusal or throws a ggml_sycl_fallback_error, and a rethrow out of a destructor would std::terminate. The handler does not wait: keep_shared_handles_after_failed_wait, which cannot throw, parks the bundle in the store's unwaitable list (or leaks it when it cannot be parked), and the handler says so at ERROR when the bundle held handles; only when that allocation fails too is the bundle released with the hold, which the handler reports at ERROR. Permanent."
+     },
+     {
+       "id": "E-MOE-PP-BATCHED-LEASE-HOLD",
+```
+5. **The doc:**
+   - the red list and the census paragraph name the prompt holds;
+   - the line base gains its fifth base (the tip of this task's branch);
+   - P10's cover and the premise paragraph name the readers' holds;
+   - rows R1 and R2 are regraded to a hold on every exit;
+   - R5c becomes "Not a table reader";
+   - R5a and R8-R10 cite the type at `common.hpp` 2469;
+   - the submit paragraph and "Before the retains" include R1 and R2.
+   
+   Every row cites the branch tip and `llama.cpp-9c1l`, never a sha of its own commit.
+```diff
+--- a/docs/backend/sycl-memory-design.md
++++ b/docs/backend/sycl-memory-design.md
+@@ -1909,20 +1909,24 @@
+ bundle, or one whose retain of its kind is gone; a table read or built in `mmvq.cpp`, or a call of the MMVQ entry (R1)
+ that is not behind its caller's null check, or an entry that no longer refuses a null table; R5d's block becoming
+ reachable; a break in R12's owner chain or in R13's; a new `return` or `throw` in R13's executor after its first repack;
+-in R5a, R8, R9 or R10, a `moe_ptr_table_bundle_hold` no longer declared directly before the dispatch, on the weight
+-whose table it reads, a hold statement that no longer hands each hold its dispatch's event (R8-R10: or a barrier on
+-`ctx.stream()`), a condition or an exit put before that statement, or a reader back on a snapshot of its own; a change
+-to that hold's type, or a new site of it; an R5a submit that no longer returns its submitter's own event; a retain or
+-snapshot added to one of R8-R10's dispatchers in `mmvq.cpp`; a cached bundle that no longer takes the slots' handles; a
+-new function that writes a slot, or a slot writer that no longer drops the cached bundle; a change to R13's lease hold,
+-whose row then needs a new grade; a setter that can return or throw having dropped replaced leases (its restore guard
+-and its reserve are pinned by text). The cover forms read are a `retain_handles_until_event` call or a dispatch-bundle
+-snapshot in the bodies of R8-R10's dispatchers, whatever then holds the snapshot's handles; a catch, a drain, a retain,
+-a publication with `retain_handles_until_event_or_keep` or a `keep_handles_after_failed_wait` in R13's executor; and an
+-object of R5b's retention guard type or of `moe_ptr_table_bundle_hold` in any function. A cover in another form (a guard
+-of another type, a wait, a `local_temps.add` of handles no snapshot took) is not seen; the contract's LIMITS name these.
+-Its `--self-test` proves each pin against a named mutant, fails when a check has none, and proves that a re-alignment, a
+-re-wrap, a comment or a log string does not trip it.
++in R2, R5a, R8, R9 or R10, a `moe_ptr_table_bundle_hold` no longer declared directly before the dispatch, on the weight
++whose table it reads, a hold statement that no longer hands each hold its dispatch's event (R2 and R8-R10: or a barrier
++on `ctx.stream()`), a condition or an exit put before that statement, or a reader back on a snapshot of its own; in R1,
++a hold no longer declared in the entry's own block directly before its compact-list build, an exit added between the
++hold and its hand-off, or a hand-off that no longer hands the hold, and the compact list's snapshot, one barrier after
++the kernels in that block; a change to that hold's type (in `common.hpp`), a new site of it in any source or production
++header, or a call of the cached bundle's getter outside `ggml-sycl.cpp` other than the hold's; an R5a submit that no
++longer returns its submitter's own event; a retain or snapshot added to one of R8-R10's dispatchers in `mmvq.cpp`; a
++cached bundle that no longer takes the slots' handles; a new function that writes a slot, or a slot writer that no
++longer drops the cached bundle; a change to R13's lease hold, whose row then needs a new grade; a setter that can return
++or throw having dropped replaced leases (its restore guard and its reserve are pinned by text). The cover forms read are
++a `retain_handles_until_event` call or a dispatch-bundle snapshot in the bodies of R8-R10's dispatchers, whatever then
++holds the snapshot's handles; a catch, a drain, a retain, a publication with `retain_handles_until_event_or_keep` or a
++`keep_handles_after_failed_wait` in R13's executor; and an object of R5b's retention guard type or of
++`moe_ptr_table_bundle_hold` in any function. A cover in another form (a guard of another type, a wait, a
++`local_temps.add` of handles no snapshot took) is not seen; the contract's LIMITS name these. Its `--self-test` proves
++each pin against a named mutant, fails when a check has none, and proves that a re-alignment, a re-wrap, a comment or a
++log string does not trip it.
+ 
+ Line numbers are read at the commit that gave R5a the table's cached bundle (`llama.cpp-95je`), after the one that moved
+ R8, R9 and R10 onto it, on the merge of master ed597d4a0 into that branch. Under `ggml/`, the two commits change, from
+@@ -1932,8 +1936,10 @@
+ the case. Row R13 and "R13's exits" are a second: they are read at the tip of the branch that adds R13's lease hold
+ (`llama.cpp-ll1y`). Row P3 is a third: it is read at the tip of the branch that adds the setter's restore guard
+ (`llama.cpp-4zsk`). Rows R5a, R8, R9 and R10 are a fourth: they are read at the tip of the branch that adds the decode
+-readers' bundle hold (`llama.cpp-xhqt`). Every other row keeps the numbers read at the anchor above. Cites are `gs` =
+-`ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines
++readers' bundle hold (`llama.cpp-xhqt`), except the hold type's own line. Rows P7, R1, R2 and R5c, and that line
++(`common.hpp` 2469), are a fifth: they are read at the tip of the branch that adds the prompt readers' holds and moves
++the type to `common.hpp` (`llama.cpp-9c1l`). Every other row keeps the numbers read at the anchor above. Cites are `gs`
++= `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines
+ drift: re-find each by its function.
+ 
+ **A barrier grade covers a reader only on the barrier's own queue.** A barrier with no wait list completes after every
+@@ -1962,12 +1968,14 @@
+ **P10's callers and cover.** P10 is called by `ggml_sycl_release_moe_tensor_layout` (gs 77865), by the subset release
+ `ggml_sycl_release_moe_expert_layout_subset` (gs 77782) and by the tiled-target release in phase materialization (gs
+ 78132). Among their callers is the prompt-down transient SOA release inside `ggml_sycl_mul_mat_id` (gs 100702, 102956).
+-A kernel queued before a P10 release is covered only by a lease held elsewhere: its own bundle or operand retain (R1,
+-R2, R3, R5a-R5c, R7, R8-R10); its own record (R11); its
+-own owner (R12, and the prompt fusion executor's owner bundle); or, for the prompt-down release in the batched
+-executor, the op's expert leases, which R13's repacks read on the WOQ arm and the dequants on the f16 arm: they stay in
+-`active_experts` across the release and are then retained to the done marker (gs 102955-102957). An exception that
+-unwinds the executor before that retain runs its lease hold, which retains them to a barrier ("R13's exits" below).
++A kernel queued before a P10 release is covered only by a lease held elsewhere: its own bundle hold (R1, R2, R5a,
++R8-R10) or bundle or operand retain (R3, R5b, R7); its own record (R11); its own owner (R12, and the prompt fusion
++executor's owner bundle); the per-expert prompt path's own expert leases (R5c, which reads no table: its kernels read
++each expert's own storage, and it retains those leases and a snapshot of the bag before its prompt-down release); or,
++for the prompt-down release in the batched executor, the op's expert leases, which R13's repacks read on the WOQ arm and
++the dequants on the f16 arm: they stay in `active_experts` across the release and are then retained to the done marker
++(gs 102955-102957). An exception that unwinds the executor before that retain runs its lease hold, which retains them to
++a barrier ("R13's exits" below).
+ 
+ **P10's entry release.** Once the bag lets go, `drop_expert_entries_for_tensor_layout` (uc 13065) drops each entry of
+ that layout whose in-use count is zero (uc 13116) and that is not still being filled, through
+@@ -2028,43 +2036,43 @@
+ 
+ Each layout release drops the cached bundle before or with the slot clears: the whole-layout release through P10 (gs
+ 77752) and then each slot's `forget_` (`common.hpp` 4377), the subset release through P10 and then each `take_`
+-(`common.hpp` 4428), both before their drop. The builder copies the slots under the bundle mutex, as it copied the
+-bag, and waits for no device work. Each copy takes the source handle's spinlock and, for a handle with an arena or host
+-chunk lease (an arena-resident expert's has one), `g_cache_rw_mutex` shared through
+-`get_existing_unified_cache_for_device` (`mem-handle.cpp` 1896-1953, `bump_chunk_lease_for_copy` at 1840; uc
+-19523-19531), the locks the bag's copies already took there. A path that holds `g_cache_rw_mutex` exclusively must not
+-take a bundle mutex; whether one does was not traced. A host chunk lease's copy also takes the pinned pool's mutex
+-(`pinned-pool.cpp` 1424), as the bag's copies did, so a path that holds the pinned pool's mutex must not take a bundle
+-mutex either; whether one does was not traced. Most slot writes do not take the bundle mutex (the bag's writers do);
+-that no slot write runs while a builder reads was not traced. Nor was a second window: that no other thread writes a
+-slot between a reader's call of the cached bundle's getter, which R5a, R5b and R8-R10 make before their dispatch, and
+-the dispatch's last read of the table, or the bundle that call built could miss an expert the dispatched kernel reads.
+-For R5a and R8-R10 the reader's own thread writes none before the dispatch returns: each hold directly precedes its
+-dispatch, and the dispatchers write no slot. One it writes after that, with the kernel still queued, changes nothing the
+-kernel reads: every write of the table's contents (P1's and P2's uploads and the in-place fill of
+-`ggml_sycl_ensure_moe_ptr_table`) is queued on `ctx.stream()`, the in-order stream the kernel is on, so it runs after
+-the kernel; a table moved to a new allocation retires the old one behind a barrier on that stream; and a slot cleared
+-with no upload leaves the table naming what the bundle holds. Both premises rest on slot writes running on the thread
+-that runs the ops or at graph and model boundaries, the premise that `ggml_sycl_drop_lent_expert_views` states for a
+-loan and an evict (gs 23104-23105).
++(`common.hpp` 4428), both before their drop. The builder copies the slots under the bundle mutex, as it copied the bag,
++and waits for no device work. Each copy takes the source handle's spinlock and, for a handle with an arena or host chunk
++lease (an arena-resident expert's has one), `g_cache_rw_mutex` shared through `get_existing_unified_cache_for_device`
++(`mem-handle.cpp` 1896-1953, `bump_chunk_lease_for_copy` at 1840; uc 19523-19531), the locks the bag's copies already
++took there. A path that holds `g_cache_rw_mutex` exclusively must not take a bundle mutex; whether one does was not
++traced. A host chunk lease's copy also takes the pinned pool's mutex (`pinned-pool.cpp` 1424), as the bag's copies did,
++so a path that holds the pinned pool's mutex must not take a bundle mutex either; whether one does was not traced. Most
++slot writes do not take the bundle mutex (the bag's writers do); that no slot write runs while a builder reads was not
++traced. Nor was a second window: that no other thread writes a slot between a reader's call of the cached bundle's
++getter, which R1, R2, R5a, R5b and R8-R10 make before their dispatch (R1: before its compact-list build), and the
++dispatch's last read of the table, or the bundle that call built could miss an expert the dispatched kernel reads. For
++R1, R2, R5a and R8-R10 the reader's own thread writes none before the dispatch returns: each hold directly precedes its
++dispatch (R1's, its compact-list build), and neither the dispatchers nor the MMVQ entry write a slot. One it writes
++after that, with the kernel still queued, changes nothing the kernel reads: every write of the table's contents (P1's
++and P2's uploads and the in-place fill of `ggml_sycl_ensure_moe_ptr_table`) is queued on `ctx.stream()`, the in-order
++stream the kernel is on, so it runs after the kernel; a table moved to a new allocation retires the old one behind a
++barrier on that stream; and a slot cleared with no upload leaves the table naming what the bundle holds. Both premises
++rest on slot writes running on the thread that runs the ops or at graph and model boundaries, the premise that
++`ggml_sycl_drop_lent_expert_views` states for a loan and an evict (gs 23104-23105).
+ 
+ | # | Reader | Retention after its kernel | Grade |
+ |---|---|---|---|
+-| R1 | Prompt MMVQ entry, `ggml_sycl_mul_mat_id_vec_q`, called only by the retained MMVQ route of `ggml_sycl_mul_mat_id` (R7), which runs only when `ne12 != 1`: it dispatches the table that route uploaded from its admitted batch (`retained_expert_ptrs`), refuses a null one, and reads or builds no table of its own (P7, removed); compact list `mmvq.cpp` 22542-22545 | `ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(..., used_compact_dispatch, used_compact_missing)`, then `retain_handles_until_event(bundle, stream->ext_oneapi_submit_barrier())` (`mmvq.cpp` 23101-23108) | **Barrier on the stream** |
+-| R2 | Prompt batched dispatch in the non-hybrid arm of `ggml_sycl_mul_mat_id` (snapshot gs 100814, kernel gs 100821) | `retain_handles_until_event(bundle, completion_event_set ? completion_event : stream->ext_oneapi_submit_barrier())` (gs 100831-100833) | **Event-bound** (barrier fallback) |
++| R1 | Prompt MMVQ entry, `ggml_sycl_mul_mat_id_vec_q` (`mmvq.cpp` 22053), called only by the retained MMVQ route of `ggml_sycl_mul_mat_id` (R7), which runs only when `ne12 != 1`: it dispatches the table that route uploaded from its admitted batch (`retained_expert_ptrs`), refuses a null one (`mmvq.cpp` 22189-22193), and reads or builds no table of its own (P7, removed). Its compact-list build (`mmvq.cpp` 22432) and its kernels read the table. It also runs under graph recording. These lines are read at the tip of the branch that adds the prompt readers' holds (`llama.cpp-9c1l`) | Before the compact-list build, `moe_ptr_table_bundle_hold` (`mmvq.cpp` 22402; the type at `common.hpp` 2469) takes the table's cached bundle (the bag's leases, the table's own handle and every slot's handle). After the kernels, one barrier on the stream (`table_done`, `mmvq.cpp` 22976) is handed to the hold (22977), which publishes a copy of the bundle with `retain_shared_handles_until_event_or_keep`, and a snapshot of the compact list and its missing flag (`ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(..., used_compact_dispatch, used_compact_missing)`, which holds the bag's leases and the table's handle again) is retained to the same barrier (`mmvq.cpp` 22978-22985). The five refusals between the hold and the hand-off (`mmvq.cpp` 22453: no host copy of an expert, after a synchronous copy; 22463: recording with no compact buffer; 22511: a Q8_0 SOA operand; 22558 and 22573: MXFP4 expert payloads), and any exception there, leave through the hold's destructor, which holds the bundle to a barrier on `ctx.stream()`; on those exits the compact list, the extra's own allocation (R4), is not retained. Under graph recording the publication goes to the recorded graph's retention. | **Barrier on the stream**, the slots' experts included, on every exit. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
++| R2 | Planned prompt batch in the non-hybrid arm of `ggml_sycl_mul_mat_id`: the table its upload from the retained batch returned (gs 101223-101225) goes to `mmvq_moe_batched_dispatch` (gs 101242-101246; R8's dispatcher), whose compact-list build and kernels read it and which hands back its completion event in `completion_event`. It runs with the opt-in cross-card expert path (`GGML_SYCL_MOE_MULTI_GPU=1`) active on more than one routable device, or with `GGML_SYCL_MOE_SINGLE_GPU_PP_PLANNED_BATCHED`, and never under graph recording. These lines are read at the tip of the branch that adds the prompt readers' holds (`llama.cpp-9c1l`) | Before the dispatch, `moe_ptr_table_bundle_hold` (gs 101241; the type at `common.hpp` 2469) takes the table's cached bundle. Right after the dispatch, whether or not it succeeded, a block (gs 101249-101253) hands the hold `table_done = completion_event_set ? completion_event : ctx.stream()->ext_oneapi_submit_barrier()`, and the hold publishes a copy of the bundle with `retain_shared_handles_until_event_or_keep`. A refused dispatch sets no event, so it pays one barrier: it may already have queued its compact-list build. On any exit that has not held it, an exception after the first submission included, its destructor holds the bundle to a barrier on `ctx.stream()`. Until `llama.cpp-9c1l`, a snapshot of the bag and the table's handle, retained on success only, held neither the slots' experts nor anything on a refusal. | **Event-bound** (barrier fallback), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
+ | R3 | XMX MoE (gs 85964; its fused kernels take that table at gs 86620, 86686 and 86738) | Operand leases are retained to `stream->ext_oneapi_submit_barrier()` (gs 86536-86541) and owned scratch to `done` (gs 86146). The table handle is a persistent prealloc on the extra, and its expert leases are P1's. | **Barrier on the stream** |
+ | R4 | Compact build on the direct route (`mmvq.cpp` 17975) | The compact handle is a persistent extra allocation (`common.hpp` 4540-4545) | Persistent |
+-| R5a | BF16 direct MoE, `ggml_sycl_mul_mat_id_bf16_direct` (gs 91373): the full-local AOS table from `ggml_sycl_moe_direct_ensure_aos_table` (gs 91399; gs 91252-91275) goes to `moe_bf16_direct_submit` (gs 91470), inside the kernel profiler's wrapper, whose `kernel_event` is the event the submitter hands out of its last launch (below). These lines are read at the tip of the branch that adds the decode readers' bundle hold (`llama.cpp-xhqt`) | Before the submit, `moe_ptr_table_bundle_hold` (gs 91325; R5a's hold at gs 91466) takes the table's cached bundle (the bag's leases, the table's own handle and every slot's handle). Right after the submit, whether or not it succeeded, the hold is handed `kernel_event` (gs 91475) and publishes a copy of the bundle with `retain_shared_handles_until_event_or_keep`. A refused submit enqueued nothing and left `kernel_event` default, already complete. On any exit that has not held it, an exception after the first submission included, its destructor holds the bundle to a barrier on `ctx.stream()`. On success, also a snapshot of the extra's dispatch bundle (gs 91441-91442: the bag's leases and the table's handle) and the ids' handle, retained with `retain_handles_until_event(retained, kernel_event)` (gs 91479); kept beside the cached bundle (below). That retain publishes by value, so a throw from it drops the snapshot's copies: the bag's leases and the table's handle stay under the held bundle, and the ids' handle is the ids tensor's own storage handle (`ggml_sycl_moe_ids_device_resident_ptr` resolves it through `ggml_sycl_find_tensor_storage_handle`), which only `~ggml_backend_sycl_buffer_context` frees, after a `wait_and_throw()` on its buffer's stream (a wait that throws is logged at WARN and the free goes on). Two premises, not traced: the buffer's stream is the queue the reader submits on (`ctx.stream()`), and a scoped stage publication of an ids tensor's `data_handle` is released only behind a wait. | **Event-bound** (its last launch's event), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
++| R5a | BF16 direct MoE, `ggml_sycl_mul_mat_id_bf16_direct` (gs 91373): the full-local AOS table from `ggml_sycl_moe_direct_ensure_aos_table` (gs 91399; gs 91252-91275) goes to `moe_bf16_direct_submit` (gs 91470), inside the kernel profiler's wrapper, whose `kernel_event` is the event the submitter hands out of its last launch (below). These lines are read at the tip of the branch that adds the decode readers' bundle hold (`llama.cpp-xhqt`) | Before the submit, `moe_ptr_table_bundle_hold` (the type at `common.hpp` 2469; R5a's hold at gs 91466) takes the table's cached bundle (the bag's leases, the table's own handle and every slot's handle). Right after the submit, whether or not it succeeded, the hold is handed `kernel_event` (gs 91475) and publishes a copy of the bundle with `retain_shared_handles_until_event_or_keep`. A refused submit enqueued nothing and left `kernel_event` default, already complete. On any exit that has not held it, an exception after the first submission included, its destructor holds the bundle to a barrier on `ctx.stream()`. On success, also a snapshot of the extra's dispatch bundle (gs 91441-91442: the bag's leases and the table's handle) and the ids' handle, retained with `retain_handles_until_event(retained, kernel_event)` (gs 91479); kept beside the cached bundle (below). That retain publishes by value, so a throw from it drops the snapshot's copies: the bag's leases and the table's handle stay under the held bundle, and the ids' handle is the ids tensor's own storage handle (`ggml_sycl_moe_ids_device_resident_ptr` resolves it through `ggml_sycl_find_tensor_storage_handle`), which only `~ggml_backend_sycl_buffer_context` frees, after a `wait_and_throw()` on its buffer's stream (a wait that throws is logged at WARN and the free goes on). Two premises, not traced: the buffer's stream is the queue the reader submits on (`ctx.stream()`), and a scoped stage publication of an ids tensor's `data_handle` is released only behind a wait. | **Event-bound** (its last launch's event), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
+ | R5b | Resident decode, `ggml_sycl_mul_mat_id_nvfp4_resident_decode` (gs 91810): the full-local AOS table from `ggml_sycl_moe_direct_ensure_aos_table` (gs 91859) goes to `mmvq_submit_q1_nvfp4_aos_id_resident` (gs 91923) | The table's cached bundle (gs 91912-91914), retained with `retain_shared_handles_until_event_or_keep(retention.shared_bundle, kernel_event)` (gs 91930), and the ids' and Q8 scratch handles with `retain_handles_until_event_or_keep` (gs 91931). A guard of its own type (gs 91768-91796), armed before the quantize (gs 91922), drains the stream on an exit that did not publish them. | **Event-bound**, the slots' experts included |
+-| R5c | Prompt down dispatch (snapshot gs 103111) | `prompt_down_dispatch_done_set ? prompt_down_dispatch_done : stream->ext_oneapi_submit_barrier()` (gs 103113-103116) | **Event-bound** (barrier fallback) |
++| R5c | Prompt down dispatch of `ggml_sycl_mul_mat_id`'s per-expert prompt path: `retain_pp_dispatch_until_done` (gs 103544), run after the experts' dispatch (gs 104681) and in its `ggml_sycl_fallback_error` handler (gs 104732). It reads no table: each expert runs as `ggml_sycl_mul_mat` on a view of that expert's own storage (gs 104524), whose lease goes into `pp_gpu_leases` (gs 104538), and the loop's own kernels (gs 104211, 104461, 104615) copy activations and results. These lines are read at the tip of the branch that adds the prompt readers' holds (`llama.cpp-9c1l`) | `pp_gpu_leases`, and a snapshot of the extra's dispatch bundle (gs 103575-103576: the bag's leases and the table's handle), are retained to `prompt_down_dispatch_done_set ? prompt_down_dispatch_done : stream->ext_oneapi_submit_barrier()` (gs 103569-103582) before `release_prompt_down_soa_once(true)` (gs 103584), a P10 release of the transient SOA layout's leases | Not a table reader. **Event-bound** (barrier fallback): the experts' storage and the bag, ahead of its own P10 release. An exception other than `ggml_sycl_fallback_error` that leaves the path skips the retain: not traced (`llama.cpp-km62`). |
+ | R5d | Prompt batched dispatch in the dead `else` of `ggml_sycl_mul_mat_id`'s hybrid block: the table reads (gs 100300, 100318) and `mmvq_moe_batched_dispatch` (gs 100411) | None: the call passes no completion event, and the block retains no bundle | **Unreachable** ("Why R5d never runs" below). Made reachable, it needs its own bundle retain. |
+ | R5e | Preload probe (gs 79235): a boolean test of `moe_ptrs_ptr`, no kernel | | Not a reader |
+ | R5f | Private-test fixtures (gs 27721, 28744, 32896, 32905; the first is the loan case's gated reader) | | Test only |
+ | R6 | MoE join queue (uc 8860, 14473-14490; uh 4940-4946; gs 35151-35177) | It holds only host-task joins of CPU expert jobs; the header forbids device commands on it. The scatter that consumes a join runs on the stream. | Not a table reader; stream barriers order after the scatter |
+ | R7 | Kernels that read the table an upload returned, with no snapshot: the prompt grouped-down dispatch (gs 95618), the retained MMVQ route (gs 95909) and the hybrid arm's layout dispatch (gs 99666) | Their operand leases are retained behind a barrier on the stream (gs 95655, 95925, 99790), beside P1's table leases | **Barrier on the stream** |
+-| R8 | Decode direct route in `ggml_sycl_mul_mat_id` (gs 94623-94674). `ggml_sycl_moe_decode_direct_table` (gs 75213) returns the extra's table from `moe_fusion_full_local_ptr_table` (gs 74981) or, on a stamp miss or a rewritten table, from an upload (P1: `moe_fusion_build_full_local_ptr_table`, called by `ggml_sycl_moe_decode_direct_decide`, gs 75194). Its `mmvq_moe_batched_dispatch` (gs 94650-94653) hands back its completion event in `direct_event`. These lines are read at the tip of the branch that adds the decode readers' bundle hold (`llama.cpp-xhqt`) | Before the dispatch, `moe_ptr_table_bundle_hold` (gs 94649; the type at gs 91325) takes the table's cached bundle (the bag's leases, the table's own handle and every slot's handle; no compact or missing list). Right after the dispatch, whether or not it succeeded, a block (gs 94656-94660) hands the hold `table_done = direct_event_set ? direct_event : ctx.stream()->ext_oneapi_submit_barrier()`, and the hold publishes a copy of the bundle with `retain_shared_handles_until_event_or_keep`. On any exit that has not held it, an exception after the first submission included, its destructor holds the bundle to a barrier on `ctx.stream()`. | **Event-bound** (barrier fallback), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
+-| R9 | Decode pair GLU in `ggml_sycl_mul_mat_id`: the gate and up tables from `moe_fusion_full_local_ptr_table` (gs 96797, 96800; re-queried at gs 96885, 96919) go to `mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa` (gs 97258; `mmvq.cpp` 19080). These lines are read at the tip of the branch that adds the decode readers' bundle hold (`llama.cpp-xhqt`) | Before the dispatch, after both tables' rebuilds and the S2 timing block, one `moe_ptr_table_bundle_hold` per table (gs 97256-97257; the type at gs 91325) takes that table's cached bundle. After the dispatch and its timing block, whether or not it succeeded, a block (gs 97277-97282) hands both holds `table_done = glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier()`, and each publishes a copy of its bundle with `retain_shared_handles_until_event_or_keep`. On any exit that has not held it, an exception after the first submission included, its destructor holds the bundle to a barrier on `ctx.stream()`. The dispatcher's own retain in its opt-in prepack arm (below) holds the bags' leases too. | **Event-bound** (barrier fallback), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
+-| R10 | Decode cached-Q8 down in `ggml_sycl_mul_mat_id`: the down table from `moe_fusion_full_local_ptr_table` (gs 97321; re-queried at 97376) goes to `mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4` (gs 97419; `mmvq.cpp` 20581-21263). These lines are read at the tip of the branch that adds the decode readers' bundle hold (`llama.cpp-xhqt`) | Before the dispatch, after the down table's rebuild, `moe_ptr_table_bundle_hold` (gs 97418; the type at gs 91325) takes the table's cached bundle. Right after the dispatch, whether or not it succeeded, a block (gs 97426-97430) hands the hold `table_done = down_event_set ? down_event : ctx.stream()->ext_oneapi_submit_barrier()`, and the hold publishes a copy of the bundle with `retain_shared_handles_until_event_or_keep`. On any exit that has not held it, an exception after the first submission included, its destructor holds the bundle to a barrier on `ctx.stream()`. | **Event-bound** (barrier fallback), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
++| R8 | Decode direct route in `ggml_sycl_mul_mat_id` (gs 94623-94674). `ggml_sycl_moe_decode_direct_table` (gs 75213) returns the extra's table from `moe_fusion_full_local_ptr_table` (gs 74981) or, on a stamp miss or a rewritten table, from an upload (P1: `moe_fusion_build_full_local_ptr_table`, called by `ggml_sycl_moe_decode_direct_decide`, gs 75194). Its `mmvq_moe_batched_dispatch` (gs 94650-94653) hands back its completion event in `direct_event`. These lines are read at the tip of the branch that adds the decode readers' bundle hold (`llama.cpp-xhqt`) | Before the dispatch, `moe_ptr_table_bundle_hold` (gs 94649; the type at `common.hpp` 2469) takes the table's cached bundle (the bag's leases, the table's own handle and every slot's handle; no compact or missing list). Right after the dispatch, whether or not it succeeded, a block (gs 94656-94660) hands the hold `table_done = direct_event_set ? direct_event : ctx.stream()->ext_oneapi_submit_barrier()`, and the hold publishes a copy of the bundle with `retain_shared_handles_until_event_or_keep`. On any exit that has not held it, an exception after the first submission included, its destructor holds the bundle to a barrier on `ctx.stream()`. | **Event-bound** (barrier fallback), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
++| R9 | Decode pair GLU in `ggml_sycl_mul_mat_id`: the gate and up tables from `moe_fusion_full_local_ptr_table` (gs 96797, 96800; re-queried at gs 96885, 96919) go to `mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa` (gs 97258; `mmvq.cpp` 19080). These lines are read at the tip of the branch that adds the decode readers' bundle hold (`llama.cpp-xhqt`) | Before the dispatch, after both tables' rebuilds and the S2 timing block, one `moe_ptr_table_bundle_hold` per table (gs 97256-97257; the type at `common.hpp` 2469) takes that table's cached bundle. After the dispatch and its timing block, whether or not it succeeded, a block (gs 97277-97282) hands both holds `table_done = glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier()`, and each publishes a copy of its bundle with `retain_shared_handles_until_event_or_keep`. On any exit that has not held it, an exception after the first submission included, its destructor holds the bundle to a barrier on `ctx.stream()`. The dispatcher's own retain in its opt-in prepack arm (below) holds the bags' leases too. | **Event-bound** (barrier fallback), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
++| R10 | Decode cached-Q8 down in `ggml_sycl_mul_mat_id`: the down table from `moe_fusion_full_local_ptr_table` (gs 97321; re-queried at 97376) goes to `mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4` (gs 97419; `mmvq.cpp` 20581-21263). These lines are read at the tip of the branch that adds the decode readers' bundle hold (`llama.cpp-xhqt`) | Before the dispatch, after the down table's rebuild, `moe_ptr_table_bundle_hold` (gs 97418; the type at `common.hpp` 2469) takes the table's cached bundle. Right after the dispatch, whether or not it succeeded, a block (gs 97426-97430) hands the hold `table_done = down_event_set ? down_event : ctx.stream()->ext_oneapi_submit_barrier()`, and the hold publishes a copy of the bundle with `retain_shared_handles_until_event_or_keep`. On any exit that has not held it, an exception after the first submission included, its destructor holds the bundle to a barrier on `ctx.stream()`. | **Event-bound** (barrier fallback), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
+ | R11 | Hybrid decode event-chained route (`ggml_sycl_moe_hybrid_decode_event_chained`, gs 93010): the table of its own record (`moe_hybrid_decode_record`, gs 92254-92282), copied into planned scratch (gs 93217) and dispatched by `mmvq_moe_batched_dispatch` (gs 93223) | The record holds every expert's lease; a replaced or patched record's handles are retained behind a barrier on `ctx.stream()` (gs 92889, 92911, 92931, 92968) | **Barrier on the stream**, through its own record. Not the bag, so a P10 release does not touch it. |
+ | R12 | MMID direct route in `ggml_sycl_mul_mat_id`: the extra's table from `ggml_sycl_upload_moe_retained_ptr_table_from_batch(..., skip_host=true)` (gs 97415-97420) goes to `mmvq_submit_q1_nvfp4_aos_id_admitted` (gs 97619; `mmvq.cpp` 24584) | Its private table owner holds the table handle and each card operand's lease until the route's terminal host task releases its admission bundle ("R12's owner" below) | **Event-bound**, through its own owner; not the bag, so a P10 release does not touch it |
+ | R13 | Prompt oneDNN batched executor of `ggml_sycl_mul_mat_id` (the WOQ repacks and the f16 dequants): a host vector of the experts' pointers (gs 102507-102511) goes to the NVFP4, XMX_TILED or SOA batched repack (gs 102525, 102536, 102541), which copies it by value into kernel arguments (`convert.cpp` 2818-2821, 2686-2689, 2082-2085). On the f16 arm, each expert's pointer goes to its dequant, singly or in a batched launch: the batched dequant (`dequant_phase_batched`, gs 102671-102716) hands `ggml_sycl_dequant_batch_to_fp16` (gs 102701) up to 128 of them in a host array (`dequant_srcs`, gs 102683-102688), and the entry copies them by value into its kernel's arguments (`dequant_src_table`, `convert.cpp` 3139-3147, 3569-3576); no device table holds them. Until `llama.cpp-daee` that dequant read a device table of the pointers, `dequant_src_ptrs_dev`, filled once, or per phase when the window streamed. These lines are read at the tip of the branch that adds the executor's lease hold (`llama.cpp-ll1y`) | Each expert's route lease (a deferred expert's is its ring slot's handle, gs 102913), kept in `active_experts` and held by `lease_hold`, whose type is defined and whose object is declared right after the first-submission mark (gs 102338-102421). On success the leases are retained to the done marker. On any other exit, an exception included, they are retained to a barrier behind the submitted GEMMs ("R13's exits" below) | **Event-bound** on every exit, through the route's own expert leases; not the bag. When the barrier or the publication itself throws on an exception exit, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which); the scratch slot is then settled by the claim's own destructor, as it was before the hold |
+@@ -2149,14 +2157,15 @@
+    returns `GGML_STATUS_FAILED`; any other `std::exception` is rethrown while a graph is being recorded and is otherwise
+    a fatal exit (gs 108177-108184).
+ 
+-R8, R9 and R10 submit on `ctx.stream()` (`mmvq.cpp` 17682, 19138, 20626), an in-order queue. The event each hands
+-back completes after its kernels that read the table: R8's is its last kernel's, or the join marker after its chunks
+-(`mmvq.cpp` 18839-18844); R9's is the Q8 artifact's publish, submitted with the kernel's event as a dependency, or
+-else the kernel's (`mmvq.cpp` 20268-20329, 20402-20407); R10's is its down kernel's, or the join marker after its
+-chunks (`mmvq.cpp` 21254-21259). The
+-pair GLU and cached-Q8 down dispatchers also run in the retained prompt fusion executor (gs 95212, 95239). That caller
+-passes P8's retained tables and holds their handles and role leases in its owner bundle (gs 95158-95188) until its
+-terminal event, so it is not a reader of the bag.
++R8, R9 and R10 submit on `ctx.stream()` (`mmvq.cpp` 17682, 19138, 20626), an in-order queue. The event each hands back
++completes after its kernels that read the table: R8's is its last kernel's, or the join marker after its chunks
++(`mmvq.cpp` 18839-18844); R9's is the Q8 artifact's publish, submitted with the kernel's event as a dependency, or else
++the kernel's (`mmvq.cpp` 20268-20329, 20402-20407); R10's is its down kernel's, or the join marker after its chunks
++(`mmvq.cpp` 21254-21259). R2 calls R8's dispatcher, so its `completion_event` is that same event. R1 submits its
++compact-list build and its kernels on the entry's `stream`, `ctx.stream()`, and hands its hold one barrier on it after
++them (row R1 cites the lines, at its own base). The pair GLU and cached-Q8 down dispatchers also run in the retained
++prompt fusion executor (gs 95212, 95239). That caller passes P8's retained tables and holds their handles and role
++leases in its owner bundle (gs 95158-95188) until its terminal event, so it is not a reader of the bag.
+ 
+ R5a submits on `ctx.stream()` too, through the kernel profiler's wrapper, which returns the event its lambda returns
+ (`sycl-kernel-profiler.hpp` 136-143; under `GGML_SYCL_KERNEL_PROFILE` it records that event first). The lambda returns
+@@ -2185,24 +2194,27 @@
+ 
+ The tiled-target release's own P10 call (gs 78132) strips only the bag: the slots and records still hold those experts.
+ Before the retains, a layout release that ran while one of these kernels was still queued left the experts it reads with
+-whatever order their entry's free has ("P10's entry release" above), all of them for R8-R10 and, for R5a, those only a
+-slot held: an arena-owned entry goes back to its zone at once. Each of the four readers now takes its table's cached
+-bundle into a `moe_ptr_table_bundle_hold` before its dispatch. Right after the dispatch, whatever it reported, the hold
+-publishes it to the dispatch's event, or, for R8-R10, to a barrier on `ctx.stream()` when the dispatcher set none. On
+-every other exit, an exception included, the hold's destructor publishes it to a barrier on that stream (rows R5a,
+-R8-R10). The bundle holds the bag's leases, the table's own handle and every slot's handle ("The cached bundle" above).
+-The slots' handles are what make it every expert the table names: the full-local table is checked against the slots, and
+-a slot an earlier upload wrote has no lease in the bag. Neither the dispatchers (`mmvq.cpp` names the slots once, a read
+-at 1850; `moe-bf16-direct.cpp` not at all) nor anything between a hold's declaration and its dispatch writes a slot (the
+-hold directly precedes the dispatch), no other thread writes one there (a premise, not traced, named after the
+-slot-writer table above), and every slot writer drops the cached bundle, so the bundle a reader holds was built from the
+-slots its kernel's table was uploaded from. The one table write that was taken from the storage records, not the slots
+-(P7's), could not run and is removed; that a record and its slot name the same entry was not traced. Each handle in the
+-bundle is a counted holder, so a drop that runs before the kernel is done skips the entries it holds (uc 13116). Whether
+-a layout release can run while one of those kernels is queued was not traced; if one does, the held bundle still holds
+-every expert that kernel's table names. R5d is still unreachable; made reachable, it needs its own bundle retain.
++whatever order their entry's free has ("P10's entry release" above), all of them for R8-R10, those only a slot held for
++R5a and for R1's and R2's successes, and all of them on R1's and R2's refusals after work that reads the table was
++queued: an arena-owned entry goes back to its zone at once. Each of the four decode readers, and the prompt readers R1
++and R2, now takes its table's cached bundle into a `moe_ptr_table_bundle_hold` before its dispatch (R1: before its
++compact-list build). Right after the dispatch, whatever it reported, the hold publishes it to the dispatch's event, or,
++for R2 and R8-R10, to a barrier on `ctx.stream()` when the dispatcher set none; R1 hands it one barrier on its stream
++after its kernels. On every other exit, an exception or one of R1's refusals included, the hold's destructor publishes
++it to a barrier on that stream (rows R1, R2, R5a, R8-R10). The bundle holds the bag's leases, the table's own handle and
++every slot's handle ("The cached bundle" above). The slots' handles are what make it every expert the table names: the
++full-local table is checked against the slots, and a slot an earlier upload wrote has no lease in the bag. Neither the
++dispatchers (`mmvq.cpp` names the slots once, a read at 1850; `moe-bf16-direct.cpp` not at all) nor the MMVQ entry, nor
++anything between a hold's declaration and its dispatch writes a slot (the hold directly precedes the dispatch, or R1's
++compact-list build), no other thread writes one there (a premise, not traced, named after the slot-writer table above),
++and every slot writer drops the cached bundle, so the bundle a reader holds was built from the slots its kernel's table
++was uploaded from. The one table write that was taken from the storage records, not the slots (P7's), could not run and
++is removed; that a record and its slot name the same entry was not traced. Each handle in the bundle is a counted
++holder, so a drop that runs before the kernel is done skips the entries it holds (uc 13116). Whether a layout release
++can run while one of those kernels is queued was not traced; if one does, the held bundle still holds every expert that
++kernel's table names. R5d is still unreachable; made reachable, it needs its own bundle retain.
+ 
+-R13 holds its leases on every exit through its lease hold, and R5a and R8-R10 hold their tables' bundles through
++R13 holds its leases on every exit through its lease hold, and R1, R2, R5a and R8-R10 hold their tables' bundles through
+ `moe_ptr_table_bundle_hold`, both with no host wait, where R5b's guard and R12's catch drain with a host wait.
+ 
+ ## Epoch-refcounted transient zones (llama.cpp-2757 / iiff Option C)
+```
+6. **The static-storage CSV.** Regenerate it; do not hand-edit it. The function spans in gs move (the type leaves
+   91314-91367), so 542 rows change their line or span columns and none is added or removed (measured: 1737 rows
+   before and after, all 542 in gs):
+```
+PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/audit-sycl-static-storage.py --check; echo rc=$?   # stale: ERROR ... regenerate without --check
+PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/audit-sycl-static-storage.py
+PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/audit-sycl-static-storage.py --check; echo rc=$?   # rc=0
+```
+   The merge that makes BASE conflicts in this CSV and regenerates it, so BASE's CSV is not master 1b41c2e968's. If
+   any later merge changes the CSV's base, the regeneration covers it. Never apply a stored CSV diff.
+
+Measured on state B:
+```
+census:            28/28 checks passed / moe ptr-table lease census source contract: PASS
+--self-test:       PASS (107/107 mutants caught, 28/28 benign cases pass, unmutated tree passes)  (64.36 s, load ~35 at start)
+retention:         21/21 checks passed
+canonical AoS:     15 passed
+alloc-zone:        PASS: no new violation, no stale debt, no stale allowlist entry
+lifecycle (GGML_SYCL_WITNESS_CHECKS=1):  lifecycle source contract: PASS
+static storage:    stale before regeneration; rc=0 after it (inventory_rows=1737)
+```
+The alloc-zone controls, measured on state B:
+- With 4f's entry (`"file": "ggml-sycl.cpp"`):
+```
+FAIL allowlist entry E-MOE-PTR-TABLE-BUNDLE-HOLD matches nothing (G-CATCH ggml-sycl.cpp::moe_ptr_table_bundle_hold::~moe_ptr_table_bundle_hold); a stale or renamed exemption protects nothing
+FAIL new G-CATCH common.hpp:2489 common.hpp::moe_ptr_table_bundle_hold::~moe_ptr_table_bundle_hold::catch_clause:all#0: a catch (...) handler is not preceded in its try by `catch (const ggml_sycl_fallback_error &) { throw; }`, so it can swallow a planned refusal
+FAIL: 2 finding(s)
+```
+- With no entry: the second line alone, `FAIL: 1 finding(s)`.
+
+**Pair B's mutants** (each fails at its check on state B, measured):
+
+| Mutant | Edit | Check |
+|---|---|---|
+| `r1-hold-removed` | R1's hold and its `hold_until` deleted | `r1-hold` |
+| `r1-hold-on-the-activations` | R1's hold on `src1` | `r1-hold` |
+| `r1-hold-in-its-own-block` | R1's hold in a `{ }` of its own | `r1-hold` |
+| `r1-hold-after-the-compact-build` | R1's hold moved after `allow_compact_alloc` and `compact_ready` | `r1-hold` |
+| `r1-hand-off-to-the-build-event` | the hand-off given `compact_build_event` | `r1-hold` |
+| `r1-hand-off-to-a-default-event` | the hand-off given `sycl::event{}` | `r1-hold` |
+| `r1-held-at-the-compact-build` | a `hold_until(compact_build_event)` before `dispatch_ptrs`, so the hold is marked held before the kernels | `r1-hold` |
+| `r1-table-read-before-the-hold` | a compact-list build that reads `retained_expert_ptrs` directly before R1's hold | `r1-hold` |
+| `r1-sixth-refusal` | a sixth `return false;` (`if (!dispatch_ptrs)`) between hold and hand-off | `r1-hold` |
+| `r1-returns-true-before-the-hand-off` | `if (!have_kernel_event) { return true; }` before the hand-off | `r1-hold` |
+| `r1-hand-off-under-a-condition` | the hand-off inside `if (have_kernel_event)` | `r1-hold` |
+| `r1-retain-replaced-by-a-use` (retargeted from `mmvq-r1-retain`) | the compact-list snapshot's retain replaced by `(void) ptr_table_dispatch_bundle;` | `r1-hold` |
+| `r2-hold-taken-after-the-dispatch` | R2's hold moved after the dispatch | `prompt-readers` |
+| `r2-hold-until-removed` | the hand-off block deleted | `prompt-readers` |
+| `r2-retains-only-on-success` | the hand-off block opened as `if (batched_ok) {` | `prompt-readers` |
+| `r2-event-replaced` | `table_done` bound to `sycl::event{}` | `prompt-readers` |
+| `r2-returns-before-its-hold` | a `return false;` between the dispatch and the hand-off block | `prompt-readers` |
+| `r2-back-on-the-snapshot` | the hold deleted and the hand-off block replaced by a snapshot and its retain | `prompt-readers` |
+| `r2-dispatch-not-handed-the-event` | the dispatch handed `nullptr, nullptr` for `&completion_event, &completion_event_set` | `prompt-readers` |
+| `sixth-snapshot-retained` (was `seventh-snapshot-retained`) | a sixth gs snapshot, retained in a new function | `snapshot-count` |
+| `r5c-retain-deleted` (replaces `r2-retain-deleted`) | R5c's retain deleted | `snapshots-retained` |
+| `new-hold-in-an-mmvq-function` | a hold in a new `mmvq.cpp` function | `bundle-hold` |
+| `getter-called-in-mmvq` | a getter call, retained, in a new `mmvq.cpp` function | `bundle-hold` |
+
+4f's seven `hold-*` mutants now edit `common_hpp` and still fail at `bundle-hold`.
+
+The four new benign cases each pass every check:
+- `comment-and-rewrap-at-r2-hold`: R2's hold re-wrapped, a comment before the dispatch;
+- `comment-and-rewrap-at-r1-hold`: R1's hold re-wrapped, a comment after it;
+- `rewrap-r1-hand-off`;
+- `log-string-in-r1-says-return-false`: a trace string with `return false;` between R1's hold and hand-off is not an
+  exit.
+
+**Sweeps** (host-only, text), at BASE and state B. Each tree had a git index of BASE's tracked files, as a checkout
+has (`test-sycl-context-tenant-plan-source.py` gate 22 lists files with `git ls-files`, and fails closed without an
+index). State A was not re-swept.
+- Every `tests/test-sycl-*.py` and `tests/test-llama-*.py`: 338 files. 334 ran through their `__main__`; each of the
+  107 of them registered with `llama_test_pytest` calls `pytest.main` or loops over its `test_` functions there. The
+  other 4 have no `__main__` and ran under pytest. No rc differs between BASE and state B. The gate-up contract (with
+  4f's fix), the context-tenant plan contract, the census, the retention contract, the canonical AoS handles contract
+  and the static-storage audit pass in both. Ten are nonzero in both, none this task's:
+  - three fail on plain master 1b41c2e968 too, with the same messages: `test-llama-context-cpu-only-compile.py`
+    (`llama_context_sycl_device_index` not declared), `test-llama-lazy-declaration-source.py` (no declaration for
+    `LLM_ARCH_DEEPSEEK41`'s `per_layer_token_embd.weight`) and `test-llama-lazy-range-record-source.py`
+    (`class llm_graph_input_ple` not in `src/models/qwen4exp.cpp`);
+  - `test-sycl-profiling-queue-property-source.py` reads history (`git show c4f25b31c:...`) that a scratch index
+    lacks; with the repository's objects reachable it passes in master, BASE and state B;
+  - six need a built binary or a build directory and are not text contracts: `test-sycl-device-link-routing.py` (77),
+    `test-sycl-lifecycle-g1-aba.py`, `test-sycl-lifecycle-mutations.py`, `test-sycl-module-dependencies.py`,
+    `test-sycl-private-carrier-linkage.py` and `test-sycl-repeat-clean-exit.py`.
+- The three other `tests/*.py` that read `tests/CMakeLists.txt` or name an edited test file:
+  `test-src-cmake-coverage.py` passes in both. `test-skip-policy.py` fails in both and on master, with the same
+  offender list (bare `77` literals in files this task does not touch, and an unbuilt `test-autorelease`).
+  `test-tokenizer-random.py` needs a tokenizer argument (rc 1 in both).
+- Nine other contracts that read an edited file: `tests/test-sycl-alloc-policy.sh` (rc 1 in both, with the same
+  three raw-copy violations: `fused-gemm.cpp` 1229 and gs 10186 and 10208, none this task's), device-index,
+  device-guard-symmetry, xmx-threshold, xmx-enable-single-source, dnnl-decline-consumers, canonical-checksum
+  `--mutation-matrix`, l4-proc-registration and counter-dump (rc 0 in both). No `ggml/src/ggml-sycl/tests/*.py` reads
+  an edited file other than canonical-checksum.
+- The sweeps wrote no file into either tree (`git status`).
+
+*Commits:* four path-scoped commits, RED then GREEN for each pair:
+- A-RED: the census, the canonical AoS contract, which read `25/27` and `1 failed` on the unfixed code, and the census
+  self-test's `TIMEOUT` in `tests/CMakeLists.txt` (120 -> 240: its 87 mutants took 88.86 s at a load near 62);
+- A-GREEN: `mmvq.cpp` and the doc;
+- B-RED: the census, the retention contract and the census registration's comment (`tests/CMakeLists.txt`). They read
+  `24/28` and `19/21` on state A;
+- B-GREEN: the code, the allowlist, the doc and the CSV.
+
+Write each message to a file and commit with `-F`: the messages carry backticks (memory: "backticks in -m vanish").
+Rows and messages cite the branch and `llama.cpp-9c1l`, never a commit's own sha. Use the implementer's own model line
+if it runs on another model.
+
+A-RED:
+```
+test(sycl): the MMVQ entry dispatches only its caller's pointer table (llama.cpp-9c1l)
+
+The lease census now counts no moe_ptrs_ptr( site and no table update in mmvq.cpp, and a new check
+(r1-table-required) pins that the entry's one caller returns before the call when its upload gave no
+table, and that the entry refuses a null table before it reads the stream and never replaces the one it
+is handed. The canonical AoS handles contract counts the two payload builds the entry keeps. The census
+self-test's TIMEOUT goes from 120 s to 240 s: its mutant count grows from this commit on, and 87 of them
+took 88.86 s at the host's usual load. Red on the unfixed code: 25/27, and 1 failed of 15.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+```
+git commit -F <message file> -- tests/test-sycl-moe-ptr-table-lease-census-source.py \
+  tests/test-sycl-canonical-aos-expert-handles-source.py tests/CMakeLists.txt
+```
+A-GREEN:
+```
+sycl(moe): the MMVQ entry builds no pointer table of its own (llama.cpp-9c1l)
+
+ggml_sycl_mul_mat_id_vec_q's table write from the storage records (row P7) and its table update ran
+only under use_ptr_table && !retained_expert_ptrs, and its one caller returns before the call when its
+upload gave it no table, so neither could run. Both arms are removed. The entry refuses a null table
+before anything is queued, which makes R1's table the caller's alone. Row P7 is graded Removed and row R1
+names its one table source. No behaviour changes on any reachable path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+```
+git commit -F <message file> -- ggml/src/ggml-sycl/mmvq.cpp docs/backend/sycl-memory-design.md
+```
+B-RED:
+```
+test(sycl): the prompt pointer-table readers hold their bundle from before the dispatch (llama.cpp-9c1l)
+
+The lease census pins R1's hold, in the MMVQ entry before its compact build with five traced refusals
+before its hand-off and the caller's table read by no other name before the hold (r1-hold), and R2's,
+directly before its dispatch with its hand-off before the if on the result (prompt-readers). It reads
+the hold's type in common.hpp, counts its sites per file and definition, and counts the getter's
+callers in every file it reads. The retention contract orders R2's dispatch, hand-off and if. The
+census registration's comment names the holds and why the self-test's TIMEOUT is 240 s. Red on state
+A: 24/28 and 19/21.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+```
+git commit -F <message file> -- tests/test-sycl-moe-ptr-table-lease-census-source.py \
+  tests/test-sycl-moe-ptr-table-retention-source.py tests/CMakeLists.txt
+```
+B-GREEN:
+```
+sycl(moe): the prompt pointer-table readers hold their table's bundle on every exit (llama.cpp-9c1l)
+
+R1 (the prompt MMVQ entry) snapshotted its table's bundle after its kernels, and R2 (the planned prompt
+batch) retained its snapshot only when the dispatch succeeded. A refusal after the compact-list build
+was queued, or an exception after the first submission, left work that reads the table with nothing of
+the reader's own holding the experts, and neither snapshot held the slots' handles. Both now take the
+table's cached bundle into moe_ptr_table_bundle_hold before their first queued read of the table. R1
+hands it one barrier after its kernels (its compact-list snapshot retains to the same barrier); R2 hands
+it the dispatch's event, or a barrier, before the if on the result. Any other exit holds it to a barrier
+from the destructor. The type moves to common.hpp beside the cached bundle's getter, so mmvq.cpp can use
+it, and its allowlist entry moves with it. R5c reads no table and is graded so. No host wait; a refused
+R2 dispatch pays one barrier.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+```
+git commit -F <message file> -- ggml/src/ggml-sycl/common.hpp ggml/src/ggml-sycl/ggml-sycl.cpp \
+  ggml/src/ggml-sycl/mmvq.cpp scripts/sycl-alloc-zone-contract/allowlist.json \
+  docs/backend/sycl-memory-design.md docs/backend/sycl-static-storage-inventory.csv
+```
+
+**Gotchas:**
+- **Where R1's hold goes.**
+  - After `const queue_ptr stream = ctx.stream();`, and directly before `allow_compact_alloc`. Not at the entry's top:
+    every refusal before the hold (the batch threshold, the layout and type checks, which run on every probe of every
+    layout the caller tries) would then pay a barrier for nothing queued.
+  - Not after `compact_ready`: `ggml_sycl_moe_prepare_compact_list` itself queues nothing, but the build follows at
+    once.
+  - In the body's own block: in a nested block it would hold to a barrier before the kernels
+    (`r1-hold-in-its-own-block`).
+- **R1's hand-off goes before its snapshot block, not inside it.** The snapshot block runs under `use_ptr_table &&
+  src0_extra && ...`, and the hand-off must run on every returning path (`r1-hand-off-under-a-condition`).
+  `use_ptr_table` is true on every path after pair A, but the condition stays: see "Not checked" (llama.cpp-ck2i).
+- **R2's hand-off is a block before the `if`.** After the `if`, a refused dispatch would leave its hold to the
+  destructor. That still holds to a barrier, but the census pins the form (`r2-retains-only-on-success`), and the doc
+  grades the refusal as a hand-off.
+- **Pass a copy, not a move** (Task 4f): `hold_until` passes the member as an lvalue. The 4f mutant
+  `hold-publishes-by-move` now edits `common.hpp`.
+- **The header.**
+  - `common.hpp` forward-declares `ggml_tensor_extra_gpu` (2409). A `static_cast` from `void *` to a pointer to an
+    incomplete type is well-formed, and the getter takes the pointer, so the header needs no new include.
+  - Delete the gs definition in the same commit: two definitions of one class, in a header and in gs, would not
+    compile in gs.
+  - No other file defines the type (measured: `common.hpp` and the census only).
+- **Inline members.** The member functions are defined in the class, so they are implicitly inline. Do not move them
+  out of the class into `common.hpp` without `inline`: every TU that includes the header would define them.
+- **G-CATCH.** No new handler. The one `catch (...)` moves with the type, and its allowlist entry must name
+  `common.hpp`. With `ggml-sycl.cpp` the contract reports the stale entry and a new G-CATCH (measured, 2 findings).
+- **The ERROR text changed** from `decode reader: a pointer table's` to `pointer-table reader: a table's`. A gate that
+  still greps 4f's text is fail-open (it can only read 0). Every scoring line below uses the new text.
+- **The census's line base.** The doc rows cite the tip of this task's branch, as the fifth line base. Re-derive every
+  cite with `cat <file> | grep -n` after the last rebase or merge of master, before the GREEN commit. Checklist
+  (state-B line: the anchor to grep; all read at state B):
+  - `common.hpp` 2469: `struct moe_ptr_table_bundle_hold {` (7 doc cites).
+  - `mmvq.cpp`, the R1 row:
+    - 22053: `bool ggml_sycl_mul_mat_id_vec_q(`;
+    - 22189-22193: `if (!retained_expert_ptrs) {` through its `}`;
+    - 22236: `const queue_ptr stream` (inside the entry, not the dispatcher's at 17682);
+    - 22402: `moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());`;
+    - 22432: `ggml_sycl_build_moe_compact_list(*stream, compact_ptrs, expert_ptrs,`;
+    - 22453, 22463, 22511, 22558, 22573: the five `return false;` between the hold and the hand-off (the last carries
+      `// Fall back to AOS dispatch`);
+    - 22976-22977: `const sycl::event table_done = stream->ext_oneapi_submit_barrier();` and
+      `table_hold.hold_until(table_done);`;
+    - 22978-22985: `if (use_ptr_table && src0_extra && ctx.device >= 0` through its `}`.
+  - gs, the R2 row:
+    - 101223-101225: `const void * const * expert_ptrs_dev =`;
+    - 101241: the hold;
+    - 101242-101246: `const bool                batched_ok = mmvq_moe_batched_dispatch(`;
+    - 101249-101253: the hand-off block.
+  - gs, the R5c row:
+    - 103544: `auto retain_pp_dispatch_until_done = [&]() {`;
+    - 103569-103582: `if (!pp_gpu_leases.empty()) {`;
+    - 103575-103576: `std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle =`;
+    - 103584: `release_prompt_down_soa_once(true);`;
+    - 104211, 104461, 104615: the path's three `cgh.parallel_for(`;
+    - 104524: `ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row, &expert_layout);`;
+    - 104538: `pp_gpu_leases.push_back(std::move(expert_gpu_lease));`;
+    - 104681 and 104732: `retain_pp_dispatch_until_done();`.
+  - R5a and R8-R10 keep 9063b15343's lines, under the sentence that names that base (the fourth: "the tip of the
+    branch that adds the decode readers' bundle hold"); gs is the same file at BASE. Keep that sentence, or re-derive
+    them too.
+  - The doc's own line numbers in File scope are at BASE: +9 from 9063b15343's doc.
+- **Recording.**
+  - R1 has one recording refusal, at 22590: no compact buffer under recording, and nothing that reads the table
+    queued before it. It now leaves through the destructor, which records one barrier and publishes the bundle to
+    the recording's retention. Before this task it recorded nothing more.
+  - The refusal at 22580 runs only when no graph is being recorded (22563), and its
+    `ctx.moe_graphs_disabled_once = g_ggml_sycl_graph_recording;` stores false there.
+  - `moe_graphs_disabled_once`, set at 22590, no longer stops a replay. gs 133718-133766 turns it into a selective
+    re-record (`moe_graph_rerecord`), or clears it under the graphlet replay probe. When that recording's retention
+    releases the bundle was not traced ("Not checked"; llama.cpp-h8o0).
+- **Static storage.** No static is added or moved. The CSV changes only line and span columns in gs (542 rows,
+  measured), so regenerate it; never apply a stored diff.
+- **Comments** give reasons, not ticket ids. Keep every line at 120 columns or less. The edited lines measured at 120
+  or less.
+- **C++17.** No designated initializers.
+- **Lifecycle census.** It counts `catch (...)` only as lower bounds, so it passes (measured). Run it with the
+  alloc-zone contract on the branch tip before the merge build (memory: "implementer sweeps miss the ctest-registered
+  contracts").
+- **Realigned declarations.** clang-format aligns consecutive declarations, so each hold realigns the lines under it:
+  R2's `const bool                batched_ok = mmvq_moe_batched_dispatch(` (gs 101242 at state B), and R1's
+  `allow_compact_alloc` and `compact_ready` (`mmvq.cpp` 22403-22404 at state B). A contract that matches such a line as
+  a literal then reads it as gone: 4f's hold broke the gate-up contract that way. The retention contract's L44 matches
+  R2's line, so pair B edits it. The census's checks match these lines with `flex`, which takes any run of spaces; only
+  its mutants' anchors (`R1_COMPACT`, `R2_DISPATCH_LINE`) carry state B's spacing. No other contract under `tests/`,
+  `scripts/` or `ggml/src/ggml-sycl/tests/` matches the three declarations (grepped at state B), and every swept
+  contract has the same rc at BASE and state B (Sweeps). If clang-format realigns anything else in your tree, grep the
+  contracts for the old line before the commit.
+- **Formatting.** `git-clang-format-19 --diff` against the step-0 sha checks only your hunks. Never
+  `clang-format-19 -i`: the files carry unrelated drift.
+
+**What the lead runs on the device.** Lead only, one run each. Before each run, take GPU.lock and check the GPU host
+backing figure, as CLAUDE.md says. No gate passes `-ngl` or shrinks the GPT-OSS context. "Master" below means this
+task's parent on master, run once in the same form in the same session; a stored md5 is never the reference. Arm 6
+is the one declared exception to "one run each": a paired speed verdict, four runs.
+
+*Which model reaches which reader.* The code shows only these limits; no run has shown a reach.
+- **R1** handles only Q4_0, Q8_0 and MXFP4. It takes a batch only up to `n_experts * 16 / top_k` (mmvq.cpp
+  22094-22127, with `GGML_SYCL_ONEDNN_PP_MIN_BATCH` at its default 16).
+  - **GPT-OSS 20B (MXFP4):** 32 experts and top-4, so batches of up to 128. A 512-token ubatch is refused before the
+    hold, so `llama-bench -p 512` cannot reach it, nor can the 4065-token prompt unless its last ubatch has 128 tokens
+    or fewer. No GPT-OSS run reaches it at default flags: the batched oneDNN prompt executor claims its multi-token
+    ops and the probes are skipped (gs 96496-96527). The registered test `test-moe-decode-q8-0-soa` does, with that
+    executor off in a child process (arm 2b).
+  - **Qwen3.8:** if its experts are IQ4_NL, as its file name says (memory: a file name is not its expert type), it is
+    refused at R1's type check, before the hold.
+  - **Inkling (BF16)** is refused at `not_quantized`, before the hold. BF16 has no MMVQ route at all (4f's R5a).
+- **R2** runs only with the opt-in cross-card expert path (`GGML_SYCL_MOE_MULTI_GPU=1`) active on more than one
+  routable device, or with `GGML_SYCL_MOE_SINGLE_GPU_PP_PLANNED_BATCHED=1`. It also
+  needs an expert cache, a placement plan with at least one entry, and a layout MMVQ's batched dispatch supports (gs
+  101205-101208, 101332-101341). Which model on which card has a placement plan at the arms' contexts is not shown by
+  the code.
+- **R5c** reads no table, and its code does not change. No arm is needed for it.
+
+Arms:
+1. **Mistral B70 count gate.** The CLAUDE.md command with `level_zero:0`. The output starts
+   `1, 2, 3, 4, 5, 6, 7, 8, 9, 10` and stops at 10. Mistral is dense and reaches no reader. It shows that the edited
+   files compile into a working backend.
+2. **GPT-OSS B50 chat gate.** The CLAUDE.md command, unchanged, under `timeout 60`, with stdout to `<R>.out` and
+   stderr to `<R>.err`. Scoring:
+   - `cat <R>.out | grep -cx '1, 2, 3, 4, 5'` = 1;
+   - `cat <R>.out <R>.err | grep -ac "pointer-table reader: a table's"` = 0 (`GGML_LOG_ERROR` prints at `llama-cli`'s
+     ERROR threshold, on stderr).
+   
+   It reaches R9 and R10 (Task 4f), whose hold's type moved. It is not R1's vehicle: at default flags the batched
+   oneDNN prompt executor claims GPT-OSS's multi-token MoE ops, gate, up and down, and the coalesced, SOA and AoS
+   probes are skipped (gs 96496-96527, `stage=skip-legacy-probes`); the MXFP4_I8 down probe (gs 96482-96495) needs an
+   I8 plan that route policy disables.
+   
+   2b. **R1's vehicle: `test-moe-decode-q8-0-soa`, B50.** Its case `prompt-vec-q` runs a four-token prompt through
+   `ggml_sycl_mul_mat_id_vec_q` (R1), in a child process with `GGML_SYCL_MOE_PP_ONEDNN_F16=0`, and fails unless the
+   SOA kernel was launched from vec_q (`site=vec_q`) on the compact table (`table=compact`), that is, after R1's
+   compact build, inside the hold's window, and unless the result matches the CPU backend (NMSE). The registration
+   (`ggml/src/ggml-sycl/CMakeLists.txt`, `add_test(NAME test-moe-decode-q8-0-soa ...)`, inside
+   `if (NOT GGML_BACKEND_DL)`, which `build/CMakeCache.txt` has OFF) pins `ONEAPI_DEVICE_SELECTOR=level_zero:1`,
+   labels it `model` and sets `TIMEOUT 600`. The test echoes every backend log line to stderr
+   (test-moe-decode-q8-0-soa.cpp 134, 171), so the hold's ERROR line would show. Lead only, once, under GPU.lock, with
+   the GPU host backing sampled before and about 5 s after:
+   ```
+   cd <X> && { test -x build/bin/test-moe-decode-q8-0-soa || ./scripts/sycl-build.sh test-moe-decode-q8-0-soa; }
+   source /opt/intel/oneapi/setvars.sh --force
+   ctest --test-dir build -R '^test-moe-decode-q8-0-soa$' --output-on-failure -V > <R>.log 2>&1; echo "rc=$?"
+   ```
+   Scoring:
+   - `rc=0`;
+   - `cat <R>.log | grep -c 'CASE name=prompt-vec-q .*pp_onednn_f16=0 .*site=vec_q want_site=vec_q .*table=compact want_table=compact .*-> PASS'`
+     = 1: R1 ran its compact build and kernel under its hold and returned true, with the right result;
+   - `cat <R>.log | grep -ac "pointer-table reader: a table's"` = 0;
+   - a skip (exit 77: ctest lists the test as `Skipped` and still prints "100% tests passed") prints no CASE line, so
+     a CASE count of 0 is "R1 not verified", never a pass.
+   
+   The test carries its own oracle (the CPU backend). The lead runs it once on master before the branch, so the arm
+   is known to pass before this task depends on it.
+3. **GPT-OSS B50, 4065-token prompt, R2's vehicle and the long real-text arm.** The env var changes the route, so
+   master's tree runs the same form once, in the same session. First check the prompt:
+   `md5sum <X>/docs/backend/data/lazy-reclaim/deep-prompt.txt | cut -c1-12` prints `860615ab74d6`. Then, from each
+   tree, under GPU.lock with the host-backing samples:
+   ```
+   GGML_SYCL_MOE_SINGLE_GPU_PP_PLANNED_BATCHED=1 GGML_SYCL_MOE_ROUTE_LOG=1 GGML_SYCL_MOE_PP_PHASE_TRACE=1 \
+   ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 <X>/build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf \
+     -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' \
+     --reasoning-format none --reasoning-budget 0 -f <X>/docs/backend/data/lazy-reclaim/deep-prompt.txt \
+     -n 256 --seed 42 --temp 0 -v > <R>.out 2> <R>.err; echo "rc=$?"
+   ```
+   stdout (`<R>.out`) is the text plus `llama-cli`'s per-run timing line `[ Prompt: %.1f t/s | Generation: %.1f t/s ]`
+   (tools/cli/cli-context.cpp 655-660, written to stdout under `--simple-io`); every log line is on `<R>.err`.
+   Scoring:
+   - `rc=0` for both trees;
+   - the text md5, `cat <R>.out | grep -av 'Prompt: [0-9.]* t/s' | md5sum | cut -c1-10`, equals master's;
+   - `cat <R>.err | grep -acF '[MOE-ROUTE] planned PP batched dispatch tensor='` >= 1 shows R2 ran with its hold
+     (a `GGML_LOG_INFO` line: it needs `-v`; it stops at 64 lines). A count of 0 on both trees means R2 was not
+     reached on the B50, because GPT-OSS 20B has no placement plan there or the layout is unsupported: record
+     "R2 not verified" and say which. A count that differs between master and the branch is a route change to explain;
+   - `cat <R>.err | grep -ac "pointer-table reader: a table's"` = 0;
+   - `cat <R>.out <R>.err | grep -acE 'graph_compute failed|failed to decode|ZONE-PLAN-BUG'` = 0.
+4. **Qwen3.8 B70 deep prompt.** The existing arm, unchanged (4f's arm 3b: `GGML_SYCL_MOE_ROUTE_LOG=1
+   GGML_SYCL_QUEUE_PROFILING=0`, `fmcp/vwmj/deep-prompt.txt`, `timeout 1800`). It reaches neither prompt reader, but it
+   does reach R8, whose hold's type moved. Scoring:
+   - text md5 equals master's;
+   - `grep -acF '[MOE-ROUTE] decode direct tensor='` >= 1. A count of 0 makes the arm "not verified", never a pass
+     (Task 4f's arm 3b). The line is `GGML_LOG_INFO` (gs 94665); the `plainv` mode passes `-v` and sends stderr to
+     `<D>/<tag>.err`, so read it there;
+   - `grep -ac "pointer-table reader: a table's"` = 0;
+   - no `graph_compute failed|failed to decode|ZONE-PLAN-BUG`.
+5. **Inkling B70.** The existing arm, unchanged (`-lm mmap -c 8192`, 4f's arm 3 with `GGML_SYCL_MOE_ROUTE_LOG=1
+   GGML_SYCL_MOE_MULTI_GPU=0`, `timeout 900`). It reaches R5a, whose hold's type moved. It keeps `-c 8192`: Inkling
+   does not load at the default context on master (the Inkling session runs it at `-c 8192`); this is Task 4f's
+   vehicle as measured, and it is not a GPT-OSS gate. Scoring:
+   - it counts to 10;
+   - `grep -acF '[MOE-ROUTE] bf16 direct tensor='` >= 1. A count of 0 makes the arm "not verified", never a pass. The
+     line is `GGML_LOG_INFO` (gs 91485): the command carries `-v` (Task 4f's arm 3);
+   - `grep -ac "pointer-table reader: a table's"` = 0;
+   - no refusal line (4f's `nofallback`): both of these print 0:
+     ```
+     cat <D>/<tag>.out <D>/<tag>.err | grep -acE \
+       'graph refused before submission|ZONE-PLAN-BUG|graph_compute failed|failed to decode|failed to eval'
+     cat <D>/<tag>.err | grep -acE '\[SYCL-GRAPH\] (recording failed, disabling graphs|re-record\+re-finalize failed)'
+     ```
+6. **B50 GPT-OSS ABBA.** From each tree, in the order A, B, B, A (A master, B the branch), under GPU.lock with the
+   host-backing samples:
+   ```
+   ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 <X>/build/bin/llama-bench -m /models/gpt-oss-20b-mxfp4.gguf \
+     -p 512 -n 128 -o md > <R>.md 2> <R>.err; echo "rc=$?"
+   ```
+   - Neither prompt reader runs here (R1's threshold; R2 off on one card). The arm checks that the type's move to a
+     header and the R1 and R2 edits cost the default routes nothing, decode's R9 and R10 holds included.
+   - A consistent drop of 2% or more in both B arms is a fail to investigate.
+   - `llama-bench` drops every log line without `-v`, so this is not a route control.
+7. **Kernel log** after the runs:
+   `journalctl -k --since "1 hour ago" --no-pager | grep -iE 'GT reset|guc_id|CAT error'` is empty.
+
+None of these arms can force R1's or R2's refusal or exception window. Those exits are shown by the contract alone,
+as in Tasks 4d and 4f. Arms 2b and 3 show, when their counts are >= 1, that the returning path of each prompt reader
+runs with its hold and keeps its tokens.
+
+**Answers to what Task 4f's review left to this task** (t4f-qual-a1-report.md, "What Task 4g inherits"):
+1. **`hold_until` takes the first event only.**
+   - R1 hands its hold one barrier, after its last kernel and its debug copies. Nothing after the hand-off reads the
+     table: `local_temps.release_after` is before it, and the snapshot retain and `return true` after it.
+   - R2 hands the dispatcher's completion event, the one R8 hands its own hold under Task 4f, or a barrier when the
+     dispatcher set none. That the event follows the dispatcher's every queued read of the table is 4f's premise for
+     R8, not re-traced here. After it R2 queues nothing that reads the table: a log, the profiler's counters,
+     `return true`.
+   - So neither reader needs a second hold.
+2. **R2's refusal.** The hand-off block is the last statement before `if (!batched_ok)`, so a refusal pays one
+   barrier when the dispatcher set no event. `EXIT_WORDS` is not widened: `prompt-readers` uses 4f's rule unchanged.
+   R1's five refusals between its hold and its hand-off are counted by `r1-hold` (`R1_REFUSALS = 5`), and each pays
+   the destructor's barrier.
+3. **Compact and missing handles.**
+   - R1 keeps its snapshot of `used_compact_dispatch` and `used_compact_missing` beside the hold, retained to the same
+     `table_done`.
+   - On R1's refusals and exceptions, the compact list is not retained.
+   - R2's dispatcher (R8's) retains no compact list on any path, as under 4f.
+   - The compact and missing handles are the extra's own allocations, replaced on growth with no barrier (row R4).
+     That gap is not this task's: llama.cpp-tawc. The hold does not take them, because they are not the table's
+     experts.
+4. **`HOLD_DECL` pins `*ctx.stream()`.**
+   - R1's `stream` is `ctx.stream()` (mmvq.cpp 22229), and every R1 submission names `stream` or `*stream` (read).
+   - R2's `stream` is `ctx.stream()` (gs 96589), and its dispatcher submits on `ctx.stream()` (mmvq.cpp 17682).
+   - So both holds are on `*ctx.stream()`, and `HOLD_DECL` and `HOLD_FORMS` are unchanged. R5c takes no hold.
+5. **The type moves to `common.hpp`.** With it move:
+   - `HOLD_DEF`'s search (now `common.hpp`);
+   - `HOLD_SITES` (keyed by file and definition);
+   - the allowlist entry's `file` (measured: the old file fails, 2 findings);
+   - the CSV, which is regenerated.
+6. **`GS_SNAPSHOT_READERS`.**
+   - It goes from 5 to 3. R2's snapshot is deleted. The constructor's getter call left gs and is now counted in
+     `common.hpp`, where `bundle-hold` allows it alone. R5a's and R5c's snapshots and R5b's getter call remain.
+   - `GS_SNAPSHOT_SITES` goes from 6 to 5.
+   - `HOLD_SITES[(gs, ggml_sycl_mul_mat_id)]` goes from 4 to 5 (R8, R9 twice, R10, R2), and `(mmvq,
+     ggml_sycl_mul_mat_id_vec_q)` is 1.
+7. **M1's in-order argument.** It holds for R1 and R2: their kernels are on `ctx.stream()`. R5c's dispatch also runs
+   on `ctx.stream()` (`ggml_sycl_mul_mat(ctx, ...)`), but it reads no table, so the premise does not apply to it.
+
+**Not checked:**
+- The C++ was not compiled, and nothing ran on a device.
+- That any run reaches R1 or R2 (arms 2b and 3 say so when they do).
+- That any run takes R2's dispatcher refusals after the compact build, or R1's five refusals.
+- Under recording, when the retention of a recording that met R1's refusal at 22590 releases the bundle the
+  destructor published to it (llama.cpp-h8o0).
+- That R2 never runs under recording: gs 96583-96588 throws for host routing under recording, and R2 needs a placement
+  plan; not traced to the end.
+- R1's `use_ptr_table` is true on every path after pair A, so the `if (!use_ptr_table)` arm (`src0_d`, mmvq.cpp
+  22424-22428 at BASE) and the `use_ptr_table` terms in R1's conditions are dead. They were left, as a separate
+  clean-up, so this task's diff stays the table's (llama.cpp-ck2i). When that clean-up drops the `use_ptr_table`
+  term, `R1_PARAM_SITES` becomes 2.
+- The compact list and the missing flag on R1's refusal and exception exits, and on R2's and R8's every exit (row R4;
+  llama.cpp-tawc).
+- Whether R1's work queued before a refusal or an exception reads an operand the table does not name, while the
+  caller retains the operand leases only when R1 returns true (row R7; llama.cpp-gk8d).
+- R1's synchronous readback of the missing flag (22575-22577) waits on the host on the dispatch path, before this task
+  and after it (llama.cpp-q2je).
+- R5c's exception gap: an exception other than `ggml_sycl_fallback_error` leaves the per-expert path with
+  `pp_gpu_leases` unretained. Its own ticket: llama.cpp-km62.
+- That a storage record and its slot name the same entry (carried from 4f's P7 note; P7 is now removed).
+- The swept contracts that fail at BASE and at state B alike (Sweeps): three `test-llama-*` contracts,
+  `test-skip-policy.py` and `test-sycl-alloc-policy.sh` fail on master 1b41c2e968 too. Not this task's; not
+  diagnosed.
+
+**Departures from the stub:**
+- **The stub says three prompt readers read the table. The code says two.** R5c's step retains the experts' own
+  leases and a snapshot ahead of a P10 release. No R5c kernel reads a table (Description). R5c gets no hold and is
+  graded "Not a table reader"; its snapshot stays.
+- **The stub places R1's snapshot "after its kernel" and its exposure at "a throw".** R1 also has five `return false`
+  refusals after its compact build or synchronous copy. Three of them (22638, 22685, 22700) leave a queued build that
+  reads the table.
+- **The stub says R5c "snapshots after the prompt-down dispatch" at gs 103316-103325.** At BASE that step is at
+  103593-103634, and its exposure is the per-expert path's non-fallback exception, which is not a table read.
+- **The stub cites R2 at gs 101020-101041.** At BASE it is 101204-101341, after 4f's edits and the master merge it
+  carries.
+- **The stub leaves open "the type moves, or R1 gets its own".** The type moves (Description).
+- **The stub leaves the xstp block's place open.** It is this task's first pair.
+- **The stub's "Census pins and mutants as in 4f".** R2 reuses 4f's held-reader check through a shared
+  `check_held_readers`. R1 needs a check of its own (`r1-hold`): its hand-off is a barrier with no `_set` flag, it has
+  traced refusals inside its window, and it is in `mmvq.cpp`.
+- **Not in the stub: the census self-test's `TIMEOUT`** goes from 120 to 240, in A-RED: 87 mutants measured 88.86 s
+  at a load near 62, and pair B takes them to 107.
+- **Not in the stub: the canonical AoS handles contract** counts the payload builds in `mmvq.cpp`, and pair A changes
+  that count from 5 to 2.
 
 ### Task 5a: Source contract: a fill whose source is a cache entry holds its lease until the fill's event
 
@@ -6200,23 +8940,37 @@ pinned site block and its table row:
 
 ### Task 6: Each retire records its last command's event; the event-less deferred frees go (llama.cpp-8kul)
 
-**Status (2026-11-30, drafter `draft-t6-a1`; plan review rounds 1, 2a and 2d applied):** split into Tasks 6a, 6b,
-6c and 6d below. 6a and 6b are being implemented; 6c and 6d are not started.
-Every cite of code is read at master `4bd013174d`. `unified-cache.cpp`, `unified-cache.hpp`,
-`mem-handle.hpp`, the mock, `tests/CMakeLists.txt` and `debt.json` are unchanged at master `3ebe2ceddc`;
-`ggml-sycl.cpp` is not (T4b's merge `a0be68e43f` and daee's merge `3ebe2ceddc` moved it), so read its cites at
-`4bd013174d` (`git show 4bd013174d:ggml/src/ggml-sycl/ggml-sycl.cpp`). `docs/backend/sycl-memory-design.md` moved
-2 lines (the hunk below applies with offset 2), and the static-storage inventory was regenerated after `4bd013174d`,
-so each part regenerates it instead of applying a row.
+**Status (2026-11-30, round 3, drafter `draft-t6-b1`; plan review rounds 1, 2a and 2d applied to the earlier text,
+plan review rv-t6-plan-r3 to this one):** split into Tasks 6a, 6b, 6c and 6d below. 6a (tip `1f4d9e5ef2`) and 6b
+(tip `30c01e9bd8`) are implemented, reviewed and merged: 6a as master `d52628be88`, 6b as master `1b41c2e968`. Their
+text stays as planned, with an "As implemented" paragraph each: the code and the tracker's departures comments win
+over their hunks. 6c and 6d are not started. They are re-anchored on `97940d92fd`, 6b's branch tip after it merged
+master `56342ee61a` and 6a's tip: the tree 6c starts from. Master `1b41c2e968` has the same tree.
 
-**How the code below was checked.** Each part was applied by script, in order, to a scratch copy of `4bd013174d`.
-On that copy the drafter ran:
-- the new source contract, RED on the part's base and GREEN on its tip;
-- the alloc-zone checker, its witnesses, the lifecycle source contract and the static-storage classification check;
-- `clang-format-19 --dry-run --Werror` on every touched line range.
+Where the cites are read:
+- 6c, 6d, the premise below and the list of `enqueue_deferred_free` calls: at `97940d92fd`
+  (`git show 97940d92fd:<path>`), unless the cite says otherwise. `unified-cache.cpp` is unchanged from `4bd013174d`
+  up to line 17344, so a uc cite below that line reads the same at both.
+- gs (`ggml/src/ggml-sycl/ggml-sycl.cpp`) cites: at `4bd013174d`, as drafted. Master's merges since moved some.
+- 6a's and 6b's planned text and the three facts from Task 5b's review: at `4bd013174d`, as drafted. Their "As
+  implemented" paragraphs are read at `97940d92fd`.
+- 6c's hunk headers are at `97940d92fd`, 6d's at 6c's tip. Each part regenerates the static-storage inventory
+  instead of applying a row.
+
+**How the code below was checked.** 6c and 6d were applied by script, in order, to a scratch copy of
+`97940d92fd` (6d on top of the 6c tree). On those copies the drafter ran, with miniconda's python3 first on PATH:
+- the source contract: on the part's RED tree without `--self-test` (the FAIL lines) and with it (the `did not apply`
+  lines), and with `--self-test` on its tip;
+- the alloc-zone checker and its `--witnesses` run, the lifecycle source contract with `GGML_SYCL_WITNESS_CHECKS=1`,
+  the direct-stage source lease contract, `test-sycl-stream-dma-refusal-source`, and the static-storage audit with
+  `--check` and `--check-classification`;
+- the 43 source contracts the earlier draft swept (with lifecycle and alloc-zone, 45 result lines) on `97940d92fd`,
+  6c's tip and 6d's tip. On `97940d92fd`: 45 result lines, every one rc 0;
+- `clang-format-19 --dry-run --Werror --lines=A:B` on every touched C++ range, and a 120-column check.
 
 Outputs are quoted in each part. The C++ (product code and mock cases) was **not compiled or run**: each mock output
-below is the expected one, not a measured one.
+below is the expected one, not a measured one. 6a's and 6b's figures are the implementers', the reviewers' and the
+lead's, from the tracker.
 
 **Why four parts.** The single task held four behaviours. Each has its own failure, its own RED and its own lead
 check:
@@ -6228,9 +8982,31 @@ check:
 | 6c (`llama.cpp-lhy2`) | A model-scoped reclaim releases each erased entry once, through its owner (the old step 2b, round 10d C1). | mock `release once`; contract extension | 6b | 6d |
 | 6d (`llama.cpp-tncu`) | A retire frees behind its last write, not behind a barrier on every queue, unless its entry records no write. The event-less raw free is deleted, and the event-less managed free is renamed for its one caller (the old steps 1, 2, 4, 5b, 6, 7 and RED 1, and step 0's readiness query; step 0's skip counter moves to T8g). | mock `no barrier`; contract extension | 6a, 6b, 6c | T7, T8a, T8b, T8g, T9, T10, T11 |
 
-**Merge order:** the filed edges order 6b before 6c, and 6a and 6c before 6d. 6a may merge at any point before 6d
-(6b's dependency text). Each part's mock case and `run_case` line go above the three host-fallback cases
-(mock 1021-1027). `host fallback dropped` must stay last: it leaves a queued free for the shutdown's pre-census pass.
+**Merge order:** the filed edges order 6b before 6c, and 6a and 6c before 6d. 6b's branch already contains 6a's tip
+(`97940d92fd` merged `1f4d9e5ef2`), so master took 6a (`d52628be88`), then 6b (`1b41c2e968`), and takes 6c, then 6d.
+
+**The mock's run order** (read from the code at `97940d92fd`; the drafter did not run the mock). `main` runs, in order
+(mock 1290-1305): lease event, full zone, dma resize, dma handout, dma slice after resize (6a), lazy model reclaim
+(6b), host fallback, host fallback keeps its bytes, host fallback ready event, lease bag (4e), host fallback dropped.
+What the order rests on:
+- `host fallback dropped` runs last. The mock's comment above it requires that, so no later pass releases the free it
+  leaves for the shutdown, which `main` checks (mock 1312-1315).
+- `run_case` (mock 217-230) checks after each case that no retired entry is pending, every WEIGHT byte is back and
+  the retained store is empty. Its `settle` runs no deferred-free pass, so a case starts with an empty deferred queue
+  only if the case before it drained it.
+- At `97940d92fd` 6b's case depends on that: its reclaim releases every queued free that has an event, so a free
+  another case left would come back in the same call. It sits right after 6a's case, whose end drains the queue.
+  `dma resize` and `dma slice after resize` depend on it too: each counts the `sycl::free` calls of a gated pass after
+  a bare pass that neither waits nor checks (mock 856, 993), and each runs right after a case that ends with a wait
+  and a pass (`full zone`, `dma handout`).
+
+From 6c no case that counts what a pass or a model-scoped reclaim returns depends on another case having emptied the
+queue. 6c adds a mock helper, `drain_deferred_frees` (after `run_case`), that waits the queue, runs one deferred-free
+pass and checks that nothing is pending. 6c calls it first in 6b's case, in its own, and in the two DMA cases that
+count the `sycl::free` calls of a gated pass (`dma resize`, `dma slice after resize`); 6d calls it first in its case.
+With `run_case`'s checks, each of those cases then starts from a known state wherever its line sits above
+`host fallback dropped`. 6c's `release once` goes right after `lazy model reclaim`, and 6d's `no barrier` right after
+`release once`; step 1 of each says what the case needs and what it leaves.
 
 **Tickets.** 6a `llama.cpp-bgu1`, 6b `llama.cpp-hrje`, 6c `llama.cpp-lhy2`, 6d `llama.cpp-tncu`. Each part's heading
 and commit subjects name its own ticket. `llama.cpp-8kul` is their parent and depends on `llama.cpp-tncu`, so text
@@ -6261,16 +9037,16 @@ own tip and again on its merge commit; no part's arms are batched with another p
   slot's owner. The slice kernel that reads the slot depends on that copy (`kernel_deps{ copy_evt }`, uc 19480), and
   from 6a it holds the slot's owner until its own event. So the write and the read are both covered.
 
-**Premise shared by 6b, 6c and 6d (read at 4bd013174d).** Readers are covered by leases, not by a barrier. A retire
-finalizes only an entry whose in-use count is zero. Where a reader holds no lease, a barrier was the only cover, so
-each path is listed:
+**Premise shared by 6b, 6c and 6d (uc cites at `97940d92fd`; gs cites at `4bd013174d`).** Readers are covered by
+leases, not by a barrier. A retire finalizes only an entry whose in-use count is zero. Where a reader holds no lease,
+a barrier was the only cover, so each path is listed:
 - **Expert entries (`release_entry_allocation_locked`, uc 17236-17304).** MoE readers hold the table's leases, retired
   behind a barrier on the execution queue (T4a rows P1-P5, R1-R5; T4b proves P5). P10's drop has no barrier. The three
   decode readers that relied on the bag alone retain their own bundles from T4c on. Fill sources are leased by their
   callers (T5a).
-- **Entries a model-scoped reclaim erases.** `weight_entry_reclaimable` (uc 17988) refuses an entry that is leased
+- **Entries a model-scoped reclaim erases.** `weight_entry_reclaimable` (uc 18073) refuses an entry that is leased
   beyond the caller's own leases, owned by a live model, or whose buffer owner is alive. `reclaim_weight_entries`
-  waits `queue_`, `dma_queue_` and `bcs_queue_` before it scans (uc 18369-18382). The comment at uc 18519-18528 says
+  waits `queue_`, `dma_queue_` and `bcs_queue_` before it scans (uc 18454-18467). The comment at uc 18604-18613 says
   a load "is NOT a quiescent point for other models". The premise holds because the erased entries are unleased and
   owned by no live model. 6b's release rests on each queued free's own wait, not on the boundary.
 - **Entries `ensure_cached` builds (the graph prestage's cache arm, gs 125320).** Owner-backed (uc 10071), with no
@@ -6282,8 +9058,8 @@ each path is listed:
   first (`eviction_tier`, uc 15217-15219). It takes the host arm (uc 17265-17272), which returns the block to its zone
   at once with no event, before and after 6d: no barrier ever covered it, and llama.cpp-l956 covers its readers too.
 - **Other owner-backed entries with no recorded write.** Only tests make them: `allocate_slot`'s owned slots (owner
-  at uc 13944 or 13994, no write event; its callers are tests) and `ensure_cached_alloc`'s entries (owner at uc 27801,
-  and uc 27722 on a realloc, no write event; no production caller, tests/test-sycl-unified-memory-e2e.cpp:33). Their
+  at uc 13944 or 13994, no write event; its callers are tests) and `ensure_cached_alloc`'s entries (owner at uc 27894,
+  and uc 27815 on a realloc, no write event; no production caller, tests/test-sycl-unified-memory-e2e.cpp:33). Their
   readers were not traced; they keep the same barrier. Two producers that look like these are not:
   `register_ready`'s production call (gs 5367) completes the entry `direct_stage_expert` published, which records its
   write (uc 11082-11083); and `register_host_expert_owned` stores its owner as the entry's storage owner too
@@ -6291,33 +9067,67 @@ each path is listed:
   arm (uc 17246-17250), which frees nothing and submits no barrier, before and after 6d.
 - **DMA staging (6a).** The slice kernel is the only reader after the copy, and from 6a it holds the slot's owner.
 
-**Every `enqueue_deferred_free` call at 4bd013174d.** All are in uc: nothing outside uc calls one, and
-`tests/test-sycl-unified-memory-e2e.cpp:54` is a comment.
+**Every `enqueue_deferred_free` call at `97940d92fd`.** All are in uc: nothing outside uc calls one.
+`tests/test-sycl-unified-memory-e2e.cpp:54` is a comment, and `tests/test-sycl-zone-reset-audit-source.py:480` names
+`enqueue_deferred_free(ref, *ev)` as text, a call that stays.
 - `(ref, event)`:
-  - uc 10463, 10992, 11308 and 25155: these stay;
-  - uc 17259: stays, as the owner arm's branch for an entry with a write event (6d step 4).
+  - uc 10463, 10992, 11308 and 25248: these stay;
+  - uc 17259: stays, as the owner arm's branch for an entry with a write event (6d step 4);
+  - uc 19019, 6a's pool release, `enqueue_deferred_free(alloc, sycl::event{})`: stays. A default-constructed event
+    reads complete, so 6a's frees are not event-less and 6d leaves them alone.
 - `(ref)`:
   - uc 17260: becomes `enqueue_deferred_free_behind_all_queues(ref)`, the owner arm's branch for an entry with no
     recorded write (6d step 4);
-  - uc 17318, inside the raw overload: takes the raw overload's event (6d step 5);
-  - uc 18926: 6a.
+  - uc 17318, inside the raw overload: takes the raw overload's event (6d step 5).
 
   6d renames the overload `enqueue_deferred_free_behind_all_queues`, so its one caller is visible (6d step 5).
 - `(ptr, size)`:
   - uc 17303: 6d step 5;
-  - uc 18038: goes with `free_stale_weight_allocs` in 6c;
-  - uc 18933: goes in 6a.
+  - uc 18123: goes with `free_stale_weight_allocs` in 6c.
 
   6d replaces the overload with `(ptr, size, event)`.
-- The declarations are at uh 6771-6775.
+- The declarations are at uh 6776-6778, beside `enqueue_deferred_zone_free` (uh 6779).
 
 ---
 
 ### Task 6a: A DMA slice holds its staging slot's owner until its own event, and the pool's release queues no barrier (llama.cpp-bgu1)
 
-**Status:** in implementation (2026-11-30). Anchored on master `4bd013174d`. The edits were applied by script to a
-scratch copy and are
-clang-format-clean on their lines. The Python checks in step 4 were run there. The mock was not compiled or run.
+**Status:** implemented and reviewed (spec review PASS, quality review PASS). Tip `1f4d9e5ef2` on `task/lr-t6a`:
+`72e760218c` RED, `24ffe48438` GREEN, `6b8bbe9e23` and `1f4d9e5ef2` the review fixes. It is merged to master as
+`d52628be88` (the gated merge of `1f4d9e5ef2` onto `56342ee61a`), and llama.cpp-bgu1 is closed. 6b's branch carries
+the same tip (`97940d92fd`). The code and the tracker's departures comments (llama.cpp-bgu1) win over the hunks
+below, which are the planned text, read at `4bd013174d`.
+
+**As implemented** (read at `97940d92fd`):
+- **The RED case streams two slots.** The quality review (M1) found that a one-slot, one-slice case passes a retain of
+  `staging.owners[0]` for every slice. The case now streams two slots and two slices of `EXPERT_BYTES / 2` behind
+  one gate: its copy half is at mock 936-972, the case at mock 974-1075. Its RED message is the planned one (mock
+  1055-1057). What it prints differs from step 1: `  old slots P0 P1, a pass with the slices gated: sycl::free calls
+  N, owners live=A B` (mock 1052-1054) and `  after the slices, a drain and a pass: an owner live=C` (mock 1067). The
+  implementer ran it: clean, `sycl::free calls 0, owners live=1 1`, then `an owner live=0`. With the retain of
+  `owners[0]`, and with the retain deleted, it FAILs at the RED message with `sycl::free calls 1, owners live=0 0`.
+  The case reads the live bits after it opens the gate, so under a mutant the bits are not diagnostic; the free count
+  is.
+- **Comments the reviews rewrote:** the `dma handout` probe's (mock 1118-1119; spec review M1), the default copy's
+  (uc 19551-19554; quality M3) and the retain's (uc 19571-19575; quality M4). A new comment above
+  `dma_stream_slice_fn` states what a slice function's event must cover (uh 5968-5970; quality M2). The release's
+  comment (uc 19013-19016) also says why the free is queued, not dropped: the release runs on a stream's thread
+  under `dma_staging_mutex_`.
+- **The code is the planned code.** The release (uc 19012-19022) queues each owner with
+  `enqueue_deferred_free(alloc, sycl::event{})` (uc 19019), and `stream_dma` retains `staging.owners[slot]` to
+  `kernel_evt` (uc 19576) before `buffer_events[slot]` is set.
+- **Measured at 6a's tip** (implementer, re-run by both reviewers): alloc-zone `G-CATCH=608` and PASS (607 from 6b,
+  which deletes a key); lifecycle PASS; `test-sycl-stream-dma-refusal-source` 8 passed; static-storage `--check` and
+  `--check-classification` rc 0 after a regeneration (line drift only); the mock 2 of 2 on `opencl:cpu`.
+- **Lead device arms at `1f4d9e5ef2`:** the GPT-OSS B50 chat gate passed. `test-mul-mat-host-streaming` passed as a
+  test and is **not verified** as an arm: it printed no `[UNIFIED-CACHE] DMA stream:` line and
+  `stream_dma_non_device_arrivals` stayed 0, so the run never reached `stream_dma` (the case "Lead device arms"
+  below foresees). The binaries were rebuilt under the arms (tracker comment c-ho3f). The merge gate ran both again
+  on `d52628be88`: the GPT-OSS B50 gate passed, and the host-streaming arm again printed no `DMA stream:` line
+  (`stream_dma_non_device_arrivals` 0), so on a GPU nothing exercises the changed path; the mock on `opencl:cpu`
+  covers it.
+- **Follow-ups filed:** llama.cpp-jqhz (`shutdown_resources`' raw staging arms) and llama.cpp-ousj (two concurrent
+  `stream_dma` calls share slots unordered).
 
 **Track:** C2c  **Depends on:** 5b (merged: the handout's owner copies, `retain_handles_until_event` at mh 967, and
 the default copy's owner retain), 5c (merged: the mock's case order).  **Must merge before:** 6d (edge
@@ -6685,15 +9495,42 @@ not this change.
 
 ### Task 6b: A model-scoped reclaim returns the frees queued when it is called, in the same call, after waiting their events (llama.cpp-hrje)
 
-**Status:** in implementation (2026-11-30). Anchored on master `4bd013174d`. Applied by script to a scratch copy on
-top of 6a. The new
-contract was run RED and GREEN there (outputs below), and the alloc-zone, lifecycle and static checks were run. The C++
-was not compiled. The mock was not run.
+**Status:** implemented and reviewed (spec review PASS, quality review PASS). Tip `30c01e9bd8` on `task/lr-t6b`:
+`a41025512e` RED, `775c152fdd` GREEN, `0db648d959` and `30c01e9bd8` the review fixes. The branch then merged master
+`56342ee61a` (`bd2b782d4d`) and 6a's tip (`97940d92fd`). It is merged to master as `1b41c2e968` (the gated merge of
+`97940d92fd` onto `d52628be88`, 2026-11-30; the merged tree equals `97940d92fd`'s), and llama.cpp-hrje is closed.
+The merge gate ran every device arm on the merge commit: the mock's three reclaim arms and the B50 eviction test (21
+run, 21 passed, 0 skipped) among them. Whether a GPU teardown finds a queued zone free with an event to wait was not
+measured. The code and the tracker's departures comments (llama.cpp-hrje) win over the hunks below, which are the
+planned text, read at `4bd013174d`.
+
+**As implemented** (read at `97940d92fd`):
+- **Run order.** The `run_case` line is right after 6a's (mock 1295), above the host-fallback cases and master's
+  `lease bag`, not last: the case needs an empty deferred queue ("The mock's run order" above). From 6c the case
+  drains the queue itself first (6c step 1), and its position stops mattering.
+- **The contract has 19 mutants, not 14.** The spec review (M3) added two checks: the release follows the end of the
+  direct-stage table block, not its lock line, and the copy takes no free out of `deferred_frees_` before its
+  release. The quality review (M4) widened the second to swaps and moves, required the waited mark after the wait,
+  and made the lock test a regex. The five new mutants: "release inside the direct-stage table block", "a snapshot
+  that takes the frees out", "a snapshot that swaps the frees out", "a free marked waited before its wait" and "a
+  wait under a cache lock". So step 2's code block below is not the file; 6c and 6d edit the file as it is at
+  `97940d92fd`.
+- **Comments the reviews rewrote:** the wait loop's proof (uc 17855-17860) and the declaration comment of
+  `wait_then_release_queued_frees` (uh 7008-7010). They say that none of this cache's own locks is held, that a model
+  free holds `g_cache_rw_mutex` shared, and that the walk's callers skip the walk while a graph is in flight.
+- **The design doc.** `docs/backend/sycl-memory-design.md` is in the file scope (below): three paragraphs now name
+  the model-scoped reclaim's waits.
+- **Measured** (implementer; re-run by the lead and the reviewers): the contract PASS and `self-test PASS (19
+  mutants)`; on `a41025512e`'s uc and uh, the six FAIL lines of step 2; alloc-zone `G-CATCH=607` and PASS; lifecycle
+  PASS; static-storage `--check` and `--check-classification` rc 0. The mock on `opencl:cpu`, 2 of 2: each arm prints
+  `WEIGHT available before the stage 233832448, when the call returns 233832448`.
+- **Lead device arms at `97940d92fd`:** `mem-handle-eviction` (21 of 21 in the binary's tally) and the GPT-OSS B50
+  chat gate passed. Not measured: whether a device teardown finds a queued zone free with an event.
+- **Follow-ups filed:** llama.cpp-awfp (pin the reclaim's entry points to the lifecycle callers) and llama.cpp-8hny
+  (a watchdog around the drain and the per-free waits).
 
 **Track:** C2c  **Depends on:** none open. Its text applies on 6a's tip, and its `run_case` line goes after 6a's. No
-filed edge orders it after 6a. If it merges first: applied in the order 6b, 6c, 6a, 6d on a scratch copy of
-4bd013174d, every hunk lands with an offset except the mock's `run_case` hunk in 6b, 6c and 6d, whose line then goes
-after whichever case is last; 6a's own hunks still apply. *Measured with `patch`.*
+filed edge orders it after 6a; its branch now contains 6a's tip (`97940d92fd`), so 6a merged first.
 **Must merge before:**
 - 6c (edge `hrje -> lhy2`): 6c's RED needs the same-call release to pass.
 - 6d: on a profiling run, 6d's arena arm queues a model-scoped reclaim's own zone frees.
@@ -6721,11 +9558,24 @@ unchanged; the line cites below are re-read at 4bd013174d.
   after the direct-stage source-lease block (1124-1130).
 - Test, mock: a helper, three named reclaim arms and the case, before `}  // namespace` (mock 980). The `run_case`
   goes after 6a's.
+- Modify `docs/backend/sycl-memory-design.md` (spec review M4; quality review M2 and M3; lines at `97940d92fd`): the
+  paragraphs "Nothing else decides" (83-86) and "On a run with queue profiling" (88-96) name the model-scoped
+  reclaim's waits as the exception to the no-wait rule, and "Model-scoped reclaim" (108-117, through "Its modes
+  (`weight_reclaim_mode`):") describes its last step and the locks its callers hold.
 - Regenerate `docs/backend/sycl-static-storage-inventory.csv`.
 
 **Description.** At 4bd013174d a model-scoped reclaim queues frees but releases none in the call:
-- The queued frees include an owner that a retire queued before the call (uc 17259-17260), and from 6c and 6d the
-  reclaim's own.
+- The queued frees include an owner that a retire queued before the call (uc 17259-17260), and the reclaim's own.
+  Read at `97940d92fd` (spec review M5 said the scan's erase queues the owner arm's frees; the code does not):
+  - the reclaim's own come only from `free_stale_weight_allocs`, called at uc 18824, before the release. Its last
+    arm (uc 18123) hands a block outside the arena and the layout pool to the raw overload, which queues it behind
+    `submit_barrier_all()`: through the `(ref)` overload for a tracked allocation (uc 17318, 17351-17376), directly
+    for an untracked one (uc 17336-17346). Its host, arena and layout-pool arms (uc 18110-18121) free at once and
+    queue nothing;
+  - the scan's `erase_entry_locked` (uc 17480-17487) lowers the retired count and erases the node. It queues nothing,
+    and an erased entry's `direct_alloc_owner` copy goes with the node.
+
+  6c makes each erased entry release once, through its owner; 6d moves a retire's free behind its last write.
 - `reclaim_weight_entries` contains no deferred walk (read: no `process_deferred_frees` or `deferred_frees_` in uc
   18349-18801).
 - `release_model_slot` (uc 18338-18343) and `reset_model_weight_entries` (uc 18345) only call it.
@@ -6733,7 +9583,8 @@ unchanged; the line cites below are re-read at 4bd013174d.
 The owner's rule (2026-11-28) is that the room queued when the call is made comes back in the same call. The design,
 unchanged from round 10d:
 1. **Copy.** Under `deferred_frees_mutex_`, copy (sequence, event) of every queued free that has an event.
-2. **Wait.** Wait each copy with no cache lock held. That is a host wait at a model boundary. Read at 4bd013174d:
+2. **Wait.** Wait each copy holding none of this cache's own locks (a model teardown holds `g_cache_rw_mutex`
+   shared). That is a host wait at a model boundary. Read at 4bd013174d:
    - `MODEL_TEARDOWN`: `ggml_sycl_release_model_slot_resources` (gs 11281, the call at gs 11320) and
      `ggml_sycl_abort_owner_effects_noexcept` (gs 11995, the call at gs 12043) reach it through
      `unified_cache_release_model_slot`, which holds `g_cache_rw_mutex` shared across `release_model_slot`
@@ -6760,6 +9611,26 @@ unchanged from round 10d:
 The frees stay queued throughout, so every room figure and a concurrent miss see them. The walk and this release
 share one body.
 
+**The graph gate** (lines at `97940d92fd`; spec review M1, with the quality review's corrections). Each caller of the
+deferred walk reads `g_graph_compute_active` first and skips the walk while a graph is in flight. It does not wait:
+the frees stay for a later walk (uc 9680, 13859, 14644, 15151, 15201 and 27663; `process_deferred_frees_public`
+returns early, uc 17630). This release does not read the flag. A model boundary is not quiescent for other models (the
+comment at uc 18604-18613), and the base reclaim already returns room there whatever the flag
+(`free_stale_weight_allocs`' `zone_free`, uc 18119, and `release_entry_allocation_locked`'s arena arm, uc
+17274-17279). Each free this release takes waited its own event:
+- A leased reader holds its entry to its own kernel's event (T4a and T4c; T4b proves it on the device), the premise
+  T10 removes the gate on.
+- An entry read with no lease (`ensure_cached`'s, llama.cpp-l956) frees behind `submit_barrier_all()` (uc
+  17197-17234): a barrier on `queue_`, `dma_queue_`, `bcs_queue_` and the compute queue bound at the last graph
+  boundary. Without a TP queue, `queue_` is every context's execution queue on the device
+  (`ggml_sycl_execution_queue_for_device`, common.hpp 6452-6460), so the barrier covers every context's device work
+  submitted before it.
+
+The locks held around the waits: on a model teardown `unified_cache_release_model_slot` holds `g_cache_rw_mutex`
+shared across the call (uc 30646), and each production caller (gs 11320, 11627, 12043 and 48846) holds a
+`ggml_sycl_replan_token`. 6b's implementer and its quality review traced the tokens; the drafter did not re-trace
+them. The wait loop's comment (uc 17855-17860) states this.
+
 What changed from the round-10d text:
 - **A G-CATCH guard.** The alloc-zone contract's G-CATCH rule requires `catch (const ggml_sycl_fallback_error &) {
   throw; }` before a `catch (...)`, or a debt key. The new wait's `catch (...)` gets the guard.
@@ -6777,7 +9648,7 @@ What changed from the round-10d text:
 
   *Expected, not run.*
 - [ ] `test-sycl-model-reclaim-release-source` and its `--self-test`:
-  - pass on 6b's tip (`self-test PASS (14 mutants)`);
+  - pass on 6b's tip (`self-test PASS (19 mutants)`);
   - fail on 6a's tip with the six lines quoted in step 2.
 
   *Measured.*
@@ -7429,11 +10300,18 @@ void unified_cache::wait_then_release_queued_frees() {
      // declaration comment in unified-cache.hpp for why that is sound and for the
 ```
    Lock order:
-   - At the call no lock is held.
+   - At the call none of this cache's own locks is held. On a model teardown `unified_cache_release_model_slot`
+     holds `g_cache_rw_mutex` shared (uc 30646 at `97940d92fd`), and every production caller holds a
+     `ggml_sycl_replan_token`.
    - The copy takes `deferred_frees_mutex_` alone.
    - The release takes `rw_mutex_` unique, then `deferred_frees_mutex_`. That is the walk's order: its caller holds
      `rw_mutex_` (uc 17629) and the walk takes `deferred_frees_mutex_` (uc 17645).
-   - `zone_free` takes the allocator group mutex inside both (L4).
+   - `zone_free` takes the zone's allocator group mutex, `allocator_group::mutex` (uh 7226), through
+     `arena_allocator_group_mutex` (uc 31454; the lock at uc 32057), inside both. That mutex is L5: uh 10240 calls it
+     so, and the canonical lock table puts `rw_mutex_` and `deferred_frees_mutex_` at L4
+     (docs/design/sycl-canonical-memory-architecture.md 1617). Lines at `97940d92fd`. The spec review named it
+     `vram_zone::alloc_mutex` (uh 134), which the table's L5 row (1618) lists; no code locks that member (only the
+     comments at uc 6652 and 31801 name it), and the L5 row does not name `allocator_group::mutex`.
 
 6. **GREEN: the stale debt key.** In `scripts/sycl-alloc-zone-contract/debt.json`:
 ```diff
@@ -7453,7 +10331,7 @@ void unified_cache::wait_then_release_queued_frees() {
 
 7. **Checks on 6b's tip (measured):**
    - `python3 tests/test-sycl-model-reclaim-release-source.py --self-test` prints
-     `model-reclaim release source contract: self-test PASS (14 mutants)`, then
+     `model-reclaim release source contract: self-test PASS (19 mutants)`, then
      `model-reclaim release source contract: PASS`. rc 0.
    - The lifecycle contract prints `lifecycle source contract: PASS`.
    - `python3 scripts/audit-sycl-static-storage.py --check-classification` fails first with
@@ -7470,8 +10348,9 @@ void unified_cache::wait_then_release_queued_frees() {
 its merge commit. Sample GPU host backing before and about 5 s after each run.
 
 **Gotchas:**
-- The wait runs with no cache lock held. Do not move the call into a scope that holds `direct_stage_mutex_` or
-  `rw_mutex_`: the release takes `rw_mutex_` and would deadlock, and the witness reports it.
+- The wait runs holding none of this cache's own locks (a model teardown holds `g_cache_rw_mutex` shared). Do not
+  move the call into a scope that holds `direct_stage_mutex_` or `rw_mutex_`: the release takes `rw_mutex_` and would
+  deadlock, and the witness reports it.
 - The contract pins the call's callers to `reclaim_weight_entries`, `shutdown_resources` and
   `release_for_no_live_model`. This part adds no teardown call. `note_model_load_abort` holds `rw_mutex_` and waits
   for no device, so it must not call it.
@@ -7486,45 +10365,56 @@ its merge commit. Sample GPU host backing before and about 5 s after each run.
 - GREEN: `sycl: a model-scoped reclaim waits each queued free's event and releases it in the same call
   (llama.cpp-hrje)`. Paths: `ggml/src/ggml-sycl/unified-cache.cpp`, `ggml/src/ggml-sycl/unified-cache.hpp`,
   `scripts/sycl-alloc-zone-contract/debt.json`, `docs/backend/sycl-static-storage-inventory.csv`.
+- As implemented, two review-fix commits follow: `0db648d959` (the wait comment, the contract's two new checks and
+  the design doc) and `30c01e9bd8` (the uc and uh comments, the contract and the design doc again). Both are
+  path-scoped and end `(llama.cpp-hrje)`.
 
 ---
 
 ### Task 6c: A model-scoped reclaim releases each erased entry once, through its owner (llama.cpp-lhy2)
 
-**Status:** not started. Anchored on master `4bd013174d`. Applied by script on top of 6b. The contract was run RED
-and GREEN, and the other checks were run. The C++ was not compiled and the mock was not run.
+**Status:** not started; anchored on `97940d92fd`, the tree after 6a and 6b (master `1b41c2e968` has the same tree);
+applied by script to a scratch copy; contracts run RED and GREEN there; the C++ was not compiled; the mock was not
+run.
 
 **Track:** C2c  **Depends on:** 6b (edge `hrje -> lhy2`). The RED's last two checks pass only with the same-call
 release, and the contract file is 6b's.  **Must merge before:** 6d (edge `lhy2 -> tncu`). 6d deletes
-`enqueue_deferred_free(ptr, size)`, which `free_stale_weight_allocs` calls (uc 18038) until 6c deletes it.
+`enqueue_deferred_free(ptr, size)`, which `free_stale_weight_allocs` calls (uc 18123) until 6c deletes it.
 
-**File scope** (lines at 4bd013174d):
+**File scope** (lines at `97940d92fd`):
 - Modify uc:
-  - **RED:** a PRIVATE_TESTING refusal counter before `arena_unregister_exact_if_unleased_locked` (uc 31402), bumped
-    at its two `return false;` (uc 31407, 31411-31412).
-  - **GREEN, in `reclaim_weight_entries`:** the `to_free` push (uc 18693-18697) becomes
-    `release_entry_allocation_locked(entry);`. The declaration `std::vector<stale_weight_alloc> to_free;` (uc 18404)
-    and the `free_stale_weight_allocs(to_free);` call (uc 18739) go.
-  - **GREEN:** `free_stale_weight_allocs` (uc 18020-18041) is deleted, and the comment in `note_buffer_owner_dead`
-    that names it (uc 18101-18105) is reworded.
+  - **RED:** a PRIVATE_TESTING refusal counter before `arena_unregister_exact_if_unleased_locked` (uc 31495), bumped
+    at its two `return false;` (uc 31500, 31504-31505).
+  - **GREEN, in `reclaim_weight_entries`:** the `to_free` push (uc 18778-18782) becomes
+    `release_entry_allocation_locked(entry);`. The declaration `std::vector<stale_weight_alloc> to_free;` (uc 18489)
+    and the `free_stale_weight_allocs(to_free);` call (uc 18824) go.
+  - **GREEN:** `free_stale_weight_allocs` (uc 18105-18126) is deleted, and the comment in `note_buffer_owner_dead`
+    that names it (uc 18186-18190) is reworded.
 - Modify uh:
   - delete `stale_weight_alloc` and its comment (uh 4479-4486);
-  - delete the declaration of `free_stale_weight_allocs` and its comment (uh 6999-7001);
+  - delete the declaration of `free_stale_weight_allocs` and its comment (uh 7013-7014, with the blank line after it);
   - the RED's accessor after 6b's.
-- Modify `tests/test-sycl-model-reclaim-release-source.py`: pin the owner release, unconditional, and add three
-  mutants.
-- Test, mock: one case before `}  // namespace`, and its `run_case` after 6b's.
+- Modify `tests/test-sycl-model-reclaim-release-source.py`: pin the owner release, unconditional, add four mutants,
+  and take `free_stale_weight_allocs(` out of `AFTER_RELEASE_FORBIDDEN`.
+- Test, mock (all RED):
+  - the helper `drain_deferred_frees` after `run_case` (mock 217-230);
+  - a call to it, first in the two DMA cases that count a gated pass's frees,
+    `probe_dma_slice_keeps_its_staging_owner_across_a_resize` (after mock 816) and
+    `dma_slice_submitted_after_a_resize_keeps_its_staging_owner` (after mock 985);
+  - a call to it, first in 6b's case `lazy_model_reclaim_returns_its_zone_frees` (after mock 1226);
+  - one case before `}  // namespace` (after mock 1254), which calls it first, and its `run_case` right after 6b's
+    (mock 1295). Step 1 says why the position is not load-bearing.
 - Regenerate the static-storage inventory.
 
-**Description (read at 4bd013174d).** `reclaim_weight_entries` builds `to_free` with a copied three-field owner test:
-`!entry.storage_owner && !entry.non_owning_external_host && !entry.allocation_released_via_owner` (uc 18693-18694).
+**Description (read at `97940d92fd`).** `reclaim_weight_entries` builds `to_free` with a copied three-field owner test:
+`!entry.storage_owner && !entry.non_owning_external_host && !entry.allocation_released_via_owner` (uc 18778-18779).
 That test omits `direct_alloc_owner`, so a direct-staged entry is released twice:
-1. The erase (`it = erase_entry_locked(it);`, uc 18713) drops the entry's owner, whose release returns the block.
-2. `free_stale_weight_allocs` (uc 18739, then 18033-18034) names the same pointer to `zone_free(WEIGHT, ptr)`.
-   `arena_unregister_exact_if_unleased_locked` refuses it: no record, or a leased one (uc 31407, 31411).
+1. The erase (`it = erase_entry_locked(it);`, uc 18798) drops the entry's owner, whose release returns the block.
+2. `free_stale_weight_allocs` (uc 18824, then 18118-18119) names the same pointer to `zone_free(WEIGHT, ptr)`.
+   `arena_unregister_exact_if_unleased_locked` refuses it: no record, or a leased one (uc 31500, 31504).
 
-For a host-fallback entry the second free reaches `host_zone_free` or `host_pool_free` (uc 18025-18030), which do
-not refuse. The comment in `note_buffer_owner_dead` (uc 18101-18108) names the same omission as the bug fixed there by
+For a host-fallback entry the second free reaches `host_zone_free` or `host_pool_free` (uc 18110-18115), which do
+not refuse. The comment in `note_buffer_owner_dead` (uc 18186-18193) names the same omission as the bug fixed there by
 calling `release_entry_allocation_locked`.
 
 Once 6d can queue an arena free behind an event, such a second free could outlive the address and free a later tenant
@@ -7547,25 +10437,31 @@ The per-arm table of what that function does with an erased entry carries over u
   - after GREEN, passes.
 
   *Expected, not run.*
-- [ ] The contract (`--self-test`):
-  - passes on 6c's tip (`self-test PASS (17 mutants)`);
-  - fails on 6b's tip with the seven lines quoted in step 2.
+- [ ] The contract, run from the worktree root with miniconda's python3 first on PATH:
+  - on 6c's tip, `python3 tests/test-sycl-model-reclaim-release-source.py --self-test` prints
+    `model-reclaim release source contract: self-test PASS (23 mutants)`, then
+    `model-reclaim release source contract: PASS`; rc 0;
+  - on the RED commit, `python3 tests/test-sycl-model-reclaim-release-source.py` (no `--self-test`) prints the seven
+    lines quoted in step 2; rc 1. With `--self-test` the RED commit prints only four
+    `self-test FAIL: mutant '...' did not apply` lines (the new mutants need GREEN's release line): `the copied owner
+    test`, `a guarded owner release`, `an owner release in its own block` and `an owner release under a braceless
+    guard`; rc 1.
 
   *Measured.*
 - [ ] `stale_weight_alloc`, `free_stale_weight_allocs` and `to_free` are gone from the tree (the contract checks
   this).
-- [ ] Measured: alloc-zone PASS (G-CATCH 607) and lifecycle PASS. The static check passes after the regeneration,
-  which adds `g_test_zone_free_refusals`.
+- [ ] Measured: alloc-zone PASS (G-CATCH 607), its witnesses `51 check(s), 0 wrong`, and lifecycle PASS. The static
+  check passes after the regeneration, which adds `g_test_zone_free_refusals`.
 - [ ] **Lead, GPU, one run each at 6c's tip, and again on its merge commit (its own gated merge):** the GPT-OSS B50
   chat gate. A teardown erases direct-staged experts and dense weights, and both now take the owner path. The mock
   runs with them (host-only; the implementer runs it too).
 
 **Steps:**
 
-1. **RED: the refusal counter.** Before `arena_unregister_exact_if_unleased_locked` (uc 31402). The one-line `if` at
-   uc 31407 becomes a braced block:
+1. **RED: the refusal counter.** Before `arena_unregister_exact_if_unleased_locked` (uc 31495). The one-line `if` at
+   uc 31500 becomes a braced block:
 ```diff
-@@ -31489,16 +31462,32 @@
+@@ -31492,16 +31465,32 @@
      return true;
  }
  
@@ -7602,7 +10498,7 @@ The per-arm table of what that function does with an erased entry carries over u
 ```
    uh, after 6b's accessor:
 ```diff
-@@ -9380,6 +9368,10 @@
+@@ -9383,6 +9371,10 @@
  // How many times a model-scoped reclaim has copied the queued frees it then waits and releases, so a test can tell
  // that the copy is taken.
  uint64_t unified_cache_test_model_release_snapshots() noexcept;
@@ -7614,7 +10510,60 @@ The per-arm table of what that function does with an erased entry carries over u
  namespace detail {
  // Narrow compatibility bridge for allocation sites still returning alloc_handle.
 ```
-   The mock case, before `}  // namespace`:
+   The helper, after `run_case`, and its calls: first in the two DMA cases that count a gated pass's frees, and first
+   in 6b's case. The helper is the wait and the pass that end the DMA cases (mock 1071-1072 in 6a's case, 1125-1126 in
+   `dma handout`), then 6b's queue check (mock 1205) turned around. Each DMA case keeps its own bare pass after it:
+```diff
+@@ -229,6 +229,17 @@
+     CHECK_EQ(graph_retained_handle_count(), 0, msg);
+ }
+ 
++// Brings the deferred-free queue to a known-empty state: waits the queue, runs one deferred-free pass and checks that
++// nothing is pending. A case that counts what a pass or a model-scoped reclaim returns calls it first, so it does not
++// depend on the case before it having drained the queue.
++void drain_deferred_frees(unified_cache * cache, sycl::queue & q, const char * name) {
++    q.wait();
++    cache->process_deferred_frees_public();
++    char msg[160];
++    std::snprintf(msg, sizeof(msg), "%s: a free queued before the case survived a wait and a pass", name);
++    CHECK(!cache->has_pending_deferred_frees(), msg);
++}
++
+ // Stage, hold a lease on an incomplete event, retire, pass, open, drain, pass. The zone's free bytes are printed at
+ // every step, so the run shows which step gives the room back.
+ void probe_retired_entry_waits_for_its_lease_event(unified_cache * cache, sycl::queue & q) {
+```
+```diff
+@@ -814,6 +825,7 @@
+ // a pass that returns with the count unmoved released no owner. Neither outcome depends on timing.
+ void probe_dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sycl::queue & q) {
+     std::printf("a DMA slice copy holds its staging buffer's owner across a resize of the pool:\n");
++    drain_deferred_frees(cache, q, "dma resize");
+     constexpr size_t SLOTS = 1;
+     // The source must be one the copy reads directly: an endpoint mem-ops cannot show to be host USM takes its staged
+     // copy, which waits on the copy's dependencies on this thread before it submits, so the gate below would hold the
+```
+```diff
+@@ -983,6 +995,7 @@
+ void dma_slice_submitted_after_a_resize_keeps_its_staging_owner(unified_cache * cache, sycl::queue & q) {
+     std::printf(
+         "a DMA slice submitted after a resize of the pool holds its staging buffer's owner to its own event:\n");
++    drain_deferred_frees(cache, q, "slice after resize");
+     constexpr size_t SLOTS = 2;
+     constexpr size_t SLICE = EXPERT_BYTES / SLOTS;
+     host_source      src(q, 0x5A);
+```
+```diff
+@@ -1224,6 +1237,7 @@
+ // retired expert's zone free is queued before the call, and no pass runs in between.
+ void lazy_model_reclaim_returns_its_zone_frees(unified_cache * cache, sycl::queue & q) {
+     std::printf("a model-scoped reclaim returns the zone frees queued when it is called, in the same call:\n");
++    drain_deferred_frees(cache, q, "lazy reclaim");
+ 
+     struct reclaim_arm {
+         const char * name;
+```
+   The mock case, before `}  // namespace`; it calls the helper first:
 ```cpp
 // A direct-staged entry that a model-scoped reclaim erases is released once, through its owner. A copied owner test
 // that omitted direct_alloc_owner sent its pointer to a second zone_free after the erase had returned the block.
@@ -7624,6 +10573,7 @@ The per-arm table of what that function does with an erased entry carries over u
 // entry (untagged: the mock has no load transaction), and then the load boundary, which erases it.
 void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sycl::queue & q) {
     std::printf("a model-scoped reclaim releases a direct-staged expert's block once:\n");
+    drain_deferred_frees(cache, q, "release once");
     host_source src(q, 0x3C);
     CHECK(src.ptr != nullptr, "release once: malloc_host for the source failed");
     if (!src.ptr) {
@@ -7655,7 +10605,7 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 }
 ```
 ```diff
-@@ -1230,6 +1268,7 @@
+@@ -1293,6 +1346,7 @@
      run_case("dma handout", probe_dma_handout_keeps_its_buffers_across_a_resize, cache, q);
      run_case("dma slice after resize", dma_slice_submitted_after_a_resize_keeps_its_staging_owner, cache, q);
      run_case("lazy model reclaim", lazy_model_reclaim_returns_its_zone_frees, cache, q);
@@ -7674,7 +10624,44 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
    `  load boundary: zone free refusals 1, entry kept 0, free queued 0, WEIGHT available X (X)`, then
    `FAIL: ...: release once: a zone free named the erased entry's pointer after its owner had returned it (got 1, want 0)`.
 
-2. **RED: the contract pins the owner release.** Edits to 6b's file:
+   Build and run it (host only; both registrations pin `opencl:cpu`), from the worktree root. `$S` is the lead
+   scratchpad of the implementer brief, on the home volume; make the directory once with `mkdir -p`:
+   `TMPDIR=$S/tmpdir-build-<task> PATH=/home/kainlan/miniconda3/bin:$PATH ./scripts/sycl-build.sh
+   test-sycl-lazy-reclaim-mock`, then `source /opt/intel/oneapi/setvars.sh --force; ctest --test-dir build -R
+   '^test-sycl-lazy-reclaim-mock(-pinned-refusal)?$' --output-on-failure -j 1`. At RED the main registration fails with
+   the FAIL line above and `test-sycl-lazy-reclaim-mock: 1 failure(s)`; at GREEN both print `... all ok`
+   (`test-sycl-lazy-reclaim-mock: all ok`, `test-sycl-lazy-reclaim-mock --pinned-refusal: all ok`). A SKIP or exit 77
+   is not a pass.
+
+   **Where the `run_case` line goes, and why the position is not load-bearing** (read from the code at `97940d92fd`;
+   the mock was not run): right after `lazy model reclaim` (mock 1295), above `host fallback`.
+   - What it needs when it starts: no queued free that a model-scoped reclaim would return. Its teardown and its load
+     boundary each release every queued free that has an event (6b), so an earlier case's queued WEIGHT free would
+     raise the zone's free bytes above `avail_before` and fail "the room is not back", and any free left queued would
+     fail "a free of the erased entry is still queued". The case makes that state itself: `drain_deferred_frees` runs
+     before `avail_before` is read, and a free that survives the drain fails the drain's own check, by name.
+     `run_case` guarantees the rest: no retired entry pending and the WEIGHT zone whole.
+   - What it leaves: nothing queued. At GREEN the load boundary queues the erased entry's owner behind its fill's
+     event, which the case waited, and 6b's release in the same call returns it; the case checks that the queue is
+     empty. At RED the erase returns the block through the owner and the second `zone_free` is refused, so nothing is
+     queued either. Like 6b's case, it leaves the live mask at 0 and no mirror rows, which is the state the cases
+     below already start from.
+   - The drain does not defeat the RED: the refusal and the queue the case checks come from its own stage, teardown
+     and load boundary, all after the drain.
+   - The two DMA cases' drains (this commit too) run before each case's bare pass, so a free an earlier case left is
+     released or named before the gated pass counts. At RED the only FAIL line must still be `release once`'s: the case
+     before each DMA case ends with a wait and a pass, so its drain should find nothing pending (read from the code,
+     not run).
+   - So the line may go anywhere above `host fallback dropped`, which runs last. It goes right after 6b's.
+
+2. **RED: the contract pins the owner release.** Edits to 6b's file as it is at `97940d92fd` (19 mutants). Against
+   the earlier draft, the mutants hunk is rewritten by hand (the mutants now follow "a wait under a cache lock", the
+   last of 6b's), and three hunks only took new context from 6b's review fixes. The `@@ -23` hunk also takes
+   `free_stale_weight_allocs(` out of `AFTER_RELEASE_FORBIDDEN` (lead ruling, round 4): once GREEN deletes the
+   function, the entry forbids nothing, and the check "the copied owner test's hand-off is still declared or defined"
+   fails if it comes back. The plan review rv-t6-plan-r3 (M1) anchored the mutants on code and added a check and a
+   mutant for a braceless guard. The self-test catches all 23 mutants on 6c's tip, and the RED lines below are the
+   same as before those edits:
 ```diff
 @@ -1,10 +1,12 @@
  #!/usr/bin/env python3
@@ -7692,10 +10679,10 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 +    direct_stage_mutex_ block, with no release or enqueue between that call and its one return;
    - the only callers are reclaim_weight_entries and the two cache teardowns that wait first;
    - every push into deferred_frees_ stamps the free's sequence first;
-   - the function copies (sequence, event) under deferred_frees_mutex_ and waits nothing inside that scope; it waits
+   - the function copies (sequence, event) under deferred_frees_mutex_, waits nothing inside that scope and takes no
 ```
 ```diff
-@@ -22,6 +24,8 @@
+@@ -23,11 +25,13 @@
  
  RELEASE = "wait_then_release_queued_frees"
  BODY = "release_deferred_free_entry_locked"
@@ -7704,19 +10691,26 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
  CALLERS = {"reclaim_weight_entries", "shutdown_resources", "release_for_no_live_model"}
  STATUS_READS = ("event_complete(", "reclaim_event_ready_nonblocking(", "command_execution_status",
                  "locked_event_ready(", "retired_record_ready_nonblocking(", "get_info<")
+-AFTER_RELEASE_FORBIDDEN = ("zone_free(", "enqueue_deferred_", "erase_entry_locked(", "free_stale_weight_allocs(",
+-                           "release_entry_allocation_locked(", "host_zone_free(")
++AFTER_RELEASE_FORBIDDEN = ("zone_free(", "enqueue_deferred_", "erase_entry_locked(", "release_entry_allocation_locked(",
++                           "host_zone_free(")
+ SNAPSHOT_LOCK = "std::lock_guard<std::mutex> deferred_lock(deferred_frees_mutex_);"
+ STAMP = "entry.sequence = ++deferred_free_sequence_;"
+ WAIT = "w.event.wait_and_throw();"
 ```
 ```diff
-@@ -34,6 +38,7 @@
+@@ -35,6 +39,7 @@
  CATCH_MARKED = CATCH.replace("{\n", "{\n            w.waited = true;\n", 1)
  SILENT_CATCH = r"(\} catch \(\.\.\.\) \{\n)\s*GGML_LOG_WARN\(\s*\"\[UNIFIED-CACHE\] model-scoped reclaim[^;]*;\n"
  SNAPSHOT_EVENT = "            w.event    = entry.event;\n"
-+OWNER_LINE = "the same pointer.\n            " + OWNER_RELEASE + "\n"
++OWNER_LINE = "            " + OWNER_RELEASE + "\n            if (entry.device_ptr) {\n"
  RELEASE_TEST = ("found == snapshot.end()", "found->sequence != entry.sequence", "!found->waited",
                  "!(entry.event == found->event)")
- 
+ TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])"
 ```
 ```diff
-@@ -67,16 +72,33 @@
+@@ -73,16 +78,35 @@
      return heads[-1].group(1) if heads else ""
  
  
@@ -7741,6 +10735,8 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 +        errors.append("the owner release is conditional: it is not in the erase's block")
 +    if owner >= 0 and reclaim[reclaim.rfind("\n", 0, owner) + 1:owner].strip():
 +        errors.append("the owner release is conditional: something precedes it on its line")
++    if owner >= 0 and not reclaim[:owner].rstrip().endswith((";", "{", "}")):
++        errors.append("the owner release is conditional: the line before it is a guard")
      call = RELEASE + "();"
      if reclaim.count(call) != 1:
          errors.append("reclaim_weight_entries does not call %s exactly once" % RELEASE)
@@ -7749,11 +10745,11 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 +    if owner < 0 or at < owner:
 +        errors.append("the release does not follow the owner releases")
      tables = reclaim.rfind("std::unique_lock<std::shared_mutex> lock(direct_stage_mutex_);")
-     if tables < 0 or at < tables:
-         errors.append("the release does not follow the direct-stage table block")
+     tables_open = reclaim.rfind("{", 0, tables)
+     if tables < 0 or at < tables_open + len(block_at(reclaim, tables_open)):
 ```
 ```diff
-@@ -133,7 +155,7 @@
+@@ -143,7 +167,7 @@
      errors = []
      uc = strip_comments(uc)
      uh = strip_comments(uh)
@@ -7764,10 +10760,10 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
          errors.append("%s has callers outside reclaim_weight_entries and the waiting teardowns: %s"
 ```
 ```diff
-@@ -177,6 +199,13 @@
-         "a failed wait marked waited": lambda u: u.replace(CATCH, CATCH_MARKED, 1),
-         "a silent catch": lambda u: re.sub(SILENT_CATCH, r"\1", u, count=1),
-         "an enqueue that stamps no sequence": lambda u: u.replace("        " + STAMP + "\n", "", 1),
+@@ -201,6 +225,15 @@
+             "    for (queued_free_wait & w : snapshot) {\n",
+             "    std::shared_lock<std::shared_mutex> held(rw_mutex_);\n"
+             "    for (queued_free_wait & w : snapshot) {\n", 1),
 +        "the copied owner test": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
 +            OWNER_RELEASE, "to_free.push_back(entry.device_ptr);"), 1),
 +        "a guarded owner release": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
@@ -7775,15 +10771,21 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 +        "an owner release in its own block": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
 +            OWNER_RELEASE,
 +            "if (!entry.direct_alloc_owner.valid()) {\n                " + OWNER_RELEASE + "\n            }"), 1),
++        "an owner release under a braceless guard": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
++            OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid())\n                " + OWNER_RELEASE), 1),
      }
  
  
 ```
-   The two checks after the owner-release check pin that the release is unconditional: it sits in the erase's block,
-   and nothing precedes it on its line (review round 1, M4). Its two mutants guard the release with an `if`, on its
-   line and in a block of its own. On 6b's tip neither check fires: they read only a release that exists.
+   The three checks after the owner-release check pin that the release is unconditional: it sits in the erase's
+   block, nothing precedes it on its line (review round 1, M4), and the code before it ends a statement or a block,
+   so no braceless `if` guards it (rv-t6-plan-r3, M1). Its three mutants guard the release with an `if`: on its line,
+   in a block of its own, and on the line before it without braces. `OWNER_LINE` anchors every mutant on code, the
+   release and the `if (entry.device_ptr) {` after it (once in uc at 6c's and 6d's tips), so a reworded comment above
+   the release breaks no mutant. On 6b's tip none of the three checks fires: they read only a release that exists.
 
-   Measured on 6b's tip, rc 1:
+   Measured on `97940d92fd` (6b's tip; master `1b41c2e968` has the same tree) with this step's contract,
+   `python3 tests/test-sycl-model-reclaim-release-source.py` without `--self-test`, rc 1:
 ```
 FAIL: reclaim_weight_entries keeps a copied owner test: to_free
 FAIL: reclaim_weight_entries keeps a copied owner test: free_stale_weight_allocs
@@ -7794,9 +10796,9 @@ FAIL: reclaim_weight_entries does not release each erased entry through its owne
 FAIL: the release does not follow the owner releases
 ```
 
-3. **GREEN: release through the owner (uc 18693-18697).**
+3. **GREEN: release through the owner (uc 18778-18782).**
 ```diff
-@@ -18772,11 +18747,10 @@
+@@ -18775,11 +18750,10 @@
                  entry.pinned = false;
                  entries_unpinned++;
              }
@@ -7813,9 +10815,9 @@ FAIL: the release does not follow the owner releases
                  bytes_erased += entry.size;
              }
 ```
-   Then delete the `to_free` declaration (uc 18404) and the hand-off call (uc 18739):
+   Then delete the `to_free` declaration (uc 18489) and the hand-off call (uc 18824):
 ```diff
-@@ -18483,7 +18459,6 @@
+@@ -18486,7 +18462,6 @@
      zone_audit_site_visit audit("weight-reclaim", weight_reclaim_mode_name(mode),
                                  ggml_sycl_get_device_id_from_queue(queue_));
  
@@ -7825,7 +10827,7 @@ FAIL: the release does not follow the owner releases
      const size_t                    weight_avail_before   = zone_available(vram_zone_id::WEIGHT);
 ```
 ```diff
-@@ -18818,7 +18792,6 @@
+@@ -18821,7 +18795,6 @@
          audit.largest_free       = zone_largest_free(vram_zone_id::WEIGHT);
          audit.largest_free_valid = true;
      }
@@ -7834,14 +10836,21 @@ FAIL: the release does not follow the owner releases
      // reintroducing its abort.  A lease held on an entry no live model owns is
      // a leak by construction, not legitimate concurrency, so it is worth saying
 ```
-   The audit's `largest_free` (uc 18735-18738) is now read after the releases. That is intended: it reports the zone
-   as the reclaim left it.
+   The audit's `largest_free` read (uc 18820-18823) stays in place in this step. There it reads the zone after the
+   arena, host and pool frees and before an erased owner-backed entry's block returns, which happens in
+   `wait_then_release_queued_frees()`. The spec review found that, and a third commit on the task (`ea8d78f20f`)
+   moves the read to directly after that call, under a two-line comment, so that it reports the zone as the reclaim
+   leaves it. From that commit, the uc lines after that call are 2 higher than the lines Task 6d cites, and the
+   lines between the read's old place and the call are 4 lower; 6d's hunks apply by context. A fourth commit
+   (`c0f3820231`) regenerates the static-storage inventory, whose evidence columns cite those lines.
 
-4. **GREEN: delete the hand-off.** `free_stale_weight_allocs` (uc 18020-18041), `stale_weight_alloc` (uh 4479-4486)
-   and the declaration (uh 6999-7001). Nothing else uses them: read with `git grep` at 4bd013174d, only those lines
-   and the two uses in step 3 match. The reworded comment in `note_buffer_owner_dead` names no deleted function:
+4. **GREEN: delete the hand-off.** `free_stale_weight_allocs` (uc 18105-18126), `stale_weight_alloc` (uh 4479-4486)
+   and the declaration (uh 7013-7014, with the blank line after it). Nothing else uses them: read with `grep` at
+   `97940d92fd`, only those lines, the two uses in step 3 and the contract's `AFTER_RELEASE_FORBIDDEN` entry
+   `free_stale_weight_allocs(` match, besides this plan; step 2 takes that entry out. The reworded comment in
+   `note_buffer_owner_dead` names no deleted function:
 ```diff
-@@ -18099,29 +18099,6 @@
+@@ -18102,29 +18102,6 @@
      return true;
  }
  
@@ -7873,7 +10882,7 @@ FAIL: the release does not follow the owner releases
      live_model_mask_ = mask;
 ```
 ```diff
-@@ -18180,11 +18157,10 @@
+@@ -18183,11 +18160,10 @@
              // non_owning_external_host -- and release_entry_allocation_locked()
              // is the single place that knows all four.
              //
@@ -7909,8 +10918,8 @@ FAIL: the release does not follow the owner releases
  uint64_t unified_cache_mint_retention_identity() noexcept;
 ```
 ```diff
-@@ -7007,9 +6998,6 @@
-     // free with an event, waits each copy, and releases exactly those frees still queued with that sequence and event.
+@@ -7010,9 +7001,6 @@
+     // (sequence, event) of each queued free with an event, waits each copy, and releases those still queued as copied.
      void   wait_then_release_queued_frees();
  
 -    // Free allocations detached from entries_, after rw_mutex_ has been dropped.
@@ -7923,14 +10932,26 @@ FAIL: the release does not follow the owner releases
    clang-format does not realign the declaration block that `to_free` headed. The old text's "take that realignment"
    no longer applies.
 
-5. **Checks on 6c's tip (measured):**
-   - The contract with `--self-test` prints `self-test PASS (17 mutants)`, then `PASS`.
-   - Alloc-zone prints `G-CATCH=607` and PASS. Lifecycle prints PASS.
-   - The static check fails first with `added x1: ... symbol=g_test_zone_free_refusals ... owner_identity=process or
-     function lifetime (review required) ...`, and exits 0 after the regeneration.
-   - clang-format is clean on the touched ranges.
+5. **Checks on 6c's tip (measured on the scratch copy):**
+   - The contract with `--self-test` prints `model-reclaim release source contract: self-test PASS (23 mutants)`,
+     then `model-reclaim release source contract: PASS`. rc 0.
+   - Alloc-zone prints `G-CATCH=607` and `PASS: no new violation, no stale debt, no stale allowlist entry`. Its
+     `--witnesses` run prints `witnesses: 51 check(s), 0 wrong`. Lifecycle (`GGML_SYCL_WITNESS_CHECKS=1`) prints
+     `lifecycle source contract: PASS`.
+   - The direct-stage source lease contract passes 19 of 19 checks; `test-sycl-stream-dma-refusal-source` prints
+     `8 passed`.
+   - The static-storage audit first fails: `--check` with `ERROR: docs/backend/sycl-static-storage-inventory.csv is
+     stale; regenerate without --check`, and `--check-classification` with one line, `added x1:
+     file=ggml/src/ggml-sycl/unified-cache.cpp symbol=g_test_zone_free_refusals ... owner_identity=process or
+     function lifetime (review required) ...`. Regenerate with `python3 scripts/audit-sycl-static-storage.py`
+     (`inventory_rows=1738`); both then exit 0.
+   - The 43-contract sweep: 45 result lines, every one rc 0.
+   - clang-format is clean on the touched ranges (lines at 6c's tip): uc 18163:18166, 18753:18756, 31468:31475,
+     31481:31486 and 31491:31493; uh 9374:9377; the mock 232:242, 828, 998, 1240, 1269:1307 and 1349. No added line is
+     over 120 columns.
 
-   Expected for the mock (*not run*): `zone free refusals 0, entry kept 0, free queued 0`, with the room back.
+   The mock, run as in step 1 (*expected, not run*): `zone free refusals 0, entry kept 0, free queued 0`, with the
+   room back.
 
 **Lead device arms:** the GPT-OSS B50 chat gate once at 6c's tip and once on its merge commit, with host backing
 sampled, and the mock.
@@ -7940,12 +10961,21 @@ sampled, and the mock.
   retire already run it. Its locks nest inside `rw_mutex_` (L4).
 - The owner arm lowers `used_` for a `cache_budget_charged` owner (uc 17261). The old path left those bytes charged
   after the erase. This is intended.
+- From this part each erased owner-backed entry with no recorded write (on 6c's tip `ensure_cached`'s device entries
+  and the host fallback's copies; from 6d `ensure_cached`'s alone) queues its owner behind its own
+  `submit_barrier_all()`, a barrier on each of the cache's queues, submitted under `rw_mutex_` unique, and 6b's call
+  then waits each one. Before this part the erase returned such a block at once. A reclaim that erases N such entries
+  submits N barriers; nobody measured the cost. If a teardown is slow, share one barrier per reclaim (a follow-up);
+  do not skip the release. The lead reads this cost before the merge, on this part's GPT-OSS B50 arm and on the
+  merge gate's Mistral and GPT-OSS arms: each ends with a teardown.
 - `pool_allocated` or charged entries without an owner reach the asserts (uc 17286-17298). Such an entry is broken by
   construction: fix the producer, do not route around the assert (owner ruling 2026-11-16).
 - Whether a KV record can be an unleased tenant of a freed pointer was not confirmed (round 10d, C1.5). The fix does
   not depend on it.
 
 **Commits:**
+- The RED commit adds a namespace static (the refusal counter), so the static-storage check fails on the RED commit
+  alone until GREEN regenerates the CSV. Keep the CSV in GREEN, as written, unless the gate checks each commit.
 - RED: `test(sycl): a model-scoped reclaim must release a direct-staged block once (llama.cpp-lhy2)`. Paths:
   `ggml/src/ggml-sycl/unified-cache.cpp`, `ggml/src/ggml-sycl/unified-cache.hpp` (the refusal counter, PRIVATE_TESTING
   only), `tests/test-sycl-lazy-reclaim-mock.cpp`, `tests/test-sycl-model-reclaim-release-source.py`.
@@ -7957,11 +10987,14 @@ sampled, and the mock.
 
 ### Task 6d: A retire frees behind its last write, not behind a barrier on every queue, unless its entry records no write; the event-less raw free goes (llama.cpp-tncu)
 
-**Status:** not started. Anchored on master `4bd013174d`. Applied by script on top of 6c. The contract was run RED
-and GREEN, and the other checks were run. The C++ was not compiled and the mock was not run.
+**Status:** not started; anchored on `97940d92fd`, the tree after 6a and 6b (master `1b41c2e968` has the same tree);
+applied by script to a scratch copy; contracts run RED and GREEN there; the C++ was not compiled; the mock was not
+run.
 
 **Track:** C2c  **Depends on** (edges `bgu1 -> tncu`, `lhy2 -> tncu`):
-- 6a: the DMA release no longer calls an overload this part deletes or renames.
+- 6a: the DMA release no longer calls an overload this part deletes or renames. It calls
+  `enqueue_deferred_free(alloc, sycl::event{})` (uc 19019), the `(ref, event)` overload, which stays; a
+  default-constructed event reads complete.
 - 6b: the stamps in the overload this part rewrites, and the contract file.
 - 6c: `free_stale_weight_allocs`, the last other caller of `(ptr, size)`, is gone.
 - 3, 4a, 4b, 4c, 5a, 5b, 5c: merged.
@@ -7969,7 +11002,7 @@ and GREEN, and the other checks were run. The C++ was not compiled and the mock 
 **Must merge before:** T7, T8a, T8b, T8g, T9, T10 and T11. The cross-references after this task list what each of
 them names.
 
-**File scope** (lines at 4bd013174d):
+**File scope** (lines at `97940d92fd`; the hunk headers below are at 6c's tip):
 - Modify uc:
   - `#include "queue-profiling.hpp"` after uc 33;
   - after `event_complete` (uc 15641-15648): `reclaim_event_ready_nonblocking`;
@@ -7977,25 +11010,27 @@ them names.
   - **RED:** a PRIVATE_TESTING count at the top of `submit_barrier_all` (uc 17197);
   - `release_entry_allocation_locked`: the owner arm's two-way call (uc 17259-17260), the arena arm (uc 17274-17279)
     and the legacy call and its comment (uc 17300-17303);
-  - `enqueue_deferred_free(void *, size_t)` (uc 17306-17348) becomes `(void *, size_t, const sycl::event &)`;
-  - `enqueue_deferred_free(const managed_alloc_ref &)` (uc 17350-17374) is renamed
+  - `enqueue_deferred_free(void *, size_t)` (uc 17306-17349) becomes `(void *, size_t, const sycl::event &)`;
+  - `enqueue_deferred_free(const managed_alloc_ref &)` (uc 17351-17376) is renamed
     `enqueue_deferred_free_behind_all_queues`, and its catch gains the fallback guard;
-  - the status probes in `enqueue_deferred_free(ref, event)` (uc 17386-17392) and `enqueue_deferred_zone_free` (uc
+  - the status probes in `enqueue_deferred_free(ref, event)` (uc 17388-17394) and `enqueue_deferred_zone_free` (uc
     17412-17418).
 - Modify uh:
-  - `reclaim_event_ready_nonblocking` after `event_complete` (uh 6759);
-  - the enqueue declarations (uh 6771-6772);
+  - `reclaim_event_ready_nonblocking` after `event_complete` (uh 6764);
+  - the enqueue declarations (uh 6776-6777);
   - the RED's accessor after 6c's.
-- Modify `scripts/sycl-alloc-zone-contract/debt.json`: delete four keys (debt.json 762-765).
-- Modify `tests/test-sycl-model-reclaim-release-source.py`: `check_retire_events`, 10 uc mutants and 1 uh mutant.
+- Modify `scripts/sycl-alloc-zone-contract/debt.json`: delete four keys (debt.json 761-764).
+- Modify `tests/test-sycl-model-reclaim-release-source.py`: `check_retire_events`, 13 uc mutants and 1 uh mutant.
 - Modify the docs:
-  - `docs/backend/sycl-memory-design.md`, the arms of `release_entry_allocation_locked` (1965-1967, 1970-1971 and
-    1976-1977; +2 at `47d8238484`);
-  - `docs/backend/sycl-lazy-reclaim-mock-findings.md`, item 8 (277-280).
-- Test, mock: the `event_gate` comment (mock 70-73), one case before `}  // namespace`, and its `run_case` after 6c's.
+  - `docs/backend/sycl-memory-design.md`, three bullets of the arms of `release_entry_allocation_locked` (1979-1981,
+    1983-1984 and 1988-1989);
+  - `docs/backend/sycl-lazy-reclaim-mock-findings.md`, item 8 (277-281).
+- Test, mock: the `event_gate` comment (mock 71-74), one case before `}  // namespace` (after mock 1307 at
+  6c's tip), which calls 6c's `drain_deferred_frees` first, and its `run_case` right after 6c's. Step 1 says why the
+  position is not load-bearing.
 - Regenerate the static-storage inventory.
 
-**Description (read at 4bd013174d).** An entry records only its last write (`last_write_event`). A retire with no
+**Description (read at `97940d92fd`).** An entry records only its last write (`last_write_event`). A retire with no
 write event queues its free behind `submit_barrier_all()`: a barrier on each of the cache's queues, compute included
 (uc 17197-17234). After 6a and 6c, two paths still do:
 - the owner arm when `!has_write_event` (uc 17260). Its producers:
@@ -8009,14 +11044,14 @@ write event queues its free behind `submit_barrier_all()`: a barrier on each of 
 
 One arena path calls `zone_free` at once with no event check (uc 17274-17279).
 
-The legacy arm has no producer (read at 4bd013174d). Each published entry carries an owner (the direct stages, the
-triplet admit, the device branches of `ensure_cached` and `ensure_cached_alloc`, `allocate_slot`'s owned slots), a
-storage owner (`direct_stage_expert_tensor` uc 11386, `register_host_expert` uc 13362, `register_host_weight`
-uc 13523), `non_owning_external_host` (uc 13363, 13524), a host home (`ensure_cached`'s host fallback) or a
-layout-pool block (`allocate_slot`, uc 13924-13927), and no path clears an owner once it is published.
-`register_ready` completes only an existing slot (uc 14064-14104). So the complete event the legacy arm passes from
-this part frees nothing a reader still holds; a new producer that reaches it must record its write and lease its
-readers.
+The legacy arm has no producer (read at `97940d92fd`; each uc cite here is below line 17344). Each published entry
+carries an owner (the direct stages, the triplet admit, the device branches of `ensure_cached` and
+`ensure_cached_alloc`, `allocate_slot`'s owned slots), a storage owner (`direct_stage_expert_tensor` uc 11386,
+`register_host_expert` uc 13362, `register_host_weight` uc 13523), `non_owning_external_host` (uc 13363, 13524), a
+host home (`ensure_cached`'s host fallback) or a layout-pool block (`allocate_slot`, uc 13924-13927), and no path
+clears an owner once it is published. `register_ready` completes only an existing slot (uc 14064-14104). So the
+complete event the legacy arm passes from this part frees nothing a reader still holds; a new producer that reaches
+it must record its write and lease its readers.
 
 After this part:
 - the host fallback records its waited copy as a complete write event, so its retire's free waits on no barrier;
@@ -8030,8 +11065,9 @@ Every readiness read this part adds goes through `reclaim_event_ready_nonblockin
 on a queue with profiling unless the device was drained first (Ruling 13).
 
 The enqueue status probe is skipped on a profiling run (round 8, I2). 6d sends more retires through it (the host
-fallback's, and the legacy arm's tracked blocks), and every caller holds `rw_mutex_`. The previous text's reasoning for
-steps 0, 1, 2, 4, 5b and 6 carries over, re-anchored here, except step 0's skip counter.
+fallback's, and the legacy arm's tracked blocks), and `release_entry_allocation_locked` calls it under `rw_mutex_`.
+The previous text's reasoning for steps 0, 1, 2, 4, 5b and 6 carries over, re-anchored here, except step 0's skip
+counter.
 
 **The skip counter moves to T8g.** The previous text's step 0 defined `g_reclaim_skipped_profiling_queue` and its
 accessor here, with no writer until T8g's observe. T8g now defines it beside that writer, and its own cases are the
@@ -8060,14 +11096,21 @@ any other path submits, and GREEN deletes one of those overloads and renames the
   with no recorded write (the contract counts it).
 - [ ] No readiness read this task adds calls `event_complete` directly. `git diff <6c-tip>..HEAD --
   ggml/src/ggml-sycl/unified-cache.cpp | grep -E '^\+.*event_complete\('` prints only `+        return
-  event_complete(evt);`, inside `reclaim_event_ready_nonblocking`. *Measured over the whole series: base..6d tip
-  prints that one line.*
-- [ ] No barrier is added. `git diff 4bd013174d..HEAD -- ggml/src/ggml-sycl/unified-cache.cpp | grep -E
-  '^\+.*submit_barrier_all\('` prints only the walk's re-barrier, moved by 6b. The renamed function's barrier is an
-  unchanged line. *Measured.*
-- [ ] The contract (`--self-test`):
-  - passes on 6d's tip (`self-test PASS (28 mutants)`);
-  - fails on 6c's tip with the twelve lines in step 2.
+  event_complete(evt);`, inside `reclaim_event_ready_nonblocking`. *Measured: from 6c's tip, and from
+  `97940d92fd`, to 6d's tip, each diff prints that one line.*
+- [ ] No barrier is added. `git diff 97940d92fd..HEAD -- ggml/src/ggml-sycl/unified-cache.cpp | grep -E
+  '^\+.*submit_barrier_all\('` prints nothing: the walk's re-barrier, which 6b moved, is already in `97940d92fd`, and
+  the renamed function's barrier is an unchanged line. *Measured.*
+- [ ] The contract, run from the worktree root with miniconda's python3 first on PATH:
+  - on 6d's tip, `python3 tests/test-sycl-model-reclaim-release-source.py --self-test` prints
+    `model-reclaim release source contract: self-test PASS (37 mutants)`, then
+    `model-reclaim release source contract: PASS`; rc 0;
+  - on the RED commit, `python3 tests/test-sycl-model-reclaim-release-source.py` (no `--self-test`) prints the twelve
+    lines quoted in step 2; rc 1. With `--self-test` the RED commit prints only eight
+    `self-test FAIL: mutant '...' did not apply` lines (the new mutants need GREEN's code): `an entry with no write
+    loses its barrier`, `the arena arm frees at once`, `the raw overload records no event`, `the arena arm reads
+    event_complete`, `the readiness query reads status on a profiling run`, `the managed probe runs on a profiling
+    run`, `the owner arm's branches swapped` and `the arena arm's branches swapped`; rc 1.
 
   *Measured.*
 - [ ] Measured:
@@ -8077,8 +11120,8 @@ any other path submits, and GREEN deletes one of those overloads and renames the
   - lifecycle PASS;
   - the static check passes after the regeneration, which adds one row, `g_test_barrier_all_submissions`.
 - [ ] The mock's `host fallback dropped` still leaves a queued free, now with a complete event (the host fallback
-  records its waited copy as a complete write). So `main`'s check that a free reaches the shutdown (mock 1034-1037)
-  still holds, and the shutdown's pre-census walk (uc 27420-27422) still releases it.
+  records its waited copy as a complete write). So `main`'s check that a free reaches the shutdown (mock 1312-1315)
+  still holds, and the shutdown's pre-census walk (uc 27514-27516 at `97940d92fd`) still releases it.
 - [ ] **Lead, GPU, one run each at 6d's tip, and again on its merge commit (its own gated merge):**
   - `ONEAPI_DEVICE_SELECTOR=level_zero:1 ctest --test-dir build -R '^mem-handle-eviction$' -V`;
   - the Mistral and GPT-OSS B50 gates;
@@ -8110,7 +11153,7 @@ any other path submits, and GREEN deletes one of those overloads and renames the
 ```
    uh, after 6c's accessor:
 ```diff
-@@ -9372,6 +9382,10 @@
+@@ -9375,6 +9385,10 @@
  // How many zone frees the exact-record lookup has refused (no record at the pointer, or a leased one), so a test can
  // tell a pointer freed twice.
  uint64_t unified_cache_test_zone_free_refusals() noexcept;
@@ -8122,12 +11165,13 @@ any other path submits, and GREEN deletes one of those overloads and renames the
  namespace detail {
  // Narrow compatibility bridge for allocation sites still returning alloc_handle.
 ```
-   The case, before `}  // namespace`, and its `run_case`:
+   The case, before `}  // namespace`, which calls 6c's `drain_deferred_frees` first, and its `run_case`:
 ```cpp
 // A retire of an expert whose last write is done frees behind no barrier on every queue. The host fallback's owned
 // pinned copy is such an expert: the stage waits for its copy, so its entry records a complete write event.
 void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, sycl::queue & q) {
     std::printf("a retire of an expert with no outstanding write submits no barrier on every queue:\n");
+    drain_deferred_frees(cache, q, "no barrier");
     zone_fill   fill(cache);  // hold the WEIGHT zone full so the stage misses it
     host_source src(q, 0x6E);
     CHECK(fill.full, "no barrier: the WEIGHT zone could not be filled");
@@ -8158,7 +11202,7 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
 }
 ```
 ```diff
-@@ -1269,6 +1304,7 @@
+@@ -1347,6 +1383,7 @@
      run_case("dma slice after resize", dma_slice_submitted_after_a_resize_keeps_its_staging_owner, cache, q);
      run_case("lazy model reclaim", lazy_model_reclaim_returns_its_zone_frees, cache, q);
      run_case("release once", model_reclaim_releases_a_direct_staged_block_once, cache, q);
@@ -8178,14 +11222,44 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
    Expected on 6c's tip (*not run*): `  retire and one pass: barrier-all submissions 1`, then
    `FAIL: ...: no barrier: the retire queued its free behind a barrier on every queue (got 1, want 0)`.
 
-2. **RED: the contract pins the retire's events.** Edits to 6c's file:
+   Build and run it (host only; both registrations pin `opencl:cpu`), from the worktree root. `$S` is the lead
+   scratchpad of the implementer brief, on the home volume; make the directory once with `mkdir -p`:
+   `TMPDIR=$S/tmpdir-build-<task> PATH=/home/kainlan/miniconda3/bin:$PATH ./scripts/sycl-build.sh
+   test-sycl-lazy-reclaim-mock`, then `source /opt/intel/oneapi/setvars.sh --force; ctest --test-dir build -R
+   '^test-sycl-lazy-reclaim-mock(-pinned-refusal)?$' --output-on-failure -j 1`. At RED the main registration fails with
+   the FAIL line above and `test-sycl-lazy-reclaim-mock: 1 failure(s)`; at GREEN both print `... all ok`
+   (`test-sycl-lazy-reclaim-mock: all ok`, `test-sycl-lazy-reclaim-mock --pinned-refusal: all ok`). A SKIP or exit 77
+   is not a pass.
+
+   **Where the `run_case` line goes, and why the position is not load-bearing** (read from the code at 6c's tip; the
+   mock was not run): right after `release once`, above `host fallback`.
+   - What it needs when it starts: the WEIGHT zone whole, so that `zone_fill` fills it, and no retired entry pending;
+     `run_case` checks both after every case. It also needs an empty deferred queue: its one pass would re-arm a raw
+     tracked free with no event behind a barrier on every queue (`release_deferred_free_entry_locked`, uc
+     17780-17793 at `97940d92fd`), and that barrier would count. `drain_deferred_frees` runs first, before `zone_fill`
+     and before the counter is read: a barrier the drain's own pass submits does not count, and a free that survives
+     the drain fails the drain's check, by name.
+   - What it leaves: at GREEN the retire queues the owner behind its complete write event, and the case's own pass
+     releases it, so nothing; `zone_fill`'s destructor returns the filled room before `run_case` checks it. At RED
+     (6c's tip) the free waits behind a barrier, and the pass may leave it queued. It is a host-pinned block, not a
+     WEIGHT one, the cases below check neither the queue nor the barrier count, and a later pass releases it once its
+     barrier completes.
+   - The drain does not defeat the RED: the counter is read after the drain, and the barrier it counts is the
+     retire's own.
+   - So the line may go anywhere above `host fallback dropped`, which runs last. It goes right after 6c's.
+
+2. **RED: the contract pins the retire's events.** Edits to 6c's file. Against the earlier draft, the docstring hunk
+   is rewritten by hand (6b's review fixes changed the lines it edits), and the constants hunk took new context. The
+   plan review rv-t6-plan-r3 (M2) bounded the host fallback's publish fail-closed (it ends at the
+   `entries_.find(cache_key);` after it), added two checks that the owner arm's and the arena arm's branches are not
+   swapped, and three mutants. 6d's mutants follow 6c's last one, the braceless guard:
 ```diff
-@@ -12,7 +12,15 @@
-   - the function copies (sequence, event) under deferred_frees_mutex_ and waits nothing inside that scope; it waits
-     each copy with no cache lock held, reads no event status, and, under rw_mutex_ and deferred_frees_mutex_,
-     releases through the walk's own body only a free whose sequence is in the copy, whose wait returned and whose
--    event is the one waited on. The walk releases through the same body.
-+    event is the one waited on. The walk releases through the same body;
+@@ -13,7 +13,15 @@
+     free out of deferred_frees_ before its release; it waits each copy with no cache lock held, reads no event
+     status, and, under rw_mutex_ and deferred_frees_mutex_, releases through the walk's own body only a free whose
+     sequence is in the copy, whose wait returned and whose event is the one waited on. The walk releases through the
+-    same body.
++    same body;
 +  - a retire's free waits on the entry's last write: release_entry_allocation_locked queues an owner behind its last
 +    write, or behind enqueue_deferred_free_behind_all_queues (its one caller) when the entry records none; the host
 +    fallback records its waited copy as a complete write; an owner-less arena block is freed at once only when
@@ -8199,12 +11273,13 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
  import sys
 ```
 ```diff
-@@ -39,6 +47,21 @@
+@@ -40,6 +48,22 @@
  SILENT_CATCH = r"(\} catch \(\.\.\.\) \{\n)\s*GGML_LOG_WARN\(\s*\"\[UNIFIED-CACHE\] model-scoped reclaim[^;]*;\n"
  SNAPSHOT_EVENT = "            w.event    = entry.event;\n"
- OWNER_LINE = "the same pointer.\n            " + OWNER_RELEASE + "\n"
+ OWNER_LINE = "            " + OWNER_RELEASE + "\n            if (entry.device_ptr) {\n"
 +OWNER_ARM = "enqueue_deferred_free(ref, entry.last_write_event);"
 +BARRIER_ARM = "enqueue_deferred_free_behind_all_queues(ref);"
++OWNER_IF = "if (entry.has_write_event) {"
 +HOST_OWNER = "entry.direct_alloc_owner = host_alloc_owner;"
 +HOST_WRITE = "entry.has_write_event    = true;"
 +ARENA_TEST = "if (entry.has_write_event && !reclaim_event_ready_nonblocking(entry.last_write_event)) {"
@@ -8220,10 +11295,10 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
 +EVENTLESS = r"enqueue_deferred_free\(\s*(?:const\s+managed_alloc_ref\s*&\s*\w*|void\s*\*\s*\w*\s*,\s*size_t\s*\w*)\s*\)"
  RELEASE_TEST = ("found == snapshot.end()", "found->sequence != entry.sequence", "!found->waited",
                  "!(entry.event == found->event)")
- 
+ TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])"
 ```
 ```diff
-@@ -151,6 +174,43 @@
+@@ -163,6 +187,51 @@
              errors.append("the release takes a free outside the waited snapshot (missing `%s`)" % test)
  
  
@@ -8234,15 +11309,23 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
 +                      "when the entry records none")
 +    if len(re.findall(r"\benqueue_deferred_free_behind_all_queues\(", uc)) != 2:
 +        errors.append("enqueue_deferred_free_behind_all_queues is called outside the owner arm")
-+    publish = uc[uc.find(HOST_OWNER):]
-+    publish = publish[:publish.find("auto old = entries_.find(cache_key);")]
-+    if uc.find(HOST_OWNER) < 0 or HOST_WRITE not in publish:
++    host_at = uc.find(HOST_OWNER)
++    publish_end = uc.find("entries_.find(cache_key);", host_at) if host_at >= 0 else -1
++    if host_at < 0 or publish_end < 0 or HOST_WRITE not in uc[host_at:publish_end]:
 +        errors.append("the host fallback's waited copy records no write event")
++    write_if = release.find(OWNER_IF)
++    write_branch = block_at(release, release.find("{", write_if)) if write_if >= 0 else ""
++    if OWNER_ARM in release and BARRIER_ARM in release and (OWNER_ARM not in write_branch or
++                                                            BARRIER_ARM in write_branch):
++        errors.append("the owner arm's branches are swapped: an entry with a write event does not queue behind it")
 +    if "submit_barrier_all(" in release:
 +        errors.append("release_entry_allocation_locked submits a barrier on every queue")
 +    arena = body_of(release, "if (vram_owns(ptr))")
 +    if ARENA_TEST not in arena or ARENA_QUEUE not in arena or "zone_free(arena_zone, ptr);" not in arena:
 +        errors.append("the arena arm does not queue a block whose last write is not known done")
++    arena_if = arena.find(ARENA_TEST)
++    if arena_if >= 0 and ARENA_QUEUE not in block_at(arena, arena.find("{", arena_if)):
++        errors.append("the arena arm's branches are swapped: a block whose write is not done is freed at once")
 +    if "event_complete(" in arena:
 +        errors.append("the arena arm reads event status outside reclaim_event_ready_nonblocking")
 +    raw = body_of(uc, RAW_HEAD)
@@ -8269,7 +11352,7 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
      uc = strip_comments(uc)
 ```
 ```diff
-@@ -165,6 +225,7 @@
+@@ -177,6 +246,7 @@
      if not pushes or unstamped:
          errors.append("a push into deferred_frees_ stamps no sequence (%d of %d)" % (len(unstamped), len(pushes)))
      check_release(uc, errors)
@@ -8279,10 +11362,10 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
          errors.append("the deferred walk does not release through %s" % BODY)
 ```
 ```diff
-@@ -206,6 +267,32 @@
-         "an owner release in its own block": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
-             OWNER_RELEASE,
+@@ -234,6 +304,41 @@
              "if (!entry.direct_alloc_owner.valid()) {\n                " + OWNER_RELEASE + "\n            }"), 1),
+         "an owner release under a braceless guard": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
+             OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid())\n                " + OWNER_RELEASE), 1),
 +        "the owner arm drops the write event": lambda u: u.replace(
 +            OWNER_ARM, "enqueue_deferred_free(ref, sycl::event{});", 1),
 +        "a retire behind a barrier on every queue": lambda u: u.replace(
@@ -8300,6 +11383,15 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
 +        "the managed probe runs on a profiling run": lambda u: u.replace(PROBE_GATE, "if (false) {", 1),
 +        "the zone probe runs on a profiling run": lambda u: u[:u.rfind(PROBE_GATE)] + "if (false) {" +
 +                                                           u[u.rfind(PROBE_GATE) + len(PROBE_GATE):],
++        "the host fallback records no write after a realigned lookup": lambda u: u[:u.find(HOST_OWNER)] + u[
++            u.find(HOST_OWNER):].replace(HOST_WRITE, "entry.has_write_event    = false;", 1).replace(
++            "auto old = entries_.find(cache_key);", "auto old                 = entries_.find(cache_key);", 1),
++        "the owner arm's branches swapped": lambda u: u.replace(
++            OWNER_IF + "\n            " + OWNER_ARM, "if (!entry.has_write_event) {\n            " + OWNER_ARM, 1),
++        "the arena arm's branches swapped": lambda u: u.replace(
++            ARENA_QUEUE, "zone_free(arena_zone, ptr);", 1).replace(
++            "            } else {\n                zone_free(arena_zone, ptr);\n",
++            "            } else {\n                " + ARENA_QUEUE + "\n", 1),
 +    }
 +
 +
@@ -8314,7 +11406,7 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
  
 ```
 ```diff
-@@ -220,8 +307,16 @@
+@@ -248,8 +353,16 @@
          elif not check(mutated, uh):
              print("self-test FAIL: mutant '%s' was not caught" % name)
              failed += 1
@@ -8333,8 +11425,8 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
  
  
 ```
-   Measured on 6c's tip, rc 1. Each event-less overload is reported twice, once for its uh declaration and once for
-   its uc definition:
+   Measured on 6c's tip with this step's contract (the scratch copy), without `--self-test`, rc 1. Each event-less
+   overload is reported twice, once for its uh declaration and once for its uc definition:
 ```
 FAIL: the owner arm does not queue behind the entry's last write, or behind a barrier on every queue when the entry records none
 FAIL: enqueue_deferred_free_behind_all_queues is called outside the owner arm
@@ -8351,7 +11443,7 @@ FAIL: an enqueue probe reads status on a profiling run: void unified_cache::enqu
 ```
 
 3. **GREEN step 0: the non-blocking readiness query (Ruling 13).** `event_complete` (uc 15641-15648) blocks on a
-   queue that carries profiling (its comment in uh, above uh 6759). `ggml_sycl_queue_profiling_enabled()`
+   queue that carries profiling (its comment in uh, above uh 6764). `ggml_sycl_queue_profiling_enabled()`
    (queue-profiling.hpp 105) turns profiling on process-wide whenever any of its diagnostics is set.
 ```diff
 @@ -31,6 +31,7 @@
@@ -8382,7 +11474,7 @@ FAIL: an enqueue probe reads status on a profiling run: void unified_cache::enqu
  // compile's bracket.
 ```
 ```diff
-@@ -6750,6 +6750,11 @@
+@@ -6753,6 +6753,11 @@
      // completes, whenever the dependency comes from another queue
      // (measured on hardware, both cards).
      static bool event_complete(const sycl::event & evt);
@@ -8454,7 +11546,7 @@ FAIL: an enqueue probe reads status on a profiling run: void unified_cache::enqu
    unobserved event until then.
 
 5. **GREEN steps 4 and 6: the raw overload takes the event, and the event-less managed overload is renamed for its
-   one caller (uc 17300-17374).**
+   one caller (uc 17300-17376).**
 ```diff
 @@ -17297,13 +17329,12 @@
          return;
@@ -8511,7 +11603,7 @@ FAIL: an enqueue probe reads status on a profiling run: void unified_cache::enqu
      {
          std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
 ```
-   The event-less managed overload (uc 17350-17374) is renamed, in place, to this function. Against 6c's text it
+   The event-less managed overload (uc 17351-17376) is renamed, in place, to this function. Against 6c's text it
    changes the name, the comment, the fallback guard before its `catch (...)` and its debug line:
 ```cpp
 void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_ref & handle) {
@@ -8546,7 +11638,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 ```
    uh:
 ```diff
-@@ -6761,8 +6766,13 @@
+@@ -6764,8 +6769,13 @@
      entry_map::iterator erase_entry_locked(entry_map::iterator it) noexcept;
      size_t              erase_entry_locked(const unified_cache_key & key) noexcept;
      void        remap_or_erase_id_mapping_locked(const ggml_sycl_cache_id & id, const unified_cache_key & removed_key);
@@ -8582,7 +11674,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
    `FAIL stale debt entry G-CATCH unified-cache.cpp::unified_cache::enqueue_deferred_free::catch_clause:all#N no longer violates; delete it from debt.json`
    lines (N = 0, 1, 2, and `enqueue_deferred_zone_free#0`), then `FAIL: 4 finding(s)`.
 
-6. **GREEN step 5b: the enqueue probe (round 8, I2) (uc 17386-17392, 17412-17418).**
+6. **GREEN step 5b: the enqueue probe (round 8, I2) (uc 17388-17394, 17415-17421).**
 ```diff
 @@ -17385,12 +17418,23 @@
      entry.size    = handle.size;
@@ -8592,7 +11684,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 -        (void) event.get_info<sycl::info::event::command_execution_status>();
 +    // The status read proves the event can be queried: one whose query throws is recorded as no event, so the walk
 +    // frees the block rather than poll a dead event forever. On a queue with profiling the same read is a host wait
-+    // (event_complete's comment), and callers hold rw_mutex_ (release_entry_allocation_locked), so a profiling run
++    // (event_complete's comment), and release_entry_allocation_locked calls this under rw_mutex_, so a profiling run
 +    // records the event unprobed.
 +    if (ggml_sycl_queue_profiling_enabled()) {
          entry.has_event = true;
@@ -8622,7 +11714,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 -        (void) event.get_info<sycl::info::event::command_execution_status>();
 +    // The status read proves the event can be queried: one whose query throws is recorded as no event, so the walk
 +    // frees the block rather than poll a dead event forever. On a queue with profiling the same read is a host wait
-+    // (event_complete's comment), and callers hold rw_mutex_ (release_entry_allocation_locked), so a profiling run
++    // (event_complete's comment), and release_entry_allocation_locked calls this under rw_mutex_, so a profiling run
 +    // records the event unprobed.
 +    if (ggml_sycl_queue_profiling_enabled()) {
          entry.has_event = true;
@@ -8657,23 +11749,24 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
    - the owner arm for an owner-backed entry with no recorded write (`enqueue_deferred_free_behind_all_queues`):
      `ensure_cached`'s entries, whose readers take the pointer through `lookup()` with no lease;
    - the oneDNN Graph scratch free (uc 17049);
-   - the oneDNN PP scratch replacement (the barrier at uc 25087; uc 25101 and 25155 use its event);
+   - the oneDNN PP scratch replacement (the barrier at uc 25180; uc 25194 and 25248 use its event);
    - the optional-layout yield (uc 12919);
    - the walk's re-barrier for a raw tracked free with no event, now in `release_deferred_free_entry_locked`;
    - `copy_to_device_async` under the sync environment switch (uc 15599);
-   - `release_for_no_live_model`'s `.wait()` (uc 33599), a teardown.
+   - `release_for_no_live_model`'s `.wait()` (uc 33692), a teardown.
 
    After this part no producer reaches the re-barrier: the raw overload always records an event, and only the
    managed overload with an event and the zone free record `has_event = false`, each on a probe that throws (a lost
    device), as does `enqueue_deferred_free_behind_all_queues` when its barrier throws. None is a raw tracked free, so
    none reaches the re-barrier. Keep the arm. The contract pins that the raw overload records its event (the check
-   "the raw overload records a free with no event", review round 1, M5). Deleting the arm is llama.cpp-vhw0, with its
-   own proof.
+   "the raw overload records a free with no event", review round 1, M5). llama.cpp-vhw0, a task of its own after
+   this one, deletes the arm (uc 17780-17793 at `97940d92fd`) and the uh sentence that describes it (uh 7005-7006: "a
+   raw tracked free with no event gets the walk's barrier first").
 
-8. **GREEN: the mock's gate comment and the docs.** The `event_gate` comment (mock 70-73) named the barrier this part
+8. **GREEN: the mock's gate comment and the docs.** The `event_gate` comment (mock 71-74) named the barrier this part
    removes:
 ```diff
-@@ -69,8 +69,10 @@
+@@ -70,8 +70,10 @@
  
  // A host_task that runs until open() is called; its event is the incomplete event a lease is bound to. The destructor
  // opens it, so no path out of a case leaves the host_task spinning. Every barrier the cache submits on the queue the
@@ -8689,7 +11782,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 ```
    `docs/backend/sycl-memory-design.md`. Three bullets of the "release by arm" list become false after this part:
 ```diff
-@@ -1962,17 +1962,19 @@
+@@ -1976,17 +1976,19 @@
  - a `storage_owner` view: nothing is freed (uc 17246-17250); the base owner frees when its last view drops;
  - an owner-backed entry (`direct_alloc_owner`) with a write event: the free is deferred on that event (uc 17259), which
    orders it after the entry's writer, not after a reader;
@@ -8737,20 +11830,27 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
     entry across layouts, SoA expert layouts, or the load-transaction stamp.
 ```
 
-9. **Checks on 6d's tip (measured):**
-   - The contract with `--self-test` prints `self-test PASS (28 mutants)`, then `PASS`.
-   - Alloc-zone prints `G-CATCH=603` and PASS. Its `--witnesses` run prints `witnesses: 51 check(s), 0 wrong`.
-     Lifecycle PASS.
-   - The static check fails first with one line, `added x1: ... symbol=g_test_barrier_all_submissions ...`, and
-     exits 0 after the regeneration. (The previous draft's second row, `g_reclaim_skipped_profiling_queue`, moved to
-     T8g with the counter.)
-   - The other contracts on the full series' tip: `test-sycl-stream-dma-refusal-source` (8 passed) and the
-     direct-stage source lease contract (19/19 checks passed, then `direct-stage source lease contract: PASS`).
-   - The 43-contract sweep (the reviewer's list, with lifecycle and alloc-zone) at each part's tip:
-     45 lines and no non-zero rc at each of 6a, 6b, 6c and 6d.
-   - clang-format is clean on every touched range of uc and uh, and on the whole mock file.
+9. **Checks on 6d's tip (measured on the scratch copy):**
+   - The contract with `--self-test` prints `model-reclaim release source contract: self-test PASS (37 mutants)`,
+     then `model-reclaim release source contract: PASS`. rc 0.
+   - Alloc-zone prints `G-CATCH=603` and `PASS: no new violation, no stale debt, no stale allowlist entry`; with
+     `97940d92fd`'s debt.json it prints the four stale-key lines of step 5 and `FAIL: 4 finding(s)`. Its
+     `--witnesses` run prints `witnesses: 51 check(s), 0 wrong`. Lifecycle (`GGML_SYCL_WITNESS_CHECKS=1`) PASS.
+   - The static-storage audit on 6c's regenerated CSV first fails: `--check` reports the CSV stale, and
+     `--check-classification` prints one line, `added x1: file=ggml/src/ggml-sycl/unified-cache.cpp
+     symbol=g_test_barrier_all_submissions ...`. After `python3 scripts/audit-sycl-static-storage.py`
+     (`inventory_rows=1739`) both exit 0. (The previous draft's second row, `g_reclaim_skipped_profiling_queue`,
+     moved to T8g with the counter.)
+   - The direct-stage source lease contract passes 19 of 19 checks; `test-sycl-stream-dma-refusal-source` prints
+     `8 passed`.
+   - The 43-contract sweep: 45 result lines, every one rc 0.
+   - clang-format is clean on every touched range (lines at 6d's tip): uc 34, 10921, 10924, 15652:15660, 17208:17215,
+     17217:17219, 17281:17287, 17303:17308, 17332:17334, 17337, 17349, 17364:17366, 17368:17371, 17381, 17386:17387,
+     17396:17397, 17407:17408, 17421:17425, 17428:17437, 17459:17463 and 17466:17475; uh 6756:6760, 6772:6778 and
+     9388:9391; the mock 73:76, 1310:1343 and 1386. No added line is over 120 columns.
 
-   Expected for the mock (*not run*): `barrier-all submissions 0`, then `test-sycl-lazy-reclaim-mock: all ok`.
+   The mock, run as in step 1 (*expected, not run*): `barrier-all submissions 0`, then
+   `test-sycl-lazy-reclaim-mock: all ok`.
 
 **Lead device arms (6d's tip and its merge commit, one run each, host backing sampled):**
 1. `mem-handle-eviction` (pinned `level_zero:1` by its registration).
@@ -8760,7 +11860,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
    - **Command.** The GPT-OSS B50 chat gate with `GGML_SYCL_QUEUE_PROFILING=1 GGML_SYCL_MOE_DIRECT_LOG=1` and `-v`
      (the line it reads is `GGML_LOG_INFO`), under `timeout 900`, then the kernel-log check.
    - **Pass.** The answer line passes, and each `reclaim weight entries(model-teardown)` line with `erased` above 0
-     shows `weight_zone used A->B MB` with B below A. That line is the trace at uc 18787-18797, printed after 6b's
+     shows `weight_zone used A->B MB` with B below A. That line is the trace at uc 18876-18886, printed after 6b's
      call.
    - **No arm.** If no teardown line shows `erased` above 0, report the check as not verified, never as a pass.
    - **What B below A shows.** The erased entries are direct-staged WEIGHT-zone owners. From 6c each is released
@@ -8771,20 +11871,26 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 **Gotchas:**
 - `ggml/src/ggml-sycl/unified-cache.cpp` is not in codescout's blind spot (only gs is), but anchor every edit on the
   quoted text, not on a line number.
-- The walk's own `event_complete` calls (uc 17652, 17713, 17754) stay as they are. They are named in T1's open
+- The walk's own `event_complete` calls (uc 17656, 17665, 17706) stay as they are. They are named in T1's open
   deviations, and T8g step 0 lists them. Never call `.wait()` in these paths: they run under `rw_mutex_`. 6b's waits
-  are the one exception, and they run with no cache lock held.
+  are the one exception, and they run holding none of this cache's own locks (a model teardown holds
+  `g_cache_rw_mutex` shared).
 - The skip counter is T8g's. Do not define it here: a global with no writer would read 0 through T7-T8f.
 - **Verify by compiling and by the mock run (review round 1, unchecked):** from this part the host fallback's entry has
   `has_write_event = true` with a default-constructed `last_write_event`. Its only reader is the owner arm, which
   passes it to `enqueue_deferred_free(ref, event)`; on a run without profiling that overload's probe reads its status,
   as it already does for 6a's pool release (`enqueue_deferred_free(alloc, sycl::event{})`). The three readers that push
-  a `last_write_event` into a dependency list never see the entry (read at 4bd013174d): the loan (uc 12219) refuses an
+  a `last_write_event` into a dependency list never see the entry (at `97940d92fd`): the loan (uc 12219) refuses an
   entry that is not on the device first (uc 12166-12167); the admit and the refill (uc 12562) look up only
   `expert_host_key` (uc 12496-12497, 10198-10200), while the fallback publishes under the direct-stage key
-  (uc 10902); the mapped parity read (uc 19235) skips an entry that is not on the device (uc 19189). A
-  default-constructed `sycl::event` is complete, but nobody compiled or ran this. If the probe or the walk mishandles
-  it, fix them, not the publish.
+  (uc 10902); the mapped parity read (uc 19322) skips an entry that is not on the device (uc 19276). A
+  default-constructed `sycl::event` reads complete. On `opencl:cpu` the mock at `97940d92fd` already shows the walk
+  releasing a free queued through `enqueue_deferred_free(ref, sycl::event{})` and its probe: 6a's pool release,
+  checked by `dma resize` (mock 919-923) and `dma handout` (mock 1124-1128), passed (llama.cpp-hrje: 2 of 2, all 11
+  cases). Nobody compiled 6d, and nobody ran a default event on a Level Zero device. If the probe or the walk
+  mishandles it, fix them, not the publish. The sites, at 6d's tip: the publish (uc 10922-10924), the owner arm (uc
+  17282), the probe in the `(ref, event)` overload (uc 17430), `event_complete`, which the walk reads (uc
+  15643-15650), and 6a's release (uc 19047). The implementer's first build and the lead's device arm look at them.
 - An owner-backed entry with no recorded write still submits a barrier on every queue. Do not "finish" the move by
   giving `ensure_cached`'s entries a complete event (or the test-only `allocate_slot` and `ensure_cached_alloc`
   entries): their readers hold no lease until llama.cpp-l956.
@@ -8793,6 +11899,8 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
   - RED 2 is withdrawn (see the description).
 
 **Commits:**
+- The RED commit adds a namespace static (the barrier counter), so the static-storage check fails on the RED commit
+  alone until GREEN regenerates the CSV. Keep the CSV in GREEN, as written, unless the gate checks each commit.
 - RED: `test(sycl): a host fallback expert's retire must submit no barrier on every queue (llama.cpp-tncu)`.
   Paths: `ggml/src/ggml-sycl/unified-cache.cpp`, `ggml/src/ggml-sycl/unified-cache.hpp` (the barrier counter,
   PRIVATE_TESTING only), `tests/test-sycl-lazy-reclaim-mock.cpp`, `tests/test-sycl-model-reclaim-release-source.py`.
@@ -8807,9 +11915,12 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 
 ### Cross-references to Task 6 in Tasks 7-11, 18 and 19
 
-Line numbers are in the plan at `4bd013174d`; add 2749 for the plan with this section folded in (checked when it was
-folded: the text from the end of Task 6 to the end of the file is identical between the two). Each entry quotes
-enough of the line to find it and names the part that now owns what it cites. No sentence in Task 19a names Task 6.
+Line numbers are in the plan at `4bd013174d`. For a line after this section (Task 7 on), add 5875 for the
+plan with this section folded in: on master `56342ee61a` the text from the end of Task 6 to the end of the file is
+identical to `4bd013174d`'s, and the fold checks the offset on five quoted lines. Lines before the section moved by
+other amounts (Tasks 4f and 4g grew), and master's 197f617b49 already rewrote some of them: find those by their quoted
+text. Each entry quotes enough of the line to find it and names the part that now owns what it cites. No sentence in
+Task 19a names Task 6.
 
 **The tasks-reclaim header**
 - 6333: "T6: `reclaim_event_ready_nonblocking`, `unified_cache_reclaim_skipped_profiling_queue`" →
@@ -8838,11 +11949,17 @@ enough of the line to find it and names the part that now owns what it cites. No
   (`retired_record_ready_nonblocking`, 7710-7718). They stay correct only because no such entry is listed: the listing
   (7550-7552) refuses a budget-charged entry and an owner outside a zone, and `ensure_cached`'s device entries are
   both (uc 10072; the owner is adopted, uc 10005-10011). `allocate_slot`'s arena slot is listable (zone owner,
-  uc 13939-13946; uncharged, uc 14024) and records no write, though only tests make one. T8a's redraft states this
-  and pins it: `list_retired_room_locked` also refuses an entry with `!entry.has_write_event`, which leaves it on the
-  finalize path and its barrier, and 3b's call becomes `enqueue_deferred_free(ref, it->second.last_write_event)`.
+  uc 13939-13946; uncharged, uc 14024) and records no write, though only tests make one. T8a's text does not say
+  this yet: its listing (7550-7552) has no write-event term, and 7847 still passes `sycl::event{}` for an entry with
+  no write. Before T8a (llama.cpp-0qj1) is briefed, its section must refuse in `list_retired_room_locked` an entry
+  with `!entry.has_write_event`, which leaves it on the finalize path and its barrier. It must change 3b's call to
+  `enqueue_deferred_free(ref, it->second.last_write_event)`, and pin both in its contract and in a case that lists an
+  `allocate_slot` slot. The lead filed this as a tracker comment on llama.cpp-0qj1 (c-hw23).
 - 7874: "T6 step 5b (which T8a follows) records the event" → 6d step 6.
 - 8145: "T6's `reclaim_event_ready_nonblocking`" → 6d step 3.
+- 8149-8151, the gotcha "The graph gate": "That matches today, when nothing reclaims mid-graph either." is false
+  (6b's spec review M1): today's deferred walks skip while a graph is in flight, and a model-scoped reclaim never read
+  the gate. The fold rewrites its last two lines (6b, "The graph gate").
 - 8183: "T6: `reclaim_event_ready_nonblocking` and `last_write_event` as the retire's last-command event" → 6d.
 
 **Task 8b**
@@ -8850,10 +11967,9 @@ enough of the line to find it and names the part that now owns what it cites. No
 - 8198: "the fourth, `test_deferred_free_count`, for T6's RED" → 6b's RED.
 - 8199: "polls T6 step 8's `unified_cache_test_model_release_snapshots()`" → 6b step 4.
 - 8200: "two arms of T6's `lazy_model_reclaim_returns_its_zone_frees`" → 6b.
-- 8204: "T6 step 6 deleted the event-less `(ref)` overload" → 6d step 5. **False after review round 1:** 6d renames
-  it to `enqueue_deferred_free_behind_all_queues`, which queues an owner-backed entry with no recorded write behind
-  `submit_barrier_all()`. Replace with: "6d step 5 renamed the event-less `(ref)` overload (uc 17350-17374) to
-  `enqueue_deferred_free_behind_all_queues`, whose entry carries a barrier's event unless the barrier threw".
+- 8204: "T6 step 6 deleted the event-less `(ref)` overload" → 6d step 5. **False after review round 1:** The fold
+  rewrites 8203-8205: the queued frees are `enqueue_deferred_free(ref, event)` and
+  `enqueue_deferred_free_behind_all_queues`, 6d's name for the event-less `(ref)` form.
 - 8226: "Two arms join T6's `lazy_model_reclaim_returns_its_zone_frees`" → 6b.
 - 8236: "for a right and a wrong step 8 alike" → 6b.
 - 8247-8248, 8312-8314: `unified_cache_test_model_release_snapshots()` → 6b step 4 (its accessor).
@@ -8863,17 +11979,14 @@ enough of the line to find it and names the part that now owns what it cites. No
 **Task 8e**
 - 9979-9989 (step 2): "In `enqueue_deferred_free(handle, event)` (uc 16991-17015) and `enqueue_deferred_zone_free`
   (uc 17017-17041), after the `push_back`" and "T6 step 6 deleted the event-less `enqueue_deferred_free(handle)` ...
-  unless T6 step 5b's probe threw" → 6d steps 5 and 6. "deleted" is **false after review round 1**. At 6d's tip (T8e
-  lands after 6d) 9979-9980 become "In `enqueue_deferred_free(handle, event)` (uc 17411-17447),
-  `enqueue_deferred_free_behind_all_queues` (uc 17381-17409) and `enqueue_deferred_zone_free` (uc 17449-17485), after
-  the `push_back`, the same for a free a miss can take:", and 9986-9989 become: "6d renamed the event-less
-  `enqueue_deferred_free(handle)` to `enqueue_deferred_free_behind_all_queues`; its entry carries a barrier's event
-  unless the barrier threw, so it takes the same note. An entry with `has_event == false` (a probe or a barrier that
-  threw) is still not one: `deferred_free_zone_group` answers `SIZE_MAX` for it (T8b) (round 10, F4)." (At 4bd013174d
-  the three functions are at uc 17376-17400, 17350-17374 and 17402-17426.)
+  unless T6 step 5b's probe threw" → 6d steps 5 and 6. "deleted" is **false after review round 1**. The fold rewrites
+  9979-9980 and 9986-9989 (line for line): step 2's epoch bump goes after the `push_back` of all three enqueue
+  functions (uc 17411-17447, 17381-17409, 17449-17485 at 6d's tip), and an entry with `has_event == false` (a probe or
+  a barrier that threw) still answers `SIZE_MAX`.
 
 **Task 9**
-- 10392: "`submit_barrier_all().wait()` uc 33139), so T6's" → 6d. The cite is now uc 33599.
+- 10392: "`submit_barrier_all().wait()` uc 33139), so T6's" → 6d. The cite is uc 33692 at `97940d92fd`, 33736 at
+  6d's tip.
 - 10480: "`enqueue_deferred_free(ref, event)` (T6 step 1)" → 6d step 4.
 - 10503-10506: "or `enqueue_deferred_free(ptr, size)` for a block outside the arena. From T6 step 2b ...
   `free_stale_weight_allocs` is gone" → 6c. That text describes `free_stale_weight_allocs`, which 6c deletes.
@@ -8901,7 +12014,10 @@ enough of the line to find it and names the part that now owns what it cites. No
     **false after review round 1** and becomes "the four device sites";
   - step 4's form and step 6 → 6d step 5, which renames the `(ref)` overload to
     `enqueue_deferred_free_behind_all_queues` and keeps its push, so "deleted" is **false** too;
-  - the cites at 4bd013174d are uc 17345, 17371, 17396 and 17422 (17371 is the renamed function's push).
+  - the pushes are at uc 17346, 17373, 17399 and 17426 at `97940d92fd` (17373 is the renamed function's), and at uc
+    17376, 17405, 17443 and 17481 at 6d's tip;
+  - the fold rewrites these lines: 6b stamps the four device sites (uc 17376, 17405, 17443 and 17481 at 6d's tip),
+    and 6d renames the `(ref)` overload and keeps its push.
 - 12059: "Its identity is its `sequence` (T6 step 8's" → 6b.
 - 12105: "The profiling arm of T6's `lazy_model_reclaim_returns_its_zone_frees`" → 6b's case.
 - 12108: "T6 step 8 waits the event and reads no status" → 6b.
@@ -8910,7 +12026,7 @@ enough of the line to find it and names the part that now owns what it cites. No
 - 12112: "covered by T6's lead check (T6's acceptance)" → 6d's profiling teardown check.
 - 12177-12179: "T6's enqueue probe ... (uc 17002) ... (uc 17028) ... T6 step 5b skips it on a profiling run; step 7
   pins the gate (I2)" → 6d step 6.
-  - The cites are now uc 17387 and 17413.
+  - The cites are uc 17389 and 17416 at `97940d92fd`, and 17430 and 17468 at 6d's tip.
   - 6d's contract already pins the gate (`check_retire_events`, the two probe mutants), so T8g's step 7 only needs to
     keep that check.
 - 12288: "Private, beside T6's `reclaim_event_ready_nonblocking`" → 6d step 3.
@@ -8918,17 +12034,21 @@ enough of the line to find it and names the part that now owns what it cites. No
 - 12336-12337: "`deferred_free_sequence_` ... is T6 step 8's", "step 8's release matches a free by it" → 6b step 3.
 - 12378-12379: "T6 step 8 already stamps the three device sites" → 6b. "T6 step 6 deleted the event-less `(ref)`
   overload and its push_back at uc 16986" → 6d step 5. Both are **false after review round 1**, as at 12004-12006:
-  6b stamps four device sites and all four stay, because 6d renames the `(ref)` overload instead of deleting it.
+  6b stamps four device sites and all four stay, because 6d renames the `(ref)` overload instead of deleting it. The
+  fold rewrites these lines: 6b stamps the four device sites (uc 17376, 17405, 17443 and 17481 at 6d's tip), and 6d
+  renames the `(ref)` overload and keeps its push.
 - 12608: "a run without profiling reads as today (T6's" → 6d step 3.
 - 12742-12744: **false or stale.**
-  - "`MOCK_DEVICE` and `EXPERT_BYTES` are T6's RED 1 constants" is false: they are the mock's own (mock 39 and 41).
+  - "`MOCK_DEVICE` and `EXPERT_BYTES` are T6's RED 1 constants" is false: they are the mock's own (mock 40 and 42).
   - "the host fallback carries T6's detail gate (T3 Q7)" is stale: Q7 is answered.
   - "this case moves ... to ev beside T6's RED 1 there" is stale: 6d's RED runs in the mock, not in ev.
 - 12774: "(c) T6's enqueue probe sits in the" → 6d step 6.
-- **Task 8g: add the skip counter (it is no longer 6d's).** 6d leaves `reclaim_event_ready_nonblocking` without a
+- **Task 8g: add the skip counter (it is no longer 6d's).** Until T8g's section takes the text below, it lives here
+  and in a tracker comment on T8g's ticket, llama.cpp-vmcn (c-vc6b). The T8g in the plan uses the counter and
+  defines it nowhere. 6d leaves `reclaim_event_ready_nonblocking` without a
   counter, and T8g's observe (12509) is the counter's only writer, so T8g defines it. Add to T8g's file scope
   (11979-12083):
-  - uc, after 6d's `reclaim_event_ready_nonblocking` (which follows `event_complete`, uc 15641-15648 at 4bd013174d):
+  - uc, after 6d's `reclaim_event_ready_nonblocking` (uc 15652-15659 at 6d's tip, after `event_complete`):
 ```cpp
 static std::atomic<uint64_t> g_reclaim_skipped_profiling_queue{ 0 };
 
@@ -8936,8 +12056,8 @@ uint64_t unified_cache_reclaim_skipped_profiling_queue() noexcept {
     return g_reclaim_skipped_profiling_queue.load(std::memory_order_relaxed);
 }
 ```
-  - uh, after the declaration of `unified_cache_has_pending_deferred_frees` (uh 9779 at 4bd013174d), outside
-    PRIVATE_TESTING (T9 reads it in production):
+  - uh, after the declaration of `unified_cache_has_pending_deferred_frees` (uh 9797 at `97940d92fd`, 9803 at 6d's
+    tip), outside PRIVATE_TESTING (T9 reads it in production):
 ```cpp
 // Profiling-run reads withheld by a zone miss, process-wide. Unit: one per call of a zone miss's observe that
 // withholds its read (a miss outside an allowed site with an unobserved candidate; a miss counts one per pass of its
@@ -10902,8 +14022,8 @@ uh, uc, gs (step 12's comment only), `tests/test-sycl-lazy-reclaim-mock.cpp`, `t
   instead (T8g reads the candidates' events with the guard dropped); only a caller that drained the device first
   (teardown, step 10's ALL_READY) passes `after_device_drain = true` and gets the query. Never call `event_complete` directly in this task, and never under an allocator group mutex.
 - **The graph gate.** The `g_graph_compute_active` early return keeps today's guarantee (uc 9291-9294) until T10.
-  While it holds, a miss during graph compute reclaims nothing. That matches today, when nothing reclaims mid-graph
-  either.
+  While it holds, a miss during graph compute reclaims nothing; today's deferred walks also skip while a graph runs.
+  A model-scoped reclaim never read the gate; from 6b its same-call release does not either (6b, "The graph gate").
 - **Fragmentation.** The rule "oldest first, until enough bytes" frees the shortfall in total, not one contiguous
   block. If the freed rooms are not adjacent, the retry misses again with free bytes that cover the request, and each
   further pass takes the request's size from the next oldest. The worst case drains
@@ -10956,8 +14076,8 @@ deferred frees and `reclaim_event_ready_nonblocking`)
 
 **Description:** The ONEDNN, RUNTIME and SCRATCH groups hold no cache entries. Their freed-but-pending room is a
 `deferred_free_entry` queued behind an event (`enqueue_deferred_zone_free` uc 17017-17041, and the managed-owner
-form `enqueue_deferred_free(ref, event)` uc 16991-17015; T6 step 6 deleted the event-less `(ref)` overload, uc
-16965-16989, round 10, F4). Group 0 has such frees too, from `release_entry_allocation_locked`'s owner path, uc
+forms `enqueue_deferred_free(ref, event)` uc 16991-17015 and `enqueue_deferred_free_behind_all_queues`, 6d's name
+for the event-less `(ref)` form). Group 0 has such frees too, from `release_entry_allocation_locked`'s owner path, uc
 16867-16877. A miss for lack of room takes that group's ready deferred frees in queue order until it has the bytes,
 then retries. Nothing waits, and a free with no event is left for the existing pass.
 
@@ -12731,17 +15851,17 @@ GREEN.
     // must see it (moe-swap-driver.hpp 423-432).
     arena_note_room_grew(arena_allocator_group_index(meta.zone));
 ```
-   In `enqueue_deferred_free(handle, event)` (uc 16991-17015) and `enqueue_deferred_zone_free` (uc 17017-17041), after
-   the `push_back`, the same for a free a miss can take:
+   In `enqueue_deferred_free(handle, event)`, `enqueue_deferred_free_behind_all_queues` and `enqueue_deferred_zone_free`
+   (uc 17411-17447, 17381-17409, 17449-17485 at 6d's tip), after the `push_back`, the same for a free a miss can take:
 ```cpp
         if (const size_t g = deferred_free_zone_group(deferred_frees_.back()); g != SIZE_MAX) {
             arena_note_room_grew(g);  // a miss in g can take it once its event completes
         }
 ```
-   T6 step 6 deleted the event-less `enqueue_deferred_free(handle)` (uc 16965-16989); its replacement is
-   `enqueue_deferred_free(ref, event)` (uc 16991-17015), whose entry carries an event unless T6 step 5b's probe threw.
-   An entry with `has_event == false` is still not one: `deferred_free_zone_group` answers `SIZE_MAX` for it (T8b)
-   (round 10, F4).
+   6d renamed the event-less `enqueue_deferred_free(handle)` to `enqueue_deferred_free_behind_all_queues`: its entry
+   carries a barrier's event unless the barrier threw, and the `(ref, event)` overload's carries its event unless 6d
+   step 6's probe threw. An entry with `has_event == false` is still not one: `deferred_free_zone_group` answers
+   `SIZE_MAX` for it (T8b) (round 10, F4).
 3. uc, after `zone_largest_free` (uc 31843-31849):
 ```cpp
 void unified_cache::collect_reclaimable_rooms_locked(vram_zone_id zone, size_t want, zone_room_figures & fig,
@@ -14756,9 +17876,9 @@ forbidden scope and its holder census are gone; the census stays below as docume
   - `process_deferred_frees_locked`: sets `walk_after_drain_` (true only for `ALL_READY`) for its run; its readiness reads at uc 15099
     (`finalize_evictions_locked`), 17166, 17267, 17328 and 17369 go through `locked_event_ready`;
   - the definition of `reclaim_wait_allowed_depth`;
-  - the host enqueue site, `enqueue_deferred_host_free` (uc 17064): its `push_back` stamps the entry's sequence. T6
-    step 8 already stamps the three device sites (uc 16960 in T6 step 4's form, 17011, 17037; round 10d, I1.2), and
-    T6 step 6 deleted the event-less `(ref)` overload, whose push_back was uc 16986 (round 10, F4);
+  - the host enqueue site, `enqueue_deferred_host_free` (uc 17064): its `push_back` stamps the entry's sequence. 6b
+    already stamps the four device sites (uc 17376, 17405, 17443 and 17481 at 6d's tip; round 10d, I1.2); 6d renamed
+    the `(ref)` overload to `enqueue_deferred_free_behind_all_queues` and kept its push_back (round 10, F4);
   - T8a's `retired_record_ready_nonblocking`, T8a's `reclaim_retired_room`, T8b's `reclaim_deferred_zone_frees`, T8c's
     `reclaim_retired_host_room`, T8e's `collect_reclaimable_rooms_locked`: the observed bit and the `seen` set;
   - `zone_alloc`'s wrapper loop (T8d's form) and T8e's `zone_reclaim_for`: one call, `reclaim_zone_shortfall`;
@@ -15130,8 +18250,8 @@ synchronize's `record_boundary_completions`, after its wait and with the locks d
         return reclaim_zone_shortfall(zone, want);
     }
 ```
-2. uc, the host enqueue site. T6 step 8 already stamps the three device sites (uc 16960, 17011, 17037; round 10d,
-   I1.2), and T6 step 6 deleted the event-less `(ref)` overload and its push_back at uc 16986 (round 10, F4). Before
+2. uc, the host enqueue site. 6b already stamps the four device sites (uc 17376, 17405, 17443 and 17481 at 6d's tip;
+   round 10d, I1.2); 6d renamed the event-less `(ref)` overload and kept its push_back (round 10, F4). Before
    `deferred_host_frees_.push_back(entry);` in `enqueue_deferred_host_free` (uc 17064), under the
    `deferred_frees_mutex_` it already holds (uc 17063):
 ```cpp

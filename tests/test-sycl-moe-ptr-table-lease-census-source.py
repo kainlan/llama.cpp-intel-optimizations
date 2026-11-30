@@ -28,6 +28,17 @@ between tokens:
     the cached bundle's getter by the shared retain, in its window, which runs from the site to the next site of the
     same kind or to the closing brace of the innermost block that holds it (where its handles leave scope), whichever
     comes first; a block that no brace closes before the end of the file fails;
+  - R1, the prompt MMVQ entry `ggml_sycl_mul_mat_id_vec_q`, dispatches only the table its one caller uploads: the caller
+    returns before the call when the upload gave it no table, the entry refuses a null table before anything is queued
+    and never replaces the one it is handed, and mmvq.cpp has no `moe_ptrs_ptr(` site and no call of the update
+    function. The entry takes the table's cached bundle into its one `moe_ptr_table_bundle_hold`, declared in the body's
+    own block after the stream is read, directly before the compact build's `allow_compact_alloc`, with no read of
+    `expert_ptrs` between its binding and the hold, and names `retained_expert_ptrs` only at its null refusal, its
+    `use_ptr_table` term and that binding. From the hold to the hand-off the entry has five `return false;` (the
+    refusals the census traced, which leave through the hold's destructor) and no `return true;`, `throw`, `goto` or
+    `co_return`, and calls no getter, shared retain or `hold_until`. The hand-off, `table_done` bound to a barrier on
+    the stream and then `table_hold.hold_until(table_done);`, is in the body's own block; after it the snapshot of the
+    compact list is retained to `table_done`, and `return true;` is the last statement;
   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
     holds until the terminal host task releases it;
@@ -41,20 +52,34 @@ between tokens:
     its first repack is the set of exits the census traced;
   - R5b's retention guard, whose destructor drains the stream: the code sites of its type outside its own definition,
     per enclosing definition, are R5b's one object and nothing else, so none sits in R13's executor or R8-R10's readers;
-  - R8, R9 and R10, the three default decode readers: in each one's window, from the end of its dispatch statement to
-    the `if` on the dispatch's result, the last statement is a block opened by a bare `{` that holds exactly this:
-    `table_done`, the dispatch's event or a barrier on `ctx.stream()` when the dispatcher set none, then, for each
-    table the reader dispatches (R9 has two), the extra's cached dispatch bundle, named and moved into
-    `retain_shared_handles_until_event_or_keep` with `table_done`. What precedes that block in the window closes every
-    brace it opens and holds no `return`, `throw`, `goto`, `break` or `continue`; the window holds no other bundle,
-    snapshot or retain; and the dispatch is handed the event pair that `table_done` reads. Their dispatchers in
-    mmvq.cpp submit on `ctx.stream()`, and retain or snapshot nothing outside R9's prepack arm;
-  - R5a, the BF16 direct route, the same way: in its window, from the end of its profiled submit statement to the `if`
-    on the submit's result, the last statement is a block opened by a bare `{` that holds exactly the extra's cached
-    dispatch bundle, named and moved into `retain_shared_handles_until_event_or_keep` with `kernel_event`, under the
-    same rules for what precedes it and what else the window holds; the submit statement's lambda hands the submitter
-    `&last` and returns `last`, so `kernel_event` is the submitter's own event. R5a's snapshot and its retain after the
-    refusal stay as they were;
+  - R8, R9 and R10, the three default decode readers: each dispatch statement is directly preceded, in its own block,
+    by one `moe_ptr_table_bundle_hold` per table the reader dispatches (R9 has two), each on the weight whose table it
+    reads and on `ctx.stream()`, so each table's cached bundle is taken before anything is queued. In each one's
+    window, from the end of its dispatch statement to the `if` on the dispatch's result, the last statement is a block
+    opened by a bare `{` that holds exactly this: `table_done`, the dispatch's event or a barrier on `ctx.stream()`
+    when the dispatcher set none, then each hold's `hold_until(table_done)`. What precedes that block in the window
+    closes every brace it opens and holds no `return`, `throw`, `goto`, `break` or `continue`; the window holds no
+    getter call, snapshot or retain; and the dispatch is handed the event pair that `table_done` reads. Their
+    dispatchers in mmvq.cpp submit on `ctx.stream()`, and retain or snapshot nothing outside R9's prepack arm;
+  - R5a, the BF16 direct route, the same way: its profiled submit statement is directly preceded by its hold, and in
+    its window, from the end of that statement to the `if` on the submit's result, the last statement is
+    `table_hold.hold_until(kernel_event);`, under the same rules for what precedes it and what else the window holds;
+    the submit statement's lambda hands the submitter `&last` and returns `last`, so `kernel_event` is the submitter's
+    own event. R5a's snapshot and its retain after the refusal stay as they were;
+  - R2, the planned prompt batch, the way R8 is held: its dispatch statement is directly preceded by its hold, on `src0`
+    and `ctx.stream()`, and in its window, from the end of that statement to `if (!batched_ok) {`, the last statement is
+    a block opened by a bare `{` that binds `table_done` to `completion_event`, or to a barrier on `ctx.stream()` when
+    the dispatcher set none, and hands it to `table_hold.hold_until`, under the same rules for what precedes it and what
+    else the window holds; the dispatch is handed `&completion_event, &completion_event_set`;
+  - the table readers' hold, `moe_ptr_table_bundle_hold`: one definition, in common.hpp, whose constructor takes the
+    table's cached bundle, whose `hold_until` publishes a copy of it with `retain_shared_handles_until_event_or_keep`
+    and only then marks it held, and whose destructor, on any exit that has not held, an exception included, holds it to
+    a barrier on its queue and keeps it with `keep_shared_handles_after_failed_wait` when that throws; no host wait in
+    it, one handler; its code sites outside its definition, per file and enclosing definition, are R5a's one,
+    ggml_sycl_mul_mat_id's five (R8's, R9's two, R10's and R2's) and the MMVQ entry's one (R1's), in every production
+    source and header under ggml/src/ggml-sycl/ (its tests/ excluded); common.hpp calls the cached bundle's getter only
+    in the hold's constructor, beside the getter's declaration, and no source or header there other than ggml-sycl.cpp
+    calls it;
   - the cached bundle's builder: after the bag's leases and the table's handle, it takes every handle in the extra's
     slots (`moe_expert_handles`) that has identity, so the bundle holds every expert the table names, not only the
     latest upload's;
@@ -63,14 +88,17 @@ between tokens:
     that drops the cached bundle; and the text of each site outside those functions, from the `;`, `{` or `}` before
     it to the next one, so a read made a write in place (a copy made a move, a `const &` made mutable) turns this red.
 
-A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a dropped
-retain, a new exit in R13's executor, a condition or an exit put before R5a's or one of R8-R10's retains, a retain
-or snapshot added to R8-R10's dispatchers, or a change to R13's lease hold turns this red: grade the change in the
-census, then update the pin it tripped. The forms read are a `retain_handles_until_event` call or a dispatch-bundle
-snapshot, whatever then holds the snapshot's handles, in the three dispatcher bodies in mmvq.cpp; a catch, or a call
-of `drain_submitted_phases`, `retain_expert_leases_until`, `retain_handles_until_event`,
-`retain_handles_until_event_or_keep` or `keep_handles_after_failed_wait`, in R13's executor; and an object of R5b's
-guard type in any function.
+A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a table read
+or built in mmvq.cpp, a call of the MMVQ entry without its caller's null check, a dropped retain, a new exit in R13's
+executor or between R1's hold and its hand-off, a condition or an exit put before R2's, R5a's or one of R8-R10's hold
+statements, a hold taken after the dispatch or the compact build, on another weight or in a block of its own, a retain
+or snapshot added to R8-R10's dispatchers, or a change to R13's lease hold or to the table readers' hold type turns this
+red: grade the change in the census, then update the pin it tripped. The forms read are a `retain_handles_until_event`
+call or a dispatch-bundle snapshot, whatever then holds the snapshot's handles, in the three dispatcher bodies in
+mmvq.cpp; a catch, or a call of `drain_submitted_phases`, `retain_expert_leases_until`, `retain_handles_until_event`,
+`retain_handles_until_event_or_keep` or `keep_handles_after_failed_wait`, in R13's executor; an object of R5b's guard
+type in any function of ggml-sycl.cpp; and an object of the table readers' hold type in any function of a production
+source or header under ggml/src/ggml-sycl/.
 
 --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
 edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
@@ -78,15 +106,34 @@ pass and every check to be the named check of at least one mutant. A case whose 
 by name; the others still run.
 
 LIMITS (named, not pinned):
-  - Queue identity is checked through the setter callers' arguments and each decode dispatcher's
-    `stream = ctx.stream()` declaration, not per submission, and not for the other readers. That the event a decode
-    dispatcher hands back completes after each of its kernels that reads the table was read in mmvq.cpp, and is not
-    pinned. Nor is R5a's in moe-bf16-direct.cpp: each token chunk's launch depends on the one before it and the last
-    one's event is the one handed out, and a refused submit enqueues nothing and leaves the event default.
-  - R5a's and R8-R10's windows are read for braces and exit words, not as control flow: a call that throws between a
-    dispatch and its retain block, or a `?:` that picks another event inside it, is not seen. Nor is a throw inside the
-    dispatch statement itself (a launch after the first one fails, the profiler's record of the event): it leaves
-    with work queued and before the retain block.
+  - Queue identity is checked through the setter callers' arguments, each decode dispatcher's `stream = ctx.stream()`
+    declaration and each held reader's hold (its `*ctx.stream()` argument, and the hold's binding of the queue it is
+    handed), not per submission, and not for the other readers. R1's hold is on `*ctx.stream()` and its hand-off's
+    barrier on `stream`, the entry's `ctx.stream()` read before the hold; that both name the one queue `ctx.stream()`
+    returns (common.hpp) was read, and is not pinned. That the event a decode dispatcher, or R2's, hands back completes
+    after each of its kernels that reads the table was read in mmvq.cpp, and is not pinned. Nor is R5a's in
+    moe-bf16-direct.cpp: each token chunk's launch depends on the one before it and the last one's event is the one
+    handed out, and a refused submit enqueues nothing and leaves the event default.
+  - R2's, R5a's and R8-R10's windows, and R1's from its hold to its hand-off, are read for braces and exit words, not as
+    control flow: a `?:` that picks another event inside the hold statement is not seen. In R1's window only `return
+    false;`, `return true;`, `throw`, `goto` and `co_return` are read: a `return` of anything else, such as those of the
+    environment-reading lambdas of the validation block, is not counted, and neither is a new exit that returns a
+    computed value. A call that throws between a dispatch and its hold statement, or anywhere in R1's window, or inside
+    the dispatch statement itself (a launch after the first one fails, the profiler's record of the event), leaves
+    through the holds' destructors, which `bundle-hold` pins: a throw is covered, not traced.
+  - That R1's hand-off follows every submission that reads the table is pinned only through its window: the five
+    refusals the window must hold include the three in the kernel switch, and the hand-off is in the body's own block,
+    so it follows the switch. A submission that reads the table, added after the hand-off and before `return true;`, is
+    not seen.
+  - R1 also runs under graph recording, where its hold's barrier and publication are recorded:
+    `retain_shared_handles_until_event_or_keep`, like the vector retain the entry's success path used before, hands the
+    bundle to the recorded graph's retention (`publish_handles_until_event`, mem-handle.cpp). That was read, and is not
+    pinned. R2 and R5c do not run under recording.
+  - R5a's snapshot retain after the refusal publishes its vector by value, so a throw from it drops the snapshot's
+    copies. The bag's leases and the table's handle stay under the held bundle; the ids' handle is the ids tensor's
+    own storage, freed only by its buffer context's destructor after that buffer's stream wait. Two premises, not
+    traced: the buffer's stream is the queue the reader submits on, and a scoped stage publication of an ids tensor's
+    `data_handle` is released only behind a wait.
   - A slot writer is pinned per function: a production function that writes a slot must call one of the functions
     that drop the cached bundle somewhere in its body, not on the path of each write. A writer in a new function is
     seen through the per-file site count or the header count; one in a production source file other than
@@ -96,24 +143,30 @@ LIMITS (named, not pinned):
     site, is not seen. The pin is each statement's whole text: renaming any name in it or adding a clause to the
     condition it sits in turns slot-reads red with no slot touched; check that the new text reads, not writes, and copy
     it into SLOT_READ_FORMS.
-  - Two concurrency premises, not traced: the builder reads the slots under the bundle mutex, which most slot writes
-    do not take (the bag's writers do), and no slot write runs while the builder reads; and no other thread writes a
-    slot between a reader's dispatch and its getter call, or the bundle that call builds could miss an expert the
-    dispatched kernel reads. Both rest on slot writes running on the thread that runs the ops or at graph and model
-    boundaries (a loan after synchronize's stream wait, an evict between graphs: the premise comment at the head of
-    ggml_sycl_drop_lent_expert_views).
+  - Two concurrency premises, not traced: the builder reads the slots under the bundle mutex, which most slot writes do
+    not take (the bag's writers do), and no slot write runs while the builder reads; and no other thread writes a slot
+    between a reader's hold declaration and its dispatch's last read of the table, or the bundle the hold took could
+    miss an expert the dispatched kernel reads. The reader's own thread writes none before the dispatch returns: the
+    hold directly precedes the dispatch (in R1, the compact build), and the dispatchers and the MMVQ entry write no slot
+    (mmvq.cpp's one slot site is a pinned read). One it writes after that, with the kernel still queued, changes nothing
+    the kernel reads: every write of the table's contents (P1's and P2's uploads, the in-place fill of
+    ggml_sycl_ensure_moe_ptr_table) is queued on ctx.stream(), the in-order stream the kernel is on, so it runs after
+    the kernel; a table moved to a new allocation retires the old one behind a barrier on that stream; and a slot
+    cleared with no upload leaves the table naming what the bundle holds. Both premises rest on slot writes running on
+    the thread that runs the ops or at graph and model boundaries (a loan after synchronize's stream wait, an evict
+    between graphs: the premise comment at the head of ggml_sycl_drop_lent_expert_views).
   - The setter's exception exit is pinned by text: the reserve before the append, the restore guard armed before the
     barrier and dismissed after the `_or_keep` publication, and the restore's body. That the restore never allocates
     rests on that reserve and on `mem_handle`'s nothrow move, not on a measurement. The mock measures the
     publication's throw only, because the barrier's has no injection point. The bundle mutex the setter takes, and
     under which the restore runs, is not pinned: a setter that no longer takes it, or releases it before its arms,
     passes.
-  - The snapshot check matches any retain text of its kind within its window: a retain of an empty or of another
-    vector or bundle passes, except in R5a's and R8-R10's windows, whose retain block is pinned whole. R5a's snapshot
-    is graded like any other: its window spans the cached bundle's block. A snapshot whose handles move to
-    an outer block and are retained after its own block closes, or that sits in braces of its own (an initializer
-    list), is reported as not retained, as is a getter call written inside its retain's argument list: the retain's
-    name lies before the getter's window.
+  - The snapshot check matches any retain text of its kind within its window: a retain of an empty or of another vector
+    or bundle passes, except in R2's, R5a's and R8-R10's windows, which hold no retain and whose hold statement is
+    pinned whole. R5a's snapshot is graded like any other. A snapshot whose handles move to an outer block and are
+    retained after its own block closes, or that sits in braces of its own (an initializer list), is reported as not
+    retained, as is a getter call written inside its retain's argument list: the retain's name lies before the getter's
+    window.
   - A retain spelled other than `retain_handles_until_event` (`local_temps.add`, an owner bundle) is not seen as a
     retain. In R8-R10's dispatcher bodies, such a retain of a snapshot's handles is seen through the snapshot; one of
     handles taken otherwise (the table's leases copied from the extra) is not.
@@ -142,11 +195,14 @@ LIMITS (named, not pinned):
     and a new throwing call is not seen.
   - R13's pins say that each retain is there, not that the leases are still held when it runs: a clear or reset of a
     lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
-  - A cover that runs as the destructor of an object of a type other than R5b's guard is not seen when that type is
-    defined outside the reader, nor when a type defined inside it waits or retains without a catch or a call of a
-    name R13_WORDS counts (`~guard() { stream->wait(); }`). In R8-R10's dispatcher bodies, a cover other than
-    a `retain_handles_until_event` call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles
-    no snapshot took) is not seen.
+  - The held readers' pins (R1, R2, R5a and R8-R10) say that each hold is declared and handed its event, not that it
+    still holds the bundle when it is handed it: a write of a hold's members in the window (`table_hold.held = true;`,
+    `table_hold.bundle.reset();`) is not seen.
+  - `moe_ptr_table_bundle_hold`, R1's, R2's, R5a's and R8-R10's cover, is pinned by `bundle-hold`. Any other cover that
+    runs as the destructor of an object of a type other than R5b's guard is not seen when that type is defined outside
+    the reader, nor when a type defined inside it waits or retains without a catch or a call of a name R13_WORDS counts
+    (`~guard() { stream->wait(); }`). In R8-R10's dispatcher bodies, a cover other than a `retain_handles_until_event`
+    call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles no snapshot took) is not seen.
   - An assignment to the update function's stream through an alias (`std::swap`, a pointer to it) is not seen.
   - The R5d pin and the snapshot window read braces, not the preprocessor: an `#if` around the inner `if` is not
     seen. An `#if`/`#else` pair of openers after a snapshot in a nested block carries the window past that block, to
@@ -168,6 +224,8 @@ FILES = {
 # The production headers are loaded too, each under "hdr:" + its path; the ones under tests/ are not production.
 HEADER_DIR = "ggml/src/ggml-sycl"
 HEADER = "hdr:"
+# The backend's other production sources, each under "src:" + its path: only bundle-hold reads them.
+SOURCE = "src:"
 DOC = "docs/backend/sycl-memory-design.md"
 REGRADE = "if you added the retain, regrade the row in %s and update this pin" % DOC
 NEW_SITE = ("A new site of a production path is a reader or writer: give it a census row and a cover; a test-only or "
@@ -196,7 +254,10 @@ def forget_except(keep: set) -> None:
 
 
 def path_of(key: str) -> str:
-    return key[len(HEADER):] if key.startswith(HEADER) else FILES[key]
+    for prefix in (HEADER, SOURCE):
+        if key.startswith(prefix):
+            return key[len(prefix):]
+    return FILES[key]
 
 
 _TOKEN_RE = re.compile(r"\w+|\S")
@@ -236,9 +297,14 @@ def load() -> dict:
         path = ROOT / rel
         sources[key] = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
     base = ROOT / HEADER_DIR
+    named = {ROOT / rel for rel in FILES.values()}
     for path in sorted(base.rglob("*")):
-        if path.suffix in (".hpp", ".h") and "tests" not in path.relative_to(base).parts:
+        if "tests" in path.relative_to(base).parts:
+            continue
+        if path.suffix in (".hpp", ".h"):
             sources[HEADER + path.relative_to(ROOT).as_posix()] = path.read_text(encoding="utf-8", errors="replace")
+        elif path.suffix == ".cpp" and path not in named:
+            sources[SOURCE + path.relative_to(ROOT).as_posix()] = path.read_text(encoding="utf-8", errors="replace")
     return sources
 
 
@@ -260,7 +326,7 @@ def definition(text: str, signature: str, where: str):
 
 
 def check_sources(src):
-    missing = [path_of(key) for key, text in src.items() if not text]
+    missing = [path_of(key) for key, text in src.items() if not text and not key.startswith(SOURCE)]
     assert not missing, "pinned sources not found or empty: %s" % ", ".join(missing)
     assert any(key.startswith(HEADER) for key in src), "no production header found under %s" % HEADER_DIR
 
@@ -575,33 +641,72 @@ def check_table_takers(src):
         "outside the census above needs only its count)" % ("; ".join(wrong), DOC)
 
 
-# R1: ggml_sycl_mul_mat_id_vec_q reads the extra's table in its recording arm and its direct arm.
-MMVQ_MOE_PTRS_PTR_SITES = 2
+# R1: ggml_sycl_mul_mat_id_vec_q dispatches the table its one caller uploads from its admitted batch. mmvq.cpp reads no
+# extra's table itself and builds none: no `moe_ptrs_ptr(` site and no call of the update function. Its four sites of
+# the table's handle are reads, in mxfp4_moe_ptr_table_handle_for_tensor (the prepack arm's lease copy). The
+# record-built write (P7) and the update call that sat under `use_ptr_table && !retained_expert_ptrs` could not run
+# (the caller returns before the call when it has no table) and are gone.
+MMVQ_MOE_PTRS_PTR_SITES = 0
+MMVQ_TABLE_FORMS = {"ggml_sycl_update_moe_ptr_table": 0, "moe_expert_ptrs_handle": 4}
 
 
 def check_mmvq_r1_count(src):
     bare = bare_of(src["mmvq"])
-    got = count(flex("->moe_ptrs_ptr(ctx.device)"), bare)
     total = count(calls("moe_ptrs_ptr"), bare)
-    assert got == MMVQ_MOE_PTRS_PTR_SITES and total == MMVQ_MOE_PTRS_PTR_SITES, \
-        "mmvq: %d moe_ptrs_ptr( code sites, the census counts %d (R1). %s" % (total, MMVQ_MOE_PTRS_PTR_SITES, NEW_SITE)
+    assert total == MMVQ_MOE_PTRS_PTR_SITES, \
+        "mmvq: %d moe_ptrs_ptr( code sites, the census counts %d: R1 reads only its caller's table. %s" % (
+            total, MMVQ_MOE_PTRS_PTR_SITES, NEW_SITE)
+    wrong = ["%s has %d, the census counts %d" % (name, count(word(name) + r"(?!\w)", bare), want)
+             for name, want in MMVQ_TABLE_FORMS.items() if count(word(name) + r"(?!\w)", bare) != want]
+    assert not wrong, "mmvq: %s. A table built or written in mmvq.cpp is a P row and needs its readers' cover; a " \
+        "new read of the table's handle needs a row: grade it in %s, then change the count" % ("; ".join(wrong), DOC)
 
 
-def check_mmvq_r1_retain(src):
-    bare = bare_of(src["mmvq"])
-    start = re.search(flex("std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle ="), bare)
-    end = re.search(flex("struct mmvq_stream_segment"), bare[start.end():]) if start else None
-    assert start and end, "mmvq: R1's dispatch bundle snapshot is gone"
-    region = bare[start.start():start.end() + end.start()]
-    assert re.search(flex("ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle)"), region), \
-        "mmvq: R1 no longer retains its dispatch bundle behind its kernel"
+# R1's table is required. In gs, the one call of the MMVQ entry is handed the table the upload before it returned,
+# after a null check that returns, with no assignment to it between. In mmvq, the entry refuses a null table before
+# it reads the stream, and binds expert_ptrs to the table once, never assigning it again.
+R1_UPLOAD = flex("const void * const * retained_ptrs = ggml_sycl_upload_moe_ptr_table_from_batch(")
+R1_NULL_CHECK = flex("if (!retained_ptrs) { return false; }")
+R1_CALL = flex("ggml_sycl_mul_mat_id_vec_q(ctx, src0, src1, ids, dst, &layout, retained_ptrs,")
+VECQ_SIG = word("bool") + r"\s+ggml_sycl_mul_mat_id_vec_q\s*\(\s*ggml_backend_sycl_context\s*&"
+VECQ_REFUSAL = flex("if (!retained_expert_ptrs) {")
+VECQ_TABLE = flex("const void * const * expert_ptrs = retained_expert_ptrs;")
+VECQ_STREAM = flex("const queue_ptr stream = ctx.stream();")
+
+
+def check_r1_table_required(src):
+    bare = bare_of(src["gs"])
+    call = list(re.finditer(R1_CALL, bare))
+    assert len(call) == 1, "gs: the MMVQ entry's call handed retained_ptrs occurs %d times, want 1" % len(call)
+    uploads = [m for m in re.finditer(R1_UPLOAD, bare) if m.start() < call[0].start()]
+    assert uploads, "gs: no `retained_ptrs` upload before the MMVQ entry's call"
+    between = bare[uploads[-1].end():call[0].start()]
+    check = re.search(R1_NULL_CHECK, between)
+    assert check, "gs: the MMVQ entry's caller no longer returns before the call when the upload gave no table"
+    assert not re.search(r"(?<![\w.>])retained_ptrs\s*=(?!=)", between[check.end():]), \
+        "gs: retained_ptrs is assigned between its null check and the MMVQ entry's call"
+    _, body = definition(src["mmvq"], VECQ_SIG, "mmvq MMVQ entry")
+    refusal = re.search(VECQ_REFUSAL, body)
+    stream = re.search(VECQ_STREAM, body)
+    assert refusal and stream and refusal.start() < stream.start(), \
+        "mmvq: the MMVQ entry no longer refuses a null table before it reads the stream"
+    refusal_close = match_close(body, refusal.end() - 1)
+    assert re.search(flex("return false;"), body[refusal.end():refusal_close]), \
+        "mmvq: the MMVQ entry's null-table check no longer returns false"
+    tables = list(re.finditer(VECQ_TABLE, body))
+    assert len(tables) == 1, "mmvq: the MMVQ entry binds expert_ptrs to its caller's table %d times, want 1" % len(
+        tables)
+    assigned = re.search(r"(?<![\w.>])expert_ptrs\s*=(?!=)", body[tables[0].end():])
+    assert not assigned, "mmvq: the MMVQ entry assigns expert_ptrs after binding it to its caller's table: a table " \
+        "it builds or reads itself has no row"
 
 
 # gs snapshot sites: the definition, one private-test fixture, the cached bundle builder's inner call, and the readers
-# R5a, R2 and R5c. The readers also count each call of the cached bundle's getter: R5a, R5b, R8, R9 (its gate and up
-# tables) and R10.
-GS_SNAPSHOT_SITES = 6
-GS_SNAPSHOT_READERS = 9
+# R5a and R5c. The readers also count each gs call of the cached bundle's getter: R5b's. The getter call in
+# moe_ptr_table_bundle_hold's constructor, which R1, R2, R5a, R8, R9 (its gate and up tables) and R10 reach through
+# their holds, is in common.hpp, where bundle-hold reads it.
+GS_SNAPSHOT_SITES = 5
+GS_SNAPSHOT_READERS = 3
 
 
 def snapshot_sites(bare: str):
@@ -634,15 +739,15 @@ def check_snapshot_count(src):
         "gs: %d snapshot sites, the census counts %d. %s" % (got, GS_SNAPSHOT_SITES, NEW_SITE)
     readers = snapshot_readers(bare)
     assert len(readers) == GS_SNAPSHOT_READERS, \
-        "gs: %d snapshot and cached-bundle getter sites read a table (lines %s), the census counts %d: R5a, R2 and " \
-        "R5c's snapshots and R5a's, R5b's, R8's, R9's two and R10's getter calls. %s" % (
+        "gs: %d snapshot and cached-bundle getter sites read a table (lines %s), the census counts %d: R5a's and " \
+        "R5c's snapshots and R5b's getter call. %s" % (
             len(readers), [line_of(bare, at) for at in readers], GS_SNAPSHOT_READERS, NEW_SITE)
 
 
 def snapshot_readers(bare: str) -> list:
     """The snapshot sites of `bare` that read a table: every direct snapshot site except SNAP_DEFINITION, the
     private-test fixture, and the cached-bundle builder's inner call, plus every non-definition call of
-    ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle (R5a, R5b, R8, R9's two and R10)."""
+    ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle in gs (R5b's; the hold's is in common.hpp)."""
     definitions = [(m.start(), m.end()) for m in re.finditer(SNAP_DEFINITION, bare)]
     fixture = re.compile(SNAP_FIXTURE)
     cached_inner = re.compile(CACHED_SNAP_INNER)
@@ -658,8 +763,8 @@ def snapshot_readers(bare: str) -> list:
 
 def check_snapshots_retained(src):
     """A snapshot's window runs to the next snapshot site, and must hold a vector retain; a getter call's runs to the
-    next getter site, and must hold the shared retain. So R5a's snapshot, whose window spans its cached bundle's block,
-    is not covered by that block's shared retain."""
+    next getter site, and must hold the shared retain. The hold's constructor call is in common.hpp, read by
+    bundle-hold, not here."""
     bare = bare_of(src["gs"])
     readers = set(snapshot_readers(bare))
     bare_reads, unbalanced = [], []
@@ -757,53 +862,60 @@ R10_DISPATCH = flex("ok_down = mmvq_moe_batched_dispatch_down_from_cached_q8_mxf
 # R5a's submit statement, anchored with the statement before it: another function declares its own `kernel_event` from
 # the same wrapper.
 R5A_DISPATCH = flex("bool submitted = false; sycl::event kernel_event = ggml_sycl_profile_submit(")
-# What each dispatch statement must hold so that the event its retain reads covers the kernel's read of the table: the
-# event pair handed to an R8-R10 dispatcher, or, in R5a's lambda, the submitter's own event handed out and returned.
+# What each dispatch statement must hold so that the event its holds are handed covers the kernel's read of the table:
+# the event pair handed to an R8-R10 dispatcher, or, in R5a's lambda, the submitter's own event handed out and
+# returned.
 SET_PAIR = "&%s, &%s_set"
 R5A_HANDED = flex("submitted = ggml_sycl::moe_bf16_direct_submit(queue, table, src1_dev, ids_dev, dst_dev, shape, "
                   "&last); return last; });")
-# The readers of a full-local table that retain its cached bundle. Each one's window runs from the end of its dispatch
-# statement to the `if` on the dispatch's result, so its retain runs whether or not the dispatch reports success: a
-# refused dispatch may already have submitted part of its work. (row, its dispatch, the end of its window, the weights
-# whose extras' bundles it retains, the event its retain reads, what the dispatch statement holds to set that event,
-# and whether the event has a `_set` flag and a barrier stands in when it is clear)
+HOLD = "moe_ptr_table_bundle_hold"
+HOLD_DECL = HOLD + " %s(%s, ctx.device, *ctx.stream());"
+# The readers of a full-local table. Each one takes each table's cached bundle into a hold declared right before its
+# dispatch statement, in the dispatch's own block, on the weight whose table the dispatch reads, so the bundle is taken
+# before anything is queued and outlives every exit. Its window runs from the end of its dispatch statement to the `if`
+# on the dispatch's result, and its last statement hands each hold the event its kernels finish by, so it runs whether
+# or not the dispatch reports success: a refused dispatch may already have submitted part of its work. (row, its
+# dispatch, the end of its window, its holds as (name, weight), the event, what the dispatch statement holds to set
+# that event, and whether the event has a `_set` flag and a barrier stands in when it is clear)
 DECODE_READERS = [
-    ("R5a", R5A_DISPATCH, flex("if (!submitted) {"), ["src0"], "kernel_event", R5A_HANDED, False),
-    ("R8", R8_DISPATCH, flex("if (direct_ok) {"), ["src0"], "direct_event", None, True),
-    ("R9", R9_DISPATCH, flex("if (ok_glu) {"), ["pair.gate_weight", "pair.up_weight"], "glu_event", None, True),
-    ("R10", R10_DISPATCH, flex("if (ok_down) {"), ["pair.down_weight"], "down_event", None, True),
+    ("R5a", R5A_DISPATCH, flex("if (!submitted) {"), [("table_hold", "src0")], "kernel_event", R5A_HANDED, False),
+    ("R8", R8_DISPATCH, flex("if (direct_ok) {"), [("table_hold", "src0")], "direct_event", None, True),
+    ("R9", R9_DISPATCH, flex("if (ok_glu) {"), [("gate_hold", "pair.gate_weight"), ("up_hold", "pair.up_weight")],
+     "glu_event", None, True),
+    ("R10", R10_DISPATCH, flex("if (ok_down) {"), [("down_hold", "pair.down_weight")], "down_event", None, True),
 ]
-SHARED_BUNDLE = "std::shared_ptr<const std::vector<ggml_sycl::mem_handle>>"
 RETAIN_SHARED = "retain_shared_handles_until_event_or_keep"
-# A word that leaves the block before the retain block runs. A call that throws is not one of them (LIMITS).
+# A word that leaves the block before the hold statement runs, so the holds fall back to their destructors' barrier
+# instead of the dispatch's event. A call that throws is not one of them (LIMITS).
 EXIT_WORDS = re.compile(r"(?<!\w)(?:return|throw|goto|break|continue|co_return)(?!\w)")
 
 
-def decode_retain_block(event: str, weights, has_set: bool) -> re.Pattern:
-    """The whole retain block of a decode reader: a `{`, then, when the event has a `_set` flag, `table_done` on the
-    dispatch's event or a barrier, then for each weight its extra's cached bundle, named, and moved into the shared
-    retain with `table_done` (or with the event itself, when it has no flag), then the `}`. Groups 1, 2 are the first
-    weight's bundle name as declared and as moved, 3, 4 the second's, and so on."""
+def decode_holds_before(holds) -> re.Pattern:
+    """The hold declarations a held reader's dispatch statement follows directly: one per table, in order, and
+    nothing between the last of them and the dispatch."""
+    return re.compile(r"\s*".join(flex(HOLD_DECL % hold) for hold in holds) + r"\s*$")
+
+
+def decode_hold_statement(event: str, holds, has_set: bool) -> re.Pattern:
+    """The statement that holds a held reader's bundles on the paths that return. With a `_set` flag it is a block
+    opened by a bare `{` that binds table_done to the dispatch's event, or to a barrier on ctx.stream(), and hands
+    table_done to each hold. Without one (R5a) it is each hold handed the event itself."""
     if has_set:
         parts = [flex("{ const sycl::event table_done = %s_set ? %s : ctx.stream()->ext_oneapi_submit_barrier();" % (
             event, event))]
         done = "table_done"
     else:
-        parts = [r"\{"]
-        done = event
-    for weight in weights:
-        extra = "static_cast<const ggml_tensor_extra_gpu *>(%s->extra)" % weight
-        parts.append(r"\s*" + flex(SHARED_BUNDLE) + r"\s+(\w+)\s*=\s*" + flex(CACHED_SNAP + "(" + extra +
-                                                                               ", ctx.device);"))
-        parts.append(r"\s*" + flex("ggml_sycl::%s(std::move(" % RETAIN_SHARED) + r"\s*(\w+)\s*" +
-                     flex("), %s);" % done))
-    parts.append(r"\s*\}")
-    return re.compile("".join(parts))
+        parts, done = [], event
+    parts += [flex("%s.hold_until(%s);" % (name, done)) for name, _ in holds]
+    if has_set:
+        parts.append(r"\}")
+    return re.compile(r"\s*".join(parts))
 
 
-def check_decode_readers(src):
+def check_held_readers(src, readers):
+    """Each of `readers` (rows as DECODE_READERS lays them out) holds its tables' bundles as DECODE_READERS says."""
     bare = bare_of(src["gs"])
-    for row, dispatch, end, weights, event, handed, has_set in DECODE_READERS:
+    for row, dispatch, end, holds, event, handed, has_set in readers:
         hits = [m for m in re.finditer(dispatch, bare)]
         assert len(hits) == 1, "gs: %s's dispatch occurs %d times, want 1" % (row, len(hits))
         # The statement ends at the `;` after the call's closing parenthesis: a lambda argument holds `;` of its own.
@@ -811,6 +923,12 @@ def check_decode_readers(src):
         assert call_close > 0, "gs: %s's dispatch call has no closing parenthesis" % row
         statement_end = bare.find(";", call_close) + 1
         statement = bare[hits[0].start():statement_end]
+        # Comments are blanked to whitespace, so strip it before bounding the look-back: a long comment between the
+        # holds and the dispatch must not push the declarations out of the window.
+        head = bare[:hits[0].start()].rstrip()[-2000:]
+        assert decode_holds_before(holds).search(head), "gs: %s: the dispatch is not directly preceded by %s, so a " \
+            "bundle is taken after work is queued, on another weight or stream, or not at all" % (
+                row, " ".join(HOLD_DECL % hold for hold in holds))
         if has_set:
             assert re.search(flex(SET_PAIR % (event, event)) + r"(?!\w)", statement), \
                 "gs: %s's dispatch is no longer handed %s, the event pair table_done reads" % (
@@ -821,37 +939,123 @@ def check_decode_readers(src):
         close = re.compile(end).search(bare, statement_end)
         assert close, "gs: %s has no `if` on its dispatch's result after the dispatch" % row
         window = bare[statement_end:close.start()]
-        block = decode_retain_block(event, weights, has_set).search(window)
-        assert block, "gs: %s: no retain block between the dispatch and `%s` (line %d) that holds exactly %s and, " \
-            "for %s, the extra's cached bundle moved into %s with it; a block under that `if` or after it does not " \
-            "run on every path" % (row, re.sub(r"\s+", " ", close.group(0)), line_of(bare, close.start()),
-                                   "table_done (its event, or a barrier on ctx.stream())" if has_set else event,
-                                   " and ".join(weights), RETAIN_SHARED)
-        names = block.groups()
-        for n, weight in enumerate(weights):
-            assert names[2 * n] == names[2 * n + 1], "gs: %s: the retain after %s's bundle %s moves %s" % (
-                row, weight, names[2 * n], names[2 * n + 1])
-        assert not window[block.end():].strip(), "gs: %s: the retain block is not the last statement before the " \
+        block = decode_hold_statement(event, holds, has_set).search(window)
+        assert block, "gs: %s: no statement between the dispatch and `%s` (line %d) that hands %s to %s; one under " \
+            "that `if` or after it does not run on every path" % (
+                row, re.sub(r"\s+", " ", close.group(0)), line_of(bare, close.start()),
+                "table_done (its event, or a barrier on ctx.stream())" if has_set else event,
+                " and ".join(name for name, _ in holds))
+        assert not window[block.end():].strip(), "gs: %s: the hold statement is not the last statement before the " \
             "`if` on the dispatch's result" % row
         before = window[:block.start()]
-        assert not before.rstrip() or before.rstrip()[-1] in ";}", "gs: %s: the retain block is opened by a " \
+        assert not before.rstrip() or before.rstrip()[-1] in ";}", "gs: %s: the hold statement is opened by a " \
             "condition or a loop (%r), so it does not run on every path from the dispatch" % (
                 row, before.rstrip()[-40:])
         depth = 0
         for at, ch in enumerate(before):
             depth += (ch == "{") - (ch == "}")
-            assert depth >= 0, "gs: %s: a brace between the dispatch and the retain block closes the dispatch's " \
+            assert depth >= 0, "gs: %s: a brace between the dispatch and the hold statement closes the dispatch's " \
                 "block (line %d)" % (row, line_of(bare, statement_end + at))
-        assert depth == 0, "gs: %s: %d brace(s) opened between the dispatch and the retain block are still open " \
+        assert depth == 0, "gs: %s: %d brace(s) opened between the dispatch and the hold statement are still open " \
             "there, so the block runs under a condition or a loop" % (row, depth)
         exits = [line_of(bare, statement_end + m.start()) for m in EXIT_WORDS.finditer(before)]
-        assert not exits, "gs: %s: an exit between the dispatch and the retain block (line(s) %s) leaves with the " \
-            "kernel queued and its bundle not retained" % (row, exits)
+        assert not exits, "gs: %s: an exit between the dispatch and the hold statement (line(s) %s) leaves before " \
+            "the holds are handed the dispatch's event, so their destructors submit a barrier the returning path " \
+            "does not need" % (row, exits)
         got = tuple(count(calls(name), window) for name in (CACHED_SNAP, RETAIN_SHARED, SNAP,
-                                                             "retain_handles_until_event"))
-        want = (len(weights), len(weights), 0, 0)
-        assert got == want, "gs: %s's window calls the cached bundle getter, the shared retain, the snapshot and the " \
-            "vector retain %s times, want %s" % (row, got, want)
+                                                             "retain_handles_until_event", "hold_until"))
+        want = (0, 0, 0, 0, len(holds))
+        assert got == want, "gs: %s's window calls the cached bundle getter, the shared retain, the snapshot, the " \
+            "vector retain and hold_until %s times, want %s" % (row, got, want)
+
+
+def check_decode_readers(src):
+    check_held_readers(src, DECODE_READERS)
+
+
+# R2, the planned prompt batch, dispatches the table its own upload wrote just before, through R8's dispatcher, and
+# holds it as R8 does: its hold directly before its dispatch statement, and the hold statement, which binds table_done
+# to the dispatch's event or a barrier, the last statement before the `if` on the dispatch's result. The hold does not
+# depend on the result: a refused dispatch may already have queued its compact-list build, which reads the table.
+R2_DISPATCH = flex("const bool batched_ok = mmvq_moe_batched_dispatch(")
+PROMPT_READERS = [
+    ("R2", R2_DISPATCH, flex("if (!batched_ok) {"), [("table_hold", "src0")], "completion_event", None, True),
+]
+
+
+def check_prompt_readers(src):
+    check_held_readers(src, PROMPT_READERS)
+
+
+# R1, the prompt MMVQ entry. Its compact-list build and its kernels read the caller's table, so the table's cached
+# bundle goes into one hold, declared in the body's own block after the stream is read and directly before the compact
+# build's `allow_compact_alloc`, with no read of expert_ptrs between its binding and the hold, and names
+# retained_expert_ptrs only at its null refusal, its use_ptr_table term and that binding. From the hold to the hand-off,
+# the five refusals the census traced (`return false;`: a selected expert the table has no pointer for, which the
+# compact build flags and a synchronous copy reads back; a recording with no compact buffer; a Q8_0 SOA refusal; and two
+# MXFP4 host-payload refusals) leave through the hold's destructor, whose barrier stands behind whatever they queued.
+# The hand-off binds table_done to one barrier on the stream after the kernels and hands it to the hold, in the body's
+# own block; after it the snapshot of the compact list and its missing flag, which a growth of the compact storage
+# replaces with no barrier, is retained to table_done, and `return true;` is the body's last statement.
+R1_HOLD_DECL = flex(HOLD_DECL % ("table_hold", "src0") +
+                    " const bool allow_compact_alloc = !g_ggml_sycl_graph_recording;")
+R1_HAND_OFF = flex("const sycl::event table_done = stream->ext_oneapi_submit_barrier(); "
+                   "table_hold.hold_until(table_done);")
+R1_SNAPSHOT_RETAIN = flex("ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle), table_done);")
+R1_REFUSALS = 5
+R1_PARAM_SITES = 3
+R1_OTHER_EXITS = re.compile(r"(?<!\w)(?:throw|goto|co_return)(?!\w)|(?<!\w)return\s+true\s*;")
+
+
+def check_r1_hold(src):
+    _, body = definition(src["mmvq"], VECQ_SIG, "mmvq MMVQ entry")
+    holds = list(re.finditer(word(HOLD) + r"(?!\w)", body))
+    assert len(holds) == 1, "mmvq: the MMVQ entry names %s %d times, want 1 (R1's hold)" % (HOLD, len(holds))
+    at = holds[0].start()
+    decl = re.compile(R1_HOLD_DECL).match(body, at)
+    assert decl, "mmvq: R1's hold is not `%s` directly followed by the compact build's `allow_compact_alloc`: the " \
+        "bundle is taken on another weight or stream, or after work that reads the table is queued" % (
+            HOLD_DECL % ("table_hold", "src0"))
+    depth = body.count("{", 0, at) - body.count("}", 0, at)
+    assert depth == 1, "mmvq: R1's hold sits in a block of its own (depth %d), which ends before the kernels" % depth
+    stream = re.search(VECQ_STREAM, body)
+    assert stream and stream.end() <= at, "mmvq: R1's hold is taken before the entry reads its stream"
+    table = re.search(VECQ_TABLE, body)
+    early = [line_of(body, m.start()) for m in re.finditer(word("expert_ptrs") + r"(?!\w)", body)
+             if table and table.end() <= m.start() < at]
+    assert table and not early, "mmvq: expert_ptrs is read between its binding and R1's hold (body lines %s), so " \
+        "work that reads the table may be queued before the bundle is taken" % early
+    params = count(word("retained_expert_ptrs") + r"(?!\w)", body)
+    assert params == R1_PARAM_SITES, "mmvq: the MMVQ entry names retained_expert_ptrs %d times, want %d (the null " \
+        "refusal, the use_ptr_table term and the binding to expert_ptrs): a read of the caller's table by another " \
+        "name can queue work on it before R1's hold" % (params, R1_PARAM_SITES)
+    handoffs = list(re.finditer(R1_HAND_OFF, body))
+    assert len(handoffs) == 1, "mmvq: R1's hand-off (table_done bound to a barrier on the stream, then " \
+        "table_hold.hold_until(table_done)) occurs %d times, want 1" % len(handoffs)
+    hand = handoffs[0]
+    depth = body.count("{", 0, hand.start()) - body.count("}", 0, hand.start())
+    assert depth == 1, "mmvq: R1's hand-off runs under a condition or a loop (depth %d), so a path that skips it " \
+        "leaves the hold to its destructor's barrier and its snapshot unretained" % depth
+    window = body[decl.end():hand.start()]
+    refusals = count(flex("return false;"), window)
+    others = [line_of(body, decl.end() + m.start()) for m in R1_OTHER_EXITS.finditer(window)]
+    assert refusals == R1_REFUSALS and not others, "mmvq: R1 has %d `return false;` and other exits at body lines %s " \
+        "between its hold and its hand-off; the census traced %d refusals and no other exit: trace the new one (what " \
+        "it leaves queued, and the barrier the hold's destructor adds), then update R1_REFUSALS" % (
+            refusals, others, R1_REFUSALS)
+    got = tuple(count(calls(name), window) for name in (CACHED_SNAP, RETAIN_SHARED, "hold_until"))
+    assert got == (0, 0, 0), "mmvq: R1's window calls the cached bundle getter, the shared retain and hold_until %s " \
+        "times, want (0, 0, 0)" % (got,)
+    tail = body[hand.end():]
+    retained = list(re.finditer(R1_SNAPSHOT_RETAIN, tail))
+    assert len(retained) == 1, "mmvq: after R1's hand-off, the snapshot of the compact list is retained to " \
+        "table_done %d times, want 1" % len(retained)
+    exits = list(EXIT_WORDS.finditer(tail))
+    last = re.compile(flex("return true; }") + r"\s*$")
+    assert len(exits) == 1 and last.match(tail, exits[0].start()), "mmvq: after R1's hand-off, `return true;` is not " \
+        "the one exit and the body's last statement"
+    assert tail.count("{", 0, exits[0].start()) == tail.count("}", 0, exits[0].start()), \
+        "mmvq: the braces between R1's hand-off and its `return true;` do not balance"
 
 
 # The cached bundle's builder takes the bag's leases and the table's handle (the inner snapshot), then every handle in
@@ -1211,6 +1415,71 @@ def check_retention_guards(src):
         "count" % (GUARD, got, GUARD_SITES, DOC)
 
 
+# The table readers' hold, defined in common.hpp beside the cached bundle's getter: one definition whose constructor
+# takes the table's cached bundle, whose hold_until publishes a copy (so a throw leaves the bundle whole) and only then
+# marks it held, and whose destructor holds to a barrier on any exit that has not held, keeping the bundle when that
+# throws. Nothing in it waits. Its code sites outside its definition, per file and enclosing column-0 definition, in
+# every production source and header under ggml/src/ggml-sycl/ (its tests/ excluded), are R5a's one hold, the five in
+# ggml_sycl_mul_mat_id (R8's, R9's two, R10's and R2's) and R1's in the MMVQ entry. Outside ggml-sycl.cpp, which
+# snapshot-count reads, the getter's sites are common.hpp's two, its declaration and the hold's constructor's call, and
+# none in any other source or header there.
+HOLD_DEF = flex("struct moe_ptr_table_bundle_hold {")
+HOLD_SITES = {("gs", "ggml_sycl_mul_mat_id_bf16_direct"): 1, ("gs", "ggml_sycl_mul_mat_id"): 5,
+              ("mmvq", "ggml_sycl_mul_mat_id_vec_q"): 1}
+CACHED_SNAP_DECL = flex("std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> "
+                        "ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(const ggml_tensor_extra_gpu * extra, "
+                        "int device);")
+HOLD_FORMS = [
+    ("its constructor binds the queue it is handed and takes the table's cached bundle",
+     flex("queue(submit_queue), bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(static_cast<"
+          "const ggml_tensor_extra_gpu *>(weight->extra), device))")),
+    ("it cannot be copied", flex("moe_ptr_table_bundle_hold(const moe_ptr_table_bundle_hold &) = delete;")),
+    ("its destructor holds to a barrier on any exit that has not held",
+     flex("~moe_ptr_table_bundle_hold() { if (held) { return; } try { hold_until(queue.ext_oneapi_submit_barrier()); "
+          "} catch (...) {")),
+    ("its destructor keeps the bundle when that throws",
+     flex("const bool kept = ggml_sycl::keep_shared_handles_after_failed_wait(bundle);")),
+    ("hold_until publishes a copy, then marks it held",
+     flex("void hold_until(const sycl::event & until) { if (held) { return; } "
+          "ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until); held = true; }")),
+]
+
+
+def check_bundle_hold(src):
+    hpp = bare_of(src["common_hpp"])
+    defs = [m for m in re.finditer(HOLD_DEF, hpp)]
+    assert len(defs) == 1, "common.hpp: the definition of %s occurs %d times, want 1" % (HOLD, len(defs))
+    def_start, def_end = defs[0].start(), match_close(hpp, defs[0].end() - 1)
+    body = hpp[def_start:def_end + 1]
+    for what, form in HOLD_FORMS:
+        assert re.search(form, body), "common.hpp: %s: %s no longer reads as pinned" % (HOLD, what)
+    got = tuple(count(calls(name), body) for name in (RETAIN_SHARED, "wait", "wait_and_throw", "catch"))
+    assert got == (1, 0, 0, 1), "common.hpp: %s calls the shared retain, wait, wait_and_throw and catch %s times, " \
+        "want (1, 0, 0, 1): one publication, no host wait, one handler" % (HOLD, got)
+    sites, getters = {}, {}
+    for key, source in src.items():
+        if key == COMMON_HPP_HEADER:
+            continue  # common.hpp, read under "common_hpp"
+        bare = bare_of(source)
+        inside = (def_start, def_end) if key == "common_hpp" else (-1, -2)
+        for m in re.finditer(word(HOLD) + r"(?!\w)", bare):
+            if not inside[0] <= m.start() <= inside[1]:
+                where = (key, enclosing_definition(bare, m.start()))
+                sites[where] = sites.get(where, 0) + 1
+        if key != "gs":
+            decls = [(d.start(), d.end()) for d in re.finditer(CACHED_SNAP_DECL, bare)]
+            for m in re.finditer(calls(CACHED_SNAP), bare):
+                if not inside[0] <= m.start() <= inside[1] and not any(a <= m.start() < b for a, b in decls):
+                    getters[path_of(key)] = getters.get(path_of(key), 0) + 1
+    assert sites == HOLD_SITES, "%s's code sites outside its definition are %s per file and enclosing definition, " \
+        "the census counts %s: a new hold is a new reader; add it to DECODE_READERS, PROMPT_READERS or R1's check " \
+        "and to the rows in %s" % (HOLD, sites, HOLD_SITES, DOC)
+    declared = count(CACHED_SNAP_DECL, hpp)
+    assert declared == 1 and not getters, "the cached bundle's getter is declared %d times in common.hpp, want 1, " \
+        "and called outside ggml-sycl.cpp other than by the hold's constructor %s: a new caller is a new reader; " \
+        "give it a row in %s and a cover" % (declared, getters, DOC)
+
+
 # gs `moe_ptrs_ptr(` code sites. The 12:
 #   3 private-test fixtures (R5f), one of them the gated reader of test_expert_loan_pointer_table_leases_case;
 #   1 preload probe, no kernel (R5e);
@@ -1248,8 +1517,13 @@ CHECKS = [
      check_table_sources),
     ("table-takers", "the header functions with a table parameter, and their gs calls, are the census",
      check_table_takers),
-    ("mmvq-r1-count", "mmvq reads the extra's table at R1's two counted sites", check_mmvq_r1_count),
-    ("mmvq-r1-retain", "mmvq retains R1's dispatch bundle behind its kernel", check_mmvq_r1_retain),
+    ("mmvq-r1-count", "mmvq reads no extra's table and builds none; its table-handle reads are the census count",
+     check_mmvq_r1_count),
+    ("r1-table-required", "R1's caller returns before the MMVQ entry's call when it has no table, and the entry "
+     "refuses a null one and never replaces it", check_r1_table_required),
+    ("r1-hold", "R1: the MMVQ entry takes its table's cached bundle into a hold before its compact build, leaves "
+     "through the five traced refusals before its hand-off, and hands the hold and the compact list's snapshot one "
+     "barrier after its kernels, in the body's own block", check_r1_hold),
     ("snapshot-count", "gs dispatch-bundle snapshot sites, and the snapshot and getter sites that read a table, are "
      "the census counts", check_snapshot_count),
     ("snapshots-retained", "every gs dispatch-bundle snapshot is retained before the next or the end of its block, "
@@ -1257,9 +1531,12 @@ CHECKS = [
     ("r5d-decl", "R5d: moe_hybrid_with_plan is one const, declared once, at 4 code sites", check_r5d_decl),
     ("r5d-nesting", "R5d: its read is in the else of an if nested inside an if on the same const (unreachable)",
      check_r5d_nesting),
-    ("decode-readers", "R5a, R8, R9 and R10 each retain each table's cached dispatch bundle to their dispatch's event "
-     "(R8-R10: or to a barrier on ctx.stream()), in a block that every path from the dispatch reaches",
-     check_decode_readers),
+    ("decode-readers", "R5a, R8, R9 and R10 each take each table's cached dispatch bundle into a hold declared "
+     "directly before the dispatch, and hand it the dispatch's event (R8-R10: or a barrier on ctx.stream()) in a "
+     "statement that every path from the dispatch reaches", check_decode_readers),
+    ("prompt-readers", "R2 takes its table's cached dispatch bundle into a hold declared directly before its dispatch, "
+     "and hands it the dispatch's event or a barrier on ctx.stream() in a statement that every path from the dispatch "
+     "reaches", check_prompt_readers),
     ("bundle-slots", "the cached dispatch bundle holds every slot handle with identity beside the bag's leases and the "
      "table's handle", check_bundle_slots),
     ("slot-writers", "the slots' code sites per file are the census, none is in another header, and every production "
@@ -1275,6 +1552,10 @@ CHECKS = [
      "barrier on every exit, and the success path retains them to the done marker", check_r13_owner),
     ("retention-guards", "R5b's retention guard type has one object, in R5b's function, and no site in any other "
      "definition", check_retention_guards),
+    ("bundle-hold", "the table readers' hold, in common.hpp, takes the cached bundle at construction, publishes a "
+     "copy, holds to a barrier from its destructor and keeps the bundle when that throws, with no host wait; its sites "
+     "are the seven holds of R1, R2, R5a and R8-R10, and outside ggml-sycl.cpp only its constructor calls the getter",
+     check_bundle_hold),
     ("moe-ptrs-ptr-count", "gs moe_ptrs_ptr( code sites are the census count", check_moe_ptrs_ptr_count),
 ]
 
@@ -1324,7 +1605,25 @@ R9_LOCAL_TEMPS = ("    mmvq_deferred_temp_release local_temps(stream);\n"
                   "    auto                       alloc_i32_scratch = [&](int32_t *& ptr, size_t count, const char * "
                   "cohort) {\n")
 R10_LOCAL_TEMPS = "    mmvq_deferred_temp_release       local_temps(stream);\n"
-R5A_SUBMIT = "    bool        submitted    = false;\n    sycl::event kernel_event = ggml_sycl_profile_submit("
+R5A_SUBMIT = ("    bool                      submitted = false;\n"
+              "    sycl::event kernel_event = ggml_sycl_profile_submit(")
+# R5a's hold and the statement that holds it. R8's declaration is the same text deeper, so a case that touches R5a's
+# alone anchors on it together with R5A_SUBMIT.
+R5A_HOLD = "    moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
+R5A_HOLD_UNTIL = "    table_hold.hold_until(kernel_event);\n"
+R8_HOLD = "                moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
+R8_HOLD_UNTIL = "                    table_hold.hold_until(table_done);\n"
+R9_HOLDS = ("                    moe_ptr_table_bundle_hold gate_hold(pair.gate_weight, ctx.device, *ctx.stream());\n"
+            "                    moe_ptr_table_bundle_hold up_hold(pair.up_weight, ctx.device, *ctx.stream());\n")
+R9_UP_HOLD_UNTIL = "                        up_hold.hold_until(table_done);\n"
+# R9's hold block opener: R8's is at 16 spaces and R10's at 28, so this text occurs once.
+R9_BLOCK_OPEN = "                    {\n                        const sycl::event table_done =\n"
+# The hold type's texts, as clang-format writes them.
+HOLD_CTOR_END = ("            static_cast<const ggml_tensor_extra_gpu *>(weight->extra),\n"
+                 "            device)) {}\n")
+HOLD_KEEP_LINE = "            const bool   kept  = ggml_sycl::keep_shared_handles_after_failed_wait(bundle);\n"
+HOLD_PUBLISH = "ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until);\n        held = true;\n"
+HOLD_BARRIER = "hold_until(queue.ext_oneapi_submit_barrier());"
 LONG_COMMENT = "".join("    // The kernel profile row above times the event it is handed; this comment line explains a "
                        "detail %02d.\n" % i for i in range(24))
 SNAP_DEF_LINE = ("std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle("
@@ -1339,41 +1638,52 @@ SETTER_PUBLISH = "        ggml_sycl::retain_handles_until_event_or_keep(old_leas
 SETTER_DISMISS = "        restore.dismissed = true;\n"
 RESTORE_TAKEN_LOOP = ("        for (ggml_sycl::mem_handle & lease : taken) {\n"
                       "            fresh.push_back(std::move(lease));\n        }\n")
-R1_FULL_VIEW = "    bool                 ptr_table_full_device_view = false;\n"
-R1_RETAIN = ("            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
-             "                                                  stream->ext_oneapi_submit_barrier());\n")
+R1_TABLE_DECLS = ("    const sycl::event    table_event     = retained_table_event ? *retained_table_event : "
+                  "sycl::event{};\n")
+R1_REFUSAL = ("    if (!retained_expert_ptrs) {\n"
+              "        mmvq_moe_trace(src0, \"missing_ptr_table\", ctx.device, (int) layout, forced_layout != nullptr, "
+              "batch_size, -1,\n"
+              "                       host_weights, false, false, false);\n        return false;\n    }\n")
+R1_CALLER_CHECK = "            if (!retained_ptrs) {\n                return false;\n            }\n"
+R1_RETAIN = "            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle), table_done);\n"
+R1_HOLD = "    moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
+R1_COMPACT = ("    const bool                allow_compact_alloc = !g_ggml_sycl_graph_recording;\n"
+              "    const bool                compact_ready =\n"
+              "        expert_ptrs && ggml_sycl_moe_prepare_compact_list(ctx, src0, total_batches, "
+              "allow_compact_alloc);\n")
+R1_HAND_OFF_LINES = ("    const sycl::event table_done = stream->ext_oneapi_submit_barrier();\n"
+                     "    table_hold.hold_until(table_done);\n")
+R1_DISPATCH_PTRS = "    const void * const * dispatch_ptrs = expert_ptrs;\n"
+R1_HAND_OFF_COMMENT = ("    // One barrier after the kernel holds both: table_hold's bundle, and the snapshot of the "
+                       "compact list and its\n")
+# R2's hold line is the tail of R8's, which is indented further: anchor it with R2's dispatch line.
+R2_HOLD = "            moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
+R2_DISPATCH_LINE = "            const bool                batched_ok = mmvq_moe_batched_dispatch(\n"
+R2_CALL_END = "                &completion_event_set, dispatch_deps.empty() ? nullptr : &dispatch_deps);\n"
+R2_BLOCK_OPEN = "            {\n                const sycl::event table_done =\n"
+R2_BLOCK = (R2_BLOCK_OPEN + "                    completion_event_set ? completion_event : "
+            "ctx.stream()->ext_oneapi_submit_barrier();\n"
+            "                table_hold.hold_until(table_done);\n            }\n")
+R5C_RETAIN = ("                if (!ptr_table_dispatch_bundle.empty()) {\n"
+              "                    ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
+              "                                                          prompt_down_dispatch_done_set ?\n"
+              "                                                              prompt_down_dispatch_done :\n"
+              "                                                              stream->ext_oneapi_submit_barrier());\n"
+              "                }\n")
 R5A_RETAIN = ("    ggml_sycl::retain_handles_until_event(std::move(retained), kernel_event);\n"
               "    ctx.moe_graphs_disabled_once = true;\n")
-R5A_CACHED_RETAIN = ("        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(table_bundle), "
-                     "kernel_event);\n")
-R5A_GETTER = ("            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle("
-              "static_cast<const ggml_tensor_extra_gpu *>(src0->extra),\n" + " " * 63 + "ctx.device);\n")
-R5A_BLOCK = ("    {\n        std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> table_bundle =\n" + R5A_GETTER
-             + R5A_CACHED_RETAIN + "    }\n")
 R5A_REFUSAL = "    if (!submitted) {\n        refuse(\"the kernel refused the shape\");\n    }\n"
 R5A_LAMBDA_RETURN = ("        submitted = ggml_sycl::moe_bf16_direct_submit(queue, table, src1_dev, ids_dev, dst_dev, "
                      "shape, &last);\n        return last;\n")
-R2_RETAIN = ("            if (!ptr_table_dispatch_bundle.empty()) {\n"
-             "                ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
-             "                                                      completion_event_set ? completion_event :\n"
-             "                                                                             "
-             "stream->ext_oneapi_submit_barrier());\n            }\n")
 R5D_DECL = "    const bool moe_hybrid_with_plan  = ne12 == 1 || selected_hybrid_route;\n"
 R3_READ = ("            expert_ptrs_device = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));\n"
            "        }\n")
-R8_CACHED = ("                    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> table_bundle =\n"
-             "                        ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(\n"
-             "                            static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);\n"
-             "                    ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(table_bundle), "
-             "table_done);\n")
 R8_CLONE = ("                    std::vector<ggml_sycl::mem_handle> table_bundle = "
             "ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(\n"
             "                        static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device, "
             "false, false,\n"
             "                        moe_dispatch_bundle_dedup::NONE);\n"
             "                    ggml_sycl::retain_handles_until_event(std::move(table_bundle), table_done);\n")
-R9_BLOCK_COMMENT = ("                    // As on the decode direct route: a layout release drops the gate and up "
-                    "tables' leases and the\n")
 MOE_ROUTE_EPOCH = "inline std::atomic<uint64_t> & moe_route_table_replan_epoch() {\n"
 # ggml_sycl_mul_mat_id's second arm's copy of a slot (the first arm wraps the same expression otherwise).
 MMID_SLOT_COPY = ("                                    ggml_sycl::mem_handle candidate_handle =\n"
@@ -1400,17 +1710,106 @@ MUTANTS = [
        "                                                     sycl::queue &                      queue) {\n"
        "    ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(leases), queue);\n}\n\n" + MMID)],
      "setter-callers"),
-    # A new read of the extra's table in the vec_q entry, outside R1's two arms.
-    ("mmvq-reads-the-table-a-third-time",
-     [("mmvq", R1_FULL_VIEW, R1_FULL_VIEW + "    const void * const * resident_table =\n"
+    # A read of the extra's own table in the vec_q entry, beside its caller's.
+    ("mmvq-reads-the-extras-table",
+     [("mmvq", R1_TABLE_DECLS, R1_TABLE_DECLS + "    const void * const * resident_table =\n"
        "        src0_extra ? static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device)) : nullptr;\n")],
      "mmvq-r1-count"),
+    # The vec_q entry rebuilds the extra's table before its kernel, as the removed arm did.
+    ("mmvq-rebuilds-the-table",
+     [("mmvq", R1_TABLE_DECLS, R1_TABLE_DECLS + "    sycl::event rebuilt;\n"
+       "    if (!ggml_sycl_update_moe_ptr_table(ctx, src0, ids, layout, &rebuilt)) {\n        return false;\n    }\n")],
+     "mmvq-r1-count"),
+    # The entry's null-table refusal deleted: a call with no table would reach the kernel with none.
+    ("vec-q-null-table-refusal-removed", [("mmvq", R1_REFUSAL, "")], "r1-table-required"),
+    # The entry replaces its caller's table with one it reads itself.
+    ("vec-q-replaces-the-callers-table",
+     [("mmvq", R1_TABLE_DECLS, R1_TABLE_DECLS + "    if (host_weights) {\n"
+       "        expert_ptrs = static_cast<const void * const *>(src0_extra->weight_ext->moe_ptrs_view(ctx.device));\n"
+       "    }\n")], "r1-table-required"),
+    # The caller drops its null check and calls the entry with whatever the upload returned.
+    ("r1-caller-drops-its-null-check", [("gs", R1_CALLER_CHECK, "")], "r1-table-required"),
     # R1's retain replaced by a use of the bundle: the snapshot's handles go at the end of its scope, with the kernel
     # still queued.
     ("r1-retain-replaced-by-a-use", [("mmvq", R1_RETAIN, "            (void) ptr_table_dispatch_bundle;\n")],
-     "mmvq-r1-retain"),
-    # A seventh snapshot, retained in its own function: the count still sees a new reader.
-    ("seventh-snapshot-retained",
+     "r1-hold"),
+    # R1's hold gone, and its hand-off with it: nothing of R1's own holds the table's leases or slots, and a layout
+    # release frees an expert under the queued kernel.
+    ("r1-hold-removed", [("mmvq", R1_HOLD, ""), ("mmvq", "    table_hold.hold_until(table_done);\n", "")], "r1-hold"),
+    # R1's hold taken on the activations: their extra has no table, so it holds nothing.
+    ("r1-hold-on-the-activations",
+     [("mmvq", R1_HOLD, R1_HOLD.replace("table_hold(src0,", "table_hold(src1,"))], "r1-hold"),
+    # R1's hold in a block of its own, with the compact build's flags so that the hold still directly precedes them:
+    # the block ends, holding to a barrier, before the build and the kernels that read the table are queued.
+    ("r1-hold-in-its-own-block", [("mmvq", R1_HOLD + R1_COMPACT, "    {\n" + R1_HOLD + R1_COMPACT + "    }\n")],
+     "r1-hold"),
+    # R1's hold taken after the compact build: the build that reads the table is queued before the bundle is taken.
+    ("r1-hold-after-the-compact-build", [("mmvq", R1_HOLD + R1_COMPACT, R1_COMPACT + R1_HOLD)], "r1-hold"),
+    # R1's hold handed the compact build's event, which completes before the kernels that read the table.
+    ("r1-hand-off-to-the-build-event",
+     [("mmvq", "    table_hold.hold_until(table_done);\n", "    table_hold.hold_until(compact_build_event);\n")],
+     "r1-hold"),
+    # R1's hold handed a default event, complete at once: the bundle goes before the kernels run.
+    ("r1-hand-off-to-a-default-event",
+     [("mmvq", R1_HAND_OFF_LINES,
+       R1_HAND_OFF_LINES.replace("stream->ext_oneapi_submit_barrier()", "sycl::event{}"))], "r1-hold"),
+    # A second hold_until in R1's window, at the compact build: the hold is marked held before the kernels are queued.
+    ("r1-held-at-the-compact-build",
+     [("mmvq", R1_DISPATCH_PTRS, "    table_hold.hold_until(compact_build_event);\n" + R1_DISPATCH_PTRS)], "r1-hold"),
+    # The compact build reads the caller's table by its parameter name before R1's hold is taken.
+    ("r1-table-read-before-the-hold",
+     [("mmvq", R1_HOLD,
+       "    (void) ggml_sycl_build_moe_compact_list(*stream, nullptr, retained_expert_ptrs, ids_d, n_ids, num_tokens, "
+       "ne02, ids_nb0, ids_nb1, nullptr, {});\n" + R1_HOLD)], "r1-hold"),
+    # A sixth refusal between R1's hold and its hand-off: an exit the census did not trace.
+    ("r1-sixth-refusal",
+     [("mmvq", R1_DISPATCH_PTRS, R1_DISPATCH_PTRS + "    if (!dispatch_ptrs) {\n        return false;\n    }\n")],
+     "r1-hold"),
+    # An early success before R1's hand-off: the compact list's snapshot is not retained on that path.
+    ("r1-returns-true-before-the-hand-off",
+     [("mmvq", R1_HAND_OFF_COMMENT,
+       "    if (!have_kernel_event) {\n        return true;\n    }\n" + R1_HAND_OFF_COMMENT)],
+     "r1-hold"),
+    # R1's hand-off made conditional: a path that skips it leaves the compact list's snapshot unretained.
+    ("r1-hand-off-under-a-condition",
+     [("mmvq", R1_HAND_OFF_LINES,
+       "    if (have_kernel_event) {\n    " + R1_HAND_OFF_LINES.replace("\n    ", "\n        ") + "    }\n")],
+     "r1-hold"),
+    # R2's hold taken after its dispatch: the bundle is taken after the kernels are queued.
+    ("r2-hold-taken-after-the-dispatch", [("gs", R2_HOLD + R2_DISPATCH_LINE, R2_DISPATCH_LINE),
+                                          ("gs", R2_CALL_END, R2_CALL_END + R2_HOLD)],
+     "prompt-readers"),
+    # R2's hold statement deleted: the hold holds to its destructor's barrier at the end of the block, which also
+    # covers the kernels, but at a barrier the dispatch's event makes needless; the pin is on the form.
+    ("r2-hold-until-removed", [("gs", R2_BLOCK, "")], "prompt-readers"),
+    # R2's hold statement made conditional on the dispatch's success: a refused dispatch may already have queued its
+    # compact-list build, and leaves its hold to the destructor's barrier.
+    ("r2-retains-only-on-success",
+     [("gs", R2_BLOCK_OPEN, R2_BLOCK_OPEN.replace("            {\n", "            if (batched_ok) {\n"))],
+     "prompt-readers"),
+    # R2's table_done bound to a default event, which is complete at once: the bundle goes before the kernels run.
+    ("r2-event-replaced",
+     [("gs", "completion_event_set ? completion_event : ctx.stream()->ext_oneapi_submit_barrier();", "sycl::event{};")],
+     "prompt-readers"),
+    # An exit between R2's dispatch and its hold statement.
+    ("r2-returns-before-its-hold",
+     [("gs", R2_CALL_END, R2_CALL_END + "            if (!completion_event_set && dispatch_deps.empty()) {\n"
+       "                return false;\n            }\n")], "prompt-readers"),
+    # R2 back on a per-dispatch snapshot of the bag and the table's handle, which misses the slots' own handles.
+    ("r2-back-on-the-snapshot",
+     [("gs", R2_HOLD + R2_DISPATCH_LINE, R2_DISPATCH_LINE),
+      ("gs", R2_BLOCK, "            {\n                std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle =\n"
+       "                    ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(src0_extra, ctx.device);\n"
+       "                ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
+       "                                                      completion_event_set ? completion_event :\n"
+       "                                                                             "
+       "stream->ext_oneapi_submit_barrier());\n            }\n")], "prompt-readers"),
+    # R2's dispatch no longer handed the event pair table_done reads: the event stays default and the flag clear.
+    ("r2-dispatch-not-handed-the-event",
+     [("gs", "&completion_event,\n                &completion_event_set,", "nullptr,\n                nullptr,")],
+     "prompt-readers"),
+    # A sixth snapshot, retained in its own function: the count still sees a new reader.
+    ("sixth-snapshot-retained",
      [("gs", MMID,
        "static void ggml_sycl_moe_hold_ptr_table_until(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,\n"
        "                                               sycl::event done) {\n"
@@ -1418,8 +1817,8 @@ MUTANTS = [
        "        static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);\n"
        "    ggml_sycl::retain_handles_until_event(std::move(held), done);\n}\n\n" + MMID)], "snapshot-count"),
     # A new caller of the cached bundle's getter, retained in its own function: the reader count still sees it. The
-    # bundle is named before its retain, as R5a's and R8-R10's are: a retain that wraps the getter call lies before
-    # the getter's window, and snapshots-retained reports it.
+    # bundle is named before its retain, as R5b's is and as moe_ptr_table_bundle_hold's member is: a retain that
+    # wraps the getter call lies before the getter's window, and snapshots-retained reports it.
     ("new-cached-bundle-caller-retained",
      [("gs", MMID,
        "static void ggml_sycl_moe_hold_cached_bundle_until(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,\n"
@@ -1431,9 +1830,9 @@ MUTANTS = [
      "snapshot-count"),
     # R5a's retain deleted: its snapshot's handles go when the function returns, with the kernel still queued.
     ("r5a-retain-deleted", [("gs", R5A_RETAIN, R5A_RETAIN.split("\n", 1)[1])], "snapshots-retained"),
-    # R2's retain deleted. Other retains follow it in ggml_sycl_mul_mat_id before R5c's snapshot, so a window bounded
-    # by the function would not see this; the block that holds R2's snapshot ends before them.
-    ("r2-retain-deleted", [("gs", R2_RETAIN, "")], "snapshots-retained"),
+    # R5c's retain deleted. The prompt-down marker's other retains precede it in its lambda; the block that holds R5c's
+    # snapshot holds no other retain.
+    ("r5c-retain-deleted", [("gs", R5C_RETAIN, "")], "snapshots-retained"),
     # An opener left unclosed after R5a's snapshot, in a function at file scope: its block's braces never balance, and
     # the check must fail rather than read to the end of the file, where other retains lie.
     ("unclosed-opener-after-r5a-snapshot", [("gs", R5A_SUBMIT, "    if (shape.n_tokens > 0) {\n" + R5A_SUBMIT)],
@@ -1462,22 +1861,20 @@ MUTANTS = [
        "            const void * const * gate_table =\n"
        "                moe_fusion_full_local_ptr_table(src0, ctx.device, direct_layout);\n")],
      "table-sources"),
-    # R8's retain deleted: its bundle goes at the end of its block, with the kernel still queued.
-    ("r8-retain-removed",
-     [("gs", "                    ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(table_bundle), "
-       "table_done);\n                }\n                if (direct_ok) {\n",
-       "                }\n                if (direct_ok) {\n")], "decode-readers"),
+    # R8's hold_until deleted: the hold then holds to a barrier from its destructor, after the `if` on the result.
+    ("r8-hold-until-removed", [("gs", R8_HOLD_UNTIL, "")], "decode-readers"),
     # R8 back on a per-dispatch clone of the bag and the table's handle: the slots the bag does not cover go unheld.
-    ("r8-back-on-the-clone", [("gs", R8_CACHED, R8_CLONE)], "decode-readers"),
-    # R8's retain block put under `if (direct_event_set)`: a dispatch that set no event keeps nothing.
+    ("r8-back-on-the-clone", [("gs", R8_HOLD_UNTIL, R8_CLONE)], "decode-readers"),
+    # R8's hold statement put under `if (direct_event_set)`: a dispatch that set no event leaves its hold to the
+    # destructor's barrier.
     ("r8-block-under-event-set",
      [("gs", "                {\n                    const sycl::event table_done =\n"
        "                        direct_event_set ?",
        "                if (direct_event_set) {\n                {\n"
        "                    const sycl::event table_done =\n"
        "                        direct_event_set ?"),
-      ("gs", "std::move(table_bundle), table_done);\n                }\n                if (direct_ok) {\n",
-       "std::move(table_bundle), table_done);\n                }\n                }\n"
+      ("gs", "table_hold.hold_until(table_done);\n                }\n                if (direct_ok) {\n",
+       "table_hold.hold_until(table_done);\n                }\n                }\n"
        "                if (direct_ok) {\n")],
      "decode-readers"),
     # The same condition spelled as the block's own opener, with no brace added.
@@ -1486,10 +1883,11 @@ MUTANTS = [
        "                        direct_event_set ?",
        "                if (direct_event_set) {\n                    const sycl::event table_done =\n"
        "                        direct_event_set ?")], "decode-readers"),
-    # An early return between R9's dispatch and its retain block: a refused dispatch leaves with its work queued.
-    ("r9-returns-before-its-retain",
-     [("gs", R9_BLOCK_COMMENT, "                    if (!ok_glu) {\n                        return;\n"
-       "                    }\n" + R9_BLOCK_COMMENT)], "decode-readers"),
+    # An early return between R9's dispatch and its hold statement: a refused dispatch leaves its holds to the
+    # destructors' barrier.
+    ("r9-returns-before-its-hold",
+     [("gs", R9_BLOCK_OPEN, "                    if (!ok_glu) {\n                        return;\n"
+       "                    }\n" + R9_BLOCK_OPEN)], "decode-readers"),
     # The builder back to the bag and the table's handle alone.
     ("builder-drops-the-slots",
      [("gs", "    for (const ggml_sycl::mem_handle & slot_handle : slot_handles) {\n"
@@ -1526,35 +1924,101 @@ MUTANTS = [
     ("r9-event-replaced",
      [("gs", "glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier();", "sycl::event{};")],
      "decode-readers"),
-    # R10's retain made conditional on the dispatch's success: a refused dispatch may already have submitted work. The
-    # block's own opener becomes `if (ok_down) {`, the `if` R10's window ends at, so the window holds no retain block.
+    # R10's hold statement made conditional on the dispatch's success: a refused dispatch may already have submitted
+    # work, and it leaves its hold to the destructor's barrier. The block's own opener becomes `if (ok_down) {`, the
+    # `if` R10's window ends at, so the window holds no hold statement.
     ("r10-retains-only-on-success",
      [("gs", "                            {\n                                const sycl::event table_done =\n",
        "                            if (ok_down) {\n                                const sycl::event table_done =\n")],
      "decode-readers"),
-    # R5a's cached retain deleted: its bundle goes at the end of its block, with the kernel still queued, and the
-    # snapshot leaves unheld the experts only a slot holds.
-    ("r5a-retain-removed", [("gs", R5A_CACHED_RETAIN, "")], "decode-readers"),
-    # R5a's block moved next to its snapshot's retain, after the refusal: a refused submit keeps nothing. It enqueued
-    # nothing today, so this is the pin on the form, against a submitter that launches before it refuses. The block
-    # then lies after `if (!submitted) {`, where R5a's window ends, so the window holds no retain block.
-    ("r5a-retains-only-on-success", [("gs", R5A_BLOCK + R5A_REFUSAL, R5A_REFUSAL + R5A_BLOCK)], "decode-readers"),
+    # R5a's hold_until deleted: the hold then holds to a barrier from its destructor, after the refusal and the
+    # snapshot's retain.
+    ("r5a-hold-until-removed", [("gs", R5A_HOLD_UNTIL, "")], "decode-readers"),
+    # R5a's hold statement moved next to its snapshot's retain, after the refusal: a refused submit leaves its hold to
+    # the destructor's barrier. It enqueued nothing today, so this is the pin on the form, against a submitter that
+    # launches before it refuses. The statement then lies after `if (!submitted) {`, where R5a's window ends, so the
+    # window holds no hold statement.
+    ("r5a-retains-only-on-success", [("gs", R5A_HOLD_UNTIL + R5A_REFUSAL, R5A_REFUSAL + R5A_HOLD_UNTIL)],
+     "decode-readers"),
     # R5a back on a per-dispatch clone of the bag and the table's handle, as its snapshot is.
     ("r5a-back-on-the-clone",
-     [("gs", R5A_BLOCK,
+     [("gs", R5A_HOLD_UNTIL,
        "    {\n        std::vector<ggml_sycl::mem_handle> table_bundle = "
        "ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(\n"
        "            static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device, false, false,\n"
        "            moe_dispatch_bundle_dedup::NONE);\n"
        "        ggml_sycl::retain_handles_until_event(std::move(table_bundle), kernel_event);\n    }\n")],
      "decode-readers"),
-    # R5a's retain bound to a default event, which is complete at once: the bundle goes before the kernel runs.
+    # R5a's hold handed a default event, which is complete at once: the bundle goes before the kernel runs.
     ("r5a-event-replaced",
-     [("gs", R5A_CACHED_RETAIN, R5A_CACHED_RETAIN.replace("kernel_event);", "sycl::event{});"))], "decode-readers"),
+     [("gs", R5A_HOLD_UNTIL, R5A_HOLD_UNTIL.replace("kernel_event);", "sycl::event{});"))], "decode-readers"),
     # R5a's lambda returns an event of its own instead of the submitter's: kernel_event no longer covers the launches.
     ("r5a-lambda-returns-a-default-event",
      [("gs", R5A_LAMBDA_RETURN, R5A_LAMBDA_RETURN.replace("return last;", "return sycl::event{};"))],
      "decode-readers"),
+    # The hold's destructor releases the bundle when its barrier or publication throws, instead of keeping it.
+    ("hold-destructor-releases-when-the-hold-throws",
+     [("common_hpp", "ggml_sycl::keep_shared_handles_after_failed_wait(bundle)", "true")], "bundle-hold"),
+    # The publication moves the bundle out: a throw from it leaves the destructor nothing to keep.
+    ("hold-publishes-by-move",
+     [("common_hpp", HOLD_PUBLISH, HOLD_PUBLISH.replace("(bundle, until)", "(std::move(bundle), until)"))],
+     "bundle-hold"),
+    # Held is set before the publication: a publication that throws leaves the destructor believing it held.
+    ("hold-marks-held-before-publishing",
+     [("common_hpp", HOLD_PUBLISH,
+       "held = true;\n        ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until);\n")],
+     "bundle-hold"),
+    # The destructor holds to a default event, complete at once: an exception releases the bundle under the kernel.
+    ("hold-destructor-holds-to-a-default-event", [("common_hpp", HOLD_BARRIER, "hold_until(sycl::event{});")],
+     "bundle-hold"),
+    # A host wait in the destructor's handler, which leaves every pinned form intact: only the count sees it.
+    ("hold-destructor-waits-on-the-host",
+     [("common_hpp", HOLD_KEEP_LINE, HOLD_KEEP_LINE + "            queue.wait();\n")], "bundle-hold"),
+    # A second handler in the constructor, which leaves every pinned form intact: only the count sees it.
+    ("hold-gets-a-second-handler",
+     [("common_hpp", HOLD_CTOR_END, HOLD_CTOR_END.replace(
+         "device)) {}\n", "device)) {\n        try {\n        } catch (...) {\n        }\n    }\n"))], "bundle-hold"),
+    # A hold in a new function: a new reader the census does not grade.
+    ("new-hold-in-another-function",
+     [("gs", MMID, "static void ggml_sycl_moe_hold_table(ggml_backend_sycl_context & ctx, const ggml_tensor * src0) {\n"
+       "    moe_ptr_table_bundle_hold held(src0, ctx.device, *ctx.stream());\n}\n\n" + MMID)], "bundle-hold"),
+    # A hold in a new mmvq.cpp function: a reader in another file than the one the old site count read.
+    ("new-hold-in-an-mmvq-function",
+     [("mmvq", "struct mmvq_stream_segment {\n",
+       "static void mmvq_moe_hold_table(ggml_backend_sycl_context & ctx, const ggml_tensor * src0) {\n"
+       "    moe_ptr_table_bundle_hold held(src0, ctx.device, *ctx.stream());\n}\n\nstruct mmvq_stream_segment {\n")],
+     "bundle-hold"),
+    # A hold in another backend source: the type is in common.hpp, which every source of the backend can include.
+    ("new-hold-in-another-source",
+     [("src:ggml/src/ggml-sycl/moe-bf16-direct.cpp", "#include <algorithm>\n",
+       "#include <algorithm>\n\nstatic void hold_table(ggml_backend_sycl_context & ctx, const ggml_tensor * src0) {\n"
+       "    moe_ptr_table_bundle_hold held(src0, ctx.device, *ctx.stream());\n}\n")], "bundle-hold"),
+    # A new call of the cached bundle's getter in mmvq.cpp, retained: a reader the gs-only snapshot count cannot see.
+    ("getter-called-in-mmvq",
+     [("mmvq", "struct mmvq_stream_segment {\n",
+       "static void mmvq_moe_retain_table(const ggml_tensor * src0, int device, sycl::event done) {\n"
+       "    auto held = ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(\n"
+       "        static_cast<const ggml_tensor_extra_gpu *>(src0->extra), device);\n"
+       "    ggml_sycl::retain_shared_handles_until_event_or_keep(held, done);\n}\n\nstruct mmvq_stream_segment {\n")],
+     "bundle-hold"),
+    # The hold bound to another queue than the one it is handed: its destructor's barrier no longer stands behind the
+    # reader's queued work.
+    ("hold-barrier-on-another-queue",
+     [("common_hpp", "        queue(submit_queue),\n        bundle(",
+       "        queue(dpct::get_in_order_queue()),\n        bundle(")], "bundle-hold"),
+    # R8's hold taken after its dispatch: the bundle is taken after the kernel is queued.
+    ("r8-hold-taken-after-the-dispatch",
+     [("gs", R8_HOLD, ""), ("gs", "nullptr, 0, &direct_event, &direct_event_set, nullptr);\n",
+                            "nullptr, 0, &direct_event, &direct_event_set, nullptr);\n" + R8_HOLD)], "decode-readers"),
+    # R9's up hold gone: the up table's bundle is held by nothing of R9's own.
+    ("r9-up-hold-missing", [("gs", R9_HOLDS, R9_HOLDS.split("\n")[0] + "\n"), ("gs", R9_UP_HOLD_UNTIL, "")],
+     "decode-readers"),
+    # R10's hold taken on the gate weight: the down table's bundle is not the one held.
+    ("r10-hold-on-the-gate-weight",
+     [("gs", "down_hold(pair.down_weight, ctx.device", "down_hold(pair.gate_weight, ctx.device")], "decode-readers"),
+    # R5a's hold in a block of its own: it ends, holding to a barrier with nothing queued, before the submit.
+    ("r5a-hold-in-its-own-block",
+     [("gs", R5A_HOLD + R5A_SUBMIT, "    {\n" + R5A_HOLD + "    }\n" + R5A_SUBMIT)], "decode-readers"),
     ("old-leases-cleared-before-retain",
      [("gs", SETTER_TAKE + SETTER_PUBLISH, SETTER_TAKE + "        old_leases.clear();\n" + SETTER_PUBLISH)],
      "setter-retain"),
@@ -1634,9 +2098,9 @@ MUTANTS = [
        "retained_ptrs,\n                    1, 1, 1, layout, nullptr, 0, 0);\n            }\n"
        "            GGML_SYCL_DEBUG(\"[MoE] MMVQ layout=%d returned %s\\n\"")], "table-takers"),
     ("r8-reuses-its-table-in-a-new-kernel",
-     [("gs", "                const bool  direct_ok        = mmvq_moe_batched_dispatch(\n"
+     [("gs", "                const bool                direct_ok = mmvq_moe_batched_dispatch(\n"
        "                    ctx, src0, src1, dst, direct_table,",
-       "                const bool  direct_ok        = direct_layout == GGML_LAYOUT_SOA ?\n"
+       "                const bool                direct_ok = direct_layout == GGML_LAYOUT_SOA ?\n"
        "                    mmvq_moe_batched_dispatch_pair_mxfp4_soa(ctx, src0, src1, dst, direct_table, direct_table, "
        "1, 1, 1,\n                        direct_layout, direct_ids, ids->nb[0], ids->nb[1]) :\n"
        "                    mmvq_moe_batched_dispatch(\n                    ctx, src0, src1, dst, direct_table,")],
@@ -1730,25 +2194,48 @@ MUTANTS = [
 
 # (name, [(file, precondition text, replacement)]): edits that change nothing the census grades. Every check must pass.
 BENIGN = [
+    # R2's hold re-wrapped, with a comment between it and its dispatch.
+    ("comment-and-rewrap-at-r2-hold",
+     [("gs", R2_HOLD + R2_DISPATCH_LINE,
+       "            moe_ptr_table_bundle_hold table_hold(\n                src0, ctx.device, *ctx.stream());\n"
+       "            // Taken before the dispatch.\n" + R2_DISPATCH_LINE)]),
+    # R1's hold re-wrapped, with a comment between it and the compact build.
+    ("comment-and-rewrap-at-r1-hold",
+     [("mmvq", R1_HOLD, "    moe_ptr_table_bundle_hold table_hold(\n        src0, ctx.device, *ctx.stream());\n"
+       "    // Taken before the compact build.\n")]),
+    # R1's hand-off re-wrapped, and a log line in its window whose string says `return false;`: strings are blanked.
+    ("rewrap-r1-hand-off",
+     [("mmvq", R1_HAND_OFF_LINES, "    const sycl::event table_done =\n        stream->ext_oneapi_submit_barrier();\n"
+       "    table_hold.hold_until(table_done);\n")]),
+    ("log-string-in-r1-says-return-false",
+     [("mmvq", R1_DISPATCH_PTRS,
+       R1_DISPATCH_PTRS + "    GGML_SYCL_DEBUG(\"[MMVQ] a refusal below does return false;\\n\");\n")]),
+    # A comment after R1's caller's null check that spells an assignment to the table: comments are blanked.
+    ("comment-after-r1-null-check",
+     [("gs", R1_CALLER_CHECK, R1_CALLER_CHECK + "            // retained_ptrs = the table the upload above built\n")]),
     ("realign-r5d-read",
      [("gs", "                    expert_ptrs_dev    = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(",
        "                    expert_ptrs_dev = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(")]),
     ("rewrap-r9-dispatch",
-     [("gs", "                    const bool ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(\n",
+     [("gs", "                    const bool                ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(\n",
        "                    const bool ok_glu =\n"
        "                        mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(\n")]),
     ("rewrap-r8-call",
      [("gs", "                    nullptr, 0, &direct_event, &direct_event_set, nullptr);\n",
        "                    nullptr, 0,\n                    &direct_event, &direct_event_set,\n"
        "                    nullptr);\n")]),
-    # A comment between R9's gate bundle and its retain: the retain is still the next statement.
-    ("comment-between-r9-bundle-and-retain",
-     [("gs", "                        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(gate_bundle), "
-       "table_done);\n",
-       "                        // Held until the kernel's event, or the barrier.\n"
-       "                        ggml_sycl::retain_shared_handles_until_event_or_keep(std::move(gate_bundle), "
-       "table_done);\n")]),
-    # A log line in R9's timing block, between its dispatch and its retain block, whose string says `return`: string
+    # A comment between R9's two hold_until calls: the hold statement still reads whole.
+    ("comment-between-r9-holds",
+     [("gs", "                        gate_hold.hold_until(table_done);\n",
+       "                        gate_hold.hold_until(table_done);\n"
+       "                        // Both tables, the same event.\n")]),
+    # R9's hold declarations re-wrapped after their opening parenthesis.
+    ("rewrap-r9-hold-declarations",
+     [("gs", R9_HOLDS, "                    moe_ptr_table_bundle_hold gate_hold(\n"
+       "                        pair.gate_weight, ctx.device, *ctx.stream());\n"
+       "                    moe_ptr_table_bundle_hold up_hold(\n"
+       "                        pair.up_weight, ctx.device, *ctx.stream());\n")]),
+    # A log line in R9's timing block, between its dispatch and its hold statement, whose string says `return`: string
     # insides are blanked, so it is not an exit.
     ("log-string-before-r9-retain-says-return",
      [("gs", "                        t_s3_end_for_s4 = t_s3_end;\n",
@@ -1808,15 +2295,14 @@ BENIGN = [
     # A reserve of the experts after R13's lease hold is armed: it adds no expert, so the growth pin passes it.
     ("r13-experts-reserved-after-the-mark",
      [("gs", R13_HOLD_ARMED, R13_HOLD_ARMED + "            active_experts.reserve(active_experts.size());\n")]),
-    # A long comment between R5a's snapshot and its retain: the window is bounded by braces, not by a length.
+    # A long comment between R5a's snapshot and its retain, which also lands between its hold and its submit: the
+    # snapshot's window is bounded by braces, not by a length, and the hold's look-back strips the blanked comment.
     ("long-comment-in-r5a", [("gs", R5A_SUBMIT, LONG_COMMENT + R5A_SUBMIT)]),
-    # A comment between R5a's cached bundle and its retain, and the getter's arguments re-wrapped onto a line of their
-    # own.
-    ("comment-and-rewrap-in-r5a-block",
-     [("gs", R5A_GETTER + R5A_CACHED_RETAIN,
-       "            ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(\n"
-       "                static_cast<const ggml_tensor_extra_gpu *>(src0->extra), ctx.device);\n"
-       "        // Held until the last launch's event.\n" + R5A_CACHED_RETAIN)]),
+    # R5a's hold re-wrapped, with a comment between it and the submit.
+    ("comment-and-rewrap-at-r5a-hold",
+     [("gs", R5A_HOLD + R5A_SUBMIT,
+       "    moe_ptr_table_bundle_hold table_hold(\n        src0, ctx.device, *ctx.stream());\n"
+       "    // Taken before the submit.\n" + R5A_SUBMIT)]),
     # A slot read re-wrapped: its pinned text keeps a space only between two word characters.
     ("rewrap-mmvq-slot-read",
      [("mmvq", MMVQ_SLOT_READ, MMVQ_SLOT_READ.replace("= ", "=\n                "))]),
