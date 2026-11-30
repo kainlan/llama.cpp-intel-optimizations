@@ -1562,20 +1562,29 @@ constexpr uint64_t q4_0_bit     = uint64_t(1) << GGML_TYPE_Q4_0;
 // Dense weights and their KV at the planner's n_ctx, as kv_order_case plans them; no context room is requested.
 constexpr size_t   base         = 2 * kv_order_case::dense_bytes + 2 * kv_order_case::kv_at_512;
 
+// One routed-expert tensor of the inventory: `experts` matrices of ne0 x ne1 in `type`, sized by its rows.
+static ggml_sycl::placement_tensor_info expert_tensor(const std::string & name,
+                                                      ggml_type           type,
+                                                      int64_t             ne0,
+                                                      int64_t             ne1,
+                                                      int                 experts) {
+    ggml_sycl::placement_tensor_info tensor(name, 0);
+    tensor.type  = type;
+    tensor.ne[0] = ne0;
+    tensor.ne[1] = ne1;
+    tensor.ne[2] = experts;
+    tensor.ne[3] = 1;
+    tensor.size  = ggml_row_size(type, ne0) * static_cast<size_t>(ne1) * experts;
+    return tensor;
+}
+
 static std::vector<ggml_sycl::placement_tensor_info> inventory() {
     std::vector<ggml_sycl::placement_tensor_info> inv;
     for (int l = 0; l < 2; ++l) {
         const std::string blk = "blk." + std::to_string(l) + ".";
         inv.push_back(ggml_sycl::placement_tensor_info(blk + "attn_q.weight", kv_order_case::dense_bytes));
         for (const char * role : { "gate", "up", "down" }) {
-            ggml_sycl::placement_tensor_info tensor(blk + "ffn_" + role + "_exps.weight", 0);
-            tensor.type  = GGML_TYPE_Q4_0;
-            tensor.ne[0] = ncols;
-            tensor.ne[1] = nrows;
-            tensor.ne[2] = n_exps;
-            tensor.ne[3] = 1;
-            tensor.size  = ggml_row_size(GGML_TYPE_Q4_0, ncols) * static_cast<size_t>(nrows) * n_exps;
-            inv.push_back(tensor);
+            inv.push_back(expert_tensor(blk + "ffn_" + role + "_exps.weight", GGML_TYPE_Q4_0, ncols, nrows, n_exps));
         }
     }
     return inv;
@@ -1691,15 +1700,25 @@ static backing_count count_backings(const ggml_sycl::placement_plan & plan) {
     return c;
 }
 
-// A load that maps files, as the loader's staging proc reports it.
+// A load of `inv` that maps files, as the loader's staging proc reports it: the one place a case's mapping loads set
+// the load's flags, whatever the inventory, so a new intake flag reaches every such case.
+static ggml_sycl::placement_plan plan_mapping_of(const std::vector<ggml_sycl::placement_tensor_info> & inv,
+                                                 int                                                   experts,
+                                                 ggml_sycl::placement_kv_info                          kv,
+                                                 size_t                                                budget,
+                                                 size_t                                                host_budget) {
+    kv.load_maps_files = true;
+    return ggml_sycl::compute_placement_plan(inv, budget, 0, kv, nullptr, experts, host_budget);
+}
+
+// A mapping load of the Q4_0 inventory.
 static ggml_sycl::placement_plan plan_mapping(size_t   budget,
                                               size_t   host_budget,
                                               uint64_t staged_types = q4_0_bit,
                                               bool     locks        = false) {
     ggml_sycl::placement_kv_info kv = kv_info(staged_types, 0);
-    kv.load_maps_files              = true;
     kv.load_locks_files             = locks;
-    return ggml_sycl::compute_placement_plan(inventory(), budget, 0, kv, nullptr, n_exps, host_budget);
+    return plan_mapping_of(inventory(), n_exps, kv, budget, host_budget);
 }
 
 // The planner's line when its routed host experts go back to the mapping. With its tag: a spread plan's swap headroom
@@ -1736,6 +1755,55 @@ struct log_line_counter {
         }
     }
 };
+
+// Inkling Task 29g (llama.cpp-zocr): a fused NVFP4 inventory (Inkling 2 Mini's shape, scaled down): per expert a
+// gate_up of 256 x 256 (36,864 AOS bytes) and a down of 128 x 256 (18,432), 64 experts in each of two layers. NVFP4's
+// WOQ unit is the largest expert's planes: align256(256 x 128) + align256(16 x 256 x 2) = 32,768 + 8,192 = 40,960, so
+// a slot of 6 units gives G = 3. The f16 unit (131,072) would fit 1 (G = 1); a ring of DOWN alone would have
+// 18,432-byte slots. The byte figures are written out, not derived from the planner's helpers, so they stay an
+// independent oracle. The weight slot is 6 WOQ units because 6 is the slot-to-unit multiple that gives G = 3 (two
+// buffers of three experts).
+constexpr int      nvfp4_exps         = 64;
+constexpr int64_t  nvfp4_ncols        = 256;                   // gate_up's columns and down's rows: the model width
+constexpr int64_t  nvfp4_down_ncols   = 128;                   // down's columns: one expert's FFN width
+constexpr int64_t  nvfp4_gate_up_rows = 2 * nvfp4_down_ncols;  // gate and up fused
+constexpr size_t   nvfp4_gate_up      = 36864;                 // one expert's gate_up, AOS: 144 bytes x 256 rows
+constexpr size_t   nvfp4_woq_unit     = 40960;
+constexpr size_t   nvfp4_weight_slot  = 6 * nvfp4_woq_unit;
+constexpr uint64_t nvfp4_bit          = uint64_t(1) << GGML_TYPE_NVFP4;
+
+static std::vector<ggml_sycl::placement_tensor_info> nvfp4_inventory() {
+    std::vector<ggml_sycl::placement_tensor_info> inv;
+    for (int l = 0; l < 2; ++l) {
+        const std::string blk = "blk." + std::to_string(l) + ".";
+        inv.push_back(ggml_sycl::placement_tensor_info(blk + "attn_q.weight", kv_order_case::dense_bytes));
+        inv.push_back(expert_tensor(blk + "ffn_gate_up_exps.weight", GGML_TYPE_NVFP4, nvfp4_ncols, nvfp4_gate_up_rows,
+                                    nvfp4_exps));
+        inv.push_back(
+            expert_tensor(blk + "ffn_down_exps.weight", GGML_TYPE_NVFP4, nvfp4_down_ncols, nvfp4_ncols, nvfp4_exps));
+    }
+    return inv;
+}
+
+// A mapping load of the fused NVFP4 inventory. `nvfp4_woq` is the flag the backend's kv intake fills
+// (placement_kv_info::moe_stream_nvfp4_woq): without it the planner sizes the window by the f16 unit.
+static ggml_sycl::placement_plan nvfp4_plan_mapping(size_t budget, size_t host_budget, bool nvfp4_woq) {
+    ggml_sycl::placement_kv_info kv = kv_info(nvfp4_bit, 0);
+    kv.moe_stream_nvfp4_woq         = nvfp4_woq;
+    return plan_mapping_of(nvfp4_inventory(), nvfp4_exps, kv, budget, host_budget);
+}
+
+// The ring the prompt phase would reserve for a plan of the NVFP4 inventory on device 0, with the WOQ arm on or off,
+// and the index it was sized over.
+static ggml_sycl::moe_stream_ring_geometry nvfp4_ring_of(const ggml_sycl::placement_plan &  plan,
+                                                         bool                               nvfp4_woq,
+                                                         ggml_sycl::moe_stream_plan_index * idx) {
+    claims_ctx                         ctx{ &plan, nvfp4_bit };
+    ggml_sycl::moe_stream_window_hints hints;
+    hints.weight_slot_bytes = nvfp4_weight_slot;
+    hints.nvfp4_woq         = nvfp4_woq;
+    return ggml_sycl::moe_stream_plan_ring_geometry(plan, 0, &ctx, claims_by_type, hints, idx);
+}
 }  // namespace ring_room_case
 
 // A budget whose experts fill the zone exactly (40 of 64 triplets) without the room: the planner holds the window
@@ -2124,15 +2192,14 @@ static bool run_moe_stream_ring_pins_host_experts_test() {
     // A lazy table that refuses the plan, with room on the host: a cold expert class refuses any plan with a lazy
     // table, so the experts go back although the budget holds them, and the ring room stays held.
     ggml_sycl::placement_kv_info cold_kv = kv_info(q4_0_bit, 0);
-    cold_kv.load_maps_files              = true;
     cold_kv.cold_expert_class            = true;
     ggml_sycl::placement_lazy_table_info table;
     table.name           = "blk.0.cold_table";
     table.table_bytes    = size_t(1) << 20;
     table.consumer_layer = 0;
     cold_kv.lazy_tables.push_back(table);
-    const auto cold = ggml_sycl::compute_placement_plan(inventory(), budget, 0, cold_kv, nullptr, n_exps, roomy_host);
-    const backing_count cc = count_backings(cold);
+    const auto          cold = plan_mapping_of(inventory(), n_exps, cold_kv, budget, roomy_host);
+    const backing_count cc   = count_backings(cold);
     if (cold.lazy_refusal != "cold-set-not-implemented" || cc.host == 0 || cc.host_pinned != 0 ||
         cold.weight_host_bytes != 0 || cold.host_mapped_bytes != cc.host_src || cold.dma_staging_pool_bytes != 0 ||
         cold.host_planned_bytes > cold.host_budget ||
@@ -2163,6 +2230,93 @@ static bool run_moe_stream_ring_pins_host_experts_test() {
     ggml_sycl::unified_cache_set_planned_pp_moe_onednn_scratch(0, 0, 0, 0, 0);
     if (ok) {
         printf("PASS: a mapping load pins its routed host experts when ring room is held and the host plan fits\n");
+    }
+    return ok;
+}
+
+// Inkling Task 29g (llama.cpp-zocr): a mapping load of a fused NVFP4 model whose experts do not all fit holds the
+// window ring's room, sized by the WOQ unit over the fused gate_up's slot (Inkling Tasks 29d (llama.cpp-3o4f) and 29e
+// (llama.cpp-bkc8)), and so keeps its host experts pinned: no "stay mapped" line. The control arm clears the kv
+// intake's WOQ flag: the planner then sizes the window by the f16 unit, one expert a phase, which shows the room above
+// is the WOQ unit's and not the fixture's default.
+static bool run_moe_stream_ring_room_fused_nvfp4_test() {
+    using namespace ring_room_case;
+    bool ok = true;
+
+    // The fixture's own oracle: one expert's gate_up is the AOS byte figure the case is written against.
+    const size_t gate_up_bytes = ggml_row_size(GGML_TYPE_NVFP4, nvfp4_ncols) * static_cast<size_t>(nvfp4_gate_up_rows);
+    if (gate_up_bytes != nvfp4_gate_up) {
+        printf("FAIL: the fused NVFP4 fixture's gate_up must be %zu AOS bytes: %zu\n", nvfp4_gate_up, gate_up_bytes);
+        ok = false;
+    }
+
+    env_var_scope_guard pin_env("GGML_SYCL_MOE_PIN_HOST_EXPERTS");
+    unsetenv("GGML_SYCL_MOE_PIN_HOST_EXPERTS");
+    ggml_sycl::unified_cache_set_planned_pp_moe_onednn_scratch(0, nvfp4_weight_slot, 0, 0, 1);
+    const size_t roomy_host = size_t(64) << 30;
+    const auto   roomy      = nvfp4_plan_mapping(size_t(1) << 40, roomy_host, true);
+    const size_t charge     = triplet_charge(roomy);  // layer 0 expert 0's device entries: its gate_up and its down
+    // 80 of 128 pairs fit, so the rest go to the host and the ring's room is held.
+    const size_t budget     = base + 80 * charge;
+
+    ggml_sycl::placement_plan plan;
+    size_t                    plan_lines = 0;
+    {
+        log_line_counter lines(stay_mapped_line);
+        plan       = nvfp4_plan_mapping(budget, roomy_host, true);
+        plan_lines = lines.count;
+    }
+    const backing_count                       pc = count_backings(plan);
+    ggml_sycl::moe_stream_plan_index          idx;
+    const ggml_sycl::moe_stream_ring_geometry ring = nvfp4_ring_of(plan, true, &idx);
+    if (charge == 0 || ring.slot_bytes != nvfp4_gate_up || idx.window_experts != 3 || ring.region_slots != 3 ||
+        plan.moe_stream_ring_reserve_bytes != ring.bytes || ring.bytes != 2 * 3 * nvfp4_gate_up) {
+        printf(
+            "FAIL: a fused NVFP4 load must hold the ring of its gate_up slot and WOQ window: room %zu, ring %zu (want "
+            "%zu), slot %zu (want %zu), G %u (want 3), region %u (want 3), charge %zu\n",
+            plan.moe_stream_ring_reserve_bytes, ring.bytes, 2 * 3 * nvfp4_gate_up, ring.slot_bytes, nvfp4_gate_up,
+            idx.window_experts, ring.region_slots, charge);
+        ok = false;
+    }
+    if (pc.host == 0 || pc.host_pinned != pc.host || plan.host_mapped_bytes != 0 || plan_lines != 0) {
+        printf(
+            "FAIL: with the room held every host expert stays pinned: host %zu, pinned %zu, mapped %zu, "
+            "stay-mapped lines %zu\n",
+            pc.host, pc.host_pinned, plan.host_mapped_bytes, plan_lines);
+        ok = false;
+    }
+
+    // Control: the same load with the WOQ flag cleared is sized by the f16 unit (131,072 bytes), which the slot holds
+    // once: G = 1, a ring of 2 x 1 gate_up slots. It still holds room, so its host experts stay pinned too.
+    ggml_sycl::placement_plan f16;
+    size_t                    f16_lines = 0;
+    {
+        log_line_counter lines(stay_mapped_line);
+        f16       = nvfp4_plan_mapping(budget, roomy_host, false);
+        f16_lines = lines.count;
+    }
+    const backing_count                       fc = count_backings(f16);
+    ggml_sycl::moe_stream_plan_index          f16_idx;
+    const ggml_sycl::moe_stream_ring_geometry f16_ring = nvfp4_ring_of(f16, false, &f16_idx);
+    if (f16.moe_stream_ring_reserve_bytes == 0 || f16.moe_stream_ring_reserve_bytes != 2 * 1 * nvfp4_gate_up ||
+        f16_ring.slot_bytes != nvfp4_gate_up || f16_idx.window_experts != 1) {
+        printf(
+            "FAIL: without the WOQ flag the planner sizes the window by the f16 unit: room %zu (want %zu), slot %zu "
+            "(want %zu), G %u (want 1)\n",
+            f16.moe_stream_ring_reserve_bytes, 2 * 1 * nvfp4_gate_up, f16_ring.slot_bytes, nvfp4_gate_up,
+            f16_idx.window_experts);
+        ok = false;
+    }
+    if (fc.host == 0 || fc.host_pinned != fc.host || f16.host_mapped_bytes != 0 || f16_lines != 0) {
+        printf(
+            "FAIL: without the WOQ flag the room is still held and every host expert stays pinned: host %zu, pinned "
+            "%zu, mapped %zu, stay-mapped lines %zu\n",
+            fc.host, fc.host_pinned, f16.host_mapped_bytes, f16_lines);
+        ok = false;
+    }
+    ggml_sycl::unified_cache_set_planned_pp_moe_onednn_scratch(0, 0, 0, 0, 0);
+    if (ok) {
+        printf("PASS: a fused NVFP4 load holds its WOQ-window ring room and keeps its host experts pinned\n");
     }
     return ok;
 }
@@ -2953,7 +3107,6 @@ static bool run_moe_spread_stay_mapped_holds_no_headroom_test() {
     // wants. `cold` adds a cold expert class and one lazy table, which that class refuses.
     const auto make = [&](bool spread, bool cold) {
         ggml_sycl::placement_kv_info kv = kv_info(q4_0_bit, 0);
-        kv.load_maps_files              = true;
         kv.moe_spread                   = spread;
         kv.host_mem_available_pre       = size_t(256) << 30;
         if (cold) {
@@ -2967,7 +3120,7 @@ static bool run_moe_spread_stay_mapped_holds_no_headroom_test() {
         log_line_counter headroom("[PLACEMENT-MOE] spread swap headroom: ");
         log_line_counter stay(stay_mapped_line);
         planned          out;
-        out.plan     = ggml_sycl::compute_placement_plan(inventory(), budget, 0, kv, nullptr, n_exps, size_t(64) << 30);
+        out.plan     = plan_mapping_of(inventory(), n_exps, kv, budget, size_t(64) << 30);
         out.headroom = headroom.lines;
         out.stay     = stay.lines;
         return out;
@@ -6271,6 +6424,7 @@ int main() {
         mock_ok = run_expert_charge_is_staged_bytes_test() && mock_ok;
         mock_ok = run_multi_device_expert_charge_is_staged_bytes_test() && mock_ok;
         mock_ok = run_moe_stream_ring_pins_host_experts_test() && mock_ok;
+        mock_ok = run_moe_stream_ring_room_fused_nvfp4_test() && mock_ok;
         mock_ok = run_moe_stream_ring_room_converges_test() && mock_ok;
         mock_ok = run_moe_stream_ring_room_cap_refuses_test() && mock_ok;
         mock_ok = run_moe_spread_order_test() && mock_ok;
