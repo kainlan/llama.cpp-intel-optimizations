@@ -2355,10 +2355,11 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
-    // Inkling's relative-position bias, added inside the op to every score that the mask does not set to -INF:
+    // Fork-local (not in upstream ggml): Inkling's relative-position bias, added inside the op to every score that the mask does not set to -INF:
     //   score += table[b, h, iq1, iq3],  d = q_pos[iq1, iq3] - kv_pos[ik1, iq3] (int64),
     //   b = (kv_pos >= 0 && 0 <= d < n_bucket - 1) ? d : n_bucket - 1    (an empty cell has kv_pos < 0)
     // after the KQ scale and the softcap, before slope*mask.
+    //   h = query head (index into q->ne[2], not the KV head under GQA), iq1 = query row, ik1 = K/V cell, iq3 = stream; the sink logit (src[4]) takes no bias.
     //   table : F32 [n_bucket, n_head, n_q, ne3], contiguous (n_head = q->ne[2], n_q = q->ne[1], ne3 = q->ne[3])
     //   q_pos : I32 [n_q, ne3], contiguous
     //   kv_pos: I32 [n_kv, ne3], contiguous (n_kv = k->ne[1])

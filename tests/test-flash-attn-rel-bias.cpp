@@ -1,6 +1,6 @@
-// ggml_flash_attn_ext_set_rel_bias: the API (llama.cpp-t30c) and, from t30d, the CPU kernel against the dense
-// construction Inkling used before (a per-head F32 mask from a gathered table, softmax outside FA).
-// CPU only: no device is enumerated.
+// ggml_flash_attn_ext_set_rel_bias: the API (Inkling Task 30c, llama.cpp-39ed) and, from Inkling Task 30d, the CPU
+// kernel against the dense construction Inkling used before (a per-head F32 mask from a gathered table, softmax
+// outside FA). CPU only: no device is enumerated.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -71,6 +72,7 @@ struct child_result {
     std::string err;  // the child's stderr
 };
 
+// fork before any CPU compute starts threads: test_api runs first in main
 // Runs fn on a fresh SMALL op in a child process and collects its exit status and stderr.
 static child_result run_child(const fa_case & fn) {
     child_result r = { -1, "" };
@@ -80,10 +82,14 @@ static child_result run_child(const fa_case & fn) {
     }
     std::fflush(nullptr);
     const pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return r;
+    }
     if (pid == 0) {
-        setenv("GGML_NO_BACKTRACE", "1", 1);  // the abort path would otherwise attach a debugger
 #ifdef __linux__
-        prctl(PR_SET_DUMPABLE, 0);            // and a core dump, which apport would take for a deliberate abort
+        prctl(PR_SET_DUMPABLE, 0);  // no core dump: apport would take one for each deliberate abort
 #endif
         close(fds[0]);
         dup2(fds[1], STDERR_FILENO);
@@ -93,13 +99,20 @@ static child_result run_child(const fa_case & fn) {
         _exit(0);
     }
     close(fds[1]);
-    char    buf[512];
-    ssize_t n;
-    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
-        r.err.append(buf, (size_t) n);
+    char buf[512];
+    for (;;) {
+        const ssize_t n = read(fds[0], buf, sizeof(buf));
+        if (n > 0) {
+            r.err.append(buf, (size_t) n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
     }
     close(fds[0]);
-    waitpid(pid, &r.status, 0);
+    while (waitpid(pid, &r.status, 0) < 0 && errno == EINTR) {
+    }
     return r;
 }
 
@@ -134,26 +147,42 @@ static void test_api() {
     CHECK(returns([](ggml_context *, T & t) { ggml_flash_attn_ext_set_rel_bias(t.out, t.table, t.q_pos, t.kv_pos); }));
     // each shape or type mismatch aborts in its own assert
     CHECK(aborts_at("table->type == GGML_TYPE_F32", [](ggml_context * c, T & t) {
-        ggml_flash_attn_ext_set_rel_bias(t.out, ggml_new_tensor_4d(c, GGML_TYPE_F16, 1025, 24, 7, 2), t.q_pos,
-                                         t.kv_pos);
-    }));
-    CHECK(aborts_at("table->ne[1] == q->ne[2]", [](ggml_context * c, T & t) {
-        ggml_flash_attn_ext_set_rel_bias(t.out, ggml_new_tensor_4d(c, GGML_TYPE_F32, 1025, 8, 7, 2), t.q_pos, t.kv_pos);
+        ggml_tensor * tt = ggml_new_tensor_4d(c, GGML_TYPE_F16, SMALL.n_bucket, SMALL.n_head, SMALL.n_q, SMALL.ne3);
+        ggml_flash_attn_ext_set_rel_bias(t.out, tt, t.q_pos, t.kv_pos);
     }));
     CHECK(aborts_at("ggml_is_contiguous(table)", [](ggml_context * c, T & t) {
-        ggml_tensor * tt = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1025, 7, 24, 2);
+        ggml_tensor * tt = ggml_new_tensor_4d(c, GGML_TYPE_F32, SMALL.n_bucket, SMALL.n_q, SMALL.n_head, SMALL.ne3);
         ggml_flash_attn_ext_set_rel_bias(t.out, ggml_permute(c, tt, 0, 2, 1, 3), t.q_pos, t.kv_pos);
     }));
-    CHECK(aborts_at("q_pos->ne[0] == q->ne[1]", [](ggml_context * c, T & t) {
-        ggml_flash_attn_ext_set_rel_bias(t.out, t.table, ggml_new_tensor_2d(c, GGML_TYPE_I32, 8, 2), t.kv_pos);
+    CHECK(aborts_at("table->ne[1] == q->ne[2]", [](ggml_context * c, T & t) {  // KV heads, not query heads
+        ggml_tensor * tt = ggml_new_tensor_4d(c, GGML_TYPE_F32, SMALL.n_bucket, SMALL.n_head_kv, SMALL.n_q, SMALL.ne3);
+        ggml_flash_attn_ext_set_rel_bias(t.out, tt, t.q_pos, t.kv_pos);
     }));
-    CHECK(aborts_at("kv_pos->ne[0] == k->ne[1]", [](ggml_context * c, T & t) {
-        ggml_flash_attn_ext_set_rel_bias(t.out, t.table, t.q_pos, ggml_new_tensor_2d(c, GGML_TYPE_I32, 1535, 2));
+    CHECK(aborts_at("table->ne[3] == q->ne[3]", [](ggml_context * c, T & t) {
+        ggml_tensor * tt = ggml_new_tensor_4d(c, GGML_TYPE_F32, SMALL.n_bucket, SMALL.n_head, SMALL.n_q, 1);
+        ggml_flash_attn_ext_set_rel_bias(t.out, tt, t.q_pos, t.kv_pos);
+    }));
+    CHECK(aborts_at("q_pos->type == GGML_TYPE_I32", [](ggml_context * c, T & t) {
+        ggml_tensor * qp = ggml_new_tensor_2d(c, GGML_TYPE_F32, SMALL.n_q, SMALL.ne3);
+        ggml_flash_attn_ext_set_rel_bias(t.out, t.table, qp, t.kv_pos);
+    }));
+    CHECK(aborts_at("q_pos->ne[0] == q->ne[1]", [](ggml_context * c, T & t) {
+        ggml_tensor * qp = ggml_new_tensor_2d(c, GGML_TYPE_I32, SMALL.n_q + 1, SMALL.ne3);
+        ggml_flash_attn_ext_set_rel_bias(t.out, t.table, qp, t.kv_pos);
     }));
     CHECK(aborts_at("kv_pos->type == GGML_TYPE_I32", [](ggml_context * c, T & t) {
-        ggml_flash_attn_ext_set_rel_bias(t.out, t.table, t.q_pos, ggml_new_tensor_2d(c, GGML_TYPE_F32, 1536, 2));
+        ggml_tensor * kp = ggml_new_tensor_2d(c, GGML_TYPE_F32, SMALL.n_kv, SMALL.ne3);
+        ggml_flash_attn_ext_set_rel_bias(t.out, t.table, t.q_pos, kp);
     }));
-    CHECK(aborts_at("a->src[6] == NULL", [](ggml_context *, T & t) {  // twice
+    CHECK(aborts_at("kv_pos->ne[0] == k->ne[1]", [](ggml_context * c, T & t) {
+        ggml_tensor * kp = ggml_new_tensor_2d(c, GGML_TYPE_I32, SMALL.n_kv - 1, SMALL.ne3);
+        ggml_flash_attn_ext_set_rel_bias(t.out, t.table, t.q_pos, kp);
+    }));
+    CHECK(aborts_at("kv_pos->ne[1] == q->ne[3]", [](ggml_context * c, T & t) {  // one stream for two
+        ggml_tensor * kp = ggml_new_tensor_2d(c, GGML_TYPE_I32, SMALL.n_kv, 1);
+        ggml_flash_attn_ext_set_rel_bias(t.out, t.table, t.q_pos, kp);
+    }));
+    CHECK(aborts_at("a rel bias is already set", [](ggml_context *, T & t) {  // twice
         ggml_flash_attn_ext_set_rel_bias(t.out, t.table, t.q_pos, t.kv_pos);
         ggml_flash_attn_ext_set_rel_bias(t.out, t.table, t.q_pos, t.kv_pos);
     }));
@@ -162,14 +191,16 @@ static void test_api() {
     }));
     // with kv_rows: ggml_flash_attn_ext_rows accepts k1 and rows, so the death is set_rel_bias's own src[5] assert
     CHECK(aborts_at("a->src[5] == NULL", [](ggml_context * c, T & t) {
-        ggml_tensor * k1   = ggml_new_tensor_4d(c, GGML_TYPE_F16, 128, 1536, 8, 1);
-        ggml_tensor * rows = ggml_new_tensor_2d(c, GGML_TYPE_I32, 1536, 2);
+        ggml_tensor * k1   = ggml_new_tensor_4d(c, GGML_TYPE_F16, SMALL.D, SMALL.n_kv, SMALL.n_head_kv, 1);
+        ggml_tensor * rows = ggml_new_tensor_2d(c, GGML_TYPE_I32, SMALL.n_kv, SMALL.ne3);
         ggml_tensor * fa   = ggml_flash_attn_ext_rows(c, t.q, k1, k1, t.mask, rows, 1.0f, 0.0f, 0.0f);
         ggml_flash_attn_ext_set_rel_bias(fa, t.table, t.q_pos, t.kv_pos);
     }));
 }
 
 int main() {
+    // the death children inherit it: the abort path would otherwise attach a debugger
+    setenv("GGML_NO_BACKTRACE", "1", 1);
     test_api();
     std::printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;
