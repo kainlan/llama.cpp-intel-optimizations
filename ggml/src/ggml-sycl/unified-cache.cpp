@@ -17853,11 +17853,11 @@ void unified_cache::wait_then_release_queued_frees() {
         return;
     }
     // The proof: when a wait returns, the command that event belongs to, on whatever queue, has completed. Each event
-    // is a submitted command's, so each wait ends when that command does. No cache lock is held here, and no event
-    // status is read. Unlike the walk's callers, this does not wait for a graph in flight to end: a model boundary is
-    // not quiescent for other models' graphs. A free's event covers its readers there too, since a leased reader holds
-    // its entry to its own kernel's event, and an entry read with no lease frees behind a barrier on the cache's
-    // queues.
+    // is a submitted command's, so each wait ends when that command does. None of this cache's locks is held here
+    // (unified_cache_release_model_slot holds g_cache_rw_mutex shared), and no event status is read. Unlike the walk's
+    // callers, which skip the walk while any graph is in flight, this does not read that flag: a model boundary is not
+    // quiescent for other models' graphs. A free's event covers its readers there too, since a leased reader holds its
+    // entry to its own kernel's event, and an entry read with no lease frees behind a barrier on the cache's queues.
     for (queued_free_wait & w : snapshot) {
         try {
             w.event.wait_and_throw();

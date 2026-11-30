@@ -37,6 +37,11 @@ SILENT_CATCH = r"(\} catch \(\.\.\.\) \{\n)\s*GGML_LOG_WARN\(\s*\"\[UNIFIED-CACH
 SNAPSHOT_EVENT = "            w.event    = entry.event;\n"
 RELEASE_TEST = ("found == snapshot.end()", "found->sequence != entry.sequence", "!found->waited",
                 "!(entry.event == found->event)")
+TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])"
+            r"|\b(swap|move|make_move_iterator)\s*\([^;]*\bdeferred_frees_\b"
+            r"|\bvector_compact_visit\s*\(\s*deferred_frees_\b|std::move\(\s*entry\b")
+CACHE_LOCK = r"\b(unique_lock|shared_lock|lock_guard|scoped_lock)\b|\block\s*\("
+SNAPSHOT_END = "            snapshot.push_back(w);\n        }\n"
 
 
 def strip_comments(text: str) -> str:
@@ -109,21 +114,21 @@ def check_release(uc: str, errors: list) -> None:
         errors.append("the snapshot does not copy each free's sequence and event")
     if "wait" in scope.replace("queued_free_wait", ""):
         errors.append("%s waits inside the snapshot's deferred_frees_mutex_ scope" % RELEASE)
-    if re.search(r"deferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])|std::move\(\s*entry\b",
-                 fn[:fn.find("lock(rw_mutex_)")]):
+    if re.search(TAKE_OUT, fn[:fn.find("lock(rw_mutex_)")]):
         errors.append("%s takes frees out of deferred_frees_ before it releases them" % RELEASE)
     wait = fn.find(WAIT)
     rw = fn.find("lock(rw_mutex_)")
     release = fn.find(BODY + "(")
     if wait < 0 or rw < 0 or release < 0 or not (scope_end <= wait < rw < release):
         errors.append("%s does not snapshot, wait each copy, then release under rw_mutex_" % RELEASE)
-    elif "lock" in fn[scope_end:wait]:
+    elif re.search(CACHE_LOCK, fn[scope_end:wait]):
         errors.append("%s waits with a cache lock held" % RELEASE)
     if wait >= 0:
         try_open = fn.rfind("try {", 0, wait)
         catch = fn.find("catch (...)", wait)
         handler = block_at(fn, fn.find("{", catch)) if catch >= 0 else ""
-        if "w.waited = true;" not in fn[try_open:catch] or "waited = true" in handler:
+        if ("w.waited = true;" not in fn[wait:catch] or "waited = true" in fn[try_open:wait] or
+                "waited = true" in handler):
             errors.append("a free whose wait threw is marked waited")
         if "GGML_LOG_WARN(" not in handler or "w.ptr" not in handler or "w.zone" not in handler:
             errors.append("a wait that threw is not logged at WARN with its pointer and zone")
@@ -185,8 +190,17 @@ def mutants() -> dict:
         "release inside the direct-stage table block": lambda u: u.replace(call, "", 1).replace(
             "        if (!keep_direct_tables) {\n", call + "        if (!keep_direct_tables) {\n", 1),
         "a snapshot that takes the frees out": lambda u: u.replace(
-            "            snapshot.push_back(w);\n        }\n", "            snapshot.push_back(w);\n        }\n"
-            "        deferred_frees_.clear();\n", 1),
+            SNAPSHOT_END, SNAPSHOT_END + "        deferred_frees_.clear();\n", 1),
+        "a snapshot that swaps the frees out": lambda u: u.replace(
+            SNAPSHOT_END, SNAPSHOT_END + "        std::vector<deferred_free_entry> taken;\n"
+            "        taken.swap(deferred_frees_);\n", 1),
+        "a free marked waited before its wait": lambda u: u.replace(
+            "            " + WAIT + "\n            w.waited = true;\n",
+            "            w.waited = true;\n            " + WAIT + "\n", 1),
+        "a wait under a cache lock": lambda u: u.replace(
+            "    for (queued_free_wait & w : snapshot) {\n",
+            "    std::shared_lock<std::shared_mutex> held(rw_mutex_);\n"
+            "    for (queued_free_wait & w : snapshot) {\n", 1),
     }
 
 

@@ -81,16 +81,19 @@ branch 1).
 - its last command's completion event is complete, read without a wait.
 
 Nothing else decides whether an entry is ready: not the time of the check, and not the thread that makes it. An entry
-that fails any of the three is not ready and is skipped. It is never waited for.
+that fails any of the three is not ready and is skipped. It is never waited for, except by a model-scoped reclaim at a
+model boundary, which waits the event of each deferred free queued when it reaches its last step ("Model-scoped
+reclaim" below).
 
 **On a run with queue profiling.** No read of an event's status is without a wait there. An event is read only with
 the cache locks dropped, in one of two places. The first is a miss at an allowed site: a call that holds no cache
 lock and is on no path a host task or a CPU expert job waits on. The second is the synchronize's boundary record,
 after the synchronize's own device wait. The boundary record is planned and does not exist yet: it notes which queued
-events the synchronize found complete. These reads are the one exception to the rule that a reclaim, retire or free
-path never waits on the host. Every other reclaim takes only completions already observed; that includes the
-synchronize's own deferred-free walk, which frees only what the record observed. Cache teardown alone reads under the
-cache lock, and only after its own device wait has completed every event, so each read returns at once.
+events the synchronize found complete. These reads, and a model-scoped reclaim's waits at a model boundary
+("Model-scoped reclaim" below), are the exceptions to the rule that a reclaim, retire or free path never waits on the
+host. Every other reclaim takes only completions already observed; that includes the synchronize's own deferred-free
+walk, which frees only what the record observed. Cache teardown alone reads under the cache lock, and only after its
+own device wait has completed every event, so each read returns at once.
 
 **Cache teardown.** Cache teardown is `shutdown_resources`, `release_for_no_live_model` and `note_model_load_abort`.
 It is not the weight-reclaim mode `MODEL_TEARDOWN` and not an arena teardown. Under the design it reclaims every ready
@@ -105,11 +108,13 @@ finalizing a retired entry) stays queued, and the census refuses on it, retryabl
 **Model-scoped reclaim.** `reclaim_weight_entries` runs at model events, in three modes. It is part of the design, not
 an eager reap. It first waits for the cache's queues and its event-held handles to drain, at a model boundary (another
 live model's inference may still be running), and it never reclaims a leased entry or one a live model or a live buffer
-owns. Last, with no cache lock held, it waits the event of each deferred free queued when it reaches that step (its own,
-another model's, and barriers on the compute queue included) and releases those frees, so the room queued when it is
-called comes back in the same call. The frees stay queued while it waits, so every room figure and a concurrent miss see
-them; a free with no event is left to the deferred walk. Like the drain before it, that is a host wait at a model
-boundary, not a wait on a reclaim path that needs room. Its modes (`weight_reclaim_mode`):
+owns. Last, holding none of the cache's own locks (`unified_cache_release_model_slot` still holds `g_cache_rw_mutex`
+shared, and each production caller holds a `ggml_sycl_replan_token`), it waits the event of each deferred free queued
+when it reaches that step (its own, another model's, and barriers on the compute queue included) and releases those
+frees, so the room queued when it is called comes back in the same call. The frees stay queued while it waits, so every
+room figure and a concurrent miss see them; a free with no event is left to the deferred walk. Like the drain before
+it, that is a host wait at a model boundary, not a wait on a reclaim path that needs room. Its modes
+(`weight_reclaim_mode`):
 - `MODEL_TEARDOWN`, at a model free (`llama_model_free` reaches `unified_cache_release_model_slot`) and at a failed
   load's rollback: clears the model's ownership bit, unpins every attributed entry that no live model or live buffer
   owns, and reclaims each of those that is unleased. An untagged entry that no buffer owns is kept and stays pinned. An

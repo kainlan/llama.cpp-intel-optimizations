@@ -7001,9 +7001,9 @@ class unified_cache {
     // caller decided readiness), and false keeps the free queued: a raw tracked free with no event gets the walk's
     // barrier first.
     bool   release_deferred_free_entry_locked(deferred_free_entry & entry);
-    // A model-scoped reclaim's same-call release. It waits, so call it only with no cache lock held:
-    // reclaim_weight_entries, or a cache teardown that waited the device. It copies (sequence, event) of every queued
-    // free with an event, waits each copy, and releases exactly those frees still queued with that sequence and event.
+    // A model-scoped reclaim's same-call release. It waits; call it holding none of this cache's locks (a model free
+    // holds g_cache_rw_mutex shared): reclaim_weight_entries, or a cache teardown that waited the device. It copies
+    // (sequence, event) of each queued free with an event, waits each copy, and releases those still queued as copied.
     void   wait_then_release_queued_frees();
 
     // Free allocations detached from entries_, after rw_mutex_ has been dropped.
