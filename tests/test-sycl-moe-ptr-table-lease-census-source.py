@@ -1130,8 +1130,8 @@ def check_retention_guards(src):
         "count" % (GUARD, got, GUARD_SITES, DOC)
 
 
-# gs `moe_ptrs_ptr(` code sites. The 11:
-#   2 private-test fixtures (R5f);
+# gs `moe_ptrs_ptr(` code sites. The 12:
+#   3 private-test fixtures (R5f), one of them the gated reader of test_expert_loan_pointer_table_leases_case;
 #   1 preload probe, no kernel (R5e);
 #   1 the upload's return (P1);
 #   3 in the fusion table query: a validity check and its two returns, which hand the table to kernels (R8-R10 and the
@@ -1139,7 +1139,7 @@ def check_retention_guards(src):
 #   2 validity checks in ggml_sycl_update_moe_ptr_table (P2);
 #   2 kernel readers that read the table directly: the XMX MoE path (R3) and R5d's dead read.
 # The other readers reach the table through a snapshot bundle or a table source, counted above.
-GS_MOE_PTRS_PTR_SITES = 11
+GS_MOE_PTRS_PTR_SITES = 12
 
 
 def check_moe_ptrs_ptr_count(src):

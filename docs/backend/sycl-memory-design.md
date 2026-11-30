@@ -96,6 +96,11 @@ cache lock, and only after its own device wait has completed every event, so eac
 It is not the weight-reclaim mode `MODEL_TEARDOWN` and not an arena teardown. Under the design it reclaims every ready
 room after it has waited for the device; that is part of the design, not a deviation. Today `note_model_load_abort` does
 not wait first ("A load abort reads events with no device wait" under "Today's code").
+`shutdown_unified_cache()` also runs each cache's deferred-free walk (`process_deferred_frees_public()`) once before its
+pre-teardown census, after draining that cache's queues, in every build: an entry the cache dropped or retired releases
+its owner through a queued deferred free, whose control would otherwise read as live at the census. A free still behind
+an incomplete event there (a failed drain, another queue's event, or a barrier the walk itself submits while
+finalizing a retired entry) stays queued, and the census refuses on it, retryably.
 
 **Model-scoped reclaim.** `reclaim_weight_entries` runs at model events, in three modes. It is part of the design, not
 an eager reap. It first waits for the cache's queues and its event-held handles to drain, at a model boundary (another
@@ -223,7 +228,8 @@ sentence in `CLAUDE.md`.
   load-rollback sites that reach it through `ggml_sycl_abort_owner_effects_noexcept` waits either. Its status reads can
   find work still queued, and on a profiling run they block under the lock. The other two wait first:
   `shutdown_resources` drains every queue (`drain_all_queues_noexcept`) and `release_for_no_live_model` waits on a
-  barrier over every queue (`submit_barrier_all().wait()`) before their walks.
+  barrier over every queue (`submit_barrier_all().wait()`) before their walks. The module shutdown's pre-census walk
+  (see "Cache teardown") drains every queue of its cache first too, but discards a failed drain's result.
 
 **Limits the lazy-reclaim plan leaves.** These remain after the lazy-reclaim plan lands; each is a follow-up. When the
 lazy-reclaim plan's last change lands, move these items under "Today's code".
@@ -1489,7 +1495,9 @@ ticket reproduced on:
   parked DIRECT buffer keeps its own `EXTERNAL_EXACT` allocation control alive
   until reclaimed, and that census refuses shutdown while any such control
   survives, so this pass runs ahead of it rather than relying on
-  `shutdown_resources()`'s own, later reclaim. The runtime-context-update site
+  `shutdown_resources()`'s own, later reclaim. The same pass also runs each
+  cache's deferred-free walk, in every build (see "Cache teardown" under
+  "Pre-allocate up front, reclaim lazily"). The runtime-context-update site
   reaches it through the free-function wrapper
   `unified_cache_reclaim_onednn_graph_scratch_pool()`; the context-reclaim and
   pre-census sites call the `onednn_graph_scratch_reclaim_pool()` member
@@ -1907,7 +1915,9 @@ that a re-alignment, a re-wrap, a comment or a log string does not trip it.
 Line numbers are read at the commit that gave R5a the table's cached bundle (`llama.cpp-95je`), after the one that moved
 R8, R9 and R10 onto it, on the merge of master ed597d4a0 into that branch. Under `ggml/`, the two commits change, from
 the merge, only gs (the cached bundle's builder, a slot resize in P1, and R5a's and R8-R10's retains) and comments in
-`common.hpp` and `keyed-handle-bag.hpp`. Cites are `gs` =
+`common.hpp` and `keyed-handle-bag.hpp`. The R5f row is the exception: its four cites are read on the branch that added
+the expert loan case's gated reader (`llama.cpp-k5bl`), after that branch merged master d89a769dd and then lengthened
+the case. Every other row keeps the numbers read at the anchor above. Cites are `gs` =
 `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines
 drift: re-find each by its function.
 
@@ -2028,7 +2038,7 @@ and model boundaries, the premise that `ggml_sycl_drop_lent_expert_views` states
 | R5c | Prompt down dispatch (snapshot gs 103111) | `prompt_down_dispatch_done_set ? prompt_down_dispatch_done : stream->ext_oneapi_submit_barrier()` (gs 103113-103116) | **Event-bound** (barrier fallback) |
 | R5d | Prompt batched dispatch in the dead `else` of `ggml_sycl_mul_mat_id`'s hybrid block: the table reads (gs 100300, 100318) and `mmvq_moe_batched_dispatch` (gs 100411) | None: the call passes no completion event, and the block retains no bundle | **Unreachable** ("Why R5d never runs" below). Made reachable, it needs its own bundle retain. |
 | R5e | Preload probe (gs 79235): a boolean test of `moe_ptrs_ptr`, no kernel | | Not a reader |
-| R5f | Private-test fixtures (gs 28578, 32546 and 32555) | | Test only |
+| R5f | Private-test fixtures (gs 27721, 28744, 32896, 32905; the first is the loan case's gated reader) | | Test only |
 | R6 | MoE join queue (uc 8860, 14473-14490; uh 4940-4946; gs 35151-35177) | It holds only host-task joins of CPU expert jobs; the header forbids device commands on it. The scatter that consumes a join runs on the stream. | Not a table reader; stream barriers order after the scatter |
 | R7 | Kernels that read the table an upload returned, with no snapshot: the prompt grouped-down dispatch (gs 95618), the retained MMVQ route (gs 95909) and the hybrid arm's layout dispatch (gs 99666) | Their operand leases are retained behind a barrier on the stream (gs 95655, 95925, 99790), beside P1's table leases | **Barrier on the stream** |
 | R8 | Decode direct route in `ggml_sycl_mul_mat_id` (gs 94141-94194). `ggml_sycl_moe_decode_direct_table` (gs 74783) returns the extra's table from `moe_fusion_full_local_ptr_table` (gs 74551) or, on a stamp miss or a rewritten table, from an upload (P1: `moe_fusion_build_full_local_ptr_table`, called by `ggml_sycl_moe_decode_direct_decide`, gs 74764). Its `mmvq_moe_batched_dispatch` (gs 94163-94166) hands back its completion event in `direct_event`. | Right after the dispatch, whether or not it succeeded, a block (gs 94173-94180): the table's cached bundle (gs 94176-94178: the bag's leases, the table's own handle and every slot's handle; no compact or missing list), retained with `retain_shared_handles_until_event_or_keep` to `table_done = direct_event_set ? direct_event : ctx.stream()->ext_oneapi_submit_barrier()` (gs 94174-94179) | **Event-bound** (barrier fallback), the slots' experts included, on every exit that returns. On a throw after the dispatcher's first submission and before the block, **none of its own**: open, `llama.cpp-xhqt`. |

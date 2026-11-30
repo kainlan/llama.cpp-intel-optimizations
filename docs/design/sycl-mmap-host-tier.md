@@ -497,9 +497,10 @@ None of it refers to a `llama_mmap` page today:
   `unified_alloc` refuses it (`uc:15125-15127`), and `unified_free_record`
   returns without freeing it (`uc:14812-14814`).
 - `cache_location::HOST_MMAP` (`uch:2170`) is derived from that classification
-  when an entry is registered (`uc:8068-8081`, `:8235-8248`). It is also set by
-  the direct-stage last resort "host arena exhausted, raw mmap fallback"
-  (`uc:6504-6545`).
+  when an entry is registered (`uc:8068-8081`, `:8235-8248`). The direct-stage
+  last resort "host arena exhausted, raw mmap fallback" (`uc:6504-6545`) set it
+  too when this was written; that last resort now copies every source into an
+  owned pinned block and publishes `HOST_PINNED`, or refuses (§5.3 table).
 - `alloc_type::MMAP` (`alloc-registry.hpp:26`, commented "mmap'd from GGUF")
   has two meanings in use, neither of them a GGUF mapping:
   - the tiered KV buffer's synthetic, non-USM base (`gs:39636-39644`);
@@ -4202,7 +4203,7 @@ ways a weight's host pointer can reach a device today, and what each becomes:
 | layout availability (`gs:62114-62119`) | `weights_evictable && is_host` → available, and AOS is available unconditionally | for a `SYCL_Mapped` buffer neither branch applies: availability for (tensor, device, layout) comes only from a cache entry (r1 m-7) |
 | `direct_stage_weight`'s plain copy (`uc:6167-6175`) | `mem_copy` from a copy handle | unchanged: `mem_copy` bounces a non-USM source through a 64 MiB pinned window (`mem-ops.cpp:700-729`); this is load or materialization, not streaming |
 | reorder `fill_fn`s (`gs:34840-34845`) | read `src_ptr` on the CPU | unchanged (CPU reads are allowed); see §5.4 for their staging |
-| direct-stage last resort (`uc:6504-6545`) | registers an unrecognized source in place as `HOST_MMAP` | registers the `FILE_MAPPED` slice with its owner; an `UNREGISTERED` source is refused (C6) |
+| direct-stage last resort (`uc:6504-6545`) | registers an unrecognized source in place as `HOST_MMAP` | publishes no source in place: every source, a `FILE_MAPPED` slice included, is copied into an owned pinned block, and the stage is refused by name when that copy is (an `UNREGISTERED` source counted as C6's refusal, any other as an in-place refusal) |
 | preload's host-planned copy (`gs:34701-34735`, r2 m-7) | `memcpy`s a late-plan host weight into an uncharged pinned WEIGHT allocation | served in place from the mapping, or a planned, charged copy (§4.3 site table); a CPU copy, never a device read |
 
 **The `stream_dma` refusal.**
