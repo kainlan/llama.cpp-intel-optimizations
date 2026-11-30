@@ -2306,8 +2306,11 @@ for p in xmx-v2-m1n64 xmx-v2-gqa xmx-v2-gqa-split-packed; do
 done
 ```
 
-Expect both D=64 nb=1 cases (q_base 1535 and q_base 0) `OK` in each file. Confirm that the forced kernel ran with `GGML_SYCL_DEBUG=1` on the first
-name only (`dispatch_debug_kernel` prints the kernel). If a forced name declines the shape and aborts in
+Expect both D=64 nb=1 cases (q_base 1535 and q_base 0) `OK` in each file. Confirm that the forced kernel ran with
+`GGML_SYCL_FA_DISPATCH_DEBUG=1` on every name (`dispatch_debug_kernel` prints `fattn selected [...] <kernel>` to
+stderr; `GGML_SYCL_DEBUG` does not gate it). Every name, not the first only: a force that a rel op ignored would fall
+to the armed ESIMD decode arm and pass anyway. Measured 2026-11-30 on 8a0f4e258d: 2/2 OK per name, with
+`force_xmx_v2_decode_m1n64`, `force_xmx_v2_decode_gqa` and `force_xmx_v2_decode_gqa_split_packed` each selected twice. If a forced name declines the shape and aborts in
 `launch_fattn_tile_f16`, that is the backstop working: report it, and do not count it as a pass.
 
 **Commit:** `ggml/src/ggml-sycl/fattn-xmx-f16-v2.hpp ggml/src/ggml-sycl/fattn.cpp
