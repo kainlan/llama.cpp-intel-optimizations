@@ -5965,6 +5965,9 @@ class unified_cache {
     // released-only-after-completion property (see get_dma_queue()).
     void unpin_on_event(const ggml_sycl_cache_id & key, ggml_layout_mode layout, const sycl::event & event);
 
+    // A slice function submits the slice's work on `queue` after `deps` and returns an event that completes only after
+    // every read of `device_slice` it queued (a barrier or marker submitted last on `queue` does). stream_dma holds the
+    // slot's owner until that event and no longer, so an earlier or default-constructed event frees the slot under it.
     using dma_stream_slice_fn = sycl::event (*)(sycl::queue &                    queue,
                                                 void *                           device_slice,
                                                 size_t                           slice_bytes,

@@ -932,9 +932,10 @@ struct dma_resize_in_copy {
     mutable bool           resized = false;
 };
 
-// The copy half for the slice-after-resize case. It resizes the one-slot pool to twice the slice before it copies, so
-// the slot it writes is the old pool's, whose free the resize queues before the slice's compute half is submitted. It
-// writes the slot through the raw pointer, as a caller's copy_fn does.
+// The copy half for the slice-after-resize case. Before it copies it asks for one slot of twice the slice: the first
+// slice's call resizes the two-slot pool, and a later call is handed the resized pool. So every slot it writes is the
+// old pool's, whose free the resize queued before any compute half was submitted. It writes the slot through the raw
+// pointer, as a caller's copy_fn does.
 sycl::event dma_copy_after_a_resize(sycl::queue &                    queue,
                                     void *                           device_slice,
                                     size_t                           slice_bytes,
@@ -969,17 +970,20 @@ sycl::event dma_slice_behind_the_gate(sycl::queue & queue,
     return queue.ext_oneapi_submit_barrier(gated);
 }
 
-// A DMA slice whose compute half is submitted after a resize of the pool has queued the old pool's free. The resize
-// runs inside the slice's copy half, between the stream's handout and its compute submit, where a resize on another
-// thread can land. The compute half waits on a gate, so it is still pending when stream_dma returns and its handout's
-// owners go: the old buffer must keep an owner until that compute half completes, and lose it once it has.
+// DMA slices whose compute halves are submitted after a resize of the pool has queued the old pool's free. The resize
+// runs inside the first slice's copy half, between the stream's handout and its compute submit, where a resize on
+// another thread can land. The stream has two slots and two slices, so a slice that held any slot's owner but its own
+// would leave the other slot without one. Each compute half waits on the gate, so both are still pending when
+// stream_dma returns and its handout's owners go: each old buffer must keep an owner until its slice completes, and
+// lose it once it has.
 //
-// As in the resize case above, a pass that frees the buffer while the gate is closed may block on the OpenCL CPU
+// As in the resize case above, a pass that frees a buffer while the gate is closed may block on the OpenCL CPU
 // runtime, so the pass runs on a second thread and this thread watches the sycl::free count.
 void dma_slice_submitted_after_a_resize_keeps_its_staging_owner(unified_cache * cache, sycl::queue & q) {
     std::printf(
         "a DMA slice submitted after a resize of the pool holds its staging buffer's owner to its own event:\n");
-    constexpr size_t SLOTS = 1;
+    constexpr size_t SLOTS = 2;
+    constexpr size_t SLICE = EXPERT_BYTES / SLOTS;
     host_source      src(q, 0x5A);
     CHECK(src.ptr != nullptr, "slice after resize: malloc_host for the source failed");
     if (!src.ptr) {
@@ -987,15 +991,21 @@ void dma_slice_submitted_after_a_resize_keeps_its_staging_owner(unified_cache * 
     }
     cache->process_deferred_frees_public();  // nothing queued before the case, so a free in the pass is this case's
 
-    void *         old_slot = nullptr;
-    alloc_metadata old_row{};
+    void *         old_slots[SLOTS] = {};
+    alloc_metadata old_rows[SLOTS]  = {};
     {
         unified_cache::dma_staging_buffers pool{};
-        CHECK(cache->get_dma_staging_buffers(EXPERT_BYTES, SLOTS, pool),
+        CHECK(cache->get_dma_staging_buffers(SLICE, SLOTS, pool) && pool.count == SLOTS,
               "slice after resize: the staging pool was refused");
-        old_slot = pool.count > 0 ? pool.buffers[0] : nullptr;
+        for (size_t i = 0; i < pool.count && i < SLOTS; ++i) {
+            old_slots[i] = pool.buffers[i];
+        }
     }
-    const bool registered = old_slot != nullptr && unified_lookup_runtime_allocation(old_slot, &old_row);
+    bool registered = true;
+    for (size_t i = 0; i < SLOTS; ++i) {
+        registered =
+            registered && old_slots[i] != nullptr && unified_lookup_runtime_allocation(old_slots[i], &old_rows[i]);
+    }
     CHECK(registered, "slice after resize: the staging buffer has no registry row");
     if (!registered) {
         return;
@@ -1014,9 +1024,10 @@ void dma_slice_submitted_after_a_resize_keeps_its_staging_owner(unified_cache * 
     view.size                                 = EXPERT_BYTES;
     view.location                             = cache_location::HOST_PINNED;
     unified_cache::dma_stream_result streamed = cache->stream_dma(
-        view, EXPERT_BYTES, EXPERT_BYTES, SLOTS, dma_slice_behind_the_gate, &shared, {}, dma_copy_after_a_resize);
-    CHECK(streamed.ok && streamed.slices == 1, "slice after resize: the stream did not submit its one slice");
-    CHECK(shared.resized && shared.new_slot != nullptr && shared.new_slot != old_slot,
+        view, EXPERT_BYTES, SLICE, SLOTS, dma_slice_behind_the_gate, &shared, {}, dma_copy_after_a_resize);
+    CHECK(streamed.ok && streamed.slices == SLOTS, "slice after resize: the stream did not submit one slice per slot");
+    CHECK(shared.resized && shared.new_slot != nullptr && shared.new_slot != old_slots[0] &&
+              shared.new_slot != old_slots[1],
           "slice after resize: the resize inside the copy half was refused");
 
     const uint64_t    frees_before = sycl_free_count();
@@ -1034,10 +1045,12 @@ void dma_slice_submitted_after_a_resize_keeps_its_staging_owner(unified_cache * 
         g.open();  // a blocked free waits for the slice
     }
     pass.join();
-    const bool live_while_gated = !freed_while_gated && registry_row_live(old_slot, old_row.alloc_id);
-    std::printf("  old slot %p alloc_id=%llu, a pass with the slice gated: sycl::free calls %llu, owner live=%d\n",
-                old_slot, static_cast<unsigned long long>(old_row.alloc_id),
-                static_cast<unsigned long long>(frees_in_pass), live_while_gated ? 1 : 0);
+    const bool slot_live[SLOTS] = { registry_row_live(old_slots[0], old_rows[0].alloc_id),
+                                    registry_row_live(old_slots[1], old_rows[1].alloc_id) };
+    const bool live_while_gated = !freed_while_gated && slot_live[0] && slot_live[1];
+    std::printf("  old slots %p %p, a pass with the slices gated: sycl::free calls %llu, owners live=%d %d\n",
+                old_slots[0], old_slots[1], static_cast<unsigned long long>(frees_in_pass), slot_live[0] ? 1 : 0,
+                slot_live[1] ? 1 : 0);
     CHECK(live_while_gated,
           "slice after resize: the old staging buffer's owner died while a slice submitted after the resize was "
           "pending");
@@ -1048,8 +1061,9 @@ void dma_slice_submitted_after_a_resize_keeps_its_staging_owner(unified_cache * 
     }
     CHECK(drain_retained_handles(true), "slice after resize: the retained store did not drain after the slice");
     cache->process_deferred_frees_public();
-    const bool live_after = registry_row_live(old_slot, old_row.alloc_id);
-    std::printf("  after the slice, a drain and a pass: owner live=%d\n", live_after ? 1 : 0);
+    const bool live_after =
+        registry_row_live(old_slots[0], old_rows[0].alloc_id) || registry_row_live(old_slots[1], old_rows[1].alloc_id);
+    std::printf("  after the slices, a drain and a pass: an owner live=%d\n", live_after ? 1 : 0);
     CHECK(!live_after, "slice after resize: the old staging buffer's owner outlived its slice");
 
     cache->release_dma_staging_buffers_for_testing();

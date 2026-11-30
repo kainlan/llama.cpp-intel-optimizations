@@ -19460,9 +19460,9 @@ unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view 
                     GGML_SYCL_DEBUG("[UNIFIED-CACHE] DMA stream staging mmap slice offset=%zu size=%zu\n", offset, cur);
                 }
                 // The copy holds the slot's owner until its event (mem_copy_async retains both ends), so a resize that
-                // queues the pool's free while this slice is in flight cannot release the buffer under it. The handout
-                // gives every slot a valid owner. The source stays a non-owning view: it is the caller's buffer, held
-                // by the caller for the stream.
+                // queues the pool's free while this copy is in flight cannot release the buffer under it; the slice
+                // after it holds the owner on its own (below). The handout gives every slot a valid owner. The source
+                // stays a non-owning view: it is the caller's buffer, held by the caller for the stream.
                 const char * slice_src = static_cast<const char *>(src.ptr) + offset;
                 const int    device_id = get_device_id_from_queue(queue_);
                 mem_handle   src_handle =
@@ -19482,8 +19482,8 @@ unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view 
             // The slice reads its slot through a raw pointer after the copy that wrote it (a copy_fn writes it through
             // one too), so the slot's owner is held until the slice's own event. Nothing else covers the slice: a
             // resize on another thread can queue the pool's free between the handout and this submit, and the
-            // handout's copies end with this call. If the retain throws, the catch below drains the queue while the
-            // handout still holds every slot.
+            // handout's owner references go when this function returns. If the retain throws, the catch below drains
+            // the queue while the handout still holds every slot.
             retain_handles_until_event({ staging.owners[slot] }, kernel_evt);
 
             buffer_events[slot]    = kernel_evt;
