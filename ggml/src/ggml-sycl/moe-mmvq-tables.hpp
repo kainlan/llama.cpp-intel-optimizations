@@ -457,7 +457,7 @@ inline bool moe_pp_batched_supports_layout(enum ggml_type        type,
 // The types the batched executor takes from a host-staged ring slot (llama.cpp-3460): the one type question that the
 // staged claim (ggml_sycl_moe_pp_onednn_batched_claims_tensor, host_staged) and the cost model's device-rate seed
 // (moe_exec_dev_gflops_seed) both ask. So the two agree on type, and on type only: the claim can still refuse a type
-// this helper takes while the seed stays at the executor's rate (9000 or 5000). It refuses one with
+// this helper takes while the seed stays at the executor's rate (9000, 5000, or NVFP4's WOQ 4900). It refuses one with
 // GGML_SYCL_MOE_PP_F16_BATCHED_AOS=0, GGML_SYCL_MOE_PP_ONEDNN_F16=0 or the route not selected, in a build without
 // oneDNN, and for a weight with no per-expert entries (moe_pp_batched_has_expert_entries). Two terms:
 //   - an f16 row at AOS: the ring stages a claimed weight's host experts as AOS slots, which the f16 arm dequantizes;
