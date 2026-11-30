@@ -6003,12 +6003,11 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
-# FlashAttention's persistent device buffers (the staged sinks and mask, the sequence-id buffers, the auto-V2 partition
-# buffers) are members of the backend context, which every tool frees before the model: no thread_local in fattn.cpp
-# holds a cache allocation, every owner is a mem_handle by value, and the context's destructor releases them once,
-# after it has waited for its queues and destroyed its executable graph. A thread_local holder outlived every model on
-# a thread that never exits, so the last model's release found the VRAM arena held. A mutant per claim. Text only: no
-# device, no model.
+# FlashAttention's persistent device buffers (the staged sinks and mask, the auto-V2 partition buffers) are members of
+# the backend context, which every tool frees before the model: no thread_local in fattn.cpp holds a cache allocation,
+# every owner is a mem_handle by value, and the context's destructor releases them once, after it has waited for its
+# queues and destroyed its executable graph. A thread_local holder outlived every model on a thread that never exits,
+# so the last model's release found the VRAM arena held. A mutant per claim. Text only: no device, no model.
 if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-fattn-buffer-owner-source
@@ -6019,7 +6018,8 @@ endif()
 
 # Inkling Task 30b-1 (llama.cpp-54kg): FlashAttention's src[5..8] are K/V rows and Inkling's rel bias. No SYCL
 # reader takes them for a block table or sequence lengths, and one screen declines them on the D=512 and DPAS routes.
-# Text only.
+# Inkling Task 30b-2 (llama.cpp-qb76): no sequence-id name is bound to src[5..8] and the sequence-id buffer group is
+# gone. Text only.
 if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-fattn-src-slots-source

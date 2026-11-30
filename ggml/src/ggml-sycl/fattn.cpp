@@ -1047,8 +1047,8 @@ extern "C" sycl::queue * ggml_sycl_test_fattn_context_stream(ggml_backend_t back
     return ctx ? ctx->stream() : nullptr;
 }
 
-// Each writes the allocator ids of its group's buffers to `ids` (0 for a buffer that is not allocated) and returns
-// how many buffers the group has.
+// Writes the allocator ids of the operand-staging slots to `ids` (0 for a slot that is not allocated) and returns how
+// many slots the group has.
 extern "C" size_t ggml_sycl_test_fattn_operand_stage_ids(ggml_backend_t backend, uint64_t * ids, size_t capacity) {
     ggml_backend_sycl_context * ctx = ggml_sycl_test_fattn_context(backend);
     if (!ctx) {

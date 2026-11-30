@@ -61530,9 +61530,9 @@ ggml_backend_sycl_context::~ggml_backend_sycl_context() {
         fattn_xmx_v2_cache = nullptr;
     }
 
-    // The staged FlashAttention operands, the sequence-id buffers and the auto-V2 buffers end with the context that
-    // owns them. The queues were waited on above and the executable graph is destroyed, so no queued kernel and no
-    // recorded graph still reads them.
+    // The staged FlashAttention operands and the auto-V2 buffers end with the context that owns them. The queues were
+    // waited on above and the executable graph is destroyed, so no queued kernel and no recorded graph still reads
+    // them.
     ggml_sycl_fattn_release_context_buffers(*this);
 }
 

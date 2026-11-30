@@ -404,7 +404,8 @@ def test_static_scan_sees_the_statics():
     # The positive control of the static half of C1: it sees fattn.cpp's statics, and passes the counter and a flag.
     names = [m.group(2) for m in STATIC_DECL.finditer(FATTN)]
     assert "g_fattn_operand_stage_allocs" in names and "g_sycl_paged_v2_enabled" in names, (
-        f"the static scan no longer sees the live-buffer counters, so C1 may be vacuous for statics: {names}")
+        f"the static scan no longer sees the staging counter and the paged-V2 flag, so C1 may be vacuous for statics: "
+        f"{names}")
 
 
 def test_mutant_member_removed():
