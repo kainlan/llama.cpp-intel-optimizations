@@ -92,12 +92,12 @@ dequant. These claims pin that shape:
   (s) one type question for a host-staged weight (llama.cpp-3460): moe_pp_batched_takes_staged_type in
       moe-mmvq-tables.hpp is exactly an MMVQ-ID kernel (moe_mmvq_admission_supports_type) and an f16 row at AOS. The
       immutable host recipe (moe_type_has_immutable_host_recipe: Q1_0, NVFP4) is not asked, since 2026-11-30 (Task
-      29c); Q1_0 has no f16 row. The staged claim asks it
-      through ggml_sycl_moe_pp_batched_claims_staged_type, which is exactly it beside the runtime knobs
-      (ggml_sycl_moe_pp_batched_takes_layout at AOS), and the cost model's device-rate seed (moe_exec_dev_gflops_seed)
-      asks it before it seeds any type but MXFP4; none of them asks either table term itself. So no type is seeded at
-      the executor's rate while the claim refuses it, and (h) holds for the staged claim too: it never takes a type
-      with no MMVQ-ID kernel, so such a type is never admitted on a hybrid layer.
+      29c); Q1_0 has no f16 row. The staged claim asks it through ggml_sycl_moe_pp_batched_claims_staged_type, which
+      is exactly it beside the runtime knobs (ggml_sycl_moe_pp_batched_takes_layout at AOS), and the cost model's
+      device-rate seed (moe_exec_dev_gflops_seed) asks it before it seeds any type but MXFP4; none of them asks
+      either table term itself. So no type is seeded at the executor's rate while the claim refuses it, and (h) holds
+      for the staged claim too: it never takes a type with no MMVQ-ID kernel, so such a type is never admitted on a
+      hybrid layer.
   (t) the ring is planned only for a model with an expert a ring consumer runs. moe_pp_onednn_ring_serves_type in
       moe-mmvq-tables.hpp is exactly the WOQ and f16 tables over every layout, and asks no runtime knob. The publish
       helper, after it takes the inventory's ring and before it sizes and publishes it, plans no ring (weight slot and
