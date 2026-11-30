@@ -707,9 +707,11 @@ static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
 
     // Inkling's rel bias rows of this sub-group's TM queries and this Q head; a row past ne01 is the empty row, which
     // adds nothing (fattn-rel.hpp). Inkling Task 30h-1 (llama.cpp-ork9)
-    // Only the has_rel instantiation, which the launcher runs for an op with a rel table, looks them up and adds them;
-    // the other one's single row is never read or written. Inkling Task 30h-1b (llama.cpp-ldk4)
-    fattn_rel_row rel_rows[has_rel ? TM : 1];
+    // Only the has_rel instantiation, which the launcher runs for an op with a rel table, holds TM rows, looks them up
+    // and adds them; the other one's rel_rows is an empty struct. Inkling Task 30h-1b (llama.cpp-ldk4)
+    struct fattn_rel_no_rows {};
+
+    [[maybe_unused]] std::conditional_t<has_rel, std::array<fattn_rel_row, TM>, fattn_rel_no_rows> rel_rows;
     if constexpr (has_rel) {
 #    pragma unroll
         for (int r = 0; r < TM; ++r) {
@@ -1306,7 +1308,8 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
     constexpr size_t slm_elems = slm_bytes / sizeof(slm_elem_t);
 
     // The leaf's rel arm is compiled only into its has_rel instantiation, run for an op with a rel table; an op
-    // without one runs the leaf with no rel rows and no per-cell add. Inkling Task 30h-1b (llama.cpp-ldk4)
+    // without one runs the leaf with no rel rows and no per-cell add, and its kernel, which passes an empty
+    // fattn_rel_args built in the kernel, captures no rel arguments. Inkling Task 30h-1b (llama.cpp-ldk4)
     const auto run_leaf = [&](auto rel_tag) {
         constexpr bool          has_rel = decltype(rel_tag)::value;
         ggml_sycl_profile_label profile_label =
@@ -1315,16 +1318,31 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
             return profiled_queue.submit([&](sycl::handler & cgh) {
                 sycl::local_accessor<slm_elem_t, 1> slm(sycl::range<1>(slm_elems), cgh);
 
-                cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
-                                 [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(XMX_V2_SG)]] {
-                                     flash_attn_xmx_v2_f16_kernel_leaf<D, ncols, use_logit_softcap, Q_type, Acc_t,
-                                                                       kv_is_fp8, TM, TK, TN, f32_sv, kv_v8, has_rel>(
-                                         Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale_v, max_bias, m0, m1,
-                                         n_head_log2, logit_sc, ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11, nb12,
-                                         nb13, nb21, nb22, nb23, ne30, ne32, ne33, nb31, nb32, nb33, rel, item,
-                                         reinterpret_cast<sycl::half *>(
-                                             slm.template get_multi_ptr<sycl::access::decorated::no>().get()));
-                                 });
+                if constexpr (has_rel) {
+                    cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
+                                     [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(XMX_V2_SG)]] {
+                                         flash_attn_xmx_v2_f16_kernel_leaf<D, ncols, use_logit_softcap, Q_type, Acc_t,
+                                                                           kv_is_fp8, TM, TK, TN, f32_sv, kv_v8, true>(
+                                             Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale_v, max_bias, m0,
+                                             m1, n_head_log2, logit_sc, ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11,
+                                             nb12, nb13, nb21, nb22, nb23, ne30, ne32, ne33, nb31, nb32, nb33, rel,
+                                             item,
+                                             reinterpret_cast<sycl::half *>(
+                                                 slm.template get_multi_ptr<sycl::access::decorated::no>().get()));
+                                     });
+                } else {
+                    cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
+                                     [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(XMX_V2_SG)]] {
+                                         flash_attn_xmx_v2_f16_kernel_leaf<D, ncols, use_logit_softcap, Q_type, Acc_t,
+                                                                           kv_is_fp8, TM, TK, TN, f32_sv, kv_v8, false>(
+                                             Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale_v, max_bias, m0,
+                                             m1, n_head_log2, logit_sc, ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11,
+                                             nb12, nb13, nb21, nb22, nb23, ne30, ne32, ne33, nb31, nb32, nb33,
+                                             fattn_rel_args{}, item,
+                                             reinterpret_cast<sycl::half *>(
+                                                 slm.template get_multi_ptr<sycl::access::decorated::no>().get()));
+                                     });
+                }
             });
         });
     };

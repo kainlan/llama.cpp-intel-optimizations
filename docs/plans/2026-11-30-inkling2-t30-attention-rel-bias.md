@@ -2378,6 +2378,12 @@ here is not proof; the lead's A/B in 30j is.
     `kv_pos[kv]` load once per cell instead of TM times. Only a compile-time arm (a template bool or a specialization
     constant) removes the cost entirely; a runtime `if (rel.table)` hoist does not, since the rows stay live.
   - Do it then, not now; the helper API stays.
+  - **Executed (Inkling Task 30h-1b, llama.cpp-ldk4).** The pre-push ABBA showed GPT-OSS B50 pp512 -1.5% at d4096 and
+    -0.5% at d0. 30h-1b took the compile-time route instead of trimming the rows: the leaf's last template flag
+    `has_rel` holds the TM rows, their lookup and the per-cell add, and `launch_fattn_xmx_v2_f16_leaf` runs the
+    `has_rel` instantiation only for an op with a rel table. The other instantiation holds no rows, adds nothing and
+    captures no rel arguments, which removes the cost entirely; the row trim above is not needed. A/B result: recorded
+    in llama.cpp-ldk4 by the lead.
 - There is no S4 `-inf` tile skip in this kernel; the design's note about one has nothing to attach to. If one is
   added later, it must read the mask only: the bias never makes a dead cell alive.
 - `q_abs >= ne01` rows are set to `-FLT_MAX` before the bias (`:908-911`); `fattn_rel_row_at` also returns an empty
@@ -2900,6 +2906,9 @@ GGML_SYCL_MOE_MULTI_GPU=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900 ./buil
      blocks the merge.
    - Mistral and GPT-OSS cells are NOISE or better. They carry no rel op; a REAL there points at the leaf's
      `rel_rows[TM]` registers (30h-1 gotcha).
+     - Executed: Inkling Task 30h-1b (llama.cpp-ldk4) compiles the leaf's rel arm only into a `has_rel` instantiation,
+       so an op with no rel table no longer carries those registers. A/B result: recorded in llama.cpp-ldk4 by the
+       lead.
 8. Long-prompt arm: `llama-completion` with `-f docs/backend/data/inkling2/prompt-1208.txt -c 8192 -n 64 --seed 42
    --temp 0 -no-cnv`, base and new, B70, once each, interleaved (base, new). Record the prompt t/s from the timing line
    and whether the continuation stays coherent. If the text differs, record where it first diverges (Known limits:

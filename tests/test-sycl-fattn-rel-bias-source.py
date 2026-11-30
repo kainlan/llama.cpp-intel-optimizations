@@ -544,7 +544,7 @@ def leaf_guard_block(text: str) -> str:
     return text[guard.start():block_close(text, guard.end() - 1)]
 
 
-# The add's `if constexpr (has_rel)` block, which holds the guard (Inkling Task 30h-1b, llama.cpp-ldk4).
+# The add's `if constexpr (has_rel)` block, which holds the guard. Inkling Task 30h-1b (llama.cpp-ldk4)
 def leaf_add_block(text: str) -> str:
     block = rel_if_blocks(text)[1]
     return text[block[0]:block[2]]
@@ -614,15 +614,18 @@ def test_mutant_r4_leaf_rel_flag_dropped():
     assert m != text and not leaf_has_rel_flag(m)
 
 
-# (b) The rows are declared once, TM of them only in the has_rel instantiation (the other's one row is never read or
-# written), and every other use of the rows, of the op's rel args or of a fattn_rel_ helper sits inside one of the two
-# `if constexpr (has_rel)` blocks, the lookup's and the add's.
-LEAF_REL_DECL = re.compile(r"\bfattn_rel_row\s+rel_rows\[\s*has_rel\s*\?\s*TM\s*:\s*1\s*\]\s*;")
-LEAF_REL_USE = re.compile(r"\brel_rows\b|\brel\b|\bfattn_rel_\w+\(")
+# (b) The rows are declared once, std::array of TM rows in the has_rel instantiation and an empty struct in the other,
+# and every other use of the rows, of the op's rel args or of a fattn_rel_ name sits inside one of the two
+# `if constexpr (has_rel)` blocks, the lookup's and the add's. The declaration's span starts at the empty struct.
+LEAF_REL_DECL = re.compile(
+    r"std::conditional_t<\s*has_rel\s*,\s*std::array<\s*fattn_rel_row\s*,\s*TM\s*>\s*,\s*fattn_rel_no_rows\s*>\s+rel_rows\s*;")
+LEAF_REL_DECL_SPAN = re.compile(r"\bstruct\s+fattn_rel_no_rows\s*\{\s*\}\s*;\s*\[\[maybe_unused\]\]\s*" +
+                                LEAF_REL_DECL.pattern)
+LEAF_REL_USE = re.compile(r"\brel_rows\b|\brel\b|\bfattn_rel_\w+")
 
 
 def leaf_rel_compiled_out(text: str) -> bool:
-    decls = list(LEAF_REL_DECL.finditer(text))
+    decls = list(LEAF_REL_DECL_SPAN.finditer(text))
     blocks = rel_if_blocks(text)
     if len(decls) != 1 or len(blocks) != 2:
         return False
@@ -644,6 +647,11 @@ def leaf_unwrap(text: str, index: int) -> str:
     return text[:block[0]] + block_inner(text, block) + text[block[2]:]
 
 
+def leaf_after_decl(text: str, stmt: str) -> str:
+    decl = LEAF_REL_DECL_SPAN.search(text)
+    return text[:decl.end()] + " " + stmt + text[decl.end():]
+
+
 LEAF_REL_MUTANTS = {
     # Inkling Task 30h-1's runtime arm: the add compiled into every instantiation
     "add unwrapped": lambda t: leaf_unwrap(t, 1),
@@ -652,7 +660,9 @@ LEAF_REL_MUTANTS = {
     "flag runtime": lambda t: LEAF_REL_IF.sub("if (rel.table != nullptr) {", t),
     "flag true": lambda t: LEAF_REL_IF.sub("if constexpr (true) {", t),
     # TM rows held by the instantiation that never reads them
-    "rows full": lambda t: LEAF_REL_DECL.sub("fattn_rel_row rel_rows[TM];", t, count=1),
+    "rows full": lambda t: LEAF_REL_DECL.sub("std::array<fattn_rel_row, TM> rel_rows;", t, count=1),
+    # a type-only declaration hoisted out of the blocks: TM rows in every instantiation under another name
+    "rel_spare": lambda t: leaf_after_decl(t, "fattn_rel_row rel_spare[TM];"),
 }
 
 
@@ -663,20 +673,42 @@ def test_mutant_r4_leaf_rel_compiled_out():
         assert m != text and not leaf_rel_compiled_out(m), name
 
 
-# (c) The launcher instantiates the leaf once, its last template argument the flag of a tag the launcher picks from the
-# op's rel table: std::true_type exactly when the op carries one.
+# (c) The launcher picks a tag from the op's rel table, std::true_type exactly when the op carries one, and runs the
+# leaf's has_rel instantiation, passing the op's rel args, under `if constexpr (has_rel)`, and the other one, passing
+# an empty fattn_rel_args built in the kernel, in its else.
 LEAF_LAUNCH_FLAG = re.compile(r"\bconstexpr\s+bool\s+has_rel\s*=\s*decltype\(\s*rel_tag\s*\)::value\s*;")
-LEAF_LAUNCH_INST = re.compile(r"\bflash_attn_xmx_v2_f16_kernel_leaf<[^;(]*,\s*has_rel\s*>\s*\(")
 LEAF_LAUNCH_PICK = re.compile(r"\bif\s*\(\s*rel\.table\s*!=\s*nullptr\s*\)\s*\{\s*run_leaf\(\s*std::true_type\{\}\s*\)"
                               r"\s*;\s*\}\s*else\s*\{\s*run_leaf\(\s*std::false_type\{\}\s*\)\s*;\s*\}")
+LEAF_LAUNCH_ARMS = {
+    True: (re.compile(r"\bflash_attn_xmx_v2_f16_kernel_leaf<[^;(]*,\s*kv_v8\s*,\s*true\s*>\s*\("),
+           re.compile(r"\bnb33\s*,\s*rel\s*,\s*item\s*,")),
+    False: (re.compile(r"\bflash_attn_xmx_v2_f16_kernel_leaf<[^;(]*,\s*kv_v8\s*,\s*false\s*>\s*\("),
+            re.compile(r"\bnb33\s*,\s*fattn_rel_args\{\}\s*,\s*item\s*,")),
+}
+
+
+# The launcher's `if constexpr (has_rel)` block and the else block right after it, as {True: text, False: text}.
+def leaf_launch_arms(text: str) -> dict:
+    launcher = body(text, LAUNCHERS["leaf"][1])
+    ifs = list(LEAF_REL_IF.finditer(launcher))
+    if len(ifs) != 1:
+        return {}
+    close = block_close(launcher, ifs[0].end() - 1)
+    other = re.match(r"\s*else\s*\{", launcher[close:])
+    if not other:
+        return {}
+    other_open = close + other.end() - 1
+    return {True: launcher[ifs[0].end():close], False: launcher[other_open + 1:block_close(launcher, other_open)]}
 
 
 def leaf_launch_picks_flag(text: str) -> bool:
     launcher = body(text, LAUNCHERS["leaf"][1])
-    one_inst = launcher.count("flash_attn_xmx_v2_f16_kernel_leaf<") == 1
+    arms = leaf_launch_arms(text)
+    two_inst = launcher.count("flash_attn_xmx_v2_f16_kernel_leaf<") == 2
     two_calls = len(re.findall(r"\brun_leaf\(", launcher)) == 2
-    parts = (LEAF_LAUNCH_FLAG, LEAF_LAUNCH_INST, LEAF_LAUNCH_PICK)
-    return one_inst and two_calls and all(len(rx.findall(launcher)) == 1 for rx in parts)
+    picked = all(len(rx.findall(launcher)) == 1 for rx in (LEAF_LAUNCH_FLAG, LEAF_LAUNCH_PICK))
+    armed = bool(arms) and all(len(rx.findall(arms[flag])) == 1 for flag, rxs in LEAF_LAUNCH_ARMS.items() for rx in rxs)
+    return two_inst and two_calls and picked and armed
 
 
 def test_r4_leaf_launch_picks_flag():
@@ -694,8 +726,10 @@ LEAF_LAUNCH_MUTANTS = {
     # every op on the instantiation without the arm: a rel op loses its bias
     "hard false": lambda t: leaf_launch_mutant(t, "std::true_type{}", "std::false_type{}"),
     "inverted": lambda t: leaf_launch_mutant(t, "rel.table != nullptr", "rel.table == nullptr"),
-    # the tag picked, then ignored by the instantiation
-    "flag ignored": lambda t: leaf_launch_mutant(t, ", has_rel>", ", true>"),
+    # the tag picked, then ignored by the launch
+    "flag ignored": lambda t: leaf_launch_mutant(t, "if constexpr (has_rel)", "if constexpr (true)"),
+    # a rel op on the instantiation without the arm
+    "rel arm unflagged": lambda t: leaf_launch_mutant(t, "kv_v8, true>", "kv_v8, false>"),
 }
 
 
@@ -704,6 +738,26 @@ def test_mutant_r4_leaf_launch_picks_flag():
     for name, mutate in LEAF_LAUNCH_MUTANTS.items():
         m = mutate(text)
         assert m != text and not leaf_launch_picks_flag(m), name
+
+
+# (d) The kernel without the flag never names the op's rel args, so it captures none of them.
+def leaf_launch_no_rel_capture(text: str) -> bool:
+    arms = leaf_launch_arms(text)
+    return bool(arms) and not re.search(r"\brel\b", arms[False])
+
+
+def test_r4_leaf_launch_no_rel_capture():
+    assert leaf_launch_no_rel_capture(src("fattn-xmx-f16-v2.hpp"))
+
+
+def test_mutant_r4_leaf_launch_no_rel_capture():
+    text = src("fattn-xmx-f16-v2.hpp")
+    other = leaf_launch_arms(text)[False]
+    for name, new in (("rel passed", other.replace("fattn_rel_args{}, item,", "rel, item,", 1)),
+                      ("rel named", other.replace("flash_attn_xmx_v2_f16_kernel_leaf<", "(void) rel; "
+                                                  "flash_attn_xmx_v2_f16_kernel_leaf<", 1))):
+        m = text.replace(other, new, 1)
+        assert m != text and not leaf_launch_no_rel_capture(m), name
 
 
 def test_mutant_r2():
