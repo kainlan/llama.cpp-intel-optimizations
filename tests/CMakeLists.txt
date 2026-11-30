@@ -1362,10 +1362,10 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-hybrid-record-source.py --self-test)
     set_tests_properties(test-sycl-moe-hybrid-record-source PROPERTIES
         LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 120)
-    # The fused gate_up expert role (its enum slot, classifier order, switches, claim, paired-path exclusions, ring
-    # consumer and loader name test) and the seam where the direct MMID route steps aside for the batched prompt
-    # executor and takes a node back only while the executor has submitted nothing. Run WITH --self-test so each
-    # mutant is caught by the pin it names. Text only: no device, no model.
+    # The fused gate_up expert role (its enum slot, classifier order, switches, claim, the ring's weight lookup,
+    # paired-path exclusions, ring consumer and loader name test) and the seam where the direct MMID route steps aside
+    # for the batched prompt executor and takes a node back only while the executor has submitted nothing. Run WITH
+    # --self-test so each mutant is caught by the pin it names. Text only: no device, no model.
     add_test(NAME test-sycl-moe-gate-up-role-source
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-gate-up-role-source.py --self-test)
     set_tests_properties(test-sycl-moe-gate-up-role-source PROPERTIES
@@ -5962,7 +5962,8 @@ if (Python3_Interpreter_FOUND)
         NAME test-sycl-staged-ring-route-source
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-staged-ring-route-source.py
         LABEL "sycl;python;source-assert"
-        TIMEOUT 120)
+        # The contract takes about 100 to 140 s under the host's permanent load (60 to 100), past a 120 s limit.
+        TIMEOUT 300)
 endif()
 
 # A staging allocation the card does not grant on the MoE prompt path of ggml_sycl_mul_mat_id refuses the op by name

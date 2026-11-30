@@ -40282,16 +40282,23 @@ struct ggml_sycl_moe_stream_call {
     ggml_sycl_moe_stream_call & operator=(ggml_sycl_moe_stream_call &&)      = delete;
 };
 
-// `layer`'s `role` weight tensor in the graph being computed, or null.
+// `layer`'s `role` weight tensor in the graph being computed, or null. The pair registry files a weight by a name
+// prefix, and "ffn_gate" matches a fused "ffn_gate_up_exps" too, so the weight is the registered one whose name
+// classifies as `role` (expert_tensor_role_from_tensor_name): a fused gate_up weight answers GATE_UP, never GATE
+// (Task 29f1). The ring's library claim and its host lease both ask here. A GroveMoE layer's chunk weights are scanned
+// after its expert weights and take their slots, so its GATE, UP and DOWN questions answer null, never the chunk
+// tensor.
 static const ggml_tensor * ggml_sycl_moe_stream_layer_weight(int layer, ggml_sycl::expert_tensor_role role) {
     const auto it = g_moe_gate_up_pairs.find(layer);
     if (it == g_moe_gate_up_pairs.end()) {
         return nullptr;
     }
-    return role == ggml_sycl::expert_tensor_role::GATE ? it->second.gate_weight :
-           role == ggml_sycl::expert_tensor_role::UP   ? it->second.up_weight :
-           role == ggml_sycl::expert_tensor_role::DOWN ? it->second.down_weight :
-                                                         nullptr;
+    for (const ggml_tensor * w : { it->second.gate_weight, it->second.up_weight, it->second.down_weight }) {
+        if (w != nullptr && ggml_sycl::expert_tensor_role_from_tensor_name(w->name) == role) {
+            return w;
+        }
+    }
+    return nullptr;
 }
 
 // The host AOS lease of one expert matrix of `layer`, keyed from that layer's weight tensor as the hybrid path's host
@@ -92437,12 +92444,12 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_sycl::place
     if (!weight || !ggml_sycl_moe_pp_batched_takes_type(weight->type)) {
         return false;
     }
-    // A fused gate_up weight (MOE_TENSOR_GATE_UP) is one plain matrix per expert to this executor, so the resident
-    // claim takes it. The staged claim does not: the ring's windows stage a layer's separate gate, up and down host
-    // matrices only (moe_expert_role_is_triplet), so a staged gate_up weight would decline at its first host expert.
-    const moe_tensor_type role         = moe_classify_tensor(weight->name ? weight->name : "");
-    const bool            triplet_role = role == MOE_TENSOR_GATE || role == MOE_TENSOR_UP || role == MOE_TENSOR_DOWN;
-    if (!triplet_role && !(role == MOE_TENSOR_GATE_UP && !host_staged)) {
+    // A fused gate_up weight (MOE_TENSOR_GATE_UP) is one plain matrix per expert to this executor, resident or staged,
+    // so this claim admits it either way. Whether the ring takes a host layer that holds one is the ring index's
+    // answer, not this claim's: moe_stream_layer_claimed refuses a layer with a host entry the ring cannot stage
+    // (n_untriplet). A weight the classifier does not name is claimed by neither.
+    const moe_tensor_type role = moe_classify_tensor(weight->name ? weight->name : "");
+    if (role == MOE_TENSOR_UNKNOWN) {
         return false;
     }
     layout_mode planned_layout = GGML_LAYOUT_AOS;
@@ -92490,11 +92497,12 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_sycl::place
 }
 
 // A MUL_MAT_ID node's second pass on the direct MMID route (ggml_sycl_mul_mat_id_with_direct_reentry), per thread:
-// the first pass names the node it asks a second pass for, and the second pass runs with the batched executor's claim
-// on that node's weight suppressed, so the node takes the route it took before the executor claimed it.
+// the first pass names the node it asks a second pass for, and the second pass runs with both of the batched
+// executor's claims on that node's weight suppressed (the resident claim and the staged layer's,
+// pp_onednn_batched_claims_staged_layer), so the node takes the route it took before the executor claimed it.
 struct ggml_sycl_mmid_direct_reentry {
     const ggml_tensor * requested         = nullptr;  // the executor declined this node before its first submission
-    const ggml_tensor * suppressed_weight = nullptr;  // the weight the executor does not claim during the second pass
+    const ggml_tensor * suppressed_weight = nullptr;  // the weight whose executor claims are suppressed (second pass)
 };
 
 static thread_local ggml_sycl_mmid_direct_reentry g_mmid_direct_reentry;
@@ -94754,7 +94762,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                         stream_call.op);
             ggml_sycl_moe_stream_release_payload(ctx);
             // The index and the decision are the ones begin_layer just built, for the layer begin_layer was given.
-            pp_onednn_batched_claims_staged_layer = ctx.moe_stream->executor_claims(stream_call.layer);
+            // A node on its second pass on the direct MMID route (mmid_second_pass) runs where it ran before the
+            // executor claimed it: the suppression reaches the staged claim as it reaches the resident one.
+            pp_onednn_batched_claims_staged_layer =
+                !mmid_second_pass && ctx.moe_stream->executor_claims(stream_call.layer);
             pp_cpu_split = ggml_sycl_moe_pp_cpu_split_for_op(*stream_call.plan, src0, ctx.device,
                                                              ctx.moe_stream->cpu_decided(stream_call.layer));
         }
@@ -97731,12 +97742,14 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         ne12 == 1 ? retained_decode_batch_result : retained_prompt_batch_result;
     const layout_mode direct_layout = ne12 == 1 ? route_layout : retained_prompt_layout;
     // The route steps aside for a prompt the batched executor claims on this device while the ring the executor runs in
-    // is planned there (moe_mmid_direct_defers_to_executor). If the executor then declines before its first submission,
-    // the node comes back here on a second pass with the claim suppressed (ggml_sycl_mul_mat_id_with_direct_reentry).
+    // is planned there (moe_mmid_direct_defers_to_executor): every expert of the weight resident in a layout the
+    // executor takes (pp_onednn_batched_route), or a layer it takes with its host experts read from the stream ring
+    // (pp_onednn_batched_claims_staged_layer, Task 29f1). If the executor then declines before its first submission,
+    // the node comes back here on a second pass with both claims suppressed (ggml_sycl_mul_mat_id_with_direct_reentry).
     const bool        pp_direct_deferred =
         moe_mmid_direct_route_runs_type(src0->type) &&
         moe_mmid_direct_defers_to_executor(
-            ne12 != 1, pp_onednn_batched_route,
+            ne12 != 1, pp_onednn_batched_route || pp_onednn_batched_claims_staged_layer,
             ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(ctx.device));
     // How a pass of a deferred node asks for its second pass on the direct route, the one writer of the request. The
     // pass that asks returns at once, having written nothing to dst, and the node runs again once it has unwound
@@ -104800,7 +104813,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
 // row-map copy, and its ready guard submits a queue sync event as dst's ready event on the way out. Neither writes
 // dst, and the second pass publishes its own. By then the first pass has unwound, so the executor's ring slot claim
 // and its experts' leases are released, while the host ids snapshot stays in the graph-local ids cache and the prompt
-// admission in its cache: the second pass reads both again with no device wait. It runs with the executor's claim on
+// admission in its cache: the second pass reads both again with no device wait. It runs with the executor's claims on
 // the node's weight suppressed, so the node takes the route it took before the executor claimed it. One retry, never
 // a loop: the second pass cannot ask.
 static void ggml_sycl_mul_mat_id_with_direct_reentry(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
