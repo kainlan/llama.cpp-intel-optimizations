@@ -81,10 +81,16 @@ def test_mutant_inverted_polarity():
         text = (ROOT / f).read_text()
         i = text.find(a)
         j = text.find(CALL, i)
-        mutant = text[:j] + "!" + text[j:]
-        if "!!" + CALL in mutant:  # an expression site: `!CALL &&` becomes `!!CALL &&`
-            mutant = text[:j - 1] + text[j:]
-        assert mutant != text and not declines(mutant, a), f
+        assert i >= 0 and j >= 0, f
+        # the shape comes from this site alone: `!CALL &&` (expression) or a bare CALL (if form)
+        expr = text[j - 1] == "!"
+        if expr:
+            mutant = text[:j - 1] + text[j:]  # `!CALL &&` -> `CALL &&`
+            assert mutant[j - 1:j - 1 + len(CALL) + 3] == CALL + " &&", f
+        else:
+            mutant = text[:j] + "!" + text[j:]  # `if (CALL)` -> `if (!CALL)`, `|| CALL)` -> `|| !CALL)`
+            assert mutant[j:j + 1 + len(CALL)] == "!" + CALL, f
+        assert not declines(mutant, a), f
 
 
 def test_mutant_bare_return_false():
