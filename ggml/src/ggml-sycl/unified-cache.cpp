@@ -17767,8 +17767,8 @@ bool unified_cache::release_deferred_free_entry_locked(deferred_free_entry & ent
             if (entry.zone != vram_zone_id::COUNT) {
                 zone_free(entry.zone, entry.ptr);
             }
-        } else if (vram_owns(entry.ptr)) {
-            // Arena entries: just remove from deferred list, no sycl::free needed.
+        } else if (entry.managed && vram_owns(entry.ptr)) {
+            // A managed arena free leaves the queue, dropping its owner; one with neither flag reaches the assert.
             GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip arena ptr=%p size=%zu\n", entry.ptr, entry.size);
         } else if (entry.managed) {
             if (entry.handle.owner.valid()) {

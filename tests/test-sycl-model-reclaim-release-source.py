@@ -26,6 +26,11 @@ Pins, on comment-stripped uc and uh:
   - the walk's release (release_deferred_free_entry_locked) submits no barrier, keeps no free queued (it never returns
     false), releases nothing through a pointer lookup, and its last arm, a free with neither flag, logs an ERROR and
     asserts; the cache teardown's walk (shutdown_resources) releases nothing through a pointer lookup either;
+  - the walk's release takes an arena pointer only for a managed free, so a free with neither flag reaches its
+    assert wherever it points;
+  - no function but an enqueue writes an `entry.event` or `entry.has_event`, so a queued free's event cannot change
+    after the model-scoped release copied its sequence;
+  - the cache teardown's last arm, a queued free with neither flag, logs an ERROR and asserts, as the walk's does;
   - reclaim_event_ready_nonblocking makes the status read only after a drain or on a run without queue profiling, and
     each enqueue probe (the managed overload with an event, and the zone free) reads the status only in the else of
     `if (ggml_sycl_queue_profiling_enabled())`.
@@ -77,9 +82,11 @@ PROBE_BODIES = (
 EVENTLESS = r"enqueue_deferred_free\(\s*(?:const\s+managed_alloc_ref\s*&\s*\w*|void\s*\*\s*\w*\s*,\s*size_t\s*\w*)\s*\)"
 # A raw free names a pointer, not an owner: any enqueue_deferred_free whose first parameter is a void *.
 RAW_DECL = r"\benqueue_deferred_free\s*\(\s*void\s*\*[^)]*\)"
-RAW_DECL_LINE = "    void        enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event);\n"
-# An ERROR line, then the assert, as the last statement of a block: the shape of pool_allocated's and the budget arm's.
-ASSERT_TAIL = r"\s*GGML_LOG_ERROR\([^;]*\);\s*GGML_ASSERT\(\s*false\s*&&\s*\"[^\"]*\"\s*\);\s*"
+# The managed overload's declaration line, which the uh mutants insert a declaration beside.
+MANAGED_DECL = "    void        enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event);\n"
+# An ERROR line, then the assert, closing its block: the shape of pool_allocated's and the budget arm's, whose
+# `return;` after the assert is allowed and not required.
+ASSERT_TAIL = r"\s*GGML_LOG_ERROR\([^;]*\);\s*GGML_ASSERT\(\s*false\s*&&\s*\"[^\"]*\"\s*\);\s*(?:return\s*;\s*)?"
 BUDGET_ARM = "if (entry.cache_budget_charged) {"
 LEGACY_ASSERT = re.compile(r"(\n    GGML_LOG_ERROR\(\"\[UNIFIED-CACHE\] cache entry with no owner[^;]*;\n"
                            r"    GGML_ASSERT\(false && \"[^\"]*\"\);\n)\}")
@@ -87,10 +94,14 @@ WALK_HEAD = "bool unified_cache::" + BODY + "("
 WALK_MANAGED = "} else if (entry.managed) {"
 TEARDOWN_HEAD = "bool unified_cache::shutdown_resources() {"
 TEARDOWN_LOOP = "for (auto & entry : deferred_frees_) {"
-# The teardown's last arm: its head, its comment lines and the start of its ERROR line, for a mutant to insert an arm.
-TEARDOWN_LAST = re.compile(r"(\n            \} else \{\n(?:[ ]*//[^\n]*\n)*\s*GGML_LOG_ERROR\(\s*"
-                           r"\"\[UNIFIED-CACHE\] teardown found a deferred free with no owner)")
 FLAGGED = r"\bentry\.(?:managed|zone_managed)\s*=\s*true\s*;"
+# The model-scoped release finds a waited free by its sequence alone, which holds only while a queued free's event
+# never changes: the enqueues write it before the push and no other function writes an `entry`'s event. The host
+# free and unpin_on_event write their own lists' entries.
+EVENT_WRITE = r"\bentry\s*\.\s*(?:event|has_event)\s*=(?!=)"
+EVENT_WRITERS = {"enqueue_deferred_free_behind_all_queues", "enqueue_deferred_free", "enqueue_deferred_zone_free",
+                 "enqueue_deferred_host_free", "unpin_on_event"}
+WALK_VISIT = "    ggml_sycl::vector_compact_visit(deferred_frees_, [this](deferred_free_entry & entry) {\n"
 BEHIND_ALL_HEAD = "void unified_cache::enqueue_deferred_free_behind_all_queues("
 RELEASE_TEST = ("found == snapshot.end()", "found->sequence != entry.sequence", "!found->waited")
 TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])"
@@ -287,6 +298,16 @@ def check_retire_events(uc: str, uh: str, errors: list) -> None:
             errors.append("an enqueue probe reads status on a profiling run: %s" % head.split("(")[0])
 
 
+def last_arm_asserts(body: str) -> bool:
+    # The arm after the managed arm's block is an else whose block is an ERROR line and an assert.
+    managed = body.find(WALK_MANAGED)
+    if managed < 0:
+        return False
+    managed_open = managed + len(WALK_MANAGED) - 1
+    rest = body[managed_open + len(block_at(body, managed_open)):]
+    return re.match(r"\s*else\s*\{" + ASSERT_TAIL + r"\}", rest) is not None
+
+
 def check_walk(uc: str, errors: list) -> None:
     walk = body_of(uc, WALK_HEAD)
     if not walk:
@@ -298,18 +319,23 @@ def check_walk(uc: str, errors: list) -> None:
         errors.append("the walk's release keeps a free queued: %s returns false" % BODY)
     if "unified_lookup(" in walk:
         errors.append("the walk's release frees a pointer through a lookup, not through its owner or zone")
-    managed = walk.find(WALK_MANAGED)
-    managed_open = managed + len(WALK_MANAGED) - 1
-    rest = walk[managed_open + len(block_at(walk, managed_open)):] if managed >= 0 else ""
-    if not re.match(r"\s*else\s*\{" + ASSERT_TAIL + r"\}", rest):
+    for arena in re.finditer(r"\bvram_owns\s*\(", walk):
+        if not re.search(r"\bentry\.managed\s*&&\s*\Z", walk[:arena.start()]):
+            errors.append("the walk's release skips an arena pointer without testing that the free is managed: a "
+                          "free with neither flag in the arena leaves the queue unreleased instead of failing")
+    if not last_arm_asserts(walk):
         errors.append("the walk's release does not log an ERROR and assert on a free that is neither managed nor "
                       "zone-managed")
     teardown = body_of(uc, TEARDOWN_HEAD)
     loop = body_of(teardown, TEARDOWN_LOOP) if teardown else ""
     if not loop:
         errors.append("the cache teardown's deferred-free loop (shutdown_resources) is not found")
-    elif "unified_lookup(" in loop:
+        return
+    if "unified_lookup(" in loop:
         errors.append("the cache teardown frees a queued pointer through a lookup, not through its owner or zone")
+    if not last_arm_asserts(loop):
+        errors.append("the cache teardown does not log an ERROR and assert on a queued free that is neither managed "
+                      "nor zone-managed")
 
 
 def check(uc: str, uh: str) -> list:
@@ -331,6 +357,10 @@ def check(uc: str, uh: str) -> list:
         if not re.search(FLAGGED, uc[start:p]):
             errors.append("a push into deferred_frees_ queues a free that is neither managed nor zone-managed: in %s"
                           % (heads[-1].group(1) if heads else "(no function)"))
+    writers = {enclosing_function(uc, write.start()) for write in re.finditer(EVENT_WRITE, uc)}
+    for writer in sorted(writers - EVENT_WRITERS):
+        errors.append("a queued free's event is written after its push, in %s: the model-scoped release finds a "
+                      "waited free by its sequence alone" % writer)
     check_release(uc, errors)
     check_retire_events(uc, uh, errors)
     check_walk(uc, errors)
@@ -428,13 +458,19 @@ def mutants() -> dict:
             "alloc_metadata tracked{};\n            if (unified_lookup(entry.ptr, &tracked)) {\n"
             "                (void) release_registered_allocation(tracked);\n            }\n"
             "            GGML_SYCL_DEBUG(\"[UNIFIED-CACHE] deferred free skip arena", 1),
+        "a walk that skips an unmanaged arena free": lambda u: u.replace(
+            "} else if (entry.managed && vram_owns(entry.ptr)) {", "} else if (vram_owns(entry.ptr)) {", 1),
         "a walk that skips a free with neither flag": lambda u: u.replace(
             "GGML_ASSERT(false && \"deferred free with no owner and no zone\");", "(void) 0;", 1),
-        "a teardown that frees through a lookup": lambda u: TEARDOWN_LAST.sub(
-            lambda m: "\n            } else if (!entry.zone_managed) {\n                alloc_metadata tracked{};\n"
-            "                if (unified_lookup(entry.ptr, &tracked)) {\n"
-            "                    (void) release_registered_allocation(tracked);\n                }" + m.group(1),
-            u, count=1),
+        "a teardown that frees through a lookup": lambda u: u.replace(
+            "    " + TEARDOWN_LOOP + "\n", "    " + TEARDOWN_LOOP + "\n        alloc_metadata tracked{};\n"
+            "        if (unified_lookup(entry.ptr, &tracked)) {\n"
+            "            (void) release_registered_allocation(tracked);\n        }\n", 1),
+        "a teardown that skips a free with neither flag": lambda u: u.replace(
+            "GGML_ASSERT(false && \"teardown found a deferred free with no owner and no zone\");", "(void) 0;", 1),
+        "a walk whose visit re-arms an eventless free": lambda u: u.replace(WALK_VISIT, WALK_VISIT + (
+            "        if (!entry.has_event) {\n            entry.event     = submit_barrier_all();\n"
+            "            entry.has_event = true;\n            return false;\n        }\n"), 1),
         "an unmanaged push": lambda u: u[:u.find(BEHIND_ALL_HEAD)] + u[u.find(BEHIND_ALL_HEAD):].replace(
             "    entry.managed = true;\n", "", 1),
         "the arena arm reads event_complete": lambda u: u.replace(
@@ -459,13 +495,12 @@ def mutants() -> dict:
 def uh_mutants() -> dict:
     return {
         "an event-less managed overload": lambda h: h.replace(
-            "    void        enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event);\n",
-            "    void        enqueue_deferred_free(const managed_alloc_ref & handle);\n"
-            "    void        enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event);\n", 1),
+            MANAGED_DECL, "    void        enqueue_deferred_free(const managed_alloc_ref & handle);\n"
+            + MANAGED_DECL, 1),
         "a raw overload declared again": lambda h: h.replace(
-            RAW_DECL_LINE,
+            MANAGED_DECL,
             "    void        enqueue_deferred_free(void * ptr, size_t size, const sycl::event & event);\n"
-            + RAW_DECL_LINE, 1),
+            + MANAGED_DECL, 1),
     }
 
 
@@ -473,6 +508,9 @@ def benign() -> dict:
     # Edits the contract must accept: a forbid-list that matches a bare name fails a later, unrelated local of it.
     return {
         "a byte count named to_free": lambda u: re.sub(r"\bbytes_erased\b", "to_free", u),
+        "a legacy arm that returns after its assert, as its siblings do": lambda u: u.replace(
+            "    GGML_ASSERT(false && \"cache entry with no owner and no home\");\n}",
+            "    GGML_ASSERT(false && \"cache entry with no owner and no home\");\n    return;\n}", 1),
     }
 
 
