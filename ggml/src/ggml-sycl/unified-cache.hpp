@@ -1153,13 +1153,6 @@ size_t placement_plan_compute_room(const placement_plan & plan,
 // unannounced.
 bool placement_explicit_ubatch_announces(const placement_explicit_ubatch & xub, bool probe_mode);
 
-// The micro-batch the runtime context transaction re-plans the PP MoE oneDNN scratch ring for: the one the load placed
-// when its plan PLACED it and the context's own micro-batch is no larger, else the context's own. The load decided the
-// ring's size, and a smaller context deriving a smaller ring would be a second source for that fact; the ring it
-// released would then have to be re-admitted by the next context of the same load. A context at 0 names no micro-batch,
-// so it keeps its own and the re-plan reports it.
-uint32_t placement_explicit_ubatch_ring_n_ubatch(const placement_explicit_ubatch & xub, uint32_t n_ubatch);
-
 // The host bytes a plan commits, term by term, as configuring its host zones commits them (th32 §4.2: the plan's host
 // figure is what the sizing code will commit, not a second estimate of it). The four zones are the sizes
 // ggml_sycl_configure_host_zones_for_plan() hands configure_host_zones(), KV and SCRATCH at their floors; runtime is
@@ -3750,6 +3743,16 @@ uint32_t unified_cache_get_planned_pp_moe_onednn_n_expert_used(int device_id);
 void     unified_cache_set_planned_pp_moe_onednn_n_ubatch(int device_id, uint32_t n_ubatch);
 uint32_t unified_cache_get_planned_pp_moe_onednn_n_ubatch(int device_id);
 
+// The n_ubatch the LOAD sized the ring and its RUNTIME zone for: the load's planning micro-batch, or the explicit
+// micro-batch it placed. The load's two ring publishes write it beside the planned n_ubatch above (the inventory intake
+// and ggml_sycl_publish_load_ubatch_scratch), and no runtime context transaction does, so it still says what the zone
+// was sized for after a context re-planned the ring. Every context no larger keeps that ring
+// (pp_moe_onednn_context_ring_n_ubatch, moe-scratch-admission.hpp). A term of the ring's group in
+// load_published_terms: a failed load puts it back, and the last release clears it to 0, which keeps every context's
+// own micro-batch.
+void     unified_cache_set_planned_pp_moe_onednn_load_n_ubatch(int device_id, uint32_t n_ubatch);
+uint32_t unified_cache_get_planned_pp_moe_onednn_load_n_ubatch(int device_id);
+
 // Slot sizes the ring needs for `n_ubatch`, from the per-row bytes and expert
 // counts above: the slots `pp_moe_onednn_slots_at()` (moe-scratch-admission.hpp)
 // gives, the helper the ring's admission and the explicit micro-batch's room
@@ -3850,7 +3853,7 @@ struct planner_published_terms {
 // and a restore puts back whole groups, so no group holds part of one publisher's terms and part of another's.
 enum load_published_group : uint32_t {
     LOAD_PUBLISHED_GROUP_PIPELINE    = 1u << 0,  // the PP pipeline scratch
-    LOAD_PUBLISHED_GROUP_RING        = 1u << 1,  // the ring's slots and depth, its KV-zone slots and its micro-batch
+    LOAD_PUBLISHED_GROUP_RING        = 1u << 1,  // the ring's slots and depth, its KV-zone slots and both micro-batches
     LOAD_PUBLISHED_GROUP_RING_ROWS   = 1u << 2,  // the row bytes and expert counts the ring is re-planned from
     LOAD_PUBLISHED_GROUP_ONEDNN_PAIR = 1u << 3,  // the oneDNN scratchpad pair's two halves
     LOAD_PUBLISHED_GROUP_ONEDNN_SUM  = 1u << 4,  // the pair's stored sum
@@ -3877,6 +3880,7 @@ struct load_published_terms {
     uint32_t                ring_n_expert         = 0;
     uint32_t                ring_n_expert_used    = 0;
     uint32_t                ring_n_ubatch         = 0;
+    uint32_t                ring_load_n_ubatch    = 0;
     size_t                  onednn_weights        = 0;
     size_t                  onednn_activations    = 0;
     size_t                  onednn_stored         = 0;

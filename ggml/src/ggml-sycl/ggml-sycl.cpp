@@ -16832,12 +16832,15 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
     // fixed at the micro-batch this load-time plan used. That micro-batch, by the rule the publish above sized the
     // slots at, is recorded as the ring's initially-planned n_ubatch: the re-plan's "already planned for this n_ubatch"
     // idempotence check (unified_cache_get_planned_pp_moe_onednn_n_ubatch()) would otherwise start every fresh model
-    // load believing nothing was planned yet.
+    // load believing nothing was planned yet. It is also recorded as the load's: the micro-batch the zone is sized for,
+    // which every context no larger keeps (pp_moe_onednn_context_ring_n_ubatch()), and which no context's re-plan moves.
     ggml_sycl::unified_cache_set_planned_pp_moe_onednn_row_bytes(
         ctx->device, inventory->pp_moe_onednn_activation_bytes_per_row, inventory->pp_moe_onednn_output_bytes_per_row,
         static_cast<uint32_t>(std::max(0, inventory->n_expert)),
         static_cast<uint32_t>(std::max(0, inventory->n_expert_used)));
     ggml_sycl::unified_cache_set_planned_pp_moe_onednn_n_ubatch(
+        ctx->device, ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch));
+    ggml_sycl::unified_cache_set_planned_pp_moe_onednn_load_n_ubatch(
         ctx->device, ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch));
     // The load's compute-term micro-batch, recorded beside the compute term for the hold-spill fit. Recorded here, at
     // each inventory intake, because the published plan cannot carry it: every runtime context transaction rewrites the
@@ -17270,10 +17273,11 @@ struct host_budget_pass_scope {
 
 // Publishes the PP MoE oneDNN scratch ring and the dense scratch of `n_ubatch` on `device` as this load's plan, with
 // every ring slot in the RUNTIME zone as at load, so ensure_planned_arena_zones() sizes the zone for both and the
-// runtime context transaction finds the ring already planned for a context of that micro-batch. The explicit
-// micro-batch's placement publishes its micro-batch, and a zone that cannot grow gets the load's planning shape back.
-// False when the ring's slot sizing overflows, no staged load owns the dense plan, or a dense store is refused. Caller
-// holds g_tensor_inventory_mutex.
+// runtime context transaction finds the ring already planned for a context of that micro-batch, and keeps it for every
+// context no larger: `n_ubatch` is recorded as the load's ring micro-batch too. The explicit micro-batch's placement
+// publishes its micro-batch, and a zone that cannot grow gets the load's planning shape back. False when the ring's
+// slot sizing overflows, no staged load owns the dense plan, or a dense store is refused. Caller holds
+// g_tensor_inventory_mutex.
 static bool ggml_sycl_publish_load_ubatch_scratch(int device, uint32_t n_ubatch) {
     const ggml_sycl::lifecycle::SlotToken owner           = g_sycl_plan_load_effect_owner;
     size_t                                activation_slot = 0;
@@ -17286,6 +17290,7 @@ static bool ggml_sycl_publish_load_ubatch_scratch(int device, uint32_t n_ubatch)
         device, ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device), activation_slot,
         output_slot, ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device));
     ggml_sycl::unified_cache_set_planned_pp_moe_onednn_n_ubatch(device, n_ubatch);
+    ggml_sycl::unified_cache_set_planned_pp_moe_onednn_load_n_ubatch(device, n_ubatch);
     const ggml_sycl::path_scoped_maxima maxima =
         ggml_sycl::zone_scoped_maxima(ggml_sycl::unified_cache_adapt_zone_inventory(g_tensor_inventory_detail));
     const ggml_sycl_dense_scratch_planned dense = ggml_sycl_plan_load_dense_scratch(device, owner, maxima, n_ubatch);
@@ -22160,11 +22165,13 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
             return refuse("PP MoE oneDNN scratch ring does not fit");
         }
     }
-    // The ring is re-planned for the micro-batch the load placed when this context's own is no larger: the load decided
-    // the ring's size, and a smaller ring derived from this context would be a second source for it. The re-plan then
-    // finds the ring already planned at that size, so no context of the load releases it for a smaller one.
-    const uint32_t ring_n_ubatch =
-        ggml_sycl::placement_explicit_ubatch_ring_n_ubatch(next_plan.explicit_ubatch, next_kv_info.n_ubatch);
+    // The ring is re-planned for the micro-batch the load sized it for (its planning micro-batch, or the explicit one it
+    // placed) when this context's own is no larger: the load decided the ring's size, and a smaller ring derived from
+    // this context would be a second source for it. The re-plan then finds the ring already planned at that size, so no
+    // context of the load releases it for a smaller one the next context must admit again, into a zone with no slack
+    // beyond its terms (Task 29i: Inkling's tg128 context after pp512 on the B50).
+    const uint32_t ring_n_ubatch = ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(
+        ggml_sycl::unified_cache_get_planned_pp_moe_onednn_load_n_ubatch(ctx->device), next_kv_info.n_ubatch);
     // llama.cpp-jumy: RELEASE_REFUSED is a transient failure to release the
     // ring's OLD physical backing (still claimed by an in-flight dispatch)
     // -- nothing about the requested size was evaluated, so a caller may

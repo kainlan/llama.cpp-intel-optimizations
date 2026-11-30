@@ -1199,10 +1199,10 @@ arm_result arm_d_mem_available_option_is_the_sample() {
 }
 
 // The device-wide terms a load publishes beside the planner state (device_planner_state), which a refused load puts
-// back too: the ring's KV-zone slots, its row bytes and expert counts, its micro-batch, and the oneDNN pair with its
-// stored sum. The dry run publishes none of them, so they are not in the sentinel the dry-run arms share, which holds
-// what the dry run writes and must put back. Read through load_published_terms::snapshot, the pair's one reader;
-// written through the setters.
+// back too: the ring's KV-zone slots, its row bytes and expert counts, its micro-batch and the one the load sized it
+// for, and the oneDNN pair with its stored sum. The dry run publishes none of them, so they are not in the sentinel the
+// dry-run arms share, which holds what the dry run writes and must put back. Read through
+// load_published_terms::snapshot, the pair's one reader; written through the setters.
 struct device_load_extras {
     bool     act_in_kv          = false;
     bool     out_in_kv          = false;
@@ -1211,6 +1211,7 @@ struct device_load_extras {
     uint32_t n_expert           = 0;
     uint32_t n_expert_used      = 0;
     uint32_t n_ubatch           = 0;
+    uint32_t load_n_ubatch      = 0;
     size_t   onednn_weights     = 0;
     size_t   onednn_activations = 0;
     size_t   onednn_stored      = 0;
@@ -1218,8 +1219,8 @@ struct device_load_extras {
     bool operator==(const device_load_extras & o) const {
         return act_in_kv == o.act_in_kv && out_in_kv == o.out_in_kv && act_row == o.act_row && out_row == o.out_row &&
                n_expert == o.n_expert && n_expert_used == o.n_expert_used && n_ubatch == o.n_ubatch &&
-               onednn_weights == o.onednn_weights && onednn_activations == o.onednn_activations &&
-               onednn_stored == o.onednn_stored;
+               load_n_ubatch == o.load_n_ubatch && onednn_weights == o.onednn_weights &&
+               onednn_activations == o.onednn_activations && onednn_stored == o.onednn_stored;
     }
 };
 
@@ -1235,6 +1236,7 @@ std::vector<device_load_extras> read_load_extras() {
         s.n_expert           = t.ring_n_expert;
         s.n_expert_used      = t.ring_n_expert_used;
         s.n_ubatch           = t.ring_n_ubatch;
+        s.load_n_ubatch      = t.ring_load_n_ubatch;
         s.onednn_weights     = t.onednn_weights;
         s.onednn_activations = t.onednn_activations;
         s.onednn_stored      = t.onednn_stored;
@@ -1250,6 +1252,7 @@ void write_load_extras(const std::vector<device_load_extras> & extras) {
         unified_cache_set_planned_pp_moe_onednn_kv_zone_slots(dev, s.act_in_kv, s.out_in_kv);
         unified_cache_set_planned_pp_moe_onednn_row_bytes(dev, s.act_row, s.out_row, s.n_expert, s.n_expert_used);
         unified_cache_set_planned_pp_moe_onednn_n_ubatch(dev, s.n_ubatch);
+        unified_cache_set_planned_pp_moe_onednn_load_n_ubatch(dev, s.load_n_ubatch);
         // The pair's setter stores the halves' total as the sum; the sum goes in after it.
         unified_cache_set_planned_onednn_scratchpad_pair(dev, s.onednn_weights, s.onednn_activations);
         unified_cache_set_planned_onednn_scratchpad_bytes(dev, s.onednn_stored);
@@ -1257,7 +1260,7 @@ void write_load_extras(const std::vector<device_load_extras> & extras) {
 }
 
 // A value per device no load of the shaped inventories publishes: both ring slots in the KV zone, row bytes, expert
-// counts and a micro-batch no inventory here carries, and a pair whose stored sum a reserve raised above its total.
+// counts and two micro-batches no inventory here carries, and a pair whose stored sum a reserve raised above its total.
 std::vector<device_load_extras> sentinel_load_extras(size_t n) {
     std::vector<device_load_extras> out(n);
     for (size_t d = 0; d < n; ++d) {
@@ -1270,6 +1273,7 @@ std::vector<device_load_extras> sentinel_load_extras(size_t n) {
         s.n_expert             = v;
         s.n_expert_used        = 2;
         s.n_ubatch             = 70 + v;
+        s.load_n_ubatch        = 80 + v;
         s.onednn_weights       = 6 * MiB + d;
         s.onednn_activations   = 1 * MiB + d;
         s.onednn_stored        = 9 * MiB + d;
