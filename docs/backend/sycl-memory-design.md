@@ -1907,10 +1907,11 @@ that a re-alignment, a re-wrap, a comment or a log string does not trip it.
 Line numbers are read at the commit that gave R5a the table's cached bundle (`llama.cpp-95je`), after the one that moved
 R8, R9 and R10 onto it, on the merge of master ed597d4a0 into that branch. Under `ggml/`, the two commits change, from
 the merge, only gs (the cached bundle's builder, a slot resize in P1, and R5a's and R8-R10's retains) and comments in
-`common.hpp` and `keyed-handle-bag.hpp`. The R5f row is the exception: its four cites are read on `task/lr-t4b`, the
-branch that added the expert loan case's gated reader, after that branch merged master d89a769dd and then lengthened the
-case. Every other row keeps the numbers read at the anchor above. Cites are `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`,
-`uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines drift: re-find each by its function.
+`common.hpp` and `keyed-handle-bag.hpp`. The R5f row is the exception: its four cites are read on the branch that added
+the expert loan case's gated reader (`llama.cpp-k5bl`), after that branch merged master d89a769dd and then lengthened
+the case. Every other row keeps the numbers read at the anchor above. Cites are `gs` =
+`ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines
+drift: re-find each by its function.
 
 **A barrier grade covers a reader only on the barrier's own queue.** A barrier with no wait list completes after every
 command submitted to its queue before it, and orders nothing on another queue. Every one-queue barrier below (P3, P5,
