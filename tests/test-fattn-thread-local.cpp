@@ -449,14 +449,14 @@ static bool operand_stage_check_retained(ggml_backend_t    backend,
         if (!buffer_group_touch(group, backend, bytes, to, after)) {
             return false;
         }
-        touch_ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - touch_start).count();
-        kept       = buffer_ids_kept(group, before, after);
-        live       = group.live();
+        touch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - touch_start).count();
+        kept     = buffer_ids_kept(group, before, after);
+        live     = group.live();
         // The retention store's worker gets BUSY_SETTLE_MS to release what it already may: an old slot handed on with
         // an event that does not cover the copies goes now, while the gate still holds them.
         std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(BUSY_SETTLE_MS));
         // Read while the copies are still queued: nothing the replacement released may be read by them.
-        still_held = owners_held_elsewhere(held, group.per_context);
+        still_held    = owners_held_elsewhere(held, group.per_context);
         // Read after the probe: a copy that has written nothing yet had not finished reading its slot at the probe.
         landed_before = landed_copies_started(landed, group.per_context);
     }

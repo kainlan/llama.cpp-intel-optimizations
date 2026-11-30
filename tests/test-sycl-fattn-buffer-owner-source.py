@@ -41,11 +41,12 @@ Since llama.cpp-0194, the staging slots' lifetime and refusal:
       zero bytes;
   C10. a replaced allocation is retired, never released at the replacement: the reserve allocates first (twice the old
       size, then the request alone), then retires the slot's old allocation (no counted free, no free_all), and hands
-      the retired ones on at its single exit; the
-      retire moves the handle into `retired` after reserving room, and releases nothing; retire_all retires every
-      slot, with no branch; the hand-off submits a barrier on the allocation's queue when neither it nor this thread
-      records, gives the handles to the recording's sink (no barrier) when both record, and keeps them otherwise, and
-      none of these functions waits on the host;
+      the retired ones on at its single exit; the retire moves the handle into `retired` after reserving room, and
+      releases nothing; retire_all retires every slot, with no branch; the hand-off submits a barrier on the
+      allocation's queue when neither it nor this thread records, gives the handles to the recording's sink (no
+      barrier) when both record, and keeps them otherwise (it skips the run and erases nothing); it copies each
+      retired handle into what it hands on, and erases a run from `retired` only after handing it on; and none of
+      these functions waits on the host;
   C11. a graph holds the slot it baked: the staging copy's copy names the slot's handle as its destination
       (ggml_sycl::mem_copy_async), whose retention goes to the recording's sink while a graph records. A pin of a
       property C10 relies on; it holds before the fix as well.
@@ -192,11 +193,16 @@ RESERVE_EXIT = "ggml_sycl_fattn_operand_stage_publish_retired(stage); return fit
 RETIRE_ROOM = "stage.retired.reserve(stage.retired.size() + 1);"
 RETIRE_MOVE = "stage.retired.push_back({ std::move(slot.owner), stage.alloc_queue });"
 RETIRE_UNCOUNT = "g_fattn_operand_stage_allocs.fetch_sub(1);"
-# The hand-off's three facts: this thread's recording state, the queue's, and what the two decide between.
+# The hand-off's three facts: this thread's recording state, the queue's, and what the two decide between. When they
+# disagree the run is kept: skipped, and not erased. Otherwise each retired handle is copied into what is handed on,
+# and the run leaves `retired` only after the hand-off.
 PUBLISH_THREAD = "const bool recording = ggml_sycl_graph_recording_this_thread();"
 PUBLISH_AGREE = "if ((queue->ext_oneapi_get_state() == sycl_ex::queue_state::recording) != recording) {"
+PUBLISH_KEEP = PUBLISH_AGREE + " first = last; continue; }"
 PUBLISH_EVENT = "sycl::event done = recording ? sycl::event{} : queue->ext_oneapi_submit_barrier();"
+PUBLISH_COPY = "handles.push_back(stage.retired[i].owner);"
 PUBLISH_RETAIN = "ggml_sycl::retain_handles_until_event(std::move(handles), std::move(done));"
+PUBLISH_ERASE = "stage.retired.erase(stage.retired.begin() + first, stage.retired.begin() + last);"
 HOST_WAIT = re.compile(r"(?:\.|->)wait\(|\bwait_and_throw\(|\bdrain_retained_handles\(")
 
 # C11: the copy into the slot, whose retention holds the slot's handle.
@@ -392,7 +398,9 @@ def staging_refuses_without_host_memory(fattn: str) -> bool:
 def replaced_slots_are_retired(fattn: str) -> bool:
     """C10: the reserve allocates, then retires, never frees, and hands the retired on at its one exit; the retire
     moves the handle into `retired` after reserving room and releases nothing; retire_all retires every slot without a
-    branch; the hand-off decides barrier, sink or keep from the two recording states; nothing here waits on the host."""
+    branch; the hand-off decides barrier, sink or keep from the two recording states, keeps a run by skipping it,
+    copies each retired handle into what it hands on, and erases a run only after handing it on; nothing here waits on
+    the host."""
     reserve = body(fattn, STAGE_RESERVE_SIG)
     retire = body(fattn, RETIRE_SIG)
     retire_all = body(fattn, RETIRE_ALL_SIG)
@@ -412,7 +420,8 @@ def replaced_slots_are_retired(fattn: str) -> bool:
     retire_calls = ("ggml_sycl_fattn_operand_stage_retire(stage, stage." + s + ");" for s in STAGE_SLOTS)
     if CONTROL_FLOW.search(retire_all) or any(retire_all.count(c) != 1 for c in retire_calls):
         return False
-    if not all(t in publish for t in (PUBLISH_THREAD, PUBLISH_AGREE, PUBLISH_EVENT, PUBLISH_RETAIN)):
+    if not (all(t in publish for t in (PUBLISH_THREAD, PUBLISH_KEEP, PUBLISH_EVENT)) and
+            0 <= publish.find(PUBLISH_COPY) < publish.find(PUBLISH_RETAIN) < publish.find(PUBLISH_ERASE)):
         return False
     return not any(HOST_WAIT.search(b) for b in (reserve, retire, retire_all, publish, body(fattn, STAGE_COPY_SIG)))
 
@@ -781,6 +790,18 @@ def test_mutant_hand_off_without_a_barrier_or_the_recording_states():
     assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_EVENT, "sycl::event done = sycl::event{};"))
     assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_AGREE, "if (false) {"))
     assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_THREAD, "const bool recording = false;"))
+
+
+def test_mutant_hand_off_drops_the_kept_run_or_the_handles():
+    # A disagreeing run falls through to the barrier or the sink instead of being kept.
+    assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, "first = last; continue;", ""))
+    # Nothing is copied into the hand-off: the retired allocations go with the erase, the original defect.
+    assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_COPY, ""))
+    # The run stays in `retired` after the hand-off, and the next reserve hands it on again.
+    assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_ERASE, ""))
+    # The run leaves `retired` before the hand-off, so a throwing hand-off loses it.
+    moved = _mutate_in(PUBLISH_SIG, PUBLISH_RETAIN, PUBLISH_ERASE + " " + PUBLISH_RETAIN)
+    assert not replaced_slots_are_retired(_mutate(moved, PUBLISH_RETAIN + " " + PUBLISH_ERASE, PUBLISH_RETAIN))
 
 
 def test_mutant_copy_writes_the_raw_pointer():

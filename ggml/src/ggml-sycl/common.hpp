@@ -6750,7 +6750,8 @@ struct ggml_backend_sycl_context {
     // lifetime would outlive every model on an inference thread that never exits. The destructor releases them through
     // ggml_sycl_fattn_release_context_buffers once its queues are drained. Each raw pointer is a cached ABI view of the
     // handle beside it and is valid only while that handle is; `alloc_queue` is the stream a group was allocated on,
-    // and a group is allocated again when the context's stream is no longer that one.
+    // and a group is allocated again when the context's stream is no longer that one: auto-V2 releases its old
+    // buffers there, and the operand-staging group retires them (below, llama.cpp-0194).
 
     // The identity block table, the sequence lengths and the partition scratch of auto-V2 (GGML_SYCL_PAGED_V2).
     struct fattn_v2_auto_buffers {

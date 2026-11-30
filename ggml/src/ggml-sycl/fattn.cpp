@@ -1003,8 +1003,9 @@ static void ggml_sycl_fattn_operand_stage_publish_retired(ggml_backend_sycl_cont
 // every slot first. A slot that is too small is allocated again, twice as large, or as large as the request when that
 // is more or when twice cannot be had: an operand that grows a little at a time (the rel operands follow n_q and n_kv)
 // is then reallocated a logarithmic number of times, and the doubling never turns a request that fits into a refusal.
-// The new allocation is made before the old one is retired, so a failure leaves the slot as it was. Every call then
-// hands the retired allocations on. False when the allocation fails.
+// The new allocation is made before the old one is retired, so a failure leaves the slot as it was, unless the stream
+// changed, which has already retired every slot. Every call then hands the retired allocations on. False when the
+// allocation fails.
 static bool ggml_sycl_fattn_operand_stage_reserve(ggml_backend_sycl_context::fattn_operand_stage &       stage,
                                                   ggml_backend_sycl_context::fattn_operand_stage::slot & slot,
                                                   size_t                                                 bytes,
@@ -1050,8 +1051,9 @@ static bool ggml_sycl_fattn_operand_stage_reserve(ggml_backend_sycl_context::fat
 // When the slot cannot be allocated it refuses: it names the operand at ERROR and throws ggml_sycl_fallback_error, and
 // graph_compute fails the graph. It never hands back `src`, which the kernel would read across PCIe: no GPU reads of
 // host memory, and no other route of the op reads the operand from anywhere else. Earlier ops of the graph have been
-// submitted by now, so this is a named failure, not a decline (ruling R7, 2026-11-24,
-// docs/backend/data/inkling2/t21-lead-rulings.md).
+// submitted by now, so this is a named failure, not a decline (the rule of ruling R7, 2026-11-24,
+// docs/backend/data/inkling2/t21-lead-rulings.md, applied here: a failure after the graph's first submission throws
+// with a named reason).
 //
 // The copy's retention holds `slot.owner` until the copy completes, or, while a command graph records, for the graph's
 // life: a graph that baked the slot's address holds the slot.
