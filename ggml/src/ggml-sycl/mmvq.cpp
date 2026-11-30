@@ -22184,9 +22184,16 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
                        -1, host_weights, false, false, false);
         return false;
     }
-    // MXFP4 MoE supports SoA/Coalesced layouts via unified cache staging + device ptr tables.
-    // Enable ptr_table when host weights need staging OR when MoE reorder dispatch
-    // needs the expert cache to produce reordered per-expert data from AOS base tensor.
+    // The pointer table is the caller's: it uploads the table from its admitted batch and returns before this call
+    // when it has none. Nothing here builds a table, so a call without one is refused before anything is queued.
+    if (!retained_expert_ptrs) {
+        mmvq_moe_trace(src0, "missing_ptr_table", ctx.device, (int) layout, forced_layout != nullptr, batch_size, -1,
+                       host_weights, false, false, false);
+        return false;
+    }
+    // Always true: the refusal above leaves every call with its caller's table, and nothing here builds or stages one.
+    // The other two terms, and the `!use_ptr_table` arm below that resolves the whole tensor, are left from when the
+    // entry chose between building a table and reading the base tensor; they decide nothing now.
     const bool use_ptr_table = retained_expert_ptrs || host_weights || mxfp4_moe_reorder_dispatch;
     if (mxfp4_moe_reorder_dispatch) {
         GGML_SYCL_DEBUG("[MMVQ] MXFP4 MoE reorder dispatch: layout=%d use_ptr_table=1 for %s\n", (int) layout,
@@ -22237,14 +22244,6 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
     }
     mmvq_moe_trace(src0, "candidate", ctx.device, (int) layout, forced_layout != nullptr, batch_size, -1, host_weights,
                    use_ptr_table, placement_plan_active, plan_has_host_experts);
-    // Previously returned false here when (placement_plan_active && use_ptr_table).
-    // The mixed-ptr check at ~3870-3886 is the architecturally correct gate: it
-    // inspects actual expert pointer residency after ggml_sycl_update_moe_ptr_table
-    // builds the table (with skip_cpu_routed_experts already honoring the plan),
-    // and falls back only when pointers are actually mixed — not merely because
-    // a plan exists.  Blanket-disabling MMVQ under a plan forced every 20B MoE
-    // MUL_MAT_ID through the hybrid dispatch_cpu_compute path, which had
-    // task-construction bugs (l144i diagnostic) producing garbled output.
 
     // Quantize src1 to Q8_1 format - need to handle all rows (ne11 * ne12)
     const int64_t ne10_padded   = GGML_PAD(ne10, QK8_1);
@@ -22286,140 +22285,8 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
 
     const void * const * expert_ptrs = retained_expert_ptrs;
     std::vector<void *>  expert_ptr_payload;
-    sycl::event          table_event                = retained_table_event ? *retained_table_event : sycl::event{};
-    bool                 has_table_event            = retained_table_event != nullptr;
-    bool                 ptr_table_full_device_view = false;
-    if (use_ptr_table && !retained_expert_ptrs) {
-        if (g_ggml_sycl_graph_recording) {
-            if (src0_extra && ctx.device >= 0 && ctx.device < GGML_SYCL_MAX_DEVICES) {
-                expert_ptrs = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));
-            }
-            if (!expert_ptrs) {
-                GGML_SYCL_DEBUG("[MMVQ] Missing expert pointer table during graph recording for %s\n", src0->name);
-                ctx.moe_graphs_disabled_once = true;
-                mmvq_moe_trace(src0, "graph_missing_ptr_table", ctx.device, (int) layout, forced_layout != nullptr,
-                               batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
-                               plan_has_host_experts);
-                return false;
-            }
-            if (src0_extra) {
-                const size_t count = static_cast<size_t>(ne02 > 0 ? ne02 : 1);
-                if (!ggml_sycl_build_moe_layout_ptr_payload(src0, src0_extra, ctx.device, count,
-                                                            expert_ptr_payload, layout,
-                                                            /*require_all=*/false,
-                                                            /*require_device=*/false)) {
-                    GGML_SYCL_DEBUG("[MMVQ] Empty expert pointer table during graph recording for %s\n", src0->name);
-                    ctx.moe_graphs_disabled_once = true;
-                    mmvq_moe_trace(src0, "graph_empty_ptr_table", ctx.device, (int) layout, forced_layout != nullptr,
-                                   batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
-                                   plan_has_host_experts);
-                    return false;
-                }
-                ggml_sycl::mem_handle table_src = ggml_sycl::mem_handle::from_direct(
-                    expert_ptr_payload.data(), GGML_LAYOUT_AOS, false, ggml_sycl::mem_handle::HOST_DEVICE, expert_ptr_payload.size() * sizeof(void *));
-                // src0_extra is const here, so weight() (non-const, lazily
-                // allocating) isn't callable -- but moe_ptrs_ptr(ctx.device)
-                // above already returned non-null, which per its forwarder
-                // means weight_ext is already set, so this direct deref is safe.
-                table_event     = ggml_sycl::mem_copy_async(
-                    src0_extra->weight_ext->moe_expert_ptrs_handle[ctx.device], table_src,
-                    expert_ptr_payload.size() * sizeof(void *), *stream);
-                has_table_event = true;
-            }
-        } else {
-            const bool plan_device_only =
-                placement_plan_active && !plan_has_host_experts && layout != GGML_LAYOUT_MXFP4_I8;
-            const auto coverage =
-                plan_device_only ? moe_ptr_table_coverage::AUTO_RESOLVED_VIEW : moe_ptr_table_coverage::SELECTED_IDS;
-            // Host-resident storage is not itself a CPU-route decision. When the
-            // placement plan says selected experts belong on this device, the
-            // pointer table must be derived from materialized mem_handles. Only
-            // skip missing slots when the plan actually contains host experts.
-            const bool skip_cpu_routed_experts = plan_has_host_experts;
-            // force_cache_aos=host_weights ensures experts are staged to GPU memory even for AoS layout.
-            // This is critical for mmap'd weights which cannot be accessed directly by GPU kernels.
-            // XMX kernels cannot consume host-routed experts, so selected experts must be staged instead of skipped.
-            GGML_SYCL_DEBUG("[MMVQ] About to call ggml_sycl_update_moe_ptr_table layout=%d\n", (int) layout);
-            if (!ggml_sycl_update_moe_ptr_table(ctx, src0, ids, layout, &table_event, coverage, nullptr,
-                                                /*skip_device_copy=*/false,
-                                                /*force_cache_aos=*/host_weights,
-                                                /*skip_cpu_routed_experts=*/skip_cpu_routed_experts,
-                                                /*exact_layout_required=*/layout == GGML_LAYOUT_MXFP4_I8)) {
-                GGML_SYCL_DEBUG("[MMVQ] Failed to update expert pointer table for %s\n", src0->name);
-                mmvq_moe_trace(src0, "update_ptr_table_failed", ctx.device, (int) layout, forced_layout != nullptr,
-                               batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
-                               plan_has_host_experts);
-                return false;
-            }
-            GGML_SYCL_DEBUG("[MMVQ] ggml_sycl_update_moe_ptr_table succeeded\n");
-            has_table_event = true;
-            if (src0_extra && ctx.device >= 0 && ctx.device < GGML_SYCL_MAX_DEVICES) {
-                expert_ptrs = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));
-                if (coverage == moe_ptr_table_coverage::AUTO_RESOLVED_VIEW) {
-                    const size_t count = static_cast<size_t>(ne02 > 0 ? ne02 : 1);
-                    const bool full_payload = ggml_sycl_build_moe_layout_ptr_payload(
-                        src0, src0_extra, ctx.device, count, expert_ptr_payload, layout,
-                        /*require_all=*/true,
-                        /*require_device=*/true);
-                    ptr_table_full_device_view = full_payload &&
-                        expert_ptr_payload.size() == static_cast<size_t>(ne02) &&
-                        std::all_of(expert_ptr_payload.begin(), expert_ptr_payload.end(), [](const void * ptr) {
-                            return ptr && ggml_sycl_get_alloc_type(ptr) == sycl::usm::alloc::device;
-                        });
-                }
-                // T4 Gap 2a: previously gated on placement_plan_active only; the
-                // planner-inactive + host_weights + mixed-ptrs triangle (e.g. VRAM
-                // budget exhaustion with mmap'd MXFP4 experts) also needs to bail
-                // so the caller can retry with CPU dispatch. Fire whenever the
-                // pointer table is mixed, regardless of planner state.
-                if (placement_plan_active || host_weights) {
-                    const size_t count = static_cast<size_t>(ne02 > 0 ? ne02 : 1);
-                    if (!ggml_sycl_build_moe_layout_ptr_payload(src0, src0_extra, ctx.device, count,
-                                                                expert_ptr_payload, layout,
-                                                                /*require_all=*/false,
-                                                                /*require_device=*/false)) {
-                        GGML_SYCL_DEBUG("[MMVQ] No valid expert pointer payload for %s, falling back\n",
-                                        src0->name ? src0->name : "?");
-                        return false;
-                    }
-                    bool   mixed_ptrs      = false;
-                    size_t ptr_count       = 0;
-                    size_t non_device_ptrs = 0;
-                    size_t null_ptrs       = 0;
-                    for (const void * ptr : expert_ptr_payload) {
-                        ptr_count++;
-                        if (!ptr) {
-                            null_ptrs++;
-                            continue;
-                        }
-                        if (ggml_sycl_get_alloc_type(ptr) != sycl::usm::alloc::device) {
-                            non_device_ptrs++;
-                            mixed_ptrs = true;
-                        }
-                    }
-                    if (mixed_ptrs) {
-                        GGML_SYCL_DEBUG(
-                            "[MMVQ] Incomplete device expert pointer table for %s (plan=%d host=%d mixed=%d null=%zu); "
-                            "falling back to hybrid dispatch\n",
-                            src0->name ? src0->name : "?", placement_plan_active ? 1 : 0, host_weights ? 1 : 0,
-                            mixed_ptrs ? 1 : 0, null_ptrs);
-                        mmvq_moe_trace(src0, "mixed_expert_ptrs", ctx.device, (int) layout, forced_layout != nullptr,
-                                       batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
-                                       plan_has_host_experts, ptr_count, non_device_ptrs, null_ptrs);
-                        return false;
-                    }
-                }
-            }
-            if (!expert_ptrs) {
-                GGML_SYCL_DEBUG("[MMVQ] Missing expert pointer table for %s\n", src0->name);
-                mmvq_moe_trace(src0, "missing_ptr_table", ctx.device, (int) layout, forced_layout != nullptr,
-                               batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
-                               plan_has_host_experts);
-                return false;
-            }
-            GGML_SYCL_DEBUG("[MMVQ] expert_ptrs=%p\n", (void *) expert_ptrs);
-        }
-    }
+    const sycl::event    table_event     = retained_table_event ? *retained_table_event : sycl::event{};
+    const bool           has_table_event = retained_table_event != nullptr;
 
     const void * src0_d = nullptr;
     if (!use_ptr_table) {
@@ -22527,9 +22394,15 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
     const int64_t q8_nb11 = q8_1_row_size;
     const int64_t q8_nb12 = ne11 * q8_1_row_size;
 
-    const bool allow_compact_alloc = !g_ggml_sycl_graph_recording;
-    const bool compact_ready       = !ptr_table_full_device_view && expert_ptrs &&
-                               ggml_sycl_moe_prepare_compact_list(ctx, src0, total_batches, allow_compact_alloc);
+    // The caller's upload wrote the table's slots before this call, and nothing here writes them. A layout release
+    // drops the table's leases and the extra's own holds on its experts with no barrier, so the compact-list build and
+    // the kernel, which read the table, hold its cached dispatch bundle (the bag's leases, the table's handle and every
+    // slot's handle), taken here before the first of them is queued, until a barrier after the kernel, or, on a refusal
+    // or an exception after the build was queued, until a barrier on the stream.
+    moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());
+    const bool                allow_compact_alloc = !g_ggml_sycl_graph_recording;
+    const bool                compact_ready =
+        expert_ptrs && ggml_sycl_moe_prepare_compact_list(ctx, src0, total_batches, allow_compact_alloc);
     const void * const * dispatch_ptrs = expert_ptrs;
     const int32_t *      dispatch_ids  = ids_d;
     sycl::event          compact_build_event;
@@ -23098,13 +22971,16 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
         local_temps.release_after(kernel_event);
     }
 
+    // One barrier after the kernel holds both: table_hold's bundle, and the snapshot of the compact list and its
+    // missing flag this dispatch used, which a growth of the compact storage replaces with no barrier.
+    const sycl::event table_done = stream->ext_oneapi_submit_barrier();
+    table_hold.hold_until(table_done);
     if (use_ptr_table && src0_extra && ctx.device >= 0 && ctx.device < GGML_SYCL_MAX_DEVICES) {
         std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle =
             ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(const_cast<ggml_tensor_extra_gpu *>(src0_extra), ctx.device,
                                                              used_compact_dispatch, used_compact_missing);
         if (!ptr_table_dispatch_bundle.empty()) {
-            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),
-                                                  stream->ext_oneapi_submit_barrier());
+            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle), table_done);
         }
     }
 

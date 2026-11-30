@@ -91311,60 +91311,6 @@ static bool ggml_sycl_moe_bf16_direct_route_available(const ggml_tensor * op, in
     return ggml_sycl_moe_direct_own_vram_buffer(src0->buffer, device);
 }
 
-// What a decode reader's kernel reads through a full-local pointer table: the table's cached dispatch bundle (the
-// bag's leases, the table's own handle and every slot's handle). A layout release drops the bag and clears the slots
-// with no barrier, so the bundle is taken before the dispatch, while it still names every expert the kernel will
-// read, and is held until the kernel is done: hold_until(event) publishes it until the dispatch's event, or a barrier
-// on the stream when the dispatcher set none. The destructor holds it to a barrier on any exit that has not held it,
-// above all an exception that leaves after the dispatcher queued work, and lets nothing escape. The publication gets
-// a copy and leaves the bundle as it was when it throws, so when the barrier or the publication throws the bundle is
-// kept (keep_shared_handles_after_failed_wait parks it, or leaks it when it cannot be parked); only when that fails
-// too is it released with this object, which the handler reports at ERROR. The bundle is null only for an extra with
-// no weight extension; hold_until and the destructor take a null or empty bundle as nothing to hold. Nothing here
-// waits.
-struct moe_ptr_table_bundle_hold {
-    sycl::queue &                                             queue;
-    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> bundle;
-    bool                                                      held = false;
-
-    moe_ptr_table_bundle_hold(const ggml_tensor * weight, int device, sycl::queue & submit_queue) :
-        queue(submit_queue),
-        bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
-            static_cast<const ggml_tensor_extra_gpu *>(weight->extra),
-            device)) {}
-
-    moe_ptr_table_bundle_hold(const moe_ptr_table_bundle_hold &)             = delete;
-    moe_ptr_table_bundle_hold & operator=(const moe_ptr_table_bundle_hold &) = delete;
-
-    ~moe_ptr_table_bundle_hold() {
-        if (held) {
-            return;
-        }
-        try {
-            hold_until(queue.ext_oneapi_submit_barrier());
-        } catch (...) {
-            // A destructor cannot rethrow without terminating, and keeping the bundle is noexcept.
-            const size_t count = bundle ? bundle->size() : 0;
-            const bool   kept  = ggml_sycl::keep_shared_handles_after_failed_wait(bundle);
-            if (count > 0) {
-                GGML_LOG_ERROR(
-                    "[MoE] decode reader: a pointer table's %zu bundle handles could not be held until a "
-                    "barrier; they are %s\n",
-                    count, kept ? "kept, not released" : "released: no memory was left to keep them");
-            }
-        }
-    }
-
-    void hold_until(const sycl::event & until) {
-        if (held) {
-            return;
-        }
-        // A copy, not a move: when the publication throws, this object still owns the bundle for its destructor.
-        ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until);
-        held = true;
-    }
-};
-
 // Every BF16 MUL_MAT_ID that reaches ggml_sycl_mul_mat_id runs here, on this device: the experts from the full-local
 // table at AOS, the ids from their own device storage, src1 and dst read and written in place. BF16 has no MMVQ-ID,
 // workspace or prompt-executor route, so nothing after this route in ggml_sycl_mul_mat_id can compute the op: an op
@@ -101281,27 +101227,32 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 return false;
             }
 
-            std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle =
-                ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(src0_extra, ctx.device);
             bool                     completion_event_set = false;
             sycl::event              completion_event;
             std::vector<sycl::event> dispatch_deps;
             if (expert_ptrs_event_set) {
                 dispatch_deps.push_back(expert_ptrs_event);
             }
-            const bool batched_ok = mmvq_moe_batched_dispatch(
+            // The upload above wrote the table's slots. A layout release drops the table's leases and the extra's own
+            // holds on its experts with no barrier, so the kernels hold the table's cached dispatch bundle (the bag's
+            // leases, the table's handle and every slot's handle), taken here before the dispatch, until their event,
+            // or, when the dispatcher set none or an exception leaves after it queued work, until a barrier on the
+            // stream it submits on.
+            moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());
+            const bool                batched_ok = mmvq_moe_batched_dispatch(
                 ctx, src0, src1, dst, expert_ptrs_dev, gpu_expert_ids.data(), gpu_iid1s.data(), gpu_id_slots.data(),
                 static_cast<int>(gpu_expert_ids.size()), static_cast<int>(n_as), n_ids, route_layout, ids_d, ids_nb0,
                 ids_nb1, ids_host.data(), static_cast<int64_t>(ids_host.size()), &completion_event,
                 &completion_event_set, dispatch_deps.empty() ? nullptr : &dispatch_deps);
+            // A refused dispatch may already have queued its compact-list build, which reads the table, so the hold
+            // does not depend on the result.
+            {
+                const sycl::event table_done =
+                    completion_event_set ? completion_event : ctx.stream()->ext_oneapi_submit_barrier();
+                table_hold.hold_until(table_done);
+            }
             if (!batched_ok) {
                 return false;
-            }
-
-            if (!ptr_table_dispatch_bundle.empty()) {
-                ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),
-                                                      completion_event_set ? completion_event :
-                                                                             stream->ext_oneapi_submit_barrier());
             }
 
             const std::vector<expert_dispatch_entry>              no_entries;

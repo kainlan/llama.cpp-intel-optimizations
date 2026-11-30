@@ -472,7 +472,9 @@ def test_logical_consumers_and_publishers_fail_closed() -> None:
     assert "build_moe_layout_ptr_payload_from_handles" in wrapper
 
     mmvq = MMVQ.read_text()
-    assert mmvq.count("ggml_sycl_build_moe_layout_ptr_payload(") == 5
+    # mmvq.cpp's two calls are both in the MMVQ entry: the MXFP4 SOA check of a host-weight payload and the debug
+    # payload read. The entry builds no table of its own, so the three that built or checked one are gone.
+    assert mmvq.count("ggml_sycl_build_moe_layout_ptr_payload(") == 2
     assert "build_moe_ptr_payload_from_handles" not in mmvq
     declaration = MMVQ_HEADER.read_text()
     declaration = declaration[declaration.index("bool ggml_sycl_build_moe_layout_ptr_payload"):]

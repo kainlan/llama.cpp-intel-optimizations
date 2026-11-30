@@ -1087,10 +1087,11 @@ if (Python3_Interpreter_FOUND)
     # bag's writers; the table sources and their callers; the table takers (header functions with a pointer-table
     # parameter) and their calls; the table reads and the readers' snapshots, each retained; R5d's dead read; R12's
     # owner chain; R13's lease chain, its exits and its lease hold; R5b's retention guard, whose sites are
-    # its one object; R5a's and R8-R10's retains of the table's cached bundle to their kernels; the cached bundle's
-    # builder, which takes every slot's handle; each slot writer's drop of that bundle; and the text of every other slot
-    # site. Text-only. The second test runs --self-test: each named mutant must fail its own check, every check must be
-    # some mutant's, and each benign edit (re-wrap, comment, log string) must pass.
+    # its one object; the holds of the table's cached bundle in R1, R2, R5a and R8-R10, taken before the dispatch and
+    # handed the kernels' event or a barrier; the cached bundle's builder, which takes every slot's handle; each slot
+    # writer's drop of that bundle; and the text of every other slot site. Text-only. The second test runs --self-test:
+    # each named mutant must fail its own check, every check must be some mutant's, and each benign edit (re-wrap,
+    # comment, log string) must pass. It applies over a hundred mutants, so its TIMEOUT leaves room for a loaded host.
     add_test(NAME test-sycl-moe-ptr-table-lease-census-source
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-lease-census-source.py)
     set_tests_properties(test-sycl-moe-ptr-table-lease-census-source PROPERTIES
@@ -1099,7 +1100,7 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ptr-table-lease-census-source.py
                 --self-test)
     set_tests_properties(test-sycl-moe-ptr-table-lease-census-source-self-test PROPERTIES
-        LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 120)
+        LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 240)
     # The in-flight-kernel lease cases of test-mem-handle-eviction run on the cards they are registered on or
     # fail: no skip path, a device-USM gate opened from a second queue, and a ctest that fails any skipped case.
     # Text-only, no device.
