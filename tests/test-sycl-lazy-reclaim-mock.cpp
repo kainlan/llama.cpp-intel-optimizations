@@ -229,6 +229,17 @@ void run_case(const char * name, case_fn fn, unified_cache * cache, sycl::queue 
     CHECK_EQ(graph_retained_handle_count(), 0, msg);
 }
 
+// Brings the deferred-free queue to a known-empty state: waits the queue, runs one deferred-free pass and checks that
+// nothing is pending. A case that counts what a pass or a model-scoped reclaim returns calls it first, so it does not
+// depend on the case before it having drained the queue.
+void drain_deferred_frees(unified_cache * cache, sycl::queue & q, const char * name) {
+    q.wait();
+    cache->process_deferred_frees_public();
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "%s: a free queued before the case survived a wait and a pass", name);
+    CHECK(!cache->has_pending_deferred_frees(), msg);
+}
+
 // Stage, hold a lease on an incomplete event, retire, pass, open, drain, pass. The zone's free bytes are printed at
 // every step, so the run shows which step gives the room back.
 void probe_retired_entry_waits_for_its_lease_event(unified_cache * cache, sycl::queue & q) {
@@ -814,6 +825,7 @@ uint64_t sycl_free_count() {
 // a pass that returns with the count unmoved released no owner. Neither outcome depends on timing.
 void probe_dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sycl::queue & q) {
     std::printf("a DMA slice copy holds its staging buffer's owner across a resize of the pool:\n");
+    drain_deferred_frees(cache, q, "dma resize");
     constexpr size_t SLOTS = 1;
     // The source must be one the copy reads directly: an endpoint mem-ops cannot show to be host USM takes its staged
     // copy, which waits on the copy's dependencies on this thread before it submits, so the gate below would hold the
@@ -983,6 +995,7 @@ sycl::event dma_slice_behind_the_gate(sycl::queue & queue,
 void dma_slice_submitted_after_a_resize_keeps_its_staging_owner(unified_cache * cache, sycl::queue & q) {
     std::printf(
         "a DMA slice submitted after a resize of the pool holds its staging buffer's owner to its own event:\n");
+    drain_deferred_frees(cache, q, "slice after resize");
     constexpr size_t SLOTS = 2;
     constexpr size_t SLICE = EXPERT_BYTES / SLOTS;
     host_source      src(q, 0x5A);
@@ -1224,6 +1237,7 @@ void reclaim_at_a_mid_load_replan(unified_cache * cache) {
 // retired expert's zone free is queued before the call, and no pass runs in between.
 void lazy_model_reclaim_returns_its_zone_frees(unified_cache * cache, sycl::queue & q) {
     std::printf("a model-scoped reclaim returns the zone frees queued when it is called, in the same call:\n");
+    drain_deferred_frees(cache, q, "lazy reclaim");
 
     struct reclaim_arm {
         const char * name;
@@ -1250,6 +1264,45 @@ void lazy_model_reclaim_returns_its_zone_frees(unified_cache * cache, sycl::queu
         CHECK_EQ(after, before, msg);
         cache->process_deferred_frees_public();  // a failed arm leaves its free to this pass, not to the next arm
     }
+}
+
+// A direct-staged entry that a model-scoped reclaim erases is released once, through its owner. A copied owner test
+// that omitted direct_alloc_owner sent its pointer to a second zone_free after the erase had returned the block.
+//
+// A direct stage's mirror row holds one lease on its entry, and a load boundary drops the rows only after its scan,
+// which refuses a leased entry. So the case first runs a teardown, which drops the rows before its scan and keeps the
+// entry (untagged: the mock has no load transaction), and then the load boundary, which erases it.
+void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sycl::queue & q) {
+    std::printf("a model-scoped reclaim releases a direct-staged expert's block once:\n");
+    drain_deferred_frees(cache, q, "release once");
+    host_source src(q, 0x3C);
+    CHECK(src.ptr != nullptr, "release once: malloc_host for the source failed");
+    if (!src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id key          = next_key();
+    direct_stage_result      staged       = stage_expert(cache, q, key, src.ptr, nullptr);
+    CHECK(staged.ok && cache->vram_owns(staged.ptr), "release once: the expert was not staged into the WEIGHT zone");
+    if (!staged.ok) {
+        return;
+    }
+    staged.event.wait_and_throw();
+    (void) cache->release_model_slot(0);
+    uint32_t in_use = 0;
+    CHECK(cache->test_expert_device_entry_in_use(key, &in_use) && in_use == 0,
+          "release once: the teardown did not leave the entry unleased in the cache");
+    cache->set_live_model_mask(0);
+    const uint64_t refusals_before = unified_cache_test_zone_free_refusals();
+    cache->reset_model_weight_entries(weight_reclaim_mode::LOAD_BOUNDARY);
+    const uint64_t refusals = unified_cache_test_zone_free_refusals() - refusals_before;
+    std::printf("  load boundary: zone free refusals %llu, entry kept %d, free queued %d, WEIGHT available %zu (%zu)\n",
+                static_cast<unsigned long long>(refusals), cache->test_expert_device_entry_in_use(key, &in_use) ? 1 : 0,
+                cache->has_pending_deferred_frees() ? 1 : 0, cache->zone_available(vram_zone_id::WEIGHT), avail_before);
+    CHECK_EQ(refusals, 0, "release once: a zone free named the erased entry's pointer after its owner had returned it");
+    CHECK(!cache->test_expert_device_entry_in_use(key, &in_use), "release once: the load boundary kept the entry");
+    CHECK(!cache->has_pending_deferred_frees(), "release once: a free of the erased entry is still queued");
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "release once: the room is not back");
 }
 
 }  // namespace
@@ -1293,6 +1346,7 @@ int main(int argc, char ** argv) {
     run_case("dma handout", probe_dma_handout_keeps_its_buffers_across_a_resize, cache, q);
     run_case("dma slice after resize", dma_slice_submitted_after_a_resize_keeps_its_staging_owner, cache, q);
     run_case("lazy model reclaim", lazy_model_reclaim_returns_its_zone_frees, cache, q);
+    run_case("release once", model_reclaim_releases_a_direct_staged_block_once, cache, q);
     // The fallback copies every source into an owned pinned block, so this case releases only what it owns. It runs a
     // deferred-free pass, so it stays above the last case.
     run_case("host fallback", probe_host_fallback_stage, cache, q);

@@ -31492,16 +31492,32 @@ bool unified_cache::arena_record_allocation_locked(vram_zone_id zone, void * ptr
     return true;
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+static std::atomic<uint64_t> g_test_zone_free_refusals{ 0 };
+
+uint64_t unified_cache_test_zone_free_refusals() noexcept {
+    return g_test_zone_free_refusals.load(std::memory_order_relaxed);
+}
+#endif
+
 bool unified_cache::arena_unregister_exact_if_unleased_locked(vram_zone_id   zone,
                                                               void *         ptr,
                                                               vram_zone_id & record_zone) noexcept {
     allocator_group & group = arena_allocator_groups_[arena_allocator_group_index(zone)];
     const auto found = group.allocations.find(ptr);
-    if (found == group.allocations.end() || found->second.allocation_id == 0) return false;
+    if (found == group.allocations.end() || found->second.allocation_id == 0) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        g_test_zone_free_refusals.fetch_add(1, std::memory_order_relaxed);
+#endif
+        return false;
+    }
     const allocator_group_record & exact = found->second;
     const auto authority = arena_authority_snapshot(exact.zone);
     if (!authority || !authority->unregister_allocation_if_unleased(static_cast<int>(exact.zone), exact.allocation_id,
                                                                     exact.offset)) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        g_test_zone_free_refusals.fetch_add(1, std::memory_order_relaxed);
+#endif
         return false;
     }
     // The zone whose counter the block was charged to. The caller may name the other zone of an allocator KV and

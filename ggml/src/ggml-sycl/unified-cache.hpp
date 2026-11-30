@@ -9383,6 +9383,10 @@ void unified_cache_test_free_branch_counts(uint64_t * malloc_free, uint64_t * sy
 // How many times a model-scoped reclaim has copied the queued frees it then waits and releases, so a test can tell
 // that the copy is taken.
 uint64_t unified_cache_test_model_release_snapshots() noexcept;
+
+// How many zone frees the exact-record lookup has refused (no record at the pointer, or a leased one), so a test can
+// tell a pointer freed twice.
+uint64_t unified_cache_test_zone_free_refusals() noexcept;
 #endif
 namespace detail {
 // Narrow compatibility bridge for allocation sites still returning alloc_handle.
