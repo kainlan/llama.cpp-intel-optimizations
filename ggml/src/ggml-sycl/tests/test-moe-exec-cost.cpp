@@ -257,17 +257,27 @@ int main() {
             });
             CHECK(r.dev_gflops == 600.0, "a type with no batched executor seeds the per-row 600 GFLOP/s");
         }
-        // one type question (moe_pp_batched_takes_staged_type): apart from MXFP4, whose 3990 is the WOQ arm's Task 9
-        // measurement, a type is seeded above the per-row rate exactly when the staged claim takes it
+        // one type question (moe_pp_batched_takes_staged_type): apart from the WOQ arm's types, MXFP4 (its 3990 is Task
+        // 9's measurement) and NVFP4 (its 4900 is Task 26b's), a type is seeded above the per-row rate exactly when the
+        // staged claim takes it
         for (int i = 0; i < GGML_TYPE_COUNT; ++i) {
             const ggml_type t = static_cast<ggml_type>(i);
-            if (t == GGML_TYPE_MXFP4) {
-                continue;
+            if (t == GGML_TYPE_MXFP4 || t == GGML_TYPE_NVFP4) {
+                continue;  // the WOQ arm's types seed at its own measurements (3990, 4900)
             }
             const bool executor_rate = moe_exec_dev_gflops_seed(t) > MOE_EXEC_DEV_GFLOPS_PER_ROW_SEED;
             CHECK(executor_rate == moe_pp_batched_takes_staged_type(t),
                   "a type is seeded at an executor rate exactly when the staged claim takes it");
         }
+        // Task 29b: NVFP4 seeds at its WOQ arm's whole-executor rate, Task 26b's B70 long prompt (repack.nk 1379.6 ms +
+        // gemm.execute 1082.3 ms over 12.07 TFLOP), not the per-row 600; a pure NVFP4 host mix seeds it too.
+        CHECK(moe_exec_dev_gflops_seed(GGML_TYPE_NVFP4) == MOE_EXEC_DEV_GFLOPS_NVFP4_WOQ_SEED,
+              "NVFP4 seeds the WOQ arm's rate");
+        CHECK(MOE_EXEC_DEV_GFLOPS_NVFP4_WOQ_SEED == 4900.0, "the WOQ seed is Task 26b's B70 figure");
+        r = moe_exec_rates_seed({
+            { GGML_TYPE_NVFP4, 1000 }
+        });
+        CHECK(r.dev_gflops == 4900.0, "an NVFP4 host layer prices its GEMM at 4900 GFLOP/s");
         r = moe_exec_rates_seed({
             { GGML_TYPE_MXFP4, 500 },
             { GGML_TYPE_Q4_0,  500 }
