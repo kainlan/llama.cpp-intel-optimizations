@@ -15,12 +15,14 @@ every tool frees it before the model, so the buffers end before the last model's
   C1. no thread_local and no static object in fattn.cpp has a type that holds a cache allocation (a mem_handle, an
       alloc_owner, an alloc_handle, or a struct of fattn.cpp or common.hpp that holds one): a static outlives every
       model as a thread_local does; a host-only thread_local such as a std::vector<int32_t> stays legal;
-  C2. ggml_backend_sycl_context declares the two groups and one member that holds them and no other group, and each
-      buffer's owner is a ggml_sycl::mem_handle held by value, never a pointer to one;
+  C2. ggml_backend_sycl_context declares the two groups and one member that holds them and nothing else (every
+      statement of the member, whatever its form, is one of the two), and each buffer's owner is a
+      ggml_sycl::mem_handle held by value, never a pointer to one;
   C3. the users reach the buffers through the context they were passed: the op (staged operands, auto-V2) and the
       auto-V2 pre-allocation;
   C4. one function releases the two groups, each through the function that releases every owner of that group,
-      all of them unconditionally (no early return, no branch); its groups are exactly the member's (C2);
+      all of them unconditionally (no early return, no branch); the groups its calls name and the groups its body
+      reaches are both exactly the member's two (C2);
   C5. a buffer is released by resetting its handle, whose destructor is the release: fattn.cpp never news a
       mem_handle and never deletes an owner, and the counted release ends in that reset whatever it counted;
   C6. the context's destructor calls that function exactly once, after it has waited for its queues (so no queued
@@ -150,8 +152,7 @@ STAGE_FREE_SIG = ("static void ggml_sycl_fattn_operand_stage_free_all(ggml_backe
                   "stage) {")
 RELEASE_CALL = "ggml_sycl_fattn_release_context_buffers(*this);"
 MEMBER_DECL = "} fattn_buffers;"
-# The member's declarations, exactly: a group added to it is a group C2b and C4 must also cover.
-GROUP_MEMBER = re.compile(r"\b\w+ \w+;")
+# The member's statements, exactly: any other statement in it, whatever its form, is a group C2b and C4 do not cover.
 GROUP_MEMBERS = ("fattn_v2_auto_buffers v2_auto;", "fattn_operand_stage operand_stage;")
 RELEASED_MEMBER = re.compile(r"\bctx\.fattn_buffers\.(\w+)\b")
 HANDLE_BY_VALUE = re.compile(r"\bggml_sycl::mem_handle (\w+);")
@@ -210,11 +211,12 @@ def owning_thread_locals(fattn: str, common: str) -> list:
 
 
 def context_declares_groups(common: str) -> bool:
-    """C2a: the context holds the two groups, and no other, in one member."""
+    """C2a: the context holds the two groups in one member, and the member holds nothing else: every statement of
+    its body, whatever its form (an initializer, a pointer, an array, a nested struct), is one of GROUP_MEMBERS."""
     ctx = body(common, CONTEXT_SIG)
     groups = body(ctx, GROUPS_SIG)
     return (bool(groups) and ctx.count(GROUPS_SIG) == 1 and (groups + " fattn_buffers;") in ctx and
-            sorted(GROUP_MEMBER.findall(groups)) == sorted(GROUP_MEMBERS))
+            sorted(st.strip() + ";" for st in groups[1:-1].split(";") if st.strip()) == sorted(GROUP_MEMBERS))
 
 
 def member_names(members: tuple) -> list:
@@ -437,6 +439,14 @@ def test_mutant_extra_group_in_the_member():
     m = _mutate(COMMON, "fattn_operand_stage operand_stage;",
                 "fattn_operand_stage operand_stage; fattn_extra_buffers extra;")
     assert not context_declares_groups(m)
+
+
+def test_mutant_extra_group_in_the_member_in_another_form():
+    # A member with an initializer or a declarator other than a bare name is a member all the same.
+    for extra in ("fattn_extra_buffers extra{};", "fattn_extra_buffers extra = {};",
+                  "fattn_extra_buffers * extra = nullptr;"):
+        m = _mutate(COMMON, "fattn_operand_stage operand_stage;", "fattn_operand_stage operand_stage; " + extra)
+        assert not context_declares_groups(m), extra
 
 
 def test_mutant_owner_by_pointer():
