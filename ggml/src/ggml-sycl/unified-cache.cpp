@@ -18791,10 +18791,6 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
         layer_weights_.clear();
         layer_layouts_.clear();
     }
-    if (audit.active()) {
-        audit.largest_free       = zone_largest_free(vram_zone_id::WEIGHT);
-        audit.largest_free_valid = true;
-    }
     // llama.cpp-ltzq: restore the escalation acdb192d4 traded away, without
     // reintroducing its abort.  A lease held on an entry no live model owns is
     // a leak by construction, not legitimate concurrency, so it is worth saying
@@ -18839,6 +18835,12 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
     // A model-scoped reclaim returns the room queued when it is called in the same call: it waits
     // each queued free's own event, then releases those frees. No release or enqueue follows this call.
     wait_then_release_queued_frees();
+    // Read after the same-call release: an erased owner-backed entry's block returns only in that call, so a read
+    // before it reports the zone without that room.
+    if (audit.active()) {
+        audit.largest_free       = zone_largest_free(vram_zone_id::WEIGHT);
+        audit.largest_free_valid = true;
+    }
 
     // Intentional re-arm, not a stray reset: the flag is scoped to the current
     // weight population, and this is a model load/unload boundary.  See the
