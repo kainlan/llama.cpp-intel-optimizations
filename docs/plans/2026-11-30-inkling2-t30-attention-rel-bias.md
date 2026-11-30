@@ -1595,6 +1595,20 @@ Register it in `make_test_cases_eval`, after the mask-broadcast loop (`:14375-14
    30d's CPU test gains the same row (`empty-cell-near`, q_base 0), shown against a scratch ops.cpp mutant that
    drops the `kv_pos >= 0` term.
 
+   **As committed after the 30e quality review (33b682242f; the committed file is authoritative over the code
+   above):**
+   - Cell j of stream s sits at position j + s (empty cells stay -1), in both this class and 30d's `make_data`, so
+     a kernel that drops the per-stream stride of `kv_pos` fails the two `nr23 [3,2]` cases.
+   - The single q_base 0 case became a loop over nb {1, 7, 16, 32, 512} at kv 1536 with sinks, plus a D=64 twin
+     `(64, 8, {8,1}, 1536, 1, true, 1025, 0)`: a bug on one cell (the live empty cell, the negative-distance last
+     cell) is diluted below 5e-4 NMSE unless queries start at 0.
+   - The constructor takes trailing `float softcap = 0.0f, float max_bias = 0.0f`; with max_bias > 0 a live mask
+     value is finite and negative. Two cases mirror 30d's `softcap-alibi` (1536/7/q_base 1529) and
+     `softcap-alibi-tiled` (1536/512/q_base 1024), softcap 2, max_bias 8.
+   - `initialize_tensors` calls the base's first, then overwrites `rel_table` (±2), `rel_q_pos`, `rel_kv_pos` and
+     `m`.
+   - 32 cases in all. Filters: `n_bucket=1025` 32; `nb=1,.*n_bucket=1025` 8; `hsk=64,.*n_bucket=1025` 2.
+
 **RED.** None on a GPU yet: SYCL declines a rel op until 30g-1, so these cases print `not supported` on SYCL. The
 implementer's check is that the cases build, list and are the expected count.
 
@@ -1607,10 +1621,12 @@ clang-format-19 --dry-run tests/test-backend-ops.cpp 2>&1 | grep -c 'test-backen
 
 Do not run the binary: it enumerates devices.
 
-**Lead GPU step (after merge):** on the B70, `ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900
-./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'n_bucket=1025' 2>&1 | tee
-inkling/t30/t30e-bops-b70.txt`. Expect 25 lines with `not supported` and `Backend SYCL0: OK`. That is the positive
-control that the cases exist and that SYCL declines them.
+**Lead GPU step (on a tree with both 30f and 30e merged):** on the B70, `ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout
+900 ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'n_bucket=1025' 2>&1 | tee
+inkling/t30/t30e-bops-b70.txt`. Expect 32 lines with `not supported` and `Backend SYCL0: OK`: the cases exist and
+SYCL declines them. The SYCL decline is 30f's, so a tree without 30f runs FA without the bias and FAILs every case
+(measured 2026-11-30 on the 30e branch alone: 0/32, ERR about 1.19, the positive control that each case catches a
+kernel that leaves the bias out).
 
 **Gotchas.**
 - The base class's `m` is `[kv, nb, mask_heads=1, nr23[1]]`, one row per query shared by all heads, as Inkling's raw
@@ -2178,7 +2194,7 @@ clang-format-19 --dry-run ggml/src/ggml-sycl/fattn-vec-f16.hpp ggml/src/ggml-syc
 ```bash
 ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900 ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'nb=1,.*n_bucket=1025' 2>&1 | tee inkling/t30/t30g1-bops-b70.txt
 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'nb=1,.*n_bucket=1025' 2>&1 | tee inkling/t30/t30g1-bops-b50.txt
-grep -c 'OK' inkling/t30/t30g1-bops-b70.txt    # 6 cases OK (4 from the loop, the ne3=2 decode, the D=64 decode)
+grep -c 'OK' inkling/t30/t30g1-bops-b70.txt    # 8 cases OK (4 from the loop, the ne3=2 decode, the D=64 decode, and the two q_base 0 decodes, D=128 and D=64)
 ```
 
 Then the Mistral B70 and GPT-OSS B50 gates, once each. Sample GPU host backing before and after each run.
@@ -2283,7 +2299,7 @@ for p in xmx-v2-m1n64 xmx-v2-gqa xmx-v2-gqa-split-packed; do
 done
 ```
 
-Expect the D=64 nb=1 case `OK` in each file. Confirm that the forced kernel ran with `GGML_SYCL_DEBUG=1` on the first
+Expect both D=64 nb=1 cases (q_base 1535 and q_base 0) `OK` in each file. Confirm that the forced kernel ran with `GGML_SYCL_DEBUG=1` on the first
 name only (`dispatch_debug_kernel` prints the kernel). If a forced name declines the shape and aborts in
 `launch_fattn_tile_f16`, that is the backstop working: report it, and do not count it as a pass.
 
@@ -2440,7 +2456,7 @@ done
 grep -c 'not supported' inkling/t30/t30h2-bops-0.txt    # 0
 ```
 
-All 24 cases `OK` on both cards: n_tok 7 runs tile, 16/32/512 run XMX-v2 (B70 and B50 both have XMX), and 1 runs
+All 32 cases `OK` on both cards: n_tok 7 runs tile, 16/32/512 run XMX-v2 (B70 and B50 both have XMX), and 1 runs
 ESIMD/VEC. Then on the B70 only, `GGML_SYCL_DEBUG=1` on one nb=512 case confirms the kernel name. Then the Mistral B70
 and GPT-OSS B50 gates, once each.
 
