@@ -217,13 +217,14 @@ static inline moe_exec_rates moe_exec_rates_seed(const std::vector<std::pair<ggm
     r.cpu_gbps     = cpu_gbps;
     r.h2d_gbps     = 20.0;        // seed; the Task 3 probe replaces it (measured 26.5 B70 / 27.1 B50, 8bgi c-nn1q)
     r.dev_gflops   = dev_gflops;  // seed; per type, moe_exec_dev_gflops_seed
-    // The CPU's prompt-path expert GEMM rate, measured on Qwen3.8 IQ4_NL on this host: 304 CPU layer-ubatches cost
-    // 23.0 s more than the ring, at about 50.3 GFLOP per layer-ubatch (T=512), so about 360-480 GFLOP/s effective.
-    // The earlier 1000 was never measured. Under Task 29a's honest flop count it priced Qwen's full ubatch at t_cpu
-    // 64844 us against t_ring 66818 us and sent every one to the CPU. Inkling Task 29j (llama.cpp-ci2r).
+    // The CPU's prompt-path expert GEMM rate, measured on Qwen3.8 IQ4_NL on this host (B70, T=512): the CPU route
+    // takes about 105-140 ms per layer-ubatch of about 50.3 GFLOP (304 of them cost 23.0 s more than the ring), so
+    // about 360-480 GFLOP/s effective. The earlier 1000 was never measured. Under Task 29a's honest flop count it put
+    // the GEMM term (50.3 ms) under the 22 GB/s bandwidth term, so t_cpu was 64844 us against t_ring 66818 us and
+    // every full ubatch went to the CPU. Inkling Task 29j (llama.cpp-ci2r).
     r.cpu_gflops   = 400.0;
-    r.cpu_fixed_us = 500.0;       // seed; per-layer submit/join/scatter (8bgi orchestration map)
-    r.dev_fixed_us = 800.0;       // seed; ptr-table upload + per-expert launches
+    r.cpu_fixed_us = 500.0;  // seed; per-layer submit/join/scatter (8bgi orchestration map)
+    r.dev_fixed_us = 800.0;  // seed; ptr-table upload + per-expert launches
     return r;
 }
 

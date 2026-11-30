@@ -30,7 +30,7 @@ static moe_exec_rates b70_rates() {
     r.h2d_gbps     = 26.5;     // measured, 8bgi c-nn1q
     r.cpu_gbps     = 22.0;     // measured, 7fmt table (c-plz8 / c-ncj4)
     r.dev_gflops   = 50000.0;  // seed (Task 9 / probes replace it)
-    r.cpu_gflops   = 1000.0;   // seed (Task 9 / probes replace it)
+    r.cpu_gflops   = 1000.0;   // a fixture rate, not the production seed (400, moe_exec_rates_seed)
     r.cpu_fixed_us = 500.0;    // seed (Task 9 / probes replace it)
     r.dev_fixed_us = 800.0;    // seed (Task 9 / probes replace it)
     return r;
@@ -41,6 +41,15 @@ static moe_exec_rates b50_rates() {
     r.h2d_gbps       = 27.1;     // measured, 8bgi c-nn1q
     r.cpu_gbps       = 5.6;      // measured, 7fmt table (c-plz8 / c-ncj4)
     r.dev_gflops     = 25000.0;  // seed (Task 9 / probes replace it)
+    return r;
+}
+
+// The production rate record for the Inkling NVFP4 layer: the seed over its one type, with h2d at 25.3 GB/s.
+static moe_exec_rates inkling_production_rates() {
+    moe_exec_rates r = moe_exec_rates_seed({
+        { GGML_TYPE_NVFP4, 128ull * (2985984ull + 1492992ull) }
+    });
+    r.h2d_gbps       = 25.3;
     return r;
 }
 
@@ -350,25 +359,41 @@ int main() {
         CHECK(d.t_ring_us < d.t_cpu_us / 1.5, "the ring wins T=512 with margin, not by a rounding error");
     }
     {
-        // T=2 (p_touch about 0.04): the CPU's bandwidth term, not its GEMM rate, prices the layer, so the choice does
-        // not move with the GEMM seed. Decode and short ubatches keep their route.
-        const moe_exec_rates      r  = qwen_production_rates();
-        const moe_exec_layer_inputs in = qwen_whole_host_layer(2);
-        const moe_exec_decision   d  = moe_exec_weigh(in, r, moe_exec_policy::AUTO);
+        // T=2 (p_touch about 0.04): the CPU's bandwidth term (2489 us) prices the layer, not its GEMM term (492 us at
+        // 400, 197 at 1000), so neither the cost nor the choice moves with the GEMM seed. The choice itself is CPU by
+        // 15 us (2989 against 3004) at 25.3 GB/s and turns to the ring above about 25.5 GB/s, so the seed
+        // independence is what this pins, not the route.
+        const moe_exec_rates r            = qwen_production_rates();
+        moe_exec_rates       r1000        = r;
+        r1000.cpu_gflops                  = 1000.0;
+        const moe_exec_layer_inputs in    = qwen_whole_host_layer(2);
+        const moe_exec_decision     d     = moe_exec_weigh(in, r, moe_exec_policy::AUTO);
+        const moe_exec_decision     d1000 = moe_exec_weigh(in, r1000, moe_exec_policy::AUTO);
+        CHECK(d.choice == d1000.choice && d.t_cpu_us == d1000.t_cpu_us,
+              "the T=2 choice and CPU cost do not move with the GEMM seed");
         CHECK(d.choice == moe_exec_choice::CPU && d.regime == moe_exec_regime::ROUTED_ONLY,
-              "Qwen3.8 IQ4_NL whole host layer at T=2 answers CPU, routed-only");
+              "Qwen3.8 IQ4_NL whole host layer at T=2 answers CPU, routed-only (by 15 us at 25.3 GB/s)");
         CHECK(near_rel(d.t_cpu_us, d.p_touch * in.host_expert_bytes / (r.cpu_gbps * 1e3) + r.cpu_fixed_us),
               "the T=2 CPU cost is its bandwidth term plus the fixed cost");
     }
     {
         // The Inkling NVFP4 layer (fused gate_up 2304 x 2304 plus down 1152 x 2304, 573.3 MB of host bytes) under the
-        // production seed for NVFP4 (dev 4900 GFLOP/s, the unmeasured-type CPU bandwidth default): RING at T=512.
-        moe_exec_rates r = moe_exec_rates_seed({
-            { GGML_TYPE_NVFP4, 128ull * (2985984ull + 1492992ull) }
-        });
-        const moe_exec_decision d = moe_exec_weigh(inkling_layer(512), r, moe_exec_policy::AUTO);
+        // production seed for NVFP4 (dev 4900 GFLOP/s, the unmeasured-type CPU bandwidth default), h2d 25.3 GB/s:
+        // RING at T=512 under either CPU GEMM seed.
+        const moe_exec_rates r     = inkling_production_rates();
+        moe_exec_rates       r1000 = r;
+        r1000.cpu_gflops           = 1000.0;
+        const moe_exec_decision d  = moe_exec_weigh(inkling_layer(512), r, moe_exec_policy::AUTO);
         CHECK(d.choice == moe_exec_choice::RING && d.reason == moe_exec_reason::CHEAPER,
               "Inkling NVFP4 whole host layer at T=512 answers RING");
+        CHECK(moe_exec_weigh(inkling_layer(512), r1000, moe_exec_policy::AUTO).choice == moe_exec_choice::RING,
+              "Inkling NVFP4 whole host layer at T=512 answers RING at the old 1000 seed too");
+        // The tail ubatch of a 4737-token prompt at -ub 512 is T=129: the lower seed moves this layer from the CPU
+        // (t_cpu 16.9 ms against t_ring 26.8 ms at 1000) to the ring (t_cpu 41.6 ms at 400).
+        const moe_exec_decision tail     = moe_exec_weigh(inkling_layer(129), r, moe_exec_policy::AUTO);
+        const moe_exec_decision tail1000 = moe_exec_weigh(inkling_layer(129), r1000, moe_exec_policy::AUTO);
+        CHECK(tail.choice == moe_exec_choice::RING, "Inkling NVFP4 whole host layer at T=129 answers RING at 400");
+        CHECK(tail1000.choice == moe_exec_choice::CPU, "Inkling NVFP4 whole host layer at T=129 answered CPU at 1000");
     }
     // env overrides follow the w013 rule
     {
@@ -414,7 +439,8 @@ int main() {
         };
         moe_exec_rates only = moe_exec_rates_seed({});
         moe_exec_rates_apply_env(only, cpu_gflops_fn);
-        CHECK(only.cpu_gflops == 250.0 && only.cpu_gbps == PLACEMENT_CPU_EXPERT_GBPS_DEFAULT && only.h2d_gbps == 20.0,
+        CHECK(only.cpu_gflops == 250.0 && only.cpu_gbps == PLACEMENT_CPU_EXPERT_GBPS_DEFAULT && only.h2d_gbps == 20.0 &&
+                  only.dev_gflops == MOE_EXEC_DEV_GFLOPS_PER_ROW_SEED,
               "GGML_SYCL_MOE_EXEC_CPU_GFLOPS moves only the CPU GEMM rate");
         auto bad_fn = [](const char * name) -> const char * {
             return std::string(name) == "GGML_SYCL_MOE_EXEC_CPU_GFLOPS" ? "-5" : nullptr;
