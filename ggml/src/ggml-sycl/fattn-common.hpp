@@ -8,6 +8,7 @@
 #define GGML_SYCL_FATTN_COMMON_HPP
 
 #include "common.hpp"
+#include "fattn-rel.hpp"
 #include "presets.hpp"
 
 // Flash Attention constants
@@ -300,6 +301,10 @@ struct fattn_params {
     bool multi_token_decode;          // Enable per-query position-based causal masking
     const int32_t * q_positions;      // [n_queries] Position for each query token (for causal boundary)
     int32_t kv_base_pos;              // Base position of KV cache (typically 0, used for offset calculation)
+
+    // Inkling's relative-position bias (src[6..8]); rel.table == nullptr when the op carries none (Inkling Task 30f,
+    // llama.cpp-vuw7)
+    fattn_rel_args rel;
 };
 
 // Whether the D=512 tile launcher (launch_fattn_tile_d512, fattn-tile.hpp)

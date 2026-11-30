@@ -6766,8 +6766,9 @@ struct ggml_backend_sycl_context {
         sycl::queue *         alloc_queue = nullptr;
     };
 
-    // Device copies of the operands that resolve to memory that is not device USM: the sinks, and a mask that is not a
-    // staged graph input. One slot per operand, reused by every FlashAttention op of the context.
+    // Device copies of the operands that resolve to memory that is not device USM: the sinks, a mask that is not a
+    // staged graph input, and the rel bias table and positions when they are not device USM. One slot per operand,
+    // reused by every FlashAttention op of the context.
     struct fattn_operand_stage {
         struct slot {
             void *                dev      = nullptr;
@@ -6777,6 +6778,9 @@ struct ggml_backend_sycl_context {
 
         slot          sinks;
         slot          mask;
+        slot          rel_table;
+        slot          rel_q_pos;
+        slot          rel_kv_pos;
         sycl::queue * alloc_queue = nullptr;
     };
 
@@ -8465,6 +8469,12 @@ struct ggml_backend_sycl_context {
         // catch it and force a re-record instead.
         int64_t      mask_ne[GGML_MAX_DIMS]  = { 0, 0, 0, 0 };
         int64_t      sinks_ne[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
+        // Inkling Task 30f (llama.cpp-vuw7): the rel bias table and positions (src[6..8]). q_pos's shape follows Q's.
+        const void * rel_table                    = nullptr;
+        const void * rel_q_pos                    = nullptr;
+        const void * rel_kv_pos                   = nullptr;
+        int64_t      rel_table_ne[GGML_MAX_DIMS]  = { 0, 0, 0, 0 };
+        int64_t      rel_kv_pos_ne[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
     };
 
     std::vector<fa_graph_ptr_snapshot> fa_graph_ptrs;

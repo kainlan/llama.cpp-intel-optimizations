@@ -160,7 +160,7 @@ HANDLE_POINTER = re.compile(r"\bmem_handle\s*\*")
 
 # The owners the release must reach: every by-value handle of the two groups.
 V2_AUTO_OWNERS = ("block_table_owner", "seq_lens_owner", "temp_buf_owner")
-STAGE_SLOTS = ("sinks", "mask")
+STAGE_SLOTS = ("sinks", "mask", "rel_table", "rel_q_pos", "rel_kv_pos")
 # The release, group by group: the call the context-level function makes, the function it calls, and the owners
 # that function must hand to a release.
 GROUP_RELEASES = (

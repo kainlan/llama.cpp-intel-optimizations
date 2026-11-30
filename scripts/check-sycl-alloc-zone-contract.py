@@ -5320,8 +5320,10 @@ def b1_tree(files, keep_test_reads=False):
         replace_between("fattn.cpp", 'if (strcmp(force, "onednn") == 0 && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled) {',
                         '                    GGML_SYCL_KTRACE("fattn FORCE=onednn"', FORCE_OPEN),
         replace_regex("fattn.cpp", r"ggml_sycl_flash_attn_ext_onednn_plan\((?=\s*params)", "ggml_sycl_fattn_routed_plan(", 3),
-        replace_once("fattn.cpp", "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled) {",
-                     "if (!safe_decode && " + GATE_DEFAULT + ") {"),
+        # Inkling Task 30f (llama.cpp-vuw7): the default arm is closed to a rel op; the closure stays in b1's tree.
+        replace_once("fattn.cpp", "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled && "
+                     "params.rel.table == nullptr) {",
+                     "if (!safe_decode && " + GATE_DEFAULT + " && params.rel.table == nullptr) {"),
         replace_once("fattn.cpp", "if (d512_onednn_enabled && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled) {",
                      "if (d512_onednn_enabled && " + GATE_D512 + ") {"),
         append_to("fattn.cpp", B1_FATTN_TAIL),
@@ -6245,22 +6247,28 @@ def matrix_cases_s2d2():
     SHAPE_CALL = "    const fattn_params p = ggml_sycl_fattn_shape_of(dst);\n"
     ROUTED_CALL = "if (!ggml_sycl_fattn_onednn_routed(params, f.head_dim_v, false, nullptr, nullptr)) {"
     FLASH_OPEN = "void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor safe_dst) {\n"
-    DEFAULT_ARM = "if (!safe_decode && " + GATE_DEFAULT + ") {"
+    DEFAULT_ARM = "if (!safe_decode && " + GATE_DEFAULT + " && params.rel.table == nullptr) {"
     D512_ARM = "if (d512_onednn_enabled && " + GATE_D512 + ") {"
     # 37: the default oneDNN SDPA arm and the route
     A(Case("37", "the default arm restored to its inline flag test and direct plan call", b1(
-        replace_once("fattn.cpp", DEFAULT_ARM, "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled) {"),
+        replace_once("fattn.cpp", DEFAULT_ARM,
+                     "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled && "
+                     "params.rel.table == nullptr) {"),
         replace_once("fattn.cpp", "plan      = ggml_sycl_fattn_routed_plan(params,", "plan      = ggml_sycl_flash_attn_ext_onednn_plan(params,")),
         "FAIL", "P-ROUTE", "onednn-call", planted=False))
     A(Case("37", "the default arm restored: its direct plan call is named too", b1(
-        replace_once("fattn.cpp", DEFAULT_ARM, "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled) {"),
+        replace_once("fattn.cpp", DEFAULT_ARM,
+                     "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled && "
+                     "params.rel.table == nullptr) {"),
         replace_once("fattn.cpp", "plan      = ggml_sycl_fattn_routed_plan(params,", "plan      = ggml_sycl_flash_attn_ext_onednn_plan(params,")),
         "FAIL", "P-ROUTE", "plan-call", planted=False))
     A(Case("37", "the default arm's branch also tests g_sycl_fa_onednn_enabled", b1(
-        replace_once("fattn.cpp", DEFAULT_ARM, "if (!safe_decode && g_sycl_fa_onednn_enabled && " + GATE_DEFAULT + ") {")),
+        replace_once("fattn.cpp", DEFAULT_ARM, "if (!safe_decode && g_sycl_fa_onednn_enabled && " + GATE_DEFAULT +
+                     " && params.rel.table == nullptr) {")),
         "FAIL", "P-ROUTE", "onednn-call", planted=False))
     A(Case("37", "the default arm's branch also tests g_sycl_paged_v2_enabled", b1(
-        replace_once("fattn.cpp", DEFAULT_ARM, "if (!safe_decode && !g_sycl_paged_v2_enabled && " + GATE_DEFAULT + ") {")),
+        replace_once("fattn.cpp", DEFAULT_ARM, "if (!safe_decode && !g_sycl_paged_v2_enabled && " + GATE_DEFAULT +
+                     " && params.rel.table == nullptr) {")),
         "FAIL", "P-ROUTE", "onednn-call", planted=False))
     A(Case("37", "the d512 arm's branch also tests g_sycl_fa_onednn_enabled", b1(
         replace_once("fattn.cpp", D512_ARM, "if (d512_onednn_enabled && g_sycl_fa_onednn_enabled && " + GATE_D512 + ") {")),

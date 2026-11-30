@@ -80114,6 +80114,10 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const ggml_tensor * V     = node->src[2];
         const ggml_tensor * mask  = node->src[3];
         const ggml_tensor * sinks = node->src[4];
+        // Inkling Task 30f (llama.cpp-vuw7): the rel bias table and positions. q_pos's shape follows Q's.
+        const ggml_tensor * rel_table  = node->src[6];
+        const ggml_tensor * rel_q_pos  = node->src[7];
+        const ggml_tensor * rel_kv_pos = node->src[8];
 
         const void * q_ptr      = resolve_for_graph(Q);
         const void * k_ptr      = resolve_for_graph(K);
@@ -80121,6 +80125,9 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const void * dst_ptr    = resolve_for_graph(node);
         const void * mask_ptr   = resolve_for_graph(mask);
         const void * sinks_ptr  = resolve_for_graph(sinks);
+        const void * rel_table_ptr  = resolve_for_graph(rel_table);
+        const void * rel_q_pos_ptr  = resolve_for_graph(rel_q_pos);
+        const void * rel_kv_pos_ptr = resolve_for_graph(rel_kv_pos);
         auto         dims_match = [](const int64_t recorded[GGML_MAX_DIMS], const ggml_tensor * tensor) {
             for (int d = 0; d < GGML_MAX_DIMS; ++d) {
                 const int64_t current = tensor ? tensor->ne[d] : 0;
@@ -80140,13 +80147,20 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
             // (see task comment c-wbw9), but a shape drift at an unchanged
             // pointer must still force a re-record rather than replay
             // against the wrong n_kv/mask extents.
-            !dims_match(snap.mask_ne, mask) || !dims_match(snap.sinks_ne, sinks)) {
+            !dims_match(snap.mask_ne, mask) || !dims_match(snap.sinks_ne, sinks) || rel_table_ptr != snap.rel_table ||
+            rel_q_pos_ptr != snap.rel_q_pos || rel_kv_pos_ptr != snap.rel_kv_pos ||
+            !dims_match(snap.rel_table_ne, rel_table) || !dims_match(snap.rel_kv_pos_ne, rel_kv_pos)) {
             GGML_SYCL_DEBUG("[SYCL-GRAPH] FA pointer/shape drift detected; re-recording graph\n");
-            GGML_SYCL_DEBUG("[SYCL-GRAPH] FA ptrs current q=%p k=%p v=%p dst=%p mask=%p sinks=%p\n", q_ptr, k_ptr,
-                            v_ptr, dst_ptr, mask_ptr, sinks_ptr);
+            GGML_SYCL_DEBUG(
+                "[SYCL-GRAPH] FA ptrs current q=%p k=%p v=%p dst=%p mask=%p sinks=%p rel_table=%p rel_q_pos=%p "
+                "rel_kv_pos=%p\n",
+                q_ptr, k_ptr, v_ptr, dst_ptr, mask_ptr, sinks_ptr, rel_table_ptr, rel_q_pos_ptr, rel_kv_pos_ptr);
 
-            GGML_SYCL_DEBUG("[SYCL-GRAPH] FA ptrs recorded q=%p k=%p v=%p dst=%p mask=%p sinks=%p\n", snap.q, snap.k,
-                            snap.v, snap.dst, snap.mask, snap.sinks);
+            GGML_SYCL_DEBUG(
+                "[SYCL-GRAPH] FA ptrs recorded q=%p k=%p v=%p dst=%p mask=%p sinks=%p rel_table=%p rel_q_pos=%p "
+                "rel_kv_pos=%p\n",
+                snap.q, snap.k, snap.v, snap.dst, snap.mask, snap.sinks, snap.rel_table, snap.rel_q_pos,
+                snap.rel_kv_pos);
             return false;
         }
     }

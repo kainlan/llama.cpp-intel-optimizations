@@ -2854,6 +2854,18 @@ set_tests_properties(sycl-kv-room-cost PROPERTIES
     TIMEOUT 60
 )
 
+# Inkling Task 30f (llama.cpp-vuw7): Inkling's rel bias bucket rule and row lookup (fattn-rel.hpp). SYCL-free header,
+# no -fsycl, links nothing. Pins the rule against the API comment in ggml.h.
+add_executable(test-fattn-rel-bucket
+    tests/test-fattn-rel-bucket.cpp
+)
+target_include_directories(test-fattn-rel-bucket PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME sycl-fattn-rel-bucket COMMAND test-fattn-rel-bucket)
+set_tests_properties(sycl-fattn-rel-bucket PROPERTIES
+    LABELS "sycl;fattn;hostonly"
+    TIMEOUT 60
+)
+
 # llama.cpp-36j0: the MoE executor's per-layer cost. The header includes only
 # ggml.h, kv-room-cost.hpp and the STL: host-only, no -fsycl, links only
 # ggml-base. Pins the Qwen3.8/B70 and GPT-OSS/B50 shapes the brief measured.

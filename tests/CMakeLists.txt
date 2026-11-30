@@ -6003,8 +6003,8 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
-# FlashAttention's persistent device buffers (the staged sinks and mask, the auto-V2 partition buffers) are members of
-# the backend context, which every tool frees before the model: no thread_local in fattn.cpp holds a cache allocation,
+# FlashAttention's persistent device buffers (the staged sinks, mask and rel bias operands, the auto-V2 partition
+# buffers) are members of the backend context, which every tool frees before the model: no thread_local in fattn.cpp holds a cache allocation,
 # every owner is a mem_handle by value, and the context's destructor releases them once, after it has waited for its
 # queues and destroyed its executable graph. A thread_local holder outlived every model on a thread that never exits,
 # so the last model's release found the VRAM arena held. A mutant per claim. Text only: no device, no model.
@@ -6024,6 +6024,17 @@ if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-fattn-src-slots-source
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-fattn-src-slots-source.py
+        LABEL "sycl;python;source-assert"
+        TIMEOUT 120)
+endif()
+
+# Inkling Task 30f (llama.cpp-vuw7): Inkling's rel bias (src[6..8]) reaches only SYCL routes that add it. The supports
+# check admits a rel op only through ggml_sycl_fattn_rel_routes_ready, the routes with no rel arm are closed at
+# dispatch, and every launcher adds the bias or refuses a rel op first. Text only.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-fattn-rel-bias-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-fattn-rel-bias-source.py
         LABEL "sycl;python;source-assert"
         TIMEOUT 120)
 endif()
