@@ -15,10 +15,10 @@ the Q1_0/NVFP4 direct MMID route runs ahead of. This gate holds both:
   G2  the classifier tests the fused name before the gate name (the fused name contains "ffn_gate") and answers GATE_UP;
   G3  every switch on the role names all five roles and has no default arm, and there are at least the two known ones
       (the role's name and the gate/up/down group registry, where GATE_UP only breaks);
-  G4  the resident and the staged claims both admit GATE_UP (Task 29f1). The ring will stage a fused gate_up host matrix
-      as a fourth role once Task 29d (llama.cpp-3o4f) lands; until then the ring's index counts a GATE_UP host entry as
-      untriplet, and its layer is not claimed. The claim names no GATE_UP and reads the role only to refuse a weight
-      the classifier does not name, before it reads the plan, and a tiled down;
+  G4  the resident and the staged claims both admit GATE_UP (Task 29f1); whether the ring takes a host layer that
+      holds one is the ring index's answer (moe_stream_layer_claimed, n_untriplet), not the claim's. The claim names
+      no GATE_UP and reads the role only to refuse a weight the classifier does not name, before it reads the plan,
+      and a tiled down;
   G5  none of the paired gate/up paths takes GATE_UP: the gate/up XMX bundle and the two single-XMX helpers name GATE
       and UP alone, and the pair scan matches a GLU only to a layer that has both a gate output and an up output;
   G6  the PP MoE ring's consumer test skips UNKNOWN only, so a fused weight's type counts;
@@ -338,6 +338,9 @@ def check_roles(s: Sources) -> None:
     # The claim's three reads of the role: its declaration, the UNKNOWN refusal and the tiled-down refusal.
     if len(re.findall(r"\brole\b", claim)) != 3:
         raise ContractError("FAIL [pin G4]: the claim reads the role other than to refuse UNKNOWN and a tiled down")
+    # The claim goes straight from its UNKNOWN refusal to the plan, whatever a test between them would spell.
+    if squash(CLAIM_GATE + " " + CLAIM_PLANNED) not in claim:
+        raise ContractError("FAIL [pin G4]: the claim tests something between its UNKNOWN refusal and the plan")
     # G5
     if squash(BUNDLE_ROLE) not in block(be, BUNDLE_FN, "G5", "the gate/up XMX bundle"):
         raise ContractError("FAIL [pin G5]: the gate/up XMX bundle admits a role other than GATE and UP")
@@ -575,6 +578,13 @@ def self_test(raws: dict[str, str]) -> int:
                   "    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
                   "    if (host_staged && role != MOE_TENSOR_GATE && role != MOE_TENSOR_UP && "
                   "role != MOE_TENSOR_DOWN) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;")])
+    expect_fail("staged-claim-refuses-by-classifier", "G4", B,
+                [("    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;",
+                  "    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    if (host_staged && moe_classify_tensor(weight->name) > MOE_TENSOR_DOWN) {\n"
+                  "        return false;\n    }\n"
                   "    layout_mode planned_layout = GGML_LAYOUT_AOS;")])
     expect_fail("claim-admits-unknown", "G4", B,
                 [("    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"

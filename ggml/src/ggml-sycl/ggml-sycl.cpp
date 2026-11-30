@@ -92449,10 +92449,10 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_sycl::place
     if (!weight || !ggml_sycl_moe_pp_batched_takes_type(weight->type)) {
         return false;
     }
-    // A fused gate_up weight (MOE_TENSOR_GATE_UP) is one plain matrix per expert to this executor, resident or staged.
-    // The ring will stage its host matrices as a fourth role once Task 29d (llama.cpp-3o4f) lands, and the WOQ arm
-    // repacks them per window (Task 29f2). Until then the ring's index counts a GATE_UP host entry as untriplet
-    // (n_untriplet), so its layer is not claimed. A weight the classifier does not name is claimed by neither.
+    // A fused gate_up weight (MOE_TENSOR_GATE_UP) is one plain matrix per expert to this executor, resident or staged,
+    // so this claim admits it either way. Whether the ring takes a host layer that holds one is the ring index's
+    // answer, not this claim's: moe_stream_layer_claimed refuses a layer with a host entry the ring cannot stage
+    // (n_untriplet). A weight the classifier does not name is claimed by neither.
     const moe_tensor_type role = moe_classify_tensor(weight->name ? weight->name : "");
     if (role == MOE_TENSOR_UNKNOWN) {
         return false;
