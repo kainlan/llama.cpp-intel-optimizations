@@ -115,8 +115,9 @@ def test_r2_supports_gate():
     assert supports_gate(FATTN)
 
 
-# "None yet": while no launcher is ARMED, the predicate returns false and nothing else. Inkling Task 30h-2
-# (llama.cpp-baft) makes it admit the armed shapes and removes this pin.
+# "None yet": while no launcher is ARMED, the predicate returns false and nothing else. Inkling Task 30g-1
+# (llama.cpp-j0tt) first widens it (ARMED gains esimd and vec, so this pin stops applying); Inkling Task 30h-2
+# (llama.cpp-baft) makes it return true and removes the pin.
 def test_r2_routes_ready_none_yet():
     if ARMED == ():
         assert routes_ready_returns(FATTN) == ["return false;"]
