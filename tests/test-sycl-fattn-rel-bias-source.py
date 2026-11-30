@@ -9,9 +9,9 @@ Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU 
   R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first; the decode
       arms add it unconditionally, after the softcap block and before slope*mask, with the mask's own cell index: one
       cell ahead where the kernel loads the mask one cell ahead (ESIMD, VEC), in place where it reads the mask in place
-      (the forced XMX-v2 decode kernels, from the Q head's row); the XMX-v2 prompt leaf (Inkling Task 30h-1,
-      llama.cpp-ork9) adds it in the same place, only for a cell inside ne11, from its queries' rows looked up before
-      the KV loop;
+      (the forced XMX-v2 decode kernels, from the Q head's row); and, from Inkling Task 30h-1 (llama.cpp-ork9), the
+      XMX-v2 prompt leaf adds it in the same place, only for a cell inside ne11, from its queries' rows looked up
+      before the KV loop;
   R5. (from Inkling Task 30h-2, llama.cpp-baft) every launcher the supports check can reach is ARMED and the predicate
       is true;
   R6. (from Inkling Task 30g-2, llama.cpp-bd21) a forced rel op takes the GGML_SYCL_FA_FORCE_PATH names whose kernels
@@ -445,8 +445,8 @@ def test_mutant_r4_xmx_row_inactive():
         assert m != text and not row_is_q_head(m, name), name
 
 
-# The XMX-v2 launchers, the decode ones and the prompt leaf's (Inkling Task 30h-1, llama.cpp-ork9), hand the op's rel
-# args to their kernel: a copy for the by-value capture, passed just before the nd_item.
+# The XMX-v2 launchers, the decode ones and the prompt leaf's, hand the op's rel args to their kernel: a copy for the
+# by-value capture, passed just before the nd_item. The leaf's joined in Inkling Task 30h-1 (llama.cpp-ork9).
 XMX_LAUNCHER_REL = (re.compile(r"\bconst\s+fattn_rel_args\s+rel\s*=\s*params\.rel\s*;"),
                     re.compile(r"\bnb33\s*,\s*(?:packed_batch_stride\s*,\s*packed_head_stride\s*,\s*"
                                r"packed_block_stride\s*,\s*n_partitions\s*,\s*)?rel\s*,\s*item\s*,"))
@@ -474,14 +474,16 @@ def test_mutant_r4_xmx_launcher_empty_rel():
         assert m != text and not launcher_passes_rel(m, name), name
 
 
-# The XMX-v2 prompt leaf (Inkling Task 30h-1, llama.cpp-ork9). A lane holds one cell of the sub-group's TM query rows,
+# The XMX-v2 prompt leaf, Inkling Task 30h-1 (llama.cpp-ork9). A lane holds one cell of the sub-group's TM query rows,
 # so the leaf looks up the TM rows once, before the KV loop, from the absolute query index and the Q head (a query past
 # ne01 gets the empty row), and adds row r's bias of the lane's absolute cell after the softcap block and before the
 # mask, as the only statement of the guard that keeps the cell inside ne11 (rel.kv_pos holds ne11 cells). Each part
 # once.
 LEAF_PARTS = {
-    "row": re.compile(r"\brel_rows\[r\]\s*=\s*fattn_rel_row_at\(\s*rel\s*,\s*head\s*,\s*ic0\s*\+\s*sg_q_base\s*\+\s*r"
-                      r"\s*,\s*sequence\s*\)\s*;"),
+    "row": re.compile(r"\bfattn_rel_row\s+rel_rows\[TM\]\s*;\s*(?:#\s*pragma\s+unroll\s+)?"
+                      r"for\s*\(\s*int\s+r\s*=\s*0\s*;\s*r\s*<\s*TM\s*;\s*\+\+r\s*\)\s*\{\s*"
+                      r"rel_rows\[r\]\s*=\s*fattn_rel_row_at\(\s*rel\s*,\s*head\s*,\s*ic0\s*\+\s*sg_q_base\s*\+\s*r"
+                      r"\s*,\s*sequence\s*\)\s*;\s*\}"),
     "loop": re.compile(r"\bfor\s*\(\s*int\s+kv_start\s*=\s*0\s*;"),
     "guard": re.compile(r"\bif\s*\(\s*kv_start\s*\+\s*kv_col\s*\+\s*lane\s*<\s*ne11\s*\)\s*\{"),
     "add": re.compile(r"\blane_QK\[r\]\s*\+=\s*fattn_rel_bias_at\(\s*rel_rows\[r\]\s*,\s*kv_start\s*\+\s*kv_col\s*\+"
@@ -543,6 +545,8 @@ LEAF_MUTANTS = {
     # the query index within the work-group's block instead of the op's
     "row query local": lambda t: t.replace(leaf_part(t, "row"), leaf_part(t, "row").replace("ic0 + ", "", 1), 1),
     "row kv head": lambda t: t.replace(leaf_part(t, "row"), leaf_part(t, "row").replace("head", "kv_head", 1), 1),
+    # only the first query's row looked up; the others stay empty
+    "row loop short": lambda t: t.replace(leaf_part(t, "row"), leaf_part(t, "row").replace("r < TM", "r < 1", 1), 1),
 }
 
 
