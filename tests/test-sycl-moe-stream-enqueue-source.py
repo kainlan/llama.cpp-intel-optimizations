@@ -886,7 +886,8 @@ CHOOSE_SIG = "inline moe_batch_executor_choice choose_moe_batch_executor("
 IMMUTABLE_HOST_USE = ("if (recipe.kind == moe_batch_executor::HOST_CPU && "
                       "moe_type_has_immutable_host_recipe(recipe.request.type)) {")
 IMMUTABLE_ISLAND_USE = "if (ggml_sycl::moe_type_has_immutable_host_recipe(type)) { return false; }"
-# The ring stages no expert of either type (moe_pp_batched_takes_staged_type, beside the predicate).
+# The ring's staged-type question asking the predicate: absent since Task 29c (2026-11-30), when NVFP4 became a staged
+# type. Immutability is the host recipe's, not a staging rule (moe_pp_batched_takes_staged_type).
 IMMUTABLE_STAGED_USE = "return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && "
 # The validator checks the direct kernel's recipe by the kernel the recipe names.
 DIRECT_KERNEL_KEY = "if (recipe.kernel == moe_route_kernel::DEVICE_MMVQ_Q1_NVFP4_AOS) {"
@@ -903,8 +904,8 @@ def claim_staging_mirrors_serving(sycl: str, batch_hpp: str, tables_hpp: str = T
     asks no kernel predicate. The executor choice asks no type either, so it takes every kernel the capability query
     answers, Q1_0 and NVFP4 included; the recipe validator keys the direct kernel's exact workspace check by that
     kernel. One predicate names Q1_0 and NVFP4, for their immutable host recipe, defined in moe-mmvq-tables.hpp, and
-    only the validator's host check, the prompt CPU island and the ring's staged-type question ask it; the old
-    direct-kernel predicate and refusal are gone."""
+    only the validator's host check and the prompt CPU island ask it; the ring's staged-type question does not (Task
+    29c). The old direct-kernel predicate and refusal are gone."""
     n = norm(sycl)
     b = norm(batch_hpp)
     t = norm(tables_hpp)
@@ -917,7 +918,7 @@ def claim_staging_mirrors_serving(sycl: str, batch_hpp: str, tables_hpp: str = T
             and ROUTE_CAP_ASK in body(n, BUILD_SIG)
             and n.count("ggml_sycl_moe_staged_capability_refusal(") == 2
             and t.count(IMMUTABLE_SIG + " " + IMMUTABLE_BODY) == 1
-            and t.count(IMMUTABLE_CALL) == 2 and t.count(IMMUTABLE_STAGED_USE) == 1
+            and t.count(IMMUTABLE_CALL) == 1 and t.count(IMMUTABLE_STAGED_USE) == 0
             and b.count(IMMUTABLE_CALL) == 1 and validate.count(IMMUTABLE_HOST_USE) == 1
             and n.count(IMMUTABLE_CALL) == 1 and n.count(IMMUTABLE_ISLAND_USE) == 1
             and validate.count(DIRECT_KERNEL_KEY) == 1
@@ -932,10 +933,10 @@ def test_staging_mirrors_serving():
     assert claim_staging_mirrors_serving(SYCL, BATCH_HPP), first_missing(
         "ggml/src/ggml-sycl/ggml-sycl.cpp, moe-resolved-batch.hpp and moe-mmvq-tables.hpp: whole files (the "
         "capability refusal body and the island's use are searched in the first; the validator and the executor "
-        "choice in the second; the predicate and the staged-type use in the third)",
+        "choice in the second; the predicate in the third)",
         norm(SYCL) + " " + norm(BATCH_HPP) + " " + norm(TABLES_HPP),
         STAGED_CAP_SIG + " {", *STAGED_CAP_STEPS, ROUTE_CAP_ASK, IMMUTABLE_ISLAND_USE, IMMUTABLE_SIG,
-        IMMUTABLE_STAGED_USE, IMMUTABLE_HOST_USE, DIRECT_KERNEL_KEY)
+        IMMUTABLE_HOST_USE, DIRECT_KERNEL_KEY)
 
 
 def test_staging_mirrors_serving_mutants():
@@ -972,8 +973,10 @@ def test_staging_mirrors_serving_mutants():
                         "if (type == GGML_TYPE_Q1_0 || type == GGML_TYPE_NVFP4) { return false; }"), BATCH_HPP)
     # The predicate losing one of its types.
     assert not c(SYCL, BATCH_HPP, mutate(TABLES_HPP, IMMUTABLE_BODY, "{ return type == GGML_TYPE_Q1_0; }"))
-    # The ring's staged-type question dropping the predicate, so an NVFP4 host expert would be staged.
-    assert not c(SYCL, BATCH_HPP, mutate(TABLES_HPP, IMMUTABLE_STAGED_USE, "return "))
+    # The ring's staged-type question asking the predicate again, so an NVFP4 host expert would not be staged.
+    staged_type_return = "inline bool moe_pp_batched_takes_staged_type(enum ggml_type type) { return "
+    assert not c(SYCL, BATCH_HPP, mutate(TABLES_HPP, staged_type_return, staged_type_return +
+                                         "!ggml_sycl::moe_type_has_immutable_host_recipe(type) && "))
     # The old predicate's name coming back.
     assert not c(SYCL, BATCH_HPP,
                  mutate(TABLES_HPP, IMMUTABLE_SIG,

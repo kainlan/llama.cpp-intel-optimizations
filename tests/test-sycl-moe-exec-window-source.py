@@ -91,7 +91,8 @@ PHASE_LOOP = "for (size_t p = 0; p < phases.size() && !gemm_declined; ++p) {"
 STREAM_CALL_DECL = "ggml_sycl_moe_stream_call stream_call;"
 PROMPT_BRANCH = "if (ne12 != 1) {"
 CLAIM_BEGIN = "if (ids->ne[1] > 1 && ggml_sycl_moe_stream_prepare(ctx, src0, ids, stream_call)) {"
-CLAIM = "pp_onednn_batched_claims_staged_layer = ctx.moe_stream->executor_claims(stream_call.layer);"
+CLAIM = ("pp_onednn_batched_claims_staged_layer = !mmid_second_pass && "
+         "ctx.moe_stream->executor_claims(stream_call.layer);")
 
 
 def claim_stream_call_at_function_scope(sycl: str) -> bool:

@@ -281,8 +281,9 @@ namespace ggml_sycl {
 // Q1_0 and NVFP4 host experts run an immutable recipe: a HOST_CPU recipe whose host workspace is planned for the
 // micro-batch (plan_moe_host_workspace) and checked exactly by validate_moe_execution_recipe, never the pinned buffer
 // pool the other host experts share. The prompt CPU island does not run them for that reason
-// (ggml_sycl_moe_pp_cpu_island_runs_type), and the ring does not stage them (moe_pp_batched_takes_staged_type). On a
-// device they need nothing of their own: the capability query answers the MMVQ_COMPAT id kernel for them, but more
+// (ggml_sycl_moe_pp_cpu_island_runs_type), and, for NVFP4, the ring stages them for the prompt executor all the same
+// (moe_pp_batched_takes_staged_type, Task 29c): immutability is the host recipe's, not a staging rule. On a device
+// they need nothing of their own: the capability query answers the MMVQ_COMPAT id kernel for them, but more
 // narrowly than for other MMVQ id types (only an expert local to the submitting card, in AOS, with a block-aligned K),
 // and validate_moe_execution_recipe checks the direct kernel's recipe by its kernel, not by this type test. They are
 // also the types the MMID direct route in ggml_sycl_mul_mat_id runs on the primary card, so the planner's MMID
@@ -456,7 +457,7 @@ inline bool moe_pp_batched_supports_layout(enum ggml_type        type,
 // The types the batched executor takes from a host-staged ring slot (llama.cpp-3460): the one type question that the
 // staged claim (ggml_sycl_moe_pp_onednn_batched_claims_tensor, host_staged) and the cost model's device-rate seed
 // (moe_exec_dev_gflops_seed) both ask. So the two agree on type, and on type only: the claim can still refuse a type
-// this helper takes while the seed stays at the executor's rate (9000 or 5000). It refuses one with
+// this helper takes while the seed stays at the executor's rate (9000, 5000, or NVFP4's WOQ 4900). It refuses one with
 // GGML_SYCL_MOE_PP_F16_BATCHED_AOS=0, GGML_SYCL_MOE_PP_ONEDNN_F16=0 or the route not selected, in a build without
 // oneDNN, and for a weight with no per-expert entries (moe_pp_batched_has_expert_entries). Two terms:
 //   - an f16 row at AOS: the ring stages a claimed weight's host experts as AOS slots, which the f16 arm dequantizes;
@@ -465,13 +466,13 @@ inline bool moe_pp_batched_supports_layout(enum ggml_type        type,
 //     other type on a hybrid layer (ggml_sycl_moe_pp_batched_admits_op).
 // IQ1_S, IQ1_M and IQ4_XS gained MMVQ-ID kernels in Track C Task H1 (llama.cpp-w4qk), so they now reach the staged
 // claim alongside the other IQ types. MXFP4 has no f16 row at AOS: the ring stages nothing of it, so its layer stays
-// hybrid. NVFP4 has both, and is still left out with Q1_0 by a third term: their host experts run an immutable host
-// recipe with its own planned workspace (moe_type_has_immutable_host_recipe), so a layer with an NVFP4 host expert
-// keeps the route it has (the B50's host route, the CPU island's refusal), and only a prompt whose every NVFP4 expert
-// is on the device runs this executor.
+// hybrid. NVFP4 has both and is staged (owner ruling 2026-11-30, Inkling plan Task 29, withdrawing the 2026-11-24
+// "NVFP4 is not staged"): the executor's WOQ arm repacks a staged NVFP4 slot per window once Task 29f2 lands (until
+// then a windowed op does not run the WOQ arm). Its host experts still run the immutable host recipe for decode and
+// the CPU island still refuses them (moe_type_has_immutable_host_recipe, which this helper does not ask). Q1_0 has no
+// f16 row, so it is never staged.
 inline bool moe_pp_batched_takes_staged_type(enum ggml_type type) {
-    return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && moe_mmvq_admission_supports_type(type) &&
-           moe_pp_batched_f16_supports_layout(type, GGML_LAYOUT_AOS);
+    return moe_mmvq_admission_supports_type(type) && moe_pp_batched_f16_supports_layout(type, GGML_LAYOUT_AOS);
 }
 
 // Whether an expert of `type` has a consumer of the PP MoE oneDNN scratch ring, in any layout: the batched prompt
@@ -536,12 +537,13 @@ inline bool moe_mmid_direct_route_runs_type(enum ggml_type type) {
 }
 
 // Whether the Q1_0/NVFP4 direct MMID route steps aside for a MUL_MAT_ID node so the batched prompt executor runs it:
-// a prompt (more than one token per expert row), a weight the executor claims on the device (every expert planned
-// there, in a layout its tables take: ggml_sycl_moe_pp_onednn_batched_claims_tensor), and a PP MoE oneDNN ring weight
-// slot planned on the device. Without the slot every dispatch of the executor declines (SCRATCH_UNPLANNED), so the
-// route keeps the node. Decode never steps aside: the executor runs prompts only. A node the executor declines before
-// its first submission runs again with the claim suppressed, and the route takes it then
-// (ggml_sycl_mul_mat_id_with_direct_reentry in ggml-sycl.cpp).
+// a prompt (more than one token per expert row), a weight the executor claims on the device (`executor_claims`: every
+// expert planned there, in a layout its tables take, ggml_sycl_moe_pp_onednn_batched_claims_tensor, or a layer the
+// executor takes with its host experts read from the stream ring, pp_onednn_batched_claims_staged_layer), and a PP MoE
+// oneDNN ring weight slot planned on the device. Without the slot every dispatch of the executor declines
+// (SCRATCH_UNPLANNED), so the route keeps the node. Decode never steps aside: the executor runs prompts only. A node
+// the executor declines before its first submission runs again with both claims suppressed, and the route takes it
+// then (ggml_sycl_mul_mat_id_with_direct_reentry in ggml-sycl.cpp).
 inline bool moe_mmid_direct_defers_to_executor(bool prompt, bool executor_claims, size_t ring_weight_slot_bytes) {
     return prompt && executor_claims && ring_weight_slot_bytes > 0;
 }

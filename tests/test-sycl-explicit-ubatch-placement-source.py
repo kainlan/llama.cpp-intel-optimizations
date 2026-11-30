@@ -27,9 +27,12 @@ What this gate pins:
   first non-probe context since the load whose room cost device bytes, whatever that context's micro-batch; the plan
   that context publishes carries a mark every later context's plan copies, so no later context repeats it;
 - the fallback refusal names the largest -ub that fits, from the ring admission's own slot arithmetic;
-- a load that placed its explicit micro-batch keeps the ring at that size for every context whose own micro-batch is no
-  larger: the transaction re-plans the ring for placement_explicit_ubatch_ring_n_ubatch()'s answer, so the re-plan's
-  idempotent return keeps the placed ring instead of releasing it for a smaller one the next context must re-admit;
+- every context whose own micro-batch is no larger than the one the load sized the ring for (the explicit micro-batch
+  it placed, else its planning micro-batch) keeps that ring: the transaction re-plans the ring for
+  pp_moe_onednn_context_ring_n_ubatch()'s answer over the load's record of that micro-batch, which only the load's two
+  ring publishes write (the inventory intake and ggml_sycl_publish_load_ubatch_scratch), never the transaction or the
+  re-plan, so the re-plan's idempotent return keeps the load's ring instead of releasing it for a smaller one the next
+  context must re-admit (the Inkling B50 `llama-bench -p 512 -n 128` refusal, Task 29i, llama.cpp-0c4a);
 - the hold-spill fit credits the planned compute term at the micro-batch the published single-device plan PLACED on
   the device, or, for a plan that named none, at the micro-batch the load measured the term at (the planning
   micro-batch only for an inventory that sent none), read before the demand on both sides of the term's bytes (a rung
@@ -67,6 +70,7 @@ SYCL_CPP = read("ggml/src/ggml-sycl/ggml-sycl.cpp")
 CACHE_CPP = read("ggml/src/ggml-sycl/unified-cache.cpp")
 CACHE_HPP = read("ggml/src/ggml-sycl/unified-cache.hpp")
 ADMISSION_CPP = read("ggml/src/ggml-sycl/moe-scratch-admission.cpp")
+ADMISSION_HPP = read("ggml/src/ggml-sycl/moe-scratch-admission.hpp")
 ZONE_CPP = read("ggml/src/ggml-sycl/zone-sizing.cpp")
 ZONE_HPP = read("ggml/src/ggml-sycl/zone-sizing.hpp")
 LLAMA_H = read("include/llama.h")
@@ -133,13 +137,26 @@ REFUSE_LITERAL = ('"[SYCL-PLAN] runtime context update rejected: PP MoE oneDNN s
                   'host tier (%.1f MB)%s (device=%d)\\n", xub.n_ubatch, xub.ring_bytes / mb, '
                   'xub.max_ring_runtime_bytes / mb, fits, ctx->device);')
 RING_REPLAN = "ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone);"
-# The ring a context re-plans for: the placed micro-batch's when the plan PLACED it and the context's own is no larger.
-RING_N_UBATCH = ("const uint32_t ring_n_ubatch = ggml_sycl::placement_explicit_ubatch_ring_n_ubatch("
-                 "next_plan.explicit_ubatch, next_kv_info.n_ubatch);")
-RING_HELPER_SIG = ("uint32_t placement_explicit_ubatch_ring_n_ubatch(const placement_explicit_ubatch & xub, "
-                   "uint32_t n_ubatch)")
-RING_HELPER_RULE = ("const bool kept = xub.action == pp_moe_onednn_explicit_ubatch_action::PLACE && n_ubatch != 0 && "
-                    "n_ubatch <= xub.n_ubatch; return kept ? xub.n_ubatch : n_ubatch;")
+# The ring a context re-plans for: the one the load sized the ring for when the context's own is no larger. The load's
+# record of it is written by the load's two ring publishes only, so no context's re-plan moves it.
+RING_N_UBATCH = ("const uint32_t ring_n_ubatch = ggml_sycl::pp_moe_onednn_context_ring_n_ubatch("
+                 "ggml_sycl::unified_cache_get_planned_pp_moe_onednn_load_n_ubatch(ctx->device), "
+                 "next_kv_info.n_ubatch);")
+RING_HELPER_SIG = "uint32_t pp_moe_onednn_context_ring_n_ubatch(uint32_t load_n_ubatch, uint32_t n_ubatch)"
+RING_HELPER_RULE = "return n_ubatch != 0 && n_ubatch <= load_n_ubatch ? load_n_ubatch : n_ubatch;"
+LOAD_RECORD_SETTER = "unified_cache_set_planned_pp_moe_onednn_load_n_ubatch("
+POPULATE_GLOBALS_SIG = ("static void populate_inventory_globals(ggml_backend_sycl_context * ctx, "
+                        "const ggml_sycl_tensor_inventory * inventory) {")
+INTAKE_RING_N_UBATCH = ("ggml_sycl::unified_cache_set_planned_pp_moe_onednn_n_ubatch(ctx->device, "
+                        "ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch));")
+INTAKE_LOAD_RECORD = ("ggml_sycl::unified_cache_set_planned_pp_moe_onednn_load_n_ubatch(ctx->device, "
+                      "ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch));")
+PUBLISH_SIG = "static bool ggml_sycl_publish_load_ubatch_scratch(int device, uint32_t n_ubatch) {"
+PUBLISH_RING_N_UBATCH = "ggml_sycl::unified_cache_set_planned_pp_moe_onednn_n_ubatch(device, n_ubatch);"
+PUBLISH_LOAD_RECORD = "ggml_sycl::unified_cache_set_planned_pp_moe_onednn_load_n_ubatch(device, n_ubatch);"
+# The re-plan's idempotent return, the one place a context finds the ring already planned.
+REPLAN_IDEMPOTENT = ("if (n_ubatch == ggml_sycl::unified_cache_get_planned_pp_moe_onednn_n_ubatch(device) && "
+                     "!(kv_zone && kv_zone->readmit)) {")
 LARGEST_FIT = "decision.largest_fitting_n_ubatch = pp_moe_onednn_admit_ring(fit).largest_fitting_n_ubatch;"
 FIT_INPUTS = (
     "fit.runtime_available_bytes = decision.max_ring_runtime_bytes;",
@@ -420,16 +437,23 @@ def claim_refusal_names_the_largest_fit(sycl_cpp: str, admission_cpp: str) -> bo
             and bool(decide) and LARGEST_FIT in decide and all(f in decide for f in FIT_INPUTS))
 
 
-def claim_placed_ring_is_kept_for_smaller_contexts(sycl_cpp: str, cache_cpp: str, cache_hpp: str) -> bool:
-    """The transaction re-plans the ring for the helper's answer, computed once after the fallback refusal, and never
-    for the context's own micro-batch directly. The helper keeps the placed micro-batch only for a plan that PLACED it
-    and a context naming a micro-batch no larger; anything else re-plans for the context's own."""
-    txn = body(norm(sycl_cpp), TXN_SIG)
+def claim_load_ring_is_kept_for_smaller_contexts(sycl_cpp: str, admission_cpp: str, admission_hpp: str) -> bool:
+    """The transaction re-plans the ring for the helper's answer over the load's record, computed once after the
+    fallback refusal, and never for the context's own micro-batch directly. The helper keeps the load's micro-batch
+    only for a context naming a micro-batch no larger; anything else re-plans for the context's own. The record is
+    written beside the ring's planned micro-batch by the load's two ring publishes, the inventory intake and the
+    load's micro-batch publish, and by nothing else in the backend (two calls in all), so neither the transaction nor
+    the re-plan moves it."""
+    n = norm(sycl_cpp)
+    txn = body(n, TXN_SIG)
     return (bool(txn) and txn.count(RING_N_UBATCH) == 1 and txn.count(RING_REPLAN) == 1
             and ordered(txn, REFUSE_LITERAL, RING_N_UBATCH, RING_REPLAN)
             and "ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, next_kv_info.n_ubatch" not in txn
-            and RING_HELPER_RULE in body(norm(cache_cpp), RING_HELPER_SIG)
-            and RING_HELPER_SIG + ";" in norm(cache_hpp))
+            and RING_HELPER_RULE in body(norm(admission_cpp), RING_HELPER_SIG)
+            and RING_HELPER_SIG + ";" in norm(admission_hpp)
+            and ordered(body(n, POPULATE_GLOBALS_SIG), INTAKE_RING_N_UBATCH, INTAKE_LOAD_RECORD)
+            and ordered(body(n, PUBLISH_SIG), PUBLISH_RING_N_UBATCH, PUBLISH_LOAD_RECORD)
+            and n.count(LOAD_RECORD_SETTER) == 2)
 
 
 def claim_fit_credits_the_placed_compute_room(sycl_cpp: str, zone_cpp: str, cache_cpp: str) -> bool:
@@ -658,8 +682,8 @@ def test_refusal_names_the_largest_fit():
     assert claim_refusal_names_the_largest_fit(SYCL_CPP, ADMISSION_CPP)
 
 
-def test_placed_ring_is_kept_for_smaller_contexts():
-    assert claim_placed_ring_is_kept_for_smaller_contexts(SYCL_CPP, CACHE_CPP, CACHE_HPP)
+def test_load_ring_is_kept_for_smaller_contexts():
+    assert claim_load_ring_is_kept_for_smaller_contexts(SYCL_CPP, ADMISSION_CPP, ADMISSION_HPP)
 
 
 def test_fit_credits_the_placed_compute_room():
@@ -861,9 +885,10 @@ def test_mutant_largest_fit_not_from_the_ring_arithmetic_fails():
         SYCL_CPP, _once(ADMISSION_CPP, LARGEST_FIT, "decision.largest_fitting_n_ubatch = in.n_ubatch_default;"))
 
 
-def _ring_kept(sycl_cpp: str = None, cache_cpp: str = None) -> bool:
-    return claim_placed_ring_is_kept_for_smaller_contexts(sycl_cpp if sycl_cpp is not None else SYCL_CPP,
-                                                          cache_cpp if cache_cpp is not None else CACHE_CPP, CACHE_HPP)
+def _ring_kept(sycl_cpp: str = None, admission_cpp: str = None) -> bool:
+    return claim_load_ring_is_kept_for_smaller_contexts(
+        sycl_cpp if sycl_cpp is not None else SYCL_CPP,
+        admission_cpp if admission_cpp is not None else ADMISSION_CPP, ADMISSION_HPP)
 
 
 def test_mutant_ring_replanned_for_the_context_micro_batch_fails():
@@ -873,23 +898,50 @@ def test_mutant_ring_replanned_for_the_context_micro_batch_fails():
                                          RING_REPLAN.replace("ring_n_ubatch", "next_kv_info.n_ubatch", 1)))
 
 
+def test_mutant_ring_kept_from_the_live_ring_fails():
+    """The live ring's micro-batch is what the last context re-planned it for: a ring a larger context grew would be
+    kept for every smaller context after it, holding room no context of the load asked for."""
+    assert not _ring_kept(sycl_cpp=_once(
+        SYCL_CPP, RING_N_UBATCH,
+        RING_N_UBATCH.replace("get_planned_pp_moe_onednn_load_n_ubatch", "get_planned_pp_moe_onednn_n_ubatch", 1)))
+
+
+def test_mutant_ring_kept_only_for_a_placed_micro_batch_fails():
+    """The Inkling B50 refusal (Task 29i, llama.cpp-0c4a): the ring kept only for a PLACED explicit micro-batch, so
+    the default plan's tg128 context released the load's 512 ring and could not admit a 128 one beside bytes no term
+    names (llama.cpp-tyol)."""
+    assert not _ring_kept(admission_cpp=_once(
+        ADMISSION_CPP, RING_HELPER_RULE, "return n_ubatch;"))
+
+
 def test_mutant_ring_kept_for_a_larger_context_fails():
-    """A context above the placed micro-batch would dispatch more rows than the kept ring's slots hold."""
-    assert not _ring_kept(cache_cpp=_once(CACHE_CPP, RING_HELPER_RULE,
-                                          RING_HELPER_RULE.replace(" && n_ubatch <= xub.n_ubatch", "", 1)))
-
-
-def test_mutant_ring_kept_for_a_plan_that_placed_nothing_fails():
-    """Only PLACE sized the zone for the micro-batch; a refused or ungrown plan has no placed ring to keep."""
-    assert not _ring_kept(cache_cpp=_once(
-        CACHE_CPP, RING_HELPER_RULE,
-        RING_HELPER_RULE.replace("xub.action == pp_moe_onednn_explicit_ubatch_action::PLACE && ", "", 1)))
+    """A context above the load's micro-batch would dispatch more rows than the kept ring's slots hold."""
+    assert not _ring_kept(admission_cpp=_once(ADMISSION_CPP, RING_HELPER_RULE,
+                                              RING_HELPER_RULE.replace(" && n_ubatch <= load_n_ubatch", "", 1)))
 
 
 def test_mutant_ring_kept_for_a_context_naming_no_micro_batch_fails():
     """A context at 0 names no micro-batch: the re-plan reports it rather than answer for it."""
-    assert not _ring_kept(cache_cpp=_once(CACHE_CPP, RING_HELPER_RULE,
-                                          RING_HELPER_RULE.replace("n_ubatch != 0 && ", "", 1)))
+    assert not _ring_kept(admission_cpp=_once(ADMISSION_CPP, RING_HELPER_RULE,
+                                              RING_HELPER_RULE.replace("n_ubatch != 0 && ", "", 1)))
+
+
+def test_mutant_load_record_not_written_by_the_intake_fails():
+    """Without the intake's write, a load that never re-publishes its micro-batch keeps the previous load's record."""
+    assert not _ring_kept(sycl_cpp=_once(SYCL_CPP, INTAKE_LOAD_RECORD, ""))
+
+
+def test_mutant_load_record_not_written_by_the_micro_batch_publish_fails():
+    """A placed explicit micro-batch and a fallback to the planning shape publish through
+    ggml_sycl_publish_load_ubatch_scratch: without its write the record names a ring the zone was not sized for."""
+    assert not _ring_kept(sycl_cpp=_once(SYCL_CPP, PUBLISH_LOAD_RECORD, ""))
+
+
+def test_mutant_load_record_written_by_the_replan_fails():
+    """A re-plan that wrote the record would make the live ring the load's, as the live-ring mutant does."""
+    assert not _ring_kept(sycl_cpp=_once(
+        SYCL_CPP, REPLAN_IDEMPOTENT,
+        REPLAN_IDEMPOTENT + " ggml_sycl::unified_cache_set_planned_pp_moe_onednn_load_n_ubatch(device, n_ubatch);"))
 
 
 def test_mutant_fit_credits_an_unplaced_room_fails():

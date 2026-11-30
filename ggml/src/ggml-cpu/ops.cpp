@@ -8962,6 +8962,13 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// The column of the rel bias table (ggml_flash_attn_ext_set_rel_bias) that the distance q_pos - kv_pos selects: the
+// distance when it lies in [0, n_bucket - 1), else the last column. An empty cell (kv_pos < 0) takes the last column.
+static inline int64_t ggml_fa_rel_bucket(int32_t q_pos, int32_t kv_pos, int64_t n_bucket) {
+    const int64_t d = (int64_t) q_pos - (int64_t) kv_pos;
+    return kv_pos >= 0 && d >= 0 && d < n_bucket - 1 ? d : n_bucket - 1;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -8976,6 +8983,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
+
+    const ggml_tensor * rel_table  = dst->src[6];
+    const ggml_tensor * rel_q_pos  = dst->src[7];
+    const ggml_tensor * rel_kv_pos = dst->src[8];
+    GGML_ASSERT(rel_table == nullptr || kv_rows == nullptr);
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9067,6 +9079,18 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
+        // the rel bias row of this query and head, the query's position and the cells' positions
+        const float * rel_row = rel_table ? (const float *) ((const char *) rel_table->data + iq1 * rel_table->nb[2] +
+                                                             iq2 * rel_table->nb[1] + iq3 * rel_table->nb[3]) :
+                                            nullptr;
+        const int32_t rel_qp =
+            rel_table ?
+                *(const int32_t *) ((const char *) rel_q_pos->data + iq1 * rel_q_pos->nb[0] + iq3 * rel_q_pos->nb[1]) :
+                0;
+        const int32_t * rel_kvp =
+            rel_table ? (const int32_t *) ((const char *) rel_kv_pos->data + iq3 * rel_kv_pos->nb[1]) : nullptr;
+        const int64_t rel_nb = rel_table ? rel_table->ne[0] : 0;
+
         // k indices
         const int ik3 = iq3 / rk3;
         const int ik2 = iq2 / rk2;
@@ -9120,6 +9144,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
             if (logit_softcap != 0.0f) {
                 s = logit_softcap*tanhf(s);
+            }
+
+            if (rel_row) {
+                s += rel_row[ggml_fa_rel_bucket(rel_qp, rel_kvp[ic], rel_nb)];  // rel bias, before the mask
             }
 
             s += mv; // apply mask
@@ -9279,6 +9307,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
+    const ggml_tensor * rel_table  = dst->src[6];
+    const ggml_tensor * rel_q_pos  = dst->src[7];
+    const ggml_tensor * rel_kv_pos = dst->src[8];
+    GGML_ASSERT(rel_table == nullptr || kv_rows == nullptr);
+
     int ir = ir0;
     while (ir < ir1) {
         // q indices for the start of this tile
@@ -9404,6 +9437,21 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 for (int tq = 0; tq < Q_TILE_SZ; tq++) {
                     for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
                         KQ[tq * KV_TILE_SZ + tk] = -INFINITY;
+                    }
+                }
+            }
+
+            // rel bias, before the mask: the tile's rows are queries iq1 .. iq1 + tile_rows - 1 of head iq2
+            if (rel_table) {
+                const int32_t * kvp = (const int32_t *) ((const char *) rel_kv_pos->data + iq3 * rel_kv_pos->nb[1]);
+                for (int tq = 0; tq < tile_rows; tq++) {
+                    const float * row =
+                        (const float *) ((const char *) rel_table->data + (iq1 + tq) * rel_table->nb[2] +
+                                         iq2 * rel_table->nb[1] + iq3 * rel_table->nb[3]);
+                    const int32_t qp = *(const int32_t *) ((const char *) rel_q_pos->data +
+                                                           (iq1 + tq) * rel_q_pos->nb[0] + iq3 * rel_q_pos->nb[1]);
+                    for (int tk = 0; tk < kv_tile; tk++) {
+                        KQ[tq * KV_TILE_SZ + tk] += row[ggml_fa_rel_bucket(qp, kvp[ic + tk], rel_table->ne[0])];
                     }
                 }
             }
@@ -9582,10 +9630,6 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
     GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
     GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
-
-    GGML_ASSERT(dst->src[6] == nullptr &&
-                "flash_attn_ext: the CPU backend does not compute a rel bias (ggml_flash_attn_ext_set_rel_bias) yet; "
-                "Inkling Task 30d adds it");
 
     const int64_t DK = nek0;
     const int64_t DV = nev0;

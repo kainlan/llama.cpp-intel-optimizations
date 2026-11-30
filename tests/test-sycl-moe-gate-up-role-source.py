@@ -15,8 +15,10 @@ the Q1_0/NVFP4 direct MMID route runs ahead of. This gate holds both:
   G2  the classifier tests the fused name before the gate name (the fused name contains "ffn_gate") and answers GATE_UP;
   G3  every switch on the role names all five roles and has no default arm, and there are at least the two known ones
       (the role's name and the gate/up/down group registry, where GATE_UP only breaks);
-  G4  the batched executor's resident claim admits GATE_UP and its staged claim does not: the ring's windows stage the
-      separate gate, up and down host matrices only;
+  G4  the resident and the staged claims both admit GATE_UP (Task 29f1); whether the ring takes a host layer that
+      holds one is the ring index's answer (moe_stream_layer_claimed, n_untriplet), not the claim's. The claim names
+      no GATE_UP and reads the role only to refuse a weight the classifier does not name, before it reads the plan,
+      and a tiled down;
   G5  none of the paired gate/up paths takes GATE_UP: the gate/up XMX bundle and the two single-XMX helpers name GATE
       and UP alone, and the pair scan matches a GLU only to a layer that has both a gate output and an up output;
   G6  the PP MoE ring's consumer test skips UNKNOWN only, so a fused weight's type counts;
@@ -24,11 +26,13 @@ the Q1_0/NVFP4 direct MMID route runs ahead of. This gate holds both:
       called in the sizing loop with no wrapper; the loader holds no strstr of an expert family's name;
   S1  the seam predicate: a prompt, the executor's claim and a planned ring weight slot, all three;
   S2  the direct route's gate ends with `!pp_direct_deferred`, defined once before it from the route's types, the seam
-      predicate, the device's claim and its planned ring weight slot;
+      predicate, the device's claim and its planned ring weight slot, and a staged layer's claim, suppressed on the
+      second pass (Task 29f1): the staged claim is set before the seam, and false for the weight of a node on its
+      second pass;
   S3  the claim the MMID entry asks answers false for the weight of a node on its second pass;
-  S4  the wrapper runs the node once, and once more only when the first pass named it, with the claim suppressed for its
-      weight and the suppression ended on every exit; the dispatcher calls the wrapper, and only the wrapper calls the
-      MMID entry;
+  S4  the wrapper runs the node once, and once more only when the first pass named it, with both executor claims
+      suppressed for its weight and the suppression ended on every exit; the dispatcher calls the wrapper, and only the
+      wrapper calls the MMID entry;
   S5  a decline before the executor's first submission reaches the re-entry and not a throw: the executor marks its
       first submission once, after its scratch claim is marked used and after its last scratch decline, before its
       first queue call, with no queue call before it; the deferred throw in the decline tail needs that mark; the call
@@ -51,7 +55,10 @@ the Q1_0/NVFP4 direct MMID route runs ahead of. This gate holds both:
       the executor nor the direct route, is called once, behind `!pp_direct_deferred`;
   S10 a deferred node whose prompt row-map staging does not fit goes back to the direct route, which needs no row map,
       under a cause of its own (ROW_MAP_STAGING, "row-map-staging"), before the staging refusal; any other node is
-      refused there as before.
+      refused there as before;
+  L1  the ring's weight lookup answers the registered tensor whose name classifies as the role (Task 29f1): the pair
+      registry files a fused gate_up weight under gate_weight, so a lookup by slot would answer it for GATE and nothing
+      for GATE_UP.
 
 Checks run on comment-blanked text. NOT VACUOUS: --self-test runs the gate on in-memory mutants of the real sources.
 Each mutant names the pin that must catch it, and is reported if it survives, if a different pin catches it, or if its
@@ -91,8 +98,7 @@ REGISTRY_SWITCH = "switch (meta.tensor_role) {"
 REGISTRY_FUSED = "case MOE_TENSOR_GATE_UP: break; case MOE_TENSOR_UNKNOWN: break; }"
 CLAIM_FN = "bool host_staged) {"
 CLAIM_ROLE = "const moe_tensor_type role = moe_classify_tensor(weight->name ? weight->name : \"\");"
-CLAIM_TRIPLET = "const bool triplet_role = role == MOE_TENSOR_GATE || role == MOE_TENSOR_UP || role == MOE_TENSOR_DOWN;"
-CLAIM_GATE = "if (!triplet_role && !(role == MOE_TENSOR_GATE_UP && !host_staged)) { return false; }"
+CLAIM_GATE = "if (role == MOE_TENSOR_UNKNOWN) { return false; }"
 CLAIM_PLANNED = "layout_mode planned_layout = GGML_LAYOUT_AOS;"
 BUNDLE_FN = "static bool ggml_sycl_moe_gateup_bundle4_supported(const ggml_tensor * src0, int device) {"
 BUNDLE_ROLE = "if (moe_kind != MOE_TENSOR_GATE && moe_kind != MOE_TENSOR_UP) {"
@@ -116,8 +122,18 @@ SEAM_FN = ("inline bool moe_mmid_direct_defers_to_executor(bool prompt, bool exe
 SEAM_BODY = "{ return prompt && executor_claims && ring_weight_slot_bytes > 0; }"
 ROUTE_CLAIM = "const bool pp_onednn_batched_route = ggml_sycl_moe_pp_onednn_batched_claims_tensor(src0, ctx.device);"
 DEFERRED_DEF = ("const bool pp_direct_deferred = moe_mmid_direct_route_runs_type(src0->type) && "
-                "moe_mmid_direct_defers_to_executor(ne12 != 1, pp_onednn_batched_route, "
+                "moe_mmid_direct_defers_to_executor(ne12 != 1, "
+                "pp_onednn_batched_route || pp_onednn_batched_claims_staged_layer, "
                 "ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(ctx.device));")
+STAGED_LAYER_SET = ("pp_onednn_batched_claims_staged_layer = !mmid_second_pass && "
+                    "ctx.moe_stream->executor_claims(stream_call.layer);")
+LAYER_WEIGHT_FN = ("static const ggml_tensor * ggml_sycl_moe_stream_layer_weight(int layer, "
+                   "ggml_sycl::expert_tensor_role role) {")
+LAYER_WEIGHT_PICK = ("for (const ggml_tensor * w : { it->second.gate_weight, it->second.up_weight, "
+                     "it->second.down_weight }) { if (w != nullptr && "
+                     "ggml_sycl::expert_tensor_role_from_tensor_name(w->name) == role) { return w; } }")
+LAYER_WEIGHT_BODY = ("{ const auto it = g_moe_gate_up_pairs.find(layer); if (it == g_moe_gate_up_pairs.end()) { "
+                     "return nullptr; } " + LAYER_WEIGHT_PICK + " return nullptr; }")
 DIRECT_GATE = ("moe_mmid_direct_route_runs_type(src0->type) && direct_layout == GGML_LAYOUT_AOS && "
                "direct_admission && !pp_direct_deferred) {")
 SUPPRESS_FN = "static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_tensor * weight, int device) {"
@@ -313,10 +329,18 @@ def check_roles(s: Sources) -> None:
     block(be, NAME_FN, "G3", "the role's name")
     # G4
     claim = block(be, CLAIM_FN, "G4", "the batched executor's claim")
-    at = [claim.find(squash(x)) for x in (CLAIM_ROLE, CLAIM_TRIPLET, CLAIM_GATE, CLAIM_PLANNED)]
+    at = [claim.find(squash(x)) for x in (CLAIM_ROLE, CLAIM_GATE, CLAIM_PLANNED)]
     if min(at) < 0 or at != sorted(at):
-        raise ContractError("FAIL [pin G4]: the claim does not admit the triplet roles and GATE_UP unstaged only, "
+        raise ContractError("FAIL [pin G4]: the claim does not admit every classified role, GATE_UP staged or not, "
                             "before it reads the plan")
+    if "MOE_TENSOR_GATE_UP" in claim:
+        raise ContractError("FAIL [pin G4]: the claim refuses a fused gate_up weight")
+    # The claim's three reads of the role: its declaration, the UNKNOWN refusal and the tiled-down refusal.
+    if len(re.findall(r"\brole\b", claim)) != 3:
+        raise ContractError("FAIL [pin G4]: the claim reads the role other than to refuse UNKNOWN and a tiled down")
+    # The claim goes straight from its UNKNOWN refusal to the plan, whatever a test between them would spell.
+    if squash(CLAIM_GATE + " " + CLAIM_PLANNED) not in claim:
+        raise ContractError("FAIL [pin G4]: the claim tests something between its UNKNOWN refusal and the plan")
     # G5
     if squash(BUNDLE_ROLE) not in block(be, BUNDLE_FN, "G5", "the gate/up XMX bundle"):
         raise ContractError("FAIL [pin G5]: the gate/up XMX bundle admits a role other than GATE and UP")
@@ -351,10 +375,11 @@ def check_seam(s: Sources) -> None:
         raise ContractError("FAIL [pin S1]: the seam predicate is not a prompt, the claim and a planned ring slot")
     # S2
     claim_at = need_once(be, ROUTE_CLAIM, "S2", "the MMID entry's claim")
+    staged_at = need_once(be, STAGED_LAYER_SET, "S2", "the staged layer's claim")
     def_at = need_once(be, DEFERRED_DEF, "S2", "the seam's definition")
     gate_at = need_once(be, DIRECT_GATE, "S2", "the direct route's gate")
-    if not claim_at < def_at < gate_at:
-        raise ContractError("FAIL [pin S2]: the claim, the seam and the direct route's gate are out of order")
+    if not (claim_at < def_at < gate_at and staged_at < def_at):
+        raise ContractError("FAIL [pin S2]: the two claims, the seam and the direct route's gate are out of order")
     if be.count("pp_direct_deferred =") != 1:
         raise ContractError("FAIL [pin S2]: pp_direct_deferred is assigned more than once")
     # S3
@@ -362,8 +387,8 @@ def check_seam(s: Sources) -> None:
         raise ContractError("FAIL [pin S3]: the claim does not answer false for the weight of a node's second pass")
     # S4
     if block(be, WRAPPER_FN, "S4", "the re-entry wrapper") != squash(WRAPPER_BODY):
-        raise ContractError("FAIL [pin S4]: the wrapper does not run the node once more, with the claim suppressed, "
-                            "only when the first pass named it")
+        raise ContractError("FAIL [pin S4]: the wrapper does not run the node once more, with both executor claims "
+                            "suppressed, only when the first pass named it")
     if be.count(squash(ENTRY_CALL)) != 2:
         raise ContractError("FAIL [pin S4]: the MMID entry is called outside the wrapper")
     need_once(be, DISPATCH_CALL, "S4", "the dispatcher's call of the wrapper")
@@ -457,6 +482,10 @@ def check_seam(s: Sources) -> None:
     if be.count(REQUEST_CALL) != 2:
         raise ContractError(f"FAIL [pin S10]: the request has {be.count(REQUEST_CALL)} callers, not the executor's "
                             "call site and the row-map staging")
+    # L1
+    if block(be, LAYER_WEIGHT_FN, "L1", "the ring's weight lookup") != squash(LAYER_WEIGHT_BODY):
+        raise ContractError("FAIL [pin L1]: the ring's weight lookup does not answer only the registered tensor whose "
+                            "name classifies as the role")
 
 
 def check(s: Sources) -> None:
@@ -527,10 +556,40 @@ def self_test(raws: dict[str, str]) -> int:
                  ("                case MOE_TENSOR_GATE_UP:\n                    // The registry",
                   "                    // The registry")])
     # G4: the claim.
-    expect_fail("staged-claim-admits-fused", "G4", B,
-                [("!(role == MOE_TENSOR_GATE_UP && !host_staged)", "!(role == MOE_TENSOR_GATE_UP)")])
-    expect_fail("claim-refuses-fused", "G4", B,
-                [("if (!triplet_role && !(role == MOE_TENSOR_GATE_UP && !host_staged)) {", "if (!triplet_role) {")])
+    expect_fail("staged-claim-refuses-fused", "G4", B,
+                [("    const moe_tensor_type role = moe_classify_tensor(weight->name ? weight->name : \"\");\n"
+                  "    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;",
+                  "    const moe_tensor_type role         = moe_classify_tensor(weight->name ? weight->name : \"\");\n"
+                  "    const bool            triplet_role = role == MOE_TENSOR_GATE || role == MOE_TENSOR_UP || "
+                  "role == MOE_TENSOR_DOWN;\n"
+                  "    if (!triplet_role && !(role == MOE_TENSOR_GATE_UP && !host_staged)) {\n"
+                  "        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;")])
+    expect_fail("claim-refuses-fused-beside-unknown", "G4", B,
+                [("    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;",
+                  "    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    if (role == MOE_TENSOR_GATE_UP && host_staged) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;")])
+    expect_fail("staged-claim-refuses-untriplet", "G4", B,
+                [("    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;",
+                  "    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    if (host_staged && role != MOE_TENSOR_GATE && role != MOE_TENSOR_UP && "
+                  "role != MOE_TENSOR_DOWN) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;")])
+    expect_fail("staged-claim-refuses-by-classifier", "G4", B,
+                [("    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;",
+                  "    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    if (host_staged && moe_classify_tensor(weight->name) > MOE_TENSOR_DOWN) {\n"
+                  "        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;")])
+    expect_fail("claim-admits-unknown", "G4", B,
+                [("    if (role == MOE_TENSOR_UNKNOWN) {\n        return false;\n    }\n"
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;",
+                  "    layout_mode planned_layout = GGML_LAYOUT_AOS;")])
     # G5: the paired paths.
     expect_fail("bundle-admits-fused", "G5", B,
                 [("    if (moe_kind != MOE_TENSOR_GATE && moe_kind != MOE_TENSOR_UP) {\n        return false;\n    }\n"
@@ -563,6 +622,10 @@ def self_test(raws: dict[str, str]) -> int:
                                                  "moe_mmid_direct_defers_to_executor(\n            true,")])
     expect_fail("direct-gate-ignores-seam", "S2", B,
                 [("direct_admission &&\n        !pp_direct_deferred) {", "direct_admission) {")])
+    expect_fail("seam-ignores-staged-layer", "S2", B,
+                [("pp_onednn_batched_route || pp_onednn_batched_claims_staged_layer,", "pp_onednn_batched_route,")])
+    expect_fail("second-pass-defers-again", "S2", B,
+                [("!mmid_second_pass && ctx.moe_stream->executor_claims(", "ctx.moe_stream->executor_claims(")])
     expect_fail("claim-not-suppressed", "S3", B,
                 [("    if (weight != nullptr && weight == g_mmid_direct_reentry.suppressed_weight) {\n"
                   "        return false;\n    }\n"
@@ -663,6 +726,24 @@ def self_test(raws: dict[str, str]) -> int:
                 [("        if (try_pp_onednn_f16_batched()) {\n",
                   "        if (pp_planned_local_batched_enabled && try_pp_planned_local_batched()) {\n"
                   "            return;\n        }\n        if (try_pp_onednn_f16_batched()) {\n")])
+    # L1: the ring's weight lookup.
+    expect_fail("lookup-by-slot", "L1", B,
+                [("    for (const ggml_tensor * w : { it->second.gate_weight, it->second.up_weight, "
+                  "it->second.down_weight }) {\n"
+                  "        if (w != nullptr && ggml_sycl::expert_tensor_role_from_tensor_name(w->name) == role) {\n"
+                  "            return w;\n        }\n    }\n    return nullptr;\n}",
+                  "    return role == ggml_sycl::expert_tensor_role::GATE ? it->second.gate_weight :\n"
+                  "           role == ggml_sycl::expert_tensor_role::UP   ? it->second.up_weight :\n"
+                  "           role == ggml_sycl::expert_tensor_role::DOWN ? it->second.down_weight :\n"
+                  "                                                         nullptr;\n}")])
+    lookup_loop = ("    for (const ggml_tensor * w : { it->second.gate_weight, it->second.up_weight, "
+                   "it->second.down_weight }) {\n")
+    expect_fail("lookup-gate-by-slot-first", "L1", B,
+                [(lookup_loop, "    if (role == ggml_sycl::expert_tensor_role::GATE) {\n"
+                               "        return it->second.gate_weight;\n    }\n" + lookup_loop)])
+    expect_fail("lookup-refuses-fused", "L1", B,
+                [(lookup_loop, "    if (role == ggml_sycl::expert_tensor_role::GATE_UP) {\n"
+                               "        return nullptr;\n    }\n" + lookup_loop)])
 
     # The NOT APPLIED report must fire on an anchor the sources do not hold, or a stale mutant would pass unseen.
     try:

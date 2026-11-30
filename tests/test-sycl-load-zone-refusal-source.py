@@ -313,6 +313,7 @@ PUBLISH_SETTERS_TODAY = {
     "unified_cache_set_planned_pp_moe_onednn_kv_zone_slots",
     "unified_cache_set_planned_pp_moe_onednn_row_bytes",
     "unified_cache_set_planned_pp_moe_onednn_n_ubatch",
+    "unified_cache_set_planned_pp_moe_onednn_load_n_ubatch",
 }
 
 
@@ -406,6 +407,7 @@ KNOWN_GROUP_STORES = (
     ("LOAD_PUBLISHED_GROUP_RING", "unified_cache_set_planned_pp_moe_onednn_scratch("),
     ("LOAD_PUBLISHED_GROUP_RING", "unified_cache_set_planned_pp_moe_onednn_kv_zone_slots("),
     ("LOAD_PUBLISHED_GROUP_RING", "unified_cache_set_planned_pp_moe_onednn_n_ubatch("),
+    ("LOAD_PUBLISHED_GROUP_RING", "unified_cache_set_planned_pp_moe_onednn_load_n_ubatch("),
     ("LOAD_PUBLISHED_GROUP_RING_ROWS", "unified_cache_set_planned_pp_moe_onednn_row_bytes("),
     ("LOAD_PUBLISHED_GROUP_ONEDNN_PAIR", "unified_cache_store_planned_onednn_pair_halves("),
     ("LOAD_PUBLISHED_GROUP_ONEDNN_SUM", "unified_cache_set_planned_onednn_scratchpad_bytes("),

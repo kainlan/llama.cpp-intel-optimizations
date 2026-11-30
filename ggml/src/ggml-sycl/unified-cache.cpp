@@ -1257,6 +1257,8 @@ static std::atomic<size_t>   g_planned_pp_moe_onednn_output_bytes_per_row[GGML_S
 static std::atomic<uint32_t> g_planned_pp_moe_onednn_n_expert[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<uint32_t> g_planned_pp_moe_onednn_n_expert_used[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<uint32_t> g_planned_pp_moe_onednn_n_ubatch[GGML_SYCL_MAX_DEVICES]{};
+// The n_ubatch the load sized the ring and its RUNTIME zone for; only the load's ring publishes write it.
+static std::atomic<uint32_t> g_planned_pp_moe_onednn_load_n_ubatch[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<bool>     g_planned_pp_moe_onednn_activation_in_kv_zone[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<bool>     g_planned_pp_moe_onednn_output_in_kv_zone[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<bool>     g_atexit_registered{ false };  // Ensure atexit handler registered once
@@ -4301,6 +4303,7 @@ load_published_terms load_published_terms::snapshot(int device) {
     terms.ring_n_expert         = unified_cache_get_planned_pp_moe_onednn_n_expert(device);
     terms.ring_n_expert_used    = unified_cache_get_planned_pp_moe_onednn_n_expert_used(device);
     terms.ring_n_ubatch         = unified_cache_get_planned_pp_moe_onednn_n_ubatch(device);
+    terms.ring_load_n_ubatch    = unified_cache_get_planned_pp_moe_onednn_load_n_ubatch(device);
     terms.onednn_weights        = g_planned_onednn_pair_weights_bytes[device].load(std::memory_order_acquire);
     terms.onednn_activations    = g_planned_onednn_pair_activations_bytes[device].load(std::memory_order_acquire);
     terms.onednn_stored         = unified_cache_get_planned_onednn_scratchpad_bytes_stored(device);
@@ -4319,7 +4322,8 @@ uint32_t load_published_terms::differing(const load_published_terms & other) con
            bit(ring_weight != other.ring_weight || ring_activation != other.ring_activation ||
                    ring_output != other.ring_output || ring_depth != other.ring_depth ||
                    ring_activation_in_kv != other.ring_activation_in_kv ||
-                   ring_output_in_kv != other.ring_output_in_kv || ring_n_ubatch != other.ring_n_ubatch,
+                   ring_output_in_kv != other.ring_output_in_kv || ring_n_ubatch != other.ring_n_ubatch ||
+                   ring_load_n_ubatch != other.ring_load_n_ubatch,
                LOAD_PUBLISHED_GROUP_RING) |
            bit(ring_activation_row != other.ring_activation_row || ring_output_row != other.ring_output_row ||
                    ring_n_expert != other.ring_n_expert || ring_n_expert_used != other.ring_n_expert_used,
@@ -4352,6 +4356,7 @@ void load_published_terms::take_groups(const load_published_terms & from, uint32
         ring_activation_in_kv = from.ring_activation_in_kv;
         ring_output_in_kv     = from.ring_output_in_kv;
         ring_n_ubatch         = from.ring_n_ubatch;
+        ring_load_n_ubatch    = from.ring_load_n_ubatch;
     }
     if (groups & LOAD_PUBLISHED_GROUP_RING_ROWS) {
         ring_activation_row = from.ring_activation_row;
@@ -4397,6 +4402,7 @@ void load_published_terms::restore(int device, uint32_t groups) const noexcept {
         unified_cache_set_planned_pp_moe_onednn_scratch(device, ring_weight, ring_activation, ring_output, ring_depth);
         unified_cache_set_planned_pp_moe_onednn_kv_zone_slots(device, ring_activation_in_kv, ring_output_in_kv);
         unified_cache_set_planned_pp_moe_onednn_n_ubatch(device, ring_n_ubatch);
+        unified_cache_set_planned_pp_moe_onednn_load_n_ubatch(device, ring_load_n_ubatch);
     }
     if (groups & LOAD_PUBLISHED_GROUP_RING_ROWS) {
         unified_cache_set_planned_pp_moe_onednn_row_bytes(device, ring_activation_row, ring_output_row, ring_n_expert,
@@ -5334,6 +5340,20 @@ uint32_t unified_cache_get_planned_pp_moe_onednn_n_ubatch(int device_id) {
         return 0;
     }
     return g_planned_pp_moe_onednn_n_ubatch[device_id].load(std::memory_order_acquire);
+}
+
+void unified_cache_set_planned_pp_moe_onednn_load_n_ubatch(int device_id, uint32_t n_ubatch) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    g_planned_pp_moe_onednn_load_n_ubatch[device_id].store(n_ubatch, std::memory_order_release);
+}
+
+uint32_t unified_cache_get_planned_pp_moe_onednn_load_n_ubatch(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return 0;
+    }
+    return g_planned_pp_moe_onednn_load_n_ubatch[device_id].load(std::memory_order_acquire);
 }
 
 bool unified_cache_pp_moe_onednn_slots_for_ubatch(int      device_id,
@@ -39424,13 +39444,6 @@ size_t placement_plan_compute_room(const placement_plan & plan,
 bool placement_explicit_ubatch_announces(const placement_explicit_ubatch & xub, bool probe_mode) {
     return !probe_mode && xub.action == pp_moe_onednn_explicit_ubatch_action::PLACE && xub.moved_bytes() > 0 &&
            !xub.announced;
-}
-
-// The ring micro-batch of a placed explicit micro-batch; unified-cache.hpp describes it.
-uint32_t placement_explicit_ubatch_ring_n_ubatch(const placement_explicit_ubatch & xub, uint32_t n_ubatch) {
-    const bool kept =
-        xub.action == pp_moe_onednn_explicit_ubatch_action::PLACE && n_ubatch != 0 && n_ubatch <= xub.n_ubatch;
-    return kept ? xub.n_ubatch : n_ubatch;
 }
 
 // The explicit micro-batch's ring decision, for the plan's log. INFO: it is printed for every stage of the load, and

@@ -551,6 +551,78 @@ void test_explicit_ubatch_action_names() {
         "the four actions print as none, place, grow-zone and refuse");
 }
 
+// The llama-bench refusal (B50, Inkling-2-Mini with NVFP4 experts, `llama-bench -p 512 -n 128`, the ring kept,
+// Task 29i, llama.cpp-0c4a): the load sized the RUNTIME zone, 1484257792 bytes, for the ring at its planning
+// micro-batch 512 beside the compute, state, dense and scatter terms, with 3.5 MB to spare. The pp512 context ran on
+// that ring. The tg128 context re-planned the ring for its own micro-batch: it released the 512 ring and asked
+// admission for a 128 ring against the RUNTIME zone's free bytes less the terms still to be placed, 1484257792 -
+// 193462272 used - 831223840 pending = 459571680 (438.3 MB), and the 538.3 MB ring did not fit; the KV zone had
+// 46.9 MB beside KV, less a 128 MB compute reserve. The 184.5 MB used were bytes no term names (llama.cpp-tyol), and
+// a ring released in a zone with no slack beyond its terms is refused on them when it is admitted again, even the
+// load's own 512 ring. Every figure is the refusal's term line.
+void test_inkling_b50_tg_context_keeps_the_load_ring() {
+    printf("Inkling B50 tg128 after pp512 (a context no larger than the load's ring keeps it):\n");
+    // 128 experts, 8 used; one scratch row is 2304 half floats in and 2304 floats out; the WOQ weight slot.
+    constexpr size_t   act_row       = 2304ull * 2ull;
+    constexpr size_t   out_row       = 2304ull * 4ull;
+    constexpr size_t   weight_slot   = 424673280ull;
+    constexpr size_t   zone_free     = 1484257792ull - 193462272ull;  // the RUNTIME zone less its used bytes
+    constexpr size_t   pending       = 831223840ull;                  // dense, compute, state and scatter terms
+    constexpr size_t   unnamed_used  = 193462272ull;                  // the used bytes no term names
+    constexpr uint32_t load_n_ubatch = 512;
+    const auto         inkling_at    = [&](uint32_t n_ubatch, size_t runtime_available) {
+        pp_moe_onednn_ring_admission_inputs in;
+        in.kv_zone_available_bytes       = 102693888ull;  // the live KV capacity
+        in.kv_admitted_bytes             = 53477376ull;   // the plan's device KV with its slack
+        in.compute_reserve_bytes_per_row = 1048576ull;    // 128 MB at n_ubatch 128
+        in.runtime_available_bytes       = runtime_available;
+        in.kv_zone_largest_block_bytes   = 102693888ull;
+        in.vram_budget_room_bytes        = 2148464128ull;
+        in.weight_slot_bytes             = weight_slot;
+        in.activation_bytes_per_row      = act_row;
+        in.output_bytes_per_row          = out_row;
+        in.n_expert                      = 128;
+        in.n_expert_used                 = 8;
+        in.ring_depth                    = 1;
+        in.n_ubatch                      = n_ubatch;
+        return pp_moe_onednn_admit_ring(in);
+    };
+
+    const pp_moe_onednn_ring_admission tg = inkling_at(128, zone_free - pending);
+    check(tg.activation_slot_bytes == 46596096ull && tg.output_slot_bytes == 93192192ull,
+          "the 128 ring is the logged 405.0 + 44.4 + 88.9 MB");
+    check(!tg.admit && tg.kv_zone_headroom_bytes == 49216512ull && tg.compute_reserve_bytes == 134217728ull,
+          "the tg128 context's 128 ring is refused at 438.3 MB, with 46.9 MB of KV headroom under a 128 MB reserve");
+    const pp_moe_onednn_ring_admission pp = inkling_at(load_n_ubatch, zone_free - pending);
+    check(pp.activation_slot_bytes == 74907648ull && pp.output_slot_bytes == 149815296ull,
+          "the load's 512 ring is the logged 405.0 + 71.4 + 142.9 MB");
+    check(!pp.admit, "the load's own 512 ring, released, is refused on the same bytes");
+    check(inkling_at(load_n_ubatch, zone_free - pending + unnamed_used).admit &&
+              inkling_at(128, zone_free - pending + unnamed_used).admit,
+          "without the 184.5 MB no term names, the zone the load sized holds either ring");
+
+    // The re-plan's micro-batch: the context at 128 keeps the load's 512 ring, which the re-plan finds already
+    // planned, so nothing is released and nothing is admitted again.
+    check(ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(load_n_ubatch, 128) == load_n_ubatch &&
+              ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(load_n_ubatch, 64) == load_n_ubatch &&
+              ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(load_n_ubatch, 1) == load_n_ubatch,
+          "the tg128 context and the auto -ub ladder's lower rungs re-plan the ring for the load's 512");
+    check(ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(load_n_ubatch, load_n_ubatch) == load_n_ubatch,
+          "the pp512 context re-plans for 512 as before");
+    check(ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(load_n_ubatch, 1024) == 1024,
+          "a context larger than the load's ring re-plans for its own: the kept slots would not hold its rows");
+    check(ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(load_n_ubatch, 0) == 0,
+          "a context at 0 names no micro-batch and keeps its own, which the re-plan reports");
+    check(ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(0, 128) == 128,
+          "a load that recorded no ring micro-batch keeps every context's own");
+    // A load that placed an explicit micro-batch sized its ring and zone for it, and records that micro-batch.
+    check(ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(2048, 128) == 2048 &&
+              ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(2048, 512) == 2048 &&
+              ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(2048, 2048) == 2048 &&
+              ggml_sycl::pp_moe_onednn_context_ring_n_ubatch(2048, 4096) == 4096,
+          "a placed -ub 2048 keeps its ring for the -p 512 and -n 128 contexts, not for a larger one");
+}
+
 }  // namespace
 
 int main() {
@@ -570,6 +642,7 @@ int main() {
     test_explicit_ubatch_none_and_floor();
     test_explicit_ubatch_alignment_and_overflow();
     test_explicit_ubatch_action_names();
+    test_inkling_b50_tg_context_keeps_the_load_ring();
 
     printf("%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

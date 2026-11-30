@@ -1193,36 +1193,31 @@ int main() {
         }
     }
 
-    // 18. A type whose host experts run an immutable host recipe (Q1_0 and NVFP4) is never staged through the ring,
-    // although NVFP4 has an f16 row at AOS: its host experts keep their own planned workspace, the B50's host route
-    // and the CPU island's refusal stay as they are, and only a prompt whose every expert is on the device runs the
-    // batched executor.
+    // 18. Immutability of the host recipe is not staging (ruling 2026-11-30, Task 29c): NVFP4's host experts keep their
+    // immutable CPU recipe for decode and the CPU island's refusal, and the ring stages them for the prompt executor
+    // all the same, since NVFP4 has an MMVQ-ID kernel and an f16 row at AOS. Q1_0 has no f16 row, so it is still never
+    // staged.
     {
-        const ggml_type immutable_types[] = { GGML_TYPE_Q1_0, GGML_TYPE_NVFP4 };
-        for (const ggml_type type : immutable_types) {
-            if (moe_pp_batched_takes_staged_type(type)) {
-                std::printf("FAIL: %s is staged through the ring, but its host experts run an immutable recipe\n",
-                            ggml_type_name(type));
-                ++failures;
-            }
+        if (!moe_pp_batched_takes_staged_type(GGML_TYPE_NVFP4) ||
+            !ggml_sycl::moe_type_has_immutable_host_recipe(GGML_TYPE_NVFP4)) {
+            std::printf("FAIL: NVFP4 must be staged (Task 29c) and keep its immutable host recipe\n");
+            ++failures;
         }
-        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
-            const ggml_type type = static_cast<ggml_type>(t);
-            if (moe_pp_batched_takes_staged_type(type) && ggml_sycl::moe_type_has_immutable_host_recipe(type)) {
-                std::printf("FAIL: type=%d is staged although its host experts run an immutable recipe\n", t);
-                ++failures;
-            }
+        if (moe_pp_batched_takes_staged_type(GGML_TYPE_Q1_0) ||
+            moe_pp_batched_f16_supports_layout(GGML_TYPE_Q1_0, GGML_LAYOUT_AOS)) {
+            std::printf("FAIL: Q1_0 has no f16 row at AOS and is never staged\n");
+            ++failures;
         }
     }
 
     // 19. The ring uses a type reaches (moe_pp_ring_uses_of_type): each bit is the table its consumer reads, so a type
     // gains or loses a use only with that table. The ring decision (moe_pp_ring_check_resident_only) reads two sets of
     // types from these tables, and both are pinned here by name. The resident-only set is the types that reach the
-    // resident claim alone: NVFP4 alone (its host experts run an immutable recipe, so the ring never stages them). The
-    // drop set is the resident-only types the MMID direct route also runs (moe_mmid_direct_route_runs_type): NVFP4
-    // alone. A load drops a ring only when its weights are all of the drop set and the plan made with it leaves one of
-    // their experts on the host. IQ1_S, IQ1_M and IQ4_XS now have MMVQ-ID kernels and reach MOE_PP_RING_USE_STAGED like
-    // IQ4_NL and MXFP4's per-expert SOA staging, so they keep their ring. Q1_0 and F32 reach none.
+    // resident claim alone, and the drop set is the resident-only types the MMID direct route also runs
+    // (moe_mmid_direct_route_runs_type). A load drops a ring only when its weights are all of the drop set and the plan
+    // made with it leaves one of their experts on the host. The resident-only set and the drop set are empty since Task
+    // 29c (2026-11-30): NVFP4 reaches STAGED like IQ4_NL. IQ1_S, IQ1_M and IQ4_XS reach it since Track C H1, beside
+    // MXFP4's per-expert SOA staging, so they keep their ring. Q1_0 and F32 reach none.
     {
         const auto check_uses = [&](ggml_type type, uint32_t want, const char * why) {
             const uint32_t got = moe_pp_ring_uses_of_type(type);
@@ -1231,7 +1226,8 @@ int main() {
                 ++failures;
             }
         };
-        check_uses(GGML_TYPE_NVFP4, MOE_PP_RING_USE_RESIDENT, "Inkling: the executor's f16 arm, never staged");
+        check_uses(GGML_TYPE_NVFP4, MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED,
+                   "Inkling: the WOQ arm, and host experts staged through the ring (Task 29c)");
         check_uses(GGML_TYPE_IQ1_S, MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED,
                    "Track C H1: MMVQ-ID kernel and host-staged f16 arm");
         check_uses(GGML_TYPE_IQ1_M, MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED,
@@ -1264,8 +1260,8 @@ int main() {
             const bool direct        = moe_mmid_direct_route_runs_type(type);
             const bool resident_only = uses == MOE_PP_RING_USE_RESIDENT;
             const bool want_direct   = in_types(type, { GGML_TYPE_Q1_0, GGML_TYPE_NVFP4 });
-            const bool want_resident_only = in_types(type, { GGML_TYPE_NVFP4 });
-            const bool want_drop_set      = in_types(type, { GGML_TYPE_NVFP4 });
+            const bool want_resident_only = false;
+            const bool want_drop_set      = false;
             if (direct != want_direct || resident_only != want_resident_only ||
                 (resident_only && direct) != want_drop_set) {
                 std::printf(
@@ -1280,10 +1276,9 @@ int main() {
         // type that gains a use with its table (Q4_K gaining the SOA per-expert staging, say) still passes them; it
         // fails here by name. A live type this table does not name fails as unlisted, and a slot whose type support was
         // removed (ggml_blck_size 0) reaches none.
-        constexpr uint32_t use_none     = MOE_PP_RING_USE_NONE;
-        constexpr uint32_t use_resident = MOE_PP_RING_USE_RESIDENT;
-        constexpr uint32_t use_staged   = MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED;
-        constexpr uint32_t use_soa      = MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_SOA_EXPERT;
+        constexpr uint32_t use_none   = MOE_PP_RING_USE_NONE;
+        constexpr uint32_t use_staged = MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED;
+        constexpr uint32_t use_soa    = MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_SOA_EXPERT;
 
         struct type_uses {
             ggml_type type;
@@ -1291,42 +1286,42 @@ int main() {
         };
 
         const std::vector<type_uses> want_uses = {
-            { GGML_TYPE_F32,     use_none     },
-            { GGML_TYPE_F16,     use_none     },
-            { GGML_TYPE_Q4_0,    use_staged   },
-            { GGML_TYPE_Q4_1,    use_staged   },
-            { GGML_TYPE_Q5_0,    use_staged   },
-            { GGML_TYPE_Q5_1,    use_staged   },
-            { GGML_TYPE_Q8_0,    use_staged   },
-            { GGML_TYPE_Q8_1,    use_none     },
-            { GGML_TYPE_Q2_K,    use_staged   },
-            { GGML_TYPE_Q3_K,    use_staged   },
-            { GGML_TYPE_Q4_K,    use_staged   },
-            { GGML_TYPE_Q5_K,    use_staged   },
-            { GGML_TYPE_Q6_K,    use_staged   },
-            { GGML_TYPE_Q8_K,    use_none     },
-            { GGML_TYPE_IQ2_XXS, use_staged   },
-            { GGML_TYPE_IQ2_XS,  use_staged   },
-            { GGML_TYPE_IQ3_XXS, use_staged   },
-            { GGML_TYPE_IQ1_S,   use_staged   },
-            { GGML_TYPE_IQ4_NL,  use_staged   },
-            { GGML_TYPE_IQ3_S,   use_staged   },
-            { GGML_TYPE_IQ2_S,   use_staged   },
-            { GGML_TYPE_IQ4_XS,  use_staged   },
-            { GGML_TYPE_I8,      use_none     },
-            { GGML_TYPE_I16,     use_none     },
-            { GGML_TYPE_I32,     use_none     },
-            { GGML_TYPE_I64,     use_none     },
-            { GGML_TYPE_F64,     use_none     },
-            { GGML_TYPE_IQ1_M,   use_staged   },
-            { GGML_TYPE_BF16,    use_none     },
-            { GGML_TYPE_TQ1_0,   use_none     },
-            { GGML_TYPE_TQ2_0,   use_none     },
-            { GGML_TYPE_MXFP4,   use_soa      },
-            { GGML_TYPE_NVFP4,   use_resident },
-            { GGML_TYPE_Q1_0,    use_none     },
-            { GGML_TYPE_Q2_0,    use_staged   },
-            { GGML_TYPE_F8_E4M3, use_none     },
+            { GGML_TYPE_F32,     use_none   },
+            { GGML_TYPE_F16,     use_none   },
+            { GGML_TYPE_Q4_0,    use_staged },
+            { GGML_TYPE_Q4_1,    use_staged },
+            { GGML_TYPE_Q5_0,    use_staged },
+            { GGML_TYPE_Q5_1,    use_staged },
+            { GGML_TYPE_Q8_0,    use_staged },
+            { GGML_TYPE_Q8_1,    use_none   },
+            { GGML_TYPE_Q2_K,    use_staged },
+            { GGML_TYPE_Q3_K,    use_staged },
+            { GGML_TYPE_Q4_K,    use_staged },
+            { GGML_TYPE_Q5_K,    use_staged },
+            { GGML_TYPE_Q6_K,    use_staged },
+            { GGML_TYPE_Q8_K,    use_none   },
+            { GGML_TYPE_IQ2_XXS, use_staged },
+            { GGML_TYPE_IQ2_XS,  use_staged },
+            { GGML_TYPE_IQ3_XXS, use_staged },
+            { GGML_TYPE_IQ1_S,   use_staged },
+            { GGML_TYPE_IQ4_NL,  use_staged },
+            { GGML_TYPE_IQ3_S,   use_staged },
+            { GGML_TYPE_IQ2_S,   use_staged },
+            { GGML_TYPE_IQ4_XS,  use_staged },
+            { GGML_TYPE_I8,      use_none   },
+            { GGML_TYPE_I16,     use_none   },
+            { GGML_TYPE_I32,     use_none   },
+            { GGML_TYPE_I64,     use_none   },
+            { GGML_TYPE_F64,     use_none   },
+            { GGML_TYPE_IQ1_M,   use_staged },
+            { GGML_TYPE_BF16,    use_none   },
+            { GGML_TYPE_TQ1_0,   use_none   },
+            { GGML_TYPE_TQ2_0,   use_none   },
+            { GGML_TYPE_MXFP4,   use_soa    },
+            { GGML_TYPE_NVFP4,   use_staged },
+            { GGML_TYPE_Q1_0,    use_none   },
+            { GGML_TYPE_Q2_0,    use_staged },
+            { GGML_TYPE_F8_E4M3, use_none   },
         };
         for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
             const ggml_type type = static_cast<ggml_type>(t);

@@ -2,9 +2,9 @@
 // comment of moe-ring-consumer.hpp; the figures measured on the cards are in docs/backend/sycl-memory-design.md.
 //
 // The first sections ask (a) to (c) (moe_pp_ring_check_resident_only, moe_pp_ring_resident_check::displaces_experts) on
-// synthetic plans, one case per type class: the resident-only types with the MMID direct route (the drop set), the
-// resident-only types without it, a staged type, the per-expert SOA staging and a type with no ring use. An expert the
-// plan does not place on a device is on the host, by the plan's own convention (placement_plan::expert_on_device),
+// synthetic plans: synthetic resident-only weights (resident_only_weights), with and without another device route,
+// then the real types: a staged type, the per-expert SOA staging and a type with no ring use. An expert the plan does
+// not place on a device is on the host, by the plan's own convention (placement_plan::expert_on_device),
 // whether it has a host entry, a name-keyed fallback entry on the host or no entry. The next sections ask (d) through
 // the functions the load stage and the plan dry run call, in the order they call them: the RUNTIME room
 // (moe_pp_ring_runtime_with_ring, moe_pp_ring_runtime_room), the WEIGHT room as the planner reads it
@@ -167,6 +167,23 @@ std::vector<moe_pp_ring_weight> ring_weights(const std::vector<weight_spec> & we
     return out;
 }
 
+// `r` as a resident-only ring weight with another device route: the shape the drop rule (a)-(c) acts on. No type has
+// it today (Task 29c made NVFP4 staged), so the rule's cases make it, and the Inkling cases below read each type's own
+// uses through ring_weights.
+void set_resident_only(moe_pp_ring_weight & r) {
+    r.uses                      = MOE_PP_RING_USE_RESIDENT;
+    r.other_device_prompt_route = true;
+}
+
+// The weights of `weights`, each set resident-only (set_resident_only).
+std::vector<moe_pp_ring_weight> resident_only_weights(const std::vector<weight_spec> & weights, int extra_experts = 0) {
+    std::vector<moe_pp_ring_weight> out = ring_weights(weights, extra_experts);
+    for (moe_pp_ring_weight & r : out) {
+        set_resident_only(r);
+    }
+    return out;
+}
+
 // What a case wants of the check: its four fields, and whether the plan displaced experts, so that (d) decides.
 struct want_check {
     size_t  weights;
@@ -312,74 +329,85 @@ void expect_plan_again(const char * what, size_t packed_against, size_t weight_a
 }  // namespace
 
 int main() {
-    // Inkling: NVFP4 reaches the resident claim alone and the MMID direct route runs it, so the plan displaced experts
-    // only with an NVFP4 expert on the host.
+    // A resident-only weight with another device route (none today): the weight reaches the resident claim alone and
+    // has a device prompt route beside the ring, so the plan displaced experts only with one of them on the host.
     {
         const std::vector<weight_spec> w = inkling_weights(2);
-        const auto                     r = ring_weights(w);
+        const auto                     r = resident_only_weights(w);
         const size_t                   n = w.size();
 
         // Every expert on device 0: none displaced.
         const placement_plan b70 = make_plan(w, [](size_t, int) { return on_device(0); });
-        expect("inkling all on device 0 displaces none", b70, r, { n, true, true, 0, false });
+        expect("resident-only all on device 0 displaces none", b70, r, { n, true, true, 0, false });
 
         // One expert of one weight on the host: the ring displaced it.
         const placement_plan one_host =
             make_plan(w, [](size_t i, int e) { return i == 3 && e == 2 ? on_host() : on_device(0); });
-        expect("inkling one expert on the host displaces it", one_host, r, { n, true, true, 1, true });
+        expect("resident-only one expert on the host displaces it", one_host, r, { n, true, true, 1, true });
+
+        // (b): one resident-only weight with no device prompt route besides the ring keeps it, and nothing is counted.
+        auto no_route                         = r;
+        no_route[0].other_device_prompt_route = false;
+        expect("resident-only without another device route keeps the ring", one_host, no_route,
+               { n, true, false, 0, false });
 
         // Every expert on the device but in two layouts: none is on the host, although the claim takes one layout. The
         // check asks the host, not the claim.
         const placement_plan two_layouts =
             make_plan(w, [](size_t, int e) { return on_device(0, e == 1 ? GGML_LAYOUT_SOA : GGML_LAYOUT_AOS); });
-        expect("inkling on device 0 in two layouts displaces none", two_layouts, r, { n, true, true, 0, false });
+        expect("resident-only on device 0 in two layouts displaces none", two_layouts, r, { n, true, true, 0, false });
 
         // Experts split across the two cards, none on the host.
         const placement_plan split = make_plan(w, [](size_t, int e) { return on_device(e % 2); });
-        expect("inkling split across devices displaces none", split, r, { n, true, true, 0, false });
+        expect("resident-only split across devices displaces none", split, r, { n, true, true, 0, false });
 
         // An expert the plan has no entry for is on the host: the plan never places a missing expert on a device.
-        expect("inkling asked for experts the plan lacks displaces them", b70, ring_weights(w, 1),
+        expect("resident-only asked for experts the plan lacks displaces them", b70, resident_only_weights(w, 1),
                { n, true, true, static_cast<int64_t>(n), true });
 
         // Experts the semantic index misses are read through their name-keyed fallback entries: on the host they count,
         // on the device they do not.
         const placement_plan fallback_host =
             make_plan(w, [](size_t i, int) { return i == 0 ? on_host() : on_device(0); }, /*classified=*/false);
-        expect("inkling fallback entries on the host displace them", fallback_host, r,
+        expect("resident-only fallback entries on the host displace them", fallback_host, r,
                { n, true, true, k_experts, true });
         const placement_plan fallback_device = make_plan(w, [](size_t, int) { return on_device(0); }, false);
-        expect("inkling fallback entries on device 0 displace none", fallback_device, r, { n, true, true, 0, false });
+        expect("resident-only fallback entries on device 0 displace none", fallback_device, r,
+               { n, true, true, 0, false });
 
         // Every expert on the host: each is counted.
         const placement_plan all_host = make_plan(w, [](size_t, int) { return on_host(); });
-        expect("inkling all on the host displaces them all", all_host, r,
+        expect("resident-only all on the host displaces them all", all_host, r,
                { n, true, true, static_cast<int64_t>(n) * k_experts, true });
     }
 
-    // Inkling with its first layers resident and the rest on the host: the count is every expert of the other layers.
+    // Inkling keeps its ring (Task 29c): NVFP4 reaches STAGED use, so its host experts are what the ring serves, on
+    // the B50's tiered plan as on a card that holds every expert.
     {
         constexpr int                  k_inkling_layers  = 24;
         constexpr int                  k_resident_layers = 14;
         const std::vector<weight_spec> w                 = inkling_weights(k_inkling_layers);
         const placement_plan           tiered =
             make_plan(w, [&](size_t i, int) { return w[i].layer < k_resident_layers ? on_device(0) : on_host(); });
-        const int64_t host = static_cast<int64_t>(k_inkling_layers - k_resident_layers) * 2 * k_experts;
-        expect("inkling 14 layers resident and the rest on the host displaces the rest", tiered, ring_weights(w),
-               { w.size(), true, true, host, true });
+        expect("inkling 14 layers resident and the rest on the host keeps the ring", tiered, ring_weights(w),
+               { w.size(), false, false, 0, false });
+        const placement_plan all_host = make_plan(w, [](size_t, int) { return on_host(); });
+        expect("inkling all on the host keeps the ring", all_host, ring_weights(w),
+               { w.size(), false, false, 0, false });
     }
 
-    // The drop set by type: a resident-only type the MMID direct route runs (NVFP4 today) displaced experts when the
-    // plan leaves one of its experts on the host, in the separate gate, up and down shape too (Qwen3.6 NVFP4).
+    // NVFP4 in the separate gate, up and down shape (Qwen3.6 NVFP4) keeps its ring too: NVFP4 reaches STAGED use since
+    // Task 29c, so a host expert is staged, not displaced.
     for (const ggml_type type : { GGML_TYPE_NVFP4 }) {
         const std::vector<weight_spec> w        = triplet_weights(type, 1);
         const std::string              name     = ggml_type_name(type);
         const placement_plan           resident = make_plan(w, [](size_t, int) { return on_device(0); });
-        expect(name + " all on device 0 displaces none", resident, ring_weights(w), { w.size(), true, true, 0, false });
+        expect(name + " all on device 0 keeps the ring", resident, ring_weights(w),
+               { w.size(), false, false, 0, false });
         const placement_plan one_host =
             make_plan(w, [](size_t i, int e) { return i == 2 && e == 0 ? on_host() : on_device(0); });
-        expect(name + " one expert on the host displaces it: its resident nodes keep the MMID direct route", one_host,
-               ring_weights(w), { w.size(), true, true, 1, true });
+        expect(name + " one expert on the host keeps the ring: its host experts stage", one_host, ring_weights(w),
+               { w.size(), false, false, 0, false });
     }
 
     // IQ1_S, IQ1_M and IQ4_XS now have MMVQ-ID decode kernels (Track C Task H1) and reach the staged claim too,
@@ -393,8 +421,8 @@ int main() {
                ring_weights(w), { w.size(), false, false, 0, false });
     }
 
-    // A ring with an NVFP4 weight beside an IQ4_XS one keeps the ring: IQ4_XS has STAGED use, so resident_only is
-    // false whatever the NVFP4 layer's host experts.
+    // A ring with an NVFP4 weight beside an IQ4_XS one keeps the ring: IQ4_XS and NVFP4 both reach STAGED use (NVFP4
+    // since Task 29c), so resident_only is false whatever the NVFP4 layer's host experts.
     {
         std::vector<weight_spec> w = inkling_weights(1);
         w.push_back({ "blk.1.ffn_down_exps.weight", GGML_TYPE_IQ4_XS, expert_tensor_role::DOWN, 1 });
@@ -429,13 +457,19 @@ int main() {
         expect("mxfp4 (gpt-oss) all on device 0 keeps the ring", resident, r, { w.size(), false, false, 0, false });
     }
 
-    // A ring with one staged weight beside resident-only ones keeps today's behaviour: the staged weight's host experts
-    // are what the ring serves.
+    // A ring with one staged weight beside resident-only ones (synthetic: none today) keeps today's behaviour: the
+    // staged weight's host experts are what the ring serves. (a) asks every weight, not any.
     {
         std::vector<weight_spec> w = inkling_weights(1);
         w.push_back({ "blk.1.ffn_down_exps.weight", GGML_TYPE_IQ4_NL, expert_tensor_role::DOWN, 1 });
         const placement_plan mixed = make_plan(w, [](size_t, int) { return on_host(); });
-        expect("a staged weight beside nvfp4 ones keeps the ring", mixed, ring_weights(w),
+        expect("an iq4_nl weight beside nvfp4 ones keeps the ring", mixed, ring_weights(w),
+               { w.size(), false, false, 0, false });
+        auto r = ring_weights(w);
+        for (size_t i = 0; i + 1 < r.size(); ++i) {
+            set_resident_only(r[i]);
+        }
+        expect("a staged weight beside resident-only ones keeps the ring", mixed, r,
                { w.size(), false, false, 0, false });
     }
 
@@ -450,6 +484,16 @@ int main() {
         const placement_plan beside =
             make_plan(w, [&](size_t i, int) { return w[i].type == GGML_TYPE_Q1_0 ? on_host() : on_device(0); });
         expect("a q1_0 weight on the host beside resident nvfp4 keeps the ring", beside, ring_weights(w),
+               { 2, false, false, 0, false });
+        // The same beside resident-only weights (synthetic: none today): the Q1_0 weight is skipped, so the two
+        // resident-only weights alone are asked about, and none of their experts is on the host.
+        auto r = ring_weights(w);
+        for (size_t i = 0; i < r.size(); ++i) {
+            if (w[i].type == GGML_TYPE_NVFP4) {
+                set_resident_only(r[i]);
+            }
+        }
+        expect("a q1_0 weight on the host beside resident-only weights is skipped", beside, r,
                { 2, true, true, 0, false });
     }
 
@@ -462,7 +506,7 @@ int main() {
         expect("no ring weight asks nothing", b70, none, { 0, false, false, 0, false });
         expect_flag("a device with no ring published displaces none", moe_pp_ring_resident_check{}.displaces_experts(),
                     false);
-        expect("an empty plan has every expert on the host", placement_plan{}, ring_weights(w),
+        expect("an empty plan has every expert on the host", placement_plan{}, resident_only_weights(w),
                { w.size(), true, true, static_cast<int64_t>(w.size()) * k_experts, true });
         const moe_pp_ring_resident_check null_list = ggml_sycl::moe_pp_ring_check_resident_only(b70, nullptr, 4);
         if (null_list.n_weights != 0 || null_list.resident_only || null_list.displaces_experts()) {
