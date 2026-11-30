@@ -1100,8 +1100,8 @@ void probe_dma_handout_keeps_its_buffers_across_a_resize(unified_cache * cache, 
         CHECK(held_slot != new_slot, "dma handout: the held handout's pointer moved to the resized pool's buffer");
     }
 
-    // Both handouts are gone: a pass drops the old buffer, whose free the resize queued, and the release drops the
-    // new pool once the cache's queue is idle.
+    // Both handouts are gone: a pass drops the old buffer, whose free the resize queued, and the release queues the
+    // new pool's free with a complete event, so the pass after it drops that one too.
     q.wait();
     cache->process_deferred_frees_public();
     CHECK(held_owned == nullptr || !registry_row_live(held_owned, held_row.alloc_id),
