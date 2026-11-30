@@ -134,7 +134,8 @@ LIMITS (named, not pinned):
     on `active_experts` not growing after the first submission (its only `push_back` is in the per-expert route loop,
     before the first-submission mark), which is pinned as no `push_back`, `emplace_back`, `emplace`, `insert`,
     `resize` or `assign` called on `active_experts` by name after the mark: growth through a reference to it, through
-    another function or by assigning the whole vector is not seen, and a new throwing call is not seen.
+    another function, by `std::back_inserter(active_experts)`, by `swap` or by assigning the whole vector is not seen,
+    and a new throwing call is not seen.
   - R13's pins say that each retain is there, not that the leases are still held when it runs: a clear or reset of a
     lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
   - A cover that runs as the destructor of an object of a type other than R5b's guard is not seen when that type is
@@ -1092,8 +1093,9 @@ R13_EXITS = 25
 R13_WORDS = (("catch", 3), ("retain_expert_leases_until", 3), ("retain_handles_until_event", 0),
              ("retain_handles_until_event_or_keep", 1), ("keep_handles_after_failed_wait", 1),
              ("drain_submitted_phases", 5), ("lease_hold", 3))
-# A call that can add an element to `active_experts`. The hold's constructor reserves room for the experts there at the
-# first-submission mark, so every such call must come before the mark; a reserve, a clear or a sort is not one.
+# A call that can add an element to `active_experts`. The hold's constructor reserves room for the experts it finds when
+# it is built, a little after the first-submission mark; every such call must come before the mark, which also keeps out
+# growth in the gap before the hold. A reserve, a clear or a sort is not one.
 R13_GROWTH = word("active_experts") + r"\s*\.\s*(?:push_back|emplace_back|emplace|insert|resize|assign)(?!\w)"
 
 
@@ -1119,8 +1121,9 @@ def check_r13_owner(src):
         "submission mark: the experts are added some other way, so R13_GROWTH no longer reads them. Update it"
     late = [at for at in growth if at >= mark]
     assert not late, "gs: growth calls on active_experts after the batched executor's first submission mark: %d. The " \
-        "lease hold reserved room for the experts there, so gathering a later expert's lease in its noexcept " \
-        "destructor can allocate. Grow it before the mark, or regrade R13 in %s" % (len(late), DOC)
+        "lease hold reserves room for the experts it finds when it is constructed, a little after the mark, so " \
+        "gathering a later expert's lease in its noexcept destructor can allocate; the pin rejects growth from the " \
+        "mark on. Grow it before the mark, or regrade R13 in %s" % (len(late), DOC)
     assert bare.count("try_pp_onednn_f16_batched") == 2, \
         "gs: try_pp_onednn_f16_batched is no longer defined once and called once"
 
