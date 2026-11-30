@@ -3359,7 +3359,9 @@ This plan orders 4d, then 4e, and the second one rebases those two files onto th
    - The executor's first submission is the packed-row upload (gs 101916).
    - The f16 arm has no repack. Its dequants read expert storage: one at a time (gs 102150), or batched through the
      staged device table `dequant_src_ptrs_dev` (gs 102217-102218, `ggml_sycl_dequant_batch_to_fp16`, which the
-     contract already counts under R13 at contract 395-397).
+     contract already counts under R13 at contract 395-397). Removed later (llama.cpp-daee): the batched dequant
+     takes each launch's source pointers, at most 128, as kernel arguments (`dequant_phase_batched`,
+     `dequant_srcs`), and `dequant_src_ptrs_dev` and its uploads are gone.
    - The same exception exit exists on that arm, so 4d arms the hold at the first submission.
 3. "As R5b's guard and R12's catch already do", "no host wait": both of those wait on the host.
    - R5b's destructor calls `submitted->wait_and_throw()` (gs 91756). R12's catch calls
@@ -3469,7 +3471,8 @@ is called once (gs 102961) inside `ggml_sycl_mul_mat_id`, a function-try-block (
 - **What reads expert storage.**
   - WOQ arm: the three batched repacks (gs 102030, 102041, 102046), or the per-slot fallback (gs 102071, 102075).
   - f16 arm: the single dequant (gs 102150), and the batched dequant through `dequant_src_ptrs_dev`
-    (gs 102217-102218).
+    (gs 102217-102218). Removed later (llama.cpp-daee): the batched dequant reads its sources from its kernel
+    arguments (`dequant_srcs`, at most 128 per launch), through no device table.
   - All of them submit on the context's stream, which the lambda captures as `stream` (`const queue_ptr stream =
     ctx.stream();`, gs 96069). The GEMMs read only scratch.
 - **The first submission** is the packed-row upload (gs 101916), just after `batched_scratch_claim.mark_used();
@@ -3651,8 +3654,9 @@ R13_CHAIN = [
 ]
 ```
 2. Replace the count block (contract 751-763):
-   - The exit count stays `R13_EXITS = 27`. The hold's own `return`s sit before the NVFP4 repack, outside the counted
-     region, and the two forwards have none.
+   - The exit count stays `R13_EXITS = 25` (27 before llama.cpp-daee, whose batched dequant lambda has two fewer
+     `return`s, 7 where it had 9, its layout lambda's one included). The hold's own `return`s sit before the NVFP4
+     repack, outside the counted region, and the two forwards have none.
    - Replace the word counts with:
 ```python
 # Word counts in the lambda: its catch clauses are the GEMM stage's, the compare readback's and the lease hold's
@@ -3879,8 +3883,8 @@ link. Record the line.
      and the hold's drain holds both. Measured in review round 1 with the type after the expert struct:
      `FAIL [pin S5]: the executor calls the queue before its first-submission mark: ...
      queue.ext_oneapi_submit_barrier(`.
-   - The type still precedes the NVFP4 repack (gs 102030 today), so `R13_EXITS` stays 27 and the destruction order is
-     the same.
+   - The type still precedes the NVFP4 repack (gs 102030 today), so `R13_EXITS` stays 25 (27 before llama.cpp-daee
+     took two `return`s out of the batched dequant lambda) and the destruction order is the same.
    - It is a local class, so it can name the local expert type. The constructor reserves room for every lease:
      `active_experts` is complete by then (its only growth is gs 101546), so `take_leases` never allocates.
 ```cpp
@@ -4019,8 +4023,8 @@ What each exit now does:
     it does today.
   - From the claim's finish, after the publication took the leases: there is nothing to keep, and the handler logs
     nothing.
-- **Order of the unwind:** the hold runs first, then `gemm_events`, `dequant_src_ptrs_dev`, `packed_rows_dev` (their
-  releases are queue-ordered), the claim (now inactive) and `active_experts` (now empty of leases).
+- **Order of the unwind:** the hold runs first, then `gemm_events`, `packed_rows_dev` (its release is queue-ordered),
+  the claim (now inactive) and `active_experts` (now empty of leases).
 - **A throw on the success path's own publication:** this leaves `held` false and the leases in `leases`. The
   destructor drains again, and keeps them if that throws too.
 
@@ -4052,8 +4056,9 @@ gate-up-role with and without `--self-test`; the alloc-zone gate; the lifecycle 
 
 **Census and contract updates** (`docs/backend/sycl-memory-design.md`; cite the sha you read at, in the row):
 - **Row R13** (doc 1993).
-  - Reader column: add the f16 arm. Each expert's pointer goes to its dequant, singly or through the staged device
-    table `dequant_src_ptrs_dev` (`ggml_sycl_dequant_batch_to_fp16`).
+  - Reader column: add the f16 arm. Each expert's pointer goes to its dequant, singly or in a batched launch that
+    takes up to 128 of them as kernel arguments (`dequant_srcs`, `ggml_sycl_dequant_batch_to_fp16`); no device table
+    holds them.
   - Holder column: "Each expert's route lease (a deferred expert's ring-slot lease), kept in `active_experts` and held
     by `lease_hold`, whose type is defined and whose object is declared right after the first-submission mark. On
     success the leases are retained to the done marker. On any other exit, an exception included, they are retained
@@ -4073,7 +4078,8 @@ gate-up-role with and without `--self-test`; the alloc-zone gate; the lifecycle 
   `keep_handles_after_failed_wait`.
 - **Census contract:** the deltas against step 0 are 0 checks, +6 mutants (plus 2 renamed) and +2 benign cases. Re-count
   at the 4c tip this task starts from. Measured examples are in the Status table (for example bd6d14387 + this task:
-  22 checks, 47 mutants, 18 benign). `R13_EXITS` stays 27. The R13 word counts are as given above. `GUARD_SITES` is
+  22 checks, 47 mutants, 18 benign). `R13_EXITS` stays 25 (27 before llama.cpp-daee: its batched dequant lambda has
+  7 `return`s where it had 9). The R13 word counts are as given above. `GUARD_SITES` is
   unchanged.
 - **Other contracts:** exec-window and pp-batched-types are regraded as in RED steps 8 and 9 (no new test, no new
   mutant: two exec-window mutants and four pp-batched-types mutants are re-anchored). gate-up-role is unchanged.

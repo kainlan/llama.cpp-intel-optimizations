@@ -676,7 +676,6 @@ enum class moe_pp_batched_refusal : uint8_t {
     SCRATCH_SLOT,        // a ring slot could not be acquired
     SCRATCH_SLOT_SIZE,   // an acquired slot is smaller than planned
     PACKED_ROW_STAGING,  // the node's packed-row table (gather and scatter rows) did not fit
-    DEQUANT_PTR_STAGING, // the phase expert pointer table (batched f16 dequant) did not fit
     GEMM,                // the batched GEMM failed after the experts were staged
     ROW_MAP_STAGING,     // not the executor's: the op's prompt row-map staging, allocated before it runs, did not fit
     COUNT,               // not a cause: the number of causes
@@ -730,8 +729,6 @@ inline const char * moe_pp_batched_refusal_name(moe_pp_batched_refusal refusal) 
             return "scratch-slot-size";
         case moe_pp_batched_refusal::PACKED_ROW_STAGING:
             return "packed-row-staging";
-        case moe_pp_batched_refusal::DEQUANT_PTR_STAGING:
-            return "dequant-ptr-staging";
         case moe_pp_batched_refusal::GEMM:
             return "gemm";
         case moe_pp_batched_refusal::ROW_MAP_STAGING:
@@ -761,7 +758,6 @@ inline bool moe_pp_batched_refusal_after_claim(moe_pp_batched_refusal refusal) {
         case moe_pp_batched_refusal::SCRATCH_SLOT:
         case moe_pp_batched_refusal::SCRATCH_SLOT_SIZE:
         case moe_pp_batched_refusal::PACKED_ROW_STAGING:
-        case moe_pp_batched_refusal::DEQUANT_PTR_STAGING:
         case moe_pp_batched_refusal::GEMM:
             return true;
         default:

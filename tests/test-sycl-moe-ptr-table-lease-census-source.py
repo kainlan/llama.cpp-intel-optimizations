@@ -437,8 +437,9 @@ TABLE_TAKERS = {
     # A table of graph-node descriptors for the retained-activation flush, read on the host: no expert storage,
     # outside the census.
     "ggml_sycl_cpu_retained_flush_selective": 1,
-    # R13: batched per-phase F16 dequant helper called inside try_pp_onednn_f16_batched's try_dequant_phase_batched;
-    # reads a transient staged pointer table whose expert pointers are owned by active_experts leases retained by R13.
+    # The f16 arm's batched dequant in try_pp_onednn_f16_batched's dequant_phase_batched, fed a host array of the
+    # experts' pointers that it copies by value into kernel arguments, as R13's repacks do; the active_experts leases
+    # R13 retains own the experts.
     "ggml_sycl_dequant_batch_to_fp16": 1,
     # No caller in ggml-sycl.cpp. A first caller is a new reader.
     "ggml_sycl_moe_down_sum_xmx_direct_final_mxfp4": 0,
@@ -1052,10 +1053,12 @@ R13_CHAIN = [
     ("retain without the release", flex("} else { retain_expert_leases_until(done); }")),
     ("success return", flex("return true; #else return false; #endif")),
 ]
-# `return` and `throw` statements from the first repack to the success return, nested lambdas' included: the drained
-# declines and GEMM-stage failures, and the lambdas' own returns (17 prior + 2 in dequant_single_expert + 8 in
-# try_dequant_phase_batched; none of the 10 lambda-local returns exit try_pp_onednn_f16_batched).
-R13_EXITS = 27
+# `return` and `throw` statements from the first repack to the success return, nested lambdas' included. 5 leave
+# try_pp_onednn_f16_batched: the deferred-expert decline's `return false`, the GEMM stage's two
+# `return gemm_stage_failed(...)` and gemm_stage_failed's two `throw`s. The other 20 return from nested lambdas:
+# gemm_stage_failed 1, resolve_deferred_expert 4, dequant_expert_f16 4, dequant_phase_batched 7 (its layout lambda's
+# one included), the activation-copy and scatter submit lambdas 1 each, and the two compare-switch readers 1 each.
+R13_EXITS = 25
 # Today's text of the open exception exit, as word counts in the lambda: its only catch clauses are the GEMM stage's
 # and the compare readback's; retain_expert_leases_until is defined once and called by the drain and the two success
 # branches; retain_handles_until_event is called only inside that helper; drain_submitted_phases is defined once and

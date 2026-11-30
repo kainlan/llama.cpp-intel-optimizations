@@ -3132,15 +3132,34 @@ namespace {
 
 constexpr int64_t k_dequant_batch_max_wg_x = 65535;
 
-template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
-static sycl::event launch_dequant_elem_grid(
-    sycl::queue &                    stream,
-    const void * const *             src_ptrs_device,
-    const void *                     src_single_device,
-    size_t                           n_experts,
-    sycl::half *                     dst_base,
-    int64_t                          weight_elems,
-    const std::vector<sycl::event> & deps) {
+// The source pointers of one batched dequant launch, captured by value into the kernel: they reach the device as
+// kernel argument bytes, as the batched WOQ repacks' do (mxfp4_woq_repack_src_table), so the launch reads no pointer
+// table from memory and needs no upload in front of it. Only the first n_experts entries are read: the launch's expert
+// grid dimension is n_experts.
+struct dequant_src_table {
+    const void * ptr[GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS];
+
+    const void * operator()(size_t e) const { return ptr[e]; }
+};
+
+// The rest of a launch's arguments (destination, sizes, a local accessor) take a few dozen bytes, so a 1 KiB table
+// keeps every launcher under the 2048-byte argument ceiling.
+static_assert(sizeof(dequant_src_table) <= 1024, "the batched dequant's pointers must fit a kernel's arguments");
+
+// The single expert's source: one pointer, so the per-expert dequant carries no table.
+struct dequant_src_one {
+    const void * ptr;
+
+    const void * operator()(size_t) const { return ptr; }
+};
+
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename Src>
+static sycl::event launch_dequant_elem_grid(sycl::queue &                    stream,
+                                            const Src &                      src,
+                                            size_t                           n_experts,
+                                            sycl::half *                     dst_base,
+                                            int64_t                          weight_elems,
+                                            const std::vector<sycl::event> & deps) {
     dpct::has_capability_or_fail(stream.get_device(), { sycl::aspect::fp16 });
     constexpr int wg_size    = SYCL_DEQUANTIZE_BLOCK_SIZE;
     const int64_t num_blocks = (weight_elems + 2 * wg_size - 1) / (2 * wg_size);
@@ -3154,7 +3173,7 @@ static sycl::event launch_dequant_elem_grid(
                               sycl::range<3>(1, 1, wg_size)),
             [=](sycl::nd_item<3> item_ct1) {
                 const size_t       e  = item_ct1.get_group(1);
-                const void * const vx = src_ptrs_device != nullptr ? src_ptrs_device[e] : src_single_device;
+                const void * const vx = src(e);
                 sycl::half * const y  = dst_base + static_cast<int64_t>(e) * weight_elems;
                 for (int64_t wg = static_cast<int64_t>(item_ct1.get_group(2));
                      wg < num_blocks;
@@ -3178,17 +3197,15 @@ static sycl::event launch_dequant_elem_grid(
     });
 }
 
-template <int wg_size, typename BlockFn>
-static sycl::event launch_dequant_block_grid(
-    sycl::queue &                    stream,
-    const void * const *             src_ptrs_device,
-    const void *                     src_single_device,
-    size_t                           n_experts,
-    sycl::half *                     dst_base,
-    int64_t                          weight_elems,
-    int64_t                          nb,
-    const std::vector<sycl::event> & deps,
-    BlockFn                          block_fn) {
+template <int wg_size, typename Src, typename BlockFn>
+static sycl::event launch_dequant_block_grid(sycl::queue &                    stream,
+                                             const Src &                      src,
+                                             size_t                           n_experts,
+                                             sycl::half *                     dst_base,
+                                             int64_t                          weight_elems,
+                                             int64_t                          nb,
+                                             const std::vector<sycl::event> & deps,
+                                             BlockFn                          block_fn) {
     dpct::has_capability_or_fail(stream.get_device(), { sycl::aspect::fp16 });
     const int64_t n_wgs_x = std::min<int64_t>(nb, k_dequant_batch_max_wg_x);
     return stream.submit([&](sycl::handler & cgh) {
@@ -3200,7 +3217,7 @@ static sycl::event launch_dequant_block_grid(
                               sycl::range<3>(1, 1, wg_size)),
             [=](sycl::nd_item<3> item_ct1) {
                 const size_t       e  = item_ct1.get_group(1);
-                const void * const vx = src_ptrs_device != nullptr ? src_ptrs_device[e] : src_single_device;
+                const void * const vx = src(e);
                 sycl::half * const y  = dst_base + static_cast<int64_t>(e) * weight_elems;
                 for (int64_t ib = static_cast<int64_t>(item_ct1.get_group(2));
                      ib < nb;
@@ -3211,15 +3228,14 @@ static sycl::event launch_dequant_block_grid(
     });
 }
 
-static sycl::event launch_dequant_q4_k_grid(
-    sycl::queue &                    stream,
-    const void * const *             src_ptrs_device,
-    const void *                     src_single_device,
-    size_t                           n_experts,
-    sycl::half *                     dst_base,
-    int64_t                          weight_elems,
-    int64_t                          nb,
-    const std::vector<sycl::event> & deps) {
+template <typename Src>
+static sycl::event launch_dequant_q4_k_grid(sycl::queue &                    stream,
+                                            const Src &                      src,
+                                            size_t                           n_experts,
+                                            sycl::half *                     dst_base,
+                                            int64_t                          weight_elems,
+                                            int64_t                          nb,
+                                            const std::vector<sycl::event> & deps) {
     dpct::has_capability_or_fail(stream.get_device(), { sycl::aspect::fp16 });
     constexpr int wg_size = 32;
     const int64_t n_wgs_x = std::min<int64_t>(nb, k_dequant_batch_max_wg_x);
@@ -3233,7 +3249,7 @@ static sycl::event launch_dequant_q4_k_grid(
                               sycl::range<3>(1, 1, wg_size)),
             [=](sycl::nd_item<3> item_ct1) {
                 const size_t       e            = item_ct1.get_group(1);
-                const void * const vx           = src_ptrs_device != nullptr ? src_ptrs_device[e] : src_single_device;
+                const void * const vx           = src(e);
                 sycl::half * const y            = dst_base + static_cast<int64_t>(e) * weight_elems;
                 uint8_t * const    scales_local = get_pointer(scale_local_acc);
                 for (int64_t ib = static_cast<int64_t>(item_ct1.get_group(2));
@@ -3246,14 +3262,13 @@ static sycl::event launch_dequant_q4_k_grid(
     });
 }
 
-static sycl::event launch_dequant_nvfp4_grid(
-    sycl::queue &                    stream,
-    const void * const *             src_ptrs_device,
-    const void *                     src_single_device,
-    size_t                           n_experts,
-    sycl::half *                     dst_base,
-    int64_t                          weight_elems,
-    const std::vector<sycl::event> & deps) {
+template <typename Src>
+static sycl::event launch_dequant_nvfp4_grid(sycl::queue &                    stream,
+                                             const Src &                      src,
+                                             size_t                           n_experts,
+                                             sycl::half *                     dst_base,
+                                             int64_t                          weight_elems,
+                                             const std::vector<sycl::event> & deps) {
     dpct::has_capability_or_fail(stream.get_device(), { sycl::aspect::fp16 });
     constexpr int wg_size = 32;
     const int64_t nb      = weight_elems / QK_NVFP4;
@@ -3270,7 +3285,7 @@ static sycl::event launch_dequant_nvfp4_grid(
                 const int                 tid    = static_cast<int>(item_ct1.get_local_id(2));
                 const int                 sub    = tid / 8;
                 const int                 j      = tid % 8;
-                const void * const        vx     = src_ptrs_device != nullptr ? src_ptrs_device[e] : src_single_device;
+                const void * const        vx     = src(e);
                 const block_nvfp4 * const blocks = static_cast<const block_nvfp4 *>(vx);
                 sycl::half * const        y      = dst_base + static_cast<int64_t>(e) * weight_elems;
                 for (int64_t ib = static_cast<int64_t>(item_ct1.get_group(2));
@@ -3287,20 +3302,18 @@ static sycl::event launch_dequant_nvfp4_grid(
     });
 }
 
-static std::optional<sycl::event> dequant_aos_dispatch(
-    sycl::queue &                    stream,
-    ggml_type                        type,
-    const void * const *             src_ptrs_device,
-    const void *                     src_single_device,
-    size_t                           n_experts,
-    sycl::half *                     dst_base,
-    int64_t                          weight_elems,
-    int64_t                          ne00,
-    int64_t                          ne01,
-    const std::vector<sycl::event> & deps) {
-    if (n_experts == 0 || (src_ptrs_device == nullptr && src_single_device == nullptr) || dst_base == nullptr ||
-        weight_elems <= 0 || ne00 <= 0 || ne01 <= 0 || ne00 > std::numeric_limits<int64_t>::max() / ne01 ||
-        ne00 * ne01 != weight_elems) {
+template <typename Src>
+static std::optional<sycl::event> dequant_aos_dispatch(sycl::queue &                    stream,
+                                                       ggml_type                        type,
+                                                       const Src &                      src,
+                                                       size_t                           n_experts,
+                                                       sycl::half *                     dst_base,
+                                                       int64_t                          weight_elems,
+                                                       int64_t                          ne00,
+                                                       int64_t                          ne01,
+                                                       const std::vector<sycl::event> & deps) {
+    if (n_experts == 0 || dst_base == nullptr || weight_elems <= 0 || ne00 <= 0 || ne01 <= 0 ||
+        ne00 > std::numeric_limits<int64_t>::max() / ne01 || ne00 * ne01 != weight_elems) {
         return std::nullopt;
     }
 
@@ -3315,57 +3328,56 @@ static std::optional<sycl::event> dequant_aos_dispatch(
             if (weight_elems % QK_NVFP4 != 0) {
                 return std::nullopt;
             }
-            return launch_dequant_nvfp4_grid(stream, src_ptrs_device, src_single_device, n_experts, dst_base,
-                                             weight_elems, deps);
+            return launch_dequant_nvfp4_grid(stream, src, n_experts, dst_base, weight_elems, deps);
         case GGML_TYPE_Q1_0:
             if (ne00 % QK1_0 != 0) {
                 return std::nullopt;
             }
-            return launch_dequant_elem_grid<QK1_0, QR1_0, dequantize_q1_0>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, deps);
+            return launch_dequant_elem_grid<QK1_0, QR1_0, dequantize_q1_0>(stream, src, n_experts, dst_base,
+                                                                           weight_elems, deps);
         case GGML_TYPE_Q2_0:
             if (ne00 % QK2_0 != 0) {
                 return std::nullopt;
             }
-            return launch_dequant_elem_grid<QK2_0, QR2_0, dequantize_q2_0>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, deps);
+            return launch_dequant_elem_grid<QK2_0, QR2_0, dequantize_q2_0>(stream, src, n_experts, dst_base,
+                                                                           weight_elems, deps);
         case GGML_TYPE_Q4_0:
             if (ne00 % QK4_0 != 0) {
                 return std::nullopt;
             }
-            return launch_dequant_elem_grid<QK4_0, QR4_0, dequantize_q4_0>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, deps);
+            return launch_dequant_elem_grid<QK4_0, QR4_0, dequantize_q4_0>(stream, src, n_experts, dst_base,
+                                                                           weight_elems, deps);
         case GGML_TYPE_Q4_1:
             if (ne00 % QK4_1 != 0) {
                 return std::nullopt;
             }
-            return launch_dequant_elem_grid<QK4_1, QR4_1, dequantize_q4_1>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, deps);
+            return launch_dequant_elem_grid<QK4_1, QR4_1, dequantize_q4_1>(stream, src, n_experts, dst_base,
+                                                                           weight_elems, deps);
         case GGML_TYPE_Q5_0:
             if (ne00 % QK5_0 != 0) {
                 return std::nullopt;
             }
-            return launch_dequant_elem_grid<QK5_0, QR5_0, dequantize_q5_0>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, deps);
+            return launch_dequant_elem_grid<QK5_0, QR5_0, dequantize_q5_0>(stream, src, n_experts, dst_base,
+                                                                           weight_elems, deps);
         case GGML_TYPE_Q5_1:
             if (ne00 % QK5_1 != 0) {
                 return std::nullopt;
             }
-            return launch_dequant_elem_grid<QK5_1, QR5_1, dequantize_q5_1>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, deps);
+            return launch_dequant_elem_grid<QK5_1, QR5_1, dequantize_q5_1>(stream, src, n_experts, dst_base,
+                                                                           weight_elems, deps);
         case GGML_TYPE_Q8_0:
             if (ne00 % QK8_0 != 0) {
                 return std::nullopt;
             }
-            return launch_dequant_elem_grid<QK8_0, QR8_0, dequantize_q8_0>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, deps);
+            return launch_dequant_elem_grid<QK8_0, QR8_0, dequantize_q8_0>(stream, src, n_experts, dst_base,
+                                                                           weight_elems, deps);
         case GGML_TYPE_Q2_K:
             if (weight_elems % QK_K != 0) {
                 return std::nullopt;
             }
             return launch_dequant_block_grid<k_kquant_wg_size>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_q2_K_at(vx, y, ib, item_ct1);
                 });
         case GGML_TYPE_Q3_K:
@@ -3373,23 +3385,22 @@ static std::optional<sycl::event> dequant_aos_dispatch(
                 return std::nullopt;
             }
             return launch_dequant_block_grid<k_kquant_wg_size>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_q3_K_at(vx, y, ib, item_ct1);
                 });
         case GGML_TYPE_Q4_K:
             if (weight_elems % QK_K != 0) {
                 return std::nullopt;
             }
-            return launch_dequant_q4_k_grid(stream, src_ptrs_device, src_single_device, n_experts, dst_base,
-                                            weight_elems, weight_elems / QK_K, deps);
+            return launch_dequant_q4_k_grid(stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps);
         case GGML_TYPE_Q5_K:
             if (weight_elems % QK_K != 0) {
                 return std::nullopt;
             }
             return launch_dequant_block_grid<k_kquant_wg_size>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_q5_K_at(vx, y, ib, item_ct1);
                 });
         case GGML_TYPE_Q6_K:
@@ -3397,8 +3408,8 @@ static std::optional<sycl::event> dequant_aos_dispatch(
                 return std::nullopt;
             }
             return launch_dequant_block_grid<k_kquant_wg_size>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_q6_K_at(vx, y, ib, item_ct1);
                 });
         case GGML_TYPE_IQ1_S:
@@ -3406,8 +3417,8 @@ static std::optional<sycl::event> dequant_aos_dispatch(
                 return std::nullopt;
             }
             return launch_dequant_block_grid<32>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_iq1_s_at(vx, y, ib, item_ct1, iq1s_grid_gpu);
                 });
         case GGML_TYPE_IQ1_M:
@@ -3415,8 +3426,8 @@ static std::optional<sycl::event> dequant_aos_dispatch(
                 return std::nullopt;
             }
             return launch_dequant_block_grid<32>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_iq1_m_at(vx, y, ib, item_ct1, iq1s_grid_gpu);
                 });
         case GGML_TYPE_IQ2_XXS:
@@ -3424,8 +3435,8 @@ static std::optional<sycl::event> dequant_aos_dispatch(
                 return std::nullopt;
             }
             return launch_dequant_block_grid<32>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_iq2_xxs_at(vx, y, ib, item_ct1, iq2xxs_grid, ksigns_iq2xs, kmask_iq2xs);
                 });
         case GGML_TYPE_IQ2_XS:
@@ -3433,8 +3444,8 @@ static std::optional<sycl::event> dequant_aos_dispatch(
                 return std::nullopt;
             }
             return launch_dequant_block_grid<32>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_iq2_xs_at(vx, y, ib, item_ct1, iq2xs_grid, ksigns_iq2xs, kmask_iq2xs);
                 });
         case GGML_TYPE_IQ2_S:
@@ -3442,8 +3453,8 @@ static std::optional<sycl::event> dequant_aos_dispatch(
                 return std::nullopt;
             }
             return launch_dequant_block_grid<32>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_iq2_s_at(vx, y, ib, item_ct1);
                 });
         case GGML_TYPE_IQ3_XXS:
@@ -3451,8 +3462,8 @@ static std::optional<sycl::event> dequant_aos_dispatch(
                 return std::nullopt;
             }
             return launch_dequant_block_grid<32>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_iq3_xxs_at(vx, y, ib, item_ct1, iq3xxs_grid, ksigns_iq2xs, kmask_iq2xs);
                 });
         case GGML_TYPE_IQ3_S:
@@ -3460,8 +3471,8 @@ static std::optional<sycl::event> dequant_aos_dispatch(
                 return std::nullopt;
             }
             return launch_dequant_block_grid<32>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_iq3_s_at(vx, y, ib, item_ct1, kmask_iq2xs, iq3s_grid);
                 });
         case GGML_TYPE_IQ4_NL:
@@ -3470,14 +3481,13 @@ static std::optional<sycl::event> dequant_aos_dispatch(
             }
             if (weight_elems % QK_K == 0) {
                 return launch_dequant_block_grid<32>(
-                    stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems,
-                    weight_elems / QK_K, deps,
+                    stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
                     [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                         dequantize_block_iq4_nl_at(vx, y, ib, item_ct1);
                     });
             }
-            return launch_dequant_elem_grid<QK4_NL, 1, dequantize_iq4_nl>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, deps);
+            return launch_dequant_elem_grid<QK4_NL, 1, dequantize_iq4_nl>(stream, src, n_experts, dst_base,
+                                                                          weight_elems, deps);
         case GGML_TYPE_IQ4_XS:
 #if QK_K == 64
             if (ne00 % QK4_NL != 0) {
@@ -3485,21 +3495,20 @@ static std::optional<sycl::event> dequant_aos_dispatch(
             }
             if (weight_elems % QK_K == 0) {
                 return launch_dequant_block_grid<32>(
-                    stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems,
-                    weight_elems / QK_K, deps,
+                    stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
                     [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                         dequantize_block_iq4_nl_at(vx, y, ib, item_ct1);
                     });
             }
-            return launch_dequant_elem_grid<QK4_NL, 1, dequantize_iq4_nl>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, deps);
+            return launch_dequant_elem_grid<QK4_NL, 1, dequantize_iq4_nl>(stream, src, n_experts, dst_base,
+                                                                          weight_elems, deps);
 #else
             if (weight_elems % QK_K != 0) {
                 return std::nullopt;
             }
             return launch_dequant_block_grid<32>(
-                stream, src_ptrs_device, src_single_device, n_experts, dst_base, weight_elems, weight_elems / QK_K,
-                deps, [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
+                stream, src, n_experts, dst_base, weight_elems, weight_elems / QK_K, deps,
+                [](const void * vx, sycl::half * y, int64_t ib, const sycl::nd_item<3> & item_ct1) {
                     dequantize_block_iq4_xs_at(vx, y, ib, item_ct1);
                 });
 #endif
@@ -3543,22 +3552,28 @@ bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout)
     }
 }
 
-std::optional<sycl::event> ggml_sycl_dequant_batch_to_fp16(
-    sycl::queue &                    stream,
-    ggml_type                        type,
-    layout_mode                      layout,
-    const void * const *             src_ptrs_device,
-    size_t                           n_experts,
-    sycl::half *                     dst_base,
-    int64_t                          weight_elems,
-    int64_t                          ne00,
-    int64_t                          ne01,
-    const std::vector<sycl::event> & deps) {
-    if (!ggml_sycl_dequant_batch_supports_layout(type, layout) || src_ptrs_device == nullptr) {
+std::optional<sycl::event> ggml_sycl_dequant_batch_to_fp16(sycl::queue &                    stream,
+                                                           ggml_type                        type,
+                                                           layout_mode                      layout,
+                                                           const void * const *             srcs,
+                                                           size_t                           n_experts,
+                                                           sycl::half *                     dst_base,
+                                                           int64_t                          weight_elems,
+                                                           int64_t                          ne00,
+                                                           int64_t                          ne01,
+                                                           const std::vector<sycl::event> & deps) {
+    if (!ggml_sycl_dequant_batch_supports_layout(type, layout) || srcs == nullptr || n_experts == 0 ||
+        n_experts > GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS) {
         return std::nullopt;
     }
-    return dequant_aos_dispatch(stream, type, src_ptrs_device, nullptr, n_experts, dst_base, weight_elems, ne00, ne01,
-                                deps);
+    dequant_src_table table{};
+    for (size_t e = 0; e < n_experts; ++e) {
+        if (srcs[e] == nullptr) {
+            return std::nullopt;
+        }
+        table.ptr[e] = srcs[e];
+    }
+    return dequant_aos_dispatch(stream, type, table, n_experts, dst_base, weight_elems, ne00, ne01, deps);
 }
 
 std::optional<sycl::event> ggml_sycl_dequant_single_to_fp16(
@@ -3575,7 +3590,7 @@ std::optional<sycl::event> ggml_sycl_dequant_single_to_fp16(
         return std::nullopt;
     }
     if (layout == GGML_LAYOUT_AOS) {
-        return dequant_aos_dispatch(stream, type, nullptr, src_device, 1, dst, weight_elems, ne00, ne01, {});
+        return dequant_aos_dispatch(stream, type, dequant_src_one{ src_device }, 1, dst, weight_elems, ne00, ne01, {});
     }
     if (layout == GGML_LAYOUT_SOA) {
         switch (type) {

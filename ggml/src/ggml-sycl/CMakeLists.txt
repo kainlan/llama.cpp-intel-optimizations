@@ -6593,7 +6593,10 @@ endif() # static SYCL backend fixture
 # what the cap gives in two more Q4_0 cases that the test runs as child processes of itself with
 # GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX at 1 and 3. NVFP4's cases run its WOQ arm instead, one group, among them
 # one expert at 64, 128 and 192 rows and a single active expert. Pinned to the B50; a run with no SYCL GPU exits 77.
-# The timeout covers 48 cases, two of them skewed at 1024 and 2048 rows, and the single-threaded IQ quantizers.
+# A fifth child process runs one Q4_0 phase of 200 experts, more than one batched dequant launch takes (128), and
+# compares every output bit for bit with a reference built from the experts' own bytes. The timeout covers 49
+# executor cases, two of them skewed at 1024 and 2048 rows, the dequant parity check, and the single-threaded IQ
+# quantizers.
 # test-moe-pp-batched-dequant-nvfp4-f16 runs NVFP4's 9 cases again with GGML_SYCL_MOE_PP_WOQ_NVFP4=0, on the f16 arm
 # that switch keeps for it. --arm names the arm each registration expects NVFP4 to run, and the test fails before any
 # case when its environment gives the other. Both load a planned model onto the card, so both carry the model label,
