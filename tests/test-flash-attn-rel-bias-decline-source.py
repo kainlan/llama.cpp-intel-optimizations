@@ -31,9 +31,17 @@ RETURN_FORMS = {
 }
 
 
+# the call must decline: an `if (CALL)` that returns false, the IME override's `|| CALL)` that hands the op to the
+# generic path, or `!CALL &&` in a support expression (CUDA, ET, WebGPU, zDNN)
+DECLINE_FORMS = ("if (" + CALL + ")", "|| " + CALL + ")", "!" + CALL + " &&")
+
+
 def declines(text: str, anchor: str) -> bool:
     i = text.find(anchor)
-    return i >= 0 and CALL in text[i:i + WINDOW]
+    if i < 0:
+        return False
+    window = text[i:i + WINDOW]
+    return any(form in window for form in DECLINE_FORMS)
 
 
 def returns_form(text: str, anchor: str, form: str) -> bool:
@@ -65,6 +73,18 @@ def test_mutant_one_site():
     f, a = next(iter(SITES.items()))
     text = (ROOT / f).read_text().replace(CALL, "false")
     assert not declines(text, a)
+
+
+def test_mutant_inverted_polarity():
+    # an `if (!CALL)` decline admits exactly the rel ops; the check must reject it at every site
+    for f, a in SITES.items():
+        text = (ROOT / f).read_text()
+        i = text.find(a)
+        j = text.find(CALL, i)
+        mutant = text[:j] + "!" + text[j:]
+        if "!!" + CALL in mutant:  # an expression site: `!CALL &&` becomes `!!CALL &&`
+            mutant = text[:j - 1] + text[j:]
+        assert mutant != text and not declines(mutant, a), f
 
 
 def test_mutant_bare_return_false():
