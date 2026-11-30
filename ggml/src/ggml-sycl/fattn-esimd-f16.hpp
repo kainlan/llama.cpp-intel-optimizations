@@ -102,14 +102,12 @@ void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue &
     sycl::range<3> block(1, 1, ESIMD_PARTITIONS);
 
     // Extract parameters
-    const Q_type *     Q_ptr    = reinterpret_cast<const Q_type *>(params.Q);
-    const sycl::half * K_ptr    = reinterpret_cast<const sycl::half *>(params.K);
-    const sycl::half * V_ptr    = reinterpret_cast<const sycl::half *>(params.V);
-    const sycl::half * mask_ptr = reinterpret_cast<const sycl::half *>(params.mask);
-    float *            dst_ptr  = params.dst;
-
-    // Inkling's rel bias (fattn-rel.hpp); rel.table == nullptr adds nothing. Inkling Task 30g-1 (llama.cpp-j0tt)
-    const fattn_rel_args rel = params.rel;
+    const Q_type *       Q_ptr    = reinterpret_cast<const Q_type *>(params.Q);
+    const sycl::half *   K_ptr    = reinterpret_cast<const sycl::half *>(params.K);
+    const sycl::half *   V_ptr    = reinterpret_cast<const sycl::half *>(params.V);
+    const sycl::half *   mask_ptr = reinterpret_cast<const sycl::half *>(params.mask);
+    const fattn_rel_args rel      = params.rel;  // Inkling's rel bias (fattn-rel.hpp); a null table adds nothing
+    float *              dst_ptr  = params.dst;
 
     const float scale_val         = params.scale;
     const float logit_softcap_val = params.logit_softcap;

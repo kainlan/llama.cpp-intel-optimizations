@@ -7,7 +7,7 @@ Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU 
   R3. the routes with no rel arm are closed to a rel op at dispatch (oneDNN, ESIMD batched, XMX-v1, the forced route,
       paged V2) or refuse one first (the D=512 block);
   R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first; the decode
-      arms add it after the softcap and before slope*mask;
+      arms add it unconditionally, after the softcap block and before slope*mask;
   R5. (from Inkling Task 30h-2, llama.cpp-baft) every launcher the supports check can reach is ARMED and the predicate
       is true.
 """
@@ -182,12 +182,18 @@ def test_r4_every_launcher_adds_or_refuses():
     assert not set(ARMED) & set(NEVER_ARMED)
 
 
-# Where a decode arm adds the bias: after its softcap and before its slope*mask, the CPU arm's order (ops.cpp). The
-# backend-ops rel cases these arms run carry no softcap and no ALiBi, so the order is pinned here.
+# Where a decode arm adds the bias: after its softcap block closes and before its slope*mask, the CPU arm's order
+# (ops.cpp), and unconditionally: at the brace depth of the softcap `if`, so in no block of its own. The backend-ops
+# decode case with softcap and ALiBi checks the numbers; this pins the place.
 DECODE_BIAS_ORDER = {
     "esimd": ("esimd_tanh(score)", "score += slope * static_cast<float>(mask_val);"),
     "vec": ("sycl::tanh(dot)", "dot += slope * static_cast<float>(mask_cur);"),
 }
+DECODE_BIAS_ADD = {
+    "esimd": "score += fattn_rel_bias_at(rel_r, kv_pos);",
+    "vec": "dot += fattn_rel_bias_at(rel_r, kv);",
+}
+SOFTCAP_IF = "if constexpr (use_logit_softcap)"
 
 
 def scoring_text(name: str) -> str:
@@ -195,8 +201,15 @@ def scoring_text(name: str) -> str:
     return body(src(file), kernels[0] if kernels else sig)
 
 
+def depth(text: str, pos: int) -> int:
+    return text.count("{", 0, pos) - text.count("}", 0, pos)
+
+
 def bias_in_order(text: str, softcap: str, mask: str) -> bool:
-    return 0 <= text.find(softcap) < text.find("fattn_rel_bias_at(") < text.find(mask)
+    cap, bias, msk = text.find(SOFTCAP_IF), text.find("fattn_rel_bias_at("), text.find(mask)
+    if min(cap, bias, msk) < 0 or softcap not in body(text, SOFTCAP_IF):
+        return False
+    return cap < bias < msk and depth(text, bias) == depth(text, cap)
 
 
 def test_r4_decode_arms_bias_order():
@@ -207,9 +220,19 @@ def test_r4_decode_arms_bias_order():
 def test_mutant_r4_esimd_bias_after_mask():
     softcap, mask = DECODE_BIAS_ORDER["esimd"]
     text = scoring_text("esimd")
-    add = "score += fattn_rel_bias_at(rel_r, kv_pos);"
+    add = DECODE_BIAS_ADD["esimd"]
     m = text.replace(add, "", 1).replace(mask, mask + " " + add, 1)
     assert m != text and not bias_in_order(m, softcap, mask)
+
+
+# The bias moved into the softcap block: still after the tanh and before the mask, but added only with a softcap.
+def test_mutant_r4_bias_inside_softcap():
+    for name, (softcap, mask) in DECODE_BIAS_ORDER.items():
+        text = scoring_text(name)
+        add = DECODE_BIAS_ADD[name]
+        cap_stmt = re.search(re.escape(softcap) + r"\s*;", text).group(0)
+        m = text.replace(add, "", 1).replace(cap_stmt, cap_stmt + " " + add, 1)
+        assert m != text and not bias_in_order(m, softcap, mask), name
 
 
 def test_mutant_r2():
