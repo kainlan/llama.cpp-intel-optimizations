@@ -10,10 +10,11 @@ contract pins, in text with comments and the insides of string literals blanked,
 between tokens:
 
   - the setter: its stream is a `sycl::queue &`; outside graph recording, the statement right after `take_all()`, with
-    no condition of its own inside `if (!active_leases.empty())`, retains the replaced leases behind a barrier on that
-    stream, on the path that returns; under recording, a copy of the new leases goes to the graph sink. Its two callers
-    pass `ctx.stream()`, they are its only callers, and the update function never reassigns its stream after declaring
-    it;
+    no condition of its own inside `if (!active_leases.empty())`, publishes the replaced leases with `_or_keep` behind
+    a barrier on that stream, under a restore guard armed before the barrier and dismissed after the publication, in
+    room reserved before the append, and the guard's body is pinned whole; under recording, a copy of the new leases
+    goes to the graph sink. Its two callers pass `ctx.stream()`, they and the lease-bag replacement seam are its only
+    callers, and the update function never reassigns its stream after declaring it;
   - the writers: the count of the lease bag's code sites in each of ggml-sycl.cpp, common.cpp, common.hpp and mmvq.cpp;
   - the table sources: the set of ggml-sycl.cpp functions that return a table (`const void * const *` or
     `moe_retained_pointer_table`), and each one's code-site count, so a new reader that takes a table from an upload,
@@ -101,9 +102,10 @@ LIMITS (named, not pinned):
     dispatched kernel reads. Both rest on slot writes running on the thread that runs the ops or at graph and model
     boundaries (a loan after synchronize's stream wait, an evict between graphs: the premise comment at the head of
     ggml_sycl_drop_lent_expert_views).
-  - The setter's retain is pinned on the path that returns. Its exception exit is not seen: a throw from the barrier
-    submit or from the retain's publication releases the replaced leases and the new ones on the unwinding thread and
-    leaves the bag empty, as P3's row grades it.
+  - The setter's exception exit is pinned by text: the reserve before the append, the restore guard armed before the
+    barrier and dismissed after the `_or_keep` publication, and the restore's body. That the restore never allocates
+    rests on that reserve and on `mem_handle`'s nothrow move, not on a measurement. The mock measures the
+    publication's throw only, because the barrier's has no injection point.
   - The snapshot check matches any retain text of its kind within its window: a retain of an empty or of another
     vector or bundle passes, except in R5a's and R8-R10's windows, whose retain block is pinned whole. R5a's snapshot
     is graded like any other: its window spans the cached bundle's block. A snapshot whose handles move to
@@ -294,9 +296,10 @@ SETTER_RESERVE = ("leases.reserve(leases.size() + 1 + active_leases.size()); ggm
 RESTORE_DEF = r"struct\s+moe_lease_bag_restore_on_throw\s*\{"
 RESTORE_BODY = ("{ ggml_sycl::moe_lease_bag & bag; std::vector<ggml_sycl::mem_handle> & fresh; "
                 "std::vector<ggml_sycl::mem_handle> & taken; bool dismissed = false; ~moe_lease_bag_restore_on_throw() "
-                "{ if (dismissed) { return; } std::vector<ggml_sycl::mem_handle> held = bag.take_all(); for "
-                "(ggml_sycl::mem_handle & lease : held) { fresh.push_back(std::move(lease)); } for (ggml_sycl::mem_handle "
-                "& lease : taken) { fresh.push_back(std::move(lease)); } taken.clear(); bag.assign(std::move(fresh)); } }")
+                "{ if (dismissed) { return; } std::vector<ggml_sycl::mem_handle> held = bag.take_all(); "
+                "for (ggml_sycl::mem_handle & lease : held) { fresh.push_back(std::move(lease)); } "
+                "for (ggml_sycl::mem_handle & lease : taken) { fresh.push_back(std::move(lease)); } taken.clear(); "
+                "bag.assign(std::move(fresh)); } }")
 # The struct, its destructor's name and the setter's object. The restore writes the bag through a bound reference,
 # which BAG_SITES cannot see, so a second user of the type trips this count instead.
 RESTORE_SITES = 3
@@ -316,8 +319,9 @@ def check_setter_retain(src):
     _, text = definition(src["gs"], SETTER_SIG, "gs setter")
     n = norm(text)
     assert n.endswith(SETTER_TAIL), \
-        "gs setter: the tail after the recording arm is no longer take_all() then, as the next statement and with no " \
-        "condition, the retain behind a stream barrier; it reads: %r" % n[-400:]
+        "gs setter: the tail after the recording arm is no longer the restore guard, the stream barrier, take_all() " \
+        "then, as the next statement and with no condition, the _or_keep publication behind that barrier, and the " \
+        "guard's dismissal; it reads: %r" % n[-400:]
     assert n.count("active_leases") == SETTER_BAG_USES, \
         "gs setter: the bag is used %d times, the census counts %d (a new use can drop leases)" % (
             n.count("active_leases"), SETTER_BAG_USES)
@@ -331,8 +335,8 @@ def check_setter_retain(src):
             got, RESTORE_SITES)
     _, body = definition(src["gs"], RESTORE_DEF, "gs restore guard")
     assert norm(body) == RESTORE_BODY, \
-        "gs restore guard: its body is no longer the census's (the bag's and the taken leases moved into the reserved " \
-        "vector, then assigned back); it reads: %r" % norm(body)
+        "gs restore guard: its body is no longer the census's (the bag's and the taken leases moved into the " \
+        "reserved vector, then assigned back); it reads: %r" % norm(body)
 
 
 def check_setter_recording(src):
@@ -1320,6 +1324,14 @@ SNAP_DEF_LINE = ("std::vector<ggml_sycl::mem_handle> ggml_sycl_snapshot_moe_ptr_
                  "const ggml_tensor_extra_gpu * extra,\n")
 REWRAP_SNAP_DEFINITION = [("gs", SNAP_DEF_LINE, SNAP_DEF_LINE.replace("(", "(\n    ", 1))]
 SETTER_STREAM_PARAM = "                                               sycl::queue &                      stream) {\n"
+SETTER_RESERVE_LINE = "    leases.reserve(leases.size() + 1 + active_leases.size());\n"
+SETTER_RESTORE = "        moe_lease_bag_restore_on_throw     restore{ active_leases, leases, old_leases };\n"
+SETTER_BARRIER = "        const sycl::event                  replaced = stream.ext_oneapi_submit_barrier();\n"
+SETTER_TAKE = "        old_leases                                  = active_leases.take_all();\n"
+SETTER_PUBLISH = "        ggml_sycl::retain_handles_until_event_or_keep(old_leases, replaced);\n"
+SETTER_DISMISS = "        restore.dismissed = true;\n"
+RESTORE_TAKEN_LOOP = ("        for (ggml_sycl::mem_handle & lease : taken) {\n"
+                      "            fresh.push_back(std::move(lease));\n        }\n")
 R1_FULL_VIEW = "    bool                 ptr_table_full_device_view = false;\n"
 R1_RETAIN = ("            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),\n"
              "                                                  stream->ext_oneapi_submit_barrier());\n")
@@ -1537,16 +1549,25 @@ MUTANTS = [
      [("gs", R5A_LAMBDA_RETURN, R5A_LAMBDA_RETURN.replace("return last;", "return sycl::event{};"))],
      "decode-readers"),
     ("old-leases-cleared-before-retain",
-     [("gs", "active_leases.take_all();\n        ggml_sycl::retain_handles_until_event(std::move(old_leases), "
-       "stream.ext_oneapi_submit_barrier());",
-       "active_leases.take_all();\n        old_leases.clear();\n        ggml_sycl::retain_handles_until_event("
-       "std::move(old_leases), stream.ext_oneapi_submit_barrier());")], "setter-retain"),
+     [("gs", SETTER_TAKE + SETTER_PUBLISH, SETTER_TAKE + "        old_leases.clear();\n" + SETTER_PUBLISH)],
+     "setter-retain"),
     ("retain-under-another-condition",
-     [("gs", "active_leases.take_all();\n        ggml_sycl::retain_handles_until_event(std::move(old_leases), "
-       "stream.ext_oneapi_submit_barrier());",
-       "active_leases.take_all();\n        if (stream.is_in_order()) {\n"
-       "            ggml_sycl::retain_handles_until_event("
-       "std::move(old_leases), stream.ext_oneapi_submit_barrier());\n        }")], "setter-retain"),
+     [("gs", SETTER_TAKE + SETTER_PUBLISH,
+       SETTER_TAKE + "        if (stream.is_in_order()) {\n    " + SETTER_PUBLISH + "        }\n")], "setter-retain"),
+    # The old leases published by value: a throw from the publication destroys them on the unwinding thread.
+    ("setter-publishes-by-value",
+     [("gs", SETTER_PUBLISH, "        ggml_sycl::retain_handles_until_event(std::move(old_leases), replaced);\n")],
+     "setter-retain"),
+    # The restore armed after the barrier: a throw from the barrier submit leaves the new leases out of the bag.
+    ("setter-restore-armed-after-the-barrier",
+     [("gs", SETTER_RESTORE + SETTER_BARRIER, SETTER_BARRIER + SETTER_RESTORE)], "setter-retain"),
+    # The restore dismissed before the publication: a throw from the publication restores nothing.
+    ("setter-restore-dismissed-before-the-publication",
+     [("gs", SETTER_PUBLISH + SETTER_DISMISS, SETTER_DISMISS + SETTER_PUBLISH)], "setter-retain"),
+    # No room reserved: the restore's push_back can allocate, and throw, while the setter unwinds.
+    ("setter-no-room-reserved", [("gs", SETTER_RESERVE_LINE, "")], "setter-retain"),
+    # The restore drops the leases taken for the publication instead of putting them back.
+    ("restore-drops-the-taken-leases", [("gs", RESTORE_TAKEN_LOOP, "")], "setter-retain"),
     ("update-reassigns-stream",
      [("gs", "    GGML_ASSERT(stream != nullptr && \"MoE pointer-table update",
        "    stream = &cache->get_bcs_queue();\n    GGML_ASSERT(stream != nullptr && \"MoE pointer-table update")],
@@ -1727,9 +1748,9 @@ BENIGN = [
        "                        t_s3_end_for_s4 = t_s3_end;\n"
        "                        GGML_SYCL_DEBUG(\"[MOE] S3 done, return to S4\\n\");\n")]),
     ("comment-in-setter",
-     [("gs", "    auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];\n"
+     [("gs", "    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);\n"
        "    if (g_ggml_sycl_graph_recording) {\n",
-       "    auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];\n"
+       "    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);\n"
        "    // Recording: the graph sink keeps a copy; the bag keeps the leases (retain_handles_until_event).\n"
        "    if (g_ggml_sycl_graph_recording) {\n")]),
     ("log-string-names-the-query",

@@ -74350,9 +74350,39 @@ std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_m
     return built;
 }
 
+// Puts a replaced lease bag back together when the replacement throws. The new leases and the old ones go back into
+// the bag wherever the throw left them: still in the bag (the barrier threw before they were taken) or taken out for
+// their publication, which leaves them whole when it throws. Every move lands in room the setter reserved before
+// anything left the bag, and a mem_handle moves without throwing, so the restore neither allocates nor throws. A guard,
+// not a handler: the throw goes on to the caller as it was raised.
+struct moe_lease_bag_restore_on_throw {
+    ggml_sycl::moe_lease_bag &           bag;
+    std::vector<ggml_sycl::mem_handle> & fresh;
+    std::vector<ggml_sycl::mem_handle> & taken;
+    bool                                 dismissed = false;
+
+    ~moe_lease_bag_restore_on_throw() {
+        if (dismissed) {
+            return;
+        }
+        std::vector<ggml_sycl::mem_handle> held = bag.take_all();
+        for (ggml_sycl::mem_handle & lease : held) {
+            fresh.push_back(std::move(lease));
+        }
+        for (ggml_sycl::mem_handle & lease : taken) {
+            fresh.push_back(std::move(lease));
+        }
+        taken.clear();
+        bag.assign(std::move(fresh));
+    }
+};
+
 // On return, the replaced leases stay alive behind a barrier on `stream` (a reference: there is always a queue), the
 // queue of every kernel that reads the table, so one queued before the replacement finds its pointers leased. A throw
-// from the barrier or the retain releases both lease sets, and the caller must treat that as a failed replacement.
+// releases no lease on the unwinding thread. From the barrier or the publication it leaves the bag holding the old
+// leases and the new ones: an over-hold until the next replacement retains them all behind its own barrier. From the
+// lock or the reserve, before anything leaves the bag, it leaves the bag as it was, and the new leases go with the
+// caller's vector. The throw goes on to the caller as it was raised.
 static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *            extra,
                                                int                                device,
                                                std::vector<ggml_sycl::mem_handle> leases,
@@ -74364,9 +74394,12 @@ static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *          
     auto &                                                    w = extra->weight();
     std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
     std::lock_guard<std::mutex>                               lock(w.moe_ptr_table_bundle_mutex[device]);
-    dropped = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
-    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
+    dropped              = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
     auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];
+    // Room for the table's handle and for every old lease beside the new ones, made before anything leaves the bag, so
+    // the restore below puts them all back without allocating.
+    leases.reserve(leases.size() + 1 + active_leases.size());
+    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
     if (g_ggml_sycl_graph_recording) {
         if (!leases.empty()) {
             std::vector<ggml_sycl::mem_handle> graph_leases = leases;
@@ -74379,8 +74412,12 @@ static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *          
     }
 
     if (!active_leases.empty()) {
-        std::vector<ggml_sycl::mem_handle> old_leases = active_leases.take_all();
-        ggml_sycl::retain_handles_until_event(std::move(old_leases), stream.ext_oneapi_submit_barrier());
+        std::vector<ggml_sycl::mem_handle> old_leases;
+        moe_lease_bag_restore_on_throw     restore{ active_leases, leases, old_leases };
+        const sycl::event                  replaced = stream.ext_oneapi_submit_barrier();
+        old_leases                                  = active_leases.take_all();
+        ggml_sycl::retain_handles_until_event_or_keep(old_leases, replaced);
+        restore.dismissed = true;
     }
     active_leases.assign(std::move(leases));
 }
