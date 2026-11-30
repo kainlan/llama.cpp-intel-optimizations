@@ -72,7 +72,6 @@ struct child_result {
     std::string err;  // the child's stderr
 };
 
-// fork before any CPU compute starts threads: test_api runs first in main
 // Runs fn on a fresh SMALL op in a child process and collects its exit status and stderr.
 static child_result run_child(const fa_case & fn) {
     child_result r = { -1, "" };
@@ -201,6 +200,7 @@ static void test_api() {
 int main() {
     // the death children inherit it: the abort path would otherwise attach a debugger
     setenv("GGML_NO_BACKTRACE", "1", 1);
+    // the death cases fork, so they must run before any CPU compute starts threads
     test_api();
     std::printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;

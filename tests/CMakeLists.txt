@@ -316,9 +316,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     if (GGML_CPU AND NOT GGML_BACKEND_DL)
         llama_build_and_test(test-inkling2-mix-repeat.cpp LABEL hostonly)
         target_include_directories(test-inkling2-mix-repeat PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/models)
-        # Inkling Task 30c (llama.cpp-39ed) and Inkling Task 30d: ggml_flash_attn_ext_set_rel_bias, its asserts and the
-        # CPU kernel; no device
-        # the death cases fork a child (POSIX)
+        # Inkling Task 30c (llama.cpp-39ed) and Inkling Task 30d: ggml_flash_attn_ext_set_rel_bias, its asserts and the CPU kernel; no device.
+        # The death cases fork a child (POSIX), so not on Windows.
         if (NOT WIN32)
             llama_build_and_test(test-flash-attn-rel-bias.cpp LABEL hostonly LINK ggml)
         endif()
