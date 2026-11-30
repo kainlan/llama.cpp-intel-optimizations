@@ -1583,6 +1583,8 @@ void lazy_rehit_revives_without_copy(unified_cache * cache, sycl::queue & q) {
     if (kept_ptr == nullptr) {
         return;
     }
+    unified_cache_key staged_mapping = {};
+    CHECK(cache->test_id_mapping(key, &staged_mapping), "revive: the stage did not map the expert's id");
     (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "revive", expert_retire_revival::REVIVABLE);
     const size_t   avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
     const uint64_t gen_kept   = cache_generation();
@@ -1599,7 +1601,8 @@ void lazy_rehit_revives_without_copy(unified_cache * cache, sycl::queue & q) {
     const bool           present     = cache->test_expert_device_entry_retired(key, &retired, &revivable);
     uint32_t             in_use      = 0;
     const bool           counted     = cache->test_expert_device_entry_in_use(key, &in_use);
-    const bool           has_mapping = cache->test_id_mapping(key, nullptr);
+    unified_cache_key    mapped      = {};
+    const bool           has_mapping = cache->test_id_mapping(key, &mapped);
     const weight_entry * mirror      = cache->lookup_expert(key);
     std::printf(
         "  re-stage: ok=%d same block=%d first byte=0x%02x zone_available=%zu (kept %zu) generation moved=%d "
@@ -1614,7 +1617,7 @@ void lazy_rehit_revives_without_copy(unified_cache * cache, sycl::queue & q) {
     CHECK(present && !retired && !revivable, "revive: the revived entry is still retired");
     CHECK_EQ(cache->retired_pending_count_for_test(), 0, "revive: the revived entry is still counted pending");
     CHECK(cache->test_retired_index_consistent(), "revive: the retired-key set disagrees after the revive");
-    CHECK(has_mapping, "revive: the revived entry's id does not map");
+    CHECK(has_mapping && mapped == staged_mapping, "revive: the revived entry's id does not map");
     CHECK(mirror != nullptr && mirror->ptr == kept_ptr, "revive: the revived entry has no mirror naming its block");
     CHECK(counted && in_use == 2, "revive: the revived entry does not hold its mirror's lease and the re-stage's");
 
@@ -1662,7 +1665,8 @@ void lazy_restage_does_not_revive_a_default_retire(unified_cache * cache, sycl::
     std::printf("  re-stage: ok=%d same block=%d present=%d retired=%d revivable=%d\n", again.ok ? 1 : 0,
                 again.ptr == staged.ptr ? 1 : 0, present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0);
     CHECK(!again.ok, "no revive: a re-stage was served while a default-retired entry sat under its key");
-    CHECK(present && retired && !revivable, "no revive: the default-retired entry is no longer retired");
+    CHECK(present && retired && !revivable,
+          "no revive: the default-retired entry is no longer retired, or is marked revivable");
     lease = {};
     q.wait();
     // Both stages copied, and each copy keeps its block's owner in the retained store, which a pass does not drain.
@@ -1671,9 +1675,9 @@ void lazy_restage_does_not_revive_a_default_retire(unified_cache * cache, sycl::
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "no revive: a pass did not give the room back");
 }
 
-// The last retire of a key decides whether a re-stage may take its entry back. A default retire of an entry a
-// revivable retire kept, while a lease holds it, withdraws the mark: with the lease gone, a re-stage is refused at the
-// publication, and one pass releases the entry and gives the room back.
+// No re-stage takes back an entry a default retire has withdrawn. A default retire of an entry a revivable retire
+// kept, while a lease holds it, withdraws the mark: with the lease gone, a re-stage is refused at the publication, and
+// one pass releases the entry and gives the room back.
 void lazy_default_retire_unmarks_a_kept_entry(unified_cache * cache, sycl::queue & q) {
     std::printf("a default retire of a kept entry under a lease withdraws its revivable mark:\n");
     drain_deferred_frees(cache, q, "un-mark");

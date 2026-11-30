@@ -12078,9 +12078,9 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
                     kept_count++;
                 }
             } else if (revival == expert_retire_revival::NOT_REVIVABLE) {
-                // Retired already, by an earlier retire. The last retire of a key decides whether a re-stage may
-                // take its entry back: a default retire is how a caller withdraws bytes it no longer vouches for, so
-                // it clears the mark an earlier revivable retire set.
+                // Retired already, by an earlier retire. A default retire is how a caller withdraws bytes it no longer
+                // vouches for, so no re-stage takes back an entry one has withdrawn: it clears the mark an earlier
+                // revivable retire set. A revivable retire marks only an entry it retires itself.
                 pair.second.retired_revivable = false;
             }
             remap_or_erase_id_mapping_locked(key, pair.first);
