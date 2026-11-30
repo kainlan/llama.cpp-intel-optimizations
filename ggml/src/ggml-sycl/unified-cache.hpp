@@ -4168,12 +4168,22 @@ struct direct_stage_result {
 
 // Exact publication withdrawal result. DEFERRED means the entry is already
 // undiscoverable, but a previously acquired lease or an incomplete write event
-// still owns its storage. WITHDRAWN means storage was reclaimed immediately.
+// still owns its storage, or a revivable retire keeps it. WITHDRAWN means
+// storage was reclaimed immediately.
 enum class expert_retire_status : uint8_t {
     INVALID   = 0,
     NOT_FOUND = 1,
     WITHDRAWN = 2,
     DEFERRED  = 3,
+};
+
+// What an exact retire does with the device entry direct staging published for the key. NOT_REVIVABLE, the default,
+// finalizes it at once when nothing holds it. REVIVABLE keeps it, with its room and its identity, until the code that
+// releases any retired entry (a deferred-free pass, a model-scoped reclaim) releases it. Pass REVIVABLE only while
+// the entry's bytes stay what a stage of the key would write: nothing compares them again.
+enum class expert_retire_revival : uint8_t {
+    NOT_REVIVABLE = 0,
+    REVIVABLE     = 1,
 };
 
 // What yield_optional_layouts_finish() did. `retired` copies are hidden from routing
@@ -4576,6 +4586,9 @@ struct unified_cache_entry {
     // (see there). Any other retire of the same entry leaves it false, and its reap latches. A host copy needs no
     // mark, because the latch skips host-resident entries.
     bool                  retired_by_expert_move = false;
+    // Retired by a revivable retire, which keeps this entry, its room and its identity: only
+    // retire_expert_entry_exact() sets it, and only on the device entry direct staging published under the retired key.
+    bool                  retired_revivable      = false;
     // Debug-only (llama.cpp-2wv5): which site most recently took a lease on this
     // entry -- a distinct string literal stamped at each of the ~16 sites that
     // bump in_use_count, whether directly or through acquire_entry_lease().
@@ -5062,9 +5075,13 @@ class unified_cache {
     // Withdraw one exact expert publication immediately, even when live leases
     // or an incomplete write prevent reclamation. New resolution fails as soon
     // as this returns; existing leases retain the allocation until release.
-    expert_retire_status retire_expert_entry_exact(ggml_sycl_cache_id key,
-                                                   ggml_layout_mode   layout,
-                                                   const char *       reason = nullptr);
+    // A REVIVABLE retire keeps the device entry direct staging published, and
+    // finalizes nothing itself when it keeps one (see expert_retire_revival).
+    expert_retire_status retire_expert_entry_exact(
+        ggml_sycl_cache_id    key,
+        ggml_layout_mode      layout,
+        const char *          reason  = nullptr,
+        expert_retire_revival revival = expert_retire_revival::NOT_REVIVABLE);
 
     // Lend one resident expert triplet to the host. Each member's device entry must own its storage exactly: an AOS
     // entry on the device, since only that layout keeps an expert's bytes contiguous from offset 0, not retired, whose
@@ -5891,6 +5908,9 @@ class unified_cache {
     bool     test_retired_index_incomplete() const;
     // The key `id` maps to, in *out; false when the id maps to nothing.
     bool     test_id_mapping(ggml_sycl_cache_id id, unified_cache_key * out) const;
+    // Whether the AOS device entry direct staging published for key is retired, in *retired, and kept by a revivable
+    // retire, in *revivable; false when there is none.
+    bool     test_expert_device_entry_retired(ggml_sycl_cache_id key, bool * retired, bool * revivable) const;
     // Clear has_evictions_, as reclaim_weight_entries() does, so a case starts from a clean latch.
     void     test_reset_evictions_latch() noexcept;
 #endif

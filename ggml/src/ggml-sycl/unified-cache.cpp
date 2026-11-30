@@ -11972,9 +11972,11 @@ bool unified_cache::drop_expert_entry(ggml_sycl_cache_id key, const char * reaso
     return dropped_any;
 }
 
-expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id key,
-                                                               ggml_layout_mode   layout,
-                                                               const char *       reason) {
+expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id    key,
+                                                              ggml_layout_mode      layout,
+                                                              const char *          reason,
+                                                              expert_retire_revival revival) {
+    GGML_UNUSED(revival);
     if (!key.valid) {
         return expert_retire_status::INVALID;
     }
@@ -18282,6 +18284,21 @@ bool unified_cache::test_id_mapping(ggml_sycl_cache_id id, unified_cache_key * o
     }
     if (out) {
         *out = mapped->second;
+    }
+    return true;
+}
+
+bool unified_cache::test_expert_device_entry_retired(ggml_sycl_cache_id key, bool * retired, bool * revivable) const {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
+    if (it == entries_.end()) {
+        return false;
+    }
+    if (retired) {
+        *retired = it->second.retired;
+    }
+    if (revivable) {
+        *revivable = it->second.retired_revivable;
     }
     return true;
 }
