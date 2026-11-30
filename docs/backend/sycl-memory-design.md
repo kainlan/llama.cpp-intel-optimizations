@@ -4248,7 +4248,9 @@ reused model, or a caller that named none), so no load-time amount is safe.
 **The rule: decide at context time, after KV.** The transaction admits KV first.
 `ggml_sycl_replan_pp_moe_onednn_ring()` then places and admits the ring for the
 runtime `n_ubatch` through `pp_moe_onednn_admit_ring()`
-(`moe-scratch-admission.cpp`, a pure function):
+(`moe-scratch-admission.cpp`, a pure function), unless the runtime `n_ubatch` is
+no larger than the one the load sized it for, when it keeps the load's ring (see
+"Every context of the load" under the explicit micro-batch placement below):
 
 - The weight slot(s) stay in the RUNTIME zone. If they do not fit, no `-ub` fits.
 - Each ubatch-scaled slot kind stays in the RUNTIME zone if it still fits there,
@@ -4525,12 +4527,33 @@ triplet and then skip smaller ones the real pack placed. With triplets of
 unequal size the device can keep as many triplets and still hold fewer bytes,
 so the bytes, not the count, decide whether the line prints.
 
-Every context of the load whose micro-batch is at or below the placed one
-re-plans the ring for the placed micro-batch
-(`placement_explicit_ubatch_ring_n_ubatch()`), so it keeps the placed ring:
-the load decided the ring's size, and a ring released for a smaller context
-would have to be re-admitted by the next one, into a zone with no slack
-beyond its terms.
+Every context of the load whose micro-batch is at or below the one the load
+sized the ring for re-plans the ring for that micro-batch
+(`pp_moe_onednn_context_ring_n_ubatch()`), so, while the live ring is the
+load's and no KV re-fit re-admits it (llama.cpp-yj52), it keeps the load's
+ring: the placed micro-batch, or the load's planning micro-batch when it placed
+none. The load decided the ring's size, and a ring released for a smaller
+context would have to be re-admitted by the next one, into a zone with no slack
+beyond its terms. The zone keeps the bytes a smaller ring would free, and no
+other tenant is planned into them, so keeping the ring costs no room. The
+trade-off: a KV re-fit that re-admits a ring with slots in the KV zone
+(`ring_readmit`) now re-admits it at the load's micro-batch rather than the
+smaller context's own, so it asks for the larger ring's slots and can be
+refused where the context's own ring would fit (llama.cpp-yj52). The load
+records the micro-batch (`unified_cache_set_planned_pp_moe_onednn_load_n_ubatch()`)
+beside the ring's planned one at its two ring publishes, the inventory intake
+and `ggml_sycl_publish_load_ubatch_scratch()`; a context's re-plan moves only
+the planned one. The record is a term of the ring's group in
+`load_published_terms`, so a failed load puts it back and the last release
+clears it. Task 29i, llama.cpp-0c4a (Inkling-2-Mini, B50,
+`llama-bench -p 512 -n 128`): the rule held only for a placed micro-batch, so
+the default plan's tg128 context released the load's 512 ring and asked
+admission for a 128 ring against 1231.0 MB free less 792.7 MB of pending
+terms. 184.5 MB of the zone were used by bytes no term names
+(llama.cpp-tyol), so 438.3 MB were left where the load's sizing leaves
+622.8 MB, and the 538.3 MB ring was refused (the load's own 619.3 MB ring would
+have been refused too). `test-pp-moe-ring-admission` replays the refusal's
+terms.
 
 The context is refused only when moving every device-resident routed expert
 would not free the room. The refusal names the largest `-ub` whose ring fits,

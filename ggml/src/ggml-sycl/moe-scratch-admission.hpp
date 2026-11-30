@@ -264,6 +264,15 @@ struct pp_moe_onednn_ring_admission {
 // slot size overflows size_t.
 pp_moe_onednn_ring_admission pp_moe_onednn_admit_ring(const pp_moe_onednn_ring_admission_inputs & in);
 
+// The micro-batch a runtime context transaction re-plans the ring for: `load_n_ubatch`, the micro-batch the load sized
+// the ring and its RUNTIME zone for, when the context's own `n_ubatch` is no larger, else the context's own. The load
+// decided the ring's size, and a smaller ring derived from a context would be a second source for that fact. The
+// RUNTIME zone keeps the bytes a smaller ring would free, and no other tenant is planned into them, while the ring the
+// context released would have to be admitted again by the next context of the same load, into a zone with no slack
+// beyond its terms, where any byte the terms do not name refuses it. A context at 0 names no micro-batch, so it keeps
+// its own and the re-plan reports it; a load that recorded none (0) keeps every context's own.
+uint32_t pp_moe_onednn_context_ring_n_ubatch(uint32_t load_n_ubatch, uint32_t n_ubatch);
+
 // An explicit micro-batch (-ub N) whose ring the RUNTIME zone planned for the load's own micro-batch cannot hold is
 // placed, not refused: the load plans the RUNTIME zone for N and the routed experts give up the room, moving from the
 // device WEIGHT tier to the host tier. These two functions are that decision's arithmetic; the planner supplies the

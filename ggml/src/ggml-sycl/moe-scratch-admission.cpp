@@ -274,6 +274,10 @@ pp_moe_onednn_ring_admission pp_moe_onednn_admit_ring(const pp_moe_onednn_ring_a
     return result;
 }
 
+uint32_t pp_moe_onednn_context_ring_n_ubatch(uint32_t load_n_ubatch, uint32_t n_ubatch) {
+    return n_ubatch != 0 && n_ubatch <= load_n_ubatch ? load_n_ubatch : n_ubatch;
+}
+
 // The ring at `n_ubatch`, sized as pp_moe_onednn_admit_ring_at() sizes it. False on overflow.
 static bool pp_moe_onednn_ring_bytes_at(const pp_moe_onednn_explicit_ubatch_inputs & in,
                                         uint32_t                                     n_ubatch,
