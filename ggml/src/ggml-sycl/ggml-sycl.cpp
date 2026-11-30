@@ -92551,7 +92551,7 @@ static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_sycl::place
 // executor's claims on that node's weight suppressed (the resident claim and the staged layer's,
 // pp_onednn_batched_claims_staged_layer), so the node takes the route it took before the executor claimed it.
 struct ggml_sycl_mmid_direct_reentry {
-    const ggml_tensor * requested         = nullptr;  // the executor declined this node before its first submission
+    const ggml_tensor * requested         = nullptr;  // a pass asked for this node's second pass
     const ggml_tensor * suppressed_weight = nullptr;  // the weight whose executor claims are suppressed (second pass)
 };
 
@@ -97794,8 +97794,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     // The route steps aside for a prompt the batched executor claims on this device while the ring the executor runs in
     // is planned there (moe_mmid_direct_defers_to_executor): every expert of the weight resident in a layout the
     // executor takes (pp_onednn_batched_route), or a layer it takes with its host experts read from the stream ring
-    // (pp_onednn_batched_claims_staged_layer, Task 29f1). If the executor then declines before its first submission,
-    // the node comes back here on a second pass with both claims suppressed (ggml_sycl_mul_mat_id_with_direct_reentry).
+    // (pp_onednn_batched_claims_staged_layer, Inkling Task 29f1 (llama.cpp-dkx2)). If the executor then declines before
+    // its first submission, or after draining the phases it submitted (Inkling Task 29f2 (llama.cpp-8rmg)), the node
+    // comes back here on a second pass with both claims suppressed (ggml_sycl_mul_mat_id_with_direct_reentry).
     const bool        pp_direct_deferred =
         moe_mmid_direct_route_runs_type(src0->type) &&
         moe_mmid_direct_defers_to_executor(
@@ -101751,11 +101752,16 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         const size_t src1_contiguous_f32_row_bytes = nb11;
         const size_t src1_contiguous_f16_row_bytes = static_cast<size_t>(ne10) * sizeof(sycl::half);
 
-        // A node the direct MMID route stepped aside for (pp_direct_deferred) has that route to go back to only until
-        // the executor submits its first device work: until then a decline returns false, and the call site below asks
-        // for the node's second pass on the route, naming the cause the executor recorded; after it, a decline throws
-        // like a tiled-claimed op's.
+        // A node the direct MMID route stepped aside for (pp_direct_deferred) has that route to go back to until the
+        // executor submits its first device work, and again once a decline has drained every phase submitted
+        // (pp_batched_drained, set by the phase loop's drain, Inkling Task 29f2 (llama.cpp-8rmg)): then a decline
+        // returns false, and the call site below asks for the node's second pass on the route, naming the cause the
+        // executor recorded. In between, a decline throws like a tiled-claimed op's. A drained decline is a windowed
+        // op's deferred expert its window did not stage (resolve_deferred_expert): no GEMM has written dst, and the
+        // drain holds every expert's lease to a barrier behind the GEMMs and finishes the scratch claim behind it, so
+        // the second pass, on the same in-order queue, starts clean.
         bool                   pp_batched_submitted = false;
+        bool                   pp_batched_drained   = false;
         moe_pp_batched_refusal pp_batched_refusal   = moe_pp_batched_refusal::NONE;
 
         auto try_pp_onednn_f16_batched = [&]() -> bool {
@@ -101865,7 +101871,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                       "(llama.cpp-71hx)";
                     throw ggml_sycl_fallback_error(tiled_claim_msg.c_str());
                 }
-                if (pp_direct_deferred && pp_batched_submitted) {
+                if (pp_direct_deferred && pp_batched_submitted && !pp_batched_drained) {
                     // Same thread_local reason as the tiled message above.
                     static thread_local std::string deferred_submitted_msg;
                     deferred_submitted_msg = std::string("[MOE-PP-ONEDNN-BATCHED] op '") +
@@ -101977,15 +101983,16 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // (moe_pp_woq_nvfp4_dense_planes), where MXFP4's has one planned slot per expert.
             const bool pp_woq_nvfp4 = pp_woq_arm && src0->type == GGML_TYPE_NVFP4;
 
-            // llama.cpp-8epx: whether this op reads ring windows, decided once for the op. Windows hold only a claimed
-            // layer's GATE, UP and DOWN host matrices, which the f16 arm dequantizes. Such a layer's other ops have no
-            // host expert, or the layer would not be claimed: a fused GATE_UP or CHUNK_* weight, or a role of a WOQ
-            // arm's type (MXFP4, which the ring refuses, or NVFP4, which it never stages), is all resident. Any other
-            // op runs uncapped and windowless, and a HOST route there (the cache can evict a planned-device expert at
-            // runtime) declines EXPERT_NOT_LOCAL in the expert loop, as on a layer the executor does not claim.
+            // llama.cpp-8epx, Inkling Task 29f2 (llama.cpp-8rmg): whether this op reads ring windows, decided once for
+            // the op. Windows hold a claimed layer's GATE, UP, DOWN and fused GATE_UP host matrices
+            // (moe_expert_role_is_streamable, the index's own predicate), which the f16 arm dequantizes and NVFP4's WOQ
+            // arm repacks, a phase at a time. MXFP4's WOQ arm reads no window (the ring stages nothing of MXFP4), and a
+            // CHUNK_* weight is never claimed. Any other op runs uncapped and windowless, and a HOST route there (the
+            // cache can evict a planned-device expert at runtime) declines EXPERT_NOT_LOCAL in the expert loop, as on a
+            // layer the executor does not claim.
             const bool pp_stream_windowed = pp_onednn_batched_claims_staged_layer &&
-                                            ggml_sycl::detail::moe_expert_role_is_triplet(pp_stream_role) &&
-                                            !pp_woq_arm;
+                                            ggml_sycl::detail::moe_expert_role_is_streamable(pp_stream_role) &&
+                                            (!pp_woq_arm || pp_woq_nvfp4);
 
             // The host experts of a split op (moe_pp_cpu_split::EXECUTOR_AND_ISLAND), set aside by the expert loop.
             // The list lives in this lambda: a decline drops it with its leases, and the per-expert path below then
@@ -102432,7 +102439,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // The f16 arm's groups: what the slot it claimed holds, capped by GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX.
             // The check above leaves room for one expert, so there is at least one group. The WOQ arm repacks every
             // active expert into the slot, MXFP4's each into its own planned slot and NVFP4's into dense planes, and
-            // runs as one group.
+            // has no group: it runs as one phase, or a windowed NVFP4 op as one phase per ring window (Inkling Task
+            // 29f2 (llama.cpp-8rmg)).
             moe_pp_batched_f16_groups f16_groups;
             if (!pp_woq_arm) {
                 f16_groups = moe_pp_batched_f16_plan_groups(reserved.weight_size, f16_expert_bytes, active_count,
@@ -102630,13 +102638,19 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const bool mxfp4_repack_batched =
                 pp_woq_arm && !pp_woq_nvfp4 &&
                 active_experts.size() <= static_cast<size_t>(GGML_SYCL_MXFP4_WOQ_REPACK_MAX_SLOTS);
-            if (pp_woq_nvfp4 || mxfp4_repack_batched) {
+            // The WOQ repack of the active experts [begin, end) into their own planes. A windowless op runs it once over
+            // every active expert, here; a windowed NVFP4 op (Inkling Task 29f2 (llama.cpp-8rmg)) runs it per phase in
+            // the phase loop, once the window has staged the phase's host experts and resolve_deferred_expert has
+            // pointed them at their slots. Only NVFP4's planes take a non-zero begin: they are dense, expert i at
+            // i x nibble_bytes and i x scale_halves (moe_pp_woq_nvfp4_dense_planes), whichever call writes it.
+            auto repack_woq_experts = [&](size_t begin, size_t end) {
                 std::vector<const void *> repack_srcs;
-                repack_srcs.reserve(active_experts.size());
-                for (const pp_onednn_batched_expert & expert : active_experts) {
+                repack_srcs.reserve(end - begin);
+                for (size_t i = begin; i < end; ++i) {
+                    const pp_onednn_batched_expert & expert = active_experts[i];
                     repack_srcs.push_back(expert.ptr);
                 }
-                const int n_slots = static_cast<int>(active_experts.size());
+                const int n_slots = static_cast<int>(end - begin);
                 // Repack timing brackets a begin/end marker pair rather than
                 // returning an event from repack_mxfp4_*_to_woq_batched
                 // directly -- those functions submit two kernels each
@@ -102649,10 +102663,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 }
                 if (pp_woq_nvfp4) {
                     // Each expert's AOS blocks into its dense planes: nibbles in stored order, UE4M3 scales as f16.
-                    repack_nvfp4_to_woq_nk_batched(repack_srcs.data(), n_slots, batched_weight_bytes, woq_nvfp4_scales,
-                                                   static_cast<int>(ne00), static_cast<int>(ne01), ctx.stream(),
-                                                   ctx.device);
+                    repack_nvfp4_to_woq_nk_batched(
+                        repack_srcs.data(), n_slots, batched_weight_bytes + begin * nvfp4_planes.nibble_bytes,
+                        woq_nvfp4_scales + begin * nvfp4_planes.scale_halves, static_cast<int>(ne00),
+                        static_cast<int>(ne01), ctx.stream(), ctx.device);
                 } else if (experts_are_tiled) {
+                    GGML_ASSERT(begin == 0);  // MXFP4 is never windowed: its planned slots start at the first expert
                     // MXFP4's two repacks, this one and the SOA one below, are the coalesced (SLM-tiled,
                     // vectorized-write) forms as of the perf-recovery epic's track D (llama.cpp-0vqt): byte-for-byte
                     // identical output to the *_batched functions above -- each coalesced entry point falls back to
@@ -102665,6 +102681,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         blocks_per_row, static_cast<int>(ne01), static_cast<int>(tile_n_total), ctx.stream(),
                         ctx.device);
                 } else {
+                    GGML_ASSERT(begin == 0);
                     repack_mxfp4_soa_to_woq_coalesced_batched(repack_srcs.data(), n_slots, batched_weight_bytes,
                                                               weight_slot_bytes, woq_nibble_slot_bytes, blocks_per_row,
                                                               static_cast<int>(ne01), ctx.stream(), ctx.device);
@@ -102673,6 +102690,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     pp_profile_repack_end.push_back(
                         ggml_sycl_submit_marker<mxfp4_pp_profile_repack_end_marker>(*stream));
                 }
+            };
+            if (!pp_stream_windowed && (pp_woq_nvfp4 || mxfp4_repack_batched)) {
+                repack_woq_experts(0, active_experts.size());
             }
 
             // Fallback: this dispatch exceeded the batched repack's slot capacity (see
@@ -102867,10 +102887,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // phase dequantizes into its own range of the slot at phase.begin experts and is given no wait on an
             // earlier phase's GEMMs, so the phases are not made to run one after another
             // (moe_pp_batched_phases_reuse_buffers decides both, in the loop below).
+            // A windowed NVFP4 op on the WOQ arm (Inkling Task 29f2 (llama.cpp-8rmg)) has no f16 group: its slot holds
+            // every active expert at its own offset in the dense planes, so only the window bounds its phase.
             size_t phase_experts = pp_woq_arm ? active_count : f16_groups.experts_per_group;
             if (pp_stream_windowed) {
-                phase_experts =
-                    moe_pp_batched_phase_experts(f16_groups.experts_per_group, ctx.moe_stream->phase_experts());
+                phase_experts = moe_pp_batched_phase_experts(pp_woq_arm ? active_count : f16_groups.experts_per_group,
+                                                             ctx.moe_stream->phase_experts());
                 GGML_ASSERT(phase_experts > 0);
             }
             const size_t phase_buffers = pp_woq_arm ? 1 : f16_groups.buffers;
@@ -102956,8 +102978,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // barrier behind the GEMMs already submitted, holds the leases to it and only then finishes the claim. A
             // barrier that cannot be submitted means a broken queue: it throws, as any submission here does, and the
             // hold's destructor keeps the leases. The GEMM stage's failure and a deferred expert's decline take it.
+            // Once drained, the op's work in flight writes only the batched scratch buffers, never dst, and is held to
+            // the drain's barrier, so a declined node the direct MMID route deferred may run again on that route
+            // (pp_batched_drained, Inkling Task 29f2 (llama.cpp-8rmg)).
             auto drain_submitted_phases = [&]() {
                 lease_hold.drain();
+                pp_batched_drained = true;
             };
             // Both ways this stage can fail (a thrown error, or a declined scratchpad) take the same path, so the tail
             // is shared: the non-batched MoE path, or the named error for an XMX_TILED-claimed op. Returns false.
@@ -102986,7 +103012,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     throw ggml_sycl_fallback_error(tiled_claim_gemm_msg.c_str());
                 }
                 // The GEMM stage runs after the first submission, so a node the direct MMID route deferred to this
-                // executor fails here too (pp_batched_submitted).
+                // executor fails here too (pp_batched_submitted). It throws by name although the drain above ran: a
+                // GEMM that fails is a failure, not a decline, and only a decline runs the node again on the route
+                // (Inkling Task 29f2 (llama.cpp-8rmg)).
                 if (pp_direct_deferred) {
                     static thread_local std::string deferred_gemm_msg;
                     deferred_gemm_msg = std::string("[MOE-PP-ONEDNN-BATCHED] op '") +
@@ -103010,7 +103038,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // expert's (retain_expert_leases_until), so the ring's release never frees the slot under the dequant.
             // Each decline goes through the expert loop's printer, but after the phases before this one were
             // submitted, so it drains them first. No GEMM has written dst (they write only the batched scratch
-            // buffers), so the op's fallback starts clean.
+            // buffers), so the op's fallback starts clean, and a node the direct MMID route deferred goes back to that
+            // route (pp_batched_drained, Inkling Task 29f2 (llama.cpp-8rmg)).
             auto resolve_deferred_expert = [&](pp_onednn_batched_expert & expert,
                                                std::vector<sycl::event> & window_ready) -> bool {
                 const ggml_sycl::moe_stream_staged * staged =
@@ -103059,7 +103088,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 // (src/llama-graph.cpp), but the gated activation takes the gate output as src[0]
                 // (ggml_swiglu_split(gate, up)), ggml's graph walk visits src[0] first, and SYCL reorders no graph. A
                 // model with no gate runs UP, DOWN, which the same mapping serves; a wrong order would cost misses=,
-                // not output. No window prefetches across layers: DOWN's last phase names none. The three roles'
+                // not output. A fused GATE_UP's next role is DOWN, which the mapping below gives it (Inkling 2 Mini).
+                // No window prefetches across layers: DOWN's last phase names none. The three roles'
                 // phases are the same because their inputs are: one ids tensor (one active set, one sort input), the
                 // role-invariant f16_expert_bytes and one planned slot, so one phase_experts. Were they to differ,
                 // the next role's prefetched phase 0 would hold another set, and window_begin aborts on it ("lost
@@ -103114,10 +103144,18 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     }
                     pp_batched_dequant_experts += batched_end - phase.begin;
                 }
-                // llama.cpp-8epx: the window's slots are read only by the dequants above, plain kernels on this
-                // in-order queue (c-las5), so a barrier behind them is the window's read gate: the ring's next refill
-                // of the region holding this window waits for it (moe_stream_phase::window_done). oneDNN reads only
-                // the f16 slot, never the ring's.
+                // Inkling Task 29f2 (llama.cpp-8rmg): a windowed NVFP4 op repacks this phase's experts here, after the
+                // window's deferred experts point at their slots and their copies' barrier is submitted, and before
+                // readers_done: the repack kernels are the window's readers.
+                if (pp_stream_windowed && pp_woq_nvfp4) {
+                    repack_woq_experts(phase.begin, phase.end);
+                    ++phase_launches;
+                }
+                // llama.cpp-8epx: the window's slots are read only by the dequants above, or by the WOQ repack for
+                // NVFP4, plain kernels on this in-order queue (c-las5), so a barrier behind them is the window's read
+                // gate: the ring's next refill of the region holding this window waits for it
+                // (moe_stream_phase::window_done). oneDNN and the WOQ GEMM read only the claimed slot, never the
+                // ring's.
                 if (pp_stream_windowed) {
                     const sycl::event readers_done = stream->ext_oneapi_submit_barrier();
                     ctx.moe_stream->window_done(pp_stream_layer, pp_stream_role, p, readers_done);
@@ -103560,12 +103598,14 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         if (try_pp_onednn_f16_batched()) {
             return;
         }
-        // The direct MMID route stepped aside for this node and the executor declined it before its first submission
-        // (after it, the decline throws). The per-expert path below has no executor for the direct route's types, so
-        // the node goes back to that route. A decline that named no cause reads "none".
+        // The direct MMID route stepped aside for this node and the executor declined it before its first submission,
+        // or after it once it drained the phases it submitted (Inkling Task 29f2 (llama.cpp-8rmg)); an undrained
+        // decline after it throws. The per-expert path below has no executor for the direct route's types, so the node
+        // goes back to that route. A decline that named no cause reads "none".
         if (pp_direct_deferred) {
-            request_direct_reentry(pp_batched_refusal,
-                                   "the batched executor declined the node before its first submission");
+            request_direct_reentry(
+                pp_batched_refusal,
+                "the batched executor declined the node before its first submission or after draining it");
             return;
         }
 
@@ -104860,13 +104900,15 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
 // Runs a MUL_MAT_ID node, and runs it once more when its first pass asks: the direct MMID route stepped aside for the
 // node (moe_mmid_direct_defers_to_executor), and then the prompt row-map staging did not fit or the batched executor
-// declined the node before its first submission. The first pass is not free of device work: it may have submitted the
-// row-map copy, and its ready guard submits a queue sync event as dst's ready event on the way out. Neither writes
-// dst, and the second pass publishes its own. By then the first pass has unwound, so the executor's ring slot claim
-// and its experts' leases are released, while the host ids snapshot stays in the graph-local ids cache and the prompt
-// admission in its cache: the second pass reads both again with no device wait. It runs with the executor's claims on
-// the node's weight suppressed, so the node takes the route it took before the executor claimed it. One retry, never
-// a loop: the second pass cannot ask.
+// declined the node before its first submission, or after it once it drained the phases it submitted (Inkling Task 29f2
+// (llama.cpp-8rmg)). The first pass is not free of device work: it may have submitted the row-map copy and, past its
+// first submission, phases of dequants, repacks and GEMMs, and its ready guard submits a queue sync event as dst's
+// ready event on the way out. None writes dst (the GEMMs write only the executor's scratch), and the second pass
+// publishes its own. By then the first pass has unwound, so the executor's ring slot claim and its experts' leases are
+// released, a drained phase's behind the drain's barrier, while the host ids snapshot stays in the graph-local ids
+// cache and the prompt admission in its cache: the second pass reads both again with no device wait. It runs with the
+// executor's claims on the node's weight suppressed, so the node takes the route it took before the executor claimed
+// it. One retry, never a loop: the second pass cannot ask.
 static void ggml_sycl_mul_mat_id_with_direct_reentry(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     g_mmid_direct_reentry.requested = nullptr;
     ggml_sycl_mul_mat_id(ctx, dst);

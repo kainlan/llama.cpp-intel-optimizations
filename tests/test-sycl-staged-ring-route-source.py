@@ -246,7 +246,8 @@ STAGED_CAP_STEPS = (
 STAGED_RECIPE_CALL = ("const moe_route_capability cap = ggml_sycl_moe_build_device_recipe(src0, submit_device, rows, "
                       "invocation_backend, invocation_queue, queue_capability, staged);")
 # The batched prompt executor (llama.cpp-348c), and every place an active expert's weight pointer goes in it: the
-# MXFP4 and NVFP4 repacks into the WOQ slot (the batched ones through repack_srcs, which both build from one loop), the
+# MXFP4 and NVFP4 repacks into the WOQ slot (the batched ones through repack_srcs, which one range lambda builds for an
+# expert range, every active expert up front or a windowed NVFP4 phase's, Inkling Task 29f2 (llama.cpp-8rmg)), the
 # f16 dequants into the f16 slot (the batched one through dequant_srcs, a host array that
 # ggml_sycl_dequant_batch_to_fp16 copies into its kernel's arguments), and the route log, which records the address.
 # The pointer's writers are counted apart. oneDNN takes only the executor's own slots, in all three of its GEMM calls.
@@ -268,7 +269,7 @@ EXEC_SRC_USES = (
 )
 EXEC_SRCS_USES = (
     "std::vector<const void *> repack_srcs;",
-    "repack_srcs.reserve(active_experts.size());",
+    "repack_srcs.reserve(end - begin);",
     "repack_srcs.push_back(expert.ptr);",
     "repack_mxfp4_xmx_tiled_to_woq_coalesced_batched(repack_srcs.data(),",
     "repack_mxfp4_soa_to_woq_coalesced_batched(repack_srcs.data(),",
@@ -1574,7 +1575,7 @@ PER_EXPERT_ANCHOR = "if (try_pp_onednn_f16_batched()) { return; }"
 # per-expert path, and its refusal, start after that exit. The exit is pinned whole, so nothing else can run between the
 # try and the refusal.
 PER_EXPERT_REENTRY = ("if (pp_direct_deferred) { request_direct_reentry(pp_batched_refusal, \"the batched executor "
-                      "declined the node before its first submission\"); return; }")
+                      "declined the node before its first submission or after draining it\"); return; }")
 PER_EXPERT_STEPS = (
     "pp_moe_onednn_scratch_claim pp_moe_onednn_scratch_claim_state;",
     "std::vector<ggml_sycl::mem_handle> pp_gpu_leases;",

@@ -552,8 +552,9 @@ inline bool moe_mmid_direct_route_runs_type(enum ggml_type type) {
 // executor takes with its host experts read from the stream ring, pp_onednn_batched_claims_staged_layer), and a PP MoE
 // oneDNN ring weight slot planned on the device. Without the slot every dispatch of the executor declines
 // (SCRATCH_UNPLANNED), so the route keeps the node. Decode never steps aside: the executor runs prompts only. A node
-// the executor declines before its first submission runs again with both claims suppressed, and the route takes it
-// then (ggml_sycl_mul_mat_id_with_direct_reentry in ggml-sycl.cpp).
+// the executor declines before its first submission, or after it once it drained the phases it submitted (Inkling Task
+// 29f2 (llama.cpp-8rmg)), runs again with both claims suppressed, and the route takes it then
+// (ggml_sycl_mul_mat_id_with_direct_reentry in ggml-sycl.cpp).
 inline bool moe_mmid_direct_defers_to_executor(bool prompt, bool executor_claims, size_t ring_weight_slot_bytes) {
     return prompt && executor_claims && ring_weight_slot_bytes > 0;
 }
@@ -650,8 +651,9 @@ inline size_t moe_pp_batched_phase_weight_offset(const moe_pp_batched_f16_groups
 // phase holds (moe_stream_phase::phase_experts, G_plan). Both come from one rule, moe_pp_batched_f16_plan_groups, at
 // two expert counts: G_plan at an unbounded count (moe_pp_batched_f16_window_experts), the group size at this
 // dispatch's active count. So either can be the smaller: active experts that all fit one buffer can make a group larger
-// than G_plan, and fewer active experts than G_plan do make it smaller. 0 when either is 0, which the executor asserts
-// against.
+// than G_plan, and fewer active experts than G_plan do make it smaller. The WOQ arm has no group: a windowed NVFP4 op
+// passes its active count, since its slot holds every active expert, and only G_plan bounds it (Inkling Task 29f2
+// (llama.cpp-8rmg)). 0 when either is 0, which the executor asserts against.
 inline size_t moe_pp_batched_phase_experts(size_t experts_per_group, size_t ring_phase_experts) {
     return ring_phase_experts < experts_per_group ? ring_phase_experts : experts_per_group;
 }

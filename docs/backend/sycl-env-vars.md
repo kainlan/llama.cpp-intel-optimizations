@@ -721,16 +721,17 @@ ring-unavailable line)
   everything the first copy waits on except its read gate: the region's gate, the host entry's ready event and the copy
   queued before it on the in-order copy queue. That copy is the last copy the ring recorded since it was last set up,
   and a synchronize keeps it, so a prefetch still in flight past a synchronize still orders the next free mark.
-  The start mark waits on the same plus the read gate, the barrier on the compute queue behind the dequants of the
-  window the region last held. `copy_us` is the end mark's `command_end` minus the start mark's, so it spans every copy
-  of the window plus the timing queue's latency at both ends. `readers_wait_us` is how long the first copy waited for
+  The start mark waits on the same plus the read gate, the barrier on the compute queue behind the dequants (for a
+  windowed NVFP4 op, the WOQ repack) of the window the region last held. `copy_us` is the end mark's `command_end`
+  minus the start mark's, so it spans every copy of the window plus the timing queue's latency at both ends. `readers_wait_us` is how long the first copy waited for
   the read gate: the gate's `command_end` minus the free mark's, clamped at 0. A large value means the copy queue sat
   waiting for the compute queue to release the region. Work that other submitters put on the copy queue is not seen.
   `start_lag_us` is the start mark's `command_end` minus the gate's, clamped at 0: how late the copy could begin after
   the gate released it. The start mark waits on the gate, so a large lag means another dependency was still running, not
-  that the gate held the copy. `launches` counts the dequant kernels and the GEMM groups the executor submitted for the
-  window. `-1` means unmeasured: no device times on a mark or on the gate, no copies of the window's own, or no read
-  gate (a region's first fill). A prefetched window that never began prints nothing.
+  that the gate held the copy. `launches` counts the dequant kernels, or a windowed NVFP4 op's one WOQ repack call
+  (Inkling Task 29f2, llama.cpp-8rmg), and the GEMM groups the executor submitted for the window. `-1` means
+  unmeasured: no device times on a mark or on the gate, no copies of the window's own, or no read gate (a region's
+  first fill). A prefetched window that never began prints nothing.
 - WARN `[MOE-EXEC-TRACE] window timing marks failed on device %d: %s; no more window timing lines in this context`:
   `GGML_SYCL_MOE_EXEC_TRACE=2`, at most once per backend context, when a timing mark or the timing queue built for it
   throws, or the timing records cannot grow. Window timing then stays off for every later prompt in that context, and

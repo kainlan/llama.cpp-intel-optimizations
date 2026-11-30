@@ -6529,6 +6529,10 @@ allocation outside the unified cache, and the leases and the ring claim are held
 order (R5): option A, as its own step 1d after steps a, b and c (below). The route seam: the direct route steps aside
 for a prompt node only when the claim holds and the device has a planned ring weight slot; a decline the executor
 reports before its first submission re-enters the direct route; a failure after it throws with a named reason.
+*Amended 2026-11-30 (Task 29f2, llama.cpp-8rmg): a decline after the first submission re-enters the direct route as
+well, once the executor has drained the phases it submitted. A windowed op declines a deferred expert its window did
+not stage only after earlier phases ran; their work writes only the executor's scratch, never dst, and is held to the
+drain's barrier. A GEMM failure after the first submission still throws with a named reason.*
 
 **Step 1, a to c (implementer's record, 2026-11-24, `task/inkling2-t21`).**
 - (a) `MOE_TENSOR_GATE_UP` is role 3 and `MOE_TENSOR_UNKNOWN` moved to 4; the profile's role arrays are sized

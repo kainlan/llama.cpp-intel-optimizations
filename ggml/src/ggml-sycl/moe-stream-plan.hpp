@@ -915,18 +915,19 @@ static inline uint64_t moe_stream_window_timing_key(uint64_t ubatch_seq, uint32_
 //                    The copy queue is in order, so the span covers every copy of the window (and any other
 //                    submitter's work interleaved on that queue), plus the timing queue's own latency at both ends.
 //                    -1 when the window copied nothing itself or a mark has no device times
-//   readers_wait_us  how long the window's first copy waited FOR its read gate (the barrier behind the dequants of
-//                    the window the region last held, or the compute-queue barrier that stands in for it): the gate's
-//                    command_end minus the free mark's, the moment every other dependency of the copy was done.
-//                    Clamped at 0. A large value means the copy queue sat waiting for the compute queue to release the
-//                    region. -1 when the copies waited on no read gate, or the gate or a mark has no device times.
-//                    Other submitters' work on the copy queue is not seen
+//   readers_wait_us  how long the window's first copy waited FOR its read gate (the barrier behind the dequants, or
+//                    the NVFP4 WOQ repack, of the window the region last held, or the compute-queue barrier that
+//                    stands in for it): the gate's command_end minus the free mark's, the moment every other
+//                    dependency of the copy was done. Clamped at 0. A large value means the copy queue sat waiting
+//                    for the compute queue to release the region. -1 when the copies waited on no read gate, or the
+//                    gate or a mark has no device times. Other submitters' work on the copy queue is not seen
 //   start_lag_us     the start mark's command_end minus the read gate's, clamped at 0: how late the copy could begin
 //                    after the gate released it. The start mark waits on the gate, so it never ends before it; a large
 //                    value means another dependency (the copy queued before, the region's gate, the host entry) was
 //                    still running, i.e. the gate was NOT what held the copy. -1 when the copies waited on no read
 //                    gate, or the start mark or the gate has no device times
-//   launches         the dequant kernels and the GEMM groups the executor submitted for the window
+//   launches         the dequant kernels, or a windowed NVFP4 op's WOQ repack call (Inkling Task 29f2
+//                    (llama.cpp-8rmg)), and the GEMM groups the executor submitted for the window
 template <typename event_t> struct moe_stream_window_timeline {
     struct record {
         uint64_t               key          = 0;

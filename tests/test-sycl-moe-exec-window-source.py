@@ -10,21 +10,29 @@ each claim with mutants that must turn it red (its positive controls):
     hands the ring (whose host_lease reads the call through op.graph_ctx) outlives the claim block; the claim is
     executor_claims(stream_call.layer);
   - whether an op reads windows is decided per op before the expert loop (pp_stream_windowed): its layer is claimed,
-    its role is GATE, UP or DOWN, and it runs the f16 arm. Every window block keys on it, never on the layer's claim,
+    its role is GATE, UP, DOWN or a fused GATE_UP, and it runs the f16 arm or NVFP4's WOQ arm (Inkling Task 29f2
+    (llama.cpp-8rmg)); MXFP4's WOQ arm reads no window. Every window block keys on it, never on the layer's claim,
     and nothing asserts the WOQ arm away: a windowless op of a claimed layer runs as on an unclaimed one;
   - the expert loop defers a windowed op's HOST experts (expert.deferred, AOS, the ring's only layout) and asks the
     stage table nothing: their slots are read in their phase, after window_begin;
-  - for a windowed op a phase is one window: phase_experts is capped at phase_experts(), G_plan, the phase the f16
-    slot holds (moe_stream_phase_experts), still bounded by the f16 group size (moe_pp_batched_phase_experts), never
-    at the ring region's slots: a phase spans device and host experts while its window stages only its host matrices
-    of one role, at most min(G_plan, role_items_max), a region. The phases and the f16 halves are built from the
-    capped count, and the phase no longer has an accessor that answers the region's slots (window_experts());
+  - for a windowed op a phase is one window: phase_experts is capped at phase_experts(), G_plan, the phase the
+    executor's slot holds (moe_stream_phase_experts), bounded by the f16 group size on the f16 arm and by the active
+    count on the WOQ arm, whose slot holds every active expert (moe_pp_batched_phase_experts), never at the ring
+    region's slots: a phase spans device and host experts while its window stages only its host matrices of one role,
+    at most min(G_plan, role_items_max), a region. The phases and the f16 halves are built from the capped count, and
+    the phase no longer has an accessor that answers the region's slots (window_experts());
+  - a windowed NVFP4 op repacks no expert up front: each phase repacks its own experts into their dense WOQ planes
+    after its window's deferred experts are resolved and their copies' barrier submitted, and before readers_done,
+    since the repack kernels read the ring's slots (Task 29f2). A windowless op repacks every active expert up front;
+  - a decline that drains the phases already submitted (a deferred expert its window did not stage) sends a node the
+    direct MMID route deferred back to that route, as a decline before the first submission does, instead of
+    throwing: no GEMM has written dst, and the drain holds every lease to a barrier behind the GEMMs (Task 29f2);
   - each phase of a windowed op asks window_begin exactly once with the phase's experts and the window after it (the
     next phase of the role, or phase 0 of the next role in the order the graph dispatches them, GATE, UP, DOWN; none
     after DOWN), sums its return into pp_staged_experts and its misses, counted per window, into pp_window_misses; then
     reads each deferred expert's slot (resolve_deferred_expert: the entry's consumer, AOS, view and tag checks, the
-    entry's ready event onto a per-window barrier, the slot's lease held), dequantizes, submits the readers_done barrier
-    and hands it to window_done, all before the phase's GEMMs;
+    entry's ready event onto a per-window barrier, the slot's lease held), dequantizes or repacks, submits the
+    readers_done barrier and hands it to window_done, all before the phase's GEMMs;
   - window_begin itself (moe-stream-plan.cpp, read here, not edited) feeds both counts from the same two facts: its
     *misses is the window's missing matrices unless the window is exposed, and note_window is fed (exposed, missing,
     the window's staged bytes) after both are known (c-qz9m item 2: `*misses = missing` survived every gate);
@@ -136,29 +144,33 @@ ROLE_DECL = ("const ggml_sycl::expert_tensor_role pp_stream_role = ctx.moe_strea
 # The line is the batched-types contract's (its claim (u) owns the arm), read from there so the two cannot drift.
 WOQ_ARM = _BATCHED_TYPES.WOQ_ARM_LINE
 WINDOWED = ("const bool pp_stream_windowed = pp_onednn_batched_claims_staged_layer && "
-            "ggml_sycl::detail::moe_expert_role_is_triplet(pp_stream_role) && !pp_woq_arm;")
+            "ggml_sycl::detail::moe_expert_role_is_streamable(pp_stream_role) && (!pp_woq_arm || pp_woq_nvfp4);")
 LAYER_FLAG = "pp_onednn_batched_claims_staged_layer"
 WOQ_ASSERT = "GGML_ASSERT(!pp_woq_arm || !pp_onednn_batched_claims_staged_layer);"
 SORT = "std::sort(active_experts.begin(), active_experts.end(),"
-# Each block that reads windows, as it opens: the deferral, the phase cap, the phase ids, the window request and the
-# readers_done barrier.
+# Each block that reads windows, as it opens: the deferral, the up-front repack a windowed op skips, the phase cap, the
+# phase ids, the window request, the phase's repack and the readers_done barrier.
 WINDOWED_USES = (
     "} else if (pp_stream_windowed && route.kind == moe_expert_route_kind::HOST) {",
+    "if (!pp_stream_windowed && (pp_woq_nvfp4 || mxfp4_repack_batched)) {",
     "if (pp_stream_windowed) { phase_experts = moe_pp_batched_phase_experts(",
     "if (pp_stream_windowed) { phase_ids.reserve(active_count);",
     "if (pp_stream_windowed) { ggml_sycl::moe_stream_window_request window_req;",
+    "if (pp_stream_windowed && pp_woq_nvfp4) {",
     "if (pp_stream_windowed) { const sycl::event readers_done =",
 )
 
 
 def claim_window_path_is_per_op(sycl: str) -> bool:
     """Whether an op reads ring windows is decided once per op, before the expert loop: its layer is claimed, its role
-    is one a window holds (GATE, UP or DOWN, the roles moe_stream_window_id takes, by the predicate the ring's index
-    uses), and it runs the f16 arm (the WOQ arm reads no window). A claimed layer can carry an op that is none of these,
-    a fused GATE_UP or CHUNK_* weight or a WOQ-arm MXFP4 role, because the claim counts only host matrices and such an
-    op's are all resident. Every block after the decision keys on pp_stream_windowed, never on the layer's claim, and
-    nothing asserts the WOQ arm away: the cache can evict a planned-device expert at runtime, so a windowless op's HOST
-    route is reachable, and it declines EXPERT_NOT_LOCAL as on an unclaimed layer (the deferral's else branch)."""
+    is one a window holds (GATE, UP, DOWN or GATE_UP, the roles moe_stream_window_id takes, by the index's own
+    predicate, moe_expert_role_is_streamable), and it runs the f16 arm or NVFP4's WOQ arm (Inkling Task 29f2
+    (llama.cpp-8rmg)), the two arms that read a staged AOS slot. MXFP4's WOQ arm reads no window: the ring stages
+    nothing of MXFP4. A claimed layer can carry an op that is none of these, a CHUNK_* weight or a WOQ-arm MXFP4 role,
+    because the claim counts only host matrices and such an op's are all resident. Every block after the decision keys
+    on pp_stream_windowed, never on the layer's claim, and nothing asserts the WOQ arm away: the cache can evict a
+    planned-device expert at runtime, so a windowless op's HOST route is reachable, and it declines EXPERT_NOT_LOCAL as
+    on an unclaimed layer (the deferral's else branch)."""
     lam = body(norm(sycl), EXEC_SIG)
     at = lam.find(WINDOWED)
     return (at >= 0 and lam.count(WINDOWED) == 1 and lam.count(WOQ_ARM) == 1
@@ -176,12 +188,18 @@ def test_window_path_is_per_op():
 
 def test_window_path_is_per_op_mutants():
     c = claim_window_path_is_per_op
-    # The role test dropped: a claimed layer's fused GATE_UP or CHUNK_* op would ask window_begin, whose window id
-    # aborts on any role but GATE, UP or DOWN.
+    # The role test dropped: a claimed layer's CHUNK_* op would ask window_begin, whose window id has no slot for
+    # CHUNK_* (moe_stream_role_slot aborts on it).
     assert not c(mutate(SYCL, WINDOWED,
-                        WINDOWED.replace("ggml_sycl::detail::moe_expert_role_is_triplet(pp_stream_role) && ", "")))
+                        WINDOWED.replace("ggml_sycl::detail::moe_expert_role_is_streamable(pp_stream_role) && ", "")))
+    # The triplet test back: a fused GATE_UP op of a claimed layer (Inkling 2 Mini) would run windowless, and its host
+    # experts would decline EXPERT_NOT_LOCAL.
+    assert not c(mutate(SYCL, WINDOWED, WINDOWED.replace("moe_expert_role_is_streamable(", "moe_expert_role_is_triplet(")))
+    # NVFP4's WOQ arm refused windows again: NVFP4 host layers would decline at their first host expert.
+    assert not c(mutate(SYCL, WINDOWED, WINDOWED.replace("(!pp_woq_arm || pp_woq_nvfp4)", "!pp_woq_arm")))
     # The WOQ term dropped: a claimed layer's resident MXFP4 op would stage windows its arm never reads.
-    assert not c(mutate(SYCL, WINDOWED, WINDOWED.replace(" && !pp_woq_arm", "")))
+    assert not c(mutate(SYCL, WINDOWED, WINDOWED.replace("(!pp_woq_arm || pp_woq_nvfp4)", "true")))
+    assert not c(mutate(SYCL, WINDOWED, WINDOWED.replace(" && (!pp_woq_arm || pp_woq_nvfp4)", "")))
     # The WOQ arm asserted away again instead of reading no window.
     assert not c(mutate(SYCL, WOQ_ARM, WOQ_ARM + " " + WOQ_ASSERT))
     # Decided after the expert loop, which defers on it.
@@ -244,10 +262,11 @@ def test_early_loop_defers_mutants():
 
 PHASE_CAP = ("size_t phase_experts = pp_woq_arm ? active_count : f16_groups.experts_per_group; "
              "if (pp_stream_windowed) { "
-             "phase_experts = moe_pp_batched_phase_experts(f16_groups.experts_per_group, "
+             "phase_experts = moe_pp_batched_phase_experts(pp_woq_arm ? active_count : f16_groups.experts_per_group, "
              "ctx.moe_stream->phase_experts()); "
              "GGML_ASSERT(phase_experts > 0); }")
-PHASE_CAP_CALL = "moe_pp_batched_phase_experts(f16_groups.experts_per_group, ctx.moe_stream->phase_experts())"
+PHASE_CAP_CALL = ("moe_pp_batched_phase_experts(pp_woq_arm ? active_count : f16_groups.experts_per_group, "
+                  "ctx.moe_stream->phase_experts())")
 HALF_ELEMS = "const size_t half_elems = phase_experts * weight_elems;"
 PHASES_BUILD = "for (size_t begin = 0; begin < active_count; begin += phase_experts) {"
 PHASE_IDS = ("std::vector<int32_t> phase_ids; if (pp_stream_windowed) { "
@@ -256,11 +275,12 @@ PHASE_IDS = ("std::vector<int32_t> phase_ids; if (pp_stream_windowed) { "
 
 
 def claim_phase_is_a_window(sycl: str) -> bool:
-    """For a windowed op the phase is capped at phase_experts(), G_plan, bounded by the f16 group size. A window then
-    holds at most min(G_plan, role_items_max) host matrices of one role, a region, so it never exceeds its region
-    (window_begin aborts on one that does), and a layer with few host matrices per role is not split into that many
-    experts per phase. The f16 halves and the phases follow the capped count. The phase ids are read after the experts
-    are sorted, since a phase indexes the sorted list."""
+    """For a windowed op the phase is capped at phase_experts(), G_plan, bounded by the f16 group size on the f16 arm.
+    On NVFP4's WOQ arm the slot holds every active expert at its own offset, so only the window bounds the phase (Task
+    29f2). A window then holds at most min(G_plan, role_items_max) host matrices of one role, a region, so it never
+    exceeds its region (window_begin aborts on one that does), and a layer with few host matrices per role is not split
+    into that many experts per phase. The f16 halves and the phases follow the capped count. The phase ids are read
+    after the experts are sorted, since a phase indexes the sorted list."""
     lam = body(norm(sycl), EXEC_SIG)
     return (lam.count(PHASE_CAP) == 1 and "const size_t phase_experts" not in lam
             and ordered(lam, WINDOWED, PHASE_CAP, HALF_ELEMS, PHASES_BUILD)
@@ -285,6 +305,9 @@ def test_phase_is_a_window_mutants():
                                               "static_cast<size_t>(ctx.moe_stream->window_experts()))"))
     # The cap without the f16 group bound: a G_plan above the group size would overrun the phase's f16 buffer.
     assert not c(mutate(SYCL, PHASE_CAP_CALL, "ctx.moe_stream->phase_experts()"))
+    # The WOQ arm cut to the f16 group: f16_groups is never planned on that arm, so its group size is 0 and the cap
+    # would be 0, and the WOQ slot needs no group bound.
+    assert not c(mutate(SYCL, PHASE_CAP_CALL, PHASE_CAP_CALL.replace("pp_woq_arm ? active_count : ", "")))
     # The halves sized before the cap.
     m = mutate(SYCL, HALF_ELEMS, "")
     assert not c(m.replace(PHASE_CAP, HALF_ELEMS + " " + PHASE_CAP, 1))
@@ -449,6 +472,58 @@ def test_phase_brackets_its_window_mutants():
     assert not c(m.replace(PHASE_LOOP, WINDOW_MISSES_DECL + " " + PHASE_LOOP, 1))
 
 
+# ---- a windowed NVFP4 op repacks each phase's experts from its window ------------------------------------------------
+
+REPACK_FN = "auto repack_woq_experts = [&](size_t begin, size_t end) {"
+REPACK_MXFP4_ASSERT = "GGML_ASSERT(begin == 0);"
+UPFRONT_REPACK = ("if (!pp_stream_windowed && (pp_woq_nvfp4 || mxfp4_repack_batched)) { "
+                  "repack_woq_experts(0, active_experts.size()); }")
+PHASE_REPACK = "if (pp_stream_windowed && pp_woq_nvfp4) { repack_woq_experts(phase.begin, phase.end); ++phase_launches; }"
+
+
+def claim_windowed_woq_repacks_per_phase(sycl: str) -> bool:
+    """A windowed NVFP4 op (Inkling Task 29f2 (llama.cpp-8rmg)) repacks no expert up front, since its host experts have
+    no pointer until their window is staged; each phase repacks its own experts into their dense planes after the
+    window's deferred experts are resolved and their copies' barrier submitted, and before readers_done, since the
+    repack kernels are the window's readers. A windowless op repacks every active expert up front, as before. There is
+    one repack body, a range lambda defined before both calls, and its two MXFP4 branches assert a range from the first
+    expert: MXFP4 is never windowed, and its planned slots start there."""
+    lam = body(norm(sycl), EXEC_SIG)
+    loop = body(lam, PHASE_LOOP)
+    repack = body(lam, REPACK_FN)
+    return (loop != "" and lam.count(REPACK_FN) == 1 and lam.count(UPFRONT_REPACK) == 1
+            and loop.count(PHASE_REPACK) == 1 and lam.count("repack_woq_experts(") == 2
+            and repack.count(REPACK_MXFP4_ASSERT) == 2
+            and ordered(lam, REPACK_FN, UPFRONT_REPACK, PHASE_LOOP)
+            and ordered(loop, WINDOW_BARRIER, PHASE_REPACK, READERS_DONE, GEMM_TRY))
+
+
+def test_windowed_woq_repacks_per_phase():
+    assert claim_windowed_woq_repacks_per_phase(SYCL), first_missing(
+        "ggml/src/ggml-sycl/ggml-sycl.cpp: body of the try_pp_onednn_f16_batched lambda (the phase repack, the window "
+        "barrier and readers_done are searched in the phase loop)", body(norm(SYCL), EXEC_SIG),
+        REPACK_FN, UPFRONT_REPACK, PHASE_LOOP, WINDOW_BARRIER, PHASE_REPACK, READERS_DONE, GEMM_TRY,
+        signature=EXEC_SIG)
+
+
+def test_windowed_woq_repacks_per_phase_mutants():
+    c = claim_windowed_woq_repacks_per_phase
+    # A windowed op repacking up front: its deferred experts have no pointer yet.
+    assert not c(mutate(SYCL, UPFRONT_REPACK, UPFRONT_REPACK.replace("!pp_stream_windowed && ", "")))
+    # The phase repack after readers_done: the ring could refill the window's region under the repack.
+    m = mutate(SYCL, PHASE_REPACK, "")
+    assert not c(m.replace(READERS_DONE, READERS_DONE + " " + PHASE_REPACK, 1))
+    # The phase repack before the window's deferred experts are resolved: it would read their null pointers.
+    assert not c(m.replace(WINDOW_REQ, PHASE_REPACK + " " + WINDOW_REQ, 1))
+    # The phase repack deleted: a windowed NVFP4 op's GEMMs would read planes nothing wrote.
+    assert not c(m)
+    # A second repack body beside the lambda.
+    assert not c(mutate(SYCL, UPFRONT_REPACK, UPFRONT_REPACK + " repack_woq_experts(0, 0);"))
+    # An MXFP4 branch without its first-expert assert.
+    repack = body(body(norm(SYCL), EXEC_SIG), REPACK_FN)
+    assert not c(mutate(SYCL, repack, repack.replace(REPACK_MXFP4_ASSERT + " ", "", 1)))
+
+
 # ---- window_begin feeds *misses and note_window from the same facts --------------------------------------------------
 
 WB_SIG = "uint32_t moe_stream_phase::window_begin(const moe_stream_window_request & req,"
@@ -563,7 +638,7 @@ def test_exposed_is_a_layers_first_window_mutants():
 
 # ---- a deferred expert's slot, and the declines that drain -----------------------------------------------------------
 
-DRAIN = "auto drain_submitted_phases = [&]() { lease_hold.drain(); };"
+DRAIN = "auto drain_submitted_phases = [&]() { lease_hold.drain(); pp_batched_drained = true; };"
 HOLD_DRAIN = ("void drain() { const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() : "
               "queue.ext_oneapi_submit_barrier(gemm_events); hold_until(drained); claim.finish_or_release(); }")
 RESOLVE_SIG = ("auto resolve_deferred_expert = [&](pp_onednn_batched_expert & expert, "
@@ -674,6 +749,59 @@ def test_each_decline_drains_before_it_refuses(head):
     assert not c(mutate(SYCL, whole, head + refusal + " drain_submitted_phases(); }"))
     # The refusal with no drain at all.
     assert not c(mutate(SYCL, whole, head + refusal + " }"))
+
+
+# ---- a drained decline goes back to the direct MMID route ------------------------------------------------------------
+
+SUBMITTED_DECL = "bool pp_batched_submitted = false;"
+DRAINED_DECL = "bool pp_batched_drained = false;"
+DRAINED_MARK = "pp_batched_drained = true;"
+DECLINE_SIG = ("const auto decline_batched = [&](moe_pp_batched_refusal refusal, const char * detail, "
+               "int64_t expert_id, bool route_logged) -> bool {")
+DEFERRED_THROW = "if (pp_direct_deferred && pp_batched_submitted && !pp_batched_drained) {"
+REENTRY = ('if (pp_direct_deferred) { request_direct_reentry(pp_batched_refusal, "the batched executor declined the '
+           'node before its first submission or after draining it"); return; }')
+
+
+def claim_drained_decline_reenters(sycl: str) -> bool:
+    """A node the direct MMID route deferred to the executor goes back to that route when the executor declines it
+    before its first submission, and again when a decline after it has drained every phase submitted (Inkling Task 29f2
+    (llama.cpp-8rmg)): resolve_deferred_expert's declines, a deferred expert its window did not stage (a planned-device
+    expert the cache evicted at runtime comes back HOST and deferred) or a slot whose view fails. No GEMM has written
+    dst, which only the scatter after the phase loop writes, and the drain holds every expert's lease to a barrier
+    behind the GEMMs and finishes the scratch claim behind it, so the second pass on the same in-order queue starts
+    clean. Only the drain marks it, once, and the decline tail's throw for a submitted deferred node asks it; the
+    call site's re-entry warning says both. The GEMM stage's failure drains too but throws by name on its own (the
+    gate-up role contract's S6)."""
+    n = norm(sycl)
+    mmid = body(n, MMID_SIG)
+    lam = body(n, EXEC_SIG)
+    decline = body(lam, DECLINE_SIG)
+    return (mmid != "" and decline != "" and mmid.count(DRAINED_DECL) == 1 and n.count(DRAINED_MARK) == 1
+            and lam.count(DRAIN) == 1 and decline.count(DEFERRED_THROW) == 1
+            and n.count("pp_batched_drained") == 3  # the declaration, the drain's mark and the throw's guard
+            and ordered(mmid, SUBMITTED_DECL, DRAINED_DECL, EXEC_SIG) and ordered(mmid, EXEC_SIG, REENTRY))
+
+
+def test_drained_decline_reenters():
+    assert claim_drained_decline_reenters(SYCL), first_missing(
+        "ggml/src/ggml-sycl/ggml-sycl.cpp: body of ggml_sycl_mul_mat_id (the drain and the decline tail are searched "
+        "in the try_pp_onednn_f16_batched lambda)", body(norm(SYCL), MMID_SIG),
+        SUBMITTED_DECL, DRAINED_DECL, EXEC_SIG, DEFERRED_THROW, DRAIN, REENTRY,
+        signature=MMID_SIG)
+
+
+def test_drained_decline_reenters_mutants():
+    c = claim_drained_decline_reenters
+    # A drained decline throws again: a window that did not stage a deferred expert fails the graph.
+    assert not c(mutate(SYCL, DEFERRED_THROW, "if (pp_direct_deferred && pp_batched_submitted) {"))
+    # The drain does not mark itself.
+    assert not c(mutate(SYCL, DRAIN, "auto drain_submitted_phases = [&]() { lease_hold.drain(); };"))
+    # Marked at the first submission instead of the drain: a node would re-enter with its phases still in flight.
+    m = mutate(SYCL, DRAIN, "auto drain_submitted_phases = [&]() { lease_hold.drain(); };")
+    assert not c(m.replace("pp_batched_submitted = true;", "pp_batched_submitted = true; " + DRAINED_MARK, 1))
+    # The re-entry warning still says only "before its first submission".
+    assert not c(mutate(SYCL, " or after draining it\"); return; }", "\"); return; }"))
 
 
 # ---- the trace lines -------------------------------------------------------------------------------------------------

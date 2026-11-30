@@ -49,10 +49,15 @@
 //    ring back: the payload slot is null, the device table is invalid (the
 //    table pointer answers null), and no record is left, so releasing the extra
 //    passes release_extra_gpu's assert.
+// 8. An NVFP4 expert copied from a pinned WEIGHT host owner into an AOS ring
+//    slot repacks to the same WOQ planes as the same bytes copied to the
+//    device (Inkling Task 29f2 (llama.cpp-8rmg)): a windowed NVFP4 op's WOQ
+//    repack reads the ring slot, and its planes are the resident arm's.
 //
 // A test may wait on events; nothing here status-queries one.
 
 #include "../common.hpp"
+#include "../convert.hpp"
 #include "../ggml-sycl-test.hpp"
 #include "../mem-handle.hpp"
 #include "../mem-ops.hpp"
@@ -104,6 +109,20 @@ static bool slot_holds(sycl::queue & q, const void * ptr, size_t n, uint8_t want
         }
     }
     return true;
+}
+
+// A bytes-long device buffer in the RUNTIME zone of cq's device, as test-mem-ops.cpp's make_runtime_dst makes it.
+static mem_handle make_runtime_device(sycl::queue & cq, int device, size_t bytes) {
+    alloc_request dev_req{};
+    dev_req.queue                                     = &cq;
+    dev_req.device                                    = device;
+    dev_req.size                                      = bytes;
+    dev_req.intent.role                               = alloc_role::STAGING;
+    dev_req.intent.category                           = runtime_category::STAGING;
+    dev_req.intent.constraints.must_device            = true;
+    dev_req.intent.constraints.prefer_vram_zone       = vram_zone_id::RUNTIME;
+    dev_req.intent.constraints.forbid_vram_zone_spill = true;
+    return unified_allocate(dev_req);
 }
 
 static void counts(ggml_backend_t backend, size_t * served, size_t * refused) {
@@ -427,6 +446,97 @@ int main() {
         slot        = mem_handle();
         src0->extra = nullptr;
         release_extra_gpu(extra);  // asserts that no record names the extra
+    }
+
+    {
+        // Inkling Task 29f2 (llama.cpp-8rmg): an NVFP4 expert copied from a pinned WEIGHT host owner into an AOS ring
+        // slot repacks to the same WOQ planes as the same bytes copied to the device, the resident arm's source. K 256,
+        // N 128: 18,432 AOS bytes; the planes are 16,384 nibble bytes and 2,048 f16 scales. Every output is prefilled
+        // with a sentinel, so a repack that writes nothing fails (the positive control).
+        constexpr int    kK      = 256;
+        constexpr int    kN      = 128;
+        constexpr size_t kAos    = static_cast<size_t>(kN) * (kK / QK_NVFP4) * sizeof(block_nvfp4);
+        constexpr size_t kNib    = static_cast<size_t>(kN) * (kK / 2);
+        constexpr size_t kHalves = static_cast<size_t>(kK / QK_NVFP4_SUB) * kN;
+        constexpr size_t kPlanes = kNib + kHalves * sizeof(sycl::half);
+        static_assert(kAos == 18432, "K 256 x N 128 NVFP4 is 18,432 AOS bytes");
+
+        unified_cache * cache = get_unified_cache_for_device(device);
+        CHECK(cache != nullptr, "the NVFP4 case has the device's unified cache");
+        if (cache != nullptr && !cache->host_zones_configured()) {
+            // A pinned WEIGHT owner lives in a host zone, which no model load configured here (as test-mem-ops does).
+            cache->configure_host_zones(2 * kSlot, 2 * kSlot, 4 * kSlot, 2 * kSlot);
+        }
+        CHECK(cache != nullptr && cache->host_zones_configured(), "the NVFP4 case's host zones are configured");
+        sycl::queue & cq = cache != nullptr ? cache->get_queue() : q;
+
+        alloc_request host_req{};
+        host_req.queue                               = &cq;
+        host_req.device                              = device;
+        host_req.size                                = kAos;
+        host_req.intent.role                         = alloc_role::WEIGHT;
+        host_req.intent.category                     = runtime_category::OTHER;
+        host_req.intent.constraints.must_host_pinned = true;
+        host_req.intent.constraints.use_pinned_pool  = true;
+        mem_handle         host                      = unified_allocate(host_req);
+        const resolved_ptr host_view                 = host.valid() ? host.resolve() : resolved_ptr{};
+        CHECK(host.valid() && host_view.ptr != nullptr && !host_view.on_device,
+              "a pinned WEIGHT host owner of %zu bytes resolves to host memory", kAos);
+
+        moe_stream_ring          ring;
+        moe_stream_ring_geometry geo;
+        geo.slot_bytes      = kSlot;
+        geo.n_slots         = 2;
+        geo.bytes           = 2 * kSlot;
+        geo.region_slots    = 1;
+        const bool reserved = ring.reserve(device, geo);
+        CHECK(reserved, "reserve(2 slots x %zu bytes) for the NVFP4 case", kSlot);
+        mem_handle staged_slot = reserved ? ring.acquire_slot(GGML_LAYOUT_AOS) : mem_handle();
+        // The device copy and both outputs: RUNTIME-zone device handles.
+        mem_handle resident    = make_runtime_device(cq, device, kAos);
+        mem_handle out_a       = make_runtime_device(cq, device, kPlanes);
+        mem_handle out_b       = make_runtime_device(cq, device, kPlanes);
+        CHECK(staged_slot.valid() && resident.valid() && out_a.valid() && out_b.valid(),
+              "the NVFP4 case's ring slot, device copy and two %zu-byte outputs are allocated", kPlanes);
+        if (host_view.ptr != nullptr && !host_view.on_device && staged_slot.valid() && resident.valid() &&
+            out_a.valid() && out_b.valid()) {
+            auto * h = static_cast<uint8_t *>(host_view.ptr);
+            for (size_t i = 0; i < kAos; ++i) {
+                h[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+            }
+            const sycl::event fa = mem_fill_async(out_a, 0xA5, kPlanes, q);
+            const sycl::event fb = mem_fill_async(out_b, 0xA5, kPlanes, q);
+            const sycl::event c1 = mem_copy_async(staged_slot, host, kAos, q, { ring.current_region_gate() });
+            const sycl::event c2 = mem_copy_async(resident, host, kAos, q);
+            q.ext_oneapi_submit_barrier({ fa, fb, c1, c2 });
+            const void * src_a = staged_slot.resolve(device).ptr;
+            const void * src_b = resident.resolve(device).ptr;
+            auto *       nib_a = static_cast<uint8_t *>(out_a.resolve(device).ptr);
+            auto *       nib_b = static_cast<uint8_t *>(out_b.resolve(device).ptr);
+            repack_nvfp4_to_woq_nk_batched(&src_a, 1, nib_a, reinterpret_cast<sycl::half *>(nib_a + kNib), kK, kN, &q,
+                                           device);
+            repack_nvfp4_to_woq_nk_batched(&src_b, 1, nib_b, reinterpret_cast<sycl::half *>(nib_b + kNib), kK, kN, &q,
+                                           device);
+            std::vector<uint8_t> a(kPlanes), b(kPlanes);
+            mem_copy_ptr_async(a.data(), nib_a, kPlanes, q).wait();
+            mem_copy_ptr_async(b.data(), nib_b, kPlanes, q).wait();
+            size_t written = 0;
+            for (uint8_t v : a) {
+                written += v != 0xA5;
+            }
+            CHECK(written > kPlanes / 2, "the staged repack wrote its planes (%zu of %zu bytes changed)", written,
+                  kPlanes);
+            CHECK(a == b, "an NVFP4 expert staged from pinned memory repacks bit-exact to its device copy");
+        }
+        q.wait();
+        out_b       = mem_handle();
+        out_a       = mem_handle();
+        resident    = mem_handle();
+        staged_slot = mem_handle();
+        if (reserved) {
+            ring.release();
+        }
+        host = mem_handle();
     }
 
     ggml_free(tctx);
