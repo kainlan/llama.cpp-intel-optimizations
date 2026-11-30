@@ -312,14 +312,18 @@ void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue &
                     // The mask value rides the same one-ahead prefetch, so the
                     // dead-cell test below reads a register instead of waiting
                     // on a fresh load before every dot product.
-                    sycl::half mask_prefetch = mask_base ? mask_base[kv_start] : sycl::half(0.0f);
+                    sycl::half mask_prefetch     = mask_base ? mask_base[kv_start] : sycl::half(0.0f);
+                    // So does the rel bias: two dependent loads (the cell's
+                    // position, then its table entry); a null row loads nothing.
+                    float      rel_bias_prefetch = fattn_rel_bias_at(rel_r, kv_start);
 
                     // Process this partition's KV positions with double-buffered K and V loading
                     for (int kv_pos = kv_start; kv_pos < kv_end; ++kv_pos) {
                         // Use prefetched K and V (already loaded from previous iteration)
-                        simd<float, D>      k_row    = convert<float>(k_prefetch);
-                        simd<sycl::half, D> v_row_h  = v_prefetch;
-                        const sycl::half    mask_val = mask_prefetch;
+                        simd<float, D>      k_row        = convert<float>(k_prefetch);
+                        simd<sycl::half, D> v_row_h      = v_prefetch;
+                        const sycl::half    mask_val     = mask_prefetch;
+                        const float         rel_bias_val = rel_bias_prefetch;
 
                         // Prefetch next K and V while we compute (if there is a next position)
                         if (kv_pos + 1 < kv_end) {
@@ -331,6 +335,7 @@ void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue &
                             if (mask_base) {
                                 mask_prefetch = mask_base[kv_pos + 1];
                             }
+                            rel_bias_prefetch = fattn_rel_bias_at(rel_r, kv_pos + 1);
                         }
 
                         // A masked cell is skipped, never scored: its K and V
@@ -360,8 +365,8 @@ void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue &
                             score = logit_softcap_val * esimd_tanh(score);
                         }
 
-                        // rel bias after the softcap, outside the slope; kv_pos is a cell index, not a position
-                        score += fattn_rel_bias_at(rel_r, kv_pos);
+                        // rel bias of cell kv_pos (prefetched above), after the softcap, outside the slope
+                        score += rel_bias_val;
 
                         // Apply mask if present (with ALiBi slope)
                         if (mask_base) {

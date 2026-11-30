@@ -136,11 +136,18 @@ static void flash_attn_vec_f16_kernel(
         // -----------------------------------------------------------------------
         // The mask value is loaded one position ahead, so the dead-cell test
         // reads a register instead of waiting on a fresh load before every dot.
-        sycl::half mask_next = (maskh && ne11 > 0) ? maskh[j * stride_mask] : sycl::half(0.0f);
+        sycl::half mask_next     = (maskh && ne11 > 0) ? maskh[j * stride_mask] : sycl::half(0.0f);
+        // So is the rel bias: two dependent loads (the cell's position, then
+        // its table entry); a null row loads nothing.
+        float      rel_bias_next = ne11 > 0 ? fattn_rel_bias_at(rel_r, 0) : 0.0f;
         for (int kv = 0; kv < ne11; ++kv) {
-            const sycl::half mask_cur = mask_next;
+            const sycl::half mask_cur     = mask_next;
+            const float      rel_bias_cur = rel_bias_next;
             if (maskh && kv + 1 < ne11) {
                 mask_next = maskh[j * stride_mask + kv + 1];
+            }
+            if (kv + 1 < ne11) {
+                rel_bias_next = fattn_rel_bias_at(rel_r, kv + 1);
             }
             // A dead cell is skipped, never weighted by 0: its K and V may be
             // non-finite (see fattn_mask_is_dead). The mask is per (query, kv),
@@ -166,9 +173,9 @@ static void flash_attn_vec_f16_kernel(
                 dot = logit_softcap * sycl::tanh(dot);
             }
 
-            // Step 3b: rel bias, after the softcap and outside the ALiBi slope (ggml_flash_attn_ext_set_rel_bias).
-            // Every lane reads the same table entry.
-            dot += fattn_rel_bias_at(rel_r, kv);
+            // Step 3b: rel bias of cell kv (loaded one ahead above), after the softcap and outside the ALiBi slope
+            // (ggml_flash_attn_ext_set_rel_bias). Every lane reads the same table entry.
+            dot += rel_bias_cur;
 
             // Step 4: mask.
             // maskh is pre-offset to query block ic0, so use j (0-relative within block).

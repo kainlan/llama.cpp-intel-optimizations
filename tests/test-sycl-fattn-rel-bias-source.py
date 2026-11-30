@@ -7,7 +7,8 @@ Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU 
   R3. the routes with no rel arm are closed to a rel op at dispatch (oneDNN, ESIMD batched, XMX-v1, the forced route,
       paged V2) or refuse one first (the D=512 block);
   R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first; the decode
-      arms add it unconditionally, after the softcap block and before slope*mask;
+      arms add it unconditionally, after the softcap block and before slope*mask, each cell's own bias loaded one
+      cell ahead like the mask;
   R5. (from Inkling Task 30h-2, llama.cpp-baft) every launcher the supports check can reach is ARMED and the predicate
       is true.
 """
@@ -183,15 +184,18 @@ def test_r4_every_launcher_adds_or_refuses():
 
 
 # Where a decode arm adds the bias: after its softcap block closes and before its slope*mask, the CPU arm's order
-# (ops.cpp), and unconditionally: at the brace depth of the softcap `if`, so in no block of its own. The backend-ops
-# decode case with softcap and ALiBi checks the numbers; this pins the place.
+# (ops.cpp), and unconditionally: one whole add statement at the brace depth of the softcap `if` that opens no
+# statement of its own (the code before it ends in `;` or `}`), so no block and no brace-less guard holds it. The
+# backend-ops decode cases check the numbers, on the ESIMD arm by default and on the VEC arm under
+# GGML_SYCL_FA_ESIMD=0; this pins the place.
 DECODE_BIAS_ORDER = {
     "esimd": ("esimd_tanh(score)", "score += slope * static_cast<float>(mask_val);"),
     "vec": ("sycl::tanh(dot)", "dot += slope * static_cast<float>(mask_cur);"),
 }
+# The value added is the cell's bias, loaded one cell ahead like the mask (DECODE_BIAS_ROTATE).
 DECODE_BIAS_ADD = {
-    "esimd": "score += fattn_rel_bias_at(rel_r, kv_pos);",
-    "vec": "dot += fattn_rel_bias_at(rel_r, kv);",
+    "esimd": re.compile(r"\bscore\s*\+=\s*rel_bias_val\s*;"),
+    "vec": re.compile(r"\bdot\s*\+=\s*rel_bias_cur\s*;"),
 }
 SOFTCAP_IF = "if constexpr (use_logit_softcap)"
 
@@ -205,34 +209,115 @@ def depth(text: str, pos: int) -> int:
     return text.count("{", 0, pos) - text.count("}", 0, pos)
 
 
-def bias_in_order(text: str, softcap: str, mask: str) -> bool:
-    cap, bias, msk = text.find(SOFTCAP_IF), text.find("fattn_rel_bias_at("), text.find(mask)
-    if min(cap, bias, msk) < 0 or softcap not in body(text, SOFTCAP_IF):
+def bias_in_order(text: str, name: str) -> bool:
+    softcap, mask = DECODE_BIAS_ORDER[name]
+    adds = list(DECODE_BIAS_ADD[name].finditer(text))
+    cap, msk = text.find(SOFTCAP_IF), text.find(mask)
+    if len(adds) != 1 or min(cap, msk) < 0 or softcap not in body(text, SOFTCAP_IF):
         return False
-    return cap < bias < msk and depth(text, bias) == depth(text, cap)
+    bias = adds[0].start()
+    opens_nothing = text[:bias].rstrip()[-1:] in (";", "}")
+    return cap < bias < msk and depth(text, bias) == depth(text, cap) and opens_nothing
 
 
 def test_r4_decode_arms_bias_order():
-    for name, (softcap, mask) in DECODE_BIAS_ORDER.items():
-        assert bias_in_order(scoring_text(name), softcap, mask), f"{name}: the bias is not between softcap and mask"
+    for name in DECODE_BIAS_ORDER:
+        assert bias_in_order(scoring_text(name), name), f"{name}: the bias is not added between softcap and mask"
+
+
+def bias_order_mutant(name: str, new_add) -> str:
+    text = scoring_text(name)
+    return DECODE_BIAS_ADD[name].sub(lambda m: new_add(m.group(0)), text, count=1)
 
 
 def test_mutant_r4_esimd_bias_after_mask():
-    softcap, mask = DECODE_BIAS_ORDER["esimd"]
+    _, mask = DECODE_BIAS_ORDER["esimd"]
     text = scoring_text("esimd")
-    add = DECODE_BIAS_ADD["esimd"]
+    add = DECODE_BIAS_ADD["esimd"].search(text).group(0)
     m = text.replace(add, "", 1).replace(mask, mask + " " + add, 1)
-    assert m != text and not bias_in_order(m, softcap, mask)
+    assert m != text and not bias_in_order(m, "esimd")
 
 
 # The bias moved into the softcap block: still after the tanh and before the mask, but added only with a softcap.
 def test_mutant_r4_bias_inside_softcap():
-    for name, (softcap, mask) in DECODE_BIAS_ORDER.items():
+    for name, (softcap, _) in DECODE_BIAS_ORDER.items():
         text = scoring_text(name)
-        add = DECODE_BIAS_ADD[name]
+        add = DECODE_BIAS_ADD[name].search(text).group(0)
         cap_stmt = re.search(re.escape(softcap) + r"\s*;", text).group(0)
         m = text.replace(add, "", 1).replace(cap_stmt, cap_stmt + " " + add, 1)
-        assert m != text and not bias_in_order(m, softcap, mask), name
+        assert m != text and not bias_in_order(m, name), name
+
+
+# Behind a brace-less guard: same depth, same place, added only with a mask.
+def test_mutant_r4_bias_braceless_guard():
+    for name in DECODE_BIAS_ORDER:
+        guard = "if (mask_base) " if name == "esimd" else "if (maskh) "
+        m = bias_order_mutant(name, lambda add: guard + add)
+        assert m != scoring_text(name) and not bias_in_order(m, name), name
+
+
+# The value read and dropped: nothing is added.
+def test_mutant_r4_bias_discarded():
+    for name in DECODE_BIAS_ORDER:
+        m = bias_order_mutant(name, lambda add: "(void) " + add.split("+=")[1].strip())
+        assert m != scoring_text(name) and not bias_in_order(m, name), name
+
+
+# The bias subtracted.
+def test_mutant_r4_bias_subtracted():
+    for name in DECODE_BIAS_ORDER:
+        m = bias_order_mutant(name, lambda add: add.replace("+=", "-=", 1))
+        assert m != scoring_text(name) and not bias_in_order(m, name), name
+
+
+# The one-ahead load: the first cell's bias before the loop (none when the range is empty), the loop's top takes it,
+# then the next cell's is loaded under the guard that keeps the index inside the range. A null row reads nothing
+# (fattn_rel_bias_at). Each entry: the load before the loop, the take, the guard, the load inside the guard.
+DECODE_BIAS_ROTATE = {
+    "esimd": (r"\brel_bias_prefetch\s*=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv_start\s*\)\s*;",
+              r"\bconst\s+float\s+rel_bias_val\s*=\s*rel_bias_prefetch\s*;",
+              r"\bif\s*\(\s*kv_pos\s*\+\s*1\s*<\s*kv_end\s*\)\s*\{",
+              r"\brel_bias_prefetch\s*=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv_pos\s*\+\s*1\s*\)\s*;"),
+    "vec": (r"\brel_bias_next\s*=\s*ne11\s*>\s*0\s*\?\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*0\s*\)\s*:\s*0\.0f\s*;",
+            r"\bconst\s+float\s+rel_bias_cur\s*=\s*rel_bias_next\s*;",
+            r"\bif\s*\(\s*kv\s*\+\s*1\s*<\s*ne11\s*\)\s*\{",
+            r"\brel_bias_next\s*=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv\s*\+\s*1\s*\)\s*;"),
+}
+
+
+def bias_rotates(text: str, name: str) -> bool:
+    first, take, guard, ahead = (re.compile(p) for p in DECODE_BIAS_ROTATE[name])
+    f = first.search(text)
+    t = f and take.search(text, f.end())
+    g = t and guard.search(text, t.end())
+    if not g:
+        return False
+    block = body(text[g.start():], g.group(0))
+    return bool(ahead.search(block)) and len(ahead.findall(text)) == 1
+
+
+def test_r4_decode_arms_bias_rotate():
+    for name in DECODE_BIAS_ROTATE:
+        assert bias_rotates(scoring_text(name), name), f"{name}: the bias is not loaded one cell ahead"
+
+
+# Off by one: the next cell gets this cell's bias.
+def test_mutant_r4_bias_ahead_same_cell():
+    for name in DECODE_BIAS_ROTATE:
+        text = scoring_text(name)
+        ahead = re.compile(DECODE_BIAS_ROTATE[name][3])
+        m = ahead.sub(lambda a: re.sub(r"\s*\+\s*1\s*\)", ")", a.group(0), count=1), text, count=1)
+        assert m != text and not bias_rotates(m, name), name
+
+
+# The ahead load out of its guard: the last cell reads one past the range.
+def test_mutant_r4_bias_ahead_unguarded():
+    for name in DECODE_BIAS_ROTATE:
+        text = scoring_text(name)
+        ahead = re.compile(DECODE_BIAS_ROTATE[name][3]).search(text).group(0)
+        guard = re.compile(DECODE_BIAS_ROTATE[name][2]).search(text).group(0)
+        m = text.replace(ahead, "", 1).replace(guard, ahead + " " + guard, 1)
+        assert m != text and not bias_rotates(m, name), name
 
 
 def test_mutant_r2():
