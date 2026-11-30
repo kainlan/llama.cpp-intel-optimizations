@@ -723,9 +723,10 @@ ring-unavailable line)
   and a synchronize keeps it, so a prefetch still in flight past a synchronize still orders the next free mark.
   The start mark waits on the same plus the read gate, the barrier on the compute queue behind the dequants (for a
   windowed NVFP4 op, the WOQ repack) of the window the region last held. `copy_us` is the end mark's `command_end`
-  minus the start mark's, so it spans every copy of the window plus the timing queue's latency at both ends. `readers_wait_us` is how long the first copy waited for
-  the read gate: the gate's `command_end` minus the free mark's, clamped at 0. A large value means the copy queue sat
-  waiting for the compute queue to release the region. Work that other submitters put on the copy queue is not seen.
+  minus the start mark's, so it spans every copy of the window plus the timing queue's latency at both ends.
+  `readers_wait_us` is how long the first copy waited for the read gate: the gate's `command_end` minus the free mark's,
+  clamped at 0. A large value means the copy queue sat waiting for the compute queue to release the region. Work that
+  other submitters put on the copy queue is not seen.
   `start_lag_us` is the start mark's `command_end` minus the gate's, clamped at 0: how late the copy could begin after
   the gate released it. The start mark waits on the gate, so a large lag means another dependency was still running, not
   that the gate held the copy. `launches` counts the dequant kernels, or a windowed NVFP4 op's one WOQ repack call

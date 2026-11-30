@@ -101756,10 +101756,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         // executor submits its first device work, and again once a decline has drained every phase submitted
         // (pp_batched_drained, set by the phase loop's drain, Inkling Task 29f2 (llama.cpp-8rmg)): then a decline
         // returns false, and the call site below asks for the node's second pass on the route, naming the cause the
-        // executor recorded. In between, a decline throws like a tiled-claimed op's. A drained decline is a windowed
-        // op's deferred expert its window did not stage (resolve_deferred_expert): no GEMM has written dst, and the
-        // drain holds every expert's lease to a barrier behind the GEMMs and finishes the scratch claim behind it, so
-        // the second pass, on the same in-order queue, starts clean.
+        // executor recorded. No decline site exists in between today; a decline there throws like a tiled-claimed
+        // op's, a fail-closed guard for a future one. A drained decline is resolve_deferred_expert's, a windowed op's
+        // deferred expert in its phase loop: no GEMM has written dst, and the drain holds every expert's lease to a
+        // barrier behind the GEMMs and finishes the scratch claim behind it, so the second pass, on the same in-order
+        // queue, starts clean.
         bool                   pp_batched_submitted = false;
         bool                   pp_batched_drained   = false;
         moe_pp_batched_refusal pp_batched_refusal   = moe_pp_batched_refusal::NONE;

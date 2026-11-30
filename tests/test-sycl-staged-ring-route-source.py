@@ -287,8 +287,9 @@ ONEDNN_CALLS = ("DnnlGemmWrapper::gemm_batch_strided(", "DnnlGemmWrapper::woq_ge
 EXPERT_NAMES = ("expert.ptr", "expert_src", "repack_srcs", "dequant_srcs", "active_experts", "route.ptr", "moe_stream")
 # The executor's read of a staged slot (llama.cpp-3460): the stage-table key, built as the staged route builds it.
 # Since the window ring (llama.cpp-8epx) the expert loop only defers the HOST expert of an op that reads windows
-# (pp_stream_windowed: a claimed layer's GATE, UP or DOWN op on the f16 arm), and the phase loop reads its slot after
-# that phase's window_begin staged it, through resolve_deferred_expert, onto the window's barrier.
+# (pp_stream_windowed: a claimed layer's GATE, UP, DOWN or GATE_UP op, on the f16 arm or NVFP4's WOQ arm), and the
+# phase loop reads its slot after that phase's window_begin staged it, through resolve_deferred_expert, onto the
+# window's barrier.
 EXEC_STREAM_KEY = (
     "const int pp_stream_layer = ctx.moe_stream ? ggml_sycl_moe_stream_layer_of(src0) : -1;",
     "const ggml_sycl::expert_tensor_role pp_stream_role = ctx.moe_stream ? "

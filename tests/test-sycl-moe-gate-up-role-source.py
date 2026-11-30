@@ -783,7 +783,7 @@ def main(argv: list[str]) -> int:
         print(e)
         return 1
     print("PASS: the fused gate_up role is its own role, and the direct MMID route steps aside for the batched "
-          "executor only until the executor's first submission")
+          "executor until the executor's first submission, or until a decline has drained what it submitted")
     return 0
 
 

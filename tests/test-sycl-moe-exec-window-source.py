@@ -23,10 +23,12 @@ each claim with mutants that must turn it red (its positive controls):
     the phase no longer has an accessor that answers the region's slots (window_experts());
   - a windowed NVFP4 op repacks no expert up front: each phase repacks its own experts into their dense WOQ planes
     after its window's deferred experts are resolved and their copies' barrier submitted, and before readers_done,
-    since the repack kernels read the ring's slots (Task 29f2). A windowless op repacks every active expert up front;
+    since the repack kernels read the ring's slots (Inkling Task 29f2 (llama.cpp-8rmg)). A windowless op repacks every
+    active expert up front;
   - a decline that drains the phases already submitted (a deferred expert its window did not stage) sends a node the
     direct MMID route deferred back to that route, as a decline before the first submission does, instead of
-    throwing: no GEMM has written dst, and the drain holds every lease to a barrier behind the GEMMs (Task 29f2);
+    throwing: no GEMM has written dst, and the drain holds every lease to a barrier behind the GEMMs (Inkling Task
+    29f2 (llama.cpp-8rmg));
   - each phase of a windowed op asks window_begin exactly once with the phase's experts and the window after it (the
     next phase of the role, or phase 0 of the next role in the order the graph dispatches them, GATE, UP, DOWN; none
     after DOWN), sums its return into pp_staged_experts and its misses, counted per window, into pp_window_misses; then
@@ -276,11 +278,11 @@ PHASE_IDS = ("std::vector<int32_t> phase_ids; if (pp_stream_windowed) { "
 
 def claim_phase_is_a_window(sycl: str) -> bool:
     """For a windowed op the phase is capped at phase_experts(), G_plan, bounded by the f16 group size on the f16 arm.
-    On NVFP4's WOQ arm the slot holds every active expert at its own offset, so only the window bounds the phase (Task
-    29f2). A window then holds at most min(G_plan, role_items_max) host matrices of one role, a region, so it never
-    exceeds its region (window_begin aborts on one that does), and a layer with few host matrices per role is not split
-    into that many experts per phase. The f16 halves and the phases follow the capped count. The phase ids are read
-    after the experts are sorted, since a phase indexes the sorted list."""
+    On NVFP4's WOQ arm the slot holds every active expert at its own offset, so only the window bounds the phase
+    (Inkling Task 29f2 (llama.cpp-8rmg)). A window then holds at most min(G_plan, role_items_max) host matrices of one
+    role, a region, so it never exceeds its region (window_begin aborts on one that does), and a layer with few host
+    matrices per role is not split into that many experts per phase. The f16 halves and the phases follow the capped
+    count. The phase ids are read after the experts are sorted, since a phase indexes the sorted list."""
     lam = body(norm(sycl), EXEC_SIG)
     return (lam.count(PHASE_CAP) == 1 and "const size_t phase_experts" not in lam
             and ordered(lam, WINDOWED, PHASE_CAP, HALF_ELEMS, PHASES_BUILD)
@@ -517,7 +519,7 @@ def test_windowed_woq_repacks_per_phase_mutants():
     assert not c(m.replace(WINDOW_REQ, PHASE_REPACK + " " + WINDOW_REQ, 1))
     # The phase repack deleted: a windowed NVFP4 op's GEMMs would read planes nothing wrote.
     assert not c(m)
-    # A second repack body beside the lambda.
+    # A third repack call.
     assert not c(mutate(SYCL, UPFRONT_REPACK, UPFRONT_REPACK + " repack_woq_experts(0, 0);"))
     # An MXFP4 branch without its first-expert assert.
     repack = body(body(norm(SYCL), EXEC_SIG), REPACK_FN)
