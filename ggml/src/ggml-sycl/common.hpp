@@ -6750,7 +6750,7 @@ struct ggml_backend_sycl_context {
     // lifetime would outlive every model on an inference thread that never exits. The destructor releases them through
     // ggml_sycl_fattn_release_context_buffers once its queues are drained. Each raw pointer is a cached ABI view of the
     // handle beside it and is valid only while that handle is; `alloc_queue` is the stream a group was allocated on,
-    // and a group is released and allocated again when the context's stream is no longer that one.
+    // and a group is allocated again when the context's stream is no longer that one.
 
     // The identity block table, the sequence lengths and the partition scratch of auto-V2 (GGML_SYCL_PAGED_V2).
     struct fattn_v2_auto_buffers {
@@ -6769,6 +6769,11 @@ struct ggml_backend_sycl_context {
     // Device copies of the operands that resolve to memory that is not device USM: the sinks, a mask that is not a
     // staged graph input, and the rel bias table and positions when they are not device USM. One slot per operand,
     // reused by every FlashAttention op of the context.
+    //
+    // A command already submitted may still read the allocation a slot gives up when it grows or its stream changes,
+    // so this group does not release it there: the slot retires it to `retired`, with the queue it was allocated on,
+    // and fattn.cpp hands it to the retention store behind a barrier on that queue, or to the sink of a graph that
+    // queue records (llama.cpp-0194).
     struct fattn_operand_stage {
         struct slot {
             void *                dev      = nullptr;
@@ -6776,12 +6781,19 @@ struct ggml_backend_sycl_context {
             ggml_sycl::mem_handle owner;
         };
 
-        slot          sinks;
-        slot          mask;
-        slot          rel_table;
-        slot          rel_q_pos;
-        slot          rel_kv_pos;
-        sycl::queue * alloc_queue = nullptr;
+        // An allocation a slot gave up, and the queue whose submitted commands may still read it.
+        struct retired_slot {
+            ggml_sycl::mem_handle owner;
+            sycl::queue *         queue = nullptr;
+        };
+
+        slot                      sinks;
+        slot                      mask;
+        slot                      rel_table;
+        slot                      rel_q_pos;
+        slot                      rel_kv_pos;
+        std::vector<retired_slot> retired;
+        sycl::queue *             alloc_queue = nullptr;
     };
 
     struct fattn_context_buffers {

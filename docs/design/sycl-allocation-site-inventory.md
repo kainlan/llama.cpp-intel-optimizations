@@ -311,7 +311,9 @@ These are in a test function `xmx_test_kernel` called at startup to verify XMX c
 The line numbers and the "Current API" column of this group are those of the 2026-04-27 audit. Rows 70 to 77 have
 since become members of the backend context (`ggml_backend_sycl_context::fattn_buffers`: `seq_ids`, `operand_stage` and
 `v2_auto`), allocated through `unified_allocate_owner()` and released by the context's destructor
-(llama.cpp-cvq4).
+(llama.cpp-cvq4). An operand-staging allocation that a slot gives up when it grows or its stream changes is released
+by the retention store once a barrier on its queue has completed, or held by the sink of a graph recording that queue
+(llama.cpp-0194).
 
 ---
 
