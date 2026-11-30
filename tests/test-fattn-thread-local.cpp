@@ -1,7 +1,8 @@
 // Device test: FlashAttention's device buffers belong to the backend context.
 //
-// The operand-staging slots (sinks and mask) are members of the backend context. This test reserves them on a
-// context from a worker thread and checks, for each group of buffers it lists, that
+// The operand-staging slots (the sinks, the mask, and the rel bias table and positions) are members of the backend
+// context. This test reserves them on a context from a worker thread and checks, for each group of buffers it lists,
+// that
 //   - the allocations are still held after that thread has exited (a thread's end releases nothing),
 //   - a second reserve of the same size reuses every buffer,
 //   - a larger reserve replaces every buffer, one freed for one allocated,
@@ -42,7 +43,7 @@ size_t        ggml_sycl_test_fattn_operand_stage_ids(ggml_backend_t backend, uin
 sycl::queue * ggml_sycl_test_fattn_context_stream(ggml_backend_t backend);
 }
 
-static const size_t MAX_PER_CONTEXT = 2;
+static const size_t MAX_PER_CONTEXT = 5;
 static const size_t SMALL_BYTES     = 64 * sizeof(float);
 static const size_t LARGE_BYTES     = 16 * SMALL_BYTES;
 
@@ -58,7 +59,7 @@ struct buffer_group {
 
 static const buffer_group BUFFER_GROUPS[] = {
     { "operand-staging slots", ggml_sycl_test_fattn_operand_stage_touch, ggml_sycl_test_fattn_operand_stage_allocs,
-     ggml_sycl_test_fattn_operand_stage_ids, 2 },
+     ggml_sycl_test_fattn_operand_stage_ids, 5 },
 };
 
 static const size_t N_BUFFER_GROUPS = sizeof(BUFFER_GROUPS) / sizeof(BUFFER_GROUPS[0]);

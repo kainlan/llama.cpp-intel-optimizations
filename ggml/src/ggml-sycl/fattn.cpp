@@ -902,11 +902,17 @@ static void ggml_sycl_fattn_operand_stage_free_all(ggml_backend_sycl_context::fa
     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.sinks.dev, stage.sinks.capacity,
                                  stage.sinks.owner);
     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.mask.dev, stage.mask.capacity, stage.mask.owner);
+    ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.rel_table.dev, stage.rel_table.capacity,
+                                 stage.rel_table.owner);
+    ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.rel_q_pos.dev, stage.rel_q_pos.capacity,
+                                 stage.rel_q_pos.owner);
+    ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.rel_kv_pos.dev, stage.rel_kv_pos.capacity,
+                                 stage.rel_kv_pos.owner);
     stage.alloc_queue = nullptr;
 }
 
 // Makes `slot` hold at least `bytes` on `stream`. A stream other than the one
-// the stage last allocated on drops both slots first; a slot that is too
+// the stage last allocated on drops every slot first; a slot that is too
 // small is dropped and allocated again. False when the allocation fails,
 // which leaves the slot empty.
 static bool ggml_sycl_fattn_operand_stage_reserve(ggml_backend_sycl_context::fattn_operand_stage &       stage,
@@ -1029,7 +1035,7 @@ extern "C" int ggml_sycl_test_fattn_operand_stage_allocs() {
     return g_fattn_operand_stage_allocs.load();
 }
 
-// Reserves `bytes` in the context's sinks and mask slots, with no tensor behind them.
+// Reserves `bytes` in every operand-staging slot of the context, with no tensor behind them.
 extern "C" bool ggml_sycl_test_fattn_operand_stage_touch(ggml_backend_t backend, size_t bytes, sycl::queue * stream) {
     ggml_backend_sycl_context * ctx = ggml_sycl_test_fattn_context(backend);
     if (!ctx) {
@@ -1038,7 +1044,10 @@ extern "C" bool ggml_sycl_test_fattn_operand_stage_touch(ggml_backend_t backend,
     auto &        stage  = ctx->fattn_buffers.operand_stage;
     sycl::queue * target = stream ? stream : ctx->stream();
     return ggml_sycl_fattn_operand_stage_reserve(stage, stage.sinks, bytes, target) &&
-           ggml_sycl_fattn_operand_stage_reserve(stage, stage.mask, bytes, target);
+           ggml_sycl_fattn_operand_stage_reserve(stage, stage.mask, bytes, target) &&
+           ggml_sycl_fattn_operand_stage_reserve(stage, stage.rel_table, bytes, target) &&
+           ggml_sycl_fattn_operand_stage_reserve(stage, stage.rel_q_pos, bytes, target) &&
+           ggml_sycl_fattn_operand_stage_reserve(stage, stage.rel_kv_pos, bytes, target);
 }
 
 // The queue the context allocates on when a touch names none. The test builds its second queue on this one's device.
@@ -1055,7 +1064,9 @@ extern "C" size_t ggml_sycl_test_fattn_operand_stage_ids(ggml_backend_t backend,
         return 0;
     }
     const auto & stage = ctx->fattn_buffers.operand_stage;
-    return ggml_sycl_test_fattn_owner_ids({ &stage.sinks.owner, &stage.mask.owner }, ids, capacity);
+    return ggml_sycl_test_fattn_owner_ids({ &stage.sinks.owner, &stage.mask.owner, &stage.rel_table.owner,
+                                            &stage.rel_q_pos.owner, &stage.rel_kv_pos.owner },
+                                          ids, capacity);
 }
 #    endif
 
@@ -2489,6 +2500,15 @@ static void ggml_sycl_fattn_dpas_dispatch(ggml_backend_sycl_context & ctx,
 #endif
 }
 
+// The routes that add Inkling's rel bias (ggml_flash_attn_ext_set_rel_bias). Each arm task widens it: Inkling Task 30f
+// (llama.cpp-vuw7) none, Inkling Task 30g-1 (llama.cpp-j0tt) single-query F16 K/V at D <= 256 (ESIMD decode and VEC),
+// Inkling Task 30h-2 (llama.cpp-baft) every route this check admits. A route that does not add the bias is closed to a
+// rel op at dispatch, or its launcher refuses one.
+static bool ggml_sycl_fattn_rel_routes_ready(const ggml_tensor * dst) {
+    (void) dst;
+    return false;
+}
+
 // Check if flash attention is supported for the given operation
 bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
     // Enabled by default; allow explicit disable for debugging/regressions.
@@ -2506,6 +2526,12 @@ bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
     // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. No route here reads one. Declining keeps
     // llama_context's fused_kv_rows probe off on SYCL, so a row list never reaches a kernel that would ignore it.
     if (dst->src[5] != nullptr) {
+        return false;
+    }
+
+    // Inkling's rel bias: only on the routes that add it. DPAS declines it through
+    // ggml_sycl_fattn_has_rows_rel_or_paged_sources.
+    if (ggml_flash_attn_ext_has_rel_bias(dst) && !ggml_sycl_fattn_rel_routes_ready(dst)) {
         return false;
     }
 
@@ -2701,6 +2727,9 @@ static void ggml_sycl_flash_attn_ext_dispatch_ncols(ggml_backend_sycl_context & 
         if constexpr (D != 64) {
             return false;
         } else {
+            if (params.rel.table) {
+                return false;  // no rel bias arm (llama.cpp-7bwl)
+            }
             if (!ignore_safe_decode && safe_decode) {
                 return false;
             }
@@ -2784,11 +2813,13 @@ static void ggml_sycl_flash_attn_ext_dispatch_ncols(ggml_backend_sycl_context & 
         if constexpr (D != 128) {
             return false;
         } else {
-            return ne01 >= 8 && ne01 % 8 == 0 && params.sinks == nullptr && params.logit_softcap == 0.0f &&
-                   !params.kv_is_fp8 && !params.use_paged_attn && !params.use_paged_layout &&
-                   params.block_table == nullptr && params.seq_lens == nullptr && params.n_seqs <= 1 &&
-                   params.seq_q_offsets == nullptr && params.seq_kv_offsets == nullptr && params.q_seq_ids == nullptr &&
-                   params.kv_seq_ids == nullptr && !params.multi_token_decode && params.q_positions == nullptr;
+            // no rel bias arm (llama.cpp-7bwl)
+            return params.rel.table == nullptr && ne01 >= 8 && ne01 % 8 == 0 && params.sinks == nullptr &&
+                   params.logit_softcap == 0.0f && !params.kv_is_fp8 && !params.use_paged_attn &&
+                   !params.use_paged_layout && params.block_table == nullptr && params.seq_lens == nullptr &&
+                   params.n_seqs <= 1 && params.seq_q_offsets == nullptr && params.seq_kv_offsets == nullptr &&
+                   params.q_seq_ids == nullptr && params.kv_seq_ids == nullptr && !params.multi_token_decode &&
+                   params.q_positions == nullptr;
         }
     };
 
@@ -2841,7 +2872,8 @@ static void ggml_sycl_flash_attn_ext_dispatch_ncols(ggml_backend_sycl_context & 
     // ---- GGML_SYCL_FA_FORCE_PATH: override all shape-based kernel selection ----
     {
         const char * force = ggml_sycl_fattn_force_path();  // read once per process
-        if (force) {
+        // no rel bias arm on a forced route (llama.cpp-7bwl); Inkling Task 30g-2 (llama.cpp-bd21) opens the decode arms
+        if (force && params.rel.table == nullptr) {
             bool force_known = false;
 
             if (strcmp(force, "vec") == 0) {
@@ -3197,7 +3229,8 @@ static void ggml_sycl_flash_attn_ext_dispatch_ncols(ggml_backend_sycl_context & 
     // below and must win before the oneDNN branch considers the op.
     // Ineligible: gpt-oss-20b (sinks+softcap), Gemma-2 (softcap), FP8 KV.
     // Falls back to kernel path if oneDNN compile fails or during graph recording.
-    if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled) {
+    // no rel bias arm (llama.cpp-7bwl)
+    if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled && params.rel.table == nullptr) {
         const bool                            multi_seq = (params.n_seqs > 1);
         const ggml_sycl_onednn_fa_layout_plan plan      = ggml_sycl_flash_attn_ext_onednn_plan(params,
                                                                                                params.ne02,  // H_q
@@ -3626,6 +3659,28 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     params.sinks = sinks ? ggml_sycl_fattn_operand_stage_src(operand_stage, operand_stage.sinks, sinks, device,
                                                              stream_ptr, "attn_sinks") :
                            nullptr;
+    // Inkling's rel bias (src[6..8], ggml_flash_attn_ext_set_rel_bias). Each operand resolves like the mask: a staged
+    // graph input first, then device USM as is, then a staged copy. The table is an activation, already device USM.
+    const ggml_tensor * rel_table  = dst->src[6];
+    const ggml_tensor * rel_q_pos  = dst->src[7];
+    const ggml_tensor * rel_kv_pos = dst->src[8];
+    if (rel_table) {
+        auto rel_src = [&](const ggml_tensor * t, ggml_backend_sycl_context::fattn_operand_stage::slot & slot,
+                           const char * role) -> const char * {
+            const char * graph_ptr = graph_input_device_ptr(t);
+            return graph_ptr ? graph_ptr :
+                               ggml_sycl_fattn_operand_stage_src(operand_stage, slot, t, device, stream_ptr, role);
+        };
+        params.rel.table = reinterpret_cast<const float *>(rel_src(rel_table, operand_stage.rel_table, "rel_table"));
+        params.rel.q_pos = reinterpret_cast<const int32_t *>(rel_src(rel_q_pos, operand_stage.rel_q_pos, "rel_q_pos"));
+        params.rel.kv_pos =
+            reinterpret_cast<const int32_t *>(rel_src(rel_kv_pos, operand_stage.rel_kv_pos, "rel_kv_pos"));
+        params.rel.n_bucket = (int32_t) rel_table->ne[0];
+        params.rel.n_head   = (int32_t) rel_table->ne[1];
+        params.rel.n_q      = (int32_t) rel_table->ne[2];
+        params.rel.n_kv     = (int32_t) rel_kv_pos->ne[0];
+        GGML_ASSERT(params.rel.table && params.rel.q_pos && params.rel.kv_pos);
+    }
     params.dst               = safe_dst.resolve_as<float>();
 
     // Source tensor types — consumers (e.g. oneDNN SDPA) need these to size byte
@@ -3725,6 +3780,11 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
         snap.dst   = params.dst;
         snap.mask  = params.mask;
         snap.sinks = params.sinks;
+
+        // Inkling Task 30f (llama.cpp-vuw7): the rel bias operands, so a replay cannot read a stale table or positions
+        snap.rel_table  = params.rel.table;
+        snap.rel_q_pos  = params.rel.q_pos;
+        snap.rel_kv_pos = params.rel.kv_pos;
         for (int i = 0; i < GGML_MAX_DIMS; ++i) {
             snap.q_ne[i]     = Q ? Q->ne[i] : 0;
             snap.k_ne[i]     = K ? K->ne[i] : 0;
@@ -3736,6 +3796,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
             // extents -- see graph_fa_ptrs_match's dims_match calls.
             snap.mask_ne[i]  = mask ? mask->ne[i] : 0;
             snap.sinks_ne[i] = sinks ? sinks->ne[i] : 0;
+
+            snap.rel_table_ne[i]  = rel_table ? rel_table->ne[i] : 0;
+            snap.rel_kv_pos_ne[i] = rel_kv_pos ? rel_kv_pos->ne[i] : 0;
         }
         ctx.fa_graph_ptrs.push_back(snap);
     }
@@ -3805,6 +3868,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     // supports_op admitted -- a genuine predicate disagreement in one of
     // the two admissibility helpers.
     if (D == 512) {
+        // no rel bias arm (llama.cpp-7bwl); the supports screen declines a rel op here
+        GGML_ASSERT(params.rel.table == nullptr && "D=512: no rel bias arm (llama.cpp-7bwl)");
         // llama.cpp-dyi3 ROUND 2 FIX / llama.cpp-86a7: this whole D=512
         // branch (gemma4's global-attention layers) is a SEPARATE code path from
         // ggml_sycl_flash_attn_ext_dispatch_ncols<D,...> -- ncols<D> is
@@ -4069,7 +4134,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     // 1. Temp buffers are persistent (the context's fattn_buffers.v2_auto.temp_buf) - no malloc/free during dispatch
     // 2. No wait() calls after kernel launch
     // 3. All allocations happen on first use/resize only
-    if (g_sycl_paged_v2_enabled && should_use_paged_attention_v2(max_context_len)) {
+    // no rel bias arm (llama.cpp-7bwl)
+    if (g_sycl_paged_v2_enabled && should_use_paged_attention_v2(max_context_len) && params.rel.table == nullptr) {
         if (params.use_paged_attn && params.block_table) {
             // Paged V2: Use actual block tables
             use_v2_dispatch = true;

@@ -241,6 +241,8 @@ template <int D, int ncols, bool use_logit_softcap, typename Q_type>
 void launch_fattn_vec_f16(
         const fattn_params & params,
         dpct::queue_ptr      stream) {
+    GGML_ASSERT(params.rel.table == nullptr &&
+                "launch_fattn_vec_f16: no rel bias arm until Inkling Task 30g-1 (llama.cpp-j0tt)");
 
     // Grid: dim0 = ne02 * ne03 (heads × batch), dim1 = 1, dim2 = n_q_blocks.
     // Work-group: one sub-group = 16 lanes (SG_SIZE).

@@ -1,0 +1,276 @@
+"""Source contract: Inkling's rel bias reaches only SYCL routes that add it.
+
+Inkling Task 30f (llama.cpp-vuw7) writes it; each arm task through Inkling Task 30h-2 (llama.cpp-baft) widens it.
+Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU step); this checks the wiring:
+  R2. ggml_sycl_flash_attn_ext_supported declines a rel op unless ggml_sycl_fattn_rel_routes_ready(dst), and while
+      no launcher is ARMED that predicate returns false and nothing else;
+  R3. the routes with no rel arm are closed to a rel op at dispatch (oneDNN, ESIMD batched, XMX-v1, the forced route,
+      paged V2) or refuse one first (the D=512 block);
+  R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first;
+  R5. (from Inkling Task 30h-2, llama.cpp-baft) every launcher the supports check can reach is ARMED and the predicate
+      is true.
+"""
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SYCL = ROOT / "ggml/src/ggml-sycl"
+
+
+def strip_comments(src: str) -> str:
+    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+    return re.sub(r"//[^\n]*", " ", src)
+
+
+def body(text: str, signature: str) -> str:
+    start = text.find(signature)
+    if start < 0:
+        return ""
+    i = text.find("{", start)
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[i:j + 1]
+    return ""
+
+
+def src(name: str) -> str:
+    return strip_comments((SYCL / name).read_text())
+
+
+FATTN = src("fattn.cpp")
+
+# launcher -> (file, signature, kernels it launches)
+LAUNCHERS = {
+    "esimd": ("fattn-esimd-f16.hpp", "void launch_fattn_esimd_f16_optimized(", ()),
+    "vec": ("fattn-vec-f16.hpp", "void launch_fattn_vec_f16(", ("static void flash_attn_vec_f16_kernel(",)),
+    "m1n64": ("fattn-xmx-f16-v2.hpp", "static void launch_fattn_xmx_v2_decode_m1n64_leaf(",
+              ("static void flash_attn_xmx_v2_decode_m1n64_kernel(",)),
+    "gqa": ("fattn-xmx-f16-v2.hpp", "static void launch_fattn_xmx_v2_decode_gqa_leaf(",
+            ("static void flash_attn_xmx_v2_decode_gqa_kernel(",)),
+    # the split launcher's merge kernel reads no scores; only its split-first kernel adds the bias
+    "gqa_split": ("fattn-xmx-f16-v2.hpp", "static sycl::event launch_fattn_xmx_v2_decode_gqa_split_leaf(",
+                  ("static void flash_attn_xmx_v2_decode_gqa_split_first_kernel(",)),
+    "leaf": ("fattn-xmx-f16-v2.hpp", "static void launch_fattn_xmx_v2_f16_leaf(",
+             ("static void flash_attn_xmx_v2_f16_kernel_leaf(",)),
+    "tile": ("fattn-tile-f16.hpp", "void launch_fattn_tile_f16(", ("static void flash_attn_tile_f16_kernel(",)),
+    "esimd_batched": ("fattn-esimd-f16.hpp", "void launch_fattn_esimd_f16_batched(", ()),
+    "xmx_v1": ("fattn-xmx-f16.hpp", "void launch_fattn_xmx_f16(", ()),
+}
+# no rel bias arm in Task 30 (llama.cpp-7bwl)
+NEVER_ARMED = ("esimd_batched", "xmx_v1")
+# Widened by each arm task: 30f (), 30g-1 (llama.cpp-j0tt) esimd vec, 30g-2 (llama.cpp-bd21) + m1n64 gqa gqa_split,
+# 30h-1 (llama.cpp-ork9) + leaf, 30h-2 (llama.cpp-baft) + tile.
+ARMED = ()
+# Only the plain refusal counts: `== nullptr)` or `== nullptr && "message")`. A weakened assert (`|| true`) is none.
+REFUSAL = re.compile(r"GGML_ASSERT\(\s*params\.rel\.table\s*==\s*nullptr\s*(\)|&&\s*\")")
+
+
+def armed(name: str) -> bool:
+    file, sig, kernels = LAUNCHERS[name]
+    text = src(file)
+    launcher = body(text, sig)
+    if not launcher or REFUSAL.search(launcher):
+        return False
+    if name == "esimd":  # the kernel is the launcher's own lambda
+        return "fattn_rel_row_at(" in launcher and "fattn_rel_bias_at(" in launcher
+    if "params.rel" not in launcher:
+        return False
+    return all("fattn_rel_row_at(" in body(text, k) and "fattn_rel_bias_at(" in body(text, k) for k in kernels)
+
+
+def refuses(name: str) -> bool:
+    file, sig, _ = LAUNCHERS[name]
+    launcher = body(src(file), sig)
+    return bool(REFUSAL.search(launcher[:400]))
+
+
+def test_sources_found():
+    for name, (file, sig, kernels) in LAUNCHERS.items():
+        text = src(file)
+        assert body(text, sig), f"{sig} not found in {file}"
+        for k in kernels:
+            assert body(text, k), f"{k} not found in {file}"
+
+
+# The decline itself, not only its condition: the branch returns false.
+SUPPORTS_GATE = re.compile(r"ggml_flash_attn_ext_has_rel_bias\(dst\)\s*&&\s*"
+                           r"!ggml_sycl_fattn_rel_routes_ready\(dst\)\s*\)\s*\{\s*return\s+false;")
+ROUTES_READY_SIG = "static bool ggml_sycl_fattn_rel_routes_ready("
+
+
+def supports_gate(fattn: str) -> bool:
+    return bool(SUPPORTS_GATE.search(body(fattn, "bool ggml_sycl_flash_attn_ext_supported(")))
+
+
+def routes_ready_returns(fattn: str) -> list:
+    return re.findall(r"\breturn\b[^;]*;", body(fattn, ROUTES_READY_SIG))
+
+
+def test_r2_supports_gate():
+    assert supports_gate(FATTN)
+
+
+# "None yet": while no launcher is ARMED, the predicate returns false and nothing else. Inkling Task 30g-1
+# (llama.cpp-j0tt) first widens it (ARMED gains esimd and vec, so this pin stops applying); Inkling Task 30h-2
+# (llama.cpp-baft) makes it return true and removes the pin.
+def test_r2_routes_ready_none_yet():
+    if ARMED == ():
+        assert routes_ready_returns(FATTN) == ["return false;"]
+
+
+# The exact closing condition of each route lambda: ESIMD batched returns false on a rel op before any other test,
+# XMX-v1's admission starts with params.rel.table == nullptr.
+LAMBDA_CLOSURES = (
+    ("auto can_use_esimd_batched_pp",
+     re.compile(r"else\s*\{\s*if\s*\(\s*params\.rel\.table\s*\)\s*\{\s*return\s+false;")),
+    ("auto can_use_xmx_v1_runtime", re.compile(r"return\s+params\.rel\.table\s*==\s*nullptr\s*&&")),
+)
+FORCE_CLOSURE = re.compile(r"if\s*\(\s*force\s*&&\s*params\.rel\.table\s*==\s*nullptr\s*\)\s*\{")
+# Anchored on the branch's own if: a dead guard elsewhere that spells the same terms closes nothing.
+ONEDNN_CLOSURE = re.compile(r"if\s*\(\s*!safe_decode\s*&&\s*g_sycl_fa_onednn_enabled\s*&&\s*"
+                            r"!g_sycl_paged_v2_enabled\s*&&\s*params\.rel\.table\s*==\s*nullptr\s*\)\s*\{")
+PAGED_V2_CLOSURE = re.compile(r"if\s*\(\s*g_sycl_paged_v2_enabled\s*&&\s*"
+                              r"should_use_paged_attention_v2\(max_context_len\)\s*&&\s*"
+                              r"params\.rel\.table\s*==\s*nullptr\s*\)\s*\{")
+
+
+def closures(fattn: str) -> list:
+    dispatch = body(fattn, "static void ggml_sycl_flash_attn_ext_dispatch_ncols(")
+    missing = []
+    for lam, closure in LAMBDA_CLOSURES:
+        if not closure.search(body(dispatch, lam)):
+            missing.append(lam)
+    if not FORCE_CLOSURE.search(dispatch):
+        missing.append("force")
+    if not ONEDNN_CLOSURE.search(dispatch):
+        missing.append("oneDNN")
+    if not PAGED_V2_CLOSURE.search(fattn):
+        missing.append("paged V2")
+    # D=512 has its own block in the entry, outside dispatch_ncols; its first statement refuses a rel op
+    if not REFUSAL.match(body(fattn, "if (D == 512) {")[1:].lstrip()):
+        missing.append("D=512")
+    return missing
+
+
+def test_r3_closures():
+    assert closures(FATTN) == []
+
+
+def test_r4_every_launcher_adds_or_refuses():
+    for name in LAUNCHERS:
+        if name in ARMED:
+            assert armed(name), f"{name} is listed ARMED but does not add the bias in every kernel it launches"
+        else:
+            assert refuses(name), f"{name} neither adds the bias nor refuses a rel op"
+    assert not set(ARMED) & set(NEVER_ARMED)
+
+
+def test_mutant_r2():
+    assert not supports_gate(FATTN.replace("!ggml_sycl_fattn_rel_routes_ready(dst)", "false", 1))
+
+
+def test_mutant_r2_returns_true():
+    m = re.sub(r"(!ggml_sycl_fattn_rel_routes_ready\(dst\)\s*\)\s*\{\s*return\s+)false;", r"\1true;", FATTN, count=1)
+    assert m != FATTN and not supports_gate(m)
+
+
+def test_mutant_r2_routes_ready_true():
+    ready = body(FATTN, ROUTES_READY_SIG)
+    m = FATTN.replace(ready, ready.replace("return false;", "return true;", 1), 1)
+    assert m != FATTN and routes_ready_returns(m) != ["return false;"]
+
+
+def test_mutant_r3():
+    m = FATTN.replace("!g_sycl_paged_v2_enabled && params.rel.table == nullptr", "!g_sycl_paged_v2_enabled", 1)
+    assert "oneDNN" in closures(m)
+
+
+def test_mutant_r3_paged_v2_open():
+    m = FATTN.replace("should_use_paged_attention_v2(max_context_len) && params.rel.table == nullptr)",
+                      "should_use_paged_attention_v2(max_context_len))", 1)
+    assert m != FATTN and closures(m) == ["paged V2"]
+
+
+# The oneDNN branch reopened, with its closure terms moved to a dead guard just above it.
+def test_mutant_r3_onednn_dead_guard():
+    arm = "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled && params.rel.table == nullptr) {"
+    dead = ("const bool unused_guard = g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled && "
+            "params.rel.table == nullptr; (void) unused_guard; "
+            "if (!safe_decode && g_sycl_fa_onednn_enabled && !g_sycl_paged_v2_enabled) {")
+    m = FATTN.replace(arm, dead, 1)
+    assert m != FATTN and closures(m) == ["oneDNN"]
+
+
+def test_mutant_r3_esimd_batched_flipped():
+    m = FATTN.replace("if (params.rel.table) {", "if (!params.rel.table) {", 1)
+    assert m != FATTN and "auto can_use_esimd_batched_pp" in closures(m)
+
+
+def test_mutant_r3_xmx_v1_flipped():
+    m = FATTN.replace("return params.rel.table == nullptr &&", "return params.rel.table != nullptr &&", 1)
+    assert m != FATTN and "auto can_use_xmx_v1_runtime" in closures(m)
+
+
+def test_mutant_r3_force_open():
+    m = FATTN.replace("if (force && params.rel.table == nullptr) {", "if (force) {", 1)
+    assert m != FATTN and "force" in closures(m)
+
+
+def test_mutant_r3_d512_no_assert():
+    m = re.sub(r"(if \(D == 512\) \{)\s*GGML_ASSERT\(params\.rel\.table == nullptr && \"[^\"]*\"\);", r"\1", FATTN,
+               count=1)
+    assert m != FATTN and "D=512" in closures(m)
+
+
+def test_mutant_r4_gqa_split_no_assert():
+    file, sig, _ = LAUNCHERS["gqa_split"]
+    text = src(file)
+    launcher = body(text, sig)
+    m = text.replace(launcher, launcher.replace("GGML_ASSERT(params.rel.table == nullptr", "GGML_ASSERT(true", 1), 1)
+    assert m != text and not REFUSAL.search(body(m, sig)[:400])
+
+
+# The R4 mutant that stays valid after Inkling Task 30h-2 (llama.cpp-baft) arms tile: XMX-v1 never gets an arm
+# (llama.cpp-7bwl).
+def test_mutant_r4_xmx_v1_no_assert():
+    file, sig, _ = LAUNCHERS["xmx_v1"]
+    text = src(file)
+    launcher = body(text, sig)
+    m = text.replace(launcher, launcher.replace("GGML_ASSERT(params.rel.table == nullptr", "GGML_ASSERT(true", 1), 1)
+    assert m != text and not REFUSAL.search(body(m, sig)[:400])
+
+
+# A weakened refusal is no refusal: `|| true` in a launcher's assert and in the D=512 block's assert.
+def test_mutant_refusal_weakened():
+    file, sig, _ = LAUNCHERS["vec"]
+    text = src(file)
+    launcher = body(text, sig)
+    weak = "GGML_ASSERT(params.rel.table == nullptr || true"
+    m = text.replace(launcher, launcher.replace("GGML_ASSERT(params.rel.table == nullptr", weak, 1), 1)
+    assert m != text and REFUSAL.search(launcher[:400]) and not REFUSAL.search(body(m, sig)[:400])
+    d512 = FATTN.replace('GGML_ASSERT(params.rel.table == nullptr && "D=512',
+                         'GGML_ASSERT(params.rel.table == nullptr || true && "D=512', 1)
+    assert d512 != FATTN and "D=512" in closures(d512)
+
+
+# Checks that the tile launcher's refusal is what R4 sees. When Inkling Task 30h-2 (llama.cpp-baft) arms tile and
+# removes the refusal, this mutant no longer removes anything: retarget it at a launcher that still refuses
+# (esimd_batched or xmx_v1).
+def test_mutant_r4():
+    file, sig, _ = LAUNCHERS["tile"]
+    text = src(file)
+    m = text.replace("params.rel.table == nullptr", "true", 1)
+    assert m != text and not REFUSAL.search(body(m, sig)[:400])
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-q"]))

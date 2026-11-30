@@ -1360,6 +1360,7 @@ class fattn_xmx_f16_kernel_name;
 
 template <int D, int ncols, bool use_logit_softcap, typename Q_type, int batch_kv = XMX_BATCH_KV_DEFAULT>
 void launch_fattn_xmx_f16(const fattn_params & params, dpct::queue_ptr stream) {
+    GGML_ASSERT(params.rel.table == nullptr && "launch_fattn_xmx_f16: no rel bias arm (llama.cpp-7bwl)");
 #if SYCL_XMX_AVAILABLE
 
     // Shared memory size calculation - WITH DOUBLE BUFFERING for K^T AND XMX S@V

@@ -1237,6 +1237,8 @@ template <int  D,
           bool f32_sv = false,
           bool kv_v8  = false>
 static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queue_ptr stream) {
+    GGML_ASSERT(params.rel.table == nullptr &&
+                "launch_fattn_xmx_v2_f16_leaf: no rel bias arm until Inkling Task 30h-1 (llama.cpp-ork9)");
     using slm_layout            = fattn_v2_slm<D, ncols, /*s_half=*/f32_sv>;
     constexpr int sg_rows_per_q = (ncols + TM - 1) / TM;
     constexpr int nthreads      = sg_rows_per_q * XMX_V2_SG;
@@ -1570,6 +1572,8 @@ static void flash_attn_xmx_v2_decode_m1n64_kernel(const char * __restrict__ Q_ba
 
 template <int D, bool use_logit_softcap, typename Q_type>
 static void launch_fattn_xmx_v2_decode_m1n64_leaf(const fattn_params & params, dpct::queue_ptr stream) {
+    GGML_ASSERT(params.rel.table == nullptr &&
+                "launch_fattn_xmx_v2_decode_m1n64_leaf: no rel bias arm until Inkling Task 30g-2 (llama.cpp-bd21)");
     using slm_layout       = fattn_v2_decode_slm<D>;
     constexpr int nthreads = XMX_V2_SG;
 
@@ -2287,6 +2291,8 @@ static void flash_attn_xmx_v2_decode_gqa_split_merge_kernel(const char * __restr
 
 template <int D, bool use_logit_softcap, typename Q_type>
 static void launch_fattn_xmx_v2_decode_gqa_leaf(const fattn_params & params, dpct::queue_ptr stream) {
+    GGML_ASSERT(params.rel.table == nullptr &&
+                "launch_fattn_xmx_v2_decode_gqa_leaf: no rel bias arm until Inkling Task 30g-2 (llama.cpp-bd21)");
     using slm_layout       = fattn_v2_decode_gqa_slm<D>;
     constexpr int nthreads = XMX_V2_DECODE_GQA_MAX * XMX_V2_SG;
 
@@ -2347,6 +2353,8 @@ static sycl::event launch_fattn_xmx_v2_decode_gqa_split_leaf(const fattn_params 
                                                              int64_t              packed_head_stride   = 0,
                                                              int64_t              packed_block_stride  = 0,
                                                              sycl::event *        packed_k_ready_event = nullptr) {
+    GGML_ASSERT(params.rel.table == nullptr &&
+                "launch_fattn_xmx_v2_decode_gqa_split_leaf: no rel bias arm until Inkling Task 30g-2 (llama.cpp-bd21)");
     using slm_layout       = fattn_v2_decode_gqa_slm<D>;
     constexpr int nthreads = XMX_V2_DECODE_GQA_MAX * XMX_V2_SG;
 
