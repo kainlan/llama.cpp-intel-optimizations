@@ -52,6 +52,7 @@ static void flash_attn_vec_f16_kernel(
         int nb21, int nb22, int64_t nb23,
         int ne32, int ne33,
         int nb31, int nb32, int64_t nb33,
+        const fattn_rel_args rel,
         const sycl::nd_item<3> & item) {
 
     // Each work-group is exactly one sub-group of 16 lanes.
@@ -109,6 +110,9 @@ static void flash_attn_vec_f16_kernel(
         const int q_idx = ic0 + j;
         if (q_idx >= ne01) { break; }
 
+        // Inkling's rel bias row of this query and Q head; a null row adds nothing (fattn-rel.hpp)
+        const fattn_rel_row rel_r = fattn_rel_row_at(rel, head, q_idx, sequence);
+
         // Load Q row for this lane's D slice (scaled into registers).
         const int d_base = lane_id * D_PER_LANE;
         {
@@ -161,6 +165,10 @@ static void flash_attn_vec_f16_kernel(
             if constexpr (use_logit_softcap) {
                 dot = logit_softcap * sycl::tanh(dot);
             }
+
+            // Step 3b: rel bias, after the softcap and outside the ALiBi slope (ggml_flash_attn_ext_set_rel_bias).
+            // Every lane reads the same table entry.
+            dot += fattn_rel_bias_at(rel_r, kv);
 
             // Step 4: mask.
             // maskh is pre-offset to query block ic0, so use j (0-relative within block).
@@ -241,9 +249,6 @@ template <int D, int ncols, bool use_logit_softcap, typename Q_type>
 void launch_fattn_vec_f16(
         const fattn_params & params,
         dpct::queue_ptr      stream) {
-    GGML_ASSERT(params.rel.table == nullptr &&
-                "launch_fattn_vec_f16: no rel bias arm until Inkling Task 30g-1 (llama.cpp-j0tt)");
-
     // Grid: dim0 = ne02 * ne03 (heads × batch), dim1 = 1, dim2 = n_q_blocks.
     // Work-group: one sub-group = 16 lanes (SG_SIZE).
     // No SLM needed.
@@ -276,6 +281,9 @@ void launch_fattn_vec_f16(
     const int        nb31 = params.nb31, nb32 = params.nb32;
     const int64_t    nb33 = params.nb33;
 
+    // Inkling's rel bias (fattn-rel.hpp); rel.table == nullptr adds nothing. Inkling Task 30g-1 (llama.cpp-j0tt)
+    const fattn_rel_args rel = params.rel;
+
     stream->submit([&](sycl::handler & cgh) {
         cgh.parallel_for(
             sycl::nd_range<3>(grid * block, block),
@@ -290,7 +298,7 @@ void launch_fattn_vec_f16(
                     nb21, nb22, nb23,
                     ne32, ne33,
                     nb31, nb32, nb33,
-                    item);
+                    rel, item);
             });
     });
 }

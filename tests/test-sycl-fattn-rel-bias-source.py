@@ -2,11 +2,12 @@
 
 Inkling Task 30f (llama.cpp-vuw7) writes it; each arm task through Inkling Task 30h-2 (llama.cpp-baft) widens it.
 Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU step); this checks the wiring:
-  R2. ggml_sycl_flash_attn_ext_supported declines a rel op unless ggml_sycl_fattn_rel_routes_ready(dst), and while
-      no launcher is ARMED that predicate returns false and nothing else;
+  R2. ggml_sycl_flash_attn_ext_supported declines a rel op unless ggml_sycl_fattn_rel_routes_ready(dst), and that
+      predicate admits only the shape the decode arms take: a single query with F16 K/V at D <= 256;
   R3. the routes with no rel arm are closed to a rel op at dispatch (oneDNN, ESIMD batched, XMX-v1, the forced route,
       paged V2) or refuse one first (the D=512 block);
-  R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first;
+  R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first; the decode
+      arms add it after the softcap and before slope*mask;
   R5. (from Inkling Task 30h-2, llama.cpp-baft) every launcher the supports check can reach is ARMED and the predicate
       is true.
 """
@@ -65,7 +66,7 @@ LAUNCHERS = {
 NEVER_ARMED = ("esimd_batched", "xmx_v1")
 # Widened by each arm task: 30f (), 30g-1 (llama.cpp-j0tt) esimd vec, 30g-2 (llama.cpp-bd21) + m1n64 gqa gqa_split,
 # 30h-1 (llama.cpp-ork9) + leaf, 30h-2 (llama.cpp-baft) + tile.
-ARMED = ()
+ARMED = ("esimd", "vec")
 # Only the plain refusal counts: `== nullptr)` or `== nullptr && "message")`. A weakened assert (`|| true`) is none.
 REFUSAL = re.compile(r"GGML_ASSERT\(\s*params\.rel\.table\s*==\s*nullptr\s*(\)|&&\s*\")")
 
@@ -115,12 +116,23 @@ def test_r2_supports_gate():
     assert supports_gate(FATTN)
 
 
-# "None yet": while no launcher is ARMED, the predicate returns false and nothing else. Inkling Task 30g-1
-# (llama.cpp-j0tt) first widens it (ARMED gains esimd and vec, so this pin stops applying); Inkling Task 30h-2
-# (llama.cpp-baft) makes it return true and removes the pin.
-def test_r2_routes_ready_none_yet():
-    if ARMED == ():
-        assert routes_ready_returns(FATTN) == ["return false;"]
+# The predicate admits only what the ARMED launchers take. Inkling Task 30g-1 (llama.cpp-j0tt) armed the decode
+# launchers, ESIMD and VEC, which dispatch_ncols runs for a single query with F16 K/V at D <= 256: one return, these
+# terms joined by &&, none negated. Inkling Task 30g-2 (llama.cpp-bd21) and 30h-1 (llama.cpp-ork9) keep the shape;
+# Inkling Task 30h-2 (llama.cpp-baft) makes the predicate return true and replaces this pin with R5.
+DECODE_ONLY_TERMS = (r"Q->ne\[1\]\s*==\s*1\b", r"Q->ne\[0\]\s*<=\s*256\b", r"K->type\s*==\s*GGML_TYPE_F16\b",
+                     r"V->type\s*==\s*GGML_TYPE_F16\b")
+
+
+def routes_ready_decode_only(fattn: str) -> bool:
+    returns = routes_ready_returns(fattn)
+    if len(returns) != 1 or "||" in returns[0] or "!" in returns[0]:
+        return False
+    return all(re.search(term, returns[0]) for term in DECODE_ONLY_TERMS)
+
+
+def test_r2_routes_ready_decode_only():
+    assert routes_ready_decode_only(FATTN)
 
 
 # The exact closing condition of each route lambda: ESIMD batched returns false on a rel op before any other test,
@@ -170,6 +182,36 @@ def test_r4_every_launcher_adds_or_refuses():
     assert not set(ARMED) & set(NEVER_ARMED)
 
 
+# Where a decode arm adds the bias: after its softcap and before its slope*mask, the CPU arm's order (ops.cpp). The
+# backend-ops rel cases these arms run carry no softcap and no ALiBi, so the order is pinned here.
+DECODE_BIAS_ORDER = {
+    "esimd": ("esimd_tanh(score)", "score += slope * static_cast<float>(mask_val);"),
+    "vec": ("sycl::tanh(dot)", "dot += slope * static_cast<float>(mask_cur);"),
+}
+
+
+def scoring_text(name: str) -> str:
+    file, sig, kernels = LAUNCHERS[name]
+    return body(src(file), kernels[0] if kernels else sig)
+
+
+def bias_in_order(text: str, softcap: str, mask: str) -> bool:
+    return 0 <= text.find(softcap) < text.find("fattn_rel_bias_at(") < text.find(mask)
+
+
+def test_r4_decode_arms_bias_order():
+    for name, (softcap, mask) in DECODE_BIAS_ORDER.items():
+        assert bias_in_order(scoring_text(name), softcap, mask), f"{name}: the bias is not between softcap and mask"
+
+
+def test_mutant_r4_esimd_bias_after_mask():
+    softcap, mask = DECODE_BIAS_ORDER["esimd"]
+    text = scoring_text("esimd")
+    add = "score += fattn_rel_bias_at(rel_r, kv_pos);"
+    m = text.replace(add, "", 1).replace(mask, mask + " " + add, 1)
+    assert m != text and not bias_in_order(m, softcap, mask)
+
+
 def test_mutant_r2():
     assert not supports_gate(FATTN.replace("!ggml_sycl_fattn_rel_routes_ready(dst)", "false", 1))
 
@@ -179,10 +221,21 @@ def test_mutant_r2_returns_true():
     assert m != FATTN and not supports_gate(m)
 
 
-def test_mutant_r2_routes_ready_true():
+def routes_ready_mutant(new_return) -> str:
     ready = body(FATTN, ROUTES_READY_SIG)
-    m = FATTN.replace(ready, ready.replace("return false;", "return true;", 1), 1)
-    assert m != FATTN and routes_ready_returns(m) != ["return false;"]
+    old = routes_ready_returns(FATTN)[0]
+    return FATTN.replace(ready, ready.replace(old, new_return(old), 1), 1)
+
+
+def test_mutant_r2_routes_ready_true():
+    m = routes_ready_mutant(lambda old: "return true;")
+    assert m != FATTN and not routes_ready_decode_only(m)
+
+
+# a prompt-shaped rel op admitted before a prompt arm exists
+def test_mutant_r2_routes_ready_multi_query():
+    m = routes_ready_mutant(lambda old: re.sub(r"Q->ne\[1\]\s*==\s*1\s*&&\s*", "", old, count=1))
+    assert m != FATTN and not routes_ready_decode_only(m)
 
 
 def test_mutant_r3():
@@ -245,9 +298,10 @@ def test_mutant_r4_xmx_v1_no_assert():
     assert m != text and not REFUSAL.search(body(m, sig)[:400])
 
 
-# A weakened refusal is no refusal: `|| true` in a launcher's assert and in the D=512 block's assert.
+# A weakened refusal is no refusal: `|| true` in a launcher's assert and in the D=512 block's assert. The launcher is
+# one that never gets an arm (llama.cpp-7bwl), so the mutant stays valid as ARMED grows.
 def test_mutant_refusal_weakened():
-    file, sig, _ = LAUNCHERS["vec"]
+    file, sig, _ = LAUNCHERS["esimd_batched"]
     text = src(file)
     launcher = body(text, sig)
     weak = "GGML_ASSERT(params.rel.table == nullptr || true"
