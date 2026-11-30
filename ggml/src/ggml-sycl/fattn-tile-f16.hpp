@@ -61,9 +61,14 @@ struct fattn_tile_f16_config<128> {
 
 // =============================================================================
 // Flash Attention MMA Kernel using joint_matrix
+//
+// has_rel: the kernel looks up each query's Inkling rel bias row and adds the
+// bias per cell; without it the kernel holds no row and adds nothing. The
+// launcher sets it exactly for an op with a rel table, so an op without one
+// pays nothing for the arm. Inkling Task 30h-2 (llama.cpp-baft)
 // =============================================================================
 
-template <int D, int ncols, bool use_logit_softcap, typename Q_type>
+template <int D, int ncols, bool use_logit_softcap, typename Q_type, bool has_rel>
 static void flash_attn_tile_f16_kernel(
     const char * __restrict__ Q,
     const char * __restrict__ K,
@@ -84,6 +89,7 @@ static void flash_attn_tile_f16_kernel(
     int nb21, int nb22, int64_t nb23,
     int ne30, int ne31, int ne32, int ne33,
     int nb31, int nb32, int64_t nb33,
+    const fattn_rel_args rel,
     const sycl::nd_item<3> & item,
     sycl::half * shared_mem) {
 
@@ -230,6 +236,14 @@ static void flash_attn_tile_f16_kernel(
         for (int q_idx = sg_id; q_idx < ncols; q_idx += n_sg) {
             if (ic0 + q_idx >= ne01) continue;
 
+            // Inkling's rel bias row of this query and Q head (fattn-rel.hpp), has_rel only; an empty struct otherwise
+            struct fattn_rel_no_row {};
+
+            [[maybe_unused]] std::conditional_t<has_rel, fattn_rel_row, fattn_rel_no_row> rel_r;
+            if constexpr (has_rel) {
+                rel_r = fattn_rel_row_at(rel, head, ic0 + q_idx, sequence);
+            }
+
             for (int k_tile = 0; k_tile < kv_count; k_tile += FATTN_MMA_TN) {
                 const int k_end_tile = sycl::min(k_tile + FATTN_MMA_TN, kv_count);
 
@@ -247,6 +261,12 @@ static void flash_attn_tile_f16_kernel(
                     // Apply logit softcap
                     if (use_logit_softcap) {
                         dot = logit_softcap * sycl::tanh(dot);
+                    }
+
+                    // rel bias of this cell, after the softcap and outside the ALiBi slope
+                    // (ggml_flash_attn_ext_set_rel_bias); kv_start + k_idx < kv_end <= ne11
+                    if constexpr (has_rel) {
+                        dot += fattn_rel_bias_at(rel_r, kv_start + k_idx);
                     }
 
                     // Apply mask
@@ -419,9 +439,6 @@ template <int D, int ncols, bool use_logit_softcap, typename Q_type>
 void launch_fattn_tile_f16(
     const fattn_params & params,
     dpct::queue_ptr stream) {
-    GGML_ASSERT(params.rel.table == nullptr &&
-                "launch_fattn_tile_f16: no rel bias arm until Inkling Task 30h-2 (llama.cpp-baft)");
-
 #if SYCL_JOINT_MATRIX_AVAILABLE
     using config = fattn_tile_f16_config<D>;
 
@@ -440,49 +457,72 @@ void launch_fattn_tile_f16(
     sycl::range<3> grid(params.ne02 * params.ne03, 1, n_query_blocks);
     sycl::range<3> block(1, 1, nthreads);
 
-    stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<sycl::half, 1> shared_acc(sycl::range<1>(shared_mem_size), cgh);
+    // Inkling's rel bias (fattn-rel.hpp); rel.table picks the kernel's instantiation below.
+    // Inkling Task 30h-2 (llama.cpp-baft)
+    const fattn_rel_args rel = params.rel;
 
-        const char * Q_ptr = params.Q;
-        const char * K_ptr = params.K;
-        const char * V_ptr = params.V;
-        const char * mask_ptr = params.mask;
-        const char * sinks_ptr = params.sinks;
-        float * dst_ptr = params.dst;
-        const float scale_val = params.scale;
-        const float max_bias_val = params.max_bias;
-        const float m0_val = params.m0;
-        const float m1_val = params.m1;
-        const uint32_t n_head_log2_val = params.n_head_log2;
-        const float logit_softcap_val = params.logit_softcap;
-        const int ne00 = params.ne00, ne01 = params.ne01, ne02 = params.ne02, ne03 = params.ne03;
-        const int nb01 = params.nb01, nb02 = params.nb02, nb03 = params.nb03;
-        const int ne10 = params.ne10, ne11 = params.ne11, ne12 = params.ne12, ne13 = params.ne13;
-        const int nb11 = params.nb11, nb12 = params.nb12;
-        const int64_t nb13 = params.nb13;
-        const int nb21 = params.nb21, nb22 = params.nb22;
-        const int64_t nb23 = params.nb23;
-        const int ne30 = params.ne30, ne31 = params.ne31, ne32 = params.ne32, ne33 = params.ne33;
-        const int nb31 = params.nb31, nb32 = params.nb32;
-        const int64_t nb33 = params.nb33;
+    // An op with a rel table runs the kernel's has_rel instantiation; any other op runs the one with no rel row and
+    // no per-cell add, whose kernel builds an empty fattn_rel_args itself and so captures no rel args. The arms are
+    // two lambdas because one lambda naming rel under if constexpr may still capture it (as in
+    // launch_fattn_xmx_v2_f16_leaf, Inkling Task 30h-1b, llama.cpp-ldk4).
+    const auto run_tile = [&](auto rel_tag) {
+        constexpr bool has_rel = decltype(rel_tag)::value;
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<sycl::half, 1> shared_acc(sycl::range<1>(shared_mem_size), cgh);
 
-        cgh.parallel_for(
-            sycl::nd_range<3>(grid * block, block),
-            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(FATTN_MMA_SG)]] {
-                sycl::half * shared = shared_acc.get_multi_ptr<sycl::access::decorated::no>().get();
-                flash_attn_tile_f16_kernel<D, ncols, use_logit_softcap, Q_type>(
-                    Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr,
-                    scale_val, max_bias_val, m0_val, m1_val, n_head_log2_val, logit_softcap_val,
-                    ne00, ne01, ne02, ne03,
-                    nb01, nb02, nb03,
-                    ne10, ne11, ne12, ne13,
-                    nb11, nb12, nb13,
-                    nb21, nb22, nb23,
-                    ne30, ne31, ne32, ne33,
-                    nb31, nb32, nb33,
-                    item, shared);
-            });
-    });
+            const char *   Q_ptr             = params.Q;
+            const char *   K_ptr             = params.K;
+            const char *   V_ptr             = params.V;
+            const char *   mask_ptr          = params.mask;
+            const char *   sinks_ptr         = params.sinks;
+            float *        dst_ptr           = params.dst;
+            const float    scale_val         = params.scale;
+            const float    max_bias_val      = params.max_bias;
+            const float    m0_val            = params.m0;
+            const float    m1_val            = params.m1;
+            const uint32_t n_head_log2_val   = params.n_head_log2;
+            const float    logit_softcap_val = params.logit_softcap;
+            const int      ne00 = params.ne00, ne01 = params.ne01, ne02 = params.ne02, ne03 = params.ne03;
+            const int      nb01 = params.nb01, nb02 = params.nb02, nb03 = params.nb03;
+            const int      ne10 = params.ne10, ne11 = params.ne11, ne12 = params.ne12, ne13 = params.ne13;
+            const int      nb11 = params.nb11, nb12 = params.nb12;
+            const int64_t  nb13 = params.nb13;
+            const int      nb21 = params.nb21, nb22 = params.nb22;
+            const int64_t  nb23 = params.nb23;
+            const int      ne30 = params.ne30, ne31 = params.ne31, ne32 = params.ne32, ne33 = params.ne33;
+            const int      nb31 = params.nb31, nb32 = params.nb32;
+            const int64_t  nb33 = params.nb33;
+
+            if constexpr (has_rel) {
+                cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
+                                 [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(FATTN_MMA_SG)]] {
+                                     sycl::half * shared =
+                                         shared_acc.get_multi_ptr<sycl::access::decorated::no>().get();
+                                     flash_attn_tile_f16_kernel<D, ncols, use_logit_softcap, Q_type, true>(
+                                         Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale_val, max_bias_val,
+                                         m0_val, m1_val, n_head_log2_val, logit_softcap_val, ne00, ne01, ne02, ne03,
+                                         nb01, nb02, nb03, ne10, ne11, ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
+                                         ne30, ne31, ne32, ne33, nb31, nb32, nb33, rel, item, shared);
+                                 });
+            } else {
+                cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
+                                 [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(FATTN_MMA_SG)]] {
+                                     sycl::half * shared =
+                                         shared_acc.get_multi_ptr<sycl::access::decorated::no>().get();
+                                     flash_attn_tile_f16_kernel<D, ncols, use_logit_softcap, Q_type, false>(
+                                         Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale_val, max_bias_val,
+                                         m0_val, m1_val, n_head_log2_val, logit_softcap_val, ne00, ne01, ne02, ne03,
+                                         nb01, nb02, nb03, ne10, ne11, ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
+                                         ne30, ne31, ne32, ne33, nb31, nb32, nb33, fattn_rel_args{}, item, shared);
+                                 });
+            }
+        });
+    };
+    if (rel.table != nullptr) {
+        run_tile(std::true_type{});
+    } else {
+        run_tile(std::false_type{});
+    }
 #else
     GGML_UNUSED(params);
     GGML_UNUSED(stream);

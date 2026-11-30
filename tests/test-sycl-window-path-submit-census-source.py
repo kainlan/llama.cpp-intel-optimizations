@@ -539,7 +539,7 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:expert-prefetch.cpp:ExpertPredictor::predict_pregate":
         (1, kernel("the expert predictor's gate GEMV, run while the predictor is active")),
     "submit:fattn-mma.hpp:launch_fattn_mma": (1, kernel(ATTENTION)),
-    "submit:fattn-tile-f16.hpp:launch_fattn_tile_f16": (1, kernel(ATTENTION)),
+    "submit:fattn-tile-f16.hpp:launch_fattn_tile_f16/run_tile": (1, kernel(ATTENTION)),
     "submit:fattn-v2-partition.hpp:launch_paged_attention_v2": (2, kernel(ATTENTION)),
     "submit:fattn-vec-f16.hpp:launch_fattn_vec_f16": (1, kernel(ATTENTION)),
     "submit:fattn-vec.hpp:launch_fattn_vec": (1, kernel(ATTENTION)),

@@ -2697,21 +2697,18 @@ static void ggml_sycl_fattn_dpas_dispatch(ggml_backend_sycl_context & ctx,
 #endif
 }
 
-// The routes that add Inkling's rel bias (ggml_flash_attn_ext_set_rel_bias). Each arm task widens it: Inkling Task 30f
+// The routes that add Inkling's rel bias (ggml_flash_attn_ext_set_rel_bias). Each arm task widened it: Inkling Task 30f
 // (llama.cpp-vuw7) none, Inkling Task 30g-1 (llama.cpp-j0tt) single-query F16 K/V at D <= 256 (ESIMD decode and VEC),
 // Inkling Task 30h-2 (llama.cpp-baft) every route this check admits. A route that does not add the bias is closed to a
 // rel op at dispatch, or its launcher refuses one.
 static bool ggml_sycl_fattn_rel_routes_ready(const ggml_tensor * dst) {
-    // Inkling Task 30g-1 (llama.cpp-j0tt): ESIMD decode and VEC add the bias. A single query with F16 K/V at D <= 256
-    // reaches dispatch_ncols (DPAS declines a rel op, paged V2 is closed to one, D=512 is another shape), which runs
-    // it on ESIMD decode or else VEC. Inkling Task 30g-2 (llama.cpp-bd21): under GGML_SYCL_FA_FORCE_PATH a rel op takes
-    // the forced route only under the names whose kernels add the bias (ggml_sycl_fattn_force_path_takes_rel). The
-    // forced XMX-v2 decode kernels run D=64 only; elsewhere their names fall back to tile, which refuses a rel op until
-    // Inkling Task 30h-2 (llama.cpp-baft).
-    const ggml_tensor * Q = dst->src[0];
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
-    return Q->ne[1] == 1 && Q->ne[0] <= 256 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+    // Inkling Task 30h-2 (llama.cpp-baft): every route the supports check admits adds the bias. ESIMD decode, VEC, the
+    // XMX-v2 prompt leaf and tile add it, and so do the forced XMX-v2 decode kernels under the forced names
+    // (ggml_sycl_fattn_force_path_takes_rel). oneDNN, ESIMD batched, XMX-v1 and paged/auto-V2 are closed to a rel op at
+    // dispatch, and DPAS and the D=512 routes decline it in ggml_sycl_flash_attn_ext_supported, through
+    // ggml_sycl_fattn_has_rows_rel_or_paged_sources (llama.cpp-7bwl).
+    GGML_UNUSED(dst);
+    return true;
 }
 
 // Check if flash attention is supported for the given operation
@@ -2815,11 +2812,10 @@ bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
 // =============================================================================
 
 // The GGML_SYCL_FA_FORCE_PATH names whose kernels add Inkling's rel bias. A listed XMX-v2 name (decode or leaf) whose
-// kernel declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2 (llama.cpp-baft), so a
-// forced rel op either gets the bias or aborts. A forced rel op with any other name takes the normal dispatch.
-// "onednn" and "xmx-v1" never join (llama.cpp-7bwl). Inkling Task 30g-2 (llama.cpp-bd21) added the decode names, and
-// Inkling Task 30h-1 (llama.cpp-ork9) the XMX-v2 leaf names "xmx-v2", "xmx-v2-tm16" and "xmx-v2-tm8";
-// Inkling Task 30h-2 (llama.cpp-baft) adds "tile".
+// kernel declines the shape falls back to tile, which adds the bias too. A forced rel op with any other name takes the
+// normal dispatch. "onednn" and "xmx-v1" never join (llama.cpp-7bwl). Inkling Task 30g-2 (llama.cpp-bd21) added the
+// decode names, Inkling Task 30h-1 (llama.cpp-ork9) the XMX-v2 leaf names "xmx-v2", "xmx-v2-tm16" and "xmx-v2-tm8", and
+// Inkling Task 30h-2 (llama.cpp-baft) "tile".
 static bool ggml_sycl_fattn_force_path_takes_rel(const char * force) {
     const char * const names[] = {
         "vec",
@@ -2837,6 +2833,7 @@ static bool ggml_sycl_fattn_force_path_takes_rel(const char * force) {
         "xmx-v2",
         "xmx-v2-tm16",
         "xmx-v2-tm8",
+        "tile",
     };
     for (const char * n : names) {
         if (strcmp(force, n) == 0) {
