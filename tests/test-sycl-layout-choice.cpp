@@ -2216,9 +2216,10 @@ static bool run_moe_stream_ring_pins_host_experts_test() {
 }
 
 // Inkling Task 29g (llama.cpp-zocr): a mapping load of a fused NVFP4 model whose experts do not all fit holds the
-// window ring's room, sized by the WOQ unit over the fused gate_up's slot (29d, 29e), and so keeps its host experts
-// pinned: no "stay mapped" line. The control arm clears the kv intake's WOQ flag: the planner then sizes the window by
-// the f16 unit, one expert a phase, which shows the room above is the WOQ unit's and not the fixture's default.
+// window ring's room, sized by the WOQ unit over the fused gate_up's slot (Inkling Tasks 29d (llama.cpp-3o4f) and 29e
+// (llama.cpp-bkc8)), and so keeps its host experts pinned: no "stay mapped" line. The control arm clears the kv
+// intake's WOQ flag: the planner then sizes the window by the f16 unit, one expert a phase, which shows the room above
+// is the WOQ unit's and not the fixture's default.
 static bool run_moe_stream_ring_room_fused_nvfp4_test() {
     using namespace ring_room_case;
     bool ok = true;
