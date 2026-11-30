@@ -4,7 +4,7 @@ the same call, after waiting each queued free's own event.
 
 Pins, on comment-stripped uc and uh:
   - reclaim_weight_entries releases every erased entry through release_entry_allocation_locked(entry), before the
-    erase, and keeps no copied owner test: no to_free, no free_stale_weight_allocs, no stale_weight_alloc;
+    erase, and keeps no copied owner test: no push into to_free, no free_stale_weight_allocs, no stale_weight_alloc;
   - reclaim_weight_entries calls wait_then_release_queued_frees() once, after that release and after its last
     direct_stage_mutex_ block, with no release or enqueue between that call and its one return; its first
     audit.largest_free read comes after that call;
@@ -35,7 +35,10 @@ UH = ROOT / "ggml/src/ggml-sycl/unified-cache.hpp"
 RELEASE = "wait_then_release_queued_frees"
 BODY = "release_deferred_free_entry_locked"
 OWNER_RELEASE = "release_entry_allocation_locked(entry);"
-COPIED_OWNER_TEST = ("to_free", "free_stale_weight_allocs", "stale_weight_alloc")
+# The deleted hand-off: a std::vector<stale_weight_alloc> to_free, a push into it per erased entry, and
+# free_stale_weight_allocs(to_free). The name to_free alone is not the hand-off; a push into it is.
+COPIED_OWNER_TEST = (r"\bto_free\s*\.\s*(?:push_back|emplace_back)\s*\(", r"\bfree_stale_weight_allocs\b",
+                     r"\bstale_weight_alloc\b")
 CALLERS = {"reclaim_weight_entries", "shutdown_resources", "release_for_no_live_model"}
 STATUS_READS = ("event_complete(", "reclaim_event_ready_nonblocking(", "command_execution_status",
                 "locked_event_ready(", "retired_record_ready_nonblocking(", "get_info<")
@@ -115,9 +118,10 @@ def check_reclaim(uc: str, uh: str, errors: list) -> None:
     if not reclaim:
         errors.append("reclaim_weight_entries not found")
         return
-    for name in COPIED_OWNER_TEST:
-        if re.search(r"\b%s\b" % name, reclaim):
-            errors.append("reclaim_weight_entries keeps a copied owner test: %s" % name)
+    for pattern in COPIED_OWNER_TEST:
+        found = re.search(pattern, reclaim)
+        if found:
+            errors.append("reclaim_weight_entries keeps a copied owner test: %s" % found.group(0))
     for name in ("struct stale_weight_alloc", "free_stale_weight_allocs("):
         if name in uh or name in uc:
             errors.append("the copied owner test's hand-off is still declared or defined: %s" % name)
@@ -360,9 +364,25 @@ def uh_mutants() -> dict:
     }
 
 
+def benign() -> dict:
+    # Edits the contract must accept: a forbid-list that matches a bare name fails a later, unrelated local of it.
+    return {
+        "a byte count named to_free": lambda u: re.sub(r"\bbytes_erased\b", "to_free", u),
+    }
+
+
 def self_test(uc: str, uh: str) -> int:
     cases = mutants()
     failed = 0
+    for name, edit in benign().items():
+        edited = edit(uc)
+        errors = check(edited, uh) if edited != uc else []
+        if edited == uc:
+            print("self-test FAIL: benign case '%s' did not apply" % name)
+            failed += 1
+        elif errors:
+            print("self-test FAIL: benign case '%s' was rejected: %s" % (name, "; ".join(errors)))
+            failed += 1
     for name, mutate in cases.items():
         mutated = mutate(uc)
         if mutated == uc:
@@ -380,7 +400,8 @@ def self_test(uc: str, uh: str) -> int:
             print("self-test FAIL: mutant '%s' was not caught" % name)
             failed += 1
     if failed == 0:
-        print("model-reclaim release source contract: self-test PASS (%d mutants)" % (len(cases) + len(uh_mutants())))
+        print("model-reclaim release source contract: self-test PASS (%d mutants, %d benign)" %
+              (len(cases) + len(uh_mutants()), len(benign())))
     return failed
 
 
