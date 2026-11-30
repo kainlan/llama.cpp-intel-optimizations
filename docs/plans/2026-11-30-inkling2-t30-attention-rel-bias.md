@@ -1443,7 +1443,7 @@ static void test_cpu_kernel() {
 cd "$WT" && PATH=$HOME/miniconda3/bin:$PATH ./scripts/sycl-build.sh --dev test-flash-attn-rel-bias
 source /opt/intel/oneapi/setvars.sh --force
 ctest --test-dir build -R '^(test-flash-attn-rel-bias|test-flash-attn-rel-bias-decline-source)$' --output-on-failure -V
-# expect eight "nmse" lines, each < 1e-6, then "PASS"; the decline contract: 6 passed
+# expect eight "nmse" lines (nine from 30g-1 on: softcap-alibi-decode), each < 1e-6, then "PASS"; the decline contract: 6 passed
 clang-format-19 --dry-run -Werror tests/test-flash-attn-rel-bias.cpp
 clang-format-19 --dry-run ggml/src/ggml-cpu/ops.cpp 2>&1 | grep -c 'ops.cpp:'   # compare with the base count
 ```
@@ -1608,6 +1608,8 @@ Register it in `make_test_cases_eval`, after the mask-broadcast loop (`:14375-14
    - `initialize_tensors` calls the base's first, then overwrites `rel_table` (±2), `rel_q_pos`, `rel_kv_pos` and
      `m`.
    - 32 cases in all. Filters: `n_bucket=1025` 32; `nb=1,.*n_bucket=1025` 8; `hsk=64,.*n_bucket=1025` 2.
+   - 30g-1 added a 33rd: `(128, 8, {3, 1}, 1536, 1, true, 1025, 1535, 2.0f, 8.0f)`, the decode route's softcap+ALiBi
+     bias-order case (CPU row `softcap-alibi-decode`). From 30g-1 on the filters give 33, 9 and 2.
 
 **RED.** None on a GPU yet: SYCL declines a rel op until 30g-1, so these cases print `not supported` on SYCL. The
 implementer's check is that the cases build, list and are the expected count.
@@ -2174,7 +2176,7 @@ static bool ggml_sycl_fattn_rel_routes_ready(const ggml_tensor * dst) {
 
 ```bash
 cd "$WT"
-~/miniconda3/bin/python3 -m pytest -q tests/test-sycl-fattn-rel-bias-source.py   # 8 passed
+~/miniconda3/bin/python3 -m pytest -q tests/test-sycl-fattn-rel-bias-source.py   # 23 passed (30g-1 as committed: the 30f contract plus the decode-arm pins and mutants)
 PATH=$HOME/miniconda3/bin:$PATH ./scripts/sycl-build.sh --dev ggml-sycl test-backend-ops
 clang-format-19 --dry-run ggml/src/ggml-sycl/fattn-vec-f16.hpp ggml/src/ggml-sycl/fattn-esimd-f16.hpp 2>&1 | grep -c ':[0-9]*:[0-9]*: warning'   # compare with the base count
 ```
@@ -2194,7 +2196,8 @@ clang-format-19 --dry-run ggml/src/ggml-sycl/fattn-vec-f16.hpp ggml/src/ggml-syc
 ```bash
 ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900 ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'nb=1,.*n_bucket=1025' 2>&1 | tee inkling/t30/t30g1-bops-b70.txt
 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'nb=1,.*n_bucket=1025' 2>&1 | tee inkling/t30/t30g1-bops-b50.txt
-grep -c 'OK' inkling/t30/t30g1-bops-b70.txt    # 8 cases OK (4 from the loop, the ne3=2 decode, the D=64 decode, and the two q_base 0 decodes, D=128 and D=64)
+grep -c 'FLASH_ATTN_EXT.*OK' inkling/t30/t30g1-bops-b70.txt    # 9 cases OK (4 from the loop, the ne3=2 decode, the D=64 decode, the two q_base 0 decodes, D=128 and D=64, and the softcap+ALiBi decode)
+grep -c 'not supported' inkling/t30/t30g1-bops-b70.txt         # 0
 ```
 
 Then the Mistral B70 and GPT-OSS B50 gates, once each. Sample GPU host backing before and after each run.
@@ -2281,7 +2284,7 @@ def test_mutant_r6():
 
 **RED.** `ARMED` first; R4 fails for `m1n64` and `gqa`.
 
-**GREEN / verification (implementer):** as in 30g-1 (pytest 10 passed, then build `ggml-sycl test-backend-ops`).
+**GREEN / verification (implementer):** as in 30g-1 (pytest: 30g-1's 23 plus this task's new pins, then build `ggml-sycl test-backend-ops`).
 
 **Gotchas.**
 - In gqa and split-first, `head` is `kv_head * gqa_ratio + q_rel` (`:1674`, `:1966`). Inactive sub-groups get an empty
@@ -2438,7 +2441,7 @@ def test_mutant_r5():
 
 **RED.** R5 plus `ARMED` first; R4 fails for `tile` and R5 fails.
 
-**GREEN / verification (implementer):** pytest (12 passed), then build `ggml-sycl test-backend-ops`.
+**GREEN / verification (implementer):** pytest (30g-2's count plus this task's new pins), then build `ggml-sycl test-backend-ops`.
 
 **Gotchas.**
 - The mask stride in tile is `ne30` (`:257`). The bias indexes cells by `kv_start + k_idx`, not by a stride.
@@ -2456,7 +2459,7 @@ done
 grep -c 'not supported' inkling/t30/t30h2-bops-0.txt    # 0
 ```
 
-All 32 cases `OK` on both cards: n_tok 7 runs tile, 16/32/512 run XMX-v2 (B70 and B50 both have XMX), and 1 runs
+All 33 cases `OK` on both cards: n_tok 7 runs tile, 16/32/512 run XMX-v2 (B70 and B50 both have XMX), and 1 runs
 ESIMD/VEC. Then on the B70 only, `GGML_SYCL_DEBUG=1` on one nb=512 case confirms the kernel name. Then the Mistral B70
 and GPT-OSS B50 gates, once each.
 
