@@ -2198,6 +2198,10 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900 ./build/bin/test-backend-ops tes
 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'nb=1,.*n_bucket=1025' 2>&1 | tee inkling/t30/t30g1-bops-b50.txt
 grep -c 'FLASH_ATTN_EXT.*OK' inkling/t30/t30g1-bops-b70.txt    # 9 cases OK (4 from the loop, the ne3=2 decode, the D=64 decode, the two q_base 0 decodes, D=128 and D=64, and the softcap+ALiBi decode)
 grep -c 'not supported' inkling/t30/t30g1-bops-b70.txt         # 0
+# ESIMD is on by default, so the two runs above check the ESIMD arm only. One more run checks the VEC arm (a
+# different route, not a repeat; GGML_SYCL_FA_FORCE_PATH=vec cannot be used, the forced route is closed to rel ops):
+GGML_SYCL_FA_ESIMD=0 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'nb=1,.*n_bucket=1025' 2>&1 | tee inkling/t30/t30g1-bops-b50-vec.txt
+grep -c 'FLASH_ATTN_EXT.*OK' inkling/t30/t30g1-bops-b50-vec.txt    # 9
 ```
 
 Then the Mistral B70 and GPT-OSS B50 gates, once each. Sample GPU host backing before and after each run.
