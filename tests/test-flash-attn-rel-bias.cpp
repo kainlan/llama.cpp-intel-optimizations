@@ -6,7 +6,9 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 
-#include <sys/prctl.h>
+#ifdef __linux__
+#    include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -80,7 +82,9 @@ static child_result run_child(const fa_case & fn) {
     const pid_t pid = fork();
     if (pid == 0) {
         setenv("GGML_NO_BACKTRACE", "1", 1);  // the abort path would otherwise attach a debugger
+#ifdef __linux__
         prctl(PR_SET_DUMPABLE, 0);            // and a core dump, which apport would take for a deliberate abort
+#endif
         close(fds[0]);
         dup2(fds[1], STDERR_FILENO);
         ggml_context * ctx = meta_ctx();
