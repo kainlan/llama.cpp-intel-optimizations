@@ -128,8 +128,8 @@ def test_r2_supports_gate():
 # op, and the routes without an arm are closed at dispatch (R3), so the predicate is true. It replaces 30g-1's pin,
 # which held the predicate to the single-query shape the decode arms take.
 def routes_ready_is_true(fattn: str) -> bool:
-    b = body(fattn, ROUTES_READY_SIG)
-    return bool(re.search(r"return\s+true\s*;", b)) and "return false" not in b
+    returns = re.findall(r"\breturn\b[^;]*;", body(fattn, ROUTES_READY_SIG))
+    return bool(returns) and all(re.fullmatch(r"return\s+true\s*;", r) for r in returns)
 
 
 def test_r5_all_armed():
@@ -140,6 +140,14 @@ def test_r5_all_armed():
 def test_mutant_r5():
     ready = body(FATTN, ROUTES_READY_SIG)
     m = FATTN.replace(ready, ready.replace("return true;", "return false;", 1), 1)
+    assert m != FATTN and not routes_ready_is_true(m)
+
+
+# a conditional return that re-narrows the predicate ahead of the true one
+def test_mutant_r5_conditional():
+    ready = body(FATTN, ROUTES_READY_SIG)
+    m = FATTN.replace(ready, ready.replace("return true;", "if (dst->src[0]->ne[1] != 1) { return dst->src[0]->ne[0] "
+                                           "<= 256; } return true;", 1), 1)
     assert m != FATTN and not routes_ready_is_true(m)
 
 
@@ -478,7 +486,7 @@ def test_mutant_r4_xmx_launcher_empty_rel():
 # ne01 gets the empty row), and adds row r's bias of the lane's absolute cell after the softcap block and before the
 # mask, as the only statement of the guard that keeps the cell inside ne11 (rel.kv_pos holds ne11 cells). Each part
 # once. From Inkling Task 30h-1b (llama.cpp-ldk4) the lookup loop and the guard are each the whole of an
-# `if constexpr (has_rel)` block (LEAF_REL_IF), and the guard's block stands where the guard stood.
+# `if constexpr (has_rel)` block (HAS_REL_IF), and the guard's block stands where the guard stood.
 LEAF_PARTS = {
     "row": re.compile(r"\bfor\s*\(\s*int\s+r\s*=\s*0\s*;\s*r\s*<\s*TM\s*;\s*\+\+r\s*\)\s*\{\s*"
                       r"rel_rows\[r\]\s*=\s*fattn_rel_row_at\(\s*rel\s*,\s*head\s*,\s*ic0\s*\+\s*sg_q_base\s*\+\s*r"
@@ -490,12 +498,12 @@ LEAF_PARTS = {
     "mask": re.compile(r"\blane_QK\[r\]\s*=\s*fattn_mask_apply\("),
 }
 LEAF_SOFTCAP = "logit_softcap * sycl::tanh(lane_QK[r])"
-LEAF_REL_IF = re.compile(r"\bif\s+constexpr\s*\(\s*has_rel\s*\)\s*\{")
+HAS_REL_IF = re.compile(r"\bif\s+constexpr\s*\(\s*has_rel\s*\)\s*\{")
 PRAGMA_UNROLL = re.compile(r"^#\s*pragma\s+unroll\s+")
 
 
 def rel_if_blocks(text: str) -> list:
-    return [(m.start(), m.end(), block_close(text, m.end() - 1)) for m in LEAF_REL_IF.finditer(text)]
+    return [(m.start(), m.end(), block_close(text, m.end() - 1)) for m in HAS_REL_IF.finditer(text)]
 
 
 # The text inside a block, between its `{` and its `}`.
@@ -684,8 +692,8 @@ LEAF_REL_MUTANTS = {
     "add unwrapped": lambda t: rel_if_unwrap(t, 1),
     "rows unwrapped": lambda t: rel_if_unwrap(t, 0),
     # a runtime test of the table in place of the flag: both instantiations carry the arm
-    "flag runtime": lambda t: LEAF_REL_IF.sub("if (rel.table != nullptr) {", t),
-    "flag true": lambda t: LEAF_REL_IF.sub("if constexpr (true) {", t),
+    "flag runtime": lambda t: HAS_REL_IF.sub("if (rel.table != nullptr) {", t),
+    "flag true": lambda t: HAS_REL_IF.sub("if constexpr (true) {", t),
     # TM rows held by the instantiation that never reads them
     "rows full": lambda t: LEAF_REL_DECL.sub("fattn_rel_row rel_rows[TM];", t, count=1),
     # a type-only declaration hoisted out of the blocks: TM rows in every instantiation under another name
@@ -717,8 +725,8 @@ def launch_pick(name: str):
 
 def launch_inst(name: str, flag: bool):
     last = FLAGGED[name][1]
-    return re.compile(r"\b" + kernel_name(name) + r"<[^;(]*,\s*" + last + r"\s*,\s*" + ("true" if flag else "false") +
-                      r"\s*>\s*\(")
+    return re.compile(r"\b" + kernel_name(name) + r"<[^;(]*,\s*" + last + r"\s*,\s*" + ("true" if flag else "false")
+                      + r"\s*>\s*\(")
 
 
 def launcher_text(text: str, name: str) -> str:
@@ -728,7 +736,7 @@ def launcher_text(text: str, name: str) -> str:
 # The launcher's `if constexpr (has_rel)` block and the else block right after it, as {True: text, False: text}.
 def launch_arms(text: str, name: str) -> dict:
     launcher = launcher_text(text, name)
-    ifs = list(LEAF_REL_IF.finditer(launcher))
+    ifs = list(HAS_REL_IF.finditer(launcher))
     if len(ifs) != 1:
         return {}
     close = block_close(launcher, ifs[0].end() - 1)
@@ -774,7 +782,7 @@ KERNEL_LAMBDA = re.compile(r"\[=\]\(\s*sycl::nd_item<3>\s+item\s*\)\s*\[\[[^\]]*
 
 def launch_one_lambda(text: str, name: str) -> str:
     launcher = launcher_text(text, name)
-    rel_if = LEAF_REL_IF.search(launcher)
+    rel_if = HAS_REL_IF.search(launcher)
     close = block_close(launcher, rel_if.end() - 1)
     other_open = close + re.match(r"\s*else\s*\{", launcher[close:]).end() - 1
     other_close = block_close(launcher, other_open)
@@ -803,6 +811,9 @@ def launch_mutants(name: str) -> dict:
         # the rel instantiation handed empty rel args: it adds nothing
         "rel arm empty args": lambda t: launch_mutant_re(t, name, r"\bnb33\s*,\s*rel\s*,\s*item\s*,",
                                                          "nb33, fattn_rel_args{}, item,"),
+        # the launcher's rel args never taken from the op: the rel instantiation adds nothing
+        "rel copy empty": lambda t: launch_mutant(t, name, "const fattn_rel_args rel = params.rel;",
+                                                  "const fattn_rel_args rel = {};"),
         "one lambda": lambda t: launch_one_lambda(t, name),
     }
 
@@ -847,9 +858,10 @@ def test_mutant_r4_leaf_launch_no_rel_capture():
 
 
 # The tile kernel, Inkling Task 30h-2 (llama.cpp-baft). A sub-group holds one query row (q_idx) at a time, and its
-# lanes the cells k_idx of the KV batch at kv_start; every such cell is inside ne11 (k_idx < kv_count). The kernel looks
-# up the query's row once per q_idx, after the skip of a query past ne01 and before the KV-tile loop, from the absolute
-# query index and the Q head, and adds the row's bias of the absolute cell after the softcap block and before the mask.
+# lanes the cells k_idx of the KV batch at kv_start; every such cell is inside ne11 (k_idx < kv_count). The q_idx loop
+# sits inside the kv_start loop, so the kernel looks up the query's row once per q_idx in each KV batch, after the skip
+# of a query past ne01 and before the KV-tile (k_tile) loop, from the absolute query index and the Q head, and adds the
+# row's bias of the absolute cell after the softcap block and before the mask.
 # As in the leaf (Inkling Task 30h-1b, llama.cpp-ldk4) the row exists only in the has_rel instantiation: the lookup and
 # the add are each the whole of an `if constexpr (has_rel)` block, and the row is an empty struct otherwise. Each part
 # once.
@@ -865,8 +877,8 @@ TILE_PARTS = {
 TILE_SOFTCAP_IF = "if (use_logit_softcap)"
 TILE_SOFTCAP = "logit_softcap * sycl::tanh(dot)"
 TILE_REL_DECL = re.compile(r"std::conditional_t<\s*has_rel\s*,\s*fattn_rel_row\s*,\s*fattn_rel_no_row\s*>\s+rel_r\s*;")
-TILE_REL_DECL_SPAN = re.compile(r"\bstruct\s+fattn_rel_no_row\s*\{\s*\}\s*;\s*\[\[maybe_unused\]\]\s*" +
-                                TILE_REL_DECL.pattern)
+TILE_REL_DECL_SPAN = re.compile(r"\bstruct\s+fattn_rel_no_row\s*\{\s*\}\s*;\s*\[\[maybe_unused\]\]\s*"
+                                + TILE_REL_DECL.pattern)
 TILE_REL_USE = re.compile(r"\brel_r\b|\brel\b|\bfattn_rel_\w+")
 
 
@@ -888,8 +900,8 @@ def tile_bias_in_place(text: str) -> bool:
     row_block, add_block = blocks
     q_open = text.find("{", q_loop.end())
     q_close = block_close(text, q_open)
-    looked_up = (q_open < skip.start() and skip.end() <= decls[0].start() and decls[0].end() <= row_block[0] and
-                 block_inner(text, row_block) == row.group(0) and row_block[2] <= k_loop.start() < q_close)
+    looked_up = (q_open < skip.start() and skip.end() <= decls[0].start() and decls[0].end() <= row_block[0]
+                 and block_inner(text, row_block) == row.group(0) and row_block[2] <= k_loop.start() < q_close)
     cap_close = block_close(text, text.find("{", cap))
     alone = block_inner(text, add_block) == add.group(0)
     opens_nothing = text[:add_block[0]].rstrip()[-1:] in (";", "}")
@@ -980,10 +992,16 @@ TILE_MUTANTS = {
     # the query index within the work-group's block instead of the op's
     "row query local": lambda t: tile_sub(t, "row", "ic0 + ", ""),
     "row kv head": lambda t: tile_sub(t, "row", "head", "kv_head"),
-    # the row looked up inside the KV-tile loop: once per KV tile instead of once per query
+    # the row looked up inside the KV-tile loop: once per KV tile instead of once per q_idx
     "row in KV loop": lambda t: tile_move_row_into_k_loop(t),
     # the row's declaration and lookup moved above the skip of a query past ne01
     "row before skip": lambda t: tile_move_row_before_skip(t),
+    # added before the softcap block: the softcap would squash the bias
+    "before softcap": lambda t: tile_move_add(t, TILE_SOFTCAP_IF, before=True),
+    # the whole has_rel block behind a brace-less guard: added only with a mask
+    "block guarded": lambda t: t.replace(tile_add_block(t), "if (maskh) " + tile_add_block(t), 1),
+    # the lookup's block holds a guard as well: only head 0 gets its row
+    "row guarded": lambda t: tile_sub(t, "row", "rel_r =", "if (head == 0) rel_r ="),
 }
 
 
@@ -1003,8 +1021,8 @@ TILE_REL_MUTANTS = {
     "add unwrapped": lambda t: rel_if_unwrap(t, 1),
     "row unwrapped": lambda t: rel_if_unwrap(t, 0),
     # a runtime test of the table in place of the flag: both instantiations carry the arm
-    "flag runtime": lambda t: LEAF_REL_IF.sub("if (rel.table != nullptr) {", t),
-    "flag true": lambda t: LEAF_REL_IF.sub("if constexpr (true) {", t),
+    "flag runtime": lambda t: HAS_REL_IF.sub("if (rel.table != nullptr) {", t),
+    "flag true": lambda t: HAS_REL_IF.sub("if constexpr (true) {", t),
     # a row held by the instantiation that never reads it
     "row full": lambda t: TILE_REL_DECL.sub("fattn_rel_row rel_r;", t, count=1),
     # a type-only declaration next to the row's: a row in every instantiation under another name
