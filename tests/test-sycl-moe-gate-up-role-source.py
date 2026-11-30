@@ -35,13 +35,16 @@ the Q1_0/NVFP4 direct MMID route runs ahead of. This gate holds both:
       wrapper calls the MMID entry;
   S5  a decline before the executor's first submission reaches the re-entry and not a throw: the executor marks its
       first submission once, after its scratch claim is marked used and after its last scratch decline, before its
-      first queue call, with no queue call before it; the deferred throw in the decline tail needs that mark; the call
-      site asks for the second pass right after the executor returns false, naming the cause the decline tail
-      recorded; a pass asks only through one helper, defined once after the seam, which warns once per (device, cause)
-      and names the node, and is the only writer of the request;
-  S6  after the first submission a deferred node's decline throws: the GEMM stage's tail throws for it, and the only
-      bare `return false;` statements after the mark are the GEMM tail's, the deferred-expert propagation (whose
-      declines go through the decline tail) and the build without oneDNN;
+      first queue call, with no queue call before it; the deferred throw in the decline tail needs that mark and no
+      drain of the submitted phases (a drained decline, a windowed op's deferred expert its window did not stage,
+      reaches the re-entry too: Inkling Task 29f2 (llama.cpp-8rmg)); the call site asks for the second pass right
+      after the executor returns false, naming the cause the decline tail recorded; a pass asks only through one
+      helper, defined once after the seam, which warns once per (device, cause) and names the node, and is the only
+      writer of the request;
+  S6  after the first submission a deferred node's undrained decline throws: the GEMM stage's tail throws for it
+      after its drain, and the only bare `return false;` statements after the mark are the GEMM tail's, the
+      deferred-expert propagation (whose declines go through the decline tail, after the drain) and the build without
+      oneDNN;
   S7  the prompt count skips a node's second pass, whose snapshot its first pass counted, and so does every other
       per-call count the MMID entry keeps, read from one flag defined at the entry before the first of them: the
       decode-route census's call count, the call counts of the two host-time probes (the whole-call timer and the
@@ -151,7 +154,7 @@ LAMBDA = "auto try_pp_onednn_f16_batched = [&]() -> bool {"
 DECLINE_FN = ("const auto decline_batched = [&](moe_pp_batched_refusal refusal, const char * detail, "
               "int64_t expert_id, bool route_logged) -> bool {")
 DECLINE_RECORD = "pp_batched_refusal = refusal;"
-DEFERRED_THROW = "if (pp_direct_deferred && pp_batched_submitted) {"
+DEFERRED_THROW = "if (pp_direct_deferred && pp_batched_submitted && !pp_batched_drained) {"
 SUBMITTED = "pp_batched_submitted = true;"
 MARK_USED = "batched_scratch_claim.mark_used();"
 LAST_SCRATCH_DECLINE = "return reject_batched(moe_pp_batched_refusal::SCRATCH_SLOT_SIZE, nullptr);"
@@ -167,7 +170,7 @@ REQUEST_BODY = ('{ if (ggml_sycl_moe_pp_direct_reentry_first(ctx.device, cause))
 REQUEST_CALL = "request_direct_reentry("
 REQUEST_WRITE = "g_mmid_direct_reentry.requested = dst;"
 REENTRY_BLOCK = ('if (pp_direct_deferred) { request_direct_reentry(pp_batched_refusal, "the batched executor declined '
-                 'the node before its first submission"); return; }')
+                 'the node before its first submission or after draining it"); return; }')
 ROW_MAP_REENTRY = ('if (!dev_row_mappings.get()) { release_prompt_down_soa_once(false); if (pp_direct_deferred) { '
                    'request_direct_reentry(moe_pp_batched_refusal::ROW_MAP_STAGING, "the prompt row-map staging did '
                    'not fit before the batched executor ran"); return; } ggml_sycl_moe_pp_refuse_staging(')
@@ -652,13 +655,16 @@ def self_test(raws: dict[str, str]) -> int:
                 [("            batched_scratch_claim.mark_used();\n",
                   "            stream->wait();\n            batched_scratch_claim.mark_used();\n")])
     expect_fail("decline-throws-unsubmitted", "S5", B,
-                [("                if (pp_direct_deferred && pp_batched_submitted) {",
+                [("                if (pp_direct_deferred && pp_batched_submitted && !pp_batched_drained) {",
                   "                if (pp_direct_deferred) {")])
+    expect_fail("drained-decline-throws", "S5", B,
+                [("                if (pp_direct_deferred && pp_batched_submitted && !pp_batched_drained) {",
+                  "                if (pp_direct_deferred && pp_batched_submitted) {")])
     expect_fail("decline-forgets-cause", "S5", B,
                 [("                pp_batched_refusal  = refusal;\n", "")])
     expect_fail("reentry-throws", "S5", B,
-                [("first submission\");\n            return;\n        }",
-                  'first submission\");\n            throw ggml_sycl_fallback_error(\"declined\");\n        }')])
+                [("after draining it\");\n            return;\n        }",
+                  'after draining it\");\n            throw ggml_sycl_fallback_error(\"declined\");\n        }')])
     expect_fail("request-warns-every-time", "S5", B,
                 [("        if (ggml_sycl_moe_pp_direct_reentry_first(ctx.device, cause)) {",
                   "        if (true) {")])
@@ -777,7 +783,7 @@ def main(argv: list[str]) -> int:
         print(e)
         return 1
     print("PASS: the fused gate_up role is its own role, and the direct MMID route steps aside for the batched "
-          "executor only until the executor's first submission")
+          "executor until the executor's first submission, or until a decline has drained what it submitted")
     return 0
 
 

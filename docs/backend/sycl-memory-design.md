@@ -2080,11 +2080,13 @@ cached bundles also hold.
 **R13's exits, traced from the first submission to the retain.** The executor is the lambda `try_pp_onednn_f16_batched`
 (gs 101635-103432); these lines are read at the tip of the branch that adds its lease hold (`llama.cpp-ll1y`).
 
-1. The leases. The WOQ arm reads no ring window (`pp_stream_windowed` needs `!pp_woq_arm`, gs 101859-101861), so
-   each of its experts is a card expert: the route's lease, a copy of the resolved operand's (gs 95064), moves into
-   the expert (gs 101959) and the expert into `active_experts` (gs 101977), a local of the lambda (gs 101816). On the
-   f16 arm a deferred expert, a host expert of an op that reads ring windows, takes its ring slot's handle as its lease
-   in the phase loop (gs 102913). `active_experts` grows nowhere after the first submission.
+1. The leases. MXFP4's WOQ arm reads no ring window (`pp_stream_windowed` needs `!pp_woq_arm || pp_woq_nvfp4`, gs
+   101859-101861 at that tip, where it needed `!pp_woq_arm`; Inkling Task 29f2 (llama.cpp-8rmg)), so each of its
+   experts is a card expert: the route's lease, a copy of the resolved operand's (gs 95064), moves into the expert (gs
+   101959) and the expert into `active_experts` (gs 101977), a local of the lambda (gs 101816). On the f16 arm, and on
+   NVFP4's windowed WOQ arm since Inkling Task 29f2 (llama.cpp-8rmg), a deferred expert, a host expert of an op that
+   reads ring windows, takes its ring slot's handle as its lease in the phase loop (gs 102913). `active_experts` grows
+   nowhere after the first submission.
 2. The queue. Each repack is given `ctx.stream()` (gs 102526, 102538, 102543) and submits on it (`convert.cpp` 2106,
    2126, 2706, 2726, 2831; the shape-gate fallbacks pass it on, 2066 and 2675), after copying the vector by value into
    its kernel arguments (`convert.cpp` 2082-2085, 2686-2689, 2818-2821; the fallbacks' own copies at 1635-1638 and
@@ -2110,7 +2112,10 @@ cached bundles also hold.
    its `return false` (gs 102872). The drain is `lease_hold.drain()` (gs 102832-102834). A barrier on `gemm_events`
    completes after each GEMM, each of which was submitted with `{ deps_in }` (gs 103034, 103043, 103053), a plain
    barrier submitted after the repacks and the phase's dequants (gs 103009). The deferred-expert declines (gs 102894,
-   102901, 102906, then the phase loop's `return false` at 102966) drain the same way; the WOQ arm never takes them.
+   102901, 102906, then the phase loop's `return false` at 102966) drain the same way, on the f16 arm and on NVFP4's
+   windowed WOQ arm, whose phase repacks the window's slots before its read gate; MXFP4's WOQ arm never takes them
+   (Inkling Task 29f2 (llama.cpp-8rmg)). Once drained, a decline of a node the direct MMID route deferred re-enters
+   that route instead of throwing (`pp_batched_drained`); the GEMM stage's failure still throws.
 6. The exception exit. Any other exception after the first submission unwinds through `lease_hold`'s destructor (gs
    102372-102391), which drains as step 5 does on any exit that has not held the leases. The calls that can throw there
    are many; among them a later launch of a repack or a dequant, the profile markers and the kernel profiler's record,

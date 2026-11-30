@@ -300,8 +300,12 @@ NVFP4_GEMM_CALL = ("group_event = DnnlGemmWrapper::woq_gemm_batch_nvfp4( ctx, st
 NVFP4_SCALES_INIT = ("sycl::half * woq_nvfp4_scales = pp_woq_nvfp4 ? "
                      "reinterpret_cast<sycl::half *>(batched_weight_bytes + nvfp4_planes.scale_offset_bytes) : "
                      "nullptr;")
-NVFP4_REPACK_CALL = ("repack_nvfp4_to_woq_nk_batched(repack_srcs.data(), n_slots, batched_weight_bytes, "
-                     "woq_nvfp4_scales, static_cast<int>(ne00), static_cast<int>(ne01), ctx.stream(), ctx.device);")
+# The repack writes the range [begin, end) of the dense planes (Inkling Task 29f2 (llama.cpp-8rmg)): every active
+# expert up front, or one windowed phase's, each expert at its own plane, as the GEMM reads it.
+NVFP4_REPACK_CALL = ("repack_nvfp4_to_woq_nk_batched( repack_srcs.data(), n_slots, "
+                     "batched_weight_bytes + begin * nvfp4_planes.nibble_bytes, "
+                     "woq_nvfp4_scales + begin * nvfp4_planes.scale_halves, static_cast<int>(ne00), "
+                     "static_cast<int>(ne01), ctx.stream(), ctx.device);")
 # The admission's checks on the dense planes: the header's block and scale group are ggml-common.h's, its plane sizes
 # are the admission's own per-expert sizes, and the planes end inside the slots the admission asked for.
 NVFP4_BLOCK_ASSERT = ("static_assert(QK_NVFP4 == moe_pp_woq_nvfp4_block && "
@@ -1336,9 +1340,13 @@ def claim_r_failure_drain(s):
         fails.append("a failed GEMM stage does not drain exactly once, before its XMX_TILED throw")
     if "ext_oneapi_submit_barrier" in fail_body:
         fails.append("a failed GEMM stage keeps a barrier of its own beside the shared drain")
-    # The helper forwards to the lease hold's drain, which an unwind of the executor runs too.
-    if lam[drain_at:match_close(lam, drain_at + len(DRAIN_HEAD) - 1)] != DRAIN_HEAD + " lease_hold.drain(); }":
-        fails.append("drain_submitted_phases does not forward to the lease hold's drain")
+    # The helper forwards to the lease hold's drain, which an unwind of the executor runs too, and then marks the
+    # submitted phases drained, which lets a deferred node's decline go back to the direct route (Inkling Task 29f2
+    # (llama.cpp-8rmg)).
+    if (lam[drain_at:match_close(lam, drain_at + len(DRAIN_HEAD) - 1)]
+            != DRAIN_HEAD + " lease_hold.drain(); pp_batched_drained = true; }"):
+        fails.append("drain_submitted_phases does not forward to the lease hold's drain and then mark the phases "
+                     "drained")
     hold_at = lam.find(HOLD_DRAIN_HEAD)
     if hold_at < 0 or hold_at > drain_at or lam.count(HOLD_DRAIN_HEAD) != 1:
         return fails + ["the lambda has no lease hold whose drain is defined once, ahead of drain_submitted_phases"]
@@ -1994,8 +2002,14 @@ MUTANTS = [
     # The first scale plane at the slot's start, over the nibbles, or the repack writing its scales there.
     ("u", "sycl", "reinterpret_cast<sycl::half *>(batched_weight_bytes + nvfp4_planes.scale_offset_bytes)",
      "reinterpret_cast<sycl::half *>(batched_weight_bytes)"),
-    ("u", "sycl", "n_slots, batched_weight_bytes, woq_nvfp4_scales, static_cast<int>(ne00)",
-     "n_slots, batched_weight_bytes, reinterpret_cast<sycl::half *>(batched_weight_bytes), static_cast<int>(ne00)"),
+    ("u", "sycl", "woq_nvfp4_scales + begin * nvfp4_planes.scale_halves, static_cast<int>(ne00)",
+     "reinterpret_cast<sycl::half *>(batched_weight_bytes), static_cast<int>(ne00)"),
+    # The repack writing a windowed phase's experts from the first expert's planes (Inkling Task 29f2
+    # (llama.cpp-8rmg)): each phase would overwrite expert 0's nibbles, or its scales.
+    ("u", "sycl", "n_slots, batched_weight_bytes + begin * nvfp4_planes.nibble_bytes,",
+     "n_slots, batched_weight_bytes,"),
+    ("u", "sycl", "woq_nvfp4_scales + begin * nvfp4_planes.scale_halves, static_cast<int>(ne00)",
+     "woq_nvfp4_scales, static_cast<int>(ne00)"),
     # The admission's checks on the dense planes dropped, or the header's constants tied to literals instead of to
     # ggml-common.h's, or the helper counting with literals again.
     ("u", "sycl", NVFP4_USED_ASSERT, ""),

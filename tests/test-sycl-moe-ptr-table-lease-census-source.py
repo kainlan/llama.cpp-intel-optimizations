@@ -1106,7 +1106,9 @@ R13_CHAIN = [
     ("SOA repack", flex("repack_mxfp4_soa_to_woq_coalesced_batched(repack_srcs.data(),")),
     ("lease retain", flex("auto retain_expert_leases_until = [&](const sycl::event & until) { "
                           "lease_hold.hold_until(until); };")),
-    ("drain", flex("auto drain_submitted_phases = [&]() { lease_hold.drain(); };")),
+    # The drain marks the phases drained once the leases are held, so a deferred node's decline may re-enter the
+    # direct route (Inkling Task 29f2 (llama.cpp-8rmg)); the mark moves no lease.
+    ("drain", flex("auto drain_submitted_phases = [&]() { lease_hold.drain(); pp_batched_drained = true; };")),
     ("drain before the GEMM stage's throws", flex("drain_submitted_phases(); if (tiled_claimed_op) {")),
     ("GEMM stage's catch", flex("} catch (const std::exception & e) { return gemm_stage_failed(e.what()); }")),
     ("declined scratchpad", flex("if (gemm_declined) { return gemm_stage_failed(")),
@@ -1307,7 +1309,8 @@ R13_HOLD_PUBLISH = "                    ggml_sycl::retain_handles_until_event_or
 R13_HOLD_HELD = "                    held = true;\n"
 R13_HOLD_RESERVE = "                    leases.reserve(experts.size());\n"
 R13_DRAIN_FORWARD = ("            auto drain_submitted_phases = [&]() {\n"
-                     "                lease_hold.drain();\n            };\n")
+                     "                lease_hold.drain();\n"
+                     "                pp_batched_drained = true;\n            };\n")
 NVFP4_REPACK_DECL = "void repack_nvfp4_to_woq_nk_batched(const void * const * srcs,"
 # A cover for R8, R9 or R10 written the way their dispatchers hold their other temporaries: the table's dispatch bundle
 # moved into the dispatcher's own `local_temps`, released after its kernel. The dispatcher-body pins read no

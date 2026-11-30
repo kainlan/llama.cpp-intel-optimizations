@@ -643,17 +643,19 @@ PHASE_LOOP = "for (size_t p = 0; p < phases.size() && !gemm_declined; ++p) {"
 DECL = "uint32_t phase_launches = 0;"
 DEQUANT = "dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems); ++phase_launches;"
 GEMM = "half_readers[phase.buffer].push_back(*group_event); ++phase_launches;"
+# A windowed NVFP4 phase's WOQ repack, one call (Inkling Task 29f2 (llama.cpp-8rmg)).
+REPACK = "repack_woq_experts(phase.begin, phase.end); ++phase_launches;"
 HANDOFF = ("} catch (const std::exception & e) { return gemm_stage_failed(e.what()); } if (pp_stream_windowed) { "
            "ctx.moe_stream->window_launched(pp_stream_layer, pp_stream_role, p, phase_launches); } }")
 
 
 def claim_launches(sycl: str) -> bool:
-    """The phase counts each dequant kernel and each GEMM group it submits, and hands the count to window_launched
-    after its GEMM stage, on a windowed op, once in the file."""
+    """The phase counts each dequant kernel, its WOQ repack call (a windowed NVFP4 phase) and each GEMM group it
+    submits, and hands the count to window_launched after its GEMM stage, on a windowed op, once in the file."""
     n = norm(sycl)
     loop = body(n, PHASE_LOOP)
-    return (loop.count(DECL) == 1 and loop.count(DEQUANT) == 1 and loop.count(GEMM) == 1
-            and loop.count("++phase_launches;") == 2 and loop.endswith(HANDOFF)
+    return (loop.count(DECL) == 1 and loop.count(DEQUANT) == 1 and loop.count(REPACK) == 1 and loop.count(GEMM) == 1
+            and loop.count("++phase_launches;") == 3 and loop.endswith(HANDOFF)
             and n.count("window_launched(") == 1)
 
 
@@ -666,6 +668,7 @@ def test_launches_mutants():
     assert not claim_launches(mutate(SYCL, "p, phase_launches);", "p, 2u);"))
     # a launch kind not counted
     assert not claim_launches(mutate(SYCL, DEQUANT, DEQUANT.replace(" ++phase_launches;", "")))
+    assert not claim_launches(mutate(SYCL, REPACK, REPACK.replace(" ++phase_launches;", "")))
     assert not claim_launches(mutate(SYCL, GEMM, GEMM.replace(" ++phase_launches;", "")))
     # handed over before the GEMM stage counted its groups
     call = " if (pp_stream_windowed) { ctx.moe_stream->window_launched(pp_stream_layer, pp_stream_role, p, " \
