@@ -589,7 +589,7 @@ Two ordering facts:
 
 | File/Directory | Tasks | Conflict Risk |
 |----------------|-------|---------------|
-| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 4d (R13's row and exits; after 4c), 4e (row P3 and the census intro; after 4d), 4f (rows R5a, R8, R9 and R10; after 4e), 4g (rows R1, R2 and R5c; after 4f), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
+| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 4d (R13's row and exits; after 4c), 4e (row P3 and the census intro; after 4d), 4f (rows R5a, R8, R9 and R10; after 4e), 4g (rows R1, R2 and R5c; after 4f), 6b (the no-wait rule's two paragraphs and "Model-scoped reclaim"), 6d (three bullets of the arms of `release_entry_allocation_locked`), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
 | `docs/design/sycl-canonical-memory-architecture.md` | 1, 8a, 9, 18b, 22a, 23 | Low: disjoint lines (T1 184 and 773-785, T22a section 3, the L4 row 1598 for 8a and 23), except the L4 row, where T8a reorders the per-device cache locks to the code's nesting and inserts `retired_room_mutex_`, and T23 drops `managed_allocs_mutex_` (no dependency orders them: whichever merges second rebases over the other's edit of the same line and keeps T8a's order), and except T1's deviation list after 184, one line each for 9, 18b and 22a (unordered among themselves: rebase over the neighbour's one-line change) |
 | `.claude/rules/sycl-backend.md`, `CLAUDE.md` | 1 | None (CLAUDE.md only on the lead's yes) |
 | `ggml/src/ggml-sycl/unified-cache.cpp` | 5b, 5c (the expert host fallback, uc 10432-10593), 6a, 6b, 6c, 6d (sequential: 6b, 6c, 6d; 6a any time before 6d), 7, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 11, 12, 13a, 14b, 15b (uc 37225-37336), 18a, 18b, 18c, 21-d (llama.cpp-75zh, `moe_preallocate_inference_buffers` uc 30172, request 30209), 22a, 22b, 23 | **High.** One worktree per task, merged in dependency order. At most 2 concurrent, T21-d counted among them (round 10, M-2), and only when their functions are disjoint: deferred-free/retire/zone code (C) vs loan/admit code (B, D) vs `unified_alloc`/`allocate` (E) vs the load-time planners (15b, 21-d). Rebase before review. |
@@ -599,7 +599,7 @@ Two ordering facts:
 | `ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp` | 4b, 8c (header lines and one `run_case`), 12, 13a, 13b, 14a, 14b, 18a, 18b, 18c, 19a | Medium: append-only `run_case` lines |
 | `tests/test-sycl-moe-exec-window-source.py`, `tests/test-sycl-moe-pp-batched-types-source.py` (existing contracts of the batched executor) | 4d (regrades the drain claims; `test-sycl-moe-gate-up-role-source.py` is run, not edited) | None (single task) |
 | `ggml/src/ggml-sycl/tests/test-mem-handle-eviction.cpp` | 2; 7 only if T3's findings move its cases there | Low |
-| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6a, 6b, 6c, 6d (one case each, above the three host-fallback cases; 6b's is `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8a rewrites and 8b and 8g extend; round 10c), 7, 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (T8a's `lazy_drain`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
+| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6a, 6b, 6c, 6d (one case each, in that order, above `host fallback`; 6b's is `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8a rewrites and 8b and 8g extend; round 10c), 7, 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (T8a's `lazy_drain`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
 | `tests/test-sycl-lazy-reclaim-refusal-source.py` | 8d (creates), 10, 8g, 9, 11 | Sequential (8d → 10 → 8g → 9 → 11) |
 | `ggml/src/ggml-sycl/mem-ops.cpp`, `mem-ops.hpp` | 14a (5b reads mem-ops.hpp) | None |
 | `ggml/src/ggml-sycl/queue-profiling.hpp` | 6d (include only) | None |
@@ -635,7 +635,7 @@ Two ordering facts:
 | `tests/test-sycl-mem-copy-mapped-bounce-source.py`, `tests/test-sycl-moe-stream-bounce-source.py` | 14a, 16b (each creates its own) | None |
 | New single-task source contracts: `test-sycl-mem-handle-eviction-gate-source.py` (2), `test-sycl-moe-ptr-table-lease-census-source.py` (4a, then 4c, 4d, 4e, 4f, 4g, sequential), `test-sycl-direct-stage-source-lease-source.py` (5a; 5c adds a pinned block and its table row), `test-sycl-model-reclaim-release-source.py` (6b creates, then 6c and 6d extend, sequential; round 10c), `test-sycl-mem-copy-mapped-bounce-source.py` (14a), `test-sycl-<cohort>-zone-source.py` (each T21), `test-sycl-moe-swap-driver-source.py` (15, read) | as listed | None |
 | `ggml/src/ggml-sycl/CMakeLists.txt` (test registrations) | 2, 3, 5c (the mock's pinned-refusal registration, after T3's block; round 10d), 8g (the mock's profiling registration, after T3's block), 16a | Low: disjoint blocks |
-| New docs: `docs/backend/sycl-lazy-reclaim-mock-findings.md`, `sycl-mapped-expert-drop-spike.md`, `sycl-raw-exit-census.md`, `artifacts/lazy-reclaim-census/`, `docs/backend/data/lazy-reclaim/` | 3, 12, 20 (its census reads uc, uh and gs and edits none), L0 (done: `baseline-9f4b7c0e3.md`), L0b (`baseline-<M0b>.md`; round 10d, M-2), 24 (`README.md`) | None |
+| New docs: `docs/backend/sycl-lazy-reclaim-mock-findings.md`, `sycl-mapped-expert-drop-spike.md`, `sycl-raw-exit-census.md`, `artifacts/lazy-reclaim-census/`, `docs/backend/data/lazy-reclaim/` | 3, 6d (the findings doc's item 8), 12, 20 (its census reads uc, uh and gs and edits none), L0 (done: `baseline-9f4b7c0e3.md`), L0b (`baseline-<M0b>.md`; round 10d, M-2), 24 (`README.md`) | None |
 
 No task edits `ggml/src/ggml-sycl/mem-handle.cpp` or `mem-handle.hpp`: T4a and T4b work in gs and the loan fixture,
 and T7 only reads `mem_handle`. There is no T2 → T4 → T10 chain: T2 is independent, and T10 depends on T4a and T4b for
@@ -8940,23 +8940,37 @@ pinned site block and its table row:
 
 ### Task 6: Each retire records its last command's event; the event-less deferred frees go (llama.cpp-8kul)
 
-**Status (2026-11-30, drafter `draft-t6-a1`; plan review rounds 1, 2a and 2d applied):** split into Tasks 6a, 6b,
-6c and 6d below. 6a and 6b are being implemented; 6c and 6d are not started.
-Every cite of code is read at master `4bd013174d`. `unified-cache.cpp`, `unified-cache.hpp`,
-`mem-handle.hpp`, the mock, `tests/CMakeLists.txt` and `debt.json` are unchanged at master `3ebe2ceddc`;
-`ggml-sycl.cpp` is not (T4b's merge `a0be68e43f` and daee's merge `3ebe2ceddc` moved it), so read its cites at
-`4bd013174d` (`git show 4bd013174d:ggml/src/ggml-sycl/ggml-sycl.cpp`). `docs/backend/sycl-memory-design.md` moved
-2 lines (the hunk below applies with offset 2), and the static-storage inventory was regenerated after `4bd013174d`,
-so each part regenerates it instead of applying a row.
+**Status (2026-11-30, round 3, drafter `draft-t6-b1`; plan review rounds 1, 2a and 2d applied to the earlier text,
+plan review rv-t6-plan-r3 to this one):** split into Tasks 6a, 6b, 6c and 6d below. 6a (tip `1f4d9e5ef2`) and 6b
+(tip `30c01e9bd8`) are implemented, reviewed and merged: 6a as master `d52628be88`, 6b as master `1b41c2e968`. Their
+text stays as planned, with an "As implemented" paragraph each: the code and the tracker's departures comments win
+over their hunks. 6c and 6d are not started. They are re-anchored on `97940d92fd`, 6b's branch tip after it merged
+master `56342ee61a` and 6a's tip: the tree 6c starts from. Master `1b41c2e968` has the same tree.
 
-**How the code below was checked.** Each part was applied by script, in order, to a scratch copy of `4bd013174d`.
-On that copy the drafter ran:
-- the new source contract, RED on the part's base and GREEN on its tip;
-- the alloc-zone checker, its witnesses, the lifecycle source contract and the static-storage classification check;
-- `clang-format-19 --dry-run --Werror` on every touched line range.
+Where the cites are read:
+- 6c, 6d, the premise below and the list of `enqueue_deferred_free` calls: at `97940d92fd`
+  (`git show 97940d92fd:<path>`), unless the cite says otherwise. `unified-cache.cpp` is unchanged from `4bd013174d`
+  up to line 17344, so a uc cite below that line reads the same at both.
+- gs (`ggml/src/ggml-sycl/ggml-sycl.cpp`) cites: at `4bd013174d`, as drafted. Master's merges since moved some.
+- 6a's and 6b's planned text and the three facts from Task 5b's review: at `4bd013174d`, as drafted. Their "As
+  implemented" paragraphs are read at `97940d92fd`.
+- 6c's hunk headers are at `97940d92fd`, 6d's at 6c's tip. Each part regenerates the static-storage inventory
+  instead of applying a row.
+
+**How the code below was checked.** 6c and 6d were applied by script, in order, to a scratch copy of
+`97940d92fd` (6d on top of the 6c tree). On those copies the drafter ran, with miniconda's python3 first on PATH:
+- the source contract: on the part's RED tree without `--self-test` (the FAIL lines) and with it (the `did not apply`
+  lines), and with `--self-test` on its tip;
+- the alloc-zone checker and its `--witnesses` run, the lifecycle source contract with `GGML_SYCL_WITNESS_CHECKS=1`,
+  the direct-stage source lease contract, `test-sycl-stream-dma-refusal-source`, and the static-storage audit with
+  `--check` and `--check-classification`;
+- the 43 source contracts the earlier draft swept (with lifecycle and alloc-zone, 45 result lines) on `97940d92fd`,
+  6c's tip and 6d's tip. On `97940d92fd`: 45 result lines, every one rc 0;
+- `clang-format-19 --dry-run --Werror --lines=A:B` on every touched C++ range, and a 120-column check.
 
 Outputs are quoted in each part. The C++ (product code and mock cases) was **not compiled or run**: each mock output
-below is the expected one, not a measured one.
+below is the expected one, not a measured one. 6a's and 6b's figures are the implementers', the reviewers' and the
+lead's, from the tracker.
 
 **Why four parts.** The single task held four behaviours. Each has its own failure, its own RED and its own lead
 check:
@@ -8968,9 +8982,31 @@ check:
 | 6c (`llama.cpp-lhy2`) | A model-scoped reclaim releases each erased entry once, through its owner (the old step 2b, round 10d C1). | mock `release once`; contract extension | 6b | 6d |
 | 6d (`llama.cpp-tncu`) | A retire frees behind its last write, not behind a barrier on every queue, unless its entry records no write. The event-less raw free is deleted, and the event-less managed free is renamed for its one caller (the old steps 1, 2, 4, 5b, 6, 7 and RED 1, and step 0's readiness query; step 0's skip counter moves to T8g). | mock `no barrier`; contract extension | 6a, 6b, 6c | T7, T8a, T8b, T8g, T9, T10, T11 |
 
-**Merge order:** the filed edges order 6b before 6c, and 6a and 6c before 6d. 6a may merge at any point before 6d
-(6b's dependency text). Each part's mock case and `run_case` line go above the three host-fallback cases
-(mock 1021-1027). `host fallback dropped` must stay last: it leaves a queued free for the shutdown's pre-census pass.
+**Merge order:** the filed edges order 6b before 6c, and 6a and 6c before 6d. 6b's branch already contains 6a's tip
+(`97940d92fd` merged `1f4d9e5ef2`), so master took 6a (`d52628be88`), then 6b (`1b41c2e968`), and takes 6c, then 6d.
+
+**The mock's run order** (read from the code at `97940d92fd`; the drafter did not run the mock). `main` runs, in order
+(mock 1290-1305): lease event, full zone, dma resize, dma handout, dma slice after resize (6a), lazy model reclaim
+(6b), host fallback, host fallback keeps its bytes, host fallback ready event, lease bag (4e), host fallback dropped.
+What the order rests on:
+- `host fallback dropped` runs last. The mock's comment above it requires that, so no later pass releases the free it
+  leaves for the shutdown, which `main` checks (mock 1312-1315).
+- `run_case` (mock 217-230) checks after each case that no retired entry is pending, every WEIGHT byte is back and
+  the retained store is empty. Its `settle` runs no deferred-free pass, so a case starts with an empty deferred queue
+  only if the case before it drained it.
+- At `97940d92fd` 6b's case depends on that: its reclaim releases every queued free that has an event, so a free
+  another case left would come back in the same call. It sits right after 6a's case, whose end drains the queue.
+  `dma resize` and `dma slice after resize` depend on it too: each counts the `sycl::free` calls of a gated pass after
+  a bare pass that neither waits nor checks (mock 856, 993), and each runs right after a case that ends with a wait
+  and a pass (`full zone`, `dma handout`).
+
+From 6c no case that counts what a pass or a model-scoped reclaim returns depends on another case having emptied the
+queue. 6c adds a mock helper, `drain_deferred_frees` (after `run_case`), that waits the queue, runs one deferred-free
+pass and checks that nothing is pending. 6c calls it first in 6b's case, in its own, and in the two DMA cases that
+count the `sycl::free` calls of a gated pass (`dma resize`, `dma slice after resize`); 6d calls it first in its case.
+With `run_case`'s checks, each of those cases then starts from a known state wherever its line sits above
+`host fallback dropped`. 6c's `release once` goes right after `lazy model reclaim`, and 6d's `no barrier` right after
+`release once`; step 1 of each says what the case needs and what it leaves.
 
 **Tickets.** 6a `llama.cpp-bgu1`, 6b `llama.cpp-hrje`, 6c `llama.cpp-lhy2`, 6d `llama.cpp-tncu`. Each part's heading
 and commit subjects name its own ticket. `llama.cpp-8kul` is their parent and depends on `llama.cpp-tncu`, so text
@@ -9001,16 +9037,16 @@ own tip and again on its merge commit; no part's arms are batched with another p
   slot's owner. The slice kernel that reads the slot depends on that copy (`kernel_deps{ copy_evt }`, uc 19480), and
   from 6a it holds the slot's owner until its own event. So the write and the read are both covered.
 
-**Premise shared by 6b, 6c and 6d (read at 4bd013174d).** Readers are covered by leases, not by a barrier. A retire
-finalizes only an entry whose in-use count is zero. Where a reader holds no lease, a barrier was the only cover, so
-each path is listed:
+**Premise shared by 6b, 6c and 6d (uc cites at `97940d92fd`; gs cites at `4bd013174d`).** Readers are covered by
+leases, not by a barrier. A retire finalizes only an entry whose in-use count is zero. Where a reader holds no lease,
+a barrier was the only cover, so each path is listed:
 - **Expert entries (`release_entry_allocation_locked`, uc 17236-17304).** MoE readers hold the table's leases, retired
   behind a barrier on the execution queue (T4a rows P1-P5, R1-R5; T4b proves P5). P10's drop has no barrier. The three
   decode readers that relied on the bag alone retain their own bundles from T4c on. Fill sources are leased by their
   callers (T5a).
-- **Entries a model-scoped reclaim erases.** `weight_entry_reclaimable` (uc 17988) refuses an entry that is leased
+- **Entries a model-scoped reclaim erases.** `weight_entry_reclaimable` (uc 18073) refuses an entry that is leased
   beyond the caller's own leases, owned by a live model, or whose buffer owner is alive. `reclaim_weight_entries`
-  waits `queue_`, `dma_queue_` and `bcs_queue_` before it scans (uc 18369-18382). The comment at uc 18519-18528 says
+  waits `queue_`, `dma_queue_` and `bcs_queue_` before it scans (uc 18454-18467). The comment at uc 18604-18613 says
   a load "is NOT a quiescent point for other models". The premise holds because the erased entries are unleased and
   owned by no live model. 6b's release rests on each queued free's own wait, not on the boundary.
 - **Entries `ensure_cached` builds (the graph prestage's cache arm, gs 125320).** Owner-backed (uc 10071), with no
@@ -9022,8 +9058,8 @@ each path is listed:
   first (`eviction_tier`, uc 15217-15219). It takes the host arm (uc 17265-17272), which returns the block to its zone
   at once with no event, before and after 6d: no barrier ever covered it, and llama.cpp-l956 covers its readers too.
 - **Other owner-backed entries with no recorded write.** Only tests make them: `allocate_slot`'s owned slots (owner
-  at uc 13944 or 13994, no write event; its callers are tests) and `ensure_cached_alloc`'s entries (owner at uc 27801,
-  and uc 27722 on a realloc, no write event; no production caller, tests/test-sycl-unified-memory-e2e.cpp:33). Their
+  at uc 13944 or 13994, no write event; its callers are tests) and `ensure_cached_alloc`'s entries (owner at uc 27894,
+  and uc 27815 on a realloc, no write event; no production caller, tests/test-sycl-unified-memory-e2e.cpp:33). Their
   readers were not traced; they keep the same barrier. Two producers that look like these are not:
   `register_ready`'s production call (gs 5367) completes the entry `direct_stage_expert` published, which records its
   write (uc 11082-11083); and `register_host_expert_owned` stores its owner as the entry's storage owner too
@@ -9031,33 +9067,67 @@ each path is listed:
   arm (uc 17246-17250), which frees nothing and submits no barrier, before and after 6d.
 - **DMA staging (6a).** The slice kernel is the only reader after the copy, and from 6a it holds the slot's owner.
 
-**Every `enqueue_deferred_free` call at 4bd013174d.** All are in uc: nothing outside uc calls one, and
-`tests/test-sycl-unified-memory-e2e.cpp:54` is a comment.
+**Every `enqueue_deferred_free` call at `97940d92fd`.** All are in uc: nothing outside uc calls one.
+`tests/test-sycl-unified-memory-e2e.cpp:54` is a comment, and `tests/test-sycl-zone-reset-audit-source.py:480` names
+`enqueue_deferred_free(ref, *ev)` as text, a call that stays.
 - `(ref, event)`:
-  - uc 10463, 10992, 11308 and 25155: these stay;
-  - uc 17259: stays, as the owner arm's branch for an entry with a write event (6d step 4).
+  - uc 10463, 10992, 11308 and 25248: these stay;
+  - uc 17259: stays, as the owner arm's branch for an entry with a write event (6d step 4);
+  - uc 19019, 6a's pool release, `enqueue_deferred_free(alloc, sycl::event{})`: stays. A default-constructed event
+    reads complete, so 6a's frees are not event-less and 6d leaves them alone.
 - `(ref)`:
   - uc 17260: becomes `enqueue_deferred_free_behind_all_queues(ref)`, the owner arm's branch for an entry with no
     recorded write (6d step 4);
-  - uc 17318, inside the raw overload: takes the raw overload's event (6d step 5);
-  - uc 18926: 6a.
+  - uc 17318, inside the raw overload: takes the raw overload's event (6d step 5).
 
   6d renames the overload `enqueue_deferred_free_behind_all_queues`, so its one caller is visible (6d step 5).
 - `(ptr, size)`:
   - uc 17303: 6d step 5;
-  - uc 18038: goes with `free_stale_weight_allocs` in 6c;
-  - uc 18933: goes in 6a.
+  - uc 18123: goes with `free_stale_weight_allocs` in 6c.
 
   6d replaces the overload with `(ptr, size, event)`.
-- The declarations are at uh 6771-6775.
+- The declarations are at uh 6776-6778, beside `enqueue_deferred_zone_free` (uh 6779).
 
 ---
 
 ### Task 6a: A DMA slice holds its staging slot's owner until its own event, and the pool's release queues no barrier (llama.cpp-bgu1)
 
-**Status:** in implementation (2026-11-30). Anchored on master `4bd013174d`. The edits were applied by script to a
-scratch copy and are
-clang-format-clean on their lines. The Python checks in step 4 were run there. The mock was not compiled or run.
+**Status:** implemented and reviewed (spec review PASS, quality review PASS). Tip `1f4d9e5ef2` on `task/lr-t6a`:
+`72e760218c` RED, `24ffe48438` GREEN, `6b8bbe9e23` and `1f4d9e5ef2` the review fixes. It is merged to master as
+`d52628be88` (the gated merge of `1f4d9e5ef2` onto `56342ee61a`), and llama.cpp-bgu1 is closed. 6b's branch carries
+the same tip (`97940d92fd`). The code and the tracker's departures comments (llama.cpp-bgu1) win over the hunks
+below, which are the planned text, read at `4bd013174d`.
+
+**As implemented** (read at `97940d92fd`):
+- **The RED case streams two slots.** The quality review (M1) found that a one-slot, one-slice case passes a retain of
+  `staging.owners[0]` for every slice. The case now streams two slots and two slices of `EXPERT_BYTES / 2` behind
+  one gate: its copy half is at mock 936-972, the case at mock 974-1075. Its RED message is the planned one (mock
+  1055-1057). What it prints differs from step 1: `  old slots P0 P1, a pass with the slices gated: sycl::free calls
+  N, owners live=A B` (mock 1052-1054) and `  after the slices, a drain and a pass: an owner live=C` (mock 1067). The
+  implementer ran it: clean, `sycl::free calls 0, owners live=1 1`, then `an owner live=0`. With the retain of
+  `owners[0]`, and with the retain deleted, it FAILs at the RED message with `sycl::free calls 1, owners live=0 0`.
+  The case reads the live bits after it opens the gate, so under a mutant the bits are not diagnostic; the free count
+  is.
+- **Comments the reviews rewrote:** the `dma handout` probe's (mock 1118-1119; spec review M1), the default copy's
+  (uc 19551-19554; quality M3) and the retain's (uc 19571-19575; quality M4). A new comment above
+  `dma_stream_slice_fn` states what a slice function's event must cover (uh 5968-5970; quality M2). The release's
+  comment (uc 19013-19016) also says why the free is queued, not dropped: the release runs on a stream's thread
+  under `dma_staging_mutex_`.
+- **The code is the planned code.** The release (uc 19012-19022) queues each owner with
+  `enqueue_deferred_free(alloc, sycl::event{})` (uc 19019), and `stream_dma` retains `staging.owners[slot]` to
+  `kernel_evt` (uc 19576) before `buffer_events[slot]` is set.
+- **Measured at 6a's tip** (implementer, re-run by both reviewers): alloc-zone `G-CATCH=608` and PASS (607 from 6b,
+  which deletes a key); lifecycle PASS; `test-sycl-stream-dma-refusal-source` 8 passed; static-storage `--check` and
+  `--check-classification` rc 0 after a regeneration (line drift only); the mock 2 of 2 on `opencl:cpu`.
+- **Lead device arms at `1f4d9e5ef2`:** the GPT-OSS B50 chat gate passed. `test-mul-mat-host-streaming` passed as a
+  test and is **not verified** as an arm: it printed no `[UNIFIED-CACHE] DMA stream:` line and
+  `stream_dma_non_device_arrivals` stayed 0, so the run never reached `stream_dma` (the case "Lead device arms"
+  below foresees). The binaries were rebuilt under the arms (tracker comment c-ho3f). The merge gate ran both again
+  on `d52628be88`: the GPT-OSS B50 gate passed, and the host-streaming arm again printed no `DMA stream:` line
+  (`stream_dma_non_device_arrivals` 0), so on a GPU nothing exercises the changed path; the mock on `opencl:cpu`
+  covers it.
+- **Follow-ups filed:** llama.cpp-jqhz (`shutdown_resources`' raw staging arms) and llama.cpp-ousj (two concurrent
+  `stream_dma` calls share slots unordered).
 
 **Track:** C2c  **Depends on:** 5b (merged: the handout's owner copies, `retain_handles_until_event` at mh 967, and
 the default copy's owner retain), 5c (merged: the mock's case order).  **Must merge before:** 6d (edge
@@ -9425,15 +9495,42 @@ not this change.
 
 ### Task 6b: A model-scoped reclaim returns the frees queued when it is called, in the same call, after waiting their events (llama.cpp-hrje)
 
-**Status:** in implementation (2026-11-30). Anchored on master `4bd013174d`. Applied by script to a scratch copy on
-top of 6a. The new
-contract was run RED and GREEN there (outputs below), and the alloc-zone, lifecycle and static checks were run. The C++
-was not compiled. The mock was not run.
+**Status:** implemented and reviewed (spec review PASS, quality review PASS). Tip `30c01e9bd8` on `task/lr-t6b`:
+`a41025512e` RED, `775c152fdd` GREEN, `0db648d959` and `30c01e9bd8` the review fixes. The branch then merged master
+`56342ee61a` (`bd2b782d4d`) and 6a's tip (`97940d92fd`). It is merged to master as `1b41c2e968` (the gated merge of
+`97940d92fd` onto `d52628be88`, 2026-11-30; the merged tree equals `97940d92fd`'s), and llama.cpp-hrje is closed.
+The merge gate ran every device arm on the merge commit: the mock's three reclaim arms and the B50 eviction test (21
+run, 21 passed, 0 skipped) among them. Whether a GPU teardown finds a queued zone free with an event to wait was not
+measured. The code and the tracker's departures comments (llama.cpp-hrje) win over the hunks below, which are the
+planned text, read at `4bd013174d`.
+
+**As implemented** (read at `97940d92fd`):
+- **Run order.** The `run_case` line is right after 6a's (mock 1295), above the host-fallback cases and master's
+  `lease bag`, not last: the case needs an empty deferred queue ("The mock's run order" above). From 6c the case
+  drains the queue itself first (6c step 1), and its position stops mattering.
+- **The contract has 19 mutants, not 14.** The spec review (M3) added two checks: the release follows the end of the
+  direct-stage table block, not its lock line, and the copy takes no free out of `deferred_frees_` before its
+  release. The quality review (M4) widened the second to swaps and moves, required the waited mark after the wait,
+  and made the lock test a regex. The five new mutants: "release inside the direct-stage table block", "a snapshot
+  that takes the frees out", "a snapshot that swaps the frees out", "a free marked waited before its wait" and "a
+  wait under a cache lock". So step 2's code block below is not the file; 6c and 6d edit the file as it is at
+  `97940d92fd`.
+- **Comments the reviews rewrote:** the wait loop's proof (uc 17855-17860) and the declaration comment of
+  `wait_then_release_queued_frees` (uh 7008-7010). They say that none of this cache's own locks is held, that a model
+  free holds `g_cache_rw_mutex` shared, and that the walk's callers skip the walk while a graph is in flight.
+- **The design doc.** `docs/backend/sycl-memory-design.md` is in the file scope (below): three paragraphs now name
+  the model-scoped reclaim's waits.
+- **Measured** (implementer; re-run by the lead and the reviewers): the contract PASS and `self-test PASS (19
+  mutants)`; on `a41025512e`'s uc and uh, the six FAIL lines of step 2; alloc-zone `G-CATCH=607` and PASS; lifecycle
+  PASS; static-storage `--check` and `--check-classification` rc 0. The mock on `opencl:cpu`, 2 of 2: each arm prints
+  `WEIGHT available before the stage 233832448, when the call returns 233832448`.
+- **Lead device arms at `97940d92fd`:** `mem-handle-eviction` (21 of 21 in the binary's tally) and the GPT-OSS B50
+  chat gate passed. Not measured: whether a device teardown finds a queued zone free with an event.
+- **Follow-ups filed:** llama.cpp-awfp (pin the reclaim's entry points to the lifecycle callers) and llama.cpp-8hny
+  (a watchdog around the drain and the per-free waits).
 
 **Track:** C2c  **Depends on:** none open. Its text applies on 6a's tip, and its `run_case` line goes after 6a's. No
-filed edge orders it after 6a. If it merges first: applied in the order 6b, 6c, 6a, 6d on a scratch copy of
-4bd013174d, every hunk lands with an offset except the mock's `run_case` hunk in 6b, 6c and 6d, whose line then goes
-after whichever case is last; 6a's own hunks still apply. *Measured with `patch`.*
+filed edge orders it after 6a; its branch now contains 6a's tip (`97940d92fd`), so 6a merged first.
 **Must merge before:**
 - 6c (edge `hrje -> lhy2`): 6c's RED needs the same-call release to pass.
 - 6d: on a profiling run, 6d's arena arm queues a model-scoped reclaim's own zone frees.
@@ -9461,11 +9558,24 @@ unchanged; the line cites below are re-read at 4bd013174d.
   after the direct-stage source-lease block (1124-1130).
 - Test, mock: a helper, three named reclaim arms and the case, before `}  // namespace` (mock 980). The `run_case`
   goes after 6a's.
+- Modify `docs/backend/sycl-memory-design.md` (spec review M4; quality review M2 and M3; lines at `97940d92fd`): the
+  paragraphs "Nothing else decides" (83-86) and "On a run with queue profiling" (88-96) name the model-scoped
+  reclaim's waits as the exception to the no-wait rule, and "Model-scoped reclaim" (108-117, through "Its modes
+  (`weight_reclaim_mode`):") describes its last step and the locks its callers hold.
 - Regenerate `docs/backend/sycl-static-storage-inventory.csv`.
 
 **Description.** At 4bd013174d a model-scoped reclaim queues frees but releases none in the call:
-- The queued frees include an owner that a retire queued before the call (uc 17259-17260), and from 6c and 6d the
-  reclaim's own.
+- The queued frees include an owner that a retire queued before the call (uc 17259-17260), and the reclaim's own.
+  Read at `97940d92fd` (spec review M5 said the scan's erase queues the owner arm's frees; the code does not):
+  - the reclaim's own come only from `free_stale_weight_allocs`, called at uc 18824, before the release. Its last
+    arm (uc 18123) hands a block outside the arena and the layout pool to the raw overload, which queues it behind
+    `submit_barrier_all()`: through the `(ref)` overload for a tracked allocation (uc 17318, 17351-17376), directly
+    for an untracked one (uc 17336-17346). Its host, arena and layout-pool arms (uc 18110-18121) free at once and
+    queue nothing;
+  - the scan's `erase_entry_locked` (uc 17480-17487) lowers the retired count and erases the node. It queues nothing,
+    and an erased entry's `direct_alloc_owner` copy goes with the node.
+
+  6c makes each erased entry release once, through its owner; 6d moves a retire's free behind its last write.
 - `reclaim_weight_entries` contains no deferred walk (read: no `process_deferred_frees` or `deferred_frees_` in uc
   18349-18801).
 - `release_model_slot` (uc 18338-18343) and `reset_model_weight_entries` (uc 18345) only call it.
@@ -9473,7 +9583,8 @@ unchanged; the line cites below are re-read at 4bd013174d.
 The owner's rule (2026-11-28) is that the room queued when the call is made comes back in the same call. The design,
 unchanged from round 10d:
 1. **Copy.** Under `deferred_frees_mutex_`, copy (sequence, event) of every queued free that has an event.
-2. **Wait.** Wait each copy with no cache lock held. That is a host wait at a model boundary. Read at 4bd013174d:
+2. **Wait.** Wait each copy holding none of this cache's own locks (a model teardown holds `g_cache_rw_mutex`
+   shared). That is a host wait at a model boundary. Read at 4bd013174d:
    - `MODEL_TEARDOWN`: `ggml_sycl_release_model_slot_resources` (gs 11281, the call at gs 11320) and
      `ggml_sycl_abort_owner_effects_noexcept` (gs 11995, the call at gs 12043) reach it through
      `unified_cache_release_model_slot`, which holds `g_cache_rw_mutex` shared across `release_model_slot`
@@ -9500,6 +9611,26 @@ unchanged from round 10d:
 The frees stay queued throughout, so every room figure and a concurrent miss see them. The walk and this release
 share one body.
 
+**The graph gate** (lines at `97940d92fd`; spec review M1, with the quality review's corrections). Each caller of the
+deferred walk reads `g_graph_compute_active` first and skips the walk while a graph is in flight. It does not wait:
+the frees stay for a later walk (uc 9680, 13859, 14644, 15151, 15201 and 27663; `process_deferred_frees_public`
+returns early, uc 17630). This release does not read the flag. A model boundary is not quiescent for other models (the
+comment at uc 18604-18613), and the base reclaim already returns room there whatever the flag
+(`free_stale_weight_allocs`' `zone_free`, uc 18119, and `release_entry_allocation_locked`'s arena arm, uc
+17274-17279). Each free this release takes waited its own event:
+- A leased reader holds its entry to its own kernel's event (T4a and T4c; T4b proves it on the device), the premise
+  T10 removes the gate on.
+- An entry read with no lease (`ensure_cached`'s, llama.cpp-l956) frees behind `submit_barrier_all()` (uc
+  17197-17234): a barrier on `queue_`, `dma_queue_`, `bcs_queue_` and the compute queue bound at the last graph
+  boundary. Without a TP queue, `queue_` is every context's execution queue on the device
+  (`ggml_sycl_execution_queue_for_device`, common.hpp 6452-6460), so the barrier covers every context's device work
+  submitted before it.
+
+The locks held around the waits: on a model teardown `unified_cache_release_model_slot` holds `g_cache_rw_mutex`
+shared across the call (uc 30646), and each production caller (gs 11320, 11627, 12043 and 48846) holds a
+`ggml_sycl_replan_token`. 6b's implementer and its quality review traced the tokens; the drafter did not re-trace
+them. The wait loop's comment (uc 17855-17860) states this.
+
 What changed from the round-10d text:
 - **A G-CATCH guard.** The alloc-zone contract's G-CATCH rule requires `catch (const ggml_sycl_fallback_error &) {
   throw; }` before a `catch (...)`, or a debt key. The new wait's `catch (...)` gets the guard.
@@ -9517,7 +9648,7 @@ What changed from the round-10d text:
 
   *Expected, not run.*
 - [ ] `test-sycl-model-reclaim-release-source` and its `--self-test`:
-  - pass on 6b's tip (`self-test PASS (14 mutants)`);
+  - pass on 6b's tip (`self-test PASS (19 mutants)`);
   - fail on 6a's tip with the six lines quoted in step 2.
 
   *Measured.*
@@ -10169,11 +10300,18 @@ void unified_cache::wait_then_release_queued_frees() {
      // declaration comment in unified-cache.hpp for why that is sound and for the
 ```
    Lock order:
-   - At the call no lock is held.
+   - At the call none of this cache's own locks is held. On a model teardown `unified_cache_release_model_slot`
+     holds `g_cache_rw_mutex` shared (uc 30646 at `97940d92fd`), and every production caller holds a
+     `ggml_sycl_replan_token`.
    - The copy takes `deferred_frees_mutex_` alone.
    - The release takes `rw_mutex_` unique, then `deferred_frees_mutex_`. That is the walk's order: its caller holds
      `rw_mutex_` (uc 17629) and the walk takes `deferred_frees_mutex_` (uc 17645).
-   - `zone_free` takes the allocator group mutex inside both (L4).
+   - `zone_free` takes the zone's allocator group mutex, `allocator_group::mutex` (uh 7226), through
+     `arena_allocator_group_mutex` (uc 31454; the lock at uc 32057), inside both. That mutex is L5: uh 10240 calls it
+     so, and the canonical lock table puts `rw_mutex_` and `deferred_frees_mutex_` at L4
+     (docs/design/sycl-canonical-memory-architecture.md 1617). Lines at `97940d92fd`. The spec review named it
+     `vram_zone::alloc_mutex` (uh 134), which the table's L5 row (1618) lists; no code locks that member (only the
+     comments at uc 6652 and 31801 name it), and the L5 row does not name `allocator_group::mutex`.
 
 6. **GREEN: the stale debt key.** In `scripts/sycl-alloc-zone-contract/debt.json`:
 ```diff
@@ -10193,7 +10331,7 @@ void unified_cache::wait_then_release_queued_frees() {
 
 7. **Checks on 6b's tip (measured):**
    - `python3 tests/test-sycl-model-reclaim-release-source.py --self-test` prints
-     `model-reclaim release source contract: self-test PASS (14 mutants)`, then
+     `model-reclaim release source contract: self-test PASS (19 mutants)`, then
      `model-reclaim release source contract: PASS`. rc 0.
    - The lifecycle contract prints `lifecycle source contract: PASS`.
    - `python3 scripts/audit-sycl-static-storage.py --check-classification` fails first with
@@ -10210,8 +10348,9 @@ void unified_cache::wait_then_release_queued_frees() {
 its merge commit. Sample GPU host backing before and about 5 s after each run.
 
 **Gotchas:**
-- The wait runs with no cache lock held. Do not move the call into a scope that holds `direct_stage_mutex_` or
-  `rw_mutex_`: the release takes `rw_mutex_` and would deadlock, and the witness reports it.
+- The wait runs holding none of this cache's own locks (a model teardown holds `g_cache_rw_mutex` shared). Do not
+  move the call into a scope that holds `direct_stage_mutex_` or `rw_mutex_`: the release takes `rw_mutex_` and would
+  deadlock, and the witness reports it.
 - The contract pins the call's callers to `reclaim_weight_entries`, `shutdown_resources` and
   `release_for_no_live_model`. This part adds no teardown call. `note_model_load_abort` holds `rw_mutex_` and waits
   for no device, so it must not call it.
@@ -10226,45 +10365,56 @@ its merge commit. Sample GPU host backing before and about 5 s after each run.
 - GREEN: `sycl: a model-scoped reclaim waits each queued free's event and releases it in the same call
   (llama.cpp-hrje)`. Paths: `ggml/src/ggml-sycl/unified-cache.cpp`, `ggml/src/ggml-sycl/unified-cache.hpp`,
   `scripts/sycl-alloc-zone-contract/debt.json`, `docs/backend/sycl-static-storage-inventory.csv`.
+- As implemented, two review-fix commits follow: `0db648d959` (the wait comment, the contract's two new checks and
+  the design doc) and `30c01e9bd8` (the uc and uh comments, the contract and the design doc again). Both are
+  path-scoped and end `(llama.cpp-hrje)`.
 
 ---
 
 ### Task 6c: A model-scoped reclaim releases each erased entry once, through its owner (llama.cpp-lhy2)
 
-**Status:** not started. Anchored on master `4bd013174d`. Applied by script on top of 6b. The contract was run RED
-and GREEN, and the other checks were run. The C++ was not compiled and the mock was not run.
+**Status:** not started; anchored on `97940d92fd`, the tree after 6a and 6b (master `1b41c2e968` has the same tree);
+applied by script to a scratch copy; contracts run RED and GREEN there; the C++ was not compiled; the mock was not
+run.
 
 **Track:** C2c  **Depends on:** 6b (edge `hrje -> lhy2`). The RED's last two checks pass only with the same-call
 release, and the contract file is 6b's.  **Must merge before:** 6d (edge `lhy2 -> tncu`). 6d deletes
-`enqueue_deferred_free(ptr, size)`, which `free_stale_weight_allocs` calls (uc 18038) until 6c deletes it.
+`enqueue_deferred_free(ptr, size)`, which `free_stale_weight_allocs` calls (uc 18123) until 6c deletes it.
 
-**File scope** (lines at 4bd013174d):
+**File scope** (lines at `97940d92fd`):
 - Modify uc:
-  - **RED:** a PRIVATE_TESTING refusal counter before `arena_unregister_exact_if_unleased_locked` (uc 31402), bumped
-    at its two `return false;` (uc 31407, 31411-31412).
-  - **GREEN, in `reclaim_weight_entries`:** the `to_free` push (uc 18693-18697) becomes
-    `release_entry_allocation_locked(entry);`. The declaration `std::vector<stale_weight_alloc> to_free;` (uc 18404)
-    and the `free_stale_weight_allocs(to_free);` call (uc 18739) go.
-  - **GREEN:** `free_stale_weight_allocs` (uc 18020-18041) is deleted, and the comment in `note_buffer_owner_dead`
-    that names it (uc 18101-18105) is reworded.
+  - **RED:** a PRIVATE_TESTING refusal counter before `arena_unregister_exact_if_unleased_locked` (uc 31495), bumped
+    at its two `return false;` (uc 31500, 31504-31505).
+  - **GREEN, in `reclaim_weight_entries`:** the `to_free` push (uc 18778-18782) becomes
+    `release_entry_allocation_locked(entry);`. The declaration `std::vector<stale_weight_alloc> to_free;` (uc 18489)
+    and the `free_stale_weight_allocs(to_free);` call (uc 18824) go.
+  - **GREEN:** `free_stale_weight_allocs` (uc 18105-18126) is deleted, and the comment in `note_buffer_owner_dead`
+    that names it (uc 18186-18190) is reworded.
 - Modify uh:
   - delete `stale_weight_alloc` and its comment (uh 4479-4486);
-  - delete the declaration of `free_stale_weight_allocs` and its comment (uh 6999-7001);
+  - delete the declaration of `free_stale_weight_allocs` and its comment (uh 7013-7014, with the blank line after it);
   - the RED's accessor after 6b's.
-- Modify `tests/test-sycl-model-reclaim-release-source.py`: pin the owner release, unconditional, and add three
-  mutants.
-- Test, mock: one case before `}  // namespace`, and its `run_case` after 6b's.
+- Modify `tests/test-sycl-model-reclaim-release-source.py`: pin the owner release, unconditional, add four mutants,
+  and take `free_stale_weight_allocs(` out of `AFTER_RELEASE_FORBIDDEN`.
+- Test, mock (all RED):
+  - the helper `drain_deferred_frees` after `run_case` (mock 217-230);
+  - a call to it, first in the two DMA cases that count a gated pass's frees,
+    `probe_dma_slice_keeps_its_staging_owner_across_a_resize` (after mock 816) and
+    `dma_slice_submitted_after_a_resize_keeps_its_staging_owner` (after mock 985);
+  - a call to it, first in 6b's case `lazy_model_reclaim_returns_its_zone_frees` (after mock 1226);
+  - one case before `}  // namespace` (after mock 1254), which calls it first, and its `run_case` right after 6b's
+    (mock 1295). Step 1 says why the position is not load-bearing.
 - Regenerate the static-storage inventory.
 
-**Description (read at 4bd013174d).** `reclaim_weight_entries` builds `to_free` with a copied three-field owner test:
-`!entry.storage_owner && !entry.non_owning_external_host && !entry.allocation_released_via_owner` (uc 18693-18694).
+**Description (read at `97940d92fd`).** `reclaim_weight_entries` builds `to_free` with a copied three-field owner test:
+`!entry.storage_owner && !entry.non_owning_external_host && !entry.allocation_released_via_owner` (uc 18778-18779).
 That test omits `direct_alloc_owner`, so a direct-staged entry is released twice:
-1. The erase (`it = erase_entry_locked(it);`, uc 18713) drops the entry's owner, whose release returns the block.
-2. `free_stale_weight_allocs` (uc 18739, then 18033-18034) names the same pointer to `zone_free(WEIGHT, ptr)`.
-   `arena_unregister_exact_if_unleased_locked` refuses it: no record, or a leased one (uc 31407, 31411).
+1. The erase (`it = erase_entry_locked(it);`, uc 18798) drops the entry's owner, whose release returns the block.
+2. `free_stale_weight_allocs` (uc 18824, then 18118-18119) names the same pointer to `zone_free(WEIGHT, ptr)`.
+   `arena_unregister_exact_if_unleased_locked` refuses it: no record, or a leased one (uc 31500, 31504).
 
-For a host-fallback entry the second free reaches `host_zone_free` or `host_pool_free` (uc 18025-18030), which do
-not refuse. The comment in `note_buffer_owner_dead` (uc 18101-18108) names the same omission as the bug fixed there by
+For a host-fallback entry the second free reaches `host_zone_free` or `host_pool_free` (uc 18110-18115), which do
+not refuse. The comment in `note_buffer_owner_dead` (uc 18186-18193) names the same omission as the bug fixed there by
 calling `release_entry_allocation_locked`.
 
 Once 6d can queue an arena free behind an event, such a second free could outlive the address and free a later tenant
@@ -10287,25 +10437,31 @@ The per-arm table of what that function does with an erased entry carries over u
   - after GREEN, passes.
 
   *Expected, not run.*
-- [ ] The contract (`--self-test`):
-  - passes on 6c's tip (`self-test PASS (17 mutants)`);
-  - fails on 6b's tip with the seven lines quoted in step 2.
+- [ ] The contract, run from the worktree root with miniconda's python3 first on PATH:
+  - on 6c's tip, `python3 tests/test-sycl-model-reclaim-release-source.py --self-test` prints
+    `model-reclaim release source contract: self-test PASS (23 mutants)`, then
+    `model-reclaim release source contract: PASS`; rc 0;
+  - on the RED commit, `python3 tests/test-sycl-model-reclaim-release-source.py` (no `--self-test`) prints the seven
+    lines quoted in step 2; rc 1. With `--self-test` the RED commit prints only four
+    `self-test FAIL: mutant '...' did not apply` lines (the new mutants need GREEN's release line): `the copied owner
+    test`, `a guarded owner release`, `an owner release in its own block` and `an owner release under a braceless
+    guard`; rc 1.
 
   *Measured.*
 - [ ] `stale_weight_alloc`, `free_stale_weight_allocs` and `to_free` are gone from the tree (the contract checks
   this).
-- [ ] Measured: alloc-zone PASS (G-CATCH 607) and lifecycle PASS. The static check passes after the regeneration,
-  which adds `g_test_zone_free_refusals`.
+- [ ] Measured: alloc-zone PASS (G-CATCH 607), its witnesses `51 check(s), 0 wrong`, and lifecycle PASS. The static
+  check passes after the regeneration, which adds `g_test_zone_free_refusals`.
 - [ ] **Lead, GPU, one run each at 6c's tip, and again on its merge commit (its own gated merge):** the GPT-OSS B50
   chat gate. A teardown erases direct-staged experts and dense weights, and both now take the owner path. The mock
   runs with them (host-only; the implementer runs it too).
 
 **Steps:**
 
-1. **RED: the refusal counter.** Before `arena_unregister_exact_if_unleased_locked` (uc 31402). The one-line `if` at
-   uc 31407 becomes a braced block:
+1. **RED: the refusal counter.** Before `arena_unregister_exact_if_unleased_locked` (uc 31495). The one-line `if` at
+   uc 31500 becomes a braced block:
 ```diff
-@@ -31489,16 +31462,32 @@
+@@ -31492,16 +31465,32 @@
      return true;
  }
  
@@ -10342,7 +10498,7 @@ The per-arm table of what that function does with an erased entry carries over u
 ```
    uh, after 6b's accessor:
 ```diff
-@@ -9380,6 +9368,10 @@
+@@ -9383,6 +9371,10 @@
  // How many times a model-scoped reclaim has copied the queued frees it then waits and releases, so a test can tell
  // that the copy is taken.
  uint64_t unified_cache_test_model_release_snapshots() noexcept;
@@ -10354,7 +10510,60 @@ The per-arm table of what that function does with an erased entry carries over u
  namespace detail {
  // Narrow compatibility bridge for allocation sites still returning alloc_handle.
 ```
-   The mock case, before `}  // namespace`:
+   The helper, after `run_case`, and its calls: first in the two DMA cases that count a gated pass's frees, and first
+   in 6b's case. The helper is the wait and the pass that end the DMA cases (mock 1071-1072 in 6a's case, 1125-1126 in
+   `dma handout`), then 6b's queue check (mock 1205) turned around. Each DMA case keeps its own bare pass after it:
+```diff
+@@ -229,6 +229,17 @@
+     CHECK_EQ(graph_retained_handle_count(), 0, msg);
+ }
+ 
++// Brings the deferred-free queue to a known-empty state: waits the queue, runs one deferred-free pass and checks that
++// nothing is pending. A case that counts what a pass or a model-scoped reclaim returns calls it first, so it does not
++// depend on the case before it having drained the queue.
++void drain_deferred_frees(unified_cache * cache, sycl::queue & q, const char * name) {
++    q.wait();
++    cache->process_deferred_frees_public();
++    char msg[160];
++    std::snprintf(msg, sizeof(msg), "%s: a free queued before the case survived a wait and a pass", name);
++    CHECK(!cache->has_pending_deferred_frees(), msg);
++}
++
+ // Stage, hold a lease on an incomplete event, retire, pass, open, drain, pass. The zone's free bytes are printed at
+ // every step, so the run shows which step gives the room back.
+ void probe_retired_entry_waits_for_its_lease_event(unified_cache * cache, sycl::queue & q) {
+```
+```diff
+@@ -814,6 +825,7 @@
+ // a pass that returns with the count unmoved released no owner. Neither outcome depends on timing.
+ void probe_dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cache, sycl::queue & q) {
+     std::printf("a DMA slice copy holds its staging buffer's owner across a resize of the pool:\n");
++    drain_deferred_frees(cache, q, "dma resize");
+     constexpr size_t SLOTS = 1;
+     // The source must be one the copy reads directly: an endpoint mem-ops cannot show to be host USM takes its staged
+     // copy, which waits on the copy's dependencies on this thread before it submits, so the gate below would hold the
+```
+```diff
+@@ -983,6 +995,7 @@
+ void dma_slice_submitted_after_a_resize_keeps_its_staging_owner(unified_cache * cache, sycl::queue & q) {
+     std::printf(
+         "a DMA slice submitted after a resize of the pool holds its staging buffer's owner to its own event:\n");
++    drain_deferred_frees(cache, q, "slice after resize");
+     constexpr size_t SLOTS = 2;
+     constexpr size_t SLICE = EXPERT_BYTES / SLOTS;
+     host_source      src(q, 0x5A);
+```
+```diff
+@@ -1224,6 +1237,7 @@
+ // retired expert's zone free is queued before the call, and no pass runs in between.
+ void lazy_model_reclaim_returns_its_zone_frees(unified_cache * cache, sycl::queue & q) {
+     std::printf("a model-scoped reclaim returns the zone frees queued when it is called, in the same call:\n");
++    drain_deferred_frees(cache, q, "lazy reclaim");
+ 
+     struct reclaim_arm {
+         const char * name;
+```
+   The mock case, before `}  // namespace`; it calls the helper first:
 ```cpp
 // A direct-staged entry that a model-scoped reclaim erases is released once, through its owner. A copied owner test
 // that omitted direct_alloc_owner sent its pointer to a second zone_free after the erase had returned the block.
@@ -10364,6 +10573,7 @@ The per-arm table of what that function does with an erased entry carries over u
 // entry (untagged: the mock has no load transaction), and then the load boundary, which erases it.
 void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sycl::queue & q) {
     std::printf("a model-scoped reclaim releases a direct-staged expert's block once:\n");
+    drain_deferred_frees(cache, q, "release once");
     host_source src(q, 0x3C);
     CHECK(src.ptr != nullptr, "release once: malloc_host for the source failed");
     if (!src.ptr) {
@@ -10395,7 +10605,7 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 }
 ```
 ```diff
-@@ -1230,6 +1268,7 @@
+@@ -1293,6 +1346,7 @@
      run_case("dma handout", probe_dma_handout_keeps_its_buffers_across_a_resize, cache, q);
      run_case("dma slice after resize", dma_slice_submitted_after_a_resize_keeps_its_staging_owner, cache, q);
      run_case("lazy model reclaim", lazy_model_reclaim_returns_its_zone_frees, cache, q);
@@ -10414,7 +10624,44 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
    `  load boundary: zone free refusals 1, entry kept 0, free queued 0, WEIGHT available X (X)`, then
    `FAIL: ...: release once: a zone free named the erased entry's pointer after its owner had returned it (got 1, want 0)`.
 
-2. **RED: the contract pins the owner release.** Edits to 6b's file:
+   Build and run it (host only; both registrations pin `opencl:cpu`), from the worktree root. `$S` is the lead
+   scratchpad of the implementer brief, on the home volume; make the directory once with `mkdir -p`:
+   `TMPDIR=$S/tmpdir-build-<task> PATH=/home/kainlan/miniconda3/bin:$PATH ./scripts/sycl-build.sh
+   test-sycl-lazy-reclaim-mock`, then `source /opt/intel/oneapi/setvars.sh --force; ctest --test-dir build -R
+   '^test-sycl-lazy-reclaim-mock(-pinned-refusal)?$' --output-on-failure -j 1`. At RED the main registration fails with
+   the FAIL line above and `test-sycl-lazy-reclaim-mock: 1 failure(s)`; at GREEN both print `... all ok`
+   (`test-sycl-lazy-reclaim-mock: all ok`, `test-sycl-lazy-reclaim-mock --pinned-refusal: all ok`). A SKIP or exit 77
+   is not a pass.
+
+   **Where the `run_case` line goes, and why the position is not load-bearing** (read from the code at `97940d92fd`;
+   the mock was not run): right after `lazy model reclaim` (mock 1295), above `host fallback`.
+   - What it needs when it starts: no queued free that a model-scoped reclaim would return. Its teardown and its load
+     boundary each release every queued free that has an event (6b), so an earlier case's queued WEIGHT free would
+     raise the zone's free bytes above `avail_before` and fail "the room is not back", and any free left queued would
+     fail "a free of the erased entry is still queued". The case makes that state itself: `drain_deferred_frees` runs
+     before `avail_before` is read, and a free that survives the drain fails the drain's own check, by name.
+     `run_case` guarantees the rest: no retired entry pending and the WEIGHT zone whole.
+   - What it leaves: nothing queued. At GREEN the load boundary queues the erased entry's owner behind its fill's
+     event, which the case waited, and 6b's release in the same call returns it; the case checks that the queue is
+     empty. At RED the erase returns the block through the owner and the second `zone_free` is refused, so nothing is
+     queued either. Like 6b's case, it leaves the live mask at 0 and no mirror rows, which is the state the cases
+     below already start from.
+   - The drain does not defeat the RED: the refusal and the queue the case checks come from its own stage, teardown
+     and load boundary, all after the drain.
+   - The two DMA cases' drains (this commit too) run before each case's bare pass, so a free an earlier case left is
+     released or named before the gated pass counts. At RED the only FAIL line must still be `release once`'s: the case
+     before each DMA case ends with a wait and a pass, so its drain should find nothing pending (read from the code,
+     not run).
+   - So the line may go anywhere above `host fallback dropped`, which runs last. It goes right after 6b's.
+
+2. **RED: the contract pins the owner release.** Edits to 6b's file as it is at `97940d92fd` (19 mutants). Against
+   the earlier draft, the mutants hunk is rewritten by hand (the mutants now follow "a wait under a cache lock", the
+   last of 6b's), and three hunks only took new context from 6b's review fixes. The `@@ -23` hunk also takes
+   `free_stale_weight_allocs(` out of `AFTER_RELEASE_FORBIDDEN` (lead ruling, round 4): once GREEN deletes the
+   function, the entry forbids nothing, and the check "the copied owner test's hand-off is still declared or defined"
+   fails if it comes back. The plan review rv-t6-plan-r3 (M1) anchored the mutants on code and added a check and a
+   mutant for a braceless guard. The self-test catches all 23 mutants on 6c's tip, and the RED lines below are the
+   same as before those edits:
 ```diff
 @@ -1,10 +1,12 @@
  #!/usr/bin/env python3
@@ -10432,10 +10679,10 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 +    direct_stage_mutex_ block, with no release or enqueue between that call and its one return;
    - the only callers are reclaim_weight_entries and the two cache teardowns that wait first;
    - every push into deferred_frees_ stamps the free's sequence first;
-   - the function copies (sequence, event) under deferred_frees_mutex_ and waits nothing inside that scope; it waits
+   - the function copies (sequence, event) under deferred_frees_mutex_, waits nothing inside that scope and takes no
 ```
 ```diff
-@@ -22,6 +24,8 @@
+@@ -23,11 +25,13 @@
  
  RELEASE = "wait_then_release_queued_frees"
  BODY = "release_deferred_free_entry_locked"
@@ -10444,19 +10691,26 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
  CALLERS = {"reclaim_weight_entries", "shutdown_resources", "release_for_no_live_model"}
  STATUS_READS = ("event_complete(", "reclaim_event_ready_nonblocking(", "command_execution_status",
                  "locked_event_ready(", "retired_record_ready_nonblocking(", "get_info<")
+-AFTER_RELEASE_FORBIDDEN = ("zone_free(", "enqueue_deferred_", "erase_entry_locked(", "free_stale_weight_allocs(",
+-                           "release_entry_allocation_locked(", "host_zone_free(")
++AFTER_RELEASE_FORBIDDEN = ("zone_free(", "enqueue_deferred_", "erase_entry_locked(", "release_entry_allocation_locked(",
++                           "host_zone_free(")
+ SNAPSHOT_LOCK = "std::lock_guard<std::mutex> deferred_lock(deferred_frees_mutex_);"
+ STAMP = "entry.sequence = ++deferred_free_sequence_;"
+ WAIT = "w.event.wait_and_throw();"
 ```
 ```diff
-@@ -34,6 +38,7 @@
+@@ -35,6 +39,7 @@
  CATCH_MARKED = CATCH.replace("{\n", "{\n            w.waited = true;\n", 1)
  SILENT_CATCH = r"(\} catch \(\.\.\.\) \{\n)\s*GGML_LOG_WARN\(\s*\"\[UNIFIED-CACHE\] model-scoped reclaim[^;]*;\n"
  SNAPSHOT_EVENT = "            w.event    = entry.event;\n"
-+OWNER_LINE = "the same pointer.\n            " + OWNER_RELEASE + "\n"
++OWNER_LINE = "            " + OWNER_RELEASE + "\n            if (entry.device_ptr) {\n"
  RELEASE_TEST = ("found == snapshot.end()", "found->sequence != entry.sequence", "!found->waited",
                  "!(entry.event == found->event)")
- 
+ TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])"
 ```
 ```diff
-@@ -67,16 +72,33 @@
+@@ -73,16 +78,35 @@
      return heads[-1].group(1) if heads else ""
  
  
@@ -10481,6 +10735,8 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 +        errors.append("the owner release is conditional: it is not in the erase's block")
 +    if owner >= 0 and reclaim[reclaim.rfind("\n", 0, owner) + 1:owner].strip():
 +        errors.append("the owner release is conditional: something precedes it on its line")
++    if owner >= 0 and not reclaim[:owner].rstrip().endswith((";", "{", "}")):
++        errors.append("the owner release is conditional: the line before it is a guard")
      call = RELEASE + "();"
      if reclaim.count(call) != 1:
          errors.append("reclaim_weight_entries does not call %s exactly once" % RELEASE)
@@ -10489,11 +10745,11 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 +    if owner < 0 or at < owner:
 +        errors.append("the release does not follow the owner releases")
      tables = reclaim.rfind("std::unique_lock<std::shared_mutex> lock(direct_stage_mutex_);")
-     if tables < 0 or at < tables:
-         errors.append("the release does not follow the direct-stage table block")
+     tables_open = reclaim.rfind("{", 0, tables)
+     if tables < 0 or at < tables_open + len(block_at(reclaim, tables_open)):
 ```
 ```diff
-@@ -133,7 +155,7 @@
+@@ -143,7 +167,7 @@
      errors = []
      uc = strip_comments(uc)
      uh = strip_comments(uh)
@@ -10504,10 +10760,10 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
          errors.append("%s has callers outside reclaim_weight_entries and the waiting teardowns: %s"
 ```
 ```diff
-@@ -177,6 +199,13 @@
-         "a failed wait marked waited": lambda u: u.replace(CATCH, CATCH_MARKED, 1),
-         "a silent catch": lambda u: re.sub(SILENT_CATCH, r"\1", u, count=1),
-         "an enqueue that stamps no sequence": lambda u: u.replace("        " + STAMP + "\n", "", 1),
+@@ -201,6 +225,15 @@
+             "    for (queued_free_wait & w : snapshot) {\n",
+             "    std::shared_lock<std::shared_mutex> held(rw_mutex_);\n"
+             "    for (queued_free_wait & w : snapshot) {\n", 1),
 +        "the copied owner test": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
 +            OWNER_RELEASE, "to_free.push_back(entry.device_ptr);"), 1),
 +        "a guarded owner release": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
@@ -10515,15 +10771,21 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
 +        "an owner release in its own block": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
 +            OWNER_RELEASE,
 +            "if (!entry.direct_alloc_owner.valid()) {\n                " + OWNER_RELEASE + "\n            }"), 1),
++        "an owner release under a braceless guard": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
++            OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid())\n                " + OWNER_RELEASE), 1),
      }
  
  
 ```
-   The two checks after the owner-release check pin that the release is unconditional: it sits in the erase's block,
-   and nothing precedes it on its line (review round 1, M4). Its two mutants guard the release with an `if`, on its
-   line and in a block of its own. On 6b's tip neither check fires: they read only a release that exists.
+   The three checks after the owner-release check pin that the release is unconditional: it sits in the erase's
+   block, nothing precedes it on its line (review round 1, M4), and the code before it ends a statement or a block,
+   so no braceless `if` guards it (rv-t6-plan-r3, M1). Its three mutants guard the release with an `if`: on its line,
+   in a block of its own, and on the line before it without braces. `OWNER_LINE` anchors every mutant on code, the
+   release and the `if (entry.device_ptr) {` after it (once in uc at 6c's and 6d's tips), so a reworded comment above
+   the release breaks no mutant. On 6b's tip none of the three checks fires: they read only a release that exists.
 
-   Measured on 6b's tip, rc 1:
+   Measured on `97940d92fd` (6b's tip; master `1b41c2e968` has the same tree) with this step's contract,
+   `python3 tests/test-sycl-model-reclaim-release-source.py` without `--self-test`, rc 1:
 ```
 FAIL: reclaim_weight_entries keeps a copied owner test: to_free
 FAIL: reclaim_weight_entries keeps a copied owner test: free_stale_weight_allocs
@@ -10534,9 +10796,9 @@ FAIL: reclaim_weight_entries does not release each erased entry through its owne
 FAIL: the release does not follow the owner releases
 ```
 
-3. **GREEN: release through the owner (uc 18693-18697).**
+3. **GREEN: release through the owner (uc 18778-18782).**
 ```diff
-@@ -18772,11 +18747,10 @@
+@@ -18775,11 +18750,10 @@
                  entry.pinned = false;
                  entries_unpinned++;
              }
@@ -10553,9 +10815,9 @@ FAIL: the release does not follow the owner releases
                  bytes_erased += entry.size;
              }
 ```
-   Then delete the `to_free` declaration (uc 18404) and the hand-off call (uc 18739):
+   Then delete the `to_free` declaration (uc 18489) and the hand-off call (uc 18824):
 ```diff
-@@ -18483,7 +18459,6 @@
+@@ -18486,7 +18462,6 @@
      zone_audit_site_visit audit("weight-reclaim", weight_reclaim_mode_name(mode),
                                  ggml_sycl_get_device_id_from_queue(queue_));
  
@@ -10565,7 +10827,7 @@ FAIL: the release does not follow the owner releases
      const size_t                    weight_avail_before   = zone_available(vram_zone_id::WEIGHT);
 ```
 ```diff
-@@ -18818,7 +18792,6 @@
+@@ -18821,7 +18795,6 @@
          audit.largest_free       = zone_largest_free(vram_zone_id::WEIGHT);
          audit.largest_free_valid = true;
      }
@@ -10574,14 +10836,21 @@ FAIL: the release does not follow the owner releases
      // reintroducing its abort.  A lease held on an entry no live model owns is
      // a leak by construction, not legitimate concurrency, so it is worth saying
 ```
-   The audit's `largest_free` (uc 18735-18738) is now read after the releases. That is intended: it reports the zone
-   as the reclaim left it.
+   The audit's `largest_free` read (uc 18820-18823) stays in place in this step. There it reads the zone after the
+   arena, host and pool frees and before an erased owner-backed entry's block returns, which happens in
+   `wait_then_release_queued_frees()`. The spec review found that, and a third commit on the task (`ea8d78f20f`)
+   moves the read to directly after that call, under a two-line comment, so that it reports the zone as the reclaim
+   leaves it. From that commit, the uc lines after that call are 2 higher than the lines Task 6d cites, and the
+   lines between the read's old place and the call are 4 lower; 6d's hunks apply by context. A fourth commit
+   (`c0f3820231`) regenerates the static-storage inventory, whose evidence columns cite those lines.
 
-4. **GREEN: delete the hand-off.** `free_stale_weight_allocs` (uc 18020-18041), `stale_weight_alloc` (uh 4479-4486)
-   and the declaration (uh 6999-7001). Nothing else uses them: read with `git grep` at 4bd013174d, only those lines
-   and the two uses in step 3 match. The reworded comment in `note_buffer_owner_dead` names no deleted function:
+4. **GREEN: delete the hand-off.** `free_stale_weight_allocs` (uc 18105-18126), `stale_weight_alloc` (uh 4479-4486)
+   and the declaration (uh 7013-7014, with the blank line after it). Nothing else uses them: read with `grep` at
+   `97940d92fd`, only those lines, the two uses in step 3 and the contract's `AFTER_RELEASE_FORBIDDEN` entry
+   `free_stale_weight_allocs(` match, besides this plan; step 2 takes that entry out. The reworded comment in
+   `note_buffer_owner_dead` names no deleted function:
 ```diff
-@@ -18099,29 +18099,6 @@
+@@ -18102,29 +18102,6 @@
      return true;
  }
  
@@ -10613,7 +10882,7 @@ FAIL: the release does not follow the owner releases
      live_model_mask_ = mask;
 ```
 ```diff
-@@ -18180,11 +18157,10 @@
+@@ -18183,11 +18160,10 @@
              // non_owning_external_host -- and release_entry_allocation_locked()
              // is the single place that knows all four.
              //
@@ -10649,8 +10918,8 @@ FAIL: the release does not follow the owner releases
  uint64_t unified_cache_mint_retention_identity() noexcept;
 ```
 ```diff
-@@ -7007,9 +6998,6 @@
-     // free with an event, waits each copy, and releases exactly those frees still queued with that sequence and event.
+@@ -7010,9 +7001,6 @@
+     // (sequence, event) of each queued free with an event, waits each copy, and releases those still queued as copied.
      void   wait_then_release_queued_frees();
  
 -    // Free allocations detached from entries_, after rw_mutex_ has been dropped.
@@ -10663,14 +10932,26 @@ FAIL: the release does not follow the owner releases
    clang-format does not realign the declaration block that `to_free` headed. The old text's "take that realignment"
    no longer applies.
 
-5. **Checks on 6c's tip (measured):**
-   - The contract with `--self-test` prints `self-test PASS (17 mutants)`, then `PASS`.
-   - Alloc-zone prints `G-CATCH=607` and PASS. Lifecycle prints PASS.
-   - The static check fails first with `added x1: ... symbol=g_test_zone_free_refusals ... owner_identity=process or
-     function lifetime (review required) ...`, and exits 0 after the regeneration.
-   - clang-format is clean on the touched ranges.
+5. **Checks on 6c's tip (measured on the scratch copy):**
+   - The contract with `--self-test` prints `model-reclaim release source contract: self-test PASS (23 mutants)`,
+     then `model-reclaim release source contract: PASS`. rc 0.
+   - Alloc-zone prints `G-CATCH=607` and `PASS: no new violation, no stale debt, no stale allowlist entry`. Its
+     `--witnesses` run prints `witnesses: 51 check(s), 0 wrong`. Lifecycle (`GGML_SYCL_WITNESS_CHECKS=1`) prints
+     `lifecycle source contract: PASS`.
+   - The direct-stage source lease contract passes 19 of 19 checks; `test-sycl-stream-dma-refusal-source` prints
+     `8 passed`.
+   - The static-storage audit first fails: `--check` with `ERROR: docs/backend/sycl-static-storage-inventory.csv is
+     stale; regenerate without --check`, and `--check-classification` with one line, `added x1:
+     file=ggml/src/ggml-sycl/unified-cache.cpp symbol=g_test_zone_free_refusals ... owner_identity=process or
+     function lifetime (review required) ...`. Regenerate with `python3 scripts/audit-sycl-static-storage.py`
+     (`inventory_rows=1738`); both then exit 0.
+   - The 43-contract sweep: 45 result lines, every one rc 0.
+   - clang-format is clean on the touched ranges (lines at 6c's tip): uc 18163:18166, 18753:18756, 31468:31475,
+     31481:31486 and 31491:31493; uh 9374:9377; the mock 232:242, 828, 998, 1240, 1269:1307 and 1349. No added line is
+     over 120 columns.
 
-   Expected for the mock (*not run*): `zone free refusals 0, entry kept 0, free queued 0`, with the room back.
+   The mock, run as in step 1 (*expected, not run*): `zone free refusals 0, entry kept 0, free queued 0`, with the
+   room back.
 
 **Lead device arms:** the GPT-OSS B50 chat gate once at 6c's tip and once on its merge commit, with host backing
 sampled, and the mock.
@@ -10680,12 +10961,21 @@ sampled, and the mock.
   retire already run it. Its locks nest inside `rw_mutex_` (L4).
 - The owner arm lowers `used_` for a `cache_budget_charged` owner (uc 17261). The old path left those bytes charged
   after the erase. This is intended.
+- From this part each erased owner-backed entry with no recorded write (on 6c's tip `ensure_cached`'s device entries
+  and the host fallback's copies; from 6d `ensure_cached`'s alone) queues its owner behind its own
+  `submit_barrier_all()`, a barrier on each of the cache's queues, submitted under `rw_mutex_` unique, and 6b's call
+  then waits each one. Before this part the erase returned such a block at once. A reclaim that erases N such entries
+  submits N barriers; nobody measured the cost. If a teardown is slow, share one barrier per reclaim (a follow-up);
+  do not skip the release. The lead reads this cost before the merge, on this part's GPT-OSS B50 arm and on the
+  merge gate's Mistral and GPT-OSS arms: each ends with a teardown.
 - `pool_allocated` or charged entries without an owner reach the asserts (uc 17286-17298). Such an entry is broken by
   construction: fix the producer, do not route around the assert (owner ruling 2026-11-16).
 - Whether a KV record can be an unleased tenant of a freed pointer was not confirmed (round 10d, C1.5). The fix does
   not depend on it.
 
 **Commits:**
+- The RED commit adds a namespace static (the refusal counter), so the static-storage check fails on the RED commit
+  alone until GREEN regenerates the CSV. Keep the CSV in GREEN, as written, unless the gate checks each commit.
 - RED: `test(sycl): a model-scoped reclaim must release a direct-staged block once (llama.cpp-lhy2)`. Paths:
   `ggml/src/ggml-sycl/unified-cache.cpp`, `ggml/src/ggml-sycl/unified-cache.hpp` (the refusal counter, PRIVATE_TESTING
   only), `tests/test-sycl-lazy-reclaim-mock.cpp`, `tests/test-sycl-model-reclaim-release-source.py`.
@@ -10697,11 +10987,14 @@ sampled, and the mock.
 
 ### Task 6d: A retire frees behind its last write, not behind a barrier on every queue, unless its entry records no write; the event-less raw free goes (llama.cpp-tncu)
 
-**Status:** not started. Anchored on master `4bd013174d`. Applied by script on top of 6c. The contract was run RED
-and GREEN, and the other checks were run. The C++ was not compiled and the mock was not run.
+**Status:** not started; anchored on `97940d92fd`, the tree after 6a and 6b (master `1b41c2e968` has the same tree);
+applied by script to a scratch copy; contracts run RED and GREEN there; the C++ was not compiled; the mock was not
+run.
 
 **Track:** C2c  **Depends on** (edges `bgu1 -> tncu`, `lhy2 -> tncu`):
-- 6a: the DMA release no longer calls an overload this part deletes or renames.
+- 6a: the DMA release no longer calls an overload this part deletes or renames. It calls
+  `enqueue_deferred_free(alloc, sycl::event{})` (uc 19019), the `(ref, event)` overload, which stays; a
+  default-constructed event reads complete.
 - 6b: the stamps in the overload this part rewrites, and the contract file.
 - 6c: `free_stale_weight_allocs`, the last other caller of `(ptr, size)`, is gone.
 - 3, 4a, 4b, 4c, 5a, 5b, 5c: merged.
@@ -10709,7 +11002,7 @@ and GREEN, and the other checks were run. The C++ was not compiled and the mock 
 **Must merge before:** T7, T8a, T8b, T8g, T9, T10 and T11. The cross-references after this task list what each of
 them names.
 
-**File scope** (lines at 4bd013174d):
+**File scope** (lines at `97940d92fd`; the hunk headers below are at 6c's tip):
 - Modify uc:
   - `#include "queue-profiling.hpp"` after uc 33;
   - after `event_complete` (uc 15641-15648): `reclaim_event_ready_nonblocking`;
@@ -10717,25 +11010,27 @@ them names.
   - **RED:** a PRIVATE_TESTING count at the top of `submit_barrier_all` (uc 17197);
   - `release_entry_allocation_locked`: the owner arm's two-way call (uc 17259-17260), the arena arm (uc 17274-17279)
     and the legacy call and its comment (uc 17300-17303);
-  - `enqueue_deferred_free(void *, size_t)` (uc 17306-17348) becomes `(void *, size_t, const sycl::event &)`;
-  - `enqueue_deferred_free(const managed_alloc_ref &)` (uc 17350-17374) is renamed
+  - `enqueue_deferred_free(void *, size_t)` (uc 17306-17349) becomes `(void *, size_t, const sycl::event &)`;
+  - `enqueue_deferred_free(const managed_alloc_ref &)` (uc 17351-17376) is renamed
     `enqueue_deferred_free_behind_all_queues`, and its catch gains the fallback guard;
-  - the status probes in `enqueue_deferred_free(ref, event)` (uc 17386-17392) and `enqueue_deferred_zone_free` (uc
+  - the status probes in `enqueue_deferred_free(ref, event)` (uc 17388-17394) and `enqueue_deferred_zone_free` (uc
     17412-17418).
 - Modify uh:
-  - `reclaim_event_ready_nonblocking` after `event_complete` (uh 6759);
-  - the enqueue declarations (uh 6771-6772);
+  - `reclaim_event_ready_nonblocking` after `event_complete` (uh 6764);
+  - the enqueue declarations (uh 6776-6777);
   - the RED's accessor after 6c's.
-- Modify `scripts/sycl-alloc-zone-contract/debt.json`: delete four keys (debt.json 762-765).
-- Modify `tests/test-sycl-model-reclaim-release-source.py`: `check_retire_events`, 10 uc mutants and 1 uh mutant.
+- Modify `scripts/sycl-alloc-zone-contract/debt.json`: delete four keys (debt.json 761-764).
+- Modify `tests/test-sycl-model-reclaim-release-source.py`: `check_retire_events`, 13 uc mutants and 1 uh mutant.
 - Modify the docs:
-  - `docs/backend/sycl-memory-design.md`, the arms of `release_entry_allocation_locked` (1965-1967, 1970-1971 and
-    1976-1977; +2 at `47d8238484`);
-  - `docs/backend/sycl-lazy-reclaim-mock-findings.md`, item 8 (277-280).
-- Test, mock: the `event_gate` comment (mock 70-73), one case before `}  // namespace`, and its `run_case` after 6c's.
+  - `docs/backend/sycl-memory-design.md`, three bullets of the arms of `release_entry_allocation_locked` (1979-1981,
+    1983-1984 and 1988-1989);
+  - `docs/backend/sycl-lazy-reclaim-mock-findings.md`, item 8 (277-281).
+- Test, mock: the `event_gate` comment (mock 71-74), one case before `}  // namespace` (after mock 1307 at
+  6c's tip), which calls 6c's `drain_deferred_frees` first, and its `run_case` right after 6c's. Step 1 says why the
+  position is not load-bearing.
 - Regenerate the static-storage inventory.
 
-**Description (read at 4bd013174d).** An entry records only its last write (`last_write_event`). A retire with no
+**Description (read at `97940d92fd`).** An entry records only its last write (`last_write_event`). A retire with no
 write event queues its free behind `submit_barrier_all()`: a barrier on each of the cache's queues, compute included
 (uc 17197-17234). After 6a and 6c, two paths still do:
 - the owner arm when `!has_write_event` (uc 17260). Its producers:
@@ -10749,14 +11044,14 @@ write event queues its free behind `submit_barrier_all()`: a barrier on each of 
 
 One arena path calls `zone_free` at once with no event check (uc 17274-17279).
 
-The legacy arm has no producer (read at 4bd013174d). Each published entry carries an owner (the direct stages, the
-triplet admit, the device branches of `ensure_cached` and `ensure_cached_alloc`, `allocate_slot`'s owned slots), a
-storage owner (`direct_stage_expert_tensor` uc 11386, `register_host_expert` uc 13362, `register_host_weight`
-uc 13523), `non_owning_external_host` (uc 13363, 13524), a host home (`ensure_cached`'s host fallback) or a
-layout-pool block (`allocate_slot`, uc 13924-13927), and no path clears an owner once it is published.
-`register_ready` completes only an existing slot (uc 14064-14104). So the complete event the legacy arm passes from
-this part frees nothing a reader still holds; a new producer that reaches it must record its write and lease its
-readers.
+The legacy arm has no producer (read at `97940d92fd`; each uc cite here is below line 17344). Each published entry
+carries an owner (the direct stages, the triplet admit, the device branches of `ensure_cached` and
+`ensure_cached_alloc`, `allocate_slot`'s owned slots), a storage owner (`direct_stage_expert_tensor` uc 11386,
+`register_host_expert` uc 13362, `register_host_weight` uc 13523), `non_owning_external_host` (uc 13363, 13524), a
+host home (`ensure_cached`'s host fallback) or a layout-pool block (`allocate_slot`, uc 13924-13927), and no path
+clears an owner once it is published. `register_ready` completes only an existing slot (uc 14064-14104). So the
+complete event the legacy arm passes from this part frees nothing a reader still holds; a new producer that reaches
+it must record its write and lease its readers.
 
 After this part:
 - the host fallback records its waited copy as a complete write event, so its retire's free waits on no barrier;
@@ -10770,8 +11065,9 @@ Every readiness read this part adds goes through `reclaim_event_ready_nonblockin
 on a queue with profiling unless the device was drained first (Ruling 13).
 
 The enqueue status probe is skipped on a profiling run (round 8, I2). 6d sends more retires through it (the host
-fallback's, and the legacy arm's tracked blocks), and every caller holds `rw_mutex_`. The previous text's reasoning for
-steps 0, 1, 2, 4, 5b and 6 carries over, re-anchored here, except step 0's skip counter.
+fallback's, and the legacy arm's tracked blocks), and `release_entry_allocation_locked` calls it under `rw_mutex_`.
+The previous text's reasoning for steps 0, 1, 2, 4, 5b and 6 carries over, re-anchored here, except step 0's skip
+counter.
 
 **The skip counter moves to T8g.** The previous text's step 0 defined `g_reclaim_skipped_profiling_queue` and its
 accessor here, with no writer until T8g's observe. T8g now defines it beside that writer, and its own cases are the
@@ -10800,14 +11096,21 @@ any other path submits, and GREEN deletes one of those overloads and renames the
   with no recorded write (the contract counts it).
 - [ ] No readiness read this task adds calls `event_complete` directly. `git diff <6c-tip>..HEAD --
   ggml/src/ggml-sycl/unified-cache.cpp | grep -E '^\+.*event_complete\('` prints only `+        return
-  event_complete(evt);`, inside `reclaim_event_ready_nonblocking`. *Measured over the whole series: base..6d tip
-  prints that one line.*
-- [ ] No barrier is added. `git diff 4bd013174d..HEAD -- ggml/src/ggml-sycl/unified-cache.cpp | grep -E
-  '^\+.*submit_barrier_all\('` prints only the walk's re-barrier, moved by 6b. The renamed function's barrier is an
-  unchanged line. *Measured.*
-- [ ] The contract (`--self-test`):
-  - passes on 6d's tip (`self-test PASS (28 mutants)`);
-  - fails on 6c's tip with the twelve lines in step 2.
+  event_complete(evt);`, inside `reclaim_event_ready_nonblocking`. *Measured: from 6c's tip, and from
+  `97940d92fd`, to 6d's tip, each diff prints that one line.*
+- [ ] No barrier is added. `git diff 97940d92fd..HEAD -- ggml/src/ggml-sycl/unified-cache.cpp | grep -E
+  '^\+.*submit_barrier_all\('` prints nothing: the walk's re-barrier, which 6b moved, is already in `97940d92fd`, and
+  the renamed function's barrier is an unchanged line. *Measured.*
+- [ ] The contract, run from the worktree root with miniconda's python3 first on PATH:
+  - on 6d's tip, `python3 tests/test-sycl-model-reclaim-release-source.py --self-test` prints
+    `model-reclaim release source contract: self-test PASS (37 mutants)`, then
+    `model-reclaim release source contract: PASS`; rc 0;
+  - on the RED commit, `python3 tests/test-sycl-model-reclaim-release-source.py` (no `--self-test`) prints the twelve
+    lines quoted in step 2; rc 1. With `--self-test` the RED commit prints only eight
+    `self-test FAIL: mutant '...' did not apply` lines (the new mutants need GREEN's code): `an entry with no write
+    loses its barrier`, `the arena arm frees at once`, `the raw overload records no event`, `the arena arm reads
+    event_complete`, `the readiness query reads status on a profiling run`, `the managed probe runs on a profiling
+    run`, `the owner arm's branches swapped` and `the arena arm's branches swapped`; rc 1.
 
   *Measured.*
 - [ ] Measured:
@@ -10817,8 +11120,8 @@ any other path submits, and GREEN deletes one of those overloads and renames the
   - lifecycle PASS;
   - the static check passes after the regeneration, which adds one row, `g_test_barrier_all_submissions`.
 - [ ] The mock's `host fallback dropped` still leaves a queued free, now with a complete event (the host fallback
-  records its waited copy as a complete write). So `main`'s check that a free reaches the shutdown (mock 1034-1037)
-  still holds, and the shutdown's pre-census walk (uc 27420-27422) still releases it.
+  records its waited copy as a complete write). So `main`'s check that a free reaches the shutdown (mock 1312-1315)
+  still holds, and the shutdown's pre-census walk (uc 27514-27516 at `97940d92fd`) still releases it.
 - [ ] **Lead, GPU, one run each at 6d's tip, and again on its merge commit (its own gated merge):**
   - `ONEAPI_DEVICE_SELECTOR=level_zero:1 ctest --test-dir build -R '^mem-handle-eviction$' -V`;
   - the Mistral and GPT-OSS B50 gates;
@@ -10850,7 +11153,7 @@ any other path submits, and GREEN deletes one of those overloads and renames the
 ```
    uh, after 6c's accessor:
 ```diff
-@@ -9372,6 +9382,10 @@
+@@ -9375,6 +9385,10 @@
  // How many zone frees the exact-record lookup has refused (no record at the pointer, or a leased one), so a test can
  // tell a pointer freed twice.
  uint64_t unified_cache_test_zone_free_refusals() noexcept;
@@ -10862,12 +11165,13 @@ any other path submits, and GREEN deletes one of those overloads and renames the
  namespace detail {
  // Narrow compatibility bridge for allocation sites still returning alloc_handle.
 ```
-   The case, before `}  // namespace`, and its `run_case`:
+   The case, before `}  // namespace`, which calls 6c's `drain_deferred_frees` first, and its `run_case`:
 ```cpp
 // A retire of an expert whose last write is done frees behind no barrier on every queue. The host fallback's owned
 // pinned copy is such an expert: the stage waits for its copy, so its entry records a complete write event.
 void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, sycl::queue & q) {
     std::printf("a retire of an expert with no outstanding write submits no barrier on every queue:\n");
+    drain_deferred_frees(cache, q, "no barrier");
     zone_fill   fill(cache);  // hold the WEIGHT zone full so the stage misses it
     host_source src(q, 0x6E);
     CHECK(fill.full, "no barrier: the WEIGHT zone could not be filled");
@@ -10898,7 +11202,7 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
 }
 ```
 ```diff
-@@ -1269,6 +1304,7 @@
+@@ -1347,6 +1383,7 @@
      run_case("dma slice after resize", dma_slice_submitted_after_a_resize_keeps_its_staging_owner, cache, q);
      run_case("lazy model reclaim", lazy_model_reclaim_returns_its_zone_frees, cache, q);
      run_case("release once", model_reclaim_releases_a_direct_staged_block_once, cache, q);
@@ -10918,14 +11222,44 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
    Expected on 6c's tip (*not run*): `  retire and one pass: barrier-all submissions 1`, then
    `FAIL: ...: no barrier: the retire queued its free behind a barrier on every queue (got 1, want 0)`.
 
-2. **RED: the contract pins the retire's events.** Edits to 6c's file:
+   Build and run it (host only; both registrations pin `opencl:cpu`), from the worktree root. `$S` is the lead
+   scratchpad of the implementer brief, on the home volume; make the directory once with `mkdir -p`:
+   `TMPDIR=$S/tmpdir-build-<task> PATH=/home/kainlan/miniconda3/bin:$PATH ./scripts/sycl-build.sh
+   test-sycl-lazy-reclaim-mock`, then `source /opt/intel/oneapi/setvars.sh --force; ctest --test-dir build -R
+   '^test-sycl-lazy-reclaim-mock(-pinned-refusal)?$' --output-on-failure -j 1`. At RED the main registration fails with
+   the FAIL line above and `test-sycl-lazy-reclaim-mock: 1 failure(s)`; at GREEN both print `... all ok`
+   (`test-sycl-lazy-reclaim-mock: all ok`, `test-sycl-lazy-reclaim-mock --pinned-refusal: all ok`). A SKIP or exit 77
+   is not a pass.
+
+   **Where the `run_case` line goes, and why the position is not load-bearing** (read from the code at 6c's tip; the
+   mock was not run): right after `release once`, above `host fallback`.
+   - What it needs when it starts: the WEIGHT zone whole, so that `zone_fill` fills it, and no retired entry pending;
+     `run_case` checks both after every case. It also needs an empty deferred queue: its one pass would re-arm a raw
+     tracked free with no event behind a barrier on every queue (`release_deferred_free_entry_locked`, uc
+     17780-17793 at `97940d92fd`), and that barrier would count. `drain_deferred_frees` runs first, before `zone_fill`
+     and before the counter is read: a barrier the drain's own pass submits does not count, and a free that survives
+     the drain fails the drain's check, by name.
+   - What it leaves: at GREEN the retire queues the owner behind its complete write event, and the case's own pass
+     releases it, so nothing; `zone_fill`'s destructor returns the filled room before `run_case` checks it. At RED
+     (6c's tip) the free waits behind a barrier, and the pass may leave it queued. It is a host-pinned block, not a
+     WEIGHT one, the cases below check neither the queue nor the barrier count, and a later pass releases it once its
+     barrier completes.
+   - The drain does not defeat the RED: the counter is read after the drain, and the barrier it counts is the
+     retire's own.
+   - So the line may go anywhere above `host fallback dropped`, which runs last. It goes right after 6c's.
+
+2. **RED: the contract pins the retire's events.** Edits to 6c's file. Against the earlier draft, the docstring hunk
+   is rewritten by hand (6b's review fixes changed the lines it edits), and the constants hunk took new context. The
+   plan review rv-t6-plan-r3 (M2) bounded the host fallback's publish fail-closed (it ends at the
+   `entries_.find(cache_key);` after it), added two checks that the owner arm's and the arena arm's branches are not
+   swapped, and three mutants. 6d's mutants follow 6c's last one, the braceless guard:
 ```diff
-@@ -12,7 +12,15 @@
-   - the function copies (sequence, event) under deferred_frees_mutex_ and waits nothing inside that scope; it waits
-     each copy with no cache lock held, reads no event status, and, under rw_mutex_ and deferred_frees_mutex_,
-     releases through the walk's own body only a free whose sequence is in the copy, whose wait returned and whose
--    event is the one waited on. The walk releases through the same body.
-+    event is the one waited on. The walk releases through the same body;
+@@ -13,7 +13,15 @@
+     free out of deferred_frees_ before its release; it waits each copy with no cache lock held, reads no event
+     status, and, under rw_mutex_ and deferred_frees_mutex_, releases through the walk's own body only a free whose
+     sequence is in the copy, whose wait returned and whose event is the one waited on. The walk releases through the
+-    same body.
++    same body;
 +  - a retire's free waits on the entry's last write: release_entry_allocation_locked queues an owner behind its last
 +    write, or behind enqueue_deferred_free_behind_all_queues (its one caller) when the entry records none; the host
 +    fallback records its waited copy as a complete write; an owner-less arena block is freed at once only when
@@ -10939,12 +11273,13 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
  import sys
 ```
 ```diff
-@@ -39,6 +47,21 @@
+@@ -40,6 +48,22 @@
  SILENT_CATCH = r"(\} catch \(\.\.\.\) \{\n)\s*GGML_LOG_WARN\(\s*\"\[UNIFIED-CACHE\] model-scoped reclaim[^;]*;\n"
  SNAPSHOT_EVENT = "            w.event    = entry.event;\n"
- OWNER_LINE = "the same pointer.\n            " + OWNER_RELEASE + "\n"
+ OWNER_LINE = "            " + OWNER_RELEASE + "\n            if (entry.device_ptr) {\n"
 +OWNER_ARM = "enqueue_deferred_free(ref, entry.last_write_event);"
 +BARRIER_ARM = "enqueue_deferred_free_behind_all_queues(ref);"
++OWNER_IF = "if (entry.has_write_event) {"
 +HOST_OWNER = "entry.direct_alloc_owner = host_alloc_owner;"
 +HOST_WRITE = "entry.has_write_event    = true;"
 +ARENA_TEST = "if (entry.has_write_event && !reclaim_event_ready_nonblocking(entry.last_write_event)) {"
@@ -10960,10 +11295,10 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
 +EVENTLESS = r"enqueue_deferred_free\(\s*(?:const\s+managed_alloc_ref\s*&\s*\w*|void\s*\*\s*\w*\s*,\s*size_t\s*\w*)\s*\)"
  RELEASE_TEST = ("found == snapshot.end()", "found->sequence != entry.sequence", "!found->waited",
                  "!(entry.event == found->event)")
- 
+ TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])"
 ```
 ```diff
-@@ -151,6 +174,43 @@
+@@ -163,6 +187,51 @@
              errors.append("the release takes a free outside the waited snapshot (missing `%s`)" % test)
  
  
@@ -10974,15 +11309,23 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
 +                      "when the entry records none")
 +    if len(re.findall(r"\benqueue_deferred_free_behind_all_queues\(", uc)) != 2:
 +        errors.append("enqueue_deferred_free_behind_all_queues is called outside the owner arm")
-+    publish = uc[uc.find(HOST_OWNER):]
-+    publish = publish[:publish.find("auto old = entries_.find(cache_key);")]
-+    if uc.find(HOST_OWNER) < 0 or HOST_WRITE not in publish:
++    host_at = uc.find(HOST_OWNER)
++    publish_end = uc.find("entries_.find(cache_key);", host_at) if host_at >= 0 else -1
++    if host_at < 0 or publish_end < 0 or HOST_WRITE not in uc[host_at:publish_end]:
 +        errors.append("the host fallback's waited copy records no write event")
++    write_if = release.find(OWNER_IF)
++    write_branch = block_at(release, release.find("{", write_if)) if write_if >= 0 else ""
++    if OWNER_ARM in release and BARRIER_ARM in release and (OWNER_ARM not in write_branch or
++                                                            BARRIER_ARM in write_branch):
++        errors.append("the owner arm's branches are swapped: an entry with a write event does not queue behind it")
 +    if "submit_barrier_all(" in release:
 +        errors.append("release_entry_allocation_locked submits a barrier on every queue")
 +    arena = body_of(release, "if (vram_owns(ptr))")
 +    if ARENA_TEST not in arena or ARENA_QUEUE not in arena or "zone_free(arena_zone, ptr);" not in arena:
 +        errors.append("the arena arm does not queue a block whose last write is not known done")
++    arena_if = arena.find(ARENA_TEST)
++    if arena_if >= 0 and ARENA_QUEUE not in block_at(arena, arena.find("{", arena_if)):
++        errors.append("the arena arm's branches are swapped: a block whose write is not done is freed at once")
 +    if "event_complete(" in arena:
 +        errors.append("the arena arm reads event status outside reclaim_event_ready_nonblocking")
 +    raw = body_of(uc, RAW_HEAD)
@@ -11009,7 +11352,7 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
      uc = strip_comments(uc)
 ```
 ```diff
-@@ -165,6 +225,7 @@
+@@ -177,6 +246,7 @@
      if not pushes or unstamped:
          errors.append("a push into deferred_frees_ stamps no sequence (%d of %d)" % (len(unstamped), len(pushes)))
      check_release(uc, errors)
@@ -11019,10 +11362,10 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
          errors.append("the deferred walk does not release through %s" % BODY)
 ```
 ```diff
-@@ -206,6 +267,32 @@
-         "an owner release in its own block": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
-             OWNER_RELEASE,
+@@ -234,6 +304,41 @@
              "if (!entry.direct_alloc_owner.valid()) {\n                " + OWNER_RELEASE + "\n            }"), 1),
+         "an owner release under a braceless guard": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
+             OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid())\n                " + OWNER_RELEASE), 1),
 +        "the owner arm drops the write event": lambda u: u.replace(
 +            OWNER_ARM, "enqueue_deferred_free(ref, sycl::event{});", 1),
 +        "a retire behind a barrier on every queue": lambda u: u.replace(
@@ -11040,6 +11383,15 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
 +        "the managed probe runs on a profiling run": lambda u: u.replace(PROBE_GATE, "if (false) {", 1),
 +        "the zone probe runs on a profiling run": lambda u: u[:u.rfind(PROBE_GATE)] + "if (false) {" +
 +                                                           u[u.rfind(PROBE_GATE) + len(PROBE_GATE):],
++        "the host fallback records no write after a realigned lookup": lambda u: u[:u.find(HOST_OWNER)] + u[
++            u.find(HOST_OWNER):].replace(HOST_WRITE, "entry.has_write_event    = false;", 1).replace(
++            "auto old = entries_.find(cache_key);", "auto old                 = entries_.find(cache_key);", 1),
++        "the owner arm's branches swapped": lambda u: u.replace(
++            OWNER_IF + "\n            " + OWNER_ARM, "if (!entry.has_write_event) {\n            " + OWNER_ARM, 1),
++        "the arena arm's branches swapped": lambda u: u.replace(
++            ARENA_QUEUE, "zone_free(arena_zone, ptr);", 1).replace(
++            "            } else {\n                zone_free(arena_zone, ptr);\n",
++            "            } else {\n                " + ARENA_QUEUE + "\n", 1),
 +    }
 +
 +
@@ -11054,7 +11406,7 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
  
 ```
 ```diff
-@@ -220,8 +307,16 @@
+@@ -248,8 +353,16 @@
          elif not check(mutated, uh):
              print("self-test FAIL: mutant '%s' was not caught" % name)
              failed += 1
@@ -11073,8 +11425,8 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
  
  
 ```
-   Measured on 6c's tip, rc 1. Each event-less overload is reported twice, once for its uh declaration and once for
-   its uc definition:
+   Measured on 6c's tip with this step's contract (the scratch copy), without `--self-test`, rc 1. Each event-less
+   overload is reported twice, once for its uh declaration and once for its uc definition:
 ```
 FAIL: the owner arm does not queue behind the entry's last write, or behind a barrier on every queue when the entry records none
 FAIL: enqueue_deferred_free_behind_all_queues is called outside the owner arm
@@ -11091,7 +11443,7 @@ FAIL: an enqueue probe reads status on a profiling run: void unified_cache::enqu
 ```
 
 3. **GREEN step 0: the non-blocking readiness query (Ruling 13).** `event_complete` (uc 15641-15648) blocks on a
-   queue that carries profiling (its comment in uh, above uh 6759). `ggml_sycl_queue_profiling_enabled()`
+   queue that carries profiling (its comment in uh, above uh 6764). `ggml_sycl_queue_profiling_enabled()`
    (queue-profiling.hpp 105) turns profiling on process-wide whenever any of its diagnostics is set.
 ```diff
 @@ -31,6 +31,7 @@
@@ -11122,7 +11474,7 @@ FAIL: an enqueue probe reads status on a profiling run: void unified_cache::enqu
  // compile's bracket.
 ```
 ```diff
-@@ -6750,6 +6750,11 @@
+@@ -6753,6 +6753,11 @@
      // completes, whenever the dependency comes from another queue
      // (measured on hardware, both cards).
      static bool event_complete(const sycl::event & evt);
@@ -11194,7 +11546,7 @@ FAIL: an enqueue probe reads status on a profiling run: void unified_cache::enqu
    unobserved event until then.
 
 5. **GREEN steps 4 and 6: the raw overload takes the event, and the event-less managed overload is renamed for its
-   one caller (uc 17300-17374).**
+   one caller (uc 17300-17376).**
 ```diff
 @@ -17297,13 +17329,12 @@
          return;
@@ -11251,7 +11603,7 @@ FAIL: an enqueue probe reads status on a profiling run: void unified_cache::enqu
      {
          std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
 ```
-   The event-less managed overload (uc 17350-17374) is renamed, in place, to this function. Against 6c's text it
+   The event-less managed overload (uc 17351-17376) is renamed, in place, to this function. Against 6c's text it
    changes the name, the comment, the fallback guard before its `catch (...)` and its debug line:
 ```cpp
 void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_ref & handle) {
@@ -11286,7 +11638,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 ```
    uh:
 ```diff
-@@ -6761,8 +6766,13 @@
+@@ -6764,8 +6769,13 @@
      entry_map::iterator erase_entry_locked(entry_map::iterator it) noexcept;
      size_t              erase_entry_locked(const unified_cache_key & key) noexcept;
      void        remap_or_erase_id_mapping_locked(const ggml_sycl_cache_id & id, const unified_cache_key & removed_key);
@@ -11322,7 +11674,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
    `FAIL stale debt entry G-CATCH unified-cache.cpp::unified_cache::enqueue_deferred_free::catch_clause:all#N no longer violates; delete it from debt.json`
    lines (N = 0, 1, 2, and `enqueue_deferred_zone_free#0`), then `FAIL: 4 finding(s)`.
 
-6. **GREEN step 5b: the enqueue probe (round 8, I2) (uc 17386-17392, 17412-17418).**
+6. **GREEN step 5b: the enqueue probe (round 8, I2) (uc 17388-17394, 17415-17421).**
 ```diff
 @@ -17385,12 +17418,23 @@
      entry.size    = handle.size;
@@ -11332,7 +11684,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 -        (void) event.get_info<sycl::info::event::command_execution_status>();
 +    // The status read proves the event can be queried: one whose query throws is recorded as no event, so the walk
 +    // frees the block rather than poll a dead event forever. On a queue with profiling the same read is a host wait
-+    // (event_complete's comment), and callers hold rw_mutex_ (release_entry_allocation_locked), so a profiling run
++    // (event_complete's comment), and release_entry_allocation_locked calls this under rw_mutex_, so a profiling run
 +    // records the event unprobed.
 +    if (ggml_sycl_queue_profiling_enabled()) {
          entry.has_event = true;
@@ -11362,7 +11714,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 -        (void) event.get_info<sycl::info::event::command_execution_status>();
 +    // The status read proves the event can be queried: one whose query throws is recorded as no event, so the walk
 +    // frees the block rather than poll a dead event forever. On a queue with profiling the same read is a host wait
-+    // (event_complete's comment), and callers hold rw_mutex_ (release_entry_allocation_locked), so a profiling run
++    // (event_complete's comment), and release_entry_allocation_locked calls this under rw_mutex_, so a profiling run
 +    // records the event unprobed.
 +    if (ggml_sycl_queue_profiling_enabled()) {
          entry.has_event = true;
@@ -11397,23 +11749,24 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
    - the owner arm for an owner-backed entry with no recorded write (`enqueue_deferred_free_behind_all_queues`):
      `ensure_cached`'s entries, whose readers take the pointer through `lookup()` with no lease;
    - the oneDNN Graph scratch free (uc 17049);
-   - the oneDNN PP scratch replacement (the barrier at uc 25087; uc 25101 and 25155 use its event);
+   - the oneDNN PP scratch replacement (the barrier at uc 25180; uc 25194 and 25248 use its event);
    - the optional-layout yield (uc 12919);
    - the walk's re-barrier for a raw tracked free with no event, now in `release_deferred_free_entry_locked`;
    - `copy_to_device_async` under the sync environment switch (uc 15599);
-   - `release_for_no_live_model`'s `.wait()` (uc 33599), a teardown.
+   - `release_for_no_live_model`'s `.wait()` (uc 33692), a teardown.
 
    After this part no producer reaches the re-barrier: the raw overload always records an event, and only the
    managed overload with an event and the zone free record `has_event = false`, each on a probe that throws (a lost
    device), as does `enqueue_deferred_free_behind_all_queues` when its barrier throws. None is a raw tracked free, so
    none reaches the re-barrier. Keep the arm. The contract pins that the raw overload records its event (the check
-   "the raw overload records a free with no event", review round 1, M5). Deleting the arm is llama.cpp-vhw0, with its
-   own proof.
+   "the raw overload records a free with no event", review round 1, M5). llama.cpp-vhw0, a task of its own after
+   this one, deletes the arm (uc 17780-17793 at `97940d92fd`) and the uh sentence that describes it (uh 7005-7006: "a
+   raw tracked free with no event gets the walk's barrier first").
 
-8. **GREEN: the mock's gate comment and the docs.** The `event_gate` comment (mock 70-73) named the barrier this part
+8. **GREEN: the mock's gate comment and the docs.** The `event_gate` comment (mock 71-74) named the barrier this part
    removes:
 ```diff
-@@ -69,8 +69,10 @@
+@@ -70,8 +70,10 @@
  
  // A host_task that runs until open() is called; its event is the incomplete event a lease is bound to. The destructor
  // opens it, so no path out of a case leaves the host_task spinning. Every barrier the cache submits on the queue the
@@ -11429,7 +11782,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 ```
    `docs/backend/sycl-memory-design.md`. Three bullets of the "release by arm" list become false after this part:
 ```diff
-@@ -1962,17 +1962,19 @@
+@@ -1976,17 +1976,19 @@
  - a `storage_owner` view: nothing is freed (uc 17246-17250); the base owner frees when its last view drops;
  - an owner-backed entry (`direct_alloc_owner`) with a write event: the free is deferred on that event (uc 17259), which
    orders it after the entry's writer, not after a reader;
@@ -11477,20 +11830,27 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
     entry across layouts, SoA expert layouts, or the load-transaction stamp.
 ```
 
-9. **Checks on 6d's tip (measured):**
-   - The contract with `--self-test` prints `self-test PASS (28 mutants)`, then `PASS`.
-   - Alloc-zone prints `G-CATCH=603` and PASS. Its `--witnesses` run prints `witnesses: 51 check(s), 0 wrong`.
-     Lifecycle PASS.
-   - The static check fails first with one line, `added x1: ... symbol=g_test_barrier_all_submissions ...`, and
-     exits 0 after the regeneration. (The previous draft's second row, `g_reclaim_skipped_profiling_queue`, moved to
-     T8g with the counter.)
-   - The other contracts on the full series' tip: `test-sycl-stream-dma-refusal-source` (8 passed) and the
-     direct-stage source lease contract (19/19 checks passed, then `direct-stage source lease contract: PASS`).
-   - The 43-contract sweep (the reviewer's list, with lifecycle and alloc-zone) at each part's tip:
-     45 lines and no non-zero rc at each of 6a, 6b, 6c and 6d.
-   - clang-format is clean on every touched range of uc and uh, and on the whole mock file.
+9. **Checks on 6d's tip (measured on the scratch copy):**
+   - The contract with `--self-test` prints `model-reclaim release source contract: self-test PASS (37 mutants)`,
+     then `model-reclaim release source contract: PASS`. rc 0.
+   - Alloc-zone prints `G-CATCH=603` and `PASS: no new violation, no stale debt, no stale allowlist entry`; with
+     `97940d92fd`'s debt.json it prints the four stale-key lines of step 5 and `FAIL: 4 finding(s)`. Its
+     `--witnesses` run prints `witnesses: 51 check(s), 0 wrong`. Lifecycle (`GGML_SYCL_WITNESS_CHECKS=1`) PASS.
+   - The static-storage audit on 6c's regenerated CSV first fails: `--check` reports the CSV stale, and
+     `--check-classification` prints one line, `added x1: file=ggml/src/ggml-sycl/unified-cache.cpp
+     symbol=g_test_barrier_all_submissions ...`. After `python3 scripts/audit-sycl-static-storage.py`
+     (`inventory_rows=1739`) both exit 0. (The previous draft's second row, `g_reclaim_skipped_profiling_queue`,
+     moved to T8g with the counter.)
+   - The direct-stage source lease contract passes 19 of 19 checks; `test-sycl-stream-dma-refusal-source` prints
+     `8 passed`.
+   - The 43-contract sweep: 45 result lines, every one rc 0.
+   - clang-format is clean on every touched range (lines at 6d's tip): uc 34, 10921, 10924, 15652:15660, 17208:17215,
+     17217:17219, 17281:17287, 17303:17308, 17332:17334, 17337, 17349, 17364:17366, 17368:17371, 17381, 17386:17387,
+     17396:17397, 17407:17408, 17421:17425, 17428:17437, 17459:17463 and 17466:17475; uh 6756:6760, 6772:6778 and
+     9388:9391; the mock 73:76, 1310:1343 and 1386. No added line is over 120 columns.
 
-   Expected for the mock (*not run*): `barrier-all submissions 0`, then `test-sycl-lazy-reclaim-mock: all ok`.
+   The mock, run as in step 1 (*expected, not run*): `barrier-all submissions 0`, then
+   `test-sycl-lazy-reclaim-mock: all ok`.
 
 **Lead device arms (6d's tip and its merge commit, one run each, host backing sampled):**
 1. `mem-handle-eviction` (pinned `level_zero:1` by its registration).
@@ -11500,7 +11860,7 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
    - **Command.** The GPT-OSS B50 chat gate with `GGML_SYCL_QUEUE_PROFILING=1 GGML_SYCL_MOE_DIRECT_LOG=1` and `-v`
      (the line it reads is `GGML_LOG_INFO`), under `timeout 900`, then the kernel-log check.
    - **Pass.** The answer line passes, and each `reclaim weight entries(model-teardown)` line with `erased` above 0
-     shows `weight_zone used A->B MB` with B below A. That line is the trace at uc 18787-18797, printed after 6b's
+     shows `weight_zone used A->B MB` with B below A. That line is the trace at uc 18876-18886, printed after 6b's
      call.
    - **No arm.** If no teardown line shows `erased` above 0, report the check as not verified, never as a pass.
    - **What B below A shows.** The erased entries are direct-staged WEIGHT-zone owners. From 6c each is released
@@ -11511,20 +11871,26 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 **Gotchas:**
 - `ggml/src/ggml-sycl/unified-cache.cpp` is not in codescout's blind spot (only gs is), but anchor every edit on the
   quoted text, not on a line number.
-- The walk's own `event_complete` calls (uc 17652, 17713, 17754) stay as they are. They are named in T1's open
+- The walk's own `event_complete` calls (uc 17656, 17665, 17706) stay as they are. They are named in T1's open
   deviations, and T8g step 0 lists them. Never call `.wait()` in these paths: they run under `rw_mutex_`. 6b's waits
-  are the one exception, and they run with no cache lock held.
+  are the one exception, and they run holding none of this cache's own locks (a model teardown holds
+  `g_cache_rw_mutex` shared).
 - The skip counter is T8g's. Do not define it here: a global with no writer would read 0 through T7-T8f.
 - **Verify by compiling and by the mock run (review round 1, unchecked):** from this part the host fallback's entry has
   `has_write_event = true` with a default-constructed `last_write_event`. Its only reader is the owner arm, which
   passes it to `enqueue_deferred_free(ref, event)`; on a run without profiling that overload's probe reads its status,
   as it already does for 6a's pool release (`enqueue_deferred_free(alloc, sycl::event{})`). The three readers that push
-  a `last_write_event` into a dependency list never see the entry (read at 4bd013174d): the loan (uc 12219) refuses an
+  a `last_write_event` into a dependency list never see the entry (at `97940d92fd`): the loan (uc 12219) refuses an
   entry that is not on the device first (uc 12166-12167); the admit and the refill (uc 12562) look up only
   `expert_host_key` (uc 12496-12497, 10198-10200), while the fallback publishes under the direct-stage key
-  (uc 10902); the mapped parity read (uc 19235) skips an entry that is not on the device (uc 19189). A
-  default-constructed `sycl::event` is complete, but nobody compiled or ran this. If the probe or the walk mishandles
-  it, fix them, not the publish.
+  (uc 10902); the mapped parity read (uc 19322) skips an entry that is not on the device (uc 19276). A
+  default-constructed `sycl::event` reads complete. On `opencl:cpu` the mock at `97940d92fd` already shows the walk
+  releasing a free queued through `enqueue_deferred_free(ref, sycl::event{})` and its probe: 6a's pool release,
+  checked by `dma resize` (mock 919-923) and `dma handout` (mock 1124-1128), passed (llama.cpp-hrje: 2 of 2, all 11
+  cases). Nobody compiled 6d, and nobody ran a default event on a Level Zero device. If the probe or the walk
+  mishandles it, fix them, not the publish. The sites, at 6d's tip: the publish (uc 10922-10924), the owner arm (uc
+  17282), the probe in the `(ref, event)` overload (uc 17430), `event_complete`, which the walk reads (uc
+  15643-15650), and 6a's release (uc 19047). The implementer's first build and the lead's device arm look at them.
 - An owner-backed entry with no recorded write still submits a barrier on every queue. Do not "finish" the move by
   giving `ensure_cached`'s entries a complete event (or the test-only `allocate_slot` and `ensure_cached_alloc`
   entries): their readers hold no lease until llama.cpp-l956.
@@ -11533,6 +11899,8 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
   - RED 2 is withdrawn (see the description).
 
 **Commits:**
+- The RED commit adds a namespace static (the barrier counter), so the static-storage check fails on the RED commit
+  alone until GREEN regenerates the CSV. Keep the CSV in GREEN, as written, unless the gate checks each commit.
 - RED: `test(sycl): a host fallback expert's retire must submit no barrier on every queue (llama.cpp-tncu)`.
   Paths: `ggml/src/ggml-sycl/unified-cache.cpp`, `ggml/src/ggml-sycl/unified-cache.hpp` (the barrier counter,
   PRIVATE_TESTING only), `tests/test-sycl-lazy-reclaim-mock.cpp`, `tests/test-sycl-model-reclaim-release-source.py`.
@@ -11547,9 +11915,12 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 
 ### Cross-references to Task 6 in Tasks 7-11, 18 and 19
 
-Line numbers are in the plan at `4bd013174d`; add 2749 for the plan with this section folded in (checked when it was
-folded: the text from the end of Task 6 to the end of the file is identical between the two). Each entry quotes
-enough of the line to find it and names the part that now owns what it cites. No sentence in Task 19a names Task 6.
+Line numbers are in the plan at `4bd013174d`. For a line after this section (Task 7 on), add 5875 for the
+plan with this section folded in: on master `56342ee61a` the text from the end of Task 6 to the end of the file is
+identical to `4bd013174d`'s, and the fold checks the offset on five quoted lines. Lines before the section moved by
+other amounts (Tasks 4f and 4g grew), and master's 197f617b49 already rewrote some of them: find those by their quoted
+text. Each entry quotes enough of the line to find it and names the part that now owns what it cites. No sentence in
+Task 19a names Task 6.
 
 **The tasks-reclaim header**
 - 6333: "T6: `reclaim_event_ready_nonblocking`, `unified_cache_reclaim_skipped_profiling_queue`" →
@@ -11578,11 +11949,17 @@ enough of the line to find it and names the part that now owns what it cites. No
   (`retired_record_ready_nonblocking`, 7710-7718). They stay correct only because no such entry is listed: the listing
   (7550-7552) refuses a budget-charged entry and an owner outside a zone, and `ensure_cached`'s device entries are
   both (uc 10072; the owner is adopted, uc 10005-10011). `allocate_slot`'s arena slot is listable (zone owner,
-  uc 13939-13946; uncharged, uc 14024) and records no write, though only tests make one. T8a's redraft states this
-  and pins it: `list_retired_room_locked` also refuses an entry with `!entry.has_write_event`, which leaves it on the
-  finalize path and its barrier, and 3b's call becomes `enqueue_deferred_free(ref, it->second.last_write_event)`.
+  uc 13939-13946; uncharged, uc 14024) and records no write, though only tests make one. T8a's text does not say
+  this yet: its listing (7550-7552) has no write-event term, and 7847 still passes `sycl::event{}` for an entry with
+  no write. Before T8a (llama.cpp-0qj1) is briefed, its section must refuse in `list_retired_room_locked` an entry
+  with `!entry.has_write_event`, which leaves it on the finalize path and its barrier. It must change 3b's call to
+  `enqueue_deferred_free(ref, it->second.last_write_event)`, and pin both in its contract and in a case that lists an
+  `allocate_slot` slot. The lead filed this as a tracker comment on llama.cpp-0qj1 (c-hw23).
 - 7874: "T6 step 5b (which T8a follows) records the event" → 6d step 6.
 - 8145: "T6's `reclaim_event_ready_nonblocking`" → 6d step 3.
+- 8149-8151, the gotcha "The graph gate": "That matches today, when nothing reclaims mid-graph either." is false
+  (6b's spec review M1): today's deferred walks skip while a graph is in flight, and a model-scoped reclaim never read
+  the gate. The fold rewrites its last two lines (6b, "The graph gate").
 - 8183: "T6: `reclaim_event_ready_nonblocking` and `last_write_event` as the retire's last-command event" → 6d.
 
 **Task 8b**
@@ -11590,10 +11967,9 @@ enough of the line to find it and names the part that now owns what it cites. No
 - 8198: "the fourth, `test_deferred_free_count`, for T6's RED" → 6b's RED.
 - 8199: "polls T6 step 8's `unified_cache_test_model_release_snapshots()`" → 6b step 4.
 - 8200: "two arms of T6's `lazy_model_reclaim_returns_its_zone_frees`" → 6b.
-- 8204: "T6 step 6 deleted the event-less `(ref)` overload" → 6d step 5. **False after review round 1:** 6d renames
-  it to `enqueue_deferred_free_behind_all_queues`, which queues an owner-backed entry with no recorded write behind
-  `submit_barrier_all()`. Replace with: "6d step 5 renamed the event-less `(ref)` overload (uc 17350-17374) to
-  `enqueue_deferred_free_behind_all_queues`, whose entry carries a barrier's event unless the barrier threw".
+- 8204: "T6 step 6 deleted the event-less `(ref)` overload" → 6d step 5. **False after review round 1:** The fold
+  rewrites 8203-8205: the queued frees are `enqueue_deferred_free(ref, event)` and
+  `enqueue_deferred_free_behind_all_queues`, 6d's name for the event-less `(ref)` form.
 - 8226: "Two arms join T6's `lazy_model_reclaim_returns_its_zone_frees`" → 6b.
 - 8236: "for a right and a wrong step 8 alike" → 6b.
 - 8247-8248, 8312-8314: `unified_cache_test_model_release_snapshots()` → 6b step 4 (its accessor).
@@ -11603,17 +11979,14 @@ enough of the line to find it and names the part that now owns what it cites. No
 **Task 8e**
 - 9979-9989 (step 2): "In `enqueue_deferred_free(handle, event)` (uc 16991-17015) and `enqueue_deferred_zone_free`
   (uc 17017-17041), after the `push_back`" and "T6 step 6 deleted the event-less `enqueue_deferred_free(handle)` ...
-  unless T6 step 5b's probe threw" → 6d steps 5 and 6. "deleted" is **false after review round 1**. At 6d's tip (T8e
-  lands after 6d) 9979-9980 become "In `enqueue_deferred_free(handle, event)` (uc 17411-17447),
-  `enqueue_deferred_free_behind_all_queues` (uc 17381-17409) and `enqueue_deferred_zone_free` (uc 17449-17485), after
-  the `push_back`, the same for a free a miss can take:", and 9986-9989 become: "6d renamed the event-less
-  `enqueue_deferred_free(handle)` to `enqueue_deferred_free_behind_all_queues`; its entry carries a barrier's event
-  unless the barrier threw, so it takes the same note. An entry with `has_event == false` (a probe or a barrier that
-  threw) is still not one: `deferred_free_zone_group` answers `SIZE_MAX` for it (T8b) (round 10, F4)." (At 4bd013174d
-  the three functions are at uc 17376-17400, 17350-17374 and 17402-17426.)
+  unless T6 step 5b's probe threw" → 6d steps 5 and 6. "deleted" is **false after review round 1**. The fold rewrites
+  9979-9980 and 9986-9989 (line for line): step 2's epoch bump goes after the `push_back` of all three enqueue
+  functions (uc 17411-17447, 17381-17409, 17449-17485 at 6d's tip), and an entry with `has_event == false` (a probe or
+  a barrier that threw) still answers `SIZE_MAX`.
 
 **Task 9**
-- 10392: "`submit_barrier_all().wait()` uc 33139), so T6's" → 6d. The cite is now uc 33599.
+- 10392: "`submit_barrier_all().wait()` uc 33139), so T6's" → 6d. The cite is uc 33692 at `97940d92fd`, 33736 at
+  6d's tip.
 - 10480: "`enqueue_deferred_free(ref, event)` (T6 step 1)" → 6d step 4.
 - 10503-10506: "or `enqueue_deferred_free(ptr, size)` for a block outside the arena. From T6 step 2b ...
   `free_stale_weight_allocs` is gone" → 6c. That text describes `free_stale_weight_allocs`, which 6c deletes.
@@ -11641,7 +12014,10 @@ enough of the line to find it and names the part that now owns what it cites. No
     **false after review round 1** and becomes "the four device sites";
   - step 4's form and step 6 → 6d step 5, which renames the `(ref)` overload to
     `enqueue_deferred_free_behind_all_queues` and keeps its push, so "deleted" is **false** too;
-  - the cites at 4bd013174d are uc 17345, 17371, 17396 and 17422 (17371 is the renamed function's push).
+  - the pushes are at uc 17346, 17373, 17399 and 17426 at `97940d92fd` (17373 is the renamed function's), and at uc
+    17376, 17405, 17443 and 17481 at 6d's tip;
+  - the fold rewrites these lines: 6b stamps the four device sites (uc 17376, 17405, 17443 and 17481 at 6d's tip),
+    and 6d renames the `(ref)` overload and keeps its push.
 - 12059: "Its identity is its `sequence` (T6 step 8's" → 6b.
 - 12105: "The profiling arm of T6's `lazy_model_reclaim_returns_its_zone_frees`" → 6b's case.
 - 12108: "T6 step 8 waits the event and reads no status" → 6b.
@@ -11650,7 +12026,7 @@ enough of the line to find it and names the part that now owns what it cites. No
 - 12112: "covered by T6's lead check (T6's acceptance)" → 6d's profiling teardown check.
 - 12177-12179: "T6's enqueue probe ... (uc 17002) ... (uc 17028) ... T6 step 5b skips it on a profiling run; step 7
   pins the gate (I2)" → 6d step 6.
-  - The cites are now uc 17387 and 17413.
+  - The cites are uc 17389 and 17416 at `97940d92fd`, and 17430 and 17468 at 6d's tip.
   - 6d's contract already pins the gate (`check_retire_events`, the two probe mutants), so T8g's step 7 only needs to
     keep that check.
 - 12288: "Private, beside T6's `reclaim_event_ready_nonblocking`" → 6d step 3.
@@ -11658,17 +12034,21 @@ enough of the line to find it and names the part that now owns what it cites. No
 - 12336-12337: "`deferred_free_sequence_` ... is T6 step 8's", "step 8's release matches a free by it" → 6b step 3.
 - 12378-12379: "T6 step 8 already stamps the three device sites" → 6b. "T6 step 6 deleted the event-less `(ref)`
   overload and its push_back at uc 16986" → 6d step 5. Both are **false after review round 1**, as at 12004-12006:
-  6b stamps four device sites and all four stay, because 6d renames the `(ref)` overload instead of deleting it.
+  6b stamps four device sites and all four stay, because 6d renames the `(ref)` overload instead of deleting it. The
+  fold rewrites these lines: 6b stamps the four device sites (uc 17376, 17405, 17443 and 17481 at 6d's tip), and 6d
+  renames the `(ref)` overload and keeps its push.
 - 12608: "a run without profiling reads as today (T6's" → 6d step 3.
 - 12742-12744: **false or stale.**
-  - "`MOCK_DEVICE` and `EXPERT_BYTES` are T6's RED 1 constants" is false: they are the mock's own (mock 39 and 41).
+  - "`MOCK_DEVICE` and `EXPERT_BYTES` are T6's RED 1 constants" is false: they are the mock's own (mock 40 and 42).
   - "the host fallback carries T6's detail gate (T3 Q7)" is stale: Q7 is answered.
   - "this case moves ... to ev beside T6's RED 1 there" is stale: 6d's RED runs in the mock, not in ev.
 - 12774: "(c) T6's enqueue probe sits in the" → 6d step 6.
-- **Task 8g: add the skip counter (it is no longer 6d's).** 6d leaves `reclaim_event_ready_nonblocking` without a
+- **Task 8g: add the skip counter (it is no longer 6d's).** Until T8g's section takes the text below, it lives here
+  and in a tracker comment on T8g's ticket, llama.cpp-vmcn (c-vc6b). The T8g in the plan uses the counter and
+  defines it nowhere. 6d leaves `reclaim_event_ready_nonblocking` without a
   counter, and T8g's observe (12509) is the counter's only writer, so T8g defines it. Add to T8g's file scope
   (11979-12083):
-  - uc, after 6d's `reclaim_event_ready_nonblocking` (which follows `event_complete`, uc 15641-15648 at 4bd013174d):
+  - uc, after 6d's `reclaim_event_ready_nonblocking` (uc 15652-15659 at 6d's tip, after `event_complete`):
 ```cpp
 static std::atomic<uint64_t> g_reclaim_skipped_profiling_queue{ 0 };
 
@@ -11676,8 +12056,8 @@ uint64_t unified_cache_reclaim_skipped_profiling_queue() noexcept {
     return g_reclaim_skipped_profiling_queue.load(std::memory_order_relaxed);
 }
 ```
-  - uh, after the declaration of `unified_cache_has_pending_deferred_frees` (uh 9779 at 4bd013174d), outside
-    PRIVATE_TESTING (T9 reads it in production):
+  - uh, after the declaration of `unified_cache_has_pending_deferred_frees` (uh 9797 at `97940d92fd`, 9803 at 6d's
+    tip), outside PRIVATE_TESTING (T9 reads it in production):
 ```cpp
 // Profiling-run reads withheld by a zone miss, process-wide. Unit: one per call of a zone miss's observe that
 // withholds its read (a miss outside an allowed site with an unobserved candidate; a miss counts one per pass of its
@@ -13642,8 +14022,8 @@ uh, uc, gs (step 12's comment only), `tests/test-sycl-lazy-reclaim-mock.cpp`, `t
   instead (T8g reads the candidates' events with the guard dropped); only a caller that drained the device first
   (teardown, step 10's ALL_READY) passes `after_device_drain = true` and gets the query. Never call `event_complete` directly in this task, and never under an allocator group mutex.
 - **The graph gate.** The `g_graph_compute_active` early return keeps today's guarantee (uc 9291-9294) until T10.
-  While it holds, a miss during graph compute reclaims nothing. That matches today, when nothing reclaims mid-graph
-  either.
+  While it holds, a miss during graph compute reclaims nothing; today's deferred walks also skip while a graph runs.
+  A model-scoped reclaim never read the gate; from 6b its same-call release does not either (6b, "The graph gate").
 - **Fragmentation.** The rule "oldest first, until enough bytes" frees the shortfall in total, not one contiguous
   block. If the freed rooms are not adjacent, the retry misses again with free bytes that cover the request, and each
   further pass takes the request's size from the next oldest. The worst case drains
@@ -13696,8 +14076,8 @@ deferred frees and `reclaim_event_ready_nonblocking`)
 
 **Description:** The ONEDNN, RUNTIME and SCRATCH groups hold no cache entries. Their freed-but-pending room is a
 `deferred_free_entry` queued behind an event (`enqueue_deferred_zone_free` uc 17017-17041, and the managed-owner
-form `enqueue_deferred_free(ref, event)` uc 16991-17015; T6 step 6 deleted the event-less `(ref)` overload, uc
-16965-16989, round 10, F4). Group 0 has such frees too, from `release_entry_allocation_locked`'s owner path, uc
+forms `enqueue_deferred_free(ref, event)` uc 16991-17015 and `enqueue_deferred_free_behind_all_queues`, 6d's name
+for the event-less `(ref)` form). Group 0 has such frees too, from `release_entry_allocation_locked`'s owner path, uc
 16867-16877. A miss for lack of room takes that group's ready deferred frees in queue order until it has the bytes,
 then retries. Nothing waits, and a free with no event is left for the existing pass.
 
@@ -15471,17 +15851,17 @@ GREEN.
     // must see it (moe-swap-driver.hpp 423-432).
     arena_note_room_grew(arena_allocator_group_index(meta.zone));
 ```
-   In `enqueue_deferred_free(handle, event)` (uc 16991-17015) and `enqueue_deferred_zone_free` (uc 17017-17041), after
-   the `push_back`, the same for a free a miss can take:
+   In `enqueue_deferred_free(handle, event)`, `enqueue_deferred_free_behind_all_queues` and `enqueue_deferred_zone_free`
+   (uc 17411-17447, 17381-17409, 17449-17485 at 6d's tip), after the `push_back`, the same for a free a miss can take:
 ```cpp
         if (const size_t g = deferred_free_zone_group(deferred_frees_.back()); g != SIZE_MAX) {
             arena_note_room_grew(g);  // a miss in g can take it once its event completes
         }
 ```
-   T6 step 6 deleted the event-less `enqueue_deferred_free(handle)` (uc 16965-16989); its replacement is
-   `enqueue_deferred_free(ref, event)` (uc 16991-17015), whose entry carries an event unless T6 step 5b's probe threw.
-   An entry with `has_event == false` is still not one: `deferred_free_zone_group` answers `SIZE_MAX` for it (T8b)
-   (round 10, F4).
+   6d renamed the event-less `enqueue_deferred_free(handle)` to `enqueue_deferred_free_behind_all_queues`: its entry
+   carries a barrier's event unless the barrier threw, and the `(ref, event)` overload's carries its event unless 6d
+   step 6's probe threw. An entry with `has_event == false` is still not one: `deferred_free_zone_group` answers
+   `SIZE_MAX` for it (T8b) (round 10, F4).
 3. uc, after `zone_largest_free` (uc 31843-31849):
 ```cpp
 void unified_cache::collect_reclaimable_rooms_locked(vram_zone_id zone, size_t want, zone_room_figures & fig,
@@ -17496,9 +17876,9 @@ forbidden scope and its holder census are gone; the census stays below as docume
   - `process_deferred_frees_locked`: sets `walk_after_drain_` (true only for `ALL_READY`) for its run; its readiness reads at uc 15099
     (`finalize_evictions_locked`), 17166, 17267, 17328 and 17369 go through `locked_event_ready`;
   - the definition of `reclaim_wait_allowed_depth`;
-  - the host enqueue site, `enqueue_deferred_host_free` (uc 17064): its `push_back` stamps the entry's sequence. T6
-    step 8 already stamps the three device sites (uc 16960 in T6 step 4's form, 17011, 17037; round 10d, I1.2), and
-    T6 step 6 deleted the event-less `(ref)` overload, whose push_back was uc 16986 (round 10, F4);
+  - the host enqueue site, `enqueue_deferred_host_free` (uc 17064): its `push_back` stamps the entry's sequence. 6b
+    already stamps the four device sites (uc 17376, 17405, 17443 and 17481 at 6d's tip; round 10d, I1.2); 6d renamed
+    the `(ref)` overload to `enqueue_deferred_free_behind_all_queues` and kept its push_back (round 10, F4);
   - T8a's `retired_record_ready_nonblocking`, T8a's `reclaim_retired_room`, T8b's `reclaim_deferred_zone_frees`, T8c's
     `reclaim_retired_host_room`, T8e's `collect_reclaimable_rooms_locked`: the observed bit and the `seen` set;
   - `zone_alloc`'s wrapper loop (T8d's form) and T8e's `zone_reclaim_for`: one call, `reclaim_zone_shortfall`;
@@ -17870,8 +18250,8 @@ synchronize's `record_boundary_completions`, after its wait and with the locks d
         return reclaim_zone_shortfall(zone, want);
     }
 ```
-2. uc, the host enqueue site. T6 step 8 already stamps the three device sites (uc 16960, 17011, 17037; round 10d,
-   I1.2), and T6 step 6 deleted the event-less `(ref)` overload and its push_back at uc 16986 (round 10, F4). Before
+2. uc, the host enqueue site. 6b already stamps the four device sites (uc 17376, 17405, 17443 and 17481 at 6d's tip;
+   round 10d, I1.2); 6d renamed the event-less `(ref)` overload and kept its push_back (round 10, F4). Before
    `deferred_host_frees_.push_back(entry);` in `enqueue_deferred_host_free` (uc 17064), under the
    `deferred_frees_mutex_` it already holds (uc 17063):
 ```cpp
