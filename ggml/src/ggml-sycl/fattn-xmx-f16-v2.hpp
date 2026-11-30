@@ -1296,7 +1296,8 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
     const int      nb31 = params.nb31, nb32 = params.nb32;
     const int64_t  nb33 = params.nb33;
 
-    // Inkling's rel bias (fattn-rel.hpp); rel.table picks the leaf's instantiation below. Inkling Task 30h-1 (llama.cpp-ork9)
+    // Inkling's rel bias (fattn-rel.hpp); rel.table picks the leaf's instantiation below.
+    // Inkling Task 30h-1 (llama.cpp-ork9)
     const fattn_rel_args rel = params.rel;
 
     // The kv_v8 leaf stores K and V to SLM as dwords, so its accessor holds
@@ -1312,7 +1313,8 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
 
     // An op with a rel table runs the leaf's has_rel instantiation; any other op runs the one with no rel rows and no
     // per-cell add, whose kernel builds an empty fattn_rel_args itself and so captures no rel args. The arms are two
-    // lambdas because one lambda naming rel under if constexpr may still capture it. Inkling Task 30h-1b (llama.cpp-ldk4)
+    // lambdas because one lambda naming rel under if constexpr may still capture it.
+    // Inkling Task 30h-1b (llama.cpp-ldk4)
     const auto run_leaf = [&](auto rel_tag) {
         constexpr bool          has_rel = decltype(rel_tag)::value;
         ggml_sycl_profile_label profile_label =
