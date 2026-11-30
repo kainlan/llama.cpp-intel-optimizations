@@ -44,6 +44,10 @@ attributed by a read-only explorer), then the BF16 experts and dense BF16 weight
 - **R4, NVFP4 is not a staged type.** Listing NVFP4 in the F16 table must not make it a staged type; it is
   excluded by `moe_type_has_immutable_host_recipe`. The B50 host route, the CPU-island refusal and the host
   recipe pools do not change. Staging NVFP4 host experts is a separate decision.
+  *Withdrawn for the prompt executor on 2026-11-30 by Inkling Task 29c (llama.cpp-njaz; Task 29,
+  `docs/plans/2026-11-30-inkling2-t29-b50-prompt-ring.md`, "Ruling change"): NVFP4 is staged, because the WOQ arm
+  (Task 26b) makes a staged NVFP4 expert cheap on the card. The CPU decode recipe, the host recipe pools, the
+  CPU-island refusal, AoS and decode stay.*
 - **R5, the ring is planned only where it can serve.** The ring for these consumers (about 586 MB at a 512-row
   micro-batch) is reserved only on a device with at least one claimable, fully device-resident node of the type.
   The requested context's KV and the compute buffer keep their place.

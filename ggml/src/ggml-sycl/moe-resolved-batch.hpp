@@ -252,8 +252,8 @@ inline size_t moe_admitted_recipe_signature(const moe_execution_recipe & recipe,
     return h;
 }
 
-// moe_type_has_immutable_host_recipe (Q1_0 and NVFP4) is defined in moe-mmvq-tables.hpp, beside the ring's staged-type
-// question that also asks it.
+// moe_type_has_immutable_host_recipe (Q1_0 and NVFP4) is defined in moe-mmvq-tables.hpp. The ring's staged-type
+// question does not ask it since Task 29c (2026-11-30); this validator and the prompt CPU island do.
 
 inline bool validate_moe_execution_recipe(const moe_execution_recipe & recipe,
                                           size_t                       admitted_signature,

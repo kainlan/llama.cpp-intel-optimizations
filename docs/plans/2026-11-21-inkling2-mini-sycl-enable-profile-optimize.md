@@ -6522,7 +6522,9 @@ into planned, cache-owned scratch is allowed for prompts; the F16 arm is scaffol
 is the target; AoS stays the only layout; decode is untouched. `MOE_TENSOR_GATE_UP` is its own role: every
 role-indexed array grows with it, every switch names it with no default arm, and the pair-GLU does not apply to it.
 NVFP4 is not staged: `moe_pp_batched_takes_staged_type` excludes it through `moe_type_has_immutable_host_recipe`,
-and the B50 host route, the CPU-island refusal and the host recipe pools do not change. No new host wait, no
+and the B50 host route, the CPU-island refusal and the host recipe pools do not change. *Withdrawn for the prompt
+executor on 2026-11-30 (Task 29, `docs/plans/2026-11-30-inkling2-t29-b50-prompt-ring.md`, "Ruling change"): NVFP4 is
+staged; the CPU decode recipe, the host recipe pools, the CPU-island refusal, AoS and decode stay.* No new host wait, no
 allocation outside the unified cache, and the leases and the ring claim are held until the done event. The ring
 order (R5): option A, as its own step 1d after steps a, b and c (below). The route seam: the direct route steps aside
 for a prompt node only when the claim holds and the device has a planned ring weight slot; a decline the executor
@@ -6586,9 +6588,10 @@ build served 10774.6 MB of experts from the host mapping where the base served 1
 instead of 15, and the long arm lost pp 17.32 -> 16.46 and tg 7.00 -> 6.56 t/s, though the ring served nodes there. The
 rule, its clauses (a) to (d) and where (d) fails, is the header comment of `moe-ring-consumer.hpp`; what was measured is
 in `sycl-memory-design.md` ("A resident-only ring that displaces experts is dropped where that returns room"). The drop
-set today is NVFP4 alone, so a model with IQ experts that overflow a card still pays the ring's room, a known cost owed
-below. (d) exists because of the Qwen3.6-35B NVFP4 B50 row: the `69c4ea428` runs printed its RUNTIME zone, which another
-consumer sizes, at 726.4 MB with the ring and without it, a drop there that returned nothing. That line was the load's
+set today is NVFP4 alone (empty since Task 29c, 2026-11-30), so a model with IQ experts that overflow a card still
+pays the ring's room, a known cost owed below. (d) exists because of the Qwen3.6-35B NVFP4 B50 row: the `69c4ea428`
+runs printed its RUNTIME zone, which another consumer sizes, at 726.4 MB with the ring and without it, a drop there
+that returned nothing. That line was the load's
 early pass; the late pass holds 1147.4 MB with the ring and its drop returns 421.0 MB (the lead's runs at `f011d5d1f2`),
 so (d) keeps the early pass's ring and lets the late pass drop it. (d) reads the WEIGHT room as the planner that made
 the plan reads it, not the RUNTIME zone, because a smaller RUNTIME zone returns nothing to the weights where another
@@ -8747,7 +8750,7 @@ tests for the lead.
 
 **Gotchas.**
 - `pp_stream_windowed` (`:100927-100929`) stays false for the WOQ arm. NVFP4 is never staged
-  (`moe_type_has_immutable_host_recipe`).
+  (`moe_type_has_immutable_host_recipe`). *(Superseded by Task 29: a windowed NVFP4 op runs the WOQ arm.)*
 - The phase loop (`:101619-101630`) gives the WOQ arm one phase. Do not split it.
 - The scale pointer is `sycl::half *`. Offsets are in halves in the GEMM call and in bytes in the dense layout's
   `scale_base`: compute it once and name the unit.
