@@ -1309,7 +1309,8 @@ R13_HOLD_PUBLISH = "                    ggml_sycl::retain_handles_until_event_or
 R13_HOLD_HELD = "                    held = true;\n"
 R13_HOLD_RESERVE = "                    leases.reserve(experts.size());\n"
 R13_DRAIN_FORWARD = ("            auto drain_submitted_phases = [&]() {\n"
-                     "                lease_hold.drain();\n                pp_batched_drained = true;\n            };\n")
+                     "                lease_hold.drain();\n"
+                     "                pp_batched_drained = true;\n            };\n")
 NVFP4_REPACK_DECL = "void repack_nvfp4_to_woq_nk_batched(const void * const * srcs,"
 # A cover for R8, R9 or R10 written the way their dispatchers hold their other temporaries: the table's dispatch bundle
 # moved into the dispatcher's own `local_temps`, released after its kernel. The dispatcher-body pins read no

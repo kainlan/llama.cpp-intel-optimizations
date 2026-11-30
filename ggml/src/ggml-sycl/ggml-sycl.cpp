@@ -101988,9 +101988,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // the op. Windows hold a claimed layer's GATE, UP, DOWN and fused GATE_UP host matrices
             // (moe_expert_role_is_streamable, the index's own predicate), which the f16 arm dequantizes and NVFP4's WOQ
             // arm repacks, a phase at a time. MXFP4's WOQ arm reads no window (the ring stages nothing of MXFP4), and a
-            // CHUNK_* weight is never claimed. Any other op runs uncapped and windowless, and a HOST route there (the
-            // cache can evict a planned-device expert at runtime) declines EXPERT_NOT_LOCAL in the expert loop, as on a
-            // layer the executor does not claim.
+            // CHUNK_* op is not streamable: a claimed layer has no host CHUNK_* matrix (moe_stream_layer_claimed
+            // refuses n_untriplet != 0). Any other op runs uncapped and windowless, and a HOST route there (the cache
+            // can evict a planned-device expert at runtime) declines EXPERT_NOT_LOCAL in the expert loop, as on a layer
+            // the executor does not claim.
             const bool pp_stream_windowed = pp_onednn_batched_claims_staged_layer &&
                                             ggml_sycl::detail::moe_expert_role_is_streamable(pp_stream_role) &&
                                             (!pp_woq_arm || pp_woq_nvfp4);
@@ -102639,10 +102640,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const bool mxfp4_repack_batched =
                 pp_woq_arm && !pp_woq_nvfp4 &&
                 active_experts.size() <= static_cast<size_t>(GGML_SYCL_MXFP4_WOQ_REPACK_MAX_SLOTS);
-            // The WOQ repack of the active experts [begin, end) into their own planes. A windowless op runs it once over
-            // every active expert, here; a windowed NVFP4 op (Inkling Task 29f2 (llama.cpp-8rmg)) runs it per phase in
-            // the phase loop, once the window has staged the phase's host experts and resolve_deferred_expert has
-            // pointed them at their slots. Only NVFP4's planes take a non-zero begin: they are dense, expert i at
+            // The WOQ repack of the active experts [begin, end) into their own planes. A windowless op runs it once
+            // over every active expert, here; a windowed NVFP4 op (Inkling Task 29f2 (llama.cpp-8rmg)) runs it per
+            // phase in the phase loop, once the window has staged the phase's host experts and resolve_deferred_expert
+            // has pointed them at their slots. Only NVFP4's planes take a non-zero begin: they are dense, expert i at
             // i x nibble_bytes and i x scale_halves (moe_pp_woq_nvfp4_dense_planes), whichever call writes it.
             auto repack_woq_experts = [&](size_t begin, size_t end) {
                 std::vector<const void *> repack_srcs;
@@ -103079,7 +103080,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 GGML_ASSERT(pp_woq_arm ||
                             (phase_offset + (phase.end - phase.begin) * weight_elems) * sizeof(sycl::half) <=
                                 reserved.weight_size);
-                // The dequant kernels and GEMM groups this phase submits, for a window's timing line.
+                // The dequant kernels or WOQ repack and the GEMM groups this phase submits, for a window's timing line.
                 uint32_t phase_launches = 0;
                 // llama.cpp-8epx: for a windowed op this phase is one ring window (W1). window_begin is asked exactly
                 // once per window: it copies the window's host matrices no prefetch staged into a region, and the
@@ -103089,13 +103090,18 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 // (src/llama-graph.cpp), but the gated activation takes the gate output as src[0]
                 // (ggml_swiglu_split(gate, up)), ggml's graph walk visits src[0] first, and SYCL reorders no graph. A
                 // model with no gate runs UP, DOWN, which the same mapping serves; a wrong order would cost misses=,
-                // not output. A fused GATE_UP's next role is DOWN, which the mapping below gives it (Inkling 2 Mini).
-                // No window prefetches across layers: DOWN's last phase names none. The three roles'
-                // phases are the same because their inputs are: one ids tensor (one active set, one sort input), the
-                // role-invariant f16_expert_bytes and one planned slot, so one phase_experts. Were they to differ,
-                // the next role's prefetched phase 0 would hold another set, and window_begin aborts on it ("lost
-                // prefetched entries") instead of declining. The window's deferred experts are read after it, and
-                // their copies ordered by one barrier before the window's dequants.
+                // not output. A fused GATE_UP's next role is DOWN, which the same mapping gives it (Inkling Task 29f2
+                // (llama.cpp-8rmg)). No window prefetches across layers: DOWN's last phase names none. Every role's
+                // phases are the same: one ids tensor gives one active set and one sort, and every role's phase_experts
+                // is min(active_count, G_plan), because the ring plans G_plan from the largest per-expert unit over the
+                // streamable items (moe_stream_plan_index_build), so a role's f16 group (GATE_UP's unit is twice
+                // DOWN's) is either every active expert or at least G_plan, and the WOQ arm passes active_count. Were
+                // they to differ, the next role's prefetched phase 0 would hold another set, and window_begin aborts on
+                // it ("lost prefetched entries") instead of declining. That holds only while every role of a claimed
+                // layer runs the arm the ring's unit was planned for, at a unit no larger than the one G_plan was
+                // planned over: a role that fell from NVFP4's WOQ arm to the f16 arm (an f16 unit about 3.2 times its
+                // WOQ planes) could form smaller phases, and window_begin would abort. The window's deferred experts
+                // are read after it, and their copies ordered by one barrier before the window's dequants or repack.
                 if (pp_stream_windowed) {
                     ggml_sycl::moe_stream_window_request window_req;
                     window_req.layer   = pp_stream_layer;

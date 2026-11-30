@@ -52,7 +52,12 @@
 // 8. An NVFP4 expert copied from a pinned WEIGHT host owner into an AOS ring
 //    slot repacks to the same WOQ planes as the same bytes copied to the
 //    device (Inkling Task 29f2 (llama.cpp-8rmg)): a windowed NVFP4 op's WOQ
-//    repack reads the ring slot, and its planes are the resident arm's.
+//    repack reads the ring slot, and its planes are the resident arm's. The
+//    nibble plane and the scale plane must each change from the sentinel.
+// 9. Two NVFP4 experts repacked as a windowed op's phases repack them, one
+//    call at begin 0 and one at begin 1 into the dense planes, are bit-exact
+//    to one call over both (Inkling Task 29f2 (llama.cpp-8rmg)): expert 0 a
+//    device copy, expert 1 staged in the ring slot, their bytes different.
 //
 // A test may wait on events; nothing here status-queries one.
 
@@ -61,6 +66,7 @@
 #include "../ggml-sycl-test.hpp"
 #include "../mem-handle.hpp"
 #include "../mem-ops.hpp"
+#include "../moe-mmvq-tables.hpp"
 #include "../moe-resolved-batch.hpp"
 #include "../moe-stream-ring.hpp"
 #include "../unified-cache.hpp"
@@ -69,6 +75,7 @@
 #include "ggml.h"
 #include "sycl-test-skip.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -109,6 +116,15 @@ static bool slot_holds(sycl::queue & q, const void * ptr, size_t n, uint8_t want
         }
     }
     return true;
+}
+
+// The bytes of host[begin, end) that differ from `sentinel`.
+static size_t changed_bytes(const std::vector<uint8_t> & host, size_t begin, size_t end, uint8_t sentinel) {
+    size_t n = 0;
+    for (size_t i = begin; i < end && i < host.size(); ++i) {
+        n += host[i] != sentinel ? 1 : 0;
+    }
+    return n;
 }
 
 // A bytes-long device buffer in the RUNTIME zone of cq's device, as test-mem-ops.cpp's make_runtime_dst makes it.
@@ -453,12 +469,13 @@ int main() {
         // slot repacks to the same WOQ planes as the same bytes copied to the device, the resident arm's source. K 256,
         // N 128: 18,432 AOS bytes; the planes are 16,384 nibble bytes and 2,048 f16 scales. Every output is prefilled
         // with a sentinel, so a repack that writes nothing fails (the positive control).
-        constexpr int    kK      = 256;
-        constexpr int    kN      = 128;
-        constexpr size_t kAos    = static_cast<size_t>(kN) * (kK / QK_NVFP4) * sizeof(block_nvfp4);
-        constexpr size_t kNib    = static_cast<size_t>(kN) * (kK / 2);
-        constexpr size_t kHalves = static_cast<size_t>(kK / QK_NVFP4_SUB) * kN;
-        constexpr size_t kPlanes = kNib + kHalves * sizeof(sycl::half);
+        constexpr int    kK          = 256;
+        constexpr int    kN          = 128;
+        constexpr size_t kAos        = static_cast<size_t>(kN) * (kK / QK_NVFP4) * sizeof(block_nvfp4);
+        constexpr size_t kNib        = static_cast<size_t>(kN) * (kK / 2);
+        constexpr size_t kHalves     = static_cast<size_t>(kK / QK_NVFP4_SUB) * kN;
+        constexpr size_t kScaleBytes = kHalves * sizeof(sycl::half);
+        constexpr size_t kPlanes     = kNib + kScaleBytes;
         static_assert(kAos == 18432, "K 256 x N 128 NVFP4 is 18,432 AOS bytes");
 
         unified_cache * cache = get_unified_cache_for_device(device);
@@ -520,15 +537,85 @@ int main() {
             std::vector<uint8_t> a(kPlanes), b(kPlanes);
             mem_copy_ptr_async(a.data(), nib_a, kPlanes, q).wait();
             mem_copy_ptr_async(b.data(), nib_b, kPlanes, q).wait();
-            size_t written = 0;
-            for (uint8_t v : a) {
-                written += v != 0xA5;
-            }
+            const size_t written = changed_bytes(a, 0, kPlanes, 0xA5);
             CHECK(written > kPlanes / 2, "the staged repack wrote its planes (%zu of %zu bytes changed)", written,
                   kPlanes);
+            // Each plane on its own: a repack that wrote its nibbles and dropped every scale write still changes more
+            // than half the planes' bytes.
+            const size_t nib_written   = changed_bytes(a, 0, kNib, 0xA5);
+            const size_t scale_written = changed_bytes(a, kNib, kPlanes, 0xA5);
+            CHECK(nib_written > kNib / 2, "the staged repack changed its nibble plane (%zu of %zu bytes)", nib_written,
+                  kNib);
+            CHECK(scale_written > kScaleBytes / 2, "the staged repack changed its scale plane (%zu of %zu bytes)",
+                  scale_written, kScaleBytes);
             CHECK(a == b, "an NVFP4 expert staged from pinned memory repacks bit-exact to its device copy");
         }
+
+        // Case 9 (Inkling Task 29f2 (llama.cpp-8rmg)): two NVFP4 experts repacked as a windowed op's two phases repack
+        // them, one call at begin 0 and one at begin 1 into the dense planes (moe_pp_woq_nvfp4_dense_planes), are
+        // bit-exact to one call over both, as a windowless op repacks them. Expert 0 is a device copy, the resident
+        // arm's source; expert 1 is staged into the ring slot, as a phase's host expert is. The two experts' bytes
+        // differ, so a plane written from the wrong expert or at the wrong offset fails, and every output is
+        // prefilled with the sentinel.
+        moe_pp_woq_nvfp4_planes planes{};
+        const bool              planned = moe_pp_woq_nvfp4_dense_planes(kK, kN, 2, &planes);
+        CHECK(planned && planes.nibble_bytes == kNib && planes.scale_halves == kHalves,
+              "the dense planes of two K %d x N %d NVFP4 experts are planned (%zu bytes)", kK, kN,
+              planned ? planes.used_bytes : static_cast<size_t>(0));
+        alloc_request two_req      = host_req;
+        two_req.size               = 2 * kAos;
+        mem_handle         host2   = unified_allocate(two_req);
+        const resolved_ptr h2_view = host2.valid() ? host2.resolve() : resolved_ptr{};
+        mem_handle         out_p   = planned ? make_runtime_device(cq, device, planes.used_bytes) : mem_handle();
+        mem_handle         out_w   = planned ? make_runtime_device(cq, device, planes.used_bytes) : mem_handle();
+        CHECK(h2_view.ptr != nullptr && !h2_view.on_device && out_p.valid() && out_w.valid(),
+              "the two-expert case's pinned owner of %zu bytes and its two plane buffers are allocated", 2 * kAos);
+        if (planned && h2_view.ptr != nullptr && !h2_view.on_device && staged_slot.valid() && resident.valid() &&
+            out_p.valid() && out_w.valid()) {
+            auto * h = static_cast<uint8_t *>(h2_view.ptr);
+            for (size_t i = 0; i < 2 * kAos; ++i) {
+                h[i] = static_cast<uint8_t>((i * 37u + 11u + (i / kAos) * 0x5Bu) & 0xffu);
+            }
+            const size_t      used = planes.used_bytes;
+            const sycl::event fp   = mem_fill_async(out_p, 0xA5, used, q);
+            const sycl::event fw   = mem_fill_async(out_w, 0xA5, used, q);
+            const sycl::event c0   = mem_copy_async(resident, 0, host2, 0, kAos, q);
+            const sycl::event c1 = mem_copy_async(staged_slot, 0, host2, kAos, kAos, q, { ring.current_region_gate() });
+            q.ext_oneapi_submit_barrier({ fp, fw, c0, c1 });
+            const void * srcs[2] = { resident.resolve(device).ptr, staged_slot.resolve(device).ptr };
+            auto *       nib_p   = static_cast<uint8_t *>(out_p.resolve(device).ptr);
+            auto *       nib_w   = static_cast<uint8_t *>(out_w.resolve(device).ptr);
+            auto *       sc_p    = reinterpret_cast<sycl::half *>(nib_p + planes.scale_offset_bytes);
+            auto *       sc_w    = reinterpret_cast<sycl::half *>(nib_w + planes.scale_offset_bytes);
+            // The executor's per-phase call: phase `begin` repacks its one expert at begin x nibble_bytes and
+            // begin x scale_halves.
+            for (size_t begin = 0; begin < 2; ++begin) {
+                repack_nvfp4_to_woq_nk_batched(&srcs[begin], 1, nib_p + begin * planes.nibble_bytes,
+                                               sc_p + begin * planes.scale_halves, kK, kN, &q, device);
+            }
+            repack_nvfp4_to_woq_nk_batched(srcs, 2, nib_w, sc_w, kK, kN, &q, device);
+            std::vector<uint8_t> p(used), w(used);
+            mem_copy_ptr_async(p.data(), nib_p, used, q).wait();
+            mem_copy_ptr_async(w.data(), nib_w, used, q).wait();
+            for (size_t e = 0; e < 2; ++e) {
+                const size_t nib_at   = e * planes.nibble_bytes;
+                const size_t scale_at = planes.scale_offset_bytes + e * kScaleBytes;
+                const size_t nib_n    = changed_bytes(p, nib_at, nib_at + kNib, 0xA5);
+                const size_t scale_n  = changed_bytes(p, scale_at, scale_at + kScaleBytes, 0xA5);
+                CHECK(nib_n > kNib / 2, "the two-phase repack changed expert %zu's nibble plane (%zu of %zu bytes)", e,
+                      nib_n, kNib);
+                CHECK(scale_n > kScaleBytes / 2,
+                      "the two-phase repack changed expert %zu's scale plane (%zu of %zu bytes)", e, scale_n,
+                      kScaleBytes);
+            }
+            CHECK(!std::equal(w.begin(), w.begin() + kNib, w.begin() + kNib),
+                  "the two experts' nibble planes differ, so a plane repacked from the wrong expert fails");
+            CHECK(p == w, "a two-phase NVFP4 repack at begin 0 and begin 1 is bit-exact to one call over both experts");
+        }
         q.wait();
+        out_w       = mem_handle();
+        out_p       = mem_handle();
+        host2       = mem_handle();
         out_b       = mem_handle();
         out_a       = mem_handle();
         resident    = mem_handle();

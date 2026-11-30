@@ -196,7 +196,8 @@ def test_window_path_is_per_op_mutants():
                         WINDOWED.replace("ggml_sycl::detail::moe_expert_role_is_streamable(pp_stream_role) && ", "")))
     # The triplet test back: a fused GATE_UP op of a claimed layer (Inkling 2 Mini) would run windowless, and its host
     # experts would decline EXPERT_NOT_LOCAL.
-    assert not c(mutate(SYCL, WINDOWED, WINDOWED.replace("moe_expert_role_is_streamable(", "moe_expert_role_is_triplet(")))
+    assert not c(mutate(SYCL, WINDOWED,
+                        WINDOWED.replace("moe_expert_role_is_streamable(", "moe_expert_role_is_triplet(")))
     # NVFP4's WOQ arm refused windows again: NVFP4 host layers would decline at their first host expert.
     assert not c(mutate(SYCL, WINDOWED, WINDOWED.replace("(!pp_woq_arm || pp_woq_nvfp4)", "!pp_woq_arm")))
     # The WOQ term dropped: a claimed layer's resident MXFP4 op would stage windows its arm never reads.
@@ -480,7 +481,14 @@ REPACK_FN = "auto repack_woq_experts = [&](size_t begin, size_t end) {"
 REPACK_MXFP4_ASSERT = "GGML_ASSERT(begin == 0);"
 UPFRONT_REPACK = ("if (!pp_stream_windowed && (pp_woq_nvfp4 || mxfp4_repack_batched)) { "
                   "repack_woq_experts(0, active_experts.size()); }")
-PHASE_REPACK = "if (pp_stream_windowed && pp_woq_nvfp4) { repack_woq_experts(phase.begin, phase.end); ++phase_launches; }"
+PHASE_REPACK = ("if (pp_stream_windowed && pp_woq_nvfp4) { repack_woq_experts(phase.begin, phase.end); "
+                "++phase_launches; }")
+# The lambda's sources and slot count are the range [begin, end) (Inkling Task 29f2 (llama.cpp-8rmg)): source i of a
+# call is active expert begin + i, and the call repacks end - begin slots, so a phase's repack writes only its own
+# experts' planes.
+REPACK_RANGE = ("{ std::vector<const void *> repack_srcs; repack_srcs.reserve(end - begin); "
+                "for (size_t i = begin; i < end; ++i) { const pp_onednn_batched_expert & expert = active_experts[i]; "
+                "repack_srcs.push_back(expert.ptr); } const int n_slots = static_cast<int>(end - begin);")
 
 
 def claim_windowed_woq_repacks_per_phase(sycl: str) -> bool:
@@ -489,7 +497,8 @@ def claim_windowed_woq_repacks_per_phase(sycl: str) -> bool:
     window's deferred experts are resolved and their copies' barrier submitted, and before readers_done, since the
     repack kernels are the window's readers. A windowless op repacks every active expert up front, as before. There is
     one repack body, a range lambda defined before both calls, and its two MXFP4 branches assert a range from the first
-    expert: MXFP4 is never windowed, and its planned slots start there."""
+    expert: MXFP4 is never windowed, and its planned slots start there. The lambda reads experts [begin, end) and
+    repacks end - begin slots."""
     lam = body(norm(sycl), EXEC_SIG)
     loop = body(lam, PHASE_LOOP)
     repack = body(lam, REPACK_FN)
@@ -497,7 +506,8 @@ def claim_windowed_woq_repacks_per_phase(sycl: str) -> bool:
             and loop.count(PHASE_REPACK) == 1 and lam.count("repack_woq_experts(") == 2
             and repack.count(REPACK_MXFP4_ASSERT) == 2
             and ordered(lam, REPACK_FN, UPFRONT_REPACK, PHASE_LOOP)
-            and ordered(loop, WINDOW_BARRIER, PHASE_REPACK, READERS_DONE, GEMM_TRY))
+            and ordered(loop, WINDOW_BARRIER, PHASE_REPACK, READERS_DONE, GEMM_TRY)
+            and repack.startswith(REPACK_RANGE))
 
 
 def test_windowed_woq_repacks_per_phase():
@@ -524,6 +534,15 @@ def test_windowed_woq_repacks_per_phase_mutants():
     # An MXFP4 branch without its first-expert assert.
     repack = body(body(norm(SYCL), EXEC_SIG), REPACK_FN)
     assert not c(mutate(SYCL, repack, repack.replace(REPACK_MXFP4_ASSERT + " ", "", 1)))
+    # The range read from the first active expert: a phase past the first would repack the first phase's experts.
+    assert not c(mutate(SYCL, REPACK_RANGE, REPACK_RANGE.replace("for (size_t i = begin; i < end; ++i) {",
+                                                                 "for (size_t i = 0; i < end - begin; ++i) {")))
+    # Every active expert's slot count for any range: a phase's repack would write past its own planes.
+    assert not c(mutate(SYCL, REPACK_RANGE, REPACK_RANGE.replace("static_cast<int>(end - begin);",
+                                                                 "static_cast<int>(active_experts.size());")))
+    # The source indexed from the range's start: the loop reads experts [0, end - begin) again.
+    assert not c(mutate(SYCL, REPACK_RANGE, REPACK_RANGE.replace("expert = active_experts[i];",
+                                                                 "expert = active_experts[i - begin];")))
 
 
 # ---- window_begin feeds *misses and note_window from the same facts --------------------------------------------------
