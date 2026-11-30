@@ -74350,9 +74350,40 @@ std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_m
     return built;
 }
 
+// Puts a replaced lease bag back together when the replacement throws. The new leases and the old ones go back into
+// the bag wherever the throw left them: still in the bag (the barrier threw before they were taken) or taken out for
+// their publication, which leaves them whole when it throws. Every move lands in room the setter reserved before
+// anything left the bag, and a mem_handle moves without throwing, so the restore neither allocates nor throws. A guard,
+// not a handler: the throw goes on to the caller as it was raised.
+struct moe_lease_bag_restore_on_throw {
+    ggml_sycl::moe_lease_bag &           bag;
+    std::vector<ggml_sycl::mem_handle> & fresh;
+    std::vector<ggml_sycl::mem_handle> & taken;
+    bool                                 dismissed = false;
+
+    ~moe_lease_bag_restore_on_throw() {
+        if (dismissed) {
+            return;
+        }
+        std::vector<ggml_sycl::mem_handle> held = bag.take_all();
+        for (ggml_sycl::mem_handle & lease : held) {
+            fresh.push_back(std::move(lease));
+        }
+        for (ggml_sycl::mem_handle & lease : taken) {
+            fresh.push_back(std::move(lease));
+        }
+        taken.clear();
+        bag.assign(std::move(fresh));
+    }
+};
+
 // On return, the replaced leases stay alive behind a barrier on `stream` (a reference: there is always a queue), the
 // queue of every kernel that reads the table, so one queued before the replacement finds its pointers leased. A throw
-// from the barrier or the retain releases both lease sets, and the caller must treat that as a failed replacement.
+// from the barrier or the publication releases no lease on the unwinding thread: it leaves the bag holding the old
+// leases and the new ones, an over-hold until the next replacement retains them all behind its own barrier. A throw
+// from the lock, the reserve or the table handle's append comes before anything leaves the bag: the bag keeps the old
+// leases, and the new ones are released with this by-value parameter. Under graph recording nothing leaves the bag,
+// and a throw releases the new leases not yet appended to it. The throw goes on to the caller as it was raised.
 static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *            extra,
                                                int                                device,
                                                std::vector<ggml_sycl::mem_handle> leases,
@@ -74364,9 +74395,12 @@ static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *          
     auto &                                                    w = extra->weight();
     std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
     std::lock_guard<std::mutex>                               lock(w.moe_ptr_table_bundle_mutex[device]);
-    dropped = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
-    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
+    dropped              = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
     auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];
+    // Room for the table's handle and for every old lease beside the new ones, made before anything leaves the bag, so
+    // the restore below puts them all back without allocating.
+    leases.reserve(leases.size() + 1 + active_leases.size());
+    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
     if (g_ggml_sycl_graph_recording) {
         if (!leases.empty()) {
             std::vector<ggml_sycl::mem_handle> graph_leases = leases;
@@ -74379,11 +74413,45 @@ static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *          
     }
 
     if (!active_leases.empty()) {
-        std::vector<ggml_sycl::mem_handle> old_leases = active_leases.take_all();
-        ggml_sycl::retain_handles_until_event(std::move(old_leases), stream.ext_oneapi_submit_barrier());
+        std::vector<ggml_sycl::mem_handle> old_leases;
+        moe_lease_bag_restore_on_throw     restore{ active_leases, leases, old_leases };
+        const sycl::event                  replaced = stream.ext_oneapi_submit_barrier();
+        old_leases                                  = active_leases.take_all();
+        ggml_sycl::retain_handles_until_event_or_keep(old_leases, replaced);
+        restore.dismissed = true;
     }
     active_leases.assign(std::move(leases));
 }
+
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_RETAINED_PUBLICATION_TESTING)
+namespace ggml_sycl {
+bool test_moe_ptr_table_replace_leases(std::vector<mem_handle>   old_leases,
+                                       std::vector<mem_handle>   new_leases,
+                                       sycl::queue &             queue,
+                                       bool                      fail_publication,
+                                       std::vector<mem_handle> * bag_after) {
+    // The hook fires on the next publication of a non-empty vector, so it is armed only when the second call publishes
+    // the leases the first one put in the bag.
+    const bool            arm = fail_publication && !old_leases.empty();
+    ggml_tensor_extra_gpu extra{};
+    ggml_sycl_set_moe_ptr_table_leases(&extra, 0, std::move(old_leases), queue);
+    if (arm) {
+        fail_next_retained_handle_publication_for_test();
+    }
+    bool threw = false;
+    try {
+        ggml_sycl_set_moe_ptr_table_leases(&extra, 0, std::move(new_leases), queue);
+    } catch (const std::bad_alloc &) {
+        threw = true;
+    }
+    bag_after->clear();
+    for (const mem_handle & lease : extra.weight().moe_expert_ptrs_leases[0]) {
+        bag_after->push_back(lease);
+    }
+    return threw;
+}
+}  // namespace ggml_sycl
+#endif
 
 void ggml_sycl_retain_moe_ptr_table_leases_until_event(ggml_tensor_extra_gpu * extra, int device, sycl::event event) {
     if (!extra || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
