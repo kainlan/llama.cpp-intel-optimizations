@@ -101526,12 +101526,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // window_begin's answers in the phase loop below, llama.cpp-8epx) and the line prints it as staged=.
             // pp_windows counts those window_begin calls and pp_window_misses their misses, for the [PP-MOE] line and
             // the executor trace.
-            size_t     pp_staged_experts    = 0;
-            size_t     pp_windows           = 0;
-            uint32_t   pp_window_misses     = 0;
+            size_t     pp_staged_experts          = 0;
+            size_t     pp_windows                 = 0;
+            uint32_t   pp_window_misses           = 0;
             // Active experts the f16 arm's batched dequant launches took, over all phases (the executor trace).
             size_t     pp_batched_dequant_experts = 0;
-            const auto warn_batched_refusal = [&](moe_pp_batched_refusal refusal, const char * detail) {
+            const auto warn_batched_refusal       = [&](moe_pp_batched_refusal refusal, const char * detail) {
                 if ((pp_f16_batched_trace || moe_pp_batched_refusal_after_claim(refusal) || pp_staged_experts > 0 ||
                      pp_onednn_batched_claims_staged_layer) &&
                     ggml_sycl_moe_pp_batched_refusal_first(ctx.device, refusal)) {

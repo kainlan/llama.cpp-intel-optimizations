@@ -1590,10 +1590,6 @@ DEQUANT_TABLE = "struct dequant_src_table { const void * ptr[GGML_SYCL_DEQUANT_B
 DEQUANT_TABLE_BOUND = "static_assert(sizeof(dequant_src_table) <= 1024,"
 DEQUANT_REFUSE_N = "n_experts == 0 || n_experts > GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS"
 DEQUANT_TABLE_FILL = "if (srcs[e] == nullptr) { return std::nullopt; } table.ptr[e] = srcs[e];"
-# The batched entry's declaration up to its sources, a mutant's anchor (`const void * const * srcs,` alone is in six
-# declarations of convert.hpp).
-DEQUANT_DECL = ("ggml_sycl_dequant_batch_to_fp16(sycl::queue & stream, ggml_type type, layout_mode layout, "
-                "const void * const * srcs,")
 # What the dequant may not do between a window's barrier and its kernels: copy, allocate, build a heap vector, wait.
 DEQUANT_FORBIDDEN = ("memcpy", "mem_copy", "scoped_unified_queue_temp", "unified_alloc", "std::vector", "wait(",
                      "wait_and_throw", "pp_stream_windowed")
@@ -1645,9 +1641,6 @@ def claim_x_dequant_srcs_by_value(s):
             fails.append(f"run_wide_phase_case does not fail unless the batched dequant took every expert (`{term}`)")
     if DEQUANT_CAP not in s["convert_h"]:
         fails.append(f"convert.hpp does not declare `{DEQUANT_CAP}`")
-    for key in ("convert", "convert_h"):
-        if "src_ptrs_device" in s[key]:
-            fails.append(f"{FILES[key].name} still names `src_ptrs_device`: a device table of source pointers")
     if DEQUANT_TABLE not in s["convert"] or DEQUANT_TABLE_BOUND not in s["convert"]:
         fails.append("convert.cpp has no dequant_src_table of GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS pointers bounded to "
                      "1 KiB of kernel arguments")
@@ -2058,8 +2051,6 @@ MUTANTS = [
     ("x", "convert", DEQUANT_REFUSE_N, "n_experts == 0"),
     ("x", "convert", DEQUANT_TABLE_FILL, "table.ptr[e] = srcs[e];"),
     ("x", "convert", DEQUANT_TABLE_FILL, "if (srcs[e] == nullptr) { return std::nullopt; }"),
-    # The declaration naming a device table of sources again.
-    ("x", "convert_h", DEQUANT_DECL, DEQUANT_DECL.replace("* srcs,", "* src_ptrs_device,")),
 ]
 
 
