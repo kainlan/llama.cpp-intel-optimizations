@@ -42,6 +42,9 @@ struct moe_exec_layer_inputs {
     int      n_host_experts       = 0;
     int64_t  K                    = 0;  // n_embd for gate/up, n_ff for down (use the larger: an upper bound)
     int64_t  N                    = 0;  // K and N are n_embd and n_ff in either order: only the product is used
+    // The sum over the layer's expert roles of one matrix's ne0 x ne1 (moe_stream_layer_kn_per_expert): the
+    // multiply-adds one routed row costs across the layer's matrices. 0 = unset, and the count falls back to 3 x K x N.
+    int64_t  kn_per_expert        = 0;
     size_t   ring_bytes_free      = 0;  // ring bytes the layer may use (0 = no ring)
     size_t   stage_unit_bytes_max = 0;  // the largest one matrix the ring stages for the layer (one slot)
 };
@@ -64,9 +67,12 @@ static inline double moe_exec_p_touch(int n_expert_used, int n_expert, uint32_t 
     return 1.0 - std::pow(miss, static_cast<double>(n_tokens));
 }
 
-// 2 * K * N flops per routed row per matrix, three matrices, k rows per token.
+// 2 flops per multiply-add, kn_per_expert multiply-adds per routed row (the layer's own matrices), k rows per token.
+// Unset, three matrices of K x N, an upper bound: K and N are the layer's largest ne0 and ne1.
 static inline double moe_exec_layer_gflop(const moe_exec_layer_inputs & in) {
-    return 2.0 * 3.0 * static_cast<double>(in.K) * static_cast<double>(in.N) * in.n_expert_used * in.n_tokens / 1e9;
+    const double kn = in.kn_per_expert > 0 ? static_cast<double>(in.kn_per_expert) :
+                                             3.0 * static_cast<double>(in.K) * static_cast<double>(in.N);
+    return 2.0 * kn * in.n_expert_used * in.n_tokens / 1e9;
 }
 
 // The four rates the decision divides by must be measured (or seeded): a zero would turn a cost into inf or NaN.

@@ -464,6 +464,7 @@ moe_exec_decision moe_stream_phase::weigh(const moe_stream_layer_info & li, cons
     in.n_host_experts       = li.n_host_experts;
     in.K                    = li.K;
     in.N                    = li.N;
+    in.kn_per_expert        = moe_stream_layer_kn_per_expert(li);
     in.ring_bytes_free      = ring_bytes_free();
     in.stage_unit_bytes_max = li.matrix_bytes_max;  // one slot: a window is staged a matrix at a time
 

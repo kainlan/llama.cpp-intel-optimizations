@@ -989,6 +989,38 @@ void test_moved_from_plan_finds_nothing() {
     CHECK(source.summarize_expert_placements().planned == 0);
 }
 
+// Task 29a: the index records each role's matrix product (ne0 x ne1), and moe_stream_layer_kn_per_expert sums them, so
+// the cost model counts a layer's own matrices. A gate/up/down layer sums three equal products; a fused gate_up layer
+// (Inkling 2 Mini) sums its 2304 x 2304 gate_up and its 1152 x 2304 down, not three of the largest.
+void test_kn_per_expert_sums_the_roles() {
+    const ggml_sycl::moe_stream_plan_index typed = ggml_sycl::moe_stream_plan_index_build(
+        make_typed_plan(), 0, nullptr, nullptr, ggml_sycl::moe_stream_window_hints());
+    const auto t0 = typed.layers.find(0);
+    CHECK(t0 != typed.layers.end() &&
+          ggml_sycl::moe_stream_layer_kn_per_expert(t0->second) == 3 * kTypedCols * kTypedRows);
+
+    placement_plan plan{};
+    plan.entries.push_back({ "blk.0.ffn_gate_up_exps.weight", 2985984, 2985984, 0, placement_priority::MOE_UP, 0, 0,
+                             expert_tensor_role::GATE_UP, false, -1 });
+    plan.entries.push_back({ "blk.0.ffn_down_exps.weight", 1492992, 1492992, 0, placement_priority::MOE_UP, 0, 0,
+                             expert_tensor_role::DOWN, false, -1 });
+    plan.entries[0].type  = GGML_TYPE_NVFP4;
+    plan.entries[0].ne[0] = 2304;
+    plan.entries[0].ne[1] = 2304;
+    plan.entries[1].type  = GGML_TYPE_NVFP4;
+    plan.entries[1].ne[0] = 1152;
+    plan.entries[1].ne[1] = 2304;
+    plan.build_index();
+    const ggml_sycl::moe_stream_plan_index idx =
+        ggml_sycl::moe_stream_plan_index_build(plan, 0, nullptr, nullptr, ggml_sycl::moe_stream_window_hints());
+    const auto l0 = idx.layers.find(0);
+    CHECK(l0 != idx.layers.end());
+    if (l0 != idx.layers.end()) {
+        CHECK(l0->second.K == 2304 && l0->second.N == 2304);
+        CHECK(ggml_sycl::moe_stream_layer_kn_per_expert(l0->second) == 2304ll * 2304 + 1152ll * 2304);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1072,6 +1104,7 @@ int main() {
     }
 
     test_window_sizing();
+    test_kn_per_expert_sums_the_roles();
     test_mapped_host_experts_are_not_staged();
     test_ring_cap_is_loan_invariant();
     test_a_lent_triplet_on_a_mapping_load_is_staged();

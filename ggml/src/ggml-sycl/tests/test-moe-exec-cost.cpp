@@ -73,6 +73,24 @@ static moe_exec_layer_inputs gptoss_layer(uint32_t T, bool host) {
     return in;
 }
 
+// Inkling 2 Mini, an NVFP4 layer (layers 0-19): per expert a fused gate_up of 2304 x 2304 and a down of 1152 x 2304,
+// top-8 of 128. K and N are the layer's largest ne0 and ne1, both 2304; kn_per_expert is the sum of the two matrices'
+// products, 2304 x 2304 + 1152 x 2304 = 7,962,624 multiply-adds per routed row (Task 29a).
+static moe_exec_layer_inputs inkling_layer(uint32_t T) {
+    moe_exec_layer_inputs in;
+    in.n_tokens             = T;
+    in.n_expert             = 128;
+    in.n_expert_used        = 8;
+    in.host_expert_bytes    = 128ull * (2985984ull + 1492992ull);  // a whole host layer: 573,308,928 B (547 MiB)
+    in.n_host_experts       = 128;
+    in.K                    = 2304;
+    in.N                    = 2304;
+    in.kn_per_expert        = 2304ll * 2304 + 1152ll * 2304;
+    in.ring_bytes_free      = 2ull * 64 * 2985984ull;  // the WOQ window of Task 29e: two regions of 64 slots
+    in.stage_unit_bytes_max = 2985984;                 // one fused gate_up matrix
+    return in;
+}
+
 int main() {
     // p_touch
     CHECK(moe_exec_p_touch(10, 512, 0) == 0.0, "T=0 touches nothing");
@@ -376,6 +394,19 @@ int main() {
                   moe_exec_h2d_rate_from_iterations(steady, 8, seed.h2d_gbps, nullptr, nullptr) == 26.0,
               "the bimodal readings of llama.cpp-zujy c-vbf4: 9.x GB/s rejected, 24-26 GB/s kept, against the seed");
     }
+    // Task 29a: the flop count is the layer's own matrices. Inkling at T=512 is 2 x 7,962,624 x 8 x 512 = 65.23 GFLOP,
+    // where 2 x 3 x K x N x k x T, with K and N its largest dimensions, said 130.46.
+    {
+        CHECK(near_rel(moe_exec_layer_gflop(inkling_layer(512)), 65.229815808),
+              "Inkling at T=512 does 65.23 GFLOP, its fused gate_up and its down");
+        moe_exec_layer_inputs unset = inkling_layer(512);
+        unset.kn_per_expert         = 0;
+        CHECK(near_rel(moe_exec_layer_gflop(unset), 130.459631616),
+              "kn_per_expert 0 keeps the 3 x K x N upper bound for a caller that does not set it");
+        CHECK(near_rel(moe_exec_layer_gflop(qwen_layer(256)), 2.0 * 3.0 * 2560 * 640 * 10 * 256 / 1e9),
+              "a gate/up/down layer that does not set kn_per_expert is unchanged");
+    }
+
     std::printf("test-moe-exec-cost: %d cases, %d failures\n", g_cases, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
