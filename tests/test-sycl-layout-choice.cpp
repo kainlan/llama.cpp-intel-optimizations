@@ -1761,7 +1761,8 @@ struct log_line_counter {
 // WOQ unit is the largest expert's planes: align256(256 x 128) + align256(16 x 256 x 2) = 32,768 + 8,192 = 40,960, so
 // a slot of 6 units gives G = 3. The f16 unit (131,072) would fit 1 (G = 1); a ring of DOWN alone would have
 // 18,432-byte slots. The byte figures are written out, not derived from the planner's helpers, so they stay an
-// independent oracle.
+// independent oracle. The weight slot is 6 WOQ units because 6 is the slot-to-unit multiple that gives G = 3 (two
+// buffers of three experts).
 constexpr int      nvfp4_exps         = 64;
 constexpr int64_t  nvfp4_ncols        = 256;                   // gate_up's columns and down's rows: the model width
 constexpr int64_t  nvfp4_down_ncols   = 128;                   // down's columns: one expert's FFN width
@@ -2191,15 +2192,14 @@ static bool run_moe_stream_ring_pins_host_experts_test() {
     // A lazy table that refuses the plan, with room on the host: a cold expert class refuses any plan with a lazy
     // table, so the experts go back although the budget holds them, and the ring room stays held.
     ggml_sycl::placement_kv_info cold_kv = kv_info(q4_0_bit, 0);
-    cold_kv.load_maps_files              = true;
     cold_kv.cold_expert_class            = true;
     ggml_sycl::placement_lazy_table_info table;
     table.name           = "blk.0.cold_table";
     table.table_bytes    = size_t(1) << 20;
     table.consumer_layer = 0;
     cold_kv.lazy_tables.push_back(table);
-    const auto cold = ggml_sycl::compute_placement_plan(inventory(), budget, 0, cold_kv, nullptr, n_exps, roomy_host);
-    const backing_count cc = count_backings(cold);
+    const auto          cold = plan_mapping_of(inventory(), n_exps, cold_kv, budget, roomy_host);
+    const backing_count cc   = count_backings(cold);
     if (cold.lazy_refusal != "cold-set-not-implemented" || cc.host == 0 || cc.host_pinned != 0 ||
         cold.weight_host_bytes != 0 || cold.host_mapped_bytes != cc.host_src || cold.dma_staging_pool_bytes != 0 ||
         cold.host_planned_bytes > cold.host_budget ||
@@ -3107,7 +3107,6 @@ static bool run_moe_spread_stay_mapped_holds_no_headroom_test() {
     // wants. `cold` adds a cold expert class and one lazy table, which that class refuses.
     const auto make = [&](bool spread, bool cold) {
         ggml_sycl::placement_kv_info kv = kv_info(q4_0_bit, 0);
-        kv.load_maps_files              = true;
         kv.moe_spread                   = spread;
         kv.host_mem_available_pre       = size_t(256) << 30;
         if (cold) {
@@ -3121,7 +3120,7 @@ static bool run_moe_spread_stay_mapped_holds_no_headroom_test() {
         log_line_counter headroom("[PLACEMENT-MOE] spread swap headroom: ");
         log_line_counter stay(stay_mapped_line);
         planned          out;
-        out.plan     = ggml_sycl::compute_placement_plan(inventory(), budget, 0, kv, nullptr, n_exps, size_t(64) << 30);
+        out.plan     = plan_mapping_of(inventory(), n_exps, kv, budget, size_t(64) << 30);
         out.headroom = headroom.lines;
         out.stay     = stay.lines;
         return out;
