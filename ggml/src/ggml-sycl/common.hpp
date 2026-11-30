@@ -408,6 +408,10 @@ void                     ggml_sycl_trace_memcpy_during_recording(const char * ca
 int                      ggml_sycl_graph_inflight_count();
 int                      ggml_sycl_get_device_id_from_queue(sycl::queue & queue);
 
+// The queue this thread records into while g_ggml_sycl_graph_recording is set, null when it records none. Every
+// recorder sets the two together (ggml-sycl.cpp), and the pointer exists in every build, graphs enabled or not.
+extern thread_local sycl::queue * g_recording_queue_ptr;
+
 inline ggml_sycl::mem_handle ggml_sycl_memcpy_handle_for_raw_ptr(void *           ptr,
                                                                  int              fallback_device,
                                                                  ggml_layout_mode layout             = GGML_LAYOUT_AOS,
@@ -6806,7 +6810,8 @@ struct ggml_backend_sycl_context {
     // lifetime would outlive every model on an inference thread that never exits. The destructor releases them through
     // ggml_sycl_fattn_release_context_buffers once its queues are drained. Each raw pointer is a cached ABI view of the
     // handle beside it and is valid only while that handle is; `alloc_queue` is the stream a group was allocated on,
-    // and a group is released and allocated again when the context's stream is no longer that one.
+    // and a group is allocated again when the context's stream is no longer that one: auto-V2 releases its old
+    // buffers there, and the operand-staging group retires them (below, llama.cpp-0194).
 
     // The identity block table, the sequence lengths and the partition scratch of auto-V2 (GGML_SYCL_PAGED_V2).
     struct fattn_v2_auto_buffers {
@@ -6825,6 +6830,11 @@ struct ggml_backend_sycl_context {
     // Device copies of the operands that resolve to memory that is not device USM: the sinks, a mask that is not a
     // staged graph input, and the rel bias table and positions when they are not device USM. One slot per operand,
     // reused by every FlashAttention op of the context.
+    //
+    // A command already submitted may still read the allocation a slot gives up when it grows or its stream changes,
+    // so this group does not release it there: the slot retires it to `retired`, with the queue it was allocated on,
+    // and fattn.cpp hands it to the retention store behind a barrier on that queue, or to the sink of the graph this
+    // thread records on that queue (llama.cpp-0194).
     struct fattn_operand_stage {
         struct slot {
             void *                dev      = nullptr;
@@ -6832,12 +6842,21 @@ struct ggml_backend_sycl_context {
             ggml_sycl::mem_handle owner;
         };
 
-        slot          sinks;
-        slot          mask;
-        slot          rel_table;
-        slot          rel_q_pos;
-        slot          rel_kv_pos;
-        sycl::queue * alloc_queue = nullptr;
+        // An allocation a slot gave up, and the queue whose submitted commands may still read it. The queue is held by
+        // value, a reference-counted handle: an entry can wait across many reserves, and the context's stream may be
+        // replaced meanwhile.
+        struct retired_slot {
+            ggml_sycl::mem_handle owner;
+            sycl::queue           queue;
+        };
+
+        slot                      sinks;
+        slot                      mask;
+        slot                      rel_table;
+        slot                      rel_q_pos;
+        slot                      rel_kv_pos;
+        std::vector<retired_slot> retired;
+        sycl::queue *             alloc_queue = nullptr;
     };
 
     struct fattn_context_buffers {

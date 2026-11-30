@@ -471,13 +471,13 @@ int g_ggml_sycl_use_xmx_gemm  = 0;  // Enable XMX-accelerated GEMM (experimental
 int g_ggml_sycl_xmx_threshold = 0;
 #endif
 // Unified dispatch: Set GGML_SYCL_UNIFIED_DISPATCH=1 to use the unified kernel dispatch path
-static std::atomic<int> g_ggml_sycl_unified_dispatch{ -1 };   // -1 = not initialized, 0 = disabled, 1 = enabled
-thread_local bool       g_ggml_sycl_graph_recording = false;  // True when SYCL graph is recording
+static std::atomic<int>    g_ggml_sycl_unified_dispatch{ -1 };     // -1 = not initialized, 0 = disabled, 1 = enabled
+thread_local bool          g_ggml_sycl_graph_recording = false;    // True when SYCL graph is recording
+thread_local sycl::queue * g_recording_queue_ptr       = nullptr;  // The queue it records into, in every build
 #ifdef GGML_SYCL_GRAPH
 // Selective graph recording: pause/resume around MoE ops so non-MoE ops
 // get recorded while MoE ops execute outside the graph.
 thread_local sycl_ex::command_graph<sycl_ex::graph_state::modifiable> * g_recording_graph_ptr = nullptr;
-thread_local sycl::queue *                                              g_recording_queue_ptr = nullptr;
 #endif
 std::atomic<int>        g_ggml_sycl_graph_recording_depth{ 0 };
 static std::atomic<int> g_sycl_barrier_count_during_recording{ 0 };  // DIAG: barrier counter during graph recording
