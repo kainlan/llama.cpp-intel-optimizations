@@ -1482,7 +1482,7 @@ route:
 - n_tok 16 and 32 → XMX-v2 ncols16 / ncols32;
 - n_tok 512 → XMX-v2 `_large` / `_f32sv`.
 
-**What changes.** `tests/test-backend-ops.cpp`. After `struct test_flash_attn_ext_mask_bcast` (`:9920-9940`):
+**What changes.** `tests/test-backend-ops.cpp`. After `struct test_flash_attn_ext_mask_bcast` (`:9920-9941`):
 
 ```cpp
 // Inkling's relative-position bias (ggml_flash_attn_ext_set_rel_bias): a table of n_bucket columns per (query, head),
@@ -1570,7 +1570,7 @@ struct test_flash_attn_ext_rel_bias : public test_flash_attn_ext {
 };
 ```
 
-Register it in `make_test_cases_eval`, after the mask-broadcast loop (`:14283-14288`):
+Register it in `make_test_cases_eval`, after the mask-broadcast loop (`:14375-14380`):
 
 ```cpp
     // Inkling's relative bias: D=128, 24 Q heads over 8 KV heads, 1025 buckets. n_tok picks the SYCL route:
@@ -1587,7 +1587,13 @@ Register it in `make_test_cases_eval`, after the mask-broadcast loop (`:14283-14
     test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, {3, 2}, 1536, 7, true, 1025, 1529));
     test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, {3, 2}, 4096, 1, true, 1025, 4095));
     test_cases.emplace_back(new test_flash_attn_ext_rel_bias( 64, 8, {8, 1}, 1536, 1, true, 1025, 1535));
+    // queries at 0..6: the live empty cell 13 has d = q + 1 inside the table, so only the kv_pos >= 0 clause sends
+    // it to the last bucket (added in the 30e spec review; every other case has q_base >= 1024)
+    test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, {3, 1}, 1536, 7, true, 1025, 0));
 ```
+
+   30d's CPU test gains the same row (`empty-cell-near`, q_base 0), shown against a scratch ops.cpp mutant that
+   drops the `kv_pos >= 0` term.
 
 **RED.** None on a GPU yet: SYCL declines a rel op until 30g-1, so these cases print `not supported` on SYCL. The
 implementer's check is that the cases build, list and are the expected count.
@@ -1603,7 +1609,7 @@ Do not run the binary: it enumerates devices.
 
 **Lead GPU step (after merge):** on the B70, `ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900
 ./build/bin/test-backend-ops test -o FLASH_ATTN_EXT -b SYCL0 -p 'n_bucket=1025' 2>&1 | tee
-inkling/t30/t30e-bops-b70.txt`. Expect 24 lines with `not supported` and `Backend SYCL0: OK`. That is the positive
+inkling/t30/t30e-bops-b70.txt`. Expect 25 lines with `not supported` and `Backend SYCL0: OK`. That is the positive
 control that the cases exist and that SYCL declines them.
 
 **Gotchas.**
@@ -1614,7 +1620,7 @@ control that the cases exist and that SYCL declines them.
 - `max_nmse_err()` is the base's `5e-4`. A SYCL arm that is right lands far below it.
 
 **Commit:** `tests/test-backend-ops.cpp`. Message:
-`tests: test-backend-ops covers FLASH_ATTN_EXT with Inkling's rel bias (llama.cpp-t30e)`.
+`tests: test-backend-ops covers FLASH_ATTN_EXT with Inkling's rel bias (llama.cpp-xtqg)`.
 
 ---
 
