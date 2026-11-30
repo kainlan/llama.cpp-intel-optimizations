@@ -1442,7 +1442,7 @@ void lazy_revivable_retire_keeps_room(unified_cache * cache, sycl::queue & q) {
     CHECK(cache_generation() == gen_staged, "keep: the revivable retire bumped the generation");
     CHECK(cache->has_pending_deferred_frees(), "keep: a kept entry does not read as a pass owed");
 
-    // The reclaim this task keeps: the pass finalizes the entry, whose fill is done and which nothing holds.
+    // The pass releases a kept entry as it releases any retired one: its fill is done and nothing holds it.
     cache->process_deferred_frees_public();
     const bool kept_after_pass = cache->test_expert_device_entry_in_use(key, nullptr);
     std::printf(
@@ -1455,8 +1455,8 @@ void lazy_revivable_retire_keeps_room(unified_cache * cache, sycl::queue & q) {
     CHECK(cache_generation() != gen_staged, "keep: the finalize of the kept entry did not bump the generation");
 }
 
-// Guard, green before and after: a revivable retire keeps only a device entry. The host fallback's owned pinned copy,
-// published under the same key, is finalized inside the retire as a default retire finalizes it.
+// A revivable retire keeps only a device entry. The host fallback's owned pinned copy, published under the same key,
+// is finalized inside the retire as a default retire finalizes it.
 void lazy_revivable_retire_does_not_keep_a_host_copy(unified_cache * cache, sycl::queue & q) {
     std::printf("a revivable retire of the host fallback's copy finalizes it at once:\n");
     drain_deferred_frees(cache, q, "host copy");

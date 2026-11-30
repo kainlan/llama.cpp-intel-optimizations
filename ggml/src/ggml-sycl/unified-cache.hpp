@@ -4587,7 +4587,7 @@ struct unified_cache_entry {
     // mark, because the latch skips host-resident entries.
     bool                  retired_by_expert_move = false;
     // Retired by a revivable retire, which keeps this entry, its room and its identity: only
-    // retire_expert_entry_exact() sets it, and only on the device entry direct staging published under the retired key.
+    // retire_expert_entry_exact() sets it, on the device entry a stage, refill or admit put under the direct-stage key.
     bool                  retired_revivable      = false;
     // Debug-only (llama.cpp-2wv5): which site most recently took a lease on this
     // entry -- a distinct string literal stamped at each of the ~16 sites that

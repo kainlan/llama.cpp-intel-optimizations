@@ -12011,8 +12011,8 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
             }
             if (transition_to_retired_locked(pair.first, pair.second)) {
                 retired_count++;
-                // Only the device entry direct staging published is kept: a re-stage of this key finds it there. A
-                // host copy (a loan's, or the host fallback's under the same key) is never marked.
+                // The device entry under the direct-stage key is kept, whoever published it: a re-stage of this key
+                // finds it there. A host copy (a loan's, or the host fallback's under the same key) is never marked.
                 pair.second.retired_revivable =
                     revival == expert_retire_revival::REVIVABLE && pair.first == direct_key &&
                     pair.second.location == cache_location::DEVICE && pair.second.device_ptr != nullptr;
