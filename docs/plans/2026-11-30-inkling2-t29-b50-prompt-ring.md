@@ -172,6 +172,7 @@ The `ggml-sycl.cpp` hunks:
 | `ggml/src/ggml-sycl/ggml-sycl.cpp:92445-92447` | "the staged claim does not [take gate_up]" | 29f1 (rewrites that code) |
 | `ggml/src/ggml-sycl/ggml-sycl.cpp:101921-101926` | "NVFP4, which it never stages" | 29f2 (rewrites that code) |
 | `docs/backend/sycl-env-vars.md:427` | NVFP4 seeds the per-row 600 | 29b |
+| `docs/backend/data/inkling2/t21-lead-rulings.md:44-46` (R4) | the ruling | 29c: a withdrawal note |
 
 `.claude/rules/` holds no statement of it: grepped on 2026-11-30.
 
