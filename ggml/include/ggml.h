@@ -2355,6 +2355,27 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // Fork-local (not in upstream ggml): Inkling's relative-position bias, added inside the op to every score that the
+    // mask does not set to -INF:
+    //   score += table[b, h, iq1, iq3],  d = q_pos[iq1, iq3] - kv_pos[ik1, iq3] (int64),
+    //   b = (kv_pos >= 0 && 0 <= d < n_bucket - 1) ? d : n_bucket - 1    (an empty cell has kv_pos < 0)
+    // after the KQ scale and the softcap, before slope*mask.
+    //   h = query head (index into q->ne[2], not the KV head under GQA), iq1 = query row, ik1 = K/V cell, iq3 = stream;
+    //   the sink logit (src[4]) takes no bias.
+    //   table : F32 [n_bucket, n_head, n_q, ne3], contiguous (n_head = q->ne[2], n_q = q->ne[1], ne3 = q->ne[3])
+    //   q_pos : I32 [n_q, ne3], contiguous
+    //   kv_pos: I32 [n_kv, ne3], contiguous (n_kv = k->ne[1])
+    // Not with ggml_flash_attn_ext_rows. Uses src[6], src[7], src[8].
+    GGML_API void ggml_flash_attn_ext_set_rel_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * q_pos,
+            struct ggml_tensor * kv_pos);
+
+    // true for a FLASH_ATTN_EXT op that carries a rel bias; false for any other op
+    GGML_API bool ggml_flash_attn_ext_has_rel_bias(
+            const struct ggml_tensor * a);
+
     // Mark flash attention to use paged KV cache layout.
     GGML_API void ggml_flash_attn_ext_set_paged_layout(
             struct ggml_tensor * a,

@@ -5583,6 +5583,43 @@ void ggml_flash_attn_ext_add_sinks(
     a->src[4] = sinks;
 }
 
+void ggml_flash_attn_ext_set_rel_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * table,
+        struct ggml_tensor * q_pos,
+        struct ggml_tensor * kv_pos) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(table != NULL && q_pos != NULL && kv_pos != NULL);
+    GGML_ASSERT(a->src[5] == NULL && "flash_attn_ext: a rel bias cannot be combined with kv_rows");
+    GGML_ASSERT(a->src[6] == NULL && a->src[7] == NULL && a->src[8] == NULL &&
+                "flash_attn_ext: a rel bias is already set");
+
+    const struct ggml_tensor * q = a->src[0];
+    const struct ggml_tensor * k = a->src[1];
+
+    GGML_ASSERT(table->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(table));
+    GGML_ASSERT(table->ne[0] >= 1 && table->ne[0] <= INT32_MAX);
+    GGML_ASSERT(table->ne[1] == q->ne[2] && table->ne[2] == q->ne[1] && table->ne[3] == q->ne[3]);
+
+    GGML_ASSERT(q_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(q_pos));
+    GGML_ASSERT(q_pos->ne[0] == q->ne[1] && q_pos->ne[1] == q->ne[3] && q_pos->ne[2] == 1 && q_pos->ne[3] == 1);
+
+    GGML_ASSERT(kv_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(kv_pos));
+    GGML_ASSERT(kv_pos->ne[0] == k->ne[1] && kv_pos->ne[1] == q->ne[3] && kv_pos->ne[2] == 1 && kv_pos->ne[3] == 1);
+
+    a->src[6] = table;
+    a->src[7] = q_pos;
+    a->src[8] = kv_pos;
+}
+
+bool ggml_flash_attn_ext_has_rel_bias(
+        const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] != NULL;
+}
+
 
 void ggml_flash_attn_ext_set_paged_layout(
         struct ggml_tensor * a,

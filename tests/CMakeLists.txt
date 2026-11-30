@@ -321,6 +321,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         if (NOT WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
             llama_build_and_test(test-inkling2-rel-attn-alloc.cpp LABEL hostonly LINK ggml)
         endif()
+        # Inkling Task 30c (llama.cpp-39ed) and Inkling Task 30d: ggml_flash_attn_ext_set_rel_bias, its asserts and the CPU kernel; no device.
+        # The death cases fork a child (POSIX), so not on Windows.
+        if (NOT WIN32)
+            llama_build_and_test(test-flash-attn-rel-bias.cpp LABEL hostonly LINK ggml)
+        endif()
     endif()
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)

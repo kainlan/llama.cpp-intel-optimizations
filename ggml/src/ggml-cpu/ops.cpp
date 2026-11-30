@@ -9583,6 +9583,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
     GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
 
+    GGML_ASSERT(dst->src[6] == nullptr &&
+                "flash_attn_ext: the CPU backend does not compute a rel bias (ggml_flash_attn_ext_set_rel_bias) yet; "
+                "Inkling Task 30d adds it");
+
     const int64_t DK = nek0;
     const int64_t DV = nev0;
     const int64_t N  = neq1;
