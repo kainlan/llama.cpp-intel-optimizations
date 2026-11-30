@@ -18102,29 +18102,6 @@ static bool weight_entry_reclaimable(const unified_cache_entry & entry,
     return true;
 }
 
-void unified_cache::free_stale_weight_allocs(const std::vector<stale_weight_alloc> & to_free) {
-    for (const stale_weight_alloc & alloc : to_free) {
-        if (!alloc.ptr) {
-            continue;
-        }
-        if (alloc.host_resident || alloc.location == cache_location::HOST_PINNED) {
-            if (host_zones_configured()) {
-                host_zone_free(host_zone_id::WEIGHT, alloc.ptr);
-            } else {
-                host_pool_free(alloc.ptr, alloc.size);
-            }
-            continue;
-        }
-        if (vram_owns(alloc.ptr)) {
-            zone_free(vram_zone_id::WEIGHT, alloc.ptr);
-        } else if (layout_pool_ && layout_pool_->owns(alloc.ptr)) {
-            saturating_sub_used(alloc.size);
-        } else {
-            enqueue_deferred_free(alloc.ptr, alloc.size);
-        }
-    }
-}
-
 void unified_cache::set_live_model_mask(uint32_t mask) {
     std::unique_lock<std::shared_mutex> lock(rw_mutex_);
     live_model_mask_ = mask;
@@ -18183,11 +18160,10 @@ size_t unified_cache::note_buffer_owner_dead(uint64_t owner_id) {
             // non_owning_external_host -- and release_entry_allocation_locked()
             // is the single place that knows all four.
             //
-            // Copying reclaim_weight_entries()' three-field test here omitted
-            // direct_alloc_owner, which is exactly what direct_stage_weight()
-            // sets.  Such an entry was pushed to the stale list, reached
-            // enqueue_deferred_free(ptr, size) -- the overload that builds a
-            // managed_alloc_ref with NO owner -- while erasing the entry
+            // A copied three-field test here omitted direct_alloc_owner,
+            // which is exactly what direct_stage_weight() sets.  Such an
+            // entry was pushed to a stale list, reached the deferred free
+            // that builds a managed_alloc_ref with NO owner, while erasing the entry
             // simultaneously destroyed direct_alloc_owner and released the
             // allocation for real.  The drain then found a managed record whose
             // owner was invalid and whose pointer was already gone, and aborted
@@ -18486,7 +18462,6 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
     zone_audit_site_visit audit("weight-reclaim", weight_reclaim_mode_name(mode),
                                 ggml_sycl_get_device_id_from_queue(queue_));
 
-    std::vector<stale_weight_alloc> to_free;
     const bool                      trace_reset           = moe_direct_trace_enabled();
     const size_t                    weight_used_before    = zone_used(vram_zone_id::WEIGHT);
     const size_t                    weight_avail_before   = zone_available(vram_zone_id::WEIGHT);
@@ -18775,11 +18750,10 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
                 entry.pinned = false;
                 entries_unpinned++;
             }
-            if (entry.device_ptr && !entry.storage_owner && !entry.non_owning_external_host &&
-                !entry.allocation_released_via_owner) {
-                to_free.push_back(
-                    { entry.device_ptr, entry.size, entry.location, entry.host_resident, entry.pool_allocated });
-            }
+            // Released through the entry's own owner, the one function that knows the four ways an entry is
+            // owned. A copied three-field test omitted direct_alloc_owner: the erase below returned such a block
+            // through its owner, and a second zone_free named the same pointer.
+            release_entry_allocation_locked(entry);
             if (entry.device_ptr) {
                 bytes_erased += entry.size;
             }
@@ -18821,7 +18795,6 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
         audit.largest_free       = zone_largest_free(vram_zone_id::WEIGHT);
         audit.largest_free_valid = true;
     }
-    free_stale_weight_allocs(to_free);
     // llama.cpp-ltzq: restore the escalation acdb192d4 traded away, without
     // reintroducing its abort.  A lease held on an entry no live model owns is
     // a leak by construction, not legitimate concurrency, so it is worth saying

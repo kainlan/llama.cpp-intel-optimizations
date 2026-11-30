@@ -4476,15 +4476,6 @@ enum class weight_reclaim_mode {
     OPTIONAL_LAYOUT_YIELD,
 };
 
-// An allocation detached from entries_ and freed after rw_mutex_ is dropped.
-struct stale_weight_alloc {
-    void *         ptr            = nullptr;
-    size_t         size           = 0;
-    cache_location location       = cache_location::UNKNOWN;
-    bool           host_resident  = false;
-    bool           pool_allocated = false;
-};
-
 // Process-wide capability mint shared by runtime, arena and cache allocations.
 // It never returns zero and never wraps: zero means permanent exhaustion.
 uint64_t unified_cache_mint_retention_identity() noexcept;
@@ -7009,9 +7000,6 @@ class unified_cache {
     // holds g_cache_rw_mutex shared): reclaim_weight_entries, or a cache teardown that waited the device. It copies
     // (sequence, event) of each queued free with an event, waits each copy, and releases those still queued as copied.
     void   wait_then_release_queued_frees();
-
-    // Free allocations detached from entries_, after rw_mutex_ has been dropped.
-    void free_stale_weight_allocs(const std::vector<stale_weight_alloc> & to_free);
 
     // Layout pool: consolidates many individual layout allocations into
     // a few large contiguous chunks to reduce GPU TLB pressure.
