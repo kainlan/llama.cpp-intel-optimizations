@@ -6012,6 +6012,16 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
+# llama.cpp-t30b: FlashAttention's src[5..8] are K/V rows and Inkling's rel bias. No SYCL reader takes them for a
+# block table or sequence lengths, and one screen declines them on the D=512 and DPAS routes. Text only.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-fattn-src-slots-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-fattn-src-slots-source.py
+        LABEL "sycl;python;source-assert"
+        TIMEOUT 120)
+endif()
+
 # llama.cpp-7fmt: without -c, common asks for the model's default context (LLAMA_N_CTX_HINT_DEFAULT), the load
 # resolves it once (src/llama-n-ctx-hint.h) to n_ctx_train padded as llama_context pads it and holds that context's KV
 # room, no backend names the sentinel, and the KV context room line says when its context is the default. A mutant per
