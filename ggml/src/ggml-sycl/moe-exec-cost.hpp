@@ -40,10 +40,12 @@ struct moe_exec_layer_inputs {
     int      n_expert_used        = 0;
     size_t   host_expert_bytes    = 0;  // this layer's host-resident triplet bytes
     int      n_host_experts       = 0;
-    int64_t  K                    = 0;  // the largest ne0 over the layer's roles
-    int64_t  N                    = 0;  // the largest ne1 over the layer's roles; K and N serve only kn_per_expert == 0
+    int64_t  K                    = 0;  // the largest ne0 over the layer's host expert entries
+    // the largest ne1 over the layer's host expert entries; K and N serve only kn_per_expert == 0
+    int64_t  N                    = 0;
     // The sum over the layer's expert roles of one matrix's ne0 x ne1 (moe_stream_layer_kn_per_expert): the
-    // multiply-adds one routed row costs across the layer's matrices. 0 = unset, and the count falls back to 3 x K x N.
+    // multiply-adds one routed row costs across the layer's matrices. 0 = unset (no host entry of a known role), and
+    // the count falls back to the 3 x K x N upper bound.
     int64_t  kn_per_expert        = 0;
     size_t   ring_bytes_free      = 0;  // ring bytes the layer may use (0 = no ring)
     size_t   stage_unit_bytes_max = 0;  // the largest one matrix the ring stages for the layer (one slot)

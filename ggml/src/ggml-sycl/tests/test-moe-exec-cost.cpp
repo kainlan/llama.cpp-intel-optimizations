@@ -52,7 +52,8 @@ static moe_exec_layer_inputs qwen_layer(uint32_t T) {
     in.host_expert_bytes    = 410ull << 20;
     in.n_host_experts       = 212;
     in.K                    = 2560;
-    in.N                    = 640;
+    in.N                    = 2560;
+    in.kn_per_expert        = 3ll * 2560 * 640;
     in.ring_bytes_free      = 820ull << 20;
     in.stage_unit_bytes_max = 2048 * 1024 / 3;  // one matrix of the largest host triplet, from the 410 MiB / 212 mean
     return in;
@@ -68,6 +69,7 @@ static moe_exec_layer_inputs gptoss_layer(uint32_t T, bool host) {
     in.n_host_experts       = host ? 19 : 0;
     in.K                    = 2880;
     in.N                    = 2880;
+    in.kn_per_expert        = 3ll * 2880 * 2880;
     in.ring_bytes_free      = 1500ull << 20;
     in.stage_unit_bytes_max = 13200000ull / 3;  // one matrix of the 13.2 MB triplet
     return in;
@@ -86,8 +88,8 @@ static moe_exec_layer_inputs inkling_layer(uint32_t T) {
     in.K                    = 2304;
     in.N                    = 2304;
     in.kn_per_expert        = 2304ll * 2304 + 1152ll * 2304;
-    in.ring_bytes_free      = 2ull * 64 * 2985984ull;  // the WOQ window of Task 29e: two regions of 64 slots
-    in.stage_unit_bytes_max = 2985984;                 // one fused gate_up matrix
+    in.ring_bytes_free      = 2ull * 64 * 2985984ull;
+    in.stage_unit_bytes_max = 2985984;  // one fused gate_up matrix
     return in;
 }
 
@@ -236,10 +238,11 @@ int main() {
             { GGML_TYPE_Q4_0, 1000 }
         });
         CHECK(r.dev_gflops == 9000.0, "a pure Q4_0 mix seeds the batched f16 executor's 9000 GFLOP/s");
-        // the Qwen3.8 GSQ-RCO expert types and the other types the staged claim takes share the f16 arm's 5000
-        const ggml_type f16_arm_types[] = { GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
-                                            GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL,
-                                            GGML_TYPE_Q2_0,  GGML_TYPE_Q8_0,    GGML_TYPE_Q6_K };
+        // the Qwen3.8 GSQ-RCO expert types and the other types the staged claim takes share the f16 arm's 5000; IQ1_S,
+        // IQ1_M and IQ4_XS joined them with their MMVQ-ID kernels (llama.cpp-w4qk)
+        const ggml_type f16_arm_types[] = { GGML_TYPE_IQ3_S,   GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                                            GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL,  GGML_TYPE_Q2_0,   GGML_TYPE_Q8_0,
+                                            GGML_TYPE_Q6_K,    GGML_TYPE_IQ1_S,   GGML_TYPE_IQ1_M,  GGML_TYPE_IQ4_XS };
         for (ggml_type t : f16_arm_types) {
             r = moe_exec_rates_seed({
                 { t, 1000 }
@@ -253,16 +256,6 @@ int main() {
                 { t, 1000 }
             });
             CHECK(r.dev_gflops == 600.0, "a type with no batched executor seeds the per-row 600 GFLOP/s");
-        }
-        // the f16 arm dequantizes these, and since llama.cpp-w4qk each has an MMVQ-ID kernel (moe-mmvq-tables.hpp), so
-        // the staged claim takes them and they seed the f16 arm's 5000.
-        const ggml_type w4qk_types[] = { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS };
-        for (ggml_type t : w4qk_types) {
-            CHECK(moe_pp_batched_takes_staged_type(t), "a type with an MMVQ-ID kernel since w4qk is taken staged");
-            r = moe_exec_rates_seed({
-                { t, 1000 }
-            });
-            CHECK(r.dev_gflops == 5000.0, "a type the staged claim takes seeds the f16 arm's 5000 GFLOP/s");
         }
         // one type question (moe_pp_batched_takes_staged_type): apart from MXFP4, whose 3990 is the WOQ arm's Task 9
         // measurement, a type is seeded above the per-row rate exactly when the staged claim takes it
@@ -405,7 +398,7 @@ int main() {
         CHECK(near_rel(moe_exec_layer_gflop(unset), 130.459631616),
               "kn_per_expert 0 keeps the 3 x K x N upper bound for a caller that does not set it");
         CHECK(near_rel(moe_exec_layer_gflop(qwen_layer(256)), 2.0 * 3.0 * 2560 * 640 * 10 * 256 / 1e9),
-              "a gate/up/down layer that does not set kn_per_expert is unchanged");
+              "a gate/up/down layer's count is what it was before Task 29a");
     }
 
     std::printf("test-moe-exec-cost: %d cases, %d failures\n", g_cases, g_failures);

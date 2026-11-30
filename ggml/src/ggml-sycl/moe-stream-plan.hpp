@@ -162,11 +162,12 @@ struct moe_stream_layer_info {
 
 // The multiply-adds one routed row costs across the layer's host matrices: the sum of role_kn over the roles. A
 // gate/up/down layer gives 3 x n_embd x n_ff; a fused gate_up layer gives (2 x n_ff) x n_embd + n_ff x n_embd, the same
-// total, which 3 x K x N over the largest dimensions overstates (Inkling 2 Mini: twice).
+// total, which 3 x K x N over the largest dimensions overstates (Inkling 2 Mini: twice). A GroveMoE layer also sums its
+// CHUNK_* trio, which its graph routes as a second FFN with min(k, n_chunk_expert) rows per token
+// (src/models/grovemoe.cpp): exact while n_chunk_expert >= k, an upper bound otherwise.
 static inline int64_t moe_stream_layer_kn_per_expert(const moe_stream_layer_info & li) {
     int64_t kn = 0;
     for (int r = 1; r < static_cast<int>(expert_tensor_role::COUNT); ++r) {
-        // Known limit: a layer with CHUNK_* and plain host roles (GroveMoE) counts both sets, an overcount.
         kn += li.role_kn[r];
     }
     return kn;

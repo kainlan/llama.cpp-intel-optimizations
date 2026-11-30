@@ -1030,6 +1030,37 @@ void test_kn_per_expert_sums_the_roles() {
         CHECK(l0->second.K == 2304 && l0->second.N == 2304);
         CHECK(ggml_sycl::moe_stream_layer_kn_per_expert(l0->second) == 2304ll * 2304 + 1152ll * 2304);
     }
+
+    // A host expert entry of no known role (index 0) widens K but adds nothing to the count; a CHUNK_GATE entry is a
+    // role, so its product joins the sum.
+    plan.entries.push_back({ "blk.0.ffn_unknown_exps.weight", 1, 1, 0, placement_priority::MOE_UP, 0, 0,
+                             expert_tensor_role::UNKNOWN, false, -1 });
+    plan.entries.back().type  = GGML_TYPE_NVFP4;
+    plan.entries.back().ne[0] = 4096;
+    plan.entries.back().ne[1] = 4096;
+    plan.build_index();
+    const ggml_sycl::moe_stream_plan_index unknown =
+        ggml_sycl::moe_stream_plan_index_build(plan, 0, nullptr, nullptr, ggml_sycl::moe_stream_window_hints());
+    const auto u0 = unknown.layers.find(0);
+    CHECK(u0 != unknown.layers.end());
+    if (u0 != unknown.layers.end()) {
+        CHECK(u0->second.K == 4096);
+        CHECK(ggml_sycl::moe_stream_layer_kn_per_expert(u0->second) == 2304ll * 2304 + 1152ll * 2304);
+    }
+
+    plan.entries.push_back({ "blk.0.ffn_gate_chexps.weight", 1, 1, 0, placement_priority::MOE_UP, 0, 0,
+                             expert_tensor_role::CHUNK_GATE, false, -1 });
+    plan.entries.back().type  = GGML_TYPE_NVFP4;
+    plan.entries.back().ne[0] = 2304;
+    plan.entries.back().ne[1] = 64;
+    plan.build_index();
+    const ggml_sycl::moe_stream_plan_index chunk =
+        ggml_sycl::moe_stream_plan_index_build(plan, 0, nullptr, nullptr, ggml_sycl::moe_stream_window_hints());
+    const auto c0 = chunk.layers.find(0);
+    CHECK(c0 != chunk.layers.end());
+    if (c0 != chunk.layers.end()) {
+        CHECK(ggml_sycl::moe_stream_layer_kn_per_expert(c0->second) == 2304ll * 2304 + 1152ll * 2304 + 2304ll * 64);
+    }
 }
 
 }  // namespace
