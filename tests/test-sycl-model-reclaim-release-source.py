@@ -90,7 +90,9 @@ def check_reclaim(uc: str, uh: str, errors: list) -> None:
         if name in uh or name in uc:
             errors.append("the copied owner test's hand-off is still declared or defined: %s" % name)
     owner = reclaim.find(OWNER_RELEASE)
-    erase = reclaim.find("it = erase_entry_locked(it);")
+    # A pattern, not a literal: clang-format aligns `it =` with an assignment added on a neighbouring line.
+    erase_at = re.search(r"\bit\s*=\s*erase_entry_locked\(it\);", reclaim)
+    erase = erase_at.start() if erase_at else -1
     if reclaim.count(OWNER_RELEASE) != 1 or erase < 0 or not owner < erase:
         errors.append("reclaim_weight_entries does not release each erased entry through its owner before the erase")
     if owner >= 0 and erase >= 0 and (reclaim.count("{", 0, owner) - reclaim.count("}", 0, owner) !=

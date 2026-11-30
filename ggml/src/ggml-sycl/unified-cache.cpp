@@ -18750,9 +18750,9 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
                 entry.pinned = false;
                 entries_unpinned++;
             }
-            // Released through the entry's own owner, the one function that knows the four ways an entry is
-            // owned. A copied three-field test omitted direct_alloc_owner: the erase below returned such a block
-            // through its owner, and a second zone_free named the same pointer.
+            // release_entry_allocation_locked() knows the four ways an entry is owned: it queues an owner-backed
+            // entry's owner and releases an unowned block once. A copied three-field test omitted direct_alloc_owner:
+            // the erase returned such a block through its owner, then a zone_free or a host free named its pointer.
             release_entry_allocation_locked(entry);
             if (entry.device_ptr) {
                 bytes_erased += entry.size;
