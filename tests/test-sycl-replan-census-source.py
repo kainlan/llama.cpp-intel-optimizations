@@ -334,7 +334,9 @@ def gate23(files, bad):
 # only (llama.cpp-z4kd).
 # MAIN 4 -> 5: ggml_sycl_moe_direct_host_join, the join of a mixed Q1_0/NVFP4 batch's host leg; captures
 # its job's std::shared_future only.
-HOST_TASK_CENSUS = {CPUD: 10, MAIN: 5, DPCT: 2}
+# MAIN 5 -> 6: test_loan_queue_gate::close, a private expert-loan test's gate that holds the stream shut until the
+# case opens it; captures the gate's shared state only.
+HOST_TASK_CENSUS = {CPUD: 10, MAIN: 6, DPCT: 2}
 FORBIDDEN_CAPTURE = ("managed_handle", "tp_handles", "data_handle", "find_tensor_storage_handle")
 
 

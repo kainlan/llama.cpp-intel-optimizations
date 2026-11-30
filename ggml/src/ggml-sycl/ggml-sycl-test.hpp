@@ -678,6 +678,10 @@ std::string test_expert_loan_reclaims_pointer_table_leases();
 // The same loan with the boundary's drain timed out on a held drain worker: the entry survives that boundary's pass,
 // and the pass after the worker goes erases it and returns its room (llama.cpp-6aj4).
 std::string test_expert_loan_reclaims_after_a_timed_out_boundary_drain();
+// The same loan while a kernel queued behind a host_task gate still reads a table that named the entry, with no graph
+// gate set: the entry survives the boundary's pass while the kernel is queued, and the first pass after it ends and the
+// retained store drains erases the entry and returns its room.
+std::string test_expert_loan_keeps_entries_a_reading_kernel_holds();
 // A prompt whose ring did not engage returns its whole loan at the first decode graph's boundary, in one transaction,
 // with one WARN that names the position (llama.cpp-i4ny).
 std::string test_expert_refill_returns_an_unengaged_prompts_loan_at_once();

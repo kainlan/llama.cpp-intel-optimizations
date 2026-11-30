@@ -24899,6 +24899,77 @@ constexpr uint32_t test_move_owner_slot() {
     return MODEL_SLOT_COUNT - 1;
 }
 
+// A host_task that holds an in-order queue shut until open(), so the command submitted right behind it (`behind`) is
+// still queued, as a kernel that has not finished reading is. The host_task shares the gate's state, so the state
+// outlives whichever of the two ends last. The destructor opens the gate and waits a bounded time for `behind`, so no
+// return of a case leaves the queue blocked for the fixture's teardown or the next case; a wait that runs out fails the
+// case through the teardown count the runner reads.
+struct test_loan_queue_gate {
+    struct state {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        bool                    open = false;
+    };
+
+    std::shared_ptr<state> shared = std::make_shared<state>();
+    sycl::event            behind;
+    bool                   shut = false;
+
+    test_loan_queue_gate() = default;
+
+    test_loan_queue_gate(const test_loan_queue_gate &)             = delete;
+    test_loan_queue_gate & operator=(const test_loan_queue_gate &) = delete;
+
+    ~test_loan_queue_gate() {
+        constexpr int wait_ms = 5000;
+        if (shut && !open(wait_ms)) {
+            fprintf(stderr, "ERROR: test_loan_queue_gate: the command behind the gate did not finish in %d ms\n",
+                    wait_ms);
+            g_test_loan_teardown_failures.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // Submits the gate to `queue`. The caller submits the command it holds next, and keeps that command's event in
+    // `behind`.
+    void close(sycl::queue & queue) {
+        std::shared_ptr<state> s = shared;
+        queue.submit([&](sycl::handler & h) {
+            h.host_task([s] {
+                std::unique_lock<std::mutex> lock(s->mutex);
+                s->cv.wait(lock, [&] { return s->open; });
+            });
+        });
+        shut = true;
+    }
+
+    // Opens the gate, then polls `behind` for up to timeout_ms; whether it completed. Opening twice is harmless. A
+    // status query that throws reads as not complete, so a failed command runs the wait out rather than passing.
+    bool open(int timeout_ms) {
+        {
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            shared->open = true;
+        }
+        shared->cv.notify_all();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            bool complete = false;
+            try {
+                complete = behind.get_info<sycl::info::event::command_execution_status>() ==
+                           sycl::info::event_command_status::complete;
+            } catch (const sycl::exception &) {
+                complete = false;
+            }
+            if (complete) {
+                return true;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+};
+
 // n_layers x (gate, up, down) tensors of n_experts 1 MiB experts each, under cache ids no model registered.
 struct test_loan_fixture {
     int                                                 device    = 0;
@@ -25521,19 +25592,24 @@ struct test_loan_fixture {
     // drains for up to 2 s. AT_BOUNDARY checks once, after the loan's own boundary drain and the one pass synchronize
     // runs after it, with no polling. DRAIN_TIMES_OUT holds the drain worker on the loan's first retained record, so
     // the boundary's drain times out: the entries must survive that boundary's pass, and the next pass, once the worker
-    // goes, must reclaim them.
-    enum class reclaim_check { POLL, AT_BOUNDARY, DRAIN_TIMES_OUT };
+    // goes, must reclaim them. READER_IN_FLIGHT runs the loan while a kernel that reads a table naming the entries is
+    // still queued behind `reader`'s gate: the boundary's drain times out on the barrier the dropped views wait for,
+    // the entries must survive that boundary's pass, and the first pass after the kernel ends and the store drains
+    // must reclaim them.
+    enum class reclaim_check { POLL, AT_BOUNDARY, DRAIN_TIMES_OUT, READER_IN_FLIGHT };
 
     // A loan of bytes_wanted run at the graph boundary, which must lend n_expected triplets; then each lent device
     // entry is reclaimed and its storage handed back, so a refill meets no withdrawn entry under the ids it re-admits.
     // `freed`, when given, receives the loan's bytes_freed; `check` says how the reclaim is checked; `loaned`, when
     // given, receives the loan's whole result, of which `freed` duplicates bytes_freed for the cases that need no more.
+    // `reader` is the shut gate a READER_IN_FLIGHT check opens once the entries have survived the boundary's pass.
     std::string lend(size_t                           bytes_wanted,
                      uint32_t                         n_expected,
                      int                              host_expert,
                      size_t *                         freed  = nullptr,
                      reclaim_check                    check  = reclaim_check::POLL,
-                     ::ggml_sycl_expert_loan_result * loaned = nullptr) {
+                     ::ggml_sycl_expert_loan_result * loaned = nullptr,
+                     test_loan_queue_gate *           reader = nullptr) {
         const device_bytes                     before   = sample();
         const ::ggml_sycl_expert_loan_resolver resolver = this->resolver();
         ::ggml_sycl_expert_loan_result         result;
@@ -25643,6 +25719,42 @@ struct test_loan_fixture {
                 }
                 boundary_pass();
                 return reclaimed() ? std::string() : not_reclaimed("at the pass after a timed-out boundary drain");
+            case reclaim_check::READER_IN_FLIGHT:
+                // The control: a kernel still queued behind the gate reads a table that named the entries, so the
+                // barrier the dropped views were retained to cannot complete, and the boundary's bounded drain gives
+                // up. With no graph gate set, nothing but those views can keep the entries through the pass below.
+                if (drained || !reader || !reader->shut) {
+                    return test_loan_fail(
+                        "the boundary drain did not time out with the reader gated (drained=%d gated=%d)",
+                        (int) drained, (int) (reader && reader->shut));
+                }
+                if (unified_cache_is_graph_compute_active()) {
+                    return "the graph gate is set, so the deferred-free pass would erase nothing whatever held the "
+                           "entries";
+                }
+                // The boundary drain is 100 ms, and the drain worker takes records in order: on a loaded host the
+                // loan's D2H copies, retained ahead of the views, can outlast it alone. Those copies run on the DMA
+                // queue, not the gated one, so a 2 s drain that still times out is waiting on the views' barrier
+                // behind the reader.
+                if (drain_retained_handles(true, 2000)) {
+                    return "the retained store drained within 2 s more with the reader gated, so the loan's views "
+                           "were not held behind it";
+                }
+                GGML_LOG_WARN("[TEST] boundary drain timed out with the reader gated\n");
+                boundary_pass();
+                if (entries_present() != 3 * lent.size()) {
+                    return test_loan_fail(
+                        "%zu of the %zu lent device entries survived a pass while a queued kernel read their table",
+                        entries_present(), 3 * lent.size());
+                }
+                if (!reader->open(5000)) {
+                    return "the reader did not finish within 5 s of its gate opening";
+                }
+                if (!drain_retained_handles(true, 5000)) {
+                    return "the loan's retained views did not drain once the reader finished";
+                }
+                boundary_pass();
+                return reclaimed() ? std::string() : not_reclaimed("at the pass after the reader finished");
         }
         return "unknown reclaim check";
     }
@@ -27590,8 +27702,44 @@ static std::string test_expert_loan_pointer_table_leases_case(test_loan_fixture:
     }
     const std::vector<test_plan_placement> placements = test_plan_placements(*published);
 
+    // The reader: a kernel on the stream that reads expert 2 through slot 0's device table, queued behind a shut gate
+    // so it has not run when the loan drops the table's leases. It holds no lease of its own, so only the views the
+    // loan retains behind its barrier on this same in-order queue keep the entry it reads. Declared after the fixture
+    // and the context, so it opens before either goes, on every return.
+    test_loan_queue_gate reader;
+    if (check == test_loan_fixture::reclaim_check::READER_IN_FLIGHT) {
+        sycl::queue * stream = ctx.stream();
+        // The loan's copies run on the cache's DMA queue. On the stream they would queue behind the gate too, and the
+        // boundary's drain would time out on their retained owners whatever held the views.
+        if (&fx.cache->get_dma_queue() == stream) {
+            return "the cache's DMA queue is the stream, so the loan's copies would queue behind the reader";
+        }
+        // An empty store first, so the drain that times out waits on the loan's records alone.
+        if (!drain_retained_handles(true, 5000)) {
+            return "the retained store did not drain before the reader was queued";
+        }
+        const void * const * table = static_cast<const void * const *>(fx.extras[0]->moe_ptrs_ptr(fx.device));
+        if (!table) {
+            return "slot 0 has no device table to read";
+        }
+        // A survival check that fails returns with the reader still queued, and it then reads expert 2's reclaimed
+        // room. That room stays mapped once the entry is erased only while this cache's VRAM arena is active.
+        if (!fx.cache->arena_active()) {
+            return "the cache's VRAM arena is not active, so a reader left queued past a failed survival check could "
+                   "read freed device memory";
+        }
+        reader.close(*stream);
+        reader.behind = stream->submit([&](sycl::handler & h) {
+            h.single_task([=] {
+                const volatile unsigned char * expert = static_cast<const unsigned char *>(table[2]);
+                (void) expert[0];
+            });
+        });
+    }
+
     ::ggml_sycl_expert_loan_result loan;
-    if (std::string why = fx.lend(3 * charge, 1, /*host_expert=*/3, /*freed=*/nullptr, check, &loan); !why.empty()) {
+    if (std::string why = fx.lend(3 * charge, 1, /*host_expert=*/3, /*freed=*/nullptr, check, &loan, &reader);
+        !why.empty()) {
         for (int s = 0; s < 3; ++s) {
             why += "; " + fx.device_entry_holders(0, s, 2);
         }
@@ -27645,6 +27793,13 @@ std::string test_expert_loan_reclaims_pointer_table_leases() {
 // the pass after the worker goes erases them and returns their room.
 std::string test_expert_loan_reclaims_after_a_timed_out_boundary_drain() {
     return test_expert_loan_pointer_table_leases_case(test_loan_fixture::reclaim_check::DRAIN_TIMES_OUT);
+}
+
+// A kernel still queued to read a table that named the loan's entries: the views the loan dropped wait behind a
+// barrier on the device's execution queue, so the entries outlive the boundary's pass until the kernel ends, with no
+// graph gate set, and the first pass after it erases them and returns their room.
+std::string test_expert_loan_keeps_entries_a_reading_kernel_holds() {
+    return test_expert_loan_pointer_table_leases_case(test_loan_fixture::reclaim_check::READER_IN_FLIGHT);
 }
 
 // The bulk refill's WARN for `readmitted` of `lent` triplets at decode graph 1 after the prompt, as the boundary
