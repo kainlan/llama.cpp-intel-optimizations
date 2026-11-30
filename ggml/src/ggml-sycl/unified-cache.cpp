@@ -9494,17 +9494,11 @@ bool unified_cache::shutdown_resources() {
                     }
                 }
             } else {
-                alloc_metadata tracked{};
-                if (unified_lookup(entry.ptr, &tracked)) {
-                    if (release_registered_allocation(tracked) != registered_release_status::RELEASED) {
-                        GGML_LOG_ERROR("[UNIFIED-CACHE] destructor failed to release tracked deferred ptr=%p\n",
-                                       entry.ptr);
-                        GGML_ASSERT(false && "tracked deferred release failed");
-                    }
-                } else {
-                    GGML_SYCL_DEBUG("[UNIFIED-CACHE] destructor skipping non-owned deferred ptr=%p size=%zu\n",
-                                    entry.ptr, entry.size);
-                }
+                // Every enqueue marks its free managed or zone-managed: a free with neither has nothing that owns it.
+                GGML_LOG_ERROR(
+                    "[UNIFIED-CACHE] teardown found a deferred free with no owner and no zone ptr=%p size=%zu\n",
+                    entry.ptr, entry.size);
+                GGML_ASSERT(false && "teardown found a deferred free with no owner and no zone");
             }
         }
     }
@@ -17350,53 +17344,10 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
         return;
     }
 
-    // No producer reaches this arm: every published entry has an owner, a storage owner, a host or layout-pool home,
-    // or owns nothing. It is kept as the one place an entry of a new kind would be freed, behind its last write.
-    enqueue_deferred_free(ptr, entry.size, entry.has_write_event ? entry.last_write_event : sycl::event{});
-}
-
-void unified_cache::enqueue_deferred_free(void * ptr, size_t size, const sycl::event & event) {
-    if (!ptr || size == 0) {
-        return;
-    }
-
-    alloc_metadata tracked{};
-    if (unified_lookup(ptr, &tracked)) {
-        managed_alloc_ref ref{};
-        ref.ptr      = tracked.ptr;
-        ref.size     = tracked.size;
-        ref.device   = tracked.device;
-        ref.alloc_id = tracked.alloc_id;
-        enqueue_deferred_free(ref, event);
-        return;
-    }
-
-    // A pool-owned or arena-owned pointer is not freed on its own: its pool or zone holds the block, and the walk would
-    // skip it, so nothing is queued.
-    if (layout_pool_ && layout_pool_->owns(ptr)) {
-        GGML_SYCL_DEBUG("[UNIFIED-CACHE] skipping deferred free for pool-owned ptr=%p size=%zu\n", ptr, size);
-        return;
-    }
-    if (vram_owns(ptr)) {
-        GGML_SYCL_DEBUG("[UNIFIED-CACHE] skipping deferred free for arena-owned ptr=%p size=%zu\n", ptr, size);
-        return;
-    }
-
-    // The free waits on `event`. The legacy arm of release_entry_allocation_locked passes the entry's last write or a
-    // complete event, and a complete event frees under a reader that holds no lease, so an entry of a new kind that
-    // reaches that arm must record its write and lease its readers.
-    deferred_free_entry entry{};
-    entry.ptr       = ptr;
-    entry.size      = size;
-    entry.has_event = true;
-    entry.event     = event;
-
-    {
-        std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
-        entry.sequence = ++deferred_free_sequence_;
-        deferred_frees_.push_back(entry);
-    }
-    GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free: ptr=%p size=%zu\n", ptr, size);
+    // Every published entry has an owner, a storage owner, a host, arena or layout-pool home, or owns nothing. An entry
+    // of a new kind fails here rather than be freed behind a complete event under a reader that holds no lease.
+    GGML_LOG_ERROR("[UNIFIED-CACHE] cache entry with no owner and no home ptr=%p size=%zu\n", ptr, entry.size);
+    GGML_ASSERT(false && "cache entry with no owner and no home");
 }
 
 void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_ref & handle) {
@@ -17832,14 +17783,12 @@ void unified_cache::process_deferred_frees_locked() {
 
 bool unified_cache::release_deferred_free_entry_locked(deferred_free_entry & entry) {
     if (entry.ptr) {
-        const bool is_arena = vram_owns(entry.ptr);
-        const bool is_pool  = !is_arena && layout_pool_ && layout_pool_->owns(entry.ptr);
         if (entry.zone_managed) {
             if (entry.zone != vram_zone_id::COUNT) {
                 zone_free(entry.zone, entry.ptr);
             }
-        } else if (is_arena) {
-            // Arena entries: just remove from deferred list, no sycl::free needed.
+        } else if (entry.managed && vram_owns(entry.ptr)) {
+            // A managed arena free leaves the queue, dropping its owner; one with neither flag reaches the assert.
             GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip arena ptr=%p size=%zu\n", entry.ptr, entry.size);
         } else if (entry.managed) {
             if (entry.handle.owner.valid()) {
@@ -17852,36 +17801,13 @@ bool unified_cache::release_deferred_free_entry_locked(deferred_free_entry & ent
                     GGML_ASSERT(false && "deferred managed release failed");
                 }
             }
-        } else if (!is_pool) {
-            if (!entry.has_event) {
-                // Instead of queue_.wait() under rw_mutex_ (deadlock risk),
-                // submit a barrier event and defer to the next cycle.
-                try {
-                    entry.event     = submit_barrier_all();
-                    entry.has_event = true;
-                } catch (const ggml_sycl_fallback_error &) {
-                    throw;
-                } catch (...) {
-                    // If barrier submission fails, fall back to skipping
-                }
-                GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free: added barrier for ptr=%p\n", entry.ptr);
-                return false;
-            }
-            alloc_metadata tracked{};
-            if (unified_lookup(entry.ptr, &tracked)) {
-                if (release_registered_allocation(tracked) != registered_release_status::RELEASED) {
-                    GGML_LOG_ERROR("[UNIFIED-CACHE] deferred tracked free failed ptr=%p size=%zu\n", entry.ptr,
-                                   entry.size);
-                    GGML_ASSERT(false && "deferred tracked free failed");
-                }
-            } else {
-                GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free skip non-owned ptr=%p size=%zu\n", entry.ptr,
-                                entry.size);
-            }
+        } else {
+            // Every enqueue marks its free managed or zone-managed, so a free with neither has nothing that owns it.
+            GGML_LOG_ERROR("[UNIFIED-CACHE] deferred free with no owner and no zone ptr=%p size=%zu\n", entry.ptr,
+                           entry.size);
+            GGML_ASSERT(false && "deferred free with no owner and no zone");
         }
-        // Pool entries: used_ stays at chunk level, memory stays in pool
-        GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free done: ptr=%p size=%zu pool=%d\n", entry.ptr, entry.size,
-                        is_pool ? 1 : 0);
+        GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free done: ptr=%p size=%zu\n", entry.ptr, entry.size);
     }
 
     return true;
@@ -17912,7 +17838,7 @@ void unified_cache::wait_then_release_queued_frees() {
         snapshot.reserve(deferred_frees_.size());
         for (const deferred_free_entry & entry : deferred_frees_) {
             if (!entry.has_event) {
-                continue;  // the walk's: it releases a free with no event, or arms its barrier first
+                continue;  // the walk's: its probe or barrier threw, and the walk releases it at its next pass
             }
             queued_free_wait w;
             w.sequence = entry.sequence;
@@ -17955,9 +17881,9 @@ void unified_cache::wait_then_release_queued_frees() {
         const auto found =
             std::lower_bound(snapshot.begin(), snapshot.end(), entry.sequence,
                              [](const queued_free_wait & w, uint64_t sequence) { return w.sequence < sequence; });
-        if (found == snapshot.end() || found->sequence != entry.sequence || !found->waited || !entry.has_event ||
-            !(entry.event == found->event)) {
-            return false;  // queued after the snapshot, its wait threw, or the walk re-armed it: it stays queued
+        // Nothing rewrites a queued free's event, so the sequence alone finds the free whose event was waited.
+        if (found == snapshot.end() || found->sequence != entry.sequence || !found->waited) {
+            return false;  // not in the snapshot (queued after it, or no event), or its wait threw: it stays queued
         }
         return release_deferred_free_entry_locked(entry);
     });

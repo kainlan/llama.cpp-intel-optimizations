@@ -6778,12 +6778,12 @@ class unified_cache {
     size_t              erase_entry_locked(const unified_cache_key & key) noexcept;
     void        remap_or_erase_id_mapping_locked(const ggml_sycl_cache_id & id, const unified_cache_key & removed_key);
 
-    // A deferred free waits on an event. The event overloads and the zone and host frees take it from their caller: an
-    // entry's last write (the legacy arm passes a complete event for an entry with none), the command that last used
-    // the block, or a barrier on every queue in place of one. enqueue_deferred_free_behind_all_queues submits that
-    // barrier itself, for an owner-backed entry with no recorded write, whose readers may hold no lease. Only an event
-    // that cannot be queried, or a barrier that cannot be submitted, leaves a free with none.
-    void        enqueue_deferred_free(void * ptr, size_t size, const sycl::event & event);
+    // A deferred free waits on an event. The managed overload and the zone and host frees take it from their caller: an
+    // entry's last write, the command that last used the block, a barrier on every queue in place of one, or a complete
+    // event where nothing is in flight. enqueue_deferred_free_behind_all_queues submits that barrier itself, for an
+    // owner-backed entry with no recorded write, whose readers may hold no lease. Only an event that cannot be queried,
+    // or a barrier that cannot be submitted, leaves a free with none. Every free into deferred_frees_ names its owner
+    // or its zone: there is no overload that queues a bare pointer.
     void        enqueue_deferred_free_behind_all_queues(const managed_alloc_ref & handle);
     void        enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event);
     void        enqueue_deferred_zone_free(vram_zone_id zone, void * ptr, size_t size, const sycl::event & event);
@@ -7012,8 +7012,8 @@ class unified_cache {
     // Returns the number of entries erased.
     size_t reclaim_weight_entries(weight_reclaim_mode mode, uint32_t slot);
     // The walk's release of one deferred free, under rw_mutex_ and deferred_frees_mutex_. It reads no event (the
-    // caller decided readiness), and false keeps the free queued: a raw tracked free with no event gets the walk's
-    // barrier first.
+    // caller decided readiness) and returns true: the free leaves the queue. A free with no event is one whose probe
+    // or barrier threw, and is released like any other.
     bool   release_deferred_free_entry_locked(deferred_free_entry & entry);
     // A model-scoped reclaim's same-call release. It waits; call it holding none of this cache's locks (a model free
     // holds g_cache_rw_mutex shared): reclaim_weight_entries, or a cache teardown that waited the device. It copies
