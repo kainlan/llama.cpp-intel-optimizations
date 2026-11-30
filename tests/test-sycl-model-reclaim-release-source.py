@@ -4,16 +4,25 @@ the same call, after waiting each queued free's own event.
 
 Pins, on comment-stripped uc and uh:
   - reclaim_weight_entries releases every erased entry through release_entry_allocation_locked(entry), before the
-    erase, and keeps no copied owner test: no to_free, no free_stale_weight_allocs, no stale_weight_alloc;
+    erase, and keeps no copied owner test: no push into to_free, no free_stale_weight_allocs, no stale_weight_alloc;
   - reclaim_weight_entries calls wait_then_release_queued_frees() once, after that release and after its last
-    direct_stage_mutex_ block, with no release or enqueue between that call and its one return;
+    direct_stage_mutex_ block, with no release or enqueue between that call and its one return; its first
+    audit.largest_free assignment comes after that call and reads zone_largest_free(vram_zone_id::WEIGHT) itself;
   - the only callers are reclaim_weight_entries and the two cache teardowns that wait first;
   - every push into deferred_frees_ stamps the free's sequence first;
   - the function copies (sequence, event) under deferred_frees_mutex_, waits nothing inside that scope and takes no
     free out of deferred_frees_ before its release; it waits each copy with no cache lock held, reads no event
     status, and, under rw_mutex_ and deferred_frees_mutex_, releases through the walk's own body only a free whose
     sequence is in the copy, whose wait returned and whose event is the one waited on. The walk releases through the
-    same body.
+    same body;
+  - a retire's free waits on the entry's last write: release_entry_allocation_locked queues an owner behind its last
+    write, or behind enqueue_deferred_free_behind_all_queues (its one caller) when the entry records none; the host
+    fallback records its waited copy as a complete write; an owner-less arena block is freed at once only when
+    reclaim_event_ready_nonblocking reads its last write done (else queued behind that write); no event-less
+    enqueue_deferred_free is declared;
+  - reclaim_event_ready_nonblocking makes the status read only after a drain or on a run without queue profiling, and
+    each enqueue probe (the managed overload with an event, and the zone free) reads the status only in the else of
+    `if (ggml_sycl_queue_profiling_enabled())`.
 """
 import re
 import sys
@@ -26,7 +35,10 @@ UH = ROOT / "ggml/src/ggml-sycl/unified-cache.hpp"
 RELEASE = "wait_then_release_queued_frees"
 BODY = "release_deferred_free_entry_locked"
 OWNER_RELEASE = "release_entry_allocation_locked(entry);"
-COPIED_OWNER_TEST = ("to_free", "free_stale_weight_allocs", "stale_weight_alloc")
+# The deleted hand-off: a std::vector<stale_weight_alloc> to_free, a push into it per erased entry, and
+# free_stale_weight_allocs(to_free). The name to_free alone is not the hand-off; a push into it is.
+COPIED_OWNER_TEST = (r"\bto_free\s*\.\s*(?:push_back|emplace_back)\s*\(", r"\bfree_stale_weight_allocs\b",
+                     r"\bstale_weight_alloc\b")
 CALLERS = {"reclaim_weight_entries", "shutdown_resources", "release_for_no_live_model"}
 STATUS_READS = ("event_complete(", "reclaim_event_ready_nonblocking(", "command_execution_status",
                 "locked_event_ready(", "retired_record_ready_nonblocking(", "get_info<")
@@ -40,6 +52,26 @@ CATCH_MARKED = CATCH.replace("{\n", "{\n            w.waited = true;\n", 1)
 SILENT_CATCH = r"(\} catch \(\.\.\.\) \{\n)\s*GGML_LOG_WARN\(\s*\"\[UNIFIED-CACHE\] model-scoped reclaim[^;]*;\n"
 SNAPSHOT_EVENT = "            w.event    = entry.event;\n"
 OWNER_LINE = "            " + OWNER_RELEASE + "\n            if (entry.device_ptr) {\n"
+OWNER_ARM = "enqueue_deferred_free(ref, entry.last_write_event);"
+BARRIER_ARM = "enqueue_deferred_free_behind_all_queues(ref);"
+OWNER_IF = "if (entry.has_write_event) {"
+HOST_OWNER = "entry.direct_alloc_owner = host_alloc_owner;"
+HOST_WRITE = "entry.has_write_event    = true;"
+# The checks read HOST_WRITE and RAW_EVENT as patterns: clang-format realigns an assignment when a longer one is
+# added beside it. The literals stay for the mutants, which rewrite the text as it stands.
+HOST_WRITE_RE = r"\bentry\.has_write_event\s*=\s*true;"
+ARENA_TEST = "if (entry.has_write_event && !reclaim_event_ready_nonblocking(entry.last_write_event)) {"
+ARENA_QUEUE = "enqueue_deferred_zone_free(arena_zone, ptr, entry.size, entry.last_write_event);"
+READY_GATE = "if (after_device_drain || !ggml_sycl_queue_profiling_enabled()) {"
+PROBE_GATE = "if (ggml_sycl_queue_profiling_enabled()) {"
+PROBE_READ = "(void) event.get_info<sycl::info::event::command_execution_status>();"
+PROBE_BODIES = (
+    "void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event)",
+    "void unified_cache::enqueue_deferred_zone_free(")
+RAW_HEAD = "void unified_cache::enqueue_deferred_free(void * ptr, size_t size, const sycl::event & event)"
+RAW_EVENT = "    entry.has_event = true;\n    entry.event     = event;\n"
+RAW_EVENT_RE = r"\bentry\.has_event\s*=\s*true;\s*entry\.event\s*=\s*event;"
+EVENTLESS = r"enqueue_deferred_free\(\s*(?:const\s+managed_alloc_ref\s*&\s*\w*|void\s*\*\s*\w*\s*,\s*size_t\s*\w*)\s*\)"
 RELEASE_TEST = ("found == snapshot.end()", "found->sequence != entry.sequence", "!found->waited",
                 "!(entry.event == found->event)")
 TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])"
@@ -47,6 +79,9 @@ TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign
             r"|\bvector_compact_visit\s*\(\s*deferred_frees_\b|std::move\(\s*entry\b")
 CACHE_LOCK = r"\b(unique_lock|shared_lock|lock_guard|scoped_lock)\b|\block\s*\("
 SNAPSHOT_END = "            snapshot.push_back(w);\n        }\n"
+# The release call, the comment lines after it and the audit block that reads the weight zone's largest free block.
+AUDIT_READ_BLOCK = (r"(    " + RELEASE + r"\(\);\n)((?:    //[^\n]*\n)*)"
+                    r"(    if \(audit\.active\(\)\) \{\n        audit\.largest_free\s*=.*?\n    \}\n)")
 
 
 def strip_comments(text: str) -> str:
@@ -83,9 +118,10 @@ def check_reclaim(uc: str, uh: str, errors: list) -> None:
     if not reclaim:
         errors.append("reclaim_weight_entries not found")
         return
-    for name in COPIED_OWNER_TEST:
-        if re.search(r"\b%s\b" % name, reclaim):
-            errors.append("reclaim_weight_entries keeps a copied owner test: %s" % name)
+    for pattern in COPIED_OWNER_TEST:
+        found = re.search(pattern, reclaim)
+        if found:
+            errors.append("reclaim_weight_entries keeps a copied owner test: %s" % found.group(0))
     for name in ("struct stale_weight_alloc", "free_stale_weight_allocs("):
         if name in uh or name in uc:
             errors.append("the copied owner test's hand-off is still declared or defined: %s" % name)
@@ -109,6 +145,16 @@ def check_reclaim(uc: str, uh: str, errors: list) -> None:
     at = reclaim.find(call)
     if owner < 0 or at < owner:
         errors.append("the release does not follow the owner releases")
+    # An erased owner-backed entry's block returns only in the release call: an audit read before it under-reports.
+    # The assignment must make the read itself: a value read into a local before the call under-reports the same way.
+    audit_read = re.search(r"\baudit\.largest_free\s*=([^;]*);", reclaim)
+    if not audit_read:
+        errors.append("reclaim_weight_entries reads no largest free block for the audit")
+    elif audit_read.start() < at:
+        errors.append("the audit reads the largest free block before the same-call release")
+    elif not re.fullmatch(r"\s*zone_largest_free\(\s*vram_zone_id::WEIGHT\s*\)\s*", audit_read.group(1)):
+        errors.append("the audit's largest_free assignment does not read zone_largest_free(vram_zone_id::WEIGHT) "
+                      "itself: %s" % " ".join(audit_read.group(1).split()))
     tables = reclaim.rfind("std::unique_lock<std::shared_mutex> lock(direct_stage_mutex_);")
     tables_open = reclaim.rfind("{", 0, tables)
     if tables < 0 or at < tables_open + len(block_at(reclaim, tables_open)):
@@ -165,6 +211,51 @@ def check_release(uc: str, errors: list) -> None:
             errors.append("the release takes a free outside the waited snapshot (missing `%s`)" % test)
 
 
+def check_retire_events(uc: str, uh: str, errors: list) -> None:
+    release = body_of(uc, "void unified_cache::release_entry_allocation_locked(")
+    if OWNER_ARM not in release or BARRIER_ARM not in release:
+        errors.append("the owner arm does not queue behind the entry's last write, or behind a barrier on every queue "
+                      "when the entry records none")
+    if len(re.findall(r"\benqueue_deferred_free_behind_all_queues\(", uc)) != 2:
+        errors.append("enqueue_deferred_free_behind_all_queues is called outside the owner arm")
+    host_at = uc.find(HOST_OWNER)
+    publish_end = uc.find("entries_.find(cache_key);", host_at) if host_at >= 0 else -1
+    if host_at < 0 or publish_end < 0 or not re.search(HOST_WRITE_RE, uc[host_at:publish_end]):
+        errors.append("the host fallback's waited copy records no write event")
+    write_if = release.find(OWNER_IF)
+    write_branch = block_at(release, release.find("{", write_if)) if write_if >= 0 else ""
+    if OWNER_ARM in release and BARRIER_ARM in release and (OWNER_ARM not in write_branch or
+                                                            BARRIER_ARM in write_branch):
+        errors.append("the owner arm's branches are swapped: an entry with a write event does not queue behind it")
+    if "submit_barrier_all(" in release:
+        errors.append("release_entry_allocation_locked submits a barrier on every queue")
+    arena = body_of(release, "if (vram_owns(ptr))")
+    if ARENA_TEST not in arena or ARENA_QUEUE not in arena or "zone_free(arena_zone, ptr);" not in arena:
+        errors.append("the arena arm does not queue a block whose last write is not known done")
+    arena_if = arena.find(ARENA_TEST)
+    if arena_if >= 0 and ARENA_QUEUE not in block_at(arena, arena.find("{", arena_if)):
+        errors.append("the arena arm's branches are swapped: a block whose write is not done is freed at once")
+    if "event_complete(" in arena:
+        errors.append("the arena arm reads event status outside reclaim_event_ready_nonblocking")
+    raw = body_of(uc, RAW_HEAD)
+    if not raw or len(re.findall(RAW_EVENT_RE, raw)) != 1 or re.search(r"\bhas_event\s*=\s*false", raw):
+        errors.append("the raw overload records a free with no event, which reaches the walk's re-barrier")
+    for decl in re.finditer(EVENTLESS, uh + uc):
+        errors.append("an event-less enqueue_deferred_free is declared or defined: %s" % decl.group(0))
+    ready = body_of(uc, "bool unified_cache::reclaim_event_ready_nonblocking(")
+    gate = body_of(ready, READY_GATE)
+    if not gate or "return event_complete(evt);" not in gate or ready.count("event_complete(") != 1:
+        errors.append("reclaim_event_ready_nonblocking reads status on a profiling run without a drain")
+    for head in PROBE_BODIES:
+        fn = body_of(uc, head)
+        at = fn.find(PROBE_GATE)
+        branch = block_at(fn, fn.find("{", at)) if at >= 0 else ""
+        rest = fn[at + len(PROBE_GATE) - 1 + len(branch):] if branch else ""
+        other = block_at(rest, rest.find("{")) if rest.lstrip().startswith("else {") else ""
+        if fn.count(PROBE_READ) != 1 or PROBE_READ not in other:
+            errors.append("an enqueue probe reads status on a profiling run: %s" % head.split("(")[0])
+
+
 def check(uc: str, uh: str) -> list:
     errors = []
     uc = strip_comments(uc)
@@ -179,6 +270,7 @@ def check(uc: str, uh: str) -> list:
     if not pushes or unstamped:
         errors.append("a push into deferred_frees_ stamps no sequence (%d of %d)" % (len(unstamped), len(pushes)))
     check_release(uc, errors)
+    check_retire_events(uc, uh, errors)
     walk = body_of(uc, "void unified_cache::process_deferred_frees_locked(")
     if "return " + BODY + "(entry);" not in walk:
         errors.append("the deferred walk does not release through %s" % BODY)
@@ -229,6 +321,8 @@ def mutants() -> dict:
             "    for (queued_free_wait & w : snapshot) {\n", 1),
         "the copied owner test": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
             OWNER_RELEASE, "to_free.push_back(entry.device_ptr);"), 1),
+        "a push into to_free beside the owner release": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
+            OWNER_RELEASE, OWNER_RELEASE + "\n            to_free.push_back(entry.device_ptr);"), 1),
         "a guarded owner release": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
             OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid()) " + OWNER_RELEASE), 1),
         "an owner release in its own block": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
@@ -236,12 +330,71 @@ def mutants() -> dict:
             "if (!entry.direct_alloc_owner.valid()) {\n                " + OWNER_RELEASE + "\n            }"), 1),
         "an owner release under a braceless guard": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
             OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid())\n                " + OWNER_RELEASE), 1),
+        "an audit read before the release": lambda u: re.sub(AUDIT_READ_BLOCK, r"\3\1\2", u, count=1, flags=re.S),
+        "no audit read": lambda u: re.sub(AUDIT_READ_BLOCK, r"\1\2", u, count=1, flags=re.S),
+        "an audit read carried in a local from before the release": lambda u: re.sub(
+            r"(\baudit\.largest_free\s*=\s*)zone_largest_free\(vram_zone_id::WEIGHT\);", r"\1largest_before_release;",
+            u.replace(call, "    const size_t largest_before_release = zone_largest_free(vram_zone_id::WEIGHT);\n"
+                      + call, 1), count=1),
+        "the owner arm drops the write event": lambda u: u.replace(
+            OWNER_ARM, "enqueue_deferred_free(ref, sycl::event{});", 1),
+        "a retire behind a barrier on every queue": lambda u: u.replace(
+            OWNER_ARM, "enqueue_deferred_free(ref, submit_barrier_all());", 1),
+        "an entry with no write loses its barrier": lambda u: u.replace(
+            BARRIER_ARM, "enqueue_deferred_free(ref, sycl::event{});", 1),
+        "the host fallback records no write": lambda u: u[:u.find(HOST_OWNER)] + u[u.find(HOST_OWNER):].replace(
+            HOST_WRITE, "entry.has_write_event    = false;", 1),
+        "the arena arm frees at once": lambda u: u.replace(ARENA_TEST, "if (false) {", 1),
+        "the raw overload records no event": lambda u: u[:u.find(RAW_HEAD)] + u[u.find(RAW_HEAD):].replace(
+            RAW_EVENT, "    entry.event     = event;\n", 1),
+        "the arena arm reads event_complete": lambda u: u.replace(
+            "!reclaim_event_ready_nonblocking(entry.last_write_event)", "!event_complete(entry.last_write_event)", 1),
+        "the readiness query reads status on a profiling run": lambda u: u.replace(READY_GATE, "if (true) {", 1),
+        "the managed probe runs on a profiling run": lambda u: u[:u.find(PROBE_BODIES[0])] + u[
+            u.find(PROBE_BODIES[0]):].replace(PROBE_GATE, "if (false) {", 1),
+        "the zone probe runs on a profiling run": lambda u: u[:u.find(PROBE_BODIES[1])] + u[
+            u.find(PROBE_BODIES[1]):].replace(PROBE_GATE, "if (false) {", 1),
+        "the host fallback records no write after a realigned lookup": lambda u: u[:u.find(HOST_OWNER)] + u[
+            u.find(HOST_OWNER):].replace(HOST_WRITE, "entry.has_write_event    = false;", 1).replace(
+            "auto old = entries_.find(cache_key);", "auto old                 = entries_.find(cache_key);", 1),
+        "the owner arm's branches swapped": lambda u: u.replace(
+            OWNER_IF + "\n            " + OWNER_ARM, "if (!entry.has_write_event) {\n            " + OWNER_ARM, 1),
+        "the arena arm's branches swapped": lambda u: u.replace(
+            ARENA_QUEUE, "zone_free(arena_zone, ptr);", 1).replace(
+            "            } else {\n                zone_free(arena_zone, ptr);\n",
+            "            } else {\n                " + ARENA_QUEUE + "\n", 1),
+    }
+
+
+def uh_mutants() -> dict:
+    return {
+        "an event-less managed overload": lambda h: h.replace(
+            "    void        enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event);\n",
+            "    void        enqueue_deferred_free(const managed_alloc_ref & handle);\n"
+            "    void        enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event);\n", 1),
+    }
+
+
+def benign() -> dict:
+    # Edits the contract must accept: a forbid-list that matches a bare name fails a later, unrelated local of it.
+    return {
+        "a byte count named to_free": lambda u: re.sub(r"\bbytes_erased\b", "to_free", u),
     }
 
 
 def self_test(uc: str, uh: str) -> int:
     cases = mutants()
     failed = 0
+    for name, edit in benign().items():
+        edited = edit(uc)
+        if edited == uc:
+            print("self-test FAIL: benign case '%s' did not apply" % name)
+            failed += 1
+            continue
+        errors = check(edited, uh)
+        if errors:
+            print("self-test FAIL: benign case '%s' was rejected: %s" % (name, "; ".join(errors)))
+            failed += 1
     for name, mutate in cases.items():
         mutated = mutate(uc)
         if mutated == uc:
@@ -250,8 +403,17 @@ def self_test(uc: str, uh: str) -> int:
         elif not check(mutated, uh):
             print("self-test FAIL: mutant '%s' was not caught" % name)
             failed += 1
+    for name, mutate in uh_mutants().items():
+        mutated = mutate(uh)
+        if mutated == uh:
+            print("self-test FAIL: mutant '%s' did not apply" % name)
+            failed += 1
+        elif not check(uc, mutated):
+            print("self-test FAIL: mutant '%s' was not caught" % name)
+            failed += 1
     if failed == 0:
-        print("model-reclaim release source contract: self-test PASS (%d mutants)" % len(cases))
+        print("model-reclaim release source contract: self-test PASS (%d mutants, %d benign)" %
+              (len(cases) + len(uh_mutants()), len(benign())))
     return failed
 
 

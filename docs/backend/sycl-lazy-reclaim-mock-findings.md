@@ -275,10 +275,12 @@ Each item says what kind of case it could mislead.
    (tests/test-sycl-lazy-reclaim-mock.cpp:531). Misleads a case about the fail-closed reclaim on a profiling run, or
    about what the synchronize's boundary observes there: such a case needs a queue made with profiling enabled.
 8. **Events are CPU events.** The lease event comes from the `event_gate`'s host_task
-   (tests/test-sycl-lazy-reclaim-mock.cpp:73), and from reading the deferred frees' barriers are submitted on the
-   cache's queue (`submit_barrier_all()`, uc:16978), here the CPU queue (tests/test-sycl-lazy-reclaim-mock.cpp:531);
-   from reading, neither is a Level Zero kernel or barrier event. Misleads any "not ready yet" case that relies on
-   timing: hold readiness with the `event_gate`, never with time.
+   (tests/test-sycl-lazy-reclaim-mock.cpp:73). An owner-backed retire's free waits on its entry's last write, or, when
+   the entry records no write, on a barrier on the cache's queues (`submit_barrier_all()`; at `9f4b7c0e3` every
+   owner-backed or legacy free with no recorded write took that barrier, uc:16978 and uc:16952, while a host-resident
+   or owner-less arena entry was returned at once). The writes and the barriers are submitted on the CPU queue
+   (tests/test-sycl-lazy-reclaim-mock.cpp:531); neither is a Level Zero kernel or barrier event. Misleads any "not
+   ready yet" case that relies on timing: hold readiness with the `event_gate`, never with time.
 9. **The fixture is minimal.** A fake key (model id 4242, tests/test-sycl-lazy-reclaim-mock.cpp:123), AOS F32 layout, a
    plain copy (no fill function, no SoA or reorder fill) and no load transaction. Misleads a case about reviving an
    entry across layouts, SoA expert layouts, or the load-transaction stamp.
