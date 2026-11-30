@@ -430,8 +430,8 @@ static inline uint32_t moe_stream_ring_slots_kept(const moe_stream_ring_geometry
 
 // True iff the batched executor takes every host matrix of the layer from the ring (W2): the layer has items, each one
 // staged AOS_ONLY for the executor (the index build's record of the claim), and no host entry is one the ring cannot
-// stage (CHUNK_*). The geometry-free half of moe_stream_executor_claims, which the ring-unavailable rule
-// asks right after moe_stream_layer_mapped_only.
+// stage (CHUNK_*). The geometry-free half of moe_stream_executor_claims, which the ring-unavailable rule asks right
+// after moe_stream_layer_mapped_only.
 static inline bool moe_stream_layer_claimed(const moe_stream_layer_info & li) {
     if (li.n_untriplet != 0 || li.items.empty()) {
         return false;
