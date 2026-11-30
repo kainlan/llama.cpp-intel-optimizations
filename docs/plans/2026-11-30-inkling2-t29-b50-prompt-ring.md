@@ -187,7 +187,10 @@ layer's largest `ne0` and `ne1` (`moe-stream-plan.hpp:270-271`).
   the formula counts 3 x 2304² = 15,925,248 multiply-adds per routed row. The layer really does 2304² + 1152 x 2304 =
   7,962,624.
 - At T=512 and k=8 that is 130.46 GFLOP against the real 65.23. The ring's GEMM term is doubled.
-- For a gate/up/down model both forms agree, because each role's product is `n_embd x n_ff`.
+- For a gate/up/down model the two forms agree only when `n_embd` equals `n_ff`. K and N are the largest `ne0` and
+  `ne1`, and `down` is stored `n_ff x n_embd`, so the old form counts 3 x max² where the layer does 3 x `n_embd` x
+  `n_ff`. One whose dimensions differ was overstated by max/min (the Qwen fixture, 2560/640: 4x) and now counts its
+  real flops. This shifts the Qwen prompt-path decision; 29h gates it (correction to 57ca514d84's message).
 
 **File scope.**
 - Modify `ggml/src/ggml-sycl/moe-exec-cost.hpp`:
@@ -1794,6 +1797,8 @@ git commit -F <msgfile> -- tests/test-sycl-layout-choice.cpp
 ### Task 29h (lead): End-to-end validation
 
 See the section below. It is owned by the lead and spawns no implementer.
+
+The Qwen B70 prompt guard is the gate for 29a's flop count, which lowers a triplet layer's GEMM term by max/min.
 
 ---
 

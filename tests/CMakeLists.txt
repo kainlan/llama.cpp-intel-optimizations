@@ -316,7 +316,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     if (GGML_CPU AND NOT GGML_BACKEND_DL)
         llama_build_and_test(test-inkling2-mix-repeat.cpp LABEL hostonly)
         target_include_directories(test-inkling2-mix-repeat PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/models)
-        # llama.cpp-t30a: Inkling's rel-bias attention at n_kv 1M, sized by gallocr; no compute, no device
+        # Inkling Task 30a (llama.cpp-jhl5): Inkling's rel-bias attention at n_kv 1M, sized by gallocr; no compute, no device
         # needs POSIX mmap and a 64-bit size_t
         if (NOT WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
             llama_build_and_test(test-inkling2-rel-attn-alloc.cpp LABEL hostonly LINK ggml)
@@ -6024,6 +6024,17 @@ if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-fattn-buffer-owner-source
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-fattn-buffer-owner-source.py
+        LABEL "sycl;python;source-assert"
+        TIMEOUT 120)
+endif()
+
+# Inkling Task 30b-1 (llama.cpp-54kg): FlashAttention's src[5..8] are K/V rows and Inkling's rel bias. No SYCL
+# reader takes them for a block table or sequence lengths, and one screen declines them on the D=512 and DPAS routes.
+# Text only.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-fattn-src-slots-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-fattn-src-slots-source.py
         LABEL "sycl;python;source-assert"
         TIMEOUT 120)
 endif()

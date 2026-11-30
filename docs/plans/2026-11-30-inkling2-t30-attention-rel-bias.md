@@ -1147,7 +1147,10 @@ static inline int64_t ggml_fa_rel_bucket(int32_t q_pos, int32_t kv_pos, int64_t 
      `if (ggml_flash_attn_ext_has_rel_bias(op)) { return false; }`
    - `ggml-opencl/ggml-opencl.cpp:12428`, `ggml-vulkan/ggml-vulkan.cpp:16773`, `ggml-webgpu/ggml-webgpu.cpp:5079`:
      after each one's `src[5]` check, the same `if`.
-   - `ggml-openvino/ggml-openvino.cpp:1892`: first statement of the case block, the same `if`.
+   - `ggml-openvino/ggml-openvino.cpp:1892`: first statement of the case block,
+     `if (ggml_flash_attn_ext_has_rel_bias(op)) { return {false, "FLASH_ATTN_EXT with a rel bias (ggml_flash_attn_ext_set_rel_bias) is not supported"}; }`.
+     `is_op_supported_case` returns the aggregate `ggml_openvino_op_support`, not bool, so a bare `return false;` does
+     not compile. This was corrected 2026-11-30 after the 30d spec review. OpenVINO is not built on this host.
    - `ggml-zdnn/ggml-zdnn.cpp:162-163`:
      `return !ggml_flash_attn_ext_has_rel_bias(op) && ggml_zdnn_supports_flash_attn_ext(ctx_dev, op);`
    - `ggml-hexagon/ggml-hexagon.cpp:3122` (`ggml_backend_hexagon_device_supports_op`): after the `opt_opfilter`
