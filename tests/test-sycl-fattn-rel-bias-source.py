@@ -4,13 +4,16 @@ Inkling Task 30f (llama.cpp-vuw7) writes it; each arm task through Inkling Task 
 Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU step); this checks the wiring:
   R2. ggml_sycl_flash_attn_ext_supported declines a rel op unless ggml_sycl_fattn_rel_routes_ready(dst), and that
       predicate admits only the shape the decode arms take: a single query with F16 K/V at D <= 256;
-  R3. the routes with no rel arm are closed to a rel op at dispatch (oneDNN, ESIMD batched, XMX-v1, the forced route,
-      paged V2) or refuse one first (the D=512 block);
+  R3. the routes with no rel arm are closed to a rel op at dispatch (oneDNN, ESIMD batched, XMX-v1, paged V2, and the
+      forced route except for the names in R6) or refuse one first (the D=512 block);
   R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first; the decode
-      arms add it unconditionally, after the softcap block and before slope*mask, each cell's own bias loaded one
-      cell ahead like the mask;
+      arms add it unconditionally, after the softcap block and before slope*mask, with the mask's own cell index: one
+      cell ahead where the kernel loads the mask one cell ahead (ESIMD, VEC), in place where it reads the mask in place
+      (the forced XMX-v2 decode kernels, from the Q head's row);
   R5. (from Inkling Task 30h-2, llama.cpp-baft) every launcher the supports check can reach is ARMED and the predicate
-      is true.
+      is true;
+  R6. (from Inkling Task 30g-2, llama.cpp-bd21) a forced rel op takes the GGML_SYCL_FA_FORCE_PATH names whose kernels
+      add the bias, and that list never holds "onednn" or "xmx-v1".
 """
 import re
 from pathlib import Path
@@ -67,14 +70,13 @@ LAUNCHERS = {
 NEVER_ARMED = ("esimd_batched", "xmx_v1")
 # Widened by each arm task: 30f (), 30g-1 (llama.cpp-j0tt) esimd vec, 30g-2 (llama.cpp-bd21) + m1n64 gqa gqa_split,
 # 30h-1 (llama.cpp-ork9) + leaf, 30h-2 (llama.cpp-baft) + tile.
-ARMED = ("esimd", "vec")
+ARMED = ("esimd", "vec", "m1n64", "gqa", "gqa_split")
 # Only the plain refusal counts: `== nullptr)` or `== nullptr && "message")`. A weakened assert (`|| true`) is none.
 REFUSAL = re.compile(r"GGML_ASSERT\(\s*params\.rel\.table\s*==\s*nullptr\s*(\)|&&\s*\")")
 
 
-def armed(name: str) -> bool:
-    file, sig, kernels = LAUNCHERS[name]
-    text = src(file)
+def armed_in(text: str, name: str) -> bool:
+    _, sig, kernels = LAUNCHERS[name]
     launcher = body(text, sig)
     if not launcher or REFUSAL.search(launcher):
         return False
@@ -83,6 +85,10 @@ def armed(name: str) -> bool:
     if "params.rel" not in launcher:
         return False
     return all("fattn_rel_row_at(" in body(text, k) and "fattn_rel_bias_at(" in body(text, k) for k in kernels)
+
+
+def armed(name: str) -> bool:
+    return armed_in(src(LAUNCHERS[name][0]), name)
 
 
 def refuses(name: str) -> bool:
@@ -143,7 +149,9 @@ LAMBDA_CLOSURES = (
      re.compile(r"else\s*\{\s*if\s*\(\s*params\.rel\.table\s*\)\s*\{\s*return\s+false;")),
     ("auto can_use_xmx_v1_runtime", re.compile(r"return\s+params\.rel\.table\s*==\s*nullptr\s*&&")),
 )
-FORCE_CLOSURE = re.compile(r"if\s*\(\s*force\s*&&\s*params\.rel\.table\s*==\s*nullptr\s*\)\s*\{")
+# The forced route takes a rel op only under a name whose kernels add the bias (R6, Inkling Task 30g-2, llama.cpp-bd21).
+FORCE_CLOSURE = re.compile(r"if\s*\(\s*force\s*&&\s*\(\s*params\.rel\.table\s*==\s*nullptr\s*\|\|\s*"
+                           r"ggml_sycl_fattn_force_path_takes_rel\(\s*force\s*\)\s*\)\s*\)\s*\{")
 # Anchored on the branch's own if: a dead guard elsewhere that spells the same terms closes nothing.
 ONEDNN_CLOSURE = re.compile(r"if\s*\(\s*!safe_decode\s*&&\s*g_sycl_fa_onednn_enabled\s*&&\s*"
                             r"!g_sycl_paged_v2_enabled\s*&&\s*params\.rel\.table\s*==\s*nullptr\s*\)\s*\{")
@@ -186,17 +194,25 @@ def test_r4_every_launcher_adds_or_refuses():
 # Where a decode arm adds the bias: after its softcap block closes and before its slope*mask, the CPU arm's order
 # (ops.cpp), and unconditionally: one whole add statement at the brace depth of the softcap `if` that opens no
 # statement of its own (the code before it ends in `;` or `}`), so no block and no brace-less guard holds it. The
-# backend-ops decode cases check the numbers, on the ESIMD arm by default and on the VEC arm under
-# GGML_SYCL_FA_ESIMD=0; this pins the place.
+# backend-ops decode cases check the numbers, on the ESIMD arm by default, on the VEC arm under GGML_SYCL_FA_ESIMD=0,
+# and on the XMX-v2 decode kernels under GGML_SYCL_FA_FORCE_PATH (Inkling Task 30g-2, llama.cpp-bd21); this pins the
+# place. Each entry: the softcap's tanh and the mask's add statement.
 DECODE_BIAS_ORDER = {
-    "esimd": ("esimd_tanh(score)", "score += slope * static_cast<float>(mask_val);"),
-    "vec": ("sycl::tanh(dot)", "dot += slope * static_cast<float>(mask_cur);"),
+    "esimd": ("esimd_tanh(score)", re.compile(r"\bscore\s*\+=\s*slope\s*\*\s*static_cast<float>\(\s*mask_val\s*\)\s*;")),
+    "vec": ("sycl::tanh(dot)", re.compile(r"\bdot\s*\+=\s*slope\s*\*\s*static_cast<float>\(\s*mask_cur\s*\)\s*;")),
 }
-# The value added is the cell's bias, loaded one cell ahead like the mask (DECODE_BIAS_ROTATE).
+XMX_DECODE_MASK = re.compile(r"\bscore\s*=\s*fattn_mask_apply\(\s*score\s*,\s*slope\s*,\s*maskh\[\s*kv_abs\s*\]\s*\)\s*;")
+XMX_DECODE = ("m1n64", "gqa", "gqa_split")
+for _name in XMX_DECODE:
+    DECODE_BIAS_ORDER[_name] = ("sycl::tanh(score)", XMX_DECODE_MASK)
+# The value added: in ESIMD and VEC the cell's bias, loaded one cell ahead like the mask (DECODE_BIAS_ROTATE); in the
+# XMX-v2 decode kernels, which read maskh[kv_abs] in place, the bias of the same kv_abs read in place.
 DECODE_BIAS_ADD = {
     "esimd": re.compile(r"\bscore\s*\+=\s*rel_bias_val\s*;"),
     "vec": re.compile(r"\bdot\s*\+=\s*rel_bias_cur\s*;"),
 }
+for _name in XMX_DECODE:
+    DECODE_BIAS_ADD[_name] = re.compile(r"\bscore\s*\+=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv_abs\s*\)\s*;")
 SOFTCAP_IF = "if constexpr (use_logit_softcap)"
 
 
@@ -212,9 +228,11 @@ def depth(text: str, pos: int) -> int:
 def bias_in_order(text: str, name: str) -> bool:
     softcap, mask = DECODE_BIAS_ORDER[name]
     adds = list(DECODE_BIAS_ADD[name].finditer(text))
-    cap, msk = text.find(SOFTCAP_IF), text.find(mask)
-    if len(adds) != 1 or min(cap, msk) < 0 or softcap not in body(text, SOFTCAP_IF):
+    masks = list(mask.finditer(text))
+    cap = text.find(SOFTCAP_IF)
+    if len(adds) != 1 or len(masks) != 1 or cap < 0 or softcap not in body(text, SOFTCAP_IF):
         return False
+    msk = masks[0].start()
     bias = adds[0].start()
     opens_nothing = text[:bias].rstrip()[-1:] in (";", "}")
     return cap < bias < msk and depth(text, bias) == depth(text, cap) and opens_nothing
@@ -230,12 +248,13 @@ def bias_order_mutant(name: str, new_add) -> str:
     return DECODE_BIAS_ADD[name].sub(lambda m: new_add(m.group(0)), text, count=1)
 
 
-def test_mutant_r4_esimd_bias_after_mask():
-    _, mask = DECODE_BIAS_ORDER["esimd"]
-    text = scoring_text("esimd")
-    add = DECODE_BIAS_ADD["esimd"].search(text).group(0)
-    m = text.replace(add, "", 1).replace(mask, mask + " " + add, 1)
-    assert m != text and not bias_in_order(m, "esimd")
+def test_mutant_r4_bias_after_mask():
+    for name, (_, mask) in DECODE_BIAS_ORDER.items():
+        text = scoring_text(name)
+        add = DECODE_BIAS_ADD[name].search(text).group(0)
+        msk = mask.search(text).group(0)
+        m = text.replace(add, "", 1).replace(msk, msk + " " + add, 1)
+        assert m != text and not bias_in_order(m, name), name
 
 
 # The bias moved into the softcap block: still after the tanh and before the mask, but added only with a softcap.
@@ -364,6 +383,94 @@ def test_mutant_r4_bias_ahead_unguarded():
         assert m != text and not bias_rotates(m, name), name
 
 
+# The XMX-v2 decode kernels (Inkling Task 30g-2, llama.cpp-bd21) read the mask in place, so they read the bias in place:
+# no one-ahead load. The add's index is the mask's (DECODE_BIAS_ADD); a cell-local index is the wrong cell.
+def test_mutant_r4_xmx_bias_cell_local_index():
+    for name in XMX_DECODE:
+        m = bias_order_mutant(name, lambda add: add.replace("kv_abs", "kv_local", 1))
+        assert m != scoring_text(name) and not bias_in_order(m, name), name
+
+
+# The row the XMX-v2 decode kernels read: the table is indexed by Q head, and in gqa and split-first one work-group
+# holds a K/V head's Q heads, one per sub-group, so the Q head is kv_head * gqa_ratio + q_rel and an inactive sub-group
+# (q_rel past the ratio, a query past ne01, a partition past the last) gets an empty row. Each entry: the Q head's
+# definition, the row.
+ROW_AT = r"fattn_rel_row_at\(\s*rel\s*,\s*head\s*,\s*q_abs\s*,\s*sequence\s*\)"
+XMX_DECODE_ROW = {
+    "m1n64": (re.compile(r"\bconst\s+int\s+head\s*=\s*hb_id\s*%\s*ne02\s*;"),
+              re.compile(r"\bconst\s+fattn_rel_row\s+rel_r\s*=\s*" + ROW_AT + r"\s*;")),
+}
+for _name in ("gqa", "gqa_split"):
+    XMX_DECODE_ROW[_name] = (
+        re.compile(r"\bconst\s+int\s+head\s*=\s*kv_head\s*\*\s*gqa_ratio\s*\+\s*q_rel\s*;"),
+        re.compile(r"\bconst\s+fattn_rel_row\s+rel_r\s*=\s*active\s*\?\s*" + ROW_AT +
+                   r"\s*:\s*fattn_rel_row\s*\{\s*\}\s*;"))
+
+
+def row_is_q_head(text: str, name: str) -> bool:
+    head, row = XMX_DECODE_ROW[name]
+    heads, rows = list(head.finditer(text)), list(row.finditer(text))
+    one_lookup = text.count("fattn_rel_row_at(") == 1
+    return len(heads) == 1 and len(rows) == 1 and one_lookup and heads[0].end() <= rows[0].start()
+
+
+def test_r4_xmx_decode_row():
+    for name in XMX_DECODE:
+        assert row_is_q_head(scoring_text(name), name), f"{name}: the bias row is not the Q head's"
+
+
+# The K/V head's row instead of the Q head's.
+def test_mutant_r4_xmx_row_kv_head():
+    for name in XMX_DECODE:
+        text = scoring_text(name)
+        m = text.replace("fattn_rel_row_at(rel, head,", "fattn_rel_row_at(rel, kv_head,", 1)
+        assert m != text and not row_is_q_head(m, name), name
+
+
+# The Q head computed as if each K/V head had one Q head.
+def test_mutant_r4_xmx_row_head_unscaled():
+    for name in ("gqa", "gqa_split"):
+        text = scoring_text(name)
+        m = re.sub(r"kv_head\s*\*\s*gqa_ratio\s*\+\s*q_rel", "kv_head + q_rel", text, count=1)
+        assert m != text and not row_is_q_head(m, name), name
+
+
+# An inactive sub-group's row looked up anyway: its head may be past ne02.
+def test_mutant_r4_xmx_row_inactive():
+    for name in ("gqa", "gqa_split"):
+        text = scoring_text(name)
+        m = re.sub(r"active\s*\?\s*(" + ROW_AT + r")\s*:\s*fattn_rel_row\s*\{\s*\}", r"\1", text, count=1)
+        assert m != text and not row_is_q_head(m, name), name
+
+
+# The XMX-v2 decode launchers hand the op's rel args to their kernel: a copy for the by-value capture, passed just
+# before the nd_item.
+XMX_LAUNCHER_REL = (re.compile(r"\bconst\s+fattn_rel_args\s+rel\s*=\s*params\.rel\s*;"),
+                    re.compile(r"\bnb33\s*,\s*(?:packed_batch_stride\s*,\s*packed_head_stride\s*,\s*"
+                               r"packed_block_stride\s*,\s*n_partitions\s*,\s*)?rel\s*,\s*item\s*,"))
+
+
+def launcher_passes_rel(text: str, name: str) -> bool:
+    launcher = body(text, LAUNCHERS[name][1])
+    return all(len(rx.findall(launcher)) == 1 for rx in XMX_LAUNCHER_REL)
+
+
+def test_r4_xmx_launchers_pass_rel():
+    text = src("fattn-xmx-f16-v2.hpp")
+    for name in XMX_DECODE:
+        assert launcher_passes_rel(text, name), f"{name}: the launcher does not pass params.rel to its kernel"
+
+
+# An empty rel args passed in place of the op's.
+def test_mutant_r4_xmx_launcher_empty_rel():
+    text = src("fattn-xmx-f16-v2.hpp")
+    for name in XMX_DECODE:
+        launcher = body(text, LAUNCHERS[name][1])
+        new = re.sub(r"\brel\s*,\s*item\s*,", "fattn_rel_args{}, item,", launcher, count=1)
+        m = text.replace(launcher, new, 1)
+        assert m != text and not launcher_passes_rel(m, name), name
+
+
 def test_mutant_r2():
     assert not supports_gate(FATTN.replace("!ggml_sycl_fattn_rel_routes_ready(dst)", "false", 1))
 
@@ -421,9 +528,89 @@ def test_mutant_r3_xmx_v1_flipped():
     assert m != FATTN and "auto can_use_xmx_v1_runtime" in closures(m)
 
 
+FORCE_ARM = "if (force && (params.rel.table == nullptr || ggml_sycl_fattn_force_path_takes_rel(force))) {"
+
+
 def test_mutant_r3_force_open():
-    m = FATTN.replace("if (force && params.rel.table == nullptr) {", "if (force) {", 1)
+    m = FATTN.replace(FORCE_ARM, "if (force) {", 1)
     assert m != FATTN and "force" in closures(m)
+
+
+# The name screen bypassed: every forced name takes a rel op.
+def test_mutant_r3_force_screen_true():
+    m = FATTN.replace(FORCE_ARM, "if (force && (params.rel.table == nullptr || true)) {", 1)
+    assert m != FATTN and "force" in closures(m)
+
+
+# R6. The forced names that take a rel op: those whose kernels add the bias, fallbacks included (a name whose kernel
+# declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2, llama.cpp-baft). Widened by
+# Inkling Task 30h-1 (llama.cpp-ork9) + xmx-v2 xmx-v2-tm16 xmx-v2-tm8 and 30h-2 + tile. Never onednn or xmx-v1: their
+# kernels get no rel arm (llama.cpp-7bwl).
+FORCE_TAKES_REL_SIG = "static bool ggml_sycl_fattn_force_path_takes_rel("
+FORCE_NAMES_TAKE_REL = {
+    "vec", "esimd", "xmx-v2-decode", "xmx-v2-m1n64", "xmx-v2-decode-gqa", "xmx-v2-gqa",
+    "xmx-v2-decode-gqa-split-packed", "xmx-v2-decode-gqa-split-packed-k32", "xmx-v2-decode-gqa-split-packed-k16",
+    "xmx-v2-gqa-split-packed", "xmx-v2-gqa-split-packed-k32", "xmx-v2-gqa-split-packed-k16",
+}
+FORCE_NAMES_NEVER_REL = {"onednn", "xmx-v1"}
+# The lookup itself: true on a listed name, false otherwise.
+FORCE_TAKES_REL_LOOKUP = re.compile(r"for\s*\(\s*const\s+char\s*\*\s*n\s*:\s*names\s*\)\s*\{\s*"
+                                    r"if\s*\(\s*strcmp\(\s*force\s*,\s*n\s*\)\s*==\s*0\s*\)\s*\{\s*return\s+true;\s*\}\s*"
+                                    r"\}\s*return\s+false;\s*\}$")
+
+
+def force_names(fattn: str) -> set:
+    return set(re.findall(r'"([a-z0-9-]+)"', body(fattn, FORCE_TAKES_REL_SIG)))
+
+
+def force_screen_ok(fattn: str) -> bool:
+    names = force_names(fattn)
+    dispatch = body(fattn, "static void ggml_sycl_flash_attn_ext_dispatch_ncols(")
+    # every listed name is one the force block handles, so a typo cannot pass
+    handled = all(f'strcmp(force, "{n}") == 0' in dispatch for n in names)
+    lookup = FORCE_TAKES_REL_LOOKUP.search(body(fattn, FORCE_TAKES_REL_SIG))
+    return names == FORCE_NAMES_TAKE_REL and not names & FORCE_NAMES_NEVER_REL and handled and bool(lookup)
+
+
+def test_r6_force_names_never_onednn_or_v1():
+    names = force_names(FATTN)
+    assert names and not names & FORCE_NAMES_NEVER_REL
+    assert not FORCE_NAMES_TAKE_REL & FORCE_NAMES_NEVER_REL
+    assert force_screen_ok(FATTN)
+
+
+def force_names_mutant(old: str, new: str) -> str:
+    screen = body(FATTN, FORCE_TAKES_REL_SIG)
+    return FATTN.replace(screen, screen.replace(old, new, 1), 1)
+
+
+def test_mutant_r6():
+    m = force_names_mutant('"vec",', '"vec", "onednn",')
+    assert m != FATTN and force_names(m) & {"onednn"} and not force_screen_ok(m)
+
+
+def test_mutant_r6_xmx_v1():
+    m = force_names_mutant('"vec",', '"vec", "xmx-v1",')
+    assert m != FATTN and not force_screen_ok(m)
+
+
+# A name whose launcher still refuses a rel op (tile until Inkling Task 30h-2, llama.cpp-baft).
+def test_mutant_r6_tile_early():
+    m = force_names_mutant('"vec",', '"vec", "tile",')
+    assert m != FATTN and not force_screen_ok(m)
+
+
+# A misspelt name: listed but never handled by the force block.
+def test_mutant_r6_unhandled_name():
+    m = force_names_mutant('"xmx-v2-gqa",', '"xmx-v2-gqa-shared",')
+    assert m != FATTN and not force_screen_ok(m)
+
+
+def test_mutant_r6_lookup_true():
+    screen = body(FATTN, FORCE_TAKES_REL_SIG)
+    new = re.sub(r"return\s+false;\s*\}$", "return true;\n}", screen, count=1)
+    m = FATTN.replace(screen, new, 1)
+    assert m != FATTN and not force_screen_ok(m)
 
 
 def test_mutant_r3_d512_no_assert():
@@ -432,12 +619,15 @@ def test_mutant_r3_d512_no_assert():
     assert m != FATTN and "D=512" in closures(m)
 
 
-def test_mutant_r4_gqa_split_no_assert():
-    file, sig, _ = LAUNCHERS["gqa_split"]
+# An ARMED launcher whose kernel drops the add is no arm: the split launcher's split-first kernel without its bias
+# (Inkling Task 30g-2, llama.cpp-bd21 armed it; its merge kernel reads no scores).
+def test_mutant_r4_gqa_split_kernel_drops_bias():
+    file, sig, kernels = LAUNCHERS["gqa_split"]
     text = src(file)
-    launcher = body(text, sig)
-    m = text.replace(launcher, launcher.replace("GGML_ASSERT(params.rel.table == nullptr", "GGML_ASSERT(true", 1), 1)
-    assert m != text and not REFUSAL.search(body(m, sig)[:400])
+    kernel = body(text, kernels[0])
+    add = DECODE_BIAS_ADD["gqa_split"].search(kernel).group(0)
+    m = text.replace(kernel, kernel.replace(add, "", 1), 1)
+    assert armed_in(text, "gqa_split") and m != text and not armed_in(m, "gqa_split")
 
 
 # The R4 mutant that stays valid after Inkling Task 30h-2 (llama.cpp-baft) arms tile: XMX-v1 never gets an arm
