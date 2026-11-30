@@ -3,7 +3,7 @@
 // cache and its bias weight sit in an address range that is reserved and never backed (PROT_NONE, MAP_NORESERVE),
 // so gallocr treats them as external, as it treats the real cache and weights.
 //
-// llama.cpp-t30a. Shapes: n_kv 1,048,576 (a full-attention layer at the default context), 512 tokens (one ubatch),
+// Inkling Task 30a (llama.cpp-jhl5). Shapes: n_kv 1,048,576 (a full-attention layer at the default context), 512 tokens (one ubatch),
 // 24 Q heads over 8 KV heads, D 128, n_rel 16, extent 1024 plus the zero column.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
