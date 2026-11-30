@@ -589,6 +589,10 @@ inline sycl::half fp8_e4m3_to_half_v2(uint8_t bits) {
 // sets it only when every K/V row starts on a 16-byte bound
 // (fattn_xmx_v2_kv_rows_v8); the SLM contents are bit-identical to the scalar
 // copy's.
+//
+// has_rel: the leaf holds its sub-group's TM rel rows, looks them up and adds the
+// bias per cell; without it the leaf has no rel rows and no add. The launcher
+// sets it exactly for an op with a rel table. Inkling Task 30h-1b (llama.cpp-ldk4)
 // =============================================================================
 
 template <int  D,
@@ -600,8 +604,9 @@ template <int  D,
           int  TM,
           int  TK,
           int  TN,
-          bool f32_sv = false,
-          bool kv_v8  = false>
+          bool f32_sv,
+          bool kv_v8,
+          bool has_rel>
 static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
                                               const char * __restrict__ K_base,
                                               const char * __restrict__ V_base,
@@ -706,10 +711,15 @@ static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
 
     // Inkling's rel bias rows of this sub-group's TM queries and this Q head; a row past ne01 is the empty row, which
     // adds nothing (fattn-rel.hpp). Inkling Task 30h-1 (llama.cpp-ork9)
-    fattn_rel_row rel_rows[TM];
+    // has_rel only (see the leaf's header); rel_rows is an empty struct otherwise.
+    struct fattn_rel_no_rows {};
+
+    [[maybe_unused]] std::conditional_t<has_rel, fattn_rel_row[TM], fattn_rel_no_rows> rel_rows;
+    if constexpr (has_rel) {
 #    pragma unroll
-    for (int r = 0; r < TM; ++r) {
-        rel_rows[r] = fattn_rel_row_at(rel, head, ic0 + sg_q_base + r, sequence);
+        for (int r = 0; r < TM; ++r) {
+            rel_rows[r] = fattn_rel_row_at(rel, head, ic0 + sg_q_base + r, sequence);
+        }
     }
 
     // Per-lane accumulator. `Acc_t` is a template parameter set by the
@@ -924,8 +934,10 @@ static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
 
                 // rel bias of this lane's cell, after the softcap and outside the ALiBi slope
                 // (ggml_flash_attn_ext_set_rel_bias); a cell past ne11 is set to -FLT_MAX below
-                if (kv_start + kv_col + lane < ne11) {
-                    lane_QK[r] += fattn_rel_bias_at(rel_rows[r], kv_start + kv_col + lane);
+                if constexpr (has_rel) {
+                    if (kv_start + kv_col + lane < ne11) {
+                        lane_QK[r] += fattn_rel_bias_at(rel_rows[r], kv_start + kv_col + lane);
+                    }
                 }
 
                 if (maskh) {
@@ -1237,7 +1249,7 @@ static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
 }
 
 // =============================================================================
-// Leaf launch helper — one instantiation per compile-time variant.
+// Leaf launch helper: two leaf instantiations per compile-time variant, with and without the rel arm (has_rel).
 // =============================================================================
 
 template <int  D,
@@ -1284,7 +1296,8 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
     const int      nb31 = params.nb31, nb32 = params.nb32;
     const int64_t  nb33 = params.nb33;
 
-    // Inkling's rel bias (fattn-rel.hpp); rel.table == nullptr adds nothing. Inkling Task 30h-1 (llama.cpp-ork9)
+    // Inkling's rel bias (fattn-rel.hpp); rel.table picks the leaf's instantiation below.
+    // Inkling Task 30h-1 (llama.cpp-ork9)
     const fattn_rel_args rel = params.rel;
 
     // The kv_v8 leaf stores K and V to SLM as dwords, so its accessor holds
@@ -1298,24 +1311,51 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
     static_assert(slm_bytes % sizeof(slm_elem_t) == 0, "the SLM layout fills whole accessor elements");
     constexpr size_t slm_elems = slm_bytes / sizeof(slm_elem_t);
 
-    ggml_sycl_profile_label profile_label =
-        fattn_xmx_v2_profile_label(*stream, "fattn.compute.xmx_v2", "role=compute;path=xmx-v2");
-    (void) ggml_sycl_profile_submit(*stream, profile_label, [&](sycl::queue & profiled_queue) {
-        return profiled_queue.submit([&](sycl::handler & cgh) {
-            sycl::local_accessor<slm_elem_t, 1> slm(sycl::range<1>(slm_elems), cgh);
+    // An op with a rel table runs the leaf's has_rel instantiation; any other op runs the one with no rel rows and no
+    // per-cell add, whose kernel builds an empty fattn_rel_args itself and so captures no rel args. The arms are two
+    // lambdas because one lambda naming rel under if constexpr may still capture it.
+    // Inkling Task 30h-1b (llama.cpp-ldk4)
+    const auto run_leaf = [&](auto rel_tag) {
+        constexpr bool          has_rel = decltype(rel_tag)::value;
+        ggml_sycl_profile_label profile_label =
+            fattn_xmx_v2_profile_label(*stream, "fattn.compute.xmx_v2", "role=compute;path=xmx-v2");
+        (void) ggml_sycl_profile_submit(*stream, profile_label, [&](sycl::queue & profiled_queue) {
+            return profiled_queue.submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<slm_elem_t, 1> slm(sycl::range<1>(slm_elems), cgh);
 
-            cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
-                             [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(XMX_V2_SG)]] {
-                                 flash_attn_xmx_v2_f16_kernel_leaf<D, ncols, use_logit_softcap, Q_type, Acc_t,
-                                                                   kv_is_fp8, TM, TK, TN, f32_sv, kv_v8>(
-                                     Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale_v, max_bias, m0, m1,
-                                     n_head_log2, logit_sc, ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11, nb12, nb13,
-                                     nb21, nb22, nb23, ne30, ne32, ne33, nb31, nb32, nb33, rel, item,
-                                     reinterpret_cast<sycl::half *>(
-                                         slm.template get_multi_ptr<sycl::access::decorated::no>().get()));
-                             });
+                if constexpr (has_rel) {
+                    cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
+                                     [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(XMX_V2_SG)]] {
+                                         flash_attn_xmx_v2_f16_kernel_leaf<D, ncols, use_logit_softcap, Q_type, Acc_t,
+                                                                           kv_is_fp8, TM, TK, TN, f32_sv, kv_v8, true>(
+                                             Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale_v, max_bias, m0,
+                                             m1, n_head_log2, logit_sc, ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11,
+                                             nb12, nb13, nb21, nb22, nb23, ne30, ne32, ne33, nb31, nb32, nb33, rel,
+                                             item,
+                                             reinterpret_cast<sycl::half *>(
+                                                 slm.template get_multi_ptr<sycl::access::decorated::no>().get()));
+                                     });
+                } else {
+                    cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
+                                     [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(XMX_V2_SG)]] {
+                                         flash_attn_xmx_v2_f16_kernel_leaf<D, ncols, use_logit_softcap, Q_type, Acc_t,
+                                                                           kv_is_fp8, TM, TK, TN, f32_sv, kv_v8, false>(
+                                             Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale_v, max_bias, m0,
+                                             m1, n_head_log2, logit_sc, ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11,
+                                             nb12, nb13, nb21, nb22, nb23, ne30, ne32, ne33, nb31, nb32, nb33,
+                                             fattn_rel_args{}, item,
+                                             reinterpret_cast<sycl::half *>(
+                                                 slm.template get_multi_ptr<sycl::access::decorated::no>().get()));
+                                     });
+                }
+            });
         });
-    });
+    };
+    if (rel.table != nullptr) {
+        run_leaf(std::true_type{});
+    } else {
+        run_leaf(std::false_type{});
+    }
 }
 
 template <int D, bool use_logit_softcap, typename Q_type>
