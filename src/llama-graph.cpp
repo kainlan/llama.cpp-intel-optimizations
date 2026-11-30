@@ -3138,19 +3138,18 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
-ggml_tensor * llm_graph_context::build_attn_mha(
-         ggml_tensor * q,
-         ggml_tensor * k,
-         ggml_tensor * v,
-         ggml_tensor * kq_b,
-         ggml_tensor * kq_mask,
-         ggml_tensor * kv_rows,
-         ggml_tensor * sinks,
-         ggml_tensor * v_mla,
-             int64_t   n_kv_max,
-               float   kq_scale,
-                 int   il,
-         const llm_graph_attn_rel * rel) const {
+ggml_tensor * llm_graph_context::build_attn_mha(ggml_tensor *              q,
+                                                ggml_tensor *              k,
+                                                ggml_tensor *              v,
+                                                ggml_tensor *              kq_b,
+                                                ggml_tensor *              kq_mask,
+                                                ggml_tensor *              kv_rows,
+                                                ggml_tensor *              sinks,
+                                                ggml_tensor *              v_mla,
+                                                int64_t                    n_kv_max,
+                                                float                      kq_scale,
+                                                int                        il,
+                                                const llm_graph_attn_rel * rel) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3754,23 +3753,22 @@ ggml_tensor * llm_graph_context::build_attn(
 }
 
 // the iswa build_attn with the KQ mask and kv_rows given by the caller, which has to keep them in sync
-static ggml_tensor * build_attn_iswa_impl(
-        const llm_graph_context & gctx,
-        llm_graph_input_attn_kv_iswa * inp,
-        ggml_tensor * wo,
-        ggml_tensor * wo_b,
-        ggml_tensor * wo_s,
-        ggml_tensor * q_cur,
-        ggml_tensor * k_cur,
-        ggml_tensor * v_cur,
-        ggml_tensor * kq_b,
-        ggml_tensor * kq_mask,
-        ggml_tensor * kv_rows,
-        ggml_tensor * sinks,
-        ggml_tensor * v_mla,
-            float     kq_scale,
-            int       il,
-        const llm_graph_attn_rel * rel = nullptr) {
+static ggml_tensor * build_attn_iswa_impl(const llm_graph_context &      gctx,
+                                          llm_graph_input_attn_kv_iswa * inp,
+                                          ggml_tensor *                  wo,
+                                          ggml_tensor *                  wo_b,
+                                          ggml_tensor *                  wo_s,
+                                          ggml_tensor *                  q_cur,
+                                          ggml_tensor *                  k_cur,
+                                          ggml_tensor *                  v_cur,
+                                          ggml_tensor *                  kq_b,
+                                          ggml_tensor *                  kq_mask,
+                                          ggml_tensor *                  kv_rows,
+                                          ggml_tensor *                  sinks,
+                                          ggml_tensor *                  v_mla,
+                                          float                          kq_scale,
+                                          int                            il,
+                                          const llm_graph_attn_rel *     rel = nullptr) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
