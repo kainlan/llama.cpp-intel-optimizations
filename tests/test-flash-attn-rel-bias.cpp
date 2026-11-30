@@ -224,8 +224,8 @@ struct host_data {
     std::vector<int32_t>     q_pos, kv_pos;
 };
 
-// Every 97th cell is empty (kv_pos -1) and masked, except cell 13, which stays unmasked so that an empty cell's last
-// column is read. A cell after the query is masked (causal), except the last cell, which gets position q + 3 and
+// Every 97th cell is empty (kv_pos -1) and masked, except cell 13, which stays unmasked so that an empty cell reads
+// the last bucket. A cell after the query is masked (causal), except the last cell, which gets position q + 3 and
 // stays unmasked so that a negative distance is read. Every query sees at least cell 13. Cell j of stream s sits at
 // position j + s, so a kernel that drops kv_pos's stream stride reads the wrong row. With ALiBi (max_bias > 0) an
 // unmasked cell's mask is a finite value in (-2, 0], so slope*mask differs from mask; otherwise it is 0.
