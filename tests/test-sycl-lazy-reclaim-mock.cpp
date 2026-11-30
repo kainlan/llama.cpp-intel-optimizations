@@ -915,8 +915,7 @@ void probe_dma_slice_keeps_its_staging_owner_across_a_resize(unified_cache * cac
     std::printf("  after the copy, a drain and a pass: owner live=%d\n", live_after ? 1 : 0);
     CHECK(!live_after, "dma resize: the old staging buffer's owner outlived its copy");
 
-    // The release queues the pool's free behind a barrier on the cache's queue; once the queue is idle, a pass
-    // drops it.
+    // The release queues the pool's free with a complete event (each slice holds its own slot), so a pass drops it.
     cache->release_dma_staging_buffers_for_testing();
     q.wait();
     cache->process_deferred_frees_public();

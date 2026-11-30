@@ -6746,7 +6746,8 @@ class unified_cache {
                                      size_t                           size,
                                      const std::vector<sycl::event> & deps,
                                      sycl::queue *                    override_q = nullptr);
-    // Queues every DMA staging buffer for a deferred free and empties the pool. Requires dma_staging_mutex_.
+    // Queues every DMA staging buffer's owner for a deferred free with a complete event and empties the pool: each
+    // slice holds its own slot's owner to its event. Requires dma_staging_mutex_.
     void        release_dma_staging_buffers_locked();
 
     // See this function's own comment at its definition in unified-cache.cpp
