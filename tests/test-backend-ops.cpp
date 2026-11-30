@@ -14406,6 +14406,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 1 }, 1536, 7, true, 1025, 1529, 2.0f, 8.0f));
     test_cases.emplace_back(
         new test_flash_attn_ext_rel_bias(128, 8, { 3, 1 }, 1536, 512, true, 1025, 1024, 2.0f, 8.0f));
+    // the bias order on a decode route (n_tok 1), which the other decode cases cannot see (no softcap, no ALiBi)
+    test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 1 }, 1536, 1, true, 1025, 1535, 2.0f, 8.0f));
 
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},   512, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

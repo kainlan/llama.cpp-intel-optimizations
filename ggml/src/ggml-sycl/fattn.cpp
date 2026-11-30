@@ -2505,8 +2505,13 @@ static void ggml_sycl_fattn_dpas_dispatch(ggml_backend_sycl_context & ctx,
 // Inkling Task 30h-2 (llama.cpp-baft) every route this check admits. A route that does not add the bias is closed to a
 // rel op at dispatch, or its launcher refuses one.
 static bool ggml_sycl_fattn_rel_routes_ready(const ggml_tensor * dst) {
-    (void) dst;
-    return false;
+    // Inkling Task 30g-1 (llama.cpp-j0tt): ESIMD decode and VEC add the bias. A single query with F16 K/V at D <= 256
+    // reaches dispatch_ncols (DPAS declines a rel op, paged V2 is closed to one, D=512 is another shape), which runs
+    // it, its forced route closed, on ESIMD decode or else VEC.
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    return Q->ne[1] == 1 && Q->ne[0] <= 256 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 }
 
 // Check if flash attention is supported for the given operation

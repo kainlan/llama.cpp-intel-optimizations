@@ -93,8 +93,6 @@ template <int D, int ncols, bool use_logit_softcap, typename Q_type> class fattn
 
 template <int D, bool use_logit_softcap, typename Q_type>
 void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue & stream) {
-    GGML_ASSERT(params.rel.table == nullptr &&
-                "launch_fattn_esimd_f16_optimized: no rel bias arm until Inkling Task 30g-1 (llama.cpp-j0tt)");
     const int ne01 = params.ne01;  // Number of query tokens
     const int ne02 = params.ne02;  // Number of heads
     const int ne03 = params.ne03;  // Batch size
@@ -104,11 +102,12 @@ void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue &
     sycl::range<3> block(1, 1, ESIMD_PARTITIONS);
 
     // Extract parameters
-    const Q_type *     Q_ptr    = reinterpret_cast<const Q_type *>(params.Q);
-    const sycl::half * K_ptr    = reinterpret_cast<const sycl::half *>(params.K);
-    const sycl::half * V_ptr    = reinterpret_cast<const sycl::half *>(params.V);
-    const sycl::half * mask_ptr = reinterpret_cast<const sycl::half *>(params.mask);
-    float *            dst_ptr  = params.dst;
+    const Q_type *       Q_ptr    = reinterpret_cast<const Q_type *>(params.Q);
+    const sycl::half *   K_ptr    = reinterpret_cast<const sycl::half *>(params.K);
+    const sycl::half *   V_ptr    = reinterpret_cast<const sycl::half *>(params.V);
+    const sycl::half *   mask_ptr = reinterpret_cast<const sycl::half *>(params.mask);
+    const fattn_rel_args rel      = params.rel;  // Inkling's rel bias (fattn-rel.hpp); a null table adds nothing
+    float *              dst_ptr  = params.dst;
 
     const float scale_val         = params.scale;
     const float logit_softcap_val = params.logit_softcap;
@@ -214,6 +213,9 @@ void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue &
                                                               mask_head_stride * mask_head + stride_mask * query_idx :
                                                                  nullptr;
 
+                // Inkling's rel bias row of this query and Q head; a null row adds nothing (fattn-rel.hpp)
+                const fattn_rel_row rel_r = fattn_rel_row_at(rel, head, query_idx, sequence);
+
                 // ALiBi slope computation (returns 1.0f when max_bias <= 0)
                 const float slope = esimd_get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -310,14 +312,18 @@ void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue &
                     // The mask value rides the same one-ahead prefetch, so the
                     // dead-cell test below reads a register instead of waiting
                     // on a fresh load before every dot product.
-                    sycl::half mask_prefetch = mask_base ? mask_base[kv_start] : sycl::half(0.0f);
+                    sycl::half mask_prefetch     = mask_base ? mask_base[kv_start] : sycl::half(0.0f);
+                    // So does the rel bias: two dependent loads (the cell's
+                    // position, then its table entry); a null row loads nothing.
+                    float      rel_bias_prefetch = fattn_rel_bias_at(rel_r, kv_start);
 
                     // Process this partition's KV positions with double-buffered K and V loading
                     for (int kv_pos = kv_start; kv_pos < kv_end; ++kv_pos) {
                         // Use prefetched K and V (already loaded from previous iteration)
-                        simd<float, D>      k_row    = convert<float>(k_prefetch);
-                        simd<sycl::half, D> v_row_h  = v_prefetch;
-                        const sycl::half    mask_val = mask_prefetch;
+                        simd<float, D>      k_row        = convert<float>(k_prefetch);
+                        simd<sycl::half, D> v_row_h      = v_prefetch;
+                        const sycl::half    mask_val     = mask_prefetch;
+                        const float         rel_bias_val = rel_bias_prefetch;
 
                         // Prefetch next K and V while we compute (if there is a next position)
                         if (kv_pos + 1 < kv_end) {
@@ -329,6 +335,7 @@ void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue &
                             if (mask_base) {
                                 mask_prefetch = mask_base[kv_pos + 1];
                             }
+                            rel_bias_prefetch = fattn_rel_bias_at(rel_r, kv_pos + 1);
                         }
 
                         // A masked cell is skipped, never scored: its K and V
@@ -357,6 +364,9 @@ void launch_fattn_esimd_f16_optimized(const fattn_params & params, sycl::queue &
                         if constexpr (use_logit_softcap) {
                             score = logit_softcap_val * esimd_tanh(score);
                         }
+
+                        // rel bias of cell kv_pos (prefetched above), after the softcap, outside the slope
+                        score += rel_bias_val;
 
                         // Apply mask if present (with ALiBi slope)
                         if (mask_base) {
