@@ -81,6 +81,28 @@ static ggml_tensor * build_dense(ggml_context * ctx, const layer_weights & w) {
     return out;
 }
 
+// The graph after Inkling Task 30i (llama.cpp-akc9): the table goes into flash attention
+// (ggml_flash_attn_ext_set_rel_bias), the mask is the raw F16 one, and the positions are two small inputs.
+static ggml_tensor * build_fused(ggml_context * ctx, const layer_weights & w) {
+    ggml_tensor * q      = input(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, N_TOK, N_HEAD, 1), "q");
+    ggml_tensor * r      = input(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N_REL, N_HEAD, N_TOK), "r");
+    ggml_tensor * t_sink = input(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_HEAD, N_TOK), "sink_logit");
+    ggml_tensor * mask   = input(ggml_new_tensor_4d(ctx, GGML_TYPE_F16, N_KV, N_TOK, 1, 1), "attn_inp_kq_mask");
+    ggml_tensor * q_pos  = input(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, N_TOK, 1), "attn_inp_q_pos");
+    ggml_tensor * kv_pos = input(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, N_KV, 1), "attn_inp_kv_pos");
+    ggml_tensor * sinks  = input(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N_HEAD), "sinks");
+
+    ggml_tensor * table = ggml_mul_mat(ctx, ggml_pad(ctx, w.rel_bias, 0, 1, 0, 0), r);
+    table               = ggml_sub(ctx, table, ggml_reshape_3d(ctx, t_sink, 1, N_HEAD, N_TOK));
+    table               = ggml_reshape_4d(ctx, table, N_EXTENT + 1, N_HEAD, N_TOK, 1);
+
+    ggml_tensor * out = ggml_flash_attn_ext(ctx, q, w.k, w.v, mask, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+    ggml_flash_attn_ext_add_sinks(out, sinks);
+    ggml_flash_attn_ext_set_rel_bias(out, table, q_pos, kv_pos);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+    return out;
+}
+
 // The compute buffer gallocr would allocate for the graph ending at the builder's output. Prints every node of at
 // least 1 GiB that owns its memory, so the report names which tensors are live. A view (reshape, permute) owns no
 // memory and is not printed.
@@ -142,6 +164,13 @@ int main() {
     // the gather and its contiguous copy are live together at least once, and no third copy is
     CHECK(dense >= 2 * BIAS_BYTES);
     CHECK(dense < 3 * BIAS_BYTES);
+
+    const size_t fused = measure(build_fused, w, "fused (llama.cpp-akc9)");
+    std::printf("fused: %.1f MiB, %.1fx smaller than dense\n", fused / MIB, (double) dense / fused);
+    // the raw F16 mask (1 GiB) is the largest tensor left; the table (src[6]) is live beside it at the op
+    CHECK(fused >=
+          (size_t) N_KV * N_TOK * sizeof(ggml_fp16_t) + (size_t) (N_EXTENT + 1) * N_HEAD * N_TOK * sizeof(float));
+    CHECK(fused < (size_t) 2 * 1024 * 1024 * 1024);
 
     ggml_backend_buffer_free(ext);
     munmap(base, bytes);

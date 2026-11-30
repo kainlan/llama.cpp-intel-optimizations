@@ -780,8 +780,8 @@ public:
 };
 
 // hybrid iswa memory with a per-head attention bias that depends on the distance from the query to the cell (Inkling)
-// the KQ masks are always dense (rows == nullptr) and are filled from the same cells as the distances, so that the bias
-// gathered by distance lines up with the mask
+// the KQ masks are always dense (rows == nullptr). With flash attention the op reads the bias at the distance from the
+// query position to the cell position; without it the bias is gathered by distance into a dense per-head mask.
 class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_i {
 public:
     llm_graph_input_mem_hybrid_iswa_rel(
@@ -809,9 +809,14 @@ public:
     llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
-    // distance from the token to the cell, extent for the empty, future and more distant cells
+    // without flash attention: distance from the token to the cell, extent for the empty, future and more distant cells
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+
+    // with flash attention: the positions the op takes the distance between
+    ggml_tensor * self_q_pos      = nullptr;  // I32 [n_batch/n_stream, n_stream]
+    ggml_tensor * self_kv_pos     = nullptr;  // I32 [n_kv,     n_stream], -1 for an empty cell
+    ggml_tensor * self_kv_pos_swa = nullptr;  // I32 [n_kv_swa, n_stream]
 
     const uint32_t extent;
     const uint32_t extent_swa;
@@ -1095,6 +1100,13 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// Inkling's relative-position bias, read inside flash attention (ggml_flash_attn_ext_set_rel_bias)
+struct llm_graph_attn_rel {
+    ggml_tensor * table;   // F32 [n_bucket, n_head, n_tokens/n_stream, n_stream]
+    ggml_tensor * q_pos;   // I32 [n_tokens/n_stream, n_stream]
+    ggml_tensor * kv_pos;  // I32 [n_kv, n_stream], -1 for an empty cell
+};
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1335,18 +1347,18 @@ struct llm_graph_context {
     // attention
     //
 
-    ggml_tensor * build_attn_mha(
-            ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v,       // [n_embd_head_v, n_head_v, n_tokens] (v_trans = false)
-            ggml_tensor * kq_b,
-            ggml_tensor * kq_mask,
-            ggml_tensor * kv_rows, // [n_kv, n_stream], k and v are shared by the streams
-            ggml_tensor * sinks,   // [n_head_q]
-            ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
-                int64_t   n_kv_max,
-                  float   kq_scale,
-                    int   il) const;
+    ggml_tensor * build_attn_mha(ggml_tensor * q,  // [n_embd_head_q, n_head_q, n_tokens]
+                                 ggml_tensor * k,  // [n_embd_head_k, n_head_k, n_tokens]
+                                 ggml_tensor * v,  // [n_embd_head_v, n_head_v, n_tokens] (v_trans = false)
+                                 ggml_tensor * kq_b,
+                                 ggml_tensor * kq_mask,
+                                 ggml_tensor * kv_rows,  // [n_kv, n_stream], k and v are shared by the streams
+                                 ggml_tensor * sinks,    // [n_head_q]
+                                 ggml_tensor * v_mla,    // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+                                 int64_t       n_kv_max,
+                                 float         kq_scale,
+                                 int           il,
+                                 const llm_graph_attn_rel * rel = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
@@ -1544,17 +1556,17 @@ struct llm_graph_context {
             uint32_t extent,
             uint32_t extent_swa) const;
 
-    // kq_b is added to the KQ mask, after the KQ scale
+    // rel_table: the bias of each (token, head) per distance, the last column for an empty, future or more distant cell
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
             ggml_tensor * wo_s,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
-            ggml_tensor * kq_b,  // [n_kv, n_tokens/n_stream, n_head_q, n_stream]
-            ggml_tensor * sinks, // [n_head_q]
+            ggml_tensor * q_cur,      // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur,      // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur,      // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * rel_table,  // [n_bucket, n_head_q, n_tokens]
+            ggml_tensor * sinks,      // [n_head_q]
                   float   kq_scale,
                     int   il) const;
 

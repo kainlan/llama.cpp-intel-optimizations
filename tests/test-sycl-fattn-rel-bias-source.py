@@ -2,8 +2,8 @@
 
 Inkling Task 30f (llama.cpp-vuw7) writes it; each arm task through Inkling Task 30h-2 (llama.cpp-baft) widens it.
 Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU step); this checks the wiring:
-  R2. ggml_sycl_flash_attn_ext_supported declines a rel op unless ggml_sycl_fattn_rel_routes_ready(dst), and that
-      predicate admits only the shape the decode arms take: a single query with F16 K/V at D <= 256;
+  R2. ggml_sycl_flash_attn_ext_supported declines a rel op unless ggml_sycl_fattn_rel_routes_ready(dst), which is
+      true from Inkling Task 30h-2 (llama.cpp-baft, R5);
   R3. the routes with no rel arm are closed to a rel op at dispatch (oneDNN, ESIMD batched, XMX-v1, paged V2, and the
       forced route except for the names in R6) or refuse one first (the D=512 block);
   R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first; the decode
@@ -12,7 +12,9 @@ Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU 
       (the forced XMX-v2 decode kernels, from the Q head's row); and, from Inkling Task 30h-1 (llama.cpp-ork9), the
       XMX-v2 prompt leaf adds it in the same place, only for a cell inside ne11, from its queries' rows looked up
       before the KV loop; from Inkling Task 30h-1b (llama.cpp-ldk4), only in the leaf instantiation whose
-      compile-time flag has_rel the launcher sets from the op's rel table;
+      compile-time flag has_rel the launcher sets from the op's rel table; and, from Inkling Task 30h-2
+      (llama.cpp-baft), the tile kernel adds it in the same place from its query's row, in the same way only in the
+      instantiation with has_rel set;
   R5. (from Inkling Task 30h-2, llama.cpp-baft) every launcher the supports check can reach is ARMED and the predicate
       is true;
   R6. (from Inkling Task 30g-2, llama.cpp-bd21) a forced rel op takes the GGML_SYCL_FA_FORCE_PATH names whose kernels
@@ -73,7 +75,7 @@ LAUNCHERS = {
 NEVER_ARMED = ("esimd_batched", "xmx_v1")
 # Widened by each arm task: 30f (), 30g-1 (llama.cpp-j0tt) esimd vec, 30g-2 (llama.cpp-bd21) + m1n64 gqa gqa_split,
 # 30h-1 (llama.cpp-ork9) + leaf, 30h-2 (llama.cpp-baft) + tile.
-ARMED = ("esimd", "vec", "m1n64", "gqa", "gqa_split", "leaf")
+ARMED = ("esimd", "vec", "m1n64", "gqa", "gqa_split", "leaf", "tile")
 # Only the plain refusal counts: `== nullptr)` or `== nullptr && "message")`. A weakened assert (`|| true`) is none.
 REFUSAL = re.compile(r"GGML_ASSERT\(\s*params\.rel\.table\s*==\s*nullptr\s*(\)|&&\s*\")")
 
@@ -118,31 +120,35 @@ def supports_gate(fattn: str) -> bool:
     return bool(SUPPORTS_GATE.search(body(fattn, "bool ggml_sycl_flash_attn_ext_supported(")))
 
 
-def routes_ready_returns(fattn: str) -> list:
-    return re.findall(r"\breturn\b[^;]*;", body(fattn, ROUTES_READY_SIG))
-
-
 def test_r2_supports_gate():
     assert supports_gate(FATTN)
 
 
-# The predicate admits only what the ARMED launchers take. Inkling Task 30g-1 (llama.cpp-j0tt) armed the decode
-# launchers, ESIMD and VEC, which dispatch_ncols runs for a single query with F16 K/V at D <= 256: one return, these
-# terms joined by &&, none negated. Inkling Task 30g-2 (llama.cpp-bd21) and 30h-1 (llama.cpp-ork9) keep the shape;
-# Inkling Task 30h-2 (llama.cpp-baft) makes the predicate return true and replaces this pin with R5.
-DECODE_ONLY_TERMS = (r"Q->ne\[1\]\s*==\s*1\b", r"Q->ne\[0\]\s*<=\s*256\b", r"K->type\s*==\s*GGML_TYPE_F16\b",
-                     r"V->type\s*==\s*GGML_TYPE_F16\b")
+# R5, Inkling Task 30h-2 (llama.cpp-baft): every launcher the supports check can reach adds the bias or refuses a rel
+# op, and the routes without an arm are closed at dispatch (R3), so the predicate is true. It replaces 30g-1's pin,
+# which held the predicate to the single-query shape the decode arms take.
+def routes_ready_is_true(fattn: str) -> bool:
+    returns = re.findall(r"\breturn\b[^;]*;", body(fattn, ROUTES_READY_SIG))
+    return bool(returns) and all(re.fullmatch(r"return\s+true\s*;", r) for r in returns)
 
 
-def routes_ready_decode_only(fattn: str) -> bool:
-    returns = routes_ready_returns(fattn)
-    if len(returns) != 1 or "||" in returns[0] or "!" in returns[0]:
-        return False
-    return all(re.search(term, returns[0]) for term in DECODE_ONLY_TERMS)
+def test_r5_all_armed():
+    assert set(ARMED) == set(LAUNCHERS) - set(NEVER_ARMED)
+    assert routes_ready_is_true(FATTN)
 
 
-def test_r2_routes_ready_decode_only():
-    assert routes_ready_decode_only(FATTN)
+def test_mutant_r5():
+    ready = body(FATTN, ROUTES_READY_SIG)
+    m = FATTN.replace(ready, ready.replace("return true;", "return false;", 1), 1)
+    assert m != FATTN and not routes_ready_is_true(m)
+
+
+# a conditional return that re-narrows the predicate ahead of the true one
+def test_mutant_r5_conditional():
+    ready = body(FATTN, ROUTES_READY_SIG)
+    m = FATTN.replace(ready, ready.replace("return true;", "if (dst->src[0]->ne[1] != 1) { return dst->src[0]->ne[0] "
+                                           "<= 256; } return true;", 1), 1)
+    assert m != FATTN and not routes_ready_is_true(m)
 
 
 # The exact closing condition of each route lambda: ESIMD batched returns false on a rel op before any other test,
@@ -480,7 +486,7 @@ def test_mutant_r4_xmx_launcher_empty_rel():
 # ne01 gets the empty row), and adds row r's bias of the lane's absolute cell after the softcap block and before the
 # mask, as the only statement of the guard that keeps the cell inside ne11 (rel.kv_pos holds ne11 cells). Each part
 # once. From Inkling Task 30h-1b (llama.cpp-ldk4) the lookup loop and the guard are each the whole of an
-# `if constexpr (has_rel)` block (LEAF_REL_IF), and the guard's block stands where the guard stood.
+# `if constexpr (has_rel)` block (HAS_REL_IF), and the guard's block stands where the guard stood.
 LEAF_PARTS = {
     "row": re.compile(r"\bfor\s*\(\s*int\s+r\s*=\s*0\s*;\s*r\s*<\s*TM\s*;\s*\+\+r\s*\)\s*\{\s*"
                       r"rel_rows\[r\]\s*=\s*fattn_rel_row_at\(\s*rel\s*,\s*head\s*,\s*ic0\s*\+\s*sg_q_base\s*\+\s*r"
@@ -492,12 +498,12 @@ LEAF_PARTS = {
     "mask": re.compile(r"\blane_QK\[r\]\s*=\s*fattn_mask_apply\("),
 }
 LEAF_SOFTCAP = "logit_softcap * sycl::tanh(lane_QK[r])"
-LEAF_REL_IF = re.compile(r"\bif\s+constexpr\s*\(\s*has_rel\s*\)\s*\{")
+HAS_REL_IF = re.compile(r"\bif\s+constexpr\s*\(\s*has_rel\s*\)\s*\{")
 PRAGMA_UNROLL = re.compile(r"^#\s*pragma\s+unroll\s+")
 
 
 def rel_if_blocks(text: str) -> list:
-    return [(m.start(), m.end(), block_close(text, m.end() - 1)) for m in LEAF_REL_IF.finditer(text)]
+    return [(m.start(), m.end(), block_close(text, m.end() - 1)) for m in HAS_REL_IF.finditer(text)]
 
 
 # The text inside a block, between its `{` and its `}`.
@@ -587,39 +593,60 @@ def test_mutant_r4_leaf():
 # Inkling Task 30h-1b (llama.cpp-ldk4). The leaf compiles the rel arm only into an instantiation with its compile-time
 # flag has_rel set, and the launcher sets the flag exactly for an op that carries a rel table: an op without one, such
 # as GPT-OSS's prompt attention, runs a leaf with no rel rows and no per-cell add, as before Inkling Task 30h-1
-# (llama.cpp-ork9).
-LEAF_SIG = "static void flash_attn_xmx_v2_f16_kernel_leaf("
+# (llama.cpp-ork9). Inkling Task 30h-2 (llama.cpp-baft) arms the tile kernel the same way from the start: the runtime
+# arm cost GPT-OSS D=64 prompt FA 1.4% on the B50 in the leaf (llama.cpp-ldk4), with no rel table in the op.
+# Each flagged launcher: its launch helper's name and its kernel's last template argument before the flag.
+FLAGGED = {
+    "leaf": ("run_leaf", "kv_v8"),
+    "tile": ("run_tile", "Q_type"),
+}
 # No default: a call site that leaves the flag out does not compile, rather than silently dropping a rel op's bias.
-LEAF_FLAG = re.compile(r",\s*bool\s+has_rel\s*>$")
+REL_FLAG = re.compile(r",\s*bool\s+has_rel\s*>$")
 
 
-# (a) The leaf's template parameters end with the rel flag, which has no default.
-def leaf_template_params(text: str) -> str:
-    sig = text.find(LEAF_SIG)
+def kernel_sig(name: str) -> str:
+    return LAUNCHERS[name][2][0]
+
+
+def kernel_name(name: str) -> str:
+    return kernel_sig(name)[len("static void "):-1]
+
+
+# (a) The kernel's template parameters end with the rel flag, which has no default.
+def kernel_template_params(text: str, name: str) -> str:
+    sig = text.find(kernel_sig(name))
     start = text.rfind("template <", 0, sig)
     return text[start:sig].strip() if sig >= 0 and start >= 0 else ""
 
 
-def leaf_has_rel_flag(text: str) -> bool:
-    return bool(LEAF_FLAG.search(leaf_template_params(text)))
+def kernel_has_rel_flag(text: str, name: str) -> bool:
+    return bool(REL_FLAG.search(kernel_template_params(text, name)))
+
+
+def flag_dropped(text: str, name: str) -> str:
+    params = kernel_template_params(text, name)
+    return text.replace(params, REL_FLAG.sub(">", params, count=1), 1)
+
+
+def flag_defaulted(text: str, name: str) -> str:
+    params = kernel_template_params(text, name)
+    return text.replace(params, REL_FLAG.sub(", bool has_rel = false>", params, count=1), 1)
 
 
 def test_r4_leaf_rel_flag():
-    assert leaf_has_rel_flag(src("fattn-xmx-f16-v2.hpp"))
+    assert kernel_has_rel_flag(src("fattn-xmx-f16-v2.hpp"), "leaf")
 
 
 def test_mutant_r4_leaf_rel_flag_dropped():
     text = src("fattn-xmx-f16-v2.hpp")
-    params = leaf_template_params(text)
-    m = text.replace(params, LEAF_FLAG.sub(">", params, count=1), 1)
-    assert m != text and not leaf_has_rel_flag(m)
+    m = flag_dropped(text, "leaf")
+    assert m != text and not kernel_has_rel_flag(m, "leaf")
 
 
 def test_mutant_r4_leaf_rel_flag_defaulted():
     text = src("fattn-xmx-f16-v2.hpp")
-    params = leaf_template_params(text)
-    m = text.replace(params, LEAF_FLAG.sub(", bool has_rel = false>", params, count=1), 1)
-    assert m != text and not leaf_has_rel_flag(m)
+    m = flag_defaulted(text, "leaf")
+    assert m != text and not kernel_has_rel_flag(m, "leaf")
 
 
 # (b) The rows are declared once, 30h-1's array of TM rows in the has_rel instantiation and an empty struct in the
@@ -650,27 +677,27 @@ def test_r4_leaf_rel_compiled_out():
     assert leaf_rel_compiled_out(scoring_text("leaf"))
 
 
-def leaf_unwrap(text: str, index: int) -> str:
+def rel_if_unwrap(text: str, index: int) -> str:
     block = rel_if_blocks(text)[index]
     return text[:block[0]] + block_inner(text, block) + text[block[2]:]
 
 
-def leaf_after_decl(text: str, stmt: str) -> str:
-    decl = LEAF_REL_DECL_SPAN.search(text)
+def after_decl(text: str, decl_span, stmt: str) -> str:
+    decl = decl_span.search(text)
     return text[:decl.end()] + " " + stmt + text[decl.end():]
 
 
 LEAF_REL_MUTANTS = {
     # Inkling Task 30h-1's runtime arm: the add compiled into every instantiation
-    "add unwrapped": lambda t: leaf_unwrap(t, 1),
-    "rows unwrapped": lambda t: leaf_unwrap(t, 0),
+    "add unwrapped": lambda t: rel_if_unwrap(t, 1),
+    "rows unwrapped": lambda t: rel_if_unwrap(t, 0),
     # a runtime test of the table in place of the flag: both instantiations carry the arm
-    "flag runtime": lambda t: LEAF_REL_IF.sub("if (rel.table != nullptr) {", t),
-    "flag true": lambda t: LEAF_REL_IF.sub("if constexpr (true) {", t),
+    "flag runtime": lambda t: HAS_REL_IF.sub("if (rel.table != nullptr) {", t),
+    "flag true": lambda t: HAS_REL_IF.sub("if constexpr (true) {", t),
     # TM rows held by the instantiation that never reads them
     "rows full": lambda t: LEAF_REL_DECL.sub("fattn_rel_row rel_rows[TM];", t, count=1),
     # a type-only declaration hoisted out of the blocks: TM rows in every instantiation under another name
-    "rel_spare": lambda t: leaf_after_decl(t, "fattn_rel_row rel_spare[TM];"),
+    "rel_spare": lambda t: after_decl(t, LEAF_REL_DECL_SPAN, "fattn_rel_row rel_spare[TM];"),
 }
 
 
@@ -682,23 +709,34 @@ def test_mutant_r4_leaf_rel_compiled_out():
 
 
 # (c) The launcher picks a tag from the op's rel table, std::true_type exactly when the op carries one, and runs the
-# leaf's has_rel instantiation, passing the op's rel args, under `if constexpr (has_rel)`, and the other one, passing
-# an empty fattn_rel_args built in the kernel, in its else.
-LEAF_LAUNCH_FLAG = re.compile(r"\bconstexpr\s+bool\s+has_rel\s*=\s*decltype\(\s*rel_tag\s*\)::value\s*;")
-LEAF_LAUNCH_PICK = re.compile(r"\bif\s*\(\s*rel\.table\s*!=\s*nullptr\s*\)\s*\{\s*run_leaf\(\s*std::true_type\{\}\s*\)"
-                              r"\s*;\s*\}\s*else\s*\{\s*run_leaf\(\s*std::false_type\{\}\s*\)\s*;\s*\}")
-LEAF_LAUNCH_ARMS = {
-    True: (re.compile(r"\bflash_attn_xmx_v2_f16_kernel_leaf<[^;(]*,\s*kv_v8\s*,\s*true\s*>\s*\("),
-           re.compile(r"\bnb33\s*,\s*rel\s*,\s*item\s*,")),
-    False: (re.compile(r"\bflash_attn_xmx_v2_f16_kernel_leaf<[^;(]*,\s*kv_v8\s*,\s*false\s*>\s*\("),
-            re.compile(r"\bnb33\s*,\s*fattn_rel_args\{\}\s*,\s*item\s*,")),
-}
+# kernel's has_rel instantiation, passing the op's rel args (copied once from params.rel), under
+# `if constexpr (has_rel)`, and the other one, passing an empty fattn_rel_args built in the kernel, in its else.
+LAUNCH_REL_COPY = re.compile(r"\bconst\s+fattn_rel_args\s+rel\s*=\s*params\.rel\s*;")
+LAUNCH_FLAG = re.compile(r"\bconstexpr\s+bool\s+has_rel\s*=\s*decltype\(\s*rel_tag\s*\)::value\s*;")
+LAUNCH_ARG = {True: re.compile(r"\bnb33\s*,\s*rel\s*,\s*item\s*,"),
+              False: re.compile(r"\bnb33\s*,\s*fattn_rel_args\{\}\s*,\s*item\s*,")}
+
+
+def launch_pick(name: str):
+    run = FLAGGED[name][0]
+    return re.compile(r"\bif\s*\(\s*rel\.table\s*!=\s*nullptr\s*\)\s*\{\s*" + run + r"\(\s*std::true_type\{\}\s*\)"
+                      r"\s*;\s*\}\s*else\s*\{\s*" + run + r"\(\s*std::false_type\{\}\s*\)\s*;\s*\}")
+
+
+def launch_inst(name: str, flag: bool):
+    last = FLAGGED[name][1]
+    return re.compile(r"\b" + kernel_name(name) + r"<[^;(]*,\s*" + last + r"\s*,\s*" + ("true" if flag else "false")
+                      + r"\s*>\s*\(")
+
+
+def launcher_text(text: str, name: str) -> str:
+    return body(text, LAUNCHERS[name][1])
 
 
 # The launcher's `if constexpr (has_rel)` block and the else block right after it, as {True: text, False: text}.
-def leaf_launch_arms(text: str) -> dict:
-    launcher = body(text, LAUNCHERS["leaf"][1])
-    ifs = list(LEAF_REL_IF.finditer(launcher))
+def launch_arms(text: str, name: str) -> dict:
+    launcher = launcher_text(text, name)
+    ifs = list(HAS_REL_IF.finditer(launcher))
     if len(ifs) != 1:
         return {}
     close = block_close(launcher, ifs[0].end() - 1)
@@ -709,68 +747,315 @@ def leaf_launch_arms(text: str) -> dict:
     return {True: launcher[ifs[0].end():close], False: launcher[other_open + 1:block_close(launcher, other_open)]}
 
 
-def leaf_launch_picks_flag(text: str) -> bool:
-    launcher = body(text, LAUNCHERS["leaf"][1])
-    arms = leaf_launch_arms(text)
-    two_inst = launcher.count("flash_attn_xmx_v2_f16_kernel_leaf<") == 2
-    two_calls = len(re.findall(r"\brun_leaf\(", launcher)) == 2
-    picked = all(len(rx.findall(launcher)) == 1 for rx in (LEAF_LAUNCH_FLAG, LEAF_LAUNCH_PICK))
-    armed = bool(arms) and all(len(rx.findall(arms[flag])) == 1 for flag, rxs in LEAF_LAUNCH_ARMS.items() for rx in rxs)
-    return two_inst and two_calls and picked and armed
+def launch_picks_flag(text: str, name: str) -> bool:
+    launcher = launcher_text(text, name)
+    arms = launch_arms(text, name)
+    two_inst = launcher.count(kernel_name(name) + "<") == 2
+    two_calls = len(re.findall(r"\b" + FLAGGED[name][0] + r"\(", launcher)) == 2
+    picked = all(len(rx.findall(launcher)) == 1 for rx in (LAUNCH_REL_COPY, LAUNCH_FLAG, launch_pick(name)))
+    armed = bool(arms) and all(len(rx.findall(arms[flag])) == 1 for flag in (True, False)
+                               for rx in (launch_inst(name, flag), LAUNCH_ARG[flag]))
+    return two_inst and two_calls and picked and armed and launch_arms_separate(arms)
 
 
-def test_r4_leaf_launch_picks_flag():
-    assert leaf_launch_picks_flag(src("fattn-xmx-f16-v2.hpp"))
+# Each arm submits its own kernel lambda: one parallel_for per arm, so the if constexpr chooses between two lambdas and
+# the non-rel one never names rel (see launch_one_lambda).
+def launch_arms_separate(arms: dict) -> bool:
+    return bool(arms) and all(arms[flag].count("parallel_for(") == 1 for flag in (True, False))
 
 
-def leaf_launch_mutant(text: str, old: str, new: str) -> str:
-    launcher = body(text, LAUNCHERS["leaf"][1])
+def launch_mutant(text: str, name: str, old: str, new: str) -> str:
+    launcher = launcher_text(text, name)
     return text.replace(launcher, launcher.replace(old, new), 1)
 
 
-def leaf_launch_mutant_re(text: str, pattern: str, new: str) -> str:
-    launcher = body(text, LAUNCHERS["leaf"][1])
+def launch_mutant_re(text: str, name: str, pattern: str, new: str) -> str:
+    launcher = launcher_text(text, name)
     return text.replace(launcher, re.sub(pattern, new, launcher), 1)
 
 
-LEAF_LAUNCH_MUTANTS = {
-    # every op on the rel instantiation
-    "hard true": lambda t: leaf_launch_mutant(t, "std::false_type{}", "std::true_type{}"),
-    # every op on the instantiation without the arm: a rel op loses its bias
-    "hard false": lambda t: leaf_launch_mutant(t, "std::true_type{}", "std::false_type{}"),
-    "inverted": lambda t: leaf_launch_mutant(t, "rel.table != nullptr", "rel.table == nullptr"),
-    # the tag picked, then ignored by the launch
-    "flag ignored": lambda t: leaf_launch_mutant(t, "if constexpr (has_rel)", "if constexpr (true)"),
-    # a rel op on the instantiation without the arm
-    "rel arm unflagged": lambda t: leaf_launch_mutant_re(t, r"\bkv_v8\s*,\s*true\s*>", "kv_v8, false>"),
-}
+# The two arms folded into one parallel_for whose kernel lambda holds the `if constexpr (has_rel)` / else pair: a lambda
+# captures what a discarded if-constexpr branch names ([expr.prim.lambda.capture]), so the non-rel kernel would capture
+# the op's rel args again (30h-1b's register cost), although each arm still names its own instantiation.
+KERNEL_LAMBDA = re.compile(r"\[=\]\(\s*sycl::nd_item<3>\s+item\s*\)\s*\[\[[^\]]*\]\]\s*\{")
+
+
+def launch_one_lambda(text: str, name: str) -> str:
+    launcher = launcher_text(text, name)
+    rel_if = HAS_REL_IF.search(launcher)
+    close = block_close(launcher, rel_if.end() - 1)
+    other_open = close + re.match(r"\s*else\s*\{", launcher[close:]).end() - 1
+    other_close = block_close(launcher, other_open)
+    parts = {}
+    for flag, arm in ((True, launcher[rel_if.end():close - 1]), (False, launcher[other_open + 1:other_close - 1])):
+        lam = KERNEL_LAMBDA.search(arm)
+        body_close = block_close(arm, lam.end() - 1)
+        parts[flag] = (arm[:lam.end()], arm[lam.end():body_close - 1], arm[body_close - 1:])
+    head, inner_true, tail = parts[True]
+    one = (head + " if constexpr (has_rel) {" + inner_true + "} else {" + parts[False][1] + "} " + tail)
+    return text.replace(launcher, launcher[:rel_if.start()] + one + launcher[other_close:], 1)
+
+
+def launch_mutants(name: str) -> dict:
+    last = FLAGGED[name][1]
+    return {
+        # every op on the rel instantiation
+        "hard true": lambda t: launch_mutant(t, name, "std::false_type{}", "std::true_type{}"),
+        # every op on the instantiation without the arm: a rel op loses its bias
+        "hard false": lambda t: launch_mutant(t, name, "std::true_type{}", "std::false_type{}"),
+        "inverted": lambda t: launch_mutant(t, name, "rel.table != nullptr", "rel.table == nullptr"),
+        # the tag picked, then ignored by the launch
+        "flag ignored": lambda t: launch_mutant(t, name, "if constexpr (has_rel)", "if constexpr (true)"),
+        # a rel op on the instantiation without the arm
+        "rel arm unflagged": lambda t: launch_mutant_re(t, name, r"\b" + last + r"\s*,\s*true\s*>", last + ", false>"),
+        # the rel instantiation handed empty rel args: it adds nothing
+        "rel arm empty args": lambda t: launch_mutant_re(t, name, r"\bnb33\s*,\s*rel\s*,\s*item\s*,",
+                                                         "nb33, fattn_rel_args{}, item,"),
+        # the launcher's rel args never taken from the op: the rel instantiation adds nothing
+        "rel copy empty": lambda t: launch_mutant(t, name, "const fattn_rel_args rel = params.rel;",
+                                                  "const fattn_rel_args rel = {};"),
+        "one lambda": lambda t: launch_one_lambda(t, name),
+    }
+
+
+def test_r4_leaf_launch_picks_flag():
+    assert launch_picks_flag(src("fattn-xmx-f16-v2.hpp"), "leaf")
 
 
 def test_mutant_r4_leaf_launch_picks_flag():
     text = src("fattn-xmx-f16-v2.hpp")
-    for name, mutate in LEAF_LAUNCH_MUTANTS.items():
+    for mutant, mutate in launch_mutants("leaf").items():
         m = mutate(text)
-        assert m != text and not leaf_launch_picks_flag(m), name
+        assert m != text and not launch_picks_flag(m, "leaf"), mutant
 
 
-# (d) The kernel without the flag never names the op's rel args, so it captures none of them.
-def leaf_launch_no_rel_capture(text: str) -> bool:
-    arms = leaf_launch_arms(text)
-    return bool(arms) and not re.search(r"\brel\b", arms[False])
+# (d) The kernel without the flag never names the op's rel args, so it captures none of them: its arm holds its own
+# kernel lambda, and that arm never names rel.
+def launch_no_rel_capture(text: str, name: str) -> bool:
+    arms = launch_arms(text, name)
+    return launch_arms_separate(arms) and not re.search(r"\brel\b", arms[False])
+
+
+def no_rel_capture_mutants(text: str, name: str) -> dict:
+    other = launch_arms(text, name)[False]
+    kernel = kernel_name(name) + "<"
+    passed = re.sub(r"\bfattn_rel_args\{\}\s*,\s*item\s*,", "rel, item,", other, count=1)
+    return {
+        "rel passed": text.replace(other, passed, 1),
+        "rel named": text.replace(other, other.replace(kernel, "(void) rel; " + kernel, 1), 1),
+        "one lambda": launch_one_lambda(text, name),
+    }
 
 
 def test_r4_leaf_launch_no_rel_capture():
-    assert leaf_launch_no_rel_capture(src("fattn-xmx-f16-v2.hpp"))
+    assert launch_no_rel_capture(src("fattn-xmx-f16-v2.hpp"), "leaf")
 
 
 def test_mutant_r4_leaf_launch_no_rel_capture():
     text = src("fattn-xmx-f16-v2.hpp")
-    other = leaf_launch_arms(text)[False]
-    for name, new in (("rel passed", re.sub(r"\bfattn_rel_args\{\}\s*,\s*item\s*,", "rel, item,", other, count=1)),
-                      ("rel named", other.replace("flash_attn_xmx_v2_f16_kernel_leaf<", "(void) rel; "
-                                                  "flash_attn_xmx_v2_f16_kernel_leaf<", 1))):
-        m = text.replace(other, new, 1)
-        assert m != text and not leaf_launch_no_rel_capture(m), name
+    for mutant, m in no_rel_capture_mutants(text, "leaf").items():
+        assert m != text and not launch_no_rel_capture(m, "leaf"), mutant
+
+
+# The tile kernel, Inkling Task 30h-2 (llama.cpp-baft). A sub-group holds one query row (q_idx) at a time, and its
+# lanes the cells k_idx of the KV batch at kv_start; every such cell is inside ne11 (k_idx < kv_count). The q_idx loop
+# sits inside the kv_start loop, so the kernel looks up the query's row once per q_idx in each KV batch, after the skip
+# of a query past ne01 and before the KV-tile (k_tile) loop, from the absolute query index and the Q head, and adds the
+# row's bias of the absolute cell after the softcap block and before the mask.
+# As in the leaf (Inkling Task 30h-1b, llama.cpp-ldk4) the row exists only in the has_rel instantiation: the lookup and
+# the add are each the whole of an `if constexpr (has_rel)` block, and the row is an empty struct otherwise. Each part
+# once.
+TILE_PARTS = {
+    "q_loop": re.compile(r"\bfor\s*\(\s*int\s+q_idx\s*=\s*sg_id\s*;\s*q_idx\s*<\s*ncols\s*;"),
+    "skip": re.compile(r"\bif\s*\(\s*ic0\s*\+\s*q_idx\s*>=\s*ne01\s*\)\s*continue\s*;"),
+    "row": re.compile(r"\brel_r\s*=\s*fattn_rel_row_at\(\s*rel\s*,\s*head\s*,\s*ic0\s*\+\s*q_idx\s*,\s*sequence\s*\)"
+                      r"\s*;"),
+    "k_loop": re.compile(r"\bfor\s*\(\s*int\s+k_tile\s*=\s*0\s*;"),
+    "add": re.compile(r"\bdot\s*\+=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv_start\s*\+\s*k_idx\s*\)\s*;"),
+    "mask": re.compile(r"\bdot\s*=\s*fattn_mask_apply\("),
+}
+TILE_SOFTCAP_IF = "if (use_logit_softcap)"
+TILE_SOFTCAP = "logit_softcap * sycl::tanh(dot)"
+TILE_REL_DECL = re.compile(r"std::conditional_t<\s*has_rel\s*,\s*fattn_rel_row\s*,\s*fattn_rel_no_row\s*>\s+rel_r\s*;")
+TILE_REL_DECL_SPAN = re.compile(r"\bstruct\s+fattn_rel_no_row\s*\{\s*\}\s*;\s*\[\[maybe_unused\]\]\s*"
+                                + TILE_REL_DECL.pattern)
+TILE_REL_USE = re.compile(r"\brel_r\b|\brel\b|\bfattn_rel_\w+")
+
+
+# The row's declaration and its lookup's block sit in the q_idx loop's body after the skip and before the KV-tile loop;
+# the add's block holds only the add and stands at the softcap's depth between the softcap block and the mask, opening
+# no statement of its own.
+def tile_bias_in_place(text: str) -> bool:
+    found = {part: list(rx.finditer(text)) for part, rx in TILE_PARTS.items()}
+    decls = list(TILE_REL_DECL_SPAN.finditer(text))
+    if any(len(m) != 1 for m in found.values()) or len(decls) != 1:
+        return False
+    if text.count("fattn_rel_bias_at(") != 1 or text.count("fattn_rel_row_at(") != 1:
+        return False
+    q_loop, skip, row, k_loop, add, mask = (found[p][0] for p in ("q_loop", "skip", "row", "k_loop", "add", "mask"))
+    blocks = rel_if_blocks(text)
+    cap = text.find(TILE_SOFTCAP_IF)
+    if len(blocks) != 2 or cap < 0 or TILE_SOFTCAP not in body(text, TILE_SOFTCAP_IF):
+        return False
+    row_block, add_block = blocks
+    q_open = text.find("{", q_loop.end())
+    q_close = block_close(text, q_open)
+    looked_up = (q_open < skip.start() and skip.end() <= decls[0].start() and decls[0].end() <= row_block[0]
+                 and block_inner(text, row_block) == row.group(0) and row_block[2] <= k_loop.start() < q_close)
+    cap_close = block_close(text, text.find("{", cap))
+    alone = block_inner(text, add_block) == add.group(0)
+    opens_nothing = text[:add_block[0]].rstrip()[-1:] in (";", "}")
+    level = depth(text, add_block[0]) == depth(text, cap)
+    placed = cap_close <= add_block[0] and add_block[2] <= mask.start() and level and mask.end() < q_close
+    return looked_up and alone and opens_nothing and placed
+
+
+# Every use of the row, of the op's rel args or of a fattn_rel_ name sits in the row's declaration or inside one of the
+# two `if constexpr (has_rel)` blocks.
+def tile_rel_compiled_out(text: str) -> bool:
+    decls = list(TILE_REL_DECL_SPAN.finditer(text))
+    blocks = rel_if_blocks(text)
+    if len(decls) != 1 or len(blocks) != 2:
+        return False
+    decl = decls[0]
+    for use in TILE_REL_USE.finditer(text):
+        if decl.start() <= use.start() < decl.end():
+            continue
+        if not any(open_end <= use.start() < close for _, open_end, close in blocks):
+            return False
+    return decl.end() <= blocks[0][0]
+
+
+def test_r4_tile_rel_flag():
+    assert kernel_has_rel_flag(src("fattn-tile-f16.hpp"), "tile")
+
+
+def test_mutant_r4_tile_rel_flag():
+    text = src("fattn-tile-f16.hpp")
+    for mutant, m in (("dropped", flag_dropped(text, "tile")), ("defaulted", flag_defaulted(text, "tile"))):
+        assert m != text and not kernel_has_rel_flag(m, "tile"), mutant
+
+
+def test_r4_tile_bias_in_place():
+    assert tile_bias_in_place(scoring_text("tile"))
+
+
+def tile_part(text: str, part: str) -> str:
+    return TILE_PARTS[part].search(text).group(0)
+
+
+def tile_add_block(text: str) -> str:
+    block = rel_if_blocks(text)[1]
+    return text[block[0]:block[2]]
+
+
+def tile_move_add(text: str, anchor: str, before: bool) -> str:
+    block = tile_add_block(text)
+    m = text.replace(block, "", 1)
+    return m.replace(anchor, block + " " + anchor if before else anchor + " " + block, 1)
+
+
+# The lookup's block moved to the top of the KV-tile loop's body.
+def tile_move_row_into_k_loop(text: str) -> str:
+    block = rel_if_blocks(text)[0]
+    row = text[block[0]:block[2]]
+    k_loop = TILE_PARTS["k_loop"].search(text)
+    k_open = text.find("{", k_loop.end())
+    return text[:block[0]] + text[block[2]:k_open + 1] + " " + row + text[k_open + 1:]
+
+
+# The row's declaration through the end of its lookup's block, cut and re-inserted just before the ne01 skip.
+def tile_move_row_before_skip(text: str) -> str:
+    start = TILE_REL_DECL_SPAN.search(text).start()
+    end = rel_if_blocks(text)[0][2]
+    row = text[start:end]
+    m = text[:start] + text[end:]
+    skip = tile_part(m, "skip")
+    return m.replace(skip, row + " " + skip, 1)
+
+
+def tile_sub(text: str, part: str, old: str, new: str) -> str:
+    stmt = tile_part(text, part)
+    return text.replace(stmt, stmt.replace(old, new, 1), 1)
+
+
+TILE_MUTANTS = {
+    # added after the mask, where a dead cell's -inf would no longer hold
+    "after mask": lambda t: tile_move_add(t, "KQ_shared[q_idx * config::BATCH_KV + k_idx] = dot;", before=True),
+    # added only with a softcap
+    "inside softcap": lambda t: tile_move_add(t, TILE_SOFTCAP + ";", before=False),
+    "subtracted": lambda t: tile_sub(t, "add", "+=", "-="),
+    # behind a brace-less guard: added only with a mask
+    "guarded": lambda t: tile_sub(t, "add", "dot", "if (maskh) dot"),
+    # the batch's cell index instead of the op's
+    "cell-local": lambda t: tile_sub(t, "add", "kv_start + ", ""),
+    # the query index within the work-group's block instead of the op's
+    "row query local": lambda t: tile_sub(t, "row", "ic0 + ", ""),
+    "row kv head": lambda t: tile_sub(t, "row", "head", "kv_head"),
+    # the row looked up inside the KV-tile loop: once per KV tile instead of once per q_idx
+    "row in KV loop": lambda t: tile_move_row_into_k_loop(t),
+    # the row's declaration and lookup moved above the skip of a query past ne01
+    "row before skip": lambda t: tile_move_row_before_skip(t),
+    # added before the softcap block: the softcap would squash the bias
+    "before softcap": lambda t: tile_move_add(t, TILE_SOFTCAP_IF, before=True),
+    # the whole has_rel block behind a brace-less guard: added only with a mask
+    "block guarded": lambda t: t.replace(tile_add_block(t), "if (maskh) " + tile_add_block(t), 1),
+    # the lookup's block holds a guard as well: only head 0 gets its row
+    "row guarded": lambda t: tile_sub(t, "row", "rel_r =", "if (head == 0) rel_r ="),
+}
+
+
+def test_mutant_r4_tile():
+    text = scoring_text("tile")
+    for mutant, mutate in TILE_MUTANTS.items():
+        m = mutate(text)
+        assert m != text and not tile_bias_in_place(m), mutant
+
+
+def test_r4_tile_rel_compiled_out():
+    assert tile_rel_compiled_out(scoring_text("tile"))
+
+
+TILE_REL_MUTANTS = {
+    # the leaf's Inkling Task 30h-1 runtime arm: the add compiled into every instantiation
+    "add unwrapped": lambda t: rel_if_unwrap(t, 1),
+    "row unwrapped": lambda t: rel_if_unwrap(t, 0),
+    # a runtime test of the table in place of the flag: both instantiations carry the arm
+    "flag runtime": lambda t: HAS_REL_IF.sub("if (rel.table != nullptr) {", t),
+    "flag true": lambda t: HAS_REL_IF.sub("if constexpr (true) {", t),
+    # a row held by the instantiation that never reads it
+    "row full": lambda t: TILE_REL_DECL.sub("fattn_rel_row rel_r;", t, count=1),
+    # a type-only declaration next to the row's: a row in every instantiation under another name
+    "rel_spare": lambda t: after_decl(t, TILE_REL_DECL_SPAN, "fattn_rel_row rel_spare;"),
+}
+
+
+def test_mutant_r4_tile_rel_compiled_out():
+    text = scoring_text("tile")
+    for mutant, mutate in TILE_REL_MUTANTS.items():
+        m = mutate(text)
+        assert m != text and not tile_rel_compiled_out(m), mutant
+
+
+def test_r4_tile_launch_picks_flag():
+    assert launch_picks_flag(src("fattn-tile-f16.hpp"), "tile")
+
+
+def test_mutant_r4_tile_launch_picks_flag():
+    text = src("fattn-tile-f16.hpp")
+    for mutant, mutate in launch_mutants("tile").items():
+        m = mutate(text)
+        assert m != text and not launch_picks_flag(m, "tile"), mutant
+
+
+def test_r4_tile_launch_no_rel_capture():
+    assert launch_no_rel_capture(src("fattn-tile-f16.hpp"), "tile")
+
+
+def test_mutant_r4_tile_launch_no_rel_capture():
+    text = src("fattn-tile-f16.hpp")
+    for mutant, m in no_rel_capture_mutants(text, "tile").items():
+        assert m != text and not launch_no_rel_capture(m, "tile"), mutant
 
 
 def test_mutant_r2():
@@ -780,23 +1065,6 @@ def test_mutant_r2():
 def test_mutant_r2_returns_true():
     m = re.sub(r"(!ggml_sycl_fattn_rel_routes_ready\(dst\)\s*\)\s*\{\s*return\s+)false;", r"\1true;", FATTN, count=1)
     assert m != FATTN and not supports_gate(m)
-
-
-def routes_ready_mutant(new_return) -> str:
-    ready = body(FATTN, ROUTES_READY_SIG)
-    old = routes_ready_returns(FATTN)[0]
-    return FATTN.replace(ready, ready.replace(old, new_return(old), 1), 1)
-
-
-def test_mutant_r2_routes_ready_true():
-    m = routes_ready_mutant(lambda old: "return true;")
-    assert m != FATTN and not routes_ready_decode_only(m)
-
-
-# a prompt-shaped rel op admitted before a prompt arm exists
-def test_mutant_r2_routes_ready_multi_query():
-    m = routes_ready_mutant(lambda old: re.sub(r"Q->ne\[1\]\s*==\s*1\s*&&\s*", "", old, count=1))
-    assert m != FATTN and not routes_ready_decode_only(m)
 
 
 def test_mutant_r3():
@@ -845,7 +1113,7 @@ def test_mutant_r3_force_screen_true():
 
 
 # R6. The forced names that take a rel op: those whose kernels add the bias. A listed XMX-v2 name (decode or leaf)
-# whose kernel declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2 (llama.cpp-baft).
+# whose kernel declines the shape falls back to tile, which adds the bias from Inkling Task 30h-2 (llama.cpp-baft).
 # Inkling Task 30g-2 (llama.cpp-bd21) added the decode names, and Inkling Task 30h-1 (llama.cpp-ork9) the XMX-v2
 # leaf's xmx-v2 xmx-v2-tm16 xmx-v2-tm8; Inkling Task 30h-2 (llama.cpp-baft) adds tile. Never onednn or xmx-v1: their
 # kernels get no rel arm (llama.cpp-7bwl).
@@ -854,7 +1122,7 @@ FORCE_NAMES_TAKE_REL = {
     "vec", "esimd", "xmx-v2-decode", "xmx-v2-m1n64", "xmx-v2-decode-gqa", "xmx-v2-gqa",
     "xmx-v2-decode-gqa-split-packed", "xmx-v2-decode-gqa-split-packed-k32", "xmx-v2-decode-gqa-split-packed-k16",
     "xmx-v2-gqa-split-packed", "xmx-v2-gqa-split-packed-k32", "xmx-v2-gqa-split-packed-k16",
-    "xmx-v2", "xmx-v2-tm16", "xmx-v2-tm8",
+    "xmx-v2", "xmx-v2-tm16", "xmx-v2-tm8", "tile",
 }
 FORCE_NAMES_NEVER_REL = {"onednn", "xmx-v1"}
 # The lookup itself: true on a listed name, false otherwise.
@@ -920,10 +1188,11 @@ def test_mutant_r6_xmx_v1():
     assert m != FATTN and not force_screen_ok(m)
 
 
-# A name whose launcher still refuses a rel op (tile until Inkling Task 30h-2, llama.cpp-baft).
-def test_mutant_r6_tile_early():
-    m = force_names_mutant('"vec",', '"vec", "tile",')
-    assert m != FATTN and not force_screen_ok(m)
+# tile dropped from the list: a forced rel op under GGML_SYCL_FA_FORCE_PATH=tile takes the normal dispatch, although
+# tile adds the bias from Inkling Task 30h-2 (llama.cpp-baft).
+def test_mutant_r6_tile_dropped():
+    m = force_names_mutant('"tile",', "")
+    assert m != FATTN and "tile" not in force_names(m) and not force_screen_ok(m)
 
 
 # A listed name the force block no longer handles: the xmx-v2-gqa alias dropped from the dispatch side, the list
@@ -1027,14 +1296,14 @@ def test_mutant_refusal_weakened():
     assert d512 != FATTN and "D=512" in closures(d512)
 
 
-# Checks that the tile launcher's refusal is what R4 sees. When Inkling Task 30h-2 (llama.cpp-baft) arms tile and
-# removes the refusal, this mutant no longer removes anything: retarget it at a launcher that still refuses
-# (esimd_batched or xmx_v1).
+# Checks that a launcher's refusal is what R4 sees: ESIMD batched, which never gets an arm (llama.cpp-7bwl). It targeted
+# tile until Inkling Task 30h-2 (llama.cpp-baft) armed tile and removed its refusal.
 def test_mutant_r4():
-    file, sig, _ = LAUNCHERS["tile"]
+    file, sig, _ = LAUNCHERS["esimd_batched"]
     text = src(file)
-    m = text.replace("params.rel.table == nullptr", "true", 1)
-    assert m != text and not REFUSAL.search(body(m, sig)[:400])
+    launcher = body(text, sig)
+    m = text.replace(launcher, launcher.replace("params.rel.table == nullptr", "true", 1), 1)
+    assert m != text and REFUSAL.search(launcher[:400]) and not REFUSAL.search(body(m, sig)[:400])
 
 
 if __name__ == "__main__":
