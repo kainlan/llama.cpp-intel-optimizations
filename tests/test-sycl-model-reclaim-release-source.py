@@ -153,7 +153,8 @@ def check_reclaim(uc: str, uh: str, errors: list) -> None:
     elif audit_read.start() < at:
         errors.append("the audit reads the largest free block before the same-call release")
     elif not re.fullmatch(r"\s*zone_largest_free\(\s*vram_zone_id::WEIGHT\s*\)\s*", audit_read.group(1)):
-        errors.append("the audit's largest free block is not read from the weight zone where it is assigned")
+        errors.append("the audit's largest_free assignment does not read zone_largest_free(vram_zone_id::WEIGHT) "
+                      "itself: %s" % " ".join(audit_read.group(1).split()))
     tables = reclaim.rfind("std::unique_lock<std::shared_mutex> lock(direct_stage_mutex_);")
     tables_open = reclaim.rfind("{", 0, tables)
     if tables < 0 or at < tables_open + len(block_at(reclaim, tables_open)):
@@ -386,11 +387,12 @@ def self_test(uc: str, uh: str) -> int:
     failed = 0
     for name, edit in benign().items():
         edited = edit(uc)
-        errors = check(edited, uh) if edited != uc else []
         if edited == uc:
             print("self-test FAIL: benign case '%s' did not apply" % name)
             failed += 1
-        elif errors:
+            continue
+        errors = check(edited, uh)
+        if errors:
             print("self-test FAIL: benign case '%s' was rejected: %s" % (name, "; ".join(errors)))
             failed += 1
     for name, mutate in cases.items():
