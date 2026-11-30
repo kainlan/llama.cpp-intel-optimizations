@@ -3289,9 +3289,10 @@ def test_the_fit_ring_geometry_call_has_a_mutation_witness(old, new):
     assert not _fit_ring_geometry_call_pinned(mutated), "the mutant must make the pin fail"
 
 
-# The one helper that fills the window both ring sizings read: the device's planned f16 weight slot (the batched
-# executor's own slot) and the executor's group cap, and nothing else. The stream phase's prepare and the fit each call
-# it once, so the two rings are sized from one window.
+# The one helper that fills the window both ring sizings read: the device's planned weight slot (the batched executor's
+# own slot), the executor's group cap, the device bytes lent to the ring and whether NVFP4 sizes its window by its WOQ
+# planes, and nothing else. The stream phase's prepare and the fit each call it once, so the two rings are sized from
+# one window.
 _WINDOW_HELPER_START = "static void ggml_sycl_moe_stream_set_window(ggml_sycl::moe_stream_op & op, int device) {"
 _WINDOW_HELPER_END = "static bool ggml_sycl_moe_stream_prepare("
 _WINDOW_SLOT_FILL = (
@@ -3304,6 +3305,9 @@ _WINDOW_LENT_FILL = (
     "op.window.lent_bytes = device >= 0 && device < GGML_SYCL_MAX_DEVICES ? "
     "g_sycl_expert_lent_bytes[device].load(std::memory_order_acquire) : 0;"
 )
+# Inkling Task 29e (llama.cpp-bkc8): NVFP4 on the WOQ arm takes its planes, not f16 bytes, per expert of the slot, so
+# without it the window is about a third of the experts the executor's slot holds.
+_WINDOW_WOQ_FILL = "op.window.nvfp4_woq = ggml_sycl_moe_stream_nvfp4_woq();"
 _WINDOW_PREPARE_FILL = "ggml_sycl_moe_stream_set_window(call.op, ctx.device);"
 
 
@@ -3315,6 +3319,8 @@ def _window_helper_pinned(raw_cpp: str) -> bool:
         and helper.count(re.sub(r"\s+", "", _WINDOW_SLOT_FILL)) == 1
         and helper.count(re.sub(r"\s+", "", _WINDOW_CAP_FILL)) == 1
         and helper.count(re.sub(r"\s+", "", _WINDOW_LENT_FILL)) == 1
+        and helper.count(re.sub(r"\s+", "", _WINDOW_WOQ_FILL)) == 1
+        and helper.count("op.window.nvfp4_woq=") == 1  # the one assignment: no override after the fill
         and flat.count("ggml_sycl_moe_stream_set_window(") == 3  # the definition, prepare and the fit
         and flat.count(re.sub(r"\s+", "", _WINDOW_PREPARE_FILL)) == 1
         and flat.count(re.sub(r"\s+", "", _RING_WINDOW_FILL)) == 1
@@ -3331,9 +3337,11 @@ def test_both_ring_sizings_read_one_window_helper():
         (_WINDOW_SLOT_FILL, "op.window.weight_slot_bytes = 0;"),
         (_WINDOW_CAP_FILL, "op.window.group_cap = 0;"),
         (_WINDOW_LENT_FILL, ""),
+        (_WINDOW_WOQ_FILL, "op.window.nvfp4_woq = false;"),
+        (_WINDOW_WOQ_FILL, _WINDOW_WOQ_FILL + " op.window.nvfp4_woq = false;"),
         (_WINDOW_PREPARE_FILL, ""),
     ],
-    ids=["no-slot", "no-cap", "no-lent-bytes", "prepare-skips-window"],
+    ids=["no-slot", "no-cap", "no-lent-bytes", "no-woq-unit", "woq-unit-overridden", "prepare-skips-window"],
 )
 def test_the_window_helper_pin_has_a_mutation_witness(old, new):
     mutated = _mutate_raw_ws_tolerant(GGML_SYCL_CPP, old, new)

@@ -11,15 +11,18 @@ The fix this gate pins:
   - compute_placement_plan holds the ring's room as the last term before the expert pack, after the KV room and
     after every group's PP-alternate charge, and before the pack and its with-the-KV-room-added-back first fit;
   - the room is the ring's own size, from moe_stream_plan_ring_geometry (the function the phase and the auto-ubatch
-    fit size the ring with) under the planned f16 weight slot, the executor's group cap and nothing lent, over the
-    pack the planner predicts with the pack's own first-fit predicate, iterated to the ring of the plan it produces;
+    fit size the ring with) under the planned weight slot, the executor's group cap, NVFP4's arm (its WOQ planes
+    are its unit when that arm runs, Inkling Task 29e (llama.cpp-bkc8)) and nothing lent, over the pack the planner
+    predicts with the pack's own first-fit predicate, iterated to the ring of the plan it produces;
   - the room comes out of `remaining`, is recorded in the plan and counted in vram_bytes, and the runtime
     transaction's KV re-derivation keeps it there; none is held when the ring's cap refuses the ring under its room
     or the room exceeds what is left;
-  - the backend fills the planner's inputs where it copies the inventory in: the staged-type mask and the group
-    cap. The mask and the executor's staged claim ask one helper for the claim's type half, the only place its two
-    terms are spelled. The claim's only other questions about the type are the type-only gate the helper implies and
-    two that read the planned layout, which the plan decides after the mask;
+  - the backend fills the planner's inputs where it copies the inventory in: the staged-type mask, the group cap
+    and whether NVFP4 takes the WOQ arm. The mask and the executor's staged claim ask one helper for the claim's
+    type half, the only place its two terms are spelled. The claim's only other questions about the type are the
+    type-only gate the helper implies and two that read the planned layout, which the plan decides after the mask;
+  - NVFP4's arm has one spelling, ggml_sycl_moe_stream_nvfp4_woq, which the planner's fill, the phase's window and
+    the executor's pp_woq_arm all ask, so the window is sized for the arm the executor runs;
   - the decision prints one [SYCL-PLAN] line, a WARN when the room displaced experts or did not settle;
   - the room needs no padding: where it is sized, the build refuses a slot alignment other than the zone
     allocator's grain, the one alignment at which each slot takes exactly its bytes;
@@ -139,19 +142,24 @@ def test_mutant_cap_guard_dropped_fails():
 # ---- (c) the room is the shared geometry, iterated over the predicted pack ---------------------------------------
 
 HINTS = ("hints.weight_slot_bytes = plan.pp_moe_onednn_weight_slot_bytes;",
-         "hints.group_cap = kv_info.moe_stream_group_cap;", "hints.lent_bytes = 0;")
+         "hints.group_cap = kv_info.moe_stream_group_cap;", "hints.lent_bytes = 0;",
+         "hints.nvfp4_woq = kv_info.moe_stream_nvfp4_woq;")
 GEOMETRY = "geo = moe_stream_plan_ring_geometry(plan, device_id, &claims, moe_stream_room_claims_by_type, hints);"
 ROUND = ("while (rounds < max_rounds) {",
          "placed_with = moe_stream_room_dry_pack(plan, groups, device_id, avail, &groups_with);", GEOMETRY,
          "if (geo.bytes <= room) { settled = true; break; }", "room = geo.bytes;")
+# Every assignment to NVFP4's arm in the hints: the one fill above, so a later override cannot pass beside it.
+HINTS_WOQ_WRITE_RE = re.compile(r"\bhints\.nvfp4_woq =(?!=)")
 
 
 def claim_room_is_the_shared_geometry_iterated(cache: str) -> bool:
-    """One call of the geometry function the phase and the fit use, with the planned weight slot, the group cap and
-    nothing lent, in a loop that re-packs with the room held until the ring is no larger than the room."""
+    """One call of the geometry function the phase and the fit use, with the planned weight slot, the group cap,
+    NVFP4's arm (assigned once, from the kv input) and nothing lent, in a loop that re-packs with the room held until
+    the ring is no larger than the room."""
     h = body(cache, HELPER_SIG)
     return (bool(h) and h.count("moe_stream_plan_ring_geometry(") == 1 and "moe_stream_ring_size(" not in h
-            and "moe_stream_plan_index_build(" not in h and all(x in h for x in HINTS) and ordered(h, *ROUND))
+            and "moe_stream_plan_index_build(" not in h and all(x in h for x in HINTS) and ordered(h, *ROUND)
+            and len(HINTS_WOQ_WRITE_RE.findall(h)) == 1)
 
 
 def test_room_is_the_shared_geometry_iterated():
@@ -168,6 +176,20 @@ def test_mutant_room_counts_itself_lent_fails():
 def test_mutant_room_ignores_the_group_cap_fails():
     assert not claim_room_is_the_shared_geometry_iterated(_once(CACHE, "hints.group_cap = kv_info.moe_stream_group_cap;",
                                                                 "hints.group_cap = 0;"))
+
+
+def test_mutant_room_ignores_the_woq_unit_fails():
+    """Inkling Task 29e (llama.cpp-bkc8): the phase sizes NVFP4's window by its WOQ planes when that arm runs. A room
+    sized by the f16 unit would hold about a third of the ring the phase reserves."""
+    mutant = _once(CACHE, "hints.nvfp4_woq = kv_info.moe_stream_nvfp4_woq;", "hints.nvfp4_woq = false;")
+    assert not claim_room_is_the_shared_geometry_iterated(mutant)
+
+
+def test_mutant_room_overrides_the_woq_unit_fails():
+    """The fill kept, an override appended after it: the room is sized by the f16 unit all the same."""
+    fill = "hints.nvfp4_woq = kv_info.moe_stream_nvfp4_woq;"
+    mutant = _once(CACHE, fill, fill + " hints.nvfp4_woq = false;")
+    assert not claim_room_is_the_shared_geometry_iterated(mutant)
 
 
 def test_mutant_room_sized_by_a_second_formula_fails():
@@ -242,6 +264,7 @@ INTAKE_SIG = ("static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement
 INTAKE_CALL = "ggml_sycl_inventory_fill_kv_info(g_placement_kv_info, inventory);"
 FILL_MASK = "kv.moe_stream_staged_types = ggml_sycl_moe_stream_staged_types();"
 FILL_CAP = "kv.moe_stream_group_cap = ggml_sycl_moe_pp_f16_group_experts_max();"
+FILL_WOQ = "kv.moe_stream_nvfp4_woq = ggml_sycl_moe_stream_nvfp4_woq();"
 TYPE_SIG = "static bool ggml_sycl_moe_pp_batched_claims_staged_type(ggml_type type) {"
 TYPE_TERMS = ("moe_pp_batched_takes_staged_type(type) && "
               "ggml_sycl_moe_pp_batched_takes_layout(type, GGML_LAYOUT_AOS)")
@@ -269,12 +292,12 @@ AFTER_STAGED_BRANCH = ("ggml_sycl_moe_tensor_plan_primary_layout(weight, device,
 
 
 def claim_backend_fills_the_inputs(sycl: str) -> bool:
-    """The KV intake fills the staged-type mask and the group cap once each, and the stage hands the intake
-    g_placement_kv_info."""
+    """The KV intake fills the staged-type mask, the group cap and NVFP4's arm once each, and the stage hands the
+    intake g_placement_kv_info."""
     p = body(sycl, POPULATE_SIG)
     intake = body(sycl, INTAKE_SIG)
     return (bool(p) and p.count(INTAKE_CALL) == 1 and bool(intake) and intake.count(FILL_MASK) == 1
-            and intake.count(FILL_CAP) == 1)
+            and intake.count(FILL_CAP) == 1 and intake.count(FILL_WOQ) == 1)
 
 
 def claim_mask_is_the_staged_claims_type_half(sycl: str) -> bool:
@@ -311,6 +334,55 @@ def test_mutant_mask_not_filled_fails():
 
 def test_mutant_group_cap_not_filled_fails():
     assert not claim_backend_fills_the_inputs(_once(SYCL, FILL_CAP, ""))
+
+
+def test_mutant_nvfp4_woq_not_filled_fails():
+    assert not claim_backend_fills_the_inputs(_once(SYCL, FILL_WOQ, ""))
+
+
+# NVFP4's arm has one spelling (Inkling Task 29e (llama.cpp-bkc8)): ggml_sycl_moe_stream_nvfp4_woq is
+# GGML_SYCL_MOE_PP_WOQ and NVFP4's own switch under the oneDNN guard, and false without oneDNN. The planner's fill, the
+# phase's window and the executor's pp_woq_arm all ask it, and nothing else asks NVFP4's switch, so the window cannot
+# be sized for an arm the executor does not run.
+WOQ_ARM_SIG = "static bool ggml_sycl_moe_stream_nvfp4_woq() {"
+WOQ_ARM_BODY = ("{ #if GGML_SYCL_DNNL return ggml_sycl_moe_pp_woq_enabled() && ggml_sycl_moe_pp_woq_nvfp4_enabled(); "
+                "#else return false; #endif }")
+WOQ_SWITCH_RE = re.compile(r"\bggml_sycl_moe_pp_woq_nvfp4_enabled\(")
+EXECUTOR_WOQ_TERM = "src0->type == GGML_TYPE_NVFP4 && ggml_sycl_moe_stream_nvfp4_woq());"
+
+
+def claim_nvfp4_arm_has_one_spelling(sycl: str) -> bool:
+    """The helper's body is exactly the two switches under the oneDNN guard; NVFP4's switch is spelled twice (its
+    definition and the helper's call); the executor's NVFP4 term asks the helper once."""
+    return (sycl.count(WOQ_ARM_SIG) == 1 and body(sycl, WOQ_ARM_SIG) == WOQ_ARM_BODY
+            and len(WOQ_SWITCH_RE.findall(sycl)) == 2 and sycl.count(EXECUTOR_WOQ_TERM) == 1)
+
+
+def test_nvfp4_arm_has_one_spelling():
+    assert claim_nvfp4_arm_has_one_spelling(SYCL)
+
+
+def test_mutant_nvfp4_arm_drops_the_woq_switch_fails():
+    mutant = _once(SYCL, "return ggml_sycl_moe_pp_woq_enabled() && ggml_sycl_moe_pp_woq_nvfp4_enabled();",
+                   "return ggml_sycl_moe_pp_woq_nvfp4_enabled();")
+    assert not claim_nvfp4_arm_has_one_spelling(mutant)
+
+
+def test_mutant_nvfp4_arm_drops_the_nvfp4_switch_fails():
+    """The window would size the WOQ planes while NVFP4's switch (or an oneDNN older than 3.13) runs the f16 arm."""
+    mutant = _once(SYCL, "return ggml_sycl_moe_pp_woq_enabled() && ggml_sycl_moe_pp_woq_nvfp4_enabled();",
+                   "return ggml_sycl_moe_pp_woq_enabled();")
+    assert not claim_nvfp4_arm_has_one_spelling(mutant)
+
+
+def test_mutant_nvfp4_arm_without_onednn_is_true_fails():
+    mutant = _once(SYCL, WOQ_ARM_BODY, WOQ_ARM_BODY.replace("#else return false;", "#else return true;"))
+    assert not claim_nvfp4_arm_has_one_spelling(mutant)
+
+
+def test_mutant_executor_asks_the_nvfp4_switch_itself_fails():
+    mutant = _once(SYCL, EXECUTOR_WOQ_TERM, "src0->type == GGML_TYPE_NVFP4 && ggml_sycl_moe_pp_woq_nvfp4_enabled());")
+    assert not claim_nvfp4_arm_has_one_spelling(mutant)
 
 
 def test_mutant_stage_skips_the_intake_fails():

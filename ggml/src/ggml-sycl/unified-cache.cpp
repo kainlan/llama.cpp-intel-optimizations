@@ -39597,6 +39597,7 @@ static void hold_moe_stream_ring_room(placement_plan &                       pla
     hints.weight_slot_bytes = plan.pp_moe_onednn_weight_slot_bytes;
     hints.group_cap         = kv_info.moe_stream_group_cap;
     hints.lent_bytes        = 0;  // the phase reads the published plan with nothing lent when this room funds it
+    hints.nvfp4_woq         = kv_info.moe_stream_nvfp4_woq;
 
     // The pack rewrites every group entry, but the entries go back as they were, so this pass changes only the room.
     std::vector<std::pair<bool, int>> saved;
