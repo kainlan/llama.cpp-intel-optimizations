@@ -52,7 +52,8 @@ static moe_exec_layer_inputs qwen_layer(uint32_t T) {
     in.host_expert_bytes    = 410ull << 20;
     in.n_host_experts       = 212;
     in.K                    = 2560;
-    in.N                    = 640;
+    in.N                    = 2560;
+    in.kn_per_expert        = 3ll * 2560 * 640;
     in.ring_bytes_free      = 820ull << 20;
     in.stage_unit_bytes_max = 2048 * 1024 / 3;  // one matrix of the largest host triplet, from the 410 MiB / 212 mean
     return in;
@@ -68,8 +69,27 @@ static moe_exec_layer_inputs gptoss_layer(uint32_t T, bool host) {
     in.n_host_experts       = host ? 19 : 0;
     in.K                    = 2880;
     in.N                    = 2880;
+    in.kn_per_expert        = 3ll * 2880 * 2880;
     in.ring_bytes_free      = 1500ull << 20;
     in.stage_unit_bytes_max = 13200000ull / 3;  // one matrix of the 13.2 MB triplet
+    return in;
+}
+
+// Inkling 2 Mini, an NVFP4 layer (layers 0-19): per expert a fused gate_up of 2304 x 2304 and a down of 1152 x 2304,
+// top-8 of 128. K and N are the layer's largest ne0 and ne1, both 2304; kn_per_expert is the sum of the two matrices'
+// products, 2304 x 2304 + 1152 x 2304 = 7,962,624 multiply-adds per routed row (Task 29a).
+static moe_exec_layer_inputs inkling_layer(uint32_t T) {
+    moe_exec_layer_inputs in;
+    in.n_tokens             = T;
+    in.n_expert             = 128;
+    in.n_expert_used        = 8;
+    in.host_expert_bytes    = 128ull * (2985984ull + 1492992ull);  // a whole host layer: 573,308,928 B (547 MiB)
+    in.n_host_experts       = 128;
+    in.K                    = 2304;
+    in.N                    = 2304;
+    in.kn_per_expert        = 2304ll * 2304 + 1152ll * 2304;
+    in.ring_bytes_free      = 2ull * 64 * 2985984ull;
+    in.stage_unit_bytes_max = 2985984;  // one fused gate_up matrix
     return in;
 }
 
@@ -218,10 +238,11 @@ int main() {
             { GGML_TYPE_Q4_0, 1000 }
         });
         CHECK(r.dev_gflops == 9000.0, "a pure Q4_0 mix seeds the batched f16 executor's 9000 GFLOP/s");
-        // the Qwen3.8 GSQ-RCO expert types and the other types the staged claim takes share the f16 arm's 5000
-        const ggml_type f16_arm_types[] = { GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
-                                            GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL,
-                                            GGML_TYPE_Q2_0,  GGML_TYPE_Q8_0,    GGML_TYPE_Q6_K };
+        // the Qwen3.8 GSQ-RCO expert types and the other types the staged claim takes share the f16 arm's 5000; IQ1_S,
+        // IQ1_M and IQ4_XS joined them with their MMVQ-ID kernels (llama.cpp-w4qk)
+        const ggml_type f16_arm_types[] = { GGML_TYPE_IQ3_S,   GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                                            GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL,  GGML_TYPE_Q2_0,   GGML_TYPE_Q8_0,
+                                            GGML_TYPE_Q6_K,    GGML_TYPE_IQ1_S,   GGML_TYPE_IQ1_M,  GGML_TYPE_IQ4_XS };
         for (ggml_type t : f16_arm_types) {
             r = moe_exec_rates_seed({
                 { t, 1000 }
@@ -235,15 +256,6 @@ int main() {
                 { t, 1000 }
             });
             CHECK(r.dev_gflops == 600.0, "a type with no batched executor seeds the per-row 600 GFLOP/s");
-        }
-        // the f16 arm dequantizes these, but they have no MMVQ-ID kernel, so the staged claim refuses them and the ring
-        // does not stage them: they keep the per-row rate until a kernel exists (llama.cpp-w4qk)
-        const ggml_type unstaged_f16_types[] = { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS };
-        for (ggml_type t : unstaged_f16_types) {
-            r = moe_exec_rates_seed({
-                { t, 1000 }
-            });
-            CHECK(r.dev_gflops == 600.0, "a type the staged claim refuses seeds the per-row 600 GFLOP/s");
         }
         // one type question (moe_pp_batched_takes_staged_type): apart from MXFP4, whose 3990 is the WOQ arm's Task 9
         // measurement, a type is seeded above the per-row rate exactly when the staged claim takes it
@@ -376,6 +388,19 @@ int main() {
                   moe_exec_h2d_rate_from_iterations(steady, 8, seed.h2d_gbps, nullptr, nullptr) == 26.0,
               "the bimodal readings of llama.cpp-zujy c-vbf4: 9.x GB/s rejected, 24-26 GB/s kept, against the seed");
     }
+    // Task 29a: the flop count is the layer's own matrices. Inkling at T=512 is 2 x 7,962,624 x 8 x 512 = 65.23 GFLOP,
+    // where 2 x 3 x K x N x k x T, with K and N its largest dimensions, said 130.46.
+    {
+        CHECK(near_rel(moe_exec_layer_gflop(inkling_layer(512)), 65.229815808),
+              "Inkling at T=512 does 65.23 GFLOP, its fused gate_up and its down");
+        moe_exec_layer_inputs unset = inkling_layer(512);
+        unset.kn_per_expert         = 0;
+        CHECK(near_rel(moe_exec_layer_gflop(unset), 130.459631616),
+              "kn_per_expert 0 keeps the 3 x K x N upper bound for a caller that does not set it");
+        CHECK(near_rel(moe_exec_layer_gflop(qwen_layer(256)), 2.0 * 3.0 * 2560 * 640 * 10 * 256 / 1e9),
+              "a gate/up/down layer's count is what it was before Task 29a");
+    }
+
     std::printf("test-moe-exec-cost: %d cases, %d failures\n", g_cases, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

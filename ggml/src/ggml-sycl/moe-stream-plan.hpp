@@ -155,7 +155,23 @@ struct moe_stream_layer_info {
     // Streamable items per role, GATE, UP, DOWN (detail::moe_stream_role_slot): one role is what an executor window
     // reads from, so the most items one role has bounds the window.
     int     role_items[3]    = { 0, 0, 0 };
+    // The largest ne0 x ne1 of one host matrix per expert role, indexed by expert_tensor_role (UNKNOWN unused): what
+    // moe_stream_layer_kn_per_expert sums for the cost model (Task 29a).
+    int64_t role_kn[static_cast<int>(expert_tensor_role::COUNT)] = {};
 };
+
+// The multiply-adds one routed row costs across the layer's host matrices: the sum of role_kn over the roles. A
+// gate/up/down layer gives 3 x n_embd x n_ff; a fused gate_up layer gives (2 x n_ff) x n_embd + n_ff x n_embd, the same
+// total, which 3 x K x N over the largest dimensions overstates (Inkling 2 Mini: twice). A GroveMoE layer also sums its
+// CHUNK_* trio, which its graph routes as a second FFN with min(k, n_chunk_expert) rows per token
+// (src/models/grovemoe.cpp): exact while n_chunk_expert >= k, an upper bound otherwise.
+static inline int64_t moe_stream_layer_kn_per_expert(const moe_stream_layer_info & li) {
+    int64_t kn = 0;
+    for (int r = 1; r < static_cast<int>(expert_tensor_role::COUNT); ++r) {
+        kn += li.role_kn[r];
+    }
+    return kn;
+}
 
 // The plan as the phase reads it for one micro-batch, and the inputs of the ring's geometry (ruling B, c-3bde).
 struct moe_stream_plan_index {
@@ -269,6 +285,11 @@ static inline moe_stream_plan_index moe_stream_plan_index_build(
         li.host_bytes += e.src_size;
         li.K = std::max(li.K, e.ne[0]);
         li.N = std::max(li.N, e.ne[1]);
+
+        const int role_index = static_cast<int>(e.expert_role);
+        if (role_index > 0 && role_index < static_cast<int>(expert_tensor_role::COUNT)) {
+            li.role_kn[role_index] = std::max(li.role_kn[role_index], e.ne[0] * e.ne[1]);
+        }
         detail::moe_stream_mix_add(li.host_mix, e.type, e.src_size);
         if (host_experts.insert(moe_stream_table_key(e.layer_id, e.expert_id, expert_tensor_role::UNKNOWN)).second) {
             ++li.n_host_experts;
