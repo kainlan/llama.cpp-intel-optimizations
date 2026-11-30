@@ -9583,6 +9583,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
     GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
 
+    GGML_ASSERT(dst->src[6] == nullptr && "flash_attn_ext: the CPU rel-bias arm lands in llama.cpp-t30d");
+
     const int64_t DK = nek0;
     const int64_t DV = nev0;
     const int64_t N  = neq1;
