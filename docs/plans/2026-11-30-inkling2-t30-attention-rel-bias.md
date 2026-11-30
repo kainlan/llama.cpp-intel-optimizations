@@ -233,7 +233,7 @@ them. The implementation of 30g-1 does not wait on it.
 // cache and its bias weight sit in an address range that is reserved and never backed (PROT_NONE, MAP_NORESERVE),
 // so gallocr treats them as external, as it treats the real cache and weights.
 //
-// llama.cpp-t30a. Shapes: n_kv 1,048,576 (a full-attention layer at the default context), 512 tokens (one ubatch),
+// llama.cpp-jhl5. Shapes: n_kv 1,048,576 (a full-attention layer at the default context), 512 tokens (one ubatch),
 // 24 Q heads over 8 KV heads, D 128, n_rel 16, extent 1024 plus the zero column.
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -371,7 +371,7 @@ int main() {
    `test-inkling2-mix-repeat` (`:316-319`), after its `target_include_directories` line:
 
 ```cmake
-        # llama.cpp-t30a: Inkling's rel-bias attention at n_kv 1M, sized by gallocr; no compute, no device
+        # llama.cpp-jhl5: Inkling's rel-bias attention at n_kv 1M, sized by gallocr; no compute, no device
         llama_build_and_test(test-inkling2-rel-attn-alloc.cpp LABEL hostonly LINK ggml)
 ```
 
@@ -401,7 +401,7 @@ clang-format-19 --dry-run -Werror tests/test-inkling2-rel-attn-alloc.cpp
 **Report (to the lead, and as a tracker comment on the 30a task):** the printed lines, verbatim, and the copy count.
 
 **Commit:** `tests/test-inkling2-rel-attn-alloc.cpp tests/CMakeLists.txt`. Message:
-`test: measure Inkling's rel-bias attention at n_kv 1M with gallocr (llama.cpp-t30a)`.
+`test: measure Inkling's rel-bias attention at n_kv 1M with gallocr (llama.cpp-jhl5)`.
 
 ---
 
@@ -497,7 +497,7 @@ static bool ggml_sycl_fattn_has_rows_rel_or_paged_sources(const ggml_tensor * ds
 10. `tests/test-sycl-fattn-dpas-source.py:248`. The needle becomes
     `("decline K/V rows, rel bias and paged sources", "ggml_sycl_fattn_has_rows_rel_or_paged_sources(dst)")`.
 11. `docs/merge/upstream-694ec2354-merge-notes.md:43` names the old helper. Add after that line:
-    `(Renamed ggml_sycl_fattn_has_rows_rel_or_paged_sources by llama.cpp-t30b-1, 2026-11-30.)`
+    `(Renamed ggml_sycl_fattn_has_rows_rel_or_paged_sources by llama.cpp-54kg, 2026-11-30.)`
 
 **RED.** Write the contract first and run it on the base tree: P1, P2, P3 and P4 fail.
 New `tests/test-sycl-fattn-src-slots-source.py`:
@@ -507,7 +507,7 @@ New `tests/test-sycl-fattn-src-slots-source.py`:
 
 Host-only: reads sources, builds nothing, loads no model and touches no device.
 
-Before llama.cpp-t30b the SYCL backend read src[7] as a paged block table and src[8] as sequence lengths
+Before Inkling Task 30b (llama.cpp-54kg, llama.cpp-qb76) the SYCL backend read src[7] as a paged block table and src[8] as sequence lengths
 (fattn.cpp:4035-4050, :4448) although ggml.h has no setter for them. Task 30 puts the rel bias table, the query
 positions and the cell positions in src[6], src[7], src[8] (ggml_flash_attn_ext_set_rel_bias): a reader that still
 took them for a block table would run the paged kernels with positions as block indices.
@@ -644,7 +644,7 @@ if __name__ == "__main__":
 Register it in `tests/CMakeLists.txt`, directly after the `test-sycl-fattn-buffer-owner-source` block (`:6008`):
 
 ```cmake
-# llama.cpp-t30b: FlashAttention's src[5..8] are K/V rows and Inkling's rel bias. No SYCL reader takes them for a
+# Inkling Task 30b (llama.cpp-54kg): FlashAttention's src[5..8] are K/V rows and Inkling's rel bias. No SYCL reader takes them for a
 # block table or sequence lengths, and one screen declines them on the D=512 and DPAS routes. Text only.
 if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
@@ -688,7 +688,7 @@ CLAUDE.md, once each. These are the FA entry's first consumers.
 **Commit:** `ggml/src/ggml-sycl/fattn.cpp ggml/src/ggml-sycl/common.hpp ggml/src/ggml-sycl/ggml-sycl.cpp
 tests/test-sycl-fattn-src-slots-source.py tests/test-sycl-fattn-dpas-source.py tests/CMakeLists.txt
 tests/test-ggml-flash-attn-ext.cpp docs/merge/upstream-694ec2354-merge-notes.md`. Message:
-`sycl: src[6..8] of FLASH_ATTN_EXT are no longer read as a block table or sequence lengths (llama.cpp-t30b-1)`.
+`sycl: src[6..8] of FLASH_ATTN_EXT are no longer read as a block table or sequence lengths (llama.cpp-54kg)`.
 
 ---
 
@@ -795,7 +795,7 @@ each, on the merged 30b-1 + 30b-2 tree.
 **Commit:** `ggml/src/ggml-sycl/fattn.cpp ggml/src/ggml-sycl/common.hpp ggml/src/ggml-sycl/ggml-sycl.cpp
 ggml/include/ggml-sycl.h tests/test-fattn-thread-local.cpp tests/test-sycl-fattn-buffer-owner-source.py
 tests/test-sycl-fattn-src-slots-source.py`. Message:
-`sycl: retire the FA sequence-id path and its buffer group; src[6] is the rel bias table (llama.cpp-t30b-2)`.
+`sycl: retire the FA sequence-id path and its buffer group; src[6] is the rel bias table (llama.cpp-qb76)`.
 
 ---
 
@@ -873,13 +873,13 @@ bool ggml_flash_attn_ext_has_rel_bias(
    after the `GGML_TENSOR_LOCALS` lines. This makes the CPU refuse loudly until its arm lands:
 
 ```cpp
-    GGML_ASSERT(dst->src[6] == nullptr && "flash_attn_ext: the CPU rel-bias arm lands in llama.cpp-t30d");
+    GGML_ASSERT(dst->src[6] == nullptr && "flash_attn_ext: the CPU rel-bias arm lands in llama.cpp-x9fc");
 ```
 
 4. New `tests/test-flash-attn-rel-bias.cpp` (30d extends it):
 
 ```cpp
-// ggml_flash_attn_ext_set_rel_bias: the API (llama.cpp-t30c) and, from t30d, the CPU kernel against the dense
+// ggml_flash_attn_ext_set_rel_bias: the API (llama.cpp-39ed) and, from t30d, the CPU kernel against the dense
 // construction Inkling used before (a per-head F32 mask from a gathered table, softmax outside FA).
 // CPU only: no device is enumerated.
 #include "ggml.h"
@@ -1019,7 +1019,7 @@ int main() {
    has not merged, after `test-inkling2-mix-repeat`'s `target_include_directories`):
 
 ```cmake
-        # llama.cpp-t30c/t30d: ggml_flash_attn_ext_set_rel_bias, its asserts and the CPU kernel; no device
+        # llama.cpp-39ed/t30d: ggml_flash_attn_ext_set_rel_bias, its asserts and the CPU kernel; no device
         llama_build_and_test(test-flash-attn-rel-bias.cpp LABEL hostonly LINK ggml)
 ```
 
@@ -1046,7 +1046,7 @@ clang-format-19 --dry-run -Werror tests/test-flash-attn-rel-bias.cpp
 
 **Commit:** `ggml/include/ggml.h ggml/src/ggml.c ggml/src/ggml-cpu/ops.cpp tests/test-flash-attn-rel-bias.cpp
 tests/CMakeLists.txt`. Message:
-`ggml: ggml_flash_attn_ext_set_rel_bias puts Inkling's rel bias in src[6..8] with shape asserts (llama.cpp-t30c)`.
+`ggml: ggml_flash_attn_ext_set_rel_bias puts Inkling's rel bias in src[6..8] with shape asserts (llama.cpp-39ed)`.
 
 ---
 
@@ -1466,7 +1466,7 @@ ggml/src/ggml-openvino/ggml-openvino.cpp ggml/src/ggml-vulkan/ggml-vulkan.cpp gg
 ggml/src/ggml-zdnn/ggml-zdnn.cpp ggml/src/ggml-hexagon/ggml-hexagon.cpp ggml/src/ggml-cpu/spacemit/ime.cpp
 ggml/src/ggml-backend-meta.cpp tests/test-flash-attn-rel-bias.cpp tests/test-flash-attn-rel-bias-decline-source.py
 tests/CMakeLists.txt`. Message:
-`ggml-cpu: FLASH_ATTN_EXT adds the rel bias in one_chunk and tiled; other backends decline it (llama.cpp-t30d)`.
+`ggml-cpu: FLASH_ATTN_EXT adds the rel bias in one_chunk and tiled; other backends decline it (llama.cpp-x9fc)`.
 
 ---
 
@@ -1661,7 +1661,7 @@ kernel that leaves the bias out).
 // Inkling's relative-position bias inside flash attention (ggml_flash_attn_ext_set_rel_bias, src[6..8]).
 // SYCL-free: the device kernels include it through fattn-common.hpp, and tests/test-fattn-rel-bucket.cpp includes it
 // on the host. The bucket rule is the API's (ggml.h, ggml_flash_attn_ext_set_rel_bias) and the CPU arm's
-// (ggml_fa_rel_bucket, ops.cpp). llama.cpp-t30f.
+// (ggml_fa_rel_bucket, ops.cpp). llama.cpp-vuw7.
 #include <cstdint>
 
 // trivially copyable: each kernel takes it by value
@@ -1712,7 +1712,7 @@ static inline float fattn_rel_bias_at(const fattn_rel_row & r, int kv) {
    - In `struct fattn_params`, before its closing `};` (`:303`), add:
 
 ```cpp
-    // Inkling's relative-position bias (src[6..8]); rel.table == nullptr when the op carries none (llama.cpp-t30f)
+    // Inkling's relative-position bias (src[6..8]); rel.table == nullptr when the op carries none (llama.cpp-vuw7)
     fattn_rel_args rel;
 ```
 
@@ -1794,7 +1794,7 @@ static bool ggml_sycl_fattn_rel_routes_ready(const ggml_tensor * dst) {
 9. The launcher screen. Each launcher below gets, as its first statement:
 
 ```cpp
-    GGML_ASSERT(params.rel.table == nullptr && "<launcher>: no rel bias arm (llama.cpp-t30<x>)");
+    GGML_ASSERT(params.rel.table == nullptr && "<launcher>: no rel bias arm (Inkling Task 30<x>, llama.cpp-<id>)");
 ```
 
    | launcher | file:line | `<x>`: the task that removes the assert |
@@ -1815,7 +1815,7 @@ static bool ggml_sycl_fattn_rel_routes_ready(const ggml_tensor * dst) {
 10. `ggml/src/ggml-sycl/CMakeLists.txt`, after the `sycl-kv-room-cost` block (`:2844-2855`):
 
 ```cmake
-# llama.cpp-t30f: Inkling's rel bias bucket rule and row lookup (fattn-rel.hpp). SYCL-free header, no -fsycl, links
+# llama.cpp-vuw7: Inkling's rel bias bucket rule and row lookup (fattn-rel.hpp). SYCL-free header, no -fsycl, links
 # nothing. Pins the rule against the API comment in ggml.h.
 add_executable(test-fattn-rel-bucket
     tests/test-fattn-rel-bucket.cpp
@@ -1837,7 +1837,7 @@ R2, R3 and R4 fail.
 New `ggml/src/ggml-sycl/tests/test-fattn-rel-bucket.cpp`:
 
 ```cpp
-// fattn-rel.hpp against the rule written in ggml.h for ggml_flash_attn_ext_set_rel_bias. Host only (llama.cpp-t30f).
+// fattn-rel.hpp against the rule written in ggml.h for ggml_flash_attn_ext_set_rel_bias. Host only (llama.cpp-vuw7).
 #include "fattn-rel.hpp"
 
 #include <cstdio>
@@ -1914,7 +1914,7 @@ int main() {
 New `tests/test-sycl-fattn-rel-bias-source.py`:
 
 ```python
-"""Source contract: Inkling's rel bias reaches only SYCL routes that add it (llama.cpp-t30f..t30h).
+"""Source contract: Inkling's rel bias reaches only SYCL routes that add it (llama.cpp-vuw7..t30h).
 
 Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU step); this checks the wiring:
   R2. ggml_sycl_flash_attn_ext_supported admits a rel op only through ggml_sycl_fattn_rel_routes_ready(dst);
@@ -2099,7 +2099,7 @@ ggml/src/ggml-sycl/fattn-vec-f16.hpp ggml/src/ggml-sycl/fattn-xmx-f16-v2.hpp ggm
 ggml/src/ggml-sycl/fattn-xmx-f16.hpp ggml/src/ggml-sycl/CMakeLists.txt ggml/src/ggml-sycl/tests/test-fattn-rel-bucket.cpp
 tests/test-sycl-fattn-rel-bias-source.py tests/test-sycl-fattn-buffer-owner-source.py tests/test-fattn-thread-local.cpp
 tests/CMakeLists.txt`. Message:
-`sycl: FA stages Inkling's rel bias and admits it only on routes that add it; none yet (llama.cpp-t30f)`.
+`sycl: FA stages Inkling's rel bias and admits it only on routes that add it; none yet (llama.cpp-vuw7)`.
 
 ---
 
@@ -2201,7 +2201,7 @@ Then the Mistral B70 and GPT-OSS B50 gates, once each. Sample GPU host backing b
 
 **Commit:** `ggml/src/ggml-sycl/fattn-esimd-f16.hpp ggml/src/ggml-sycl/fattn-vec-f16.hpp ggml/src/ggml-sycl/fattn.cpp
 tests/test-sycl-fattn-rel-bias-source.py`. Message:
-`sycl: ESIMD and VEC decode add Inkling's rel bias; SYCL admits single-query rel ops (llama.cpp-t30g-1)`.
+`sycl: ESIMD and VEC decode add Inkling's rel bias; SYCL admits single-query rel ops (llama.cpp-j0tt)`.
 
 ---
 
@@ -2305,7 +2305,7 @@ name only (`dispatch_debug_kernel` prints the kernel). If a forced name declines
 
 **Commit:** `ggml/src/ggml-sycl/fattn-xmx-f16-v2.hpp ggml/src/ggml-sycl/fattn.cpp
 tests/test-sycl-fattn-rel-bias-source.py`. Message:
-`sycl: the forced XMX-v2 decode kernels add Inkling's rel bias (llama.cpp-t30g-2)`.
+`sycl: the forced XMX-v2 decode kernels add Inkling's rel bias (llama.cpp-bd21)`.
 
 ---
 
@@ -2374,7 +2374,7 @@ reaches the leaf until 30h-2. 30h-2's step covers both. Optional: `GGML_SYCL_FA_
 
 **Commit:** `ggml/src/ggml-sycl/fattn-xmx-f16-v2.hpp ggml/src/ggml-sycl/fattn.cpp
 tests/test-sycl-fattn-rel-bias-source.py`. Message:
-`sycl: the XMX-v2 prompt kernel adds Inkling's rel bias (llama.cpp-t30h-1)`.
+`sycl: the XMX-v2 prompt kernel adds Inkling's rel bias (llama.cpp-ork9)`.
 
 ---
 
@@ -2462,7 +2462,7 @@ and GPT-OSS B50 gates, once each.
 
 **Commit:** `ggml/src/ggml-sycl/fattn-tile-f16.hpp ggml/src/ggml-sycl/fattn.cpp
 tests/test-sycl-fattn-rel-bias-source.py`. Message:
-`sycl: tile adds Inkling's rel bias; SYCL admits every rel op its routes carry (llama.cpp-t30h-2)`.
+`sycl: tile adds Inkling's rel bias; SYCL admits every rel op its routes carry (llama.cpp-baft)`.
 
 ---
 
@@ -2658,7 +2658,7 @@ void llama_kv_cache::set_input_kv_pos(ggml_tensor * dst, const llama_ubatch * ub
 9. `tests/test-inkling2-rel-attn-alloc.cpp` (30a) gains the fused arm:
 
 ```cpp
-// The graph after llama.cpp-t30i: the table goes into flash attention (ggml_flash_attn_ext_set_rel_bias), the mask is
+// The graph after llama.cpp-akc9: the table goes into flash attention (ggml_flash_attn_ext_set_rel_bias), the mask is
 // the raw F16 one, and the positions are two small inputs.
 static ggml_tensor * build_fused(ggml_context * ctx, const layer_weights & w) {
     ggml_tensor * q      = input(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, N_TOK, N_HEAD, 1), "q");
@@ -2684,7 +2684,7 @@ static ggml_tensor * build_fused(ggml_context * ctx, const layer_weights & w) {
    In `main`, after the dense check:
 
 ```cpp
-    const size_t fused = measure(build_fused, w, "fused (llama.cpp-t30i)");
+    const size_t fused = measure(build_fused, w, "fused (llama.cpp-akc9)");
     std::printf("fused: %.1f MiB, %.1fx smaller than dense\n", fused / MIB, (double) dense / fused);
     // the raw F16 mask (1 GiB) is the largest tensor left
     CHECK(fused < (size_t) 2 * 1024 * 1024 * 1024);
@@ -2694,7 +2694,7 @@ static ggml_tensor * build_fused(ggml_context * ctx, const layer_weights & w) {
 
 ```python
 """Source contract: with flash attention, Inkling's bias is read inside the op, and no dense bias is built
-(llama.cpp-t30i). Host-only: reads sources.
+(llama.cpp-akc9). Host-only: reads sources.
 
   S1. models/inkling2.cpp gathers nothing and names no distance input: it hands the table to build_attn;
   S2. the rel build_attn overload's flash-attention branch passes a llm_graph_attn_rel and gathers nothing;
@@ -2801,7 +2801,7 @@ cd "$WT"
 PATH=$HOME/miniconda3/bin:$PATH ./scripts/sycl-build.sh --dev llama test-inkling2-rel-attn-alloc test-flash-attn-rel-bias
 source /opt/intel/oneapi/setvars.sh --force
 ctest --test-dir build -R '^(test-inkling2-rel-attn-alloc|test-inkling2-rel-switch-source|test-flash-attn-rel-bias)$' --output-on-failure -V
-# expect "fused (llama.cpp-t30i): compute buffer <~1100> MiB" and "fused: ... x smaller than dense"
+# expect "fused (llama.cpp-akc9): compute buffer <~1100> MiB" and "fused: ... x smaller than dense"
 git grep -n '"kq_b"' -- src tools tests   # only the FA-off gather in llama-graph.cpp
 clang-format-19 --dry-run src/llama-graph.cpp 2>&1 | grep -c 'llama-graph.cpp:'    # compare with the base count
 ```
@@ -2839,7 +2839,7 @@ grep -cE '^ ?1, 2, 3, 4, 5, 6, 7, 8, 9, 10' inkling/t30/t30i-cpu-fa-on.txt inkli
 
 **Commit:** `src/llama-graph.h src/llama-graph.cpp src/llama-kv-cache.h src/llama-kv-cache.cpp src/models/inkling2.cpp
 tests/test-inkling2-rel-attn-alloc.cpp tests/test-inkling2-rel-switch-source.py tests/CMakeLists.txt`. Message:
-`llama: with flash attention Inkling's rel bias is read inside the op; no dense per-head mask (llama.cpp-t30i)`.
+`llama: with flash attention Inkling's rel bias is read inside the op; no dense per-head mask (llama.cpp-akc9)`.
 
 ---
 
