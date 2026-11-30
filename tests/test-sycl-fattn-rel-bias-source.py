@@ -542,10 +542,10 @@ def test_mutant_r3_force_screen_true():
     assert m != FATTN and "force" in closures(m)
 
 
-# R6. The forced names that take a rel op: those whose kernels add the bias, fallbacks included (a name whose kernel
-# declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2, llama.cpp-baft). Widened by
-# Inkling Task 30h-1 (llama.cpp-ork9) + xmx-v2 xmx-v2-tm16 xmx-v2-tm8 and 30h-2 + tile. Never onednn or xmx-v1: their
-# kernels get no rel arm (llama.cpp-7bwl).
+# R6. The forced names that take a rel op: those whose kernels add the bias. A listed XMX-v2 decode name whose kernel
+# declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2 (llama.cpp-baft). Inkling Task
+# 30h-1 (llama.cpp-ork9) adds xmx-v2 xmx-v2-tm16 xmx-v2-tm8; 30h-2 adds tile. Never onednn or xmx-v1: their kernels get
+# no rel arm (llama.cpp-7bwl).
 FORCE_TAKES_REL_SIG = "static bool ggml_sycl_fattn_force_path_takes_rel("
 FORCE_NAMES_TAKE_REL = {
     "vec", "esimd", "xmx-v2-decode", "xmx-v2-m1n64", "xmx-v2-decode-gqa", "xmx-v2-gqa",
@@ -563,15 +563,22 @@ def force_names(fattn: str) -> set:
     return set(re.findall(r'"([a-z0-9-]+)"', body(fattn, FORCE_TAKES_REL_SIG)))
 
 
+def force_name_handled(dispatch: str, name: str) -> bool:
+    return bool(re.search(r"\bstrcmp\(\s*force\s*,\s*\"" + re.escape(name) + r"\"\s*\)\s*==\s*0", dispatch))
+
+
 def force_screen_ok(fattn: str) -> bool:
     names = force_names(fattn)
     dispatch = body(fattn, "static void ggml_sycl_flash_attn_ext_dispatch_ncols(")
-    # every listed name is one the force block handles, so a typo cannot pass
-    handled = all(f'strcmp(force, "{n}") == 0' in dispatch for n in names)
+    # every listed name is one the force block still handles: a name the force block drops would take a rel op
+    # nowhere (test_mutant_r6_unhandled_name)
+    handled = all(force_name_handled(dispatch, n) for n in names)
     lookup = FORCE_TAKES_REL_LOOKUP.search(body(fattn, FORCE_TAKES_REL_SIG))
-    return names == FORCE_NAMES_TAKE_REL and not names & FORCE_NAMES_NEVER_REL and handled and bool(lookup)
+    return names == FORCE_NAMES_TAKE_REL and handled and bool(lookup)
 
 
+# The frozen list excludes onednn and xmx-v1, so the equality in force_screen_ok is what turns test_mutant_r6 and
+# test_mutant_r6_xmx_v1 red.
 def test_r6_force_names_never_onednn_or_v1():
     names = force_names(FATTN)
     assert names and not names & FORCE_NAMES_NEVER_REL
@@ -600,10 +607,13 @@ def test_mutant_r6_tile_early():
     assert m != FATTN and not force_screen_ok(m)
 
 
-# A misspelt name: listed but never handled by the force block.
+# A listed name the force block no longer handles: the xmx-v2-gqa alias dropped from the dispatch side, the list
+# unchanged.
 def test_mutant_r6_unhandled_name():
-    m = force_names_mutant('"xmx-v2-gqa",', '"xmx-v2-gqa-shared",')
-    assert m != FATTN and not force_screen_ok(m)
+    dispatch = body(FATTN, "static void ggml_sycl_flash_attn_ext_dispatch_ncols(")
+    new = re.sub(r"\s*\|\|\s*strcmp\(\s*force\s*,\s*\"xmx-v2-gqa\"\s*\)\s*==\s*0", "", dispatch, count=1)
+    m = FATTN.replace(dispatch, new, 1)
+    assert m != FATTN and force_names(m) == FORCE_NAMES_TAKE_REL and not force_screen_ok(m)
 
 
 def test_mutant_r6_lookup_true():
