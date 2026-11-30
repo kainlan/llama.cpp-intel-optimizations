@@ -633,6 +633,7 @@ static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
                                               int                      nb31,
                                               int                      nb32,
                                               int64_t                  nb33,
+                                              const fattn_rel_args     rel,
                                               const sycl::nd_item<3> & item,
                                               sycl::half *             slm) {
     static_assert(
@@ -702,6 +703,14 @@ static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
 
     const int this_sg_q_tile = sg_id % SG_ROWS_PER_Q;  // which Q-tile this SG covers
     const int sg_q_base      = this_sg_q_tile * TM;
+
+    // Inkling's rel bias rows of this sub-group's TM queries and this Q head; a row past ne01 is the empty row, which
+    // adds nothing (fattn-rel.hpp). Inkling Task 30h-1 (llama.cpp-ork9)
+    fattn_rel_row rel_rows[TM];
+#    pragma unroll
+    for (int r = 0; r < TM; ++r) {
+        rel_rows[r] = fattn_rel_row_at(rel, head, ic0 + sg_q_base + r, sequence);
+    }
 
     // Per-lane accumulator. `Acc_t` is a template parameter set by the
     // dispatcher: `float` on GGML_PREC_F32 (matches CUDA's KQ_acc_t=float
@@ -911,6 +920,12 @@ static void flash_attn_xmx_v2_f16_kernel_leaf(const char * __restrict__ Q_base,
 
                 if constexpr (use_logit_softcap) {
                     lane_QK[r] = logit_softcap * sycl::tanh(lane_QK[r]);
+                }
+
+                // rel bias of this lane's cell, after the softcap and outside the ALiBi slope
+                // (ggml_flash_attn_ext_set_rel_bias); a cell past ne11 is set to -FLT_MAX below
+                if (kv_start + kv_col + lane < ne11) {
+                    lane_QK[r] += fattn_rel_bias_at(rel_rows[r], kv_start + kv_col + lane);
                 }
 
                 if (maskh) {
@@ -1237,8 +1252,6 @@ template <int  D,
           bool f32_sv = false,
           bool kv_v8  = false>
 static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queue_ptr stream) {
-    GGML_ASSERT(params.rel.table == nullptr &&
-                "launch_fattn_xmx_v2_f16_leaf: no rel bias arm until Inkling Task 30h-1 (llama.cpp-ork9)");
     using slm_layout            = fattn_v2_slm<D, ncols, /*s_half=*/f32_sv>;
     constexpr int sg_rows_per_q = (ncols + TM - 1) / TM;
     constexpr int nthreads      = sg_rows_per_q * XMX_V2_SG;
@@ -1271,6 +1284,9 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
     const int      nb31 = params.nb31, nb32 = params.nb32;
     const int64_t  nb33 = params.nb33;
 
+    // Inkling's rel bias (fattn-rel.hpp); rel.table == nullptr adds nothing. Inkling Task 30h-1 (llama.cpp-ork9)
+    const fattn_rel_args rel = params.rel;
+
     // The kv_v8 leaf stores K and V to SLM as dwords, so its accessor holds
     // uint32_t: an accessor provides storage for its element type, which makes
     // the base 4-byte aligned by type. It is the same bytes (TOTAL halves, an
@@ -1294,7 +1310,7 @@ static void launch_fattn_xmx_v2_f16_leaf(const fattn_params & params, dpct::queu
                                                                    kv_is_fp8, TM, TK, TN, f32_sv, kv_v8>(
                                      Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale_v, max_bias, m0, m1,
                                      n_head_log2, logit_sc, ne01, ne02, nb01, nb02, nb03, ne11, ne12, nb11, nb12, nb13,
-                                     nb21, nb22, nb23, ne30, ne32, ne33, nb31, nb32, nb33, item,
+                                     nb21, nb22, nb23, ne30, ne32, ne33, nb31, nb32, nb33, rel, item,
                                      reinterpret_cast<sycl::half *>(
                                          slm.template get_multi_ptr<sycl::access::decorated::no>().get()));
                              });

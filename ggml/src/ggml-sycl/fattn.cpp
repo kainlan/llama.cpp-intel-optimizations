@@ -2617,11 +2617,12 @@ bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
 // Shape-aware FA dispatch table (5edo8.5)
 // =============================================================================
 
-// The GGML_SYCL_FA_FORCE_PATH names whose kernels add Inkling's rel bias. A listed XMX-v2 decode name whose kernel
-// declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2 (llama.cpp-baft), so a forced
-// rel op either gets the bias or aborts. A forced rel op with any other name takes the normal dispatch. "onednn" and
-// "xmx-v1" never join (llama.cpp-7bwl). Inkling Task 30g-2 (llama.cpp-bd21). Inkling Task 30h-1 (llama.cpp-ork9) adds
-// the XMX-v2 leaf names "xmx-v2", "xmx-v2-tm16" and "xmx-v2-tm8"; Inkling Task 30h-2 (llama.cpp-baft) adds "tile".
+// The GGML_SYCL_FA_FORCE_PATH names whose kernels add Inkling's rel bias. A listed XMX-v2 name (decode or leaf) whose
+// kernel declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2 (llama.cpp-baft), so a
+// forced rel op either gets the bias or aborts. A forced rel op with any other name takes the normal dispatch.
+// "onednn" and "xmx-v1" never join (llama.cpp-7bwl). The decode names are Inkling Task 30g-2's (llama.cpp-bd21); the
+// XMX-v2 leaf names "xmx-v2", "xmx-v2-tm16" and "xmx-v2-tm8" are Inkling Task 30h-1's (llama.cpp-ork9); Inkling Task
+// 30h-2 (llama.cpp-baft) adds "tile".
 static bool ggml_sycl_fattn_force_path_takes_rel(const char * force) {
     const char * const names[] = {
         "vec",
@@ -2636,6 +2637,9 @@ static bool ggml_sycl_fattn_force_path_takes_rel(const char * force) {
         "xmx-v2-gqa-split-packed",
         "xmx-v2-gqa-split-packed-k32",
         "xmx-v2-gqa-split-packed-k16",
+        "xmx-v2",
+        "xmx-v2-tm16",
+        "xmx-v2-tm8",
     };
     for (const char * n : names) {
         if (strcmp(force, n) == 0) {
