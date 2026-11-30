@@ -97,7 +97,7 @@ on each merge commit.
 | Track | Tasks | Description |
 |-------|-------|-------------|
 | A | 1 | Docs: intent, life cycle, reclaim rule, staging extension, open deviations |
-| C | 2, 3, 4a, 4b, 4c, 4d, 4e, 4f, 5a, 5b, 5c, 6, 7, 8a, 8b, 8c, 8d, 8e, 8f, 10, 8g, 9, 11 | Lease proof, then the RECLAIMABLE state (revivable retire), reclaim on a miss, the free + reclaimable room figure and its readers, guard removal, a profiling run's miss, lazy synchronize |
+| C | 2, 3, 4a, 4b, 4c, 4d, 4e, 4f, 4g, 5a, 5b, 5c, 6, 7, 8a, 8b, 8c, 8d, 8e, 8f, 10, 8g, 9, 11 | Lease proof, then the RECLAIMABLE state (revivable retire), reclaim on a miss, the free + reclaimable room figure and its readers, guard removal, a profiling run's miss, lazy synchronize |
 | B | 12, 13a, 14a, 14b, 16a, 16b, 13b, 15, 17a, 17b | Evict as a drop to the file mapping, admit from the mapping, ring staging, pricing |
 | D | 18a, 18b, 18c, 19a | Keep clean copies; a batch keeps its own kept copies from its mints' reclaim |
 | E | 20, 21 (one per census row), 22a, 23 | Census, sizing fixes, the raw device exit refuses by name, the dead host fallback goes |
@@ -114,12 +114,12 @@ digraph dependencies {
     "L0" -> "L0b";
     "4a" -> "4b";
     "4a" -> "4c";
-    "4c" -> "4d"; "4d" -> "4e"; "4e" -> "4f";
+    "4c" -> "4d"; "4d" -> "4e"; "4e" -> "4f"; "4f" -> "4g";
     "3" -> "5b";
     "3" -> "5c"; "5a" -> "5c";
     "3" -> "6"; "4a" -> "6"; "4b" -> "6"; "5b" -> "6"; "5c" -> "6";
     "3" -> "7"; "6" -> "7";
-    "3" -> "8a"; "4c" -> "8a"; "4d" -> "8a"; "4e" -> "8a"; "4f" -> "8a"; "6" -> "8a"; "7" -> "8a";
+    "3" -> "8a"; "4c" -> "8a"; "4d" -> "8a"; "4e" -> "8a"; "4f" -> "8a"; "4g" -> "8a"; "6" -> "8a"; "7" -> "8a";
     "6" -> "8b"; "8a" -> "8b";
     "8a" -> "8c"; "8b" -> "8c";
     "8a" -> "8d"; "8b" -> "8d"; "8c" -> "8d";
@@ -587,12 +587,12 @@ Two ordering facts:
 
 | File/Directory | Tasks | Conflict Risk |
 |----------------|-------|---------------|
-| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 4d (R13's row and exits; after 4c), 4e (row P3 and the census intro; after 4d), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
+| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 4d (R13's row and exits; after 4c), 4e (row P3 and the census intro; after 4d), 4f (rows R5a, R8, R9 and R10; after 4e), 4g (rows R1, R2 and R5c; after 4f), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
 | `docs/design/sycl-canonical-memory-architecture.md` | 1, 8a, 9, 18b, 22a, 23 | Low: disjoint lines (T1 184 and 773-785, T22a section 3, the L4 row 1598 for 8a and 23), except the L4 row, where T8a reorders the per-device cache locks to the code's nesting and inserts `retired_room_mutex_`, and T23 drops `managed_allocs_mutex_` (no dependency orders them: whichever merges second rebases over the other's edit of the same line and keeps T8a's order), and except T1's deviation list after 184, one line each for 9, 18b and 22a (unordered among themselves: rebase over the neighbour's one-line change) |
 | `.claude/rules/sycl-backend.md`, `CLAUDE.md` | 1 | None (CLAUDE.md only on the lead's yes) |
 | `ggml/src/ggml-sycl/unified-cache.cpp` | 5b, 5c (the expert host fallback, uc 10432-10593), 6, 7, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 11, 12, 13a, 14b, 15b (uc 37225-37336), 18a, 18b, 18c, 21-d (llama.cpp-75zh, `moe_preallocate_inference_buffers` uc 30172, request 30209), 22a, 22b, 23 | **High.** One worktree per task, merged in dependency order. At most 2 concurrent, T21-d counted among them (round 10, M-2), and only when their functions are disjoint: deferred-free/retire/zone code (C) vs loan/admit code (B, D) vs `unified_alloc`/`allocate` (E) vs the load-time planners (15b, 21-d). Rebase before review. |
 | `ggml/src/ggml-sycl/unified-cache.hpp` | 5b, 5c (the refusal counter's declaration), 6, 7, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 12, 13a, 15b (beside uh 2606), 18a, 18b, 18c, 22b, 23 | High: same rule as uc |
-| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 4d (the batched executor's lease hold, inside the one lambda), 4e (the lease setter, its restore guard and its private seam), 8a (step 12: the comment at gs 48456-48460, and nothing else), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14a (probe case), 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 4d (the batched executor's lease hold, inside the one lambda), 4e (the lease setter, its restore guard and its private seam), 4f (the hold type `moe_ptr_table_bundle_hold` and the decode readers R5a, R8, R9 and R10; after 4e), 4g (R2 and R5c; R1 is in `mmvq.cpp`; after 4f), 8a (step 12: the comment at gs 48456-48460, and nothing else), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14a (probe case), 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
 | `ggml/src/ggml-sycl/ggml-sycl-test.hpp` | 4b, 4e, 8c, 12, 13a, 13b, 14a, 14b, 18a, 18b, 19a | Medium: append-only declarations |
 | `ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp` | 4b, 8c (header lines and one `run_case`), 12, 13a, 13b, 14a, 14b, 18a, 18b, 18c, 19a | Medium: append-only `run_case` lines |
 | `tests/test-sycl-moe-exec-window-source.py`, `tests/test-sycl-moe-pp-batched-types-source.py` (existing contracts of the batched executor) | 4d (regrades the drain claims; `test-sycl-moe-gate-up-role-source.py` is run, not edited) | None (single task) |
@@ -609,7 +609,7 @@ Two ordering facts:
 | `ggml/src/ggml-sycl/expert-prefetch.cpp` | 21-f (llama.cpp-dyrs, `ExpertPredictor::predict_pregate` 860, request 931) | None |
 | `docs/design/sycl-mmap-host-tier.md` | 16b (the ring bounce named a materialization in the Gates list, 4238-4256; round 10, M-7) | None |
 | `ggml/src/ggml-sycl/zone-sizing.hpp/.cpp` | 21 instances, 22b | Low: one T21 per row, each its own function |
-| `scripts/sycl-alloc-zone-contract/debt.json`, `allowlist.json`, `README.md` | 4d (one allowlist entry), 6, 21, 22a, 23 | High but mechanical: re-key on merge; never hand-merge, re-run the checker; README 22-26 is 23 → 22a |
+| `scripts/sycl-alloc-zone-contract/debt.json`, `allowlist.json`, `README.md` | 4d (one allowlist entry), 4f (one allowlist entry), 6, 21, 22a, 23 | High but mechanical: re-key on merge; never hand-merge, re-run the checker; README 22-26 is 23 → 22a |
 | `scripts/check-sycl-alloc-zone-contract.py` | 22a | None |
 | `tests/test-sycl-raw-gate-source.py` | 22a, 22b, 23 | Sequential (23 → 22a → 22b) |
 | `tests/test-sycl-moe-expert-loan-source.py`, `tests/test-sycl-moe-expert-admit-source.py` | 9 (loan-source only), 13a, 13b, 14b, 18b, 18c | Medium: each adds its own pins. T18b and T18c merge after T13a, T13b and T14b (the graph orders them). T9, T13a, T13b and T14b all edit the loan-source gate with no edge between T9 and the other three: whichever merges second rebases over the other's pins and re-runs the gate (round-4 M5) |
@@ -631,7 +631,7 @@ Two ordering facts:
 | `tests/test-sycl-lifecycle-source-contract.py` | 8c (the retirement release check and one mutant) | None |
 | `tests/test-sycl-moe-stream-enqueue-source.py` | 16a, 16b | Sequential (16a → 16b): disjoint pins |
 | `tests/test-sycl-mem-copy-mapped-bounce-source.py`, `tests/test-sycl-moe-stream-bounce-source.py` | 14a, 16b (each creates its own) | None |
-| New single-task source contracts: `test-sycl-mem-handle-eviction-gate-source.py` (2), `test-sycl-moe-ptr-table-lease-census-source.py` (4a, then 4c, 4d, 4e, sequential), `test-sycl-direct-stage-source-lease-source.py` (5a; 5c adds a pinned block and its table row), `test-sycl-model-reclaim-release-source.py` (6, round 10c), `test-sycl-mem-copy-mapped-bounce-source.py` (14a), `test-sycl-<cohort>-zone-source.py` (each T21), `test-sycl-moe-swap-driver-source.py` (15, read) | as listed | None |
+| New single-task source contracts: `test-sycl-mem-handle-eviction-gate-source.py` (2), `test-sycl-moe-ptr-table-lease-census-source.py` (4a, then 4c, 4d, 4e, 4f, 4g, sequential), `test-sycl-direct-stage-source-lease-source.py` (5a; 5c adds a pinned block and its table row), `test-sycl-model-reclaim-release-source.py` (6, round 10c), `test-sycl-mem-copy-mapped-bounce-source.py` (14a), `test-sycl-<cohort>-zone-source.py` (each T21), `test-sycl-moe-swap-driver-source.py` (15, read) | as listed | None |
 | `ggml/src/ggml-sycl/CMakeLists.txt` (test registrations) | 2, 3, 5c (the mock's pinned-refusal registration, after T3's block; round 10d), 8g (the mock's profiling registration, after T3's block), 16a | Low: disjoint blocks |
 | New docs: `docs/backend/sycl-lazy-reclaim-mock-findings.md`, `sycl-mapped-expert-drop-spike.md`, `sycl-raw-exit-census.md`, `artifacts/lazy-reclaim-census/`, `docs/backend/data/lazy-reclaim/` | 3, 12, 20 (its census reads uc, uh and gs and edits none), L0 (done: `baseline-9f4b7c0e3.md`), L0b (`baseline-<M0b>.md`; round 10d, M-2), 24 (`README.md`) | None |
 
@@ -4649,22 +4649,983 @@ git commit -F <msg-file> -- ggml/src/ggml-sycl/ggml-sycl.cpp ggml/src/ggml-sycl/
 - **Gate registration:** no ctest added. The case lives in an existing one.
 
 ### Task 4f: The four pointer-table decode readers hold their bundle when an exception leaves after work is queued (llama.cpp-xhqt)
+**Status (drafted 2026-11-29, revised after review round 1):** written against `task/lr-t4c` at add75e6f6, Task 4c's
+tip. That tip merges master 899ceee20, and the lead measured it on the device (tracker c-1v54). Every `gs` cite
+(`ggml/src/ggml-sycl/ggml-sycl.cpp`) and every other cite in this section is at add75e6f6.
 
-> **Status (2026-11-29): ticketed, section not written.** Found by Task 4c's spec review. This section is drafted,
-> to the same standard as Tasks 4d and 4e, against Task 4c's merged tip, and reviewed before an implementer starts.
+**Measured in revision round 1, on a scratch tree.** The tree is `git archive add75e6f6`, which does not include
+4d and 4e. The drafter applied this section's GREEN edits to `gs`, the census contract and the allowlist there. No
+build and no GPU work. On that tree:
+- The edited `gs` regions are as `clang-format-19 --style=file` writes them, with one `--lines` range per hunk. A
+  second pass changes nothing. The code blocks below are copied from that formatted text.
+- RED (contract edits on the unedited `gs`): rc 1, `23/26 checks passed`. It fails at exactly `[snapshot-count]`,
+  `[decode-readers]` and `[bundle-hold]`; the messages are quoted under RED.
+- GREEN: `26/26 checks passed` and `moe ptr-table lease census source contract: PASS`.
+- `--self-test`: `PASS (68/68 mutants caught, 20/20 benign cases pass, unmutated tree passes)`, in 37 s.
+- The alloc-zone contract:
+  - without the new allowlist entry: rc 1, `FAIL: 1 finding(s)`, at
+    `ggml-sycl.cpp::moe_ptr_table_bundle_hold::~moe_ptr_table_bundle_hold::catch_clause:all#0`;
+  - with the entry: rc 0, `PASS: no new violation, no stale debt, no stale allowlist entry`.
+- `GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py`: `lifecycle source contract: PASS`.
+- `audit-sycl-static-storage.py --check`: rc 1, stale. This is expected: the edit shifts function spans. Regenerate
+  the CSV.
+- The patches are in `<scratchpad>/lazy-reclaim-plan/t4f-scratch/` (`gs.patch`, `census.patch`, `allowlist.patch`)
+  as an aid while that directory lasts. This section is the authoritative text.
 
-**Track:** C  **Depends on:** 4c (the readers' retain blocks), 4d and 4e (the same census contract and doc section;
-file order only). Must merge before 8a.
+The table gives the census counts. Tasks 4c, 4d and 4e merge before this task starts. Only the bottom two rows
+depend on 4d's and 4e's stated deltas.
 
-**What is known (from the review, cites at `task/lr-t4c` 8b6da64d6).** R5a (BF16 direct, gs 90977-90993), R8 (decode
-direct, gs 94163-94180), R9 (pair GLU, gs 96773-96806) and R10 (cached-Q8 down, gs 96941-96959) call the cached-bundle
-getter and retain AFTER their dispatch. A throw after the dispatcher's first submission and before the block (a later
-launch, the Q8 publish, the profiler's record, the getter's allocation, the retain's own publication) leaves with a
-kernel queued and nothing retained. `ggml_sycl_mul_mat_id`'s function-try-block sends a resource-exhaustion error to
-the CPU fallback and the graph goes on, so a later layout release can clear the slots and the bag with no barrier
-while that kernel is still queued. The code before Task 4c had the same exposure on every exit. The fix's shape is
-Task 4d's: take the bundle before the dispatch and hold it in a scope guard that retains to the kernel's event on a
-returning exit and to a barrier on the stream when unwinding, with no host wait on the returning path.
+| Tree | Checks | Mutants | Benign |
+|---|---|---|---|
+| add75e6f6 (measured, c-lv5v and this round) | 25 | 57 | 19 |
+| add75e6f6 + this task (measured, scratch tree) | 26 | 68 | 20 |
+| + 4d (+6 mutants, +2 benign) + 4e (+5 mutants), the step-0 tree | 25 | 68 | 21 |
+| step-0 tree + this task | 26 | 79 | 22 |
+
+What 4d and 4e change before this task starts (review r1, item 8). Step 0 re-derives all of it.
+- **Counts.**
+  - 4e's "reads 9 to 10" (plan 4573) is the `BAG_SITES` reads comment, not `GS_SNAPSHOT_READERS`.
+  - 4e's seam calls no getter, so step 0 still reads 9 snapshot-and-getter readers, and the RED message's "9" holds.
+- **Line drift.**
+  - 4e inserts `moe_lease_bag_restore_on_throw` and a private seam at the setter (gs 74198-74231 here). That is above
+    every reader, so every reader's gs line moves by 4e's insertion.
+  - 4d edits only R13's executor lambda (gs 101900 onwards at its base), below R10.
+- **Names.**
+  - 4d's `pp_onednn_batched_lease_hold` is local to its lambda. It also has `hold_until` and `held = true;`, but it
+    lies outside every 4f window. `decode-readers` counts `hold_until` only in the windows, so it is unaffected.
+  - 4d's anchors stay unique after this task:
+    - the census mutant `r13-hold-held-before-publication`, on the publication and `held = true;`;
+    - pp-batched-types' `hold_until(drained);`, and its barrier with `gemm_events`.
+    This task's texts are `hold_until(table_done)`, `hold_until(kernel_event)` and
+    `hold_until(queue.ext_oneapi_submit_barrier())`.
+  - This task's `HOLD_PUBLISH` and `HOLD_BARRIER` stay unique after 4d.
+  - `HOLD_KEEP_LINE` is unique. `keep_shared_handles_after_failed_wait` occurs once in gs today, in R5b, on
+    `shared_bundle`.
+- **LIMITS bullet on covers that run as destructors** (contract 135-139 here). 4d rewrites it: "the three helpers"
+  becomes R13_WORDS. Extend 4d's text there, not the add75e6f6 text (RED step 6, last bullet).
+- **Allowlist.** 4d adds its hold's entry next to `E-MOE-BF16-GROUPED-HOLD` (allowlist.json 354). The contract does
+  not care about the order.
+
+**Track:** C  **Depends on:** 4c (the readers' retain blocks this task replaces). 4d and 4e touch the same census
+contract, doc section and alloc-zone allowlist. This task uses none of their code, so that dependency is on file
+order only.  **Must merge before:** Task 8a (llama.cpp-0qj1). From 8a on, a zone miss reclaims room in the middle of
+a graph, so a layout release that drops an expert under a still-queued kernel gets its room handed out sooner.
+**Sibling:** llama.cpp-9c1l ("T4g": the prompt readers R1, R2 and R5c). It depends on this task and blocks 8a.
+
+**File scope** (lines at add75e6f6):
+- `ggml/src/ggml-sycl/ggml-sycl.cpp`:
+  - the new file-scope type `moe_ptr_table_bundle_hold`, between the `}` at gs 91089 and R5a's header comment
+    (gs 91091);
+  - R5a, `ggml_sycl_mul_mat_id_bf16_direct` (gs 91096):
+    - the snapshot comment at gs 91160-91162;
+    - the hold, declared before `bool submitted = false;` (gs 91184);
+    - the retain comment and block at gs 91190-91200, which become one `hold_until`;
+  - R8, the decode direct route in `ggml_sycl_mul_mat_id`:
+    - the hold, declared between `bool direct_event_set = false;` (gs 94369) and the dispatch (gs 94370);
+    - the comment and block at gs 94374-94387;
+  - R9, the pair GLU:
+    - two holds, after the S2 timing block (gs 96972-96979) and before the dispatch (gs 96980);
+    - the comment and block at gs 97000-97013;
+  - R10, the cached-Q8 down:
+    - the hold, between `bool down_event_set = false;` (gs 97146) and `ok_down =` (gs 97148);
+    - the comment and block at gs 97155-97166.
+- `tests/test-sycl-moe-ptr-table-lease-census-source.py`:
+  - docstring: bullets 37-56, the red-list sentence 65-67, LIMITS 84-87 and 105-110, the premise at 96-102, and the
+    covers bullet at 135-139 (on top of 4d's text);
+  - `GS_SNAPSHOT_READERS`, with its comment at 553-557 and message at 589-592;
+  - the docstrings of `snapshot_readers` (596-598) and `check_snapshots_retained` (613-615);
+  - `DECODE_READERS`, `SHARED_BUNDLE` and `decode_retain_block` at 715-754;
+  - `check_decode_readers` at 757-807;
+  - a new check after `check_retention_guards` (1115-1127), with its row in `CHECKS` (1148-1193);
+  - the `decode-readers` title at 1174-1176;
+  - mutant constants at 1228-1269, mutants at 1330-1339, 1359-1450 and 1520-1526;
+  - benign cases at 1591-1594, 1599-1605 and 1656-1662.
+- `scripts/sycl-alloc-zone-contract/allowlist.json`: one `G-CATCH` entry, next to `E-MOE-BF16-GROUPED-HOLD` (354).
+- `docs/backend/sycl-memory-design.md`:
+  - rows R5a (2026), R8 (2034), R9 (2035) and R10 (2036);
+  - "every exit that does not throw" at 2148;
+  - the census section's line-base sentence.
+- `docs/backend/sycl-static-storage-inventory.csv`: regenerate it (`--check` reports it stale; measured).
+
+Not edited:
+- `mmvq.cpp` and `moe-bf16-direct.cpp` are read only.
+- `mem-handle.{hpp,cpp}`: every call the hold makes already exists.
+
+**Description.**
+
+*Where each reader holds its bundle today.* R5a, R8, R9 and R10 get the table's cached dispatch bundle
+(`ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle`, gs 74164-74195) only after their dispatch has returned. They
+retain it in a bare block just before the `if` on the dispatch's result:
+
+| Reader | Block |
+|---|---|
+| R5a | gs 91196-91200 |
+| R8 | gs 94380-94387 |
+| R9 | gs 97000-97013 |
+| R10 | gs 97157-97166 |
+
+Each dispatcher submits on `ctx.stream()`. The census pins this through `const queue_ptr stream = ctx.stream();`
+(contract 676-680).
+
+*The window an exception can escape through.* Several calls between the dispatcher's first submission and the
+retain can throw. When one does, the exception leaves the reader with a queued kernel that reads the table, and the
+reader holds nothing of its own for it. The table under "Exposure per reader" lists those calls.
+
+*Which exception goes where.*
+- `sycl::exception`:
+  - `ggml_sycl_mul_mat_id`'s function-try-block catches it at gs 104501. It passes it to the `sycl::exception`
+    overload of `ggml_sycl_try_dispatch_resource_exhaustion_fallback` (gs 61901-61927).
+  - Under recording that overload rethrows (61904-61909). For any code other than resource exhaustion it returns
+    false (61910-61925), and the handler exits fatally (gs 104531).
+  - Otherwise it runs `ggml_sycl_run_resource_exhaustion_recovery` (61856-61899): the CPU fallback
+    (`ggml_sycl_cpu_fallback_graph`, gs 61544), then the graph goes on. If the fallback fails, it throws
+    `ggml_sycl_fallback_error` (61898).
+- `std::bad_alloc`, `std::system_error` from a lock, `std::length_error`: these pass `ggml_sycl_mul_mat_id` and reach
+  the `std::exception` handler in `ggml_sycl_compute_forward_impl` (gs 107979-107986). That is a fatal exit
+  (`ggml_sycl_fatal_exit`, common.cpp 898-909, `std::_Exit`) outside recording, and a rethrow under it.
+- `ggml_sycl_fallback_error`: nothing in mmvq.cpp or moe-bf16-direct.cpp throws one; both files contain 0
+  occurrences. The dispatchers' callees in other files were not traced. The fix covers every exception, so that
+  changes nothing.
+
+*Why nothing has gone wrong yet.* Today the stream gets drained before a release could matter, but only by side
+effect:
+- The CPU fallback waits only when it stages a non-output device tensor (gs 61707-61711) or copies a device `dst`
+  back (gs 61777-61783). Both go through `mem_copy`, whose `wait_and_throw` is at mem-ops.cpp 1365. Queues are
+  in-order (common.hpp 8955-8959).
+- With `GGML_BACKEND_DL`, the fallback throws `ggml_sycl_fallback_error` at once (gs 61545-61549). Only
+  `graph_compute`'s catch then waits (gs 135191). Before that wait it runs the lazy cancel step and the quarantine
+  (gs 135178-135182).
+- Under recording none of these readers runs:
+  - R5a throws before any work (gs 91104-91109);
+  - R8 is not admissible (moe-decode-hostpath.hpp 133-135);
+  - the pair block requires `!g_ggml_sycl_graph_recording` (gs 96484), and R10 sits inside it (gs 97014 → 97148).
+
+None of those drains is a hold the reader owns. The ownership rule is "hold the mem_handle until the SYCL event is
+done", and rows P10 and P1 of the census drop the bag and clear slots with no barrier.
+
+*The decision (lead ruling 2026-11-29, Q1 = A).* Each reader owns a hold. Pinning the incidental drains by contract
+was rejected: it would make an incidental host wait load-bearing, against the "no host waits" design. The precedents
+make the same choice: `mmvq_deferred_temp_release` (mmvq.cpp 1275 onwards) and `moe_bf16_grouped_hold` (gs 91376)
+both submit from a destructor while unwinding and catch the failure.
+
+*What this task does.* Each reader takes its bundle BEFORE its dispatch, into a scope object of type
+`moe_ptr_table_bundle_hold`:
+- On every exit that returns, the reader hands the hold the dispatch's event, or a barrier on `ctx.stream()` when
+  the dispatcher set none. That is the same event as today.
+- On any other exit, the hold's destructor holds the bundle to a barrier on the same stream.
+- If the barrier or the publication throws there, the bundle is kept (parked, or leaked), never released.
+
+Nothing waits on the host. No reader is dropped: each one runs at least the getter and the retain's publication
+between its first submission and its retain.
+
+*Exposure per reader: the throwing calls between the first submission and the retain, at add75e6f6.*
+
+Every reader runs the getter and the publication:
+- The getter takes the bundle mutex's `lock_guard` (gs 74170): `std::system_error`.
+- On a cache miss the getter also runs these, which throw `std::bad_alloc` or `std::length_error`:
+  - the inner snapshot, called with `moe_dispatch_bundle_dedup::NONE` (gs 74181): its reserve at 74150 and its
+    push at 74146;
+  - `handles.reserve` (gs 74183);
+  - `make_shared` (gs 74189).
+- The publication is `publish_handles_until_event` (mem-handle.cpp 2947-2987). It runs `call_once` (2969), builds
+  the gates vector (2976), takes the store's lock (2979) and pushes (2980): `std::bad_alloc` or `std::system_error`.
+  Its `owner_control_ids` (2971) does not run for a shared-only publication, whose `handles` is empty.
+- A reader with no event first submits `ext_oneapi_submit_barrier()`: `sycl::exception`.
+
+| Reader | Throwing calls after its first submission and before its retain block | Reaches |
+|---|---|---|
+| R5a | A later token chunk's `q.submit` (moe-bf16-direct.cpp 49, in the launch loop at 181-191). `*event = last` is set only after the loop (192). When `GGML_SYCL_KERNEL_PROFILE` is on, the profiler's `ggml_sycl_kernel_profile_record_event` (sycl-kernel-profiler.hpp 130-142). Then the getter and the publication. | `sycl::exception`: MMID's handler, which may run the CPU fallback. `bad_alloc` and `system_error`: forward_impl, fatal. |
+| R8 | In `mmvq_moe_batched_dispatch` (mmvq.cpp 17613-18853), after the quantize (17760/17763): the compact-list build (17980), which reads the table, and the `kernel_deps.push_back` after it (17982); the kernel's submit in the switch (18013-18718); and the `GGML_SYCL_MOE_BATCHED_VALIDATE` debug vector (18741), outside its try (18742). Then the barrier when no event was set, the getter and the publication. | The same split. |
+| R9 | In `mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa` (mmvq.cpp 19080-20419), after its quantize: the later kernels (19367-20237); the fused store `mxfp4_moe_tg_store_down_q8_soa_artifact` (20279); the Q8 publish `mxfp4_moe_tg_publish_q8_soa` (20325) and the vector `push_back` before it (20321); the profile records under `GGML_SYCL_MXFP4_TG_PROFILE` / `_PP_PROFILE` (20390, 20397; mmvq.cpp 194-201, 212-219). Then the barrier, the gate getter and its publication, and the up getter and its publication. A throw between the gate retain and the up retain leaves the up table unheld. | The same split. |
+| R10 | On the default path, one kernel submit (21198). After it, the dispatcher throws nothing except the same pair's profile records (21244, 21248). On the grouped XMX paths, later chunk submits (20902, 20916, 21042, 21092). Then the getter and the publication. The event is set on success, so no barrier is submitted. | The same split. |
+
+*Fifth readers.*
+- R5b (`ggml_sycl_mul_mat_id_nvfp4_resident_decode`, gs 92017) already has the shape this task gives the other
+  four:
+  - it takes its bundle before the submit (gs 92119-92121);
+  - it arms its guard before the submit;
+  - it retains an lvalue copy (gs 92137).
+  Its guard waits on the host in its destructor (gs 91975 onwards). This task does not touch it.
+- R1, R2 and R5c are prompt readers. They take or retain their bundle after their dispatch, so they have the same
+  gap. They stay out of this task, and llama.cpp-9c1l ("T4g") owns them (lead ruling 2026-11-29, Q3 = A):
+  - R1 (mmvq.cpp 23101-23108) runs only inside `if (ne12 != 1) {` (gs 95928; its call is at gs 96124).
+  - R2 (gs 101020-101041) also has a returning exit that drops its snapshot unretained:
+    `if (!batched_ok) { return false; }` (gs 101033-101035) comes before its retain (gs 101038), after the
+    compact-list build may already have been queued.
+  - R5c's snapshot is at gs 103318, after its dispatch.
+
+**Acceptance criteria:**
+- [ ] Step 0, on the tree this task starts from (4c, 4d and 4e merged), before any edit:
+  - The census contract and its self-test pass. Record the check, mutant and benign counts (expected 25, 68 and
+    21).
+  - `PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/check-sycl-alloc-zone-contract.py --root .` prints
+    `PASS: no new violation, no stale debt, no stale allowlist entry` (rc 0). If it prints `FAIL: <n> finding(s)`,
+    stop and report.
+  - Re-derive every gs line in File scope with `cat ggml/src/ggml-sycl/ggml-sycl.cpp | grep -n '<anchor>'`.
+  - Re-derive the 4d and 4e items listed under Status.
+- [ ] RED (contract first, code untouched): the census contract exits 1 with `23/26 checks passed`. It fails at
+  exactly `[snapshot-count]`, `[decode-readers]` and `[bundle-hold]`, with the messages quoted under RED below.
+- [ ] GREEN:
+  - The census prints `26/26 checks passed` and `moe ptr-table lease census source contract: PASS`.
+  - `--self-test` passes with 1 check, 11 mutants and 1 benign case more than step 0. Expected: 79/79 and 22/22
+    (measured without 4d and 4e: 68/68 and 20/20).
+  - Each new mutant fails at the check named for it in the mutant table.
+- [ ] Each of the four readers declares its holds directly before its dispatch statement, and hands them the same
+  event its retain reads today. Its window holds no getter call and no shared or vector retain (`[decode-readers]`).
+- [ ] The hold type has one definition, which `[bundle-hold]` pins:
+  - its destructor holds to `queue.ext_oneapi_submit_barrier()`, and keeps the bundle on a throw;
+  - its publication passes an lvalue, and `held` is set after the publication;
+  - nothing in it waits on the host, and it has one handler;
+  - its sites are R5a's one and `ggml_sycl_mul_mat_id`'s four.
+- [ ] The alloc-zone contract passes with the new allowlist entry. Without the entry it reports exactly one finding,
+  in `moe_ptr_table_bundle_hold::~moe_ptr_table_bundle_hold` (measured).
+- [ ] `GGML_SYCL_WITNESS_CHECKS=1 PATH=/home/kainlan/miniconda3/bin:$PATH python3
+  tests/test-sycl-lifecycle-source-contract.py` passes.
+- [ ] `PATH=/home/kainlan/miniconda3/bin:$PATH python3 scripts/audit-sycl-static-storage.py` regenerates the CSV.
+  After that, `--check; echo rc=$?` prints `rc=0`.
+- [ ] The build passes (`./scripts/sycl-build.sh` in the task's worktree).
+  `ctest --test-dir build -N -R '^test-sycl-(moe-ptr-table-lease-census-source(-self-test)?|alloc-zone-contract)$'`
+  lists 3 tests, and the same regex with `--output-on-failure` passes. These are host-only text tests. Do not use
+  an unanchored regex: it also selects the alloc-zone mutation shards (`ggml/src/ggml-sycl/CMakeLists.txt`
+  186-201, TIMEOUT 600 each).
+- [ ] Formatting: `git-clang-format-19 --diff <step-0 sha> -- ggml/src/ggml-sycl/ggml-sycl.cpp` prints "clang-format
+  did not modify any files". Never `-i`.
+- [ ] Doc rows R5a and R8-R10 are regraded as below, and no line of the census section names `llama.cpp-xhqt` as
+  open.
+- [ ] Lead gates (device, lead only) pass as scored under "What the lead runs".
+
+**Implementation guide.**
+
+*RED.* No behavioural RED can be written here:
+- The publication seam `fail_next_retained_handle_publication_for_test()` (mem-handle.hpp 1029) can throw a
+  `bad_alloc` in the window.
+- But the readers need a model graph and real decode kernels to reach that window (Task 4c's ticket, c-b84k).
+- The hold is a file-scope type of the 138947-line `gs` TU, so the host mock cannot construct it alone.
+
+RED is therefore the regraded census, as in Tasks 4c and 4d. Each new check gets mutants that must fail at it.
+Make these contract edits first, then run the contract on the unfixed code.
+
+1. **`GS_SNAPSHOT_READERS`** goes from 9 to 5: R5a's, R2's and R5c's snapshots, R5b's getter call, and the hold
+   constructor's one getter call. The comment above the constant becomes:
+```python
+# gs snapshot sites: the definition, one private-test fixture, the cached bundle builder's inner call, and the readers
+# R5a, R2 and R5c. The readers also count each call of the cached bundle's getter: R5b's, and the one in
+# moe_ptr_table_bundle_hold's constructor, which R5a, R8, R9 (its gate and up tables) and R10 reach through their holds.
+```
+   - `check_snapshot_count`'s message tail becomes `the census counts %d: R5a, R2 and R5c's snapshots, R5b's getter
+     call and moe_ptr_table_bundle_hold's. %s`.
+   - The `snapshot_readers` docstring's parenthesis becomes "(R5b's, and the one in moe_ptr_table_bundle_hold's
+     constructor that R5a, R8, R9 and R10 reach)".
+   - `check_snapshots_retained` keeps its code. Its docstring's last sentence becomes: "The hold's constructor call
+     sits in the hold's own struct, whose closing brace ends its window, and hold_until's shared retain lies inside
+     it." `block_close` gives the member-initializer call the struct's braces (measured: `snapshots-retained`
+     passes).
+2. **Replace `DECODE_READERS`, `SHARED_BUNDLE` and `decode_retain_block`** (715-754). `RETAIN_SHARED` stays.
+   `SHARED_BUNDLE` has no user left.
+```python
+HOLD = "moe_ptr_table_bundle_hold"
+HOLD_DECL = HOLD + " %s(%s, ctx.device, *ctx.stream());"
+# The readers of a full-local table. Each one takes each table's cached bundle into a hold declared right before its
+# dispatch statement, in the dispatch's own block, on the weight whose table the dispatch reads, so the bundle is taken
+# before anything is queued and outlives every exit. Its window runs from the end of its dispatch statement to the `if`
+# on the dispatch's result, and its last statement hands each hold the event its kernels finish by, so it runs whether
+# or not the dispatch reports success: a refused dispatch may already have submitted part of its work. (row, its
+# dispatch, the end of its window, its holds as (name, weight), the event, what the dispatch statement holds to set
+# that event, and whether the event has a `_set` flag and a barrier stands in when it is clear)
+DECODE_READERS = [
+    ("R5a", R5A_DISPATCH, flex("if (!submitted) {"), [("table_hold", "src0")], "kernel_event", R5A_HANDED, False),
+    ("R8", R8_DISPATCH, flex("if (direct_ok) {"), [("table_hold", "src0")], "direct_event", None, True),
+    ("R9", R9_DISPATCH, flex("if (ok_glu) {"), [("gate_hold", "pair.gate_weight"), ("up_hold", "pair.up_weight")],
+     "glu_event", None, True),
+    ("R10", R10_DISPATCH, flex("if (ok_down) {"), [("down_hold", "pair.down_weight")], "down_event", None, True),
+]
+RETAIN_SHARED = "retain_shared_handles_until_event_or_keep"
+
+
+def decode_holds_before(holds) -> re.Pattern:
+    """The hold declarations a decode reader's dispatch statement follows directly: one per table, in order, and
+    nothing between the last of them and the dispatch."""
+    return re.compile(r"\s*".join(flex(HOLD_DECL % hold) for hold in holds) + r"\s*$")
+
+
+def decode_hold_statement(event: str, holds, has_set: bool) -> re.Pattern:
+    """The statement that holds a decode reader's bundles on the paths that return. With a `_set` flag it is a block
+    opened by a bare `{` that binds table_done to the dispatch's event, or to a barrier on ctx.stream(), and hands
+    table_done to each hold. Without one (R5a) it is each hold handed the event itself."""
+    if has_set:
+        parts = [flex("{ const sycl::event table_done = %s_set ? %s : ctx.stream()->ext_oneapi_submit_barrier();" % (
+            event, event))]
+        done = "table_done"
+    else:
+        parts, done = [], event
+    parts += [flex("%s.hold_until(%s);" % (name, done)) for name, _ in holds]
+    if has_set:
+        parts.append(r"\}")
+    return re.compile(r"\s*".join(parts))
+```
+3. **In `check_decode_readers`:**
+   - Rename the loop variable `weights` to `holds`.
+   - Right after `statement` is computed, add:
+```python
+        # Comments are blanked to whitespace, so strip it before bounding the look-back: a long comment between the
+        # holds and the dispatch must not push the declarations out of the window.
+        head = bare[:hits[0].start()].rstrip()[-2000:]
+        assert decode_holds_before(holds).search(head), "gs: %s: the dispatch is not directly preceded by %s, so a " \
+            "bundle is taken after work is queued, on another weight or stream, or not at all" % (
+                row, " ".join(HOLD_DECL % hold for hold in holds))
+```
+   - Replace the `block = decode_retain_block(` assertion and the bundle-name loop with:
+```python
+        block = decode_hold_statement(event, holds, has_set).search(window)
+        assert block, "gs: %s: no statement between the dispatch and `%s` (line %d) that hands %s to %s; one under " \
+            "that `if` or after it does not run on every path" % (
+                row, re.sub(r"\s+", " ", close.group(0)), line_of(bare, close.start()),
+                "table_done (its event, or a barrier on ctx.stream())" if has_set else event,
+                " and ".join(name for name, _ in holds))
+```
+   - In the four later messages, "the retain block" becomes "the hold statement".
+   - The `EXIT_WORDS` comment becomes: "A word that leaves the block before the hold statement runs, so the holds fall
+     back to their destructors' barrier instead of the dispatch's event. A call that throws is not one of them
+     (LIMITS)."
+   - The exit message's tail ("...kernel queued and its bundle not retained") becomes: "leaves before the holds are
+     handed the dispatch's event, so their destructors submit a barrier the returning path does not need".
+   - In the comments of `r8-block-under-event-set`, `r9-returns-before-its-hold`, `r10-retains-only-on-success` and
+     `r5a-retains-only-on-success`, "keeps nothing" or "leaves with its work queued" becomes "leaves its hold to the
+     destructor's barrier", and "holds no retain block" becomes "holds no hold statement". With the hold, an exit
+     before `hold_until` is still covered by the destructor, so these mutants now pin that the returning path hands
+     over the dispatch's event with no extra barrier.
+   - The final count becomes:
+```python
+        got = tuple(count(calls(name), window) for name in (CACHED_SNAP, RETAIN_SHARED, SNAP,
+                                                             "retain_handles_until_event", "hold_until"))
+        want = (0, 0, 0, 0, len(holds))
+        assert got == want, "gs: %s's window calls the cached bundle getter, the shared retain, the snapshot, the " \
+            "vector retain and hold_until %s times, want %s" % (row, got, want)
+```
+   - The `decode-readers` title in `CHECKS` becomes: "R5a, R8, R9 and R10 each take each table's cached dispatch
+     bundle into a hold declared directly before the dispatch, and hand it the dispatch's event (R8-R10: or a
+     barrier on ctx.stream()) in a statement that every path from the dispatch reaches".
+4. **Add `check_bundle_hold`** before the `# gs \`moe_ptrs_ptr(\` code sites.` block, and add its row to `CHECKS`
+   after `retention-guards`. `calls("catch")` matches `catch (...)`. `calls("wait")` does not match
+   `keep_shared_handles_after_failed_wait(`, because `word()`'s lookbehind rejects the `_` before `wait` (review r1,
+   checked).
+```python
+# The decode readers' hold: one definition whose constructor takes the table's cached bundle, whose hold_until
+# publishes a copy (so a throw leaves the bundle whole) and only then marks it held, and whose destructor holds to a
+# barrier on any exit that has not held, keeping the bundle when that throws. Nothing in it waits. Its code sites
+# outside its definition, per enclosing column-0 definition, are R5a's one hold and the four in ggml_sycl_mul_mat_id
+# (R8's, R9's two and R10's).
+HOLD_DEF = flex("struct moe_ptr_table_bundle_hold {")
+HOLD_SITES = {"ggml_sycl_mul_mat_id_bf16_direct": 1, "ggml_sycl_mul_mat_id": 4}
+HOLD_FORMS = [
+    ("its constructor takes the table's cached bundle",
+     flex("bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(static_cast<const ggml_tensor_extra_gpu *>("
+          "weight->extra), device))")),
+    ("it cannot be copied", flex("moe_ptr_table_bundle_hold(const moe_ptr_table_bundle_hold &) = delete;")),
+    ("its destructor holds to a barrier on any exit that has not held",
+     flex("~moe_ptr_table_bundle_hold() { if (held) { return; } try { hold_until(queue.ext_oneapi_submit_barrier()); "
+          "} catch (...) {")),
+    ("its destructor keeps the bundle when that throws",
+     flex("const bool kept = ggml_sycl::keep_shared_handles_after_failed_wait(bundle);")),
+    ("hold_until publishes a copy, then marks it held",
+     flex("void hold_until(const sycl::event & until) { if (held) { return; } "
+          "ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until); held = true; }")),
+]
+
+
+def check_bundle_hold(src):
+    bare = bare_of(src["gs"])
+    defs = [m for m in re.finditer(HOLD_DEF, bare)]
+    assert len(defs) == 1, "gs: the definition of %s occurs %d times, want 1" % (HOLD, len(defs))
+    def_end = match_close(bare, defs[0].end() - 1)
+    body = bare[defs[0].start():def_end + 1]
+    for what, form in HOLD_FORMS:
+        assert re.search(form, body), "gs: %s: %s no longer reads as pinned" % (HOLD, what)
+    got = tuple(count(calls(name), body) for name in (RETAIN_SHARED, "wait", "wait_and_throw", "catch"))
+    assert got == (1, 0, 0, 1), "gs: %s calls the shared retain, wait, wait_and_throw and catch %s times, want " \
+        "(1, 0, 0, 1): one publication, no host wait, one handler" % (HOLD, got)
+    sites = {}
+    for m in re.finditer(word(HOLD) + r"(?!\w)", bare):
+        if not defs[0].start() <= m.start() <= def_end:
+            where = enclosing_definition(bare, m.start())
+            sites[where] = sites.get(where, 0) + 1
+    assert sites == HOLD_SITES, "gs: %s's code sites outside its definition are %s per enclosing definition, the " \
+        "census counts %s: a new hold is a new reader; add it to DECODE_READERS and to the rows in %s" % (
+            HOLD, sites, HOLD_SITES, DOC)
+```
+```python
+    ("bundle-hold", "the decode readers' hold takes the cached bundle at construction, publishes a copy, holds to a "
+     "barrier from its destructor and keeps the bundle when that throws, with no host wait; its sites are the five "
+     "readers' holds", check_bundle_hold),
+```
+5. **Docstring.**
+   - Bullets 37-56 (R8-R10 and R5a): each dispatch statement is directly preceded, in its own block, by one
+     `moe_ptr_table_bundle_hold` per table, on the table's weight and on `ctx.stream()`. The window's last statement
+     hands each hold `table_done` (R5a: `kernel_event`). The window holds no getter call, snapshot or retain.
+   - Add a bullet for the hold: what `bundle-hold` pins, as in its comment above.
+   - The red-list sentence (65-67) also names "a hold taken after the dispatch, on another weight or in a block of
+     its own" and "a change to the hold's type".
+6. **LIMITS.**
+   - 84-87: the sentences from "a call that throws between a dispatch and its retain block" to "before the retain
+     block." become:
+
+     > a `?:` that picks another event inside the hold statement is not seen. A call that throws between a dispatch
+     > and its hold statement, or inside the dispatch statement itself, leaves through the holds' destructors,
+     > which `bundle-hold` pins: a throw is covered, not traced.
+
+   - Add a bullet with the two untraced premises behind R5a's by-value snapshot retain (see GREEN step 2).
+   - 96-102: the second concurrency premise becomes:
+
+     > no other thread writes a slot between a reader's hold declaration and its dispatch's last read of the table.
+
+     Add that the reader's own thread writes none there: the hold directly precedes the dispatch, and the
+     dispatchers write no slot (mmvq.cpp's one slot site is a pinned read, `SLOT_SITES` at contract 846).
+   - 105-110: R5a's and R8-R10's windows "hold no retain and whose hold statement is pinned whole".
+   - 135-139 (on 4d's text): begin the bullet with "`moe_ptr_table_bundle_hold`, R5a's and R8-R10's cover, is pinned
+     by `bundle-hold`."
+7. **Mutant constants.**
+   - Delete `R5A_CACHED_RETAIN`, `R5A_GETTER`, `R5A_BLOCK`, `R8_CACHED` and `R9_BLOCK_COMMENT`.
+   - Change `R5A_SUBMIT` and add the constants below. They are copied from the clang-format-19 text: see GREEN
+     step 6.
+```python
+R5A_SUBMIT = ("    bool                      submitted = false;\n"
+              "    sycl::event kernel_event = ggml_sycl_profile_submit(")
+# R5a's hold and the statement that holds it. R8's declaration is the same text deeper, so a case that touches R5a's
+# alone anchors on it together with R5A_SUBMIT.
+R5A_HOLD = "    moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
+R5A_HOLD_UNTIL = "    table_hold.hold_until(kernel_event);\n"
+R8_HOLD = "                moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
+R8_HOLD_UNTIL = "                    table_hold.hold_until(table_done);\n"
+R9_HOLDS = ("                    moe_ptr_table_bundle_hold gate_hold(pair.gate_weight, ctx.device, *ctx.stream());\n"
+            "                    moe_ptr_table_bundle_hold up_hold(pair.up_weight, ctx.device, *ctx.stream());\n")
+R9_UP_HOLD_UNTIL = "                        up_hold.hold_until(table_done);\n"
+# R9's hold block opener: R8's is at 16 spaces and R10's at 28, so this text occurs once.
+R9_BLOCK_OPEN = "                    {\n                        const sycl::event table_done =\n"
+# The hold type's texts, as clang-format writes them.
+HOLD_CTOR_END = ("            static_cast<const ggml_tensor_extra_gpu *>(weight->extra),\n"
+                 "            device)) {}\n")
+HOLD_KEEP_LINE = "            const bool   kept  = ggml_sycl::keep_shared_handles_after_failed_wait(bundle);\n"
+HOLD_PUBLISH = "ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until);\n        held = true;\n"
+HOLD_BARRIER = "hold_until(queue.ext_oneapi_submit_barrier());"
+```
+8. **Mutants.** Every case below was measured caught, or passing for a benign case, on the scratch tree.
+
+   *Re-anchored existing mutants (11, in 10 rows):*
+
+   | Mutant | Edit | Fails at |
+   |---|---|---|
+   | `r8-retain-removed` → `r8-hold-until-removed` | delete `R8_HOLD_UNTIL` | decode-readers |
+   | `r8-back-on-the-clone` | `R8_HOLD_UNTIL` → `R8_CLONE` | decode-readers (also snapshot-count) |
+   | `r8-block-under-event-set` | the first edit is unchanged; the second anchors on `"table_hold.hold_until(table_done);\n                }\n                if (direct_ok) {\n"` | decode-readers |
+   | `r9-returns-before-its-retain` → `r9-returns-before-its-hold` | insert `if (!ok_glu) { return; }` (20 spaces) before `R9_BLOCK_OPEN` | decode-readers |
+   | `r5a-retain-removed` → `r5a-hold-until-removed` | delete `R5A_HOLD_UNTIL` | decode-readers |
+   | `r5a-retains-only-on-success` | `R5A_HOLD_UNTIL + R5A_REFUSAL` → `R5A_REFUSAL + R5A_HOLD_UNTIL` | decode-readers |
+   | `r5a-back-on-the-clone` | `R5A_HOLD_UNTIL` → the clone block it writes today | decode-readers (also snapshot-count, snapshots-retained) |
+   | `r5a-event-replaced` | in `R5A_HOLD_UNTIL`, `kernel_event` → `sycl::event{}` | decode-readers |
+   | `unclosed-opener-after-r5a-snapshot`, `ifdef-pair-of-openers-after-r5a-snapshot` | unchanged text; they read the new `R5A_SUBMIT` | snapshots-retained (also decode-readers, bundle-hold) |
+   | `r8-reuses-its-table-in-a-new-kernel` | in both strings, `"                const bool  direct_ok        = "` → `"                const bool                direct_ok = "` (the hold realigns R8's declaration run; review r1 did not list this one) | table-takers (also decode-readers) |
+
+   *Unchanged:* `r8-block-opened-by-a-condition`, `r8-event-back-to-null`, `r9-event-replaced`,
+   `r10-retains-only-on-success`, `r5a-lambda-returns-a-default-event`, `new-cached-bundle-caller-retained` and
+   `r5a-retain-deleted`.
+
+   *New mutants (11):*
+
+   | Mutant | Edit | Fails at |
+   |---|---|---|
+   | `hold-destructor-releases-when-the-hold-throws` | `ggml_sycl::keep_shared_handles_after_failed_wait(bundle)` → `true` | bundle-hold |
+   | `hold-publishes-by-move` | in `HOLD_PUBLISH`, `(bundle, until)` → `(std::move(bundle), until)` | bundle-hold |
+   | `hold-marks-held-before-publishing` | `HOLD_PUBLISH` with its two statements swapped | bundle-hold |
+   | `hold-destructor-holds-to-a-default-event` | `HOLD_BARRIER` → `hold_until(sycl::event{});` | bundle-hold |
+   | `hold-destructor-waits-on-the-host` | `HOLD_KEEP_LINE` → `HOLD_KEEP_LINE + "            queue.wait();\n"`. Every form stays intact; only the count sees it. | bundle-hold |
+   | `hold-gets-a-second-handler` | in `HOLD_CTOR_END`, `device)) {}\n` → `device)) {\n        try {\n        } catch (...) {\n        }\n    }\n`. Every form stays intact; only the count sees it. | bundle-hold |
+   | `new-hold-in-another-function` | before `MMID`, a static function that declares `moe_ptr_table_bundle_hold held(src0, ctx.device, *ctx.stream());` | bundle-hold |
+   | `r8-hold-taken-after-the-dispatch` | delete `R8_HOLD`; insert it after `"nullptr, 0, &direct_event, &direct_event_set, nullptr);\n"` | decode-readers |
+   | `r9-up-hold-missing` | `R9_HOLDS` → its first line; delete `R9_UP_HOLD_UNTIL` | decode-readers (also bundle-hold) |
+   | `r10-hold-on-the-gate-weight` | `down_hold(pair.down_weight, ctx.device` → `down_hold(pair.gate_weight, ctx.device` | decode-readers |
+   | `r5a-hold-in-its-own-block` | `R5A_HOLD + R5A_SUBMIT` → `"    {\n" + R5A_HOLD + "    }\n" + R5A_SUBMIT` | decode-readers |
+
+   `R5A_HOLD` alone occurs twice in the GREEN source: R8's 16-space line contains it. So every case that touches
+   R5a's hold anchors on `R5A_HOLD + R5A_SUBMIT`, which occurs once.
+
+   *Benign cases (net +1):*
+   - `rewrap-r9-dispatch`: its anchor becomes
+     `"                    const bool                ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(\n"`.
+   - `comment-between-r9-bundle-and-retain` becomes `comment-between-r9-holds`: a comment line after
+     `"                        gate_hold.hold_until(table_done);\n"`.
+   - `comment-and-rewrap-in-r5a-block` becomes `comment-and-rewrap-at-r5a-hold`:
+     `R5A_HOLD + R5A_SUBMIT` → the hold's arguments wrapped onto the next line, then a comment line, then
+     `R5A_SUBMIT`.
+   - New: `rewrap-r9-hold-declarations`, with `R9_HOLDS` wrapped after each `(`.
+   - `long-comment-in-r5a` keeps its form and reads the new `R5A_SUBMIT`. Its 2544-character comment now lands
+     between the hold and the dispatch, which the `rstrip()` look-back handles (measured: it passes).
+   - `rewrap-r8-call` and `log-string-before-r9-retain-says-return` are unchanged.
+
+Run on the unfixed code (measured on the scratch tree):
+`PATH=/home/kainlan/miniconda3/bin:$PATH python3 tests/test-sycl-moe-ptr-table-lease-census-source.py; echo rc=$?`.
+It prints `23/26 checks passed` and `rc=1`, with exactly these failures. The gate prints `FAIL [key] title`, then
+`line N: <assert> -- AssertionError: <message>`.
+- `[snapshot-count]`: `gs: 9 snapshot and cached-bundle getter sites read a table (lines [91163, 91197, 92120,
+  94384, 97006, 97010, 97161, 101021, 103318]), the census counts 5: R5a, R2 and R5c's snapshots, R5b's getter call
+  and moe_ptr_table_bundle_hold's.` The lines are add75e6f6's; they move with 4e.
+- `[decode-readers]`: `gs: R5a: the dispatch is not directly preceded by moe_ptr_table_bundle_hold table_hold(src0,
+  ctx.device, *ctx.stream());, so a bundle is taken after work is queued, on another weight or stream, or not at
+  all`.
+- `[bundle-hold]`: `gs: the definition of moe_ptr_table_bundle_hold occurs 0 times, want 1`.
+
+Do not run `--self-test` on the RED tree: its mutants are written against the GREEN text, so they report STALE there.
+
+*GREEN.* All code edits are in `gs`. The blocks are the clang-format-19 output (measured).
+
+1. **The hold type.** It goes between the `}` at gs 91089 and R5a's header comment (gs 91091), at file scope above
+   its two users. The getter is declared in common.hpp 2453.
+```cpp
+// What a decode reader's kernel reads through a full-local pointer table: the table's cached dispatch bundle (the
+// bag's leases, the table's own handle and every slot's handle). A layout release drops the bag and clears the slots
+// with no barrier, so the bundle is taken before the dispatch, while it still names every expert the kernel will
+// read, and is held until the kernel is done: hold_until(event) publishes it until the dispatch's event, or a barrier
+// on the stream when the dispatcher set none. The destructor holds it to a barrier on any exit that has not held it,
+// above all an exception that leaves after the dispatcher queued work, and lets nothing escape. The publication gets
+// a copy and leaves the bundle as it was when it throws, so when the barrier or the publication throws the bundle is
+// kept (keep_shared_handles_after_failed_wait parks it, or leaks it when it cannot be parked); only when that fails
+// too is it released with this object, which the handler reports at ERROR. The bundle is null only for an extra with
+// no weight extension; hold_until and the destructor take a null or empty bundle as nothing to hold. Nothing here
+// waits.
+struct moe_ptr_table_bundle_hold {
+    sycl::queue &                                             queue;
+    std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> bundle;
+    bool                                                      held = false;
+
+    moe_ptr_table_bundle_hold(const ggml_tensor * weight, int device, sycl::queue & submit_queue) :
+        queue(submit_queue),
+        bundle(ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(
+            static_cast<const ggml_tensor_extra_gpu *>(weight->extra),
+            device)) {}
+
+    moe_ptr_table_bundle_hold(const moe_ptr_table_bundle_hold &)             = delete;
+    moe_ptr_table_bundle_hold & operator=(const moe_ptr_table_bundle_hold &) = delete;
+
+    ~moe_ptr_table_bundle_hold() {
+        if (held) {
+            return;
+        }
+        try {
+            hold_until(queue.ext_oneapi_submit_barrier());
+        } catch (...) {
+            // A destructor cannot rethrow without terminating, and keeping the bundle is noexcept.
+            const size_t count = bundle ? bundle->size() : 0;
+            const bool   kept  = ggml_sycl::keep_shared_handles_after_failed_wait(bundle);
+            if (count > 0) {
+                GGML_LOG_ERROR(
+                    "[MoE] decode reader: a pointer table's %zu bundle handles could not be held until a "
+                    "barrier; they are %s\n",
+                    count, kept ? "kept, not released" : "released: no memory was left to keep them");
+            }
+        }
+    }
+
+    void hold_until(const sycl::event & until) {
+        if (held) {
+            return;
+        }
+        // A copy, not a move: when the publication throws, this object still owns the bundle for its destructor.
+        ggml_sycl::retain_shared_handles_until_event_or_keep(bundle, until);
+        held = true;
+    }
+};
+```
+   Every call in it exists (review r1, "Verified"):
+   - `ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(const ggml_tensor_extra_gpu *, int)`: common.hpp 2453,
+     gs 74164.
+   - `retain_shared_handles_until_event_or_keep(std::shared_ptr<const std::vector<mem_handle>>, sycl::event)`:
+     mem-handle.hpp 987, cpp 3022-3028. It takes the bundle by value, so passing the member copies it. A null or
+     empty bundle returns at once (cpp 3023-3025).
+   - `keep_shared_handles_after_failed_wait(std::shared_ptr<const std::vector<mem_handle>> &) noexcept`:
+     mem-handle.hpp 996, cpp 3052-3068.
+     For a null or empty bundle it returns true at once (3053-3055).
+   - `sycl::queue::ext_oneapi_submit_barrier()`: the readers call it today (gs 94382).
+
+   Members initialize in order: `queue`, then `bundle`. A throw from the getter (its lock, `bad_alloc`) leaves before
+   the object exists and before the dispatch, with nothing queued.
+
+2. **R5a** (gs 91096).
+   - The snapshot comment's last sentence (gs 91162) becomes "The table's cached bundle, held by table_hold from
+     before the submit, also holds the experts only a slot holds." It wraps to two lines.
+   - Before `bool submitted = false;` (gs 91184) insert the hold. The `bool` line realigns as shown; the
+     `kernel_event` line does not:
+```cpp
+    // The table names every expert its slots hold, and the bag's leases cover only the latest upload's: a layout
+    // release drops the extra's own hold on such an expert with no barrier. So the kernel holds the table's cached
+    // dispatch bundle, taken here before anything is submitted, until its last launch is done, or, when anything
+    // throws after work is queued, until a barrier on the stream.
+    moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());
+    bool                      submitted = false;
+```
+   - Replace gs 91190-91200 (the comment and the block) with:
+```cpp
+    // kernel_event is the event of the last launch, which every earlier launch precedes. A refused submit enqueued
+    // nothing and left kernel_event default, already complete, so the hold ends at once on that path.
+    table_hold.hold_until(kernel_event);
+```
+   - `if (!submitted) {` with its `refuse` call (gs 91201) and the snapshot's retain (gs 91204) stay as they are.
+   - A refusal now unwinds through a hold that has already held, so its destructor returns at once. The `refuse`
+     calls before gs 91184 leave before the hold exists, with nothing queued (gs 91111-91115).
+   - **R5a's by-value snapshot retain stays (lead ruling 2026-11-29, Q2 = A).**
+     - A throw from that publication drops the snapshot's copies. The bag's leases and the table's handle among
+       them stay covered by the held bundle.
+     - The ids handle is the ids tensor's own storage handle. `ggml_sycl_moe_ids_device_resident_ptr` (gs
+       75047-75063) resolves it through `ggml_sycl_find_tensor_storage_handle` (gs 70261 onwards): the extra's
+       `data_handle[device]` (gs 70242-70257) or the buffer's `managed_handle`.
+     - That storage goes only through `~ggml_backend_sycl_buffer_context` (gs 40804), which first runs
+       `stream->wait_and_throw()` (gs 40805-40811). So it cannot be freed under a kernel queued on that stream.
+     - Two premises, not traced, named in the contract's LIMITS:
+       - the buffer's `stream` is the queue the reader submits on (`ctx.stream()`);
+       - a scoped stage publication of an ids tensor's `data_handle` is released only behind a wait.
+3. **R8** (gs 94366-94387).
+   - Between `bool direct_event_set = false;` and the dispatch, insert the hold. clang-format realigns the
+     declaration run, so the two event declarations above and `direct_ok` change their padding. The argument lines
+     below the dispatch keep theirs.
+```cpp
+                sycl::event               direct_event;
+                bool                      direct_event_set = false;
+                // A layout release drops the table's leases and the extra's own holds on its experts with no barrier,
+                // so the kernel holds the table's cached dispatch bundle (the bag's leases, the table's handle and
+                // every slot's handle), taken here before the dispatch, until its event, or, when the dispatcher set
+                // none or an exception leaves after it queued work, until a barrier on the stream it submits on.
+                moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());
+                const bool                direct_ok = mmvq_moe_batched_dispatch(
+```
+   - Replace gs 94374-94387 (the comment and the block) with:
+```cpp
+                // A refused dispatch may already have submitted part of its work, so the hold does not depend on the
+                // result.
+                {
+                    const sycl::event table_done =
+                        direct_event_set ? direct_event : ctx.stream()->ext_oneapi_submit_barrier();
+                    table_hold.hold_until(table_done);
+                }
+```
+4. **R9** (gs 96966-97013).
+   - After the S2 timing block (ends gs 96979), insert the two holds. `ok_glu`'s line realigns:
+```cpp
+                    // As on the decode direct route: the kernels hold the gate and up tables' cached dispatch
+                    // bundles, taken here after both tables were rebuilt and before anything is queued, until they
+                    // are done, whether the dispatch reports success, refuses, or throws after it queued work.
+                    moe_ptr_table_bundle_hold gate_hold(pair.gate_weight, ctx.device, *ctx.stream());
+                    moe_ptr_table_bundle_hold up_hold(pair.up_weight, ctx.device, *ctx.stream());
+                    const bool                ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(
+```
+   - Replace gs 97000-97013 (the comment and the block) with:
+```cpp
+                    {
+                        const sycl::event table_done =
+                            glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier();
+                        gate_hold.hold_until(table_done);
+                        up_hold.hold_until(table_done);
+                    }
+```
+   - The holds come after the gate and up rebuilds (gs 96604, 96638), which write those tables' slots.
+5. **R10** (gs 97145-97166).
+   - After the blank line that follows `bool down_event_set = false;`, insert the hold. Nothing realigns: the blank
+     line ends the run.
+```cpp
+                            // As for the gate and up tables above, taken after the down table's rebuild.
+                            moe_ptr_table_bundle_hold down_hold(pair.down_weight, ctx.device, *ctx.stream());
+```
+   - Replace gs 97155-97166 (the comment and the block) with:
+```cpp
+                            {
+                                const sycl::event table_done =
+                                    down_event_set ? down_event : ctx.stream()->ext_oneapi_submit_barrier();
+                                down_hold.hold_until(table_done);
+                            }
+```
+   - The hold comes after the down rebuild (gs 97098), inside `if (down_full_table) {`.
+6. **Formatting, then the anchors.**
+   - Run `git-clang-format-19 --diff <step-0 sha> -- ggml/src/ggml-sycl/ggml-sycl.cpp` and apply exactly the form it
+     prints.
+   - `.clang-format` aligns declarations and assignments across comment lines (`AlignConsecutiveAssignments` and
+     `AlignConsecutiveDeclarations: AcrossComments`, lines 5 and 7), so each hold realigns the declarations next to
+     it. Only R10's hold, after a blank line, leaves its neighbours alone.
+   - Then re-copy from the formatted file every literal constant or anchor that touches a line it changed:
+     `R5A_SUBMIT`, the anchor of `rewrap-r9-dispatch`, both strings of `r8-reuses-its-table-in-a-new-kernel`, and
+     the new constants of RED step 7. The blocks in this section are what clang-format-19 printed on the scratch
+     tree, and a second pass changed nothing.
+
+*Why taking the bundle before the dispatch is right* (review r1, "Verified").
+- The bundle is the table's cached bundle, built under `moe_ptr_table_bundle_mutex` from the bag, the table's handle
+  and the slots (gs 74164-74195).
+- Every production slot, bag or table-handle writer drops the cached bundle (`slot-writers`, `bag-sites`; c-m5my).
+- Between a hold's declaration and its dispatch's last read of the table, the reader's thread runs only the
+  dispatcher, and the dispatchers write no slot, bag or table handle:
+  - mmvq.cpp's only `ggml_sycl_update_moe_ptr_table` call is in R1's function (22343);
+  - the compact handle that `ggml_sycl_moe_ensure_compact_storage` rewrites (mmvq.cpp 17262-17318) is not in the
+    cached bundle, which is built without the compact list (gs 74181).
+- An allocation inside a dispatcher cannot evict an expert that a slot or the bag holds.
+- So the bundle taken before the dispatch is the bundle the old code took after it, on every single-thread
+  interleaving. The cross-thread premise is the census's existing one, moved (RED step 6).
+
+*Hot-path cost.*
+- Per table per call, the getter runs once, as today; it only moves before the dispatch. On a cache hit that is one
+  mutex lock and one shared_ptr copy (c-m5my).
+- The retain now copies the bundle instead of moving it: one atomic increment more. The hold's destructor drops the
+  member: one atomic decrement more.
+- `held` costs one branch in `hold_until` and one in the destructor.
+- No lock, allocation, submission or wait is added on the returning path, and no code reads the bundle's
+  `use_count`.
+- On the default GPT-OSS pair path that is 3 holds per MoE layer (R9's two and R10's one): 72 uncontended atomic
+  pairs per token at 24 layers. That is on top of the 72 getter locks and retain records that Task 4c added, which
+  its B50 ABBA did not resolve (tg128 40.24, 40.27, 40.28, 40.30; c-1v54).
+- The getter now runs before the kernel is queued, so the submission waits for a lock and a copy on a hit. The ABBA
+  arm is the measurement.
+
+*Allowlist entry* (`scripts/sycl-alloc-zone-contract/allowlist.json`, next to `E-MOE-BF16-GROUPED-HOLD`). It was
+measured to clear the one finding.
+```json
+{
+  "id": "E-MOE-PTR-TABLE-BUNDLE-HOLD",
+  "code": "G-CATCH",
+  "file": "ggml-sycl.cpp",
+  "function": "moe_ptr_table_bundle_hold::~moe_ptr_table_bundle_hold",
+  "count": 1,
+  "reason": "The decode pointer-table readers' hold (BF16 direct, decode direct, pair GLU, cached-Q8 down) holds a table's cached dispatch bundle to a barrier on the reader's stream from its destructor on any exit that has not held it, so no expert the queued kernel reads through the table is released by a layout release while it runs; that exit is the unwinding of an exception from a later launch, the Q8 publish, the profiler's record, or the reader's own getter or publication, or of the BF16 route's ggml_sycl_fallback_error refusal after its hold has already held (then the destructor returns at once). The try body is hold_until: one barrier submission (the runtime's sycl::exception) and retain_shared_handles_until_event_or_keep (the retained store's call_once, gates vector, lock and record, or the graph sink's insert), which is handed a copy of the bundle, so a throw leaves the hold's own reference whole. None of them raises a planned refusal or throws a ggml_sycl_fallback_error, and a rethrow out of a destructor would std::terminate. The handler does not wait: keep_shared_handles_after_failed_wait, which cannot throw, parks the bundle in the store's unwaitable list (or leaks it when it cannot be parked), and the handler says so at ERROR when the bundle held handles; only when that allocation fails too is the bundle released with the hold, which the handler reports at ERROR. Permanent."
+}
+```
+
+*Census and doc updates* (`docs/backend/sycl-memory-design.md`; cite the sha you read at in each row, as Task 4c's
+rows do).
+- **Rows R5a, R8, R9 and R10** (doc 2026, 2034-2036).
+  - Holder column: from the block's sentence to the end of its event cite (R5a: "Right after the submit" through
+    "(gs 90992)."; R8: "Right after the dispatch" through "(gs 94174-94179)"; R9: "After the dispatch and its timing
+    block" through "(gs 96796-96797)."; R10: "Right after the dispatch" through "(gs 96951-96952)"). R5a's
+    refused-submit and snapshot sentences and R9's prepack sentence stay. That text becomes:
+
+    > Before the dispatch, `moe_ptr_table_bundle_hold` (gs <line>) takes the table's cached bundle (R9: one hold per
+    > table). Right after the dispatch, whether or not it succeeded, the hold is handed `table_done` (R5a:
+    > `kernel_event`) and publishes a copy of the bundle with `retain_shared_handles_until_event_or_keep`. On any
+    > exit that has not held it, an exception after the first submission included, its destructor holds the bundle
+    > to a barrier on `ctx.stream()`.
+
+  - Grade:
+
+    > **Event-bound** (barrier fallback; R5a: its last launch's event), the slots' experts included, on every exit.
+    > On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws,
+    > **kept** (parked, or leaked), never released.
+
+  - Drop "open, `llama.cpp-xhqt`" from all four.
+  - R5a's row also names its snapshot retain's ids handle and the two premises (GREEN step 2).
+- **Doc 2147-2149:** the sentence from "Each of the four readers now retains" to "(rows R5a, R8-R10)." becomes:
+  "Each of the four readers now takes its table's cached bundle into a `moe_ptr_table_bundle_hold` before its
+  dispatch. Right after the dispatch, whatever it reported, the hold publishes it to the dispatch's event, or, for
+  R8-R10, to a barrier on `ctx.stream()` when the dispatcher set none. On every other exit, an exception included,
+  the hold's destructor publishes it to a barrier on that stream (rows R5a, R8-R10)."
+- **The cover list:** where the census lists the cover forms (R5b's guard, and R13's hold after 4d), add
+  `moe_ptr_table_bundle_hold`. It does no host wait, unlike R5b's guard.
+- **The rows for R1, R2 and R5c** stay as they are here; llama.cpp-9c1l regrades them.
+- **The line-base sentence** names this task's sha.
+
+*Commit:* one path-scoped commit. Write the message to a file and use `-F`: it carries backticks (memory: "backticks in
+-m vanish").
+```
+sycl(moe): hold the decode readers' pointer-table bundle from before the dispatch, exceptions included
+
+R5a (BF16 direct), R8 (decode direct), R9 (pair GLU) and R10 (cached-Q8 down) took the table's cached dispatch
+bundle after their dispatch, so an exception between the first submission and the retain left a kernel queued
+with no hold of the reader's own. Each now takes the bundle into moe_ptr_table_bundle_hold right before the
+dispatch. The returning path hands the hold the same event as before. The destructor holds to a barrier on the
+stream on any other exit and keeps the bundle if that throws. No host wait; one copy of a shared_ptr more per
+table per call. Census rows R5a and R8-R10 regraded; the census contract pins the hold (new check bundle-hold)
+and its placement (decode-readers); one G-CATCH allowlist entry for the hold's destructor.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+```
+git commit -F <message file> -- ggml/src/ggml-sycl/ggml-sycl.cpp \
+  tests/test-sycl-moe-ptr-table-lease-census-source.py \
+  scripts/sycl-alloc-zone-contract/allowlist.json docs/backend/sycl-memory-design.md \
+  docs/backend/sycl-static-storage-inventory.csv
+```
+Use the implementer's own model line if it runs on another model.
+
+**Gotchas:**
+- **G-CATCH.** This task adds exactly one `catch (...)`, in the hold's destructor, and the allowlist entry covers
+  it. Add no other handler.
+- **Pass a copy, not a move.** `retain_shared_handles_until_event_or_keep` takes its bundle by value (mem-handle.hpp
+  987). `std::move(bundle)` would empty the member before the publication runs, and a throw would then leave the
+  destructor nothing to keep. R5b passes an lvalue for the same reason (gs 92137). `hold-publishes-by-move` pins
+  this.
+- **Where each hold goes.**
+  - Directly before its dispatch statement: after every rebuild of its table (R9: gs 96604 and 96638; R10:
+    gs 97098), and in the dispatch's own block.
+  - A hold in a nested block ends before the dispatch and holds to a barrier with nothing queued
+    (`r5a-hold-in-its-own-block`).
+  - In R9 the S2 timing block (gs 96972-96979) stays before the holds, so the getter's cost is counted in S3, not
+    in S2.
+- **R9 and R10 nest.** R10's dispatch (gs 97148) sits inside `if (ok_glu) {` (gs 97014), so `gate_hold` and
+  `up_hold` are still in scope while R10 runs. They have already held, so their destructors return at once.
+- **The barrier, not the marker.**
+  - `moe_bf16_grouped_hold` holds to a `ggml_sycl_submit_marker` event (gs 91423), citing barrier event corruption on
+    some drivers (common.hpp 844-845).
+  - These readers already hold to `ctx.stream()->ext_oneapi_submit_barrier()` when the dispatcher sets no event
+    (gs 94382). The destructor uses the same call, so the exception path adds no new submission kind.
+  - If the barrier should become a marker, change both paths in a task of their own.
+- **Do not reuse R5b's guard** (`ggml_sycl_moe_resident_decode_retention`, gs 91975). Its destructor waits on the
+  host, and `GUARD_SITES` pins it to R5b's function. Do not reuse `moe_bf16_grouped_hold` (gs 91376) either: it
+  holds a `std::vector<mem_handle> &` and a scratch claim.
+- **Recording.** No hold is reached under graph recording (Description). If one were, the publication's
+  graph-lifetime branch (mem-handle.cpp 2961-2966) would still take the bundle.
+- **Comments** give reasons, not ticket ids. The `llama.cpp-1tjn` comments in R9's timing blocks are not this
+  task's to change. Keep every line at 120 columns or less. The edited gs and contract lines measured at 120 or
+  less; the contract's line 266 was already 121 at add75e6f6.
+- **C++17.** The hold has an explicit constructor and no designated initializers.
+- **Static storage:** no static is added. The inventory keys on function spans, so regenerate the CSV (measured
+  stale).
+- **Gate registration:** no ctest is added.
+- **Lifecycle census:** it counts `catch (...)` only as lower bounds (lifecycle contract 940, 1093, 1363, 1515), so
+  it passes (measured). Run it with the alloc-zone contract on the branch tip before the merge build (memory:
+  "implementer sweeps miss the ctest-registered contracts").
+
+**What the lead runs on the device.** Lead only, one run each. Arms 1-3, 4 and 5 are those of
+`fmcp/t4c-pre.sh` and `fmcp/t4c-merge-hook.sh`, which ran on add75e6f6 (c-1v54). Before each run, take GPU.lock and
+check the GPU host backing figure, as CLAUDE.md says. No gate passes `-ngl` or shrinks the GPT-OSS context.
+
+1. **Mistral B70 count gate.** The CLAUDE.md command with `level_zero:0`. The output starts
+   `1, 2, 3, 4, 5, 6, 7, 8, 9, 10` and stops at 10.
+2. **GPT-OSS B50 chat gate.** The CLAUDE.md command; `grep -cx '1, 2, 3, 4, 5'` = 1. GPT-OSS is MXFP4, a dedicated
+   decode route, so it reaches R9 and R10 and never R8 (moe-decode-hostpath.hpp 133-135; gs 94356-94357).
+3. **Inkling B70 route-log arm, R5a** (t4c-pre.sh 33), card 0, `timeout 900`:
+   `GGML_SYCL_MOE_ROUTE_LOG=1 GGML_SYCL_MOE_MULTI_GPU=0 build/bin/llama-completion
+   -m /models/Inkling-2-Mini-UD-Q8_K_XL.gguf -lm mmap -c 8192 -no-cnv -p '1, 2, 3, 4, 5,' -n 15 --seed 42 --temp 0
+   -v`. Scoring:
+   - it counts to 10;
+   - `grep -acF '[MOE-ROUTE] bf16 direct tensor='` >= 1 (c-1v54: 64, the log's cap);
+   - `grep -acF '[MOE-ROUTE] decode direct tensor='` = 0. This is the cross-control for arm 3b; c-1v54's `IK.err`
+     shows 0;
+   - 0 lines matching `decode reader: a pointer table's`, the hold's ERROR;
+   - no refusal line.
+
+   3b. **Qwen3.8 B70 decode-direct arm, R8.** Card 0, `timeout 1800`. It is the merge hook's QD arm
+   (`fmcp/t4c-merge-hook.sh` 88, through `fmcp/reprof/inner.sh`) in mode `plainv`:
+   - model `/models/Qwen3.8-Flash-Next-GGUF/exps-IQ4_NL/Qwen3.8-Flash-Next-exps-IQ4_NL-00001-of-00006.gguf`;
+   - prompt `fmcp/vwmj/deep-prompt.txt` (4065 tokens), `-n 640` (the text ends after 293 tokens);
+   - env `GGML_SYCL_MOE_ROUTE_LOG=1 GGML_SYCL_QUEUE_PROFILING=0`;
+   - command: `bash $S/lib/run-one.sh <worktree> <sha> <D>/R8V.out 0 1800 bash $S/fmcp/reprof/inner.sh <worktree> <D>
+     R8V $S/fmcp/vwmj/deep-prompt.txt 640 plainv GGML_SYCL_MOE_ROUTE_LOG=1 GGML_SYCL_QUEUE_PROFILING=0`.
+
+   This is also the long real-text arm that the 2026-11-24 user rule asks every verification round to carry.
+   Scoring:
+   - The text md5 (`grep -av '^CMD_RC=' <out> | md5sum | cut -c1-10`) equals that of master's own tree, run once in
+     the same form in the same session. Never a stored md5.
+   - `grep -acF '[MOE-ROUTE] decode direct tensor='` on its stderr is >= 1, so R8 ran with its hold. A count of 0
+     makes the arm "not verified", never a pass.
+   - `grep -acF '[MOE-ROUTE] bf16 direct tensor='` is 0: the cross-control for arm 3.
+   - `grep -ac "decode reader: a pointer table's"` is 0.
+   - There are no lines matching `graph_compute failed|failed to decode|ZONE-PLAN-BUG`, and the merge hook's
+     `nofallback` patterns (t4c-merge-hook.sh 35-40) find nothing.
+
+   *Recorded precedent:* the lead ran this vehicle once on add75e6f6 on 2026-11-29 (`fmcp/r8-vehicle-add75e6f6/`,
+   `R8V.out` ending `CMD_RC=0`, `R8V.run` with `kernel_gpu_lines=0`). Read by the drafter:
+   - `[MOE-ROUTE] decode direct tensor=`: **64** lines, from
+     `[MOE-ROUTE] decode direct tensor=blk.0.ffn_gate_exps.weight device=0 layout=aos rows=10` to
+     `[MOE-ROUTE] decode direct tensor=blk.3.ffn_gate_exps.weight device=0 layout=aos rows=10`. The log stops at a
+     cap, not at the model's last layer. The shape is
+     `[MOE-ROUTE] decode direct tensor=blk.N.ffn_{gate,up,down}_exps.weight device=0 layout=aos rows=10`.
+   - `bf16 direct tensor=`: **0**. Qwen3.8 IQ4_NL reaches no BF16 direct route, so the two route logs cross-control.
+   - The other route lines: 117 `[MOE-ROUTE] hybrid decode record tensor` and 111 `[MOE-ROUTE] tensor`.
+   - 0 lines of `graph_compute failed|failed to decode|ZONE-PLAN-BUG`.
+   - The run's text md5, by the hook's method, is `622b3687e2`. That is recorded for orientation only; the arm's
+     reference is master's own run.
+4. **`sycl-moe-expert-loan`** on the B50 (t4c-merge-hook.sh 71-77):
+   `ctest --test-dir build -R '^sycl-moe-expert-loan$' -V`. Scoring:
+   - `100% tests passed, 0 tests failed out of 1`;
+   - no `***Skipped` or `Not Run`;
+   - exactly one `[BOUNCE-PROBE] bytes=` line.
+
+   It exercises the cached bundle's drop on a loan.
+5. **B50 GPT-OSS decode ABBA** (t4c-pre.sh 40-49): `llama-bench -m /models/gpt-oss-20b-mxfp4.gguf -p 512 -n 128
+   -o md`, in the order A, B, B, A. A is this task's parent on master; B is the branch.
+   - c-1v54's tg128 40.24-40.30 is the reference spread.
+   - A B50 move of a few percent is real (CLAUDE.md). A consistent drop of 2% or more in both B arms is a fail to
+     investigate, not noise.
+   - This arm is not a route control: `llama-bench` drops every log line without `-v`.
+6. **Kernel log** after the runs:
+   `journalctl -k --since "1 hour ago" --no-pager | grep -iE 'GT reset|guc_id|CAT error'` is empty.
+
+None of these arms throws in the window, and none can: only a resource-exhaustion or allocation failure reaches it.
+The device arms show that the returning path is unchanged in tokens, routes and speed for all four readers. The
+exception path is shown by the contract alone, as in Task 4d.
+
+**Rulings on the draft's open questions** (lead, 2026-11-29; each is applied where it belongs above):
+1. Q1 = (A), the hold. Description, "The decision".
+2. Q2 = (A), leave R5a's by-value snapshot retain, for the ids-storage reason. GREEN step 2 and LIMITS.
+3. Q3 = (A): R1, R2 and R5c go to llama.cpp-9c1l ("T4g"). Description, "Fifth readers".
+
+**Split decision.** One task, no split.
+- It is one behaviour: a reader's bundle is held from before its dispatch, on every exit.
+- Its real logic is in one file (gs). The contract, the allowlist and the doc follow that one change, which is the
+  same file count as Task 4d.
+- The four readers share one type and one contract window, so a split would leave the contract red between
+  commits.
+
+**Departures from the stub:**
+- The stub cites 8b6da64d6. This section cites add75e6f6, which merges master 899ceee20 (+207 at the readers;
+  c-lv5v).
+- The "Q8 publish" is R9's alone (mmvq.cpp 20325). R10's default path throws nothing in its dispatcher after its one
+  kernel except the TG/PP profile records under their env (mmvq.cpp 21244, 21248). Its window is the getter and the
+  publication.
+- "The getter's allocation" is also the getter's mutex lock (gs 74170, `std::system_error`) and, on a miss, the
+  inner snapshot's allocations (gs 74146-74189). The publication's throws are `call_once`, the gates vector, the
+  store lock and the record (mem-handle.cpp 2969-2980).
+- `retain_shared_handles_until_event_or_keep` keeps nothing when its caller moves the bundle into it, because its
+  parameter is by value (mem-handle.hpp 987). Every reader today moves its bundle in (`std::move`), so a throw from the
+  publication also drops that reader's copy. The fix passes a copy.
+- "The graph goes on" holds only for a resource-exhaustion `sycl::exception` with a CPU fallback that succeeds.
+  `bad_alloc`, `system_error` and other sycl errors end the process (gs 107979-107986, 104531; common.cpp 898-909).
+  Where the graph does go on, today's drains are incidental, not owned (gs 61707-61711, 61777-61783, 135191).
+- No reader is dropped: each runs the getter and the publication in its window, whatever its dispatcher does.
+- The stub's "the code before Task 4c had the same exposure on every exit" is not repeated: this section's baseline
+  is 4c's code.
+- The P7 record-versus-slot question in llama.cpp-xhqt's description was answered by llama.cpp-xstp (outcome (a),
+  c-5ltr, c-sekq), and it is not part of this task.
+- R5b, R1, R2 and R5c were checked for the same shape. R5b already has it. R1, R2 and R5c share the gap and go to
+  llama.cpp-9c1l. R2's early return without a retain (gs 101033-101035) is recorded there.
+- The stub names only exception exits. The device plan adds R8's own arm (3b): no arm in the stub's era reached R8,
+  and the GPT-OSS gate cannot, because MXFP4 is a dedicated route.
+
+### Task 4g: The prompt pointer-table readers R1, R2 and R5c hold their table's bundle from before their dispatch, on every exit (llama.cpp-9c1l)
+
+> **Status (2026-11-29): ticketed, section not written.** Found by Task 4f's draft and its review. This section is
+> drafted, to the same standard as Tasks 4d, 4e and 4f, against Task 4f's merged tip, and reviewed before an
+> implementer starts.
+
+**Track:** C  **Depends on:** 4f (the hold type `moe_ptr_table_bundle_hold`, the census check `bundle-hold`, and file
+order). Must merge before 8a.
+
+**What is known (from Task 4f's draft and review, cites at `task/lr-t4c` add75e6f6).** Three prompt readers of a
+weight extra's expert pointer table take or retain their dispatch bundle after the dispatch. An exit after the first
+submission leaves queued work that reads the table with nothing of the reader's own holding the experts, and a later
+layout release then drops the bag and clears the slots with no barrier.
+- **R2**, the planned-batch MMVQ route in `ggml_sycl_mul_mat_id` (gs 101020-101041), snapshots before the dispatch
+  and retains after it. Its `if (!batched_ok) { return false; }` (gs 101033-101035) drops the snapshot unretained
+  after `mmvq_moe_batched_dispatch` may have queued the compact-list build, which reads the table (mmvq.cpp 17980).
+  The dispatcher returns false after that build at mmvq.cpp 18018-18717. Read from the code, not yet shown by a run:
+  that a compact-list kernel is queued before each of those returns.
+- **R1**, `ggml_sycl_mul_mat_id_vec_q`'s prompt arm (mmvq.cpp 23101-23108), snapshots and retains, to a barrier,
+  after its kernel. A throw between the submit and that block leaves the kernel unheld.
+- **R5c**, the prompt-down completion step (gs 103316-103325), snapshots after the prompt-down dispatch. A throw
+  before that step leaves the dispatch unheld.
+
+R2's and R5c's snapshots are the bag and the table's handle only, not the cached bundle with the slots that R5a and
+R8 to R10 hold after Task 4c. The fix's shape is Task 4f's: the hold declared directly before each dispatch, handed
+the dispatch's event or a barrier on every returning exit (R2's early return included), and holding to a barrier
+from its destructor otherwise, with no host wait. R1 lives in `mmvq.cpp`, so the hold type moves to a header both
+files see, or R1 gets a hold of the same form of its own: the section decides. Census pins and mutants as in 4f;
+rows R1, R2 and R5c in `docs/backend/sycl-memory-design.md` are regraded.
+
+The same function holds llama.cpp-xstp's leftover: the table write built from storage records in
+`ggml_sycl_mul_mat_id_vec_q` (under `use_ptr_table && !retained_expert_ptrs`) cannot run, because the one caller
+returns before the call when it has no table. The section decides whether that block's removal, its census pin and
+the regrade of rows P7 and R1 land in this task or in a commit of their own before it.
 
 ### Task 5a: Source contract: a fill whose source is a cache entry holds its lease until the fill's event
 
