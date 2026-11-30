@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""A model-scoped reclaim returns the room queued when it is called, in the same call, after waiting each queued
-free's own event.
+"""A model-scoped reclaim releases each entry through its owner and returns the room queued when it is called, in
+the same call, after waiting each queued free's own event.
 
 Pins, on comment-stripped uc and uh:
-  - reclaim_weight_entries calls wait_then_release_queued_frees() once, after its last direct_stage_mutex_ block, with
-    no release or enqueue between that call and its one return;
+  - reclaim_weight_entries releases every erased entry through release_entry_allocation_locked(entry), before the
+    erase, and keeps no copied owner test: no to_free, no free_stale_weight_allocs, no stale_weight_alloc;
+  - reclaim_weight_entries calls wait_then_release_queued_frees() once, after that release and after its last
+    direct_stage_mutex_ block, with no release or enqueue between that call and its one return;
   - the only callers are reclaim_weight_entries and the two cache teardowns that wait first;
   - every push into deferred_frees_ stamps the free's sequence first;
   - the function copies (sequence, event) under deferred_frees_mutex_, waits nothing inside that scope and takes no
@@ -23,11 +25,13 @@ UH = ROOT / "ggml/src/ggml-sycl/unified-cache.hpp"
 
 RELEASE = "wait_then_release_queued_frees"
 BODY = "release_deferred_free_entry_locked"
+OWNER_RELEASE = "release_entry_allocation_locked(entry);"
+COPIED_OWNER_TEST = ("to_free", "free_stale_weight_allocs", "stale_weight_alloc")
 CALLERS = {"reclaim_weight_entries", "shutdown_resources", "release_for_no_live_model"}
 STATUS_READS = ("event_complete(", "reclaim_event_ready_nonblocking(", "command_execution_status",
                 "locked_event_ready(", "retired_record_ready_nonblocking(", "get_info<")
-AFTER_RELEASE_FORBIDDEN = ("zone_free(", "enqueue_deferred_", "erase_entry_locked(", "free_stale_weight_allocs(",
-                           "release_entry_allocation_locked(", "host_zone_free(")
+AFTER_RELEASE_FORBIDDEN = ("zone_free(", "enqueue_deferred_", "erase_entry_locked(", "release_entry_allocation_locked(",
+                           "host_zone_free(")
 SNAPSHOT_LOCK = "std::lock_guard<std::mutex> deferred_lock(deferred_frees_mutex_);"
 STAMP = "entry.sequence = ++deferred_free_sequence_;"
 WAIT = "w.event.wait_and_throw();"
@@ -35,6 +39,7 @@ CATCH = '        } catch (...) {\n            GGML_LOG_WARN(\n                "[
 CATCH_MARKED = CATCH.replace("{\n", "{\n            w.waited = true;\n", 1)
 SILENT_CATCH = r"(\} catch \(\.\.\.\) \{\n)\s*GGML_LOG_WARN\(\s*\"\[UNIFIED-CACHE\] model-scoped reclaim[^;]*;\n"
 SNAPSHOT_EVENT = "            w.event    = entry.event;\n"
+OWNER_LINE = "            " + OWNER_RELEASE + "\n            if (entry.device_ptr) {\n"
 RELEASE_TEST = ("found == snapshot.end()", "found->sequence != entry.sequence", "!found->waited",
                 "!(entry.event == found->event)")
 TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign)\b|=[^=])"
@@ -73,16 +78,37 @@ def enclosing_function(text: str, at: int) -> str:
     return heads[-1].group(1) if heads else ""
 
 
-def check_reclaim(uc: str, errors: list) -> None:
+def check_reclaim(uc: str, uh: str, errors: list) -> None:
     reclaim = body_of(uc, "size_t unified_cache::reclaim_weight_entries(")
     if not reclaim:
         errors.append("reclaim_weight_entries not found")
         return
+    for name in COPIED_OWNER_TEST:
+        if re.search(r"\b%s\b" % name, reclaim):
+            errors.append("reclaim_weight_entries keeps a copied owner test: %s" % name)
+    for name in ("struct stale_weight_alloc", "free_stale_weight_allocs("):
+        if name in uh or name in uc:
+            errors.append("the copied owner test's hand-off is still declared or defined: %s" % name)
+    owner = reclaim.find(OWNER_RELEASE)
+    # A pattern, not a literal: clang-format aligns `it =` with an assignment added on a neighbouring line.
+    erase_at = re.search(r"\bit\s*=\s*erase_entry_locked\(it\);", reclaim)
+    erase = erase_at.start() if erase_at else -1
+    if reclaim.count(OWNER_RELEASE) != 1 or erase < 0 or not owner < erase:
+        errors.append("reclaim_weight_entries does not release each erased entry through its owner before the erase")
+    if owner >= 0 and erase >= 0 and (reclaim.count("{", 0, owner) - reclaim.count("}", 0, owner) !=
+                                      reclaim.count("{", 0, erase) - reclaim.count("}", 0, erase)):
+        errors.append("the owner release is conditional: it is not in the erase's block")
+    if owner >= 0 and reclaim[reclaim.rfind("\n", 0, owner) + 1:owner].strip():
+        errors.append("the owner release is conditional: something precedes it on its line")
+    if owner >= 0 and not reclaim[:owner].rstrip().endswith((";", "{", "}")):
+        errors.append("the owner release is conditional: the line before it is a guard")
     call = RELEASE + "();"
     if reclaim.count(call) != 1:
         errors.append("reclaim_weight_entries does not call %s exactly once" % RELEASE)
         return
     at = reclaim.find(call)
+    if owner < 0 or at < owner:
+        errors.append("the release does not follow the owner releases")
     tables = reclaim.rfind("std::unique_lock<std::shared_mutex> lock(direct_stage_mutex_);")
     tables_open = reclaim.rfind("{", 0, tables)
     if tables < 0 or at < tables_open + len(block_at(reclaim, tables_open)):
@@ -143,7 +169,7 @@ def check(uc: str, uh: str) -> list:
     errors = []
     uc = strip_comments(uc)
     uh = strip_comments(uh)
-    check_reclaim(uc, errors)
+    check_reclaim(uc, uh, errors)
     callers = [enclosing_function(uc, m.start()) for m in re.finditer(r"(?<![\w:])" + RELEASE + r"\(\)\s*;", uc)]
     if callers.count("reclaim_weight_entries") != 1 or set(callers) - CALLERS:
         errors.append("%s has callers outside reclaim_weight_entries and the waiting teardowns: %s"
@@ -201,6 +227,15 @@ def mutants() -> dict:
             "    for (queued_free_wait & w : snapshot) {\n",
             "    std::shared_lock<std::shared_mutex> held(rw_mutex_);\n"
             "    for (queued_free_wait & w : snapshot) {\n", 1),
+        "the copied owner test": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
+            OWNER_RELEASE, "to_free.push_back(entry.device_ptr);"), 1),
+        "a guarded owner release": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
+            OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid()) " + OWNER_RELEASE), 1),
+        "an owner release in its own block": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
+            OWNER_RELEASE,
+            "if (!entry.direct_alloc_owner.valid()) {\n                " + OWNER_RELEASE + "\n            }"), 1),
+        "an owner release under a braceless guard": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
+            OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid())\n                " + OWNER_RELEASE), 1),
     }
 
 

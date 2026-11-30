@@ -18102,29 +18102,6 @@ static bool weight_entry_reclaimable(const unified_cache_entry & entry,
     return true;
 }
 
-void unified_cache::free_stale_weight_allocs(const std::vector<stale_weight_alloc> & to_free) {
-    for (const stale_weight_alloc & alloc : to_free) {
-        if (!alloc.ptr) {
-            continue;
-        }
-        if (alloc.host_resident || alloc.location == cache_location::HOST_PINNED) {
-            if (host_zones_configured()) {
-                host_zone_free(host_zone_id::WEIGHT, alloc.ptr);
-            } else {
-                host_pool_free(alloc.ptr, alloc.size);
-            }
-            continue;
-        }
-        if (vram_owns(alloc.ptr)) {
-            zone_free(vram_zone_id::WEIGHT, alloc.ptr);
-        } else if (layout_pool_ && layout_pool_->owns(alloc.ptr)) {
-            saturating_sub_used(alloc.size);
-        } else {
-            enqueue_deferred_free(alloc.ptr, alloc.size);
-        }
-    }
-}
-
 void unified_cache::set_live_model_mask(uint32_t mask) {
     std::unique_lock<std::shared_mutex> lock(rw_mutex_);
     live_model_mask_ = mask;
@@ -18183,11 +18160,10 @@ size_t unified_cache::note_buffer_owner_dead(uint64_t owner_id) {
             // non_owning_external_host -- and release_entry_allocation_locked()
             // is the single place that knows all four.
             //
-            // Copying reclaim_weight_entries()' three-field test here omitted
-            // direct_alloc_owner, which is exactly what direct_stage_weight()
-            // sets.  Such an entry was pushed to the stale list, reached
-            // enqueue_deferred_free(ptr, size) -- the overload that builds a
-            // managed_alloc_ref with NO owner -- while erasing the entry
+            // A copied three-field test here omitted direct_alloc_owner,
+            // which is exactly what direct_stage_weight() sets.  Such an
+            // entry was pushed to a stale list, reached the deferred free
+            // that builds a managed_alloc_ref with NO owner, while erasing the entry
             // simultaneously destroyed direct_alloc_owner and released the
             // allocation for real.  The drain then found a managed record whose
             // owner was invalid and whose pointer was already gone, and aborted
@@ -18486,7 +18462,6 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
     zone_audit_site_visit audit("weight-reclaim", weight_reclaim_mode_name(mode),
                                 ggml_sycl_get_device_id_from_queue(queue_));
 
-    std::vector<stale_weight_alloc> to_free;
     const bool                      trace_reset           = moe_direct_trace_enabled();
     const size_t                    weight_used_before    = zone_used(vram_zone_id::WEIGHT);
     const size_t                    weight_avail_before   = zone_available(vram_zone_id::WEIGHT);
@@ -18775,11 +18750,10 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
                 entry.pinned = false;
                 entries_unpinned++;
             }
-            if (entry.device_ptr && !entry.storage_owner && !entry.non_owning_external_host &&
-                !entry.allocation_released_via_owner) {
-                to_free.push_back(
-                    { entry.device_ptr, entry.size, entry.location, entry.host_resident, entry.pool_allocated });
-            }
+            // release_entry_allocation_locked() knows the four ways an entry is owned: it queues an owner-backed
+            // entry's owner and releases an unowned block once. A copied three-field test omitted direct_alloc_owner:
+            // the erase returned such a block through its owner, then a zone_free or a host free named its pointer.
+            release_entry_allocation_locked(entry);
             if (entry.device_ptr) {
                 bytes_erased += entry.size;
             }
@@ -18817,11 +18791,6 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
         layer_weights_.clear();
         layer_layouts_.clear();
     }
-    if (audit.active()) {
-        audit.largest_free       = zone_largest_free(vram_zone_id::WEIGHT);
-        audit.largest_free_valid = true;
-    }
-    free_stale_weight_allocs(to_free);
     // llama.cpp-ltzq: restore the escalation acdb192d4 traded away, without
     // reintroducing its abort.  A lease held on an entry no live model owns is
     // a leak by construction, not legitimate concurrency, so it is worth saying
@@ -18866,6 +18835,12 @@ size_t unified_cache::reclaim_weight_entries(weight_reclaim_mode mode, uint32_t 
     // A model-scoped reclaim returns the room queued when it is called in the same call: it waits
     // each queued free's own event, then releases those frees. No release or enqueue follows this call.
     wait_then_release_queued_frees();
+    // Read after the same-call release: an erased owner-backed entry's block returns only in that call, so a read
+    // before it reports the zone without that room.
+    if (audit.active()) {
+        audit.largest_free       = zone_largest_free(vram_zone_id::WEIGHT);
+        audit.largest_free_valid = true;
+    }
 
     // Intentional re-arm, not a stray reset: the flag is scoped to the current
     // weight population, and this is a model load/unload boundary.  See the
@@ -31492,16 +31467,32 @@ bool unified_cache::arena_record_allocation_locked(vram_zone_id zone, void * ptr
     return true;
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+static std::atomic<uint64_t> g_test_zone_free_refusals{ 0 };
+
+uint64_t unified_cache_test_zone_free_refusals() noexcept {
+    return g_test_zone_free_refusals.load(std::memory_order_relaxed);
+}
+#endif
+
 bool unified_cache::arena_unregister_exact_if_unleased_locked(vram_zone_id   zone,
                                                               void *         ptr,
                                                               vram_zone_id & record_zone) noexcept {
     allocator_group & group = arena_allocator_groups_[arena_allocator_group_index(zone)];
     const auto found = group.allocations.find(ptr);
-    if (found == group.allocations.end() || found->second.allocation_id == 0) return false;
+    if (found == group.allocations.end() || found->second.allocation_id == 0) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        g_test_zone_free_refusals.fetch_add(1, std::memory_order_relaxed);
+#endif
+        return false;
+    }
     const allocator_group_record & exact = found->second;
     const auto authority = arena_authority_snapshot(exact.zone);
     if (!authority || !authority->unregister_allocation_if_unleased(static_cast<int>(exact.zone), exact.allocation_id,
                                                                     exact.offset)) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        g_test_zone_free_refusals.fetch_add(1, std::memory_order_relaxed);
+#endif
         return false;
     }
     // The zone whose counter the block was charged to. The caller may name the other zone of an allocator KV and
