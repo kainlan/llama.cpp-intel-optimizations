@@ -4815,7 +4815,8 @@ both submit from a destructor while unwinding and catch the failure.
 - On every exit that returns, the reader hands the hold the dispatch's event, or a barrier on `ctx.stream()` when
   the dispatcher set none. That is the same event as today.
 - On any other exit, the hold's destructor holds the bundle to a barrier on the same stream.
-- If the barrier or the publication throws there, the bundle is kept (parked, or leaked), never released.
+- If the barrier or the publication throws there, the bundle is kept (parked, or leaked). Only when not even the leak
+  can be allocated is it released, which the destructor reports at ERROR.
 
 Nothing waits on the host. No reader is dropped: each one runs at least the getter and the retain's publication
 between its first submission and its retain.
@@ -5128,8 +5129,9 @@ HOLD_BARRIER = "hold_until(queue.ext_oneapi_submit_barrier());"
    | `r8-reuses-its-table-in-a-new-kernel` | in both strings, `"                const bool  direct_ok        = "` → `"                const bool                direct_ok = "` (the hold realigns R8's declaration run; review r1 did not list this one) | table-takers (also decode-readers) |
 
    *Unchanged:* `r8-block-opened-by-a-condition`, `r8-event-back-to-null`, `r9-event-replaced`,
-   `r10-retains-only-on-success`, `r5a-lambda-returns-a-default-event`, `new-cached-bundle-caller-retained` and
-   `r5a-retain-deleted`.
+   `r10-retains-only-on-success` (its comment changes, step 3), `r5a-lambda-returns-a-default-event` and
+   `r5a-retain-deleted`. `new-cached-bundle-caller-retained` keeps its edit; in its comment, "as R5a's and R8-R10's
+   are" becomes "as R5b's is and as moe_ptr_table_bundle_hold's member is".
 
    *New mutants (11):*
 
@@ -5394,8 +5396,9 @@ measured to clear the one finding.
 }
 ```
 
-*Census and doc updates* (`docs/backend/sycl-memory-design.md`; cite the sha you read at in each row, as Task 4c's
-rows do).
+*Census and doc updates* (`docs/backend/sycl-memory-design.md`). In each row's reader column, say that its lines are
+read at the tip of the branch that adds the hold (`llama.cpp-xhqt`), as row R13 does for `llama.cpp-ll1y`: a commit
+cannot name its own sha.
 - **Rows R5a, R8, R9 and R10** (doc 2026, 2034-2036).
   - Holder column: from the block's sentence to the end of its event cite (R5a: "Right after the submit" through
     "(gs 90992)."; R8: "Right after the dispatch" through "(gs 94174-94179)"; R9: "After the dispatch and its timing
@@ -5412,7 +5415,8 @@ rows do).
 
     > **Event-bound** (barrier fallback; R5a: its last launch's event), the slots' experts included, on every exit.
     > On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws,
-    > **kept** (parked, or leaked), never released.
+    > **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line
+    > says which).
 
   - Drop "open, `llama.cpp-xhqt`" from all four.
   - R5a's row also names its snapshot retain's ids handle and the two premises (GREEN step 2).
@@ -5424,10 +5428,12 @@ rows do).
 - **The cover list:** where the census lists the cover forms (R5b's guard, and R13's hold after 4d), add
   `moe_ptr_table_bundle_hold`. It does no host wait, unlike R5b's guard.
 - **The rows for R1, R2 and R5c** stay as they are here; llama.cpp-9c1l regrades them.
-- **The line-base sentence** names this task's sha.
+- **The line-base sentence** names rows R5a, R8, R9 and R10 as a fourth base, read at the tip of this task's branch
+  (`llama.cpp-xhqt`), as it names R13's and P3's.
 
-*Commit:* one path-scoped commit. Write the message to a file and use `-F`: it carries backticks (memory: "backticks in
--m vanish").
+*Commits:* two path-scoped commits, as Task 4e made them (2209049fe9, then 8567d55a24): RED, the census contract
+alone, which reads 23/26 on the unfixed code; then GREEN, with gs, the allowlist, the doc and the CSV. Write each
+message to a file and use `-F`: it carries backticks (memory: "backticks in -m vanish").
 ```
 sycl(moe): hold the decode readers' pointer-table bundle from before the dispatch, exceptions included
 
