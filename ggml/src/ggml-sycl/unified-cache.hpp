@@ -6761,6 +6761,11 @@ class unified_cache {
     // completes, whenever the dependency comes from another queue
     // (measured on hardware, both cards).
     static bool event_complete(const sycl::event & evt);
+    // Readiness for a reclaim, a retire or a free, with no host wait. event_complete() blocks on a queue that carries
+    // profiling, so there an event reads as not ready, unless the caller has drained the device first: then every
+    // event has completed and the query returns at once.
+    static bool reclaim_event_ready_nonblocking(const sycl::event & evt, bool after_device_drain = false);
+
     sycl::event submit_barrier(const std::vector<sycl::event> & deps);
     sycl::event submit_barrier_all();
     // Both helpers require rw_mutex_ exclusively. The public drain acquires it;
@@ -6772,8 +6777,14 @@ class unified_cache {
     entry_map::iterator erase_entry_locked(entry_map::iterator it) noexcept;
     size_t              erase_entry_locked(const unified_cache_key & key) noexcept;
     void        remap_or_erase_id_mapping_locked(const ggml_sycl_cache_id & id, const unified_cache_key & removed_key);
-    void        enqueue_deferred_free(void * ptr, size_t size);
-    void        enqueue_deferred_free(const managed_alloc_ref & handle);
+
+    // A deferred free waits on an event. The event overloads and the zone and host frees take it from their caller: an
+    // entry's last write (the legacy arm passes a complete event for an entry with none), the command that last used
+    // the block, or a barrier on every queue in place of one. enqueue_deferred_free_behind_all_queues submits that
+    // barrier itself, for an owner-backed entry with no recorded write, whose readers may hold no lease. Only an event
+    // that cannot be queried, or a barrier that cannot be submitted, leaves a free with none.
+    void        enqueue_deferred_free(void * ptr, size_t size, const sycl::event & event);
+    void        enqueue_deferred_free_behind_all_queues(const managed_alloc_ref & handle);
     void        enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event);
     void        enqueue_deferred_zone_free(vram_zone_id zone, void * ptr, size_t size, const sycl::event & event);
     void        enqueue_deferred_host_free(void * ptr, size_t size, const sycl::event & event);
@@ -9383,6 +9394,10 @@ uint64_t unified_cache_test_model_release_snapshots() noexcept;
 // How many zone frees the exact-record lookup has refused (no record at the pointer, or a leased one), so a test can
 // tell a pointer freed twice.
 uint64_t unified_cache_test_zone_free_refusals() noexcept;
+
+// How many times submit_barrier_all() has run, process-wide, so a test can tell that a step submitted no barrier on
+// every queue.
+uint64_t unified_cache_test_barrier_all_submissions() noexcept;
 #endif
 namespace detail {
 // Narrow compatibility bridge for allocation sites still returning alloc_handle.
