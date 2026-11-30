@@ -1789,9 +1789,10 @@ git commit -F <msgfile> -- tests/test-sycl-layout-choice.cpp
 **Gotchas.**
 - `triplet_charge` sums layer 0 expert 0's device entries. For a fused inventory that is one gate_up plus one down. It
   needs a plan that put expert 0 on the device, so read it from the roomy plan.
-- Keep `nv_weight_slot` at 6 units. At 4 units a DOWN-only ring has the same bytes (2 x 4 x 18,432 = 2 x 2 x 36,864),
-  and the bytes check alone would not catch a missing GATE_UP role. That is why the test also checks `slot_bytes` and
-  `window_experts`.
+- The ring's bytes alone cannot catch a missing GATE_UP role at any slot size: a DOWN-only ring's WOQ unit is half
+  (20,480), so its G doubles and its bytes match (at 6 units, 2 x 6 x 18,432 = 2 x 3 x 36,864 = 221,184). The test's
+  `slot_bytes` (36,864, not 18,432) and `window_experts` (3, not 6) checks are what catch it. (Corrected in the 29g
+  spec review, llama.cpp-zocr.)
 - `log_line_counter` must be constructed before the plan it counts.
 - `kv_order_case::kv_info(0)` requests no context room. Leave it so: the KV room test is another case.
 
