@@ -70,8 +70,10 @@ void settle() {
 
 // A host_task that runs until open() is called; its event is the incomplete event a lease is bound to. The destructor
 // opens it, so no path out of a case leaves the host_task spinning. Every barrier the cache submits on the queue the
-// gate runs on waits for the gate while it is closed (the cache queues each managed owner's release behind such a
-// barrier), so a case that needs another owner released while a lease is held must put its gate on a second queue.
+// gate runs on waits for the gate while it is closed. A retire's free waits on its entry's last write, not on such a
+// barrier, but an owner-backed entry with no recorded write, the optional-layout yield and the oneDNN scratch frees
+// still submit one, so a case that needs one of those released while a lease is held must put its gate on a second
+// queue.
 struct event_gate {
     std::atomic<bool> is_open{ false };
     sycl::event       event;

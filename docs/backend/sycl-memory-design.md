@@ -1978,17 +1978,20 @@ that layout whose in-use count is zero (uc 13116) and that is not still being fi
 - a `storage_owner` view: nothing is freed (uc 17246-17250); the base owner frees when its last view drops;
 - an owner-backed entry (`direct_alloc_owner`) with a write event: the free is deferred on that event (uc 17259), which
   orders it after the entry's writer, not after a reader;
-- an owner-backed entry without one: the free is deferred on `submit_barrier_all()` (uc 17260, 17350-17374), a barrier
-  on each of the cache's queues, the compute queue included (uc 17197-17234), so it orders after every command
-  already queued on those queues;
+- an owner-backed entry without one: the free is deferred on `submit_barrier_all()` through
+  `enqueue_deferred_free_behind_all_queues`, because `ensure_cached`'s entries record their copy only in
+  `ready_event` and graph kernels read them through `lookup()` with no lease. The host fallback's owned copy is
+  waited, so it records a complete write event and takes the bullet above;
 - a host-resident entry: returned to the host zone or pool at once (uc 17265-17272);
 - an arena-owned entry with no owner: returned to its zone at once (`zone_free(arena_zone)`, the WEIGHT zone by
-  default, uc 17274-17278);
+  default) when it has no write event or `reclaim_event_ready_nonblocking` reads its last write done; otherwise queued
+  behind that write (`enqueue_deferred_zone_free`). Only `allocate_slot` makes one, when its layout pool draws the
+  slot from the arena; that entry records no write event, and only tests call `allocate_slot`;
 - a layout-pool entry: only its budget charge is returned (uc 17281-17284); the pool block is not freed here;
 - a `pool_allocated` or budget-charged entry that reaches this point has lost its owner, and each asserts (uc
   17286-17298);
-- any other entry, a legacy one: `enqueue_deferred_free(ptr, size)` (uc 17303) defers the free on
-  `submit_barrier_all()` (uc 17306-17348), and skips a layout-pool or arena pointer.
+- any other entry, a legacy one: `enqueue_deferred_free(ptr, size, event)` defers the free on the entry's last write,
+  or a complete event when it has none, and skips a layout-pool or arena pointer. No producer reaches this arm.
 
 Phase materialization (`ggml_sycl_materialize_moe_tensor_phase_layout`, gs 78094) calls the release right before it
 restages (gs 78231), stages on the cache's BCS queue (gs 78239), and turns the graph-compute gate off around its

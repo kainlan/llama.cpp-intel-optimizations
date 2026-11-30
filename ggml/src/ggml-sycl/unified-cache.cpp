@@ -31,6 +31,7 @@
 #include "moe-stream-plan.hpp"
 #include "onednn-woq.hpp"
 #include "planned-load-terms.hpp"
+#include "queue-profiling.hpp"
 #include "range-index.hpp"
 #include "scratch-test-mutant.hpp"
 #include "sycl-timeline.hpp"
@@ -10917,9 +10918,10 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
             entry.host_resident    = loc != cache_location::DEVICE;
             entry.location         = loc;
             entry.pool_allocated     = false;
+            // mem_copy waited for the copy above, so the block's last write is done: a complete event.
             entry.direct_alloc_owner = host_alloc_owner;
             entry.last_write_event   = {};
-            entry.has_write_event  = false;
+            entry.has_write_event    = true;
             auto old = entries_.find(cache_key);
             if (old != entries_.end()) {
                 // Host fallback obeys the same replacement policy as device publication: never overwrite a live or
@@ -15647,6 +15649,15 @@ bool unified_cache::event_complete(const sycl::event & evt) {
     }
 }
 
+bool unified_cache::reclaim_event_ready_nonblocking(const sycl::event & evt, bool after_device_drain) {
+    if (after_device_drain || !ggml_sycl_queue_profiling_enabled()) {
+        // A status poll on a queue without profiling, or on drained work.
+        return event_complete(evt);
+    }
+    // On a queue with profiling the status read is a host wait (event_complete's comment): read as not ready.
+    return false;
+}
+
 // Draws the oneDNN Graph allocator callback has made and not yet freed, process-wide: a live count, not
 // a drawn count. Counted in the callbacks themselves (below, GGML_SYCL_DNNL only), read by the SDPA
 // compile's bracket.
@@ -17267,8 +17278,13 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
         ref.device   = entry.direct_alloc_owner.device();
         ref.alloc_id = entry.direct_alloc_owner.debug_info().canonical_allocation_id;
         ref.owner    = entry.direct_alloc_owner;
-        if (entry.has_write_event) enqueue_deferred_free(ref, entry.last_write_event);
-        else                       enqueue_deferred_free(ref);
+        if (entry.has_write_event) {
+            enqueue_deferred_free(ref, entry.last_write_event);
+        } else {
+            // No recorded write is not no reader: ensure_cached's entries record their copy only in ready_event,
+            // and graph kernels take their pointer through lookup() with no lease.
+            enqueue_deferred_free_behind_all_queues(ref);
+        }
         if (entry.cache_budget_charged) saturating_sub_used(entry.size);
         return;
     }
@@ -17284,7 +17300,12 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
 
     if (vram_owns(ptr)) {
         if (arena_zone != vram_zone_id::COUNT) {
-            zone_free(arena_zone, ptr);
+            // A block no owner holds: freed at once only when its last write is known done, else queued behind it.
+            if (entry.has_write_event && !reclaim_event_ready_nonblocking(entry.last_write_event)) {
+                enqueue_deferred_zone_free(arena_zone, ptr, entry.size, entry.last_write_event);
+            } else {
+                zone_free(arena_zone, ptr);
+            }
         }
         return;
     }
@@ -17308,13 +17329,12 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
         return;
     }
 
-    // Legacy direct register_ready() entries may still come from non-owned
-    // external pointers. Keep that path isolated until those producers publish
-    // explicit smart handles or non-owning storage views.
-    enqueue_deferred_free(ptr, entry.size);
+    // No producer reaches this arm: every published entry has an owner, a storage owner, a host or layout-pool home,
+    // or owns nothing. It is kept as the one place an entry of a new kind would be freed, behind its last write.
+    enqueue_deferred_free(ptr, entry.size, entry.has_write_event ? entry.last_write_event : sycl::event{});
 }
 
-void unified_cache::enqueue_deferred_free(void * ptr, size_t size) {
+void unified_cache::enqueue_deferred_free(void * ptr, size_t size, const sycl::event & event) {
     if (!ptr || size == 0) {
         return;
     }
@@ -17326,7 +17346,7 @@ void unified_cache::enqueue_deferred_free(void * ptr, size_t size) {
         ref.size     = tracked.size;
         ref.device   = tracked.device;
         ref.alloc_id = tracked.alloc_id;
-        enqueue_deferred_free(ref);
+        enqueue_deferred_free(ref, event);
         return;
     }
 
@@ -17341,15 +17361,14 @@ void unified_cache::enqueue_deferred_free(void * ptr, size_t size) {
         return;
     }
 
+    // The free waits for the entry's last write, or a complete event when it has none. No producer reaches the legacy
+    // arm: every published entry has an owner, a storage owner, a host or layout-pool home, or owns nothing. A new
+    // producer must record its write and lease its readers.
     deferred_free_entry entry{};
-    entry.ptr  = ptr;
-    entry.size = size;
-    try {
-        entry.event     = submit_barrier_all();
-        entry.has_event = true;
-    } catch (...) {
-        entry.has_event = false;
-    }
+    entry.ptr       = ptr;
+    entry.size      = size;
+    entry.has_event = true;
+    entry.event     = event;
 
     {
         std::lock_guard<std::mutex> lock(deferred_frees_mutex_);
@@ -17359,13 +17378,13 @@ void unified_cache::enqueue_deferred_free(void * ptr, size_t size) {
     GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred free: ptr=%p size=%zu\n", ptr, size);
 }
 
-void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle) {
+void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_ref & handle) {
     if (handle.ptr == nullptr || handle.size == 0) {
         return;
     }
 
-    // Managed arena allocations carry an exact owning mem_handle. Queue that
-    // owner just like a direct allocation; dropping it is the sole reclaim path.
+    // An owner-backed entry with no recorded write: its readers may hold no lease (ensure_cached's entries are read
+    // through lookup()), so its free waits for a barrier on every queue. Dropping the owner is the sole release.
     deferred_free_entry entry{};
     entry.ptr     = handle.ptr;
     entry.size    = handle.size;
@@ -17374,6 +17393,8 @@ void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle) {
     try {
         entry.event     = submit_barrier_all();
         entry.has_event = true;
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;
     } catch (...) {
         entry.has_event = false;
     }
@@ -17383,7 +17404,8 @@ void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle) {
         entry.sequence = ++deferred_free_sequence_;
         deferred_frees_.push_back(entry);
     }
-    GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred managed free: ptr=%p size=%zu\n", handle.ptr, handle.size);
+    GGML_SYCL_DEBUG("[UNIFIED-CACHE] deferred managed free behind all queues: ptr=%p size=%zu\n", handle.ptr,
+                    handle.size);
 }
 
 void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event) {
@@ -17396,12 +17418,23 @@ void unified_cache::enqueue_deferred_free(const managed_alloc_ref & handle, cons
     entry.size    = handle.size;
     entry.handle  = handle;
     entry.managed = true;
-    try {
-        (void) event.get_info<sycl::info::event::command_execution_status>();
+    // The status read proves the event can be queried: one whose query throws is recorded as no event, so the walk
+    // frees the block rather than poll a dead event forever. On a queue with profiling the same read is a host wait
+    // (event_complete's comment), and release_entry_allocation_locked calls this under rw_mutex_, so a profiling run
+    // records the event unprobed.
+    if (ggml_sycl_queue_profiling_enabled()) {
         entry.has_event = true;
         entry.event     = event;
-    } catch (...) {
-        entry.has_event = false;
+    } else {
+        try {
+            (void) event.get_info<sycl::info::event::command_execution_status>();
+            entry.has_event = true;
+            entry.event     = event;
+        } catch (const ggml_sycl_fallback_error &) {
+            throw;
+        } catch (...) {
+            entry.has_event = false;
+        }
     }
 
     {
@@ -17423,12 +17456,23 @@ void unified_cache::enqueue_deferred_zone_free(vram_zone_id zone, void * ptr, si
     entry.size         = size;
     entry.zone_managed = true;
     entry.zone         = zone;
-    try {
-        (void) event.get_info<sycl::info::event::command_execution_status>();
+    // The status read proves the event can be queried: one whose query throws is recorded as no event, so the walk
+    // frees the block rather than poll a dead event forever. On a queue with profiling the same read is a host wait
+    // (event_complete's comment), and release_entry_allocation_locked calls this under rw_mutex_, so a profiling run
+    // records the event unprobed.
+    if (ggml_sycl_queue_profiling_enabled()) {
         entry.has_event = true;
         entry.event     = event;
-    } catch (...) {
-        entry.has_event = false;
+    } else {
+        try {
+            (void) event.get_info<sycl::info::event::command_execution_status>();
+            entry.has_event = true;
+            entry.event     = event;
+        } catch (const ggml_sycl_fallback_error &) {
+            throw;
+        } catch (...) {
+            entry.has_event = false;
+        }
     }
 
     {
