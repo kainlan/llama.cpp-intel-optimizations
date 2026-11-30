@@ -336,8 +336,8 @@ int main() {
         moe_exec_rates_apply_env(r, env_fn);
         CHECK(r.dev_gflops == 777.0, "the env override wins over the per-type seed");
     }
-    // Inkling Task 29j (llama.cpp-ci2r): the production CPU GEMM seed against the prompt-path rate measured on this host.
-    // The CPU route cost Qwen3.8 IQ4_NL 23.0 s more than the ring over 304 layer-ubatches of about 50.3 GFLOP, so
+    // Inkling Task 29j (llama.cpp-ci2r): the production CPU GEMM seed against the prompt-path rate measured on this
+    // host. The CPU route cost Qwen3.8 IQ4_NL 23.0 s more than the ring over 304 layer-ubatches of about 50.3 GFLOP, so
     // about 360-480 GFLOP/s effective. A 1000 GFLOP/s seed tipped every full ubatch to the CPU: t_cpu 64844 us against
     // t_ring 66818 us at T=512.
     {
