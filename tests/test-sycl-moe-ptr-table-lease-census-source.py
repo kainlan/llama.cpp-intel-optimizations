@@ -30,13 +30,14 @@ between tokens:
   - R5d is unreachable: its read sits in the `else` of an `if` nested inside an `if` on the same `const` condition;
   - R12, the MMID direct route: its table handle and operand leases go into its own owner, which its admission bundle
     holds until the terminal host task releases it;
-  - R13, the prompt oneDNN batched executor (the WOQ repacks and the f16 dequants): its experts' route leases move
-    into `active_experts`. A lease hold, whose type is defined right after the first-submission mark and whose object
-    is declared after `active_experts`, the scratch claim and `gemm_events`, retains them on any exit that has not held
+  - R13, the prompt oneDNN batched executor (the WOQ repacks and the f16 dequants): its experts' route leases move into
+    `active_experts`. A lease hold, whose type is defined right after the first-submission mark and whose object is
+    declared after `active_experts`, the scratch claim and `gemm_events`, retains them on any exit that has not held
     them, an exception included: to a barrier behind the submitted GEMMs, published with `_or_keep`, and kept with
-    `keep_handles_after_failed_wait` when that throws. The success path retains them to the done marker, after the
-    prompt-down release. The count of the executor's `return` and `throw` statements after its first repack is the set
-    of exits the census traced;
+    `keep_handles_after_failed_wait` when that throws; its constructor reserves room for every lease, so gathering them
+    in its destructor never allocates. The success path retains them to the done marker, after the prompt-down release.
+    The count of the executor's `return` and `throw` statements after its first repack is the set of exits the census
+    traced;
   - R5b's retention guard, whose destructor drains the stream: the code sites of its type outside its own definition,
     per enclosing definition, are R5b's one object and nothing else, so none sits in R13's executor or R8-R10's readers;
   - R8, R9 and R10, the three default decode readers: in each one's window, from the end of its dispatch statement to
@@ -1029,7 +1030,8 @@ def check_r12_owner(src):
 # mark and whose object is declared after it, covers every exit: its drain retains the leases to a barrier on the
 # stream before every decline and GEMM-stage failure, and its destructor runs the same drain on any other exit, an
 # exception included; the success path retains them to the done marker, right after the prompt-down release when that
-# runs. Bodies are pinned whole where the cover is their whole job.
+# runs. The constructor reserves room for one lease per expert, so gathering them in the noexcept destructor never
+# allocates. Bodies are pinned whole where the cover is their whole job.
 R13_LAMBDA = flex("auto try_pp_onednn_f16_batched = [&]() -> bool {")
 R13_CHAIN = [
     ("holder of the leases", flex("std::vector<pp_onednn_batched_expert> active_experts;")),
@@ -1037,6 +1039,11 @@ R13_CHAIN = [
     ("scratch claim", flex("pp_moe_onednn_scratch_claim batched_scratch_claim;")),
     ("first submission mark, then the hold's type",
      flex("pp_batched_submitted = true; struct pp_onednn_batched_lease_hold {")),
+    ("hold constructor's reserve",
+     flex("pp_onednn_batched_lease_hold(sycl::queue & submit_queue, std::vector<pp_onednn_batched_expert> & active, "
+          "const std::vector<sycl::event> & submitted_gemms, pp_moe_onednn_scratch_claim & scratch_claim) : "
+          "queue(submit_queue), experts(active), gemm_events(submitted_gemms), claim(scratch_claim) { "
+          "leases.reserve(experts.size()); }")),
     ("hold destructor", flex("~pp_onednn_batched_lease_hold() { if (held) { return; } try { drain(); } catch (...) { "
                              "take_leases(); const size_t count = leases.size(); const bool kept = "
                              "ggml_sycl::keep_handles_after_failed_wait(leases);")),
@@ -1239,6 +1246,7 @@ R13_HOLD_COUNT = "                        const size_t count = leases.size();\n"
 R13_HOLD_TAKE = "                    take_leases();\n"
 R13_HOLD_PUBLISH = "                    ggml_sycl::retain_handles_until_event_or_keep(leases, until);\n"
 R13_HOLD_HELD = "                    held = true;\n"
+R13_HOLD_RESERVE = "                    leases.reserve(experts.size());\n"
 R13_DRAIN_FORWARD = ("            auto drain_submitted_phases = [&]() {\n"
                      "                lease_hold.drain();\n            };\n")
 NVFP4_REPACK_DECL = "void repack_nvfp4_to_woq_nk_batched(const void * const * srcs,"
@@ -1600,6 +1608,9 @@ MUTANTS = [
     # The hold's barrier not on the submitted GEMMs, which the oneDNN primitive does not order with the queue.
     ("r13-hold-drain-ignores-the-gemms",
      [("gs", "queue.ext_oneapi_submit_barrier(gemm_events)", "queue.ext_oneapi_submit_barrier()")], "r13-owner"),
+    # The constructor reserving nothing: gathering the leases in the noexcept destructor can then allocate, and a
+    # failed allocation there ends the process.
+    ("r13-hold-reserves-nothing", [("gs", R13_HOLD_RESERVE, "")], "r13-owner"),
     # New takers declared with the array spelling and with a typed pointee: the two forms TABLE_PARAM reads besides
     # `const void * const *`.
     ("new-table-taker-array-spelling",

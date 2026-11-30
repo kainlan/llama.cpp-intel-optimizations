@@ -102343,9 +102343,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // event the caller chose. The leases are held once. The destructor drains on any exit that has not held
             // them, an exception included, and lets nothing escape: the publication leaves `leases` whole when it
             // throws (retain_handles_until_event_or_keep), so when the barrier or the publication throws the leases
-            // are kept (keep_handles_after_failed_wait parks them, or leaks them when they cannot be parked), never
-            // released under a dequant or repack that may still read them. Nothing here waits. The constructor
-            // reserves room for every lease before the first submission, so gathering them never allocates.
+            // are kept (keep_handles_after_failed_wait parks them, or leaks them when they cannot be parked), not
+            // released under a dequant or repack that may still read them, unless not even the leak can be allocated
+            // (the handler says which at ERROR). Nothing here waits. The constructor reserves room for every lease
+            // before the first submission, so gathering them never allocates.
             struct pp_onednn_batched_lease_hold {
                 sycl::queue &                           queue;
                 std::vector<pp_onednn_batched_expert> & experts;

@@ -1918,7 +1918,8 @@ R8, R9 and R10 onto it, on the merge of master ed597d4a0 into that branch. Under
 the merge, only gs (the cached bundle's builder, a slot resize in P1, and R5a's and R8-R10's retains) and comments in
 `common.hpp` and `keyed-handle-bag.hpp`. The R5f row is the exception: its four cites are read on the branch that added
 the expert loan case's gated reader (`llama.cpp-k5bl`), after that branch merged master d89a769dd and then lengthened
-the case. Every other row keeps the numbers read at the anchor above. Cites are `gs` =
+the case. Row R13 and "R13's exits" are the other exception: they are read at the commit that adds R13's lease hold
+(`llama.cpp-ll1y`). Every other row keeps the numbers read at the anchor above. Cites are `gs` =
 `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines
 drift: re-find each by its function.
 
@@ -2047,7 +2048,7 @@ and model boundaries, the premise that `ggml_sycl_drop_lent_expert_views` states
 | R10 | Decode cached-Q8 down in `ggml_sycl_mul_mat_id`: the down table from `moe_fusion_full_local_ptr_table` (gs 96845; re-queried at 96900) goes to `mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4` (gs 96941; `mmvq.cpp` 20581-21263) | Right after the dispatch, whether or not it succeeded, a block (gs 96950-96959): the down table's cached bundle (gs 96953-96956), retained with `retain_shared_handles_until_event_or_keep` (gs 96957-96958) to `table_done = down_event_set ? down_event : ctx.stream()->ext_oneapi_submit_barrier()` (gs 96951-96952) | **Event-bound** (barrier fallback), the slots' experts included, on every exit that returns. On a throw after the dispatcher's first submission and before the block, **none of its own**: open, `llama.cpp-xhqt`. |
 | R11 | Hybrid decode event-chained route (`ggml_sycl_moe_hybrid_decode_event_chained`, gs 93010): the table of its own record (`moe_hybrid_decode_record`, gs 92254-92282), copied into planned scratch (gs 93217) and dispatched by `mmvq_moe_batched_dispatch` (gs 93223) | The record holds every expert's lease; a replaced or patched record's handles are retained behind a barrier on `ctx.stream()` (gs 92889, 92911, 92931, 92968) | **Barrier on the stream**, through its own record. Not the bag, so a P10 release does not touch it. |
 | R12 | MMID direct route in `ggml_sycl_mul_mat_id`: the extra's table from `ggml_sycl_upload_moe_retained_ptr_table_from_batch(..., skip_host=true)` (gs 97415-97420) goes to `mmvq_submit_q1_nvfp4_aos_id_admitted` (gs 97619; `mmvq.cpp` 24584) | Its private table owner holds the table handle and each card operand's lease until the route's terminal host task releases its admission bundle ("R12's owner" below) | **Event-bound**, through its own owner; not the bag, so a P10 release does not touch it |
-| R13 | Prompt oneDNN batched executor of `ggml_sycl_mul_mat_id` (the WOQ repacks and the f16 dequants): a host vector of the experts' pointers (gs 102506-102510) goes to the NVFP4, XMX_TILED or SOA batched repack (gs 102524, 102535, 102540), which copies it by value into kernel arguments (`convert.cpp` 2818-2821, 2686-2689, 2082-2085). On the f16 arm, each expert's pointer goes to its dequant, singly or in a batched launch: the batched dequant (`dequant_phase_batched`, gs 102670-102715) hands `ggml_sycl_dequant_batch_to_fp16` (gs 102700) up to 128 of them in a host array (`dequant_srcs`, gs 102682-102687), and the entry copies them by value into its kernel's arguments (`dequant_src_table`, `convert.cpp` 3139-3147, 3569-3576); no device table holds them. Until `llama.cpp-daee` that dequant read a device table of the pointers, `dequant_src_ptrs_dev`, filled once, or per phase when the window streamed. These lines are read at the commit that adds the executor's lease hold (`llama.cpp-ll1y`) | Each expert's route lease (a deferred expert's is its ring slot's handle, gs 102912), kept in `active_experts` and held by `lease_hold`, whose type is defined and whose object is declared right after the first-submission mark (gs 102338-102420). On success the leases are retained to the done marker. On any other exit, an exception included, they are retained to a barrier behind the submitted GEMMs ("R13's exits" below) | **Event-bound** on every exit, through the route's own expert leases; not the bag. When the barrier or the publication itself throws on an exception exit, **kept** (parked, or leaked), never released; the scratch slot is then settled by the claim's own destructor, as it was before the hold |
+| R13 | Prompt oneDNN batched executor of `ggml_sycl_mul_mat_id` (the WOQ repacks and the f16 dequants): a host vector of the experts' pointers (gs 102507-102511) goes to the NVFP4, XMX_TILED or SOA batched repack (gs 102525, 102536, 102541), which copies it by value into kernel arguments (`convert.cpp` 2818-2821, 2686-2689, 2082-2085). On the f16 arm, each expert's pointer goes to its dequant, singly or in a batched launch: the batched dequant (`dequant_phase_batched`, gs 102671-102716) hands `ggml_sycl_dequant_batch_to_fp16` (gs 102701) up to 128 of them in a host array (`dequant_srcs`, gs 102683-102688), and the entry copies them by value into its kernel's arguments (`dequant_src_table`, `convert.cpp` 3139-3147, 3569-3576); no device table holds them. Until `llama.cpp-daee` that dequant read a device table of the pointers, `dequant_src_ptrs_dev`, filled once, or per phase when the window streamed. These lines are read at the commit that adds the executor's lease hold (`llama.cpp-ll1y`) | Each expert's route lease (a deferred expert's is its ring slot's handle, gs 102913), kept in `active_experts` and held by `lease_hold`, whose type is defined and whose object is declared right after the first-submission mark (gs 102338-102421). On success the leases are retained to the done marker. On any other exit, an exception included, they are retained to a barrier behind the submitted GEMMs ("R13's exits" below) | **Event-bound** on every exit, through the route's own expert leases; not the bag. When the barrier or the publication itself throws on an exception exit, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which); the scratch slot is then settled by the claim's own destructor, as it was before the hold |
 
 **Why R5d never runs.** `const bool moe_hybrid_with_plan` is declared once (gs 97960). The outer
 `if (moe_hybrid_with_plan) {` (gs 98239-100616) opens a second `if (moe_hybrid_with_plan) {` (gs 98246-99942), so that
@@ -2076,50 +2077,56 @@ cached bundles also hold.
    drain leaves the owner in the quarantined slots until `recover_quarantined` frees them (mw 1752).
 
 **R13's exits, traced from the first submission to the retain.** The executor is the lambda
-`try_pp_onednn_f16_batched` (gs 101635-103431); these lines are read at the commit that adds its lease hold
+`try_pp_onednn_f16_batched` (gs 101635-103432); these lines are read at the commit that adds its lease hold
 (`llama.cpp-ll1y`).
 
 1. The leases. The WOQ arm reads no ring window (`pp_stream_windowed` needs `!pp_woq_arm`, gs 101859-101861), so
    each of its experts is a card expert: the route's lease, a copy of the resolved operand's (gs 95064), moves into
    the expert (gs 101959) and the expert into `active_experts` (gs 101977), a local of the lambda (gs 101816). On the
    f16 arm a deferred expert, a host expert of an op that reads ring windows, takes its ring slot's handle as its lease
-   in the phase loop (gs 102912). `active_experts` grows nowhere after the first submission.
-2. The queue. Each repack is given `ctx.stream()` (gs 102525, 102537, 102542) and submits on it (`convert.cpp` 2106,
+   in the phase loop (gs 102913). `active_experts` grows nowhere after the first submission.
+2. The queue. Each repack is given `ctx.stream()` (gs 102526, 102538, 102543) and submits on it (`convert.cpp` 2106,
    2126, 2706, 2726, 2831; the shape-gate fallbacks pass it on, 2066 and 2675), after copying the vector by value into
    its kernel arguments (`convert.cpp` 2082-2085, 2686-2689, 2818-2821; the fallbacks' own copies at 1635-1638 and
    2351-2354). The dequants submit on `stream` too. The lambda's `stream` is that queue (gs 96471).
 3. The hold. Right after the first-submission mark (gs 102338), the lambda defines `pp_onednn_batched_lease_hold`
-   (gs 102349-102416) and declares `gemm_events` and then the hold, `lease_hold` (gs 102419-102420), before the first
-   submission, the packed-row upload (gs 102424-102426). It is declared after `active_experts`, the scratch claim (gs
+   (gs 102350-102417) and declares `gemm_events` and then the hold, `lease_hold` (gs 102420-102421), before the first
+   submission, the packed-row upload (gs 102425-102427). It is declared after `active_experts`, the scratch claim (gs
    102208) and `gemm_events`, so an unwind destroys it first, while all three still exist. Its constructor reserves
    room for every lease. `hold_until(event)` moves each valid lease into that room and publishes it with
    `retain_handles_until_event_or_keep`, which leaves the vector whole when it throws, and only then marks the leases
    held. `drain()` submits a barrier on `gemm_events` (a plain barrier when no GEMM was submitted), holds the leases
    to it, and then finishes the claim, whose marker follows the barrier on this queue. Nothing in the hold waits.
-4. Success. `done` (gs 103352) is `ggml_sycl_submit_marker` on that queue: a `single_task` on an in-order queue, else
+4. Success. `done` (gs 103353) is `ggml_sycl_submit_marker` on that queue: a `single_task` on an in-order queue, else
    a barrier with no wait list (`common.hpp` 850-858). Either completes after every command queued before it there,
-   the repacks and the dequants included. The claim records `done` (gs 103354). The prompt-down release (gs
-   103357-103358) runs while `active_experts` still holds the leases, and `retain_expert_leases_until(done)` (gs
-   103359, or 103372 when no release runs) forwards to `lease_hold.hold_until` (gs 102824-102826).
-5. Failure and decline. An exception in the GEMM stage's try (gs 103007-103065) and a declined scratchpad (gs
-   103071-103072) both go to `gemm_stage_failed`, which drains (gs 102845) before its throws (gs 102858, 102869) and
-   its `return false` (gs 102871). The drain is `lease_hold.drain()` (gs 102831-102833). A barrier on `gemm_events`
-   completes after each GEMM, each of which was submitted with `{ deps_in }` (gs 103033, 103042, 103052), a plain
-   barrier submitted after the repacks and the phase's dequants (gs 103008). The deferred-expert declines (gs 102893,
-   102900, 102905, then the phase loop's `return false` at 102965) drain the same way; the WOQ arm never takes them.
+   the repacks and the dequants included. The claim records `done` (gs 103355). The prompt-down release (gs
+   103358-103359) runs while `active_experts` still holds the leases, and `retain_expert_leases_until(done)` (gs
+   103360, or 103373 when no release runs) forwards to `lease_hold.hold_until` (gs 102825-102827).
+5. Failure and decline. An exception in the GEMM stage's try (gs 103008-103066) and a declined scratchpad (gs
+   103072-103073) both go to `gemm_stage_failed`, which drains (gs 102846) before its throws (gs 102859, 102870) and
+   its `return false` (gs 102872). The drain is `lease_hold.drain()` (gs 102832-102834). A barrier on `gemm_events`
+   completes after each GEMM, each of which was submitted with `{ deps_in }` (gs 103034, 103043, 103053), a plain
+   barrier submitted after the repacks and the phase's dequants (gs 103009). The deferred-expert declines (gs 102894,
+   102901, 102906, then the phase loop's `return false` at 102966) drain the same way; the WOQ arm never takes them.
 6. The exception exit. Any other exception after the first submission unwinds through `lease_hold`'s destructor (gs
-   102371-102390), which drains as step 5 does on any exit that has not held the leases. The calls that can throw
-   there are many; among them a later launch of a repack or a dequant, the profile markers and the kernel profiler's
-   record, the activation gather, the barrier after the GEMMs, the compare block's allocations and host calls, the
-   log-entry copies, the scatter, the done marker, the releases, and the drain's own barrier and publication. When
-   the barrier or the publication throws inside the destructor, its handler keeps the leases
-   (`keep_handles_after_failed_wait` parks them, or leaks them when they cannot be parked) and says so at ERROR. It
-   does not finish the claim: the claim's own destructor records its plain marker or releases the slot unused (gs
-   1951, 2012-2024), as it did before the hold. A throw from the success path's own publication leaves the leases in
-   the hold's vector, not held, and the destructor drains again. The exception then goes on unchanged: a
-   resource-exhaustion error reaches `ggml_sycl_mul_mat_id`'s handler (gs 104698), which runs the CPU fallback (gs
-   104708), and any other `sycl::exception` is a fatal exit there (gs 104728); the leases outlive the queued dequants
-   and repacks either way.
+   102372-102391), which drains as step 5 does on any exit that has not held the leases. The calls that can throw there
+   are many; among them a later launch of a repack or a dequant, the profile markers and the kernel profiler's record,
+   the activation gather, the barrier after the GEMMs, the compare block's allocations and host calls, the log-entry
+   copies, the scatter, the done marker, the releases, and the drain's own barrier and publication. When the barrier or
+   the publication throws inside the destructor, its handler keeps the leases (`keep_handles_after_failed_wait` parks
+   them, or leaks them when they cannot be parked; only when not even the leak can be allocated are they released with
+   the hold) and says so at ERROR. It does not finish the claim: the claim's own destructor records its plain marker or
+   releases the slot unused (gs 1951, 2012-2024), as it did before the hold. A throw from the success path's own
+   publication leaves the leases in the hold's vector, not held, and the destructor drains again. The exception then
+   goes on unchanged: a resource-exhaustion error reaches `ggml_sycl_mul_mat_id`'s handler (gs 104699), which runs the
+   CPU fallback (gs 104709), and any other `sycl::exception` is a fatal exit there (gs 104729); the leases outlive the
+   queued dequants and repacks either way, unless not even their leak could be allocated. An exception of another type,
+   a `ggml_sycl_fallback_error` or a `std::bad_alloc` or `std::system_error` from a publication, passes that handler,
+   which takes only `sycl::exception`, and reaches `ggml_sycl_compute_forward_impl`, which runs the node (gs 107878)
+   inside its function-try-block: a `ggml_sycl_fallback_error` is rethrown there (gs 108145-108146) toward
+   `ggml_backend_sycl_graph_compute`'s catch (gs 135360), which waits for the queue, clears the cached graphs and
+   returns `GGML_STATUS_FAILED`; any other `std::exception` is rethrown while a graph is being recorded and is otherwise
+   a fatal exit (gs 108177-108184).
 
 R8, R9 and R10 submit on `ctx.stream()` (`mmvq.cpp` 17682, 19138, 20626), an in-order queue. The event each hands
 back completes after its kernels that read the table: R8's is its last kernel's, or the join marker after its chunks
