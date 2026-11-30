@@ -1781,13 +1781,15 @@ static bool ggml_sycl_fattn_rel_routes_ready(const ggml_tensor * dst) {
    | `launch_fattn_vec_f16` | `fattn-vec-f16.hpp:241` | g-1 |
    | `launch_fattn_xmx_v2_decode_m1n64_leaf` | `fattn-xmx-f16-v2.hpp:1572` | g-2 |
    | `launch_fattn_xmx_v2_decode_gqa_leaf` | `fattn-xmx-f16-v2.hpp:2289` | g-2 |
+   | `launch_fattn_xmx_v2_decode_gqa_split_leaf` | `fattn-xmx-f16-v2.hpp:2344` | g-2 |
    | `launch_fattn_xmx_v2_f16_leaf` | `fattn-xmx-f16-v2.hpp:1239` | h-1 |
    | `launch_fattn_tile_f16` | `fattn-tile-f16.hpp:419` | h-2 |
    | `launch_fattn_esimd_f16_batched` | `fattn-esimd-f16.hpp:870` | stays (ticket R) |
    | `launch_fattn_xmx_f16` (XMX-v1) | find with `grep -n 'void launch_fattn_xmx_f16' ggml/src/ggml-sycl/fattn-xmx-f16.hpp` | stays (ticket R) |
 
-   The `gqa_leaf` launcher also launches the split-first kernel (`:2412`), so 30g-2 arms both kernels. The split-merge
-   kernel (`:2220`) reads no scores.
+   The split-first kernel (`:2412`) is launched by `launch_fattn_xmx_v2_decode_gqa_split_leaf`, not by `gqa_leaf`
+   (corrected in the 30f spec review), so that launcher carries its own assert and 30g-2 removes both. Its only
+   callers are in the `GGML_SYCL_FA_FORCE_PATH` block. The split-merge kernel (`:2220`) reads no scores.
 10. `ggml/src/ggml-sycl/CMakeLists.txt`, after the `sycl-kv-room-cost` block (`:2844-2855`):
 
 ```cmake
@@ -2206,9 +2208,10 @@ is a different file from 30g-1 and is only testable under a force.
                 score += fattn_rel_bias_at(rel_r, kv_abs);  // rel bias, before the mask
 ```
 
-   - Launchers: `launch_fattn_xmx_v2_decode_m1n64_leaf` (`:1572`) and `launch_fattn_xmx_v2_decode_gqa_leaf` (`:2289`).
-     Delete 30f's assert, capture `const fattn_rel_args rel = params.rel;`, and pass `rel,` before `item` at `:1614`,
-     `:2331` and `:2412`.
+   - Launchers: `launch_fattn_xmx_v2_decode_m1n64_leaf` (`:1572`), `launch_fattn_xmx_v2_decode_gqa_leaf` (`:2289`)
+     and `launch_fattn_xmx_v2_decode_gqa_split_leaf` (`:2344`, the split-first kernel's launcher). Delete 30f's
+     assert in all three, capture `const fattn_rel_args rel = params.rel;`, and pass `rel,` before `item` at
+     `:1614`, `:2331` and `:2412`. Move the contract's `gqa_split` entry out of NEVER_ARMED with them.
 2. `fattn.cpp`, the force block (`:3049`). Replace 30f's `if (force && params.rel.table == nullptr) {` with
    `if (force && (params.rel.table == nullptr || ggml_sycl_fattn_force_path_takes_rel(force))) {`, and above
    `dispatch_ncols`:
