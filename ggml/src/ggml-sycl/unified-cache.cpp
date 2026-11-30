@@ -19010,16 +19010,14 @@ void unified_cache::unpin_on_event(const ggml_sycl_cache_id & key_id,
 }
 
 void unified_cache::release_dma_staging_buffers_locked() {
-    for (size_t i = 0; i < dma_staging_buffers_.size(); ++i) {
-        if (i < dma_staging_allocs_.size() && dma_staging_allocs_[i].ptr != nullptr) {
-            enqueue_deferred_free(dma_staging_allocs_[i]);
-            continue;
+    // Every slot has an owner (a pool that misses one is dropped whole where it is built, and the handout refuses a
+    // slot without one), and every slice holds its slot's owner until the slice's own event (stream_dma). So the pool's
+    // reference covers no work in flight, and its free is queued with a complete event. It is queued rather than
+    // dropped here: this runs on a stream's thread under dma_staging_mutex_, and the deferred-free walk releases it.
+    for (const managed_alloc_ref & alloc : dma_staging_allocs_) {
+        if (alloc.ptr != nullptr) {
+            enqueue_deferred_free(alloc, sycl::event{});
         }
-        void * ptr = dma_staging_buffers_[i];
-        if (!ptr) {
-            continue;
-        }
-        enqueue_deferred_free(ptr, dma_slice_bytes_);
     }
     dma_staging_allocs_.clear();
     dma_staging_buffers_.clear();
@@ -19551,9 +19549,9 @@ unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view 
                     GGML_SYCL_DEBUG("[UNIFIED-CACHE] DMA stream staging mmap slice offset=%zu size=%zu\n", offset, cur);
                 }
                 // The copy holds the slot's owner until its event (mem_copy_async retains both ends), so a resize that
-                // queues the pool's free while this slice is in flight cannot release the buffer under it. The handout
-                // gives every slot a valid owner. The source stays a non-owning view: it is the caller's buffer, held
-                // by the caller for the stream.
+                // queues the pool's free while this copy is in flight cannot release the buffer under it; the slice
+                // after it holds the owner on its own (below). The handout gives every slot a valid owner. The source
+                // stays a non-owning view: it is the caller's buffer, held by the caller for the stream.
                 const char * slice_src = static_cast<const char *>(src.ptr) + offset;
                 const int    device_id = get_device_id_from_queue(queue_);
                 mem_handle   src_handle =
@@ -19570,6 +19568,12 @@ unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view 
             sycl::event kernel_evt = slice_fn(queue_, staging.buffers[slot], cur, offset, ctx, kernel_deps);
             result.terminal_event  = kernel_evt;
             result.event           = kernel_evt;
+            // The slice reads its slot through a raw pointer after the copy that wrote it (a copy_fn writes it through
+            // one too), so the slot's owner is held until the slice's own event. Nothing else covers the slice: a
+            // resize on another thread can queue the pool's free between the handout and this submit, and the
+            // handout's owner references go when this function returns. If the retain throws, the catch below drains
+            // the queue while the handout still holds every slot.
+            retain_handles_until_event({ staging.owners[slot] }, kernel_evt);
 
             buffer_events[slot]    = kernel_evt;
             buffer_has_event[slot] = true;
