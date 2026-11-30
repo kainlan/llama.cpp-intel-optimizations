@@ -6,7 +6,8 @@ Pins, on comment-stripped uc and uh:
   - reclaim_weight_entries releases every erased entry through release_entry_allocation_locked(entry), before the
     erase, and keeps no copied owner test: no to_free, no free_stale_weight_allocs, no stale_weight_alloc;
   - reclaim_weight_entries calls wait_then_release_queued_frees() once, after that release and after its last
-    direct_stage_mutex_ block, with no release or enqueue between that call and its one return;
+    direct_stage_mutex_ block, with no release or enqueue between that call and its one return; its first
+    audit.largest_free read comes after that call;
   - the only callers are reclaim_weight_entries and the two cache teardowns that wait first;
   - every push into deferred_frees_ stamps the free's sequence first;
   - the function copies (sequence, event) under deferred_frees_mutex_, waits nothing inside that scope and takes no
@@ -140,6 +141,12 @@ def check_reclaim(uc: str, uh: str, errors: list) -> None:
     at = reclaim.find(call)
     if owner < 0 or at < owner:
         errors.append("the release does not follow the owner releases")
+    # An erased owner-backed entry's block returns only in the release call: an audit read before it under-reports.
+    audit_read = re.search(r"\baudit\.largest_free\s*=", reclaim)
+    if not audit_read:
+        errors.append("reclaim_weight_entries reads no largest free block for the audit")
+    elif audit_read.start() < at:
+        errors.append("the audit reads the largest free block before the same-call release")
     tables = reclaim.rfind("std::unique_lock<std::shared_mutex> lock(direct_stage_mutex_);")
     tables_open = reclaim.rfind("{", 0, tables)
     if tables < 0 or at < tables_open + len(block_at(reclaim, tables_open)):
