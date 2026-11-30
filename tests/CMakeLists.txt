@@ -1086,7 +1086,7 @@ if (Python3_Interpreter_FOUND)
     # leases behind a barrier on its stream on the path that returns (the doc grades its exception exit). Counted: the
     # bag's writers; the table sources and their callers; the table takers (header functions with a pointer-table
     # parameter) and their calls; the table reads and the readers' snapshots, each retained; R5d's dead read; R12's
-    # owner chain; R13's lease chain, its exits and its open exception exit; R5b's retention guard, whose sites are
+    # owner chain; R13's lease chain, its exits and its lease hold; R5b's retention guard, whose sites are
     # its one object; R5a's and R8-R10's retains of the table's cached bundle to their kernels; the cached bundle's
     # builder, which takes every slot's handle; each slot writer's drop of that bundle; and the text of every other slot
     # site. Text-only. The second test runs --self-test: each named mutant must fail its own check, every check must be

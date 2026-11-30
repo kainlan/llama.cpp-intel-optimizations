@@ -90619,7 +90619,7 @@ static void mxfp4_pp_batched_profile_print_and_reset() {
         // Timing comes from the gemm_begin/end bracket around the whole
         // dispatch loop (one combined span for every group), NOT from
         // gemm_events' own profiling info -- see mxfp4_pp_dispatch_record's
-        // declaration comment / the gemm_events declaration comment at the
+        // declaration comment / the comment after gemm_events' reserve at the
         // push site for why those per-group timestamps are a documented-
         // unreliable barrier artifact on the shipped 2-D arm. gemm_
         // group_count is still used here, for the 2-D/3-D label split.
@@ -91019,8 +91019,8 @@ static void mxfp4_pp_batched_profile_print_and_reset() {
     // repack/stage/gemm-block intervals. NOTE the gemm dispatch is one
     // OPAQUE interval here (gemm_profile_begin/end), not sub-divided per
     // group or per expert-execute -- gemm_events' own per-group timestamps
-    // are a documented-unreliable barrier artifact (see the gemm_events
-    // declaration comment), so idle time INSIDE the gemm block is invisible
+    // are a documented-unreliable barrier artifact (see the comment after
+    // gemm_events' reserve), so idle time INSIDE the gemm block is invisible
     // to this instrument; only idle time AROUND it (before/after, relative
     // to repack/stage) is measured. A small idle reading around a large
     // remaining "other" would itself point at that blind spot.
@@ -102336,6 +102336,89 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             batched_scratch_claim.mark_used();
             // Every decline from here on follows device work this dispatch submitted (see pp_batched_submitted).
             pp_batched_submitted = true;
+            // The expert leases and the scratch slot this dispatch's submissions may still read, held from the first
+            // submission on. drain() submits a barrier behind every GEMM submitted so far (the oneDNN GEMMs are not
+            // ordered with this queue, so a plain barrier would not order the slot), retains every expert's lease to it
+            // and then finishes the claim, whose marker follows the barrier; hold_until() retains the leases to an
+            // event the caller chose. The leases are held once. The destructor drains on any exit that has not held
+            // them, an exception included, and lets nothing escape: the publication leaves `leases` whole when it
+            // throws (retain_handles_until_event_or_keep), so when the barrier or the publication throws the leases
+            // are kept (keep_handles_after_failed_wait parks them, or leaks them when they cannot be parked), not
+            // released under a dequant or repack that may still read them, unless not even the leak can be allocated
+            // (the handler says which at ERROR). Nothing here waits. The constructor reserves room for every lease
+            // before the first submission, so gathering them never allocates.
+            struct pp_onednn_batched_lease_hold {
+                sycl::queue &                           queue;
+                std::vector<pp_onednn_batched_expert> & experts;
+                const std::vector<sycl::event> &        gemm_events;
+                pp_moe_onednn_scratch_claim &           claim;
+                std::vector<ggml_sycl::mem_handle>      leases;
+                bool                                    held = false;
+
+                pp_onednn_batched_lease_hold(sycl::queue &                           submit_queue,
+                                             std::vector<pp_onednn_batched_expert> & active,
+                                             const std::vector<sycl::event> &        submitted_gemms,
+                                             pp_moe_onednn_scratch_claim &           scratch_claim) :
+                    queue(submit_queue),
+                    experts(active),
+                    gemm_events(submitted_gemms),
+                    claim(scratch_claim) {
+                    leases.reserve(experts.size());
+                }
+
+                pp_onednn_batched_lease_hold(const pp_onednn_batched_lease_hold &)             = delete;
+                pp_onednn_batched_lease_hold & operator=(const pp_onednn_batched_lease_hold &) = delete;
+
+                ~pp_onednn_batched_lease_hold() {
+                    if (held) {
+                        return;
+                    }
+                    try {
+                        drain();
+                    } catch (...) {
+                        // A destructor cannot rethrow without terminating, and keeping the leases is noexcept.
+                        take_leases();
+                        const size_t count = leases.size();
+                        const bool   kept  = ggml_sycl::keep_handles_after_failed_wait(leases);
+                        // A throw from the claim's finish comes after the publication took the leases: none to keep.
+                        if (count != 0) {
+                            GGML_LOG_ERROR(
+                                "[MoE] prompt batched executor: %zu expert leases could not be held until "
+                                "a barrier; they are %s\n",
+                                count, kept ? "kept, not released" : "released: no memory was left to keep them");
+                        }
+                    }
+                }
+
+                // Moves each expert's lease into `leases`, in the room the constructor reserved.
+                void take_leases() {
+                    for (pp_onednn_batched_expert & expert : experts) {
+                        if (expert.lease.valid()) {
+                            leases.push_back(std::move(expert.lease));
+                        }
+                    }
+                }
+
+                void hold_until(const sycl::event & until) {
+                    if (held) {
+                        return;
+                    }
+                    take_leases();
+                    ggml_sycl::retain_handles_until_event_or_keep(leases, until);
+                    held = true;
+                }
+
+                void drain() {
+                    const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() :
+                                                                      queue.ext_oneapi_submit_barrier(gemm_events);
+                    hold_until(drained);
+                    claim.finish_or_release();
+                }
+            };
+            // Declared after active_experts and the claim, and after the GEMM events its drain reads, so an unwind runs
+            // the drain while all three still exist.
+            std::vector<sycl::event>     gemm_events;
+            pp_onednn_batched_lease_hold lease_hold(*stream, active_experts, gemm_events, batched_scratch_claim);
 
             // The packed-row table's upload: the gather waits for it and the row map; the scatter runs after the
             // gather on the in-order queue.
@@ -102696,7 +102779,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // dependency, then barrier again on every GEMM's own completion
             // event so every later submission on this in-order queue -- the
             // one scatter launch and the done marker -- observes it.
-            std::vector<sycl::event> gemm_events;
             gemm_events.reserve(gemm_groups.size() + phases.size());
             // llama.cpp-6405 fix cycle (F1, BLOCKING -- confirmed on hardware:
             // woq_gemm=0.000 ms/459-462 on both B70 and B50 profiling runs):
@@ -102738,32 +102820,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             std::optional<sycl::event> gemm_profile_begin;
             std::optional<sycl::event> gemm_profile_end;
 
-            // Holds every active expert's lease until `until` completes: the dequants read the expert from its
-            // lease, so the lease outlives them. Used on the failure path below and by both success branches.
+            // Holds every active expert's lease until `until` completes: the dequants and the repacks read each expert
+            // through its lease, so the lease outlives them. Both success branches use it.
             auto retain_expert_leases_until = [&](const sycl::event & until) {
-                std::vector<ggml_sycl::mem_handle> leases;
-                leases.reserve(active_experts.size());
-                for (pp_onednn_batched_expert & expert : active_experts) {
-                    if (expert.lease.valid()) {
-                        leases.push_back(std::move(expert.lease));
-                    }
-                }
-                if (!leases.empty()) {
-                    ggml_sycl::retain_handles_until_event(std::move(leases), until);
-                }
+                lease_hold.hold_until(until);
             };
-            // A failure after some phases ran leaves their dequants and GEMMs in flight. The oneDNN primitive is not
-            // ordered with this queue (llama.cpp-dboi), so the claim's release marker, ordered by submission alone,
-            // could complete before a GEMM that still writes the slot. Barrier on the GEMMs already submitted (a plain
-            // barrier, after the dequants, when there are none), hold the experts' leases until it, and only then
-            // finish the claim, whose marker follows the barrier on this queue. A barrier that cannot be submitted
-            // means a broken queue; it throws, as any submission here does. The GEMM stage's failure and a deferred
-            // expert's decline (llama.cpp-8epx) both take it.
+            // A failure after some phases ran leaves their dequants and GEMMs in flight: the hold's drain puts a
+            // barrier behind the GEMMs already submitted, holds the leases to it and only then finishes the claim. A
+            // barrier that cannot be submitted means a broken queue: it throws, as any submission here does, and the
+            // hold's destructor keeps the leases. The GEMM stage's failure and a deferred expert's decline take it.
             auto drain_submitted_phases = [&]() {
-                const sycl::event drained = gemm_events.empty() ? stream->ext_oneapi_submit_barrier() :
-                                                                  stream->ext_oneapi_submit_barrier(gemm_events);
-                retain_expert_leases_until(drained);
-                batched_scratch_claim.finish_or_release();
+                lease_hold.drain();
             };
             // Both ways this stage can fail (a thrown error, or a declined scratchpad) take the same path, so the tail
             // is shared: the non-batched MoE path, or the named error for an XMX_TILED-claimed op. Returns false.
