@@ -1736,6 +1736,54 @@ struct log_line_counter {
         }
     }
 };
+
+// Inkling Task 29g (llama.cpp-zocr): a fused NVFP4 inventory (Inkling 2 Mini's shape, scaled down): per expert a
+// gate_up of 256 x 256 (36,864 AOS bytes) and a down of 128 x 256 (18,432), 64 experts in each of two layers. NVFP4's
+// WOQ unit is the largest expert's planes: align256(256 x 128) + align256(16 x 256 x 2) = 32,768 + 8,192 = 40,960, so
+// a slot of 6 units gives G = 3. The f16 unit (131,072) would fit 1 (G = 1); a ring of DOWN alone would have
+// 18,432-byte slots.
+constexpr int      nv_exps        = 64;
+constexpr size_t   nv_gate_up     = 36864;
+constexpr size_t   nv_woq_unit    = 40960;
+constexpr size_t   nv_weight_slot = 6 * nv_woq_unit;
+constexpr uint64_t nvfp4_bit      = uint64_t(1) << GGML_TYPE_NVFP4;
+
+static std::vector<ggml_sycl::placement_tensor_info> nvfp4_inventory() {
+    std::vector<ggml_sycl::placement_tensor_info> inv;
+    for (int l = 0; l < 2; ++l) {
+        const std::string blk = "blk." + std::to_string(l) + ".";
+        inv.push_back(ggml_sycl::placement_tensor_info(blk + "attn_q.weight", kv_order_case::dense_bytes));
+
+        const struct {
+            const char * name;
+            int64_t      ne0, ne1;
+        } mats[2] = {
+            { "ffn_gate_up_exps", 256, 256 },
+            { "ffn_down_exps",    128, 256 },
+        };
+
+        for (const auto & m : mats) {
+            ggml_sycl::placement_tensor_info tensor(blk + m.name + ".weight", 0);
+            tensor.type  = GGML_TYPE_NVFP4;
+            tensor.ne[0] = m.ne0;
+            tensor.ne[1] = m.ne1;
+            tensor.ne[2] = nv_exps;
+            tensor.ne[3] = 1;
+            tensor.size  = ggml_row_size(GGML_TYPE_NVFP4, m.ne0) * static_cast<size_t>(m.ne1) * nv_exps;
+            inv.push_back(tensor);
+        }
+    }
+    return inv;
+}
+
+// A mapping load of the fused NVFP4 inventory. `nvfp4_woq` is the flag the backend's kv intake fills
+// (placement_kv_info::moe_stream_nvfp4_woq): without it the planner sizes the window by the f16 unit.
+static ggml_sycl::placement_plan nvfp4_plan_mapping(size_t budget, size_t host_budget, bool nvfp4_woq) {
+    ggml_sycl::placement_kv_info kv = kv_info(nvfp4_bit, 0);
+    kv.load_maps_files              = true;
+    kv.moe_stream_nvfp4_woq         = nvfp4_woq;
+    return ggml_sycl::compute_placement_plan(nvfp4_inventory(), budget, 0, kv, nullptr, nv_exps, host_budget);
+}
 }  // namespace ring_room_case
 
 // A budget whose experts fill the zone exactly (40 of 64 triplets) without the room: the planner holds the window
@@ -2163,6 +2211,65 @@ static bool run_moe_stream_ring_pins_host_experts_test() {
     ggml_sycl::unified_cache_set_planned_pp_moe_onednn_scratch(0, 0, 0, 0, 0);
     if (ok) {
         printf("PASS: a mapping load pins its routed host experts when ring room is held and the host plan fits\n");
+    }
+    return ok;
+}
+
+// Inkling Task 29g (llama.cpp-zocr): a mapping load of a fused NVFP4 model whose experts do not all fit holds the
+// window ring's room, sized by the WOQ unit over the fused gate_up's slot (29d, 29e), and so keeps its host experts
+// pinned: no "stay mapped" line. The control arm clears the kv intake's WOQ flag: the planner then sizes the window by
+// the f16 unit, one expert a phase, which shows the room above is the WOQ unit's and not the fixture's default.
+static bool run_moe_stream_ring_room_fused_nvfp4_test() {
+    using namespace ring_room_case;
+    bool ok = true;
+
+    env_var_scope_guard pin_env("GGML_SYCL_MOE_PIN_HOST_EXPERTS");
+    unsetenv("GGML_SYCL_MOE_PIN_HOST_EXPERTS");
+    ggml_sycl::unified_cache_set_planned_pp_moe_onednn_scratch(0, nv_weight_slot, 0, 0, 1);
+    const size_t roomy_host = size_t(64) << 30;
+    const auto   roomy      = nvfp4_plan_mapping(size_t(1) << 40, roomy_host, true);
+    const size_t charge     = triplet_charge(roomy);  // layer 0 expert 0's device entries: its gate_up and its down
+    const size_t budget     = base + 80 * charge;     // 80 of 128 pairs: 4.4 MB resident, 11 x the ring is 2.4 MB
+
+    log_line_counter    stay(stay_mapped_line);
+    const auto          plan = nvfp4_plan_mapping(budget, roomy_host, true);
+    const backing_count pc   = count_backings(plan);
+
+    ggml_sycl::moe_stream_window_hints hints;
+    hints.weight_slot_bytes = nv_weight_slot;
+    hints.nvfp4_woq         = true;
+    claims_ctx                                ctx{ &plan, nvfp4_bit };
+    ggml_sycl::moe_stream_plan_index          idx;
+    const ggml_sycl::moe_stream_ring_geometry ring =
+        ggml_sycl::moe_stream_plan_ring_geometry(plan, 0, &ctx, claims_by_type, hints, &idx);
+    if (charge == 0 || ring.slot_bytes != nv_gate_up || idx.window_experts != 3 || ring.region_slots != 3 ||
+        plan.moe_stream_ring_reserve_bytes != ring.bytes || ring.bytes != 2 * 3 * nv_gate_up) {
+        printf(
+            "FAIL: a fused NVFP4 load must hold the ring of its gate_up slot and WOQ window: room %zu, ring %zu (want "
+            "%zu), slot %zu (want %zu), G %u (want 3), region %u, charge %zu\n",
+            plan.moe_stream_ring_reserve_bytes, ring.bytes, 2 * 3 * nv_gate_up, ring.slot_bytes, nv_gate_up,
+            idx.window_experts, ring.region_slots, charge);
+        ok = false;
+    }
+    if (pc.host == 0 || pc.host_pinned != pc.host || plan.host_mapped_bytes != 0 || stay.count != 0) {
+        printf(
+            "FAIL: with the room held every host expert stays pinned: host %zu, pinned %zu, mapped %zu, "
+            "stay-mapped lines %zu\n",
+            pc.host, pc.host_pinned, plan.host_mapped_bytes, stay.count);
+        ok = false;
+    }
+
+    // Control: the same load with the WOQ flag cleared is sized by the f16 unit (131,072 bytes), which the slot holds
+    // once: G = 1, a ring of 2 x 1 gate_up slots.
+    const auto f16 = nvfp4_plan_mapping(budget, roomy_host, false);
+    if (f16.moe_stream_ring_reserve_bytes != 2 * 1 * nv_gate_up) {
+        printf("FAIL: without the WOQ flag the planner sizes the window by the f16 unit: room %zu (want %zu)\n",
+               f16.moe_stream_ring_reserve_bytes, 2 * 1 * nv_gate_up);
+        ok = false;
+    }
+    ggml_sycl::unified_cache_set_planned_pp_moe_onednn_scratch(0, 0, 0, 0, 0);
+    if (ok) {
+        printf("PASS: a fused NVFP4 load holds its WOQ-window ring room and keeps its host experts pinned\n");
     }
     return ok;
 }
@@ -6271,6 +6378,7 @@ int main() {
         mock_ok = run_expert_charge_is_staged_bytes_test() && mock_ok;
         mock_ok = run_multi_device_expert_charge_is_staged_bytes_test() && mock_ok;
         mock_ok = run_moe_stream_ring_pins_host_experts_test() && mock_ok;
+        mock_ok = run_moe_stream_ring_room_fused_nvfp4_test() && mock_ok;
         mock_ok = run_moe_stream_ring_room_converges_test() && mock_ok;
         mock_ok = run_moe_stream_ring_room_cap_refuses_test() && mock_ok;
         mock_ok = run_moe_spread_order_test() && mock_ok;
