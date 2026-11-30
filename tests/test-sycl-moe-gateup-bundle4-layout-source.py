@@ -247,13 +247,15 @@ def test_runtime_bundle4_pp_safe_tg_only_routing() -> None:
     pair_coordinator = sycl[admission_at.start():sycl.index("moe_fusion_full_local_ptr_table(", admission_at.end())]
     assert "pair_layout == GGML_LAYOUT_XMX_TILED_BUNDLE4" in pair_coordinator
 
-    pair_ids_bridge = slice_between(
-        sycl,
-        "const bool use_device_grouped_moe_decode =",
-        # The ids bridge ends at the pair GLU submission. The trace_pair_stage("pair-glu-submit-begin")
-        # marker it used to end at left with the prompt-fusion routes (abecb785d).
-        "const bool ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(",
-    )
+    # The ids bridge ends at the pair GLU submission. The trace_pair_stage("pair-glu-submit-begin")
+    # marker it used to end at left with the prompt-fusion routes (abecb785d). Both ends are located by
+    # regex because clang-format aligns a declaration's columns with its neighbours'.
+    bridge_from = re.search(r"const bool\s+use_device_grouped_moe_decode\s*=", sycl)
+    assert bridge_from is not None, "decode pair ids bridge not found"
+    bridge_to = re.search(
+        r"const bool\s+ok_glu\s*=\s*mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa\(", sycl[bridge_from.end():])
+    assert bridge_to is not None, "decode pair GLU submission not found after the ids bridge"
+    pair_ids_bridge = sycl[bridge_from.start():bridge_from.end() + bridge_to.start()]
     assert "pair_layout == GGML_LAYOUT_XMX_TILED_BUNDLE4" in pair_ids_bridge
     assert "const int32_t * pair_ids_host_arg = use_device_ids_for_pair_glu ? nullptr : ids_data" in pair_ids_bridge
     assert "use_device_ids_for_pair_glu ? 0 : static_cast<int64_t>(ids_n_elem)" in pair_ids_bridge
