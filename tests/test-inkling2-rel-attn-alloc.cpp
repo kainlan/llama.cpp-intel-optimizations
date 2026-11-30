@@ -167,7 +167,9 @@ int main() {
 
     const size_t fused = measure(build_fused, w, "fused (llama.cpp-akc9)");
     std::printf("fused: %.1f MiB, %.1fx smaller than dense\n", fused / MIB, (double) dense / fused);
-    // the raw F16 mask (1 GiB) is the largest tensor left
+    // the raw F16 mask (1 GiB) is the largest tensor left; the table (src[6]) is live beside it at the op
+    CHECK(fused >=
+          (size_t) N_KV * N_TOK * sizeof(ggml_fp16_t) + (size_t) (N_EXTENT + 1) * N_HEAD * N_TOK * sizeof(float));
     CHECK(fused < (size_t) 2 * 1024 * 1024 * 1024);
 
     ggml_backend_buffer_free(ext);

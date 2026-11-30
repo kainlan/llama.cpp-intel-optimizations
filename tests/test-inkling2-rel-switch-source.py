@@ -5,7 +5,8 @@
       build_attn (build_output's ggml_get_rows of the output rows is not the bias, so S1 reads build_layer only);
   S2. the rel build_attn overload's flash-attention branch passes a llm_graph_attn_rel and gathers nothing;
   S3. build_attn_mha attaches the rel bias to the FLASH_ATTN_EXT it builds;
-  S4. the input builds the distance tensors only without flash attention, the positions only with it.
+  S4. the input builds the distance tensors only without flash attention, the positions only with it (all five
+      input names, one mutant per clause).
 """
 import re
 from pathlib import Path
@@ -42,6 +43,8 @@ REL_OVERLOAD = "llm_graph_context::build_attn(\n        llm_graph_input_mem_hybr
 REL_INPUT = "llm_graph_context::build_inp_mem_hybrid_iswa_rel("
 LAYER = "llama_model_inkling2::graph::build_layer("
 MHA = "ggml_tensor * llm_graph_context::build_attn_mha("
+FA_INPUTS = ('"attn_inp_q_pos"', '"attn_inp_kv_pos"', '"attn_inp_kv_pos_swa"')
+DENSE_INPUTS = ('"attn_inp_rel_pos"', '"attn_inp_rel_pos_swa"')
 
 
 def s1(inkling: str) -> bool:
@@ -58,11 +61,30 @@ def s3(graph: str) -> bool:
     return "ggml_flash_attn_ext_set_rel_bias(cur, rel->table, rel->q_pos, rel->kv_pos)" in block_after(graph, MHA)
 
 
-def s4(graph: str) -> bool:
+def input_branches(graph: str) -> tuple:
+    """The rel input builder's flash-attention branch and its else branch."""
     body = block_after(graph, REL_INPUT)
     fa = block_after(body, "if (cparams.flash_attn)")
-    rest = body.replace(fa, "", 1)
-    return '"attn_inp_kv_pos"' in fa and '"attn_inp_rel_pos"' not in fa and '"attn_inp_kv_pos"' not in rest
+    dense = block_after(body[body.find(fa) + len(fa):], "else") if fa else ""
+    return fa, dense
+
+
+def s4_clauses(graph: str) -> dict:
+    """With flash attention the branch builds the three position inputs and neither distance input; without it, the
+    reverse."""
+    fa, dense = input_branches(graph)
+    clauses = {"branches found": bool(fa) and bool(dense)}
+    for name in FA_INPUTS:
+        clauses["fa builds " + name] = name in fa
+        clauses["dense omits " + name] = name not in dense
+    for name in DENSE_INPUTS:
+        clauses["dense builds " + name] = name in dense
+        clauses["fa omits " + name] = name not in fa
+    return clauses
+
+
+def s4(graph: str) -> bool:
+    return all(s4_clauses(graph).values())
 
 
 def test_s1():
@@ -89,6 +111,35 @@ def test_mutants():
     assert not s2(GRAPH.replace(fa, fa.replace("&rel", "nullptr"), 1))
     assert not s3(GRAPH.replace("ggml_flash_attn_ext_set_rel_bias(cur,", "(void)(cur,", 1))
     assert not s4(GRAPH.replace('"attn_inp_kv_pos"', '"attn_inp_kv_pos_x"', 1))
+    assert not s1(INKLING.replace('cb(table, "rel_table", il);', 'cb(table, "rel_table", il); inp->self_rel_pos;', 1))
+    gather_fa = "llm_graph_attn_rel rel; ggml_get_rows(ctx0, rel_table, rel_table);"
+    assert not s2(GRAPH.replace(fa, fa.replace("llm_graph_attn_rel rel;", gather_fa), 1))
+
+
+def s4_mutants(graph: str) -> dict:
+    """One mutant per S4 clause: an input name dropped from the branch that must build it, or added to the branch
+    that must not."""
+    fa, dense = input_branches(graph)
+    mutants = {}
+    for name in FA_INPUTS:
+        mutants["fa builds " + name] = graph.replace(fa, fa.replace(name, name[:-1] + '_x"'), 1)
+        added = dense.replace("{", "{ ggml_set_name(x, %s);" % name, 1)
+        mutants["dense omits " + name] = graph.replace(dense, added, 1)
+    for name in DENSE_INPUTS:
+        mutants["dense builds " + name] = graph.replace(dense, dense.replace(name, name[:-1] + '_x"'), 1)
+        added = fa.replace("{", "{ ggml_set_name(x, %s);" % name, 1)
+        mutants["fa omits " + name] = graph.replace(fa, added, 1)
+    return mutants
+
+
+def test_s4_mutants():
+    mutants = s4_mutants(GRAPH)
+    assert len(mutants) == 10
+    for clause, mutant in mutants.items():
+        assert mutant != GRAPH, clause
+        assert not s4(mutant), clause
+        # each mutant is killed by its own clause and by no other
+        assert [k for k, ok in s4_clauses(mutant).items() if not ok] == [clause]
 
 
 if __name__ == "__main__":
