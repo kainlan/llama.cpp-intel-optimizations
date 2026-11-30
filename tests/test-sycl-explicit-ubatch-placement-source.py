@@ -32,7 +32,7 @@ What this gate pins:
   pp_moe_onednn_context_ring_n_ubatch()'s answer over the load's record of that micro-batch, which only the load's two
   ring publishes write (the inventory intake and ggml_sycl_publish_load_ubatch_scratch), never the transaction or the
   re-plan, so the re-plan's idempotent return keeps the load's ring instead of releasing it for a smaller one the next
-  context must re-admit (the Inkling B50 `llama-bench -p 512 -n 128` refusal, Task 29i);
+  context must re-admit (the Inkling B50 `llama-bench -p 512 -n 128` refusal, Task 29i, llama.cpp-0c4a);
 - the hold-spill fit credits the planned compute term at the micro-batch the published single-device plan PLACED on
   the device, or, for a plan that named none, at the micro-batch the load measured the term at (the planning
   micro-batch only for an inventory that sent none), read before the demand on both sides of the term's bytes (a rung
@@ -907,8 +907,9 @@ def test_mutant_ring_kept_from_the_live_ring_fails():
 
 
 def test_mutant_ring_kept_only_for_a_placed_micro_batch_fails():
-    """The Inkling B50 refusal (Task 29i): the ring kept only for a PLACED explicit micro-batch, so the default
-    plan's tg128 context released the load's 512 ring and could not admit a 128 one beside bytes no term names."""
+    """The Inkling B50 refusal (Task 29i, llama.cpp-0c4a): the ring kept only for a PLACED explicit micro-batch, so
+    the default plan's tg128 context released the load's 512 ring and could not admit a 128 one beside bytes no term
+    names (llama.cpp-tyol)."""
     assert not _ring_kept(admission_cpp=_once(
         ADMISSION_CPP, RING_HELPER_RULE, "return n_ubatch;"))
 

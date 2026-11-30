@@ -551,14 +551,15 @@ void test_explicit_ubatch_action_names() {
         "the four actions print as none, place, grow-zone and refuse");
 }
 
-// The llama-bench refusal (B50, Inkling-2-Mini with NVFP4 experts, `llama-bench -p 512 -n 128`, the ring kept, Task
-// 29i): the load sized the RUNTIME zone, 1484257792 bytes, for the ring at its planning micro-batch 512 beside the
-// compute, state, dense and scatter terms, with 3.4 MB to spare. The pp512 context ran on that ring. The tg128 context
-// re-planned the ring for its own micro-batch: it released the 512 ring and asked admission for a 128 ring against the
-// RUNTIME zone's free bytes less the terms still to be placed, 1484257792 - 193462272 used - 831223840 pending =
-// 459571680 (438.3 MB), and the 538.3 MB ring did not fit; the KV zone had 46.9 MB beside KV, less a 128 MB compute
-// reserve. The 184.5 MB used were bytes no term names, and a ring released in a zone with no slack beyond its terms is
-// refused on them when it is admitted again, even the load's own 512 ring. Every figure is the refusal's term line.
+// The llama-bench refusal (B50, Inkling-2-Mini with NVFP4 experts, `llama-bench -p 512 -n 128`, the ring kept,
+// Task 29i, llama.cpp-0c4a): the load sized the RUNTIME zone, 1484257792 bytes, for the ring at its planning
+// micro-batch 512 beside the compute, state, dense and scatter terms, with 3.5 MB to spare. The pp512 context ran on
+// that ring. The tg128 context re-planned the ring for its own micro-batch: it released the 512 ring and asked
+// admission for a 128 ring against the RUNTIME zone's free bytes less the terms still to be placed, 1484257792 -
+// 193462272 used - 831223840 pending = 459571680 (438.3 MB), and the 538.3 MB ring did not fit; the KV zone had
+// 46.9 MB beside KV, less a 128 MB compute reserve. The 184.5 MB used were bytes no term names (llama.cpp-tyol), and
+// a ring released in a zone with no slack beyond its terms is refused on them when it is admitted again, even the
+// load's own 512 ring. Every figure is the refusal's term line.
 void test_inkling_b50_tg_context_keeps_the_load_ring() {
     printf("Inkling B50 tg128 after pp512 (a context no larger than the load's ring keeps it):\n");
     // 128 experts, 8 used; one scratch row is 2304 half floats in and 2304 floats out; the WOQ weight slot.
