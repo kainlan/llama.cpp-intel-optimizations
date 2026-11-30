@@ -3913,9 +3913,11 @@ dry run apply it and what was measured. The ring uses of a type come from
 `moe_pp_ring_uses_of_type` in `moe-mmvq-tables.hpp`, and (b)'s other device
 route is the MMID direct route (`moe_mmid_direct_route_runs_type`, Q1_0 and
 NVFP4), so the drop set was NVFP4 alone until Task 29c (2026-11-30) made NVFP4
-a staged type; it is empty today. A model whose IQ1_S, IQ1_M or
-IQ4_XS experts overflow a card therefore still pays the ring's room; that is a
-known cost, owed as a follow-up in the Inkling plan.
+a staged type; it is empty today. A model whose IQ1_S, IQ1_M, IQ4_XS or NVFP4
+experts overflow a card therefore keeps the ring and pays its room, which
+stages those host experts for prompts; a later context's RUNTIME room for it
+is llama.cpp-0c4a (Task 29i). No load drops a ring today; the measured
+paragraphs below are from before Task 29c.
 
 A ring that serves only resident layers serves a layer only when every expert
 of the weight is on the card, and it stages no host expert. Its room comes out

@@ -467,9 +467,10 @@ inline bool moe_pp_batched_supports_layout(enum ggml_type        type,
 // IQ1_S, IQ1_M and IQ4_XS gained MMVQ-ID kernels in Track C Task H1 (llama.cpp-w4qk), so they now reach the staged
 // claim alongside the other IQ types. MXFP4 has no f16 row at AOS: the ring stages nothing of it, so its layer stays
 // hybrid. NVFP4 has both and is staged (owner ruling 2026-11-30, Inkling plan Task 29, withdrawing the 2026-11-24
-// "NVFP4 is not staged"): the executor's WOQ arm repacks a staged NVFP4 slot per window. Its host experts still run
-// the immutable host recipe for decode and the CPU island still refuses them (moe_type_has_immutable_host_recipe,
-// which this helper does not ask). Q1_0 has no f16 row, so it is never staged.
+// "NVFP4 is not staged"): the executor's WOQ arm repacks a staged NVFP4 slot per window once Task 29f2 lands (until
+// then a windowed op does not run the WOQ arm). Its host experts still run the immutable host recipe for decode and
+// the CPU island still refuses them (moe_type_has_immutable_host_recipe, which this helper does not ask). Q1_0 has no
+// f16 row, so it is never staged.
 inline bool moe_pp_batched_takes_staged_type(enum ggml_type type) {
     return moe_mmvq_admission_supports_type(type) && moe_pp_batched_f16_supports_layout(type, GGML_LAYOUT_AOS);
 }

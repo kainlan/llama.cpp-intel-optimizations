@@ -44,9 +44,10 @@
 // then planned once more with the ring (moe_pp_ring_kept_plan_again).
 //
 // Today the resident-only drop set is empty: NVFP4 reaches STAGED use since Task 29c, and IQ1_S, IQ1_M and IQ4_XS
-// since Track C H1. The rule stays, for a type that reaches the resident claim alone; a ring with any STAGED type
-// (MOE_PP_RING_USE_RESIDENT | MOE_PP_RING_USE_STAGED) is kept as staged. A ring with any STAGED or SOA_EXPERT use, or
-// with any weight that has no other device route, is sized, published and kept exactly as before.
+// since Track C H1. The rule stays, for a type that reaches the resident claim alone. A ring with any STAGED or
+// SOA_EXPERT use, or with any weight that has no other device route, is sized, published and kept exactly as before.
+// No load drops a ring today; the tests drive the rule through synthetic resident-only weights (resident_only_weights
+// in tests/test-sycl-moe-ring-consumer.cpp).
 //
 // Host-only: the plan is data, so tests/test-sycl-moe-ring-consumer.cpp checks the answer on synthetic plans.
 

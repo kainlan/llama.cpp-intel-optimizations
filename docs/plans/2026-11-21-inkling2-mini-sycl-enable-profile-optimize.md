@@ -6588,9 +6588,10 @@ build served 10774.6 MB of experts from the host mapping where the base served 1
 instead of 15, and the long arm lost pp 17.32 -> 16.46 and tg 7.00 -> 6.56 t/s, though the ring served nodes there. The
 rule, its clauses (a) to (d) and where (d) fails, is the header comment of `moe-ring-consumer.hpp`; what was measured is
 in `sycl-memory-design.md` ("A resident-only ring that displaces experts is dropped where that returns room"). The drop
-set today is NVFP4 alone, so a model with IQ experts that overflow a card still pays the ring's room, a known cost owed
-below. (d) exists because of the Qwen3.6-35B NVFP4 B50 row: the `69c4ea428` runs printed its RUNTIME zone, which another
-consumer sizes, at 726.4 MB with the ring and without it, a drop there that returned nothing. That line was the load's
+set today is NVFP4 alone (empty since Task 29c, 2026-11-30), so a model with IQ experts that overflow a card still
+pays the ring's room, a known cost owed below. (d) exists because of the Qwen3.6-35B NVFP4 B50 row: the `69c4ea428`
+runs printed its RUNTIME zone, which another consumer sizes, at 726.4 MB with the ring and without it, a drop there
+that returned nothing. That line was the load's
 early pass; the late pass holds 1147.4 MB with the ring and its drop returns 421.0 MB (the lead's runs at `f011d5d1f2`),
 so (d) keeps the early pass's ring and lets the late pass drop it. (d) reads the WEIGHT room as the planner that made
 the plan reads it, not the RUNTIME zone, because a smaller RUNTIME zone returns nothing to the weights where another
