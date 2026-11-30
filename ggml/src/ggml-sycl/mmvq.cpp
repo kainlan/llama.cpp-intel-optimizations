@@ -22394,8 +22394,14 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
     const int64_t q8_nb11 = q8_1_row_size;
     const int64_t q8_nb12 = ne11 * q8_1_row_size;
 
-    const bool allow_compact_alloc = !g_ggml_sycl_graph_recording;
-    const bool compact_ready =
+    // The caller's upload wrote the table's slots before this call, and nothing here writes them. A layout release
+    // drops the table's leases and the extra's own holds on its experts with no barrier, so the compact-list build and
+    // the kernel, which read the table, hold its cached dispatch bundle (the bag's leases, the table's handle and every
+    // slot's handle), taken here before the first of them is queued, until a barrier after the kernel, or, on a refusal
+    // or an exception after the build was queued, until a barrier on the stream.
+    moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());
+    const bool                allow_compact_alloc = !g_ggml_sycl_graph_recording;
+    const bool                compact_ready =
         expert_ptrs && ggml_sycl_moe_prepare_compact_list(ctx, src0, total_batches, allow_compact_alloc);
     const void * const * dispatch_ptrs = expert_ptrs;
     const int32_t *      dispatch_ids  = ids_d;
@@ -22965,13 +22971,16 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
         local_temps.release_after(kernel_event);
     }
 
+    // One barrier after the kernel holds both: table_hold's bundle, and the snapshot of the compact list and its
+    // missing flag this dispatch used, which a growth of the compact storage replaces with no barrier.
+    const sycl::event table_done = stream->ext_oneapi_submit_barrier();
+    table_hold.hold_until(table_done);
     if (use_ptr_table && src0_extra && ctx.device >= 0 && ctx.device < GGML_SYCL_MAX_DEVICES) {
         std::vector<ggml_sycl::mem_handle> ptr_table_dispatch_bundle =
             ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(const_cast<ggml_tensor_extra_gpu *>(src0_extra), ctx.device,
                                                              used_compact_dispatch, used_compact_missing);
         if (!ptr_table_dispatch_bundle.empty()) {
-            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle),
-                                                  stream->ext_oneapi_submit_barrier());
+            ggml_sycl::retain_handles_until_event(std::move(ptr_table_dispatch_bundle), table_done);
         }
     }
 
