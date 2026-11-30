@@ -1914,21 +1914,21 @@ whose table it reads, a hold statement that no longer hands each hold its dispat
 on `ctx.stream()`), a condition or an exit put before that statement, or a reader back on a snapshot of its own; in R1,
 a hold no longer declared in the entry's own block directly before its compact-list build, a `return false;`,
 `return true;`, `throw`, `goto` or `co_return` added between the hold and its hand-off (a `return` of a computed value
-is not read), or a hand-off that no longer hands the hold, and the compact list's snapshot, one barrier after the
-kernels in that block; a change to that hold's type (in `common.hpp`), a new site of it in any production source or
-header of the backend (`ggml/src/ggml-sycl/`, its `tests/` excluded), or a call of the cached bundle's getter there
-outside `ggml-sycl.cpp` other than the hold's; an R5a submit that no longer returns its submitter's own event; a retain
-or snapshot added to one of R8-R10's dispatchers in `mmvq.cpp`; a cached bundle that no longer takes the slots' handles;
-a new function that writes a slot, or a slot writer that no longer drops the cached bundle; a change to R13's lease
-hold, whose row then needs a new grade; a setter that can return or throw having dropped replaced leases (its restore
-guard and its reserve are pinned by text). The cover forms read are a `retain_handles_until_event` call or a
-dispatch-bundle snapshot in the bodies of R8-R10's dispatchers, whatever then holds the snapshot's handles; a catch, a
-drain, a retain, a publication with `retain_handles_until_event_or_keep` or a `keep_handles_after_failed_wait` in R13's
-executor; and an object of R5b's retention guard type in any function, or of `moe_ptr_table_bundle_hold` in any function
-of the backend's production sources and headers. A cover in another form (a guard of another type, a wait, a
-`local_temps.add` of handles no snapshot took) is not seen; the contract's LIMITS name these. Its `--self-test` proves
-each pin against a named mutant, fails when a check has none, and proves that a re-alignment, a re-wrap, a comment or a
-log string does not trip it.
+is not read), or a hand-off that no longer hands the hold, and the compact list's snapshot, one barrier in that block
+after the kernel switch (a submission added after the hand-off is not read); a change to that hold's type (in
+`common.hpp`), a new site of it in any production source or header of the backend (`ggml/src/ggml-sycl/`, its `tests/`
+excluded), or a call of the cached bundle's getter there outside `ggml-sycl.cpp` other than the hold's; an R5a submit
+that no longer returns its submitter's own event; a retain or snapshot added to one of R8-R10's dispatchers in
+`mmvq.cpp`; a cached bundle that no longer takes the slots' handles; a new function that writes a slot, or a slot writer
+that no longer drops the cached bundle; a change to R13's lease hold, whose row then needs a new grade; a setter that
+can return or throw having dropped replaced leases (its restore guard and its reserve are pinned by text). The cover
+forms read are a `retain_handles_until_event` call or a dispatch-bundle snapshot in the bodies of R8-R10's dispatchers,
+whatever then holds the snapshot's handles; a catch, a drain, a retain, a publication with
+`retain_handles_until_event_or_keep` or a `keep_handles_after_failed_wait` in R13's executor; and an object of R5b's
+retention guard type in any function, or of `moe_ptr_table_bundle_hold` in any function of the backend's production
+sources and headers. A cover in another form (a guard of another type, a wait, a `local_temps.add` of handles no
+snapshot took) is not seen; the contract's LIMITS name these. Its `--self-test` proves each pin against a named mutant,
+fails when a check has none, and proves that a re-alignment, a re-wrap, a comment or a log string does not trip it.
 
 Line numbers are read at the commit that gave R5a the table's cached bundle (`llama.cpp-95je`), after the one that moved
 R8, R9 and R10 onto it, on the merge of master ed597d4a0 into that branch. Under `ggml/`, the two commits change, from

@@ -53,17 +53,18 @@ with gate('L42 assert "ggml_sycl_append_moe_dispatch_handle(leases, extra->moe_e
 
 # The planned prompt batch (R2) holds its table's cached bundle in a moe_ptr_table_bundle_hold taken directly before
 # its dispatch, and hands it the dispatch's event, or a barrier, before the `if` on the result. The lease census pins
-# the form whole; this pins the order.
+# the form whole; this pins the order. The section starts at the upload's reach-note string, which no re-alignment or
+# re-wrap of the hold and the dispatch moves.
 with gate('L44 planned_dispatch = section('):
     planned_dispatch = section(
         SYCL,
-        "moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
-        "            const bool                batched_ok = mmvq_moe_batched_dispatch(",
+        '"upload:ggml_sycl_mul_mat_id/retained_tail"',
         "const std::vector<expert_dispatch_entry>              no_entries;",
     )
 with gate('L49 ordered('):
     ordered(
         planned_dispatch,
+        "moe_ptr_table_bundle_hold table_hold(",
         "mmvq_moe_batched_dispatch(",
         "completion_event_set ? completion_event : ctx.stream()->ext_oneapi_submit_barrier();",
         "table_hold.hold_until(table_done);",

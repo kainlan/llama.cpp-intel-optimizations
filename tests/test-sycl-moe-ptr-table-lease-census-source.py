@@ -121,6 +121,10 @@ LIMITS (named, not pinned):
     computed value. A call that throws between a dispatch and its hold statement, or anywhere in R1's window, or inside
     the dispatch statement itself (a launch after the first one fails, the profiler's record of the event), leaves
     through the holds' destructors, which `bundle-hold` pins: a throw is covered, not traced.
+  - That R1's hand-off follows every submission that reads the table is pinned only through its window: the five
+    refusals the window must hold include the three in the kernel switch, and the hand-off is in the body's own block,
+    so it follows the switch. A submission that reads the table, added after the hand-off and before `return true;`, is
+    not seen.
   - R1 also runs under graph recording, where its hold's barrier and publication are recorded:
     `retain_shared_handles_until_event_or_keep`, like the vector retain the entry's success path used before, hands the
     bundle to the recorded graph's retention (`publish_handles_until_event`, mem-handle.cpp). That was read, and is not
@@ -1732,8 +1736,10 @@ MUTANTS = [
     # R1's hold taken on the activations: their extra has no table, so it holds nothing.
     ("r1-hold-on-the-activations",
      [("mmvq", R1_HOLD, R1_HOLD.replace("table_hold(src0,", "table_hold(src1,"))], "r1-hold"),
-    # R1's hold in a block of its own: it ends, holding to a barrier with nothing queued, before the compact build.
-    ("r1-hold-in-its-own-block", [("mmvq", R1_HOLD, "    {\n    " + R1_HOLD + "    }\n")], "r1-hold"),
+    # R1's hold in a block of its own, with the compact build's flags so that the hold still directly precedes them:
+    # the block ends, holding to a barrier, before the build and the kernels that read the table are queued.
+    ("r1-hold-in-its-own-block", [("mmvq", R1_HOLD + R1_COMPACT, "    {\n" + R1_HOLD + R1_COMPACT + "    }\n")],
+     "r1-hold"),
     # R1's hold taken after the compact build: the build that reads the table is queued before the bundle is taken.
     ("r1-hold-after-the-compact-build", [("mmvq", R1_HOLD + R1_COMPACT, R1_COMPACT + R1_HOLD)], "r1-hold"),
     # R1's hold handed the compact build's event, which completes before the kernels that read the table.

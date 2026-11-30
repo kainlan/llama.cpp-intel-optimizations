@@ -22191,9 +22191,9 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
                        host_weights, false, false, false);
         return false;
     }
-    // MXFP4 MoE supports SoA/Coalesced layouts via unified cache staging + device ptr tables.
-    // Enable ptr_table when host weights need staging OR when MoE reorder dispatch
-    // needs the expert cache to produce reordered per-expert data from AOS base tensor.
+    // Always true: the refusal above leaves every call with its caller's table, and nothing here builds or stages one.
+    // The other two terms, and the `!use_ptr_table` arm below that resolves the whole tensor, are left from when the
+    // entry chose between building a table and reading the base tensor; they decide nothing now.
     const bool use_ptr_table = retained_expert_ptrs || host_weights || mxfp4_moe_reorder_dispatch;
     if (mxfp4_moe_reorder_dispatch) {
         GGML_SYCL_DEBUG("[MMVQ] MXFP4 MoE reorder dispatch: layout=%d use_ptr_table=1 for %s\n", (int) layout,
