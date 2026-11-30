@@ -2864,6 +2864,12 @@ Measured (host, gallocr): `fused (llama.cpp-akc9): compute buffer 1088.9 MiB`, 9
 MiB). The FA auto probe builds an FA graph, which now carries rel ops; SYCL admits them after 30h-2, so it prints
 `Flash Attention enabled`, and a device that declined one would print the "executes on CPU" WARN and keep FA on.
 
+Quality r1: S4 pins all five input names with one mutant per clause (10; each killed by its own clause only) and
+S1/S2 gain mutants for `self_rel_pos` and the FA-branch gather (6 passed, not the 5 below); the fused CHECK has a floor
+of mask plus table (fails at 1036.0 MiB with `set_rel_bias` dropped); the always-true `ne[1]` reuse check is deleted;
+the kv_rows assert has a message; the `set_input_kv_pos` comment is exact; `build_attn_mha`'s declaration is realigned
+(`llama-graph.h` 846 to 823).
+
 **GREEN / verification (implementer):**
 
 ```bash
