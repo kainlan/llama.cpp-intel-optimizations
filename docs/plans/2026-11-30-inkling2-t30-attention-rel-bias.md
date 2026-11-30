@@ -1443,7 +1443,7 @@ static void test_cpu_kernel() {
 cd "$WT" && PATH=$HOME/miniconda3/bin:$PATH ./scripts/sycl-build.sh --dev test-flash-attn-rel-bias
 source /opt/intel/oneapi/setvars.sh --force
 ctest --test-dir build -R '^(test-flash-attn-rel-bias|test-flash-attn-rel-bias-decline-source)$' --output-on-failure -V
-# expect eight "nmse" lines (nine from 30g-1 on: softcap-alibi-decode), each < 1e-6, then "PASS"; the decline contract: 6 passed
+# expect one "nmse" line per CPU row (11 as 30d landed, 12 from 30g-1 on: softcap-alibi-decode), each < 1e-6, then "PASS"; the decline contract: 6 passed
 clang-format-19 --dry-run -Werror tests/test-flash-attn-rel-bias.cpp
 clang-format-19 --dry-run ggml/src/ggml-cpu/ops.cpp 2>&1 | grep -c 'ops.cpp:'   # compare with the base count
 ```
