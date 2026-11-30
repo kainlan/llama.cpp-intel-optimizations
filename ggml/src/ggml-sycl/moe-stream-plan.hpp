@@ -166,6 +166,7 @@ struct moe_stream_layer_info {
 static inline int64_t moe_stream_layer_kn_per_expert(const moe_stream_layer_info & li) {
     int64_t kn = 0;
     for (int r = 1; r < static_cast<int>(expert_tensor_role::COUNT); ++r) {
+        // Known limit: a layer with CHUNK_* and plain host roles (GroveMoE) counts both sets, an overcount.
         kn += li.role_kn[r];
     }
     return kn;

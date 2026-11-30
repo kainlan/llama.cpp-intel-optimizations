@@ -255,18 +255,14 @@ int main() {
             CHECK(r.dev_gflops == 600.0, "a type with no batched executor seeds the per-row 600 GFLOP/s");
         }
         // the f16 arm dequantizes these, and since llama.cpp-w4qk each has an MMVQ-ID kernel (moe-mmvq-tables.hpp), so
-        // the staged claim takes them and they seed the f16 arm's 5000. The expectation reads the rule, not a frozen
-        // list: a type the staged claim takes seeds the f16 arm's rate, a type it refuses the per-row 600.
+        // the staged claim takes them and they seed the f16 arm's 5000.
         const ggml_type w4qk_types[] = { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS };
         for (ggml_type t : w4qk_types) {
             CHECK(moe_pp_batched_takes_staged_type(t), "a type with an MMVQ-ID kernel since w4qk is taken staged");
             r = moe_exec_rates_seed({
                 { t, 1000 }
             });
-
-            const double expect = moe_pp_batched_takes_staged_type(t) ? 5000.0 : 600.0;
-            CHECK(r.dev_gflops == expect,
-                  "a type the staged claim takes seeds the f16 arm's 5000 GFLOP/s, one it refuses the per-row 600");
+            CHECK(r.dev_gflops == 5000.0, "a type the staged claim takes seeds the f16 arm's 5000 GFLOP/s");
         }
         // one type question (moe_pp_batched_takes_staged_type): apart from MXFP4, whose 3990 is the WOQ arm's Task 9
         // measurement, a type is seeded above the per-row rate exactly when the staged claim takes it

@@ -40,8 +40,8 @@ struct moe_exec_layer_inputs {
     int      n_expert_used        = 0;
     size_t   host_expert_bytes    = 0;  // this layer's host-resident triplet bytes
     int      n_host_experts       = 0;
-    int64_t  K                    = 0;  // n_embd for gate/up, n_ff for down (use the larger: an upper bound)
-    int64_t  N                    = 0;  // K and N are n_embd and n_ff in either order: only the product is used
+    int64_t  K                    = 0;  // the largest ne0 over the layer's roles
+    int64_t  N                    = 0;  // the largest ne1 over the layer's roles; K and N serve only kn_per_expert == 0
     // The sum over the layer's expert roles of one matrix's ne0 x ne1 (moe_stream_layer_kn_per_expert): the
     // multiply-adds one routed row costs across the layer's matrices. 0 = unset, and the count falls back to 3 x K x N.
     int64_t  kn_per_expert        = 0;

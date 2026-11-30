@@ -999,6 +999,17 @@ void test_kn_per_expert_sums_the_roles() {
     CHECK(t0 != typed.layers.end() &&
           ggml_sycl::moe_stream_layer_kn_per_expert(t0->second) == 3 * kTypedCols * kTypedRows);
 
+    // A gate/up/down layer whose dimensions differ, down stored transposed as a model's is: K and N are both the larger
+    // dimension, so 3 x K x N (12288) overstates it by max/min; the roles' products give its real 6144.
+    const ggml_sycl::moe_stream_plan_index transposed = ggml_sycl::moe_stream_plan_index_build(
+        make_typed_plan(/*down_transposed*/ true), 0, nullptr, nullptr, ggml_sycl::moe_stream_window_hints());
+    const auto x0 = transposed.layers.find(0);
+    CHECK(x0 != transposed.layers.end());
+    if (x0 != transposed.layers.end()) {
+        CHECK(x0->second.K == kTypedCols && x0->second.N == kTypedCols &&
+              ggml_sycl::moe_stream_layer_kn_per_expert(x0->second) == 3 * kTypedCols * kTypedRows);
+    }
+
     placement_plan plan{};
     plan.entries.push_back({ "blk.0.ffn_gate_up_exps.weight", 2985984, 2985984, 0, placement_priority::MOE_UP, 0, 0,
                              expert_tensor_role::GATE_UP, false, -1 });
