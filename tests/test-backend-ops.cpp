@@ -14394,6 +14394,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 2 }, 1536, 7, true, 1025, 1529));
     test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 2 }, 4096, 1, true, 1025, 4095));
     test_cases.emplace_back(new test_flash_attn_ext_rel_bias(64, 8, { 8, 1 }, 1536, 1, true, 1025, 1535));
+    // queries at 0..6: the live empty cell 13 has d 1..7, so only the kv_pos >= 0 clause sends it to the last bucket
+    test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 1 }, 1536, 7, true, 1025, 0));
 
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},   512, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
