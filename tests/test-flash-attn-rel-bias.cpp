@@ -18,8 +18,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <random>
 #include <string>
+#include <vector>
 
 static int g_fail = 0;
 #define CHECK(cond)                                                              \
@@ -197,11 +200,246 @@ static void test_api() {
     }));
 }
 
+struct rel_case {
+    const char * name;
+    int64_t      n_kv, n_q, ne3;
+    bool         sinks;
+    int32_t      q_base;  // position of query 0 of stream 0; stream s adds s
+};
+
+// The test's own bucket rule, written from the API comment, not shared with the kernel.
+static int64_t ref_bucket(int32_t qp, int32_t kvp, int64_t n_bucket) {
+    if (kvp < 0) {
+        return n_bucket - 1;
+    }
+    const int64_t d = (int64_t) qp - kvp;
+    return (d >= 0 && d < n_bucket - 1) ? d : n_bucket - 1;
+}
+
+struct host_data {
+    std::vector<float>       q, table, sinks;
+    std::vector<ggml_fp16_t> k, v, mask;
+    std::vector<int32_t>     q_pos, kv_pos;
+};
+
+// Every 97th cell is empty (kv_pos -1) and masked, except cell 13, which stays unmasked so that an empty cell's last
+// column is read. A cell after the query is masked (causal), except the last cell, which gets position q + 3 and
+// stays unmasked so that a negative distance is read. Every query sees at least cell 13.
+static host_data make_data(const rel_shape & s, const rel_case & c, bool zero_table, uint32_t seed) {
+    std::mt19937                          rng(seed);
+    std::uniform_real_distribution<float> u1(-1.0f, 1.0f), u2(-2.0f, 2.0f);
+    host_data                             h;
+    h.q.resize(s.D * s.n_q * s.n_head * s.ne3);
+    h.k.resize(s.D * s.n_kv * s.n_head_kv * s.ne3);
+    h.v.resize(h.k.size());
+    h.table.resize(s.n_bucket * s.n_head * s.n_q * s.ne3);
+    h.sinks.resize(s.n_head);
+    for (auto & x : h.q) {
+        x = u1(rng);
+    }
+    for (auto & x : h.k) {
+        x = ggml_fp32_to_fp16(u1(rng));
+    }
+    for (auto & x : h.v) {
+        x = ggml_fp32_to_fp16(u1(rng));
+    }
+    for (auto & x : h.table) {
+        x = zero_table ? 0.0f : u2(rng);
+    }
+    for (auto & x : h.sinks) {
+        x = u2(rng);
+    }
+    h.q_pos.resize(s.n_q * s.ne3);
+    h.kv_pos.resize(s.n_kv * s.ne3);
+    h.mask.resize(s.n_kv * s.n_q * s.ne3);
+    for (int64_t sq = 0; sq < s.ne3; ++sq) {
+        // positions first
+        for (int64_t i = 0; i < s.n_q; ++i) {
+            h.q_pos[sq * s.n_q + i] = c.q_base + (int32_t) sq + (int32_t) i;
+        }
+        for (int64_t j = 0; j < s.n_kv; ++j) {
+            h.kv_pos[sq * s.n_kv + j] = (j % 97 == 13) ? -1 : (int32_t) j;
+        }
+        h.kv_pos[sq * s.n_kv + s.n_kv - 1] = h.q_pos[sq * s.n_q + s.n_q - 1] + 3;  // after every query
+        // then the mask, from the final positions
+        for (int64_t i = 0; i < s.n_q; ++i) {
+            const int32_t qp = h.q_pos[sq * s.n_q + i];
+            for (int64_t j = 0; j < s.n_kv; ++j) {
+                const int32_t kvp                     = h.kv_pos[sq * s.n_kv + j];
+                const bool    alive                   = j == 13 || j == s.n_kv - 1 || (kvp >= 0 && kvp <= qp);
+                h.mask[(sq * s.n_q + i) * s.n_kv + j] = ggml_fp32_to_fp16(alive ? 0.0f : -INFINITY);
+            }
+        }
+    }
+    return h;
+}
+
+static ggml_backend_t g_cpu = nullptr;
+
+// Runs the graph built by `build` on the CPU backend; returns the output's floats.
+static std::vector<float> run(const std::function<ggml_tensor *(ggml_context *, ggml_context *)> & build,
+                              const std::function<void(ggml_context *)> &                          upload) {
+    const ggml_init_params ip_in = { ggml_tensor_overhead() * 32, nullptr, true };
+    const ggml_init_params ip_g  = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+    ggml_context *         cin   = ggml_init(ip_in);
+    ggml_context *         cg    = ggml_init(ip_g);
+    ggml_tensor *          out   = build(cin, cg);
+    ggml_backend_buffer_t  buf   = ggml_backend_alloc_ctx_tensors(cin, g_cpu);
+    upload(cin);
+    ggml_cgraph * gf = ggml_new_graph(cg);
+    ggml_build_forward_expand(gf, out);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_cpu));
+    CHECK(ggml_gallocr_alloc_graph(ga, gf));
+    CHECK(ggml_backend_graph_compute(g_cpu, gf) == GGML_STATUS_SUCCESS);
+    std::vector<float> res(ggml_nelements(out));
+    ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+    ggml_gallocr_free(ga);
+    ggml_backend_buffer_free(buf);
+    ggml_free(cg);
+    ggml_free(cin);
+    return res;
+}
+
+static double nmse(const std::vector<float> & a, const std::vector<float> & ref) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = (double) a[i] - ref[i];
+        num += d * d;
+        den += (double) ref[i] * ref[i];
+    }
+    return den > 0.0 ? num / den : num;
+}
+
+static void set_named(ggml_context * cin, const char * name, const void * data) {
+    ggml_tensor * t = ggml_get_tensor(cin, name);
+    if (t != nullptr) {
+        ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+    }
+}
+
+// every input the two graphs may declare; a graph that does not declare one skips it
+static void upload_all(ggml_context * cin, const host_data & h) {
+    set_named(cin, "q", h.q.data());
+    set_named(cin, "k", h.k.data());
+    set_named(cin, "v", h.v.data());
+    set_named(cin, "m", h.mask.data());
+    set_named(cin, "s", h.sinks.data());
+    set_named(cin, "t", h.table.data());
+    set_named(cin, "qp", h.q_pos.data());
+    set_named(cin, "kp", h.kv_pos.data());
+}
+
+// FA with the rel bias (with_rel) or without it
+static std::vector<float> run_fa(const rel_shape & s, const host_data & h, bool sinks, bool with_rel) {
+    return run(
+        [&](ggml_context * cin, ggml_context * cg) {
+            ggml_tensor * q = ggml_new_tensor_4d(cin, GGML_TYPE_F32, s.D, s.n_q, s.n_head, s.ne3);
+            ggml_set_name(q, "q");
+            ggml_tensor * k = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.D, s.n_kv, s.n_head_kv, s.ne3);
+            ggml_set_name(k, "k");
+            ggml_tensor * v = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.D, s.n_kv, s.n_head_kv, s.ne3);
+            ggml_set_name(v, "v");
+            ggml_tensor * m = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.n_kv, s.n_q, 1, s.ne3);
+            ggml_set_name(m, "m");
+            ggml_tensor * sk = ggml_new_tensor_1d(cin, GGML_TYPE_F32, s.n_head);
+            ggml_set_name(sk, "s");
+            ggml_tensor * t = ggml_new_tensor_4d(cin, GGML_TYPE_F32, s.n_bucket, s.n_head, s.n_q, s.ne3);
+            ggml_set_name(t, "t");
+            ggml_tensor * qp = ggml_new_tensor_2d(cin, GGML_TYPE_I32, s.n_q, s.ne3);
+            ggml_set_name(qp, "qp");
+            ggml_tensor * kp = ggml_new_tensor_2d(cin, GGML_TYPE_I32, s.n_kv, s.ne3);
+            ggml_set_name(kp, "kp");
+            ggml_tensor * out = ggml_flash_attn_ext(cg, q, k, v, m, 1.0f / std::sqrt((float) s.D), 0.0f, 0.0f);
+            ggml_flash_attn_ext_add_sinks(out, sinks ? sk : nullptr);
+            if (with_rel) {
+                ggml_flash_attn_ext_set_rel_bias(out, t, qp, kp);
+            }
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            return out;
+        },
+        [&](ggml_context * cin) { upload_all(cin, h); });
+}
+
+// The dense construction Inkling used before Inkling Task 30i: the bias gathered per head into an F32 mask, softmax
+// outside FA.
+static std::vector<float> run_dense(const rel_shape & s, const host_data & h, bool sinks) {
+    std::vector<float> bias(s.n_kv * s.n_q * s.n_head * s.ne3);
+    for (int64_t sq = 0; sq < s.ne3; ++sq) {
+        for (int64_t hd = 0; hd < s.n_head; ++hd) {
+            for (int64_t i = 0; i < s.n_q; ++i) {
+                const int32_t qp  = h.q_pos[sq * s.n_q + i];
+                const float * row = &h.table[((sq * s.n_q + i) * s.n_head + hd) * s.n_bucket];
+                for (int64_t j = 0; j < s.n_kv; ++j) {
+                    const float mv = ggml_fp16_to_fp32(h.mask[(sq * s.n_q + i) * s.n_kv + j]);
+                    bias[((sq * s.n_head + hd) * s.n_q + i) * s.n_kv + j] =
+                        mv == -INFINITY ? -INFINITY : row[ref_bucket(qp, h.kv_pos[sq * s.n_kv + j], s.n_bucket)] + mv;
+                }
+            }
+        }
+    }
+    return run(
+        [&](ggml_context * cin, ggml_context * cg) {
+            ggml_tensor * q = ggml_new_tensor_4d(cin, GGML_TYPE_F32, s.D, s.n_q, s.n_head, s.ne3);
+            ggml_set_name(q, "q");
+            ggml_tensor * k = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.D, s.n_kv, s.n_head_kv, s.ne3);
+            ggml_set_name(k, "k");
+            ggml_tensor * v = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.D, s.n_kv, s.n_head_kv, s.ne3);
+            ggml_set_name(v, "v");
+            ggml_tensor * sk = ggml_new_tensor_1d(cin, GGML_TYPE_F32, s.n_head);
+            ggml_set_name(sk, "s");
+            ggml_tensor * b = ggml_new_tensor_4d(cin, GGML_TYPE_F32, s.n_kv, s.n_q, s.n_head, s.ne3);
+            ggml_set_name(b, "bias");
+            ggml_tensor * kq = ggml_mul_mat(cg, k, q);  // [n_kv, n_q, n_head, ne3]
+            kq               = ggml_soft_max_ext(cg, kq, b, 1.0f / std::sqrt((float) s.D), 0.0f);
+            if (sinks) {
+                ggml_soft_max_add_sinks(kq, sk);
+            }
+            ggml_tensor * vt  = ggml_cont(cg, ggml_permute(cg, v, 1, 0, 2, 3));  // [n_kv, D, n_head_kv, ne3]
+            ggml_tensor * kqv = ggml_mul_mat(cg, vt, kq);                        // [D, n_q, n_head, ne3]
+            return ggml_cont(cg, ggml_permute(cg, kqv, 0, 2, 1, 3));             // [D, n_head, n_q, ne3] as FA's dst
+        },
+        [&](ggml_context * cin) {
+            upload_all(cin, h);
+            set_named(cin, "bias", bias.data());
+        });
+}
+
+// The names say which CPU path the shape selects (ggml_compute_forward_flash_attn_ext_f16: use_split_kv_path for
+// neq1 == 1 && neq3 == 1 && nek1 >= 512, use_tiled for neq1 >= the Q tile); the test cannot observe the path.
+static const rel_case CASES[] = {
+    { "decode-split-kv  n_kv 1536 n_q 1",        1536, 1,   1, true,  1535 },
+    { "decode-ne3-2     n_kv 4096 n_q 1",        4096, 1,   2, true,  4095 },
+    { "one-chunk        n_kv 4096 n_q 7",        4096, 7,   1, true,  4089 },
+    { "one-chunk-ne3-2  n_kv 1536 n_q 7 nosink", 1536, 7,   2, false, 1529 },
+    { "tiled            n_kv 1536 n_q 512",      1536, 512, 1, true,  1024 },
+    { "beyond-extent    n_kv 1536 n_q 7",        1536, 7,   1, true,  2000 },
+};
+
+static void test_cpu_kernel() {
+    g_cpu = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(g_cpu, 4);
+    for (const rel_case & c : CASES) {
+        const rel_shape s = { 128, c.n_q, 24, 8, c.n_kv, c.ne3, 1025 };
+        const host_data h = make_data(s, c, false, 1234);
+        const double    e = nmse(run_fa(s, h, c.sinks, true), run_dense(s, h, c.sinks));
+        std::printf("%-40s nmse %.3e\n", c.name, e);
+        CHECK(e < 1e-6);
+        // control: a zero table adds exactly 0.0f, so FA with it is bit-equal to FA without it
+        const host_data h0 = make_data(s, c, true, 1234);
+        const auto      a0 = run_fa(s, h0, c.sinks, true);
+        const auto      b0 = run_fa(s, h0, c.sinks, false);
+        CHECK(a0.size() == b0.size() && std::memcmp(a0.data(), b0.data(), a0.size() * sizeof(float)) == 0);
+    }
+    ggml_backend_free(g_cpu);
+    g_cpu = nullptr;
+}
+
 int main() {
     // the death children inherit it: the abort path would otherwise attach a debugger
     setenv("GGML_NO_BACKTRACE", "1", 1);
     // the death cases fork, so they must run before any CPU compute starts threads
     test_api();
+    test_cpu_kernel();
     std::printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;
 }
