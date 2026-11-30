@@ -6065,6 +6065,16 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
+# Inkling Task 30i (llama.cpp-akc9): with flash attention, Inkling's rel bias is read inside the op
+# (ggml_flash_attn_ext_set_rel_bias) and no dense per-head bias is built; without it, the dense gather stays. Text only.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-inkling2-rel-switch-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-inkling2-rel-switch-source.py
+        LABEL "python;source-assert"
+        TIMEOUT 120)
+endif()
+
 # llama.cpp-7fmt: without -c, common asks for the model's default context (LLAMA_N_CTX_HINT_DEFAULT), the load
 # resolves it once (src/llama-n-ctx-hint.h) to n_ctx_train padded as llama_context pads it and holds that context's KV
 # room, no backend names the sentinel, and the KV context room line says when its context is the default. A mutant per
