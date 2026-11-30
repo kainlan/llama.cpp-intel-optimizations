@@ -162,7 +162,8 @@ static inline double moe_exec_env_param(moe_exec_getenv_fn getenv_fn, const char
 //   NVFP4: Inkling 2 Mini Task 26b-5 (2026-11-27), B70, the 4737-token long prompt with GGML_SYCL_KERNEL_PROFILE=1:
 //          the WOQ arm as a whole (nvfp4.pp.repack.nk 1379.6 ms + nvfp4.pp.gemm.execute 1082.3 ms over 12.07 TFLOP,
 //          20 layers x 8 x 2 x 7,962,624 per token), about 4,900. A B70 figure: the lead replaces it with the B50's
-//          after Task 29h. It holds with GGML_SYCL_MOE_PP_WOQ_NVFP4=0 too, where the f16 arm runs NVFP4 (5000 seed).
+//          after Task 29h. The seed does not read GGML_SYCL_MOE_PP_WOQ_NVFP4: with =0 the f16 arm runs NVFP4, and its
+//          5000 is close enough to keep 4900.
 //   The f16 arm's types: measured by the lead on d52110c80 (llama.cpp-348c, 2026-10-23), B70, llama-bench -v with
 //   GGML_SYCL_KERNEL_PROFILE=1 at auto -ub 512, re-seeded in llama.cpp-3460.
 //   Q4_0:  Qwen1.5-MoE Q4_0, 20 ubatches of 512 = 17.0 TFLOP: moe.pp.gemm.execute 1.383 s, stage.act 0.226 s,
@@ -170,9 +171,10 @@ static inline double moe_exec_env_param(moe_exec_getenv_fn getenv_fn, const char
 //   other: every other type the executor takes from a staged slot (moe_pp_batched_takes_staged_type, the one type
 //          question the staged claim asks too). Qwen3.8 GSQ-RCO runs one f16 GEMM for iq2_xxs, iq2_xs, iq2_s, iq3_s,
 //          iq4_nl and q2_0, with the per-type dequant under 1% of the time: gemm 0.248 s, stage 0.163 s, dequant
-//          0.001 s, so about 8,200 GEMM-only and about 5,000 as a whole.
-//   Any other type the executor does not take from a staged slot keeps the per-row MMVQ rate (Task 9: the Q4_0 down
-//   matrix measured 590). IQ1_S, IQ1_M and IQ4_XS gained their MMVQ-ID kernels in llama.cpp-w4qk and seed as "other".
+//          0.001 s, so about 8,200 GEMM-only and about 5,000 as a whole. IQ1_S, IQ1_M and IQ4_XS joined them with
+//          their MMVQ-ID kernels (llama.cpp-w4qk).
+//   A type the executor does not take from a staged slot keeps the per-row MMVQ rate (Task 9: the Q4_0 down matrix
+//   measured 590).
 static constexpr double MOE_EXEC_DEV_GFLOPS_PER_ROW_SEED   = 600.0;
 static constexpr double MOE_EXEC_DEV_GFLOPS_F16_ARM_SEED   = 5000.0;
 static constexpr double MOE_EXEC_DEV_GFLOPS_NVFP4_WOQ_SEED = 4900.0;
