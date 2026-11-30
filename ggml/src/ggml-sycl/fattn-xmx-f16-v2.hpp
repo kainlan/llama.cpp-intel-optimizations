@@ -2352,6 +2352,8 @@ static sycl::event launch_fattn_xmx_v2_decode_gqa_split_leaf(const fattn_params 
                                                              int64_t              packed_head_stride   = 0,
                                                              int64_t              packed_block_stride  = 0,
                                                              sycl::event *        packed_k_ready_event = nullptr) {
+    GGML_ASSERT(params.rel.table == nullptr &&
+                "launch_fattn_xmx_v2_decode_gqa_split_leaf: no rel bias arm (Inkling Task 30g-2)");
     using slm_layout       = fattn_v2_decode_gqa_slm<D>;
     constexpr int nthreads = XMX_V2_DECODE_GQA_MAX * XMX_V2_SG;
 

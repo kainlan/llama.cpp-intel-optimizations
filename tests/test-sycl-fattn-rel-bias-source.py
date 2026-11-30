@@ -47,15 +47,19 @@ LAUNCHERS = {
     "m1n64": ("fattn-xmx-f16-v2.hpp", "static void launch_fattn_xmx_v2_decode_m1n64_leaf(",
               ("static void flash_attn_xmx_v2_decode_m1n64_kernel(",)),
     "gqa": ("fattn-xmx-f16-v2.hpp", "static void launch_fattn_xmx_v2_decode_gqa_leaf(",
-            ("static void flash_attn_xmx_v2_decode_gqa_kernel(",
-             "static void flash_attn_xmx_v2_decode_gqa_split_first_kernel(")),
+            ("static void flash_attn_xmx_v2_decode_gqa_kernel(",)),
+    # the split launcher's merge kernel reads no scores; only its split-first kernel adds the bias
+    "gqa_split": ("fattn-xmx-f16-v2.hpp", "static sycl::event launch_fattn_xmx_v2_decode_gqa_split_leaf(",
+                  ("static void flash_attn_xmx_v2_decode_gqa_split_first_kernel(",)),
     "leaf": ("fattn-xmx-f16-v2.hpp", "static void launch_fattn_xmx_v2_f16_leaf(",
              ("static void flash_attn_xmx_v2_f16_kernel_leaf(",)),
     "tile": ("fattn-tile-f16.hpp", "void launch_fattn_tile_f16(", ("static void flash_attn_tile_f16_kernel(",)),
     "esimd_batched": ("fattn-esimd-f16.hpp", "void launch_fattn_esimd_f16_batched(", ()),
+    "xmx_v1": ("fattn-xmx-f16.hpp", "void launch_fattn_xmx_f16(", ()),
 }
-NEVER_ARMED = ("esimd_batched",)
-# Widened by each arm task: 30f (), 30g-1 esimd vec, 30g-2 + m1n64 gqa, 30h-1 + leaf, 30h-2 + tile.
+# no rel bias arm in Task 30 (llama.cpp-7bwl)
+NEVER_ARMED = ("esimd_batched", "xmx_v1")
+# Widened by each arm task: 30f (), 30g-1 esimd vec, 30g-2 + m1n64 gqa gqa_split, 30h-1 + leaf, 30h-2 + tile.
 ARMED = ()
 REFUSAL = re.compile(r"GGML_ASSERT\(\s*params\.rel\.table\s*==\s*nullptr")
 
@@ -97,18 +101,33 @@ def test_r2_supports_gate():
     assert supports_gate(FATTN)
 
 
+# The exact closing condition of each route lambda: ESIMD batched returns false on a rel op before any other test,
+# XMX-v1's admission starts with params.rel.table == nullptr.
+LAMBDA_CLOSURES = (
+    ("auto can_use_esimd_batched_pp",
+     re.compile(r"else\s*\{\s*if\s*\(\s*params\.rel\.table\s*\)\s*\{\s*return\s+false;")),
+    ("auto can_use_xmx_v1_runtime", re.compile(r"return\s+params\.rel\.table\s*==\s*nullptr\s*&&")),
+)
+FORCE_CLOSURE = re.compile(r"if\s*\(\s*force\s*&&\s*params\.rel\.table\s*==\s*nullptr\s*\)\s*\{")
+
+
 def closures(fattn: str) -> list:
     dispatch = body(fattn, "static void ggml_sycl_flash_attn_ext_dispatch_ncols(")
     missing = []
-    for lam in ("auto can_use_esimd_batched_pp", "auto can_use_xmx_v1_runtime"):
-        if "params.rel.table" not in body(dispatch, lam):
+    for lam, closure in LAMBDA_CLOSURES:
+        if not closure.search(body(dispatch, lam)):
             missing.append(lam)
+    if not FORCE_CLOSURE.search(dispatch):
+        missing.append("force")
     if not re.search(r"g_sycl_fa_onednn_enabled\s*&&\s*!g_sycl_paged_v2_enabled\s*&&\s*"
                      r"params\.rel\.table\s*==\s*nullptr", dispatch):
         missing.append("oneDNN")
     if not re.search(r"should_use_paged_attention_v2\(max_context_len\)\s*&&\s*params\.rel\.table\s*==\s*nullptr",
                      fattn):
         missing.append("paged V2")
+    # D=512 has its own block in the entry, outside dispatch_ncols; its first statement refuses a rel op
+    if not REFUSAL.match(body(fattn, "if (D == 512) {")[1:].lstrip()):
+        missing.append("D=512")
     return missing
 
 
@@ -134,6 +153,36 @@ def test_mutant_r3():
     assert "oneDNN" in closures(m)
 
 
+def test_mutant_r3_esimd_batched_flipped():
+    m = FATTN.replace("if (params.rel.table) {", "if (!params.rel.table) {", 1)
+    assert m != FATTN and "auto can_use_esimd_batched_pp" in closures(m)
+
+
+def test_mutant_r3_xmx_v1_flipped():
+    m = FATTN.replace("return params.rel.table == nullptr &&", "return params.rel.table != nullptr &&", 1)
+    assert m != FATTN and "auto can_use_xmx_v1_runtime" in closures(m)
+
+
+def test_mutant_r3_force_open():
+    m = FATTN.replace("if (force && params.rel.table == nullptr) {", "if (force) {", 1)
+    assert m != FATTN and "force" in closures(m)
+
+
+def test_mutant_r3_d512_no_assert():
+    m = re.sub(r"(if \(D == 512\) \{)\s*GGML_ASSERT\(params\.rel\.table == nullptr\);", r"\1", FATTN, count=1)
+    assert m != FATTN and "D=512" in closures(m)
+
+
+def test_mutant_r4_gqa_split_no_assert():
+    file, sig, _ = LAUNCHERS["gqa_split"]
+    text = src(file)
+    launcher = body(text, sig)
+    m = text.replace(launcher, launcher.replace("GGML_ASSERT(params.rel.table == nullptr", "GGML_ASSERT(true", 1), 1)
+    assert m != text and not REFUSAL.search(body(m, sig)[:400])
+
+
+# Checks that the tile launcher's refusal is what R4 sees. When Inkling Task 30h-2 arms tile and removes the refusal,
+# this mutant no longer removes anything: retarget it at a launcher that still refuses (esimd_batched or xmx_v1).
 def test_mutant_r4():
     file, sig, _ = LAUNCHERS["tile"]
     text = src(file).replace("params.rel.table == nullptr", "true", 1)

@@ -6004,10 +6004,11 @@ if (Python3_Interpreter_FOUND)
 endif()
 
 # FlashAttention's persistent device buffers (the staged sinks, mask and rel bias operands, the auto-V2 partition
-# buffers) are members of the backend context, which every tool frees before the model: no thread_local in fattn.cpp holds a cache allocation,
-# every owner is a mem_handle by value, and the context's destructor releases them once, after it has waited for its
-# queues and destroyed its executable graph. A thread_local holder outlived every model on a thread that never exits,
-# so the last model's release found the VRAM arena held. A mutant per claim. Text only: no device, no model.
+# buffers) are members of the backend context, which every tool frees before the model: no thread_local in fattn.cpp
+# holds a cache allocation, every owner is a mem_handle by value, and the context's destructor releases them once, after
+# it has waited for its queues and destroyed its executable graph. A thread_local holder outlived every model on a
+# thread that never exits, so the last model's release found the VRAM arena held. A mutant per claim. Text only: no
+# device, no model.
 if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-fattn-buffer-owner-source
