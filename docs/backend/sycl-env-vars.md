@@ -750,8 +750,8 @@ ring-unavailable line)
   not staged ahead, summed over the dispatch's windows (an exposed window adds 0), `gemm_groups` the GEMM row groups it
   ran (`moe_pp_pack_gemm_groups`: experts of similar row counts), not the f16 arm's phase groups that the success
   line's `groups=` counts, and `batched_dequant` how many active experts the f16 arm's batched dequant launches took
-  (0 on the WOQ arm, which dequantizes nothing); the per-expert dequant took the rest. `scripts/sycl-moe-exec-gate.sh`
-  scores `misses`;
+  (0 on the WOQ arm, where the executor launches no dequant); the per-expert dequant took the rest.
+  `scripts/sycl-moe-exec-gate.sh` scores `misses`;
   `test-moe-pp-batched-dequant` reads `gemm_groups` and `batched_dequant`.
 - `[MOE-EXEC-TRACE] staged route device %d: served=%zu handed_off=%zu refused=%zu`: per prompt, when any lookup
   happened. `handed_off` counts the entries the executor reads, `refused` the staged copies nobody reads.
