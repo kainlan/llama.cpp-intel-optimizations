@@ -17194,7 +17194,18 @@ sycl::event unified_cache::submit_barrier(const std::vector<sycl::event> & deps)
     return queue_.ext_oneapi_submit_barrier(deps);
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+static std::atomic<uint64_t> g_test_barrier_all_submissions{ 0 };
+
+uint64_t unified_cache_test_barrier_all_submissions() noexcept {
+    return g_test_barrier_all_submissions.load(std::memory_order_relaxed);
+}
+#endif
+
 sycl::event unified_cache::submit_barrier_all() {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    g_test_barrier_all_submissions.fetch_add(1, std::memory_order_relaxed);
+#endif
     // Submit barrier that depends on ALL queues — cache, DMA, BCS, and compute.
     // This ensures deferred frees don't execute until in-flight work on every
     // queue has completed.  Missing any queue causes use-after-free:

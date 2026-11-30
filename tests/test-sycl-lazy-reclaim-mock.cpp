@@ -1305,6 +1305,40 @@ void model_reclaim_releases_a_direct_staged_block_once(unified_cache * cache, sy
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "release once: the room is not back");
 }
 
+// A retire of an expert whose last write is done frees behind no barrier on every queue. The host fallback's owned
+// pinned copy is such an expert: the stage waits for its copy, so its entry records a complete write event.
+void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, sycl::queue & q) {
+    std::printf("a retire of an expert with no outstanding write submits no barrier on every queue:\n");
+    drain_deferred_frees(cache, q, "no barrier");
+    zone_fill   fill(cache);  // hold the WEIGHT zone full so the stage misses it
+    host_source src(q, 0x6E);
+    CHECK(fill.full, "no barrier: the WEIGHT zone could not be filled");
+    CHECK(src.ptr != nullptr, "no barrier: malloc_host for the source failed");
+    if (!fill.full || !src.ptr) {
+        return;
+    }
+    const ggml_sycl_cache_id key = next_key();
+    direct_stage_result      staged;
+    {
+        raw_gate_closed closed(cache->arena_total_size());  // else the mock serves the miss from a raw device block
+        staged = stage_expert(cache, q, key, src.ptr, nullptr);
+    }
+    CHECK(staged.ok && !cache->vram_owns(staged.ptr) && staged.ptr != src.ptr,
+          "no barrier: the stage did not take the host fallback's owned pinned copy");
+    if (!staged.ok) {
+        return;
+    }
+    staged.event.wait_and_throw();
+    const uint64_t             before = unified_cache_test_barrier_all_submissions();
+    const expert_retire_status status = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "no barrier");
+    CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::WITHDRAWN),
+             "no barrier: the retire with no lease did not withdraw the entry");
+    cache->process_deferred_frees_public();
+    const uint64_t barriers = unified_cache_test_barrier_all_submissions() - before;
+    std::printf("  retire and one pass: barrier-all submissions %llu\n", static_cast<unsigned long long>(barriers));
+    CHECK_EQ(barriers, 0, "no barrier: the retire queued its free behind a barrier on every queue");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1347,6 +1381,7 @@ int main(int argc, char ** argv) {
     run_case("dma slice after resize", dma_slice_submitted_after_a_resize_keeps_its_staging_owner, cache, q);
     run_case("lazy model reclaim", lazy_model_reclaim_returns_its_zone_frees, cache, q);
     run_case("release once", model_reclaim_releases_a_direct_staged_block_once, cache, q);
+    run_case("no barrier", retire_of_a_host_fallback_expert_submits_no_barrier, cache, q);
     // The fallback copies every source into an owned pinned block, so this case releases only what it owns. It runs a
     // deferred-free pass, so it stays above the last case.
     run_case("host fallback", probe_host_fallback_stage, cache, q);

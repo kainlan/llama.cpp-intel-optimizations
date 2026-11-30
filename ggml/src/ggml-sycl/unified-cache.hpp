@@ -9375,6 +9375,10 @@ uint64_t unified_cache_test_model_release_snapshots() noexcept;
 // How many zone frees the exact-record lookup has refused (no record at the pointer, or a leased one), so a test can
 // tell a pointer freed twice.
 uint64_t unified_cache_test_zone_free_refusals() noexcept;
+
+// How many times submit_barrier_all() has run, process-wide, so a test can tell that a step submitted no barrier on
+// every queue.
+uint64_t unified_cache_test_barrier_all_submissions() noexcept;
 #endif
 namespace detail {
 // Narrow compatibility bridge for allocation sites still returning alloc_handle.
