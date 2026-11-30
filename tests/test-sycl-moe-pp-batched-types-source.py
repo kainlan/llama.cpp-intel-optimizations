@@ -1586,7 +1586,7 @@ DEQUANT_COUNTED = "pp_batched_dequant_experts += batched_end - phase.begin;"
 WIDE_DEQUANT_READ = 'g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=")'
 WIDE_DEQUANT_CHECK = 'batched_dequant != size_t(n_experts) ? "FAIL: per-expert-dequant" :'
 WIDE_DEQUANT_PASS = "return passed && aos == 1 && batched_dequant == size_t(n_experts) && mismatches == 0;"
-DEQUANT_TABLE ="struct dequant_src_table { const void * ptr[GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS];"
+DEQUANT_TABLE = "struct dequant_src_table { const void * ptr[GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS];"
 DEQUANT_TABLE_BOUND = "static_assert(sizeof(dequant_src_table) <= 1024,"
 DEQUANT_REFUSE_N = "n_experts == 0 || n_experts > GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS"
 DEQUANT_TABLE_FILL = "if (srcs[e] == nullptr) { return std::nullopt; } table.ptr[e] = srcs[e];"

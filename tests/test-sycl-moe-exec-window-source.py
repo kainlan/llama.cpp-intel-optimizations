@@ -691,8 +691,8 @@ def claim_trace_lines(sycl: str) -> bool:
     the executor trace line the misses of its windows, which Task 6's gate sums (RE_TRACE_MISSES), the GEMM row
     groups it ran (the pack's groups, not the f16 arm's phases), which the device test's hot-expert cases bound, and
     the active experts the f16 arm's batched dequant launches took (batched_dequant=; the per-expert dequant took the
-    rest), which the device test's wide-phase case requires to be every expert. Both counters start at zero once per
-    dispatch."""
+    rest), which the device test's wide-phase case requires to be every expert. pp_windows and pp_window_misses start
+    at zero once per dispatch."""
     n = norm(sycl)
     lam = body(n, EXEC_SIG)
     return (n.count(PP_MOE_FMT) == 1 and n.count(EXEC_TRACE_FMT) == 1 and lam.count(COUNTERS) == 1
