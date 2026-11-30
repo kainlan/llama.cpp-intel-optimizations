@@ -9,7 +9,9 @@ Host-only: reads sources. The numbers are checked by test-backend-ops (lead GPU 
   R4. every launcher either adds the bias in each kernel it launches (ARMED) or refuses a rel op first; the decode
       arms add it unconditionally, after the softcap block and before slope*mask, with the mask's own cell index: one
       cell ahead where the kernel loads the mask one cell ahead (ESIMD, VEC), in place where it reads the mask in place
-      (the forced XMX-v2 decode kernels, from the Q head's row);
+      (the forced XMX-v2 decode kernels, from the Q head's row); and, from Inkling Task 30h-1 (llama.cpp-ork9), the
+      XMX-v2 prompt leaf adds it in the same place, only for a cell inside ne11, from its queries' rows looked up
+      before the KV loop;
   R5. (from Inkling Task 30h-2, llama.cpp-baft) every launcher the supports check can reach is ARMED and the predicate
       is true;
   R6. (from Inkling Task 30g-2, llama.cpp-bd21) a forced rel op takes the GGML_SYCL_FA_FORCE_PATH names whose kernels
@@ -70,7 +72,7 @@ LAUNCHERS = {
 NEVER_ARMED = ("esimd_batched", "xmx_v1")
 # Widened by each arm task: 30f (), 30g-1 (llama.cpp-j0tt) esimd vec, 30g-2 (llama.cpp-bd21) + m1n64 gqa gqa_split,
 # 30h-1 (llama.cpp-ork9) + leaf, 30h-2 (llama.cpp-baft) + tile.
-ARMED = ("esimd", "vec", "m1n64", "gqa", "gqa_split")
+ARMED = ("esimd", "vec", "m1n64", "gqa", "gqa_split", "leaf")
 # Only the plain refusal counts: `== nullptr)` or `== nullptr && "message")`. A weakened assert (`|| true`) is none.
 REFUSAL = re.compile(r"GGML_ASSERT\(\s*params\.rel\.table\s*==\s*nullptr\s*(\)|&&\s*\")")
 
@@ -443,11 +445,12 @@ def test_mutant_r4_xmx_row_inactive():
         assert m != text and not row_is_q_head(m, name), name
 
 
-# The XMX-v2 decode launchers hand the op's rel args to their kernel: a copy for the by-value capture, passed just
-# before the nd_item.
+# The XMX-v2 launchers, the decode ones and the prompt leaf's, hand the op's rel args to their kernel: a copy for the
+# by-value capture, passed just before the nd_item. The leaf's joined in Inkling Task 30h-1 (llama.cpp-ork9).
 XMX_LAUNCHER_REL = (re.compile(r"\bconst\s+fattn_rel_args\s+rel\s*=\s*params\.rel\s*;"),
                     re.compile(r"\bnb33\s*,\s*(?:packed_batch_stride\s*,\s*packed_head_stride\s*,\s*"
                                r"packed_block_stride\s*,\s*n_partitions\s*,\s*)?rel\s*,\s*item\s*,"))
+XMX_LAUNCHERS = XMX_DECODE + ("leaf",)
 
 
 def launcher_passes_rel(text: str, name: str) -> bool:
@@ -457,18 +460,101 @@ def launcher_passes_rel(text: str, name: str) -> bool:
 
 def test_r4_xmx_launchers_pass_rel():
     text = src("fattn-xmx-f16-v2.hpp")
-    for name in XMX_DECODE:
+    for name in XMX_LAUNCHERS:
         assert launcher_passes_rel(text, name), f"{name}: the launcher does not pass params.rel to its kernel"
 
 
 # An empty rel args passed in place of the op's.
 def test_mutant_r4_xmx_launcher_empty_rel():
     text = src("fattn-xmx-f16-v2.hpp")
-    for name in XMX_DECODE:
+    for name in XMX_LAUNCHERS:
         launcher = body(text, LAUNCHERS[name][1])
         new = re.sub(r"\brel\s*,\s*item\s*,", "fattn_rel_args{}, item,", launcher, count=1)
         m = text.replace(launcher, new, 1)
         assert m != text and not launcher_passes_rel(m, name), name
+
+
+# The XMX-v2 prompt leaf, Inkling Task 30h-1 (llama.cpp-ork9). A lane holds one cell of the sub-group's TM query rows,
+# so the leaf looks up the TM rows once, before the KV loop, from the absolute query index and the Q head (a query past
+# ne01 gets the empty row), and adds row r's bias of the lane's absolute cell after the softcap block and before the
+# mask, as the only statement of the guard that keeps the cell inside ne11 (rel.kv_pos holds ne11 cells). Each part
+# once.
+LEAF_PARTS = {
+    "row": re.compile(r"\bfattn_rel_row\s+rel_rows\[TM\]\s*;\s*(?:#\s*pragma\s+unroll\s+)?"
+                      r"for\s*\(\s*int\s+r\s*=\s*0\s*;\s*r\s*<\s*TM\s*;\s*\+\+r\s*\)\s*\{\s*"
+                      r"rel_rows\[r\]\s*=\s*fattn_rel_row_at\(\s*rel\s*,\s*head\s*,\s*ic0\s*\+\s*sg_q_base\s*\+\s*r"
+                      r"\s*,\s*sequence\s*\)\s*;\s*\}"),
+    "loop": re.compile(r"\bfor\s*\(\s*int\s+kv_start\s*=\s*0\s*;"),
+    "guard": re.compile(r"\bif\s*\(\s*kv_start\s*\+\s*kv_col\s*\+\s*lane\s*<\s*ne11\s*\)\s*\{"),
+    "add": re.compile(r"\blane_QK\[r\]\s*\+=\s*fattn_rel_bias_at\(\s*rel_rows\[r\]\s*,\s*kv_start\s*\+\s*kv_col\s*\+"
+                      r"\s*lane\s*\)\s*;"),
+    "mask": re.compile(r"\blane_QK\[r\]\s*=\s*fattn_mask_apply\("),
+}
+LEAF_SOFTCAP = "logit_softcap * sycl::tanh(lane_QK[r])"
+
+
+def leaf_bias_in_place(text: str) -> bool:
+    found = {part: list(rx.finditer(text)) for part, rx in LEAF_PARTS.items()}
+    if any(len(m) != 1 for m in found.values()) or text.count("fattn_rel_bias_at(") != 1:
+        return False
+    row, loop, guard, add, mask = (found[p][0] for p in ("row", "loop", "guard", "add", "mask"))
+    cap = text.find(SOFTCAP_IF)
+    if cap < 0 or LEAF_SOFTCAP not in body(text, SOFTCAP_IF):
+        return False
+    cap_close = block_close(text, text.find("{", cap))
+    guard_close = block_close(text, guard.end() - 1)
+    alone = text[guard.end():add.start()].strip() == "" and text[add.end():guard_close - 1].strip() == ""
+    opens_nothing = text[:guard.start()].rstrip()[-1:] in (";", "}")
+    level = depth(text, guard.start()) == depth(text, cap)
+    placed = cap_close <= guard.start() and guard_close <= mask.start() and level
+    return row.end() <= loop.start() and alone and opens_nothing and placed
+
+
+def test_r4_leaf_bias_in_place():
+    assert leaf_bias_in_place(scoring_text("leaf"))
+
+
+def leaf_part(text: str, part: str) -> str:
+    return LEAF_PARTS[part].search(text).group(0)
+
+
+def leaf_guard_block(text: str) -> str:
+    guard = LEAF_PARTS["guard"].search(text)
+    return text[guard.start():block_close(text, guard.end() - 1)]
+
+
+def leaf_move_guard(text: str, anchor: str, before: bool) -> str:
+    block = leaf_guard_block(text)
+    m = text.replace(block, "", 1)
+    return m.replace(anchor, block + " " + anchor if before else anchor + " " + block, 1)
+
+
+LEAF_MUTANTS = {
+    # added after the mask, where the dead-cell -FLT_MAX would no longer hold
+    "after mask": lambda t: leaf_move_guard(t, "if (kv_start + kv_col + lane >= ne11)", before=True),
+    # added only with a softcap
+    "inside softcap": lambda t: leaf_move_guard(t, LEAF_SOFTCAP + ";", before=False),
+    "subtracted": lambda t: t.replace(leaf_part(t, "add"), leaf_part(t, "add").replace("+=", "-=", 1), 1),
+    # the last tile's lanes past ne11 read rel.kv_pos out of range
+    "unguarded": lambda t: t.replace(leaf_guard_block(t), leaf_part(t, "add"), 1),
+    "guard widened": lambda t: t.replace(leaf_part(t, "guard"), leaf_part(t, "guard").replace("<", "<=", 1), 1),
+    # every row of the sub-group reads its first query's row
+    "first row": lambda t: t.replace(leaf_part(t, "add"), leaf_part(t, "add").replace("rel_rows[r]", "rel_rows[0]"), 1),
+    # the tile's cell index instead of the op's
+    "cell-local": lambda t: t.replace(leaf_part(t, "add"), leaf_part(t, "add").replace("kv_start + ", "", 1), 1),
+    # the query index within the work-group's block instead of the op's
+    "row query local": lambda t: t.replace(leaf_part(t, "row"), leaf_part(t, "row").replace("ic0 + ", "", 1), 1),
+    "row kv head": lambda t: t.replace(leaf_part(t, "row"), leaf_part(t, "row").replace("head", "kv_head", 1), 1),
+    # only the first query's row looked up; the others stay empty
+    "row loop short": lambda t: t.replace(leaf_part(t, "row"), leaf_part(t, "row").replace("r < TM", "r < 1", 1), 1),
+}
+
+
+def test_mutant_r4_leaf():
+    text = scoring_text("leaf")
+    for name, mutate in LEAF_MUTANTS.items():
+        m = mutate(text)
+        assert m != text and not leaf_bias_in_place(m), name
 
 
 def test_mutant_r2():
@@ -542,15 +628,17 @@ def test_mutant_r3_force_screen_true():
     assert m != FATTN and "force" in closures(m)
 
 
-# R6. The forced names that take a rel op: those whose kernels add the bias. A listed XMX-v2 decode name whose kernel
-# declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2 (llama.cpp-baft). Inkling Task
-# 30h-1 (llama.cpp-ork9) adds xmx-v2 xmx-v2-tm16 xmx-v2-tm8; 30h-2 adds tile. Never onednn or xmx-v1: their kernels get
-# no rel arm (llama.cpp-7bwl).
+# R6. The forced names that take a rel op: those whose kernels add the bias. A listed XMX-v2 name (decode or leaf)
+# whose kernel declines the shape falls back to tile, which refuses a rel op until Inkling Task 30h-2 (llama.cpp-baft).
+# Inkling Task 30g-2 (llama.cpp-bd21) added the decode names, and Inkling Task 30h-1 (llama.cpp-ork9) the XMX-v2
+# leaf's xmx-v2 xmx-v2-tm16 xmx-v2-tm8; Inkling Task 30h-2 (llama.cpp-baft) adds tile. Never onednn or xmx-v1: their
+# kernels get no rel arm (llama.cpp-7bwl).
 FORCE_TAKES_REL_SIG = "static bool ggml_sycl_fattn_force_path_takes_rel("
 FORCE_NAMES_TAKE_REL = {
     "vec", "esimd", "xmx-v2-decode", "xmx-v2-m1n64", "xmx-v2-decode-gqa", "xmx-v2-gqa",
     "xmx-v2-decode-gqa-split-packed", "xmx-v2-decode-gqa-split-packed-k32", "xmx-v2-decode-gqa-split-packed-k16",
     "xmx-v2-gqa-split-packed", "xmx-v2-gqa-split-packed-k32", "xmx-v2-gqa-split-packed-k16",
+    "xmx-v2", "xmx-v2-tm16", "xmx-v2-tm8",
 }
 FORCE_NAMES_NEVER_REL = {"onednn", "xmx-v1"}
 # The lookup itself: true on a listed name, false otherwise.
@@ -563,8 +651,23 @@ def force_names(fattn: str) -> set:
     return set(re.findall(r'"([a-z0-9-]+)"', body(fattn, FORCE_TAKES_REL_SIG)))
 
 
+def if_conditions(text: str) -> list:
+    conds = []
+    for m in re.finditer(r"\bif\s*\(", text):
+        level, i = 1, m.end()
+        while level and i < len(text):
+            level += {"(": 1, ")": -1}.get(text[i], 0)
+            i += 1
+        if re.match(r"\s*\{", text[i:]):
+            conds.append(text[m.end():i - 1])
+    return conds
+
+
+# The name's strcmp in the condition of a braced `if`: a strcmp elsewhere, such as the xmx-v2 branch's forced_variant
+# ternary, which spells xmx-v2-tm16 and xmx-v2-tm8 again, handles nothing (test_mutant_r6_leaf_name_unhandled).
 def force_name_handled(dispatch: str, name: str) -> bool:
-    return bool(re.search(r"\bstrcmp\(\s*force\s*,\s*\"" + re.escape(name) + r"\"\s*\)\s*==\s*0", dispatch))
+    rx = re.compile(r"\bstrcmp\(\s*force\s*,\s*\"" + re.escape(name) + r"\"\s*\)\s*==\s*0")
+    return any(rx.search(c) for c in if_conditions(dispatch))
 
 
 def force_screen_ok(fattn: str) -> bool:
@@ -614,6 +717,17 @@ def test_mutant_r6_unhandled_name():
     new = re.sub(r"\s*\|\|\s*strcmp\(\s*force\s*,\s*\"xmx-v2-gqa\"\s*\)\s*==\s*0", "", dispatch, count=1)
     m = FATTN.replace(dispatch, new, 1)
     assert m != FATTN and force_names(m) == FORCE_NAMES_TAKE_REL and not force_screen_ok(m)
+
+
+# A listed leaf name dropped from the xmx-v2 branch's condition, the list unchanged: the forced_variant ternary still
+# spells it, and must not count as handling it.
+def test_mutant_r6_leaf_name_unhandled():
+    for name in ("xmx-v2-tm16", "xmx-v2-tm8"):
+        dispatch = body(FATTN, "static void ggml_sycl_flash_attn_ext_dispatch_ncols(")
+        new = re.sub(r"\s*\|\|\s*strcmp\(\s*force\s*,\s*\"" + re.escape(name) + r"\"\s*\)\s*==\s*0(\s*\)\s*\{|\s*\|\|)",
+                     r"\1", dispatch, count=1)
+        m = FATTN.replace(dispatch, new, 1)
+        assert m != FATTN and force_names(m) == FORCE_NAMES_TAKE_REL and not force_screen_ok(m), name
 
 
 def test_mutant_r6_lookup_true():
