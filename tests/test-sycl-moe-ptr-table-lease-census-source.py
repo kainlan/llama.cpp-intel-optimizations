@@ -274,12 +274,32 @@ CACHED_SNAP_INNER = flex(
     "ggml_sycl_snapshot_moe_ptr_table_dispatch_bundle(extra, device, false, false, moe_dispatch_bundle_dedup::NONE)")
 R5D_READ = flex("expert_ptrs_dev = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(ctx.device));")
 
-# The setter's whole tail after its recording arm, normalized: the old bag is taken and, as the very next statement,
-# retained behind a barrier on the stream; nothing else touches the bag on that path.
-SETTER_TAIL = ("return; } if (!active_leases.empty()) { std::vector<ggml_sycl::mem_handle> old_leases = "
-               "active_leases.take_all(); ggml_sycl::retain_handles_until_event(std::move(old_leases), "
-               "stream.ext_oneapi_submit_barrier()); } active_leases.assign(std::move(leases)); }")
-SETTER_BAG_USES = 5  # the reference, push_back (recording arm), empty(), take_all(), assign()
+# The setter's whole tail after its recording arm, normalized: a restore guard is armed before the barrier, the old bag
+# is taken after the barrier and, as the very next statement, published behind it with _or_keep, which leaves the
+# vector whole on a throw; the guard is dismissed only after that publication, so a throw from the barrier or the
+# publication puts the old and the new leases back in the bag. Nothing else touches the bag on that path.
+SETTER_TAIL = ("return; } if (!active_leases.empty()) { std::vector<ggml_sycl::mem_handle> old_leases; "
+               "moe_lease_bag_restore_on_throw restore{ active_leases, leases, old_leases }; const sycl::event "
+               "replaced = stream.ext_oneapi_submit_barrier(); old_leases = active_leases.take_all(); "
+               "ggml_sycl::retain_handles_until_event_or_keep(old_leases, replaced); restore.dismissed = true; } "
+               "active_leases.assign(std::move(leases)); }")
+# the reference, the reserve's size(), push_back (recording arm), empty(), the restore's binding, take_all(), assign()
+SETTER_BAG_USES = 7
+# Room for the table's handle and every old lease beside the new ones, made before the append and before either arm, so
+# the restore guard puts the leases back without allocating.
+SETTER_RESERVE = ("leases.reserve(leases.size() + 1 + active_leases.size()); ggml_sycl_append_moe_dispatch_handle("
+                  "leases, extra->weight().moe_expert_ptrs_handle[device]); if (g_ggml_sycl_graph_recording) {")
+# The restore guard's whole body, normalized: it moves the bag's leases and the taken ones into the new leases' vector,
+# whose room the setter reserved, and assigns that back to the bag.
+RESTORE_DEF = r"struct\s+moe_lease_bag_restore_on_throw\s*\{"
+RESTORE_BODY = ("{ ggml_sycl::moe_lease_bag & bag; std::vector<ggml_sycl::mem_handle> & fresh; "
+                "std::vector<ggml_sycl::mem_handle> & taken; bool dismissed = false; ~moe_lease_bag_restore_on_throw() "
+                "{ if (dismissed) { return; } std::vector<ggml_sycl::mem_handle> held = bag.take_all(); for "
+                "(ggml_sycl::mem_handle & lease : held) { fresh.push_back(std::move(lease)); } for (ggml_sycl::mem_handle "
+                "& lease : taken) { fresh.push_back(std::move(lease)); } taken.clear(); bag.assign(std::move(fresh)); } }")
+# The struct, its destructor's name and the setter's object. The restore writes the bag through a bound reference,
+# which BAG_SITES cannot see, so a second user of the type trips this count instead.
+RESTORE_SITES = 3
 RECORDING_ARM = ("if (g_ggml_sycl_graph_recording) { if (!leases.empty()) { std::vector<ggml_sycl::mem_handle> "
                  "graph_leases = leases; ggml_sycl::retain_handles_until_event(std::move(graph_leases), "
                  "sycl::event{}); } for (auto & lease : leases) { active_leases.push_back(std::move(lease)); } "
@@ -301,6 +321,18 @@ def check_setter_retain(src):
     assert n.count("active_leases") == SETTER_BAG_USES, \
         "gs setter: the bag is used %d times, the census counts %d (a new use can drop leases)" % (
             n.count("active_leases"), SETTER_BAG_USES)
+    assert SETTER_RESERVE in n, \
+        "gs setter: the room for the old leases beside the new ones is no longer reserved before the append and the " \
+        "arms, so the restore guard could allocate on a throw"
+    got = count(word("moe_lease_bag_restore_on_throw"), bare_of(src["gs"]))
+    assert got == RESTORE_SITES, \
+        "gs: moe_lease_bag_restore_on_throw has %d code sites, the census counts %d (the struct, its destructor and " \
+        "the setter's object); a new user writes the bag through a reference the bag-site count cannot see" % (
+            got, RESTORE_SITES)
+    _, body = definition(src["gs"], RESTORE_DEF, "gs restore guard")
+    assert norm(body) == RESTORE_BODY, \
+        "gs restore guard: its body is no longer the census's (the bag's and the taken leases moved into the reserved " \
+        "vector, then assigned back); it reads: %r" % norm(body)
 
 
 def check_setter_recording(src):
@@ -321,9 +353,10 @@ def check_setter_callers(src):
     assert re.search(flex("ggml_sycl_set_moe_ptr_table_leases(extra, device, std::move(table_leases), *stream);"),
                      update), "gs update: the setter call no longer passes *stream"
     got = count(calls("ggml_sycl_set_moe_ptr_table_leases"), bare_of(src["gs"]))
-    assert got == 3, "gs: the setter has %d code sites, the census counts 3 (definition and two callers). A new " \
-        "caller publishes leases: give it a P row in %s, hand the setter ctx.stream() so P3's barrier is on the " \
-        "readers' queue, then change the count." % (got, DOC)
+    assert got == 5, "gs: the setter has %d code sites, the census counts 5 (definition, two callers, and the two " \
+        "calls of the private test test_moe_ptr_table_replace_leases, which publishes nothing outside the host mock " \
+        "and has no P row). A new caller publishes leases: give it a P row in %s, hand the setter ctx.stream() so " \
+        "P3's barrier is on the readers' queue, then change the count." % (got, DOC)
 
 
 def check_update_stream(src):
@@ -341,13 +374,14 @@ def check_update_stream(src):
 #          ggml_sycl_release_stale_materialization_handles; the setter (P1-P4: take_all, assign, push_back); P10's
 #          remove_if in ggml_sycl_release_moe_ptr_table_leases_for_layout; and, test only, the take_all of
 #          ggml_sycl_retain_moe_ptr_table_leases_until_event, the fixture's drop_records clear and the clear in
-#          test_moe_ptr_table_dispatch_bundle_retains_table_compact_missing (7). The rest read (9): the snapshot helper,
-#          the graph preload's lease copy, a fixture count, and six sites in two private tests.
+#          test_moe_ptr_table_dispatch_bundle_retains_table_compact_missing (7). The rest read (10): the snapshot
+#          helper, the graph preload's lease copy, a fixture count, six sites in two private tests, and the lease-bag
+#          replacement seam's read.
 #   common.cpp 1: P12's clear in release_extra_gpu.
 #   common.hpp 1: the declaration.
 #   mmvq.cpp 1: a const read in mxfp4_moe_ptr_table_handle_for_tensor (the prepack arm's lease copy).
 BAG = word("moe_expert_ptrs_leases") + r"(?!\w)"
-BAG_SITES = {"gs": 16, "common_cpp": 1, "common_hpp": 1, "mmvq": 1}
+BAG_SITES = {"gs": 17, "common_cpp": 1, "common_hpp": 1, "mmvq": 1}
 
 
 def check_bag_sites(src):

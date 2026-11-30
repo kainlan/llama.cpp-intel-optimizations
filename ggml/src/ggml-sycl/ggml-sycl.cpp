@@ -74385,6 +74385,36 @@ static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *          
     active_leases.assign(std::move(leases));
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_RETAINED_PUBLICATION_TESTING)
+namespace ggml_sycl {
+bool test_moe_ptr_table_replace_leases(std::vector<mem_handle>   old_leases,
+                                       std::vector<mem_handle>   new_leases,
+                                       sycl::queue &             queue,
+                                       bool                      fail_publication,
+                                       std::vector<mem_handle> * bag_after) {
+    // The hook fires on the next publication of a non-empty vector, so it is armed only when the second call publishes
+    // the leases the first one put in the bag.
+    const bool            arm = fail_publication && !old_leases.empty();
+    ggml_tensor_extra_gpu extra{};
+    ggml_sycl_set_moe_ptr_table_leases(&extra, 0, std::move(old_leases), queue);
+    if (arm) {
+        fail_next_retained_handle_publication_for_test();
+    }
+    bool threw = false;
+    try {
+        ggml_sycl_set_moe_ptr_table_leases(&extra, 0, std::move(new_leases), queue);
+    } catch (const std::bad_alloc &) {
+        threw = true;
+    }
+    bag_after->clear();
+    for (const mem_handle & lease : extra.weight().moe_expert_ptrs_leases[0]) {
+        bag_after->push_back(lease);
+    }
+    return threw;
+}
+}  // namespace ggml_sycl
+#endif
+
 void ggml_sycl_retain_moe_ptr_table_leases_until_event(ggml_tensor_extra_gpu * extra, int device, sycl::event event) {
     if (!extra || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
         return;

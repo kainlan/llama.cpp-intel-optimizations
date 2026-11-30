@@ -11,6 +11,7 @@
 //       ./build/bin/test-sycl-lazy-reclaim-mock --pinned-refusal
 
 #include "alloc-registry.hpp"
+#include "ggml-sycl-test.hpp"
 #include "ggml.h"
 #include "mem-handle.hpp"
 #include "sycl-selector-fallback.hpp"
@@ -977,6 +978,54 @@ void probe_dma_handout_keeps_its_buffers_across_a_resize(unified_cache * cache, 
           "dma handout: the released staging pool is still live");
 }
 
+// A lease-bag replacement whose publication throws keeps every lease in the bag. Through the private seam, the
+// pointer-table lease setter fills a bare extra's bag with two old leases, then replaces them with two new ones: once
+// as a control, with no throw, which leaves the new leases alone in the bag; once with the publication of the old
+// leases armed to throw, which must leave the old and the new leases in the bag. Each lease owns one WEIGHT block.
+void case_lease_bag_replacement_keeps_both_sets_on_a_throw(unified_cache * cache, sycl::queue & q) {
+    std::printf("a lease-bag replacement whose publication throws keeps the old and the new leases:\n");
+    (void) cache;
+    const auto make_lease = []() -> mem_handle {
+        allocation_result block = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::WEIGHT, GRAIN, GRAIN);
+        return block ? mem_handle::from_owned_alloc(std::move(block.owner)) : mem_handle{};
+    };
+    const auto holds = [](const std::vector<mem_handle> & bag, const mem_handle & lease) {
+        for (const mem_handle & held : bag) {
+            if (held.stable_identity_equal(lease)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const bool fail : { false, true }) {
+        const std::vector<mem_handle> old_leases = { make_lease(), make_lease() };
+        const std::vector<mem_handle> new_leases = { make_lease(), make_lease() };
+        bool                          made       = true;
+        for (const std::vector<mem_handle> * set : { &old_leases, &new_leases }) {
+            for (const mem_handle & lease : *set) {
+                made = made && lease.valid();
+            }
+        }
+        CHECK(made, "lease bag: a WEIGHT block for a lease could not be allocated");
+        if (!made) {
+            return;
+        }
+        std::vector<mem_handle> bag;
+        const bool              threw = test_moe_ptr_table_replace_leases(old_leases, new_leases, q, fail, &bag);
+        std::printf("  publication %s: threw=%d bag=%zu\n", fail ? "armed to throw" : "not armed", threw ? 1 : 0,
+                    bag.size());
+        CHECK_EQ(threw ? 1 : 0, fail ? 1 : 0, "lease bag: the replacement threw unless its publication was armed");
+        for (const mem_handle & lease : new_leases) {
+            CHECK(holds(bag, lease), "lease bag: a new lease is not in the bag after the replacement");
+        }
+        for (const mem_handle & lease : old_leases) {
+            CHECK(holds(bag, lease) == fail, fail ? "lease bag: an old lease left the bag when its publication threw" :
+                                                    "lease bag: an old lease stayed in the bag after the replacement");
+        }
+        CHECK_EQ(bag.size(), fail ? 4 : 2, "lease bag: the bag's size after the replacement");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1022,6 +1071,7 @@ int main(int argc, char ** argv) {
     run_case("host fallback keeps its bytes", host_fallback_entry_keeps_its_bytes_after_the_source_owner_goes, cache,
              q);
     run_case("host fallback ready event", host_fallback_copy_waits_for_the_source_ready_event, cache, q);
+    run_case("lease bag", case_lease_bag_replacement_keeps_both_sets_on_a_throw, cache, q);
     // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
     run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
              q);
