@@ -281,7 +281,6 @@
     {"code": "G-CATCH", "key": "fattn.cpp::ggml_sycl_fattn_xmx_submit_set_rows_update::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "fattn.cpp::ggml_sycl_fattn_xmx_update_packed_k_from_set_rows::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "fattn.cpp::ggml_sycl_fattn_xmx_update_packed_k_from_set_rows::catch_clause:all#1"},
-    {"code": "G-CATCH", "key": "fattn.cpp::lambda in ggml_sycl_flash_attn_ext::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "gemm.hpp::woq_mxfp4_supported::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "gemm.hpp::woq_mxfp4_supported::catch_clause:exception#0"},
     {"code": "G-CATCH", "key": "getrows.cpp::ggml_sycl_cpu_get_rows_direct::catch_clause:all#0"},

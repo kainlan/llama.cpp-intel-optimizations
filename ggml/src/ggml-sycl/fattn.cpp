@@ -757,9 +757,7 @@ class fattn_v2_fill_seq_lens_kernel;
 static bool g_sycl_paged_v2_enabled     = false;
 static bool g_sycl_paged_v2_initialized = false;
 
-// Live sequence-id device buffers and live operand-staging slots, over every backend context. The device test reads
-// them through the hooks below.
-static std::atomic<int> g_seq_id_buffer_allocs{ 0 };
+// Live operand-staging slots, over every backend context. The device test reads them through the hooks below.
 static std::atomic<int> g_fattn_operand_stage_allocs{ 0 };
 
 static bool ggml_sycl_fattn_alloc_device_owner(size_t                      bytes,
@@ -867,80 +865,6 @@ static void ggml_sycl_fattn_v2_auto_free_all(ggml_backend_sycl_context::fattn_v2
     ggml_sycl_fattn_release_owner(buffers.seq_lens, buffers.seq_lens_capacity, buffers.seq_lens_owner);
     ggml_sycl_fattn_release_owner(buffers.temp_buf, buffers.temp_buf_capacity, buffers.temp_buf_owner);
     buffers.alloc_queue = nullptr;
-}
-
-// The multi-sequence device buffers (the backend context's fattn_buffers.seq_ids):
-// the two id buffers and the two offset buffers. They are allocated in
-// ggml_sycl_fattn_seq_ids_reserve() and nowhere else.
-static int32_t * ggml_sycl_fattn_seq_ids_alloc(size_t count, sycl::queue * stream, ggml_sycl::mem_handle & owner) {
-    int32_t * ptr = nullptr;
-    if (ggml_sycl_fattn_alloc_device_owner_t(count, stream, ggml_sycl::alloc_role::GRAPH_TMP,
-                                             ggml_sycl::runtime_category::GRAPH, "fattn_seq_ids", ptr, owner)) {
-        g_seq_id_buffer_allocs.fetch_add(1);
-    }
-    return ptr;
-}
-
-static void ggml_sycl_fattn_seq_ids_free_all(ggml_backend_sycl_context::fattn_seq_id_buffers & buffers) {
-    ggml_sycl_fattn_counted_free(g_seq_id_buffer_allocs, buffers.q_seq_ids_dev, buffers.q_seq_ids_size,
-                                 buffers.q_seq_ids_owner);
-    ggml_sycl_fattn_counted_free(g_seq_id_buffer_allocs, buffers.kv_seq_ids_dev, buffers.kv_seq_ids_size,
-                                 buffers.kv_seq_ids_owner);
-    ggml_sycl_fattn_counted_free(g_seq_id_buffer_allocs, buffers.seq_q_offsets_dev, buffers.seq_offsets_capacity,
-                                 buffers.seq_q_offsets_owner);
-    ggml_sycl_fattn_counted_free(g_seq_id_buffer_allocs, buffers.seq_kv_offsets_dev, buffers.seq_offsets_capacity,
-                                 buffers.seq_kv_offsets_owner);
-    buffers.alloc_queue = nullptr;
-}
-
-// Makes the group hold, on `stream`, at least `q_count` and `kv_count` elements in the two id buffers and
-// `offsets_count` in each offset buffer. A count of zero asks nothing of its buffers, so the op reserves the ids
-// first and the offsets once it has counted the sequences.
-// Buffers allocated on another stream are all dropped first, whichever counts are asked for: the op may run on
-// another device than last time, and a buffer left on the old one cannot be read on the new one.
-// False when a buffer that was asked for could not be allocated.
-static bool ggml_sycl_fattn_seq_ids_reserve(ggml_backend_sycl_context::fattn_seq_id_buffers & buffers,
-                                            sycl::queue *                                     stream,
-                                            size_t                                            q_count,
-                                            size_t                                            kv_count,
-                                            size_t                                            offsets_count) {
-    if (buffers.alloc_queue && buffers.alloc_queue != stream) {
-        ggml_sycl_fattn_seq_ids_free_all(buffers);
-    }
-    buffers.alloc_queue = stream;
-
-    bool         reserved = true;
-    const size_t q_bytes  = q_count * sizeof(int32_t);
-    if (q_bytes > 0 && (!buffers.q_seq_ids_dev || buffers.q_seq_ids_size < q_bytes)) {
-        ggml_sycl_fattn_counted_free(g_seq_id_buffer_allocs, buffers.q_seq_ids_dev, buffers.q_seq_ids_size,
-                                     buffers.q_seq_ids_owner);
-        buffers.q_seq_ids_dev  = ggml_sycl_fattn_seq_ids_alloc(q_count, stream, buffers.q_seq_ids_owner);
-        buffers.q_seq_ids_size = buffers.q_seq_ids_dev ? q_bytes : 0;
-        reserved               = reserved && buffers.q_seq_ids_dev;
-    }
-    const size_t kv_bytes = kv_count * sizeof(int32_t);
-    if (kv_bytes > 0 && (!buffers.kv_seq_ids_dev || buffers.kv_seq_ids_size < kv_bytes)) {
-        ggml_sycl_fattn_counted_free(g_seq_id_buffer_allocs, buffers.kv_seq_ids_dev, buffers.kv_seq_ids_size,
-                                     buffers.kv_seq_ids_owner);
-        buffers.kv_seq_ids_dev  = ggml_sycl_fattn_seq_ids_alloc(kv_count, stream, buffers.kv_seq_ids_owner);
-        buffers.kv_seq_ids_size = buffers.kv_seq_ids_dev ? kv_bytes : 0;
-        reserved                = reserved && buffers.kv_seq_ids_dev;
-    }
-    // The two offset buffers share one capacity, so they grow together.
-    const size_t offsets_bytes = offsets_count * sizeof(int32_t);
-    if (offsets_bytes > 0 &&
-        (!buffers.seq_q_offsets_dev || !buffers.seq_kv_offsets_dev || buffers.seq_offsets_capacity < offsets_bytes)) {
-        ggml_sycl_fattn_counted_free(g_seq_id_buffer_allocs, buffers.seq_q_offsets_dev, buffers.seq_offsets_capacity,
-                                     buffers.seq_q_offsets_owner);
-        ggml_sycl_fattn_counted_free(g_seq_id_buffer_allocs, buffers.seq_kv_offsets_dev, buffers.seq_offsets_capacity,
-                                     buffers.seq_kv_offsets_owner);
-        buffers.seq_q_offsets_dev  = ggml_sycl_fattn_seq_ids_alloc(offsets_count, stream, buffers.seq_q_offsets_owner);
-        buffers.seq_kv_offsets_dev = ggml_sycl_fattn_seq_ids_alloc(offsets_count, stream, buffers.seq_kv_offsets_owner);
-        const bool both            = buffers.seq_q_offsets_dev && buffers.seq_kv_offsets_dev;
-        buffers.seq_offsets_capacity = both ? offsets_bytes : 0;
-        reserved                     = reserved && both;
-    }
-    return reserved;
 }
 
 // =============================================================================
@@ -1077,7 +1001,6 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
 // drained and its executable graph is gone, so no queued kernel and no recorded graph still reads them.
 void ggml_sycl_fattn_release_context_buffers(ggml_backend_sycl_context & ctx) {
     ggml_sycl_fattn_v2_auto_free_all(ctx.fattn_buffers.v2_auto);
-    ggml_sycl_fattn_seq_ids_free_all(ctx.fattn_buffers.seq_ids);
     ggml_sycl_fattn_operand_stage_free_all(ctx.fattn_buffers.operand_stage);
 }
 
@@ -1102,26 +1025,8 @@ static size_t ggml_sycl_test_fattn_owner_ids(std::initializer_list<const ggml_sy
     return n;
 }
 
-extern "C" int ggml_sycl_test_seq_id_buffer_allocs() {
-    return g_seq_id_buffer_allocs.load();
-}
-
 extern "C" int ggml_sycl_test_fattn_operand_stage_allocs() {
     return g_fattn_operand_stage_allocs.load();
-}
-
-// Reserves `bytes` in each of the context's four sequence-id buffers the way the op does: the ids, then the
-// offsets. A null `stream` is the context's own. False when `bytes` holds no element or a reserve fails.
-extern "C" bool ggml_sycl_test_seq_id_buffers_touch(ggml_backend_t backend, size_t bytes, sycl::queue * stream) {
-    ggml_backend_sycl_context * ctx = ggml_sycl_test_fattn_context(backend);
-    if (!ctx) {
-        return false;
-    }
-    auto &        buffers = ctx->fattn_buffers.seq_ids;
-    sycl::queue * target  = stream ? stream : ctx->stream();
-    const size_t  count   = bytes / sizeof(int32_t);
-    return count > 0 && ggml_sycl_fattn_seq_ids_reserve(buffers, target, count, count, 0) &&
-           ggml_sycl_fattn_seq_ids_reserve(buffers, target, 0, 0, count);
 }
 
 // Reserves `bytes` in the context's sinks and mask slots, with no tensor behind them.
@@ -1144,17 +1049,6 @@ extern "C" sycl::queue * ggml_sycl_test_fattn_context_stream(ggml_backend_t back
 
 // Each writes the allocator ids of its group's buffers to `ids` (0 for a buffer that is not allocated) and returns
 // how many buffers the group has.
-extern "C" size_t ggml_sycl_test_seq_id_buffer_ids(ggml_backend_t backend, uint64_t * ids, size_t capacity) {
-    ggml_backend_sycl_context * ctx = ggml_sycl_test_fattn_context(backend);
-    if (!ctx) {
-        return 0;
-    }
-    const auto & buffers = ctx->fattn_buffers.seq_ids;
-    return ggml_sycl_test_fattn_owner_ids({ &buffers.q_seq_ids_owner, &buffers.kv_seq_ids_owner,
-                                            &buffers.seq_q_offsets_owner, &buffers.seq_kv_offsets_owner },
-                                          ids, capacity);
-}
-
 extern "C" size_t ggml_sycl_test_fattn_operand_stage_ids(ggml_backend_t backend, uint64_t * ids, size_t capacity) {
     ggml_backend_sycl_context * ctx = ggml_sycl_test_fattn_context(backend);
     if (!ctx) {
@@ -2082,94 +1976,6 @@ static bool detect_sequence_boundaries_from_mask(
     return true;
 }
 
-// ============================================================================
-// Multi-sequence boundary detection from sequence ID tensors
-// ============================================================================
-// Computes sequence boundaries from q_seq_ids and kv_seq_ids arrays.
-// This enables the kernel to skip cross-sequence KV computation entirely
-// (not just mask it), achieving true parallel speedup.
-//
-// Returns the number of sequences detected (0 if single sequence or error)
-//
-static int compute_sequence_boundaries_from_ids(const int32_t * q_seq_ids,   // [n_queries] Sequence ID for each query
-                                                int             n_queries,
-                                                const int32_t * kv_seq_ids,  // [n_kv] Sequence ID for each KV position
-                                                int             n_kv,
-                                                std::vector<int32_t> & seq_q_offsets,   // Output: [n_seqs + 1]
-                                                std::vector<int32_t> & seq_kv_offsets)  // Output: [n_seqs + 1]
-{
-    if (!q_seq_ids || !kv_seq_ids || n_queries <= 0 || n_kv <= 0) {
-        return 0;
-    }
-
-    seq_q_offsets.clear();
-    seq_kv_offsets.clear();
-
-    // Build a map of sequence_id -> {q_start, q_end, kv_start, kv_end}
-    // Assumption: tokens are grouped by sequence (all tokens of seq 0, then seq 1, etc.)
-    struct SeqRange {
-        int q_start = -1, q_end = -1;
-        int kv_start = -1, kv_end = -1;
-    };
-
-    std::vector<SeqRange> seq_ranges;
-
-    // Scan query sequence IDs to find sequence boundaries
-    int prev_seq = -1;
-    for (int q = 0; q < n_queries; ++q) {
-        int seq = q_seq_ids[q];
-        if (seq != prev_seq) {
-            // New sequence starts
-            if (seq >= (int) seq_ranges.size()) {
-                seq_ranges.resize(seq + 1);
-            }
-            if (seq_ranges[seq].q_start < 0) {
-                seq_ranges[seq].q_start = q;
-            }
-            prev_seq = seq;
-        }
-        if (seq >= 0 && seq < (int) seq_ranges.size()) {
-            seq_ranges[seq].q_end = q + 1;
-        }
-    }
-
-    // Scan KV sequence IDs to find KV boundaries
-    prev_seq = -1;
-    for (int k = 0; k < n_kv; ++k) {
-        int seq = kv_seq_ids[k];
-        if (seq >= 0 && seq < (int) seq_ranges.size()) {
-            if (seq_ranges[seq].kv_start < 0) {
-                seq_ranges[seq].kv_start = k;
-            }
-            seq_ranges[seq].kv_end = k + 1;
-        }
-    }
-
-    // Build ordered offset arrays for sequences that have both Q and KV
-    int n_valid_seqs = 0;
-    for (size_t s = 0; s < seq_ranges.size(); ++s) {
-        if (seq_ranges[s].q_start >= 0 && seq_ranges[s].kv_start >= 0) {
-            if (n_valid_seqs == 0) {
-                // First sequence
-                seq_q_offsets.push_back(seq_ranges[s].q_start);
-                seq_kv_offsets.push_back(seq_ranges[s].kv_start);
-            }
-            n_valid_seqs++;
-            seq_q_offsets.push_back(seq_ranges[s].q_end);
-            seq_kv_offsets.push_back(seq_ranges[s].kv_end);
-        }
-    }
-
-    // Only enable multi-sequence optimization if we detected multiple sequences
-    if (n_valid_seqs <= 1) {
-        seq_q_offsets.clear();
-        seq_kv_offsets.clear();
-        return 0;
-    }
-
-    return n_valid_seqs;
-}
-
 // Kernel selection is now done at runtime based on GPU capabilities.
 // XMX kernel (3) is used on Intel GPUs with matrix extension support (Arc, etc.)
 // MMA F16 kernel (2) is used on other SYCL devices.
@@ -2239,15 +2045,11 @@ static bool ggml_sycl_fattn_has_rows_rel_or_paged_sources(const ggml_tensor * ds
 // cannot eliminate it. GGML_SYCL_FA_ONEDNN_D512=0 is the operator escape
 // hatch if it does.
 //
-// One planner input cannot be read from `dst` alone: `multi_seq`
-// (params.n_seqs > 1) is a live continuous-batching fact recomputed from
-// q_seq_ids/kv_seq_ids tensor CONTENT on every call, not from graph shape.
-// Whether a node carries K/V rows (src[5]), the rel bias (src[6..8]) or the paged layout (op_params[5]) AT ALL is
-// instead an exact graph-structural fact -- decided once by the model's
-// graph-builder and unchanged call to call -- so declining outright whenever
-// any of src[5..8] is present is exact, not an approximation of a moving
-// target. It costs nothing today (no D=512 model exercises those sources)
-// and avoids depending on data this function cannot see.
+// Whether a node carries K/V rows (src[5]), the rel bias (src[6..8]) or the paged layout (op_params[5]) is an exact
+// graph-structural fact -- decided once by the model's graph-builder and unchanged call to call -- so declining
+// outright whenever any of src[5..8] is present is exact. It costs nothing today (no D=512 model exercises those
+// sources). The planner's `multi_seq` input is false here as at dispatch: no op carries sequence ids (Inkling Task
+// 30b-2, llama.cpp-qb76).
 //
 // llama.cpp-p0f5 DECISION (documented here because this function has no scale
 // screen of its own -- it delegates entirely to
@@ -2334,7 +2136,7 @@ static bool ggml_sycl_fattn_d512_onednn_admissible(const ggml_tensor * dst) {
         params.ne33 = mask->ne[3];
     }
     params.kv_is_fp8 = (ggml_sycl_type_is_fp8_e4m3(K->type) && ggml_sycl_type_is_fp8_e4m3(V->type));
-    params.n_seqs    = 0;  // sequence-id arrays already excluded above
+    params.n_seqs    = 0;  // one sequence per op
 
     const ggml_sycl_onednn_fa_layout_plan plan =
         ggml_sycl_flash_attn_ext_onednn_plan(params, params.ne02, params.ne12, params.kv_is_fp8, /*multi_seq=*/false);
@@ -2701,9 +2503,8 @@ bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
         return false;
     }
 
-    // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. No route here reads one: the dispatch takes
-    // src[5] as q_seq_ids, which nothing in this tree sets. Declining keeps llama_context's fused_kv_rows probe off on
-    // SYCL, so a row list never reaches a kernel that would read it as sequence ids.
+    // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. No route here reads one. Declining keeps
+    // llama_context's fused_kv_rows probe off on SYCL, so a row list never reaches a kernel that would ignore it.
     if (dst->src[5] != nullptr) {
         return false;
     }
@@ -3710,10 +3511,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     // This flash_attn no longer waits on individual events - the wait happens
     // at the START of each ubatch before any kernels are submitted.
     // This ensures all previous ubatch's KV writes complete before this ubatch starts.
-    const ggml_tensor * mask       = dst->src[3];
-    const ggml_tensor * sinks      = dst->src[4];  // Attention sinks tensor (may be null)
-    const ggml_tensor * q_seq_ids  = dst->src[5];  // Sequence IDs for query tokens (may be null)
-    const ggml_tensor * kv_seq_ids = dst->src[6];  // Sequence IDs for KV positions (may be null)
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];  // Attention sinks tensor (may be null)
 
     // l144i probe: stage all inputs to fattn and log their hashes to isolate race.
     // Proved (2026-04-20): Q/K/V/mask/sinks are bit-identical across runs; fattn
@@ -3898,128 +3697,14 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
         params.nb33 = 0;
     }
 
-    // Multi-sequence batching support
-    // Use sequence ID tensors from src[5] and src[6] to enable cross-sequence skipping
-    // This optimization reduces wasted computation when queries only need their own sequence's KV
     dpct::queue_ptr stream = ctx.stream();
 
-    // Initialize legacy offset-based multi-seq to disabled
+    // One sequence per op: the kernels' multi-sequence fields stay off (removing them is llama.cpp-wvqk).
     params.n_seqs         = 0;
     params.seq_q_offsets  = nullptr;
     params.seq_kv_offsets = nullptr;
-
-    // Thread-local storage for sequence boundary offsets
-    // These persist across calls within the same thread
-    thread_local std::vector<int32_t> tl_seq_q_offsets;
-    thread_local std::vector<int32_t> tl_seq_kv_offsets;
-
-    // The context's device buffers for seq_ids (reused across calls)
-    // We need to manage these manually since host tensor->data can't be accessed from GPU
-    auto & seq_buffers = ctx.fattn_buffers.seq_ids;
-
-    // Use sequence ID tensors if provided
-    // Skip during SYCL graph recording - this optimization requires wait() calls
-    // which are not allowed during graph recording
-    if (!g_ggml_sycl_graph_recording && q_seq_ids && kv_seq_ids && q_seq_ids->type == GGML_TYPE_I32 &&
-        kv_seq_ids->type == GGML_TYPE_I32) {
-        const size_t q_size  = q_seq_ids->ne[0] * sizeof(int32_t);
-        const size_t kv_size = kv_seq_ids->ne[0] * sizeof(int32_t);
-
-        // Check if tensors are on host buffers (need to copy to device)
-        bool q_on_host  = q_seq_ids->buffer ? ggml_backend_buffer_is_host(q_seq_ids->buffer) : true;
-        bool kv_on_host = kv_seq_ids->buffer ? ggml_backend_buffer_is_host(kv_seq_ids->buffer) : true;
-
-        auto resolve_host_seq_ids = [&](const ggml_tensor * tensor) -> const int32_t * {
-            void * ptr = ggml_sycl_resolve_tensor_ptr(tensor, device);
-            if (ptr) {
-                try {
-                    if (ggml_sycl_get_alloc_type(ptr) != sycl::usm::alloc::device) {
-                        return static_cast<const int32_t *>(ptr);
-                    }
-                } catch (...) {
-                    GGML_LOG_WARN("[SYCL] resolve_host_seq_ids: alloc type query failed, falling back to host data\n");
-                }
-            }
-            return static_cast<const int32_t *>(ggml_sycl_host_data(tensor));
-        };
-
-        // Get the host pointers from thread-local cache (set by llama-kv-cache.cpp)
-        // These are USM host pointers that are accessible from both CPU and GPU
-        size_t          cached_q_count = 0, cached_kv_count = 0;
-        const int32_t * cached_q_seq_ids  = ggml_sycl_get_seq_ids_host_q(&cached_q_count);
-        const int32_t * cached_kv_seq_ids = ggml_sycl_get_seq_ids_host_kv(&cached_kv_count);
-
-        // If tensors are on device (not host), use the cached host pointers instead
-        // The scheduler creates device tensors but doesn't copy INPUT data, so tensor->data is invalid
-        // However, the llama layer has set the USM host pointers via ggml_backend_sycl_set_seq_ids_host()
-        const int32_t * host_q_ptr  = q_on_host ? resolve_host_seq_ids(q_seq_ids) : cached_q_seq_ids;
-        const int32_t * host_kv_ptr = kv_on_host ? resolve_host_seq_ids(kv_seq_ids) : cached_kv_seq_ids;
-
-        if (!host_q_ptr || !host_kv_ptr) {
-            // No valid host pointers available - skip optimization
-            static bool warned_no_cache = false;
-            if (!warned_no_cache) {
-                fprintf(stderr, "[SEQ_IDS] WARNING: Device tensors detected but no cached host pointers\n");
-                fprintf(stderr, "[SEQ_IDS]   Falling back to mask-based sequence detection\n");
-                warned_no_cache = true;
-            }
-            // params.q_seq_ids and params.kv_seq_ids remain nullptr (default)
-        } else {
-            // We have valid host pointers (either from tensor or from cache)
-            // Need to copy from host to device for kernel access
-            const bool ids_reserved = ggml_sycl_fattn_seq_ids_reserve(
-                seq_buffers, stream, static_cast<size_t>(q_seq_ids->ne[0]), static_cast<size_t>(kv_seq_ids->ne[0]), 0);
-
-            if (ids_reserved && seq_buffers.q_seq_ids_dev && seq_buffers.kv_seq_ids_dev) {
-                // Copy from host (USM) to device using the correct host pointers
-                // Note: In-order queue ensures memcpy completes before subsequent kernel launch
-                ggml_sycl_trace_memcpy_during_recording("fattn.cpp:q_seq_ids", q_size);
-                ggml_sycl_graph_safe_memcpy(*stream, seq_buffers.q_seq_ids_dev, host_q_ptr, q_size);
-                ggml_sycl_trace_memcpy_during_recording("fattn.cpp:kv_seq_ids", kv_size);
-                ggml_sycl_graph_safe_memcpy(*stream, seq_buffers.kv_seq_ids_dev, host_kv_ptr, kv_size);
-
-                params.q_seq_ids  = seq_buffers.q_seq_ids_dev;
-                params.kv_seq_ids = seq_buffers.kv_seq_ids_dev;
-
-                // Compute sequence boundaries from the seq_ids arrays
-                // This enables the kernel to skip cross-sequence KV computation entirely
-                // Note: We use the HOST pointers for boundary computation (which happens on CPU)
-                int n_queries = static_cast<int>(q_seq_ids->ne[0]);
-                int n_kv      = static_cast<int>(kv_seq_ids->ne[0]);
-
-                int n_seqs = compute_sequence_boundaries_from_ids(host_q_ptr, n_queries, host_kv_ptr, n_kv,
-                                                                  tl_seq_q_offsets, tl_seq_kv_offsets);
-
-                // Copy sequence boundary offsets to device memory for kernel access
-                // This enables the kernel to skip entire KV blocks for non-matching sequences
-                if (n_seqs > 1) {
-                    const size_t offsets_size = (n_seqs + 1) * sizeof(int32_t);
-
-                    const bool offsets_reserved =
-                        ggml_sycl_fattn_seq_ids_reserve(seq_buffers, stream, 0, 0, static_cast<size_t>(n_seqs) + 1);
-
-                    if (offsets_reserved && seq_buffers.seq_q_offsets_dev && seq_buffers.seq_kv_offsets_dev) {
-                        // Copy offsets to device
-                        // Note: In-order queue ensures memcpy completes before subsequent kernel launch
-                        ggml_sycl_trace_memcpy_during_recording("fattn.cpp:seq_q_offsets", offsets_size);
-                        ggml_sycl_graph_safe_memcpy(*stream, seq_buffers.seq_q_offsets_dev, tl_seq_q_offsets.data(),
-                                                    offsets_size);
-                        ggml_sycl_trace_memcpy_during_recording("fattn.cpp:seq_kv_offsets", offsets_size);
-                        ggml_sycl_graph_safe_memcpy(*stream, seq_buffers.seq_kv_offsets_dev, tl_seq_kv_offsets.data(),
-                                                    offsets_size);
-
-                        // Set params for kernel to use sequence boundary optimization
-                        params.n_seqs         = n_seqs;
-                        params.seq_q_offsets  = seq_buffers.seq_q_offsets_dev;
-                        params.seq_kv_offsets = seq_buffers.seq_kv_offsets_dev;
-                    }
-                }
-            }
-        }
-    } else {
-        params.q_seq_ids  = nullptr;
-        params.kv_seq_ids = nullptr;
-    }
+    params.q_seq_ids      = nullptr;
+    params.kv_seq_ids     = nullptr;
 
     // No graph sets a block table or sequence lengths: src[6..8] carry Inkling's rel bias
     // (ggml_flash_attn_ext_set_rel_bias). The kernels' paged fields stay off; removing them is llama.cpp-wvqk.

@@ -6,29 +6,30 @@ The defect: fattn.cpp kept three groups of unified-cache device allocations in t
 operands (sinks, and a mask that is not a staged graph input), the sequence-id buffers and the auto-V2 partition
 buffers. A thread_local ends with its thread, and the inference thread of a server never exits, so those allocations
 outlived every model: the last model's release found them live in the VRAM arena, and the next load ran on a held
-arena. A cache allocation needs an owner with a defined lifetime, and a thread is not one.
+arena. A cache allocation needs an owner with a defined lifetime, and a thread is not one. The sequence-id group is
+gone since Inkling Task 30b-2 (llama.cpp-qb76): two groups remain.
 
 The fix this gate pins: the buffers are members of ggml_backend_sycl_context. A llama_context owns its backends and
 every tool frees it before the model, so the buffers end before the last model's release.
 
   C1. no thread_local and no static object in fattn.cpp has a type that holds a cache allocation (a mem_handle, an
       alloc_owner, an alloc_handle, or a struct of fattn.cpp or common.hpp that holds one): a static outlives every
-      model as a thread_local does; the host-only std::vector<int32_t> thread_locals stay legal;
-  C2. ggml_backend_sycl_context declares the three groups and one member that holds them, and each buffer's owner is
+      model as a thread_local does; a host-only thread_local such as a std::vector<int32_t> stays legal;
+  C2. ggml_backend_sycl_context declares the two groups and one member that holds them, and each buffer's owner is
       a ggml_sycl::mem_handle held by value, never a pointer to one;
-  C3. the three users reach the buffers through the context they were passed: the op (staged operands, sequence ids,
-      auto-V2) and the auto-V2 pre-allocation;
-  C4. one function releases the three groups, each through the function that releases every owner of that group,
+  C3. the users reach the buffers through the context they were passed: the op (staged operands, auto-V2) and the
+      auto-V2 pre-allocation;
+  C4. one function releases the two groups, each through the function that releases every owner of that group,
       all of them unconditionally (no early return, no branch);
   C5. a buffer is released by resetting its handle, whose destructor is the release: fattn.cpp never news a
       mem_handle and never deletes an owner, and the counted release ends in that reset whatever it counted;
   C6. the context's destructor calls that function exactly once, after it has waited for its queues (so no queued
       kernel still reads a buffer) and after it has destroyed its executable graph (which baked their addresses);
   C7. no process-exit switch turns the release off: fattn.cpp registers no atexit handler and has no shutdown flag;
-  C8. a counted group (sequence ids, staged operands) is allocated in one function, its reserve, and nowhere else,
-      and the reserve first drops the whole group when the stream is not the one the group was allocated on: a
-      buffer left on another stream's device cannot be read on this one. The op reserves the sequence ids and the
-      staging function reserves its slot; nothing else can allocate, a test hook included.
+  C8. a counted group (staged operands) is allocated in one function, its reserve, and nowhere else, and the reserve
+      first drops the whole group when the stream is not the one the group was allocated on: a buffer left on another
+      stream's device cannot be read on this one. The staging function reserves its slot; nothing else can allocate,
+      a test hook included.
 
 Every claim is checked on COMMENT-STRIPPED, whitespace-normalized text and has a mutant that must make it fail.
 
@@ -112,7 +113,6 @@ DTOR = destructor_text((SYCL / "ggml-sycl.cpp").read_text())
 CONTEXT_SIG = "struct ggml_backend_sycl_context {"
 GROUPS_SIG = "struct fattn_context_buffers {"
 V2_AUTO_SIG = "struct fattn_v2_auto_buffers {"
-SEQ_IDS_SIG = "struct fattn_seq_id_buffers {"
 STAGE_SIG = "struct fattn_operand_stage {"
 STAGE_SLOT_SIG = "struct slot {"
 FLASH_SIG = "void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor safe_dst) {"
@@ -124,21 +124,14 @@ RELEASE_OWNER_CALL = "ggml_sycl_fattn_release_owner(ptr, bytes, owner);"
 # The release that also keeps a count of live buffers for the device test: one template, the counter its argument.
 COUNTED_FREE_SIG = ("template <typename T> static void ggml_sycl_fattn_counted_free(std::atomic<int> & live, T *& ptr, "
                     "size_t & bytes, ggml_sycl::mem_handle & owner) {")
-SEQ_IDS_RESERVE_SIG = ("static bool ggml_sycl_fattn_seq_ids_reserve(ggml_backend_sycl_context::fattn_seq_id_buffers & "
-                       "buffers, sycl::queue * stream, size_t q_count, size_t kv_count, size_t offsets_count) {")
 STAGE_RESERVE_SIG = ("static bool ggml_sycl_fattn_operand_stage_reserve(ggml_backend_sycl_context::fattn_operand_stage & "
                      "stage, ggml_backend_sycl_context::fattn_operand_stage::slot & slot, size_t bytes, "
                      "sycl::queue * stream) {")
 # A counted group's reserve: its signature, the statement it must open with, and the texts that mark an allocation of
 # the group, each with how often it stands outside the reserve and whether the reserve must contain it.
 # The cohort string is the marker that a direct call of the allocator cannot avoid. The staging slots pass it in the
-# reserve itself. The sequence ids pass it in one helper, so the string stands once outside the reserve, and the
-# helper's name is a second marker: it stands outside only in its own definition and is called only in the reserve.
+# reserve itself.
 RESERVES = (
-    (SEQ_IDS_RESERVE_SIG,
-     "if (buffers.alloc_queue && buffers.alloc_queue != stream) { ggml_sycl_fattn_seq_ids_free_all(buffers); } "
-     "buffers.alloc_queue = stream;",
-     (('"fattn_seq_ids"', 1, False), ("ggml_sycl_fattn_seq_ids_alloc(", 1, True))),
     (STAGE_RESERVE_SIG,
      "if (stage.alloc_queue && stage.alloc_queue != stream) { ggml_sycl_fattn_operand_stage_free_all(stage); } "
      "stage.alloc_queue = stream;",
@@ -149,12 +142,9 @@ STAGE_SRC_SIG = ("static const char * ggml_sycl_fattn_operand_stage_src(ggml_bac
                  "int device, sycl::queue * stream, const char * role) {")
 # The production caller of each reserve, in the order of RESERVES: the function and the call it must make.
 RESERVE_CALLERS = (
-    (FLASH_SIG, "ggml_sycl_fattn_seq_ids_reserve("),
     (STAGE_SRC_SIG, "ggml_sycl_fattn_operand_stage_reserve("),
 )
 V2_AUTO_FREE_SIG = ("static void ggml_sycl_fattn_v2_auto_free_all(ggml_backend_sycl_context::fattn_v2_auto_buffers & "
-                    "buffers) {")
-SEQ_IDS_FREE_SIG = ("static void ggml_sycl_fattn_seq_ids_free_all(ggml_backend_sycl_context::fattn_seq_id_buffers & "
                     "buffers) {")
 STAGE_FREE_SIG = ("static void ggml_sycl_fattn_operand_stage_free_all(ggml_backend_sycl_context::fattn_operand_stage & "
                   "stage) {")
@@ -163,17 +153,14 @@ MEMBER_DECL = "} fattn_buffers;"
 HANDLE_BY_VALUE = re.compile(r"\bggml_sycl::mem_handle (\w+);")
 HANDLE_POINTER = re.compile(r"\bmem_handle\s*\*")
 
-# The owners the release must reach: every by-value handle of the three groups.
+# The owners the release must reach: every by-value handle of the two groups.
 V2_AUTO_OWNERS = ("block_table_owner", "seq_lens_owner", "temp_buf_owner")
-SEQ_ID_OWNERS = ("q_seq_ids_owner", "kv_seq_ids_owner", "seq_q_offsets_owner", "seq_kv_offsets_owner")
 STAGE_SLOTS = ("sinks", "mask")
 # The release, group by group: the call the context-level function makes, the function it calls, and the owners
 # that function must hand to a release.
 GROUP_RELEASES = (
     ("ggml_sycl_fattn_v2_auto_free_all(ctx.fattn_buffers.v2_auto);", V2_AUTO_FREE_SIG,
      tuple("buffers." + o for o in V2_AUTO_OWNERS)),
-    ("ggml_sycl_fattn_seq_ids_free_all(ctx.fattn_buffers.seq_ids);", SEQ_IDS_FREE_SIG,
-     tuple("buffers." + o for o in SEQ_ID_OWNERS)),
     ("ggml_sycl_fattn_operand_stage_free_all(ctx.fattn_buffers.operand_stage);", STAGE_FREE_SIG,
      tuple("stage." + s + ".owner" for s in STAGE_SLOTS)),
 )
@@ -219,27 +206,24 @@ def owning_thread_locals(fattn: str, common: str) -> list:
 
 
 def context_declares_groups(common: str) -> bool:
-    """C2a: the context holds the three groups in one member."""
+    """C2a: the context holds the two groups in one member."""
     ctx = body(common, CONTEXT_SIG)
     groups = body(ctx, GROUPS_SIG)
     return (bool(groups) and ctx.count(GROUPS_SIG) == 1 and (groups + " fattn_buffers;") in ctx and
-            "fattn_v2_auto_buffers v2_auto;" in groups and "fattn_seq_id_buffers seq_ids;" in groups and
-            "fattn_operand_stage operand_stage;" in groups)
+            "fattn_v2_auto_buffers v2_auto;" in groups and "fattn_operand_stage operand_stage;" in groups)
 
 
 def owners_held_by_value(common: str) -> bool:
-    """C2b: every owner of the three groups is a mem_handle by value, and no group holds a pointer to one."""
+    """C2b: every owner of the two groups is a mem_handle by value, and no group holds a pointer to one."""
     ctx = body(common, CONTEXT_SIG)
     v2_auto = body(ctx, V2_AUTO_SIG)
-    seq_ids = body(ctx, SEQ_IDS_SIG)
     stage = body(ctx, STAGE_SIG)
     slot = body(stage, STAGE_SLOT_SIG)
-    if not (v2_auto and seq_ids and stage and slot):
+    if not (v2_auto and stage and slot):
         return False
-    if any(HANDLE_POINTER.search(b) for b in (v2_auto, seq_ids, stage)):
+    if any(HANDLE_POINTER.search(b) for b in (v2_auto, stage)):
         return False
     return (sorted(HANDLE_BY_VALUE.findall(v2_auto)) == sorted(V2_AUTO_OWNERS) and
-            sorted(HANDLE_BY_VALUE.findall(seq_ids)) == sorted(SEQ_ID_OWNERS) and
             HANDLE_BY_VALUE.findall(slot) == ["owner"] and
             all(("slot " + s + ";") in stage for s in STAGE_SLOTS))
 
@@ -248,7 +232,7 @@ def users_reach_the_context(fattn: str) -> bool:
     """C3: the op and the pre-allocation take the buffers from the context they were passed."""
     flash = body(fattn, FLASH_SIG)
     prealloc = body(fattn, PREALLOC_SIG)
-    return (all(("ctx.fattn_buffers." + g) in flash for g in ("operand_stage", "seq_ids", "v2_auto")) and
+    return (all(("ctx.fattn_buffers." + g) in flash for g in ("operand_stage", "v2_auto")) and
             "ctx.fattn_buffers.v2_auto" in prealloc)
 
 
@@ -258,7 +242,7 @@ def passes_owner_to_a_release(group_body: str, owner: str) -> bool:
 
 
 def release_reaches_every_owner(fattn: str) -> bool:
-    """C4: one function releases the three groups, each group's function releases every owner of the group, and
+    """C4: one function releases the two groups, each group's function releases every owner of the group, and
     none of them returns early or branches."""
     b = body(fattn, RELEASE_SIG)
     if not b or fattn.count(RELEASE_SIG) != 1 or CONTROL_FLOW.search(b):
@@ -330,15 +314,19 @@ def test_no_thread_local_holds_a_cache_allocation():
 
 
 def test_host_only_thread_locals_stay_legal():
-    # The positive control of C1: the scan sees thread_locals at all, and passes the ones that own no allocation.
-    names = [m.group(2) for m in THREAD_LOCAL_DECL.finditer(FATTN)]
-    assert "tl_seq_q_offsets" in names and "tl_seq_kv_offsets" in names, (
-        f"the thread_local scan no longer sees the host offset vectors, so C1 may be vacuous: {names}")
+    # The positive control of C1: the scan sees a thread_local at all, and passes one that owns no allocation.
+    # fattn.cpp has no thread_local left since its host offset vectors went with the sequence ids (Inkling Task 30b-2,
+    # llama.cpp-qb76), so the control is a host-only declaration added to the tree's text.
+    m = FATTN + " static thread_local std::vector<int32_t> tl_host_offsets;"
+    names = [d.group(2) for d in THREAD_LOCAL_DECL.finditer(m)]
+    assert "tl_host_offsets" in names, f"the thread_local scan does not see a thread_local, so C1 is vacuous: {names}"
+    assert owning_thread_locals(m, COMMON) == owning_thread_locals(FATTN, COMMON), (
+        "a host-only std::vector<int32_t> thread_local was taken for one that holds a cache allocation")
 
 
 def test_context_owns_the_buffers():
     assert context_declares_groups(COMMON), (
-        "ggml_backend_sycl_context must hold the FlashAttention buffer groups (v2_auto, seq_ids, operand_stage) in "
+        "ggml_backend_sycl_context must hold the FlashAttention buffer groups (v2_auto, operand_stage) in "
         "one member, fattn_buffers")
     assert owners_held_by_value(COMMON), (
         "every owner in the FlashAttention buffer groups must be a ggml_sycl::mem_handle held by value")
@@ -352,7 +340,7 @@ def test_users_reach_the_buffers_through_the_context():
 
 def test_release_reaches_every_owner_unconditionally():
     assert release_reaches_every_owner(FATTN), (
-        "ggml_sycl_fattn_release_context_buffers() must release the three groups, and each group's free_all every "
+        "ggml_sycl_fattn_release_context_buffers() must release the two groups, and each group's free_all every "
         "owner of its group, with no early return and no branch")
     assert release_is_the_handle_destructor(FATTN), (
         "a FlashAttention buffer is released by resetting its mem_handle (owner = {}); fattn.cpp must not new a "
@@ -371,8 +359,8 @@ def test_no_exit_switch_disables_the_release():
 
 def test_a_counted_group_is_allocated_only_in_its_reserve():
     assert reserve_owns_the_allocation(FATTN), (
-        "the sequence-id buffers and the operand-staging slots must each be allocated in one reserve function, "
-        "which first drops the whole group when the stream changed, and nowhere else")
+        "the operand-staging slots must be allocated in one reserve function, which first drops the whole group "
+        "when the stream changed, and nowhere else")
 
 
 # ---- mutants: each must turn its own claim red ----------------------------------------------------------------------
@@ -385,7 +373,7 @@ def _mutate(text: str, old: str, new: str) -> str:
 
 def test_mutant_thread_local_of_a_context_group():
     # The old shape under the new type names: a thread_local of a group the context declares.
-    for group in ("fattn_operand_stage", "fattn_seq_id_buffers", "fattn_v2_auto_buffers"):
+    for group in ("fattn_operand_stage", "fattn_v2_auto_buffers"):
         m = FATTN + f" static thread_local ggml_backend_sycl_context::{group} g_tl_stage;"
         assert owning_thread_locals(m, COMMON) == ["g_tl_stage"]
 
@@ -405,7 +393,7 @@ def test_mutant_thread_local_handle_container():
 
 def test_mutant_static_of_a_context_group():
     # A namespace-scope static of a group type outlives every model exactly as the thread_local did.
-    for group in ("fattn_operand_stage", "fattn_seq_id_buffers", "fattn_v2_auto_buffers"):
+    for group in ("fattn_operand_stage", "fattn_v2_auto_buffers"):
         m = FATTN + f" static ggml_backend_sycl_context::{group} g_stage;"
         assert owning_thread_locals(m, COMMON) == ["g_stage"]
     m = FATTN + " static ggml_sycl::mem_handle g_owner{};"
@@ -413,9 +401,9 @@ def test_mutant_static_of_a_context_group():
 
 
 def test_static_scan_sees_the_statics():
-    # The positive control of the static half of C1: it sees fattn.cpp's statics, and passes the counters.
+    # The positive control of the static half of C1: it sees fattn.cpp's statics, and passes the counter and a flag.
     names = [m.group(2) for m in STATIC_DECL.finditer(FATTN)]
-    assert "g_seq_id_buffer_allocs" in names and "g_fattn_operand_stage_allocs" in names, (
+    assert "g_fattn_operand_stage_allocs" in names and "g_sycl_paged_v2_enabled" in names, (
         f"the static scan no longer sees the live-buffer counters, so C1 may be vacuous for statics: {names}")
 
 
@@ -425,27 +413,26 @@ def test_mutant_member_removed():
 
 
 def test_mutant_group_dropped_from_the_member():
-    for decl in ("fattn_v2_auto_buffers v2_auto;", "fattn_seq_id_buffers seq_ids;",
-                 "fattn_operand_stage operand_stage;"):
+    for decl in ("fattn_v2_auto_buffers v2_auto;", "fattn_operand_stage operand_stage;"):
         m = _mutate(COMMON, decl, "")
         assert not context_declares_groups(m)
 
 
 def test_mutant_owner_by_pointer():
     # Each mutation is made inside its own group, so it cannot land on another struct's handle.
-    for sig, owner in ((V2_AUTO_SIG, "block_table_owner"), (SEQ_IDS_SIG, "q_seq_ids_owner"), (STAGE_SIG, "owner")):
+    for sig, owner in ((V2_AUTO_SIG, "block_table_owner"), (STAGE_SIG, "owner")):
         group = body(COMMON, sig)
         by_pointer = _mutate(group, f"ggml_sycl::mem_handle {owner};", f"ggml_sycl::mem_handle * {owner} = nullptr;")
         assert not owners_held_by_value(_mutate(COMMON, group, by_pointer)), owner
 
 
 def test_mutant_owner_dropped():
-    m = _mutate(COMMON, "ggml_sycl::mem_handle seq_kv_offsets_owner;", "")
+    m = _mutate(COMMON, "ggml_sycl::mem_handle temp_buf_owner;", "")
     assert not owners_held_by_value(m)
 
 
 def test_mutant_user_reads_a_global():
-    for group in ("operand_stage", "seq_ids", "v2_auto"):
+    for group in ("operand_stage", "v2_auto"):
         m = FATTN.replace("ctx.fattn_buffers." + group, "g_fattn_buffers." + group)
         assert m != FATTN
         assert not users_reach_the_context(m)
@@ -504,13 +491,7 @@ def test_mutant_reserve_keeps_buffers_from_another_stream():
 
 
 def test_mutant_group_allocated_outside_its_reserve():
-    m = FATTN + " static void f(ggml_sycl::mem_handle & o) { (void) ggml_sycl_fattn_seq_ids_alloc(1, nullptr, o); }"
-    assert not reserve_owns_the_allocation(m)
-    # The helper bypassed: a direct call of the allocator under the group's cohort.
-    m = FATTN + (' static void f(int32_t *& p, ggml_sycl::mem_handle & o) { (void) '
-                 'ggml_sycl_fattn_alloc_device_owner_t(1, nullptr, ggml_sycl::alloc_role::GRAPH_TMP, '
-                 'ggml_sycl::runtime_category::GRAPH, "fattn_seq_ids", p, o); }')
-    assert not reserve_owns_the_allocation(m)
+    # A direct call of the allocator under the group's cohort.
     m = FATTN + (' static void f(void ** p, ggml_sycl::mem_handle & o) { (void) ggml_sycl_fattn_alloc_device_owner('
                  '8, nullptr, ggml_sycl::alloc_role::STAGING, ggml_sycl::runtime_category::STAGING, '
                  '"fattn_weight_stage", p, o); }')
