@@ -75,6 +75,9 @@ TAKE_OUT = (r"\bdeferred_frees_\s*(\.\s*(erase|clear|swap|pop_back|resize|assign
             r"|\bvector_compact_visit\s*\(\s*deferred_frees_\b|std::move\(\s*entry\b")
 CACHE_LOCK = r"\b(unique_lock|shared_lock|lock_guard|scoped_lock)\b|\block\s*\("
 SNAPSHOT_END = "            snapshot.push_back(w);\n        }\n"
+# The release call, the comment lines after it and the audit block that reads the weight zone's largest free block.
+AUDIT_READ_BLOCK = (r"(    " + RELEASE + r"\(\);\n)((?:    //[^\n]*\n)*)"
+                    r"(    if \(audit\.active\(\)\) \{\n        audit\.largest_free\s*=.*?\n    \}\n)")
 
 
 def strip_comments(text: str) -> str:
@@ -310,6 +313,7 @@ def mutants() -> dict:
             "if (!entry.direct_alloc_owner.valid()) {\n                " + OWNER_RELEASE + "\n            }"), 1),
         "an owner release under a braceless guard": lambda u: u.replace(OWNER_LINE, OWNER_LINE.replace(
             OWNER_RELEASE, "if (!entry.direct_alloc_owner.valid())\n                " + OWNER_RELEASE), 1),
+        "an audit read before the release": lambda u: re.sub(AUDIT_READ_BLOCK, r"\3\1\2", u, count=1, flags=re.S),
         "the owner arm drops the write event": lambda u: u.replace(
             OWNER_ARM, "enqueue_deferred_free(ref, sycl::event{});", 1),
         "a retire behind a barrier on every queue": lambda u: u.replace(
