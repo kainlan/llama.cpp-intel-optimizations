@@ -93,6 +93,35 @@ static moe_exec_layer_inputs inkling_layer(uint32_t T) {
     return in;
 }
 
+// Qwen3.8-Flash-Next IQ4_NL, one whole host layer as the production planner weighs it (moe-stream-plan.cpp weigh):
+// 512 experts, top-10, every expert's three matrices host-resident (3 x 921,600 B each), K = N = 2560 and
+// kn_per_expert 3 x 2560 x 640 (the layer's own matrices, Task 29a), the ring 68 slots of one matrix (Inkling Task 29j,
+// llama.cpp-ci2r).
+static moe_exec_layer_inputs qwen_whole_host_layer(uint32_t T) {
+    moe_exec_layer_inputs in;
+    in.n_tokens             = T;
+    in.n_expert             = 512;
+    in.n_expert_used        = 10;
+    in.host_expert_bytes    = 3ull * 512 * 921600;
+    in.n_host_experts       = 512;
+    in.K                    = 2560;
+    in.N                    = 2560;
+    in.kn_per_expert        = 3ll * 2560 * 640;
+    in.ring_bytes_free      = 68ull * 921600;
+    in.stage_unit_bytes_max = 921600;
+    return in;
+}
+
+// The production rate record for that layer: moe_exec_rates_seed over its one type (not b70_rates(), whose dev_gflops
+// is ten times the production seed), with the B70's measured pinned H2D rate of 25.3 GB/s.
+static moe_exec_rates qwen_production_rates() {
+    moe_exec_rates r = moe_exec_rates_seed({
+        { GGML_TYPE_IQ4_NL, 3ull * 512 * 921600 }
+    });
+    r.h2d_gbps       = 25.3;
+    return r;
+}
+
 int main() {
     // p_touch
     CHECK(moe_exec_p_touch(10, 512, 0) == 0.0, "T=0 touches nothing");
@@ -307,6 +336,40 @@ int main() {
         moe_exec_rates_apply_env(r, env_fn);
         CHECK(r.dev_gflops == 777.0, "the env override wins over the per-type seed");
     }
+    // Inkling Task 29j (llama.cpp-ci2r): the production CPU GEMM seed against the prompt-path rate measured on this host.
+    // The CPU route cost Qwen3.8 IQ4_NL 23.0 s more than the ring over 304 layer-ubatches of about 50.3 GFLOP, so
+    // about 360-480 GFLOP/s effective. A 1000 GFLOP/s seed tipped every full ubatch to the CPU: t_cpu 64844 us against
+    // t_ring 66818 us at T=512.
+    {
+        const moe_exec_rates r = qwen_production_rates();
+        CHECK(r.cpu_gflops == 400.0, "the CPU prompt GEMM rate seeds at the measured 400 GFLOP/s");
+        const moe_exec_decision d = moe_exec_weigh(qwen_whole_host_layer(512), r, moe_exec_policy::AUTO);
+        CHECK(d.choice == moe_exec_choice::RING, "Qwen3.8 IQ4_NL whole host layer at T=512 answers RING");
+        CHECK(d.reason == moe_exec_reason::CHEAPER && d.regime == moe_exec_regime::STREAM_ALL,
+              "T=512 is chosen on cost and streams every host expert");
+        CHECK(d.t_ring_us < d.t_cpu_us / 1.5, "the ring wins T=512 with margin, not by a rounding error");
+    }
+    {
+        // T=2 (p_touch about 0.04): the CPU's bandwidth term, not its GEMM rate, prices the layer, so the choice does
+        // not move with the GEMM seed. Decode and short ubatches keep their route.
+        const moe_exec_rates      r  = qwen_production_rates();
+        const moe_exec_layer_inputs in = qwen_whole_host_layer(2);
+        const moe_exec_decision   d  = moe_exec_weigh(in, r, moe_exec_policy::AUTO);
+        CHECK(d.choice == moe_exec_choice::CPU && d.regime == moe_exec_regime::ROUTED_ONLY,
+              "Qwen3.8 IQ4_NL whole host layer at T=2 answers CPU, routed-only");
+        CHECK(near_rel(d.t_cpu_us, d.p_touch * in.host_expert_bytes / (r.cpu_gbps * 1e3) + r.cpu_fixed_us),
+              "the T=2 CPU cost is its bandwidth term plus the fixed cost");
+    }
+    {
+        // The Inkling NVFP4 layer (fused gate_up 2304 x 2304 plus down 1152 x 2304, 573.3 MB of host bytes) under the
+        // production seed for NVFP4 (dev 4900 GFLOP/s, the unmeasured-type CPU bandwidth default): RING at T=512.
+        moe_exec_rates r = moe_exec_rates_seed({
+            { GGML_TYPE_NVFP4, 128ull * (2985984ull + 1492992ull) }
+        });
+        const moe_exec_decision d = moe_exec_weigh(inkling_layer(512), r, moe_exec_policy::AUTO);
+        CHECK(d.choice == moe_exec_choice::RING && d.reason == moe_exec_reason::CHEAPER,
+              "Inkling NVFP4 whole host layer at T=512 answers RING");
+    }
     // env overrides follow the w013 rule
     {
         static const char * fake_env_h2d = "31.5";
@@ -339,12 +402,26 @@ int main() {
             return n == "GGML_SYCL_MOE_EXEC_H2D_GBPS"   ? "1" :
                    n == "GGML_SYCL_MOE_EXEC_CPU_GBPS"   ? "2" :
                    n == "GGML_SYCL_MOE_EXEC_DEV_GFLOPS" ? "3" :
+                   n == "GGML_SYCL_MOE_EXEC_CPU_GFLOPS" ? "4" :
                                                           nullptr;
         };
         r = moe_exec_rates_seed({});
         moe_exec_rates_apply_env(r, all_fn);
-        CHECK(r.h2d_gbps == 1.0 && r.cpu_gbps == 2.0 && r.dev_gflops == 3.0,
-              "each of the three variables overrides its own rate");
+        CHECK(r.h2d_gbps == 1.0 && r.cpu_gbps == 2.0 && r.dev_gflops == 3.0 && r.cpu_gflops == 4.0,
+              "each of the four variables overrides its own rate");
+        auto cpu_gflops_fn = [](const char * name) -> const char * {
+            return std::string(name) == "GGML_SYCL_MOE_EXEC_CPU_GFLOPS" ? "250" : nullptr;
+        };
+        moe_exec_rates only = moe_exec_rates_seed({});
+        moe_exec_rates_apply_env(only, cpu_gflops_fn);
+        CHECK(only.cpu_gflops == 250.0 && only.cpu_gbps == PLACEMENT_CPU_EXPERT_GBPS_DEFAULT && only.h2d_gbps == 20.0,
+              "GGML_SYCL_MOE_EXEC_CPU_GFLOPS moves only the CPU GEMM rate");
+        auto bad_fn = [](const char * name) -> const char * {
+            return std::string(name) == "GGML_SYCL_MOE_EXEC_CPU_GFLOPS" ? "-5" : nullptr;
+        };
+        only = moe_exec_rates_seed({});
+        moe_exec_rates_apply_env(only, bad_fn);
+        CHECK(only.cpu_gflops == 400.0, "a negative CPU_GFLOPS override keeps the seed");
         // the retired reorder knob moves no rate
         auto reorder_fn = [](const char * name) -> const char * {
             return std::string(name) == "GGML_SYCL_MOE_EXEC_REORDER_GBPS" ? "4" : nullptr;
