@@ -76,9 +76,10 @@ between tokens:
     and only then marks it held, and whose destructor, on any exit that has not held, an exception included, holds it to
     a barrier on its queue and keeps it with `keep_shared_handles_after_failed_wait` when that throws; no host wait in
     it, one handler; its code sites outside its definition, per file and enclosing definition, are R5a's one,
-    ggml_sycl_mul_mat_id's five (R8's, R9's two, R10's and R2's) and the MMVQ entry's one (R1's), in every source and
-    production header read here; common.hpp calls the cached bundle's getter only in the hold's constructor, beside the
-    getter's declaration, and mmvq.cpp, common.cpp and the other headers do not call it;
+    ggml_sycl_mul_mat_id's five (R8's, R9's two, R10's and R2's) and the MMVQ entry's one (R1's), in every production
+    source and header under ggml/src/ggml-sycl/ (its tests/ excluded); common.hpp calls the cached bundle's getter only
+    in the hold's constructor, beside the getter's declaration, and no source or header there other than ggml-sycl.cpp
+    calls it;
   - the cached bundle's builder: after the bag's leases and the table's handle, it takes every handle in the extra's
     slots (`moe_expert_handles`) that has identity, so the bundle holds every expert the table names, not only the
     latest upload's;
@@ -96,8 +97,8 @@ red: grade the change in the census, then update the pin it tripped. The forms r
 call or a dispatch-bundle snapshot, whatever then holds the snapshot's handles, in the three dispatcher bodies in
 mmvq.cpp; a catch, or a call of `drain_submitted_phases`, `retain_expert_leases_until`, `retain_handles_until_event`,
 `retain_handles_until_event_or_keep` or `keep_handles_after_failed_wait`, in R13's executor; an object of R5b's guard
-type in any function of ggml-sycl.cpp; and an object of the table readers' hold type in any function of ggml-sycl.cpp,
-mmvq.cpp, common.cpp, common.hpp or another production header.
+type in any function of ggml-sycl.cpp; and an object of the table readers' hold type in any function of a production
+source or header under ggml/src/ggml-sycl/.
 
 --self-test applies in-memory mutants to the real sources and requires each to fail at its named check, applies benign
 edits (re-alignment, re-wrap, comments, log strings) that must pass every check, and requires the unmutated tree to
@@ -219,6 +220,8 @@ FILES = {
 # The production headers are loaded too, each under "hdr:" + its path; the ones under tests/ are not production.
 HEADER_DIR = "ggml/src/ggml-sycl"
 HEADER = "hdr:"
+# The backend's other production sources, each under "src:" + its path: only bundle-hold reads them.
+SOURCE = "src:"
 DOC = "docs/backend/sycl-memory-design.md"
 REGRADE = "if you added the retain, regrade the row in %s and update this pin" % DOC
 NEW_SITE = ("A new site of a production path is a reader or writer: give it a census row and a cover; a test-only or "
@@ -247,7 +250,10 @@ def forget_except(keep: set) -> None:
 
 
 def path_of(key: str) -> str:
-    return key[len(HEADER):] if key.startswith(HEADER) else FILES[key]
+    for prefix in (HEADER, SOURCE):
+        if key.startswith(prefix):
+            return key[len(prefix):]
+    return FILES[key]
 
 
 _TOKEN_RE = re.compile(r"\w+|\S")
@@ -287,9 +293,14 @@ def load() -> dict:
         path = ROOT / rel
         sources[key] = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
     base = ROOT / HEADER_DIR
+    named = {ROOT / rel for rel in FILES.values()}
     for path in sorted(base.rglob("*")):
-        if path.suffix in (".hpp", ".h") and "tests" not in path.relative_to(base).parts:
+        if "tests" in path.relative_to(base).parts:
+            continue
+        if path.suffix in (".hpp", ".h"):
             sources[HEADER + path.relative_to(ROOT).as_posix()] = path.read_text(encoding="utf-8", errors="replace")
+        elif path.suffix == ".cpp" and path not in named:
+            sources[SOURCE + path.relative_to(ROOT).as_posix()] = path.read_text(encoding="utf-8", errors="replace")
     return sources
 
 
@@ -311,7 +322,7 @@ def definition(text: str, signature: str, where: str):
 
 
 def check_sources(src):
-    missing = [path_of(key) for key, text in src.items() if not text]
+    missing = [path_of(key) for key, text in src.items() if not text and not key.startswith(SOURCE)]
     assert not missing, "pinned sources not found or empty: %s" % ", ".join(missing)
     assert any(key.startswith(HEADER) for key in src), "no production header found under %s" % HEADER_DIR
 
@@ -976,12 +987,12 @@ def check_prompt_readers(src):
 # bundle goes into one hold, declared in the body's own block after the stream is read and directly before the compact
 # build's `allow_compact_alloc`, with no read of expert_ptrs between its binding and the hold, and names
 # retained_expert_ptrs only at its null refusal, its use_ptr_table term and that binding. From the hold to the hand-off,
-# the five refusals the census traced (`return false;`: no host copy of an expert's weights, a recording with no compact
-# buffer, a Q8_0 SOA refusal and two MXFP4 host-payload refusals) leave through the hold's destructor, whose barrier
-# stands behind whatever they queued. The hand-off binds table_done to one barrier on the stream after the kernels and
-# hands it to the hold, in the body's own block; after it the snapshot of the compact list and its missing flag, which a
-# growth of the compact storage replaces with no barrier, is retained to table_done, and `return true;` is the body's
-# last statement.
+# the five refusals the census traced (`return false;`: a selected expert the table has no pointer for, which the
+# compact build flags and a synchronous copy reads back; a recording with no compact buffer; a Q8_0 SOA refusal; and two
+# MXFP4 host-payload refusals) leave through the hold's destructor, whose barrier stands behind whatever they queued.
+# The hand-off binds table_done to one barrier on the stream after the kernels and hands it to the hold, in the body's
+# own block; after it the snapshot of the compact list and its missing flag, which a growth of the compact storage
+# replaces with no barrier, is retained to table_done, and `return true;` is the body's last statement.
 R1_HOLD_DECL = flex(HOLD_DECL % ("table_hold", "src0") +
                     " const bool allow_compact_alloc = !g_ggml_sycl_graph_recording;")
 R1_HAND_OFF = flex("const sycl::event table_done = stream->ext_oneapi_submit_barrier(); "
@@ -1402,9 +1413,10 @@ def check_retention_guards(src):
 # takes the table's cached bundle, whose hold_until publishes a copy (so a throw leaves the bundle whole) and only then
 # marks it held, and whose destructor holds to a barrier on any exit that has not held, keeping the bundle when that
 # throws. Nothing in it waits. Its code sites outside its definition, per file and enclosing column-0 definition, in
-# every source and production header read here, are R5a's one hold, the five in ggml_sycl_mul_mat_id (R8's, R9's two,
-# R10's and R2's) and R1's in the MMVQ entry. Outside ggml-sycl.cpp, which snapshot-count reads, the getter's sites are
-# common.hpp's two, its declaration and the hold's constructor's call, and none in any other file.
+# every production source and header under ggml/src/ggml-sycl/ (its tests/ excluded), are R5a's one hold, the five in
+# ggml_sycl_mul_mat_id (R8's, R9's two, R10's and R2's) and R1's in the MMVQ entry. Outside ggml-sycl.cpp, which
+# snapshot-count reads, the getter's sites are common.hpp's two, its declaration and the hold's constructor's call, and
+# none in any other source or header there.
 HOLD_DEF = flex("struct moe_ptr_table_bundle_hold {")
 HOLD_SITES = {("gs", "ggml_sycl_mul_mat_id_bf16_direct"): 1, ("gs", "ggml_sycl_mul_mat_id"): 5,
               ("mmvq", "ggml_sycl_mul_mat_id_vec_q"): 1}
@@ -1967,6 +1979,11 @@ MUTANTS = [
        "static void mmvq_moe_hold_table(ggml_backend_sycl_context & ctx, const ggml_tensor * src0) {\n"
        "    moe_ptr_table_bundle_hold held(src0, ctx.device, *ctx.stream());\n}\n\nstruct mmvq_stream_segment {\n")],
      "bundle-hold"),
+    # A hold in another backend source: the type is in common.hpp, which every source of the backend can include.
+    ("new-hold-in-another-source",
+     [("src:ggml/src/ggml-sycl/moe-bf16-direct.cpp", "#include <algorithm>\n",
+       "#include <algorithm>\n\nstatic void hold_table(ggml_backend_sycl_context & ctx, const ggml_tensor * src0) {\n"
+       "    moe_ptr_table_bundle_hold held(src0, ctx.device, *ctx.stream());\n}\n")], "bundle-hold"),
     # A new call of the cached bundle's getter in mmvq.cpp, retained: a reader the gs-only snapshot count cannot see.
     ("getter-called-in-mmvq",
      [("mmvq", "struct mmvq_stream_segment {\n",
