@@ -760,6 +760,11 @@ static bool g_sycl_paged_v2_initialized = false;
 // Live operand-staging slots, over every backend context. The device test reads them through the hooks below.
 static std::atomic<int> g_fattn_operand_stage_allocs{ 0 };
 
+#    if defined(GGML_SYCL_PRIVATE_TESTING)
+// Set by the device test: the next operand-staging allocation the reserve attempts fails as a full zone would.
+static std::atomic<bool> g_fattn_operand_stage_fail_next_alloc{ false };
+#    endif
+
 static bool ggml_sycl_fattn_alloc_device_owner(size_t                      bytes,
                                                sycl::queue *               stream,
                                                ggml_sycl::alloc_role       role,
@@ -928,14 +933,57 @@ static bool ggml_sycl_fattn_operand_stage_reserve(ggml_backend_sycl_context::fat
         return true;
     }
     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, slot.dev, slot.capacity, slot.owner);
-    if (!ggml_sycl_fattn_alloc_device_owner(bytes, stream, ggml_sycl::alloc_role::STAGING,
-                                            ggml_sycl::runtime_category::STAGING, "fattn_weight_stage", &slot.dev,
-                                            slot.owner)) {
+    bool refused = false;
+#    if defined(GGML_SYCL_PRIVATE_TESTING)
+    refused = g_fattn_operand_stage_fail_next_alloc.exchange(false);
+#    endif
+    if (refused || !ggml_sycl_fattn_alloc_device_owner(bytes, stream, ggml_sycl::alloc_role::STAGING,
+                                                       ggml_sycl::runtime_category::STAGING, "fattn_weight_stage",
+                                                       &slot.dev, slot.owner)) {
         return false;
     }
     g_fattn_operand_stage_allocs.fetch_add(1);
     slot.capacity = bytes;
     return true;
+}
+
+// Copies `bytes` from `src`, memory that is not device USM, into `slot`, the operand's staging slot in `stage`
+// (growing it if needed), on `stream`, and returns the staged pointer. `role` and `name` label the log lines. When the
+// slot cannot be allocated it returns `src` (host-pinned, GPU-accessible but slower).
+static const char * ggml_sycl_fattn_operand_stage_copy(ggml_backend_sycl_context::fattn_operand_stage &       stage,
+                                                       ggml_backend_sycl_context::fattn_operand_stage::slot & slot,
+                                                       const void *                                           src,
+                                                       size_t                                                 bytes,
+                                                       int                                                    device,
+                                                       sycl::queue *                                          stream,
+                                                       const char *                                           role,
+                                                       const char *                                           name) {
+    // Stage: grow the slot if needed, then memcpy on the inference stream.
+    if (!ggml_sycl_fattn_operand_stage_reserve(stage, slot, bytes, stream)) {
+        static bool warned = false;
+        if (!warned) {
+            GGML_LOG_WARN(
+                "[SYCL] fattn operand staging: failed to allocate %zu bytes for %s; "
+                "falling back to host-pinned zero-copy (may be slower)\n",
+                bytes, role);
+            warned = true;
+        }
+        return static_cast<const char *>(src);  // Host-pinned USM, still GPU-readable.
+    }
+
+    // In-order queue ensures this memcpy completes before the FA kernel
+    // submission that follows.  Tiny copy (attn_sinks is n_head * f32 =
+    // 256 B for GPT-OSS 20B), so cost is dominated by submission overhead
+    // not bandwidth.
+    ggml_sycl::mem_handle src_handle =
+        ggml_sycl::mem_handle::from_chunk_ptr(const_cast<void *>(src), device, GGML_LAYOUT_AOS, false);
+    (void) ggml_sycl::mem_copy_async(slot.owner, src_handle, bytes, *stream);
+
+    static std::atomic<int> staged_log_left{ 8 };
+    if (staged_log_left.fetch_sub(1) > 0) {
+        GGML_LOG_INFO("[SYCL] fattn operand staging: '%s' (%s, %zu B) to device\n", name, role, bytes);
+    }
+    return static_cast<const char *>(slot.dev);
 }
 
 // Returns a device-addressable pointer for `src` on `stream`.  If the
@@ -974,33 +1022,8 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
     if (bytes == 0) {
         return static_cast<const char *>(resolved);
     }
-
-    // Stage: grow the slot if needed, then memcpy on the inference stream.
-    if (!ggml_sycl_fattn_operand_stage_reserve(stage, slot, bytes, stream)) {
-        static bool warned = false;
-        if (!warned) {
-            GGML_LOG_WARN(
-                "[SYCL] fattn operand staging: failed to allocate %zu bytes for %s; "
-                "falling back to host-pinned zero-copy (may be slower)\n",
-                bytes, role);
-            warned = true;
-        }
-        return static_cast<const char *>(resolved);  // Host-pinned USM, still GPU-readable.
-    }
-
-    // In-order queue ensures this memcpy completes before the FA kernel
-    // submission that follows.  Tiny copy (attn_sinks is n_head * f32 =
-    // 256 B for GPT-OSS 20B), so cost is dominated by submission overhead
-    // not bandwidth.
-    ggml_sycl::mem_handle src_handle = ggml_sycl::mem_handle::from_chunk_ptr(resolved, device, GGML_LAYOUT_AOS, false);
-    (void) ggml_sycl::mem_copy_async(slot.owner, src_handle, bytes, *stream);
-
-    static std::atomic<int> staged_log_left{ 8 };
-    if (staged_log_left.fetch_sub(1) > 0) {
-        GGML_LOG_INFO("[SYCL] fattn operand staging: '%s' (%s, %zu B) from alloc_kind=%d to device\n",
-                      src->name[0] ? src->name : "?", role, bytes, static_cast<int>(alloc_kind));
-    }
-    return static_cast<const char *>(slot.dev);
+    return ggml_sycl_fattn_operand_stage_copy(stage, slot, resolved, bytes, device, stream, role,
+                                              src->name[0] ? src->name : "?");
 }
 
 // Releases every FlashAttention buffer the context owns. The context's destructor calls it once its queues are
@@ -1067,6 +1090,57 @@ extern "C" size_t ggml_sycl_test_fattn_operand_stage_ids(ggml_backend_t backend,
     return ggml_sycl_test_fattn_owner_ids({ &stage.sinks.owner, &stage.mask.owner, &stage.rel_table.owner,
                                             &stage.rel_q_pos.owner, &stage.rel_kv_pos.owner },
                                           ids, capacity);
+}
+
+// Copies the handles of the operand-staging slots to `out`, in the order the ids hook writes them, and returns how
+// many slots the group has. A copy holds the allocation as a slot does, so the test can read its owner's use count
+// after the slot has let it go.
+extern "C" size_t ggml_sycl_test_fattn_operand_stage_owners(ggml_backend_t          backend,
+                                                            ggml_sycl::mem_handle * out,
+                                                            size_t                  capacity) {
+    ggml_backend_sycl_context * ctx = ggml_sycl_test_fattn_context(backend);
+    if (!ctx) {
+        return 0;
+    }
+    const auto &                  stage    = ctx->fattn_buffers.operand_stage;
+    const ggml_sycl::mem_handle * owners[] = { &stage.sinks.owner, &stage.mask.owner, &stage.rel_table.owner,
+                                               &stage.rel_q_pos.owner, &stage.rel_kv_pos.owner };
+    const size_t                  n        = sizeof(owners) / sizeof(owners[0]);
+    for (size_t i = 0; out && i < n && i < capacity; ++i) {
+        out[i] = *owners[i];
+    }
+    return n;
+}
+
+// Makes the next operand-staging allocation fail (`on`), or takes that back.
+extern "C" void ggml_sycl_test_fattn_operand_stage_fail_next_alloc(bool on) {
+    g_fattn_operand_stage_fail_next_alloc.store(on);
+}
+
+// Stages `bytes` of `src`, host memory, through the context's sinks slot on the context's queue, as the op stages an
+// operand that is not device USM. Returns 1 with the pointer the kernel would be handed in `*out`, or -1 when staging
+// refused by name, with the reason in `*reason` (a string literal).
+extern "C" int ggml_sycl_test_fattn_operand_stage_copy(ggml_backend_t backend,
+                                                       const void *   src,
+                                                       size_t         bytes,
+                                                       const void **  out,
+                                                       const char **  reason) {
+    ggml_backend_sycl_context * ctx = ggml_sycl_test_fattn_context(backend);
+    if (!ctx || !src || bytes == 0 || !out || !reason) {
+        return 0;
+    }
+    *out    = nullptr;
+    *reason = nullptr;
+
+    auto & stage = ctx->fattn_buffers.operand_stage;
+    try {
+        *out = ggml_sycl_fattn_operand_stage_copy(stage, stage.sinks, src, bytes, ctx->device, ctx->stream(),
+                                                  "test_operand", "test_operand");
+    } catch (const ggml_sycl_fallback_error & error) {
+        *reason = error.what();
+        return -1;
+    }
+    return 1;
 }
 #    endif
 
