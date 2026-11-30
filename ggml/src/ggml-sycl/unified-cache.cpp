@@ -17300,7 +17300,8 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
 
     if (vram_owns(ptr)) {
         if (arena_zone != vram_zone_id::COUNT) {
-            // A block no owner holds: freed at once only when its last write is known done, else queued behind it.
+            // A block no owner holds: freed at once when it records no write or its last write reads done, else
+            // queued behind that write.
             if (entry.has_write_event && !reclaim_event_ready_nonblocking(entry.last_write_event)) {
                 enqueue_deferred_zone_free(arena_zone, ptr, entry.size, entry.last_write_event);
             } else {
