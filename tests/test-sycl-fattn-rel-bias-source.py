@@ -272,28 +272,50 @@ def test_mutant_r4_bias_subtracted():
 
 # The one-ahead load: the first cell's bias before the loop (none when the range is empty), the loop's top takes it,
 # then the next cell's is loaded under the guard that keeps the index inside the range. A null row reads nothing
-# (fattn_rel_bias_at). Each entry: the load before the loop, the take, the guard, the load inside the guard.
+# (fattn_rel_bias_at). Each entry: the KV loop's header, the load before it, the take, the guard, the load inside the
+# guard.
 DECODE_BIAS_ROTATE = {
-    "esimd": (r"\brel_bias_prefetch\s*=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv_start\s*\)\s*;",
-              r"\bconst\s+float\s+rel_bias_val\s*=\s*rel_bias_prefetch\s*;",
-              r"\bif\s*\(\s*kv_pos\s*\+\s*1\s*<\s*kv_end\s*\)\s*\{",
-              r"\brel_bias_prefetch\s*=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv_pos\s*\+\s*1\s*\)\s*;"),
-    "vec": (r"\brel_bias_next\s*=\s*ne11\s*>\s*0\s*\?\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*0\s*\)\s*:\s*0\.0f\s*;",
-            r"\bconst\s+float\s+rel_bias_cur\s*=\s*rel_bias_next\s*;",
-            r"\bif\s*\(\s*kv\s*\+\s*1\s*<\s*ne11\s*\)\s*\{",
-            r"\brel_bias_next\s*=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv\s*\+\s*1\s*\)\s*;"),
+    "esimd": {
+        "loop": re.compile(r"\bfor\s*\(\s*int\s+kv_pos\s*=\s*kv_start\s*;\s*kv_pos\s*<\s*kv_end\s*;\s*\+\+kv_pos\s*\)"
+                           r"\s*\{"),
+        "first": re.compile(r"\brel_bias_prefetch\s*=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv_start\s*\)\s*;"),
+        "take": re.compile(r"\bconst\s+float\s+rel_bias_val\s*=\s*rel_bias_prefetch\s*;"),
+        "guard": re.compile(r"\bif\s*\(\s*kv_pos\s*\+\s*1\s*<\s*kv_end\s*\)\s*\{"),
+        "ahead": re.compile(r"\brel_bias_prefetch\s*=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv_pos\s*\+\s*1\s*\)\s*;"),
+    },
+    "vec": {
+        "loop": re.compile(r"\bfor\s*\(\s*int\s+kv\s*=\s*0\s*;\s*kv\s*<\s*ne11\s*;\s*\+\+kv\s*\)\s*\{"),
+        "first": re.compile(r"\brel_bias_next\s*=\s*ne11\s*>\s*0\s*\?\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*0\s*\)\s*:"
+                            r"\s*0\.0f\s*;"),
+        "take": re.compile(r"\bconst\s+float\s+rel_bias_cur\s*=\s*rel_bias_next\s*;"),
+        "guard": re.compile(r"\bif\s*\(\s*kv\s*\+\s*1\s*<\s*ne11\s*\)\s*\{"),
+        "ahead": re.compile(r"\brel_bias_next\s*=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv\s*\+\s*1\s*\)\s*;"),
+    },
 }
+# The dead-cell skip of a decode arm (fattn_mask_is_dead).
+DEAD_CELL_SKIP = re.compile(r"\bif\s*\([^;{}]*\bfattn_mask_is_dead\([^)]*\)\s*\)\s*\{\s*continue\s*;\s*\}")
 
 
+def block_close(text: str, open_brace: int) -> int:
+    return open_brace + len(body(text[open_brace:], "{"))
+
+
+# Each part once; the first load before the loop; the take at the top depth of the loop body; the guard after the take
+# and the ahead load inside the guard, both in the loop body; and no `continue` between the body's `{` and the end of
+# the ahead load, so every cell, dead or live, loads the next one's bias.
 def bias_rotates(text: str, name: str) -> bool:
-    first, take, guard, ahead = (re.compile(p) for p in DECODE_BIAS_ROTATE[name])
-    f = first.search(text)
-    t = f and take.search(text, f.end())
-    g = t and guard.search(text, t.end())
-    if not g:
+    found = {part: list(rx.finditer(text)) for part, rx in DECODE_BIAS_ROTATE[name].items()}
+    if any(len(m) != 1 for m in found.values()):
         return False
-    block = body(text[g.start():], g.group(0))
-    return bool(ahead.search(block)) and len(ahead.findall(text)) == 1
+    loop, first, take, guard, ahead = (found[p][0] for p in ("loop", "first", "take", "guard", "ahead"))
+    body_open = loop.end() - 1
+    body_close = block_close(text, body_open)
+    guard_open = guard.end() - 1
+    in_body = body_open < take.start() < guard.start() and guard.end() <= body_close
+    in_guard = guard_open < ahead.start() and ahead.end() <= block_close(text, guard_open)
+    top = depth(text, take.start()) == depth(text, body_open) + 1
+    no_skip = not re.search(r"\bcontinue\b", text[body_open:ahead.end()])
+    return first.end() <= loop.start() and in_body and in_guard and top and no_skip
 
 
 def test_r4_decode_arms_bias_rotate():
@@ -301,12 +323,35 @@ def test_r4_decode_arms_bias_rotate():
         assert bias_rotates(scoring_text(name), name), f"{name}: the bias is not loaded one cell ahead"
 
 
+def rotate_part(text: str, name: str, part: str) -> str:
+    return DECODE_BIAS_ROTATE[name][part].search(text).group(0)
+
+
 # Off by one: the next cell gets this cell's bias.
 def test_mutant_r4_bias_ahead_same_cell():
     for name in DECODE_BIAS_ROTATE:
         text = scoring_text(name)
-        ahead = re.compile(DECODE_BIAS_ROTATE[name][3])
+        ahead = DECODE_BIAS_ROTATE[name]["ahead"]
         m = ahead.sub(lambda a: re.sub(r"\s*\+\s*1\s*\)", ")", a.group(0), count=1), text, count=1)
+        assert m != text and not bias_rotates(m, name), name
+
+
+# The take hoisted above the loop: every cell adds the first cell's bias.
+def test_mutant_r4_bias_take_hoisted():
+    for name in DECODE_BIAS_ROTATE:
+        text = scoring_text(name)
+        take, loop = rotate_part(text, name, "take"), rotate_part(text, name, "loop")
+        m = text.replace(take, "", 1).replace(loop, take + " " + loop, 1)
+        assert m != text and not bias_rotates(m, name), name
+
+
+# The dead-cell skip moved up to just after the take: a dead cell skips the ahead load, and the next live cell adds a
+# stale bias.
+def test_mutant_r4_bias_skip_before_ahead():
+    for name in DECODE_BIAS_ROTATE:
+        text = scoring_text(name)
+        take, skip = rotate_part(text, name, "take"), DEAD_CELL_SKIP.search(text).group(0)
+        m = text.replace(skip, "", 1).replace(take, take + " " + skip, 1)
         assert m != text and not bias_rotates(m, name), name
 
 
@@ -314,8 +359,7 @@ def test_mutant_r4_bias_ahead_same_cell():
 def test_mutant_r4_bias_ahead_unguarded():
     for name in DECODE_BIAS_ROTATE:
         text = scoring_text(name)
-        ahead = re.compile(DECODE_BIAS_ROTATE[name][3]).search(text).group(0)
-        guard = re.compile(DECODE_BIAS_ROTATE[name][2]).search(text).group(0)
+        ahead, guard = rotate_part(text, name, "ahead"), rotate_part(text, name, "guard")
         m = text.replace(ahead, "", 1).replace(guard, ahead + " " + guard, 1)
         assert m != text and not bias_rotates(m, name), name
 
