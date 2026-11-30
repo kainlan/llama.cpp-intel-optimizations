@@ -12012,7 +12012,7 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
             if (transition_to_retired_locked(pair.first, pair.second)) {
                 retired_count++;
                 // Only the device entry direct staging published is kept: a re-stage of this key finds it there. A
-                // host copy (a loan's, or the host fallback's under the same key) is finalized as before.
+                // host copy (a loan's, or the host fallback's under the same key) is never marked.
                 pair.second.retired_revivable =
                     revival == expert_retire_revival::REVIVABLE && pair.first == direct_key &&
                     pair.second.location == cache_location::DEVICE && pair.second.device_ptr != nullptr;
@@ -12029,8 +12029,8 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
     // incomplete ready events leave the retired entry for deferred GC.
     released_mirror_handle.reset();
     // This finalize would release a kept entry that nothing holds. When one is kept it is skipped, and every retired
-    // entry waits for the next deferred-free pass, a model-scoped reclaim or the shutdown, which release each once,
-    // through its owner.
+    // entry, a host copy this call retired too, waits for the code that releases any retired entry (a pass or a
+    // later finalize, a drop, an eviction, a model-scoped reclaim, a lifecycle hook, the shutdown), once, by its owner.
     if (kept_count == 0) {
         std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_);
         (void) finalize_retired_entries_locked();

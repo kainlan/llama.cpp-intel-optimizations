@@ -142,11 +142,11 @@ it, that is a host wait at a model boundary, not a wait on a reclaim path that n
 Terms:
 - In the planned code a RECLAIMABLE entry is a revivable retire: `retired_revivable` on the entry, and a record in the
   retired-room list that owns its room. The mark exists: `retire_expert_entry_exact` with
-  `expert_retire_revival::REVIVABLE` keeps the device entry direct staging published, with its room, until the next
-  deferred-free pass, a model-scoped reclaim or the shutdown releases it. No production caller asks for it yet, and the
-  list does not exist. Today no re-hit revives a retired entry; only a loan's own rollback
-  (`restore_expert_entry_at_locked`) un-retires one. "Retired" in one of those planned identifiers means RECLAIMABLE;
-  in prose this document says RECLAIMABLE.
+  `expert_retire_revival::REVIVABLE` keeps the device entry direct staging published, with its room, until the code
+  that releases any retired entry releases it (a pass or a later finalize, a drop, an eviction, a model-scoped reclaim,
+  a lifecycle hook or the shutdown). No production caller asks for it yet, and the list does not exist. Today no
+  re-hit revives a retired entry; only a loan's own rollback (`restore_expert_entry_at_locked`) un-retires one.
+  "Retired" in one of those planned identifiers means RECLAIMABLE; in prose this document says RECLAIMABLE.
 - RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
   resurrected.
 - Today's `transition_to_retired_locked` sets this state's precursor, and it is reaped eagerly (see "Today's code").

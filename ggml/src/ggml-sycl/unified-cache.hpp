@@ -4168,8 +4168,8 @@ struct direct_stage_result {
 
 // Exact publication withdrawal result. DEFERRED means the entry is already
 // undiscoverable, but a previously acquired lease or an incomplete write event
-// still owns its storage, or a revivable retire keeps it. WITHDRAWN means
-// storage was reclaimed immediately.
+// still owns its storage, or a revivable retire keeps it. WITHDRAWN means no retired entry of
+// the id and layout is left: each was released, its free done or queued behind device work.
 enum class expert_retire_status : uint8_t {
     INVALID   = 0,
     NOT_FOUND = 1,
