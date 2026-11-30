@@ -10656,7 +10656,7 @@ static std::shared_ptr<mem_handle> make_direct_entry_handle(const unified_cache_
         cache_key, cache_device, entry.device_ptr, entry.layout, entry.location == cache_location::DEVICE, &entry));
 }
 
-// What a host registration or the direct stage's in-place publication learns about a source pointer (design 5efe
+// What a host registration or the direct stage's host fallback learns about a source pointer (design 5efe
 // §4.8, §7 C6): the tier of the registered row it lies in, and by how many bytes [ptr, ptr + size) runs past the end of
 // that row (0 when it fits, or when the row's extent is not known: an exact-base or alloc-registry answer carries no
 // extent).
@@ -10670,6 +10670,15 @@ static bool                   host_registration_refuses(const char *            
                                                         const void *                   ptr,
                                                         size_t                         size,
                                                         const host_registration_view & view);
+
+// Expert host fallbacks refused, process-wide, because the pinned copy was refused and the only way left was to
+// publish a source the cache does not own in place. Defined before direct_stage_expert, its only writer; beside the
+// registration refusals' counter further down it would need a forward declaration.
+static std::atomic<uint64_t> g_direct_stage_in_place_refusals{ 0 };
+
+uint64_t unified_cache_direct_stage_in_place_refusals() noexcept {
+    return g_direct_stage_in_place_refusals.load(std::memory_order_relaxed);
+}
 
 direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
                                                        const void *         src_ptr,
@@ -10829,68 +10838,60 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
             GGML_LOG_WARN("[DIRECT-STAGE] WEIGHT zone full (%zu bytes) — host arena fallback\n", dst_size);
         }
 
-        // The tier of the registered allocation the source lies in (design 5efe §4.8, §5.3, §7 C6). A source no
-        // registry names has no owner, so it is copied into an owned pinned block or refused, never published in place.
+        // The fallback publishes only a block it owns: every source is copied into an owned pinned block, and the stage
+        // is refused when that copy is. An entry over the source itself would hold no owner of it. A pinned source's
+        // owner cannot be leased (the registry is non-owning), and a mapped-file slice's mapping is released with its
+        // model's buffer, before the unload reclaims the model's entries.
+        //
+        // The tier of the registered allocation the source lies in (design 5efe §4.8, §5.3, §7 C6). A registered slice
+        // that overruns its row is refused before the copy reads a byte past the row.
         const host_registration_view src_view = host_registration_tier(src_ptr, src_size, cache_device);
         const alloc_tier             src_tier = src_view.tier;
+        if (src_tier != alloc_tier::UNREGISTERED &&
+            host_registration_refuses("direct_stage_expert", src_ptr, src_size, src_view)) {
+            return result;
+        }
 
-        void *         host_ptr       = nullptr;
-        bool           host_allocated = false;
-        mem_handle     host_alloc_owner;
-        cache_location loc            = cache_location::HOST_MMAP;
-
-        if (src_tier == alloc_tier::HOST_PINNED) {
+        void *        host_ptr = nullptr;
+        mem_handle    host_alloc_owner;
+        alloc_request host_req{};
+        host_req.queue                               = queue;
+        host_req.device                              = cache_device;
+        host_req.size                                = src_size;
+        host_req.alignment                           = 256;
+        host_req.intent.role                         = alloc_role::WEIGHT;
+        host_req.intent.category                     = runtime_category::EXPERT_CACHE;
+        host_req.intent.cohort_id                    = "direct_stage_expert_host";
+        host_req.intent.constraints.must_host_pinned = true;
+        host_req.intent.constraints.use_pinned_pool  = true;
+        allocation_result host_allocation            = unified_allocate_owner(host_req);
+        if (host_allocation) {
+            mem_handle candidate = mem_handle::from_owned_alloc(std::move(host_allocation.owner), GGML_LAYOUT_AOS);
+            const auto resolved  = candidate.resolve();
+            if (resolved.ptr && !resolved.on_device) {
+                host_alloc_owner = std::move(candidate);
+                host_ptr         = resolved.ptr;
+                mem_handle src_handle =
+                    make_copy_handle_for_raw_ptr(const_cast<void *>(src_ptr), GGML_LAYOUT_AOS, cache_device, src_size);
+                // The copy reads the source, so it runs behind the events that publish the source. mem_copy waits for
+                // the copy, so this thread blocks on those events and on the queue's earlier work.
+                mem_copy(host_alloc_owner, src_handle, src_size, *queue, deps);
+            }
+        }
+        if (!host_ptr) {
+            // The pinned copy was refused. A source in no registry is refused and counted as an unregistered host
+            // pointer; any other is refused here and counted, since publishing it in place is the only way left.
             if (host_registration_refuses("direct_stage_expert", src_ptr, src_size, src_view)) {
                 return result;
             }
-            host_ptr = const_cast<void *>(src_ptr);
-            loc      = cache_location::HOST_PINNED;
-        } else {
-            alloc_request host_req{};
-            host_req.queue                                      = queue;
-            host_req.device                                     = cache_device;
-            host_req.size                                       = src_size;
-            host_req.alignment                                  = 256;
-            host_req.intent.role                                = alloc_role::WEIGHT;
-            host_req.intent.category                            = runtime_category::EXPERT_CACHE;
-            host_req.intent.cohort_id                           = "direct_stage_expert_host";
-            host_req.intent.constraints.must_host_pinned        = true;
-            host_req.intent.constraints.use_pinned_pool         = true;
-            allocation_result host_allocation = unified_allocate_owner(host_req);
-            if (host_allocation) {
-                mem_handle candidate =
-                    mem_handle::from_owned_alloc(std::move(host_allocation.owner), GGML_LAYOUT_AOS);
-                const auto resolved = candidate.resolve();
-                if (resolved.ptr && !resolved.on_device) {
-                    host_alloc_owner = std::move(candidate);
-                    host_ptr         = resolved.ptr;
-                    host_allocated   = true;
-                    mem_handle src_handle = make_copy_handle_for_raw_ptr(
-                        const_cast<void *>(src_ptr), GGML_LAYOUT_AOS, cache_device, src_size);
-                    mem_copy(host_alloc_owner, src_handle, src_size, *queue, {});
-                    loc = cache_location::HOST_PINNED;
-                }
-            }
-            if (!host_ptr) {
-                // The pinned copy was refused. Publishing the source in place is allowed only for a slice of a
-                // FILE_MAPPED mapping (a HOST_PINNED source was published above). A source in no registry is refused
-                // and counted. A source in any other tier is refused without a count: the in-place publication takes
-                // no owner, and the fallback only ever meant a mapped slice, whose mapping the cache already holds.
-                if (host_registration_refuses("direct_stage_expert", src_ptr, src_size, src_view)) {
-                    return result;
-                }
-                if (src_tier != alloc_tier::FILE_MAPPED) {
-                    GGML_LOG_WARN(
-                        "[DIRECT-STAGE] direct_stage_expert refused: source tier %s cannot be published in place: "
-                        "the publication takes no owner and only a mapped-file slice may use it; ptr=%p size=%zu\n",
-                        alloc_tier_name(src_tier), src_ptr, src_size);
-                    return result;
-                }
-                host_ptr = const_cast<void *>(src_ptr);
-                loc      = cache_location::HOST_MMAP;
-                GGML_LOG_WARN("[DIRECT-STAGE] host arena exhausted, publishing the registered source in place\n");
-            }
+            g_direct_stage_in_place_refusals.fetch_add(1, std::memory_order_relaxed);
+            GGML_LOG_WARN(
+                "[DIRECT-STAGE] direct_stage_expert refused: source tier %s cannot be published in place: its pinned "
+                "copy was refused and an entry over the source would not own its block; ptr=%p size=%zu\n",
+                alloc_tier_name(src_tier), src_ptr, src_size);
+            return result;
         }
+        const cache_location loc = cache_location::HOST_PINNED;
 
         std::shared_ptr<mem_handle> direct_handle;
         std::shared_ptr<mem_handle> replaced_direct_handle;
@@ -10921,23 +10922,13 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
             entry.has_write_event  = false;
             auto old = entries_.find(cache_key);
             if (old != entries_.end()) {
-                // Host fallback obeys the same replacement policy as device
-                // publication.  In particular, never overwrite a live or
-                // retired canonical entry merely because device allocation
-                // failed.
-                // A retired entry at this very pointer is refused too, since overwriting it would drop its retirement
-                // uncounted. It is reachable: a source published in place makes host_ptr the old entry's pointer,
-                // and the cache hit above takes only DEVICE entries, so a second host fallback for an expert retired
-                // while leased arrives here with the same pointer, size and layout.
-                if (old->second.retired || old->second.device_ptr != host_ptr || old->second.size != src_size ||
-                    old->second.layout != GGML_LAYOUT_AOS) {
-                    if (!can_replace_cache_entry_locked(cache_key, old->second,
-                                                        "direct_stage_expert/host-fallback")) {
-                        if (host_allocated) host_alloc_owner = {};
-                        return result;
-                    }
-                    release_entry_allocation_locked(old->second);
+                // Host fallback obeys the same replacement policy as device publication: never overwrite a live or
+                // retired canonical entry merely because device allocation failed. host_ptr is a block this call
+                // just allocated, so no entry the policy would let through shares it.
+                if (!can_replace_cache_entry_locked(cache_key, old->second, "direct_stage_expert/host-fallback")) {
+                    return result;
                 }
+                release_entry_allocation_locked(old->second);
             }
             stamp_pending_owner(entry, load_effect_guard);
             entries_[cache_key]    = entry;
@@ -18930,16 +18921,14 @@ void unified_cache::unpin_on_event(const ggml_sycl_cache_id & key_id,
 }
 
 void unified_cache::release_dma_staging_buffers_locked() {
-    for (size_t i = 0; i < dma_staging_buffers_.size(); ++i) {
-        if (i < dma_staging_allocs_.size() && dma_staging_allocs_[i].ptr != nullptr) {
-            enqueue_deferred_free(dma_staging_allocs_[i]);
-            continue;
+    // Every slot has an owner (a pool that misses one is dropped whole where it is built, and the handout refuses a
+    // slot without one), and every slice holds its slot's owner until the slice's own event (stream_dma). So the pool's
+    // reference covers no work in flight, and its free is queued with a complete event. It is queued rather than
+    // dropped here: this runs on a stream's thread under dma_staging_mutex_, and the deferred-free walk releases it.
+    for (const managed_alloc_ref & alloc : dma_staging_allocs_) {
+        if (alloc.ptr != nullptr) {
+            enqueue_deferred_free(alloc, sycl::event{});
         }
-        void * ptr = dma_staging_buffers_[i];
-        if (!ptr) {
-            continue;
-        }
-        enqueue_deferred_free(ptr, dma_slice_bytes_);
     }
     dma_staging_allocs_.clear();
     dma_staging_buffers_.clear();
@@ -19471,9 +19460,9 @@ unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view 
                     GGML_SYCL_DEBUG("[UNIFIED-CACHE] DMA stream staging mmap slice offset=%zu size=%zu\n", offset, cur);
                 }
                 // The copy holds the slot's owner until its event (mem_copy_async retains both ends), so a resize that
-                // queues the pool's free while this slice is in flight cannot release the buffer under it. The handout
-                // gives every slot a valid owner. The source stays a non-owning view: it is the caller's buffer, held
-                // by the caller for the stream.
+                // queues the pool's free while this copy is in flight cannot release the buffer under it; the slice
+                // after it holds the owner on its own (below). The handout gives every slot a valid owner. The source
+                // stays a non-owning view: it is the caller's buffer, held by the caller for the stream.
                 const char * slice_src = static_cast<const char *>(src.ptr) + offset;
                 const int    device_id = get_device_id_from_queue(queue_);
                 mem_handle   src_handle =
@@ -19490,6 +19479,12 @@ unified_cache::dma_stream_result unified_cache::stream_dma(const cache_ptr_view 
             sycl::event kernel_evt = slice_fn(queue_, staging.buffers[slot], cur, offset, ctx, kernel_deps);
             result.terminal_event  = kernel_evt;
             result.event           = kernel_evt;
+            // The slice reads its slot through a raw pointer after the copy that wrote it (a copy_fn writes it through
+            // one too), so the slot's owner is held until the slice's own event. Nothing else covers the slice: a
+            // resize on another thread can queue the pool's free between the handout and this submit, and the
+            // handout's owner references go when this function returns. If the retain throws, the catch below drains
+            // the queue while the handout still holds every slot.
+            retain_handles_until_event({ staging.owners[slot] }, kernel_evt);
 
             buffer_events[slot]    = kernel_evt;
             buffer_has_event[slot] = true;
@@ -27287,7 +27282,6 @@ bool shutdown_unified_cache() {
         owner_snapshot = capture_runtime_allocation_owner_snapshot();
     }
 
-#if GGML_SYCL_DNNL
     // llama.cpp-me60: drain and reclaim every cache's oneDNN Graph-scratch
     // DIRECT reuse pool BEFORE the pre-teardown census below -- a defect
     // that predates this ticket (traced to llama.cpp-0oxf; unrelated to
@@ -27337,15 +27331,20 @@ bool shutdown_unified_cache() {
     // false) rather than threading a "was this already done" flag through
     // it for one caller's benefit.
     //
-    // Does not disturb process_deferred_frees_public() or the
-    // has_pending_legacy_promotion_cleanup() check that run inside
-    // shutdown_resources() right after ITS OWN pool clear: both operate on
-    // entirely different state (embedded legacy-promotion registry rows on
-    // unified_cache_entry objects, and per-cache pending-cleanup flags)
-    // that this earlier pass does not touch at all -- draining a queue and
-    // clearing the (unrelated) Graph-scratch pool ahead of the census
-    // changes nothing about what either of those two checks finds when
-    // shutdown_resources() reaches them afterward.
+    // The pass also runs each cache's deferred-free walk, after its drain, for
+    // the same reason, in every build: only the pool reclaim needs oneDNN. An
+    // entry the cache dropped or retired releases its owner through a
+    // deferred free, which holds that owner's allocation control until a walk
+    // runs, and the census would read it as a live external owner. The drain
+    // completes every event on the cache's own queues, so the walk releases
+    // each free queued behind one of them. A free behind another queue's
+    // event, or behind the barrier the walk itself submits while finalizing a
+    // retired entry, can stay queued, and the census then refuses, retryably.
+    // The walk drops only the deferred free's own reference, never an owner a
+    // handle still holds. It is the walk release_for_no_live_model() runs at
+    // the last model's release. shutdown_resources() runs it again after its
+    // own pool clear, with its has_pending_legacy_promotion_cleanup() check,
+    // and finds only what this pass could not finish.
     //
     // llama.cpp-5ot1: skip this whole pass once SYCL is already shutting down
     // -- shutdown_resources() abandons cleanup on that path anyway (its own
@@ -27396,14 +27395,14 @@ bool shutdown_unified_cache() {
                 // touching invalid queue/context state. The flag is
                 // process-global: every cache after this one in the loop is
                 // still probed and, if valid, drained and reclaimed, but its
-                // pooled mem_handle releases now abandon rather than free --
-                // abandon_control() unregisters and deletes the control, so
-                // those caches leave nothing behind for the census. THIS
-                // cache's pool is the one that keeps its parked
-                // EXTERNAL_EXACT controls, because the continue below skips
-                // its drain and reclaim, so the pre-teardown census can
-                // refuse exactly as described for a true flag on entry; that
-                // refusal is retryable-safe, and every cache's
+                // pooled and queued mem_handle releases now abandon rather
+                // than free -- abandon_control() unregisters and deletes the
+                // control, so those caches leave nothing behind for the
+                // census. THIS cache's pool and deferred-free queue keep
+                // their controls, because the continue below skips its
+                // drain, reclaim and deferred-free pass, so the pre-teardown
+                // census can refuse exactly as described for a true flag on
+                // entry; that refusal is retryable-safe, and every cache's
                 // shutdown_resources() takes its abandon branch whenever it
                 // next runs, not only this one's.
                 g_sycl_shutting_down.store(true, std::memory_order_release);
@@ -27420,10 +27419,14 @@ bool shutdown_unified_cache() {
             // incomplete one to the background drain worker instead (see
             // its own comment).
             (void) item.second->drain_all_queues_noexcept();
+#if GGML_SYCL_DNNL
             item.second->onednn_graph_scratch_reclaim_pool("module shutdown (pre-census)");
+#endif
+            // A free whose event a failed drain left incomplete stays queued,
+            // and the census below refuses on its owner, retryably.
+            item.second->process_deferred_frees_public();
         }
     }
-#endif
 
     // Cache backing owners are released by pinned_chunk_pool destruction. Any
     // suballocation or external exact control must be released first: refusing

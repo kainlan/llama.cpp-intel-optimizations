@@ -5965,6 +5965,9 @@ class unified_cache {
     // released-only-after-completion property (see get_dma_queue()).
     void unpin_on_event(const ggml_sycl_cache_id & key, ggml_layout_mode layout, const sycl::event & event);
 
+    // A slice function submits the slice's work on `queue` after `deps` and returns an event that completes only after
+    // every read of `device_slice` it queued (a barrier or marker submitted last on `queue` does). stream_dma holds the
+    // slot's owner until that event and no longer, so an earlier or default-constructed event frees the slot under it.
     using dma_stream_slice_fn = sycl::event (*)(sycl::queue &                    queue,
                                                 void *                           device_slice,
                                                 size_t                           slice_bytes,
@@ -6746,7 +6749,8 @@ class unified_cache {
                                      size_t                           size,
                                      const std::vector<sycl::event> & deps,
                                      sycl::queue *                    override_q = nullptr);
-    // Queues every DMA staging buffer for a deferred free and empties the pool. Requires dma_staging_mutex_.
+    // Queues every DMA staging buffer's owner for a deferred free with a complete event and empties the pool: each
+    // slice holds its own slot's owner to its event. Requires dma_staging_mutex_.
     void        release_dma_staging_buffers_locked();
 
     // See this function's own comment at its definition in unified-cache.cpp
@@ -10310,6 +10314,10 @@ uint64_t unified_cache_stream_dma_file_mapped_refusals() noexcept;
 // names (design 5efe §4.8, §7 C6). A refusal on a real load means a caller registered memory with no owner, so a
 // correct build reads 0 after one.
 uint64_t unified_cache_unregistered_host_registration_refusals() noexcept;
+
+// How many expert host fallbacks were refused because the only way left was to publish a source the cache does not own
+// in place. A correct planned run reads 0.
+uint64_t unified_cache_direct_stage_in_place_refusals() noexcept;
 
 // A device-bound copy of file-mapped bytes outside a load transaction or a cache materialization
 // (docs/design/sycl-mmap-host-tier.md §5.3 "Gates"). It is noted at the instrumented chokepoints only, once per copy:

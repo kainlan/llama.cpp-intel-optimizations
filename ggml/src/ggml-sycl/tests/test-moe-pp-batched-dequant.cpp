@@ -42,6 +42,16 @@
 // half the rectangle's, the token count rounded up to the GEMM row alignment times every expert: the scratch is laid
 // out per GEMM group, so a small group costs its own rows and not the busiest expert's.
 //
+// The wide-phase case runs one phase of more experts than one batched dequant launch takes
+// (GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS, 128), in a child process, as --wide-phase N with N k_wide_phase_experts (200):
+// a Q4_0 fixture of N experts at k 32, m 4, where the slot holds every expert in f16, so the executor runs one group
+// of all N and dequantizes it in two launches, the second at the first's end with the next experts' pointers
+// (dequant_phase_batched). Every block's scale is 1 and every activation is -2, -1, 1 or 2, so each weight and each
+// dot product is a small integer, exact in f16 and f32 in any summation order. Beyond what every case checks, the
+// success line must name the AOS layout the batched kernels take, the batched dequant must have taken every expert
+// (the executor trace's batched_dequant=), and every output must equal, bit for bit, the reference built from each
+// routed expert's own bytes (ggml's Q4_0 row decode, then an integer dot product).
+//
 // NVFP4 runs four cases more on its plain fixture, with the activation broadcast, for the GEMM shapes its WOQ arm
 // batches: one expert takes every token while the other 31 share the rest, at 64, 128 and 192 tokens, so one GEMM
 // group is that one expert at that many rows beside a group of 31 at one aligned block each, and the executor trace
@@ -195,6 +205,19 @@ constexpr int k_capped_cases = int(sizeof(k_group_caps) / sizeof(k_group_caps[0]
 constexpr int k_skew_rows[] = { 1024, 2048 };
 constexpr int k_skew_cases  = int(sizeof(k_skew_rows) / sizeof(k_skew_rows[0]));
 
+// The wide-phase case (run_wide_phase_case), one Q4_0 case in its own child process: its experts, all active, and the
+// fixture's shape. At k 32 and m 4 the planned slot holds 512 bytes per expert, twice an expert in f16 (256 bytes), so
+// every active expert fits one group. Each token uses k_used consecutive experts, so k_wide_tokens tokens reach them
+// all.
+constexpr int k_wide_phase_experts = 200;
+constexpr int k_wide_phase_cases   = 1;
+constexpr int k_wide_in            = 32;  // one Q4_0 block per row
+constexpr int k_wide_out           = 4;
+constexpr int k_wide_tokens        = 64;
+static_assert(k_wide_phase_experts > int(GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS),
+              "the wide phase must hold more experts than one batched dequant launch takes");
+static_assert(k_wide_tokens * k_used >= k_wide_phase_experts, "the wide case's tokens must reach every expert");
+
 using moe_planned_fixture::require;
 
 // Every log chunk the backend emits, in order, so a case can count what appeared while it ran. Also echoed to stderr,
@@ -293,6 +316,18 @@ void rewrite_nvfp4_scales(std::vector<uint8_t> & bytes, const uint8_t * scales, 
     }
 }
 
+// Rewrites every Q4_0 block's scale to 1, so each weight is its nibble less 8, an integer from -8 to 7. A block is an
+// f16 scale, then 16 bytes of nibbles (block_q4_0 in ggml-common.h).
+void rewrite_q4_0_scales_to_one(std::vector<uint8_t> & bytes) {
+    constexpr size_t block_bytes = 18;
+    require(ggml_type_size(GGML_TYPE_Q4_0) == block_bytes && bytes.size() % block_bytes == 0,
+            "the Q4_0 block is not an f16 scale and 16 nibble bytes");
+    const ggml_fp16_t one = ggml_fp32_to_fp16(1.0f);
+    for (size_t block = 0; block < bytes.size(); block += block_bytes) {
+        std::memcpy(bytes.data() + block, &one, sizeof(one));
+    }
+}
+
 // The planned model a case runs (moe_planned_fixture::planned_model): the variant's expert tensors at this test's
 // shape, planned for `n_ubatch` and a context of at least k_n_ctx. The one split is named per type and variant, so no
 // two cases' weights share a file identity. The NVFP4 scale variants rewrite every scale byte of the quantized weights
@@ -328,6 +363,12 @@ std::function<void(std::vector<uint8_t> &)> fixture_rewrite(fixture_variant vari
     return {};
 }
 
+// The wide-phase case's model: `n_experts` Q4_0 experts at k_wide_in by k_wide_out, gate, up and down, planned like
+// every other fixture here.
+moe_planned_fixture::planned_shape wide_phase_shape(int n_experts) {
+    return { GGML_TYPE_Q4_0, n_experts, k_used, k_wide_in, k_wide_out, k_tensor_names, 3, k_n_ctx, k_n_ubatch };
+}
+
 struct lifecycle_fixture : moe_planned_fixture::planned_model {
     lifecycle_fixture(ggml_type       type,
                       std::mt19937 &  rng,
@@ -359,11 +400,15 @@ struct case_data {
     std::vector<int32_t> ids;
     int                  n_used          = k_used;  // experts each token uses: the ids' rows
     size_t               min_gemm_groups = 0;       // the fewest GEMM row groups the executor trace may name, 0: any
+    int                  n_experts       = k_experts;  // the fixture's shape, at which run_backend builds the op
+    int                  n_in            = k_in;
+    int                  n_out           = k_out;
+    bool                 one_phase       = false;  // every active expert in one f16 group (the wide-phase case)
 };
 
 // The experts a case's routing activates.
 size_t active_expert_count(const case_data & c) {
-    std::vector<bool> active(k_experts, false);
+    std::vector<bool> active(size_t(c.n_experts), false);
     for (int32_t id : c.ids) {
         active[size_t(id)] = true;
     }
@@ -445,6 +490,67 @@ case_data make_single_expert_case(std::mt19937 & rng) {
     return c;
 }
 
+// The wide-phase case: Q4_0 at k_wide_tokens tokens with the activation broadcast, on the wide-phase fixture of
+// `n_experts` experts. Token t uses experts 4t to 4t + 3, modulo n_experts, so its picks are distinct and every expert
+// is active. Each activation is -2, -1, 1 or 2.
+case_data make_wide_phase_case(int n_experts, std::mt19937 & rng) {
+    case_data c{ GGML_TYPE_Q4_0, k_wide_tokens, 1, {}, {} };
+    c.n_experts = n_experts;
+    c.n_in      = k_wide_in;
+    c.n_out     = k_wide_out;
+    c.one_phase = true;
+
+    constexpr float                    k_values[] = { -2.0f, -1.0f, 1.0f, 2.0f };
+    std::uniform_int_distribution<int> pick(0, 3);
+    c.input.resize(size_t(c.n_in) * c.n_tokens);
+    for (float & v : c.input) {
+        v = k_values[pick(rng)];
+    }
+    c.ids.resize(size_t(c.n_used) * c.n_tokens);
+    for (int t = 0; t < c.n_tokens; ++t) {
+        for (int i = 0; i < c.n_used; ++i) {
+            c.ids[size_t(t) * c.n_used + i] = (t * c.n_used + i) % n_experts;
+        }
+    }
+    return c;
+}
+
+// The wide-phase case's reference, from each routed expert's own bytes: ggml's Q4_0 row decode (each weight an
+// integer from -8 to 7 under unit scales) and an integer dot product with the token's activation row. Every product
+// and partial sum is an integer of at most 16 * k in magnitude (512 at k 32), which f16 and f32 hold exactly up to
+// 2048, so the executor's f16 dequant and GEMM give it bit for bit in any summation order. Fails, rather than
+// returning an inexact reference, when a weight or an activation is not such an integer or k is too long.
+std::vector<float> exact_reference(const std::vector<uint8_t> & weight_bytes, const case_data & c) {
+    const ggml_type_traits * traits    = ggml_get_type_traits(c.type);
+    const size_t             row_bytes = ggml_row_size(c.type, c.n_in);
+    require(traits != nullptr && traits->to_float != nullptr, "no row decode for the wide-phase case's type");
+    require(weight_bytes.size() == row_bytes * size_t(c.n_out) * size_t(c.n_experts),
+            "the wide-phase weights are not the case's shape");
+    require(16 * c.n_in <= 2048, "a wide-phase partial sum could leave f16's exact integers");
+    const auto is_small_integer = [](float v, float bound) {
+        return v == std::trunc(v) && std::fabs(v) <= bound;
+    };
+    std::vector<float> row(size_t(c.n_in));
+    std::vector<float> ref(size_t(c.n_out) * c.n_used * c.n_tokens);
+    for (int t = 0; t < c.n_tokens; ++t) {
+        for (int i = 0; i < c.n_used; ++i) {
+            const int32_t expert = c.ids[size_t(t) * c.n_used + i];
+            const float * x      = c.input.data() + (size_t(t) * c.ne11 + size_t(i % c.ne11)) * c.n_in;
+            for (int r = 0; r < c.n_out; ++r) {
+                traits->to_float(weight_bytes.data() + (size_t(expert) * c.n_out + r) * row_bytes, row.data(), c.n_in);
+                int64_t sum = 0;
+                for (int k = 0; k < c.n_in; ++k) {
+                    require(is_small_integer(row[k], 8.0f) && is_small_integer(x[k], 2.0f),
+                            "a wide-phase weight or activation is not a small integer");
+                    sum += int64_t(row[k]) * int64_t(x[k]);
+                }
+                ref[(size_t(t) * c.n_used + i) * c.n_out + r] = float(sum);
+            }
+        }
+    }
+    return ref;
+}
+
 // Builds MUL_MAT_ID over the case's input and ids on `backend` and computes it. Fills `out` on success. The SYCL run
 // passes the fixture's loaded gate tensor as `loaded_weights`; the CPU reference passes null, and `weight_bytes` go
 // into a fresh tensor on the CPU backend.
@@ -458,10 +564,10 @@ ggml_status run_backend(ggml_backend_t               backend,
     require(ctx != nullptr, "ggml_init failed");
     ggml_tensor * weights = loaded_weights;
     if (!weights) {
-        weights = ggml_new_tensor_3d(ctx.get(), c.type, k_in, k_out, k_experts);
+        weights = ggml_new_tensor_3d(ctx.get(), c.type, c.n_in, c.n_out, c.n_experts);
         ggml_set_name(weights, k_tensor_names[0]);
     }
-    ggml_tensor * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k_in, c.ne11, c.n_tokens);
+    ggml_tensor * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, c.n_in, c.ne11, c.n_tokens);
     ggml_tensor * ids   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, c.n_used, c.n_tokens);
     ggml_set_name(input, "moe_input");
     ggml_set_name(ids, "moe_ids");
@@ -504,7 +610,7 @@ ggml_status run_backend(ggml_backend_t               backend,
     const ggml_status status = ggml_backend_graph_compute(backend, graph);
     ggml_backend_synchronize(backend);
     if (status == GGML_STATUS_SUCCESS) {
-        out.resize(size_t(k_out) * c.n_used * c.n_tokens);
+        out.resize(size_t(c.n_out) * c.n_used * c.n_tokens);
         ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
     }
     return status;
@@ -544,8 +650,14 @@ bool env_runs_nvfp4_woq() {
 // Runs one case and prints its CASE line. Returns true when it passed. Every count is of the lines that appeared
 // while this case ran, except the [PP-MOE] total and the oneDNN version warning, which are over the run so far.
 // `first_of_type` is true for the type's first case, the only one in which its [PP-MOE] line may appear. `group_cap`
-// is the process's GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX, 0 when it is unset.
-bool run_case(lifecycle_fixture & life, ggml_backend_t cpu, const case_data & c, bool first_of_type, int group_cap) {
+// is the process's GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX, 0 when it is unset. `got_out`, when given, receives the
+// SYCL backend's output.
+bool run_case(moe_planned_fixture::planned_model & life,
+              ggml_backend_t                       cpu,
+              const case_data &                    c,
+              bool                                 first_of_type,
+              int                                  group_cap,
+              std::vector<float> *                 got_out = nullptr) {
     const std::string type_name  = ggml_type_name(c.type);
     const std::string type_field = "type=" + type_name + " ";
 
@@ -608,8 +720,8 @@ bool run_case(lifecycle_fixture & life, ggml_backend_t cpu, const case_data & c,
         why += " refusal";
     }
     // A success line with no groups= field fails too: the parse returns SIZE_MAX for it, which no minimum catches.
-    // The WOQ arm runs one group, and so does a case with one active expert (see k_min_groups).
-    const bool one_group = want_woq || active == 1;
+    // The WOQ arm runs one group, and so does a case with one active expert (see k_min_groups) or the wide-phase case.
+    const bool one_group = want_woq || active == 1 || c.one_phase;
     if (batched != 0 && groups == SIZE_MAX) {
         why += " groups-field";
     } else if (batched != 0 && group_cap == 0 && one_group && groups != 1) {
@@ -619,6 +731,10 @@ bool run_case(lifecycle_fixture & life, ggml_backend_t cpu, const case_data & c,
     } else if (batched != 0 && group_cap > 0 &&
                (groups != want_groups || group_experts != size_t(group_cap) || buffers != 2)) {
         why += " group-cap";
+    }
+    // The wide-phase case's one group holds every active expert, in the one buffer of a slot that holds them all.
+    if (batched != 0 && c.one_phase && (group_experts != active || buffers != 1)) {
+        why += " one-phase";
     }
     // A trace line with no gemm_groups= field reads as SIZE_MAX, so it fails a case with a minimum too.
     if (c.min_gemm_groups > 0 && (gemm_groups == SIZE_MAX || gemm_groups < c.min_gemm_groups)) {
@@ -636,6 +752,9 @@ bool run_case(lifecycle_fixture & life, ggml_backend_t cpu, const case_data & c,
                  static_cast<int>(status), err, pp_moe, pp_total, exec_woq, exec_f16, batched, shown(groups),
                  shown(group_experts), shown(buffers), shown(gemm_groups), refused, prompt_rf, unplanned, reentered,
                  why.empty() ? "PASS" : "FAIL:", why.c_str());
+    if (got_out != nullptr) {
+        *got_out = std::move(got);
+    }
     return why.empty();
 }
 
@@ -655,6 +774,56 @@ bool run_skew_case(lifecycle_fixture & life, ggml_backend_t cpu, int n_tokens, s
                  packed  ? "PASS" :
                            "FAIL: act-not-packed");
     return passed && packed;
+}
+
+// Runs the wide-phase case with `n_experts` experts on a fixture of its own and checks, beyond what run_case checks,
+// that the phase ran in the AOS layout the batched kernels take and that the batched dequant took every expert (the
+// executor trace's batched_dequant=), so its dequant was ceil(n_experts / 128) launches (the second at the first's
+// end, with the next experts' pointers), and that every output equals exact_reference bit for bit. A launch with the
+// wrong destination or the wrong experts' pointers leaves some expert's rows wrong.
+bool run_wide_phase_case(int n_experts, ggml_backend_t cpu, std::mt19937 & rng) {
+    const size_t slot =
+        moe_planned_fixture::planned_woq_slot_bytes(GGML_TYPE_Q4_0, k_wide_in, k_wide_out) * size_t(n_experts);
+    require(slot / (size_t(k_wide_in) * k_wide_out * sizeof(ggml_fp16_t)) >= size_t(n_experts),
+            "the wide-phase slot does not hold every expert in f16, so its experts would not run as one phase");
+    moe_planned_fixture::planned_model life(wide_phase_shape(n_experts), "test-moe-pp-batched-dequant-wide-phase.gguf",
+                                            rng, rewrite_q4_0_scales_to_one);
+
+    const case_data          c   = make_wide_phase_case(n_experts, rng);
+    const std::vector<float> ref = exact_reference(life.gate_bytes, c);
+
+    const size_t       from = g_log.mark();
+    std::vector<float> got;
+    const bool         passed = run_case(life, cpu, c, true, 0, &got);
+    const size_t       aos    = g_log.count_since(from, { "[MOE-PP-ONEDNN-F16-BATCHED] tensor=", " layout=aos " });
+
+    // Every expert went through the batched dequant's launches. A declined launch hands the rest to the per-expert
+    // dequant, whose output is the same, so only this count shows that the chunk loop ran past 128 experts.
+    const size_t batched_dequant = g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=");
+
+    // Bits, not values: the reference is exact, so a sign of zero or a last bit that differs is a different result.
+    size_t mismatches  = got.size() == ref.size() ? 0 : ref.size();
+    int    first_wrong = -1;  // the expert whose row holds the first mismatch
+    for (size_t j = 0; j < ref.size() && got.size() == ref.size(); ++j) {
+        uint32_t want_bits = 0;
+        uint32_t got_bits  = 0;
+        std::memcpy(&want_bits, &ref[j], sizeof(want_bits));
+        std::memcpy(&got_bits, &got[j], sizeof(got_bits));
+        if (want_bits != got_bits && mismatches++ == 0) {
+            first_wrong = c.ids[j / size_t(c.n_out)];
+        }
+    }
+    std::fprintf(stderr,
+                 "WIDE_PHASE type=q4_0 experts=%d per_launch=%zu aos_lines=%zu batched_dequant=%zu outputs=%zu "
+                 "mismatches=%zu first_wrong_expert=%d -> %s\n",
+                 n_experts, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS, aos, batched_dequant, ref.size(), mismatches,
+                 first_wrong,
+                 !passed                              ? "FAIL: case" :
+                 aos != 1                             ? "FAIL: layout" :
+                 batched_dequant != size_t(n_experts) ? "FAIL: per-expert-dequant" :
+                 mismatches != 0                      ? "FAIL: not-bit-exact" :
+                                                        "PASS");
+    return passed && aos == 1 && batched_dequant == size_t(n_experts) && mismatches == 0;
 }
 
 // Runs one case in a child process: this binary again, as `<flag> <value> --arm <this process's arm>`, so a setting the
@@ -726,10 +895,13 @@ bool type_list_known(const std::string & list) {
     return true;
 }
 
-// Multi-expert batched-vs-single-expert bit-exactness check across NVFP4, Q4_0, Q8_0, IQ3_XXS, and IQ4_XS, plus
-// mixed-layout fallback (Task 26a).
+// Multi-expert batched-vs-single-expert bit-exactness check across NVFP4, Q4_0, Q4_K, Q8_0, IQ3_XXS, IQ4_NL and IQ4_XS
+// (so the NVFP4, element-grid, Q4_K and 32-wide block-grid launchers each run), plus mixed-layout fallback. The
+// batched launch takes as many experts as its by-value pointer table holds, so its last entry is read. An empty batch,
+// one past the table and one holding a null source must each be refused: no event comes back.
 constexpr ggml_type k_dequant_parity_types[] = {
-    GGML_TYPE_NVFP4, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS,
+    GGML_TYPE_NVFP4,   GGML_TYPE_Q4_0,   GGML_TYPE_Q4_K,   GGML_TYPE_Q8_0,
+    GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
 };
 
 bool run_dequant_parity_checks(const std::string & types_filter) {
@@ -768,7 +940,7 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             ggml_sycl::mem_copy_async(dst_h, src_dev, bytes, q).wait_and_throw();
         };
 
-        constexpr int64_t n_experts    = 4;
+        constexpr int64_t n_experts    = static_cast<int64_t>(GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS);
         constexpr int64_t ne00         = 512;
         constexpr int64_t ne01         = 16;
         constexpr int64_t weight_elems = ne00 * ne01;
@@ -794,14 +966,12 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
                 ggml_quantize_chunk(type, weight_f32.data(), host_bytes.data(), 0, n_experts * ne01, ne00, nullptr);
             require(written == host_bytes.size(), std::string("quantize wrote wrong size for ") + ggml_type_name(type));
 
-            ggml_sycl::mem_handle experts_dev_h     = alloc_dev(total_bytes);
-            ggml_sycl::mem_handle ptrs_dev_h        = alloc_dev(static_cast<size_t>(n_experts) * sizeof(const void *));
-            ggml_sycl::mem_handle batched_dst_h     = alloc_dev(fp16_bytes);
-            ggml_sycl::mem_handle single_dst_h      = alloc_dev(fp16_bytes);
-            auto *                experts_dev_base  = static_cast<uint8_t *>(experts_dev_h.resolve(device).ptr);
-            auto **               ptrs_dev          = static_cast<const void **>(ptrs_dev_h.resolve(device).ptr);
-            auto *                batched_dst       = static_cast<sycl::half *>(batched_dst_h.resolve(device).ptr);
-            auto *                single_dst        = static_cast<sycl::half *>(single_dst_h.resolve(device).ptr);
+            ggml_sycl::mem_handle experts_dev_h    = alloc_dev(total_bytes);
+            ggml_sycl::mem_handle batched_dst_h    = alloc_dev(fp16_bytes);
+            ggml_sycl::mem_handle single_dst_h     = alloc_dev(fp16_bytes);
+            auto *                experts_dev_base = static_cast<uint8_t *>(experts_dev_h.resolve(device).ptr);
+            auto *                batched_dst      = static_cast<sycl::half *>(batched_dst_h.resolve(device).ptr);
+            auto *                single_dst       = static_cast<sycl::half *>(single_dst_h.resolve(device).ptr);
 
             std::vector<const void *> host_ptrs(static_cast<size_t>(n_experts));
             for (int64_t e = 0; e < n_experts; ++e) {
@@ -809,7 +979,6 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             }
 
             sycl::event experts_ev = copy_h2d(experts_dev_h, host_bytes.data(), total_bytes);
-            sycl::event ptrs_ev    = copy_h2d(ptrs_dev_h, host_ptrs.data(), host_ptrs.size() * sizeof(const void *));
             sycl::event fill_b_ev  = ggml_sycl::mem_fill_async(batched_dst_h, 0xA5, fp16_bytes, q);
             sycl::event fill_s_ev  = ggml_sycl::mem_fill_async(single_dst_h, 0x5A, fp16_bytes, q);
 
@@ -817,9 +986,24 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             require(supports, std::string("ggml_sycl_dequant_batch_supports_layout returned false for AOS ") +
                                   ggml_type_name(type));
 
-            const std::optional<sycl::event> batch_ev = ggml_sycl_dequant_batch_to_fp16(
-                q, type, GGML_LAYOUT_AOS, ptrs_dev, static_cast<size_t>(n_experts), batched_dst, weight_elems, ne00, ne01,
-                { experts_ev, ptrs_ev, fill_b_ev });
+            // One pointer past the table, none, or a null one among them: each must be refused, returning no event.
+            std::vector<const void *> too_many(GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS + 1, host_ptrs[0]);
+            require(!ggml_sycl_dequant_batch_to_fp16(q, type, GGML_LAYOUT_AOS, too_many.data(), too_many.size(),
+                                                     batched_dst, weight_elems, ne00, ne01, {}),
+                    std::string("ggml_sycl_dequant_batch_to_fp16 took more experts than its table for ") +
+                        ggml_type_name(type));
+            require(!ggml_sycl_dequant_batch_to_fp16(q, type, GGML_LAYOUT_AOS, host_ptrs.data(), 0, batched_dst,
+                                                     weight_elems, ne00, ne01, {}),
+                    std::string("ggml_sycl_dequant_batch_to_fp16 took an empty batch for ") + ggml_type_name(type));
+            std::vector<const void *> with_null = host_ptrs;
+            with_null.back()                    = nullptr;
+            require(!ggml_sycl_dequant_batch_to_fp16(q, type, GGML_LAYOUT_AOS, with_null.data(), with_null.size(),
+                                                     batched_dst, weight_elems, ne00, ne01, {}),
+                    std::string("ggml_sycl_dequant_batch_to_fp16 took a null source for ") + ggml_type_name(type));
+
+            const std::optional<sycl::event> batch_ev =
+                ggml_sycl_dequant_batch_to_fp16(q, type, GGML_LAYOUT_AOS, host_ptrs.data(), host_ptrs.size(),
+                                                batched_dst, weight_elems, ne00, ne01, { experts_ev, fill_b_ev });
             require(batch_ev.has_value(),
                     std::string("ggml_sycl_dequant_batch_to_fp16 returned nullopt for ") + ggml_type_name(type));
             sycl::event(*batch_ev).wait_and_throw();
@@ -880,7 +1064,6 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
 
             ggml_sycl::mem_handle mix_aos_dev_h = alloc_dev(mix_aos_host.size());
             ggml_sycl::mem_handle exp1_soa_dev_h = alloc_dev(q8_expert_size);
-            ggml_sycl::mem_handle mix_ptrs_dev_h = alloc_dev(static_cast<size_t>(n_mix) * sizeof(const void *));
             ggml_sycl::mem_handle fallback_dst_h = alloc_dev(mix_fp16_bytes);
             ggml_sycl::mem_handle ref_dst_h      = alloc_dev(mix_fp16_bytes);
 
@@ -891,14 +1074,12 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             q.wait_and_throw();
 
             std::vector<const void *> mix_ptrs = { mix_aos_ptr, exp1_soa_ptr };
-            sycl::event mix_ptrs_ev            = copy_h2d(mix_ptrs_dev_h, mix_ptrs.data(), mix_ptrs.size() * sizeof(const void *));
-            mix_ptrs_ev.wait_and_throw();
 
             auto * fallback_dst = static_cast<sycl::half *>(fallback_dst_h.resolve(device).ptr);
             auto * ref_dst      = static_cast<sycl::half *>(ref_dst_h.resolve(device).ptr);
-            const std::optional<sycl::event> unsupported_soa = ggml_sycl_dequant_batch_to_fp16(
-                q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, static_cast<const void * const *>(mix_ptrs_dev_h.resolve(device).ptr),
-                static_cast<size_t>(n_mix), fallback_dst, weight_elems, ne00, ne01, {});
+            const std::optional<sycl::event> unsupported_soa =
+                ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, mix_ptrs.data(),
+                                                static_cast<size_t>(n_mix), fallback_dst, weight_elems, ne00, ne01, {});
             require(!unsupported_soa.has_value(),
                     "ggml_sycl_dequant_batch_to_fp16 must return nullopt for Q8_0 SOA");
 
@@ -949,10 +1130,12 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
 }  // namespace
 
 int main(int argc, char ** argv) {
-    // A child process (run_child_case) runs one Q4_0 case: with the group cap at argv[2], or skewed at argv[2] rows.
-    // --types limits the run to the types it names. --arm, last when it is given, names NVFP4's arm.
-    int          group_cap = 0;
-    int          skew_rows = 0;
+    // A child process (run_child_case) runs one Q4_0 case: with the group cap at argv[2], skewed at argv[2] rows, or
+    // with argv[2] experts in one phase. --types limits the run to the types it names. --arm, last when it is given,
+    // names NVFP4's arm.
+    int          group_cap    = 0;
+    int          skew_rows    = 0;
+    int          wide_experts = 0;
     std::string  types;
     const char * arm   = "woq";
     int          nargs = argc;
@@ -978,6 +1161,13 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "FAIL: --skew takes a row count of at least 64, not %s\n", argv[2]);
             return 1;
         }
+    } else if (nargs == 3 && std::strcmp(argv[1], "--wide-phase") == 0) {
+        wide_experts = std::atoi(argv[2]);
+        if (wide_experts <= int(GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS) || wide_experts > k_wide_tokens * k_used) {
+            std::fprintf(stderr, "FAIL: --wide-phase takes an expert count above %zu and at most %d, not %s\n",
+                         GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS, k_wide_tokens * k_used, argv[2]);
+            return 1;
+        }
     } else if (nargs == 3 && std::strcmp(argv[1], "--types") == 0) {
         types = argv[2];
         if (!type_list_known(types)) {
@@ -985,7 +1175,9 @@ int main(int argc, char ** argv) {
             return 1;
         }
     } else if (nargs != 1) {
-        std::fprintf(stderr, "usage: %s [--group-cap N | --skew ROWS | --types NAME[,NAME...]] [--arm woq|f16]\n",
+        std::fprintf(stderr,
+                     "usage: %s [--group-cap N | --skew ROWS | --wide-phase EXPERTS | --types NAME[,NAME...]] "
+                     "[--arm woq|f16]\n",
                      argv[0]);
         return 1;
     }
@@ -1032,10 +1224,14 @@ int main(int argc, char ** argv) {
             lifecycle_fixture life(GGML_TYPE_Q4_0, rng, static_cast<uint32_t>(skew_rows));
             return run_skew_case(life, cpu.get(), skew_rows, rng) ? 0 : 1;
         }
+        if (wide_experts > 0) {
+            return run_wide_phase_case(wide_experts, cpu.get(), rng) ? 0 : 1;
+        }
         const auto runs_type = [&](ggml_type type) {
             return filter_takes_type(types, type);
         };
-        // The capped and skewed cases first, each in its own process, so this one holds no model while a child runs.
+        // The capped, skewed and wide-phase cases first, each in its own process, so this one holds no model while a
+        // child runs.
         int failed       = 0;
         int ran_slot     = 0;
         int ran_children = 0;
@@ -1050,7 +1246,10 @@ int main(int argc, char ** argv) {
                     ++failed;
                 }
             }
-            ran_children = k_capped_cases + k_skew_cases;
+            if (!run_child_case("--wide-phase", k_wide_phase_experts)) {
+                ++failed;
+            }
+            ran_children = k_capped_cases + k_skew_cases + k_wide_phase_cases;
         }
         for (ggml_type type : k_types) {
             if (!runs_type(type)) {

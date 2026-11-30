@@ -85,9 +85,10 @@ dequant. These claims pin that shape:
       (a plain barrier, after the dequants, when there are none), holds every expert's lease until that barrier,
       and only then finishes or releases its scratch claim, whose release marker follows the barrier in queue order.
       The oneDNN primitive is not ordered with the queue (llama.cpp-dboi), so without the barrier a GEMM still
-      running could write the slot after the next dispatch claims it. One helper holds the leases, for this path
-      and for both success branches, and one helper drains (drain_submitted_phases), for this path and for a
-      deferred expert the phase loop declines (llama.cpp-8epx).
+      running could write the slot after the next dispatch claims it. The executor's lease hold holds the leases,
+      with `_or_keep`, for this path and for both success branches (retain_expert_leases_until forwards to its
+      hold_until), and its drain is the one drain (drain_submitted_phases forwards to it), for this path, for a
+      deferred expert the phase loop declines, and for an exception that unwinds the executor.
   (s) one type question for a host-staged weight (llama.cpp-3460): moe_pp_batched_takes_staged_type in
       moe-mmvq-tables.hpp is exactly a type without an immutable host recipe (moe_type_has_immutable_host_recipe:
       Q1_0 and NVFP4, whose host experts keep their own planned workspace, so NVFP4 is never staged although it has
@@ -150,6 +151,7 @@ FILES = {
     "tables": SYCL_DIR / "moe-mmvq-tables.hpp",
     "cost": SYCL_DIR / "moe-exec-cost.hpp",
     "convert": SYCL_DIR / "convert.cpp",
+    "convert_h": SYCL_DIR / "convert.hpp",
     "gemm": SYCL_DIR / "gemm.hpp",
     "common": SYCL_DIR / "common.hpp",
     "layer_plan": SYCL_DIR / "moe-layer-plan.hpp",
@@ -186,7 +188,7 @@ F16_KNOB = "GGML_SYCL_MOE_PP_ONEDNN_F16"
 # refusal already warns at default verbosity with the sizes, once per process.
 POST_CLAIM = [
     "EXPERT_NOT_LOCAL", "EXPERT_LAYOUT", "XMX_TILE_CAPS", "F16_TILED", "NO_DEQUANT", "SCRATCH_SIZE", "SCRATCH_CACHE",
-    "SCRATCH_RESERVE", "SCRATCH_SLOT", "SCRATCH_SLOT_SIZE", "PACKED_ROW_STAGING", "DEQUANT_PTR_STAGING", "GEMM",
+    "SCRATCH_RESERVE", "SCRATCH_SLOT", "SCRATCH_SLOT_SIZE", "PACKED_ROW_STAGING", "GEMM",
 ]
 # A decline after the dispatch took a staged ring slot, or on a weight the ring staged in full for this executor, is
 # printed whatever its cause (llama.cpp-3460): its staged experts then run on the CPU path.
@@ -240,16 +242,19 @@ RING_PUT_BACK_SLOT = "g_tensor_inventory_pp_moe_onednn_weight_slot_bytes = inven
 # The device test's capped cases: one Q4_0 case per cap, each in its own process.
 GROUP_CAPS = "constexpr int k_group_caps[] = { 1, 3 };"
 GROUP_EXACT = "groups != want_groups || group_experts != size_t(group_cap) || buffers != 2"
-# The GEMM stage's failure path: its head, the barrier on the GEMMs already submitted, the leases held to it, and the
-# scratch claim's release.
+# The GEMM stage's failure path: its head, the drain helper, which forwards to the lease hold's drain, and that drain:
+# the barrier on the GEMMs already submitted, the leases held to it, and the scratch claim's release.
 FAIL_HEAD = "auto gemm_stage_failed = [&](const char * what) -> bool {"
 DRAIN_HEAD = "auto drain_submitted_phases = [&]() {"
 DRAIN_CALL = "drain_submitted_phases(); if (tiled_claimed_op) {"
-FAIL_BARRIER = ("const sycl::event drained = gemm_events.empty() ? stream->ext_oneapi_submit_barrier() : "
-                "stream->ext_oneapi_submit_barrier(gemm_events);")
-FAIL_RETAIN = "retain_expert_leases_until(drained);"
-CLAIM_RELEASE = "batched_scratch_claim.finish_or_release();"
+HOLD_DRAIN_HEAD = "void drain() {"
+FAIL_BARRIER = ("const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() : "
+                "queue.ext_oneapi_submit_barrier(gemm_events);")
+FAIL_RETAIN = "hold_until(drained);"
+CLAIM_RELEASE = "claim.finish_or_release();"
 LEASE_HELPER = "auto retain_expert_leases_until = [&](const sycl::event & until) {"
+HOLD_TAKE_HEAD = "void take_leases() {"
+HOLD_UNTIL_HEAD = "void hold_until(const sycl::event & until) {"
 STAGED_TYPE = "moe_pp_batched_takes_staged_type"
 STAGED_TYPE_BODY = ("{ return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && "
                     "moe_mmvq_admission_supports_type(type) && "
@@ -1320,7 +1325,7 @@ def claim_r_failure_drain(s):
     if at < 0:
         return ["the lambda has no gemm_stage_failed helper"]
     fail_body = lam[at:match_close(lam, at + len(FAIL_HEAD) - 1)]
-    # The drain is one helper (llama.cpp-8epx), which the failure path calls once, before its XMX_TILED throw.
+    # The drain is one helper, which the failure path calls once, before its XMX_TILED throw.
     drain_at = lam.find(DRAIN_HEAD)
     if drain_at < 0 or drain_at > at:
         return ["the lambda has no drain_submitted_phases helper defined ahead of gemm_stage_failed"]
@@ -1328,7 +1333,13 @@ def claim_r_failure_drain(s):
         fails.append("a failed GEMM stage does not drain exactly once, before its XMX_TILED throw")
     if "ext_oneapi_submit_barrier" in fail_body:
         fails.append("a failed GEMM stage keeps a barrier of its own beside the shared drain")
-    body = lam[drain_at:match_close(lam, drain_at + len(DRAIN_HEAD) - 1)]
+    # The helper forwards to the lease hold's drain, which an unwind of the executor runs too.
+    if lam[drain_at:match_close(lam, drain_at + len(DRAIN_HEAD) - 1)] != DRAIN_HEAD + " lease_hold.drain(); }":
+        fails.append("drain_submitted_phases does not forward to the lease hold's drain")
+    hold_at = lam.find(HOLD_DRAIN_HEAD)
+    if hold_at < 0 or hold_at > drain_at or lam.count(HOLD_DRAIN_HEAD) != 1:
+        return fails + ["the lambda has no lease hold whose drain is defined once, ahead of drain_submitted_phases"]
+    body = lam[hold_at:match_close(lam, hold_at + len(HOLD_DRAIN_HEAD) - 1)]
     barrier, retain, release = body.find(FAIL_BARRIER), body.find(FAIL_RETAIN), body.find(CLAIM_RELEASE)
     if barrier < 0:
         fails.append("a failed GEMM stage does not barrier on the GEMMs it already submitted")
@@ -1342,17 +1353,23 @@ def claim_r_failure_drain(s):
         fails.append("a failed GEMM stage releases its scratch claim before it holds the experts' leases")
     helper_at = lam.find(LEASE_HELPER)
     helper = lam[helper_at:match_close(lam, helper_at + len(LEASE_HELPER) - 1)] if helper_at >= 0 else ""
-    for needle in ("for (pp_onednn_batched_expert & expert : active_experts) {",
-                   "leases.push_back(std::move(expert.lease));",
-                   "ggml_sycl::retain_handles_until_event(std::move(leases), until);"):
-        if needle not in helper:
-            fails.append(f"retain_expert_leases_until does not hold every expert's lease until its event (`{needle}`)")
+    if helper != LEASE_HELPER + " lease_hold.hold_until(until); }":
+        fails.append("retain_expert_leases_until does not forward to the lease hold's hold_until")
+    take_at, until_at = lam.find(HOLD_TAKE_HEAD), lam.find(HOLD_UNTIL_HEAD)
+    take = lam[take_at:match_close(lam, take_at + len(HOLD_TAKE_HEAD) - 1)] if take_at >= 0 else ""
+    until = lam[until_at:match_close(lam, until_at + len(HOLD_UNTIL_HEAD) - 1)] if until_at >= 0 else ""
+    for needle in ("for (pp_onednn_batched_expert & expert : experts) {",
+                   "leases.push_back(std::move(expert.lease));"):
+        if needle not in take:
+            fails.append(f"the lease hold does not gather every expert's lease (`{needle}`)")
+    if "ggml_sycl::retain_handles_until_event_or_keep(leases, until);" not in until:
+        fails.append("the lease hold does not hold the leases until its event, whole when the publication throws")
     if helper_at > drain_at:
         fails.append("retain_expert_leases_until is defined after the drain that calls it")
     if lam.count("retain_expert_leases_until(done);") != 2:
         fails.append("the two success branches do not hold the leases through retain_expert_leases_until(done)")
-    if lam.count("retain_handles_until_event(") != 1:
-        fails.append("the lambda holds leases outside retain_expert_leases_until")
+    if lam.count("retain_handles_until_event_or_keep(") != 1 or lam.count("retain_handles_until_event(") != 0:
+        fails.append("the lambda holds leases outside the lease hold")
     return fails
 
 
@@ -1558,6 +1575,99 @@ def claim_w_ring_claim_guard(s):
     return fails
 
 
+# The f16 arm's batched dequant carries its experts' source pointers to the kernel as argument bytes, at most
+# GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS per launch, a phase's experts in launches of that many. A deferred expert's ring
+# slot is known only after its window is staged, so a device table of those pointers needs an upload per window: a
+# copy from a host vector, which mem_copy stages through a pinned allocation, queued between the window's barrier and
+# its dequant, with the dequant waiting on it. With that upload, Qwen3.8's prompt on the B70 (IQ4_NL experts, a
+# 4065-token prompt) ran at 154-155 t/s; without it, at 207 t/s. The executor keeps one copy, the packed-row table's,
+# once per op.
+DEQUANT_CAP = "constexpr size_t GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS = 128;"
+DEQUANT_PHASE = "auto dequant_phase_batched = [&]("
+DEQUANT_SRCS = "std::array<const void *, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS> dequant_srcs{};"
+DEQUANT_CHUNK = "for (size_t first = phase_begin; first < phase_end; first += dequant_srcs.size()) {"
+DEQUANT_COUNT = "const size_t count = std::min(dequant_srcs.size(), phase_end - first);"
+DEQUANT_FILL = "dequant_srcs[i] = expert.ptr;"
+DEQUANT_DST = "sycl::half * const first_weights = phase_weights + (first - phase_begin) * weight_elems;"
+DEQUANT_CALL = ("ggml_sycl_dequant_batch_to_fp16( profiled_queue, src0->type, phase_layout, dequant_srcs.data(), "
+                "count, first_weights, static_cast<int64_t>(weight_elems), ne00, ne01, {});")
+DEQUANT_DECLINE = "if (!batched) { return first; } ++phase_launches;"
+DEQUANT_CALLER = ("const size_t batched_end = dequant_phase_batched(phase.begin, phase.end, phase_weights, "
+                  "phase_launches); for (size_t i = batched_end; i < phase.end; ++i) {")
+# After the per-expert dequant, the phase loop adds the experts the batched launches took (from the phase's start to
+# where dequant_phase_batched stopped) to the executor trace's batched_dequant=. A declined launch leaves its experts
+# to the per-expert dequant, whose output is the same, so the wide-phase device case reads that count and fails
+# unless it is every expert.
+DEQUANT_COUNTED = "pp_batched_dequant_experts += batched_end - phase.begin;"
+WIDE_DEQUANT_READ = 'g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=")'
+WIDE_DEQUANT_CHECK = 'batched_dequant != size_t(n_experts) ? "FAIL: per-expert-dequant" :'
+WIDE_DEQUANT_PASS = "return passed && aos == 1 && batched_dequant == size_t(n_experts) && mismatches == 0;"
+DEQUANT_TABLE = "struct dequant_src_table { const void * ptr[GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS];"
+DEQUANT_TABLE_BOUND = "static_assert(sizeof(dequant_src_table) <= 1024,"
+DEQUANT_REFUSE_N = "n_experts == 0 || n_experts > GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS"
+DEQUANT_TABLE_FILL = "if (srcs[e] == nullptr) { return std::nullopt; } table.ptr[e] = srcs[e];"
+# What the dequant may not do between a window's barrier and its kernels: copy, allocate, build a heap vector, wait.
+DEQUANT_FORBIDDEN = ("memcpy", "mem_copy", "scoped_unified_queue_temp", "unified_alloc", "std::vector", "wait(",
+                     "wait_and_throw", "pp_stream_windowed")
+
+
+def dequant_phase_body(lam):
+    at = lam.find(DEQUANT_PHASE)
+    if at < 0:
+        return None
+    open_pos = lam.find("{", lam.find(") -> size_t", at))
+    close = match_close(lam, open_pos) if open_pos >= 0 else -1
+    return lam[open_pos:close] if close > 0 else None
+
+
+def claim_x_dequant_srcs_by_value(s):
+    fails = []
+    lam = lambda_body(s["sycl"]) or ""
+    for gone in ("dequant_src_ptrs_dev", "scoped_unified_queue_temp<const void *>", "host_dequant_ptrs"):
+        if gone in lam:
+            fails.append(f"the executor still keeps `{gone}`: a device table of dequant source pointers")
+    copies = lam.count("ggml_sycl_safe_memcpy(")
+    if copies != 1:
+        fails.append(f"the executor makes {copies} ggml_sycl_safe_memcpy calls, want 1 (the packed-row table, once)")
+    body = dequant_phase_body(lam)
+    if body is None:
+        fails.append(f"`{DEQUANT_PHASE} ...) -> size_t` was not found in the executor")
+    else:
+        for bad in DEQUANT_FORBIDDEN:
+            if bad in body:
+                fails.append(f"dequant_phase_batched contains `{bad}`: the batched dequant must queue only kernels")
+        steps = (DEQUANT_SRCS, DEQUANT_CHUNK, DEQUANT_COUNT, DEQUANT_FILL, DEQUANT_DST, DEQUANT_CALL, DEQUANT_DECLINE)
+        at = 0
+        for step in steps:
+            found = body.find(step, at)
+            if found < 0:
+                fails.append(f"dequant_phase_batched lacks, in order: `{step}`")
+                break
+            at = found + len(step)
+        if body.count("ggml_sycl_dequant_batch_to_fp16(") != 1:
+            fails.append("dequant_phase_batched does not make exactly one ggml_sycl_dequant_batch_to_fp16 call")
+    if lam.count(DEQUANT_CALLER) != 1:
+        fails.append("the phase loop does not run the per-expert dequant from where dequant_phase_batched stopped")
+    if lam.count(DEQUANT_COUNTED) != 1 or not 0 <= lam.find(DEQUANT_CALLER) < lam.find(DEQUANT_COUNTED):
+        fails.append(f"the phase loop does not count, once and after the per-expert dequant, the experts the batched "
+                     f"launches took (`{DEQUANT_COUNTED}`)")
+    wide = one_definition(s["device_test"], "run_wide_phase_case") or ""
+    for term in (WIDE_DEQUANT_READ, WIDE_DEQUANT_CHECK, WIDE_DEQUANT_PASS):
+        if term not in wide:
+            fails.append(f"run_wide_phase_case does not fail unless the batched dequant took every expert (`{term}`)")
+    if DEQUANT_CAP not in s["convert_h"]:
+        fails.append(f"convert.hpp does not declare `{DEQUANT_CAP}`")
+    if DEQUANT_TABLE not in s["convert"] or DEQUANT_TABLE_BOUND not in s["convert"]:
+        fails.append("convert.cpp has no dequant_src_table of GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS pointers bounded to "
+                     "1 KiB of kernel arguments")
+    batch = one_definition(s["convert"], "ggml_sycl_dequant_batch_to_fp16") or ""
+    if DEQUANT_REFUSE_N not in batch:
+        fails.append("ggml_sycl_dequant_batch_to_fp16 does not refuse zero experts or more than the table holds")
+    if DEQUANT_TABLE_FILL not in batch:
+        fails.append("ggml_sycl_dequant_batch_to_fp16 does not copy each non-null source into its by-value table")
+    return fails
+
+
 CLAIMS = {
     "a": claim_a_one_table,
     "b": claim_b_table_types,
@@ -1582,6 +1692,7 @@ CLAIMS = {
     "u": claim_u_woq_arm,
     "v": claim_v_device_arm,
     "w": claim_w_ring_claim_guard,
+    "x": claim_x_dequant_srcs_by_value,
 }
 
 
@@ -1798,15 +1909,15 @@ MUTANTS = [
     ("q", "device_test", "true, group_cap) ? 0 : 1;", "true, group_cap) ? 0 : 0;"),
     ("q", "device_test", 'if (!run_child_case("--group-cap", cap)) { ++failed; }',
      'if (!run_child_case("--group-cap", cap)) { }'),
-    # No barrier on the GEMMs; the scratch released before the barrier; the leases not held; the helper holds none.
-    ("r", "sycl", FAIL_BARRIER, "const sycl::event drained = stream->ext_oneapi_submit_barrier();"),
+    # No barrier on the GEMMs; the scratch released before the barrier; the leases not held; the hold holds none.
+    ("r", "sycl", FAIL_BARRIER, "const sycl::event drained = queue.ext_oneapi_submit_barrier();"),
     ("r", "sycl", FAIL_BARRIER + " " + FAIL_RETAIN + " " + CLAIM_RELEASE,
      CLAIM_RELEASE + " " + FAIL_BARRIER + " " + FAIL_RETAIN),
     ("r", "sycl", FAIL_RETAIN, ""),
     # The failure path no longer drains, or keeps its own copy of the drain beside the helper.
     ("r", "sycl", DRAIN_CALL, "if (tiled_claimed_op) {"),
     ("r", "sycl", DRAIN_CALL, FAIL_BARRIER + " " + DRAIN_CALL),
-    ("r", "sycl", "ggml_sycl::retain_handles_until_event(std::move(leases), until);", ""),
+    ("r", "sycl", "ggml_sycl::retain_handles_until_event_or_keep(leases, until);", ""),
     ("s", "tables", "moe_mmvq_admission_supports_type(type) && moe_pp_batched_f16_supports_layout(",
      "moe_pp_batched_f16_supports_layout("),
     ("s", "tables", "return !ggml_sycl::moe_type_has_immutable_host_recipe(type) && ", "return "),
@@ -1923,6 +2034,39 @@ MUTANTS = [
     ("w", "sycl", RING_CLAIM_GUARD,
      "if (plan == nullptr && ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device) == 0) "
      "{ return false; }"),
+    # A device table of the pointers back beside the by-value one, or its upload from the host array per launch.
+    ("x", "sycl", DEQUANT_SRCS, "scoped_unified_queue_temp<const void *> dequant_src_ptrs_dev; " + DEQUANT_SRCS),
+    ("x", "sycl", DEQUANT_FILL, DEQUANT_FILL + " (void) ggml_sycl_safe_memcpy(*stream, nullptr, dequant_srcs.data(), "
+     "count * sizeof(const void *), {});"),
+    # A host vector built per phase, or a host wait in front of the launch.
+    ("x", "sycl", DEQUANT_SRCS, "std::vector<const void *> dequant_srcs;"),
+    ("x", "sycl", DEQUANT_FILL, DEQUANT_FILL + " stream->wait();"),
+    # The windowed path apart from the other again.
+    ("x", "sycl", DEQUANT_CHUNK, "if (pp_stream_windowed) { } " + DEQUANT_CHUNK),
+    # A launch handed the whole phase, past the table's capacity; one launch per phase, never offset; the wrong
+    # destination for a later launch.
+    ("x", "sycl", DEQUANT_COUNT, "const size_t count = phase_end - first;"),
+    ("x", "sycl", DEQUANT_CHUNK, "for (size_t first = phase_begin; first < phase_end; first = phase_end) {"),
+    ("x", "sycl", DEQUANT_DST, "sycl::half * const first_weights = phase_weights;"),
+    # Every launch handed the phase's start instead of its own destination, or a second launch of the same experts.
+    ("x", "sycl", DEQUANT_CALL, DEQUANT_CALL.replace("count, first_weights,", "count, phase_weights,")),
+    ("x", "sycl", DEQUANT_DECLINE, DEQUANT_DECLINE + " (void) ggml_sycl_dequant_batch_to_fp16(*stream, src0->type, "
+     "phase_layout, dequant_srcs.data(), count, first_weights, static_cast<int64_t>(weight_elems), ne00, ne01, {});"),
+    # A declined launch leaving its experts to nobody, or the per-expert loop redoing the batched ones.
+    ("x", "sycl", DEQUANT_DECLINE, "++phase_launches;"),
+    ("x", "sycl", DEQUANT_CALLER, DEQUANT_CALLER.replace("size_t i = batched_end;", "size_t i = phase.begin;")),
+    # The trace counting the whole phase as batched, whatever its launches took; the wide-phase case without the
+    # verdict on that count, or passing whatever the count is.
+    ("x", "sycl", DEQUANT_COUNTED, "pp_batched_dequant_experts += phase.end - phase.begin;"),
+    ("x", "device_test", WIDE_DEQUANT_CHECK, ""),
+    ("x", "device_test", WIDE_DEQUANT_PASS, WIDE_DEQUANT_PASS.replace(" && batched_dequant == size_t(n_experts)", "")),
+    # The cap past the measured 2 KiB argument ceiling, the bound gone, a launch past the table, a source unchecked
+    # or never copied.
+    ("x", "convert_h", DEQUANT_CAP, "constexpr size_t GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS = 256;"),
+    ("x", "convert", DEQUANT_TABLE_BOUND, "static_assert(true,"),
+    ("x", "convert", DEQUANT_REFUSE_N, "n_experts == 0"),
+    ("x", "convert", DEQUANT_TABLE_FILL, "table.ptr[e] = srcs[e];"),
+    ("x", "convert", DEQUANT_TABLE_FILL, "if (srcs[e] == nullptr) { return std::nullopt; }"),
 ]
 
 

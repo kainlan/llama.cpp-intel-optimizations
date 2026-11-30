@@ -24899,6 +24899,77 @@ constexpr uint32_t test_move_owner_slot() {
     return MODEL_SLOT_COUNT - 1;
 }
 
+// A host_task that holds an in-order queue shut until open(), so the command submitted right behind it (`behind`) is
+// still queued, as a kernel that has not finished reading is. The host_task shares the gate's state, so the state
+// outlives whichever of the two ends last. The destructor opens the gate and waits a bounded time for `behind`, so no
+// return of a case leaves the queue blocked for the fixture's teardown or the next case; a wait that runs out fails the
+// case through the teardown count the runner reads.
+struct test_loan_queue_gate {
+    struct state {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        bool                    open = false;
+    };
+
+    std::shared_ptr<state> shared = std::make_shared<state>();
+    sycl::event            behind;
+    bool                   shut = false;
+
+    test_loan_queue_gate() = default;
+
+    test_loan_queue_gate(const test_loan_queue_gate &)             = delete;
+    test_loan_queue_gate & operator=(const test_loan_queue_gate &) = delete;
+
+    ~test_loan_queue_gate() {
+        constexpr int wait_ms = 5000;
+        if (shut && !open(wait_ms)) {
+            fprintf(stderr, "ERROR: test_loan_queue_gate: the command behind the gate did not finish in %d ms\n",
+                    wait_ms);
+            g_test_loan_teardown_failures.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // Submits the gate to `queue`. The caller submits the command it holds next, and keeps that command's event in
+    // `behind`.
+    void close(sycl::queue & queue) {
+        std::shared_ptr<state> s = shared;
+        queue.submit([&](sycl::handler & h) {
+            h.host_task([s] {
+                std::unique_lock<std::mutex> lock(s->mutex);
+                s->cv.wait(lock, [&] { return s->open; });
+            });
+        });
+        shut = true;
+    }
+
+    // Opens the gate, then polls `behind` for up to timeout_ms; whether it completed. Opening twice is harmless. A
+    // status query that throws reads as not complete, so a failed command runs the wait out rather than passing.
+    bool open(int timeout_ms) {
+        {
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            shared->open = true;
+        }
+        shared->cv.notify_all();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            bool complete = false;
+            try {
+                complete = behind.get_info<sycl::info::event::command_execution_status>() ==
+                           sycl::info::event_command_status::complete;
+            } catch (const sycl::exception &) {
+                complete = false;
+            }
+            if (complete) {
+                return true;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+};
+
 // n_layers x (gate, up, down) tensors of n_experts 1 MiB experts each, under cache ids no model registered.
 struct test_loan_fixture {
     int                                                 device    = 0;
@@ -25521,19 +25592,24 @@ struct test_loan_fixture {
     // drains for up to 2 s. AT_BOUNDARY checks once, after the loan's own boundary drain and the one pass synchronize
     // runs after it, with no polling. DRAIN_TIMES_OUT holds the drain worker on the loan's first retained record, so
     // the boundary's drain times out: the entries must survive that boundary's pass, and the next pass, once the worker
-    // goes, must reclaim them.
-    enum class reclaim_check { POLL, AT_BOUNDARY, DRAIN_TIMES_OUT };
+    // goes, must reclaim them. READER_IN_FLIGHT runs the loan while a kernel that reads a table naming the entries is
+    // still queued behind `reader`'s gate: the boundary's drain times out on the barrier the dropped views wait for,
+    // the entries must survive that boundary's pass, and the first pass after the kernel ends and the store drains
+    // must reclaim them.
+    enum class reclaim_check { POLL, AT_BOUNDARY, DRAIN_TIMES_OUT, READER_IN_FLIGHT };
 
     // A loan of bytes_wanted run at the graph boundary, which must lend n_expected triplets; then each lent device
     // entry is reclaimed and its storage handed back, so a refill meets no withdrawn entry under the ids it re-admits.
     // `freed`, when given, receives the loan's bytes_freed; `check` says how the reclaim is checked; `loaned`, when
     // given, receives the loan's whole result, of which `freed` duplicates bytes_freed for the cases that need no more.
+    // `reader` is the shut gate a READER_IN_FLIGHT check opens once the entries have survived the boundary's pass.
     std::string lend(size_t                           bytes_wanted,
                      uint32_t                         n_expected,
                      int                              host_expert,
                      size_t *                         freed  = nullptr,
                      reclaim_check                    check  = reclaim_check::POLL,
-                     ::ggml_sycl_expert_loan_result * loaned = nullptr) {
+                     ::ggml_sycl_expert_loan_result * loaned = nullptr,
+                     test_loan_queue_gate *           reader = nullptr) {
         const device_bytes                     before   = sample();
         const ::ggml_sycl_expert_loan_resolver resolver = this->resolver();
         ::ggml_sycl_expert_loan_result         result;
@@ -25643,6 +25719,42 @@ struct test_loan_fixture {
                 }
                 boundary_pass();
                 return reclaimed() ? std::string() : not_reclaimed("at the pass after a timed-out boundary drain");
+            case reclaim_check::READER_IN_FLIGHT:
+                // The control: a kernel still queued behind the gate reads a table that named the entries, so the
+                // barrier the dropped views were retained to cannot complete, and the boundary's bounded drain gives
+                // up. With no graph gate set, nothing but those views can keep the entries through the pass below.
+                if (drained || !reader || !reader->shut) {
+                    return test_loan_fail(
+                        "the boundary drain did not time out with the reader gated (drained=%d gated=%d)",
+                        (int) drained, (int) (reader && reader->shut));
+                }
+                if (unified_cache_is_graph_compute_active()) {
+                    return "the graph gate is set, so the deferred-free pass would erase nothing whatever held the "
+                           "entries";
+                }
+                // The boundary drain is 100 ms, and the drain worker takes records in order: on a loaded host the
+                // loan's D2H copies, retained ahead of the views, can outlast it alone. Those copies run on the DMA
+                // queue, not the gated one, so a 2 s drain that still times out is waiting on the views' barrier
+                // behind the reader.
+                if (drain_retained_handles(true, 2000)) {
+                    return "the retained store drained within 2 s more with the reader gated, so the loan's views "
+                           "were not held behind it";
+                }
+                GGML_LOG_WARN("[TEST] boundary drain timed out with the reader gated\n");
+                boundary_pass();
+                if (entries_present() != 3 * lent.size()) {
+                    return test_loan_fail(
+                        "%zu of the %zu lent device entries survived a pass while a queued kernel read their table",
+                        entries_present(), 3 * lent.size());
+                }
+                if (!reader->open(5000)) {
+                    return "the reader did not finish within 5 s of its gate opening";
+                }
+                if (!drain_retained_handles(true, 5000)) {
+                    return "the loan's retained views did not drain once the reader finished";
+                }
+                boundary_pass();
+                return reclaimed() ? std::string() : not_reclaimed("at the pass after the reader finished");
         }
         return "unknown reclaim check";
     }
@@ -27590,8 +27702,44 @@ static std::string test_expert_loan_pointer_table_leases_case(test_loan_fixture:
     }
     const std::vector<test_plan_placement> placements = test_plan_placements(*published);
 
+    // The reader: a kernel on the stream that reads expert 2 through slot 0's device table, queued behind a shut gate
+    // so it has not run when the loan drops the table's leases. It holds no lease of its own, so only the views the
+    // loan retains behind its barrier on this same in-order queue keep the entry it reads. Declared after the fixture
+    // and the context, so it opens before either goes, on every return.
+    test_loan_queue_gate reader;
+    if (check == test_loan_fixture::reclaim_check::READER_IN_FLIGHT) {
+        sycl::queue * stream = ctx.stream();
+        // The loan's copies run on the cache's DMA queue. On the stream they would queue behind the gate too, and the
+        // boundary's drain would time out on their retained owners whatever held the views.
+        if (&fx.cache->get_dma_queue() == stream) {
+            return "the cache's DMA queue is the stream, so the loan's copies would queue behind the reader";
+        }
+        // An empty store first, so the drain that times out waits on the loan's records alone.
+        if (!drain_retained_handles(true, 5000)) {
+            return "the retained store did not drain before the reader was queued";
+        }
+        const void * const * table = static_cast<const void * const *>(fx.extras[0]->moe_ptrs_ptr(fx.device));
+        if (!table) {
+            return "slot 0 has no device table to read";
+        }
+        // A survival check that fails returns with the reader still queued, and it then reads expert 2's reclaimed
+        // room. That room stays mapped once the entry is erased only while this cache's VRAM arena is active.
+        if (!fx.cache->arena_active()) {
+            return "the cache's VRAM arena is not active, so a reader left queued past a failed survival check could "
+                   "read freed device memory";
+        }
+        reader.close(*stream);
+        reader.behind = stream->submit([&](sycl::handler & h) {
+            h.single_task([=] {
+                const volatile unsigned char * expert = static_cast<const unsigned char *>(table[2]);
+                (void) expert[0];
+            });
+        });
+    }
+
     ::ggml_sycl_expert_loan_result loan;
-    if (std::string why = fx.lend(3 * charge, 1, /*host_expert=*/3, /*freed=*/nullptr, check, &loan); !why.empty()) {
+    if (std::string why = fx.lend(3 * charge, 1, /*host_expert=*/3, /*freed=*/nullptr, check, &loan, &reader);
+        !why.empty()) {
         for (int s = 0; s < 3; ++s) {
             why += "; " + fx.device_entry_holders(0, s, 2);
         }
@@ -27645,6 +27793,13 @@ std::string test_expert_loan_reclaims_pointer_table_leases() {
 // the pass after the worker goes erases them and returns their room.
 std::string test_expert_loan_reclaims_after_a_timed_out_boundary_drain() {
     return test_expert_loan_pointer_table_leases_case(test_loan_fixture::reclaim_check::DRAIN_TIMES_OUT);
+}
+
+// A kernel still queued to read a table that named the loan's entries: the views the loan dropped wait behind a
+// barrier on the device's execution queue, so the entries outlive the boundary's pass until the kernel ends, with no
+// graph gate set, and the first pass after it erases them and returns their room.
+std::string test_expert_loan_keeps_entries_a_reading_kernel_holds() {
+    return test_expert_loan_pointer_table_leases_case(test_loan_fixture::reclaim_check::READER_IN_FLIGHT);
 }
 
 // The bulk refill's WARN for `readmitted` of `lent` triplets at decode graph 1 after the prompt, as the boundary
@@ -74195,9 +74350,40 @@ std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> ggml_sycl_get_cached_m
     return built;
 }
 
+// Puts a replaced lease bag back together when the replacement throws. The new leases and the old ones go back into
+// the bag wherever the throw left them: still in the bag (the barrier threw before they were taken) or taken out for
+// their publication, which leaves them whole when it throws. Every move lands in room the setter reserved before
+// anything left the bag, and a mem_handle moves without throwing, so the restore neither allocates nor throws. A guard,
+// not a handler: the throw goes on to the caller as it was raised.
+struct moe_lease_bag_restore_on_throw {
+    ggml_sycl::moe_lease_bag &           bag;
+    std::vector<ggml_sycl::mem_handle> & fresh;
+    std::vector<ggml_sycl::mem_handle> & taken;
+    bool                                 dismissed = false;
+
+    ~moe_lease_bag_restore_on_throw() {
+        if (dismissed) {
+            return;
+        }
+        std::vector<ggml_sycl::mem_handle> held = bag.take_all();
+        for (ggml_sycl::mem_handle & lease : held) {
+            fresh.push_back(std::move(lease));
+        }
+        for (ggml_sycl::mem_handle & lease : taken) {
+            fresh.push_back(std::move(lease));
+        }
+        taken.clear();
+        bag.assign(std::move(fresh));
+    }
+};
+
 // On return, the replaced leases stay alive behind a barrier on `stream` (a reference: there is always a queue), the
 // queue of every kernel that reads the table, so one queued before the replacement finds its pointers leased. A throw
-// from the barrier or the retain releases both lease sets, and the caller must treat that as a failed replacement.
+// from the barrier or the publication releases no lease on the unwinding thread: it leaves the bag holding the old
+// leases and the new ones, an over-hold until the next replacement retains them all behind its own barrier. A throw
+// from the lock, the reserve or the table handle's append comes before anything leaves the bag: the bag keeps the old
+// leases, and the new ones are released with this by-value parameter. Under graph recording nothing leaves the bag,
+// and a throw releases the new leases not yet appended to it. The throw goes on to the caller as it was raised.
 static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *            extra,
                                                int                                device,
                                                std::vector<ggml_sycl::mem_handle> leases,
@@ -74209,9 +74395,12 @@ static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *          
     auto &                                                    w = extra->weight();
     std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped;
     std::lock_guard<std::mutex>                               lock(w.moe_ptr_table_bundle_mutex[device]);
-    dropped = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
-    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
+    dropped              = w.invalidate_moe_ptr_table_cached_bundle_locked(device);
     auto & active_leases = extra->weight().moe_expert_ptrs_leases[device];
+    // Room for the table's handle and for every old lease beside the new ones, made before anything leaves the bag, so
+    // the restore below puts them all back without allocating.
+    leases.reserve(leases.size() + 1 + active_leases.size());
+    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);
     if (g_ggml_sycl_graph_recording) {
         if (!leases.empty()) {
             std::vector<ggml_sycl::mem_handle> graph_leases = leases;
@@ -74224,11 +74413,45 @@ static void ggml_sycl_set_moe_ptr_table_leases(ggml_tensor_extra_gpu *          
     }
 
     if (!active_leases.empty()) {
-        std::vector<ggml_sycl::mem_handle> old_leases = active_leases.take_all();
-        ggml_sycl::retain_handles_until_event(std::move(old_leases), stream.ext_oneapi_submit_barrier());
+        std::vector<ggml_sycl::mem_handle> old_leases;
+        moe_lease_bag_restore_on_throw     restore{ active_leases, leases, old_leases };
+        const sycl::event                  replaced = stream.ext_oneapi_submit_barrier();
+        old_leases                                  = active_leases.take_all();
+        ggml_sycl::retain_handles_until_event_or_keep(old_leases, replaced);
+        restore.dismissed = true;
     }
     active_leases.assign(std::move(leases));
 }
+
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_RETAINED_PUBLICATION_TESTING)
+namespace ggml_sycl {
+bool test_moe_ptr_table_replace_leases(std::vector<mem_handle>   old_leases,
+                                       std::vector<mem_handle>   new_leases,
+                                       sycl::queue &             queue,
+                                       bool                      fail_publication,
+                                       std::vector<mem_handle> * bag_after) {
+    // The hook fires on the next publication of a non-empty vector, so it is armed only when the second call publishes
+    // the leases the first one put in the bag.
+    const bool            arm = fail_publication && !old_leases.empty();
+    ggml_tensor_extra_gpu extra{};
+    ggml_sycl_set_moe_ptr_table_leases(&extra, 0, std::move(old_leases), queue);
+    if (arm) {
+        fail_next_retained_handle_publication_for_test();
+    }
+    bool threw = false;
+    try {
+        ggml_sycl_set_moe_ptr_table_leases(&extra, 0, std::move(new_leases), queue);
+    } catch (const std::bad_alloc &) {
+        threw = true;
+    }
+    bag_after->clear();
+    for (const mem_handle & lease : extra.weight().moe_expert_ptrs_leases[0]) {
+        bag_after->push_back(lease);
+    }
+    return threw;
+}
+}  // namespace ggml_sycl
+#endif
 
 void ggml_sycl_retain_moe_ptr_table_leases_until_event(ggml_tensor_extra_gpu * extra, int device, sycl::event event) {
     if (!extra || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
@@ -90464,7 +90687,7 @@ static void mxfp4_pp_batched_profile_print_and_reset() {
         // Timing comes from the gemm_begin/end bracket around the whole
         // dispatch loop (one combined span for every group), NOT from
         // gemm_events' own profiling info -- see mxfp4_pp_dispatch_record's
-        // declaration comment / the gemm_events declaration comment at the
+        // declaration comment / the comment after gemm_events' reserve at the
         // push site for why those per-group timestamps are a documented-
         // unreliable barrier artifact on the shipped 2-D arm. gemm_
         // group_count is still used here, for the 2-D/3-D label split.
@@ -90864,8 +91087,8 @@ static void mxfp4_pp_batched_profile_print_and_reset() {
     // repack/stage/gemm-block intervals. NOTE the gemm dispatch is one
     // OPAQUE interval here (gemm_profile_begin/end), not sub-divided per
     // group or per expert-execute -- gemm_events' own per-group timestamps
-    // are a documented-unreliable barrier artifact (see the gemm_events
-    // declaration comment), so idle time INSIDE the gemm block is invisible
+    // are a documented-unreliable barrier artifact (see the comment after
+    // gemm_events' reserve), so idle time INSIDE the gemm block is invisible
     // to this instrument; only idle time AROUND it (before/after, relative
     // to repack/stage) is measured. A small idle reading around a large
     // remaining "other" would itself point at that blind spot.
@@ -101526,10 +101749,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // window_begin's answers in the phase loop below, llama.cpp-8epx) and the line prints it as staged=.
             // pp_windows counts those window_begin calls and pp_window_misses their misses, for the [PP-MOE] line and
             // the executor trace.
-            size_t     pp_staged_experts    = 0;
-            size_t     pp_windows           = 0;
-            uint32_t   pp_window_misses     = 0;
-            const auto warn_batched_refusal = [&](moe_pp_batched_refusal refusal, const char * detail) {
+            size_t     pp_staged_experts          = 0;
+            size_t     pp_windows                 = 0;
+            uint32_t   pp_window_misses           = 0;
+            // Active experts the f16 arm's batched dequant launches took, over all phases (the executor trace).
+            size_t     pp_batched_dequant_experts = 0;
+            const auto warn_batched_refusal       = [&](moe_pp_batched_refusal refusal, const char * detail) {
                 if ((pp_f16_batched_trace || moe_pp_batched_refusal_after_claim(refusal) || pp_staged_experts > 0 ||
                      pp_onednn_batched_claims_staged_layer) &&
                     ggml_sycl_moe_pp_batched_refusal_first(ctx.device, refusal)) {
@@ -102118,10 +102343,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             if (!packed_rows_dev.alloc(*stream, ctx.device, packed_rows.size(), "moe_pp_packed_rows")) {
                 return reject_batched(moe_pp_batched_refusal::PACKED_ROW_STAGING, nullptr);
             }
-            scoped_unified_queue_temp<const void *> dequant_src_ptrs_dev;
-            if (!pp_woq_arm && !dequant_src_ptrs_dev.alloc(*stream, ctx.device, active_count, "moe_pp_dequant_ptrs")) {
-                return reject_batched(moe_pp_batched_refusal::DEQUANT_PTR_STAGING, nullptr);
-            }
 
             // Admission has already refused a zero planned ring depth, so the
             // runtime helper's 0 -> 1 substitution is unreachable from here; it
@@ -102183,27 +102404,95 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             batched_scratch_claim.mark_used();
             // Every decline from here on follows device work this dispatch submitted (see pp_batched_submitted).
             pp_batched_submitted = true;
+            // The expert leases and the scratch slot this dispatch's submissions may still read, held from the first
+            // submission on. drain() submits a barrier behind every GEMM submitted so far (the oneDNN GEMMs are not
+            // ordered with this queue, so a plain barrier would not order the slot), retains every expert's lease to it
+            // and then finishes the claim, whose marker follows the barrier; hold_until() retains the leases to an
+            // event the caller chose. The leases are held once. The destructor drains on any exit that has not held
+            // them, an exception included, and lets nothing escape: the publication leaves `leases` whole when it
+            // throws (retain_handles_until_event_or_keep), so when the barrier or the publication throws the leases
+            // are kept (keep_handles_after_failed_wait parks them, or leaks them when they cannot be parked), not
+            // released under a dequant or repack that may still read them, unless not even the leak can be allocated
+            // (the handler says which at ERROR). Nothing here waits. The constructor reserves room for every lease
+            // before the first submission, so gathering them never allocates.
+            struct pp_onednn_batched_lease_hold {
+                sycl::queue &                           queue;
+                std::vector<pp_onednn_batched_expert> & experts;
+                const std::vector<sycl::event> &        gemm_events;
+                pp_moe_onednn_scratch_claim &           claim;
+                std::vector<ggml_sycl::mem_handle>      leases;
+                bool                                    held = false;
+
+                pp_onednn_batched_lease_hold(sycl::queue &                           submit_queue,
+                                             std::vector<pp_onednn_batched_expert> & active,
+                                             const std::vector<sycl::event> &        submitted_gemms,
+                                             pp_moe_onednn_scratch_claim &           scratch_claim) :
+                    queue(submit_queue),
+                    experts(active),
+                    gemm_events(submitted_gemms),
+                    claim(scratch_claim) {
+                    leases.reserve(experts.size());
+                }
+
+                pp_onednn_batched_lease_hold(const pp_onednn_batched_lease_hold &)             = delete;
+                pp_onednn_batched_lease_hold & operator=(const pp_onednn_batched_lease_hold &) = delete;
+
+                ~pp_onednn_batched_lease_hold() {
+                    if (held) {
+                        return;
+                    }
+                    try {
+                        drain();
+                    } catch (...) {
+                        // A destructor cannot rethrow without terminating, and keeping the leases is noexcept.
+                        take_leases();
+                        const size_t count = leases.size();
+                        const bool   kept  = ggml_sycl::keep_handles_after_failed_wait(leases);
+                        // A throw from the claim's finish comes after the publication took the leases: none to keep.
+                        if (count != 0) {
+                            GGML_LOG_ERROR(
+                                "[MoE] prompt batched executor: %zu expert leases could not be held until "
+                                "a barrier; they are %s\n",
+                                count, kept ? "kept, not released" : "released: no memory was left to keep them");
+                        }
+                    }
+                }
+
+                // Moves each expert's lease into `leases`, in the room the constructor reserved.
+                void take_leases() {
+                    for (pp_onednn_batched_expert & expert : experts) {
+                        if (expert.lease.valid()) {
+                            leases.push_back(std::move(expert.lease));
+                        }
+                    }
+                }
+
+                void hold_until(const sycl::event & until) {
+                    if (held) {
+                        return;
+                    }
+                    take_leases();
+                    ggml_sycl::retain_handles_until_event_or_keep(leases, until);
+                    held = true;
+                }
+
+                void drain() {
+                    const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() :
+                                                                      queue.ext_oneapi_submit_barrier(gemm_events);
+                    hold_until(drained);
+                    claim.finish_or_release();
+                }
+            };
+            // Declared after active_experts and the claim, and after the GEMM events its drain reads, so an unwind runs
+            // the drain while all three still exist.
+            std::vector<sycl::event>     gemm_events;
+            pp_onednn_batched_lease_hold lease_hold(*stream, active_experts, gemm_events, batched_scratch_claim);
 
             // The packed-row table's upload: the gather waits for it and the row map; the scatter runs after the
             // gather on the in-order queue.
             const sycl::event packed_rows_ready =
                 ggml_sycl_safe_memcpy(*stream, packed_rows_dev.get(), packed_rows.data(),
                                       packed_rows.size() * sizeof(ggml_sycl::moe_pp_packed_row), {});
-
-            // Non-windowed f16 arm: all expert pointers are resolved, so stage the pointer table once.
-            std::vector<const void *>  host_dequant_ptrs;
-            std::optional<sycl::event> dequant_ptrs_ready;
-            if (!pp_woq_arm && !pp_stream_windowed) {
-                host_dequant_ptrs.reserve(active_count);
-                for (const pp_onednn_batched_expert & expert : active_experts) {
-                    host_dequant_ptrs.push_back(expert.ptr);
-                }
-                if (ggml_sycl::moe_pp_validate_ptr_span(host_dequant_ptrs, 0, active_count, active_count)) {
-                    dequant_ptrs_ready = ggml_sycl_safe_memcpy(
-                        *stream, dequant_src_ptrs_dev.get(), host_dequant_ptrs.data(),
-                        active_count * sizeof(const void *), {});
-                }
-            }
 
             // The device experts' ready events. A deferred expert's copy is ordered by its window's own barrier, in
             // the phase loop (llama.cpp-8epx): it is not submitted yet.
@@ -102438,70 +102727,60 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 });
             };
 
-            // Batched per-phase f16 dequant: submits one ggml_sycl_profile_submit kernel over all experts in the
-            // phase when the phase has a uniform layout supported by ggml_sycl_dequant_batch_to_fp16.
-            auto try_dequant_phase_batched = [&](size_t       phase_begin,
-                                                 size_t       phase_end,
-                                                 sycl::half * phase_weights,
-                                                 uint32_t &   phase_launches) -> bool {
-                bool batched = false;
-                if (pp_mxfp4_labels || dequant_src_ptrs_dev.get() == nullptr) {
-                    return batched;
+            // The f16 arm's batched dequant of a phase whose experts share a layout with a batched kernel: one launch
+            // per GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS experts, each handed its experts' source pointers as kernel
+            // argument bytes. A deferred expert's ring slot is known only once its window is staged, so a device
+            // table of these pointers would need an upload per window: a copy from host memory, staged through a
+            // pinned allocation, queued between the window's barrier and its dequant, the dequant waiting on it.
+            // Here no copy is queued: each launch queues its kernel, after the window's barrier and the half's readers
+            // on this in-order queue, and a launch it cannot make queues an empty barrier in its place. Returns where
+            // it stopped: phase_end, or the first expert of a launch it could not make (none of its experts was
+            // submitted), which the per-expert dequant takes from there.
+            auto dequant_phase_batched = [&](size_t phase_begin, size_t phase_end, sycl::half * phase_weights,
+                                             uint32_t & phase_launches) -> size_t {
+                if (pp_mxfp4_labels) {
+                    return phase_begin;
                 }
                 layout_mode phase_layout = GGML_LAYOUT_AOS;
                 if (!ggml_sycl::moe_pp_phase_uniform_layout(
                         active_experts, phase_begin, phase_end,
-                        [](const pp_onednn_batched_expert & e) { return e.layout; }, &phase_layout)) {
-                    return batched;
+                        [](const pp_onednn_batched_expert & e) { return e.layout; }, &phase_layout) ||
+                    !ggml_sycl_dequant_batch_supports_layout(src0->type, phase_layout)) {
+                    return phase_begin;
                 }
-                if (!ggml_sycl_dequant_batch_supports_layout(src0->type, phase_layout)) {
-                    return batched;
-                }
-                const size_t             phase_count = phase_end - phase_begin;
-                std::vector<sycl::event> dequant_deps;
-                if (pp_stream_windowed) {
-                    std::vector<const void *> phase_ptrs;
-                    phase_ptrs.reserve(phase_count);
-                    for (size_t i = phase_begin; i < phase_end; ++i) {
-                        phase_ptrs.push_back(active_experts[i].ptr);
+                std::array<const void *, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS> dequant_srcs{};
+                for (size_t first = phase_begin; first < phase_end; first += dequant_srcs.size()) {
+                    const size_t count = std::min(dequant_srcs.size(), phase_end - first);
+                    for (size_t i = 0; i < count; ++i) {
+                        const pp_onednn_batched_expert & expert = active_experts[first + i];
+                        dequant_srcs[i]                         = expert.ptr;
                     }
-                    if (!ggml_sycl::moe_pp_validate_ptr_span(phase_ptrs, 0, phase_count, active_count - phase_begin)) {
-                        return batched;
-                    }
-                    const sycl::event copy_event = ggml_sycl_safe_memcpy(
-                        *stream, dequant_src_ptrs_dev.get() + phase_begin, phase_ptrs.data(),
-                        phase_count * sizeof(const void *), {});
-                    dequant_deps.push_back(copy_event);
-                } else {
-                    if (!dequant_ptrs_ready.has_value() ||
-                        !ggml_sycl::moe_pp_validate_ptr_span(host_dequant_ptrs, phase_begin, phase_end,
-                                                             active_count)) {
-                        return batched;
-                    }
-                    dequant_deps.push_back(*dequant_ptrs_ready);
-                }
+                    sycl::half * const first_weights = phase_weights + (first - phase_begin) * weight_elems;
 
-                ggml_sycl_profile_label dequant_label{};
-                dequant_label.name       = pp_dequant_label_name;
-                dequant_label.category   = "moe.pp.dequant";
-                dequant_label.queue_kind = "compute";
-                dequant_label.metadata   = "phase=expert_dequant_f16;batched=1";
-                dequant_label.device     = ctx.device;
-                dequant_label.bytes      = phase_count * weight_elems * sizeof(sycl::half);
-                (void) ggml_sycl_profile_submit(*stream, dequant_label, [&](sycl::queue & profiled_queue) {
-                    const std::optional<sycl::event> ev = ggml_sycl_dequant_batch_to_fp16(
-                        profiled_queue, src0->type, phase_layout, dequant_src_ptrs_dev.get() + phase_begin,
-                        phase_count, phase_weights, static_cast<int64_t>(weight_elems), ne00, ne01, dequant_deps);
-                    if (ev) {
-                        batched = true;
-                        return *ev;
+                    ggml_sycl_profile_label dequant_label{};
+                    dequant_label.name       = pp_dequant_label_name;
+                    dequant_label.category   = "moe.pp.dequant";
+                    dequant_label.queue_kind = "compute";
+                    dequant_label.metadata   = "phase=expert_dequant_f16;batched=1";
+                    dequant_label.device     = ctx.device;
+                    dequant_label.bytes      = count * weight_elems * sizeof(sycl::half);
+                    bool batched             = false;
+                    (void) ggml_sycl_profile_submit(*stream, dequant_label, [&](sycl::queue & profiled_queue) {
+                        const std::optional<sycl::event> ev = ggml_sycl_dequant_batch_to_fp16(
+                            profiled_queue, src0->type, phase_layout, dequant_srcs.data(), count, first_weights,
+                            static_cast<int64_t>(weight_elems), ne00, ne01, {});
+                        if (ev) {
+                            batched = true;
+                            return *ev;
+                        }
+                        return profiled_queue.ext_oneapi_submit_barrier();
+                    });
+                    if (!batched) {
+                        return first;
                     }
-                    return profiled_queue.ext_oneapi_submit_barrier();
-                });
-                if (batched) {
                     ++phase_launches;
                 }
-                return batched;
+                return phase_end;
             };
 
             // llama.cpp-348c: the phases the GEMMs run in. The WOQ arm, and an f16 arm whose slot holds every active
@@ -102568,7 +102847,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // dependency, then barrier again on every GEMM's own completion
             // event so every later submission on this in-order queue -- the
             // one scatter launch and the done marker -- observes it.
-            std::vector<sycl::event> gemm_events;
             gemm_events.reserve(gemm_groups.size() + phases.size());
             // llama.cpp-6405 fix cycle (F1, BLOCKING -- confirmed on hardware:
             // woq_gemm=0.000 ms/459-462 on both B70 and B50 profiling runs):
@@ -102610,32 +102888,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             std::optional<sycl::event> gemm_profile_begin;
             std::optional<sycl::event> gemm_profile_end;
 
-            // Holds every active expert's lease until `until` completes: the dequants read the expert from its
-            // lease, so the lease outlives them. Used on the failure path below and by both success branches.
+            // Holds every active expert's lease until `until` completes: the dequants and the repacks read each expert
+            // through its lease, so the lease outlives them. Both success branches use it.
             auto retain_expert_leases_until = [&](const sycl::event & until) {
-                std::vector<ggml_sycl::mem_handle> leases;
-                leases.reserve(active_experts.size());
-                for (pp_onednn_batched_expert & expert : active_experts) {
-                    if (expert.lease.valid()) {
-                        leases.push_back(std::move(expert.lease));
-                    }
-                }
-                if (!leases.empty()) {
-                    ggml_sycl::retain_handles_until_event(std::move(leases), until);
-                }
+                lease_hold.hold_until(until);
             };
-            // A failure after some phases ran leaves their dequants and GEMMs in flight. The oneDNN primitive is not
-            // ordered with this queue (llama.cpp-dboi), so the claim's release marker, ordered by submission alone,
-            // could complete before a GEMM that still writes the slot. Barrier on the GEMMs already submitted (a plain
-            // barrier, after the dequants, when there are none), hold the experts' leases until it, and only then
-            // finish the claim, whose marker follows the barrier on this queue. A barrier that cannot be submitted
-            // means a broken queue; it throws, as any submission here does. The GEMM stage's failure and a deferred
-            // expert's decline (llama.cpp-8epx) both take it.
+            // A failure after some phases ran leaves their dequants and GEMMs in flight: the hold's drain puts a
+            // barrier behind the GEMMs already submitted, holds the leases to it and only then finishes the claim. A
+            // barrier that cannot be submitted means a broken queue: it throws, as any submission here does, and the
+            // hold's destructor keeps the leases. The GEMM stage's failure and a deferred expert's decline take it.
             auto drain_submitted_phases = [&]() {
-                const sycl::event drained = gemm_events.empty() ? stream->ext_oneapi_submit_barrier() :
-                                                                  stream->ext_oneapi_submit_barrier(gemm_events);
-                retain_expert_leases_until(drained);
-                batched_scratch_claim.finish_or_release();
+                lease_hold.drain();
             };
             // Both ways this stage can fail (a thrown error, or a declined scratchpad) take the same path, so the tail
             // is shared: the non-batched MoE path, or the named error for an XMX_TILED-claimed op. Returns false.
@@ -102784,12 +103047,13 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         stream->ext_oneapi_submit_barrier(half_readers[phase.buffer]);
                         half_readers[phase.buffer].clear();
                     }
-                    if (!try_dequant_phase_batched(phase.begin, phase.end, phase_weights, phase_launches)) {
-                        for (size_t i = phase.begin; i < phase.end; ++i) {
-                            dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);
-                            ++phase_launches;
-                        }
+                    const size_t batched_end =
+                        dequant_phase_batched(phase.begin, phase.end, phase_weights, phase_launches);
+                    for (size_t i = batched_end; i < phase.end; ++i) {
+                        dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);
+                        ++phase_launches;
                     }
+                    pp_batched_dequant_experts += batched_end - phase.begin;
                 }
                 // llama.cpp-8epx: the window's slots are read only by the dequants above, plain kernels on this
                 // in-order queue (c-las5), so a barrier behind them is the window's read gate: the ring's next refill
@@ -103218,13 +103482,15 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // window_begin's count, 0 for an exposed window). The tensor name carries the layer and the role.
             // gemm_groups= is the GEMM row groups the dispatch ran (moe_pp_pack_gemm_groups), not the f16 arm's phases
             // (the success line's groups=), so a test can tell a dispatch whose later groups start past expert 0.
+            // batched_dequant= is the active experts the f16 arm's batched dequant launches took (0 on the WOQ arm).
+            // The per-expert dequant takes the rest with the same output, so only this count shows the launches ran.
             if (ggml_sycl_moe_exec_config().trace >= 1) {
                 char exec_line[256];
                 std::snprintf(exec_line, sizeof(exec_line),
                               "[MOE-EXEC-TRACE] executor device %d tensor=%s experts=%zu staged=%zu arm=%s misses=%u "
-                              "gemm_groups=%zu",
+                              "gemm_groups=%zu batched_dequant=%zu",
                               ctx.device, src0->name, active_count, pp_staged_experts, pp_woq_arm ? "woq" : "f16",
-                              pp_window_misses, gemm_groups.size());
+                              pp_window_misses, gemm_groups.size(), pp_batched_dequant_experts);
                 ggml_sycl_moe_exec_trace_sink(nullptr, exec_line);
             }
             return true;

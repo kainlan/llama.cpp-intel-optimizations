@@ -62,6 +62,17 @@ bool               test_moe_ptr_table_cached_reuse_is_tensor_specific();
 bool               test_moe_ptr_table_does_not_persist_pointer_cache();
 bool               test_moe_ptr_table_lease_covers_populated_slots();
 bool               test_moe_ptr_table_dispatch_bundle_retains_table_compact_missing();
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_RETAINED_PUBLICATION_TESTING)
+// The pointer-table lease setter on a bare weight extra, on `queue`: one call with `old_leases` fills the lease bag, a
+// second replaces it with `new_leases`, its publication of the replaced leases armed to throw when `fail_publication`
+// and `old_leases` is not empty. True when the second call threw; *bag_after gets a copy of each handle the bag holds
+// after it.
+bool test_moe_ptr_table_replace_leases(std::vector<mem_handle>   old_leases,
+                                       std::vector<mem_handle>   new_leases,
+                                       sycl::queue &             queue,
+                                       bool                      fail_publication,
+                                       std::vector<mem_handle> * bag_after);
+#endif
 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
 struct moe_resolved_batch;
@@ -678,6 +689,10 @@ std::string test_expert_loan_reclaims_pointer_table_leases();
 // The same loan with the boundary's drain timed out on a held drain worker: the entry survives that boundary's pass,
 // and the pass after the worker goes erases it and returns its room (llama.cpp-6aj4).
 std::string test_expert_loan_reclaims_after_a_timed_out_boundary_drain();
+// The same loan while a kernel queued behind a host_task gate still reads a table that named the entry, with no graph
+// gate set: the entry survives the boundary's pass while the kernel is queued, and the first pass after it ends and the
+// retained store drains erases the entry and returns its room.
+std::string test_expert_loan_keeps_entries_a_reading_kernel_holds();
 // A prompt whose ring did not engage returns its whole loan at the first decode graph's boundary, in one transaction,
 // with one WARN that names the position (llama.cpp-i4ny).
 std::string test_expert_refill_returns_an_unengaged_prompts_loan_at_once();

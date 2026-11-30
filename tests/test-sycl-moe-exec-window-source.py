@@ -34,7 +34,8 @@ each claim with mutants that must turn it red (its positive controls):
   - a deferred expert the window did not stage (the ring could not take the matrix) is declined, never aborted
     (llama.cpp-9433), and every decline in the phase loop first drains the phases already submitted;
   - the [PP-MOE] first-run line counts the windows the dispatch began, and the executor trace line its misses
-    (Task 6's gate sums misses=) and the GEMM row groups it ran (gemm_groups=, the pack's groups);
+    (Task 6's gate sums misses=), the GEMM row groups it ran (gemm_groups=, the pack's groups) and the experts the
+    f16 arm's batched dequant launches took (batched_dequant=);
   - the prose that named the retired staging (moe_stream_phase::stage, reuse_after_readers, stage()) is gone.
 """
 import importlib.util
@@ -561,9 +562,9 @@ def test_exposed_is_a_layers_first_window_mutants():
 
 # ---- a deferred expert's slot, and the declines that drain -----------------------------------------------------------
 
-DRAIN = ("auto drain_submitted_phases = [&]() { const sycl::event drained = gemm_events.empty() ? "
-         "stream->ext_oneapi_submit_barrier() : stream->ext_oneapi_submit_barrier(gemm_events); "
-         "retain_expert_leases_until(drained); batched_scratch_claim.finish_or_release(); };")
+DRAIN = "auto drain_submitted_phases = [&]() { lease_hold.drain(); };"
+HOLD_DRAIN = ("void drain() { const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() : "
+              "queue.ext_oneapi_submit_barrier(gemm_events); hold_until(drained); claim.finish_or_release(); }")
 RESOLVE_SIG = ("auto resolve_deferred_expert = [&](pp_onednn_batched_expert & expert, "
                "std::vector<sycl::event> & window_ready) -> bool {")
 DRAINED_DECLINE = "drain_submitted_phases(); return reject_batched("
@@ -603,6 +604,7 @@ def claim_deferred_slot_and_draining_declines(sycl: str) -> bool:
             and res.count("reject_batched(") == res.count(DRAINED_DECLINE) == 3
             and res.count("->find(") == 1 and lam.count("->find(") == 1
             and lam.count(DRAIN) == 1 and gemm_fail.count("drain_submitted_phases();") == 1
+            and lam.count(HOLD_DRAIN) == 1
             and lam.count("const sycl::event drained =") == 1
             and ordered(lam, DRAIN, GEMM_FAIL_SIG, RESOLVE_SIG, PHASE_LOOP))
 
@@ -635,11 +637,11 @@ def test_deferred_slot_and_draining_declines_mutants():
     # The tag check dropped.
     assert not c(mutate(SYCL, RESOLVE_STEPS[6], ""))
     # The drain without its barrier, or releasing the claim before the leases are held.
-    assert not c(mutate(SYCL, "const sycl::event drained = gemm_events.empty() ? stream->ext_oneapi_submit_barrier() "
-                              ": stream->ext_oneapi_submit_barrier(gemm_events);",
+    assert not c(mutate(SYCL, "const sycl::event drained = gemm_events.empty() ? queue.ext_oneapi_submit_barrier() "
+                              ": queue.ext_oneapi_submit_barrier(gemm_events);",
                         "const sycl::event drained = sycl::event();"))
-    assert not c(mutate(SYCL, "retain_expert_leases_until(drained); batched_scratch_claim.finish_or_release(); };",
-                        "batched_scratch_claim.finish_or_release(); retain_expert_leases_until(drained); };"))
+    assert not c(mutate(SYCL, "hold_until(drained); claim.finish_or_release(); }",
+                        "claim.finish_or_release(); hold_until(drained); }"))
     # The GEMM stage's failure keeping its own copy of the drain instead of the one helper.
     assert not c(mutate(SYCL, GEMM_FAIL_SIG + " ", GEMM_FAIL_SIG + " const sycl::event drained = sycl::event(); "))
     # A matrix the ring could not take asserted instead of declined.
@@ -680,15 +682,18 @@ PP_MOE_FMT = ("\"[PP-MOE] device=%d type=%s layout=%s arm=%s experts=%zu groups=
               "windows=%zu\\n\"")
 PP_MOE_ARGS = "phases.size(), planned_weight, pp_windows);"
 EXEC_TRACE_FMT = ("\"[MOE-EXEC-TRACE] executor device %d tensor=%s experts=%zu staged=%zu arm=%s misses=%u "
-                  "gemm_groups=%zu\"")
-EXEC_TRACE_ARGS = "pp_staged_experts, pp_woq_arm ? \"woq\" : \"f16\", pp_window_misses, gemm_groups.size());"
+                  "gemm_groups=%zu batched_dequant=%zu\"")
+EXEC_TRACE_ARGS = ("pp_staged_experts, pp_woq_arm ? \"woq\" : \"f16\", pp_window_misses, gemm_groups.size(), "
+                   "pp_batched_dequant_experts);")
 
 
 def claim_trace_lines(sycl: str) -> bool:
     """The [PP-MOE] first-run line names the windows the dispatch began (0 on a layer the executor does not claim), and
-    the executor trace line the misses of its windows, which Task 6's gate sums (RE_TRACE_MISSES), and the GEMM row
-    groups it ran (the pack's groups, not the f16 arm's phases), which the device test's hot-expert cases bound. Both
-    counters start at zero once per dispatch."""
+    the executor trace line the misses of its windows, which Task 6's gate sums (RE_TRACE_MISSES), the GEMM row
+    groups it ran (the pack's groups, not the f16 arm's phases), which the device test's hot-expert cases bound, and
+    the active experts the f16 arm's batched dequant launches took (batched_dequant=; the per-expert dequant took the
+    rest), which the device test's wide-phase case requires to be every expert. pp_windows and pp_window_misses start
+    at zero once per dispatch."""
     n = norm(sycl)
     lam = body(n, EXEC_SIG)
     return (n.count(PP_MOE_FMT) == 1 and n.count(EXEC_TRACE_FMT) == 1 and lam.count(COUNTERS) == 1
@@ -704,11 +709,15 @@ def test_trace_lines():
 
 def test_trace_lines_mutants():
     c = claim_trace_lines
-    assert not c(mutate(SYCL, " misses=%u gemm_groups=%zu\"", " gemm_groups=%zu\""))
+    assert not c(mutate(SYCL, " misses=%u gemm_groups=%zu batched_dequant=%zu\"",
+                        " gemm_groups=%zu batched_dequant=%zu\""))
     assert not c(mutate(SYCL, EXEC_TRACE_ARGS, EXEC_TRACE_ARGS.replace("pp_window_misses", "0u")))
     # The GEMM groups dropped from the line, or counted as the f16 arm's phases.
-    assert not c(mutate(SYCL, " gemm_groups=%zu\"", "\""))
+    assert not c(mutate(SYCL, " gemm_groups=%zu batched_dequant=%zu\"", " batched_dequant=%zu\""))
     assert not c(mutate(SYCL, EXEC_TRACE_ARGS, EXEC_TRACE_ARGS.replace("gemm_groups.size()", "phases.size()")))
+    # The batched dequant's experts dropped from the line, or printed as every active expert.
+    assert not c(mutate(SYCL, " batched_dequant=%zu\"", "\""))
+    assert not c(mutate(SYCL, EXEC_TRACE_ARGS, EXEC_TRACE_ARGS.replace("pp_batched_dequant_experts", "active_count")))
     assert not c(mutate(SYCL, " windows=%zu\\n\"", "\\n\""))
     assert not c(mutate(SYCL, PP_MOE_ARGS, PP_MOE_ARGS.replace("pp_windows", "phases.size()")))
 

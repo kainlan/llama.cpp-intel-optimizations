@@ -302,6 +302,9 @@ def classify_host_task(name: str, heads: list[str]) -> str | None:
             return "join"
         if any(re.search(r"\btest_moe_ptr_table_dispatch_bundle_retains_table_compact_missing\s*\(", h) for h in heads):
             return "test-hook"
+        # The private expert-loan tests' queue gate: it holds the stream shut while a case runs no CPU expert job.
+        if any(re.search(r"\bstruct\s+test_loan_queue_gate\b", h) for h in heads):
+            return "test-hook"
         if any("exact_queue->submit" in h for h in heads):
             return "q1-direct"
         if any(re.search(r"\bggml_sycl_moe_direct_host_join\s*\(", h) for h in heads):

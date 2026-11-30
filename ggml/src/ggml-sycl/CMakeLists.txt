@@ -4517,6 +4517,18 @@ set_tests_properties(test-sycl-lazy-reclaim-mock PROPERTIES
     TIMEOUT 120
     SKIP_RETURN_CODE 77
 )
+# The in-place refusal of a host-pinned source, on a pinned pool capped at 8 MiB in 4 MiB chunks, so exhausting the
+# pool pins no more than that. --pinned-refusal runs that case alone.
+set(_lazy_reclaim_pinned_refusal_env
+    "ONEAPI_DEVICE_SELECTOR=opencl:cpu" "GGML_SYCL_HOST_RESERVE_MB=8" "GGML_SYCL_PINNED_CHUNK_MB=4"
+    "LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+add_test(NAME test-sycl-lazy-reclaim-mock-pinned-refusal COMMAND test-sycl-lazy-reclaim-mock --pinned-refusal)
+set_tests_properties(test-sycl-lazy-reclaim-mock-pinned-refusal PROPERTIES
+    LABELS "sycl;hostonly;tdd"
+    ENVIRONMENT "${_lazy_reclaim_pinned_refusal_env}"
+    TIMEOUT 120
+    SKIP_RETURN_CODE 77
+)
 
 # Test: retain_handles_until_event() must route a handle by THIS thread's
 # recording state (llama.cpp-oze0).  Its guard was
@@ -6581,7 +6593,10 @@ endif() # static SYCL backend fixture
 # what the cap gives in two more Q4_0 cases that the test runs as child processes of itself with
 # GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX at 1 and 3. NVFP4's cases run its WOQ arm instead, one group, among them
 # one expert at 64, 128 and 192 rows and a single active expert. Pinned to the B50; a run with no SYCL GPU exits 77.
-# The timeout covers 48 cases, two of them skewed at 1024 and 2048 rows, and the single-threaded IQ quantizers.
+# A fifth child process runs one Q4_0 phase of 200 experts, more than one batched dequant launch takes (128), and
+# compares every output bit for bit with a reference built from the experts' own bytes. The timeout covers 49
+# executor cases, two of them skewed at 1024 and 2048 rows, the dequant parity check, and the single-threaded IQ
+# quantizers.
 # test-moe-pp-batched-dequant-nvfp4-f16 runs NVFP4's 9 cases again with GGML_SYCL_MOE_PP_WOQ_NVFP4=0, on the f16 arm
 # that switch keeps for it. --arm names the arm each registration expects NVFP4 to run, and the test fails before any
 # case when its environment gives the other. Both load a planned model onto the card, so both carry the model label,
@@ -9510,8 +9525,9 @@ if not [l for l in compiled.splitlines() if "failpoint" in l.lower()]:
     # sites that apply it: register_host_expert, register_host_weight and the direct stage's host fallback.
     set(_unreg_expert "FAIL \\[expert\\] register_host_expert accepted a malloc'ed UNREGISTERED pointer")
     set(_unreg_weight "FAIL \\[weight\\] register_host_weight accepted a malloc'ed UNREGISTERED pointer")
-    # With the refusal removed the direct stage's other-tier guard still refuses an UNREGISTERED source, so nothing is
-    # published in place; the mutant is killed by the refusal that is not counted.
+    # With the refusal removed the direct stage's in-place refusal still refuses an UNREGISTERED source, counted as an
+    # in-place refusal, so nothing is published in place; the mutant is killed by the unregistered-host refusal that is
+    # not counted.
     string(CONCAT _unreg_direct "FAIL \\[direct\\] direct_stage_expert counted 0 unregistered-host "
         "refusal\\(s\\) for the malloc'ed source")
     ggml_sycl_scratch_return_test(test-sycl-unregistered-host-refusal TIMEOUT 120 MUTANTS
