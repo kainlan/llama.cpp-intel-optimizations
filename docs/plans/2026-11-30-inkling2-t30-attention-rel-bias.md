@@ -659,7 +659,7 @@ endif()
 
 ```bash
 cd "$WT"
-~/miniconda3/bin/python3 -m pytest -q tests/test-sycl-fattn-src-slots-source.py   # RED on the base: P1-P4 fail; mutants pass
+~/miniconda3/bin/python3 -m pytest -q tests/test-sycl-fattn-src-slots-source.py   # RED on the base: P1-P4 fail; test_mutant_p4 fails too (its anchors do not exist yet); the P1/P2 mutants pass
 # ... edits ...
 ~/miniconda3/bin/python3 -m pytest -q tests/test-sycl-fattn-src-slots-source.py   # 8 passed
 ~/miniconda3/bin/python3 -m pytest -q tests/test-sycl-fattn-dpas-source.py        # all passed
