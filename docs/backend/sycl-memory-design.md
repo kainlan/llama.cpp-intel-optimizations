@@ -1992,9 +1992,10 @@ that layout whose in-use count is zero (uc 13116) and that is not still being fi
   17286-17298);
 - any other entry: no producer makes one (every published entry has an owner, a storage owner, a host, arena or
   layout-pool home, or owns nothing), so the last arm logs an ERROR and asserts. An entry of a new kind fails there
-  rather than be freed behind a complete event under a reader that holds no lease. There is no deferred free of a bare
-  pointer: every free queued for the walk names its owner (managed) or its zone, and the walk asserts on one with
-  neither. A free with no event is one whose probe or barrier threw; the walk releases it at its next pass.
+  rather than be freed behind a complete event under a reader that holds no lease. No free in `deferred_frees_` is a
+  bare pointer: each names its owner (managed) or its zone, and the walk asserts on one with neither. A free with no
+  event is one whose probe or barrier threw; the walk releases it at its next pass. The host list differs:
+  `defer_host_free` queues a bare pointer, which the walk releases through a registry lookup or skips as not owned.
 
 Phase materialization (`ggml_sycl_materialize_moe_tensor_phase_layout`, gs 78094) calls the release right before it
 restages (gs 78231), stages on the cache's BCS queue (gs 78239), and turns the graph-compute gate off around its

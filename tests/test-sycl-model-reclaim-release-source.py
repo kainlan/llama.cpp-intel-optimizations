@@ -13,8 +13,7 @@ Pins, on comment-stripped uc and uh:
   - the function copies (sequence, event) under deferred_frees_mutex_, waits nothing inside that scope and takes no
     free out of deferred_frees_ before its release; it waits each copy with no cache lock held, reads no event
     status, and, under rw_mutex_ and deferred_frees_mutex_, releases through the walk's own body only a free whose
-    sequence is in the copy, whose wait returned and whose event is the one waited on. The walk releases through the
-    same body;
+    sequence is in the copy and whose wait returned. The walk releases through the same body;
   - a retire's free waits on the entry's last write: release_entry_allocation_locked queues an owner behind its last
     write, or behind enqueue_deferred_free_behind_all_queues (its one caller) when the entry records none; the host
     fallback records its waited copy as a complete write; an owner-less arena block is freed at once only when
@@ -64,8 +63,8 @@ BARRIER_ARM = "enqueue_deferred_free_behind_all_queues(ref);"
 OWNER_IF = "if (entry.has_write_event) {"
 HOST_OWNER = "entry.direct_alloc_owner = host_alloc_owner;"
 HOST_WRITE = "entry.has_write_event    = true;"
-# The checks read HOST_WRITE and RAW_EVENT as patterns: clang-format realigns an assignment when a longer one is
-# added beside it. The literals stay for the mutants, which rewrite the text as it stands.
+# The checks read HOST_WRITE as a pattern: clang-format realigns an assignment when a longer one is added beside it.
+# The literal stays for the mutants, which rewrite the text as it stands.
 HOST_WRITE_RE = r"\bentry\.has_write_event\s*=\s*true;"
 ARENA_TEST = "if (entry.has_write_event && !reclaim_event_ready_nonblocking(entry.last_write_event)) {"
 ARENA_QUEUE = "enqueue_deferred_zone_free(arena_zone, ptr, entry.size, entry.last_write_event);"
@@ -105,8 +104,10 @@ AUDIT_READ_BLOCK = (r"(    " + RELEASE + r"\(\);\n)((?:    //[^\n]*\n)*)"
 
 
 def strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.S)
-    return re.sub(r"//[^\n]*", "", text)
+    # One pass, so the comment that opens first wins: a `/*` inside a `//` comment is part of that comment. Stripping
+    # blocks first took it for the start of a block and blanked every line up to the next `*/`, out of every check.
+    return re.sub(r"//[^\n]*|/\*.*?\*/",
+                  lambda m: "" if m.group(0).startswith("//") else re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.S)
 
 
 def block_at(text: str, open_at: int) -> str:
@@ -286,7 +287,7 @@ def check_retire_events(uc: str, uh: str, errors: list) -> None:
             errors.append("an enqueue probe reads status on a profiling run: %s" % head.split("(")[0])
 
 
-def check_walk(uc: str, raw_uc: str, errors: list) -> None:
+def check_walk(uc: str, errors: list) -> None:
     walk = body_of(uc, WALK_HEAD)
     if not walk:
         errors.append("%s is not defined, so the walk's release is unread" % BODY)
@@ -303,11 +304,7 @@ def check_walk(uc: str, raw_uc: str, errors: list) -> None:
     if not re.match(r"\s*else\s*\{" + ASSERT_TAIL + r"\}", rest):
         errors.append("the walk's release does not log an ERROR and assert on a free that is neither managed nor "
                       "zone-managed")
-    # strip_comments takes a `/*` inside a `//` comment for a block opener, which can blank whole functions after it:
-    # the teardown is cut from the raw text (its head to the first closing brace in column 0) and stripped alone.
-    head = raw_uc.find(TEARDOWN_HEAD)
-    end = raw_uc.find("\n}\n", head) if head >= 0 else -1
-    teardown = strip_comments(raw_uc[head:end + 3]) if end >= 0 else ""
+    teardown = body_of(uc, TEARDOWN_HEAD)
     loop = body_of(teardown, TEARDOWN_LOOP) if teardown else ""
     if not loop:
         errors.append("the cache teardown's deferred-free loop (shutdown_resources) is not found")
@@ -317,7 +314,6 @@ def check_walk(uc: str, raw_uc: str, errors: list) -> None:
 
 def check(uc: str, uh: str) -> list:
     errors = []
-    raw_uc = uc
     uc = strip_comments(uc)
     uh = strip_comments(uh)
     check_reclaim(uc, uh, errors)
@@ -337,7 +333,7 @@ def check(uc: str, uh: str) -> list:
                           % (heads[-1].group(1) if heads else "(no function)"))
     check_release(uc, errors)
     check_retire_events(uc, uh, errors)
-    check_walk(uc, raw_uc, errors)
+    check_walk(uc, errors)
     walk = body_of(uc, "void unified_cache::process_deferred_frees_locked(")
     if "return " + BODY + "(entry);" not in walk:
         errors.append("the deferred walk does not release through %s" % BODY)
@@ -421,6 +417,9 @@ def mutants() -> dict:
             WALK_HEAD + "deferred_free_entry & entry) {\n", WALK_HEAD + "deferred_free_entry & entry) {\n"
             "    if (!entry.has_event) {\n        entry.event     = submit_barrier_all();\n"
             "        entry.has_event = true;\n        return false;\n    }\n", 1),
+        "a walk that waits on a barrier": lambda u: u.replace(
+            WALK_HEAD + "deferred_free_entry & entry) {\n", WALK_HEAD + "deferred_free_entry & entry) {\n"
+            "    submit_barrier_all().wait();\n", 1),
         "a walk that keeps a free queued": lambda u: u.replace(
             WALK_HEAD + "deferred_free_entry & entry) {\n", WALK_HEAD + "deferred_free_entry & entry) {\n"
             "    if (!entry.has_event) {\n        return false;\n    }\n", 1),
@@ -480,6 +479,10 @@ def benign() -> dict:
 def self_test(uc: str, uh: str) -> int:
     cases = mutants()
     failed = 0
+    # The stripper's positive control: the code after a `/*` inside a `//` comment is code, not a block comment.
+    if "x" not in strip_comments("// a /* b\nx\n/* c */"):
+        print("self-test FAIL: strip_comments blanks the code after a `/*` inside a `//` comment")
+        failed += 1
     for name, edit in benign().items():
         edited = edit(uc)
         if edited == uc:

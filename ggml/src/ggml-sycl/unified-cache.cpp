@@ -17863,7 +17863,7 @@ void unified_cache::wait_then_release_queued_frees() {
                              [](const queued_free_wait & w, uint64_t sequence) { return w.sequence < sequence; });
         // Nothing rewrites a queued free's event, so the sequence alone finds the free whose event was waited.
         if (found == snapshot.end() || found->sequence != entry.sequence || !found->waited) {
-            return false;  // queued after the snapshot, or its wait threw: it stays queued
+            return false;  // not in the snapshot (queued after it, or no event), or its wait threw: it stays queued
         }
         return release_deferred_free_entry_locked(entry);
     });
