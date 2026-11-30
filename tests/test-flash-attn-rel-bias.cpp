@@ -224,9 +224,10 @@ struct host_data {
     std::vector<int32_t>     q_pos, kv_pos;
 };
 
-// Every 97th cell is empty (kv_pos -1) and masked, except cell 13, which stays unmasked so that an empty cell's last
-// column is read. A cell after the query is masked (causal), except the last cell, which gets position q + 3 and
-// stays unmasked so that a negative distance is read. Every query sees at least cell 13. With ALiBi (max_bias > 0) an
+// Every 97th cell is empty (kv_pos -1) and masked, except cell 13, which stays unmasked so that an empty cell reads
+// the last bucket. A cell after the query is masked (causal), except the last cell, which gets position q + 3 and
+// stays unmasked so that a negative distance is read. Every query sees at least cell 13. Cell j of stream s sits at
+// position j + s, so a kernel that drops kv_pos's stream stride reads the wrong row. With ALiBi (max_bias > 0) an
 // unmasked cell's mask is a finite value in (-2, 0], so slope*mask differs from mask; otherwise it is 0.
 static host_data make_data(const rel_shape & s, const rel_case & c, bool zero_table, uint32_t seed) {
     std::mt19937                          rng(seed);
@@ -262,7 +263,7 @@ static host_data make_data(const rel_shape & s, const rel_case & c, bool zero_ta
             h.q_pos[sq * s.n_q + i] = c.q_base + (int32_t) sq + (int32_t) i;
         }
         for (int64_t j = 0; j < s.n_kv; ++j) {
-            h.kv_pos[sq * s.n_kv + j] = (j % 97 == 13) ? -1 : (int32_t) j;
+            h.kv_pos[sq * s.n_kv + j] = (j % 97 == 13) ? -1 : (int32_t) (j + sq);
         }
         h.kv_pos[sq * s.n_kv + s.n_kv - 1] = h.q_pos[sq * s.n_q + s.n_q - 1] + 3;  // after every query
         // then the mask, from the final positions
@@ -477,6 +478,11 @@ static const rel_case CASES[] = {
     { "one-chunk-ne3-2  n_kv 1536 n_q 7 nosink", 1536, 7,   2, false, 1529, 0.0f, 0.0f },
     { "tiled            n_kv 1536 n_q 512",      1536, 512, 1, true,  1024, 0.0f, 0.0f },
     { "beyond-extent    n_kv 1536 n_q 7",        1536, 7,   1, true,  2000, 0.0f, 0.0f },
+    // q_base 0: the live empty cell 13 has a distance inside the table, so only the kv_pos >= 0 clause sends it to the
+    // last bucket (mirrors test-backend-ops' q_base 0 cases)
+    { "empty-cell-near  n_kv 1536 n_q 7",        1536, 7,   1, true,  0,    0.0f, 0.0f },
+    { "empty-cell-near  n_kv 1536 n_q 1",        1536, 1,   1, true,  0,    0.0f, 0.0f },
+    { "empty-cell-near  n_kv 1536 n_q 512",      1536, 512, 1, true,  0,    0.0f, 0.0f },
     // the bias sits after the softcap and outside the ALiBi slope
     { "softcap-alibi    n_kv 1536 n_q 7",        1536, 7,   1, true,  1529, 2.0f, 8.0f },
     { "softcap-alibi-tiled n_kv 1536 n_q 512",   1536, 512, 1, true,  1024, 2.0f, 8.0f },

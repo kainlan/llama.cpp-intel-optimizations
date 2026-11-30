@@ -9940,6 +9940,99 @@ struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     }
 };
 
+// Inkling's relative-position bias (ggml_flash_attn_ext_set_rel_bias): a table of n_bucket columns per (query, head),
+// read inside the op at the distance q_pos - kv_pos. The mask is one row per query, shared by the heads.
+struct test_flash_attn_ext_rel_bias : public test_flash_attn_ext {
+    const int64_t n_bucket;
+    const int32_t q_base;  // position of query 0 of stream 0; stream s adds s
+
+    // softcap and max_bias reach the base members, whose vars() prints them
+    test_flash_attn_ext_rel_bias(int64_t                hs,
+                                 int64_t                nh,
+                                 std::array<int64_t, 2> nr23,
+                                 int64_t                kv,
+                                 int64_t                nb,
+                                 bool                   sinks,
+                                 int64_t                n_bucket,
+                                 int32_t                q_base,
+                                 float                  softcap  = 0.0f,
+                                 float                  max_bias = 0.0f) :
+        test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, true, sinks, max_bias, softcap, GGML_PREC_F32),
+        n_bucket(n_bucket),
+        q_base(q_base) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",n_bucket=" + std::to_string(n_bucket) +
+               ",q_base=" + std::to_string(q_base);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ref = test_flash_attn_ext::build_graph(ctx);
+        ggml_set_name(ref, "ref");
+        ggml_tensor * q = ref->src[0];
+
+        ggml_tensor * table = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_bucket, q->ne[2], q->ne[1], q->ne[3]);
+        ggml_set_name(table, "rel_table");
+        ggml_tensor * q_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, q->ne[1], q->ne[3]);
+        ggml_set_name(q_pos, "rel_q_pos");
+        ggml_tensor * kv_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ref->src[1]->ne[1], q->ne[3]);
+        ggml_set_name(kv_pos, "rel_kv_pos");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, ref->src[1], ref->src[2], ref->src[3], 1.0f / sqrtf(hsk),
+                                                max_bias, logit_softcap);
+        ggml_flash_attn_ext_add_sinks(out, ref->src[4]);
+        ggml_flash_attn_ext_set_rel_bias(out, table, q_pos, kv_pos);
+        ggml_prec_set_acc(out, prec);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // every 97th cell is empty; the empty cell 13 stays unmasked (it reads the last bucket), the rest are masked; a
+    // cell after the query is masked except the last cell, whose position is past every query (negative distance,
+    // unmasked). Cell j of stream s sits at position j + s, so a kernel that drops kv_pos's stream stride reads the
+    // wrong row. With ALiBi an unmasked cell's mask is a finite value in (-2, 0], so slope*mask differs from mask.
+    void initialize_tensors(ggml_context * ctx) override {
+        // the base fills every tensor (I32 ones with float bits); rel_q_pos, rel_kv_pos, m and rel_table are
+        // overwritten in full below
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "rel_table"), -2.0f, 2.0f);
+
+        ggml_tensor * kvp_t = ggml_get_tensor(ctx, "rel_kv_pos");
+        ggml_tensor * qp_t  = ggml_get_tensor(ctx, "rel_q_pos");
+        ggml_tensor * m_t   = ggml_get_tensor(ctx, "m");
+        const int64_t n_kv = kvp_t->ne[0], n_q = qp_t->ne[0], n_seq = qp_t->ne[1];
+
+        std::vector<int32_t> qp(n_q * n_seq), kvp(n_kv * n_seq);
+        for (int64_t s = 0; s < n_seq; ++s) {
+            for (int64_t i = 0; i < n_q; ++i) {
+                qp[s * n_q + i] = q_base + (int32_t) (s + i);
+            }
+            for (int64_t j = 0; j < n_kv; ++j) {
+                kvp[s * n_kv + j] = (j % 97 == 13) ? -1 : (int32_t) (j + s);
+            }
+            kvp[s * n_kv + n_kv - 1] = qp[s * n_q + n_q - 1] + 3;
+        }
+        std::vector<ggml_fp16_t> m(ggml_nelements(m_t));
+        for (int64_t s = 0; s < n_seq; ++s) {
+            for (int64_t i = 0; i < m_t->ne[1]; ++i) {
+                for (int64_t j = 0; j < n_kv; ++j) {
+                    const int32_t q_i   = qp[s * n_q + std::min<int64_t>(i, n_q - 1)];
+                    const int32_t k_j   = kvp[s * n_kv + j];
+                    const bool    alive = j == 13 || j == n_kv - 1 || (k_j >= 0 && k_j <= q_i);
+                    const float   live  = max_bias > 0.0f ? -0.125f * (float) ((3 * i + 5 * j + 7 * s) % 16) : 0.0f;
+                    m[(s * m_t->ne[1] + i) * n_kv + j] = ggml_fp32_to_fp16(alive ? live : -INFINITY);
+                }
+            }
+        }
+        GGML_ASSERT(qp.size() * sizeof(int32_t) == ggml_nbytes(qp_t));
+        GGML_ASSERT(kvp.size() * sizeof(int32_t) == ggml_nbytes(kvp_t));
+        GGML_ASSERT(m.size() * sizeof(ggml_fp16_t) == ggml_nbytes(m_t));
+        ggml_backend_tensor_set(qp_t, qp.data(), 0, ggml_nbytes(qp_t));
+        ggml_backend_tensor_set(kvp_t, kvp.data(), 0, ggml_nbytes(kvp_t));
+        ggml_backend_tensor_set(m_t, m.data(), 0, ggml_nbytes(m_t));
+    }
+};
+
 // KQ scale 1.0 instead of 1/sqrt(hsk), as passed by models that pre-scale Q
 struct test_flash_attn_ext_kq_scale : public test_flash_attn_ext {
     static constexpr float kq_scale = 1.0f;
@@ -14286,6 +14379,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_mask_bcast(128, 128, 4, {8, 4}, 1024, 32, true, sinks, 0, 0, GGML_PREC_F32, type, type));
         }
     }
+
+    // Inkling's relative bias: D=128, 24 Q heads over 8 KV heads, 1025 buckets. n_tok 1, 7, 16, 32 and 512 span the
+    // SYCL FA routes (dispatch in ggml-sycl/fattn.cpp); the test cannot observe the route.
+    for (int64_t kv : { 1536, 4096 }) {
+        for (int64_t nb : { 1, 7, 16, 32, 512 }) {
+            for (bool sinks : { false, true }) {
+                test_cases.emplace_back(
+                    new test_flash_attn_ext_rel_bias(128, 8, { 3, 1 }, kv, nb, sinks, 1025, (int32_t) (kv - nb)));
+            }
+        }
+    }
+    // queries past the KV extent (no cell at d = 0); two streams; D=64 with 64 Q heads over 8 KV heads (GQA 8)
+    test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 1 }, 1536, 7, true, 1025, 2000));
+    test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 2 }, 1536, 7, true, 1025, 1529));
+    test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 2 }, 4096, 1, true, 1025, 4095));
+    test_cases.emplace_back(new test_flash_attn_ext_rel_bias(64, 8, { 8, 1 }, 1536, 1, true, 1025, 1535));
+    // q_base 0, for every n_tok and the D=64 shape: the live empty cell 13 has a distance inside the table, so only
+    // the kv_pos >= 0 clause sends it to the last bucket, and the early queries see few live cells, so one wrong cell
+    // moves the NMSE past the threshold
+    for (int64_t nb : { 1, 7, 16, 32, 512 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 1 }, 1536, nb, true, 1025, 0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_rel_bias(64, 8, { 8, 1 }, 1536, 1, true, 1025, 0));
+    // the bias sits after the softcap and outside the ALiBi slope (softcap 2, max_bias 8)
+    test_cases.emplace_back(new test_flash_attn_ext_rel_bias(128, 8, { 3, 1 }, 1536, 7, true, 1025, 1529, 2.0f, 8.0f));
+    test_cases.emplace_back(
+        new test_flash_attn_ext_rel_bias(128, 8, { 3, 1 }, 1536, 512, true, 1025, 1024, 2.0f, 8.0f));
 
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},   512, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
