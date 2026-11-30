@@ -1035,11 +1035,12 @@ int main() {
         using ggml_sycl::moe_stream_window_id;
         const expert_tensor_role     g = expert_tensor_role::GATE;
         const expert_tensor_role     u = expert_tensor_role::UP;
-        const expert_tensor_role     d = expert_tensor_role::DOWN;
+        const expert_tensor_role     d  = expert_tensor_role::DOWN;
+        const expert_tensor_role     gu = expert_tensor_role::GATE_UP;
         std::unordered_set<uint32_t> ids_seen;
         size_t                       n_ids = 0;
         for (int l : { 0, 1, 47, 511 }) {
-            for (expert_tensor_role r : { g, u, d, expert_tensor_role::GATE_UP }) {
+            for (expert_tensor_role r : { g, u, d, gu }) {
                 for (size_t p : { size_t(0), size_t(1), size_t(4095) }) {
                     const uint32_t w = moe_stream_window_id(l, r, p);
                     CHECK(w != UINT32_MAX);
@@ -1051,8 +1052,7 @@ int main() {
         CHECK(ids_seen.size() == n_ids);
         CHECK(moe_stream_window_id(2, u, 0) != moe_stream_window_id(2, g, 0));
         CHECK(moe_stream_window_id(2, u, 1) != moe_stream_window_id(3, u, 1));
-        CHECK(moe_stream_window_id(511, expert_tensor_role::GATE_UP, 4095) != UINT32_MAX);
-        CHECK(moe_stream_window_id(2, expert_tensor_role::GATE_UP, 0) != moe_stream_window_id(2, d, 0));
+        CHECK(moe_stream_window_id(2, gu, 0) != moe_stream_window_id(2, d, 0));
     }
 
     // ---- an item one slot holds as AOS, read in place (c-hmey) ----

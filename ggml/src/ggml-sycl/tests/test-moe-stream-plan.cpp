@@ -1064,8 +1064,9 @@ void test_kn_per_expert_sums_the_roles() {
     }
 }
 
-// Task 29d: a fused GATE_UP host matrix is a ring role. A claimed NVFP4 entry one AOS slot holds (2304 x 2304, 2,985,984
-// bytes) stages AOS_ONLY for the executor, counts under role_items[3], and the layer is claimed once its down is too.
+// Task 29d: a fused GATE_UP host matrix is a ring role. A claimed NVFP4 entry one AOS slot holds (2304 x 2304,
+// 2,985,984 bytes) stages AOS_ONLY for the executor, counts under role_items[3], and the layer is claimed once its
+// down is too.
 void test_fused_gate_up_is_a_ring_role() {
     placement_plan plan{};
     for (int e = 0; e < 128; ++e) {
@@ -1102,7 +1103,21 @@ void test_fused_gate_up_is_a_ring_role() {
     chunk.build_index();
     const auto ci =
         ggml_sycl::moe_stream_plan_index_build(chunk, 0, nullptr, claims_all, ggml_sycl::moe_stream_window_hints());
-    CHECK(ci.layers.at(0).n_untriplet == 1 && !ggml_sycl::moe_stream_layer_claimed(ci.layers.at(0)));
+    CHECK(ci.layers.count(0) == 1 && ci.layers.at(0).n_untriplet == 1 &&
+          !ggml_sycl::moe_stream_layer_claimed(ci.layers.at(0)));
+    // The window bound counts the fourth role: with every down resident, GATE_UP alone sets role_items_max.
+    placement_plan fused_only = plan;
+    for (ggml_sycl::placement_entry & e : fused_only.entries) {
+        if (e.expert_role == expert_tensor_role::DOWN) {
+            e.on_device     = true;
+            e.target_device = 0;
+        }
+    }
+    fused_only.build_index();
+    const auto fi = ggml_sycl::moe_stream_plan_index_build(fused_only, 0, nullptr, claims_all,
+                                                           ggml_sycl::moe_stream_window_hints());
+    CHECK(fi.layers.count(0) == 1 && fi.layers.at(0).role_items[2] == 0 && fi.layers.at(0).role_items[3] == 128 &&
+          fi.role_items_max == 128);
 }
 
 }  // namespace
