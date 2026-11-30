@@ -1614,10 +1614,12 @@ void lazy_rehit_revives_without_copy(unified_cache * cache, sycl::queue & q) {
     CHECK(!again.ok || byte == 0x51, "revive: the kept block was written again");
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_kept, "revive: the re-stage took new room");
     CHECK(cache_generation() == gen_kept, "revive: the revive bumped the generation");
-    CHECK(present && !retired && !revivable, "revive: the revived entry is still retired");
+    CHECK(present && !retired && !revivable,
+          "revive: the revived entry is missing, still retired or still marked revivable");
     CHECK_EQ(cache->retired_pending_count_for_test(), 0, "revive: the revived entry is still counted pending");
     CHECK(cache->test_retired_index_consistent(), "revive: the retired-key set disagrees after the revive");
-    CHECK(has_mapping && mapped == staged_mapping, "revive: the revived entry's id does not map");
+    CHECK(has_mapping && mapped == staged_mapping,
+          "revive: the revived entry's id does not map, or maps to another key than the stage's");
     CHECK(mirror != nullptr && mirror->ptr == kept_ptr, "revive: the revived entry has no mirror naming its block");
     CHECK(counted && in_use == 2, "revive: the revived entry does not hold its mirror's lease and the re-stage's");
 

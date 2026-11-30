@@ -144,9 +144,10 @@ Terms:
   retired-room list that owns its room. The mark exists: `retire_expert_entry_exact` with
   `expert_retire_revival::REVIVABLE` keeps the device entry direct staging published, with its room, until the code
   that releases any retired entry releases it (a pass or a later finalize, a drop, an eviction, a model-scoped reclaim,
-  a lifecycle hook or the shutdown), and a direct stage of the same key and layout before then revives it with no
-  copy. No production caller asks for it yet, and the list does not exist. Otherwise only a loan's own rollback
-  (`restore_expert_entry_at_locked`) un-retires an entry. "Retired" in one of those planned identifiers means
+  a lifecycle hook or the shutdown), and `direct_stage_expert` for the same key and layout before then revives it with
+  no copy. A default retire of the key withdraws the mark, and the entry is then released as any retired entry is,
+  never revived. No production caller asks for REVIVABLE yet, and the list does not exist. Otherwise only a loan's own
+  rollback (`restore_expert_entry_at_locked`) un-retires an entry. "Retired" in one of those planned identifiers means
   RECLAIMABLE; in prose this document says RECLAIMABLE.
 - RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
   resurrected.

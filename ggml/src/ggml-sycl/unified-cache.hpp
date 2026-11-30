@@ -4180,9 +4180,9 @@ enum class expert_retire_status : uint8_t {
 // What an exact retire does with the device entry direct staging published for the key. NOT_REVIVABLE, the default,
 // finalizes it at once when nothing holds it, and withdraws an earlier REVIVABLE retire's mark from it when something
 // does. REVIVABLE keeps it, with its room and its identity, until the code that releases any retired entry (a
-// deferred-free pass, a model-scoped reclaim) releases it; a direct stage of the same key and layout before then takes
-// it back with no copy. Pass REVIVABLE only while the entry's bytes stay what a stage of the key would write: neither
-// the revive nor the hit compares them again.
+// deferred-free pass, a model-scoped reclaim) releases it; direct_stage_expert() for the same key and layout before
+// then takes it back with no copy, and the bulk stage refuses it. Pass REVIVABLE only while the entry's bytes stay
+// what a stage of the key would write: neither the revive nor the hit compares them again.
 enum class expert_retire_revival : uint8_t {
     NOT_REVIVABLE = 0,
     REVIVABLE     = 1,
@@ -6788,11 +6788,13 @@ class unified_cache {
     void        process_deferred_frees_locked();
     size_t      finalize_retired_entries_locked();
     bool        transition_to_retired_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept;
-    // The inverse of transition_to_retired_locked(): the entry is live again, with no retire mark, uncounted and out of
-    // the retired-key set. It republishes nothing: the mirror and the id mapping are the caller's.
+    // The inverse of transition_to_retired_locked(), with rw_mutex_ held exclusively: a retired entry is live again,
+    // with no retire mark, uncounted and out of the retired-key set; a live entry is left as it is. It republishes
+    // nothing: the mirror and the id mapping are the caller's.
     void                unretire_entry_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept;
     // Takes back an entry a revivable retire kept, when it still holds its block in `layout` on the device; false
-    // otherwise. The caller holds direct_stage_mutex_ and rw_mutex_ and republishes the mirror and the id mapping.
+    // otherwise. The caller holds direct_stage_mutex_ and rw_mutex_, both exclusively, and republishes the mirror and
+    // the id mapping.
     bool                revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) noexcept;
     void        complete_retired_index_locked() noexcept;
     entry_map::iterator erase_entry_locked(entry_map::iterator it) noexcept;

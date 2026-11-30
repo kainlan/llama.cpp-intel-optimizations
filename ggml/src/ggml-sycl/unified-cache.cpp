@@ -10737,7 +10737,10 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
     // A revivable retire kept this key's entry: take it back, with no copy and no new room, and republish the mirror
     // and the id mapping the retire took. Both locks, taken as the publication takes them, are paid only when a kept
     // entry sits under the key; the hit above keeps its one lock. Any other retired entry is left to the miss, which
-    // refuses at the publication.
+    // refuses at the publication. The hit's lock was let go, so the entry is found again under both. If nothing is
+    // there any more, the miss stages the key afresh. If what is there no longer qualifies (a default retire withdrew
+    // the mark, another stage revived the entry or published a new one, an eviction began), the miss copies and is
+    // refused at the publication.
     if (kept_at_key) {
         std::shared_ptr<mem_handle> revived_mirror_handle;
         std::shared_ptr<mem_handle> replaced_mirror_handle;
