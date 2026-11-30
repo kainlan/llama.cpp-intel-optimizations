@@ -1282,10 +1282,12 @@ git commit -F <msgfile> -- ggml/src/ggml-sycl/ggml-sycl.cpp tests/test-sycl-moe-
   op's weight there.
 - The seam must keep `pp_onednn_batched_route` as the resident term: the S3 suppression of the resident claim is
   unchanged.
-- A staged-layer prompt the executor declines after its first submission throws, as a resident one does (S6). Read
-  `:101932-101936` (the windowless HOST route declines EXPERT_NOT_LOCAL before submission) and confirm that a
-  window-not-staged decline (`resolve_deferred_expert`, `:102961-102965`) drains first and reaches the re-entry
-  request. It is the pattern of `test-sycl-moe-gate-up-role-source.py` S5, so name the cause.
+- A staged-layer prompt the executor declines after its first submission throws, as a resident one does (S6). The
+  windowless HOST route declines EXPERT_NOT_LOCAL before submission (`:101932-101936`) and re-enters. A
+  window-not-staged decline (`resolve_deferred_expert`, `:102961-102965`) does NOT: it runs inside the phase loop,
+  after `pp_batched_submitted = true` (`:102415`), so `decline_batched` throws (`:101819-101826`) before the re-entry
+  request. This was corrected 2026-11-30 after the 29f1 spec review, which found that this gotcha had it backwards. It
+  is unreachable with 29f1 alone (NVFP4 is never windowed: `!pp_woq_arm`). 29f2 owns it (see its gotcha).
 - Behaviour before 29f2: the executor still refuses NVFP4 windows (`!pp_woq_arm`), so `executor_claims` (from the
   index's claim) can be true while the op runs windowless. The node then declines EXPERT_NOT_LOCAL at its first host
   expert and re-enters the direct route. That is correct, but it costs a decline per op. The lead merges 29f1 and 29f2
@@ -1610,9 +1612,19 @@ git commit -F <msgfile> -- ggml/src/ggml-sycl/ggml-sycl.cpp tests/test-sycl-moe-
   (`common.hpp:2290-2298`, registered as dense at `ggml-sycl.cpp:14250-14256`). It is applied by a separate graph op,
   not inside the executor. On a host layer that tensor must be device-visible, or the scheduler splits the graph at
   the scale's MUL. The lead reads `GGML_SCHED_DEBUG=2` once in 29h. This task does not move it.
-- **The Task 21 direct re-entry seam.** It still works: a decline before the first submission (`window-not-staged`,
-  `staged-slot-view`) drains and returns false, and 29f1 suppresses both claims on the second pass. Do not add a throw
-  before the first-submission mark.
+- **The Task 21 direct re-entry seam, and a defect this task owns.** This gotcha was corrected 2026-11-30 after the
+  29f1 spec review. A `window-not-staged` or `staged-slot-view` decline runs inside the phase loop, after the
+  first-submission mark (`pp_batched_submitted = true`, `:102415`). `resolve_deferred_expert` (`:102964-102984`)
+  drains (barrier plus lease hold, no host wait), then `decline_batched` throws (`:101819-101826`) and never reaches
+  `request_direct_reentry` (`:103517`).
+  - How it happens once NVFP4 is windowed: the staged-layer claim defers a windowed NVFP4 op, and a planned-device
+    expert evicted at run time comes back HOST and deferred (`:102037-102047`). It has no EXECUTOR entry, so it hits
+    window-not-staged and the graph compute fails. No per-expert NVFP4 executor exists (`:103513-103515`).
+  - This task must do one of two things, with a RED for it:
+    - allow re-entry after a drained decline on a deferred node. No GEMM has written dst, and the drain already holds
+      the leases to its barrier.
+    - or prove that the eviction cannot happen on a windowed layer, and pin that proof in a source contract.
+  - 29f1 suppresses both claims on the second pass, so the re-entered pass cannot loop.
 - **Pinned and mapped experts.** `pp_profile` markers are pushed per call, and the profile's sums read vectors, so
   several repack markers per op are fine. The `mxfp4.pp` totals add them.
 - `GGML_ASSERT(begin == 0)` for MXFP4 holds because `pp_stream_windowed` excludes MXFP4's WOQ arm.
