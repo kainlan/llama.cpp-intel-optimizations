@@ -747,7 +747,13 @@ def launch_picks_flag(text: str, name: str) -> bool:
     picked = all(len(rx.findall(launcher)) == 1 for rx in (LAUNCH_REL_COPY, LAUNCH_FLAG, launch_pick(name)))
     armed = bool(arms) and all(len(rx.findall(arms[flag])) == 1 for flag in (True, False)
                                for rx in (launch_inst(name, flag), LAUNCH_ARG[flag]))
-    return two_inst and two_calls and picked and armed
+    return two_inst and two_calls and picked and armed and launch_arms_separate(arms)
+
+
+# Each arm submits its own kernel lambda: one parallel_for per arm, so the if constexpr chooses between two lambdas and
+# the non-rel one never names rel (see launch_one_lambda).
+def launch_arms_separate(arms: dict) -> bool:
+    return bool(arms) and all(arms[flag].count("parallel_for(") == 1 for flag in (True, False))
 
 
 def launch_mutant(text: str, name: str, old: str, new: str) -> str:
@@ -758,6 +764,28 @@ def launch_mutant(text: str, name: str, old: str, new: str) -> str:
 def launch_mutant_re(text: str, name: str, pattern: str, new: str) -> str:
     launcher = launcher_text(text, name)
     return text.replace(launcher, re.sub(pattern, new, launcher), 1)
+
+
+# The two arms folded into one parallel_for whose kernel lambda holds the `if constexpr (has_rel)` / else pair: a lambda
+# captures what a discarded if-constexpr branch names ([expr.prim.lambda.capture]), so the non-rel kernel would capture
+# the op's rel args again (30h-1b's register cost), although each arm still names its own instantiation.
+KERNEL_LAMBDA = re.compile(r"\[=\]\(\s*sycl::nd_item<3>\s+item\s*\)\s*\[\[[^\]]*\]\]\s*\{")
+
+
+def launch_one_lambda(text: str, name: str) -> str:
+    launcher = launcher_text(text, name)
+    rel_if = LEAF_REL_IF.search(launcher)
+    close = block_close(launcher, rel_if.end() - 1)
+    other_open = close + re.match(r"\s*else\s*\{", launcher[close:]).end() - 1
+    other_close = block_close(launcher, other_open)
+    parts = {}
+    for flag, arm in ((True, launcher[rel_if.end():close - 1]), (False, launcher[other_open + 1:other_close - 1])):
+        lam = KERNEL_LAMBDA.search(arm)
+        body_close = block_close(arm, lam.end() - 1)
+        parts[flag] = (arm[:lam.end()], arm[lam.end():body_close - 1], arm[body_close - 1:])
+    head, inner_true, tail = parts[True]
+    one = (head + " if constexpr (has_rel) {" + inner_true + "} else {" + parts[False][1] + "} " + tail)
+    return text.replace(launcher, launcher[:rel_if.start()] + one + launcher[other_close:], 1)
 
 
 def launch_mutants(name: str) -> dict:
@@ -775,6 +803,7 @@ def launch_mutants(name: str) -> dict:
         # the rel instantiation handed empty rel args: it adds nothing
         "rel arm empty args": lambda t: launch_mutant_re(t, name, r"\bnb33\s*,\s*rel\s*,\s*item\s*,",
                                                          "nb33, fattn_rel_args{}, item,"),
+        "one lambda": lambda t: launch_one_lambda(t, name),
     }
 
 
@@ -789,10 +818,11 @@ def test_mutant_r4_leaf_launch_picks_flag():
         assert m != text and not launch_picks_flag(m, "leaf"), mutant
 
 
-# (d) The kernel without the flag never names the op's rel args, so it captures none of them.
+# (d) The kernel without the flag never names the op's rel args, so it captures none of them: its arm holds its own
+# kernel lambda, and that arm never names rel.
 def launch_no_rel_capture(text: str, name: str) -> bool:
     arms = launch_arms(text, name)
-    return bool(arms) and not re.search(r"\brel\b", arms[False])
+    return launch_arms_separate(arms) and not re.search(r"\brel\b", arms[False])
 
 
 def no_rel_capture_mutants(text: str, name: str) -> dict:
@@ -802,6 +832,7 @@ def no_rel_capture_mutants(text: str, name: str) -> dict:
     return {
         "rel passed": text.replace(other, passed, 1),
         "rel named": text.replace(other, other.replace(kernel, "(void) rel; " + kernel, 1), 1),
+        "one lambda": launch_one_lambda(text, name),
     }
 
 
@@ -826,7 +857,7 @@ TILE_PARTS = {
     "q_loop": re.compile(r"\bfor\s*\(\s*int\s+q_idx\s*=\s*sg_id\s*;\s*q_idx\s*<\s*ncols\s*;"),
     "skip": re.compile(r"\bif\s*\(\s*ic0\s*\+\s*q_idx\s*>=\s*ne01\s*\)\s*continue\s*;"),
     "row": re.compile(r"\brel_r\s*=\s*fattn_rel_row_at\(\s*rel\s*,\s*head\s*,\s*ic0\s*\+\s*q_idx\s*,\s*sequence\s*\)"
-                     r"\s*;"),
+                      r"\s*;"),
     "k_loop": re.compile(r"\bfor\s*\(\s*int\s+k_tile\s*=\s*0\s*;"),
     "add": re.compile(r"\bdot\s*\+=\s*fattn_rel_bias_at\(\s*rel_r\s*,\s*kv_start\s*\+\s*k_idx\s*\)\s*;"),
     "mask": re.compile(r"\bdot\s*=\s*fattn_mask_apply\("),
@@ -921,6 +952,16 @@ def tile_move_row_into_k_loop(text: str) -> str:
     return text[:block[0]] + text[block[2]:k_open + 1] + " " + row + text[k_open + 1:]
 
 
+# The row's declaration through the end of its lookup's block, cut and re-inserted just before the ne01 skip.
+def tile_move_row_before_skip(text: str) -> str:
+    start = TILE_REL_DECL_SPAN.search(text).start()
+    end = rel_if_blocks(text)[0][2]
+    row = text[start:end]
+    m = text[:start] + text[end:]
+    skip = tile_part(m, "skip")
+    return m.replace(skip, row + " " + skip, 1)
+
+
 def tile_sub(text: str, part: str, old: str, new: str) -> str:
     stmt = tile_part(text, part)
     return text.replace(stmt, stmt.replace(old, new, 1), 1)
@@ -941,6 +982,8 @@ TILE_MUTANTS = {
     "row kv head": lambda t: tile_sub(t, "row", "head", "kv_head"),
     # the row looked up inside the KV-tile loop: once per KV tile instead of once per query
     "row in KV loop": lambda t: tile_move_row_into_k_loop(t),
+    # the row's declaration and lookup moved above the skip of a query past ne01
+    "row before skip": lambda t: tile_move_row_before_skip(t),
 }
 
 
