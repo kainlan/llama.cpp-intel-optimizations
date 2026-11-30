@@ -1478,7 +1478,7 @@ tests/CMakeLists.txt`. Message:
 **Why.** `test-backend-ops` is how every SYCL arm is compared with the CPU arm, on the shapes that select each SYCL
 route:
 - n_tok 1 → ESIMD / VEC;
-- n_tok 7 → tile, through the D=128 guard at `fattn.cpp:3465-3473`;
+- n_tok 7 → tile, through the D=128 guard at `fattn.cpp:3257-3265`;
 - n_tok 16 and 32 → XMX-v2 ncols16 / ncols32;
 - n_tok 512 → XMX-v2 `_large` / `_f32sv`.
 
@@ -2359,7 +2359,7 @@ tests/test-sycl-fattn-rel-bias-source.py`. Message:
 **Build target:** `./scripts/sycl-build.sh --dev ggml-sycl`.
 
 **Why.**
-- Tile takes D=128 batches of 2-7 queries (`fattn.cpp:3465-3473`), every shape without XMX, FP8 K/V outside XMX-v2,
+- Tile takes D=128 batches of 2-7 queries (`fattn.cpp:3257-3265`), every shape without XMX, FP8 K/V outside XMX-v2,
   and the forced decode names' fallbacks.
 - With tile armed, every route the supports check admits adds the bias.
 
