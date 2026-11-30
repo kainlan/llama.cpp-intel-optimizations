@@ -13,11 +13,13 @@
 //
 // Then, for the operand-staging slots (llama.cpp-0194):
 //   - a slot replaced because it grew, or because the context moved to another queue, is not released while a command
-//     submitted before the replacement may still read it: the test holds the queue behind a host task, queues a copy
-//     out of each old slot behind it, replaces the slots, and reads the use count of each old allocation's owner
-//     through a copy of its handle. Something besides the test's copy must still hold it. Once the queue has run, the
-//     retention store must have let it go. The replacement must not wait for the queue: a host wait there would stall
-//     on the held queue, and the host task gives up after HOLD_SECONDS and says so.
+//     submitted before the replacement may still read it: the test fills each old slot with a byte of its own, keeps
+//     the queue busy with a device kernel (busy_gate), queues a copy out of each old slot behind it, replaces the
+//     slots, gives the retention store's worker BUSY_SETTLE_MS to release what it may, and reads the use count of each
+//     old allocation's owner through a copy of its handle. Something besides the test's copy must still hold it. The
+//     copies land in host-pinned memory: read after the probe, it shows that no copy had run yet, so the probe means
+//     something, and a replacement that waited for the queue fails there; read once the queue has run, it shows that
+//     every copy ran. Then the retention store must have let the old slots go.
 //   - a slot replaced while this thread records a command graph is not released: a barrier would be a node of the
 //     graph. When the slots' queue records too, as it does for a recorder, the replaced slots go to the recording's
 //     sink, which holds them for the graph's life. When only the thread records, they stay with the context until a
@@ -37,16 +39,15 @@
 #include "ggml-sycl/unified-cache.hpp"
 #include "ggml.h"
 #include "sycl-selector-fallback.hpp"
+#include "sycl-spin-kernel.hpp"
 #include "test-skip.h"
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <future>
 #include <memory>
 #include <sycl/sycl.hpp>
 #include <thread>
@@ -81,9 +82,23 @@ namespace sycl_ex = sycl::ext::oneapi::experimental;
 static const size_t MAX_PER_CONTEXT = 5;
 static const size_t SMALL_BYTES     = 64 * sizeof(float);
 static const size_t LARGE_BYTES     = 16 * SMALL_BYTES;
-// How long the host task that holds a queue waits for the test to let it go. A replacement that waits for the queue
-// would stall this long; a correct one returns at once.
-static const int    HOLD_SECONDS    = 20;
+
+// The busy gate's size (busy_gate_calibrate()): a run of about BUSY_TARGET_MS, far longer than a replacement, the
+// BUSY_SETTLE_MS the retention store's worker is given after it, and the probe take. It is found by doubling from
+// BUSY_CAL_ITERS iterations until a run takes BUSY_CAL_MIN_MS, and is never more than BUSY_MAX_ITERS. Bounded work: an
+// unbounded kernel risks the driver's hang detector.
+static const double    BUSY_TARGET_MS  = 500.0;
+static const double    BUSY_SETTLE_MS  = 100.0;
+static const double    BUSY_CAL_MIN_MS = 5.0;
+static const long long BUSY_CAL_ITERS  = 1LL << 12;
+static const long long BUSY_MAX_ITERS  = 1LL << 34;
+
+// What the retention cases' landing memory holds before a copy writes it. Old slot `i` holds slot_byte(i), never this.
+static const uint8_t LANDED_UNWRITTEN = 0x00;
+
+static uint8_t slot_byte(size_t i) {
+    return static_cast<uint8_t>(0xa0 + i);
+}
 
 // One group of context-owned buffers: how to reserve it (a null stream is the context's own queue), how to count
 // what is live, how to read the allocator ids of what the context holds, and how many buffers the group has.
@@ -228,39 +243,107 @@ static bool buffer_group_check(const buffer_group & group,
     return true;
 }
 
-// Holds a queue: a host task that finishes only when release() lets it, or after HOLD_SECONDS, when it says it gave
-// up. A command that names `held` as a dependency runs after it, and so does a barrier submitted to the queue after
-// it. The destructor lets it go and waits for the queue, so nothing queued behind it outlives what the caller declared
-// before the hold.
-struct queue_hold {
-    sycl::queue &                      q;
-    std::promise<void>                 go;
-    std::shared_ptr<std::atomic<bool>> gave_up  = std::make_shared<std::atomic<bool>>(false);
-    bool                               released = false;
-    sycl::event                        held;
-
-    explicit queue_hold(sycl::queue & queue) : q(queue) {
-        std::shared_future<void>           ready = go.get_future().share();
-        std::shared_ptr<std::atomic<bool>> flag  = gave_up;
-        held                                     = q.submit([&](sycl::handler & h) {
-            h.host_task([ready, flag]() {
-                if (ready.wait_for(std::chrono::seconds(HOLD_SECONDS)) != std::future_status::ready) {
-                    flag->store(true);
-                }
-            });
-        });
+// A host-pinned allocation from the unified cache, where an operand that is not device USM lives. The staging copy
+// finds its source's extent in the runtime allocation registry, which holds such an allocation and no plain host
+// buffer. The retention cases land their copies in one too. An invalid handle when the allocation fails.
+static ggml_sycl::mem_handle host_pinned_source(sycl::queue & q, int device, size_t bytes) {
+    ggml_sycl::alloc_request req{};
+    req.queue                                    = &q;
+    req.device                                   = device;
+    req.size                                     = bytes;
+    req.intent.role                              = ggml_sycl::alloc_role::EXPERT_STAGING;
+    req.intent.category                          = ggml_sycl::runtime_category::STAGING;
+    req.intent.cohort_id                         = "test_fattn_operand_source";
+    req.intent.constraints.must_host_pinned      = true;
+    req.intent.constraints.use_pinned_pool       = true;
+    req.intent.constraints.require_host_usm_base = true;
+    ggml_sycl::allocation_result allocation      = ggml_sycl::unified_allocate_owner(req);
+    if (!allocation) {
+        return {};
     }
+    return ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
+}
 
-    void release() {
-        if (!released) {
-            released = true;
-            go.set_value();
+// A device allocation from the unified cache, for the busy gate's cell. An invalid handle when the allocation fails.
+static ggml_sycl::mem_handle device_scratch(sycl::queue & q, int device, size_t bytes) {
+    ggml_sycl::alloc_request req{};
+    req.queue                               = &q;
+    req.device                              = device;
+    req.size                                = bytes;
+    req.intent.role                         = ggml_sycl::alloc_role::STAGING;
+    req.intent.category                     = ggml_sycl::runtime_category::STAGING;
+    req.intent.cohort_id                    = "test_fattn_busy_gate";
+    req.intent.constraints.must_device      = true;
+    req.intent.constraints.prefer_vram_zone = ggml_sycl::vram_zone_id::RUNTIME;
+    ggml_sycl::allocation_result allocation = ggml_sycl::unified_allocate_owner(req);
+    if (!allocation) {
+        return {};
+    }
+    return ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
+}
+
+// The gate the retention cases queue their copies behind: one work item spinning on a device cell
+// (submit_spin_kernel()) for `iters` iterations, which keep its queue busy for about `ms`. It is device work, not a
+// host task that the test lets go. A command behind a host task makes the SYCL runtime spin, with its command-graph
+// lock held, while another thread waits for that command, as the retention store's worker waits for a replaced slot's
+// barrier; every submission of the test's thread then stalls until the host task ends, which only the test's thread
+// can make it do.
+struct busy_gate {
+    ggml_sycl::mem_handle cell;
+    int *                 ptr   = nullptr;
+    long long             iters = 0;
+    double                ms    = 0.0;
+};
+
+// How long one run of the gate's kernel with `iters` iterations takes on `q`, waited for.
+static double busy_gate_run_ms(sycl::queue & q, int * cell, long long iters) {
+    const auto start = std::chrono::steady_clock::now();
+    submit_spin_kernel(q, cell, iters).wait();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+// Sizes the gate for `q`. The first run pays for the kernel's compilation; then the iterations double until a run takes
+// BUSY_CAL_MIN_MS, and scale to BUSY_TARGET_MS. False, with its own message, when the cell cannot be allocated or no
+// size up to BUSY_MAX_ITERS takes that long.
+static bool busy_gate_calibrate(sycl::queue & q, int device, busy_gate & gate) {
+    gate.cell       = device_scratch(q, device, sizeof(int));
+    const auto cell = gate.cell.resolve(device);
+    if (!cell.ptr || !cell.on_device) {
+        fprintf(stderr, "Could not allocate the busy gate's device cell\n");
+        return false;
+    }
+    gate.ptr = static_cast<int *>(cell.ptr);
+    q.memset(gate.ptr, 0, sizeof(int)).wait();
+    busy_gate_run_ms(q, gate.ptr, 1);
+    long long iters = BUSY_CAL_ITERS;
+    double    ms    = busy_gate_run_ms(q, gate.ptr, iters);
+    while (ms < BUSY_CAL_MIN_MS && iters <= BUSY_MAX_ITERS / 2) {
+        iters *= 2;
+        ms = busy_gate_run_ms(q, gate.ptr, iters);
+    }
+    if (ms < BUSY_CAL_MIN_MS) {
+        fprintf(stderr, "The busy gate's kernel took %.3f ms at %lld iterations, short of %.1f ms\n", ms, iters,
+                BUSY_CAL_MIN_MS);
+        return false;
+    }
+    const double scaled = static_cast<double>(iters) * (BUSY_TARGET_MS / ms);
+    const double most   = static_cast<double>(BUSY_MAX_ITERS);
+    gate.iters          = scaled < most ? static_cast<long long>(scaled) : BUSY_MAX_ITERS;
+    gate.ms             = ms * static_cast<double>(gate.iters) / static_cast<double>(iters);
+    return true;
+}
+
+// Waits for a queue when it goes out of scope, on every exit: commands queued there that write into memory declared
+// before it finish before that memory is released.
+struct queue_wait_at_exit {
+    sycl::queue & q;
+
+    ~queue_wait_at_exit() {
+        try {
+            q.wait();
+        } catch (const sycl::exception & error) {
+            fprintf(stderr, "Could not wait for the queue: %s\n", error.what());
         }
-    }
-
-    ~queue_hold() {
-        release();
-        q.wait();
     }
 };
 
@@ -273,17 +356,48 @@ static size_t owners_held_elsewhere(const ggml_sycl::mem_handle * held, size_t n
     return count;
 }
 
-// Replaces every operand-staging slot while a copy out of each one is queued on `home` behind a hold, and checks that
-// the old allocations outlive the replacement until the queue has run, and no longer. `bytes` and `to` are the
-// replacement: a larger size on `home` (`to` null), or the same size on another queue. The slots must be on `home`.
-// `expected` is the group's live count while the context holds its five slots.
-static bool operand_stage_check_retained(ggml_backend_t backend,
-                                         int            device,
-                                         int            expected,
-                                         sycl::queue &  home,
-                                         size_t         bytes,
-                                         sycl::queue *  to,
-                                         const char *   what) {
+// How many of the `n` copies into `landed` have written anything yet. Copy `i` writes SMALL_BYTES at i * SMALL_BYTES.
+static size_t landed_copies_started(const volatile uint8_t * landed, size_t n) {
+    size_t started = 0;
+    for (size_t i = 0; i < n; ++i) {
+        bool written = false;
+        for (size_t b = 0; b < SMALL_BYTES && !written; ++b) {
+            written = landed[i * SMALL_BYTES + b] != LANDED_UNWRITTEN;
+        }
+        started += written ? 1 : 0;
+    }
+    return started;
+}
+
+// How many of the `n` copies into `landed` wrote exactly the byte their old slot was filled with.
+static size_t landed_copies_whole(const volatile uint8_t * landed, size_t n) {
+    size_t whole = 0;
+    for (size_t i = 0; i < n; ++i) {
+        bool same = true;
+        for (size_t b = 0; b < SMALL_BYTES && same; ++b) {
+            same = landed[i * SMALL_BYTES + b] == slot_byte(i);
+        }
+        whole += same ? 1 : 0;
+    }
+    return whole;
+}
+
+// Replaces every operand-staging slot while a copy out of each one is queued on `home` behind the busy gate, and checks
+// that the old allocations outlive the replacement until the copies have run, and no longer. Each old slot is filled
+// with slot_byte(i) first, and each copy lands in host-pinned memory filled with LANDED_UNWRITTEN. Read after the
+// probe, that memory shows that no copy had run when the probe read the slots: otherwise the probe proves nothing, and
+// the message says whether the replacement waited for the queue. Read once the queue has run, it shows that every copy
+// ran. `bytes` and `to` are the replacement: a larger size on `home` (`to` null), or the same size on another queue.
+// The slots must be on `home`, at least SMALL_BYTES. `expected` is the group's live count while the context holds its
+// five slots.
+static bool operand_stage_check_retained(ggml_backend_t    backend,
+                                         int               device,
+                                         int               expected,
+                                         sycl::queue &     home,
+                                         const busy_gate & gate,
+                                         size_t            bytes,
+                                         sycl::queue *     to,
+                                         const char *      what) {
     const buffer_group & group = BUFFER_GROUPS[0];
     buffer_ids           before;
     if (!buffer_ids_read(group, backend, before)) {
@@ -294,46 +408,82 @@ static bool operand_stage_check_retained(ggml_backend_t backend,
         fprintf(stderr, "Could not copy the handles of the context's %s (%s)\n", group.name, what);
         return false;
     }
-    // Where the queued copies land. Declared before the hold, whose destructor waits for them.
-    std::vector<uint8_t>               landed(SMALL_BYTES * group.per_context);
-    std::shared_ptr<std::atomic<bool>> gave_up;
+    void * old[MAX_PER_CONTEXT] = {};
+    for (size_t i = 0; i < group.per_context; ++i) {
+        old[i] = held[i].resolve(device).ptr;
+        if (!old[i]) {
+            fprintf(stderr, "Slot %zu of the context's %s does not resolve (%s)\n", i, group.name, what);
+            return false;
+        }
+    }
+    const size_t                landed_bytes = SMALL_BYTES * group.per_context;
+    const ggml_sycl::mem_handle landed_owner = host_pinned_source(home, device, landed_bytes);
+    const auto                  landed_view  = landed_owner.resolve();
+    if (!landed_view.ptr || landed_view.on_device) {
+        fprintf(stderr, "Could not allocate %zu bytes of host-pinned memory to copy into (%s)\n", landed_bytes, what);
+        return false;
+    }
+    uint8_t * const          landed_ptr = static_cast<uint8_t *>(landed_view.ptr);
+    const volatile uint8_t * landed     = landed_ptr;
+    std::memset(landed_ptr, LANDED_UNWRITTEN, landed_bytes);
+    for (size_t i = 0; i < group.per_context; ++i) {
+        home.memset(old[i], slot_byte(i), SMALL_BYTES);
+    }
+    home.wait();
+
+    size_t kept          = 0;
+    int    live          = 0;
+    size_t still_held    = 0;
+    size_t landed_before = 0;
+    double touch_ms      = 0.0;
     {
-        queue_hold hold(home);
-        gave_up = hold.gave_up;
+        // Every exit from here waits for the queue first: the copies write into `landed_owner`.
+        queue_wait_at_exit drain{ home };
+        const sycl::event  busy = submit_spin_kernel(home, gate.ptr, gate.iters);
         for (size_t i = 0; i < group.per_context; ++i) {
-            const auto old = held[i].resolve(device);
-            if (!old.ptr) {
-                fprintf(stderr, "Slot %zu of the context's %s does not resolve (%s)\n", i, group.name, what);
-                return false;
-            }
-            home.memcpy(landed.data() + i * SMALL_BYTES, old.ptr, SMALL_BYTES, hold.held);
+            home.memcpy(landed_ptr + i * SMALL_BYTES, old[i], SMALL_BYTES, busy);
         }
 
+        const auto touch_start = std::chrono::steady_clock::now();
         buffer_ids after;
         if (!buffer_group_touch(group, backend, bytes, to, after)) {
             return false;
         }
-        const size_t kept       = buffer_ids_kept(group, before, after);
-        const int    live       = group.live();
+        touch_ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - touch_start).count();
+        kept       = buffer_ids_kept(group, before, after);
+        live       = group.live();
+        // The retention store's worker gets BUSY_SETTLE_MS to release what it already may: an old slot handed on with
+        // an event that does not cover the copies goes now, while the gate still holds them.
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(BUSY_SETTLE_MS));
         // Read while the copies are still queued: nothing the replacement released may be read by them.
-        const size_t still_held = owners_held_elsewhere(held, group.per_context);
-        hold.release();
-        if (kept != 0 || live != expected) {
-            fprintf(stderr,
-                    "The touch did not replace each of the context's %s one for one (%s: kept %zu, count=%d, "
-                    "expected %d)\n",
-                    group.name, what, kept, live, expected);
-            return false;
-        }
-        if (still_held != group.per_context) {
-            fprintf(stderr, "%zu of %zu old %s were released while a copy out of them was still queued (%s)\n",
-                    group.per_context - still_held, group.per_context, group.name, what);
-            return false;
-        }
+        still_held = owners_held_elsewhere(held, group.per_context);
+        // Read after the probe: a copy that has written nothing yet had not finished reading its slot at the probe.
+        landed_before = landed_copies_started(landed, group.per_context);
     }
-    if (gave_up->load()) {
-        fprintf(stderr, "The replacement waited for the queue it was replacing on: the hold gave up after %d s (%s)\n",
-                HOLD_SECONDS, what);
+    if (kept != 0 || live != expected) {
+        fprintf(stderr,
+                "The touch did not replace each of the context's %s one for one (%s: kept %zu, count=%d, "
+                "expected %d)\n",
+                group.name, what, kept, live, expected);
+        return false;
+    }
+    if (landed_before != 0) {
+        fprintf(stderr,
+                "%zu of %zu copies out of the old %s had run before the probe read them, so it proves nothing (%s): "
+                "the touch took %.1f ms behind a gate of about %.1f ms, so %s\n",
+                landed_before, group.per_context, group.name, what, touch_ms, gate.ms,
+                touch_ms >= gate.ms / 2 ? "the replacement waited for the queue" : "the gate was too short");
+        return false;
+    }
+    if (still_held != group.per_context) {
+        fprintf(stderr, "%zu of %zu old %s were released while a copy out of them was still queued (%s)\n",
+                group.per_context - still_held, group.per_context, group.name, what);
+        return false;
+    }
+    const size_t whole = landed_copies_whole(landed, group.per_context);
+    if (whole != group.per_context) {
+        fprintf(stderr, "%zu of %zu copies out of the old %s did not land their slot's bytes once the queue ran (%s)\n",
+                group.per_context - whole, group.per_context, group.name, what);
         return false;
     }
     // The queue has run the copies and whatever the replacement queued behind them. The retention store lets the old
@@ -351,27 +501,6 @@ static bool operand_stage_check_retained(ggml_backend_t backend,
     printf("PASS: %s: the old %s stayed held while copies out of them were queued, and were let go after\n", what,
            group.name);
     return true;
-}
-
-// A host-pinned allocation from the unified cache, where an operand that is not device USM lives. The staging copy
-// finds its source's extent in the runtime allocation registry, which holds such an allocation and no plain host
-// buffer. An invalid handle when the allocation fails.
-static ggml_sycl::mem_handle host_pinned_source(sycl::queue & q, int device, size_t bytes) {
-    ggml_sycl::alloc_request req{};
-    req.queue                                    = &q;
-    req.device                                   = device;
-    req.size                                     = bytes;
-    req.intent.role                              = ggml_sycl::alloc_role::EXPERT_STAGING;
-    req.intent.category                          = ggml_sycl::runtime_category::STAGING;
-    req.intent.cohort_id                         = "test_fattn_operand_source";
-    req.intent.constraints.must_host_pinned      = true;
-    req.intent.constraints.use_pinned_pool       = true;
-    req.intent.constraints.require_host_usm_base = true;
-    ggml_sycl::allocation_result allocation      = ggml_sycl::unified_allocate_owner(req);
-    if (!allocation) {
-        return {};
-    }
-    return ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
 }
 
 // This thread's recording state, as a recorder sets it: the flag, the sink the recorded commands' handles go to, and,
@@ -658,13 +787,23 @@ int main(int, char ** argv) {
         ggml_backend_free(backend);
         return 1;
     }
-    if (!operand_stage_check_retained(backend, device, expected, *home, 2 * LARGE_BYTES, nullptr, "grow")) {
-        fprintf(stderr, "FAIL: grow: an old operand-staging slot was not held until the queue ran\n");
-        ++failed;
-    }
-    if (!operand_stage_check_retained(backend, device, expected, *home, 2 * LARGE_BYTES, &other, "queue change")) {
-        fprintf(stderr, "FAIL: queue change: an old operand-staging slot was not held until the queue ran\n");
-        ++failed;
+    {
+        busy_gate gate;
+        if (!busy_gate_calibrate(*home, device, gate)) {
+            fprintf(stderr, "FAIL: grow and queue change: no busy gate to queue the copies behind\n");
+            failed += 2;
+        } else {
+            if (!operand_stage_check_retained(backend, device, expected, *home, gate, 2 * LARGE_BYTES, nullptr,
+                                              "grow")) {
+                fprintf(stderr, "FAIL: grow: an old operand-staging slot was not held until the queue ran\n");
+                ++failed;
+            }
+            if (!operand_stage_check_retained(backend, device, expected, *home, gate, 2 * LARGE_BYTES, &other,
+                                              "queue change")) {
+                fprintf(stderr, "FAIL: queue change: an old operand-staging slot was not held until the queue ran\n");
+                ++failed;
+            }
+        }
     }
     if (!buffer_group_touch(stage, backend, 2 * LARGE_BYTES, nullptr, settled)) {
         ggml_backend_free(backend);
