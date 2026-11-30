@@ -18,6 +18,8 @@ every tool frees it before the model, so the buffers end before the last model's
   C2. ggml_backend_sycl_context declares the two groups and one member that holds them and nothing else (every
       statement of the member, whatever its form, is one of the two), and each buffer's owner is a
       ggml_sycl::mem_handle held by value, never a pointer to one, the staging slots' retired allocations included;
+      a retired allocation also holds its queue by value, a reference-counted handle that keeps the queue alive for
+      as long as the entry waits;
   C3. the users reach the buffers through the context they were passed: the op (staged operands, auto-V2) and the
       auto-V2 pre-allocation;
   C4. one function releases the two groups, each through the function that releases every owner of that group,
@@ -40,13 +42,14 @@ Since llama.cpp-0194, the staging slots' lifetime and refusal:
       pointer. The staging function hands back the resolved pointer only on the device fast path and for a tensor of
       zero bytes;
   C10. a replaced allocation is retired, never released at the replacement: the reserve allocates first (twice the old
-      size, then the request alone), then retires the slot's old allocation (no counted free, no free_all), and hands
-      the retired ones on at its single exit; the retire moves the handle into `retired` after reserving room, and
-      releases nothing; retire_all retires every slot, with no branch; the hand-off submits a barrier on the
-      allocation's queue when neither it nor this thread records, gives the handles to the recording's sink (no
-      barrier) when both record, and keeps them otherwise (it skips the run and erases nothing); it copies each
-      retired handle into what it hands on, and erases a run from `retired` only after handing it on; and none of
-      these functions waits on the host;
+      size, then the request alone, two attempts), then retires the slot's old allocation (no counted free, no
+      free_all), and hands the retired ones on at its single exit; the retire moves the handle into `retired` after
+      making room, which doubles a full vector (to at least 8) rather than growing it by one, and releases nothing;
+      retire_all retires every slot, with no branch; the hand-off submits a barrier on the allocation's queue when
+      neither it nor this thread records, gives the handles to the recording's sink (no barrier) when this thread
+      records that very queue, and keeps them otherwise (it skips the run and erases nothing); it copies each retired
+      handle into what it hands on, and erases a run from `retired` only after handing it on; and none of these
+      functions waits on the host;
   C11. a graph holds the slot it baked: the staging copy's copy names the slot's handle as its destination
       (ggml_sycl::mem_copy_async), whose retention goes to the recording's sink while a graph records. A pin of a
       property C10 relies on; it holds before the fix as well.
@@ -162,14 +165,16 @@ STAGE_SRC_SIG = ("static const char * ggml_sycl_fattn_operand_stage_src(ggml_bac
                  "int device, sycl::queue * stream, const char * role) {")
 STAGE_COPY_SIG = ("static const char * ggml_sycl_fattn_operand_stage_copy("
                   "ggml_backend_sycl_context::fattn_operand_stage & stage, "
-                  "ggml_backend_sycl_context::fattn_operand_stage::slot & slot, const void * src, size_t bytes, "
-                  "int device, sycl::queue * stream, const char * role, const char * name) {")
+                  "ggml_backend_sycl_context::fattn_operand_stage::slot & slot, const void * src, "
+                  "sycl::usm::alloc src_kind, size_t bytes, int device, sycl::queue * stream, const char * role, "
+                  "const char * name) {")
 # The production caller of each reserve, in the order of RESERVES: the function and the call it must make.
 RESERVE_CALLERS = (
     (STAGE_COPY_SIG, "ggml_sycl_fattn_operand_stage_reserve("),
 )
 # The staging function reaches the reserve through the copy.
-STAGE_SRC_STAGES = "return ggml_sycl_fattn_operand_stage_copy(stage, slot, resolved, bytes, device, stream, role,"
+STAGE_SRC_STAGES = ("return ggml_sycl_fattn_operand_stage_copy(stage, slot, resolved, alloc_kind, bytes, device, "
+                    "stream, role,")
 
 # C9: the copy's refusal branch, the one pointer it may return, and the staging function's two returns of the resolved
 # pointer, each under its guard.
@@ -188,18 +193,25 @@ PUBLISH_SIG = ("static void ggml_sycl_fattn_operand_stage_publish_retired("
                "ggml_backend_sycl_context::fattn_operand_stage & stage) {")
 RESERVE_RETIRES = "ggml_sycl_fattn_operand_stage_retire(stage, slot);"
 # The doubled size is tried first, then the request alone: the doubling never turns a request that fits into a refusal.
-RESERVE_FALLBACK = "if (fits || refused || want == bytes) { break; } want = bytes;"
+# Both attempts go through one lambda, whose own return is not an exit of the reserve.
+RESERVE_ALLOC = "auto alloc = [&](size_t n) {"
+RESERVE_FALLBACK = "fits = alloc(want); if (!fits && !refused && want != bytes) { want = bytes; fits = alloc(want); }"
 RESERVE_EXIT = "ggml_sycl_fattn_operand_stage_publish_retired(stage); return fits; }"
-RETIRE_ROOM = "stage.retired.reserve(stage.retired.size() + 1);"
-RETIRE_MOVE = "stage.retired.push_back({ std::move(slot.owner), stage.alloc_queue });"
+# Room for one more entry, made geometrically: a reserve of one more on every retire reallocates every time.
+RETIRE_ROOM = ("if (stage.retired.size() == stage.retired.capacity()) { "
+               "stage.retired.reserve(std::max<size_t>(8, 2 * stage.retired.capacity())); }")
+RETIRE_MOVE = "stage.retired.push_back({ std::move(slot.owner), *stage.alloc_queue });"
 RETIRE_UNCOUNT = "g_fattn_operand_stage_allocs.fetch_sub(1);"
-# The hand-off's three facts: this thread's recording state, the queue's, and what the two decide between. When they
-# disagree the run is kept: skipped, and not erased. Otherwise each retired handle is copied into what is handed on,
-# and the run leaves `retired` only after the hand-off.
+# The hand-off's facts: this thread's recording state, whether this thread records the run's queue itself, whether
+# nothing records, and what they decide between. A run is handed on when this thread records its queue, or when
+# neither this thread nor the queue records; otherwise it is kept: skipped, and not erased. A handed-on run has each
+# retired handle copied into what is handed on, and leaves `retired` only after the hand-off.
 PUBLISH_THREAD = "const bool recording = ggml_sycl_graph_recording_this_thread();"
-PUBLISH_AGREE = "if ((queue->ext_oneapi_get_state() == sycl_ex::queue_state::recording) != recording) {"
-PUBLISH_KEEP = PUBLISH_AGREE + " first = last; continue; }"
-PUBLISH_EVENT = "sycl::event done = recording ? sycl::event{} : queue->ext_oneapi_submit_barrier();"
+PUBLISH_BOTH = "const bool both = recording && g_recording_queue_ptr && queue == *g_recording_queue_ptr;"
+PUBLISH_NEITHER = "const bool neither = !recording && queue.ext_oneapi_get_state() != sycl_ex::queue_state::recording;"
+PUBLISH_AGREE = "if (!both && !neither) {"
+PUBLISH_KEEP = PUBLISH_BOTH + " " + PUBLISH_NEITHER + " " + PUBLISH_AGREE + " first = last; continue; }"
+PUBLISH_EVENT = "sycl::event done = recording ? sycl::event{} : queue.ext_oneapi_submit_barrier();"
 PUBLISH_COPY = "handles.push_back(stage.retired[i].owner);"
 PUBLISH_RETAIN = "ggml_sycl::retain_handles_until_event(std::move(handles), std::move(done));"
 PUBLISH_ERASE = "stage.retired.erase(stage.retired.begin() + first, stage.retired.begin() + last);"
@@ -232,6 +244,7 @@ GROUP_RELEASES = (
 )
 STAGE_RETIRED_SIG = "struct retired_slot {"
 STAGE_RETIRED_MEMBER = "std::vector<retired_slot> retired;"
+STAGE_RETIRED_QUEUE = "sycl::queue queue;"
 CONTROL_FLOW = re.compile(r"\b(?:return|if|else|while|for|goto|switch)\b")
 
 # Types that are, or own, a unified-cache allocation.
@@ -289,7 +302,7 @@ def member_names(members: tuple) -> list:
 
 def owners_held_by_value(common: str) -> bool:
     """C2b: every owner of the two groups is a mem_handle by value, the staging group's retired allocations included,
-    and no group holds a pointer to one."""
+    and no group holds a pointer to one; a retired allocation holds its queue by value, not by pointer."""
     ctx = body(common, CONTEXT_SIG)
     v2_auto = body(ctx, V2_AUTO_SIG)
     stage = body(ctx, STAGE_SIG)
@@ -298,6 +311,8 @@ def owners_held_by_value(common: str) -> bool:
     if not (v2_auto and stage and slot and retired):
         return False
     if any(HANDLE_POINTER.search(b) for b in (v2_auto, stage)):
+        return False
+    if STAGE_RETIRED_QUEUE not in retired or re.search(r"\bqueue\s*\*", retired):
         return False
     return (sorted(HANDLE_BY_VALUE.findall(v2_auto)) == sorted(V2_AUTO_OWNERS) and
             HANDLE_BY_VALUE.findall(slot) == ["owner"] and HANDLE_BY_VALUE.findall(retired) == ["owner"] and
@@ -396,11 +411,11 @@ def staging_refuses_without_host_memory(fattn: str) -> bool:
 
 
 def replaced_slots_are_retired(fattn: str) -> bool:
-    """C10: the reserve allocates, then retires, never frees, and hands the retired on at its one exit; the retire
-    moves the handle into `retired` after reserving room and releases nothing; retire_all retires every slot without a
-    branch; the hand-off decides barrier, sink or keep from the two recording states, keeps a run by skipping it,
-    copies each retired handle into what it hands on, and erases a run only after handing it on; nothing here waits on
-    the host."""
+    """C10: the reserve allocates (doubled, then exact), then retires, never frees, and hands the retired on at its one
+    exit; the retire moves the handle into `retired` after making room geometrically and releases nothing; retire_all
+    retires every slot without a branch; the hand-off decides barrier, sink or keep from this thread's recording, the
+    queue it records and the run queue's state, keeps a run by skipping it, copies each retired handle into what it
+    hands on, and erases a run only after handing it on; nothing here waits on the host."""
     reserve = body(fattn, STAGE_RESERVE_SIG)
     retire = body(fattn, RETIRE_SIG)
     retire_all = body(fattn, RETIRE_ALL_SIG)
@@ -409,9 +424,11 @@ def replaced_slots_are_retired(fattn: str) -> bool:
         return False
     alloc_at = reserve.find('"fattn_weight_stage"')
     retire_at = reserve.find(RESERVE_RETIRES)
+    lambda_body = body(reserve, RESERVE_ALLOC)
+    exits = reserve.replace(lambda_body, "{}", 1) if lambda_body else reserve
     if (alloc_at < 0 or retire_at < alloc_at or "ggml_sycl_fattn_counted_free(" in reserve or
             "_free_all(" in reserve or not reserve.endswith(RESERVE_EXIT) or
-            len(re.findall(r"\breturn\b", reserve)) != 1 or
+            len(re.findall(r"\breturn\b", exits)) != 1 or
             not (alloc_at < reserve.find(RESERVE_FALLBACK) < retire_at)):
         return False
     if (not (0 <= retire.find(RETIRE_ROOM) < retire.find(RETIRE_MOVE)) or RETIRE_UNCOUNT not in retire or
@@ -696,6 +713,9 @@ def test_mutant_retired_owner_by_pointer_or_dropped():
     by_pointer = _mutate(retired, "ggml_sycl::mem_handle owner;", "ggml_sycl::mem_handle * owner = nullptr;")
     assert not owners_held_by_value(_mutate(COMMON, stage, _mutate(stage, retired, by_pointer)))
     assert not owners_held_by_value(_mutate(COMMON, stage, _mutate(stage, STAGE_RETIRED_MEMBER, "")))
+    # The queue by pointer: an entry kept across reserves would dangle if the context's stream were replaced.
+    queue_by_pointer = _mutate(retired, STAGE_RETIRED_QUEUE, "sycl::queue * queue = nullptr;")
+    assert not owners_held_by_value(_mutate(COMMON, stage, _mutate(stage, retired, queue_by_pointer)))
 
 
 def test_mutant_stage_release_keeps_the_retired():
@@ -758,7 +778,7 @@ def test_mutant_reserve_retires_before_it_allocates():
 
 
 def test_mutant_reserve_refuses_when_only_the_doubled_size_fails():
-    assert not replaced_slots_are_retired(_mutate_in(STAGE_RESERVE_SIG, RESERVE_FALLBACK, "break;"))
+    assert not replaced_slots_are_retired(_mutate_in(STAGE_RESERVE_SIG, RESERVE_FALLBACK, "fits = alloc(want);"))
 
 
 def test_mutant_reserve_exits_before_the_hand_off():
@@ -769,6 +789,8 @@ def test_mutant_reserve_exits_before_the_hand_off():
 def test_mutant_retire_releases_or_skips_the_room():
     assert not replaced_slots_are_retired(_mutate_in(RETIRE_SIG, RETIRE_MOVE, "slot.owner = {};"))
     assert not replaced_slots_are_retired(_mutate_in(RETIRE_SIG, RETIRE_ROOM, ""))
+    assert not replaced_slots_are_retired(_mutate_in(RETIRE_SIG, RETIRE_ROOM,
+                                                     "stage.retired.reserve(stage.retired.size() + 1);"))
     assert not replaced_slots_are_retired(_mutate_in(RETIRE_SIG, RETIRE_UNCOUNT, ""))
 
 
@@ -781,7 +803,7 @@ def test_mutant_retire_all_skips_a_slot_or_branches():
 
 
 def test_mutant_hand_off_waits_on_the_host():
-    assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_RETAIN, "queue->wait(); " + PUBLISH_RETAIN))
+    assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_RETAIN, "queue.wait(); " + PUBLISH_RETAIN))
     assert not replaced_slots_are_retired(_mutate_in(STAGE_RESERVE_SIG, RESERVE_EXIT,
                                                      "stream->wait_and_throw(); " + RESERVE_EXIT))
 
@@ -790,6 +812,18 @@ def test_mutant_hand_off_without_a_barrier_or_the_recording_states():
     assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_EVENT, "sycl::event done = sycl::event{};"))
     assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_AGREE, "if (false) {"))
     assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_THREAD, "const bool recording = false;"))
+
+
+def test_mutant_hand_off_sinks_a_queue_this_thread_does_not_record():
+    # Any recording on this thread sends the run to this thread's sink, though another thread's graph records its queue.
+    assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_BOTH, "const bool both = recording;"))
+    # The queue's own state alone decides, as before: this thread recording one queue while another thread records the
+    # run's queue reads as agreement.
+    old = "const bool both = recording && queue.ext_oneapi_get_state() == sycl_ex::queue_state::recording;"
+    assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_BOTH, old))
+    # A barrier while this thread records: its event would be a node of this thread's graph.
+    no_thread = "const bool neither = queue.ext_oneapi_get_state() != sycl_ex::queue_state::recording;"
+    assert not replaced_slots_are_retired(_mutate_in(PUBLISH_SIG, PUBLISH_NEITHER, no_thread))
 
 
 def test_mutant_hand_off_drops_the_kept_run_or_the_handles():

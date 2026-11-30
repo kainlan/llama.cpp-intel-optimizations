@@ -408,6 +408,10 @@ void                     ggml_sycl_trace_memcpy_during_recording(const char * ca
 int                      ggml_sycl_graph_inflight_count();
 int                      ggml_sycl_get_device_id_from_queue(sycl::queue & queue);
 
+// The queue this thread records into while g_ggml_sycl_graph_recording is set, null when it records none. Every
+// recorder sets the two together (ggml-sycl.cpp), and the pointer exists in every build, graphs enabled or not.
+extern thread_local sycl::queue * g_recording_queue_ptr;
+
 inline ggml_sycl::mem_handle ggml_sycl_memcpy_handle_for_raw_ptr(void *           ptr,
                                                                  int              fallback_device,
                                                                  ggml_layout_mode layout             = GGML_LAYOUT_AOS,
@@ -6773,8 +6777,8 @@ struct ggml_backend_sycl_context {
     //
     // A command already submitted may still read the allocation a slot gives up when it grows or its stream changes,
     // so this group does not release it there: the slot retires it to `retired`, with the queue it was allocated on,
-    // and fattn.cpp hands it to the retention store behind a barrier on that queue, or to the sink of a graph that
-    // queue records (llama.cpp-0194).
+    // and fattn.cpp hands it to the retention store behind a barrier on that queue, or to the sink of the graph this
+    // thread records on that queue (llama.cpp-0194).
     struct fattn_operand_stage {
         struct slot {
             void *                dev      = nullptr;
@@ -6782,10 +6786,12 @@ struct ggml_backend_sycl_context {
             ggml_sycl::mem_handle owner;
         };
 
-        // An allocation a slot gave up, and the queue whose submitted commands may still read it.
+        // An allocation a slot gave up, and the queue whose submitted commands may still read it. The queue is held by
+        // value, a reference-counted handle: an entry can wait across many reserves, and the context's stream may be
+        // replaced meanwhile.
         struct retired_slot {
             ggml_sycl::mem_handle owner;
-            sycl::queue *         queue = nullptr;
+            sycl::queue           queue;
         };
 
         slot                      sinks;

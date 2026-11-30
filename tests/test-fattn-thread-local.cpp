@@ -74,8 +74,10 @@ int    ggml_sycl_test_fattn_operand_stage_copy(ggml_backend_t backend,
                                                const char **  reason);
 }
 
-// This thread's command-graph recording flag (ggml-sycl.cpp). The recording cases set it as a recorder does.
-extern thread_local bool g_ggml_sycl_graph_recording;
+// This thread's command-graph recording flag and the queue it records into (ggml-sycl.cpp). The recording cases set
+// them as a recorder does.
+extern thread_local bool          g_ggml_sycl_graph_recording;
+extern thread_local sycl::queue * g_recording_queue_ptr;
 
 namespace sycl_ex = sycl::ext::oneapi::experimental;
 
@@ -85,11 +87,13 @@ static const size_t LARGE_BYTES     = 16 * SMALL_BYTES;
 
 // The busy gate's size (busy_gate_calibrate()): a run of about BUSY_TARGET_MS, far longer than a replacement, the
 // BUSY_SETTLE_MS the retention store's worker is given after it, and the probe take. It is found by doubling from
-// BUSY_CAL_ITERS iterations until a run takes BUSY_CAL_MIN_MS, and is never more than BUSY_MAX_ITERS. Bounded work: an
-// unbounded kernel risks the driver's hang detector.
+// BUSY_CAL_ITERS iterations until a run takes BUSY_CAL_MIN_MS, long enough that the run's fixed cost (the submission
+// and the wake from the wait, several ms on a loaded host) is a small part of it, and that cost, measured on a
+// one-iteration run, is taken off before scaling. It is never more than BUSY_MAX_ITERS. Bounded work: an unbounded
+// kernel risks the driver's hang detector.
 static const double    BUSY_TARGET_MS  = 500.0;
 static const double    BUSY_SETTLE_MS  = 100.0;
-static const double    BUSY_CAL_MIN_MS = 5.0;
+static const double    BUSY_CAL_MIN_MS = 50.0;
 static const long long BUSY_CAL_ITERS  = 1LL << 12;
 static const long long BUSY_MAX_ITERS  = 1LL << 34;
 
@@ -302,9 +306,10 @@ static double busy_gate_run_ms(sycl::queue & q, int * cell, long long iters) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
-// Sizes the gate for `q`. The first run pays for the kernel's compilation; then the iterations double until a run takes
-// BUSY_CAL_MIN_MS, and scale to BUSY_TARGET_MS. False, with its own message, when the cell cannot be allocated or no
-// size up to BUSY_MAX_ITERS takes that long.
+// Sizes the gate for `q`. The first run pays for the kernel's compilation, and a second one-iteration run measures the
+// fixed cost of a run; then the iterations double until a run takes BUSY_CAL_MIN_MS, and scale to BUSY_TARGET_MS on
+// that run's time less the fixed cost (all of it when the difference is under 1 ms). False, with its own message, when
+// the cell cannot be allocated or no size up to BUSY_MAX_ITERS takes that long.
 static bool busy_gate_calibrate(sycl::queue & q, int device, busy_gate & gate) {
     gate.cell       = device_scratch(q, device, sizeof(int));
     const auto cell = gate.cell.resolve(device);
@@ -315,8 +320,9 @@ static bool busy_gate_calibrate(sycl::queue & q, int device, busy_gate & gate) {
     gate.ptr = static_cast<int *>(cell.ptr);
     q.memset(gate.ptr, 0, sizeof(int)).wait();
     busy_gate_run_ms(q, gate.ptr, 1);
-    long long iters = BUSY_CAL_ITERS;
-    double    ms    = busy_gate_run_ms(q, gate.ptr, iters);
+    const double floor_ms = busy_gate_run_ms(q, gate.ptr, 1);
+    long long    iters    = BUSY_CAL_ITERS;
+    double       ms       = busy_gate_run_ms(q, gate.ptr, iters);
     while (ms < BUSY_CAL_MIN_MS && iters <= BUSY_MAX_ITERS / 2) {
         iters *= 2;
         ms = busy_gate_run_ms(q, gate.ptr, iters);
@@ -326,10 +332,11 @@ static bool busy_gate_calibrate(sycl::queue & q, int device, busy_gate & gate) {
                 BUSY_CAL_MIN_MS);
         return false;
     }
-    const double scaled = static_cast<double>(iters) * (BUSY_TARGET_MS / ms);
+    const double net    = ms - floor_ms > 1.0 ? ms - floor_ms : ms;
+    const double scaled = static_cast<double>(iters) * (BUSY_TARGET_MS / net);
     const double most   = static_cast<double>(BUSY_MAX_ITERS);
     gate.iters          = scaled < most ? static_cast<long long>(scaled) : BUSY_MAX_ITERS;
-    gate.ms             = ms * static_cast<double>(gate.iters) / static_cast<double>(iters);
+    gate.ms             = net * static_cast<double>(gate.iters) / static_cast<double>(iters);
     return true;
 }
 
@@ -504,8 +511,9 @@ static bool operand_stage_check_retained(ggml_backend_t    backend,
 }
 
 // This thread's recording state, as a recorder sets it: the flag, the sink the recorded commands' handles go to, and,
-// when `graph` is given, `queue` recording into it. Without a graph the queue does not record, and what is submitted
-// to it runs at once. The destructor ends all of it, on every exit.
+// when `graph` is given, `queue` recording into it and named as the queue this thread records. Without a graph the
+// queue does not record, what is submitted to it runs at once, and this thread names no queue: it records one that
+// is not `queue`. The destructor ends all of it, on every exit.
 struct recording_scope {
     sycl_ex::command_graph<sycl_ex::graph_state::modifiable> * graph;
     sycl::queue &                                              queue;
@@ -519,11 +527,13 @@ struct recording_scope {
             graph->begin_recording(queue);
         }
         g_ggml_sycl_graph_recording = true;
+        g_recording_queue_ptr       = graph ? &queue : nullptr;
         ggml_sycl::set_graph_retained_handle_sink(&sink);
     }
 
     ~recording_scope() {
         ggml_sycl::set_graph_retained_handle_sink(nullptr);
+        g_recording_queue_ptr       = nullptr;
         g_ggml_sycl_graph_recording = false;
         if (graph) {
             try {

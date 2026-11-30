@@ -28,6 +28,8 @@
 #include "sycl-kernel-profiler.hpp"
 #include "sycl-profiling.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -934,15 +936,17 @@ static void ggml_sycl_fattn_operand_stage_free_all(ggml_backend_sycl_context::fa
     stage.alloc_queue = nullptr;
 }
 
-// Takes `slot`'s allocation out of the slot and keeps it in `stage.retired`, with the queue it was allocated on (the
-// stage's alloc_queue): a command submitted there before now may still read it. It leaves the count here, as it leaves
-// the slot. The entry's room is reserved before the handle moves, so a failed allocation leaves the slot as it was,
-// and the move leaves the slot's handle empty.
+// Takes `slot`'s allocation out of the slot and keeps it in `stage.retired`, with a copy of the queue it was allocated
+// on (the stage's alloc_queue): a command submitted there before now may still read it. It leaves the count here, as
+// it leaves the slot. The entry's room is made before the handle moves, doubling a full vector, so a failed allocation
+// leaves the slot as it was, and the move leaves the slot's handle empty.
 static void ggml_sycl_fattn_operand_stage_retire(ggml_backend_sycl_context::fattn_operand_stage &       stage,
                                                  ggml_backend_sycl_context::fattn_operand_stage::slot & slot) {
     if (slot.owner.valid()) {
-        stage.retired.reserve(stage.retired.size() + 1);
-        stage.retired.push_back({ std::move(slot.owner), stage.alloc_queue });
+        if (stage.retired.size() == stage.retired.capacity()) {
+            stage.retired.reserve(std::max<size_t>(8, 2 * stage.retired.capacity()));
+        }
+        stage.retired.push_back({ std::move(slot.owner), *stage.alloc_queue });
         g_fattn_operand_stage_allocs.fetch_sub(1);
     }
     slot.dev      = nullptr;
@@ -968,8 +972,14 @@ static void ggml_sycl_fattn_operand_stage_retire_all(ggml_backend_sycl_context::
 //   - neither records: a barrier on the queue, as above;
 //   - both record (a recorder's own queue): to the sink, with no barrier. Its readers are the recording's nodes, which
 //     run when the graph runs, and the commands submitted to the queue before the recording, which run before the
-//     graph; the graph is cleared only after a wait for its last run on that queue.
-//   - only one records (another thread records the queue, or this thread records another): the allocation stays
+//     graph. A graph that ran is cleared only after a wait for its last run on that queue. A recording that fails drops
+//     its sink at once, with no wait: its nodes never ran, and the segment and keyed-slot recorders wait for the queue
+//     before they begin (moe_graph_segment_record_drain()), as the whole-graph recorder's input copies do when it has
+//     an input to copy (each copy blocks, on an in-order queue), so no earlier command still reads the allocation. The
+//     dense range recorder's first recording and the MoE block recorder do not wait first: a failed recording of
+//     theirs can release an allocation that a command submitted before it still reads. A reuse submitted to that
+//     in-order queue is still ordered after that command; a reuse on another queue is not.
+//   - otherwise (another thread records the queue, or this thread records another queue): the allocation stays
 //     retired until a later reserve where they agree. A slot left behind by a change of stream at the start of a
 //     recording is the one case, and the next reserve that does not record hands it on.
 // A graph recorded meanwhile holds the slots it staged into through its sink (ggml_sycl_fattn_operand_stage_copy()).
@@ -979,12 +989,14 @@ static void ggml_sycl_fattn_operand_stage_publish_retired(ggml_backend_sycl_cont
     // `retired` only once it is published, so when a submission or a publication throws, every entry not yet handed on
     // is still retired, and a later reserve hands it on.
     for (size_t first = 0; first < stage.retired.size();) {
-        sycl::queue * queue = stage.retired[first].queue;
-        size_t        last  = first + 1;
+        sycl::queue queue = stage.retired[first].queue;
+        size_t      last  = first + 1;
         while (last < stage.retired.size() && stage.retired[last].queue == queue) {
             ++last;
         }
-        if ((queue->ext_oneapi_get_state() == sycl_ex::queue_state::recording) != recording) {
+        const bool both    = recording && g_recording_queue_ptr && queue == *g_recording_queue_ptr;
+        const bool neither = !recording && queue.ext_oneapi_get_state() != sycl_ex::queue_state::recording;
+        if (!both && !neither) {
             first = last;
             continue;
         }
@@ -993,7 +1005,7 @@ static void ggml_sycl_fattn_operand_stage_publish_retired(ggml_backend_sycl_cont
         for (size_t i = first; i < last; ++i) {
             handles.push_back(stage.retired[i].owner);
         }
-        sycl::event done = recording ? sycl::event{} : queue->ext_oneapi_submit_barrier();
+        sycl::event done = recording ? sycl::event{} : queue.ext_oneapi_submit_barrier();
         ggml_sycl::retain_handles_until_event(std::move(handles), std::move(done));
         stage.retired.erase(stage.retired.begin() + first, stage.retired.begin() + last);
     }
@@ -1024,14 +1036,15 @@ static bool ggml_sycl_fattn_operand_stage_reserve(ggml_backend_sycl_context::fat
         size_t                want = std::max(bytes, slot.capacity <= SIZE_MAX / 2 ? 2 * slot.capacity : bytes);
         void *                dev  = nullptr;
         ggml_sycl::mem_handle owner;
-        for (;;) {
-            fits = !refused && ggml_sycl_fattn_alloc_device_owner(want, stream, ggml_sycl::alloc_role::STAGING,
-                                                                  ggml_sycl::runtime_category::STAGING,
-                                                                  "fattn_weight_stage", &dev, owner);
-            if (fits || refused || want == bytes) {
-                break;
-            }
+        auto                  alloc = [&](size_t n) {
+            return !refused && ggml_sycl_fattn_alloc_device_owner(n, stream, ggml_sycl::alloc_role::STAGING,
+                                                                                   ggml_sycl::runtime_category::STAGING,
+                                                                                   "fattn_weight_stage", &dev, owner);
+        };
+        fits = alloc(want);
+        if (!fits && !refused && want != bytes) {
             want = bytes;
+            fits = alloc(want);
         }
         if (fits) {
             ggml_sycl_fattn_operand_stage_retire(stage, slot);
@@ -1046,7 +1059,8 @@ static bool ggml_sycl_fattn_operand_stage_reserve(ggml_backend_sycl_context::fat
 }
 
 // Copies `bytes` from `src`, memory that is not device USM, into `slot`, the operand's staging slot in `stage`
-// (growing it if needed), on `stream`, and returns the staged pointer. `role` and `name` label the log lines.
+// (growing it if needed), on `stream`, and returns the staged pointer. `src_kind` is what the USM query said `src` is
+// (host-pinned or unknown); it, `role` and `name` label the log lines.
 //
 // When the slot cannot be allocated it refuses: it names the operand at ERROR and throws ggml_sycl_fallback_error, and
 // graph_compute fails the graph. It never hands back `src`, which the kernel would read across PCIe: no GPU reads of
@@ -1060,6 +1074,7 @@ static bool ggml_sycl_fattn_operand_stage_reserve(ggml_backend_sycl_context::fat
 static const char * ggml_sycl_fattn_operand_stage_copy(ggml_backend_sycl_context::fattn_operand_stage &       stage,
                                                        ggml_backend_sycl_context::fattn_operand_stage::slot & slot,
                                                        const void *                                           src,
+                                                       sycl::usm::alloc                                       src_kind,
                                                        size_t                                                 bytes,
                                                        int                                                    device,
                                                        sycl::queue *                                          stream,
@@ -1085,7 +1100,8 @@ static const char * ggml_sycl_fattn_operand_stage_copy(ggml_backend_sycl_context
 
     static std::atomic<int> staged_log_left{ 8 };
     if (staged_log_left.fetch_sub(1) > 0) {
-        GGML_LOG_INFO("[SYCL] fattn operand staging: '%s' (%s, %zu B) to device\n", name, role, bytes);
+        GGML_LOG_INFO("[SYCL] fattn operand staging: '%s' (%s, %zu B) from alloc_kind=%d to device\n", name, role,
+                      bytes, static_cast<int>(src_kind));
     }
     return static_cast<const char *>(slot.dev);
 }
@@ -1127,7 +1143,7 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
     if (bytes == 0) {
         return static_cast<const char *>(resolved);
     }
-    return ggml_sycl_fattn_operand_stage_copy(stage, slot, resolved, bytes, device, stream, role,
+    return ggml_sycl_fattn_operand_stage_copy(stage, slot, resolved, alloc_kind, bytes, device, stream, role,
                                               src->name[0] ? src->name : "?");
 }
 
@@ -1146,7 +1162,14 @@ static ggml_backend_sycl_context * ggml_sycl_test_fattn_context(ggml_backend_t b
     return backend ? static_cast<ggml_backend_sycl_context *>(backend->context) : nullptr;
 }
 
-static size_t ggml_sycl_test_fattn_owner_ids(std::initializer_list<const ggml_sycl::mem_handle *> owners,
+// The handles of the five operand-staging slots, in the order the ids and owners hooks report them.
+static std::array<const ggml_sycl::mem_handle *, 5> ggml_sycl_test_fattn_operand_stage_owner_ptrs(
+    const ggml_backend_sycl_context::fattn_operand_stage & stage) {
+    return { &stage.sinks.owner, &stage.mask.owner, &stage.rel_table.owner, &stage.rel_q_pos.owner,
+             &stage.rel_kv_pos.owner };
+}
+
+static size_t ggml_sycl_test_fattn_owner_ids(const std::array<const ggml_sycl::mem_handle *, 5> & owners,
                                              uint64_t *                                           ids,
                                              size_t                                               capacity) {
     size_t n = 0;
@@ -1191,10 +1214,8 @@ extern "C" size_t ggml_sycl_test_fattn_operand_stage_ids(ggml_backend_t backend,
     if (!ctx) {
         return 0;
     }
-    const auto & stage = ctx->fattn_buffers.operand_stage;
-    return ggml_sycl_test_fattn_owner_ids({ &stage.sinks.owner, &stage.mask.owner, &stage.rel_table.owner,
-                                            &stage.rel_q_pos.owner, &stage.rel_kv_pos.owner },
-                                          ids, capacity);
+    const auto owners = ggml_sycl_test_fattn_operand_stage_owner_ptrs(ctx->fattn_buffers.operand_stage);
+    return ggml_sycl_test_fattn_owner_ids(owners, ids, capacity);
 }
 
 // Copies the handles of the operand-staging slots to `out`, in the order the ids hook writes them, and returns how
@@ -1207,14 +1228,11 @@ extern "C" size_t ggml_sycl_test_fattn_operand_stage_owners(ggml_backend_t      
     if (!ctx) {
         return 0;
     }
-    const auto &                  stage    = ctx->fattn_buffers.operand_stage;
-    const ggml_sycl::mem_handle * owners[] = { &stage.sinks.owner, &stage.mask.owner, &stage.rel_table.owner,
-                                               &stage.rel_q_pos.owner, &stage.rel_kv_pos.owner };
-    const size_t                  n        = sizeof(owners) / sizeof(owners[0]);
-    for (size_t i = 0; out && i < n && i < capacity; ++i) {
+    const auto owners = ggml_sycl_test_fattn_operand_stage_owner_ptrs(ctx->fattn_buffers.operand_stage);
+    for (size_t i = 0; out && i < owners.size() && i < capacity; ++i) {
         out[i] = *owners[i];
     }
-    return n;
+    return owners.size();
 }
 
 // Makes the next operand-staging allocation fail (`on`), or takes that back.
@@ -1223,8 +1241,8 @@ extern "C" void ggml_sycl_test_fattn_operand_stage_fail_next_alloc(bool on) {
 }
 
 // Stages `bytes` of `src`, host memory, through the context's sinks slot on the context's queue, as the op stages an
-// operand that is not device USM. Returns 1 with the pointer the kernel would be handed in `*out`, or -1 when staging
-// refused by name, with the reason in `*reason` (a string literal).
+// operand that is not device USM. Returns 1 with the pointer the kernel would be handed in `*out`, -1 when staging
+// refused by name, with the reason in `*reason` (a string literal), or 0 when the backend or an argument is missing.
 extern "C" int ggml_sycl_test_fattn_operand_stage_copy(ggml_backend_t backend,
                                                        const void *   src,
                                                        size_t         bytes,
@@ -1239,8 +1257,8 @@ extern "C" int ggml_sycl_test_fattn_operand_stage_copy(ggml_backend_t backend,
 
     auto & stage = ctx->fattn_buffers.operand_stage;
     try {
-        *out = ggml_sycl_fattn_operand_stage_copy(stage, stage.sinks, src, bytes, ctx->device, ctx->stream(),
-                                                  "test_operand", "test_operand");
+        *out = ggml_sycl_fattn_operand_stage_copy(stage, stage.sinks, src, sycl::usm::alloc::host, bytes, ctx->device,
+                                                  ctx->stream(), "test_operand", "test_operand");
     } catch (const ggml_sycl_fallback_error & error) {
         *reason = error.what();
         return -1;

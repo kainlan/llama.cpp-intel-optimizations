@@ -312,8 +312,8 @@ The line numbers and the "Current API" column of this group are those of the 202
 since become members of the backend context (`ggml_backend_sycl_context::fattn_buffers`: `seq_ids`, `operand_stage` and
 `v2_auto`), allocated through `unified_allocate_owner()` and released by the context's destructor
 (llama.cpp-cvq4). An operand-staging allocation that a slot gives up when it grows or its stream changes is released
-by the retention store once a barrier on its queue has completed, or held by the sink of a graph recording that queue
-(llama.cpp-0194).
+by the retention store once a barrier on its queue has completed, or held by the sink of the graph the reserving thread
+records on that queue (llama.cpp-0194).
 
 ---
 
