@@ -1324,6 +1324,8 @@ The planes stay dense and in place: each expert at `batched_weight_bytes + i * n
   - the `next_role` comment at `:102995-103004`.
 - Modify `tests/test-sycl-moe-exec-window-source.py`:
   - `:136-138`, `:153-189` (WINDOWED);
+  - the mutant comment at `:178-179`, false since Task 29d: "a claimed layer's CHUNK_* op would ask window_begin,
+    whose window id aborts on CHUNK_*; a fused GATE_UP op would ask for a window no claim staged";
   - `:242-247` (PHASE_CAP);
   - a new claim for the phase repack;
   - the docstring `:12-20`.
