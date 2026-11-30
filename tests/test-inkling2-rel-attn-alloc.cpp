@@ -11,6 +11,11 @@
 
 #include <sys/mman.h>
 
+// a PROT_NONE private mapping commits nothing, so the flag only matters where it exists
+#ifndef MAP_NORESERVE
+#    define MAP_NORESERVE 0
+#endif
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -62,13 +67,13 @@ static ggml_tensor * build_dense(ggml_context * ctx, const layer_weights & w) {
     table               = ggml_sub(ctx, table, ggml_reshape_3d(ctx, t_sink, 1, N_HEAD, N_TOK));
     table               = ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3));
 
-    ggml_tensor * kq_b = ggml_get_rows(ctx, table, rel_pos);
+    ggml_tensor * kq_b = ggml_set_name(ggml_get_rows(ctx, table, rel_pos), "kq_b_rows");
     kq_b               = ggml_reshape_4d(ctx, kq_b, N_HEAD, N_KV, N_TOK, 1);
-    kq_b               = ggml_cont(ctx, ggml_permute(ctx, kq_b, 2, 0, 1, 3));
+    kq_b               = ggml_set_name(ggml_cont(ctx, ggml_permute(ctx, kq_b, 2, 0, 1, 3)), "kq_b");
 
-    ggml_tensor * kq_mask = ggml_cast(ctx, mask, GGML_TYPE_F32);
-    kq_mask               = ggml_add(ctx, kq_b, kq_mask);
-    kq_mask               = ggml_cast(ctx, kq_mask, GGML_TYPE_F16);
+    ggml_tensor * kq_mask = ggml_set_name(ggml_cast(ctx, mask, GGML_TYPE_F32), "kq_mask_f32");
+    kq_mask               = ggml_set_name(ggml_add(ctx, kq_b, kq_mask), "kq_mask_biased");
+    kq_mask               = ggml_set_name(ggml_cast(ctx, kq_mask, GGML_TYPE_F16), "kq_mask_f16");
 
     ggml_tensor * out = ggml_flash_attn_ext(ctx, q, w.k, w.v, kq_mask, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(out, sinks);
@@ -106,6 +111,10 @@ static size_t measure(ggml_tensor * (*build)(ggml_context *, const layer_weights
 }
 
 int main() {
+    if (sizeof(size_t) < 8) {
+        std::fprintf(stderr, "SKIP: needs a 64-bit size_t\n");
+        return 77;
+    }
     const ggml_init_params wp   = { ggml_tensor_overhead() * 8, nullptr, true };
     ggml_context *         wctx = ggml_init(wp);
     layer_weights          w;
@@ -130,8 +139,9 @@ int main() {
     const size_t inputs = (size_t) N_KV * N_TOK * (sizeof(ggml_fp16_t) + sizeof(int32_t));  // mask + rel_pos
     std::printf("dense: %.2f gathered-bias copies of %.1f MiB at the peak, beside %.1f MiB of mask and rel_pos\n",
                 (double) (dense - inputs) / BIAS_BYTES, BIAS_BYTES / MIB, inputs / MIB);
-    // the gather and its contiguous copy are live together at least once
+    // the gather and its contiguous copy are live together at least once, and no third copy is
     CHECK(dense >= 2 * BIAS_BYTES);
+    CHECK(dense < 3 * BIAS_BYTES);
 
     ggml_backend_buffer_free(ext);
     munmap(base, bytes);
