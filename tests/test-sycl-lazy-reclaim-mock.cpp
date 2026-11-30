@@ -1368,10 +1368,15 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
     const expert_retire_status status = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "no barrier");
     CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::WITHDRAWN),
              "no barrier: the retire with no lease did not withdraw the entry");
+    const bool queued_by_retire = cache->has_pending_deferred_frees();
     cache->process_deferred_frees_public();
-    const uint64_t barriers = unified_cache_test_barrier_all_submissions() - before;
-    std::printf("  retire and one pass: barrier-all submissions %llu\n", static_cast<unsigned long long>(barriers));
+    const uint64_t barriers          = unified_cache_test_barrier_all_submissions() - before;
+    const bool     queued_after_pass = cache->has_pending_deferred_frees();
+    std::printf("  retire and one pass: barrier-all submissions %llu, queued after the retire %d, after the pass %d\n",
+                static_cast<unsigned long long>(barriers), queued_by_retire ? 1 : 0, queued_after_pass ? 1 : 0);
     CHECK_EQ(barriers, 0, "no barrier: the retire queued its free behind a barrier on every queue");
+    CHECK(queued_by_retire, "no barrier: the retire queued no free, so its barrier count measured no release");
+    CHECK(!queued_after_pass, "no barrier: one pass left the retire's free queued: its event did not read complete");
 }
 
 }  // namespace

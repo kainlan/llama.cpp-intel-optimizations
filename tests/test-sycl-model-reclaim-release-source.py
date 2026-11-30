@@ -53,6 +53,9 @@ BARRIER_ARM = "enqueue_deferred_free_behind_all_queues(ref);"
 OWNER_IF = "if (entry.has_write_event) {"
 HOST_OWNER = "entry.direct_alloc_owner = host_alloc_owner;"
 HOST_WRITE = "entry.has_write_event    = true;"
+# The checks read HOST_WRITE and RAW_EVENT as patterns: clang-format realigns an assignment when a longer one is
+# added beside it. The literals stay for the mutants, which rewrite the text as it stands.
+HOST_WRITE_RE = r"\bentry\.has_write_event\s*=\s*true;"
 ARENA_TEST = "if (entry.has_write_event && !reclaim_event_ready_nonblocking(entry.last_write_event)) {"
 ARENA_QUEUE = "enqueue_deferred_zone_free(arena_zone, ptr, entry.size, entry.last_write_event);"
 READY_GATE = "if (after_device_drain || !ggml_sycl_queue_profiling_enabled()) {"
@@ -63,6 +66,7 @@ PROBE_BODIES = (
     "void unified_cache::enqueue_deferred_zone_free(")
 RAW_HEAD = "void unified_cache::enqueue_deferred_free(void * ptr, size_t size, const sycl::event & event)"
 RAW_EVENT = "    entry.has_event = true;\n    entry.event     = event;\n"
+RAW_EVENT_RE = r"\bentry\.has_event\s*=\s*true;\s*entry\.event\s*=\s*event;"
 EVENTLESS = r"enqueue_deferred_free\(\s*(?:const\s+managed_alloc_ref\s*&\s*\w*|void\s*\*\s*\w*\s*,\s*size_t\s*\w*)\s*\)"
 RELEASE_TEST = ("found == snapshot.end()", "found->sequence != entry.sequence", "!found->waited",
                 "!(entry.event == found->event)")
@@ -198,7 +202,7 @@ def check_retire_events(uc: str, uh: str, errors: list) -> None:
         errors.append("enqueue_deferred_free_behind_all_queues is called outside the owner arm")
     host_at = uc.find(HOST_OWNER)
     publish_end = uc.find("entries_.find(cache_key);", host_at) if host_at >= 0 else -1
-    if host_at < 0 or publish_end < 0 or HOST_WRITE not in uc[host_at:publish_end]:
+    if host_at < 0 or publish_end < 0 or not re.search(HOST_WRITE_RE, uc[host_at:publish_end]):
         errors.append("the host fallback's waited copy records no write event")
     write_if = release.find(OWNER_IF)
     write_branch = block_at(release, release.find("{", write_if)) if write_if >= 0 else ""
@@ -216,7 +220,7 @@ def check_retire_events(uc: str, uh: str, errors: list) -> None:
     if "event_complete(" in arena:
         errors.append("the arena arm reads event status outside reclaim_event_ready_nonblocking")
     raw = body_of(uc, RAW_HEAD)
-    if not raw or raw.count(RAW_EVENT) != 1 or "has_event = false" in raw:
+    if not raw or len(re.findall(RAW_EVENT_RE, raw)) != 1 or re.search(r"\bhas_event\s*=\s*false", raw):
         errors.append("the raw overload records a free with no event, which reaches the walk's re-barrier")
     for decl in re.finditer(EVENTLESS, uh + uc):
         errors.append("an event-less enqueue_deferred_free is declared or defined: %s" % decl.group(0))
@@ -320,9 +324,10 @@ def mutants() -> dict:
         "the arena arm reads event_complete": lambda u: u.replace(
             "!reclaim_event_ready_nonblocking(entry.last_write_event)", "!event_complete(entry.last_write_event)", 1),
         "the readiness query reads status on a profiling run": lambda u: u.replace(READY_GATE, "if (true) {", 1),
-        "the managed probe runs on a profiling run": lambda u: u.replace(PROBE_GATE, "if (false) {", 1),
-        "the zone probe runs on a profiling run": lambda u: u[:u.rfind(PROBE_GATE)] + "if (false) {" +
-                                                           u[u.rfind(PROBE_GATE) + len(PROBE_GATE):],
+        "the managed probe runs on a profiling run": lambda u: u[:u.find(PROBE_BODIES[0])] + u[
+            u.find(PROBE_BODIES[0]):].replace(PROBE_GATE, "if (false) {", 1),
+        "the zone probe runs on a profiling run": lambda u: u[:u.find(PROBE_BODIES[1])] + u[
+            u.find(PROBE_BODIES[1]):].replace(PROBE_GATE, "if (false) {", 1),
         "the host fallback records no write after a realigned lookup": lambda u: u[:u.find(HOST_OWNER)] + u[
             u.find(HOST_OWNER):].replace(HOST_WRITE, "entry.has_write_event    = false;", 1).replace(
             "auto old = entries_.find(cache_key);", "auto old                 = entries_.find(cache_key);", 1),

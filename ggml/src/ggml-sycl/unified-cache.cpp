@@ -17351,8 +17351,8 @@ void unified_cache::enqueue_deferred_free(void * ptr, size_t size, const sycl::e
         return;
     }
 
-    // Pool-owned and arena-owned pointers cannot be individually freed; skip the
-    // deferred free entirely to avoid unnecessary barrier events and invalid sycl::free() calls.
+    // A pool-owned or arena-owned pointer is not freed on its own: its pool or zone holds the block, and the walk would
+    // skip it, so nothing is queued.
     if (layout_pool_ && layout_pool_->owns(ptr)) {
         GGML_SYCL_DEBUG("[UNIFIED-CACHE] skipping deferred free for pool-owned ptr=%p size=%zu\n", ptr, size);
         return;
@@ -17362,9 +17362,9 @@ void unified_cache::enqueue_deferred_free(void * ptr, size_t size, const sycl::e
         return;
     }
 
-    // The free waits for the entry's last write, or a complete event when it has none. No producer reaches the legacy
-    // arm: every published entry has an owner, a storage owner, a host or layout-pool home, or owns nothing. A new
-    // producer must record its write and lease its readers.
+    // The free waits on `event`. The legacy arm of release_entry_allocation_locked passes the entry's last write or a
+    // complete event, and a complete event frees under a reader that holds no lease, so an entry of a new kind that
+    // reaches that arm must record its write and lease its readers.
     deferred_free_entry entry{};
     entry.ptr       = ptr;
     entry.size      = size;

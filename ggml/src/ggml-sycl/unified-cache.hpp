@@ -6770,11 +6770,11 @@ class unified_cache {
     size_t              erase_entry_locked(const unified_cache_key & key) noexcept;
     void        remap_or_erase_id_mapping_locked(const ggml_sycl_cache_id & id, const unified_cache_key & removed_key);
 
-    // A deferred free waits for an event: an entry's last write, a complete event when there is none, or the command
-    // that last used the block. Where that event does not exist, a barrier on every queue stands in for it;
-    // release_entry_allocation_locked takes one for an owner-backed entry with no recorded write, whose readers may
-    // hold no lease. Only an event that cannot be queried, or a barrier that cannot be submitted, leaves a free with
-    // none.
+    // A deferred free waits on an event. The event overloads and the zone and host frees take it from their caller: an
+    // entry's last write (the legacy arm passes a complete event for an entry with none), the command that last used
+    // the block, or a barrier on every queue in place of one. enqueue_deferred_free_behind_all_queues submits that
+    // barrier itself, for an owner-backed entry with no recorded write, whose readers may hold no lease. Only an event
+    // that cannot be queried, or a barrier that cannot be submitted, leaves a free with none.
     void        enqueue_deferred_free(void * ptr, size_t size, const sycl::event & event);
     void        enqueue_deferred_free_behind_all_queues(const managed_alloc_ref & handle);
     void        enqueue_deferred_free(const managed_alloc_ref & handle, const sycl::event & event);
