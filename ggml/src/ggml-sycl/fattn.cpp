@@ -2196,26 +2196,17 @@ bool ggml_sycl_fa_onednn_d512_enabled() {
     return !(env && (strcmp(env, "0") == 0 || strcmp(env, "false") == 0));
 }
 
-// Shared "declined outright, not planned" screen for paged/multi-seq
-// sources and the paged-layout flag (spec review rev-dtpk-qual, F3): both
-// D=512 admissibility helpers below (this one and the tile route's, later
-// in this file) exclude the identical src[5..8]/op_params[5] set for the
-// identical reason (see the comment on ggml_sycl_fattn_d512_onednn_
-// admissible below for why src[5..8] presence is an exact graph-structural
-// fact rather than an approximation of a moving target) -- previously
-// duplicated inline in both, folded into one place here. Declared ahead of
-// both admissibility functions since the oneDNN one is defined first in
-// this file and needs it too.
-static bool ggml_sycl_fattn_d512_has_paged_or_multiseq_sources(const ggml_tensor * dst) {
-    const ggml_tensor * q_seq_ids       = dst->src[5];
-    const ggml_tensor * kv_seq_ids      = dst->src[6];
-    const ggml_tensor * block_table     = dst->src[7];
-    const ggml_tensor * seq_lens_tensor = dst->src[8];
-    if (q_seq_ids || kv_seq_ids || block_table || seq_lens_tensor) {
-        return true;
+// The D=512 routes and DPAS have no arm for a K/V row list (src[5], ggml_flash_attn_ext_rows), for Inkling's
+// relative-position bias (src[6..8], ggml_flash_attn_ext_set_rel_bias) or for the paged layout (op_params[5],
+// ggml_flash_attn_ext_set_paged_layout). All three decline through this one screen. src[5..8] presence is a fact of
+// the graph's structure, fixed when the op is built.
+static bool ggml_sycl_fattn_has_rows_rel_or_paged_sources(const ggml_tensor * dst) {
+    for (int i = 5; i <= 8; ++i) {
+        if (dst->src[i] != nullptr) {
+            return true;
+        }
     }
-    const int32_t use_paged_layout_i32 = ((const int32_t *) dst->op_params)[5];
-    return use_paged_layout_i32 != 0;
+    return ((const int32_t *) dst->op_params)[5] != 0;
 }
 
 // D=512 (llama.cpp-jahv, e.g. gemma-3n's 7 global-attention layers) has no
@@ -2251,7 +2242,7 @@ static bool ggml_sycl_fattn_d512_has_paged_or_multiseq_sources(const ggml_tensor
 // One planner input cannot be read from `dst` alone: `multi_seq`
 // (params.n_seqs > 1) is a live continuous-batching fact recomputed from
 // q_seq_ids/kv_seq_ids tensor CONTENT on every call, not from graph shape.
-// Whether a node carries q_seq_ids/kv_seq_ids/paged block tables AT ALL is
+// Whether a node carries K/V rows (src[5]), the rel bias (src[6..8]) or the paged layout (op_params[5]) AT ALL is
 // instead an exact graph-structural fact -- decided once by the model's
 // graph-builder and unchanged call to call -- so declining outright whenever
 // any of src[5..8] is present is exact, not an approximation of a moving
@@ -2303,7 +2294,7 @@ static bool ggml_sycl_fattn_d512_onednn_admissible(const ggml_tensor * dst) {
     const ggml_tensor * sinks = dst->src[4];
 
     // See the function comment: these are declined outright, not planned.
-    if (ggml_sycl_fattn_d512_has_paged_or_multiseq_sources(dst)) {
+    if (ggml_sycl_fattn_has_rows_rel_or_paged_sources(dst)) {
         return false;
     }
 
@@ -2323,7 +2314,7 @@ static bool ggml_sycl_fattn_d512_onednn_admissible(const ggml_tensor * dst) {
     if (params.logit_softcap != 0.0f) {
         params.scale /= params.logit_softcap;
     }
-    params.use_paged_attn   = false;  // block_table/seq_lens already excluded above
+    params.use_paged_attn   = false;  // src[5..8] and op_params[5] declined above
     params.use_paged_layout = false;  // excluded above
 
     params.ne00 = Q->ne[0];
@@ -2383,9 +2374,9 @@ bool ggml_sycl_fa_d512_decode_esimd_enabled() {
 // dispatch-time reality can't disagree.
 //
 // Declined outright rather than planned (same rationale as the oneDNN
-// helper's src[5..8] exclusion): paged/multi-seq sources, since the new
-// D=512 launcher (submit_fattn_tile_d512, fattn-tile.hpp) doesn't implement
-// paged-block-table or continuous-batching seq-id skipping -- can be
+// helper's src[5..8] exclusion): K/V rows, the rel bias and the paged layout,
+// none of which the D=512 launcher (submit_fattn_tile_d512, fattn-tile.hpp)
+// implements -- can be
 // relaxed in a follow-up if a shape needs it. A non-integer GQA ratio is
 // also declined here rather than left to submit_fattn_tile_d512's own
 // GGML_ASSERT(ne02 % ne12 == 0) -- decline, not assert, for anything
@@ -2431,7 +2422,7 @@ static bool ggml_sycl_fattn_d512_tile_admissible(const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    if (ggml_sycl_fattn_d512_has_paged_or_multiseq_sources(dst)) {
+    if (ggml_sycl_fattn_has_rows_rel_or_paged_sources(dst)) {
         return false;
     }
 
@@ -2591,8 +2582,8 @@ static bool ggml_sycl_fattn_dpas_supported(const ggml_tensor * dst) {
     if (mask != nullptr && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(sycl::half))) {
         return ggml_sycl_fattn_dpas_decline(dst, "mask not a single-plane F16");
     }
-    if (ggml_sycl_fattn_d512_has_paged_or_multiseq_sources(dst)) {
-        return ggml_sycl_fattn_dpas_decline(dst, "paged or multi-sequence K/V");
+    if (ggml_sycl_fattn_has_rows_rel_or_paged_sources(dst)) {
+        return ggml_sycl_fattn_dpas_decline(dst, "K/V rows, rel bias or paged layout");
     }
     // q4_0 / q8_0 rows are read as dwords from the dword at or before the row start, so rows must start on 2-byte
     // bounds (head sizes with an odd block count, e.g. 96, put every other head 2 bytes into a dword). The dispatch
@@ -4030,56 +4021,25 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
         params.kv_seq_ids = nullptr;
     }
 
-    // PagedAttention support
-    // Block table (src[7]) and seq_lens (src[8]) are set via ggml_flash_attn_ext_set_paged()
-    const ggml_tensor * block_table     = dst->src[7];
-    const ggml_tensor * seq_lens_tensor = dst->src[8];
-
-    if (block_table && seq_lens_tensor) {
-        // Enable PagedAttention: K/V are stored in blocks, accessed via block_table
-        params.use_paged_attn          = true;
-        params.block_size              = 16;  // Fixed block size (matches vLLM and XMX tile size)
-        // block_table shape: [max_blocks, n_seqs] where ne[0]=max_blocks (columns), ne[1]=n_seqs (rows)
-        // Kernel access: block_table[seq * max_blocks + block] requires max_blocks = ne[0]
-        params.max_blocks_per_seq      = static_cast<int32_t>(block_table->ne[0]);
-        const char * graph_block_table = graph_input_device_ptr(block_table);
-        const char * graph_seq_lens    = graph_input_device_ptr(seq_lens_tensor);
-        params.block_table =
-            (const int32_t *) (graph_block_table ? graph_block_table : ggml_sycl_get_data_ptr(block_table, device));
-        params.seq_lens =
-            (const int32_t *) (graph_seq_lens ? graph_seq_lens : ggml_sycl_get_data_ptr(seq_lens_tensor, device));
-
-#if 0  // Debug output disabled \
-       // Print only once to avoid flooding output
-        static bool paged_attn_info_shown = false;
-        if (!paged_attn_info_shown) {
-            fprintf(stderr, "[SYCL] PagedAttention enabled: block_size=%d, max_blocks=%d\n",
-                    params.block_size, params.max_blocks_per_seq);
-            paged_attn_info_shown = true;
-        }
-#endif
-    } else {
-        // Standard contiguous K/V mode
-        params.use_paged_attn     = false;
-        params.block_size         = 16;
-        params.max_blocks_per_seq = 0;
-        params.block_table        = nullptr;
-        params.seq_lens           = nullptr;
-    }
+    // No graph sets a block table or sequence lengths: src[6..8] carry Inkling's rel bias
+    // (ggml_flash_attn_ext_set_rel_bias). The kernels' paged fields stay off; removing them is llama.cpp-wvqk.
+    params.use_paged_attn     = false;
+    params.block_size         = 16;
+    params.max_blocks_per_seq = 0;
+    params.block_table        = nullptr;
+    params.seq_lens           = nullptr;
 
     // Set paged layout flag (read from op_params[5], set via ggml_flash_attn_ext_set_paged_layout)
     params.use_paged_layout = use_paged_layout;
 
     if (ggml_sycl_graph_recording_this_thread() && ctx.fa_graph_ptrs_recording) {
         ggml_backend_sycl_context::fa_graph_ptr_snapshot snap;
-        snap.q           = params.Q;
-        snap.k           = params.K;
-        snap.v           = params.V;
-        snap.dst         = params.dst;
-        snap.mask        = params.mask;
-        snap.sinks       = params.sinks;
-        snap.block_table = params.block_table;
-        snap.seq_lens    = params.seq_lens;
+        snap.q     = params.Q;
+        snap.k     = params.K;
+        snap.v     = params.V;
+        snap.dst   = params.dst;
+        snap.mask  = params.mask;
+        snap.sinks = params.sinks;
         for (int i = 0; i < GGML_MAX_DIMS; ++i) {
             snap.q_ne[i]     = Q ? Q->ne[i] : 0;
             snap.k_ne[i]     = K ? K->ne[i] : 0;
@@ -4446,8 +4406,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     // is a separate request with its own KV cache. In llama.cpp's single-sequence mode,
     // all query tokens share the same sequence's KV cache, so we need to check compatibility.
 
-    // Get actual number of sequences from seq_lens tensor (already declared above)
-    const int actual_n_seqs    = seq_lens_tensor ? (int) seq_lens_tensor->ne[0] : 1;
+    // One sequence per op: no graph carries sequence lengths (src[8] is the rel bias's cell positions).
+    const int actual_n_seqs    = 1;
     const int num_query_tokens = params.ne01;  // Number of query tokens in batch
 
     // V2 only works correctly when:

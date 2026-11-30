@@ -8469,14 +8469,12 @@ struct ggml_backend_sycl_context {
     bool                                                    persistent_moe_descriptors_static_valid = false;
 
     struct fa_graph_ptr_snapshot {
-        const void * q                     = nullptr;
-        const void * k                     = nullptr;
-        const void * v                     = nullptr;
-        const void * dst                   = nullptr;
-        const void * mask                  = nullptr;
-        const void * sinks                 = nullptr;
-        const void * block_table           = nullptr;
-        const void * seq_lens              = nullptr;
+        const void * q                       = nullptr;
+        const void * k                       = nullptr;
+        const void * v                       = nullptr;
+        const void * dst                     = nullptr;
+        const void * mask                    = nullptr;
+        const void * sinks                   = nullptr;
         int64_t      q_ne[GGML_MAX_DIMS]     = { 0, 0, 0, 0 };
         int64_t      k_ne[GGML_MAX_DIMS]     = { 0, 0, 0, 0 };
         int64_t      v_ne[GGML_MAX_DIMS]     = { 0, 0, 0, 0 };

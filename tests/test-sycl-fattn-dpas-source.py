@@ -245,7 +245,7 @@ def predicate_violations(src: dict[str, str]) -> list[str]:
         ("require packed Q elements and a contiguous F32 dst (the kernel writes dense rows)",
          "if (Q->nb[0] != ggml_type_size(Q->type) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {"),
         ("take only F32 sinks (the kernel reads them as float)", "if (sinks != nullptr && sinks->type != GGML_TYPE_F32) {"),
-        ("decline paged and multi-sequence sources", "ggml_sycl_fattn_d512_has_paged_or_multiseq_sources(dst)"),
+        ("decline K/V rows, rel bias and paged sources", "ggml_sycl_fattn_has_rows_rel_or_paged_sources(dst)"),
         ("take its head list from fattn-dpas.hpp", "ggml_sycl_fattn_dpas_head_ok("),
         ("cap the query heads per KV head at GGML_SYCL_FATTN_DPAS_MAX_G",
          "Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] > GGML_SYCL_FATTN_DPAS_MAX_G) {"),

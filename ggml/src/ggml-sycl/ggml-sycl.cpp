@@ -80111,11 +80111,9 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const ggml_tensor * Q    = node->src[0];
         const ggml_tensor * K    = node->src[1];
 
-        const ggml_tensor * V           = node->src[2];
-        const ggml_tensor * mask        = node->src[3];
-        const ggml_tensor * sinks       = node->src[4];
-        const ggml_tensor * block_table = node->src[7];
-        const ggml_tensor * seq_lens    = node->src[8];
+        const ggml_tensor * V     = node->src[2];
+        const ggml_tensor * mask  = node->src[3];
+        const ggml_tensor * sinks = node->src[4];
 
         const void * q_ptr      = resolve_for_graph(Q);
         const void * k_ptr      = resolve_for_graph(K);
@@ -80123,8 +80121,6 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const void * dst_ptr    = resolve_for_graph(node);
         const void * mask_ptr   = resolve_for_graph(mask);
         const void * sinks_ptr  = resolve_for_graph(sinks);
-        const void * block_ptr  = resolve_for_graph(block_table);
-        const void * seq_ptr    = resolve_for_graph(seq_lens);
         auto         dims_match = [](const int64_t recorded[GGML_MAX_DIMS], const ggml_tensor * tensor) {
             for (int d = 0; d < GGML_MAX_DIMS; ++d) {
                 const int64_t current = tensor ? tensor->ne[d] : 0;
@@ -80135,9 +80131,8 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
             return true;
         };
         if (q_ptr != snap.q || k_ptr != snap.k || v_ptr != snap.v || dst_ptr != snap.dst || mask_ptr != snap.mask ||
-            sinks_ptr != snap.sinks || block_ptr != snap.block_table || seq_ptr != snap.seq_lens ||
-            !dims_match(snap.q_ne, Q) || !dims_match(snap.k_ne, K) || !dims_match(snap.v_ne, V) ||
-            !dims_match(snap.dst_ne, node) ||
+            sinks_ptr != snap.sinks || !dims_match(snap.q_ne, Q) || !dims_match(snap.k_ne, K) ||
+            !dims_match(snap.v_ne, V) || !dims_match(snap.dst_ne, node) ||
             // llama.cpp-dyi3: mask/sinks were pointer-only. gemma4's
             // build_attn_inp_kv_iswa builds a base mask and a SWA mask that
             // share the literal name "attn_inp_kq_mask" (llama-graph.cpp);
@@ -80147,11 +80142,11 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
             // against the wrong n_kv/mask extents.
             !dims_match(snap.mask_ne, mask) || !dims_match(snap.sinks_ne, sinks)) {
             GGML_SYCL_DEBUG("[SYCL-GRAPH] FA pointer/shape drift detected; re-recording graph\n");
-            GGML_SYCL_DEBUG("[SYCL-GRAPH] FA ptrs current q=%p k=%p v=%p dst=%p mask=%p sinks=%p block=%p seq=%p\n",
-                            q_ptr, k_ptr, v_ptr, dst_ptr, mask_ptr, sinks_ptr, block_ptr, seq_ptr);
+            GGML_SYCL_DEBUG("[SYCL-GRAPH] FA ptrs current q=%p k=%p v=%p dst=%p mask=%p sinks=%p\n", q_ptr, k_ptr,
+                            v_ptr, dst_ptr, mask_ptr, sinks_ptr);
 
-            GGML_SYCL_DEBUG("[SYCL-GRAPH] FA ptrs recorded q=%p k=%p v=%p dst=%p mask=%p sinks=%p block=%p seq=%p\n",
-                            snap.q, snap.k, snap.v, snap.dst, snap.mask, snap.sinks, snap.block_table, snap.seq_lens);
+            GGML_SYCL_DEBUG("[SYCL-GRAPH] FA ptrs recorded q=%p k=%p v=%p dst=%p mask=%p sinks=%p\n", snap.q, snap.k,
+                            snap.v, snap.dst, snap.mask, snap.sinks);
             return false;
         }
     }
@@ -128608,18 +128603,15 @@ recipe_failed:
                                 fast_path_ok = false;
                                 break;
                             }
-                            const ggml_tensor * Q_fa             = node->src[0];
-                            const ggml_tensor * K_fa             = node->src[1];
-                            const ggml_tensor * V_fa             = node->src[2];
-                            const ggml_tensor * mask             = node->src[3];
-                            const ggml_tensor * sinks            = node->src[4];
-                            const ggml_tensor * q_seq_ids        = node->src[5];
-                            const ggml_tensor * kv_seq_ids       = node->src[6];
-                            const ggml_tensor * block_table      = node->src[7];
-                            const ggml_tensor * seq_lens         = node->src[8];
-                            const int32_t       use_paged_layout = ((int32_t *) node->op_params)[5];
-                            if (!Q_fa || !K_fa || !V_fa || sinks || q_seq_ids || kv_seq_ids || block_table ||
-                                seq_lens || use_paged_layout != 0) {
+                            const ggml_tensor * Q_fa  = node->src[0];
+                            const ggml_tensor * K_fa  = node->src[1];
+                            const ggml_tensor * V_fa  = node->src[2];
+                            const ggml_tensor * mask  = node->src[3];
+                            const ggml_tensor * sinks = node->src[4];
+                            // K/V rows (src[5]) and the rel bias (src[6..8]) have no persistent-TG arm
+                            const bool    extra_srcs  = node->src[5] || node->src[6] || node->src[7] || node->src[8];
+                            const int32_t use_paged_layout = ((int32_t *) node->op_params)[5];
+                            if (!Q_fa || !K_fa || !V_fa || sinks || extra_srcs || use_paged_layout != 0) {
                                 fast_path_ok = false;
                                 break;
                             }
@@ -130155,23 +130147,19 @@ full_build:
                     // Flash attention: src[0]=Q, src[1]=K, src[2]=V, dst=output
                     // Q dimensions: ne[0]=head_dim, ne[1]=n_queries, ne[2]=n_heads
                     // K dimensions: ne[0]=head_dim, ne[1]=n_kv (seq_len), ne[2]=n_kv_heads
-                    const ggml_tensor * Q_fa        = node->src[0];
-                    const ggml_tensor * K_fa        = node->src[1];
-                    const ggml_tensor * V_fa        = node->src[2];
-                    const ggml_tensor * mask        = node->src[3];
-                    const ggml_tensor * sinks       = node->src[4];
-                    const ggml_tensor * q_seq_ids   = node->src[5];
-                    const ggml_tensor * kv_seq_ids  = node->src[6];
-                    const ggml_tensor * block_table = node->src[7];
-                    const ggml_tensor * seq_lens    = node->src[8];
+                    const ggml_tensor * Q_fa  = node->src[0];
+                    const ggml_tensor * K_fa  = node->src[1];
+                    const ggml_tensor * V_fa  = node->src[2];
+                    const ggml_tensor * mask  = node->src[3];
+                    const ggml_tensor * sinks = node->src[4];
 
+                    // K/V rows (src[5]) and the rel bias (src[6..8]) have no persistent-TG arm
+                    const bool    extra_srcs       = node->src[5] || node->src[6] || node->src[7] || node->src[8];
                     const int32_t use_paged_layout = ((int32_t *) node->op_params)[5];
-                    if (sinks || q_seq_ids || kv_seq_ids || block_table || seq_lens || use_paged_layout != 0) {
+                    if (sinks || extra_srcs || use_paged_layout != 0) {
                         GGML_LOG_ERROR(
-                            "[PERSISTENT-TG] FLASH_ATTN unsupported extras: sinks=%p q_seq=%p kv_seq=%p "
-                            "block_table=%p seq_lens=%p paged=%d\n",
-                            (const void *) sinks, (const void *) q_seq_ids, (const void *) kv_seq_ids,
-                            (const void *) block_table, (const void *) seq_lens, (int) use_paged_layout);
+                            "[PERSISTENT-TG] FLASH_ATTN unsupported extras: sinks=%p rows_or_rel=%d paged=%d\n",
+                            (const void *) sinks, (int) extra_srcs, (int) use_paged_layout);
                         return false;
                     }
 
@@ -137266,7 +137254,7 @@ static bool ggml_sycl_layer_plan_applies_to_op(const ggml_tensor * op) {
         //       through the layer plan -- staging is cheap (256 B for
         //       GPT-OSS 20B) and avoids routing all of FA to CPU just
         //       because one small weight source is host-resident.
-        //   src[5], src[6] (seq_ids) are activations.
+        //   src[5] (K/V rows) and src[6..8] (the rel bias table and positions) are activations.
         // Routing FA by the dense-weight plan would force it to CPU
         // whenever a layer's dense weights are host-resident, producing a
         // backend mismatch that disables FA globally; FA would then fall
