@@ -10730,6 +10730,7 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
     }
     const int cache_device = ggml_sycl_get_device_id_from_queue(queue_);
 
+    bool kept_at_key = false;
     {
         std::unique_lock<std::shared_mutex> lock(rw_mutex_);
         const unified_cache_key cache_key = make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout);
@@ -10749,6 +10750,66 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
                                                                    it->second.layout, true, &it->second);
             }
             result.ok = true;
+            return result;
+        }
+        kept_at_key = it != entries_.end() && it->second.retired && it->second.retired_revivable;
+    }
+    // A revivable retire kept this key's entry: take it back, with no copy and no new room, and republish the mirror
+    // and the id mapping the retire took. Both locks, taken as the publication takes them, are paid only when a kept
+    // entry sits under the key; the hit above keeps its one lock. Any other retired entry is left to the miss, which
+    // refuses at the publication. The hit's lock was let go, so the entry is found again under both. If nothing is
+    // there any more, the miss stages the key afresh. If what is there no longer qualifies (a default retire withdrew
+    // the mark, another stage revived the entry or published a new one, an eviction began), the miss copies and is
+    // refused at the publication.
+    if (kept_at_key) {
+        std::shared_ptr<mem_handle> revived_mirror_handle;
+        std::shared_ptr<mem_handle> replaced_mirror_handle;
+        {
+            std::unique_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
+            std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
+            std::lock(direct_lock, cache_lock);
+            const unified_cache_key cache_key = make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout);
+            auto                    it        = entries_.find(cache_key);
+            if (it != entries_.end() && revive_retired_entry_locked(it, layout)) {
+                unified_cache_entry & entry = it->second;
+                stamp_pending_owner(entry, load_effect_guard);
+                revived_mirror_handle =
+                    make_direct_entry_handle(cache_key, cache_device, entry, "direct_stage_expert/revive-mirror");
+                if (out_handle) {
+                    entry.in_use_count.fetch_add(1);
+                    entry.debug_last_lease_site = "direct_stage_expert/revive-out_handle";
+                    entry.record_lease_event(true, "direct_stage_expert/revive-out_handle");
+                    *out_handle = mem_handle::from_weight_lease_locked(cache_key, cache_device, entry.device_ptr,
+                                                                       entry.layout, true, &entry);
+                }
+                id_to_key_[key] = cache_key;
+                weight_entry direct_entry{};
+                direct_entry.ptr                 = entry.device_ptr;
+                direct_entry.size                = entry.size;
+                direct_entry.layout              = layout;
+                direct_entry.location            = cache_location::DEVICE;
+                direct_entry.has_ready_event     = entry.has_ready_event;
+                direct_entry.ready_event         = entry.ready_event;
+                direct_entry.handle              = std::move(revived_mirror_handle);
+                direct_entry.pending_load_txn_id = load_effect_guard.load_txn_id();
+                auto old_direct                  = direct_expert_entries_.find(key);
+                if (old_direct != direct_expert_entries_.end()) {
+                    replaced_mirror_handle = std::move(old_direct->second.handle);
+                }
+                direct_expert_entries_[key] = std::move(direct_entry);
+                moe_direct_trace_key("revive-device", key, layout, "", direct_expert_entries_.size(),
+                                     &direct_expert_entries_.find(key)->second);
+                // The reader orders behind the entry's fill as a hit's reader does: the ready event, as published.
+                result.ptr = entry.device_ptr;
+                if (entry.has_ready_event) {
+                    result.event = entry.ready_event;
+                }
+                result.ok = true;
+            }
+        }
+        // The replaced mirror owns a cache lease: drop it with neither lock held.
+        replaced_mirror_handle.reset();
+        if (result.ok) {
             return result;
         }
     }
@@ -11992,9 +12053,10 @@ bool unified_cache::drop_expert_entry(ggml_sycl_cache_id key, const char * reaso
     return dropped_any;
 }
 
-expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id key,
-                                                               ggml_layout_mode   layout,
-                                                               const char *       reason) {
+expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id    key,
+                                                              ggml_layout_mode      layout,
+                                                              const char *          reason,
+                                                              expert_retire_revival revival) {
     if (!key.valid) {
         return expert_retire_status::INVALID;
     }
@@ -12008,7 +12070,9 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
     // temporary vector after withdrawal has begun.
     std::shared_ptr<mem_handle> released_mirror_handle;
     size_t                      retired_count  = 0;
+    size_t                      kept_count     = 0;
     bool                        removed_mirror = false;
+    const unified_cache_key     direct_key     = make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout);
     {
         std::unique_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
         std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
@@ -12028,6 +12092,19 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
             }
             if (transition_to_retired_locked(pair.first, pair.second)) {
                 retired_count++;
+                // The device entry under the direct-stage key is kept, whoever published it: a re-stage of this key
+                // finds it there. A host copy (a loan's, or the host fallback's under the same key) is never marked.
+                pair.second.retired_revivable =
+                    revival == expert_retire_revival::REVIVABLE && pair.first == direct_key &&
+                    pair.second.location == cache_location::DEVICE && pair.second.device_ptr != nullptr;
+                if (pair.second.retired_revivable) {
+                    kept_count++;
+                }
+            } else if (revival == expert_retire_revival::NOT_REVIVABLE) {
+                // Retired already, by an earlier retire. A default retire is how a caller withdraws bytes it no longer
+                // vouches for, so no re-stage takes back an entry one has withdrawn: it clears the mark an earlier
+                // revivable retire set. A revivable retire marks only an entry it retires itself.
+                pair.second.retired_revivable = false;
             }
             remap_or_erase_id_mapping_locked(key, pair.first);
         }
@@ -12037,7 +12114,10 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
     // lock held, then attempt immediate reclamation. Live external leases and
     // incomplete ready events leave the retired entry for deferred GC.
     released_mirror_handle.reset();
-    {
+    // This finalize would release a kept entry that nothing holds. When one is kept it is skipped, and every retired
+    // entry, a host copy this call retired too, waits for the code that releases any retired entry (a pass or a
+    // later finalize, a drop, an eviction, a model-scoped reclaim, a lifecycle hook, the shutdown), once, by its owner.
+    if (kept_count == 0) {
         std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_);
         (void) finalize_retired_entries_locked();
     }
@@ -12101,6 +12181,22 @@ void unified_cache::restore_expert_entry_at_locked(const unified_cache_key & exa
     if (!released.mirror.empty() && direct_expert_entries_.find(exact.id) == direct_expert_entries_.end()) {
         direct_expert_entries_.insert(std::move(released.mirror));
     }
+}
+
+bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) noexcept {
+    unified_cache_entry & entry = it->second;
+    // The key names the bytes (for a GGUF weight its file, offset, size, type and shape) and the layout is part of it,
+    // so the kept block holds what a stage of the key would copy. The source pointer is not compared, as
+    // direct_stage_expert's hit does not compare it: an address is not an identity. A move's retire is undone by the
+    // move's own restore. An evicting entry is giving its block up, and a failed one holds no bytes a reader may use.
+    if (!entry.retired || !entry.retired_revivable || entry.retired_by_expert_move || entry.device_ptr == nullptr ||
+        entry.layout != layout || entry.location != cache_location::DEVICE ||
+        entry.state == cache_entry_state::EVICTING || entry.state == cache_entry_state::FAILED) {
+        return false;
+    }
+    unretire_entry_locked(it->first, entry);
+    entry.last_access = time_++;
+    return true;
 }
 
 // Presence only: the transaction sizes each copy from the member's tensor, so no entry's size, which direct staging may
@@ -17504,6 +17600,19 @@ bool unified_cache::transition_to_retired_locked(const unified_cache_key & key, 
     return true;
 }
 
+void unified_cache::unretire_entry_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept {
+    if (!entry.retired) {
+        return;
+    }
+    entry.retired                = false;
+    entry.retired_by_expert_move = false;
+    entry.retired_revivable      = false;
+    const size_t previous        = retired_pending_count_.fetch_sub(1, std::memory_order_acq_rel);
+    GGML_ASSERT(previous != 0 && "unretired entry without a matching retirement count");
+    // Absent when the insert at the retire could not allocate; the erase is then a no-op.
+    retired_keys_.erase(key);
+}
+
 unified_cache::entry_map::iterator unified_cache::erase_entry_locked(entry_map::iterator it) noexcept {
     if (it->second.retired) {
         const size_t previous = retired_pending_count_.fetch_sub(1, std::memory_order_acq_rel);
@@ -17553,12 +17662,13 @@ size_t unified_cache::finalize_retired_entries_locked() {
         retired_entry_visits_.fetch_add(1, std::memory_order_relaxed);
         auto it = entries_.find(*key_it);
         if (it == entries_.end() || !it->second.retired) {
-            // DEFENSIVE: erase_entry_locked() is the only erase of entries_ and the restore the only un-retire, and both
-            // take the key out. An entries_[key] overwrite runs only on an absent key (a miss, or after
-            // erase_entry_locked()) or after refusing a retired entry (can_replace_cache_entry_locked(), or the bulk
-            // stage's own check). So no key should name a missing or unretired entry. This guards against a future
-            // path that erases, revives or overwrites a retired entry behind the set: the key is dropped and the slip
-            // reported, since aborting a process over bookkeeping that is repaired here costs more than the slip.
+            // DEFENSIVE: erase_entry_locked() is the only erase of entries_, and the restore and
+            // unretire_entry_locked() the only un-retires; all three take the key out. An entries_[key] overwrite runs
+            // only on an absent key (a miss, or after erase_entry_locked()) or after refusing a retired entry
+            // (can_replace_cache_entry_locked(), or the bulk stage's own check). So no key should name a missing or
+            // unretired entry. This guards against a future path that erases, revives or overwrites a retired entry
+            // behind the set: the key is dropped and the slip reported, since aborting a process over bookkeeping that
+            // is repaired here costs more than the slip.
             if (stale_index_key_warns(++retired_index_stale_keys_)) {
                 GGML_LOG_WARN(
                     "[UNIFIED-CACHE] retired-key set held a key naming no retired entry (%s); dropped, "
@@ -18302,6 +18412,21 @@ bool unified_cache::test_id_mapping(ggml_sycl_cache_id id, unified_cache_key * o
     }
     if (out) {
         *out = mapped->second;
+    }
+    return true;
+}
+
+bool unified_cache::test_expert_device_entry_retired(ggml_sycl_cache_id key, bool * retired, bool * revivable) const {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
+    if (it == entries_.end()) {
+        return false;
+    }
+    if (retired) {
+        *retired = it->second.retired;
+    }
+    if (revivable) {
+        *revivable = it->second.retired_revivable;
     }
     return true;
 }

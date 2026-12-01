@@ -23,10 +23,10 @@ GGML_SYCL_UNIFIED_ALLOC_LIFETIME_TRACE=1 ONEAPI_DEVICE_SELECTOR=opencl:cpu timeo
 
 The mock works. It reaches an active arena (Q1), stages an expert into the WEIGHT zone (Q2), holds the retired entry
 while an event-bound lease is alive on an incomplete host_task event and finalizes it once the lease drops (Q3), and
-gives the room back in the pass that finalizes it, with no further drain (Q4). The retired-entry reclaim cases belong in
-this binary. Read "Where the mock differs from a GPU run" before writing one: a stage into a full WEIGHT zone takes a
-raw device allocation unless the raw gate is closed (Q7), and the backend reports no device in this process (item 5 of
-that section).
+gives the room back in the pass that finalizes it, with no further drain, once the retained store has dropped the
+stage's own copy record (Q4). The retired-entry reclaim cases belong in this binary. Read "Where the mock differs from
+a GPU run" before writing one: a stage into a full WEIGHT zone takes a raw device allocation unless the raw gate is
+closed (Q7), and the backend reports no device in this process (item 5 of that section).
 
 The host-fallback probe also found a defect in production code: with the source's owner still live, the pinned pool
 handed out a registered host-pinned source's block after a host-fallback entry published in place over it was released;
@@ -106,8 +106,14 @@ the deferred walk in the same `process_deferred_frees_locked` call finds the eve
 the queued owner, and the owner's release returns the block to the zone. Also from reading (the probe does not print
 which branch ran): the queued entry is `managed`, not `zone_managed` (uc:16996-17000), and its pointer is in the arena,
 so the walk takes the `is_arena` branch (uc:17280-17282), and the owner drops when `vector_compact_visit` destroys the
-entry, not in the `entry.managed` branch at uc:17283-17286. The output shows the room back before the pass returns, so a
-reclaim that releases an owner can retry with no drain between the two.
+entry, not in the `entry.managed` branch at uc:17283-17286. The output shows the room back before the pass returns.
+That also needed the stage's own copy record gone, and the probe's drain before the pass had dropped it: with no
+`fill_fn`, `direct_stage_expert` fills through `mem_copy_async`, which keeps its destination handle, a copy of the
+entry's owner, in the retained store until the copy's event, and the deferred-free pass does not drain that store. A
+case that stages, waits for the fill, retires and runs one pass with no drain reads the WEIGHT zone one expert short
+until the store's drain worker has run (the revivable-keep case before its stage helper drained: `keep: the pass did
+not give the room back (got 233766912, want 233832448)`). So a reclaim that releases an owner can retry with no drain
+between the two only once that record is gone; `reclaim_weight_entries` drains the store itself before its walk.
 
 **Q5. Can the mock share a process with test-sycl-retained-reap?** From reading (no output decides this): they must not
 share a process, and the mock is its own executable.
@@ -327,6 +333,10 @@ Each item says what kind of case it could mislead.
   be released while a lease is held.
 - Read and assert each figure right after the step it measures, before any drain; `run_case` settles the case and checks
   that it left no pending entry, no WEIGHT bytes and no graph-retained handle behind (lines 212-231).
+- A stage's copy keeps the block's owner in the retained store until the store's drain worker drops it after the
+  copy's event, and a deferred-free pass does not drain that store (Q4). A case that reads the room a pass gives back
+  drains the store with `drain_retained_handles(true)` after the fill's wait and before the step it measures, as
+  `stage_a_zone_expert` does; a drain there cannot hide that step's result. A model-scoped reclaim drains it itself.
 
 ## Where the cases live
 

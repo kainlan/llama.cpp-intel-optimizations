@@ -1379,6 +1379,376 @@ void retire_of_a_host_fallback_expert_submits_no_barrier(unified_cache * cache, 
     CHECK(!queued_after_pass, "no barrier: one pass left the retire's free queued: its event did not read complete");
 }
 
+// Stages one zone-served expert with no lease, waits for its fill and drains the retained store. The fill's copy
+// retains its destination handle, which holds the block's owner, until the background drain worker reaps it after
+// the copy's event; a deferred-free pass does not drain that store. Without the drain, the room a pass returns would
+// depend on when the worker ran. Returns the expert's pointer, or nullptr when the setup failed (the CHECK names it).
+void * stage_a_zone_expert(unified_cache *            cache,
+                           sycl::queue &              q,
+                           const ggml_sycl_cache_id & key,
+                           const void *               src,
+                           const char *               name) {
+    char                msg[192];
+    direct_stage_result staged = stage_expert(cache, q, key, src, nullptr);
+    std::snprintf(msg, sizeof(msg), "%s: the expert was not staged into the WEIGHT zone", name);
+    CHECK(staged.ok && cache->vram_owns(staged.ptr), msg);
+    if (!staged.ok || !cache->vram_owns(staged.ptr)) {
+        return nullptr;
+    }
+    staged.event.wait_and_throw();
+    const bool drained = drain_retained_handles(true);
+    std::snprintf(msg, sizeof(msg), "%s: the fill's retained handles did not drain", name);
+    CHECK(drained, msg);
+    return drained ? staged.ptr : nullptr;
+}
+
+// A revivable retire withdraws the expert from lookup and keeps its entry, its room and its identity: no finalize, no
+// generation bump. The next deferred-free pass finalizes it, gives the room back and bumps the generation.
+void lazy_revivable_retire_keeps_room(unified_cache * cache, sycl::queue & q) {
+    std::printf("a revivable retire keeps its entry and its room until a deferred-free pass:\n");
+    drain_deferred_frees(cache, q, "keep");
+    host_source src(q, 0x41);
+    CHECK(src.ptr != nullptr, "keep: malloc_host for the source failed");
+    if (!src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id key          = next_key();
+    if (stage_a_zone_expert(cache, q, key, src.ptr, "keep") == nullptr) {
+        return;
+    }
+    const size_t               avail_staged = cache->zone_available(vram_zone_id::WEIGHT);
+    const uint64_t             gen_staged   = cache_generation();
+    const expert_retire_status status =
+        cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "keep", expert_retire_revival::REVIVABLE);
+    bool       retired   = false;
+    bool       revivable = false;
+    const bool present   = cache->test_expert_device_entry_retired(key, &retired, &revivable);
+    std::printf(
+        "  revivable retire: status=%d present=%d retired=%d revivable=%d pending=%zu zone_available=%zu "
+        "(staged %zu) generation moved=%d\n",
+        static_cast<int>(status), present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0,
+        cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT), avail_staged,
+        cache_generation() != gen_staged ? 1 : 0);
+    CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::DEFERRED),
+             "keep: the revivable retire did not keep its entry");
+    CHECK(present && retired && revivable, "keep: the kept entry is not there, retired and revivable");
+    CHECK_EQ(cache->retired_pending_count_for_test(), 1, "keep: the kept entry is not counted pending");
+    CHECK(cache->test_retired_index_consistent(), "keep: the retired-key set disagrees with the kept entry");
+    CHECK(cache->lookup_expert(key) == nullptr, "keep: the kept entry is still published");
+    CHECK(!cache->test_id_mapping(key, nullptr), "keep: the kept entry's id still maps to it");
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_staged,
+             "keep: the revivable retire gave its room back");
+    CHECK(cache_generation() == gen_staged, "keep: the revivable retire bumped the generation");
+    CHECK(cache->has_pending_deferred_frees(), "keep: a kept entry does not read as a pass owed");
+
+    // The pass releases a kept entry as it releases any retired one: its fill is done and nothing holds it.
+    cache->process_deferred_frees_public();
+    const bool kept_after_pass = cache->test_expert_device_entry_in_use(key, nullptr);
+    std::printf(
+        "  one pass: entry kept %d, pending=%zu zone_available=%zu (before the stage %zu) generation moved=%d\n",
+        kept_after_pass ? 1 : 0, cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT),
+        avail_before, cache_generation() != gen_staged ? 1 : 0);
+    CHECK(!kept_after_pass, "keep: the pass did not finalize the kept entry");
+    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "keep: the pass left the kept entry counted pending");
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "keep: the pass did not give the room back");
+    CHECK(cache_generation() != gen_staged, "keep: the finalize of the kept entry did not bump the generation");
+}
+
+// A revivable retire keeps only a device entry. The host fallback's owned pinned copy, published under the same key,
+// is finalized inside the retire as a default retire finalizes it.
+void lazy_revivable_retire_does_not_keep_a_host_copy(unified_cache * cache, sycl::queue & q) {
+    std::printf("a revivable retire of the host fallback's copy finalizes it at once:\n");
+    drain_deferred_frees(cache, q, "host copy");
+    zone_fill   fill(cache);  // hold the WEIGHT zone full so the stage misses it
+    host_source src(q, 0x43);
+    CHECK(fill.full, "host copy: the WEIGHT zone could not be filled");
+    CHECK(src.ptr != nullptr, "host copy: malloc_host for the source failed");
+    if (!fill.full || !src.ptr) {
+        return;
+    }
+    const ggml_sycl_cache_id key = next_key();
+    direct_stage_result      staged;
+    {
+        raw_gate_closed closed(cache->arena_total_size());  // else the mock serves the miss from a raw device block
+        staged = stage_expert(cache, q, key, src.ptr, nullptr);
+    }
+    CHECK(staged.ok && !cache->vram_owns(staged.ptr) && staged.ptr != src.ptr,
+          "host copy: the stage did not take the host fallback's owned pinned copy");
+    if (!staged.ok) {
+        return;
+    }
+    staged.event.wait_and_throw();
+    const expert_retire_status status =
+        cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "host copy", expert_retire_revival::REVIVABLE);
+    const bool kept = cache->test_expert_device_entry_in_use(key, nullptr);
+    std::printf("  revivable retire: status=%d entry kept %d pending=%zu\n", static_cast<int>(status), kept ? 1 : 0,
+                cache->retired_pending_count_for_test());
+    CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::WITHDRAWN),
+             "host copy: the revivable retire did not withdraw the host copy");
+    CHECK(!kept, "host copy: the revivable retire kept the host copy");
+    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "host copy: the host copy is still counted pending");
+    cache->process_deferred_frees_public();  // its owner goes back now, not at a later case's pass
+}
+
+// A model-scoped reclaim meets a kept entry as it meets any retired one. A teardown keeps it (untagged: the mock has
+// no load transaction). A load boundary with no live model, or a mid-load replan, erases it, releases its block once
+// through its owner and gives the room back in the same call, with the pending count and the retired-key set in step.
+void lazy_model_reclaim_releases_a_kept_entry_once(unified_cache * cache, sycl::queue & q) {
+    std::printf("a model-scoped reclaim releases a kept entry once:\n");
+    drain_deferred_frees(cache, q, "kept reclaim");
+
+    struct reclaim_arm {
+        const char * name;
+        void (*call)(unified_cache *);
+    };
+
+    const reclaim_arm arms[] = {
+        { "load-boundary",   reclaim_at_a_load_boundary   },
+        { "mid-load-replan", reclaim_at_a_mid_load_replan },
+    };
+    for (const reclaim_arm & arm : arms) {
+        char        msg[192];
+        host_source src(q, 0x44);
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: malloc_host for the source failed", arm.name);
+        CHECK(src.ptr != nullptr, msg);
+        if (!src.ptr) {
+            continue;
+        }
+        const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+        const ggml_sycl_cache_id key          = next_key();
+        if (stage_a_zone_expert(cache, q, key, src.ptr, arm.name) == nullptr) {
+            continue;
+        }
+        (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, arm.name, expert_retire_revival::REVIVABLE);
+        bool retired   = false;
+        bool revivable = false;
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: the revivable retire did not keep its entry", arm.name);
+        CHECK(cache->test_expert_device_entry_retired(key, &retired, &revivable) && retired && revivable, msg);
+
+        reclaim_at_a_model_teardown(cache);
+        retired                   = false;
+        revivable                 = false;
+        const bool kept_teardown  = cache->test_expert_device_entry_retired(key, &retired, &revivable);
+        const bool index_teardown = cache->test_retired_index_consistent();
+        std::printf("  %s: after a teardown kept %d retired %d revivable %d pending=%zu index consistent %d\n",
+                    arm.name, kept_teardown ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0,
+                    cache->retired_pending_count_for_test(), index_teardown ? 1 : 0);
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: the teardown did not keep the untagged kept entry", arm.name);
+        CHECK(kept_teardown && retired && revivable, msg);
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: the retired-key set disagrees after the teardown", arm.name);
+        CHECK(index_teardown, msg);
+
+        const uint64_t refusals_before = unified_cache_test_zone_free_refusals();
+        arm.call(cache);
+        const uint64_t refusals = unified_cache_test_zone_free_refusals() - refusals_before;
+        const bool     kept     = cache->test_expert_device_entry_in_use(key, nullptr);
+        const bool     queued   = cache->has_pending_deferred_frees();
+        std::printf(
+            "  %s: zone free refusals %llu, entry kept %d, pending=%zu, free queued %d, WEIGHT available %zu "
+            "(%zu)\n",
+            arm.name, static_cast<unsigned long long>(refusals), kept ? 1 : 0, cache->retired_pending_count_for_test(),
+            queued ? 1 : 0, cache->zone_available(vram_zone_id::WEIGHT), avail_before);
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: the reclaim kept the entry", arm.name);
+        CHECK(!kept, msg);
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: the erase left the entry counted pending", arm.name);
+        CHECK_EQ(cache->retired_pending_count_for_test(), 0, msg);
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: the retired-key set disagrees after the erase", arm.name);
+        CHECK(cache->test_retired_index_consistent(), msg);
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: a zone free named the block after its owner returned it",
+                      arm.name);
+        CHECK_EQ(refusals, 0, msg);
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: a free of the erased entry is still queued", arm.name);
+        CHECK(!queued, msg);
+        std::snprintf(msg, sizeof(msg), "kept reclaim %s: the room did not come back in the call", arm.name);
+        CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, msg);
+    }
+}
+
+// A re-stage of a kept key takes the kept entry back with no copy: the same block, still holding the first stage's
+// bytes although the re-stage's source holds others, no new room and no generation bump. The entry is live again,
+// with its id mapping, its mirror and the mirror's lease back, and the re-stage's lease on it.
+void lazy_rehit_revives_without_copy(unified_cache * cache, sycl::queue & q) {
+    std::printf("a re-stage of a kept key revives it with no copy:\n");
+    drain_deferred_frees(cache, q, "revive");
+    host_source first(q, 0x51);
+    host_source second(q, 0x52);  // other bytes: a copy would show them
+    CHECK(first.ptr != nullptr && second.ptr != nullptr, "revive: malloc_host for a source failed");
+    if (!first.ptr || !second.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id key          = next_key();
+    void *                   kept_ptr     = stage_a_zone_expert(cache, q, key, first.ptr, "revive");
+    if (kept_ptr == nullptr) {
+        return;
+    }
+    unified_cache_key staged_mapping = {};
+    CHECK(cache->test_id_mapping(key, &staged_mapping), "revive: the stage did not map the expert's id");
+    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "revive", expert_retire_revival::REVIVABLE);
+    const size_t   avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
+    const uint64_t gen_kept   = cache_generation();
+
+    mem_handle          lease;
+    direct_stage_result again = stage_expert(cache, q, key, second.ptr, &lease);
+    unsigned char       byte  = 0;
+    if (again.ok) {
+        again.event.wait_and_throw();
+        q.memcpy(&byte, again.ptr, 1).wait();
+    }
+    bool                 retired     = true;
+    bool                 revivable   = true;
+    const bool           present     = cache->test_expert_device_entry_retired(key, &retired, &revivable);
+    uint32_t             in_use      = 0;
+    const bool           counted     = cache->test_expert_device_entry_in_use(key, &in_use);
+    unified_cache_key    mapped      = {};
+    const bool           has_mapping = cache->test_id_mapping(key, &mapped);
+    const weight_entry * mirror      = cache->lookup_expert(key);
+    std::printf(
+        "  re-stage: ok=%d same block=%d first byte=0x%02x zone_available=%zu (kept %zu) generation moved=%d "
+        "present=%d retired=%d in_use=%u mapped=%d mirrored=%d pending=%zu\n",
+        again.ok ? 1 : 0, again.ptr == kept_ptr ? 1 : 0, byte, cache->zone_available(vram_zone_id::WEIGHT), avail_kept,
+        cache_generation() != gen_kept ? 1 : 0, present ? 1 : 0, retired ? 1 : 0, in_use, has_mapping ? 1 : 0,
+        mirror != nullptr ? 1 : 0, cache->retired_pending_count_for_test());
+    CHECK(again.ok && again.ptr == kept_ptr, "revive: the re-stage was not served by the kept entry");
+    CHECK(!again.ok || byte == 0x51, "revive: the kept block was written again");
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_kept, "revive: the re-stage took new room");
+    CHECK(cache_generation() == gen_kept, "revive: the revive bumped the generation");
+    CHECK(present && !retired && !revivable,
+          "revive: the revived entry is missing, still retired or still marked revivable");
+    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "revive: the revived entry is still counted pending");
+    CHECK(cache->test_retired_index_consistent(), "revive: the retired-key set disagrees after the revive");
+    CHECK(has_mapping && mapped == staged_mapping,
+          "revive: the revived entry's id does not map, or maps to another key than the stage's");
+    CHECK(mirror != nullptr && mirror->ptr == kept_ptr, "revive: the revived entry has no mirror naming its block");
+    CHECK(counted && in_use == 2, "revive: the revived entry does not hold its mirror's lease and the re-stage's");
+
+    // The default retire and one pass give the room back, whichever state the re-stage left. A re-stage that copied
+    // keeps its block's owner in the retained store until the store drains, and a pass does not drain it.
+    lease = {};
+    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "revive");
+    q.wait();
+    CHECK(drain_retained_handles(true), "revive: the re-stage's retained copy did not drain");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before,
+             "revive: the default retire and a pass did not give the room back");
+}
+
+// Only a revivable retire is revived. A default retire held by a lease keeps its entry retired, and a re-stage of the
+// key is not served by it: it is refused at the publication.
+void lazy_restage_does_not_revive_a_default_retire(unified_cache * cache, sycl::queue & q) {
+    std::printf("a re-stage does not revive a default-retired entry:\n");
+    drain_deferred_frees(cache, q, "no revive");
+    host_source src(q, 0x53);
+    CHECK(src.ptr != nullptr, "no revive: malloc_host for the source failed");
+    if (!src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id key          = next_key();
+    mem_handle               lease;
+    direct_stage_result      staged = stage_expert(cache, q, key, src.ptr, &lease);
+    CHECK(staged.ok && lease.valid() && cache->vram_owns(staged.ptr),
+          "no revive: the expert was not staged into the WEIGHT zone with a lease");
+    if (!staged.ok) {
+        return;
+    }
+    staged.event.wait_and_throw();
+    const expert_retire_status status = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "no revive");
+    CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::DEFERRED),
+             "no revive: a default retire under a lease did not defer");
+    direct_stage_result again = stage_expert(cache, q, key, src.ptr, nullptr);
+    if (again.ok) {
+        again.event.wait_and_throw();
+    }
+    bool       retired   = false;
+    bool       revivable = true;
+    const bool present   = cache->test_expert_device_entry_retired(key, &retired, &revivable);
+    std::printf("  re-stage: ok=%d same block=%d present=%d retired=%d revivable=%d\n", again.ok ? 1 : 0,
+                again.ptr == staged.ptr ? 1 : 0, present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0);
+    CHECK(!again.ok, "no revive: a re-stage was served while a default-retired entry sat under its key");
+    CHECK(present && retired && !revivable,
+          "no revive: the default-retired entry is no longer retired, or is marked revivable");
+    lease = {};
+    q.wait();
+    // Both stages copied, and each copy keeps its block's owner in the retained store, which a pass does not drain.
+    CHECK(drain_retained_handles(true), "no revive: the stages' retained copies did not drain");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "no revive: a pass did not give the room back");
+}
+
+// No re-stage takes back an entry a default retire has withdrawn. A default retire of an entry a revivable retire
+// kept, while a lease holds it, withdraws the mark: with the lease gone, a re-stage is refused at the publication, and
+// one pass releases the entry and gives the room back.
+void lazy_default_retire_unmarks_a_kept_entry(unified_cache * cache, sycl::queue & q) {
+    std::printf("a default retire of a kept entry under a lease withdraws its revivable mark:\n");
+    drain_deferred_frees(cache, q, "un-mark");
+    host_source src(q, 0x54);
+    CHECK(src.ptr != nullptr, "un-mark: malloc_host for the source failed");
+    if (!src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id key          = next_key();
+    mem_handle               lease;
+    direct_stage_result      staged = stage_expert(cache, q, key, src.ptr, &lease);
+    CHECK(staged.ok && lease.valid() && cache->vram_owns(staged.ptr),
+          "un-mark: the expert was not staged into the WEIGHT zone with a lease");
+    if (!staged.ok) {
+        return;
+    }
+    staged.event.wait_and_throw();
+
+    const expert_retire_status kept_status =
+        cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "un-mark", expert_retire_revival::REVIVABLE);
+    bool retired   = false;
+    bool revivable = false;
+    bool present   = cache->test_expert_device_entry_retired(key, &retired, &revivable);
+    std::printf("  revivable retire: status=%d present=%d retired=%d revivable=%d\n", static_cast<int>(kept_status),
+                present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0);
+    CHECK_EQ(static_cast<int>(kept_status), static_cast<int>(expert_retire_status::DEFERRED),
+             "un-mark: the revivable retire under a lease did not defer");
+    CHECK(present && retired && revivable, "un-mark: the revivable retire did not keep its entry");
+
+    // A second retire of the same key, with the default: the lease still holds the entry, so its finalize skips it.
+    const expert_retire_status default_status = cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "un-mark");
+
+    retired   = false;
+    revivable = true;
+    present   = cache->test_expert_device_entry_retired(key, &retired, &revivable);
+    std::printf("  default retire: status=%d present=%d retired=%d revivable=%d\n", static_cast<int>(default_status),
+                present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0);
+    CHECK_EQ(static_cast<int>(default_status), static_cast<int>(expert_retire_status::DEFERRED),
+             "un-mark: a default retire under the lease did not defer");
+    CHECK(present && retired, "un-mark: the default retire under the lease did not keep the entry retired");
+    CHECK(!revivable, "un-mark: the default retire left the entry marked revivable");
+
+    lease                     = {};
+    direct_stage_result again = stage_expert(cache, q, key, src.ptr, nullptr);
+    if (again.ok) {
+        again.event.wait_and_throw();
+    }
+    retired   = false;
+    revivable = true;
+    present   = cache->test_expert_device_entry_retired(key, &retired, &revivable);
+    std::printf("  lease dropped, re-stage: ok=%d same block=%d present=%d retired=%d revivable=%d\n", again.ok ? 1 : 0,
+                again.ptr == staged.ptr ? 1 : 0, present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0);
+    CHECK(!again.ok, "un-mark: a re-stage revived an entry whose last retire was a default one");
+    CHECK(present && retired, "un-mark: the refused re-stage left the entry not retired");
+
+    q.wait();
+    // Both stages copied, and each copy keeps its block's owner in the retained store, which a pass does not drain.
+    CHECK(drain_retained_handles(true), "un-mark: the stages' retained copies did not drain");
+    cache->process_deferred_frees_public();
+    const bool kept_after_pass = cache->test_expert_device_entry_in_use(key, nullptr);
+    std::printf("  one pass: entry kept %d, pending=%zu zone_available=%zu (before the stage %zu)\n",
+                kept_after_pass ? 1 : 0, cache->retired_pending_count_for_test(),
+                cache->zone_available(vram_zone_id::WEIGHT), avail_before);
+    CHECK(!kept_after_pass, "un-mark: the pass did not release the entry");
+    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "un-mark: the pass left the entry counted pending");
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "un-mark: the pass did not give the room back");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1430,6 +1800,13 @@ int main(int argc, char ** argv) {
              q);
     run_case("host fallback ready event", host_fallback_copy_waits_for_the_source_ready_event, cache, q);
     run_case("lease bag", case_lease_bag_replacement_keeps_both_sets_on_a_throw, cache, q);
+    // Each runs a deferred-free pass or a model-scoped reclaim, so they stay above the last case.
+    run_case("revivable keep", lazy_revivable_retire_keeps_room, cache, q);
+    run_case("revivable host copy", lazy_revivable_retire_does_not_keep_a_host_copy, cache, q);
+    run_case("revivable model reclaim", lazy_model_reclaim_releases_a_kept_entry_once, cache, q);
+    run_case("revive", lazy_rehit_revives_without_copy, cache, q);
+    run_case("no revive", lazy_restage_does_not_revive_a_default_retire, cache, q);
+    run_case("default retire un-marks", lazy_default_retire_unmarks_a_kept_entry, cache, q);
     // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
     run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
              q);
