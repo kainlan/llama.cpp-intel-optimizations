@@ -86757,6 +86757,40 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         free_if(sorted_output, sorted_output_bytes);
         trace_xmx_stage("cleanup-end");
     };
+    // What a failing exit holds. Every one comes after the token sort was queued, which writes the owned scratch, and
+    // some after a GEMM that reads the experts or after the scatter: so copies of the batch's leases and of the scratch
+    // owners go behind one barrier on the stream before the scratch is released, as the success path holds the leases.
+    // A barrier or a publication that throws leaves them here (retain_handles_until_event_or_keep), and the destructor
+    // keeps them (parked, or leaked) rather than release them under work that may still run. Keeping is noexcept, so
+    // the exception goes on to the caller's handler with nothing released.
+    struct xmx_moe_failure_hold {
+        std::vector<ggml_sycl::mem_handle> handles;
+
+        ~xmx_moe_failure_hold() {
+            if (handles.empty()) {
+                return;
+            }
+            const size_t count = handles.size();
+            const bool   kept  = ggml_sycl::keep_handles_after_failed_wait(handles);
+            GGML_LOG_ERROR("[XMX MoE] a failing exit's %zu handles could not be held until a barrier; they are %s\n",
+                           count, kept ? "kept, not released" : "released: no memory was left to keep them");
+        }
+    };
+    auto fail_and_cleanup = [&]() -> bool {
+        xmx_moe_failure_hold hold;
+        hold.handles.reserve(batch.operands.size() + owned_scratch.size());
+        for (const auto & operand : batch.operands) {
+            hold.handles.push_back(operand.lease());
+        }
+        for (const xmx_moe_owned_scratch & scratch : owned_scratch) {
+            if (scratch.owner.valid()) {
+                hold.handles.push_back(scratch.owner);
+            }
+        }
+        ggml_sycl::retain_handles_until_event_or_keep(hold.handles, stream->ext_oneapi_submit_barrier());
+        cleanup_all();
+        return false;
+    };
     auto scatter_and_cleanup = [&]() -> bool {
         trace_xmx_stage("scatter-cleanup-begin");
         free_if(q_tokens, q_tokens_bytes);
@@ -86787,8 +86821,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
                         "out_nb1=%lld out_nb2=%lld error=%s\n",
                         src0->name ? src0->name : "?", (long long) actual_pairs, (long long) out_dim, (long long) n_ids,
                         (long long) out_nb1, (long long) out_nb2, exc.what());
-                cleanup_all();
-                return false;
+                return fail_and_cleanup();
             }
         }
         if (g_ggml_sycl_debug && !g_ggml_sycl_graph_recording) {
@@ -86814,10 +86847,6 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         ggml_sycl::retain_handles_until_event(std::move(retained), stream->ext_oneapi_submit_barrier());
         GGML_SYCL_DEBUG("[XMX MoE] XMX sorted kernel completed\n");
         return true;
-    };
-    auto fail_and_cleanup = [&]() -> bool {
-        cleanup_all();
-        return false;
     };
     // Try graph-compatible fused kernel path (single kernel for all experts)
     // Uses GPU-side work assignment via tile mapping - no host iteration needed
@@ -87042,8 +87071,8 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     }
     // No fused or tiled path took the op. The per-expert fallback that followed here is gone: it read each expert
     // through a pointer that no lease of its own held (a cache view, or the storage records' payload) and waited
-    // on the host once per expert. The op goes on to the next route, and what the queued sort and quantize
-    // kernels use is released through fail_and_cleanup.
+    // on the host once per expert. The op goes on to the next route, and fail_and_cleanup holds what the queued
+    // sort and quantize kernels use behind a barrier before it releases the scratch.
     reject_xmx("per-expert-fallback-removed");
     return fail_and_cleanup();
 #else
