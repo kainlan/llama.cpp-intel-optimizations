@@ -86,7 +86,12 @@ between tokens:
   - the slots' writers: the count of `moe_expert_handles` code sites in each of ggml-sycl.cpp, common.hpp, common.cpp
     and mmvq.cpp, and none in any other production header; in each production function that writes a slot, a call
     that drops the cached bundle; and the text of each site outside those functions, from the `;`, `{` or `}` before
-    it to the next one, so a read made a write in place (a copy made a move, a `const &` made mutable) turns this red.
+    it to the next one, so a read made a write in place (a copy made a move, a `const &` made mutable) turns this red;
+  - R3b, the XMX sorted path's per-expert fallback, is removed: `try_xmx_sorted_moe` takes no cache view (`get_view(`),
+    reads no storage-record payload by expert (`expert_ptrs_host[e]`) and calls no
+    `ggml_sycl_xmx_moe_dispatch_expert_ptr_table(`; after its last fused attempt (`try_fused_xmx_moe_mxfp4_soa(`) it
+    refuses with `reject_xmx("per-expert-fallback-removed"); return fail_and_cleanup();` directly before the `#else` of
+    its XMX arm, so nothing runs after the refusal.
 
 A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a table read
 or built in mmvq.cpp, a call of the MMVQ entry without its caller's null check, a dropped retain, a new exit in R13's
@@ -1478,6 +1483,61 @@ def check_bundle_hold(src):
         "give it a row in %s and a cover" % (declared, getters, DOC)
 
 
+# R3b, removed: the XMX sorted prompt path's per-expert fallback in `try_xmx_sorted_moe`. It read each expert through a
+# pointer no lease of its own held (a cache view, which takes none, or the storage records' payload), dispatched one GEMM
+# per expert and waited on the host per expert. None of its forms may come back: no cache view, no read of the payload
+# by expert, no per-expert dispatch. After the last fused attempt the function refuses by name, through `reject_xmx` for
+# the reason and `fail_and_cleanup` for what the queued kernels use, and the refusal is the last statement of its XMX
+# arm: nothing between it and the `#else`.
+XMX_SORTED_SIG = r"static\s+bool\s+try_xmx_sorted_moe\s*\("
+XMX_SORTED_FORBIDDEN = (
+    ("a cache view, which takes no lease", calls("get_view")),
+    ("a read of the storage records' payload by expert", word("expert_ptrs_host") + r"\s*\[\s*e\s*\]"),
+    ("a per-expert GEMM dispatch", calls("ggml_sycl_xmx_moe_dispatch_expert_ptr_table")),
+)
+XMX_SORTED_LAST_FUSED = calls("try_fused_xmx_moe_mxfp4_soa")
+XMX_SORTED_REFUSAL_REASON = "per-expert-fallback-removed"
+XMX_SORTED_REFUSAL = re.compile(r'reject_xmx\s*\(\s*"%s"\s*\)\s*;' % re.escape(XMX_SORTED_REFUSAL_REASON))
+XMX_SORTED_TAIL = re.compile(XMX_SORTED_REFUSAL.pattern + r"\s*return\s+fail_and_cleanup\s*\(\s*\)\s*;\s*#\s*else(?!\w)")
+
+
+def xmx_sorted_body(src):
+    """(open offset, bare body, code body) of `try_xmx_sorted_moe` in gs: the code body keeps string literals, which
+    the bare view blanks, and both keep every offset of the raw text from the body's `{`."""
+    text = src["gs"]
+    bare = bare_of(text)
+    found = list(re.finditer(XMX_SORTED_SIG, bare))
+    assert len(found) == 1, "gs: try_xmx_sorted_moe is defined %d times, want 1" % len(found)
+    open_at = bare.find("{", found[0].end() - 1)
+    close_at = match_close(bare, open_at) if open_at >= 0 else -1
+    assert close_at > open_at, "gs: no balanced body after try_xmx_sorted_moe's signature"
+    return open_at, bare[open_at:close_at + 1], views(text[open_at:close_at + 1])[0]
+
+
+def check_xmx_sorted_no_per_expert(src):
+    open_at, body, code = xmx_sorted_body(src)
+    text = src["gs"]
+    back = ["%s (line %s)" % (name, ", ".join(str(line_of(text, open_at + m.start())) for m in hits))
+            for name, hits in ((name, list(re.finditer(pattern, body))) for name, pattern in XMX_SORTED_FORBIDDEN)
+            if hits]
+    assert not back, "gs: try_xmx_sorted_moe has the removed per-expert fallback's forms back: %s. That fallback (R3b) " \
+        "read experts through pointers no lease of its own held and waited on the host per expert; a new reader there " \
+        "needs a hold and a row in %s" % ("; ".join(back), DOC)
+    fused = list(re.finditer(XMX_SORTED_LAST_FUSED, body))
+    assert fused, "gs: try_xmx_sorted_moe no longer calls try_fused_xmx_moe_mxfp4_soa, its last fused attempt: " \
+        "re-anchor this check on the attempt the refusal follows"
+    refusals = list(XMX_SORTED_REFUSAL.finditer(code))
+    assert len(refusals) == 1, "gs: try_xmx_sorted_moe refuses with %r at %d code sites, want 1" % (
+        XMX_SORTED_REFUSAL_REASON, len(refusals))
+    assert refusals[0].start() > fused[-1].end(), "gs: try_xmx_sorted_moe's %r refusal (line %d) comes before its last " \
+        "fused attempt (line %d)" % (XMX_SORTED_REFUSAL_REASON, line_of(text, open_at + refusals[0].start()),
+                                     line_of(text, open_at + fused[-1].start()))
+    assert XMX_SORTED_TAIL.match(code, refusals[0].start()), "gs: try_xmx_sorted_moe's %r refusal (line %d) is not " \
+        "`reject_xmx(...); return fail_and_cleanup();` directly before the `#else` of its XMX arm: work after the " \
+        "refusal is a new path; give it a row in %s" % (XMX_SORTED_REFUSAL_REASON,
+                                                         line_of(text, open_at + refusals[0].start()), DOC)
+
+
 # gs `moe_ptrs_ptr(` code sites. The 12:
 #   3 private-test fixtures (R5f), one of them the gated reader of test_expert_loan_pointer_table_leases_case;
 #   1 preload probe, no kernel (R5e);
@@ -1550,6 +1610,9 @@ CHECKS = [
      "barrier on every exit, and the success path retains them to the done marker", check_r13_owner),
     ("retention-guards", "R5b's retention guard type has one object, in R5b's function, and no site in any other "
      "definition", check_retention_guards),
+    ("xmx-sorted-no-per-expert", "R3b is removed: try_xmx_sorted_moe takes no cache view, reads no record payload by "
+     "expert and dispatches no per-expert GEMM, and after its last fused attempt refuses by name with nothing after the "
+     "refusal", check_xmx_sorted_no_per_expert),
     ("bundle-hold", "the table readers' hold, in common.hpp, takes the cached bundle at construction, publishes a "
      "copy, holds to a barrier from its destructor and keeps the bundle when that throws, with no host wait; its sites "
      "are the seven holds of R1, R2, R5a and R8-R10, and outside ggml-sycl.cpp only its constructor calls the getter",
@@ -1689,6 +1752,8 @@ MMID_SLOT_COPY = ("                                    ggml_sycl::mem_handle can
 PROBE_SLOT_REF = ("        const ggml_sycl::mem_handle & stored_handle = extra->weight().moe_expert_handles[device][e];"
                   "\n")
 MMVQ_SLOT_READ = "            const auto & handles = extra->weight_ext->moe_expert_handles[device];\n"
+# The XMX sorted path's refusal after its last fused attempt, where the per-expert fallback (R3b) began.
+XMX_SORTED_REFUSAL_LINES = "    reject_xmx(\"per-expert-fallback-removed\");\n    return fail_and_cleanup();\n"
 
 # (name, [(file, precondition text, or None for the whole file, replacement)], the check that must catch it). Each is
 # a plausible good-faith edit, or an accident to a file.
@@ -2181,6 +2246,26 @@ MUTANTS = [
        R13_WOQ_FALLBACK + "                sycl::event ev2 = moe_xmx::launch_fused_xmx_moe_q8_0_soa<8, 4>(\n"
        "                    *stream, sycl::event{}, nullptr, nullptr,\n"
        "                    reinterpret_cast<const int8_t * const *>(repack_srcs.data()), true);\n")], "table-takers"),
+    # The removed per-expert fallback's forms put back in the XMX sorted path, one at a time, before its refusal.
+    ("xmx-sorted-takes-a-cache-view-again",
+     [("gs", XMX_SORTED_REFUSAL_LINES, "    ggml_sycl::cache_ptr_view view = cache->get_view(expert_cache_key, layout);\n"
+       + XMX_SORTED_REFUSAL_LINES)], "xmx-sorted-no-per-expert"),
+    ("xmx-sorted-reads-the-record-payload-by-expert-again",
+     [("gs", XMX_SORTED_REFUSAL_LINES, "    const void * expert_weights = expert_ptrs_host[e];\n"
+       + XMX_SORTED_REFUSAL_LINES)], "xmx-sorted-no-per-expert"),
+    ("xmx-sorted-dispatches-per-expert-again",
+     [("gs", XMX_SORTED_REFUSAL_LINES, "    ggml_sycl_xmx_moe_dispatch_expert_ptr_table(expert_ctx, view.ptr, *stream);\n"
+       + XMX_SORTED_REFUSAL_LINES)], "xmx-sorted-no-per-expert"),
+    # The refusal's reason dropped: the op still leaves, but the trace no longer names why.
+    ("xmx-sorted-refusal-loses-its-reason",
+     [("gs", XMX_SORTED_REFUSAL_LINES, "    return fail_and_cleanup();\n")], "xmx-sorted-no-per-expert"),
+    # A host drain after the refusal, as the fallback had, and a refusal that skips the cleanup of the queued work.
+    ("xmx-sorted-waits-after-the-refusal",
+     [("gs", XMX_SORTED_REFUSAL_LINES, XMX_SORTED_REFUSAL_LINES.replace(
+         "    return", "    stream->wait_and_throw();\n    return"))], "xmx-sorted-no-per-expert"),
+    ("xmx-sorted-refusal-skips-the-cleanup",
+     [("gs", XMX_SORTED_REFUSAL_LINES, XMX_SORTED_REFUSAL_LINES.replace("fail_and_cleanup()", "false"))],
+     "xmx-sorted-no-per-expert"),
     ("r8-dispatcher-snapshots-into-local-temps",
      [("mmvq", R8_LOCAL_TEMPS, R8_LOCAL_TEMPS.replace("\n", "\n" + SNAP_INTO_LOCAL_TEMPS, 1))], "r8-dispatcher"),
     ("r9-dispatcher-snapshots-into-local-temps",
@@ -2315,6 +2400,11 @@ BENIGN = [
     ("header-takes-the-size-of-a-table-type",
      [("hdr:ggml/src/ggml-sycl/convert.hpp", NVFP4_REPACK_DECL,
        "constexpr size_t repack_table_entry_bytes = sizeof(const void * const *);\n\n" + NVFP4_REPACK_DECL)]),
+    # The XMX sorted path's refusal re-wrapped, with a comment between it and its return: comments are blanked.
+    ("rewrap-xmx-sorted-refusal",
+     [("gs", XMX_SORTED_REFUSAL_LINES,
+       "    reject_xmx(\n        \"per-expert-fallback-removed\");\n"
+       "    // The queued kernels' leases and scratch go behind a barrier.\n    return fail_and_cleanup();\n")]),
 ]
 
 
