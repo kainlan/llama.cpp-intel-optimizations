@@ -86029,113 +86029,10 @@ static bool ggml_sycl_mul_mat_id_fused(ggml_backend_sycl_context &           ctx
 //
 // Three-phase implementation:
 // 1. GPU-side token sorting by expert (using moe-sort.hpp functions)
-// 2. XMX GEMM per expert batch (using moe-xmx.hpp kernel)
+// 2. One fused XMX GEMM over every expert's tokens (the Q8_0 SoA tile-mapping kernel, or the MXFP4 tiled or SoA
+//    kernel), reading the experts through the device pointer table; there is no per-expert GEMM
 // 3. Scatter results back to original order
 #if SYCL_XMX_MOE_AVAILABLE
-struct ggml_sycl_xmx_moe_expert_dispatch_ctx {
-    ggml_type type   = GGML_TYPE_F16;
-    bool      is_soa = false;
-
-    bool               is_coalesced        = false;
-    int64_t            out_dim             = 0;
-    int64_t            in_dim              = 0;
-    int64_t            batch               = 0;
-    int64_t            output_offset       = 0;
-    int64_t            nblocks_per_expert  = 0;
-    int64_t            q8_qs_per_expert    = 0;
-    int64_t            mxfp4_qs_per_expert = 0;
-    const int8_t *     q_tokens            = nullptr;
-    const sycl::half * token_scales        = nullptr;
-    sycl::half *       sorted_output       = nullptr;
-    sycl::half *       expert_scale_buf    = nullptr;
-
-    moe_xmx::MoEXMXConfig xmx_cfg{};
-};
-
-static void ggml_sycl_xmx_moe_dispatch_expert_ptr_table(const ggml_sycl_xmx_moe_expert_dispatch_ctx & ctx,
-                                                        const void *                                  expert_weights,
-                                                        sycl::queue &                                 queue) {
-    if (!expert_weights || ctx.batch <= 0) {
-        return;
-    }
-    if (ctx.type == GGML_TYPE_Q8_0) {
-        if (ctx.is_coalesced) {
-            const int8_t *     coalesced_qs = static_cast<const int8_t *>(expert_weights);
-            const sycl::half * coalesced_d =
-                reinterpret_cast<const sycl::half *>(static_cast<const char *>(expert_weights) + ctx.q8_qs_per_expert);
-            moe_xmx::launch_xmx_moe_gemm_q8_0_coalesced<4, 4>(coalesced_qs, coalesced_d, ctx.q_tokens, ctx.token_scales,
-                                                              ctx.sorted_output + ctx.output_offset, ctx.batch,
-                                                              ctx.out_dim, ctx.in_dim, ctx.xmx_cfg, queue);
-        } else if (ctx.is_soa) {
-            const int8_t *     base_qs = static_cast<const int8_t *>(expert_weights);
-            const sycl::half * base_d =
-                reinterpret_cast<const sycl::half *>(static_cast<const char *>(expert_weights) + ctx.q8_qs_per_expert);
-            moe_xmx::launch_xmx_moe_gemm_q8_0_soa<4, 4>(base_qs, base_d, ctx.q_tokens, ctx.token_scales,
-
-                                                        ctx.sorted_output + ctx.output_offset, ctx.batch, ctx.out_dim,
-                                                        ctx.in_dim, ctx.xmx_cfg, queue);
-        } else {
-            GGML_ASSERT(ctx.expert_scale_buf != nullptr);
-            moe_xmx::extract_q8_0_scales(expert_weights, ctx.expert_scale_buf, ctx.out_dim, ctx.in_dim, queue);
-
-            moe_xmx::launch_xmx_moe_gemm_q8_0<4, 4>(expert_weights, ctx.expert_scale_buf, ctx.q_tokens,
-                                                    ctx.token_scales, ctx.sorted_output + ctx.output_offset, ctx.batch,
-                                                    ctx.out_dim, ctx.in_dim, ctx.xmx_cfg, queue);
-        }
-        return;
-    }
-    if (ctx.type == GGML_TYPE_MXFP4) {
-        if (ctx.is_coalesced) {
-            const uint8_t * coalesced_qs = static_cast<const uint8_t *>(expert_weights);
-            const uint8_t * coalesced_e  = coalesced_qs + ctx.mxfp4_qs_per_expert;
-            moe_xmx::launch_xmx_moe_gemm_mxfp4_coalesced<4, 4>(coalesced_qs, coalesced_e, ctx.q_tokens,
-                                                               ctx.token_scales, ctx.sorted_output + ctx.output_offset,
-
-                                                               ctx.batch, ctx.out_dim, ctx.in_dim, ctx.xmx_cfg, queue);
-        } else if (ctx.is_soa) {
-            const uint8_t * base_qs = static_cast<const uint8_t *>(expert_weights);
-            const uint8_t * base_e  = base_qs + ctx.mxfp4_qs_per_expert;
-
-            if (ctx.batch <= 8) {
-                moe_xmx::launch_xmx_moe_gemm_mxfp4_soa<1, 4>(base_qs, base_e, ctx.q_tokens, ctx.token_scales,
-                                                             ctx.sorted_output + ctx.output_offset, ctx.batch,
-                                                             ctx.out_dim, ctx.in_dim, ctx.xmx_cfg, queue);
-            } else {
-                moe_xmx::launch_xmx_moe_gemm_mxfp4_soa<4, 4>(base_qs, base_e, ctx.q_tokens, ctx.token_scales,
-                                                             ctx.sorted_output + ctx.output_offset, ctx.batch,
-                                                             ctx.out_dim, ctx.in_dim, ctx.xmx_cfg, queue);
-            }
-        } else {
-            moe_xmx::launch_xmx_moe_gemm_mxfp4<4, 4>(expert_weights, ctx.q_tokens, ctx.token_scales,
-                                                     ctx.sorted_output + ctx.output_offset, ctx.batch, ctx.out_dim,
-                                                     ctx.in_dim, ctx.xmx_cfg, queue);
-        }
-    }
-}
-
-static sycl::event ggml_sycl_xmx_moe_stream_slice(sycl::queue & queue,
-
-                                                  void *                           device_slice,
-                                                  size_t                           slice_bytes,
-                                                  size_t                           offset_bytes,
-                                                  const void *                     ctx_void,
-                                                  const std::vector<sycl::event> & deps) {
-    GGML_UNUSED(slice_bytes);
-    GGML_ASSERT(offset_bytes == 0);
-    const auto * ctx = static_cast<const ggml_sycl_xmx_moe_expert_dispatch_ctx *>(ctx_void);
-    if (!ctx || !device_slice) {
-        return queue.ext_oneapi_submit_barrier();
-    }
-    if (!deps.empty()) {
-        sycl::event deps_barrier = queue.ext_oneapi_submit_barrier(deps);
-        if (!queue.has_property<sycl::property::queue::in_order>() && !g_ggml_sycl_graph_recording) {
-            deps_barrier.wait();
-        }
-    }
-    ggml_sycl_xmx_moe_dispatch_expert_ptr_table(*ctx, device_slice, queue);
-    return queue.ext_oneapi_submit_barrier();
-}
-
 static bool ggml_sycl_xmx_moe_runtime_prealloc_enabled() {
     static const bool enabled = [] {
         const char * env = std::getenv("GGML_SYCL_XMX_MOE_PREALLOC");
@@ -86213,8 +86110,9 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     };
 
     // A staged ring slot (STAGED_RING, llama.cpp-o9uw) is read only by the plain MMVQ_COMPAT kernel (c-las5), and this
-    // path reads each expert at the tensor's layout through a payload that holds no staged slot: a batch naming one is
-    // refused here, by name, rather than by the payload's missing entry further down.
+    // path's fused kernels read each expert at the tensor's layout, admitted through a storage-record payload that
+    // holds no staged slot: a batch naming one is refused here, by name, rather than by the payload's missing entry
+    // further down.
     if (ggml_sycl::moe_batch_names_staged_ring(batch)) {
         return reject_xmx("staged-ring");
     }
@@ -86334,8 +86232,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     if (!g_ggml_sycl_graph_recording && ggml_sycl_xmx_moe_runtime_prealloc_enabled()) {
         ggml_sycl_xmx_moe_ensure_runtime_buffers(ctx, total_pairs, in_dim, out_dim, n_experts, n_input_rows);
     }
-    ggml_sycl::unified_cache * cache          = ggml_sycl::get_unified_cache(*stream);
-    auto                       infer_location = [&](const void * ptr) -> ggml_sycl::cache_location {
+    auto infer_location = [&](const void * ptr) -> ggml_sycl::cache_location {
         if (!ptr) {
             return ggml_sycl::cache_location::HOST_MMAP;
         }
@@ -86449,10 +86346,9 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     // partially stage experts into device memory, leaving selected entries mixed.
     // The fused paths below only require selected routed experts to be device pointers;
     // unselected null table slots are valid for selected-only dispatch.
-    // but the non-fused per-expert loop's stream_dma path is only safe when a
-    // unified cache is available — fail cleanly back to the MMVQ / CPU-expert
-    // fallback chain when host_weights has produced a mixed table, rather than
-    // proceeding with a partially-staged dispatch.
+    // Fail cleanly back to the MMVQ / CPU-expert fallback chain when host_weights
+    // has produced a mixed table, rather than proceeding with a partially-staged
+    // dispatch.
     if (use_ptr_table && !ptr_table_selected_device && host_weights) {
         GGML_SYCL_DEBUG(
             "[XMX MoE] Mixed selected device/host expert pointers for %s under host_weights; "
@@ -86762,17 +86658,14 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     sycl::event sort_event = moe_sort_tokens_by_expert_async(tokens_f16_input, tokens_sorted, ids_base, ids_nb0_bytes,
                                                              ids_nb1_bytes, expert_write_pos, token_map, n_tokens,
                                                              n_ids, ne11, in_dim, n_experts, *stream, sort_dep_event);
-    // Phase 2: XMX GEMM per expert
+    // Phase 2: one fused XMX GEMM over every expert
     auto        xmx_cfg    = moe_xmx::MoEXMXConfig::from_capabilities(caps);
 
     // For Q8_0 SoA or MXFP4 SoA, we have a graph-compatible fused path available.
-    // Host counts/offsets are only needed for the per-expert sorted path (non-graph).
     const bool has_graph_compatible_fused = is_soa && (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_MXFP4);
 
-    int64_t              actual_pairs = total_pairs;
-    std::vector<int32_t> h_counts;
-    std::vector<int32_t> h_offsets;
-    // Allocate buffers for pre-quantized tokens (reused across experts)
+    int64_t actual_pairs = total_pairs;
+    // Allocate buffers for pre-quantized tokens
 
     // Q8_0 quantization: int8 values + fp16 scales (one per QK8_0 elements)
     int64_t      max_batch      = total_pairs;  // Upper bound on tokens per expert
@@ -86807,36 +86700,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         return false;
     }
 
-    // Allocate buffer for Q8_0 expert scales (reused across experts)
-    // Each expert has out_dim * (in_dim/QK8_0) scales
-    // Not needed for SoA format - scales are already separate in memory
-    int64_t      num_k_blocks = in_dim / QK8_0;
-    const size_t expert_scale_bytes =
-        static_cast<size_t>(out_dim) * static_cast<size_t>(num_k_blocks) * sizeof(sycl::half);
-    sycl::half * expert_scale_buf = nullptr;
-    if (src0->type == GGML_TYPE_Q8_0 && !is_soa) {
-        expert_scale_buf =
-            use_graph_buffers ?
-                ctx.xmx_moe_buffers.expert_scale_buf :
-                static_cast<sycl::half *>(allocate_owned_scratch(expert_scale_bytes, "moe_expert_scales"));
-        if (!expert_scale_buf) {
-            GGML_SYCL_DEBUG("[XMX MoE] Failed to allocate expert_scale_buf\n");
-            free_if_owned(q_tokens, q_tokens_bytes);
-            free_if_owned(token_scales, token_scales_bytes);
-            free_if_owned(tokens_f16_input, tokens_f16_input_bytes);
-            free_if_owned(tokens_sorted, tokens_sorted_bytes);
-            free_if_owned(token_map, token_map_bytes);
-            free_if_owned(sorted_token_ids, sorted_token_ids_bytes);
-            free_if_owned(expert_counts, expert_counts_bytes);
-            free_if_owned(expert_offsets, expert_offsets_bytes);
-            free_if_owned(expert_write_pos, expert_write_pos_bytes);
-            free_if_owned(sorted_output, sorted_output_bytes);
-            if (use_graph_buffers) {
-                ctx.moe_graphs_disabled_once = true;
-            }
-            return false;
-        }
-    }
+    int64_t num_k_blocks = in_dim / QK8_0;
     // For SoA format, compute d_offset (byte offset from qs to scales)
 
     // SoA layout is FLAT across all experts:
@@ -86857,29 +86721,9 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     const char *      format_name         = is_coalesced ? "Coalesced" : (is_soa ? "SoA" : "AoS");
     const char *      quant_name          = (src0->type == GGML_TYPE_Q8_0) ? "Q8_0" : "MXFP4";
     GGML_SYCL_DEBUG("[XMX MoE] Using %s format for %s weights\n", format_name, quant_name);
-    // When is_soa or is_coalesced is true (from tensor metadata), use the layout
-
-    // pointer which may come from unified cache or device buffers.
     // Q8_0 stride per expert (bytes of qs data)
-    const int64_t q8_qs_per_expert  = nblocks_per_expert * QK8_0;
-    const size_t  expert_size_bytes = static_cast<size_t>(src0->nb[2]);
+    const int64_t q8_qs_per_expert = nblocks_per_expert * QK8_0;
 
-    size_t expert_layout_bytes = expert_size_bytes;
-    if (layout == GGML_LAYOUT_AOS) {
-        expert_layout_bytes = ggml_sycl_get_padded_weight_bytes(src0->type, in_dim, expert_size_bytes);
-    } else {
-        const size_t layout_bytes = ggml_sycl_layout_bytes_for_dims(src0->type, in_dim, out_dim, layout, ctx.device);
-        if (layout_bytes != 0) {
-            expert_layout_bytes = layout_bytes;
-        }
-    }
-#    if SYCL_XMX_MOE_AVAILABLE
-    if (layout == GGML_LAYOUT_XMX_TILED) {
-        const auto cfg      = moe_xmx_fused::MXFPXMXConfig::from_device(ctx.device);
-        const auto info     = moe_xmx_fused::MXFPXMXLayoutInfo::compute(out_dim, in_dim, cfg);
-        expert_layout_bytes = info.total_bytes;
-    }
-#    endif
     auto free_if = [&](auto & ptr, size_t bytes) {
         if (owns_buffers && ptr) {
             if (xmx_trace_enabled != 0) {
@@ -86902,7 +86746,6 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         free_if(q_tokens, q_tokens_bytes);
         free_if(token_scales, token_scales_bytes);
         free_if(tokens_f16_input, tokens_f16_input_bytes);
-        free_if(expert_scale_buf, expert_scale_bytes);
 
         free_if(tokens_sorted, tokens_sorted_bytes);
         free_if(token_map, token_map_bytes);
@@ -87195,223 +87038,14 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
             }
         }
 
-        GGML_SYCL_DEBUG("[MoE] Fused MXFP4 XMX path failed, falling back to per-expert dispatch\n");
+        GGML_SYCL_DEBUG("[MoE] Fused MXFP4 XMX path failed\n");
     }
-    if (g_ggml_sycl_graph_recording) {
-        GGML_SYCL_DEBUG("[MoE] Graph recording requires fused/tiled XMX path; falling back\n");
-        return fail_and_cleanup();
-    }
-    // Read counts/offsets to host (needed for sorted path that iterates per-expert)
-    h_counts.resize(n_experts);
-    h_offsets.resize(n_experts + 1);
-    auto h_counts_handle = ggml_sycl::mem_handle::from_direct(h_counts.data(), GGML_LAYOUT_AOS, /*on_device=*/false,
-                                                              ggml_sycl::mem_handle::HOST_DEVICE, n_experts * sizeof(int32_t));
-    auto expert_counts_handle = ggml_sycl_copy_handle_for_raw_ptr(expert_counts, GGML_LAYOUT_AOS, ctx.device);
-    ggml_sycl::mem_copy(h_counts_handle, expert_counts_handle, n_experts * sizeof(int32_t), *stream);
-    auto h_offsets_handle = ggml_sycl::mem_handle::from_direct(h_offsets.data(), GGML_LAYOUT_AOS, /*on_device=*/false,
-                                                               ggml_sycl::mem_handle::HOST_DEVICE, (n_experts + 1) * sizeof(int32_t));
-    auto expert_offsets_read_handle = ggml_sycl_copy_handle_for_raw_ptr(expert_offsets, GGML_LAYOUT_AOS, ctx.device);
-    ggml_sycl::mem_copy(h_offsets_handle, expert_offsets_read_handle, (n_experts + 1) * sizeof(int32_t), *stream);
-    // actual_pairs = sum of all expert counts = h_offsets[n_experts]
-    // This is the number of VALID (token, expert) pairs, not total_pairs which includes empty slots
-    actual_pairs = h_offsets[n_experts];
-    GGML_SYCL_DEBUG("[XMX MoE] actual_pairs=%ld vs total_pairs=%ld (savings: %ld)\n", (long) actual_pairs,
-                    (long) total_pairs, (long) (total_pairs - actual_pairs));
-
-    GGML_SYCL_DEBUG("[XMX MoE] Expert distribution: ");
-    for (int64_t e = 0; e < n_experts; e++) {
-        if (h_counts[e] > 0) {
-            GGML_SYCL_DEBUG("e%ld=%d ", (long) e, h_counts[e]);
-        }
-    }
-
-    GGML_SYCL_DEBUG("\n");
-    std::vector<ggml_sycl_xmx_moe_expert_dispatch_ctx> stream_ctxs;
-    stream_ctxs.reserve(static_cast<size_t>(n_experts));
-    sycl::event stream_chain;
-
-    bool has_stream_chain = false;
-    for (int64_t e = 0; e < n_experts; e++) {
-        if (h_counts[e] == 0) {
-            continue;
-        }
-        // Weight tensor: [in_dim, out_dim, n_experts]
-        // Stride to expert e = e * (in_dim * out_dim) in elements
-        const size_t bytes_per_expert = src0->nb[2];
-        const void * expert_weights   = nullptr;
-        if (use_ptr_table) {
-            expert_weights = expert_ptrs_host[e];
-            if (!expert_weights) {
-                GGML_SYCL_DEBUG("[XMX MoE] Missing expert pointer for %s (e=%ld)\n", src0->name, (long) e);
-                return fail_and_cleanup();
-            }
-        } else {
-            expert_weights = static_cast<const char *>(src0_layout_ptr) + e * bytes_per_expert;
-        }
-        // Pre-quantize fp16 tokens to int8 with per-block scales
-        const sycl::half * expert_tokens = tokens_sorted + h_offsets[e] * in_dim;
-        try {
-            moe_xmx::preprocess_tokens_q8_async(expert_tokens, q_tokens, token_scales, h_counts[e], in_dim, *stream)
-                .wait_and_throw();
-        } catch (const sycl::exception & exc) {
-            fprintf(stderr,
-                    "[XMX-MOE-FAIL] token preprocess failed tensor=%s expert=%lld batch=%d in_dim=%lld "
-                    "error=%s\n",
-                    src0->name ? src0->name : "?", (long long) e, h_counts[e], (long long) in_dim, exc.what());
-            return fail_and_cleanup();
-        }
-        ggml_sycl_xmx_moe_expert_dispatch_ctx expert_ctx{};
-
-        expert_ctx.type         = src0->type;
-        expert_ctx.is_soa       = is_soa;
-        expert_ctx.is_coalesced = is_coalesced;
-
-        expert_ctx.out_dim            = out_dim;
-        expert_ctx.in_dim             = in_dim;
-        expert_ctx.batch              = h_counts[e];
-        expert_ctx.output_offset      = h_offsets[e] * out_dim;
-        expert_ctx.nblocks_per_expert = nblocks_per_expert;
-
-        expert_ctx.q8_qs_per_expert    = q8_qs_per_expert;
-        expert_ctx.mxfp4_qs_per_expert = mxfp4_qs_per_expert;
-
-        expert_ctx.q_tokens         = q_tokens;
-        expert_ctx.token_scales     = token_scales;
-        expert_ctx.sorted_output    = sorted_output;
-        expert_ctx.expert_scale_buf = expert_scale_buf;
-        expert_ctx.xmx_cfg          = xmx_cfg;
-        if (use_ptr_table) {
-            ggml_sycl_cache_id expert_base_key =
-                ggml_sycl_get_moe_expert_cache_key(src0, src0_extra, static_cast<int>(e));
-            ggml_sycl_cache_id expert_cache_key =
-                ggml_sycl_layout_specific_moe_expert_cache_key(expert_base_key, layout);
-            ggml_sycl::cache_ptr_view view{};
-
-            if (cache && expert_cache_key.valid) {
-                view = cache->get_view(expert_cache_key, layout);
-            }
-            if (!view.ptr) {
-                view.ptr    = const_cast<void *>(expert_weights);
-                view.size   = expert_layout_bytes;
-                view.layout = layout;
-
-                view.type     = ggml_sycl::cache_entry_type::MOE_EXPERT;
-                view.location = infer_location(view.ptr);
-            }
-
-            if (!view.ptr) {
-                GGML_LOG_ERROR("[XMX MoE] Failed to resolve cached expert layout for %s e=%ld\n", src0->name, (long) e);
-                return fail_and_cleanup();
-            }
-            if (view.location != ggml_sycl::cache_location::DEVICE) {
-                if (!cache) {
-                    GGML_ABORT("[XMX MoE] Streaming requires unified cache");
-                }
-                stream_ctxs.push_back(expert_ctx);
-                const auto *             ctx_ptr = &stream_ctxs.back();
-                std::vector<sycl::event> deps;
-                if (has_stream_chain) {
-                    deps.push_back(stream_chain);
-                }
-                if (expert_cache_key.valid) {
-                    cache->pin(expert_cache_key, layout);
-                }
-                auto result = cache->stream_dma(view, expert_layout_bytes, expert_layout_bytes, 1,
-                                                ggml_sycl_xmx_moe_stream_slice, ctx_ptr, deps);
-                if (expert_cache_key.valid) {
-                    if (result.ok) {
-                        cache->unpin_on_event(expert_cache_key, layout, result.event);
-                    } else {
-                        cache->unpin(expert_cache_key, layout);
-                    }
-                }
-                if (!result.ok) {
-                    if (result.mmap_direct_failed) {
-                        GGML_LOG_WARN("[XMX MoE] DMA from mmap failed (%s)\n", src0->name ? src0->name : "unknown");
-                    }
-
-                    return fail_and_cleanup();
-                }
-                stream_chain = result.event;
-
-                has_stream_chain = true;
-                continue;
-            }
-            ggml_sycl_xmx_moe_dispatch_expert_ptr_table(expert_ctx, view.ptr, *stream);
-            continue;
-        }
-        if (is_soa) {
-            if (src0->type == GGML_TYPE_Q8_0) {
-                const int8_t *     base_qs = static_cast<const int8_t *>(src0_layout_ptr);
-                const sycl::half * base_d =
-                    reinterpret_cast<const sycl::half *>(static_cast<const char *>(src0_layout_ptr) + soa_total_qs_q8);
-                const int8_t *     soa_qs = base_qs + e * q8_qs_per_expert;
-                const sycl::half * soa_d  = base_d + e * nblocks_per_expert;
-                moe_xmx::launch_xmx_moe_gemm_q8_0_soa<4, 4>(soa_qs, soa_d, q_tokens, token_scales,
-                                                            sorted_output + h_offsets[e] * out_dim, h_counts[e],
-                                                            out_dim, in_dim, xmx_cfg, *stream);
-            } else if (src0->type == GGML_TYPE_MXFP4) {
-                const uint8_t * base_qs = src0_layout_u8;
-                const uint8_t * base_e  = base_qs + soa_total_qs_mxfp4;
-
-                const uint8_t * soa_qs = base_qs + e * mxfp4_qs_per_expert;
-
-                const uint8_t * soa_e = base_e + e * nblocks_per_expert;
-                if (e == 0 && g_ggml_sycl_debug) {
-                    fprintf(stderr,
-                            "[XMX MoE MXFP4 SoA] base=%p total_qs=%ld e_offset=%ld "
-
-                            "soa_qs=%p soa_e=%p batch=%ld\n",
-                            (void *) base_qs, (long) soa_total_qs_mxfp4, (long) (base_e - base_qs), (void *) soa_qs,
-                            (void *) soa_e, (long) h_counts[e]);
-                }
-                if (h_counts[e] <= 8) {
-                    moe_xmx::launch_xmx_moe_gemm_mxfp4_soa<1, 4>(soa_qs, soa_e, q_tokens, token_scales,
-                                                                 sorted_output + h_offsets[e] * out_dim, h_counts[e],
-                                                                 out_dim, in_dim, xmx_cfg, *stream);
-                } else {
-                    moe_xmx::launch_xmx_moe_gemm_mxfp4_soa<4, 4>(soa_qs, soa_e, q_tokens, token_scales,
-                                                                 sorted_output + h_offsets[e] * out_dim, h_counts[e],
-                                                                 out_dim, in_dim, xmx_cfg, *stream);
-                }
-                if (g_ggml_sycl_debug && !g_ggml_sycl_graph_recording &&
-                    (e == 0 || e == 5 || e == 10 || e == 15 || e == 20 || e == 28)) {
-                    stream->wait();  // Wait for this expert's kernel
-                    std::vector<sycl::half> h_expert_out(4);
-
-                    auto dst_handle = ggml_sycl::mem_handle::from_direct(
-                        h_expert_out.data(), GGML_LAYOUT_AOS, /*on_device=*/false, ggml_sycl::mem_handle::HOST_DEVICE, 4 * sizeof(sycl::half));
-                    auto src_handle = ggml_sycl_copy_handle_for_raw_ptr(sorted_output + h_offsets[e] * out_dim,
-                                                                        GGML_LAYOUT_AOS, ctx.device);
-                    ggml_sycl::mem_copy(dst_handle, src_handle, 4 * sizeof(sycl::half), *stream);
-                    fprintf(stderr, "[XMX MoE] Expert %ld sorted_output[0:3] = [%.6f, %.6f, %.6f, %.6f]\n", (long) e,
-                            static_cast<float>(h_expert_out[0]), static_cast<float>(h_expert_out[1]),
-                            static_cast<float>(h_expert_out[2]), static_cast<float>(h_expert_out[3]));
-                }
-            }
-            continue;
-        }
-        ggml_sycl_xmx_moe_dispatch_expert_ptr_table(expert_ctx, expert_weights, *stream);
-    }
-    // Single sync after all expert kernels submitted (avoids per-kernel stalls)
-
-    // Skip during graph recording since .wait() is incompatible with command graphs
-    if (!g_ggml_sycl_graph_recording) {
-        try {
-            trace_xmx_stage("per-expert-drain-begin");
-            stream->wait_and_throw();
-            trace_xmx_stage("per-expert-drain-end");
-        } catch (const sycl::exception & exc) {
-            fprintf(stderr,
-                    "[XMX-MOE-FAIL] per-expert drain failed tensor=%s actual_pairs=%lld total_pairs=%lld "
-                    "out_dim=%lld in_dim=%lld error=%s\n",
-                    src0->name ? src0->name : "?", (long long) actual_pairs, (long long) total_pairs,
-                    (long long) out_dim, (long long) in_dim, exc.what());
-            return fail_and_cleanup();
-        }
-    }
-    trace_xmx_stage("per-expert-before-scatter-cleanup");
-    return scatter_and_cleanup();
+    // No fused or tiled path took the op. The per-expert fallback that followed here is gone: it read each expert
+    // through a pointer that no lease of its own held (a cache view, or the storage records' payload) and waited
+    // on the host once per expert. The op goes on to the next route, and what the queued sort and quantize
+    // kernels use is released through fail_and_cleanup.
+    reject_xmx("per-expert-fallback-removed");
+    return fail_and_cleanup();
 #else
 
     GGML_UNUSED(ctx);
