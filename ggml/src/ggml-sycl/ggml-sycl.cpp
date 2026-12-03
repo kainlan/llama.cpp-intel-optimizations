@@ -24830,6 +24830,12 @@ constexpr size_t test_loan_expert_bytes() {
     return 1024 * 1024;
 }
 
+// Where a mapped layer's first expert starts in its file. GGUF aligns tensor data to 32 bytes, so an expert's offset
+// in a production mapping is no page multiple; at 96 bytes, an offset that a page or a segment rounded shows here.
+constexpr size_t test_loan_map_lead_bytes() {
+    return 96;
+}
+
 // Fixtures whose teardown could not settle: a retained-owner drain that timed out. A destructor cannot return a
 // string, so the runner reads this after each case (test_expert_loan_take_teardown_failures) and fails the run,
 // rather than letting a case pass with copies still in flight on the entries the next case reuses.
@@ -25933,7 +25939,115 @@ struct test_loan_fixture {
         const mem_handle owner = mem_handle::from_owned_alloc(std::move(mapped.owner));
         return register_host_copy(layer, slot, expert, owner, ptr);
     }
+
+    // Where (slot, expert)'s bytes lie in the file stage_layer_from_mapping() maps: the layer's members in index order.
+    size_t mapped_offset(int slot, int expert) const {
+        return test_loan_map_lead_bytes() + (static_cast<size_t>(slot) * n_experts + expert) * test_loan_expert_bytes();
+    }
+
+    // One file mapping of layer `layer`'s bytes, its members in index order at mapped_offset(). *mapping receives the
+    // mapping's owner, the whole reservation, which is what ggml_sycl_mapped_buffer_owner hands a consumer. The owner
+    // keeps its own descriptor and the mapping, so the file is closed and unlinked once it is mapped. Every call maps
+    // anew: a second call for a layer gives the same bytes under another owner, as a reload maps its model file again.
+    std::string map_layer(int layer, mem_handle * mapping) {
+        const size_t size   = test_loan_expert_bytes();
+        const size_t total  = test_loan_map_lead_bytes() + 3 * static_cast<size_t>(n_experts) * size;
+        char         path[] = "/tmp/test-expert-loan-map-XXXXXX";
+        const int    fd     = ::mkstemp(path);
+        if (fd < 0) {
+            return "no temporary file for the layer's mapping";
+        }
+        const std::vector<uint8_t> lead(test_loan_map_lead_bytes(), 0);
+        if (::write(fd, lead.data(), lead.size()) != static_cast<ssize_t>(lead.size())) {
+            ::close(fd);
+            ::unlink(path);
+            return "the layer's mapping file was not written whole";
+        }
+        for (int s = 0; s < 3; ++s) {
+            for (int e = 0; e < n_experts; ++e) {
+                if (::write(fd, bytes[index(layer, s, e)].data(), size) != static_cast<ssize_t>(size)) {
+                    ::close(fd);
+                    ::unlink(path);
+                    return "the layer's mapping file was not written whole";
+                }
+            }
+        }
+        file_mapping_request req{};
+        req.device      = device;
+        req.fd          = fd;
+        req.file_size   = total;
+        req.reservation = { 0, total };
+        req.role        = alloc_role::WEIGHT;
+        req.segments.push_back({ 0, total });
+        allocation_result mapped = unified_allocate_file_mapping(req);
+        ::close(fd);
+        ::unlink(path);
+        if (!mapped) {
+            return test_loan_fail("the file-mapping tier refused layer %d's %zu bytes", layer, total);
+        }
+        *mapping = mem_handle::from_owned_alloc(std::move(mapped.owner));
+        return {};
+    }
+
+    // Layer `layer`'s experts other than host_expert direct-staged from one file mapping of the layer's bytes
+    // (map_layer), as S1-PRELOAD stages a mapping load's experts from their tensor's SYCL_Mapped buffer: each stage is
+    // handed the mapping's owner, so each device entry records the mapping by its owner control id, with the expert's
+    // offset in it, and each is remembered by its tensor's extra. Waits for the fills and for their copies' retained
+    // owners, as stage_per_expert() does.
+    std::string stage_layer_from_mapping(int layer, int host_expert, mem_handle * mapping) {
+        if (std::string why = map_layer(layer, mapping); !why.empty()) {
+            return why;
+        }
+        alloc_metadata md{};
+        if (!mapping->owner_metadata(&md) || !md.ptr) {
+            return test_loan_fail("layer %d's mapping owner has no allocation", layer);
+        }
+        const size_t             size = test_loan_expert_bytes();
+        const uint8_t * const    base = static_cast<const uint8_t *>(md.ptr);
+        std::vector<sycl::event> fills;
+        {
+            scoped_planned_materialization materialization(cache, "test/expert loan from a mapping");
+            for (int s = 0; s < 3; ++s) {
+                for (int e = 0; e < n_experts; ++e) {
+                    if (e == host_expert) {
+                        continue;
+                    }
+                    const size_t i = index(layer, s, e);
+                    mem_handle   lease;
+                    auto         stage =
+                        cache->direct_stage_expert(keys[i], base + mapped_offset(s, e), size, staged_bytes,
+                                                   GGML_LAYOUT_AOS, nullptr, nullptr, queue, &lease, {}, *mapping);
+                    if (!stage.ok || !stage.ptr) {
+                        return test_loan_fail("staging from the mapping refused layer %d slot %d expert %d: %s", layer,
+                                              s, e, test_loan_stage_refusal(cache, stage).c_str());
+                    }
+                    if (!extras[layer * 3 + s]->remember_moe_storage_handle(e, GGML_LAYOUT_AOS, std::move(lease),
+                                                                            &stage.event, 0, size)) {
+                        return test_loan_fail("the extra refused layer %d slot %d expert %d", layer, s, e);
+                    }
+                    fills.push_back(stage.event);
+                }
+            }
+        }
+        for (sycl::event & fill : fills) {
+            fill.wait_and_throw();
+        }
+        return drain_retained_handles(true, 5000) ? std::string() : "the fills' retained owners did not drain";
+    }
 #    endif
+
+    // (layer, expert)'s three members as the transaction asks a loan of them, each with `owner` as its host storage.
+    void loan_members(int layer, int expert, const mem_handle & owner, expert_move_member (&members)[3]) const {
+        for (int s = 0; s < 3; ++s) {
+            members[s].placement     = { layer, expert, role(s) };
+            members[s].key           = keys[index(layer, s, expert)];
+            members[s].host_keys     = { members[s].key };
+            members[s].owner         = owner;
+            members[s].type          = resolved_type;
+            members[s].ncols         = resolved_ncols;
+            members[s].logical_bytes = test_loan_expert_bytes();
+        }
+    }
 
     // The allocation metadata of the owner (layer, slot, expert)'s host entry holds; empty with no entry or owner.
     alloc_metadata host_copy_owner(int layer, int slot, int expert) const {
@@ -30216,6 +30330,182 @@ std::string test_expert_loan_rollback_hands_the_id_back_to_the_device_entry() {
                               (unsigned long long) (fx.cache->test_id_remap_walks() - walks));
     }
     return {};
+}
+
+std::string test_expert_loan_from_its_mapping_copies_nothing() {
+    // A loan whose members' owner is the file mapping the triplet was staged from copies nothing: each host copy is the
+    // mapping's bytes at the expert's own offset, served in place as S1-PRELOAD serves an expert a mapping load leaves
+    // in its mapping, ready at once and holding the mapping's owner, and each device entry is retired as a copied
+    // loan's is. A registration that fails puts its triplet back, its staging source with it, and leaves no host copy.
+    // The controls: a triplet staged from the fixture's vectors, whose entries record no source owner, is refused "host
+    // storage not the staging source" with the same owner; a triplet staged from the mapping, lent to a second mapping
+    // of the same bytes, is refused the same; and the query names only the mapped layer's device entries as staged from
+    // the mapping, and none from the second. Nothing here waits on WEIGHT zone room.
+#    if defined(_WIN32)
+    // No file-mapping tier on this platform, so no expert is staged from a mapping.
+    return {};
+#    else
+    test_loan_fixture fx(/*layers=*/2, /*experts=*/3, /*model_id=*/0x6d61706c31ull);
+    if (!fx.cache) {
+        return "no unified cache for device 0";
+    }
+    const size_t bytes = test_loan_expert_bytes();
+    if (!test_ensure_weight_zone(fx.cache, *fx.queue, 12 * bytes)) {
+        return "no WEIGHT zone could be reserved";
+    }
+    // Layer 0 from the fixture's vectors, layer 1 from one mapping of its bytes; expert 2 stays on the host.
+    if (std::string why = fx.stage_per_expert(/*host_expert=*/2, /*only_layer=*/0); !why.empty()) {
+        return why;
+    }
+    mem_handle mapping;
+    if (std::string why = fx.stage_layer_from_mapping(/*layer=*/1, /*host_expert=*/2, &mapping); !why.empty()) {
+        return why;
+    }
+    ::ggml_sycl_publish_test_plan(fx.plan(/*host_expert=*/2));
+    alloc_metadata md{};
+    if (!mapping.owner_metadata(&md) || md.tier != alloc_tier::FILE_MAPPED) {
+        return test_loan_fail("the layer's mapping owner reads tier %d, not FILE_MAPPED", (int) md.tier);
+    }
+    // A triplet's loan as the transaction asks for it, under the inventory mutex.
+    auto lend = [&](const expert_move_member(&members)[3], expert_move_record & record) {
+        std::lock_guard lock(g_tensor_inventory_mutex);
+        return fx.cache->loan_expert_triplet(members, record);
+    };
+    // Whether (layer, slot, expert)'s device entry is there, not retired, and no host copy was left: what a refused
+    // loan leaves.
+    auto left_as_it_was = [&](int layer, int slot, int expert) {
+        bool retired   = true;
+        bool revivable = true;
+        return fx.cache->test_expert_device_entry_retired(fx.keys[fx.index(layer, slot, expert)], &retired,
+                                                          &revivable) &&
+               !retired && !fx.host_entry_present(layer, slot, expert);
+    };
+
+    // Layer 1 expert 1 lent to its mapping. The host WEIGHT zone gives none of its room to a mapped copy.
+    const size_t zone_used = fx.cache->host_zone_used(host_zone_id::WEIGHT);
+    {
+        expert_move_member members[3];
+        fx.loan_members(1, 1, mapping, members);
+        expert_move_record rec;
+        if (!lend(members, rec) || std::strcmp(rec.reason, "OK") != 0) {
+            return test_loan_fail("the loan of layer 1 expert 1 to its mapping was refused (%s), not accepted",
+                                  rec.reason);
+        }
+        if (rec.device_bytes != 3 * fx.staged_bytes) {
+            return test_loan_fail("the loan gave back %zu device bytes, not the three entries' %zu", rec.device_bytes,
+                                  3 * fx.staged_bytes);
+        }
+        for (int s = 0; s < 3; ++s) {
+            const uint8_t * const want = static_cast<const uint8_t *>(md.ptr) + fx.mapped_offset(s, 1);
+            const uint8_t * const got  = static_cast<const uint8_t *>(rec.handles[s].resolve().ptr);
+            if (!rec.host_mapped[s] || got != want) {
+                return test_loan_fail("slot %d's host copy is %s at %p, not the mapping's bytes at %p", s,
+                                      rec.host_mapped[s] ? "mapped" : "a copy", (const void *) got,
+                                      (const void *) want);
+            }
+            if (std::memcmp(got, fx.bytes[fx.index(1, s, 1)].data(), bytes) != 0) {
+                return test_loan_fail("slot %d's host copy does not read the expert's bytes", s);
+            }
+            // The entry holds the mapping's own owner: the whole reservation, not a copy of the bytes.
+            if (const alloc_metadata owner = fx.host_copy_owner(1, s, 1);
+                owner.tier != alloc_tier::FILE_MAPPED || owner.ptr != md.ptr || owner.size != md.size) {
+                return test_loan_fail("slot %d's host entry holds a tier %d owner at %p, not the mapping at %p", s,
+                                      (int) owner.tier, owner.ptr, md.ptr);
+            }
+            const expert_resolve_result resolved = fx.resolve(1, s, 1);
+            if (!resolved || resolved.location != cache_location::HOST_MMAP) {
+                return test_loan_fail("after the loan slot %d expert 1 does not resolve in the mapping", s);
+            }
+            bool retired   = false;
+            bool revivable = true;
+            if (!fx.cache->test_expert_device_entry_retired(fx.keys[fx.index(1, s, 1)], &retired, &revivable) ||
+                !retired || revivable || rec.retire_status[s] != expert_retire_status::DEFERRED ||
+                !rec.retired_leases[s]) {
+                return test_loan_fail("slot %d's device entry was not retired as a loan retires it", s);
+            }
+        }
+        if (fx.cache->host_zone_used(host_zone_id::WEIGHT) != zone_used) {
+            return test_loan_fail("the host WEIGHT zone holds %zu bytes after the loan, not the %zu before",
+                                  fx.cache->host_zone_used(host_zone_id::WEIGHT), zone_used);
+        }
+    }
+
+    // Layer 1 expert 0, its first host registration made to fail: the triplet goes back as it was.
+    {
+        expert_move_member members[3];
+        fx.loan_members(1, 0, mapping, members);
+        expert_move_record refused;
+        fx.cache->test_fail_next_host_registration_insert();
+        if (lend(members, refused) || std::strcmp(refused.reason, "host registration failed") != 0) {
+            return test_loan_fail(
+                "the loan of layer 1 expert 0 with a failing registration was refused (%s), not \"host registration "
+                "failed\"",
+                refused.reason);
+        }
+        for (int s = 0; s < 3; ++s) {
+            if (!left_as_it_was(1, s, 0) || !test_id_names(fx, 1, s, 0, /*device=*/true)) {
+                return test_loan_fail("the refused loan did not put layer 1 slot %d expert 0 back on the device", s);
+            }
+        }
+    }
+
+    // The control: layer 0 expert 1, staged from the fixture's vectors, lent with the same owner.
+    {
+        expert_move_member members[3];
+        fx.loan_members(0, 1, mapping, members);
+        expert_move_record refused;
+        if (lend(members, refused) || std::strcmp(refused.reason, "host storage not the staging source") != 0) {
+            return test_loan_fail("a triplet staged from elsewhere was refused (%s), not as not the staging source",
+                                  refused.reason);
+        }
+        for (int s = 0; s < 3; ++s) {
+            if (!left_as_it_was(0, s, 1)) {
+                return test_loan_fail("the refused loan changed layer 0 slot %d expert 1", s);
+            }
+        }
+    }
+
+    // The identity: the same bytes mapped again, as a reload maps its model file again, are another allocation with
+    // another owner control id. Layer 1 expert 0, staged from the first mapping, lent to the second is refused and left
+    // as it was, and the query does not name it as staged from the second.
+    {
+        mem_handle remap;
+        if (std::string why = fx.map_layer(/*layer=*/1, &remap); !why.empty()) {
+            return why;
+        }
+        if (remap.owner_control_id() == 0 || remap.owner_control_id() == mapping.owner_control_id()) {
+            return test_loan_fail("the second mapping of layer 1 has no owner control id of its own");
+        }
+        expert_move_member members[3];
+        fx.loan_members(1, 0, remap, members);
+        expert_move_record refused;
+        if (lend(members, refused) || std::strcmp(refused.reason, "host storage not the staging source") != 0) {
+            return test_loan_fail("a triplet lent to another mapping was refused (%s), not as not the staging source",
+                                  refused.reason);
+        }
+        for (int s = 0; s < 3; ++s) {
+            if (!left_as_it_was(1, s, 0)) {
+                return test_loan_fail("the loan to another mapping changed layer 1 slot %d expert 0", s);
+            }
+            if (fx.cache->expert_device_staged_from(fx.keys[fx.index(1, s, 0)], remap, bytes)) {
+                return test_loan_fail("layer 1 slot %d expert 0 reads as staged from another mapping of its bytes", s);
+            }
+        }
+    }
+
+    // The query: layer 1 expert 0, put back by the rollback with its source, is staged from the mapping; the lent
+    // triplet, retired, and layer 0's are not.
+    for (int s = 0; s < 3; ++s) {
+        if (!fx.cache->expert_device_staged_from(fx.keys[fx.index(1, s, 0)], mapping, bytes)) {
+            return test_loan_fail("layer 1 slot %d expert 0 does not read as staged from its mapping", s);
+        }
+        if (fx.cache->expert_device_staged_from(fx.keys[fx.index(1, s, 1)], mapping, bytes) ||
+            fx.cache->expert_device_staged_from(fx.keys[fx.index(0, s, 0)], mapping, bytes)) {
+            return test_loan_fail("slot %d of the lent triplet or of layer 0 reads as staged from the mapping", s);
+        }
+    }
+    return {};
+#    endif
 }
 
 std::string test_expert_moves_leave_the_eviction_latch_clear() {

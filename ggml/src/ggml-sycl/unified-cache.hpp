@@ -4327,6 +4327,11 @@ struct expert_move_record {
 
     // The lease on each device entry a move to the host retired, for the caller to hold (above).
     std::shared_ptr<mem_handle> retired_leases[3];
+
+    // Which members of an accepted move to the host kept no copy: the member's owner is the file mapping its device
+    // entry was staged from, so handles[i] leases the mapping's bytes there, ready at once, copy_events[i] stays
+    // empty, and the device entry keeps its own last write. False for every other member and every other move.
+    bool host_mapped[3] = { false, false, false };
 };
 
 // Whole microseconds since `since`, for the expert move's timings.
@@ -5145,6 +5150,16 @@ class unified_cache {
     // Read under direct_stage_mutex_ and rw_mutex_, shared; the move checks again under its own locks, so an entry
     // that changes in between is refused there.
     bool has_expert_source(ggml_sycl_cache_id key, bool to_device) const;
+
+    // Whether the AOS device entry direct staging filed under key, not retired and on the device, was staged from
+    // `mapping`, a file mapping: the entry recorded `mapping`'s owner control id as its source's, its first `bytes` are
+    // that source's verbatim, and the recorded offset with `bytes` from there lies inside the allocation `mapping`
+    // owns. A loan of its triplet with that mapping as each member's owner then copies nothing for it, if the loan
+    // accepts the triplet: shared or still-referenced storage, a short entry and an existing host entry are still
+    // refused. The transaction asks before it chooses a member's storage. Read under direct_stage_mutex_ and
+    // rw_mutex_, shared; the loan checks again under its own locks, so an entry that changes in between is refused
+    // there ("host storage not the staging source").
+    bool expert_device_staged_from(ggml_sycl_cache_id key, const mem_handle & mapping, size_t bytes) const;
 
     // Whether each device expert of the model in `slot` still holds the mapped file bytes a re-admit would read, the
     // precondition for dropping it to the mapping instead of writing it back. Off unless GGML_SYCL_EXPERT_MAPPED_PARITY

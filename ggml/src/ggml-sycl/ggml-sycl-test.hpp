@@ -753,6 +753,9 @@ std::string test_expert_evict_without_host_room_is_busy_and_keeps_the_zone();
 // no reaping walks the cache's entries for an entry to hand the id to, and a loan's rollback hands it back.
 std::string test_expert_evict_walks_no_entry_to_hand_over_its_id();
 std::string test_expert_loan_rollback_hands_the_id_back_to_the_device_entry();
+// A loan to the file mapping a triplet was staged from copies nothing: each host copy is the mapping's bytes there,
+// holding the mapping's owner, and a refused one leaves the triplet as it was.
+std::string test_expert_loan_from_its_mapping_copies_nothing();
 // A move's retires leave the cache's eviction latch clear, since the move's publication bumps the exec-graph epoch: a
 // named evict, an admit and their reaps set nothing, while a drop of an expert's device entry outside a move latches.
 std::string test_expert_moves_leave_the_eviction_latch_clear();

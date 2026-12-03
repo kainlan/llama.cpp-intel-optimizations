@@ -12249,6 +12249,14 @@ bool unified_cache::has_expert_source(ggml_sycl_cache_id key, bool to_device) co
     return it != entries_.end() && !it->second.retired;
 }
 
+// Answers false until the loan learns to keep a mapped member's bytes in its mapping.
+bool unified_cache::expert_device_staged_from(ggml_sycl_cache_id key, const mem_handle & mapping, size_t bytes) const {
+    GGML_UNUSED(key);
+    GGML_UNUSED(mapping);
+    GGML_UNUSED(bytes);
+    return false;
+}
+
 // llama.cpp-mwmr, c-tdra: lend one resident expert triplet to the host for a prompt phase. The order keeps every
 // reader correct and every byte owned. The copies go first. Each device entry's last write then becomes its copy,
 // which ran behind every earlier write, so release_entry_allocation_locked() queues the storage's free behind the copy
