@@ -1901,6 +1901,145 @@ void lazy_default_retire_unmarks_a_kept_entry(unified_cache * cache, sycl::queue
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "un-mark: the pass did not give the room back");
 }
 
+// A fill function that writes the source's bytes as a plain copy would. The stage cannot know what a fill function
+// wrote, so it must record none of an entry this fills as the source's bytes.
+sycl::event copy_as_a_fill(sycl::queue &                    queue,
+                           void *                           dst,
+                           size_t                           dst_size,
+                           const void *                     src,
+                           size_t                           src_size,
+                           const void *                     ctx,
+                           const std::vector<sycl::event> & deps) {
+    (void) ctx;
+    return queue.memcpy(dst, src, src_size < dst_size ? src_size : dst_size, deps);
+}
+
+// A device entry direct staging publishes records its source by identity: the owner control id of the allocation the
+// owner its caller hands holds, where in that allocation the source begins, and how many of the entry's bytes are the
+// source's as they were. One expert is staged from a host-pinned allocation of two experts and a lead, SOURCE_LEAD
+// bytes past its first expert, and its record read back. The controls: a stage handed no owner records no owner, a
+// stage whose fill function wrote the bytes records none of them as verbatim, and a stage handed an owner whose
+// allocation does not hold the source records no owner. A re-stage of the first key from another source that the
+// same owner holds, handed that owner as S1-PRELOAD hands its mapping, once as a hit and once as a revive, keeps the
+// first stage's record, since neither writes the entry's bytes.
+void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::queue & q) {
+    std::printf("a direct-staged device entry records its source's owner, offset and verbatim bytes:\n");
+    drain_deferred_frees(cache, q, "source record");
+    // GGUF aligns tensor data to 32 bytes, so a production source's offset in its owner is no page multiple: the
+    // second expert starts this far past EXPERT_BYTES, where an offset a page or a segment rounded would show.
+    constexpr size_t SOURCE_LEAD  = 96;
+    constexpr size_t SOURCE_BYTES = 2 * EXPERT_BYTES + SOURCE_LEAD;
+    alloc_request    req          = pinned_source_request(q);
+    req.size                      = SOURCE_BYTES;
+    allocation_result block       = unified_allocate_owner(req);
+    CHECK(block, "source record: the two-expert host-pinned source was refused");
+    if (!block) {
+        return;
+    }
+    const mem_handle owner = mem_handle::from_owned_alloc(std::move(block.owner));
+    const uint64_t   id    = owner.owner_control_id();
+    alloc_metadata   md{};
+    const bool       have_source = id != 0 && owner.owner_metadata(&md) && md.ptr != nullptr && md.size >= SOURCE_BYTES;
+    CHECK(have_source, "source record: the source's owner has no control id or no allocation of two experts");
+    host_source elsewhere(q, 0x62);
+    CHECK(elsewhere.ptr != nullptr, "source record: malloc_host for the other source failed");
+    if (!have_source || elsewhere.ptr == nullptr) {
+        return;
+    }
+    std::memset(md.ptr, 0x61, SOURCE_BYTES);
+    const unsigned char * const second = static_cast<const unsigned char *>(md.ptr) + EXPERT_BYTES + SOURCE_LEAD;
+
+    // Stages key from src as stage_expert() does, handed src_owner as the source's owner (an empty handle for none)
+    // and fill as its fill, and waits for the fill. True when the entry landed in the WEIGHT zone.
+    auto stage_from = [&](const ggml_sycl_cache_id & key, const void * src, const mem_handle & src_owner,
+                          cache_layout_fill_fn fill) {
+        direct_stage_result staged = cache->direct_stage_expert(key, src, EXPERT_BYTES, EXPERT_BYTES, GGML_LAYOUT_AOS,
+                                                                fill, nullptr, &q, nullptr, {}, src_owner);
+        if (staged.ok) {
+            staged.event.wait_and_throw();
+        }
+        return staged.ok && cache->vram_owns(staged.ptr);
+    };
+
+    struct source_record {
+        bool     present  = false;
+        uint64_t id       = 0;
+        size_t   offset   = 0;
+        size_t   verbatim = 0;
+    };
+
+    auto record_of = [&](const char * what, const ggml_sycl_cache_id & key) {
+        source_record r;
+        r.present = cache->test_expert_device_entry_source(key, &r.id, &r.offset, &r.verbatim);
+        std::printf("  %s: present=%d owner=%s offset=%zu verbatim=%zu\n", what, r.present ? 1 : 0,
+                    r.id == 0 ? "none" : (r.id == id ? "the source's" : "another"), r.offset, r.verbatim);
+        return r;
+    };
+
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id owned        = next_key();
+    const ggml_sycl_cache_id ownerless    = next_key();
+    const ggml_sycl_cache_id filled       = next_key();
+    const ggml_sycl_cache_id outside      = next_key();
+    // One CHECK per stage, so a refused stage is named and the stages after it still run.
+    CHECK(stage_from(owned, second, owner, nullptr),
+          "source record: the stage from the owner's second expert was refused or missed the WEIGHT zone");
+    CHECK(stage_from(ownerless, second, mem_handle(), nullptr),
+          "source record: the stage handed no owner was refused or missed the WEIGHT zone");
+    CHECK(stage_from(filled, second, owner, copy_as_a_fill),
+          "source record: the stage through a fill function was refused or missed the WEIGHT zone");
+    CHECK(stage_from(outside, elsewhere.ptr, owner, nullptr),
+          "source record: the stage from outside the owner was refused or missed the WEIGHT zone");
+
+    const source_record r_owned = record_of("owner's second expert", owned);
+    CHECK(r_owned.present && r_owned.id == id && r_owned.offset == EXPERT_BYTES + SOURCE_LEAD &&
+              r_owned.verbatim == EXPERT_BYTES,
+          "source record: the stage from the owner's second expert did not record that owner, that offset and every "
+          "byte as verbatim");
+    const source_record r_ownerless = record_of("no owner", ownerless);
+    CHECK(r_ownerless.present && r_ownerless.id == 0 && r_ownerless.offset == 0 && r_ownerless.verbatim == EXPERT_BYTES,
+          "source record: a stage handed no owner recorded one, or did not record its plain copy as verbatim");
+    const source_record r_filled = record_of("fill function", filled);
+    CHECK(r_filled.present && r_filled.id == id && r_filled.offset == EXPERT_BYTES + SOURCE_LEAD &&
+              r_filled.verbatim == 0,
+          "source record: a stage whose fill function wrote the bytes did not record its owner, or recorded the bytes "
+          "as verbatim");
+    const source_record r_outside = record_of("owner not holding the source", outside);
+    CHECK(r_outside.present && r_outside.id == 0 && r_outside.offset == 0,
+          "source record: a stage handed an owner that does not hold the source recorded that owner");
+
+    // The hit: the entry and its bytes stay, and so does what they were copied from. The re-stage hands the owner
+    // with a source it holds at another offset (its first bytes), so a hit that recorded its own source would show.
+    CHECK(stage_from(owned, md.ptr, owner, nullptr), "source record: the re-stage of a live entry was refused");
+    const source_record r_hit = record_of("after a hit from another source", owned);
+    CHECK(
+        r_hit.present && r_hit.id == id && r_hit.offset == EXPERT_BYTES + SOURCE_LEAD && r_hit.verbatim == EXPERT_BYTES,
+        "source record: a hit from another source did not keep the entry's record");
+
+    // The revive: a revivable retire keeps the entry, and the re-stage takes it back with no copy.
+    (void) cache->retire_expert_entry_exact(owned, GGML_LAYOUT_AOS, "source record", expert_retire_revival::REVIVABLE);
+    CHECK(stage_from(owned, md.ptr, owner, nullptr), "source record: the re-stage of a kept entry was refused");
+    bool retired   = true;
+    bool revivable = true;
+    CHECK(cache->test_expert_device_entry_retired(owned, &retired, &revivable) && !retired && !revivable,
+          "source record: the re-stage of a kept entry did not revive it");
+    const source_record r_revived = record_of("after a revive from another source", owned);
+    CHECK(r_revived.present && r_revived.id == id && r_revived.offset == EXPERT_BYTES + SOURCE_LEAD &&
+              r_revived.verbatim == EXPERT_BYTES,
+          "source record: a revive from another source did not keep the entry's record");
+
+    // The first four stages copied (the hit and the revive copied nothing), and each copy keeps its block's owner in
+    // the retained store, which a pass does not drain.
+    for (const ggml_sycl_cache_id & key : { owned, ownerless, filled, outside }) {
+        (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "source record");
+    }
+    q.wait();
+    CHECK(drain_retained_handles(true), "source record: the stages' retained copies did not drain");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before,
+             "source record: the retires and a pass did not give the room back");
+}
+
 // Leaves one kept entry, its room held, for the shutdown, which must release it while the arena is still there, as
 // any retired entry's room is released there. Not a run_case case: it leaves the room on purpose.
 void leave_a_kept_room_for_the_shutdown(unified_cache * cache, sycl::queue & q) {
@@ -1986,6 +2125,7 @@ int main(int argc, char ** argv) {
     run_case("no revive", lazy_restage_does_not_revive_a_default_retire, cache, q);
     run_case("teardown pass lists and releases", lazy_teardown_pass_releases_a_room_its_own_finalize_lists, cache, q);
     run_case("default retire un-marks", lazy_default_retire_unmarks_a_kept_entry, cache, q);
+    run_case("source record", direct_stage_records_its_source_by_identity, cache, q);
     // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
     run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
              q);

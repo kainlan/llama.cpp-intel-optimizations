@@ -10696,16 +10696,45 @@ uint64_t unified_cache_direct_stage_in_place_refusals() noexcept {
     return g_direct_stage_in_place_refusals.load(std::memory_order_relaxed);
 }
 
-direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
-                                                       const void *         src_ptr,
-                                                       size_t               src_size,
-                                                       size_t               dst_size,
-                                                       ggml_layout_mode     layout,
-                                                       cache_layout_fill_fn fill_fn,
-                                                       const void *         fill_ctx,
-                                                       sycl::queue *        queue,
-                                                       mem_handle *         out_handle,
-                                                       const std::vector<sycl::event> & deps) {
+// The allocation a direct stage's source lies in, by identity: the owner control id of the allocation `owner` holds
+// (minted once per control and never reused) and the source's offset from that allocation's first byte. Both stay 0
+// when `owner` retains no owner control (an empty handle, the stage's default, answers id 0) or its allocation does not
+// hold every one of the `bytes` from `src`. The address is compared only here, as a bound, while the caller holds the
+// owner; the entry keeps the id and the offset, so a later allocation at a recycled address can never read as this
+// source.
+struct direct_stage_source {
+    uint64_t control_id = 0;
+    size_t   offset     = 0;
+};
+
+static direct_stage_source direct_stage_source_in(const mem_handle & owner, const void * src, size_t bytes) {
+    direct_stage_source out{};
+    alloc_metadata      md{};
+    const uint64_t      id = owner.owner_control_id();
+    if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) {
+        return out;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);
+    const uintptr_t at   = reinterpret_cast<uintptr_t>(src);
+    if (at < base || at - base > md.size - bytes) {
+        return out;
+    }
+    out.control_id = id;
+    out.offset     = static_cast<size_t>(at - base);
+    return out;
+}
+
+direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id               key,
+                                                       const void *                     src_ptr,
+                                                       size_t                           src_size,
+                                                       size_t                           dst_size,
+                                                       ggml_layout_mode                 layout,
+                                                       cache_layout_fill_fn             fill_fn,
+                                                       const void *                     fill_ctx,
+                                                       sycl::queue *                    queue,
+                                                       mem_handle *                     out_handle,
+                                                       const std::vector<sycl::event> & deps,
+                                                       const mem_handle &               src_owner) {
     file_mapped_materialization_scope materialization_copies;  // its copies are the materialization (§5.3)
 
     auto                load_effect_guard = acquire_bound_load_effect();
@@ -11128,6 +11157,9 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
         return result;
     }
 
+    // The source's allocation, by identity, while the caller still holds its owner: the device entry records it.
+    const direct_stage_source source = direct_stage_source_in(src_owner, src_ptr, src_size);
+
     // 4. Publish canonical cache entry and direct mirror as one transaction.
     // Exact retirement takes the same pair; neither table can win an ABA race.
     std::shared_ptr<mem_handle> direct_handle;
@@ -11140,6 +11172,9 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
         unified_cache_entry entry{};
         entry.device_ptr         = ptr;
         entry.src_ptr            = src_ptr;
+        entry.src_control_id     = source.control_id;
+        entry.src_offset         = source.offset;
+        entry.src_verbatim_bytes = fill_fn ? 0 : src_size;
         entry.content_hash       = 0;
         entry.size               = dst_size;
         entry.type               = cache_entry_type::MOE_EXPERT;
@@ -14203,6 +14238,10 @@ void unified_cache::register_ready(const ggml_sycl_cache_id & key,
             return;
         }
         if (entry.state == cache_entry_state::READY && entry.src_ptr != src_ptr) {
+            // New bytes over a ready entry, in place. Its source record (src_control_id and the two after it) stays: no
+            // caller registers over an entry whose record counts verbatim bytes (the expert path registers a
+            // fill-function stage; slots and weight stages record nothing). A caller that does must clear the record
+            // here, or it names bytes the entry no longer holds.
             if (entry.in_use_count.load() != 0 || !entry.renew_replacement_generation()) {
                 GGML_LOG_ERROR("[UNIFIED-CACHE] register_ready refused content replacement with live leases or "
                                "exhausted identity\n");
@@ -18549,6 +18588,27 @@ bool unified_cache::test_expert_device_entry_retired(ggml_sycl_cache_id key, boo
     }
     return true;
 }
+
+bool unified_cache::test_expert_device_entry_source(ggml_sycl_cache_id key,
+                                                    uint64_t *         control_id,
+                                                    size_t *           offset,
+                                                    size_t *           verbatim_bytes) const {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
+    if (it == entries_.end()) {
+        return false;
+    }
+    if (control_id) {
+        *control_id = it->second.src_control_id;
+    }
+    if (offset) {
+        *offset = it->second.src_offset;
+    }
+    if (verbatim_bytes) {
+        *verbatim_bytes = it->second.src_verbatim_bytes;
+    }
+    return true;
+}
 #endif
 
 uint64_t unified_cache::test_entry_pending_load_txn(ggml_sycl_cache_id key, ggml_layout_mode layout) const {
@@ -19438,6 +19498,11 @@ const char * unified_cache_expert_mapped_parity_mode() {
 //
 // It prints exactly one [EXPERT-MAPPED-PARITY] line, even when it compares nothing, and partitions the model's device
 // experts: device_experts = compared + not_aos + not_mapped + no_source + retired + not_ready + unread + not_located.
+// Outside that partition, `recorded` counts the compared experts whose source record, as direct staging wrote it,
+// agrees with the address read here: a source owner, the same offset from the reservation's base (the registry row
+// and the mapping's owner both start there), and every compared byte verbatim. It decides nothing; it is the one
+// figure a real load gives of what its stages recorded, so a stage that recorded no owner, or another offset, shows
+// as recorded below compared.
 // The line goes to stderr directly, not through the log callback: llama-cli's default threshold drops every WARN, and
 // a scored line must be printed exactly once in every tool.
 void unified_cache::report_expert_mapped_parity(uint32_t slot) {
@@ -19473,7 +19538,8 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
         bool                     owner_view = false;  // `device` is the entry's owner, not a view made at entry_addr
         std::shared_ptr<void>    storage;
         std::vector<sycl::event> deps;
-        bool                     shared = false;
+        bool                     shared   = false;
+        bool                     recorded = false;  // the entry's source record agrees with src
     };
 
     std::vector<parity_source> sources;
@@ -19537,6 +19603,9 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
             s.shared     = e.storage_owner || e.pool_allocated || !e.direct_alloc_owner.owner_metadata(&md) ||
                        md.ptr != e.device_ptr || md.size != e.size || md.cache_backing ||
                        md.tier != alloc_tier::DEVICE_VRAM;
+            // A diagnostic comparison of the record with the address this report reads from; no identity is decided
+            // by it. The record's offset and `offset` are both measured from the reservation's base.
+            s.recorded = e.src_control_id != 0 && e.src_offset == offset && e.src_verbatim_bytes >= bytes;
             if (e.has_ready_event) {
                 s.deps.push_back(e.ready_event);
             }
@@ -19555,6 +19624,7 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     uint64_t   shared       = 0;
     uint64_t   bytes        = 0;
     uint64_t   not_located  = 0;
+    uint64_t   recorded     = 0;
     mem_handle stage;
     if (!sources.empty() && unified_cache_is_graph_compute_active()) {
         std::fprintf(stderr,
@@ -19605,6 +19675,7 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
                 differ_owned += s.shared ? 0 : 1;
             }
             shared += s.shared ? 1 : 0;
+            recorded += s.recorded ? 1 : 0;
             bytes += s.bytes;
         }
     }
@@ -19612,12 +19683,13 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     std::fprintf(stderr,
                  "[EXPERT-MAPPED-PARITY] device=%d compared=%llu equal=%llu differ=%llu not_aos=%llu not_mapped=%llu "
                  "shared=%llu bytes=%llu differ_owned=%llu slot=%u device_experts=%llu no_source=%llu retired=%llu "
-                 "not_ready=%llu unread=%llu not_located=%llu\n",
+                 "not_ready=%llu unread=%llu not_located=%llu recorded=%llu\n",
                  device_id_, (unsigned long long) compared, (unsigned long long) equal, (unsigned long long) differ,
                  (unsigned long long) not_aos, (unsigned long long) not_mapped, (unsigned long long) shared,
                  (unsigned long long) bytes, (unsigned long long) differ_owned, slot,
                  (unsigned long long) device_experts, (unsigned long long) no_source, (unsigned long long) retired,
-                 (unsigned long long) not_ready, (unsigned long long) unread, (unsigned long long) not_located);
+                 (unsigned long long) not_ready, (unsigned long long) unread, (unsigned long long) not_located,
+                 (unsigned long long) recorded);
     std::fflush(stderr);
 }
 
@@ -26932,13 +27004,15 @@ direct_stage_result unified_cache_direct_stage_expert(int                  devic
                                                       cache_layout_fill_fn fill_fn,
                                                       const void *         fill_ctx,
                                                       sycl::queue *        queue,
-                                                      mem_handle *         out_handle) {
+                                                      mem_handle *         out_handle,
+                                                      const mem_handle &   src_owner) {
     auto * cache = get_unified_cache_for_device(device_id);
     if (!cache) {
         GGML_LOG_ERROR("[DIRECT-STAGE] no cache for device %d\n", device_id);
         return {};
     }
-    return cache->direct_stage_expert(key, src, src_size, dst_size, layout, fill_fn, fill_ctx, queue, out_handle);
+    return cache->direct_stage_expert(key, src, src_size, dst_size, layout, fill_fn, fill_ctx, queue, out_handle, {},
+                                      src_owner);
 }
 
 direct_stage_result unified_cache_direct_stage_expert_tensor(int                                     device_id,
