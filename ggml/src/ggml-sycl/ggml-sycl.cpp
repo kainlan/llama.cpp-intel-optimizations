@@ -49604,9 +49604,10 @@ static void ggml_sycl_preload_model_weights() {
                     }
                     // The file mapping this tensor's experts are staged from, when its buffer is one: the per-expert
                     // stage below hands it, so a reader finds a staged expert's bytes in it by its entry's record.
-                    // Other buffers hand none, and so do the alternate layouts' stages: their entries record no owner.
+                    // For any other buffer the lookup leaves the handle empty, which records no owner, and the
+                    // alternate layouts' stages hand none at all.
                     ggml_sycl::mem_handle expert_src_owner;
-                    const bool expert_src_mapped = ggml_sycl_mapped_buffer_owner(tensor->buffer, &expert_src_owner);
+                    (void) ggml_sycl_mapped_buffer_owner(tensor->buffer, &expert_src_owner);
                     for (int64_t e = 0; e < n_experts; ++e) {
                         const bool  s1_trace                = ggml_sycl_s1_trace_expert_match(tname, e);
                         layout_mode expert_requested_layout = preload_layout;
@@ -49742,8 +49743,7 @@ static void ggml_sycl_preload_model_weights() {
                         ggml_sycl::mem_handle handle;
                         auto                  result = ggml_sycl::unified_cache_direct_stage_expert(
                             device, key, expert_aos, expert_size, expert_preload_bytes, expert_preload_layout,
-                            expert_fill_fn, expert_fill_ctx, moe_preload_q, &handle,
-                            expert_src_mapped ? &expert_src_owner : nullptr);
+                            expert_fill_fn, expert_fill_ctx, moe_preload_q, &handle, expert_src_owner);
                         if (s1_trace) {
                             fprintf(stderr,
                                     "[S1-TRACE] tensor=%s expert=%lld device=%d action=stage-device ok=%d ptr=%p "

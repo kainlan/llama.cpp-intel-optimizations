@@ -10697,19 +10697,20 @@ uint64_t unified_cache_direct_stage_in_place_refusals() noexcept {
 
 // The allocation a direct stage's source lies in, by identity: the owner control id of the allocation `owner` holds
 // (minted once per control and never reused) and the source's offset from that allocation's first byte. Both stay 0
-// when no owner is handed, the handle owns no allocation, or its allocation does not hold every one of the `bytes`
-// from `src`. The address is compared only here, as a bound, while the caller holds the owner; the entry keeps the id
-// and the offset, so a later allocation at a recycled address can never read as this source.
+// when `owner` retains no owner control (an empty handle, the stage's default, answers id 0) or its allocation does not
+// hold every one of the `bytes` from `src`. The address is compared only here, as a bound, while the caller holds the
+// owner; the entry keeps the id and the offset, so a later allocation at a recycled address can never read as this
+// source.
 struct direct_stage_source {
     uint64_t control_id = 0;
     size_t   offset     = 0;
 };
 
-static direct_stage_source direct_stage_source_in(const mem_handle * owner, const void * src, size_t bytes) {
+static direct_stage_source direct_stage_source_in(const mem_handle & owner, const void * src, size_t bytes) {
     direct_stage_source out{};
     alloc_metadata      md{};
-    const uint64_t      id = owner ? owner->owner_control_id() : 0;
-    if (id == 0 || !owner->owner_metadata(&md) || !md.ptr || bytes > md.size) {
+    const uint64_t      id = owner.owner_control_id();
+    if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) {
         return out;
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);
@@ -10732,7 +10733,7 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id       
                                                        sycl::queue *                    queue,
                                                        mem_handle *                     out_handle,
                                                        const std::vector<sycl::event> & deps,
-                                                       const mem_handle *               src_owner) {
+                                                       const mem_handle &               src_owner) {
     file_mapped_materialization_scope materialization_copies;  // its copies are the materialization (§5.3)
 
     auto                load_effect_guard = acquire_bound_load_effect();
@@ -26885,7 +26886,7 @@ direct_stage_result unified_cache_direct_stage_expert(int                  devic
                                                       const void *         fill_ctx,
                                                       sycl::queue *        queue,
                                                       mem_handle *         out_handle,
-                                                      const mem_handle *   src_owner) {
+                                                      const mem_handle &   src_owner) {
     auto * cache = get_unified_cache_for_device(device_id);
     if (!cache) {
         GGML_LOG_ERROR("[DIRECT-STAGE] no cache for device %d\n", device_id);

@@ -1797,9 +1797,9 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
     std::memset(md.ptr, 0x61, SOURCE_BYTES);
     const unsigned char * const second = static_cast<const unsigned char *>(md.ptr) + EXPERT_BYTES + SOURCE_LEAD;
 
-    // Stages key from src as stage_expert() does, handed src_owner as the source's owner and fill as its fill, and
-    // waits for the fill. True when the entry landed in the WEIGHT zone.
-    auto stage_from = [&](const ggml_sycl_cache_id & key, const void * src, const mem_handle * src_owner,
+    // Stages key from src as stage_expert() does, handed src_owner as the source's owner (an empty handle for none)
+    // and fill as its fill, and waits for the fill. True when the entry landed in the WEIGHT zone.
+    auto stage_from = [&](const ggml_sycl_cache_id & key, const void * src, const mem_handle & src_owner,
                           cache_layout_fill_fn fill) {
         direct_stage_result staged = cache->direct_stage_expert(key, src, EXPERT_BYTES, EXPERT_BYTES, GGML_LAYOUT_AOS,
                                                                 fill, nullptr, &q, nullptr, {}, src_owner);
@@ -1830,13 +1830,13 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
     const ggml_sycl_cache_id filled       = next_key();
     const ggml_sycl_cache_id outside      = next_key();
     // One CHECK per stage, so a refused stage is named and the stages after it still run.
-    CHECK(stage_from(owned, second, &owner, nullptr),
+    CHECK(stage_from(owned, second, owner, nullptr),
           "source record: the stage from the owner's second expert was refused or missed the WEIGHT zone");
-    CHECK(stage_from(ownerless, second, nullptr, nullptr),
+    CHECK(stage_from(ownerless, second, mem_handle(), nullptr),
           "source record: the stage handed no owner was refused or missed the WEIGHT zone");
-    CHECK(stage_from(filled, second, &owner, copy_as_a_fill),
+    CHECK(stage_from(filled, second, owner, copy_as_a_fill),
           "source record: the stage through a fill function was refused or missed the WEIGHT zone");
-    CHECK(stage_from(outside, elsewhere.ptr, &owner, nullptr),
+    CHECK(stage_from(outside, elsewhere.ptr, owner, nullptr),
           "source record: the stage from outside the owner was refused or missed the WEIGHT zone");
 
     const source_record r_owned = record_of("owner's second expert", owned);
@@ -1858,7 +1858,7 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
 
     // The hit: the entry and its bytes stay, and so does what they were copied from. The re-stage hands the owner
     // with a source it holds at another offset (its first bytes), so a hit that recorded its own source would show.
-    CHECK(stage_from(owned, md.ptr, &owner, nullptr), "source record: the re-stage of a live entry was refused");
+    CHECK(stage_from(owned, md.ptr, owner, nullptr), "source record: the re-stage of a live entry was refused");
     const source_record r_hit = record_of("after a hit from another source", owned);
     CHECK(
         r_hit.present && r_hit.id == id && r_hit.offset == EXPERT_BYTES + SOURCE_LEAD && r_hit.verbatim == EXPERT_BYTES,
@@ -1866,7 +1866,7 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
 
     // The revive: a revivable retire keeps the entry, and the re-stage takes it back with no copy.
     (void) cache->retire_expert_entry_exact(owned, GGML_LAYOUT_AOS, "source record", expert_retire_revival::REVIVABLE);
-    CHECK(stage_from(owned, md.ptr, &owner, nullptr), "source record: the re-stage of a kept entry was refused");
+    CHECK(stage_from(owned, md.ptr, owner, nullptr), "source record: the re-stage of a kept entry was refused");
     bool retired   = true;
     bool revivable = true;
     CHECK(cache->test_expert_device_entry_retired(owned, &retired, &revivable) && !retired && !revivable,
