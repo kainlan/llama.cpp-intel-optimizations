@@ -215,6 +215,23 @@ RAW_REFUSAL_IN_BLOCK = ("        *refused = true;\n#if defined(GGML_SYCL_SCRATCH
                         "#if defined(GGML_SYCL_SCRATCH_MUTANTS)\n        *refused = true;\n")
 
 
+def raw_once(old: str, new: str):
+    """An edit of the raw file that replaces `old` only where it occurs exactly once; `raw` unchanged otherwise."""
+    def mutate(raw: str) -> str:
+        return raw.replace(old, new) if raw.count(old) == 1 else raw
+    return mutate
+
+
+def raw_mutants() -> dict:
+    """Edits of mem-ops.cpp as it is, planted-fault blocks included, that check() must reject once production_text has
+    resolved them: the resolver hides no edit outside a block and no pinned statement moved into one."""
+    return {
+        "the hold's destructor edited outside a planted-fault block": raw_once(*RAW_HOLD_EDIT),
+        "the hold's keeping statement moved into the planted-fault block before it": raw_hold_keep_in_block,
+        "the refusal's report moved into the planted-fault block after it": raw_once(*RAW_REFUSAL_IN_BLOCK),
+    }
+
+
 def strip_comments(text: str) -> str:
     # One pass, so the comment that opens first wins: a `/*` inside a `//` comment is part of that comment.
     return re.sub(r"//[^\n]*|/\*.*?\*/",
@@ -732,28 +749,14 @@ def benign() -> dict:
 def self_test(raw: str, moh: str) -> int:
     failed = 0
     mo = production_text(raw)
-    # The resolver is no hole: the file as it is, planted-fault blocks included, with the hold's destructor changed
-    # outside them, fails.
-    if raw.count(RAW_HOLD_EDIT[0]) != 1:
-        print("self-test FAIL: the raw hold edit did not apply")
-        failed += 1
-    elif not check(production_text(raw.replace(*RAW_HOLD_EDIT)), moh):
-        print("self-test FAIL: an edit to the hold's destructor outside a planted-fault block was not caught")
-        failed += 1
-    # Nor does it hide a pinned statement moved into a planted-fault block: production compiles it out.
-    smuggled = raw_hold_keep_in_block(raw)
-    if smuggled == raw:
-        print("self-test FAIL: the hold's keeping statement could not be moved into the block before it")
-        failed += 1
-    elif not check(production_text(smuggled), moh):
-        print("self-test FAIL: the hold's keeping statement moved into a planted-fault block was not caught")
-        failed += 1
-    if raw.count(RAW_REFUSAL_IN_BLOCK[0]) != 1:
-        print("self-test FAIL: the refusal's report could not be moved into the block after it")
-        failed += 1
-    elif not check(production_text(raw.replace(*RAW_REFUSAL_IN_BLOCK)), moh):
-        print("self-test FAIL: the refusal's report moved into a planted-fault block was not caught")
-        failed += 1
+    for name, mutate in raw_mutants().items():
+        mutated = mutate(raw)
+        if mutated == raw:
+            print("self-test FAIL: raw mutant '%s' did not apply" % name)
+            failed += 1
+        elif not check(production_text(mutated), moh):
+            print("self-test FAIL: raw mutant '%s' was not caught" % name)
+            failed += 1
     if "x" not in strip_comments("// a /* b\nx\n/* c */"):
         print("self-test FAIL: strip_comments blanks the code after a `/*` inside a `//` comment")
         failed += 1
@@ -785,7 +788,7 @@ def self_test(raw: str, moh: str) -> int:
             failed += 1
     if failed == 0:
         print("file-mapping copy source contract: self-test PASS (%d mutants, %d benign)" %
-              (len(mutants()) + len(hpp_mutants()), len(benign())))
+              (len(raw_mutants()) + len(mutants()) + len(hpp_mutants()), len(benign())))
     return failed
 
 

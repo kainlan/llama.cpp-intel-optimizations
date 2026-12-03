@@ -1,8 +1,9 @@
 //
 // mem_copy of a mapped source takes the bounce, mem_copy_from_file_mapping_async copies one through its own stage with
-// no staged branch, mem_copy_from_file_mapping_staged_async copies one through a stage its caller minted, at the
-// caller's offset, and the outside-materialization counter counts a device-bound copy of mapped bytes at each named
-// chokepoint outside a materialization and none inside one
+// no staged branch, reports a stage it cannot mint with nothing copied or parked, and keeps the copy's owners when a
+// publication throws after the copy is queued, mem_copy_from_file_mapping_staged_async copies one through a stage its
+// caller minted, at the caller's offset, and the outside-materialization counter counts a device-bound copy of mapped
+// bytes at each named chokepoint outside a materialization and none inside one
 // (docs/design/sycl-mmap-host-tier.md §5.3 "Gates", §7 C4 test-sycl-file-mapped-bounce).
 //
 // MIT license
@@ -247,23 +248,33 @@ int run_outside(checks & c) {
     return c.status();
 }
 
-// The filled buffer reads back the file's bytes in [dst_offset, dst_offset + bytes) when `copied`, and the fill in
-// every other byte. One FAIL line, at the first byte that differs.
-void expect_readback(checks &         c,
-                     bounce_fixture & f,
-                     sycl::queue &    q,
-                     size_t           dst_offset,
-                     size_t           src_offset,
-                     size_t           bytes,
-                     int              fill,
-                     bool             copied) {
+// The range "from-file-mapping" copies, which the staged, the refused and the publication-throws cases copy too: it
+// starts and ends inside a page of the 16-page mapping and lands one page into the destination.
+struct copy_range {
+    size_t page;
+    size_t src_offset;
+    size_t dst_offset;
+    size_t bytes;
+};
+
+copy_range copy_range_inside_pages(const bounce_fixture & f) {
+    const size_t page = f.file.size / 16;
+    return { page, 3 * page + 5, page, 8 * page + 11 };
+}
+
+// The byte those cases fill the destination with before they copy; outside the range it reads back unchanged.
+constexpr int k_dst_fill = 0x5a;
+
+// The filled buffer reads back the file's bytes in the range when `copied`, and the fill in every other byte. One
+// FAIL line, at the first byte that differs.
+void expect_readback(checks & c, bounce_fixture & f, sycl::queue & q, const copy_range & r, bool copied) {
     std::vector<uint8_t> out(f.file.size, 0);
     mem_copy(mem_handle::from_direct(out.data(), GGML_LAYOUT_AOS, false, mem_handle::HOST_DEVICE, f.file.size), f.dst,
              f.file.size, q);
     for (size_t i = 0; i < f.file.size; ++i) {
-        const bool          in_range = copied && i >= dst_offset && i < dst_offset + bytes;
-        const unsigned char want =
-            in_range ? file_mapped_test::pattern(src_offset + (i - dst_offset)) : static_cast<unsigned char>(fill);
+        const bool          in_range = copied && i >= r.dst_offset && i < r.dst_offset + r.bytes;
+        const unsigned char want     = in_range ? file_mapped_test::pattern(r.src_offset + (i - r.dst_offset)) :
+                                                  static_cast<unsigned char>(k_dst_fill);
         if (out[i] != want) {
             c.fail("the device buffer reads byte " + std::to_string(i) + " back as " + std::to_string(out[i]) +
                    ", expected " + std::to_string(want) + (in_range ? " (the file's)" : " (the fill)"));
@@ -277,13 +288,9 @@ int run_from_file_mapping(checks & c) {
     if (!bounce_open(c, f)) {
         return c.status();
     }
-    sycl::queue & q          = f.cache->get_queue();
-    const size_t  page       = f.file.size / 16;
-    const size_t  src_offset = 3 * page + 5;
-    const size_t  dst_offset = page;
-    const size_t  bytes      = 8 * page + 11;
-    constexpr int fill       = 0x5a;
-    mem_fill(f.dst, fill, f.file.size, q);
+    sycl::queue &    q = f.cache->get_queue();
+    const copy_range r = copy_range_inside_pages(f);
+    mem_fill(f.dst, k_dst_fill, f.file.size, q);
 
     const uint64_t staged_before  = mem_copy_staged_wait_census_this_thread().staged_h2d;
     const uint64_t counter_before = unified_cache_file_mapped_device_copies_outside_materialization();
@@ -291,12 +298,13 @@ int run_from_file_mapping(checks & c) {
     sycl::event    copied;
     {
         file_mapped_materialization_scope materialization;
-        copied = mem_copy_from_file_mapping_async(f.dst, dst_offset, f.mapping, src_offset, bytes, q, {}, &refused);
+        copied =
+            mem_copy_from_file_mapping_async(f.dst, r.dst_offset, f.mapping, r.src_offset, r.bytes, q, {}, &refused);
     }
     const uint64_t staged  = mem_copy_staged_wait_census_this_thread().staged_h2d - staged_before;
     const uint64_t counted = unified_cache_file_mapped_device_copies_outside_materialization() - counter_before;
     if (refused) {
-        c.void_case("mem_copy_from_file_mapping_async found no pinned stage of " + std::to_string(bytes) + " bytes");
+        c.void_case("mem_copy_from_file_mapping_async found no pinned stage of " + std::to_string(r.bytes) + " bytes");
         return c.status();
     }
     copied.wait_and_throw();
@@ -305,9 +313,9 @@ int run_from_file_mapping(checks & c) {
     c.expect(counted == 0, "mem_copy_from_file_mapping_async inside a materialization moved the counter by " +
                                std::to_string(counted) + ", expected 0");
 
-    expect_readback(c, f, q, dst_offset, src_offset, bytes, fill, /*copied=*/true);
+    expect_readback(c, f, q, r, /*copied=*/true);
     fprintf(stderr, "[FILE-MAPPED-BOUNCE] from-file-mapping bytes=%zu staged_h2d_delta=%llu counter_delta=%llu\n",
-            bytes, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
+            r.bytes, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
     return c.status();
 }
 
@@ -316,20 +324,16 @@ int run_from_file_mapping_staged(checks & c) {
     if (!bounce_open(c, f)) {
         return c.status();
     }
-    sycl::queue & q            = f.cache->get_queue();
-    const size_t  page         = f.file.size / 16;
-    const size_t  src_offset   = 3 * page + 5;
-    const size_t  dst_offset   = page;
-    const size_t  bytes        = 8 * page + 11;
-    const size_t  stage_offset = page + 3;
-    constexpr int fill         = 0x5a;
-    constexpr int head_fill    = 0xa5;
-    mem_fill(f.dst, fill, f.file.size, q);
+    sycl::queue &    q            = f.cache->get_queue();
+    const copy_range r            = copy_range_inside_pages(f);
+    const size_t     stage_offset = r.page + 3;
+    constexpr int    head_fill    = 0xa5;
+    mem_fill(f.dst, k_dst_fill, f.file.size, q);
 
     mem_handle stage;
-    if (!mem_copy_file_mapping_stage_alloc(f.dst.device(), stage_offset + bytes, q, &stage)) {
+    if (!mem_copy_file_mapping_stage_alloc(f.dst.device(), stage_offset + r.bytes, q, &stage)) {
         c.void_case("mem_copy_file_mapping_stage_alloc found no pinned stage of " +
-                    std::to_string(stage_offset + bytes) + " bytes");
+                    std::to_string(stage_offset + r.bytes) + " bytes");
         return c.status();
     }
     const resolved_ptr stage_view = stage.resolve();
@@ -344,7 +348,7 @@ int run_from_file_mapping_staged(checks & c) {
     sycl::event    copied;
     {
         file_mapped_materialization_scope materialization;
-        copied = mem_copy_from_file_mapping_staged_async(f.dst, dst_offset, f.mapping, src_offset, bytes, stage,
+        copied = mem_copy_from_file_mapping_staged_async(f.dst, r.dst_offset, f.mapping, r.src_offset, r.bytes, stage,
                                                          stage_offset, q, {});
     }
     const uint64_t staged  = mem_copy_staged_wait_census_this_thread().staged_h2d - staged_before;
@@ -365,11 +369,11 @@ int run_from_file_mapping_staged(checks & c) {
         }
     }
 
-    expect_readback(c, f, q, dst_offset, src_offset, bytes, fill, /*copied=*/true);
+    expect_readback(c, f, q, r, /*copied=*/true);
     fprintf(stderr,
             "[FILE-MAPPED-BOUNCE] from-file-mapping-staged bytes=%zu stage_offset=%zu staged_h2d_delta=%llu "
             "counter_delta=%llu\n",
-            bytes, stage_offset, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
+            r.bytes, stage_offset, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
     return c.status();
 }
 
@@ -424,13 +428,9 @@ int run_refused(checks & c) {
     if (!bounce_open(c, f)) {
         return c.status();
     }
-    sycl::queue & q          = f.cache->get_queue();
-    const size_t  page       = f.file.size / 16;
-    const size_t  src_offset = 3 * page + 5;
-    const size_t  dst_offset = page;
-    const size_t  bytes      = 8 * page + 11;
-    constexpr int fill       = 0x5a;
-    mem_fill(f.dst, fill, f.file.size, q);
+    sycl::queue &    q = f.cache->get_queue();
+    const copy_range r = copy_range_inside_pages(f);
+    mem_fill(f.dst, k_dst_fill, f.file.size, q);
 
     refuse_scope      scope;
     // A copy submitted behind this task cannot complete before the case lets it go, so an event that reads complete
@@ -447,7 +447,7 @@ int run_refused(checks & c) {
     bool         refused         = false;
     scope.arm();
     const sycl::event copied =
-        mem_copy_from_file_mapping_async(f.dst, dst_offset, f.mapping, src_offset, bytes, q, { held }, &refused);
+        mem_copy_from_file_mapping_async(f.dst, r.dst_offset, f.mapping, r.src_offset, r.bytes, q, { held }, &refused);
     scope.disarm();
     const bool complete_while_held =
         copied.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
@@ -464,8 +464,8 @@ int run_refused(checks & c) {
     c.expect(retained_after == retained_before, "the refusal moved the parked-handle count from " +
                                                     std::to_string(retained_before) + " to " +
                                                     std::to_string(retained_after) + ", expected no change");
-    expect_readback(c, f, q, dst_offset, src_offset, bytes, fill, /*copied=*/false);
-    fprintf(stderr, "[FILE-MAPPED-BOUNCE] refused bytes=%zu refused=%d fired=%d parked %zu -> %zu\n", bytes,
+    expect_readback(c, f, q, r, /*copied=*/false);
+    fprintf(stderr, "[FILE-MAPPED-BOUNCE] refused bytes=%zu refused=%d fired=%d parked %zu -> %zu\n", r.bytes,
             refused ? 1 : 0, fired, retained_before, retained_after);
     return c.status();
 }
@@ -475,26 +475,22 @@ int run_publication_throws(checks & c) {
     if (!bounce_open(c, f)) {
         return c.status();
     }
-    sycl::queue & q          = f.cache->get_queue();
-    const size_t  page       = f.file.size / 16;
-    const size_t  src_offset = 3 * page + 5;
-    const size_t  dst_offset = page;
-    const size_t  bytes      = 8 * page + 11;
-    constexpr int fill       = 0x5a;
-    mem_fill(f.dst, fill, f.file.size, q);
+    sycl::queue &    q = f.cache->get_queue();
+    const copy_range r = copy_range_inside_pages(f);
+    mem_fill(f.dst, k_dst_fill, f.file.size, q);
 
     const size_t retained_before = graph_retained_handle_count();
     bool         refused         = false;
     bool         threw           = false;
     fail_next_retained_handle_publication_for_test();
     try {
-        (void) mem_copy_from_file_mapping_async(f.dst, dst_offset, f.mapping, src_offset, bytes, q, {}, &refused);
+        (void) mem_copy_from_file_mapping_async(f.dst, r.dst_offset, f.mapping, r.src_offset, r.bytes, q, {}, &refused);
     } catch (const std::bad_alloc &) {
         threw = true;
     }
     const size_t retained_after = graph_retained_handle_count();
     if (!threw && refused) {
-        c.void_case("mem_copy_from_file_mapping_async found no pinned stage of " + std::to_string(bytes) +
+        c.void_case("mem_copy_from_file_mapping_async found no pinned stage of " + std::to_string(r.bytes) +
                     " bytes, so it published nothing that could throw");
         return c.status();
     }
@@ -503,10 +499,11 @@ int run_publication_throws(checks & c) {
              "the parked-handle count rose by " + std::to_string(retained_after - retained_before) +
                  " after the publication threw, expected 3: the destination, the source and the stage");
     q.wait();
-    expect_readback(c, f, q, dst_offset, src_offset, bytes, fill, /*copied=*/true);
-    fprintf(stderr, "[FILE-MAPPED-BOUNCE] publication-throws bytes=%zu threw=%d parked %zu -> %zu\n", bytes,
+    expect_readback(c, f, q, r, /*copied=*/true);
+    fprintf(stderr, "[FILE-MAPPED-BOUNCE] publication-throws bytes=%zu threw=%d parked %zu -> %zu\n", r.bytes,
             threw ? 1 : 0, retained_before, retained_after);
-    // The copy is done, so the parked owners may go.
+    // The copy is done, so the parked owners may go, and nothing else in this child would let them go: left parked,
+    // they keep the destination, the mapping and the stage live after the fixture releases its own handles.
     release_graph_retained_handles();
     return c.status();
 }
