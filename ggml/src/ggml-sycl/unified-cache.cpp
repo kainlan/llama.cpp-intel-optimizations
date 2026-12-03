@@ -10835,6 +10835,12 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id       
                     result.event = entry.ready_event;
                 }
                 result.ok = true;
+            } else if (it != entries_.end() && it->second.retired && it->second.allocation_released_via_owner &&
+                       it->second.in_use_count.load() == 0 && it->second.state != cache_entry_state::EVICTING) {
+                // A zone miss took the kept room: the revive found its record gone and marked the entry as holding
+                // nothing. The finalize's own test holds, so it goes here, and the miss below stages the key afresh.
+                remap_or_erase_id_mapping_locked(it->first.id, it->first);
+                (void) erase_entry_locked(it);
             }
         }
         // The replaced mirror owns a cache lease: drop it with neither lock held.
@@ -15411,6 +15417,11 @@ size_t unified_cache::evict_one(size_t /* new_size */) {
         if (entry.state == cache_entry_state::EVICTING) {
             continue;  // Already being evicted asynchronously
         }
+        // A listed room is a zone miss's to take, and the miss orders its release behind the fill's write alone: an
+        // eviction's device-to-host copy would read the block with no event the miss sees.
+        if (entry.retired_room_sequence != 0) {
+            continue;
+        }
         if (entry.state == cache_entry_state::IN_PROGRESS) {
             if (entry.has_ready_event && event_complete(entry.ready_event)) {
                 entry.state           = cache_entry_state::READY;
@@ -17886,6 +17897,51 @@ size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
     }
     taken.clear();
     return released;
+}
+
+size_t unified_cache::reclaim_retired_room(vram_zone_id zone, size_t size) {
+    // A kept block went back to the allocators KV and WEIGHT share; no other zone draws on them.
+    if (size == 0 || arena_allocator_group_index(zone) != arena_allocator_group_index(vram_zone_id::WEIGHT)) {
+        return 0;
+    }
+    // A computing graph may read a block through a pointer it resolved with no lease: until graph compute orders those
+    // reads against a reclaim, a miss under it takes nothing. The flag alone does not say a graph computes: the
+    // in-graph expert stages clear it around their stage so that eviction can run (ggml-sycl.cpp,
+    // ggml_sycl_update_moe_ptr_table and the two layout materializers), and their miss lands here. The in-flight count
+    // is held for the whole of a graph compute and no stage lowers it.
+    if (unified_cache_is_graph_compute_active() || ggml_sycl_graph_inflight_count() != 0) {
+        return 0;
+    }
+    // The shortfall in total bytes, or the whole request when the zone has the bytes but no block for them.
+    const size_t      free_bytes = zone_available(zone);
+    const size_t      want       = free_bytes < size ? size - free_bytes : size;
+    retired_room_list taken;
+    {
+        std::lock_guard<std::mutex> guard(retired_room_mutex_);
+        size_t                      bytes = 0;
+        for (auto it = retired_rooms_.begin(); it != retired_rooms_.end() && bytes < want;) {
+            const auto next = std::next(it);
+            // The count only picks which rooms to try; the release itself is the reset below. While the record is
+            // listed nothing copies its owner except under this lock, so a count of one stays one until the reset. A
+            // second holder (a fill's copy record the retained store has not dropped) keeps the room listed: dropping
+            // the record's reference now would free nothing. The status read does not wait, and on a queue with
+            // profiling it reads not ready.
+            if (it->second.owner.owner_use_count() == 1 &&
+                reclaim_event_ready_nonblocking(it->second.last_write_event)) {
+                bytes += it->second.bytes;
+                taken.insert(retired_rooms_.extract(it));
+            }
+            it = next;
+        }
+        // The free bytes and every ready room together are short of the request, so no reclaim can place it: taking
+        // the rooms would only cost each kept entry its revive. They stay listed.
+        if (free_bytes + bytes < size) {
+            while (!taken.empty()) {
+                retired_rooms_.insert(taken.extract(taken.begin()));
+            }
+        }
+    }
+    return release_retired_room_owners(taken);
 }
 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
@@ -31896,6 +31952,30 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
     if (allocation_id == 0) allocation_id = unified_cache_mint_retention_identity();
     if (allocation_id == 0) return nullptr;
 
+    // A request the zone has no block for reclaims its shortfall from the kept rooms in the same call, and is tried
+    // again (ruling 2026-11-28). An attempt refused for room registered nothing under the identity, so the retry reuses
+    // it. A reclaim that returns bytes takes records off a finite list, so the loop ends; one that returns none is the
+    // answer.
+    for (;;) {
+        zone_alloc_miss miss = zone_alloc_miss::NONE;
+        void * ptr = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context, &miss);
+        if (ptr != nullptr || miss != zone_alloc_miss::NO_ROOM) {
+            return ptr;
+        }
+        if (reclaim_retired_room(zone, size) == 0) {
+            return nullptr;
+        }
+    }
+}
+
+void * unified_cache::zone_alloc_once(vram_zone_id                         zone,
+                                      size_t                               size,
+                                      size_t                               align,
+                                      uint64_t                             allocation_id,
+                                      arena_authority::allocation_record * exact,
+                                      zone_registry_commit_fn              registry_commit,
+                                      void *                               registry_context,
+                                      zone_alloc_miss *                    miss) {
     // Audit-only: measure whether alloc/free time is even visible against graph
     // execution. Per the pre-registered rule (llama.cpp-iiff c-c1n3), if it is
     // noise the allocator question closes itself.
@@ -31991,6 +32071,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
             if (exact) *exact = committed;
             return ptr;
         }
+        *miss = zone_alloc_miss::NO_ROOM;
         if (profile_active) {
             const size_t idx = static_cast<size_t>(zone);
             t_arena_pp_profile.zone_alloc_calls[idx]++;
@@ -32068,6 +32149,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
         if (exact) *exact = committed;
         return ptr;
     }
+    *miss = zone_alloc_miss::NO_ROOM;
     if (scratch) {
         zone_scratch_use_note_miss(scratch_zone_use_, size);
     }

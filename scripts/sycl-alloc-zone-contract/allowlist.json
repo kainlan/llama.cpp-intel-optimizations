@@ -487,6 +487,14 @@
       "reason": "The expert loan's exact-owner check (llama.cpp-mwmr, tracker ruling c-sepd): a resident expert's AOS device entry is lent only when its direct_alloc_owner is held by the entry alone, under direct_stage_mutex_ and rw_mutex_. A count other than 1 means a copy, a recording or a view still retains the storage, so the loan refuses the whole triplet with \"storage still referenced\" before anything is copied or published. The count decides a refusal, never a free: the lent entry is retired, and its storage is released by the deferred-free pass only when its last handle drops, as for any retired entry. This is the residual refusal of the design's replace_within classification (a non-zero residual is SHARED, old unconsumed), applied to a loan."
     },
     {
+      "id": "E-L-RETIRED-ROOM-SOLE-OWNER",
+      "code": "L-CALLER",
+      "file": "unified-cache.cpp",
+      "function": "unified_cache::reclaim_retired_room",
+      "count": 1,
+      "reason": "A KV or WEIGHT zone miss takes kept rooms off the retired-room list, under retired_room_mutex_. A count other than 1 means a second holder (a fill's copy record the retained store has not dropped yet) still keeps the block, so dropping the record's reference would give no room back: the miss leaves that record listed and tries the next. The count picks which records to take, never a free: a taken record's owner is released by release_retired_room_owners() through mem_handle::reset_owned_allocation(), which frees the block only when that owner is its last holder. While a record is listed nothing copies its owner except under the same lock, so a count of 1 read under the lock is still 1 at the release."
+    },
+    {
       "id": "E-KJOC-ASYNC-HANDLER",
       "code": "G-CATCH",
       "file": "common.cpp",
