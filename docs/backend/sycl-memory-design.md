@@ -156,8 +156,9 @@ Terms:
   resurrected.
 - Today's `transition_to_retired_locked` sets this state's precursor, and it is reaped eagerly (see "Today's code").
 - *Reap* (today's code): the deferred-free walk erases a ready retired entry and returns its room, or releases a ready
-  deferred free.
-- *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire.
+  deferred free. A revivable retire whose room the walk lists (the first term) is not reaped: the entry stays.
+- *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire; a
+  revivable retire whose room it lists ends later, at a revive, a release of the entry or a teardown.
 - *Re-hit*: a later lookup of the same key.
 
 **Where reclaim happens, under the design.**
