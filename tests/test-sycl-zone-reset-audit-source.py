@@ -439,9 +439,9 @@ def evaluate(cache, backend, common, header):
             in zone_alloc_once
             and re.search(r"zone_alloc_once\(zone,[^;]*&miss,\s*reclaimed != 0\);", zone_alloc) is not None
             and precedes(timer, "t->alloc_ns.fetch_add(", "if (counts_call) {")
-            and precedes(timer, "if (counts_call) {", "t->alloc_calls.fetch_add(")
-            and precedes(timer, "if (counts_call) {", "t->alloc_bytes.fetch_add(")
-            and precedes(timer, "if (counts_call) {", "t->allocs_this_graph.fetch_add("),
+            and guard_block_contains(timer, r"if \(counts_call\)", r"t->alloc_calls\.fetch_add\(")
+            and guard_block_contains(timer, r"if \(counts_call\)", r"t->alloc_bytes\.fetch_add\(")
+            and guard_block_contains(timer, r"if \(counts_call\)", r"t->allocs_this_graph\.fetch_add\("),
         'zone_free is timed':
             "zone_audit_timer" in zone_free,
         'host_zone_alloc is timed':
@@ -681,6 +681,11 @@ MUTANTS = {
         "cache",
         [("zone_audit_vram_timing(zone), false, size, !after_reclaim);",
           "zone_audit_vram_timing(zone), false, size, true);")]),
+    # The call counted outside the guard: the retry after a reclaim counts a second call all the same.
+    "a placement a reclaim rescued is counted as one zone_alloc call (the call counted outside the guard)": (
+        "cache",
+        [("            if (counts_call) {\n                t->alloc_calls.fetch_add(1, std::memory_order_relaxed);\n",
+          "            t->alloc_calls.fetch_add(1, std::memory_order_relaxed);\n            if (counts_call) {\n")]),
 }
 
 

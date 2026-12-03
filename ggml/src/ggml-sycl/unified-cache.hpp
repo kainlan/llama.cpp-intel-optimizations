@@ -6890,12 +6890,12 @@ class unified_cache {
         // The entry's last write, the one event the record orders a release behind. The room is listed only once
         // nothing holds the entry, and only a revive, which takes the record out under retired_room_mutex_ first,
         // leases a retired entry again. A zone miss (reclaim_retired_room) releases a record behind this event alone,
-        // with no drain. That holds on one rule: every other command on the block is a reader that held a lease until
-        // its kernel's event, so none is in flight once nothing holds the entry. A graph compute's read through a
-        // pointer resolved with no lease is outside that rule: the miss's gate covers only the graph's host call, so
-        // no caller may list a room while such a read of its block can outlive that call; a caller that lists rooms
-        // must first order those reads against the miss. A teardown releases a record only after a device drain
-        // that completed (reclaim_scope::ALL_READY).
+        // with no drain, on one rule: every other command on the block is a reader that holds the entry until its
+        // kernel's event. Three reads are outside it: a graph compute's read through a pointer resolved with no lease
+        // (the miss's gate covers only the graph's host call), ggml_sycl_retain_expert_entry_leases_until_event, which
+        // keeps only the leases that still resolve, and ggml_sycl_get_data_ptr_slow's lookup() arm, which keeps its
+        // pointer with no lease. No caller may list a room until each is ordered against the miss. A teardown releases
+        // a record only after a device drain that completed (reclaim_scope::ALL_READY).
         sycl::event last_write_event;
     };
 

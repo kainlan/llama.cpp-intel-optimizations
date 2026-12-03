@@ -7,9 +7,11 @@ A revivable retire keeps its entry, and the finalize moves the block's owner int
 of the key takes the record back; a KV or WEIGHT zone miss takes the oldest records its shortfall needs and releases
 their owners behind each record's last write alone, with no drain. That release is safe on one rule: a room is listed
 only once nothing holds its entry, and every device reader holds a lease or a counted copy of the owner until its
-kernel's event. The test-sycl-lazy-reclaim-mock cases check what the list does on values. This contract pins what a
-case cannot reach: who lists, who takes back and in what order, what runs under the list's lock, the teardown's
-release, the miss's gates, and the locks the release path takes. These checks pin it:
+kernel's event. The reads outside that rule, which retired_room_record's comment names, must be ordered against the
+miss before a production caller lists a room; this contract does not check them. The test-sycl-lazy-reclaim-mock cases
+check what the list does on values. This contract pins what a case cannot reach: who lists, who takes back and in
+what order, what runs under the list's lock, the teardown's release, the miss's gates, and the locks the release path
+takes. These checks pin it:
 
   R1  the finalize is the only lister, and a record holds an owner, its bytes and its last write, and no zone;
   R2  the take-back asserts that the entry names a record, and each of its three callers tests that first, once;

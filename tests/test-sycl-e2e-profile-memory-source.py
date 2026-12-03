@@ -54,7 +54,7 @@ def host_fallback_counter_sites(source: str) -> list[int]:
     return [pos for pos in positions(source, needle) if "void " not in source[max(0, pos - 8) : pos]]
 
 
-def test_unified_cache_records_host_fallback_and_zone_failures() -> None:
+def test_unified_cache_records_host_fallback() -> None:
     src = UNIFIED_CACHE.read_text(encoding="utf-8")
     assert '#include "e2e-profile.hpp"' in src
 
