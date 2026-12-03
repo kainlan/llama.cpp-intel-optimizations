@@ -2287,9 +2287,11 @@ void lazy_runtime_miss_leaves_a_kept_room(unified_cache * cache, sycl::queue & q
     }
     const size_t avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
     {
-        // Larger than the whole zone, so no block of it fits: the miss a reclaim would answer in KV or WEIGHT.
-        allocation_result runtime = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::RUNTIME,
-                                                                      runtime_capacity + EXPERT_BYTES, GRAIN);
+        // One room more than the zone's free bytes, so no block of it fits, while the free bytes and the kept room
+        // together cover it: the miss a reclaim would answer in KV or WEIGHT, whatever the RUNTIME zone holds. Sized
+        // from the capacity, the request passes the fit test only while the RUNTIME zone is wholly free.
+        allocation_result runtime = unified_cache_zone_allocate_owner(
+            MOCK_DEVICE, vram_zone_id::RUNTIME, cache->zone_available(vram_zone_id::RUNTIME) + EXPERT_BYTES, GRAIN);
         bool              listed  = false;
         (void) cache->test_expert_retired_room_listed(kept_key, &listed);
         const bool unchanged = cache->zone_available(vram_zone_id::WEIGHT) == avail_kept;
@@ -2368,6 +2370,78 @@ void lazy_miss_too_large_to_fit_takes_no_room(unified_cache * cache, sycl::queue
     CHECK(drain_retained_handles(true), "too large: the stage's retained copy did not drain");
     cache->process_deferred_frees_public();
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "too large: the room did not all come back");
+}
+
+// A miss takes the oldest ready kept rooms, and only as many as its shortfall needs: with two rooms listed and the zone
+// full, a miss of one room's size takes the older room alone. The newer one stays listed, and a re-stage of its key
+// revives it with no copy; a re-stage of the older key copies its source afresh. Taking every ready room, or the
+// newest first, fails here.
+void lazy_miss_takes_the_oldest_room_it_needs(unified_cache * cache, sycl::queue & q) {
+    std::printf("a WEIGHT zone miss takes the oldest kept room and no more:\n");
+    drain_deferred_frees(cache, q, "oldest");
+    host_source older_src(q, 0x6d);
+    host_source newer_src(q, 0x6e);
+    host_source new_src(q, 0x6f);
+    host_source older_again_src(q, 0x70);  // not the older block's bytes: a revive would read 0x6d
+    host_source newer_again_src(q, 0x71);  // other bytes: a copy would show them
+    CHECK(older_src.ptr != nullptr && newer_src.ptr != nullptr && new_src.ptr != nullptr &&
+              older_again_src.ptr != nullptr && newer_again_src.ptr != nullptr,
+          "oldest: malloc_host for a source failed");
+    if (!older_src.ptr || !newer_src.ptr || !new_src.ptr || !older_again_src.ptr || !newer_again_src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id older_key    = next_key();
+    const ggml_sycl_cache_id newer_key    = next_key();
+    const ggml_sycl_cache_id new_key      = next_key();
+    // Listed in this order, so the older room has the lower sequence.
+    if (!stage_a_kept_room(cache, q, older_key, older_src.ptr, "oldest") ||
+        !stage_a_kept_room(cache, q, newer_key, newer_src.ptr, "oldest")) {
+        return;
+    }
+    {
+        zone_fill fill(cache);
+        CHECK(fill.full, "oldest: the WEIGHT zone could not be filled");
+        raw_gate_closed     closed(cache->arena_total_size());
+        direct_stage_result staged = stage_expert(cache, q, new_key, new_src.ptr, nullptr);
+        if (staged.ok) {
+            staged.event.wait_and_throw();
+        }
+        bool older_listed = true;
+        bool newer_listed = false;
+        (void) cache->test_expert_retired_room_listed(older_key, &older_listed);
+        (void) cache->test_expert_retired_room_listed(newer_key, &newer_listed);
+        std::printf("  full zone, two kept rooms: stage in WEIGHT=%d, older room listed %d, newer room listed %d\n",
+                    staged.ok && cache->vram_owns(staged.ptr) ? 1 : 0, older_listed ? 1 : 0, newer_listed ? 1 : 0);
+        CHECK(staged.ok && cache->vram_owns(staged.ptr), "oldest: the stage did not land in the WEIGHT zone");
+        CHECK(!older_listed, "oldest: the miss did not take the older kept room");
+        CHECK(newer_listed, "oldest: the miss took the newer kept room, which its shortfall did not need");
+    }
+
+    direct_stage_result newer_again = stage_expert(cache, q, newer_key, newer_again_src.ptr, nullptr);
+    unsigned char       newer_byte  = 0;
+    if (newer_again.ok) {
+        newer_again.event.wait_and_throw();
+        q.memcpy(&newer_byte, newer_again.ptr, 1).wait();
+    }
+    direct_stage_result older_again = stage_expert(cache, q, older_key, older_again_src.ptr, nullptr);
+    unsigned char       older_byte  = 0;
+    if (older_again.ok) {
+        older_again.event.wait_and_throw();
+        q.memcpy(&older_byte, older_again.ptr, 1).wait();
+    }
+    std::printf("  re-stage of the newer key: ok=%d first byte=0x%02x; of the older key: ok=%d first byte=0x%02x\n",
+                newer_again.ok ? 1 : 0, newer_byte, older_again.ok ? 1 : 0, older_byte);
+    CHECK(newer_again.ok && newer_byte == 0x6e, "oldest: the re-stage of the newer key did not revive it");
+    CHECK(older_again.ok && older_byte == 0x70, "oldest: the re-stage of the older key did not copy its source afresh");
+
+    for (const ggml_sycl_cache_id & key : { new_key, newer_key, older_key }) {
+        (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "oldest");
+    }
+    q.wait();
+    CHECK(drain_retained_handles(true), "oldest: the stages' retained copies did not drain");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "oldest: the room did not all come back");
 }
 
 // Leaves one kept entry, its room held, for the shutdown, which must release it while the arena is still there, as
@@ -2462,6 +2536,7 @@ int main(int argc, char ** argv) {
     run_case("miss under graph compute", lazy_miss_under_graph_compute_takes_no_room, cache, q);
     run_case("RUNTIME miss leaves a kept room", lazy_runtime_miss_leaves_a_kept_room, cache, q);
     run_case("too large a miss takes no room", lazy_miss_too_large_to_fit_takes_no_room, cache, q);
+    run_case("a miss takes the oldest room it needs", lazy_miss_takes_the_oldest_room_it_needs, cache, q);
     // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
     run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
              q);
