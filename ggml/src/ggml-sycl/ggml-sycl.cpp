@@ -49602,9 +49602,9 @@ static void ggml_sycl_preload_model_weights() {
                         moe_cached++;
                         continue;
                     }
-                    // The file mapping this tensor's experts are staged from, when its buffer is one: each device
-                    // entry records it as its source's owner, so a later reader finds the expert's bytes in the
-                    // mapping by identity. Any other buffer hands none, and its entries record no owner.
+                    // The file mapping this tensor's experts are staged from, when its buffer is one: the per-expert
+                    // stage below hands it, so a reader finds a staged expert's bytes in it by its entry's record.
+                    // Other buffers hand none, and so do the alternate layouts' stages: their entries record no owner.
                     ggml_sycl::mem_handle expert_src_owner;
                     const bool expert_src_mapped = ggml_sycl_mapped_buffer_owner(tensor->buffer, &expert_src_owner);
                     for (int64_t e = 0; e < n_experts; ++e) {
