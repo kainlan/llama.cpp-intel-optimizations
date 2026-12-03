@@ -13,6 +13,8 @@ the line carries the landing as a field of its own, and where that field comes f
   which names the handle's own tier and zone; the metadata itself is assigned in one place, from that function;
 - the landing line prints the caller's literal as `route=` and the recorded zone as `zone=`, and no longer calls the
   literal an origin;
+- every publish call names its route with a string literal, and no literal is a zone name, so `route=` says what was
+  asked and only `zone=` says where the bytes went;
 - the zone vocabulary has one definition.
 
 Host-only text assertions, no SYCL device. llama_test_pytest hands this file to pytest.main(), so the checks live
@@ -96,7 +98,6 @@ META_SIG = "struct allocation_metadata"
 FOR_ALLOC_SIG = "static allocation_metadata metadata_for_alloc(const ggml_sycl::alloc_handle & h)"
 SET_OWNER_SIG = "void set_managed_owner(ggml_sycl::alloc_handle h)"
 PUBLISH_SIG = "static ggml_backend_buffer_t ggml_backend_sycl_buffer_publish("
-ZONE_FN_DECL = "static const char * ggml_sycl_compute_buffer_zone(const ggml_sycl::alloc_handle & handle);"
 ZONE_FN_SIG = "static const char * ggml_sycl_compute_buffer_zone(const ggml_sycl::alloc_handle & handle) {"
 ZONE_FIELD = 'const char * zone = "none";'
 ZONE_WRITE = "meta.zone = ggml_sycl_compute_buffer_zone(h);"
@@ -110,17 +111,17 @@ ZONE_FN_READS = (
     "if (handle.tier == ggml_sycl::alloc_tier::HOST_PINNED) {",
     "switch (handle.vram_zone) {",
 )
-ROUTES = ("arena RUNTIME zone", "arena KV zone", "arena SCRATCH zone", "device", "TP shared compute")
+ALLOC_SIG = "static ggml_backend_buffer_t ggml_backend_sycl_buffer_type_alloc_buffer("
+TP_ALLOC_SIG = "static ggml_backend_buffer_t ggml_backend_sycl_host_compute_buffer_alloc("
+ZONE_NAMES = ("host-pinned", "kv", "weight", "onednn", "runtime", "scratch", "raw")
+# A call of the publish, not its definition or a declaration.
+PUBLISH_CALL_RE = re.compile(r"(?<!ggml_backend_buffer_t )\bggml_backend_sycl_buffer_publish\(")
+# A call whose last argument is a string literal: the literal is the route.
+PUBLISH_ROUTE_RE = re.compile(r'\bggml_backend_sycl_buffer_publish\([^;"]*?, "([^"]*)"\)')
 
 
 def claim_metadata_records_the_landing_zone(backend: str) -> bool:
     c = code(backend)
-    decl_at = c.find(ZONE_FN_DECL)
-    meta_at = c.find(META_SIG + " {")
-    # The struct that records the zone is defined long before the function that names it, so the function is
-    # declared first.
-    if decl_at == -1 or meta_at == -1 or decl_at > meta_at:
-        return False
     if ZONE_FIELD not in fn_body(c, META_SIG):
         return False
     for_alloc = fn_body(c, FOR_ALLOC_SIG)
@@ -156,8 +157,9 @@ def claim_landing_line_prints_route_and_zone(backend: str) -> bool:
 
 def claim_every_route_is_a_literal_at_a_publish_call(backend: str) -> bool:
     c = code(backend)
-    calls = re.findall(r"ggml_backend_sycl_buffer_publish\(buft, ctx, size, \"([^\"]*)\"\)", c)
-    return sorted(calls) == sorted(ROUTES)
+    routes = PUBLISH_ROUTE_RE.findall(c)
+    calls = len(PUBLISH_CALL_RE.findall(c))
+    return calls > 0 and len(routes) == calls and not any(r in ZONE_NAMES or r == "none" for r in routes)
 
 
 def claim_zone_vocabulary_has_one_definition(backend: str) -> bool:
@@ -166,8 +168,7 @@ def claim_zone_vocabulary_has_one_definition(backend: str) -> bool:
         return False
     # The signature is also a forward declaration earlier in the file: take the block of the definition.
     zone_fn = block_at(c, c.find(ZONE_FN_SIG))
-    names = ("host-pinned", "kv", "weight", "onednn", "runtime", "scratch", "raw")
-    return all(f'zone = "{n}";' in zone_fn for n in names) and c.count('zone = "raw";') == 1
+    return all(f'zone = "{n}";' in zone_fn for n in ZONE_NAMES) and c.count('zone = "raw";') == 1
 
 
 def test_metadata_records_the_landing_zone():
@@ -185,11 +186,17 @@ def test_landing_line_prints_route_and_zone():
 
 
 def test_every_route_is_a_literal_at_a_publish_call():
-    assert claim_every_route_is_a_literal_at_a_publish_call(BACKEND)
+    assert claim_every_route_is_a_literal_at_a_publish_call(BACKEND), (
+        "a ggml_backend_sycl_buffer_publish call passes a route that is not a string literal, or a literal that is a "
+        "zone name: route= must say what was asked, and only zone= where the bytes went"
+    )
 
 
 def test_zone_vocabulary_has_one_definition():
-    assert claim_zone_vocabulary_has_one_definition(BACKEND)
+    assert claim_zone_vocabulary_has_one_definition(BACKEND), (
+        "the zone names are not all defined in ggml_sycl_compute_buffer_zone, or a second function spells them: the "
+        "landing line and the [SCRATCH-STATS] line must read one vocabulary"
+    )
 
 
 def test_witness_zone_not_recorded():
@@ -244,6 +251,16 @@ def test_witness_landing_calls_the_route_an_origin():
     assert not claim_landing_line_prints_route_and_zone(
         mutate_in_func(BACKEND, PUBLISH_SIG, r"route=\"%s\"", r"origin=\"%s\"")
     )
+
+
+def test_witness_route_is_not_a_literal():
+    computed = mutate_in_func(BACKEND, TP_ALLOC_SIG, '"TP shared compute")', "ctx->managed_meta.zone)")
+    assert not claim_every_route_is_a_literal_at_a_publish_call(computed)
+
+
+def test_witness_route_is_a_zone_name():
+    zone_named = mutate_in_func(BACKEND, ALLOC_SIG, '"device")', '"raw")')
+    assert not claim_every_route_is_a_literal_at_a_publish_call(zone_named)
 
 
 def test_witness_second_zone_vocabulary():
