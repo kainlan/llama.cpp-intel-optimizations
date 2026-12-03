@@ -6890,12 +6890,12 @@ class unified_cache {
         // The entry's last write, the one event the record orders a release behind. The room is listed only once
         // nothing holds the entry, and only a revive, which takes the record out under retired_room_mutex_ first,
         // leases a retired entry again. A zone miss (reclaim_retired_room) releases a record behind this event alone,
-        // with no drain. That holds on one rule: every other command on the block is a reader that held a lease until
-        // its kernel's event, so none is in flight once nothing holds the entry. A graph compute's read through a
-        // pointer resolved with no lease is outside that rule: the miss's gate covers only the graph's host call, so
-        // no caller may list a room while such a read of its block can outlive that call; a caller that lists rooms
-        // must first order those reads against the miss. A teardown releases a record only after a device drain
-        // that completed (reclaim_scope::ALL_READY).
+        // with no drain, on one rule: every other command on the block is a reader that holds the entry until its
+        // kernel's event. Three reads are outside it: a graph compute's read through a pointer resolved with no lease
+        // (the miss's gate covers only the graph's host call), ggml_sycl_retain_expert_entry_leases_until_event, which
+        // keeps only the leases that still resolve, and ggml_sycl_get_data_ptr_slow's lookup() arm, which keeps its
+        // pointer with no lease. No caller may list a room until each is ordered against the miss. A teardown releases
+        // a record only after a device drain that completed (reclaim_scope::ALL_READY).
         sycl::event last_write_event;
     };
 
@@ -6914,9 +6914,11 @@ class unified_cache {
     // Releases every listed room: a teardown's, after its device drain. Answers whether it took a record, whose entry
     // then names a record that is gone. rw_mutex_ held exclusively.
     bool                release_retired_rooms_after_drain_locked();
-    // Releases the owners of records already out of the list, with retired_room_mutex_ not held. A block that goes
-    // back may be named by a recorded graph or a resolved handle, as a finalize's release may be: this latches
-    // has_evictions_ and bumps the cache generation first. Returns the bytes that went back.
+    // Releases the owners of records already out of the list, with retired_room_mutex_ not held. It bumps the cache
+    // generation first and leaves has_evictions_ alone: the one recording behind the latch that bakes an expert
+    // pointer, a block graphlet, keeps a counted handle on its entry in its sink, which keeps the entry off the list;
+    // a fill's copy record that still holds the owner makes a miss's pick skip the room; a teardown releases after its
+    // device drain, with no model to replay. Returns the bytes that went back.
     size_t              release_retired_room_owners(retired_room_list & taken);
     bool        transition_to_retired_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept;
     // The inverse of transition_to_retired_locked(), with rw_mutex_ held exclusively: a retired entry is live again,
@@ -7435,7 +7437,10 @@ class unified_cache {
     // Why zone_alloc_once() returned nullptr: NO_ROOM when the zone's allocators had no block for the request, the one
     // refusal a reclaim can turn into a placement; NONE for every other one (a closed zone, a failed registration).
     enum class zone_alloc_miss { NONE, NO_ROOM };
-    // One placement attempt, zone_alloc()'s body, with the identity already minted. It writes only NO_ROOM to `*miss`.
+    // One placement attempt, zone_alloc()'s body, with the identity already minted. It writes only NO_ROOM to `*miss`,
+    // and of a refusal records only its time, the zone's smallest largest-free block and the SCRATCH zone's miss note:
+    // the refusal itself is zone_alloc()'s to record. `after_reclaim` marks the retry after a reclaim gave room back,
+    // which the zone audit times as part of the call the first attempt counted.
     void * zone_alloc_once(vram_zone_id                         zone,
                            size_t                               size,
                            size_t                               align,
@@ -7443,7 +7448,8 @@ class unified_cache {
                            arena_authority::allocation_record * exact,
                            zone_registry_commit_fn              registry_commit,
                            void *                               registry_context,
-                           zone_alloc_miss *                    miss);
+                           zone_alloc_miss *                    miss,
+                           bool                                 after_reclaim);
     bool arena_register_exact(vram_zone_id zone, uint64_t allocation_id, size_t offset, size_t extent) noexcept;
     void arena_unregister_exact(vram_zone_id zone, size_t offset) noexcept;
     bool arena_record_allocation_locked(vram_zone_id zone, void * ptr, uint64_t allocation_id,
@@ -8286,8 +8292,8 @@ class unified_cache {
     // to host, drop, or async evict.  Used by graph replay / persistent TG to know
     // that baked pointers may reference freed device memory.
     //
-    // Two releases leave it alone, each because something else already drops
-    // every recorded pointer to the storage (finalize_retired_entries_locked):
+    // Three releases leave it alone, each because something else already drops
+    // or holds every recorded pointer to the storage (finalize_retired_entries_locked):
     //   - an optional layout copy (a WOQ copy): only yield_optional_layouts_begin()
     //     releases one, and that transaction bumps the exec-graph epoch, and
     //     persistent TG never reads a WOQ copy;
@@ -8296,6 +8302,13 @@ class unified_cache {
     //     recorded before its next replay, and persistent TG refuses any graph
     //     with a MUL_MAT_ID, so it holds no expert pointer. A move whose
     //     publication did not run sets the latch through latch_evictions().
+    //   - a kept room a zone miss takes (release_retired_room_owners), and the
+    //     erase of an entry whose room went back in a zone miss or in a
+    //     teardown's release behind its drain (allocation_released_via_owner):
+    //     a block graphlet, the one recording behind the latch that bakes an
+    //     expert pointer, keeps a counted handle on the entry, which keeps it
+    //     off the retired-room list, and a fill's copy record that still holds
+    //     the owner makes a miss's pick skip the room.
     // A pressure eviction, a drop or an async evict of the same entry latches.
     //
     // It is a latch, but NOT a process-lifetime one: reclaim_weight_entries()

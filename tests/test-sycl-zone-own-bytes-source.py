@@ -179,13 +179,34 @@ def claim_no_arm_writes_a_counter_itself(uc: str) -> bool:
     return all(b for b in bodies) and not any(COUNTER_WRITE_RE.search(b) for b in bodies)
 
 
-# The calls zone_alloc()'s own body may make: the identity mint, the attempt and the miss's reclaim, which only gives
-# room back. Any other call could place a block outside the attempt, where no check above reads it.
-ENTRY_CALLS = {"if", "for", "unified_cache_mint_retention_identity", "zone_alloc_once", "reclaim_retired_room"}
+# The calls zone_alloc()'s own body may make: the identity mint, the attempt, the miss's reclaim, which only gives
+# room back, and the two helpers that record the call once (a refusal, a placement a reclaim rescued), which record
+# and place nothing. Any other call could place a block outside the attempt, where no check above reads it.
+ENTRY_NOTES = ("static void zone_alloc_note_refused(", "static void zone_alloc_note_reclaimed(")
+ENTRY_CALLS = {
+    "if",
+    "for",
+    "unified_cache_mint_retention_identity",
+    "zone_alloc_once",
+    "reclaim_retired_room",
+    "zone_alloc_note_refused",
+    "zone_alloc_note_reclaimed",
+}
+NOTE_CALLS = {
+    "if",
+    "arena_pp_profile_active",
+    "e2e_tg_profile_enabled",
+    "e2e_tg_profile_record_cache_event",
+    "sycl_timeline_enabled",
+    "snprintf",
+    "sizeof",
+    "GGML_SYCL_TIMELINE_SCOPE",
+}
 
 
 def claim_entry_places_only_through_the_attempt(uc: str) -> bool:
     entry = fn_body(code(uc), ENTRY_SIG)
+    notes = [fn_body(code(uc), sig) for sig in ENTRY_NOTES]
     calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", entry))
     returned = re.findall(r"\breturn\b\s*([^;]*);", entry)
     ptr_sources = re.findall(r"\bptr\s*=(?!=)\s*([^;]*);", entry)
@@ -206,6 +227,10 @@ def claim_entry_places_only_through_the_attempt(uc: str) -> bool:
         # ... it calls the attempt, and nothing else it calls can place a block ...
         and "zone_alloc_once" in calls
         and calls <= ENTRY_CALLS
+        # ... the two record helpers among them, which write no zone counter and call only the profilers ...
+        and all(notes)
+        and not any(COUNTER_WRITE_RE.search(n) or RAW_ALLOCATOR_RE.search(n) for n in notes)
+        and all(set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", n)) <= NOTE_CALLS for n in notes)
         # ... and the only block it returns is one the attempt returned
         and bool(ptr_sources)
         and all(source.startswith("zone_alloc_once(") for source in ptr_sources)
@@ -377,7 +402,7 @@ def test_witness_free_bypasses_the_helper():
 
 
 ENTRY_MISS = "zone_alloc_miss miss = zone_alloc_miss::NONE;"
-ENTRY_GIVE_UP = "if (reclaim_retired_room(zone, size) == 0) { return nullptr; }"
+ENTRY_GIVE_UP = "if (room == 0) { zone_alloc_note_refused(zone, size); return nullptr; }"
 
 
 def test_witness_entry_writes_a_counter():
@@ -428,7 +453,19 @@ def test_witness_entry_places_a_block_after_the_miss():
             UC,
             ENTRY_SIG,
             ENTRY_GIVE_UP,
-            "if (reclaim_retired_room(zone, size) == 0) { return zone_alloc_raw_device(zone, size, align); }",
+            "if (room == 0) { zone_alloc_note_refused(zone, size); return zone_alloc_raw_device(zone, size, align); }",
+        )
+    )
+
+
+def test_witness_a_record_helper_places_a_block():
+    # a record helper that places what the attempt refused: zone_alloc() would call something that places a block
+    assert not claim_entry_places_only_through_the_attempt(
+        mutate_in_func(
+            UC,
+            ENTRY_NOTES[0],
+            "if (arena_pp_profile_active()) {",
+            "(void) zone_alloc_raw_device(zone, size, 256); if (arena_pp_profile_active()) {",
         )
     )
 

@@ -98,6 +98,8 @@ inline const std::vector<mutant_name> & mutant_names() {
         { "seg-record-guard-removed",  scratch_test_mutant::SEG_RECORD_GUARD_REMOVED  },
         { "seg-immediate-return",      scratch_test_mutant::SEG_IMMEDIATE_RETURN      },
         { "unregistered-host-allowed", scratch_test_mutant::UNREGISTERED_HOST_ALLOWED },
+        { "hold-parks-nothing",        scratch_test_mutant::HOLD_PARKS_NOTHING        },
+        { "refusal-unreported",        scratch_test_mutant::REFUSAL_UNREPORTED        },
     };
     return names;
 }

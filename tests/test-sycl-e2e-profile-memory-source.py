@@ -54,7 +54,7 @@ def host_fallback_counter_sites(source: str) -> list[int]:
     return [pos for pos in positions(source, needle) if "void " not in source[max(0, pos - 8) : pos]]
 
 
-def test_unified_cache_records_host_fallback_and_zone_failures() -> None:
+def test_unified_cache_records_host_fallback() -> None:
     src = UNIFIED_CACHE.read_text(encoding="utf-8")
     assert '#include "e2e-profile.hpp"' in src
 
@@ -69,15 +69,105 @@ def test_unified_cache_records_host_fallback_and_zone_failures() -> None:
         _, gate_close = assert_record_is_gated(src, record)
         assert f'e2e_tg_profile_record_cache_event("host_fallback", {bytes_arg}, 0.0)' in src[record:gate_close]
 
-    zone_begin = src.index("void * unified_cache::zone_alloc")
-    zone_end = src.index("bool unified_cache::zone_free(", zone_begin)
-    zone_body = src[zone_begin:zone_end]
-    assert zone_body.count("zone_alloc_failures") == 2
-    zone_records = positions(zone_body, 'e2e_tg_profile_record_cache_event("zone_alloc_failed"')
-    assert len(zone_records) == 2
-    for record in zone_records:
-        _, gate_close = assert_record_is_gated(zone_body, record)
-        assert 'e2e_tg_profile_record_cache_event("zone_alloc_failed", size, 0.0)' in zone_body[record:gate_close]
+
+ZONE_ALLOC = "void * unified_cache::zone_alloc("
+ZONE_ALLOC_ONCE = "void * unified_cache::zone_alloc_once("
+NOTE_REFUSED = "static void zone_alloc_note_refused("
+NOTE_RECLAIMED = "static void zone_alloc_note_reclaimed("
+REFUSED_RECORD = 'e2e_tg_profile_record_cache_event("zone_alloc_failed", size, 0.0)'
+RECLAIMED_RECORD = 'e2e_tg_profile_record_cache_event("zone_alloc_reclaimed", size, 0.0)'
+REFUSED_CALL = "zone_alloc_note_refused(zone, size);"
+RECLAIMED_CALL = "zone_alloc_note_reclaimed(size, reclaimed);"
+RESCUED_TEST = "if (ptr != nullptr && reclaimed != 0) {"
+
+
+def function_body(source: str, signature: str) -> str:
+    begin = source.find(signature)
+    if begin < 0:
+        return ""
+    return source[begin : matching_brace(source, source.index("{", begin)) + 1]
+
+
+def gated_records(body: str, record: str) -> bool:
+    """Whether `body` makes `record` once, inside an `if (e2e_tg_profile_enabled())` block that waits for nothing.
+    An ungated record answers False rather than raising, so the caller names the claim it breaks."""
+    found = positions(body, record)
+    if len(found) != 1:
+        return False
+    try:
+        _, gate_close = assert_record_is_gated(body, found[0])
+    except (AssertionError, ValueError):
+        return False
+    return record in body[found[0] : gate_close]
+
+
+def zone_record_violations(src: str) -> list[str]:
+    """A zone placement is recorded once. The attempt runs again after a reclaim that gave room back, so it records no
+    failure: zone_alloc() records a refusal once, after the reclaim gave nothing, and a placement a reclaim rescued
+    once, as reclaimed."""
+    entry = function_body(src, ZONE_ALLOC)
+    attempt = function_body(src, ZONE_ALLOC_ONCE)
+    refused = function_body(src, NOTE_REFUSED)
+    reclaimed = function_body(src, NOTE_RECLAIMED)
+    if not (entry and attempt and refused and reclaimed):
+        return ["zone_alloc, its attempt or one of its two record helpers is missing"]
+    found = []
+    if "zone_alloc_failures" in attempt or "e2e_tg_profile_record_cache_event" in attempt:
+        found.append("the attempt records a failure, so a placement a reclaim rescued is also recorded as failed")
+    if refused.count("zone_alloc_failures") != 1 or not gated_records(refused, REFUSED_RECORD):
+        found.append("the refusal helper does not count one failure and make one gated record")
+    if src.count('e2e_tg_profile_record_cache_event("zone_alloc_failed"') != 1:
+        found.append("a zone refusal is recorded at a site other than the refusal helper")
+    if not gated_records(reclaimed, RECLAIMED_RECORD):
+        found.append("the reclaimed-placement helper does not make one gated record")
+    give_up = entry.find(REFUSED_CALL)
+    if entry.count(REFUSED_CALL) != 1 or not (
+        0 <= entry.find("reclaim_retired_room(zone, size)") < give_up < entry.find("return nullptr;", give_up)
+    ):
+        found.append("zone_alloc does not record its refusal once, after the reclaim, before it answers nullptr")
+    rescued = entry.find(RESCUED_TEST)
+    if (
+        entry.count(RECLAIMED_CALL) != 1
+        or rescued < 0
+        or entry.find(RECLAIMED_CALL) > matching_brace(entry, entry.index("{", rescued))
+    ):
+        found.append("zone_alloc does not record a placement a reclaim rescued once, and only that placement")
+    return found
+
+
+def test_a_zone_placement_is_recorded_once() -> None:
+    assert zone_record_violations(UNIFIED_CACHE.read_text(encoding="utf-8")) == []
+
+
+def _mutated(old: str, new: str) -> str:
+    src = UNIFIED_CACHE.read_text(encoding="utf-8")
+    assert src.count(old) == 1, f"witness anchor {old!r} is not in the source once"
+    return src.replace(old, new, 1)
+
+
+def test_witness_the_attempt_records_its_failure() -> None:
+    # the record before the reclaim: a placement the reclaim rescues is a failure and a placement both
+    mutated = _mutated("        *miss = zone_alloc_miss::NO_ROOM;\n        if (profile_active) {",
+                       "        *miss = zone_alloc_miss::NO_ROOM;\n        if (e2e_tg_profile_enabled()) {\n"
+                       "            " + REFUSED_RECORD + ";\n        }\n        if (profile_active) {")
+    assert "the attempt records a failure" in " ".join(zone_record_violations(mutated))
+
+
+def test_witness_every_placement_is_recorded_as_reclaimed() -> None:
+    mutated = _mutated(RESCUED_TEST, "if (ptr != nullptr) {")
+    assert "rescued once" in " ".join(zone_record_violations(mutated))
+
+
+def test_witness_the_refusal_is_not_recorded() -> None:
+    mutated = _mutated("            " + REFUSED_CALL + "\n", "")
+    assert "does not record its refusal" in " ".join(zone_record_violations(mutated))
+
+
+def test_witness_the_refusal_record_is_not_gated() -> None:
+    # the refusal recorded whether or not the profile is on
+    mutated = _mutated("    if (e2e_tg_profile_enabled()) {\n        " + REFUSED_RECORD + ";\n    }\n",
+                       "    " + REFUSED_RECORD + ";\n")
+    assert "one gated record" in " ".join(zone_record_violations(mutated))
 
 
 def test_peer_host_bounce_measure_records_transfer_stage() -> None:

@@ -5460,6 +5460,19 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
+# Source gate for the failed pinned staging attempt's [STAGE-TRACE] line: alloc_pinned_stage_handle prints it only
+# through stage_alloc_failure_line_due after counting every failure, the terminal entry point and each attempt of
+# mem_copy_submit pass the class of what follows their failure, a refusing caller's stage passes the non-terminal one,
+# and the success line is unchanged. sycl-stage-trace-sampling checks the decision. Host-only, reads the source as
+# text. Same registration shape as test-sycl-chunk-lease-holder-source above.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-stage-trace-sampling-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-stage-trace-sampling-source.py
+        LABEL "sycl;python;source-assert;mutation"
+        TIMEOUT 120)
+endif()
+
 # Source gate for the MXFP4 MoE decode reuse store's graph-local handles: the graph compute drops them on every exit
 # after its start, so the last graph's copy of a tensor handle cannot hold an arena chunk lease into a model release.
 # Host-only, reads the sources as text. Same registration shape as test-sycl-last-release-source above.
@@ -6036,6 +6049,18 @@ if (Python3_Interpreter_FOUND)
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-expert-loan-source.py
         LABEL "sycl;python;source-assert"
         TIMEOUT 120)
+endif()
+
+# The retired-room list a revivable retire keeps a device expert's block on: the finalize alone lists, every take-back
+# tests first, the list is touched only under its leaf lock with no owner dropped there, a teardown releases rooms only
+# behind a drain, and a KV or WEIGHT zone miss reclaims once, past its group check and its graph gate, for its
+# shortfall, behind each record's last write, with no caller's lock taken again by the release. Run WITH --self-test so
+# each mutant is caught by the pin it names. Text only: no device, no model.
+if (Python3_Interpreter_FOUND)
+    add_test(NAME test-sycl-retired-room-list-source
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-retired-room-list-source.py --self-test)
+    set_tests_properties(test-sycl-retired-room-list-source PROPERTIES
+        LABELS "sycl;source;source-contract;hostonly;python" TIMEOUT 120)
 endif()
 
 # FlashAttention's persistent device buffers (the staged sinks, mask and rel bias operands, the auto-V2 partition

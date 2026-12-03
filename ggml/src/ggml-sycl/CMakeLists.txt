@@ -2700,6 +2700,21 @@ set_tests_properties(sycl-chunk-lease-holders PROPERTIES
     TIMEOUT 60
 )
 
+# Which failed pinned staging attempts print their [STAGE-TRACE] line (stage-trace-sampling.hpp): header-only and
+# SYCL-free, so it needs neither SYCL_LINK_ONLY_TEST_OPTIONS nor ggml-base. The source contract
+# tests/test-sycl-stage-trace-sampling-source.py pins that alloc_pinned_stage_handle asks it.
+add_executable(test-stage-trace-sampling
+    tests/test-stage-trace-sampling.cpp
+)
+target_include_directories(test-stage-trace-sampling PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+add_test(NAME sycl-stage-trace-sampling COMMAND test-stage-trace-sampling)
+set_tests_properties(sycl-stage-trace-sampling PROPERTIES
+    LABELS "sycl;hostonly"
+    TIMEOUT 60
+)
+
 # The same suite under ThreadSanitizer (llama.cpp-moua L4 1a fold). Three of the
 # registry's guarantees -- the slot table's shared_lock pin in claim(), the slot
 # spin lock's acquire/release ordering and the generation read under that lock --
@@ -9529,7 +9544,13 @@ if not [l for l in compiled.splitlines() if "failpoint" in l.lower()]:
     ggml_sycl_scratch_return_test(test-sycl-file-mapped-stream-refusal TIMEOUT 120 MUTANTS
         refusal-after-copy-fn with-copy-fn
             "FAIL \\[with-copy-fn\\] stream_dma over a FILE_MAPPED view with a copy_fn was not refused")
-    ggml_sycl_scratch_return_test(test-sycl-file-mapped-bounce TIMEOUT 120)
+    # The file-mapping copy's two exits no other case reaches: the owner hold made a plain struct parks nothing when the
+    # publication throws, and a refused stage left unreported reads as a copy.
+    ggml_sycl_scratch_return_test(test-sycl-file-mapped-bounce TIMEOUT 120 MUTANTS
+        hold-parks-nothing publication-throws
+            "FAIL \\[publication-throws\\] the parked-handle count rose by 0 after the publication threw, expected 3"
+        refusal-unreported refused
+            "FAIL \\[refused\\] mem_copy_from_file_mapping_async did not set \\*refused when its stage was refused")
     ggml_sycl_scratch_return_test(test-sycl-file-mapped-expert-owner TIMEOUT 120)
     ggml_sycl_scratch_return_test(test-sycl-file-mapped-resolve-abort TIMEOUT 120)
     # register_host_expert and register_host_weight refuse a pointer no registry knows (§4.8, §7 C6). It reads no

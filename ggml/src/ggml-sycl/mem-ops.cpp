@@ -2,6 +2,8 @@
 
 #include "common.hpp"
 #include "ggml-impl.h"
+#include "scratch-test-mutant.hpp"
+#include "stage-trace-sampling.hpp"
 #include "sycl-kernel-profiler.hpp"
 
 #include <algorithm>
@@ -332,6 +334,8 @@ static bool stage_trace_enabled() {
 
 static std::atomic<uint64_t> g_stage_alloc_ok{ 0 };
 static std::atomic<uint64_t> g_stage_alloc_fail{ 0 };
+// Non-terminal failures only: the ordinal stage_alloc_failure_line_due samples their lines by.
+static std::atomic<uint64_t> g_stage_alloc_nonterminal_fail{ 0 };
 static std::atomic<uint64_t> g_stage_retained{ 0 };
 static std::atomic<uint64_t> g_stage_waited{ 0 };
 static std::atomic<size_t>   g_stage_zone_peak{ 0 };
@@ -341,10 +345,13 @@ static std::atomic<size_t>   g_stage_zone_peak{ 0 };
 static std::atomic<uint64_t> g_stage_graph_any_seen{ 0 };
 static std::atomic<uint64_t> g_stage_graph_self_seen{ 0 };
 
-// Sample the STAGING zone and print one line.  Always called on FAILURE even
-// when tracing is off -- the abort that follows is the one event where the
-// occupancy at the moment of failure is the whole story, and losing it costs a
-// GPU run to recover.
+// Sample the STAGING zone and print one line.  With tracing off a success
+// returns at once, and a failure is passed here only when
+// stage_alloc_failure_line_due picks it: every attempt of a terminal staging
+// request, whose caller aborts or fails the operation next -- the one event
+// where the occupancy at the moment of failure is the whole story, and losing
+// it costs a GPU run to recover -- and a sample of the non-terminal ones, which
+// the caller answers itself and which can repeat once per copy.
 // RE-AIMED (llama.cpp-480a, round 2).  Round 1 read
 // unified_cache_host_zone_used(STAGING) and printed 0 on all 76,441 lines while
 // 65,635 staging allocations SUCCEEDED -- the empty-probe trap in pure form.
@@ -426,10 +433,11 @@ static void stage_trace_sample(const char * where,
                                size_t       bytes,
                                bool         ok,
                                int          device,
-                               int          usm_param  = -1,
-                               int          graph_self = -1,
-                               int          graph_any  = -1,
-                               int          alloc_err  = -1) {
+                               int          usm_param          = -1,
+                               int          graph_self         = -1,
+                               int          graph_any          = -1,
+                               int          alloc_err          = -1,
+                               uint64_t     nonterminal_fail_n = 0) {
     // GATE THE ACCOUNTING, NOT ONLY THE PRINT.
     //
     // Everything below -- the cache lookup (a shared_mutex read lock), five
@@ -442,6 +450,8 @@ static void stage_trace_sample(const char * where,
     // on the !ok path the accounting must still run BEFORE the print: the
     // failure line's whole value is the reservoir state at the instant it
     // failed, and a print with unpopulated fields would be worse than no print.
+    // A failure the caller's sampling skips never gets here, so it pays for none
+    // of it either.
     // Emit when (!ok || enabled); so return early on its negation, (ok && !enabled).
     if (ok && !stage_trace_enabled()) {
         return;
@@ -480,12 +490,21 @@ static void stage_trace_sample(const char * where,
     }
     const int usm_eff = (usm_param < 0 || graph_any < 0) ? -1 : ((usm_param || graph_any) ? 1 : 0);
 
+    // A sampled failure line ends with its ordinal among the non-terminal
+    // failures, so a reader sees that lines were skipped and how many: the
+    // ordinals of two consecutive sampled lines differ by one more than the
+    // number of non-terminal failures skipped between them.
+    char sampled[48] = "";
+    if (nonterminal_fail_n != 0) {
+        snprintf(sampled, sizeof(sampled), " nonterminal_fail_n=%llu", (unsigned long long) nonterminal_fail_n);
+    }
+
     const unsigned long long allocs = g_stage_alloc_ok.load(std::memory_order_relaxed);
     fprintf(stderr,
             "[STAGE-TRACE] where=%s cohort=%s bytes=%zu ok=%d dev=%d alloc_ok=%llu alloc_fail=%llu "
             "retained=%llu waited=%llu committed=%zu peak=%zu budget=%zu chunks=%zu zone_used=%zu "
             "zone_cap=%zu scratch_used=%zu scratch_cap=%zu alloc_err=%d(%s) usm_param=%d graph_self=%d "
-            "graph_any=%d usm_eff=%d graph_any_n=%llu graph_self_n=%llu%s%s\n",
+            "graph_any=%d usm_eff=%d graph_any_n=%llu graph_self_n=%llu%s%s%s\n",
             where, cohort ? cohort : "?", bytes, ok ? 1 : 0, device, allocs,
             (unsigned long long) g_stage_alloc_fail.load(std::memory_order_relaxed),
             (unsigned long long) g_stage_retained.load(std::memory_order_relaxed),
@@ -495,7 +514,7 @@ static void stage_trace_sample(const char * where,
             graph_any, usm_eff, (unsigned long long) g_stage_graph_any_seen.load(std::memory_order_relaxed),
             (unsigned long long) g_stage_graph_self_seen.load(std::memory_order_relaxed),
             (committed == 0 && allocs > 0) ? " RESERVOIR-UNMAPPED" : "",
-            cumulative_continuous ? "" : " CUMULATIVE-GATED");
+            cumulative_continuous ? "" : " CUMULATIVE-GATED", sampled);
 }
 
 void stage_trace_mark(const char * tag) {
@@ -528,13 +547,14 @@ void stage_trace_mark(const char * tag) {
 static constexpr int k_stage_alloc_retries  = 4;
 static constexpr int k_stage_alloc_retry_us = 2000;
 
-static bool alloc_pinned_stage_handle(size_t        size,
-                                      sycl::queue & queue,
-                                      int           device,
-                                      const char *  cohort_id,
-                                      bool          require_host_usm_base,
-                                      mem_handle *  out,
-                                      int           retries = 0) {
+static bool alloc_pinned_stage_handle(size_t              size,
+                                      sycl::queue &       queue,
+                                      int                 device,
+                                      const char *        cohort_id,
+                                      bool                require_host_usm_base,
+                                      mem_handle *        out,
+                                      stage_alloc_attempt attempt_class,
+                                      int                 retries = 0) {
     // Read both predicates ONCE: recording state is dynamic, so sampling it a
     // second time for the trace could report a value the request never used.
     const bool graph_self = ggml_sycl_graph_recording_this_thread();
@@ -581,13 +601,25 @@ static bool alloc_pinned_stage_handle(size_t        size,
                                graph_self ? 1 : 0, graph_any ? 1 : 0, alloc_err);
             return true;
         }
-        // Every attempt prints, tracing off or not: the whole value of the
-        // failure line is the reservoir state at the instant it failed, and a
-        // retry that succeeds would otherwise erase the evidence that the
-        // pressure was ever there.
+        // Every failure is counted; whether it prints is stage_alloc_failure_line_due's
+        // answer, asked before the line is built so a skipped one costs no lookup.
+        // A terminal attempt prints every time, tracing off or not: the whole value
+        // of its line is the reservoir state at the instant it failed, and a retry
+        // that succeeds would otherwise erase the evidence that the pressure was
+        // ever there.  A non-terminal one, which the caller answers itself and can
+        // repeat once per copy, takes the next ordinal whether tracing is on or
+        // not.  With tracing off it prints when that ordinal is sampled, and the
+        // line ends with it so a reader can count the skipped ones; with tracing
+        // on every one prints, nothing is skipped, and the line leaves it out.
         g_stage_alloc_fail.fetch_add(1, std::memory_order_relaxed);
-        stage_trace_sample("alloc", cohort_id, size, /*ok=*/false, device, require_host_usm_base ? 1 : 0,
-                           graph_self ? 1 : 0, graph_any ? 1 : 0, alloc_err);
+        const bool     trace   = stage_trace_enabled();
+        const uint64_t ordinal = attempt_class == stage_alloc_attempt::TERMINAL ?
+                                     0 :
+                                     g_stage_alloc_nonterminal_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (stage_alloc_failure_line_due(attempt_class, trace, ordinal)) {
+            stage_trace_sample("alloc", cohort_id, size, /*ok=*/false, device, require_host_usm_base ? 1 : 0,
+                               graph_self ? 1 : 0, graph_any ? 1 : 0, alloc_err, trace ? 0 : ordinal);
+        }
         if (attempt >= retries) {
             return false;
         }
@@ -601,7 +633,8 @@ bool alloc_pinned_stage_handle_terminal(size_t        size,
                                         const char *  cohort_id,
                                         bool          require_host_usm_base,
                                         mem_handle *  out) {
-    return alloc_pinned_stage_handle(size, queue, device, cohort_id, require_host_usm_base, out, k_stage_alloc_retries);
+    return alloc_pinned_stage_handle(size, queue, device, cohort_id, require_host_usm_base, out,
+                                     stage_alloc_attempt::TERMINAL, k_stage_alloc_retries);
 }
 
 // llama.cpp-th86: opt-in census of every copy that reaches
@@ -1072,13 +1105,15 @@ static sycl::event mem_copy_submit(const mem_handle &               dst,
         mem_handle src_stage;
         const int fallback_device = queue_device_or_host(queue);
         if (!alloc_pinned_stage_handle(size, src_queue, src_device, "mem-copy-cross-device",
-                                       /*require_host_usm_base=*/true, &src_stage) &&
+                                       /*require_host_usm_base=*/true, &src_stage, stage_alloc_attempt::NONTERMINAL) &&
             !alloc_pinned_stage_handle(size, dst_queue, dst_device, "mem-copy-cross-device",
-                                       /*require_host_usm_base=*/true, &src_stage) &&
-            // Only the LAST attempt retries: the earlier two fall through to
-            // another device, which is a better answer to pressure than waiting.
+                                       /*require_host_usm_base=*/true, &src_stage, stage_alloc_attempt::NONTERMINAL) &&
+            // Only the LAST attempt retries and is terminal: the earlier two fall
+            // through to another device, which is a better answer to pressure than
+            // waiting, and the abort follows only the last.
             !alloc_pinned_stage_handle(size, queue, fallback_device, "mem-copy-cross-device",
-                                       /*require_host_usm_base=*/true, &src_stage, k_stage_alloc_retries)) {
+                                       /*require_host_usm_base=*/true, &src_stage, stage_alloc_attempt::TERMINAL,
+                                       k_stage_alloc_retries)) {
             GGML_ABORT("[MEM-OPS] failed to allocate %zu byte host-pinned staging buffer for device %d -> %d copy",
                        size, src_device, dst_device);
         }
@@ -1107,9 +1142,10 @@ static sycl::event mem_copy_submit(const mem_handle &               dst,
 
         mem_handle dst_stage;
         if (!alloc_pinned_stage_handle(size, dst_queue, dst_device, "mem-copy-cross-device-dst",
-                                       /*require_host_usm_base=*/true, &dst_stage) &&
+                                       /*require_host_usm_base=*/true, &dst_stage, stage_alloc_attempt::NONTERMINAL) &&
             !alloc_pinned_stage_handle(size, queue, fallback_device, "mem-copy-cross-device-dst",
-                                       /*require_host_usm_base=*/true, &dst_stage, k_stage_alloc_retries)) {
+                                       /*require_host_usm_base=*/true, &dst_stage, stage_alloc_attempt::TERMINAL,
+                                       k_stage_alloc_retries)) {
             GGML_ABORT("[MEM-OPS] failed to allocate %zu byte destination host-pinned staging buffer for device %d -> %d copy",
                        size, src_device, dst_device);
         }
@@ -1146,7 +1182,8 @@ static sycl::event mem_copy_submit(const mem_handle &               dst,
         const size_t     stage_bytes     = std::min(size, max_stage_bytes);
         mem_handle stage;
         if (!alloc_pinned_stage_handle(stage_bytes, *copy_queue, dst_device, "mem-copy-host-to-device",
-                                       /*require_host_usm_base=*/false, &stage, k_stage_alloc_retries)) {
+                                       /*require_host_usm_base=*/false, &stage, stage_alloc_attempt::TERMINAL,
+                                       k_stage_alloc_retries)) {
             GGML_ABORT("[MEM-OPS] failed to allocate %zu byte host-pinned staging buffer for host -> device %d copy",
                        stage_bytes, dst_device);
         }
@@ -1183,7 +1220,8 @@ static sycl::event mem_copy_submit(const mem_handle &               dst,
         const size_t     stage_bytes     = std::min(size, max_stage_bytes);
         mem_handle stage;
         if (!alloc_pinned_stage_handle(stage_bytes, *copy_queue, src_device, "mem-copy-device-to-host",
-                                       /*require_host_usm_base=*/false, &stage, k_stage_alloc_retries)) {
+                                       /*require_host_usm_base=*/false, &stage, stage_alloc_attempt::TERMINAL,
+                                       k_stage_alloc_retries)) {
             GGML_ABORT("[MEM-OPS] failed to allocate %zu byte host-pinned staging buffer for device %d -> host copy",
                        stage_bytes, src_device);
         }
@@ -1340,6 +1378,12 @@ struct mem_copy_owners_hold {
     mem_copy_owners_hold & operator=(const mem_copy_owners_hold &) = delete;
 
     ~mem_copy_owners_hold() {
+#if defined(GGML_SYCL_SCRATCH_MUTANTS)
+        // The hold as a plain struct: a throw's owners go with it while the queued copy may still read them.
+        if (scratch_test_mutant_on(scratch_test_mutant::HOLD_PARKS_NOTHING)) {
+            return;
+        }
+#endif
         if (!owners.empty() && !keep_handles_after_failed_wait(owners)) {
             GGML_LOG_ERROR(
                 "[MEM-OPS] %zu owners of a submitted copy could not be kept after a throw; they are released\n",
@@ -1361,9 +1405,10 @@ bool mem_copy_file_mapping_stage_alloc(int dst_device, size_t size, sycl::queue 
     GGML_ASSERT(stage != nullptr && size != 0);
     // One stage of the whole size, asked for once. mem_copy_submit's staged branch caps its stage at 64 MiB, waits for
     // each chunk before it refills the stage, and sleeps between its retries; a refusal here leaves the caller to skip
-    // or defer the copy instead.
+    // or defer the copy instead, so the attempt is non-terminal and a refusal repeated per copy prints a sample.
     return alloc_pinned_stage_handle(size, file_mapping_copy_queue(dst_device, queue), dst_device,
-                                     "mem-copy-file-mapping", /*require_host_usm_base=*/false, stage);
+                                     "mem-copy-file-mapping", /*require_host_usm_base=*/false, stage,
+                                     stage_alloc_attempt::NONTERMINAL);
 }
 
 sycl::event mem_copy_from_file_mapping_staged_async(const mem_handle &               dst,
@@ -1449,6 +1494,12 @@ sycl::event mem_copy_from_file_mapping_async(const mem_handle &               ds
     mem_handle stage;
     if (!mem_copy_file_mapping_stage_alloc(dst.device(), size, queue, &stage)) {
         *refused = true;
+#if defined(GGML_SYCL_SCRATCH_MUTANTS)
+        // A refusal the caller is not told of: it takes the empty event for its copy's.
+        if (scratch_test_mutant_on(scratch_test_mutant::REFUSAL_UNREPORTED)) {
+            *refused = false;
+        }
+#endif
         return sycl::event{};
     }
     return mem_copy_from_file_mapping_staged_async(dst, dst_offset, src, src_offset, size, stage, 0, queue, deps, file,

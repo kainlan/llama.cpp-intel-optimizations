@@ -33,7 +33,17 @@ def test_zone_alloc_failed_e2e_sites_also_record_timeline_cache_spans() -> None:
     e2e_records = positions(src, 'e2e_tg_profile_record_cache_event("zone_alloc_failed"')
     timeline_records = positions(src, 'GGML_SYCL_TIMELINE_SCOPE("cache", "zone_alloc_failed"')
 
-    assert len(e2e_records) >= 2
+    assert len(e2e_records) >= 1
+    assert len(timeline_records) == len(e2e_records)
+
+
+def test_zone_alloc_reclaimed_e2e_sites_also_record_timeline_cache_spans() -> None:
+    src = UNIFIED_CACHE.read_text(encoding="utf-8")
+
+    e2e_records = positions(src, 'e2e_tg_profile_record_cache_event("zone_alloc_reclaimed"')
+    timeline_records = positions(src, 'GGML_SYCL_TIMELINE_SCOPE("cache", "zone_alloc_reclaimed"')
+
+    assert len(e2e_records) >= 1
     assert len(timeline_records) == len(e2e_records)
 
 

@@ -6913,17 +6913,20 @@ void zone_audit_install_handlers() {
     }
 }
 
-// Times one zone alloc/free without disturbing the existing arena profiler.
+// Times one zone alloc/free without disturbing the existing arena profiler. An alloc attempt that does not count as a
+// call (the retry after a reclaim gave room back) adds its time and nothing else: the placement it serves is one call.
 struct zone_audit_timer {
-    zone_audit_zone_timing *        t       = nullptr;
-    bool                            is_free = false;
-    size_t                          bytes   = 0;
+    zone_audit_zone_timing *        t           = nullptr;
+    bool                            is_free     = false;
+    size_t                          bytes       = 0;
+    bool                            counts_call = true;
     arena_profile_clock::time_point t0;
 
-    zone_audit_timer(zone_audit_zone_timing * timing, bool free_op, size_t nbytes = 0) :
+    zone_audit_timer(zone_audit_zone_timing * timing, bool free_op, size_t nbytes = 0, bool counts = true) :
         t(timing),
         is_free(free_op),
-        bytes(nbytes) {
+        bytes(nbytes),
+        counts_call(counts) {
         if (t) {
             t0 = arena_profile_clock::now();
         }
@@ -6939,10 +6942,12 @@ struct zone_audit_timer {
             t->free_calls.fetch_add(1, std::memory_order_relaxed);
             t->free_ns.fetch_add(ns, std::memory_order_relaxed);
         } else {
-            t->alloc_calls.fetch_add(1, std::memory_order_relaxed);
             t->alloc_ns.fetch_add(ns, std::memory_order_relaxed);
-            t->allocs_this_graph.fetch_add(1, std::memory_order_relaxed);
-            t->alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            if (counts_call) {
+                t->alloc_calls.fetch_add(1, std::memory_order_relaxed);
+                t->allocs_this_graph.fetch_add(1, std::memory_order_relaxed);
+                t->alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            }
         }
     }
 };
@@ -17903,7 +17908,7 @@ size_t unified_cache::finalize_retired_entries_locked() {
         release_entry_allocation_locked(entry);
         // The latch would disable graph replay and persistent TG for the whole
         // process, until the next model load, to guard pointers nothing can
-        // replay any more. Two releases are left out of it for that reason:
+        // replay any more. Three releases are left out of it for that reason:
         //  - An optional layout copy is released only by
         //    yield_optional_layouts_begin(), from a context's KV admission, and
         //    that transaction also bumps the optional-layout epoch
@@ -17917,10 +17922,15 @@ size_t unified_cache::finalize_retired_entries_locked() {
         //    MUL_MAT_ID (should_use_persistent_tg's MoE probe counts each one),
         //    so it never holds an expert's pointer. A move whose publication did
         //    not run sets the latch itself (latch_evictions()).
+        //  - An entry whose kept room a zone miss took (allocation_released_via_owner,
+        //    set by the take-back that found its record gone): the block went
+        //    back in a zone miss, which leaves the latch alone for the reason
+        //    release_retired_room_owners() gives, or in a teardown's release
+        //    behind its drain; this erase frees nothing.
         // The mark is per retire, not per kind of entry: a pressure eviction, a
         // drop or an async evict of an expert entry still latches.
         if (!entry.storage_owner && entry.device_ptr && !entry.host_resident && !entry.optional_layout &&
-            !entry.retired_by_expert_move) {
+            !entry.retired_by_expert_move && !entry.allocation_released_via_owner) {
             has_evictions_.store(true, std::memory_order_release);
         }
         const unified_cache_key key = it->first;
@@ -18012,7 +18022,10 @@ size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
     if (taken.empty()) {
         return 0;
     }
-    has_evictions_.store(true, std::memory_order_release);
+    // No eviction latch: it would turn graph replay and persistent TG off for the whole process at the first miss. The
+    // one recording behind the latch that bakes an expert pointer, a block graphlet, keeps a counted handle on its
+    // entry in its sink, which keeps the entry off the list; a fill's copy record that still holds the owner makes a
+    // miss's pick skip the room; a teardown releases after its device drain, with no model to replay.
     cache_generation_bump();
     size_t released = 0;
     for (auto & pair : taken) {
@@ -32063,6 +32076,40 @@ void unified_cache::arena_forget_allocation_locked(vram_zone_id zone, void * ptr
     }
 }
 
+// A zone refusal, recorded once per zone_alloc() call: after the attempt found no block and the reclaim gave nothing
+// back. The attempt runs again after a reclaim that gave room back, so of a refusal it records only its time and, on
+// its single-chunk exit, the zone's smallest largest-free block and the SCRATCH zone's miss note.
+static void zone_alloc_note_refused(vram_zone_id zone, size_t size) {
+    if (arena_pp_profile_active()) {
+        const size_t idx = static_cast<size_t>(zone);
+        t_arena_pp_profile.zone_alloc_calls[idx]++;
+        t_arena_pp_profile.zone_alloc_failures[idx]++;
+        t_arena_pp_profile.zone_alloc_bytes[idx] += size;
+    }
+    if (e2e_tg_profile_enabled()) {
+        e2e_tg_profile_record_cache_event("zone_alloc_failed", size, 0.0);
+    }
+    if (sycl_timeline_enabled()) {
+        char timeline_metadata[128];
+        std::snprintf(timeline_metadata, sizeof(timeline_metadata), "bytes=%zu", static_cast<size_t>(size));
+        GGML_SYCL_TIMELINE_SCOPE("cache", "zone_alloc_failed", timeline_metadata);
+    }
+}
+
+// A placement a reclaim rescued, recorded once, as itself: the PP profile counted the call and its bytes in the
+// attempt that placed it, the zone audit in the first attempt, and no attempt recorded a failure.
+static void zone_alloc_note_reclaimed(size_t size, size_t reclaimed) {
+    if (e2e_tg_profile_enabled()) {
+        e2e_tg_profile_record_cache_event("zone_alloc_reclaimed", size, 0.0);
+    }
+    if (sycl_timeline_enabled()) {
+        char timeline_metadata[128];
+        std::snprintf(timeline_metadata, sizeof(timeline_metadata), "bytes=%zu reclaimed=%zu",
+                      static_cast<size_t>(size), static_cast<size_t>(reclaimed));
+        GGML_SYCL_TIMELINE_SCOPE("cache", "zone_alloc_reclaimed", timeline_metadata);
+    }
+}
+
 void * unified_cache::zone_alloc(vram_zone_id                         zone,
                                  size_t                               size,
                                  size_t                               align,
@@ -32083,16 +32130,25 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
     // A request the zone has no block for reclaims its shortfall from the kept rooms in the same call, and is tried
     // again (ruling 2026-11-28). An attempt refused for room registered nothing under the identity, so the retry reuses
     // it. A reclaim that returns bytes takes records off a finite list, so the loop ends; one that returns none is the
-    // answer.
+    // answer. The call is recorded once: a refusal here, after the reclaim gave nothing, and a placement a reclaim
+    // rescued as reclaimed. The attempt records neither, and its retry counts no second call in the zone audit.
+    size_t reclaimed = 0;
     for (;;) {
         zone_alloc_miss miss = zone_alloc_miss::NONE;
-        void * ptr = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context, &miss);
+        void * ptr = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context, &miss,
+                                     reclaimed != 0);
+        if (ptr != nullptr && reclaimed != 0) {
+            zone_alloc_note_reclaimed(size, reclaimed);
+        }
         if (ptr != nullptr || miss != zone_alloc_miss::NO_ROOM) {
             return ptr;
         }
-        if (reclaim_retired_room(zone, size) == 0) {
+        const size_t room = reclaim_retired_room(zone, size);
+        if (room == 0) {
+            zone_alloc_note_refused(zone, size);
             return nullptr;
         }
+        reclaimed += room;
     }
 }
 
@@ -32103,11 +32159,13 @@ void * unified_cache::zone_alloc_once(vram_zone_id                         zone,
                                       arena_authority::allocation_record * exact,
                                       zone_registry_commit_fn              registry_commit,
                                       void *                               registry_context,
-                                      zone_alloc_miss *                    miss) {
+                                      zone_alloc_miss *                    miss,
+                                      bool                                 after_reclaim) {
     // Audit-only: measure whether alloc/free time is even visible against graph
     // execution. Per the pre-registered rule (llama.cpp-iiff c-c1n3), if it is
-    // noise the allocator question closes itself.
-    const zone_audit_timer audit_timer(zone_audit_vram_timing(zone), false, size);
+    // noise the allocator question closes itself. The retry after a reclaim adds
+    // its time to the call the first attempt counted.
+    const zone_audit_timer audit_timer(zone_audit_vram_timing(zone), false, size, !after_reclaim);
 
     const bool profile_active = arena_pp_profile_active();
     const auto t0             = profile_active ? arena_profile_clock::now() : arena_profile_clock::time_point{};
@@ -32199,21 +32257,11 @@ void * unified_cache::zone_alloc_once(vram_zone_id                         zone,
             if (exact) *exact = committed;
             return ptr;
         }
+        // The refusal, or the placement a reclaim rescues, is zone_alloc()'s to record: only the time is this
+        // attempt's.
         *miss = zone_alloc_miss::NO_ROOM;
         if (profile_active) {
-            const size_t idx = static_cast<size_t>(zone);
-            t_arena_pp_profile.zone_alloc_calls[idx]++;
-            t_arena_pp_profile.zone_alloc_failures[idx]++;
-            t_arena_pp_profile.zone_alloc_bytes[idx] += size;
-            t_arena_pp_profile.zone_alloc_us[idx] += arena_profile_elapsed_us(t0);
-        }
-        if (e2e_tg_profile_enabled()) {
-            e2e_tg_profile_record_cache_event("zone_alloc_failed", size, 0.0);
-        }
-        if (sycl_timeline_enabled()) {
-            char timeline_metadata[128];
-            std::snprintf(timeline_metadata, sizeof(timeline_metadata), "bytes=%zu", static_cast<size_t>(size));
-            GGML_SYCL_TIMELINE_SCOPE("cache", "zone_alloc_failed", timeline_metadata);
+            t_arena_pp_profile.zone_alloc_us[static_cast<size_t>(zone)] += arena_profile_elapsed_us(t0);
         }
         return nullptr;
     }
@@ -32277,26 +32325,17 @@ void * unified_cache::zone_alloc_once(vram_zone_id                         zone,
         if (exact) *exact = committed;
         return ptr;
     }
+    // As above, the refusal is zone_alloc()'s to record. The SCRATCH zone's miss stays here: SCRATCH draws on no kept
+    // room, so its attempt runs once.
     *miss = zone_alloc_miss::NO_ROOM;
     if (scratch) {
         zone_scratch_use_note_miss(scratch_zone_use_, size);
     }
     if (profile_active) {
         const size_t idx = static_cast<size_t>(zone);
-        t_arena_pp_profile.zone_alloc_calls[idx]++;
-        t_arena_pp_profile.zone_alloc_failures[idx]++;
-        t_arena_pp_profile.zone_alloc_bytes[idx] += size;
         t_arena_pp_profile.zone_alloc_us[idx] += arena_profile_elapsed_us(t0);
         t_arena_pp_profile.zone_largest_free_min[idx] =
             std::min(t_arena_pp_profile.zone_largest_free_min[idx], alloc->largest_free_block());
-    }
-    if (e2e_tg_profile_enabled()) {
-        e2e_tg_profile_record_cache_event("zone_alloc_failed", size, 0.0);
-    }
-    if (sycl_timeline_enabled()) {
-        char timeline_metadata[128];
-        std::snprintf(timeline_metadata, sizeof(timeline_metadata), "bytes=%zu", static_cast<size_t>(size));
-        GGML_SYCL_TIMELINE_SCOPE("cache", "zone_alloc_failed", timeline_metadata);
     }
     return nullptr;
 }
