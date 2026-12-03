@@ -532,9 +532,8 @@ SITE_TABLE = [
      "host_stage_handle", "GRAPH"),
     (_GS, "ggml_backend_sycl_split_buffer_init_tensor", 1, "assign", _HC, "WEIGHT", "-", "-", "-", "host", "WEIGHT",
      "-", "WEIGHT"),
-    (_GS, "ggml_sycl_host_buft_intent", 1, "assign", _HC, "WEIGHT|COMPUTE|KV|COMPUTE", "MODEL|CONTEXT|CONTEXT|CONTEXT",
-     '"backend_host_buffer"|"kv_host_buffer"', "-", "host", "WEIGHT|SCRATCH|KV|SCRATCH", "ggml_sycl_host_buft_kind",
-     "BUILDER"),
+    (_GS, "ggml_sycl_host_buft_intent", 1, "assign", _HC, "WEIGHT|COMPUTE|COMPUTE", "MODEL|CONTEXT|CONTEXT",
+     '"backend_host_buffer"', "-", "host", "WEIGHT|SCRATCH|SCRATCH", "ggml_sycl_host_buft_kind", "BUILDER"),
     (_GS, "ggml_backend_sycl_context::ensure_readback_staging", 1, "assign", _HC, "STAGING", "CONTEXT",
      '"context_readback_staging"', "BACKEND", "host", "SCRATCH", "readback_staging_handle", "CONTEXT"),
     (_GS, "ggml_sycl_cpu_fallback_graph", 1, "assign", _HC, "GRAPH_TMP", "-", "-", "-", "host", "SCRATCH",
@@ -711,8 +710,8 @@ DOC_ROW_MAP = {
     "`gs:82683`": ([((_GS, "ggml_sycl_dispatch_host_flash_attn_sync", 1), 0)], "vh"),
     "`gs:42652`, post-load": ([(_B, 1)], "SYCL_Host"),
     "`gs:42652`, `in_model_load`": ([(_B, 0)], "SYCL_Host"),
-    "new, `SYCL_KV_Host`'s `alloc_buffer` (C4)": ([(_B, 2)], "idx_"),
-    "`gs:42837`": ([(_B, 3)], "SYCL_HostCompute"),
+    "new, `SYCL_KV_Host`'s `alloc_buffer` (C4)": ([], "idx_"),
+    "`gs:42837`": ([(_B, 2)], "SYCL_HostCompute"),
     "`gs:44102`": ([((_GS, "ggml_backend_sycl_context::ensure_readback_staging", 1), 0)], "readback_staging_handle"),
     "`gs:57652`": ([], "moe_ids_cache"),
     "`uc:15652`": ([((_UC, "acquire_offload_buffer", 1), 0)], "offload_buffer_lease"),
@@ -743,6 +742,10 @@ DOC_DRIFT = {
     ("`gs:57652`", "row"): "the MoE ids cache makes no host request in this tree",
     ("`cpu-expert-pool.cpp:77`", "row"): "the CpuExpertPool ring is gone: cpu-expert-pool.cpp makes no host request, "
                                          "and the pool holds only its workers",
+    ("new, `SYCL_KV_Host`'s `alloc_buffer` (C4)", "row"): "SYCL_KV_Host allocates on the HOST_CPU tier (Inkling Task "
+                                                           "31a): its own builder, ggml_sycl_kv_host_buft_intent, is "
+                                                           "category KV_CACHE with must_host_cpu, so it is no "
+                                                           "HOST_COMPUTE request and reaches no host zone",
     ("`gs:82001`, `:82050`", "sites"): "one request site: ggml_sycl_attn_host_staging_block_alloc allocates every "
                                        "kind's slot block",
     ("`gs:82001`, `:82050`", "holder"): "the slots are held by g_host_staging_slots (host_staging_slots), not "
@@ -1043,11 +1046,21 @@ def clause_owners(texts: dict) -> list:
     if not re.search(r"\bmodel_id\s*=\s*intent\s*\.\s*lifetime\s*==\s*(?:ggml_sycl::)?alloc_lifetime::MODEL\s*\?\s*"
                      r"ggml_sycl_loading_model_id\s*\(\s*\)\s*:\s*0\s*;", alloc):
         fails.append("owner: ggml_sycl_host_buft_alloc names a model owner for a row that is not lifetime MODEL")
-    for kind in ("HOST", "KV_HOST"):
+    for kind in ("HOST",):
         n = len(re.findall(r"ggml_sycl_host_buft_alloc\s*\([^;]*ggml_sycl_host_buft_intent\s*\(\s*"
                            r"ggml_sycl_host_buft_kind::" + kind + r"\s*\)", _src(texts, GS).bare))
         if n != 1:
             fails.append(f"owner: the {kind} buft's alloc_buffer does not allocate through the builder (found {n})")
+    # SYCL_KV_Host is no builder row since Inkling Task 31a: it allocates on the HOST_CPU tier through a request of its
+    # own, which names the buffer's serial, minted by its alloc_buffer, as a BUFFER owner.
+    kv_alloc = _body(texts, GS, "ggml_backend_sycl_kv_host_buffer_type_alloc_buffer")
+    kv_req = _body(texts, GS, "ggml_sycl_kv_host_buft_request")
+    if not (re.search(r"\bowner_id\s*=\s*(?:ggml_sycl::)?host_zone_owner_next_id\s*\(\s*\)\s*;", kv_alloc)
+            and re.search(r"ggml_sycl_kv_host_buft_request\s*\(\s*device\s*,\s*size\s*,\s*owner_id\s*\)", kv_alloc)):
+        fails.append("owner: SYCL_KV_Host's alloc_buffer does not mint the buffer's serial and hand it to its request")
+    if not re.search(r"\breq\s*\.\s*intent\s*\.\s*owner\s*=\s*\{\s*(?:ggml_sycl::)?alloc_owner_kind::BUFFER\s*,\s*"
+                     r"owner_id\s*\}\s*;", kv_req):
+        fails.append("owner: SYCL_KV_Host's request does not name the buffer's serial as a BUFFER owner")
     return fails
 
 
@@ -2390,6 +2403,10 @@ MUTANTS = [
      [(GS, "ggml_sycl::alloc_owner_ref{ ggml_sycl::alloc_owner_kind::BUFFER, owner_id };\n",
        "ggml_sycl::alloc_owner_ref{ ggml_sycl::alloc_owner_kind::DEVICE, owner_id };\n")],
      "ggml_sycl_host_buft_alloc does not mint the builder rows' BUFFER owner"),
+    ("owner-kv-host-not-buffer", "owners",
+     [(GS, "    req.intent.owner = { ggml_sycl::alloc_owner_kind::BUFFER, owner_id };\n",
+       "    req.intent.owner = { ggml_sycl::alloc_owner_kind::DEVICE, owner_id };\n")],
+     "SYCL_KV_Host's request does not name the buffer's serial as a BUFFER owner"),
     ("owner-builder-model-for-every-row", "owners",
      [(GS, "model_id = intent.lifetime == ggml_sycl::alloc_lifetime::MODEL ? ggml_sycl_loading_model_id() : 0;\n",
        "model_id = ggml_sycl_loading_model_id();\n")],

@@ -54,8 +54,9 @@ struct route_row {
 };
 
 void test_routing_rows() {
-    // One row per rule of §4.4's routing, in rule order, plus the two buft intents the design names. R, C, L and Z are
-    // alloc_role, runtime_category, alloc_lifetime and host_zone_id.
+    // One row per rule of §4.4's routing, in rule order, plus the post-load SYCL_Host buft's intent. SYCL_KV_Host's
+    // intent has no row: it is on the HOST_CPU tier and never reaches select_zone (Inkling Task 31a,
+    // test-sycl-host-cpu-tier). R, C, L and Z are alloc_role, runtime_category, alloc_lifetime and host_zone_id.
     using R                = alloc_role;
     using C                = runtime_category;
     using L                = alloc_lifetime;
@@ -71,8 +72,6 @@ void test_routing_rows() {
         { "category EXPERT_CACHE",          R::COMPUTE,        C::EXPERT_CACHE, L::MODEL,   false, false, Z::SCRATCH },
         { "role STAGING, category STAGING", R::STAGING,        C::STAGING,      L::GRAPH,   false, false, Z::STAGING },
         { "role COMPUTE, category OTHER",   R::COMPUTE,        C::OTHER,        L::GRAPH,   false, false, Z::STAGING },
-        // The SYCL_KV_Host buft's intent: role KV, HOST_COMPUTE, CONTEXT.
-        { "SYCL_KV_Host intent",            R::KV,             C::HOST_COMPUTE, L::CONTEXT, false, false, Z::KV      },
         // The post-load SYCL_Host buft's intent: role COMPUTE (WEIGHT only under in_model_load), HOST_COMPUTE, CONTEXT.
         { "post-load SYCL_Host intent",     R::COMPUTE,        C::HOST_COMPUTE, L::CONTEXT, false, false, Z::SCRATCH },
     };
@@ -223,7 +222,8 @@ void test_device_last_backend() {
 void test_destruction_order() {
     // A fake llama_context: buf_output, a backend member, the scheduler's compute buffer and the memory's KV buffer.
     // It frees them in llama_context's destructor order: buf_output, then the backends, then the compute buffers, then
-    // the KV buffers. Each owner's record is released by its owner before that owner's boundary check runs.
+    // the KV buffers. Each owner's record is released by its owner before that owner's boundary check runs. The KV
+    // buffer is SYCL_KV_Host's, a HOST_CPU row in no host zone (Inkling Task 31a); the check reads every live row.
     const alloc_owner_ref buf_output{ alloc_owner_kind::BUFFER, 101 };
     const alloc_owner_ref compute{ alloc_owner_kind::BUFFER, 102 };
     const alloc_owner_ref kv{ alloc_owner_kind::BUFFER, 103 };
@@ -232,7 +232,7 @@ void test_destruction_order() {
     reg.add(host_zone_id::SCRATCH, alloc_lifetime::CONTEXT, buf_output, "sycl_host_buffer", 512);
     reg.add(host_zone_id::STAGING, alloc_lifetime::CONTEXT, backend, "context_readback_staging", 512);
     reg.add(host_zone_id::SCRATCH, alloc_lifetime::CONTEXT, compute, "sycl_host_buffer", 4096);
-    reg.add(host_zone_id::KV, alloc_lifetime::CONTEXT, kv, "kv_host_buffer", 8192);
+    reg.add(host_zone_id::COUNT, alloc_lifetime::CONTEXT, kv, "kv_host_buffer", 8192);
 
     capture_begin();
     size_t leaked = 0;
