@@ -188,7 +188,10 @@ def evaluate(cache, backend, common, header):
     host_reset = body_of(cache, "void unified_cache::host_zone_settle(")
     scratch = body_of(cache, "void unified_cache::scratch_pool_epoch_boundary(")
     reclaim = body_of(cache, "size_t unified_cache::reclaim_weight_entries(")
+    # zone_alloc() is the entry point, a loop that retries after a zone miss reclaims room; each placement attempt,
+    # and the timer, is in zone_alloc_once().
     zone_alloc = body_of(cache, "void * unified_cache::zone_alloc(")
+    zone_alloc_once = body_of(cache, "void * unified_cache::zone_alloc_once(")
     zone_free = body_of(cache, "bool unified_cache::zone_free(")
     host_alloc = body_of(cache, "void * unified_cache::host_zone_alloc(")
     host_free = body_of(cache, "void unified_cache::host_zone_free(")
@@ -262,6 +265,7 @@ def evaluate(cache, backend, common, header):
         "unified_cache::scratch_pool_epoch_boundary body": scratch,
         "unified_cache::reclaim_weight_entries body": reclaim,
         "unified_cache::zone_alloc body": zone_alloc,
+        "unified_cache::zone_alloc_once body": zone_alloc_once,
         "unified_cache::zone_free body": zone_free,
         "unified_cache::host_zone_alloc body": host_alloc,
         "unified_cache::host_zone_free body": host_free,
@@ -419,8 +423,12 @@ def evaluate(cache, backend, common, header):
 
         # Timing instrumentation on all four zone alloc/free entry points -- the
         # measurement the pre-registered allocator decision rule (c-c1n3) needs.
-        'zone_alloc is timed':
-            "zone_audit_timer" in zone_alloc,
+        # The VRAM alloc timer is in the attempt, and the entry point places a block only through the attempt, so a
+        # caller of zone_alloc() is still timed (a placement a reclaim rescued is timed as two attempts).
+        'a zone_alloc attempt is timed':
+            "zone_audit_timer" in zone_alloc_once,
+        'zone_alloc places through the timed attempt':
+            "zone_alloc_once(" in zone_alloc,
         'zone_free is timed':
             "zone_audit_timer" in zone_free,
         'host_zone_alloc is timed':
@@ -647,6 +655,14 @@ MUTANTS = {
         [("bool unified_cache::zone_free(vram_zone_id zone, void * ptr) {",
           "bool unified_cache::zone_free(vram_zone_id zone, void * ptr) {\n"
           "    unified_cache_zone_reset(0, zone);")]),
+    # The VRAM alloc timer taken out of the attempt: no placement is timed any more.
+    "a zone_alloc attempt is timed": (
+        "cache",
+        [("    const zone_audit_timer audit_timer(zone_audit_vram_timing(zone), false, size);\n", "")]),
+    # The entry point placing through something other than the timed attempt.
+    "zone_alloc places through the timed attempt": (
+        "cache",
+        [("void * ptr = zone_alloc_once(zone,", "void * ptr = zone_alloc_untimed(zone,")]),
 }
 
 
@@ -657,6 +673,9 @@ MUTANTS = {
 ANCHOR_MUTANTS = {
     "arena_forget_allocation_locked erases its registry row": (
         "cache", [("runtime_registry_erase_locked(runtime);", "runtime_registry_drop_row(runtime);")]),
+    # A renamed attempt must read as a missing anchor, not as an untimed allocator.
+    "unified_cache::zone_alloc_once body": (
+        "cache", [("void * unified_cache::zone_alloc_once(", "void * unified_cache::zone_alloc_attempt(")]),
 }
 
 

@@ -111,6 +111,7 @@ API_NAMES = ("direct_stage_weight", "direct_stage_expert", "direct_stage_expert_
 CACHE = "cache entry, handoff required"
 TEST_BYTES = "test fixture host bytes, no cache source"
 TEST_PINNED = "test fixture pinned host expert allocation held by a local handle and waited, no cache source"
+TEST_MAPPED = "test fixture file mapping held by the case's owner handle, fills waited, no cache source"
 MODEL = "model-buffer data, outside cache reclaim"
 HOST = "host tensor data slice (ggml_sycl_host_data(src0)), outside cache reclaim"
 LEASED = "leased through prefetch_request::source_owner to the request's event"
@@ -133,6 +134,7 @@ CALLS = {
     (GS, INIT, 2): (CACHE, "upload_src"),
     (GS, "stage_per_expert", 1): (TEST_BYTES, "bytes[i].data()"),
     (GS, "stage_bulk", 1): (TEST_BYTES, "source.data()"),
+    (GS, "stage_layer_from_mapping", 1): (TEST_MAPPED, "base + mapped_offset(s, e)"),
     (GS, LOAN, 1): (TEST_PINNED, "host"),
     (GS, "test_stage_soa_expert_handle", 1): (TEST_BYTES, "data"),
     (GS, PRELOAD, 1): (MODEL, "tensor->data"),

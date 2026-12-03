@@ -10730,6 +10730,13 @@ uint64_t unified_cache_direct_stage_in_place_refusals() noexcept {
     return g_direct_stage_in_place_refusals.load(std::memory_order_relaxed);
 }
 
+// Whether the `bytes` bytes from `offset` lie inside an allocation of `size` bytes. The end is read as a difference, so
+// no sum can wrap: an offset or a length near the top of size_t reads as outside. Direct staging measures its source's
+// place in its owner with it, and a reader of what the stage recorded bounds that place with it again.
+static bool byte_range_inside(size_t offset, size_t bytes, size_t size) {
+    return offset <= size && size - offset >= bytes;
+}
+
 // The allocation a direct stage's source lies in, by identity: the owner control id of the allocation `owner` holds
 // (minted once per control and never reused) and the source's offset from that allocation's first byte. Both stay 0
 // when `owner` retains no owner control (an empty handle, the stage's default, answers id 0) or its allocation does not
@@ -10745,12 +10752,12 @@ static direct_stage_source direct_stage_source_in(const mem_handle & owner, cons
     direct_stage_source out{};
     alloc_metadata      md{};
     const uint64_t      id = owner.owner_control_id();
-    if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) {
+    if (id == 0 || !owner.owner_metadata(&md) || !md.ptr) {
         return out;
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);
     const uintptr_t at   = reinterpret_cast<uintptr_t>(src);
-    if (at < base || at - base > md.size - bytes) {
+    if (at < base || !byte_range_inside(static_cast<size_t>(at - base), bytes, md.size)) {
         return out;
     }
     out.control_id = id;
@@ -10869,6 +10876,12 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id       
                     result.event = entry.ready_event;
                 }
                 result.ok = true;
+            } else if (it != entries_.end() && it->second.retired && it->second.allocation_released_via_owner &&
+                       it->second.in_use_count.load() == 0 && it->second.state != cache_entry_state::EVICTING) {
+                // A zone miss took the kept room: the revive found its record gone and marked the entry as holding
+                // nothing. The finalize's own test holds, so it goes here, and the miss below stages the key afresh.
+                remap_or_erase_id_mapping_locked(it->first.id, it->first);
+                (void) erase_entry_locked(it);
             }
         }
         // The replaced mirror owns a cache lease: drop it with neither lock held.
@@ -12283,12 +12296,56 @@ bool unified_cache::has_expert_source(ggml_sycl_cache_id key, bool to_device) co
     return it != entries_.end() && !it->second.retired;
 }
 
+// Whether device entry `e` holds `bytes` of the file mapping whose owner control id is `control_id` and whose
+// allocation `mapping` describes, from the entry's first byte, and where they lie in the mapping, in *offset. Direct
+// staging records on the device entry the owner control id of the allocation it copied the entry's source from, the
+// source's offset in that allocation and how many of the entry's bytes are the source's as they were. The id is minted
+// once per control and never reused, so it names this mapping and no later allocation at a recycled address. False
+// for an entry that recorded another owner or none, an entry whose first `bytes` are not all verbatim (a fill function
+// wrote them), a recorded offset whose `bytes` run past the mapping's end, or an owner that is not a file mapping. No
+// address is compared: the caller holds the owner, which keeps the mapping live, and forms a pointer into it from that
+// owner's base and *offset.
+static bool expert_staged_from_mapping(const unified_cache_entry & e,
+                                       uint64_t                    control_id,
+                                       const alloc_metadata &      mapping,
+                                       size_t                      bytes,
+                                       size_t *                    offset) {
+    if (control_id == 0 || e.src_control_id != control_id || mapping.tier != alloc_tier::FILE_MAPPED || !mapping.ptr ||
+        bytes == 0 || e.src_verbatim_bytes < bytes) {
+        return false;
+    }
+    if (!byte_range_inside(e.src_offset, bytes, mapping.size)) {
+        return false;
+    }
+    if (offset) {
+        *offset = e.src_offset;
+    }
+    return true;
+}
+
+// The loan's own test of a mapped member's source, asked ahead of the loan; the loan asks it again under its locks.
+bool unified_cache::expert_device_staged_from(ggml_sycl_cache_id key, const mem_handle & mapping, size_t bytes) const {
+    alloc_metadata md{};
+    const uint64_t id = mapping.owner_control_id();
+    if (id == 0 || !mapping.owner_metadata(&md)) {
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
+    std::shared_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
+    std::lock(direct_lock, cache_lock);
+    const auto it = entries_.find(expert_device_key(key));
+    return it != entries_.end() && !it->second.retired && it->second.location == cache_location::DEVICE &&
+           expert_staged_from_mapping(it->second, id, md, bytes, nullptr);
+}
+
 // llama.cpp-mwmr, c-tdra: lend one resident expert triplet to the host for a prompt phase. The order keeps every
 // reader correct and every byte owned. The copies go first. Each device entry's last write then becomes its copy,
 // which ran behind every earlier write, so release_entry_allocation_locked() queues the storage's free behind the copy
 // that reads it. The device entry is withdrawn exactly, its host copy is published behind the copy event, and only
 // then does the loan hand the lease that held the withdrawn entry in place to its caller, which drops it once its
-// publication has covered the retire. Nothing here waits or asks an event's status.
+// publication has covered the retire. A member whose owner is the file mapping its device entry was staged from
+// copies nothing: its host copy is the mapping's bytes there, published ready, and its device entry keeps its own
+// last write. Nothing here waits or asks an event's status.
 bool unified_cache::loan_expert_triplet(const expert_move_member members[3], expert_move_record & out) {
     out = expert_move_record{};
     if (!members) {
@@ -12301,8 +12358,9 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
     // first, while nothing has changed. Inside the planned materialization session the registration runs in, it
     // refuses for the load effect, for a plan the cache does not hold, and for a pointer inside no registered row
     // (design 5efe §4.8, §7 C6). The first two cannot change while the caller holds the inventory mutex. The pointer
-    // is resolved from a pinned owner whose tier is checked below, and that owner's allocation is a registered row, so
-    // the third cannot fire. A host id's existing entry is checked under the locks below.
+    // is resolved from a pinned owner whose tier is checked below, or lies inside a file mapping's allocation, which
+    // the source check below bounds, and either owner's allocation is a registered row, so the third cannot fire. A
+    // host id's existing entry is checked under the locks below.
     if (acquire_bound_load_effect().failed()) {
         out.reason = "load effect unavailable";
         return false;
@@ -12312,22 +12370,30 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
         return false;
     }
 
+    // src_owner[i] is the device entry's own allocation owner, the storage member i's copy reads, and src_control[i]
+    // its control id, checked again in step 3. Not to be confused with the entry's src_control_id and the fields after
+    // it: the source direct staging copied the entry's bytes from, which a mapped member's check reads.
     mem_handle               src_owner[3];
     uint64_t                 src_control[3] = { 0, 0, 0 };
     size_t                   bytes[3]       = { 0, 0, 0 };
     size_t                   device_size[3] = { 0, 0, 0 };
     std::vector<sycl::event> deps[3];
     alloc_metadata           host_md[3];
-    const char *             refusal = nullptr;
+    bool                     mapped[3]        = { false, false, false };
+    size_t                   mapped_offset[3] = { 0, 0, 0 };
+    const char *             refusal          = nullptr;
     for (int i = 0; i < 3 && !refusal; ++i) {
         const expert_move_member & m = members[i];
+        // A member's host storage is pinned, for its copy, or the file mapping its device entry was staged from, which
+        // needs none (its source is checked under the locks below).
         if (!m.key.valid || m.host_keys.empty() || !detail::cache_id_equal(m.host_keys.front(), m.key) ||
             m.logical_bytes == 0) {
             refusal = "invalid member";
         } else if (!m.owner.valid() || !m.owner.owner_metadata(&host_md[i]) ||
-                   host_md[i].tier != alloc_tier::HOST_PINNED) {
+                   (host_md[i].tier != alloc_tier::HOST_PINNED && host_md[i].tier != alloc_tier::FILE_MAPPED)) {
             refusal = "host storage not pinned";
         }
+        mapped[i] = host_md[i].tier == alloc_tier::FILE_MAPPED;
         deps[i].reserve(2);
     }
 
@@ -12382,6 +12448,16 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
                 refusal = "host storage too small";
                 break;
             }
+            // A mapped member's host copy is the mapping's bytes the device entry was staged from, so the entry must
+            // have recorded this member's mapping as its source, by its owner's control id, with the expert's bytes
+            // verbatim at an offset that lies in the mapping: otherwise the device bytes are not the mapping's there,
+            // and serving the mapping in their place would change the expert. The registration measures no slice of a
+            // file mapping against its end, so this is the bound.
+            if (mapped[i] && !expert_staged_from_mapping(e, members[i].owner.owner_control_id(), host_md[i],
+                                                         members[i].logical_bytes, &mapped_offset[i])) {
+                refusal = "host storage not the staging source";
+                break;
+            }
             // A host id that already has an entry, idle or not, refuses the triplet. Replacing it would free its
             // storage with it, and a loan that then failed could not put it back. A retired entry only waits for the
             // deferred-free pass to erase it, so "host entry retiring" clears by itself; a live one is another
@@ -12422,7 +12498,10 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
     try {
         sycl::queue & dq = get_dma_queue();
         for (int i = 0; i < 3; ++i) {
-            out.copy_events[i] = mem_copy_async(members[i].owner, src_owner[i], bytes[i], dq, deps[i]);
+            // A mapped member copies nothing: its device entry holds the mapping's bytes already.
+            if (!mapped[i]) {
+                out.copy_events[i] = mem_copy_async(members[i].owner, src_owner[i], bytes[i], dq, deps[i]);
+            }
         }
     } catch (const ggml_sycl_fallback_error &) {
         throw;
@@ -12434,20 +12513,20 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
     const uint64_t copy_took = expert_move_us_since(copy_from);
 
     // 3. All three or none, under the locks: each device entry is still the one checked. The transaction takes a lease
-    // that holds the entry in place until its host copy is published, and then hands it to the caller. Its last write
-    // becomes its copy, which ran behind the fill, so its storage is freed behind the copy, and it is withdrawn
-    // exactly, leaving any other entry under its id alone. DEFERRED is the expected status: that lease alone defers the
-    // free. The leases are minted in the check loop, before any entry changes: minting allocates, so a throw leaves
-    // every entry as it was, and the leases already minted go with the unwinding. What changes the entries after it
-    // allocates nothing. Each member's id is handed to its host copy's key before its device entry is retired, as an
-    // admit hands it to the device entry before it retires the host copy: direct staging maps the id to the device
-    // entry, and a retire that finds the id still on its entry walks every entry of the cache for another to hand it
-    // to. Handed over first, the retire walks nothing, nor does the deferred-free pass that erases the entry, and a
-    // reader that resolves the id before the registration below finds no entry under the host key, a miss, never the
-    // retiring device entry. Each retire moves its entry's mirror out as a node, into device_nodes, for a rollback to
-    // put back; the rollback hands the id back. The rollback after step 4 collects the host copies a failed
-    // registration left published into `host_nodes`, sized here, before any entry changes, so collecting them cannot
-    // throw.
+    // that holds the entry in place until its host copy is published, and then hands it to the caller. A copied
+    // member's last write becomes its copy, which ran behind the fill, so its storage is freed behind the copy; a
+    // mapped member's stays the fill. Each is withdrawn exactly, leaving any other entry under its id alone. DEFERRED
+    // is the expected status: that lease alone defers the free. The leases are minted in the check loop, before any
+    // entry changes: minting allocates, so a throw leaves every entry as it was, and the leases already minted go with
+    // the unwinding. What changes the entries after it allocates nothing. Each member's id is handed to its host copy's
+    // key before its device entry is retired, as an admit hands it to the device entry before it retires the host copy:
+    // direct staging maps the id to the device entry, and a retire that finds the id still on its entry walks every
+    // entry of the cache for another to hand it to. Handed over first, the retire walks nothing, nor does the
+    // deferred-free pass that erases the entry, and a reader that resolves the id before the registration below finds
+    // no entry under the host key, a miss, never the retiring device entry. Each retire moves its entry's mirror out as
+    // a node, into device_nodes, for a rollback to put back; the rollback hands the id back. The rollback after step 4
+    // collects the host copies a failed registration left published into `host_nodes`, sized here, before any entry
+    // changes, so collecting them cannot throw.
     std::shared_ptr<mem_handle>      held[3];
     expert_retire_nodes              device_nodes[3];
     id_map::node_type                spare_mapping[3];
@@ -12479,9 +12558,13 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
         const auto remap_from = std::chrono::steady_clock::now();
         for (int i = 0; i < 3 && !refusal; ++i) {
             const unified_cache_key device_key = expert_device_key(members[i].key);
-            device_entry[i]->last_write_event  = out.copy_events[i];
-            device_entry[i]->has_write_event   = true;
-            const unified_cache_key host_key   = expert_host_key(members[i].key);
+            // A mapped member's entry keeps the write that filled it: no copy reads it, so nothing later than that
+            // write stands between its storage and the free.
+            if (!mapped[i]) {
+                device_entry[i]->last_write_event = out.copy_events[i];
+                device_entry[i]->has_write_event  = true;
+            }
+            const unified_cache_key host_key = expert_host_key(members[i].key);
             expert_id_hand_over(id_to_key_, members[i].key, device_key, host_key);
             // The move's publication bumps the exec-graph epoch, so this entry's reap leaves has_evictions_ alone.
             device_entry[i]->retired_by_expert_move = true;
@@ -12496,23 +12579,26 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
         return false;
     }
 
-    // 4. Publish each host copy under every id it is resolved by, behind its copy event.
+    // 4. Publish each host copy under every id it is resolved by, behind its copy event. A mapped member's is the
+    // mapping's bytes at its device entry's source, formed from the base of the allocation its owner holds, and ready
+    // now; a copied member's is its own storage, ready behind its copy.
     scoped_planned_materialization materialization(this, "expert loan");
     int                            registered[3] = { 0, 0, 0 };
     bool                           failed        = false;
     for (int i = 0; i < 3 && !failed; ++i) {
-        const expert_move_member & m        = members[i];
-        void *                     host_ptr = m.owner.resolve().ptr;
+        const expert_move_member & m = members[i];
+        void * const               host_ptr =
+            mapped[i] ? static_cast<uint8_t *>(host_md[i].ptr) + mapped_offset[i] : m.owner.resolve().ptr;
+        const sycl::event * const ready = mapped[i] ? nullptr : &out.copy_events[i];
         for (size_t k = 0; k < m.host_keys.size(); ++k) {
             // The registration undoes and reports its own failures. Anything it throws (the typed wrapper's owner
             // copy, which comes before anything is registered, is the one allocation it does not catch) fails the
             // registration like a refusal, and the rollback below runs, with the device entries already withdrawn.
             bool published = false;
             try {
-                published = host_ptr &&
-                            register_host_expert_owned(m.host_keys[k], host_ptr, bytes[i], GGML_LAYOUT_AOS,
-                                                       k == 0 ? &out.handles[i] : nullptr, m.owner, &out.copy_events[i],
-                                                       /*replace_existing=*/false, &out.device_keys[i]);
+                published = host_ptr && register_host_expert_owned(m.host_keys[k], host_ptr, bytes[i], GGML_LAYOUT_AOS,
+                                                                   k == 0 ? &out.handles[i] : nullptr, m.owner, ready,
+                                                                   /*replace_existing=*/false, &out.device_keys[i]);
             } catch (const ggml_sycl_fallback_error &) {
                 // G-CATCH requires this clause before catch (...). Nothing in a host registration throws the op
                 // fallback (dispatch control flow), so no loan is stranded by it (llama.cpp-mwmr).
@@ -12539,7 +12625,14 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
         // First each id goes back to its device entry, where step 3 took it from, so withdrawing a host copy walks no
         // entry looking for one to hand it to. A registration that failed after naming its copy under the id handed it
         // back itself (register_host_expert's moved_from). A host key that holds another registrant's live entry keeps
-        // the id: that entry appeared after step 1 and is not this loan's to undo.
+        // the id: that entry appeared after step 1 and is not this loan's to undo. A mapped member's host copy holds
+        // copies of the mapping's owner and no storage of its own, so withdrawing it frees and unmaps nothing: when the
+        // deferred-free pass erases the retired entry, its release stops at its storage owner, and only its copies of
+        // the owner go. "This loan's" and "another registrant's" are read from the entry's owner control id, which
+        // every entry served from one file mapping shares: for a mapped member, an entry another registrant served from
+        // the same mapping under one of the loan's host ids reads as this loan's, so the id goes back to the device
+        // entry and, if the loan had registered that host id, the entry is withdrawn. No caller hands the loan a
+        // mapping owner yet; the rollback must match the entries it registered before one does.
         {
             std::unique_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
             std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
@@ -12599,6 +12692,7 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
     out.remap_us = remap_took;
     for (int i = 0; i < 3; ++i) {
         out.device_bytes += device_size[i];
+        out.host_mapped[i] = mapped[i];
     }
     return true;
 }
@@ -12642,6 +12736,9 @@ bool unified_cache::copy_host_triplet_to_device(const expert_move_member members
         return false;
     }
 
+    // src_owner[i] is the host copy's own allocation owner, the storage member i's copy reads, and src_control[i] its
+    // control id. Not to be confused with a device entry's src_control_id and the fields after it: the source direct
+    // staging copied that entry's bytes from.
     void *                   device_ptr[3]  = { nullptr, nullptr, nullptr };
     size_t                   device_size[3] = { 0, 0, 0 };
     mem_handle               src_owner[3];
@@ -15445,6 +15542,13 @@ size_t unified_cache::evict_one(size_t /* new_size */) {
         if (entry.state == cache_entry_state::EVICTING) {
             continue;  // Already being evicted asynchronously
         }
+        // A listed room is a zone miss's to take, and the miss orders its release behind the fill's write alone: an
+        // eviction's device-to-host copy would read the block with no event the miss sees. An entry whose room a miss
+        // took holds no block (a default retire's take-back found the record gone and the finalize has not erased it
+        // yet): its device_ptr may name another owner's bytes, and evicting it frees nothing.
+        if (entry.retired_room_sequence != 0 || entry.allocation_released_via_owner) {
+            continue;
+        }
         if (entry.state == cache_entry_state::IN_PROGRESS) {
             if (entry.has_ready_event && event_complete(entry.ready_event)) {
                 entry.state           = cache_entry_state::READY;
@@ -17922,6 +18026,52 @@ size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
     return released;
 }
 
+size_t unified_cache::reclaim_retired_room(vram_zone_id zone, size_t size) {
+    // A kept block went back to the allocators KV and WEIGHT share; no other zone draws on them.
+    if (size == 0 || arena_allocator_group_index(zone) != arena_allocator_group_index(vram_zone_id::WEIGHT)) {
+        return 0;
+    }
+    // A computing graph may read a block through a pointer it resolved with no lease: until graph compute orders those
+    // reads against a reclaim, a miss under it takes nothing. The flag alone does not say a graph computes: the
+    // in-graph expert stages clear it around their stage so that eviction can run (ggml-sycl.cpp,
+    // ggml_sycl_update_moe_ptr_table and the two layout materializers), and their miss lands here. The in-flight count
+    // is held for the whole of graph compute's host call and no stage lowers it. Neither covers the kernels that call
+    // submitted once it returns: what orders those against this release is retired_room_record's rule.
+    if (unified_cache_is_graph_compute_active() || ggml_sycl_graph_inflight_count() != 0) {
+        return 0;
+    }
+    // The shortfall in total bytes, or the whole request when the zone has the bytes but no block for them.
+    const size_t      free_bytes = zone_available(zone);
+    const size_t      want       = free_bytes < size ? size - free_bytes : size;
+    retired_room_list taken;
+    {
+        std::lock_guard<std::mutex> guard(retired_room_mutex_);
+        size_t                      bytes = 0;
+        for (auto it = retired_rooms_.begin(); it != retired_rooms_.end() && bytes < want;) {
+            const auto next = std::next(it);
+            // The count only picks which rooms to try; the release itself is the reset below. While the record is
+            // listed nothing copies its owner except under this lock, so a count of one stays one until the reset. A
+            // second holder (a fill's copy record the retained store has not dropped) keeps the room listed: dropping
+            // the record's reference now would free nothing. The status read does not wait, and on a queue with
+            // profiling it reads not ready.
+            if (it->second.owner.owner_use_count() == 1 &&
+                reclaim_event_ready_nonblocking(it->second.last_write_event)) {
+                bytes += it->second.bytes;
+                taken.insert(retired_rooms_.extract(it));
+            }
+            it = next;
+        }
+        // The free bytes and every ready room together are short of the request, so no reclaim can place it: taking
+        // the rooms would only cost each kept entry its revive. They stay listed.
+        if (free_bytes + bytes < size) {
+            while (!taken.empty()) {
+                retired_rooms_.insert(taken.extract(taken.begin()));
+            }
+        }
+    }
+    return release_retired_room_owners(taken);
+}
+
 #if defined(GGML_SYCL_PRIVATE_TESTING)
 bool unified_cache::test_retired_index_incomplete() const {
     std::shared_lock<std::shared_mutex> lock(rw_mutex_);
@@ -18641,6 +18791,37 @@ bool unified_cache::test_expert_device_entry_source(ggml_sycl_cache_id key,
     if (verbatim_bytes) {
         *verbatim_bytes = it->second.src_verbatim_bytes;
     }
+    return true;
+}
+
+bool unified_cache::test_expert_retired_room_listed(ggml_sycl_cache_id key, bool * listed) const {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
+    if (it == entries_.end()) {
+        return false;
+    }
+    if (listed) {
+        *listed = it->second.retired_room_sequence != 0 && retired_room_listed_locked(it->second);
+    }
+    return true;
+}
+
+bool unified_cache::test_retain_retired_room_owner_until_event(ggml_sycl_cache_id key, sycl::event event) {
+    mem_handle owner;
+    {
+        std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+        const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
+        if (it == entries_.end() || it->second.retired_room_sequence == 0) {
+            return false;
+        }
+        std::lock_guard<std::mutex> guard(retired_room_mutex_);
+        const auto                  room = retired_rooms_.find(it->second.retired_room_sequence);
+        if (room == retired_rooms_.end()) {
+            return false;
+        }
+        owner = room->second.owner;
+    }
+    retain_handles_until_event({ std::move(owner) }, std::move(event));
     return true;
 }
 #endif
@@ -27844,11 +28025,11 @@ bool shutdown_unified_cache() {
             // A free whose event a failed drain left incomplete stays queued,
             // and the census below refuses on its owner, retryably. A listed
             // room goes back here only after a drain that completed, as at
-            // the other two teardowns: its record knows the fill's write
-            // alone, and a failed drain may leave a later reader of the block
-            // in flight. After a failed one the room stays listed, and the
-            // census below refuses on its owner as on a queued free's; a
-            // later call's pass, behind a drain that completed, releases it.
+            // the other two teardowns: on a queue with profiling only a
+            // drain lets the pass read its last write as done. After a
+            // failed one the room stays listed, and the census below refuses
+            // on its owner as on a queued free's; a later call's pass, behind
+            // a drain that completed, releases it.
             if (drained) {
                 item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
             } else {
@@ -31899,6 +32080,30 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
     if (allocation_id == 0) allocation_id = unified_cache_mint_retention_identity();
     if (allocation_id == 0) return nullptr;
 
+    // A request the zone has no block for reclaims its shortfall from the kept rooms in the same call, and is tried
+    // again (ruling 2026-11-28). An attempt refused for room registered nothing under the identity, so the retry reuses
+    // it. A reclaim that returns bytes takes records off a finite list, so the loop ends; one that returns none is the
+    // answer.
+    for (;;) {
+        zone_alloc_miss miss = zone_alloc_miss::NONE;
+        void * ptr = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context, &miss);
+        if (ptr != nullptr || miss != zone_alloc_miss::NO_ROOM) {
+            return ptr;
+        }
+        if (reclaim_retired_room(zone, size) == 0) {
+            return nullptr;
+        }
+    }
+}
+
+void * unified_cache::zone_alloc_once(vram_zone_id                         zone,
+                                      size_t                               size,
+                                      size_t                               align,
+                                      uint64_t                             allocation_id,
+                                      arena_authority::allocation_record * exact,
+                                      zone_registry_commit_fn              registry_commit,
+                                      void *                               registry_context,
+                                      zone_alloc_miss *                    miss) {
     // Audit-only: measure whether alloc/free time is even visible against graph
     // execution. Per the pre-registered rule (llama.cpp-iiff c-c1n3), if it is
     // noise the allocator question closes itself.
@@ -31994,6 +32199,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
             if (exact) *exact = committed;
             return ptr;
         }
+        *miss = zone_alloc_miss::NO_ROOM;
         if (profile_active) {
             const size_t idx = static_cast<size_t>(zone);
             t_arena_pp_profile.zone_alloc_calls[idx]++;
@@ -32071,6 +32277,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
         if (exact) *exact = committed;
         return ptr;
     }
+    *miss = zone_alloc_miss::NO_ROOM;
     if (scratch) {
         zone_scratch_use_note_miss(scratch_zone_use_, size);
     }
