@@ -13,9 +13,9 @@
 // The loader sizes the ring for a model with an expert weight of a type a ring consumer runs
 // (ggml_sycl_inventory_ring_has_consumer in ggml-sycl.cpp), and the ring's room comes out of the device's weight
 // capacity. The rule is by use, not by model or type name. A ring is dropped only when all four of these hold:
-//   (a) every weight that uses it reaches the batched executor's resident claim alone (the types
-//       moe_pp_ring_uses_of_type answers with MOE_PP_RING_USE_RESIDENT alone: none today; NVFP4 left the set in
-//       Task 29c (2026-11-30), and IQ1_S, IQ1_M and IQ4_XS in Track C Task H1);
+//   (a) every weight that uses it reaches the batched executor's resident claim alone under the plan made with it (the
+//       types moe_pp_ring_uses_in_plan answers with MOE_PP_RING_USE_RESIDENT alone: NVFP4 on a plan that holds no
+//       window ring, Task 32a; no type on a plan that holds one);
 //   (b) every one has another device route for a resident prompt node (today the MMID direct route,
 //       moe_mmid_direct_route_runs_type);
 //   (c) the plan made with the ring leaves at least one expert of those weights on the host;
@@ -43,11 +43,18 @@
 // and the zones asked for again with the ring leave less WEIGHT room than that plan was packed against: the device is
 // then planned once more with the ring (moe_pp_ring_kept_plan_again).
 //
-// Today the resident-only drop set is empty: NVFP4 reaches STAGED use since Task 29c, and IQ1_S, IQ1_M and IQ4_XS
-// since Track C H1. The rule stays, for a type that reaches the resident claim alone. A ring with any STAGED or
-// SOA_EXPERT use, or with any weight that has no other device route, is sized, published and kept exactly as before.
-// No load drops a ring today; the tests drive the rule through synthetic resident-only weights (resident_only_weights
-// in tests/test-sycl-moe-ring-consumer.cpp).
+// The drop set is NVFP4 on a plan that holds no window ring, and empty on a plan that holds one. NVFP4 reaches STAGED
+// use since Task 29c (2026-11-30), but only through the prompt phase's window ring, which stages pinned host experts
+// (moe_pp_ring_staged_use_needs_window). A plan that leaves no routed host expert pinned, or holds no window-ring room,
+// stages none of them (moe_pp_ring_plan_holds_window): GGML_SYCL_MOE_PIN_HOST_EXPERTS=0, a plan with no ring room or
+// over its host budget, and every multi-device plan. Under such a plan NVFP4 reaches the resident claim alone
+// (moe_pp_ring_uses_in_plan), as before Task 29c, and its ring is asked (b) to (d) (Task 32a, llama.cpp-17my). The
+// planner's staged-type mask still makes the pin decision, before the plan exists; the drop's re-plan publishes no ring
+// weight slot, so it holds no window-ring room and its routed host experts stay mapped: a drop cannot flip the pin back.
+// IQ1_S, IQ1_M and IQ4_XS reach STAGED use since Track C H1, through the ring's own staging, so their ring is kept. A
+// ring with any STAGED or SOA_EXPERT use under the plan, or with any weight that has no other device route, is sized,
+// published and kept exactly as before. The tests drive the rule through synthetic resident-only weights
+// (resident_only_weights in tests/test-sycl-moe-ring-consumer.cpp) and through Inkling's NVFP4 plans, pinned and mapped.
 //
 // Host-only: the plan is data, so tests/test-sycl-moe-ring-consumer.cpp checks the answer on synthetic plans.
 
@@ -60,9 +67,9 @@
 namespace ggml_sycl {
 
 // An expert weight of an inventory, as the ring decision reads it: its name, its expert count (ne[2]), its bytes (every
-// expert), the ring uses its type reaches (moe_pp_ring_uses_of_type), and whether a resident prompt node of it has a
-// device route besides the ring (moe_mmid_direct_route_runs_type). The stage and the plan dry run build the list from
-// the inventory with the filter the ring's sizing reads.
+// expert), the ring uses its type reaches under the plan made with the ring (moe_pp_ring_uses_in_plan), and whether a
+// resident prompt node of it has a device route besides the ring (moe_mmid_direct_route_runs_type). The stage and the
+// plan dry run build the list from the inventory with the filter the ring's sizing reads.
 struct moe_pp_ring_weight {
     const char * name                      = nullptr;
     int64_t      n_experts                 = 0;
@@ -70,6 +77,45 @@ struct moe_pp_ring_weight {
     uint32_t     uses                      = MOE_PP_RING_USE_NONE;
     bool         other_device_prompt_route = false;
 };
+
+// Whether `type`'s STAGED ring use runs only through the prompt phase's window ring: a type the executor stages
+// (moe_pp_batched_takes_staged_type) whose host experts run an immutable host recipe
+// (moe_type_has_immutable_host_recipe). Such a host expert reaches the batched executor only from a window ring slot,
+// which is filled from pinned memory: the prompt CPU island refuses the type (ggml_sycl_moe_pp_cpu_island_runs_type in
+// ggml-sycl.cpp), and a layer with an expert left in its mapping is not claimed (moe_stream_layer_claimed in
+// moe-stream-plan.hpp). NVFP4 today; Q1_0 has no f16 row, so it is never staged.
+inline bool moe_pp_ring_staged_use_needs_window(ggml_type type) {
+    return moe_pp_batched_takes_staged_type(type) && moe_type_has_immutable_host_recipe(type);
+}
+
+// Whether `plan` holds the prompt phase's window ring: it leaves a routed expert on the host in pinned memory
+// (placement_host_backing::PINNED, the only memory the ring copies a host expert out of) and holds the ring's room
+// (placement_plan::moe_stream_ring_reserve_bytes). Neither holds on a plan whose routed host experts stay mapped, and a
+// multi-device plan holds no room.
+inline bool moe_pp_ring_plan_holds_window(const placement_plan & plan) {
+    if (plan.moe_stream_ring_reserve_bytes == 0) {
+        return false;
+    }
+    for (const placement_entry & e : plan.entries) {
+        if (e.expert_id >= 0 && !e.on_device && e.host_backing == placement_host_backing::PINNED) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The ring uses an expert weight of `type` reaches under a plan: moe_pp_ring_uses_of_type, less MOE_PP_RING_USE_STAGED
+// for a type whose staged use needs the window ring (moe_pp_ring_staged_use_needs_window) where the plan holds none
+// (`plan_holds_window`, moe_pp_ring_plan_holds_window): there nothing stages its host experts, and the ring serves only
+// its resident layers. The planner's staged-type mask (ggml_sycl_moe_stream_staged_types in ggml-sycl.cpp) does not
+// ask this: it sizes the window ring's room before the plan exists.
+inline uint32_t moe_pp_ring_uses_in_plan(ggml_type type, bool plan_holds_window) {
+    const uint32_t uses = moe_pp_ring_uses_of_type(type);
+    if (plan_holds_window || !moe_pp_ring_staged_use_needs_window(type)) {
+        return uses;
+    }
+    return uses & ~static_cast<uint32_t>(MOE_PP_RING_USE_STAGED);
+}
 
 // What the plan made with a ring says about it.
 struct moe_pp_ring_resident_check {
