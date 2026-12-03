@@ -606,9 +606,10 @@ bool alloc_pinned_stage_handle_terminal(size_t        size,
 
 // llama.cpp-th86: opt-in census of every copy that reaches
 // mem_copy_direct_submit, keyed by the CALLER's file:line (forwarded from the
-// public mem_copy_async/mem_copy defaults), direction and profile path. The
-// kernel profiler's sycl.memcpy.mem_ops row carries no site, so this is what
-// attributes those launches to the code that issued them.
+// public mem_copy_async/mem_copy/mem_copy_from_file_mapping_async defaults),
+// direction and profile path. The kernel profiler's sycl.memcpy.mem_ops row
+// carries no site, so this is what attributes those launches to the code that
+// issued them.
 //
 // Off unless GGML_SYCL_MEMCPY_SITE_CENSUS is set to a non-zero integer; when
 // off, a copy pays one static bool read. The table is a fixed array of host
@@ -974,8 +975,9 @@ static sycl::event mem_copy_direct_submit(const mem_handle &               dst,
     // on replay -- if its destination is read by any replayed kernel, that
     // kernel sees the record-time value forever. Warn once per call site
     // (file:line is the caller of the public mem_copy_async/mem_copy, whose
-    // __builtin defaults capture it and mem_copy_submit forwards it here; this
-    // function takes it with no default, so no copy can name mem-ops.cpp) so
+    // __builtin defaults capture it and mem_copy_submit forwards it here, or of
+    // mem_copy_from_file_mapping_async, which forwards its own; this function
+    // takes it with no default, so no copy can name mem-ops.cpp) so
     // this census does not have to be re-derived by hand; this does not fix
     // anything by itself, it only names the suspects for round 3c to check
     // individually.
@@ -1325,8 +1327,9 @@ namespace {
 // The owners a submitted copy reads or writes, held from just before its submission. A publication that succeeds
 // takes them all for the retained store, which releases them after the copy's event. A submission or a publication
 // that throws leaves them here (retain_handles_until_event_or_keep takes nothing then) while the copy may be running,
-// so they are kept, not released: parked by keep_handles_after_failed_wait, or leaked when even that fails. Nothing
-// here waits.
+// so they are kept: keep_handles_after_failed_wait parks them, or leaks them when they cannot be parked. Only when
+// that allocation fails too are they released with the vector, which the destructor reports at ERROR. Nothing here
+// waits.
 struct mem_copy_owners_hold {
     std::vector<mem_handle> owners;
 

@@ -10,22 +10,27 @@ mem-ops.cpp and mem-ops.hpp:
   - no wait: its body waits for no event or dependency, sleeps nowhere, aborts nowhere, submits no barrier or
     host_task, catches nothing, and takes no other copy path (mem_copy, mem_copy_async, mem_copy_submit, the
     terminal stage with its retry sleep), and it notes no staged copy: the staged-copy census counts mem_copy_submit's
-    synchronous staged branches only. It calls nothing outside a reviewed list, so a wait cannot hide in a helper;
+    synchronous staged branches only. It calls nothing outside a reviewed list, so a wait cannot hide in a helper,
+    and the hold it declares, whose destructor runs on every exit after it, normal return included, is read the
+    same way;
   - one stage, asked once: exactly one alloc_pinned_stage_handle call, of the whole size on the copy queue, with no
     retry count;
   - refusal: a stage that cannot be had sets *refused and returns an empty event, and that is the only place *refused
     is set true; it is set false before the stage is asked for;
-  - contract: both ranges are checked, and one assert requires a refusal flag, a non-zero size, a device destination
-    and a host source whose retained owner is FILE_MAPPED;
+  - contract: both ranges are checked before the stage is asked for, and one assert requires a refusal flag, a
+    non-zero size, a device destination and a host source whose retained owner is FILE_MAPPED;
   - copy queue: the destination device's, as mem_copy_submit picks it for a host source;
   - note: the outside-materialization note is made once, after the stage is had and before the submission;
   - order: the read from the mapping into the stage comes after the stage and before the submission, which copies
     the stage to the destination behind the caller's deps, under a profiler row of its own, and names the caller's
-    file, line and function;
+    file, line and function; the read, the submission, the note and the publication are each made once;
   - ownership: the destination, the source and the stage are held in a mem_copy_owners_hold from before the
-    submission, published until the copy's event by retain_handles_until_event_or_keep after it, and kept (never
-    released) by the hold's destructor when the submission or the publication throws; a publish ticket is taken before
-    the submission; the stage counts as retained in the stage trace; the event is returned.
+    submission, published until the copy's event by retain_handles_until_event_or_keep after it, and kept by the
+    hold's destructor when the submission or the publication throws (released only when not even keeping them can be
+    allocated, which it reports); a publish ticket is taken before the submission; the stage counts as retained in
+    the stage trace; the event is returned. Nothing in between can undo them: the body names the hold only to
+    declare, fill and publish it, the ticket is its first statement and is never named again, and it returns only at
+    the refusal and at its end.
 """
 import re
 import sys
@@ -48,6 +53,13 @@ HOLD_DTOR = ("~mem_copy_owners_hold() { if (!owners.empty() && !keep_handles_aft
              "GGML_LOG_ERROR(")
 HOLD_NO_COPY = ("mem_copy_owners_hold(const mem_copy_owners_hold &) = delete;",
                 "mem_copy_owners_hold & operator=(const mem_copy_owners_hold &) = delete;")
+# Every name the hold may call. Its destructor runs on every exit after the hold is declared, the normal return
+# included, so a wait there is a wait on every copy; the hold is read against FORBIDDEN and this list like the body.
+HOLD_CALLS = ("GGML_LOG_ERROR", "empty", "if", "keep_handles_after_failed_wait", "mem_copy_owners_hold", "size")
+# Each is called exactly once: a second read doubles the host cost, a second submission writes `dst` behind no event
+# the publication holds the stage to, and a second note counts one copy twice.
+ONCE = ("alloc_pinned_stage_handle", "begin_retained_handle_publish", "mem_copy_direct_submit", "memcpy",
+        "retain_handles_until_event_or_keep", "unified_cache_file_mapped_device_copy_note")
 
 # Each is a way to wait, sleep, abort or copy through a path that does; matched on the comment-stripped body.
 FORBIDDEN = (
@@ -172,8 +184,11 @@ def check(mo: str, moh: str) -> list:
     if clear >= 0 and clear > stage.start():
         errors.append("refusal: *refused is cleared after the stage is asked for")
 
-    for needle in RESOLVES + RANGES:
+    for needle in RESOLVES:
         find_once(body, needle, "contract", errors)
+    ranges = [find_once(body, needle, "contract", errors) for needle in RANGES]
+    if min(ranges) >= 0 and max(ranges) > stage.start():
+        errors.append("contract: a range is checked after the stage is asked for, so the read is not guarded by it")
     asserted = re.search(r"GGML_ASSERT\(([^;]*src_owner[^;]*)\);", body)
     terms = asserted.group(1).split(" && ") if asserted else []
     for term in ASSERT_TERMS:
@@ -209,6 +224,20 @@ def check(mo: str, moh: str) -> list:
         errors.append("ownership: the publish ticket is taken after the submission")
     if not body.endswith(TAIL):
         errors.append("ownership: the body does not end by returning the copy's event")
+    holds = len(re.findall(r"\bhold\b", body))
+    if holds != 3:
+        errors.append("ownership: the body names the hold %d times, wants 3 (declared, filled, published): a write in "
+                      "between can empty it while the copy runs" % holds)
+    if len(re.findall(r"\bpublish_ticket\b", body)) != 1 or not body.startswith("{ " + TICKET):
+        errors.append("ownership: the publish ticket is not the body's first statement, held untouched to the return")
+    returns = len(re.findall(r"\breturn\b", body))
+    if returns != 2:
+        errors.append("ownership: the body returns %d times, wants 2 (the refusal and its end): a return between the "
+                      "submission and the publication leaves the owners unpublished" % returns)
+    for name in ONCE:
+        calls = len(re.findall(r"\b" + name + r"\s*\(", body))
+        if calls != 1:
+            errors.append("order: the body calls %s %d times, wants once" % (name, calls))
 
     hold = flat_definition(code, HOLD_HEAD)
     if not hold:
@@ -219,6 +248,13 @@ def check(mo: str, moh: str) -> list:
     for needle in HOLD_NO_COPY:
         if needle not in hold:
             errors.append("ownership: the hold can be copied, so two copies would keep the same owners (%r)" % needle)
+    for pattern, what in FORBIDDEN:
+        found = re.search(pattern, hold)
+        if found:
+            errors.append("no wait: the hold makes %s (%r), on every exit of the body" % (what, found.group(0)))
+    unlisted = sorted(set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", hold)) - set(HOLD_CALLS))
+    if unlisted:
+        errors.append("no wait: the hold calls %s, outside the reviewed list HOLD_CALLS" % ", ".join(unlisted))
     return errors
 
 
@@ -317,6 +353,30 @@ def mutants() -> dict:
         "no publish ticket": sub(FN + r"\n    auto\s+publish_ticket\s*= begin_retained_handle_publish\(\);", r"\1"),
         "the stage not counted as retained": sub(
             FN + r"\n    g_stage_retained\.fetch_add\(1, std::memory_order_relaxed\);", r"\1"),
+        "the owners emptied between the fill and the submission": sub(
+            r"(\n    hold\.owners = \{ dst, src, stage \};)", r"\1\n    hold.owners = {};"),
+        "the publish ticket reset once taken": sub(
+            FN + r"(\n    auto\s+publish_ticket\s*= begin_retained_handle_publish\(\);)",
+            r"\1\2\n    publish_ticket = {};"),
+        "the publish ticket scoped to a block of its own": sub(
+            FN + r"\n    (auto\s+publish_ticket\s*= begin_retained_handle_publish\(\);)",
+            r"\1\n    {\n        \2\n    }"),
+        "a return between the submission and the publication": sub(
+            FN + SUBMIT_STMT, r"\1\2\n    if (size != 0) {\n        return event;\n    }"),
+        "the hold's destructor sleeps": sub(
+            r"(\n                owners\.size\(\)\);\n        \})",
+            r"\1\n        std::this_thread::sleep_for(std::chrono::microseconds(2000));"),
+        "a second submission of part of the stage, behind no deps": sub(
+            FN + SUBMIT_STMT,
+            r'\1\2\n    mem_copy_direct_submit(dst, dst_offset, stage, 0, size / 2, copy_queue, {}, '
+            r'"sycl.memcpy.mem_ops", "role=memcpy;path=file_mapping", "copy", file, line, function);'),
+        "a second read of the mapping": sub(
+            FN + r"(\n    std::memcpy\(stage_ptr\.ptr[^;]*;)",
+            r"\1\2\n    std::memcpy(stage_ptr.ptr, static_cast<const char *>(s.ptr) + src_offset, size / 2);"),
+        "the source range checked after the read": chain(
+            sub(r'\n    require_resolved_range\("mem_copy_from_file_mapping", "source", s, src_offset, size\);', ""),
+            sub(FN + r"(\n    std::memcpy\(stage_ptr\.ptr[^;]*;)",
+                r'\1\2\n    require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);')),
     }
 
 
