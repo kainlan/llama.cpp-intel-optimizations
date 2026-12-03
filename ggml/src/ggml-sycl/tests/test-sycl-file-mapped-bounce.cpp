@@ -1,6 +1,7 @@
 //
-// mem_copy of a mapped source takes the bounce, and the outside-materialization counter counts a device-bound copy of
-// mapped bytes at each named chokepoint outside a materialization and none inside one
+// mem_copy of a mapped source takes the bounce, mem_copy_from_file_mapping_async copies one through its own stage with
+// no staged branch, and the outside-materialization counter counts a device-bound copy of mapped bytes at each named
+// chokepoint outside a materialization and none inside one
 // (docs/design/sycl-mmap-host-tier.md §5.3 "Gates", §7 C4 test-sycl-file-mapped-bounce).
 //
 // MIT license
@@ -15,9 +16,13 @@
 // - "inside-materialization": the same mem_copy with a file_mapped_materialization_scope open on this thread moves
 //   the counter by 0.
 // - "outside": one copy through each chokepoint, with no scope open and no load transaction, moves the counter by
-//   exactly 1: mem_copy, mem_copy_async, mem_copy_ptr_async and unified_cache::copy_to_device_async. stream_dma refuses
-//   a mapped source before it copies, so its chokepoint moves the counter by 0 here. Then the `[FILE-MAPPED] counters:`
-//   line prints, and its two fields read the two counters.
+//   exactly 1: mem_copy, mem_copy_async, mem_copy_ptr_async, unified_cache::copy_to_device_async and
+//   mem_copy_from_file_mapping_async. stream_dma refuses a mapped source before it copies, so its chokepoint moves the
+//   counter by 0 here. Then the `[FILE-MAPPED] counters:` line prints, and its two fields read the two counters.
+// - "from-file-mapping": mem_copy_from_file_mapping_async copies a range of the mapping that starts and ends inside a
+//   page into an offset of the filled device buffer, with a materialization scope open. The buffer reads back the
+//   file's bytes in the range and the fill outside it, the submitting thread's staged-copy census does not move (the
+//   copy takes no staged branch, and "bounce" shows the census counting one), and neither does the counter.
 
 #include "../mem-ops.hpp"
 #include "file-mapped-test-common.hpp"
@@ -149,6 +154,13 @@ int run_outside(checks & c) {
             mem_copy_ptr_async(f.dst_ptr, f.mapped, bytes, q).wait_and_throw();
         } else if (std::strcmp(name, "copy_to_device_async") == 0) {
             f.cache->copy_to_device_async_for_testing(f.dst_ptr, f.mapped, bytes).wait_and_throw();
+        } else if (std::strcmp(name, "mem_copy_from_file_mapping_async") == 0) {
+            bool        refused = true;
+            sycl::event copied  = mem_copy_from_file_mapping_async(f.dst, 0, f.mapping, 0, bytes, q, {}, &refused);
+            c.expect(!refused, "mem_copy_from_file_mapping_async found no pinned stage");
+            if (!refused) {
+                copied.wait_and_throw();
+            }
         } else {
             cache_ptr_view src{};
             src.ptr      = f.mapped;
@@ -163,11 +175,12 @@ int run_outside(checks & c) {
         }
     };
     const chokepoint points[] = {
-        { "mem_copy",             1 },
-        { "mem_copy_async",       1 },
-        { "mem_copy_ptr_async",   1 },
-        { "copy_to_device_async", 1 },
-        { "stream_dma",           0 },
+        { "mem_copy",                         1 },
+        { "mem_copy_async",                   1 },
+        { "mem_copy_ptr_async",               1 },
+        { "copy_to_device_async",             1 },
+        { "mem_copy_from_file_mapping_async", 1 },
+        { "stream_dma",                       0 },
     };
     for (const chokepoint & p : points) {
         const uint64_t before = unified_cache_file_mapped_device_copies_outside_materialization();
@@ -199,6 +212,57 @@ int run_outside(checks & c) {
     return c.status();
 }
 
+int run_from_file_mapping(checks & c) {
+    bounce_fixture f;
+    if (!bounce_open(c, f)) {
+        return c.status();
+    }
+    sycl::queue & q          = f.cache->get_queue();
+    const size_t  page       = f.file.size / 16;
+    const size_t  src_offset = 3 * page + 5;
+    const size_t  dst_offset = page;
+    const size_t  bytes      = 8 * page + 11;
+    constexpr int fill       = 0x5a;
+    mem_fill(f.dst, fill, f.file.size, q);
+
+    const uint64_t staged_before  = mem_copy_staged_wait_census_this_thread().staged_h2d;
+    const uint64_t counter_before = unified_cache_file_mapped_device_copies_outside_materialization();
+    bool           refused        = true;
+    sycl::event    copied;
+    {
+        file_mapped_materialization_scope materialization;
+        copied = mem_copy_from_file_mapping_async(f.dst, dst_offset, f.mapping, src_offset, bytes, q, {}, &refused);
+    }
+    const uint64_t staged  = mem_copy_staged_wait_census_this_thread().staged_h2d - staged_before;
+    const uint64_t counted = unified_cache_file_mapped_device_copies_outside_materialization() - counter_before;
+    if (refused) {
+        c.void_case("mem_copy_from_file_mapping_async found no pinned stage of " + std::to_string(bytes) + " bytes");
+        return c.status();
+    }
+    copied.wait_and_throw();
+    c.expect(staged == 0, "mem_copy_from_file_mapping_async took " + std::to_string(staged) +
+                              " staged host->device branch(es), expected 0");
+    c.expect(counted == 0, "mem_copy_from_file_mapping_async inside a materialization moved the counter by " +
+                               std::to_string(counted) + ", expected 0");
+
+    std::vector<uint8_t> out(f.file.size, 0);
+    mem_copy(mem_handle::from_direct(out.data(), GGML_LAYOUT_AOS, false, mem_handle::HOST_DEVICE, f.file.size), f.dst,
+             f.file.size, q);
+    for (size_t i = 0; i < f.file.size; ++i) {
+        const bool          in_range = i >= dst_offset && i < dst_offset + bytes;
+        const unsigned char want =
+            in_range ? file_mapped_test::pattern(src_offset + (i - dst_offset)) : static_cast<unsigned char>(fill);
+        if (out[i] != want) {
+            c.fail("the device buffer reads byte " + std::to_string(i) + " back as " + std::to_string(out[i]) +
+                   ", expected " + std::to_string(want) + (in_range ? " (the file's)" : " (the fill)"));
+            break;
+        }
+    }
+    fprintf(stderr, "[FILE-MAPPED-BOUNCE] from-file-mapping bytes=%zu staged_h2d_delta=%llu counter_delta=%llu\n",
+            bytes, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
+    return c.status();
+}
+
 int run_case(const scratch_return_test::child_args & a) {
     if (!scratch_return_test::child_begin(a)) {
         return 2;
@@ -213,6 +277,9 @@ int run_case(const scratch_return_test::child_args & a) {
     if (a.case_name == "outside") {
         return run_outside(c);
     }
+    if (a.case_name == "from-file-mapping") {
+        return run_from_file_mapping(c);
+    }
     fprintf(stderr, "unknown case '%s'\n", a.case_name.c_str());
     return 2;
 }
@@ -220,6 +287,6 @@ int run_case(const scratch_return_test::child_args & a) {
 }  // namespace
 
 int main(int argc, char ** argv) {
-    static const std::vector<const char *> all = { "bounce", "inside-materialization", "outside" };
+    static const std::vector<const char *> all = { "bounce", "inside-materialization", "outside", "from-file-mapping" };
     return file_mapped_test::gated_main(argc, argv, all, run_case, std::chrono::minutes(2));
 }
