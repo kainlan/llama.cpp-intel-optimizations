@@ -1728,6 +1728,11 @@ void lazy_rehit_revives_without_copy(unified_cache * cache, sycl::queue & q) {
           "revive: the revived entry's id does not map, or maps to another key than the stage's");
     CHECK(mirror != nullptr && mirror->ptr == kept_ptr, "revive: the revived entry has no mirror naming its block");
     CHECK(counted && in_use == 2, "revive: the revived entry does not hold its mirror's lease and the re-stage's");
+    // The revive took the room off the list: a teardown's pass, which releases every listed room, leaves its block.
+    q.wait();
+    cache->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_kept,
+             "revive: a teardown pass released the revived entry's block");
 
     // The default retire and one pass give the room back, whichever state the re-stage left. A re-stage that copied
     // keeps its block's owner in the retained store until the store drains, and a pass does not drain it.
@@ -1781,6 +1786,47 @@ void lazy_restage_does_not_revive_a_default_retire(unified_cache * cache, sycl::
     CHECK(drain_retained_handles(true), "no revive: the stages' retained copies did not drain");
     cache->process_deferred_frees_public();
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "no revive: a pass did not give the room back");
+}
+
+// A teardown's pass releases a kept room its own finalize lists. A revivable retire under a lease keeps its entry
+// without listing it; the lease goes with no pass after it, so the teardown pass's finalize is the one that lists the
+// room, and the same pass must still give it back and erase the entry.
+void lazy_teardown_pass_releases_a_room_its_own_finalize_lists(unified_cache * cache, sycl::queue & q) {
+    std::printf("a teardown pass releases a kept room its own finalize lists:\n");
+    drain_deferred_frees(cache, q, "teardown pass");
+    host_source src(q, 0x55);
+    CHECK(src.ptr != nullptr, "teardown pass: malloc_host for the source failed");
+    if (!src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id key          = next_key();
+    mem_handle               lease;
+    direct_stage_result      staged = stage_expert(cache, q, key, src.ptr, &lease);
+    CHECK(staged.ok && lease.valid() && cache->vram_owns(staged.ptr),
+          "teardown pass: the expert was not staged into the WEIGHT zone with a lease");
+    if (!staged.ok) {
+        return;
+    }
+    staged.event.wait_and_throw();
+    const expert_retire_status status =
+        cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "teardown pass", expert_retire_revival::REVIVABLE);
+    CHECK_EQ(static_cast<int>(status), static_cast<int>(expert_retire_status::DEFERRED),
+             "teardown pass: the revivable retire under a lease did not defer");
+
+    lease = {};
+    q.wait();
+    // The stage copied, and the copy keeps its block's owner in the retained store, which a pass does not drain.
+    CHECK(drain_retained_handles(true), "teardown pass: the stage's retained copy did not drain");
+    cache->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
+    const bool kept_after_pass = cache->test_expert_device_entry_in_use(key, nullptr);
+    std::printf("  teardown pass: entry kept %d, pending=%zu zone_available=%zu (before the stage %zu)\n",
+                kept_after_pass ? 1 : 0, cache->retired_pending_count_for_test(),
+                cache->zone_available(vram_zone_id::WEIGHT), avail_before);
+    CHECK(!kept_after_pass, "teardown pass: the pass left the kept entry");
+    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "teardown pass: the pass left the entry counted pending");
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before,
+             "teardown pass: the pass did not give the kept room back");
 }
 
 // No re-stage takes back an entry a default retire has withdrawn. A default retire of an entry a revivable retire
@@ -1938,6 +1984,7 @@ int main(int argc, char ** argv) {
     run_case("revivable model reclaim", lazy_model_reclaim_releases_a_kept_entry_once, cache, q);
     run_case("revive", lazy_rehit_revives_without_copy, cache, q);
     run_case("no revive", lazy_restage_does_not_revive_a_default_retire, cache, q);
+    run_case("teardown pass lists and releases", lazy_teardown_pass_releases_a_room_its_own_finalize_lists, cache, q);
     run_case("default retire un-marks", lazy_default_retire_unmarks_a_kept_entry, cache, q);
     // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
     run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
