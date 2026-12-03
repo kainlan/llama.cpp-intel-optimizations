@@ -5006,8 +5006,9 @@ cache of each device the scheduler sees
 (`ggml_backend_sycl_get_device_count()`). Each cache it asks gives back what it
 sized for a model (`unified_cache::release_for_no_live_model()`): it waits once
 for the device's queued work, then releases the PP MoE oneDNN ring and the
-oneDNN scratchpad pair, reclaims the graph scratch and the
-deferred frees, and tears the arena down when nothing holds it. An arena nothing
+oneDNN scratchpad pair, reclaims the graph scratch, drops the MoE inference
+buffers (below), drains the deferred frees, and tears the arena down when
+nothing holds it. An arena nothing
 holds is released, its device memory goes back to the card, and the next load's
 start reserves the early arena from start values
 (`ggml_sycl_load_start_reserve_released_arenas()`), which walks the same
