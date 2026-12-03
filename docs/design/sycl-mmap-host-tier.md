@@ -6049,7 +6049,15 @@ I-5, §F2). It is the commit that changes every SYCL load.
   - `test-sycl-file-mapped-bounce`: `mem_copy` of a mapped source takes the
     bounce (`host_ptr_is_usm_accessible` false). The outside-materialization
     counter stays 0 inside a materialization, and counts outside one at each
-    named chokepoint (m-17).
+    named chokepoint (m-17). `mem_copy_from_file_mapping_async` and
+    `mem_copy_from_file_mapping_staged_async` copy a range into an offset of
+    a filled device buffer. Two cases drive the copy's other exits: a stage
+    refused at its one attempt (the host ledger's `COORDINATOR_NULL` point)
+    sets `*refused`, returns a default event, parks nothing and copies
+    nothing; a retained-handle publication that throws after the copy is
+    queued leaves the destination, the source and the stage parked by the
+    copy's owner hold (the parked count rises by 3), and the queued copy
+    lands.
   - `test-sycl-file-mapped-expert-owner`: `register_host_expert` over a mapped
     slice stores the owner, and the mapping outlives the buffer while an entry
     holds it.
