@@ -4187,10 +4187,11 @@ enum class expert_retire_status : uint8_t {
 
 // What an exact retire does with the device entry direct staging published for the key. NOT_REVIVABLE, the default,
 // finalizes it at once when nothing holds it, and withdraws an earlier REVIVABLE retire's mark from it when something
-// does. REVIVABLE keeps it, with its room and its identity, until the code that releases any retired entry (a
-// deferred-free pass, a model-scoped reclaim) releases it; direct_stage_expert() for the same key and layout before
-// then takes it back with no copy, and the bulk stage refuses it. Pass REVIVABLE only while the entry's bytes stay
-// what a stage of the key would write: neither the revive nor the hit compares them again.
+// does. REVIVABLE keeps it, with its room and its identity, until a release of the entry (a drop, a model-scoped
+// reclaim), a teardown or a KV or WEIGHT zone miss (reclaim_retired_room) takes the room; direct_stage_expert() for
+// the same key and layout before then takes it back with no copy, and the bulk stage refuses it. Pass REVIVABLE only
+// while the entry's bytes stay what a stage of the key would write: neither the revive nor the hit compares them
+// again.
 enum class expert_retire_revival : uint8_t {
     NOT_REVIVABLE = 0,
     REVIVABLE     = 1,
@@ -5487,8 +5488,8 @@ class unified_cache {
     // What a pass releases. DEFERRED_WALK, every pass but a teardown's: the ready deferred frees and the retired
     // entries nothing holds, except a revivable retire's room, which stays listed for a re-stage of its key or a zone
     // miss. ALL_READY, a cache teardown's: every listed room as well. Call it only after a device drain that
-    // completed: a listed room's record orders its release behind the entry's last write alone, and a command on the
-    // block under another event may still be in flight until such a drain.
+    // completed: on a queue with profiling only a drain lets the pass read a listed room's last write as done
+    // (reclaim_event_ready_nonblocking). Which other commands may touch a listed block: retired_room_record.
     enum class reclaim_scope { DEFERRED_WALK, ALL_READY };
     void process_deferred_frees_public(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);
 
@@ -5982,6 +5983,11 @@ class unified_cache {
                                              uint64_t *         control_id,
                                              size_t *           offset,
                                              size_t *           verbatim_bytes) const;
+    // Whether that entry's room is in the retired-room list, in *listed; false when there is no such entry.
+    bool     test_expert_retired_room_listed(ggml_sycl_cache_id key, bool * listed) const;
+    // Copies the owner of that entry's listed room into the retained store until `event`, as a fill's copy record
+    // holds a block's owner until its copy's event and the store's drain; false when the entry has no listed room.
+    bool     test_retain_retired_room_owner_until_event(ggml_sycl_cache_id key, sycl::event event);
     // Clear has_evictions_, as reclaim_weight_entries() does, so a case starts from a clean latch.
     void     test_reset_evictions_latch() noexcept;
 #endif
@@ -6719,7 +6725,8 @@ class unified_cache {
 
     // Sub-allocate from a zone. When allocation_id is non-zero, physical
     // allocation, exact authority registration, and token identity share the
-    // same allocator-group transaction.
+    // same allocator-group transaction. A request the zone has no block for
+    // reclaims kept rooms (reclaim_retired_room()) and is tried again.
     void * zone_alloc(vram_zone_id                         zone,
                       size_t                               size,
                       size_t                               align = 256,
@@ -6727,6 +6734,14 @@ class unified_cache {
                       arena_authority::allocation_record * exact = nullptr,
                       bool (*registry_commit)(void *, const arena_authority::allocation_record &, void *) noexcept = nullptr,
                       void *                               registry_context = nullptr);
+
+    // A zone miss's reclaim for a request of `size` bytes: releases listed rooms whose record holds their owner alone
+    // and whose last write reads done with no wait, oldest first, until the request's shortfall went back (the whole
+    // request when the zone has the bytes but no block for them), and returns the bytes that went back. It takes none
+    // when the free bytes and every such room together are short of the request: no reclaim can place it. Takes nothing
+    // for a zone outside KV and WEIGHT's allocator group, or while a graph computes; both are checked first, so such a
+    // miss costs a compare and at most two atomic loads. Takes retired_room_mutex_ alone; drops the owners after it.
+    size_t reclaim_retired_room(vram_zone_id zone, size_t size);
 
     // Free a sub-allocation from a zone (TLSF O(1) free with coalescing).
     // ptr must have been returned by zone_alloc. No size parameter —
@@ -6863,8 +6878,13 @@ class unified_cache {
         size_t      bytes = 0;
         // The entry's last write, the one event the record orders a release behind. The room is listed only once
         // nothing holds the entry, and only a revive, which takes the record out under retired_room_mutex_ first,
-        // leases a retired entry again. A command on the block under another event is not ordered by this one, so a
-        // teardown releases a record only after a device drain that completed (reclaim_scope::ALL_READY).
+        // leases a retired entry again. A zone miss (reclaim_retired_room) releases a record behind this event alone,
+        // with no drain. That holds on one rule: every other command on the block is a reader that held a lease until
+        // its kernel's event, so none is in flight once nothing holds the entry. A graph compute's read through a
+        // pointer resolved with no lease is outside that rule: the miss's gate covers only the graph's host call, so
+        // no caller may list a room while such a read of its block can outlive that call; a caller that lists rooms
+        // must first order those reads against the miss. A teardown releases a record only after a device drain
+        // that completed (reclaim_scope::ALL_READY).
         sycl::event last_write_event;
     };
 
@@ -7401,6 +7421,18 @@ class unified_cache {
     // on its barrier, reap, free, and count what reached the zone. No L1 lock.
     void finish_optional_layout_release(optional_layout_release & release, optional_layout_yield_result & result);
     using zone_registry_commit_fn = bool (*)(void *, const arena_authority::allocation_record &, void *) noexcept;
+    // Why zone_alloc_once() returned nullptr: NO_ROOM when the zone's allocators had no block for the request, the one
+    // refusal a reclaim can turn into a placement; NONE for every other one (a closed zone, a failed registration).
+    enum class zone_alloc_miss { NONE, NO_ROOM };
+    // One placement attempt, zone_alloc()'s body, with the identity already minted. It writes only NO_ROOM to `*miss`.
+    void * zone_alloc_once(vram_zone_id                         zone,
+                           size_t                               size,
+                           size_t                               align,
+                           uint64_t                             allocation_id,
+                           arena_authority::allocation_record * exact,
+                           zone_registry_commit_fn              registry_commit,
+                           void *                               registry_context,
+                           zone_alloc_miss *                    miss);
     bool arena_register_exact(vram_zone_id zone, uint64_t allocation_id, size_t offset, size_t extent) noexcept;
     void arena_unregister_exact(vram_zone_id zone, size_t offset) noexcept;
     bool arena_record_allocation_locked(vram_zone_id zone, void * ptr, uint64_t allocation_id,
@@ -8089,9 +8121,17 @@ class unified_cache {
     mem_handle              scratch_pool_owner_;
     mutable std::mutex      scratch_pool_mutex_;
     std::condition_variable scratch_pool_cv_;
-    // Canonical owner destruction may run arbitrary allocation teardown and is
-    // therefore performed outside scratch_pool_mutex_. This flag keeps reserve
-    // and shutdown transactions from observing the owner in transit.
+    // A published pool owner is released outside scratch_pool_mutex_, because
+    // its destruction may run arbitrary allocation teardown. This flag keeps
+    // reserve and shutdown transactions from observing the owner in transit.
+    // Two kinds of owner are still dropped under the mutex, both inside
+    // reserve_scratch_pool(): a block the reserve has not published (a failed
+    // admission's zone_free, a failed resolve's reset), and the kept rooms of
+    // retired experts that a WEIGHT zone miss there takes. Each kept room is
+    // one WEIGHT zone block whose handle holds no entry or chunk lease, so
+    // dropping it runs nothing but that block's free: g_cache_rw_mutex shared,
+    // g_runtime_alloc_mutex and the allocator group's mutex, which the reserve
+    // already takes under this mutex, and leaf locks.
     bool                    scratch_pool_release_in_progress_ = false;
 
     std::array<scratch_pool_region, kScratchPoolRegionCount> scratch_pool_regions_;
@@ -8153,8 +8193,18 @@ class unified_cache {
     // The retired-room list: the rooms revivable retires keep, by sequence, oldest first, which is the order a zone
     // miss takes them in. A listed entry stays retired and counted in retired_pending_count_ and retired_keys_, and the
     // finalize leaves it. retired_room_mutex_ guards the list alone and is a leaf below every other cache lock: it is
-    // taken under rw_mutex_ (and direct_stage_mutex_) or with no cache lock, no other cache lock is taken under it, and
-    // no owner is dropped under it. The sequence is written only under rw_mutex_ held exclusively, as every listing is.
+    // taken under rw_mutex_ (and direct_stage_mutex_), with no cache lock, or by a KV or WEIGHT zone miss after
+    // zone_alloc_once() let its allocator group's mutex go, under whatever lock the allocation's caller holds. Under it
+    // only a record handle's spin lock (a leaf: a use count, a test's copy) and the SYCL runtime's event status query
+    // run, and no owner is dropped. The miss drops the owners it took after letting it go, still under the caller's
+    // lock: scratch_pool_mutex_ (reserve_scratch_pool()), rw_mutex_ and the layout pool's mutex (allocate_slot()),
+    // partial_mutex_ (load_partial_rows()), and outside this class g_tensor_inventory_mutex (ggml-sycl.cpp, a
+    // context's ring re-plan), g_tp_dev1_kv_cache_mutex (ggml-sycl.cpp), g_packed_k_sidecar_mutex (fattn.cpp) and
+    // vram_pool's mutex. A miss while a graph computes reaches neither this lock nor a drop, whatever its caller holds.
+    // A drop takes g_cache_rw_mutex shared and g_runtime_alloc_mutex, one at a time, then the allocator group's mutex
+    // with the arena authority's mutex and g_runtime_alloc_mutex under it: the allocation each of those callers makes
+    // under its lock already takes all of them. The sequence is written only under rw_mutex_ held exclusively, where
+    // every listing happens.
     retired_room_list  retired_rooms_;
     uint64_t           retired_room_sequence_ = 0;
     mutable std::mutex retired_room_mutex_;
