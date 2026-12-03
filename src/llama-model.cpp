@@ -432,14 +432,21 @@ static llama_model_sycl_kv_layer_arrays llama_model_sycl_build_kv_layer_arrays(c
     return out;
 }
 
-// Which layers carry attention sinks. The oneDNN SDPA path refuses an op with sinks, so those layers never draw
-// oneDNN Graph scratch and the floor's head maxima leave them out. Read from the file's tensor list, the same source
-// for the early and the late inventory.
-static std::unique_ptr<bool[]> llama_model_sycl_attn_sinks_layers(const llama_model_loader & ml, uint32_t n_layer) {
+// Which KV slots run attention with sinks. The oneDNN SDPA path refuses an op with sinks, so those slots never draw
+// oneDNN Graph scratch and the floor's head maxima leave them out. A layer runs with sinks when it carries a sinks
+// vector (attn_sinks) or projects its sink logit from its input (attn_sink_proj, which hands the attention a sinks
+// tensor on every layer that has it). A looped model runs one weight layer for several slots and has no tensor
+// numbered after a slot past its weight layers, so each slot is read from the layer that executes it
+// (llama_model::layer_phys). Read from the file's tensor list, the same source for the early and the late inventory.
+static std::unique_ptr<bool[]> llama_model_sycl_attn_sinks_layers(const llama_model &        model,
+                                                                  const llama_model_loader & ml,
+                                                                  uint32_t                   n_layer) {
     std::unique_ptr<bool[]> sinks(new bool[n_layer]());
     const LLM_TN            tn(ml.get_arch());
     for (uint32_t il = 0; il < n_layer; ++il) {
-        sinks[il] = ml.weights_map.find(tn(LLM_TENSOR_ATTN_SINKS, "weight", il).str()) != ml.weights_map.end();
+        const int phys = model.layer_phys((int) il);
+        sinks[il]      = ml.weights_map.find(tn(LLM_TENSOR_ATTN_SINKS, "weight", phys).str()) != ml.weights_map.end() ||
+                    ml.weights_map.find(tn(LLM_TENSOR_ATTN_SINK_PROJ, "weight", phys).str()) != ml.weights_map.end();
     }
     return sinks;
 }
@@ -845,7 +852,7 @@ static bool llama_model_sycl_build_early_inventory(llama_model_loader &         
     }
     out.kv_layer_arrays = llama_model_sycl_build_kv_layer_arrays(model, n_layer);
 
-    const std::unique_ptr<bool[]> sinks_layer_mask = llama_model_sycl_attn_sinks_layers(ml, n_layer);
+    const std::unique_ptr<bool[]> sinks_layer_mask = llama_model_sycl_attn_sinks_layers(model, ml, n_layer);
 
     ggml_sycl_tensor_inventory & inventory = out.inventory;
     llama_model_sycl_populate_inventory(inventory, out.tensors, out.swa_layer_mask.get(), sinks_layer_mask.get(),
@@ -927,7 +934,7 @@ static void llama_model_sycl_set_late_inventory(llama_model_loader & ml,
     }
     llama_model_sycl_kv_layer_arrays kv_layer_arrays = llama_model_sycl_build_kv_layer_arrays(model, n_layer);
 
-    const std::unique_ptr<bool[]> sinks_layer_mask = llama_model_sycl_attn_sinks_layers(ml, n_layer);
+    const std::unique_ptr<bool[]> sinks_layer_mask = llama_model_sycl_attn_sinks_layers(model, ml, n_layer);
 
     ggml_sycl_tensor_inventory inventory = {};
     llama_model_sycl_populate_inventory(inventory, tensors, swa_layer_mask.get(), sinks_layer_mask.get(),
