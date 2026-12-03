@@ -141,20 +141,24 @@ it, that is a host wait at a model boundary, not a wait on a reclaim path that n
 
 Terms:
 - In the planned code a RECLAIMABLE entry is a revivable retire: `retired_revivable` on the entry, and a record in the
-  retired-room list that owns its room. The mark exists: `retire_expert_entry_exact` with
-  `expert_retire_revival::REVIVABLE` keeps the device entry direct staging published, with its room, until the code
-  that releases any retired entry releases it (a pass or a later finalize, a drop, an eviction, a model-scoped reclaim,
-  a lifecycle hook or the shutdown), and `direct_stage_expert` for the same key and layout before then revives it with
-  no copy. A default retire of the key withdraws the mark, and the entry is then released as any retired entry is,
-  never revived. No production caller asks for REVIVABLE yet, and the list does not exist. Otherwise only a loan's own
-  rollback (`restore_expert_entry_at_locked`) un-retires an entry. "Retired" in one of those planned identifiers means
-  RECLAIMABLE; in prose this document says RECLAIMABLE.
+  retired-room list that owns its room. Both exist: `retire_expert_entry_exact` with
+  `expert_retire_revival::REVIVABLE` keeps the device entry direct staging published, and the finalize that finds
+  nothing holding it moves its block's owner into a record of the list (`retired_rooms_`, under its own
+  `retired_room_mutex_`), where a pass or another retire's finalize leaves it. `direct_stage_expert` for the same key
+  and layout takes the room back and revives the entry with no copy. A default retire of the key withdraws the mark and
+  takes the room back, and the entry is then released as any retired entry is, never revived; a drop, an eviction, a
+  model-scoped reclaim and a cache teardown (`reclaim_scope::ALL_READY`) also take it back or release it, once, through
+  its owner. A room is listed only when its block is the entry's own whole WEIGHT zone block and its last write is
+  recorded; any other marked entry is released as a default retire's is. No production caller asks for REVIVABLE yet.
+  Otherwise only a loan's own rollback (`restore_expert_entry_at_locked`) un-retires an entry. "Retired" in one of
+  those planned identifiers means RECLAIMABLE; in prose this document says RECLAIMABLE.
 - RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
   resurrected.
 - Today's `transition_to_retired_locked` sets this state's precursor, and it is reaped eagerly (see "Today's code").
 - *Reap* (today's code): the deferred-free walk erases a ready retired entry and returns its room, or releases a ready
-  deferred free.
-- *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire.
+  deferred free. A revivable retire whose room the walk lists (the first term) is not reaped: the entry stays.
+- *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire; a
+  revivable retire whose room it lists ends later, at a revive, a release of the entry or a teardown.
 - *Re-hit*: a later lookup of the same key.
 
 **Where reclaim happens, under the design.**
@@ -173,10 +177,11 @@ Terms:
   bookkeeping, never a driver call, and neither half needs `rw_mutex_`, so a caller that holds it may still miss and
   reclaim.
 - Under the design `ggml_backend_sycl_synchronize` reclaims no zone room. Its boundary pass completes evictions,
-  finalizes retires (each finished retire's room is listed as RECLAIMABLE) and releases the deferred frees no zone
-  miss can take: owners outside the arena's zones and deferred host frees. A queued zone free
-  and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone free is reclaimed at a free:
-  no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone room.
+  finalizes retires (a revivable retire's room is listed as RECLAIMABLE; any other retire's room becomes a queued
+  zone free) and releases the deferred frees no zone miss can take: owners outside the arena's zones and deferred
+  host frees. A queued zone free and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone
+  free is reclaimed at a free: no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone
+  room.
 
 **Free and reclaimable (owner clarification 2026-11-28).** Memory is one pool, reused. Under the design, for any
 request the cache answers, per zone, two figures: how much is free (the allocator's free bytes), and how much could be
@@ -206,14 +211,15 @@ sentence in `CLAUDE.md`.
   room. The two figures and the same-call reclaim are the design, not today's code.
 - *Eager full reap at synchronize.* `ggml_backend_sycl_synchronize` calls `process_deferred_frees_public()` whenever
   frees are pending. That call runs `process_deferred_frees_locked`: `finalize_retired_entries_locked` erases every
-  ready retired entry and returns its room, and the deferred walk releases every ready deferred free, zone blocks and
-  zone-managed owners included, whether or not anything needs that room.
+  ready retired entry and returns its room, except that it lists a revivable retire's room and keeps the entry, and
+  the deferred walk releases every ready deferred free, zone blocks and zone-managed owners included, whether or not
+  anything needs that room.
 - *Eager reap at cache calls and retires.* With no graph computing, `ensure_cached`, `ensure_cached_alloc`,
   `allocate_slot`, `remove`, `evict` and `evict_and_flush` each run `process_deferred_frees_locked` before their own
-  work. `retire_expert_entry_exact` (unless a revivable retire kept its entry) and `finish_optional_layout_release` run
-  `finalize_retired_entries_locked`. So a remove and an expert retire reclaim at free time today. Outside the cache and
-  besides the synchronize, three production paths call `process_deferred_frees_public()`, the same full walk: model
-  preload (`ggml_sycl_preload_model_weights`), the between-context refill
+  work. `retire_expert_entry_exact` and `finish_optional_layout_release` run `finalize_retired_entries_locked`, which
+  lists a revivable retire's room rather than releasing it. So a remove and an expert retire reclaim at free time
+  today. Outside the cache and besides the synchronize, three production paths call `process_deferred_frees_public()`,
+  the same full walk: model preload (`ggml_sycl_preload_model_weights`), the between-context refill
   (`ggml_sycl_run_expert_bulk_refill_between_contexts`), and `ggml_sycl_reject_expert_publication`, which calls
   `retire_expert_entry_exact` and then the walk.
 - *Write-back of clean weights on a named move's evict.* Each of these copies device bytes to fresh pinned host

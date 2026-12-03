@@ -150,7 +150,7 @@ sets its log threshold to `LOG_LEVEL_ERROR` (`tools/cli/cli.cpp`), and its log c
 That is why the first device run printed no line at all.
 
 ```
-[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B differ_owned=O slot=L device_experts=T no_source=X retired=R not_ready=Y unread=U not_located=Z
+[EXPERT-MAPPED-PARITY] device=N compared=C equal=E differ=D not_aos=A not_mapped=M shared=S bytes=B differ_owned=O slot=L device_experts=T no_source=X retired=R not_ready=Y unread=U not_located=Z recorded=V
 ```
 
 The line partitions the slot's device experts (`MOE_EXPERT` entries on the device, not host-resident). Every device
@@ -174,6 +174,7 @@ on every line.
 | `shared` | of `compared`, how many do not own their storage alone (the loan's own refusal: a storage owner shared with other entries, a pool slot, an owner that is not exactly the entry): the drop cannot give their room back on its own |
 | `bytes` | the bytes compared |
 | `differ_owned` | of `differ`, how many are on experts that own their storage (not `shared`): these cannot be a range reused after the copy-out. An attribution read, not the pass test |
+| `recorded` | of `compared`, how many carry a source record from direct staging (the entry's `src_control_id`, `src_offset` and `src_verbatim_bytes`) that agrees with the source the report compared: a non-zero owner control id, the same offset from the reservation's base, and every compared byte verbatim. Outside the partition, and it decides nothing: it shows on a real load what the stages recorded, so a stage that recorded no owner, or another offset, reads as `recorded` below `compared`. Added after every run recorded under `docs/backend/data/lazy-reclaim/t12-parity/`, whose builds printed no such field |
 
 One line per device cache covers every file of the model, so nothing is summed across files. The lead commands pin
 one card, so a run prints one line.
