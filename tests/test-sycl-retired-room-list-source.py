@@ -241,19 +241,14 @@ SEAM_COPY = ("bool unified_cache::test_retain_retired_room_owner_until_event(ggm
              "sycl::event event) {")
 RECORD = "struct retired_room_record {"
 
-GUARD = squash("std::lock_guard<std::mutex> guard(retired_room_mutex_);")
+# A guard on the list's lock, whatever its local is named: a renamed local is not a different lock form.
+GUARD_RE = re.compile(r"std::lock_guard<std::mutex> \w+\(retired_room_mutex_\);")
 TAKE_BACK_CALL = "take_back_retired_room_locked("
 
 
 def guard_scopes(hay: str) -> list[tuple[int, int, int]]:
     """Each lock_guard on retired_room_mutex_: where it starts, where the code it covers starts and where that ends."""
-    out = []
-    at = hay.find(GUARD)
-    while at != -1:
-        begin = at + len(GUARD)
-        out.append((at, begin, enclosing_close(hay, begin)))
-        at = hay.find(GUARD, begin)
-    return out
+    return [(m.start(), m.end(), enclosing_close(hay, m.end())) for m in GUARD_RE.finditer(hay)]
 
 
 def check_lister_and_take_back(s: Sources) -> None:
@@ -808,6 +803,16 @@ def self_test(raws: dict[str, str]) -> int:
                 [("static unified_cache * get_cache_shared(int effective_device) {\n",
                   "static vram_pool * g_vram_pool_probe = nullptr;\n\n"
                   "static unified_cache * get_cache_shared(int effective_device) {\n")])
+
+    # A guard's local is a name, not a lock form: the take-back's guard renamed must still pass every pin.
+    take_back_guard = ("        std::lock_guard<std::mutex> guard(retired_room_mutex_);\n"
+                       "        const auto                  it = retired_rooms_.find(entry.retired_room_sequence);")
+    try:
+        check(Sources(mutate(U, [(take_back_guard, take_back_guard.replace("guard(", "lock("))]), base))
+        print("  self-test: a renamed guard local passes")
+    except (ContractError, MutantNotApplied) as e:
+        failures.append(f"renamed-guard-local: {e}")
+        print(f"  self-test: a renamed guard local FAILS: {e}")
 
     # The NOT APPLIED report must fire on an anchor the sources do not hold, or a stale mutant would pass unseen.
     try:

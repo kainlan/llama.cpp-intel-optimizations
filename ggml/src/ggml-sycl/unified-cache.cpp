@@ -32096,8 +32096,8 @@ static void zone_alloc_note_refused(vram_zone_id zone, size_t size) {
     }
 }
 
-// A placement a reclaim rescued, recorded once, as itself: the attempt that placed it counted the call and its bytes,
-// and the attempt before the reclaim recorded no failure.
+// A placement a reclaim rescued, recorded once, as itself: the PP profile counted the call and its bytes in the
+// attempt that placed it, the zone audit in the first attempt, and no attempt recorded a failure.
 static void zone_alloc_note_reclaimed(size_t size, size_t reclaimed) {
     if (e2e_tg_profile_enabled()) {
         e2e_tg_profile_record_cache_event("zone_alloc_reclaimed", size, 0.0);
