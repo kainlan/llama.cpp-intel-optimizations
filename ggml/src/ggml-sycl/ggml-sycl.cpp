@@ -86397,6 +86397,32 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     };
 
     std::vector<xmx_moe_owned_scratch> owned_scratch;
+
+    // What an exception thrown through this function leaves to the work it already queued. The hold takes a copy of
+    // the batch's leases here and of each scratch owner as it is allocated. A return has released or published what it
+    // owns by then, so on a return the copies go with the hold. When an exception leaves the function, the destructor,
+    // which runs before the scratch vector's, keeps them (parked, or leaked) instead: the scratch would otherwise go
+    // back to its zone at once while the sort, a GEMM or the scatter may still use it. Nothing waits.
+    struct xmx_moe_unwind_hold {
+        std::vector<ggml_sycl::mem_handle> handles;
+        const int                          exceptions = std::uncaught_exceptions();
+
+        ~xmx_moe_unwind_hold() {
+            if (handles.empty() || std::uncaught_exceptions() <= exceptions) {
+                return;
+            }
+            const size_t count         = handles.size();
+            const bool   kept_on_throw = ggml_sycl::keep_handles_after_failed_wait(handles);
+            GGML_LOG_ERROR("[XMX MoE] an exception left %zu handles under queued work; they are %s\n", count,
+                           kept_on_throw ? "kept, not released" : "released: no memory was left to keep them");
+        }
+    };
+
+    xmx_moe_unwind_hold unwind_hold;
+    unwind_hold.handles.reserve(batch.operands.size());
+    for (const auto & operand : batch.operands) {
+        unwind_hold.handles.push_back(operand.lease());
+    }
     auto                               allocate_owned_scratch = [&](size_t bytes, const char * tag) -> void * {
         if (!owns_buffers || bytes == 0 || !stream) {
             return nullptr;
@@ -86432,6 +86458,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         scratch.owner                   = std::move(owner);
         scratch.ptr                     = resolved.ptr;
         scratch.bytes                   = bytes;
+        unwind_hold.handles.push_back(scratch.owner);
         return resolved.ptr;
     };
     auto release_owned_scratch = [&](void * ptr, size_t bytes) {
@@ -86648,24 +86675,8 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         moe_convert_f32_to_f16(tokens_f32, tokens_f16_input, n_tokens, in_dim, ne11, nb1, nb2, *stream);
         convert_event = sycl::event();  // Empty event for dependency
     }
-    // Phase 1b: Sort tokens by expert (with broadcast handling for ne11)
-    // Ensure expert_write_pos initialization and token conversion complete first.
-    sycl::event sort_dep_event = stream->submit([&](sycl::handler & cgh) {
-        cgh.depends_on({ copy_write_pos_event, convert_event });
-
-        cgh.single_task([=]() {});
-    });
-    sycl::event sort_event = moe_sort_tokens_by_expert_async(tokens_f16_input, tokens_sorted, ids_base, ids_nb0_bytes,
-                                                             ids_nb1_bytes, expert_write_pos, token_map, n_tokens,
-                                                             n_ids, ne11, in_dim, n_experts, *stream, sort_dep_event);
-    // Phase 2: one fused XMX GEMM over every expert
-    auto        xmx_cfg    = moe_xmx::MoEXMXConfig::from_capabilities(caps);
-
-    // For Q8_0 SoA or MXFP4 SoA, we have a graph-compatible fused path available.
-    const bool has_graph_compatible_fused = is_soa && (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_MXFP4);
-
-    int64_t actual_pairs = total_pairs;
-    // Allocate buffers for pre-quantized tokens
+    // Allocate buffers for pre-quantized tokens before the sort is queued: the conversion above waits (the in-order
+    // stream then has nothing running), so a failed allocation below frees scratch no queued kernel uses.
 
     // Q8_0 quantization: int8 values + fp16 scales (one per QK8_0 elements)
     int64_t      max_batch      = total_pairs;  // Upper bound on tokens per expert
@@ -86699,6 +86710,23 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         }
         return false;
     }
+    // Phase 1b: Sort tokens by expert (with broadcast handling for ne11)
+    // Ensure expert_write_pos initialization and token conversion complete first.
+    sycl::event sort_dep_event = stream->submit([&](sycl::handler & cgh) {
+        cgh.depends_on({ copy_write_pos_event, convert_event });
+
+        cgh.single_task([=]() {});
+    });
+    sycl::event sort_event = moe_sort_tokens_by_expert_async(tokens_f16_input, tokens_sorted, ids_base, ids_nb0_bytes,
+                                                             ids_nb1_bytes, expert_write_pos, token_map, n_tokens,
+                                                             n_ids, ne11, in_dim, n_experts, *stream, sort_dep_event);
+    // Phase 2: one fused XMX GEMM over every expert
+    auto        xmx_cfg    = moe_xmx::MoEXMXConfig::from_capabilities(caps);
+
+    // For Q8_0 SoA or MXFP4 SoA, we have a graph-compatible fused path available.
+    const bool has_graph_compatible_fused = is_soa && (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_MXFP4);
+
+    int64_t actual_pairs = total_pairs;
 
     int64_t num_k_blocks = in_dim / QK8_0;
     // For SoA format, compute d_offset (byte offset from qs to scales)

@@ -89,16 +89,21 @@ between tokens:
     it to the next one, so a read made a write in place (a copy made a move, a `const &` made mutable) turns this red;
   - R3b, the XMX sorted path's per-expert fallback, is removed: `try_xmx_sorted_moe` takes no cache view (`get_view(`),
     reads no storage-record payload by expert (`expert_ptrs_host[e]`) and calls no
-    `ggml_sycl_xmx_moe_dispatch_expert_ptr_table(`; after its last fused attempt (`try_fused_xmx_moe_mxfp4_soa(`) it
-    refuses with `reject_xmx("per-expert-fallback-removed"); return fail_and_cleanup();` directly before the `#else` of
-    its XMX arm, so nothing runs after the refusal;
+    `ggml_sycl_xmx_moe_dispatch_expert_ptr_table(`, no `moe_xmx::launch_xmx_moe_gemm_*`, `extract_q8_0_scales(` or
+    `stream_dma(`; after its last fused attempt (`try_fused_xmx_moe_mxfp4_soa(`) it refuses with
+    `reject_xmx("per-expert-fallback-removed"); return fail_and_cleanup();` directly before the `#else` of its XMX
+    arm, so nothing runs after the refusal;
   - R3's failing exits, all after the token sort was queued: `fail_and_cleanup` declares a `xmx_moe_failure_hold`,
     reserves room for every handle, copies the batch's operand leases and the owned scratch's owners into it, publishes
     them with `retain_handles_until_event_or_keep` behind `stream->ext_oneapi_submit_barrier()`, and only then calls
     `cleanup_all()`; the hold type is defined once, before `fail_and_cleanup`, with a destructor that keeps what a
     throw left (`keep_handles_after_failed_wait`); `scatter_and_cleanup`, defined after it, has no `return false;` and
-    leaves its failed scatter wait through `return fail_and_cleanup();`; and the function calls `cleanup_all` twice
-    only, so nothing else releases the scratch.
+    leaves its failed scatter wait through `return fail_and_cleanup();`; the function calls `cleanup_all` twice
+    only, so nothing else releases the scratch; and after the token sort is queued its one `return false;` is
+    fail_and_cleanup's;
+  - an exception thrown through `try_xmx_sorted_moe`: an `xmx_moe_unwind_hold`, declared right after the scratch
+    vector, takes the batch's leases and each scratch owner as `allocate_owned_scratch` makes it, and its destructor
+    keeps them (`keep_handles_after_failed_wait`) when an exception leaves the function.
 
 A new writer of the bag or of a slot, a new caller of a table source or a table taker, a new table taker, a table read
 or built in mmvq.cpp, a call of the MMVQ entry without its caller's null check, a dropped retain, a new exit in R13's
@@ -1501,6 +1506,9 @@ XMX_SORTED_FORBIDDEN = (
     ("a cache view, which takes no lease", calls("get_view")),
     ("a read of the storage records' payload by expert", word("expert_ptrs_host") + r"\s*\[\s*e\s*\]"),
     ("a per-expert GEMM dispatch", calls("ggml_sycl_xmx_moe_dispatch_expert_ptr_table")),
+    ("a per-expert GEMM launch", word("launch_xmx_moe_gemm_") + r"\w*\s*(?:<[^;{}()]*?>\s*)?\("),
+    ("a per-expert scale extraction", calls("extract_q8_0_scales")),
+    ("an expert streamed through the cache", calls("stream_dma")),
 )
 XMX_SORTED_LAST_FUSED = calls("try_fused_xmx_moe_mxfp4_soa")
 XMX_SORTED_REFUSAL_REASON = "per-expert-fallback-removed"
@@ -1570,8 +1578,26 @@ XMX_SORTED_FAIL_CHAIN = [
      flex("ggml_sycl::retain_handles_until_event_or_keep(hold.handles, stream->ext_oneapi_submit_barrier());")),
     ("release after the publication", flex("cleanup_all(); return false; }")),
 ]
+# An exception thrown through the function: the unwind hold, declared right after the scratch vector (so destroyed
+# before it), takes the batch's leases and each scratch owner as it is allocated, and its destructor keeps them
+# when an exception leaves the function.
+XMX_SORTED_UNWIND_CHAIN = [
+    ("scratch vector and unwind hold type", flex(
+        "std::vector<xmx_moe_owned_scratch> owned_scratch; struct xmx_moe_unwind_hold { "
+        "std::vector<ggml_sycl::mem_handle> handles; const int exceptions = std::uncaught_exceptions(); "
+        "~xmx_moe_unwind_hold() { if (handles.empty() || std::uncaught_exceptions() <= exceptions) { return; } "
+        "const size_t count = handles.size(); const bool kept_on_throw = "
+        "ggml_sycl::keep_handles_after_failed_wait(handles);")),
+    ("unwind hold", flex("xmx_moe_unwind_hold unwind_hold;")),
+    ("the batch's leases",
+     flex("for (const auto & operand : batch.operands) { unwind_hold.handles.push_back(operand.lease()); }")),
+    ("each scratch owner", flex("unwind_hold.handles.push_back(scratch.owner); return resolved.ptr;")),
+]
 # The calls of cleanup_all in the function: the success path's, after its scatter, and fail_and_cleanup's.
 XMX_SORTED_CLEANUP_CALLS = 2
+# After the token sort is queued, the one `return false;` in the function is fail_and_cleanup's: a refusal there
+# that frees the scratch itself releases it under the sort.
+XMX_SORTED_SORT = calls("moe_sort_tokens_by_expert_async")
 
 
 def lambda_body(body: str, head: str, name: str) -> tuple:
@@ -1593,11 +1619,27 @@ def check_xmx_sorted_failure_hold(src):
     assert held[0].start() < fail_at < scatter_at, "gs: try_xmx_sorted_moe must define its failure hold type, then " \
         "fail_and_cleanup, then scatter_and_cleanup, whose failed scatter wait leaves through fail_and_cleanup"
     chain(fail, XMX_SORTED_FAIL_CHAIN, "R3")
+    shape = (count(r"\bhold\.handles\b", fail), count(r"\breturn\b", fail))
+    assert shape == (4, 1), "gs: fail_and_cleanup names hold.handles %d times and returns at %d sites, want 4 " \
+        "(reserve, the two copies, the publication) and 1: a hold emptied before its publication, or a return " \
+        "before the hold, releases what the queued kernels use; regrade R3 in %s" % (shape[0], shape[1], DOC)
     exits = (count(r"return\s+false\s*;", scatter), count(r"return\s+fail_and_cleanup\s*\(\s*\)\s*;", scatter))
     assert exits == (0, 1), "gs: scatter_and_cleanup has %d `return false;` and %d `return fail_and_cleanup();`, " \
         "want 0 and 1: its failed scatter wait runs after the GEMMs and the scatter were queued, so it must hold " \
         "their leases and scratch behind the barrier fail_and_cleanup takes; regrade R3 in %s" % (
             exits[0], exits[1], DOC)
+    sorts = list(re.finditer(XMX_SORTED_SORT, body))
+    assert len(sorts) == 1, "gs: try_xmx_sorted_moe queues the token sort at %d sites, want 1" % len(sorts)
+    after_sort = body[sorts[0].end():]
+    xmx_arm_end = re.search(r"#\s*else(?!\w)", after_sort)
+    assert xmx_arm_end, "gs: try_xmx_sorted_moe has no `#else` after its token sort"
+    after_sort = after_sort[:xmx_arm_end.start()]
+    late = (count(r"return\s+false\s*;", after_sort), count(r"return\s+reject_xmx\s*\(", after_sort))
+    assert late == (1, 0), "gs: after its token sort is queued, try_xmx_sorted_moe has %d `return false;` and %d " \
+        "`return reject_xmx(`, want 1 (fail_and_cleanup's) and 0: a refusal there that frees the scratch itself " \
+        "releases it under the sort; leave through fail_and_cleanup, or move the refusal before the sort, and " \
+        "regrade R3 in %s" % (late[0], late[1], DOC)
+    chain(body, XMX_SORTED_UNWIND_CHAIN, "R3")
     cleanups = count(calls("cleanup_all"), body)
     assert cleanups == XMX_SORTED_CLEANUP_CALLS, "gs: try_xmx_sorted_moe calls cleanup_all %d times, the census " \
         "counts %d (the success path's after its scatter and fail_and_cleanup's after its hold): a new call releases " \
@@ -1831,6 +1873,7 @@ XMX_FAIL_LEASE_PUSH = "            hold.handles.push_back(operand.lease());\n"
 XMX_FAIL_SCRATCH_PUSH = "                hold.handles.push_back(scratch.owner);\n"
 XMX_FAIL_PUBLISH = ("        ggml_sycl::retain_handles_until_event_or_keep(hold.handles, "
                     "stream->ext_oneapi_submit_barrier());\n")
+XMX_UNWIND_SCRATCH_PUSH = "        unwind_hold.handles.push_back(scratch.owner);\n"
 XMX_HOLD_KEEP = "            const bool   kept  = ggml_sycl::keep_handles_after_failed_wait(handles);\n"
 XMX_SCATTER_FAIL = ("                return fail_and_cleanup();\n            }\n        }\n"
                     "        if (g_ggml_sycl_debug && !g_ggml_sycl_graph_recording) {\n")
@@ -2361,6 +2404,28 @@ MUTANTS = [
      [("gs", XMX_FAIL_HOLD_DECL, "        cleanup_all();\n" + XMX_FAIL_HOLD_DECL)], "xmx-sorted-failure-hold"),
     ("xmx-failure-hold-releases-when-it-cannot-hold",
      [("gs", XMX_HOLD_KEEP, "            const bool   kept  = (handles.clear(), true);\n")], "xmx-sorted-failure-hold"),
+    # A refusal after the sort that frees the scratch itself, as the quantized tokens' allocation failure once did.
+    ("xmx-sorted-refuses-after-the-sort-without-the-hold",
+     [("gs", XMX_SORTED_REFUSAL_LINES,
+       "    if (!sorted_output) {\n        free_if_owned(sorted_output, sorted_output_bytes);\n        return false;\n"
+       "    }\n" + XMX_SORTED_REFUSAL_LINES)], "xmx-sorted-failure-hold"),
+    # The unwind hold no longer takes the scratch owners: an exception then releases the scratch under queued work.
+    ("xmx-unwind-hold-misses-the-scratch",
+     [("gs", XMX_UNWIND_SCRATCH_PUSH, "")], "xmx-sorted-failure-hold"),
+    # The hold emptied before its publication, or a return before the hold: both release what the queued kernels use.
+    ("xmx-failure-hold-emptied-before-the-publication",
+     [("gs", XMX_FAIL_PUBLISH, "        hold.handles.clear();\n" + XMX_FAIL_PUBLISH)], "xmx-sorted-failure-hold"),
+    ("xmx-failure-returns-before-the-hold",
+     [("gs", XMX_FAIL_HOLD_DECL,
+       "        if (owned_scratch.empty()) {\n            return false;\n        }\n" + XMX_FAIL_HOLD_DECL)],
+     "xmx-sorted-failure-hold"),
+    # A per-expert GEMM launched straight from a moe_xmx launcher, not through the removed helper.
+    ("xmx-sorted-launches-a-per-expert-gemm-again",
+     [("gs", XMX_SORTED_REFUSAL_LINES,
+       "    moe_xmx::launch_xmx_moe_gemm_q8_0_soa<4, 4>(nullptr, nullptr, q_tokens, token_scales, sorted_output, 1,\n"
+       "                                                out_dim, in_dim, xmx_cfg, *stream);\n"
+       + XMX_SORTED_REFUSAL_LINES)],
+     "xmx-sorted-no-per-expert"),
     ("xmx-scatter-failure-skips-the-hold",
      [("gs", XMX_SCATTER_FAIL,
        XMX_SCATTER_FAIL.replace("return fail_and_cleanup();\n", "cleanup_all();\n                return false;\n"))],
