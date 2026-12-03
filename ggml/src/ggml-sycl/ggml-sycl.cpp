@@ -40890,7 +40890,7 @@ struct ggml_backend_sycl_buffer_context {
         ggml_sycl::alloc_tier tier   = ggml_sycl::alloc_tier::DEVICE_VRAM;
         uint64_t              id     = 0;
         // Where the allocator placed the bytes: an arena zone, "raw" for device memory outside the arena, or
-        // "host-pinned". The owner handle is moved into a mem_handle, which no longer says, so it is recorded here.
+        // "host-pinned". Named from the owner handle, with the tier, by the function the [SCRATCH-STATS] line reads.
         const char *          zone   = "none";
 
         bool valid() const { return ptr != nullptr; }
