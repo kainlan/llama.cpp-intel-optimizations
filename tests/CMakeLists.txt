@@ -5359,6 +5359,18 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
+# Source gate for the landing report of a backend buffer: the buffer's metadata records the zone its allocation handle
+# landed in (one writer, through the function the [SCRATCH-STATS] line reads), and the [SYCL-REPORT] landing line prints
+# the caller's literal as route= and that zone as zone=, so a request that asked for the RUNTIME zone and left the arena
+# reads as raw. Host-only, reads the source as text. Same registration shape as test-sycl-raw-gate-source above.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-buffer-landing-zone-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-buffer-landing-zone-source.py
+        LABEL "sycl;python;source-assert;mutation"
+        TIMEOUT 120)
+endif()
+
 # Source gate for who holds a VRAM arena that a second load cannot rebuild: every chunk lease a mem_handle takes is
 # counted by the site that took it (one relaxed add each way, no lock) and released against the same site; the rebuild
 # refusal prints those counts and lists the live allocations of every zone with live bytes; a cache scratch buffer
