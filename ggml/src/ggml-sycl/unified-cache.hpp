@@ -5957,6 +5957,11 @@ class unified_cache {
                                              uint64_t *         control_id,
                                              size_t *           offset,
                                              size_t *           verbatim_bytes) const;
+    // Whether that entry's room is in the retired-room list, in *listed; false when there is no such entry.
+    bool     test_expert_retired_room_listed(ggml_sycl_cache_id key, bool * listed) const;
+    // Copies the owner of that entry's listed room into the retained store until `event`, as a fill's copy record
+    // holds a block's owner until its copy's event and the store's drain; false when the entry has no listed room.
+    bool     test_retain_retired_room_owner_until_event(ggml_sycl_cache_id key, sycl::event event);
     // Clear has_evictions_, as reclaim_weight_entries() does, so a case starts from a clean latch.
     void     test_reset_evictions_latch() noexcept;
 #endif

@@ -1818,6 +1818,10 @@ void lazy_teardown_pass_releases_a_room_its_own_finalize_lists(unified_cache * c
     q.wait();
     // The stage copied, and the copy keeps its block's owner in the retained store, which a pass does not drain.
     CHECK(drain_retained_handles(true), "teardown pass: the stage's retained copy did not drain");
+    // The lease kept the room off the list until now, so the listing below is the teardown pass's own.
+    bool listed_before = true;
+    CHECK(cache->test_expert_retired_room_listed(key, &listed_before) && !listed_before,
+          "teardown pass: the room was listed before the teardown pass");
     cache->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
     const bool kept_after_pass = cache->test_expert_device_entry_in_use(key, nullptr);
     std::printf("  teardown pass: entry kept %d, pending=%zu zone_available=%zu (before the stage %zu)\n",
@@ -2040,6 +2044,332 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
              "source record: the retires and a pass did not give the room back");
 }
 
+// Stages one zone expert and keeps it with a revivable retire, its room listed. False when the setup failed (the CHECK
+// names it).
+bool stage_a_kept_room(unified_cache *            cache,
+                       sycl::queue &              q,
+                       const ggml_sycl_cache_id & key,
+                       const void *               src,
+                       const char *               name) {
+    char msg[192];
+    if (stage_a_zone_expert(cache, q, key, src, name) == nullptr) {
+        return false;
+    }
+    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, name, expert_retire_revival::REVIVABLE);
+    bool listed = false;
+    std::snprintf(msg, sizeof(msg), "%s: the revivable retire did not list the kept room", name);
+    CHECK(cache->test_expert_retired_room_listed(key, &listed) && listed, msg);
+    return listed;
+}
+
+// A WEIGHT zone miss takes a kept entry's listed room, which nothing holds, and the stage lands in the zone in the same
+// call. The kept entry then holds nothing: a re-stage of its key copies its source afresh into a new block.
+void lazy_weight_miss_reclaims_a_kept_room(unified_cache * cache, sycl::queue & q) {
+    std::printf("a WEIGHT zone miss reclaims a kept entry's room:\n");
+    drain_deferred_frees(cache, q, "miss");
+    host_source kept_src(q, 0x61);
+    host_source new_src(q, 0x62);
+    host_source again_src(q, 0x63);  // not the kept block's bytes: a revive would read 0x61
+    CHECK(kept_src.ptr != nullptr && new_src.ptr != nullptr && again_src.ptr != nullptr,
+          "miss: malloc_host for a source failed");
+    if (!kept_src.ptr || !new_src.ptr || !again_src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id kept_key     = next_key();
+    const ggml_sycl_cache_id new_key      = next_key();
+    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "miss")) {
+        return;
+    }
+    {
+        // The kept room is the only WEIGHT room a stage can get, and with the raw gate closed the mock cannot serve the
+        // miss from a raw device block.
+        zone_fill fill(cache);
+        CHECK(fill.full, "miss: the WEIGHT zone could not be filled");
+        raw_gate_closed     closed(cache->arena_total_size());
+        direct_stage_result staged = stage_expert(cache, q, new_key, new_src.ptr, nullptr);
+        if (staged.ok) {
+            staged.event.wait_and_throw();
+        }
+        bool listed = true;
+        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
+        std::printf("  full zone: stage ok=%d in WEIGHT=%d, kept room still listed %d\n", staged.ok ? 1 : 0,
+                    staged.ok && cache->vram_owns(staged.ptr) ? 1 : 0, listed ? 1 : 0);
+        CHECK(staged.ok && cache->vram_owns(staged.ptr), "miss: the stage did not land in the WEIGHT zone");
+        CHECK(!listed, "miss: the kept room is still listed after the miss");
+    }
+
+    direct_stage_result again = stage_expert(cache, q, kept_key, again_src.ptr, nullptr);
+    unsigned char       byte  = 0;
+    if (again.ok) {
+        again.event.wait_and_throw();
+        q.memcpy(&byte, again.ptr, 1).wait();
+    }
+    std::printf("  re-stage of the reclaimed key: ok=%d first byte=0x%02x\n", again.ok ? 1 : 0, byte);
+    CHECK(again.ok && byte == 0x63, "miss: the re-stage of the reclaimed key did not copy its source afresh");
+
+    (void) cache->retire_expert_entry_exact(new_key, GGML_LAYOUT_AOS, "miss");
+    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "miss");
+    q.wait();
+    CHECK(drain_retained_handles(true), "miss: the stages' retained copies did not drain");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "miss: the room did not all come back");
+}
+
+// A miss takes only a room whose owner its record holds alone. While a copy record in the retained store holds it
+// too, as a fill's does until the store drains it after its copy's event, dropping the record's reference would free
+// nothing: the miss leaves the room listed, and the stage takes the path a full zone takes. Once the event completes
+// and the store drains, the next miss takes the room.
+void lazy_weight_miss_skips_a_shared_room(unified_cache * cache, sycl::queue & q) {
+    std::printf("a WEIGHT zone miss skips a kept room whose owner another holder shares:\n");
+    drain_deferred_frees(cache, q, "shared");
+    host_source kept_src(q, 0x64);
+    host_source first_src(q, 0x65);
+    host_source second_src(q, 0x66);
+    CHECK(kept_src.ptr != nullptr && first_src.ptr != nullptr && second_src.ptr != nullptr,
+          "shared: malloc_host for a source failed");
+    if (!kept_src.ptr || !first_src.ptr || !second_src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id kept_key     = next_key();
+    const ggml_sycl_cache_id first_key    = next_key();
+    const ggml_sycl_cache_id second_key   = next_key();
+    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "shared")) {
+        return;
+    }
+    sycl::queue gate_queue(q.get_context(), q.get_device());  // no barrier the cache submits on q waits for the gate
+    event_gate  gate(gate_queue);
+    CHECK(cache->test_retain_retired_room_owner_until_event(kept_key, gate.event),
+          "shared: the kept room's owner could not be retained");
+    {
+        zone_fill fill(cache);
+        CHECK(fill.full, "shared: the WEIGHT zone could not be filled");
+        raw_gate_closed     closed(cache->arena_total_size());
+        direct_stage_result first = stage_expert(cache, q, first_key, first_src.ptr, nullptr);
+        if (first.ok) {
+            first.event.wait_and_throw();
+        }
+        bool listed_shared = false;
+        (void) cache->test_expert_retired_room_listed(kept_key, &listed_shared);
+        gate.open();
+        CHECK(drain_retained_handles(true), "shared: the retained owner did not drain");
+        direct_stage_result second = stage_expert(cache, q, second_key, second_src.ptr, nullptr);
+        if (second.ok) {
+            second.event.wait_and_throw();
+        }
+        bool listed_after = true;
+        (void) cache->test_expert_retired_room_listed(kept_key, &listed_after);
+        std::printf(
+            "  shared owner: stage in WEIGHT=%d, room listed %d; after the drain: stage in WEIGHT=%d, room listed %d\n",
+            first.ok && cache->vram_owns(first.ptr) ? 1 : 0, listed_shared ? 1 : 0,
+            second.ok && cache->vram_owns(second.ptr) ? 1 : 0, listed_after ? 1 : 0);
+        CHECK(!(first.ok && cache->vram_owns(first.ptr)), "shared: a stage took a room whose owner is shared");
+        CHECK(listed_shared, "shared: the miss unlisted a room whose owner is shared");
+        CHECK(second.ok && cache->vram_owns(second.ptr), "shared: the miss after the drain did not take the room");
+        CHECK(!listed_after, "shared: the room is still listed after the miss that should take it");
+    }
+
+    (void) cache->retire_expert_entry_exact(first_key, GGML_LAYOUT_AOS, "shared");
+    (void) cache->retire_expert_entry_exact(second_key, GGML_LAYOUT_AOS, "shared");
+    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "shared");
+    q.wait();
+    CHECK(drain_retained_handles(true), "shared: the stages' retained copies did not drain");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "shared: the room did not all come back");
+}
+
+// KV and WEIGHT share an allocator group, so a KV miss takes a kept WEIGHT room as a WEIGHT miss does. The next pass
+// erases what the miss left of the kept entry, with nothing to release, while the KV allocation still holds the room.
+void lazy_kv_miss_reclaims_a_kept_weight_room(unified_cache * cache, sycl::queue & q) {
+    std::printf("a KV zone miss reclaims a kept WEIGHT room:\n");
+    drain_deferred_frees(cache, q, "kv miss");
+    host_source kept_src(q, 0x67);
+    CHECK(kept_src.ptr != nullptr, "kv miss: malloc_host for the source failed");
+    if (!kept_src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id kept_key     = next_key();
+    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "kv miss")) {
+        return;
+    }
+    {
+        zone_fill fill(cache);
+        CHECK(fill.full, "kv miss: the WEIGHT zone could not be filled");
+        allocation_result kv = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::KV, EXPERT_BYTES, GRAIN);
+        bool              listed = true;
+        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
+        std::printf("  full zone: KV allocation ok=%d, kept room still listed %d\n", kv ? 1 : 0, listed ? 1 : 0);
+        CHECK(static_cast<bool>(kv), "kv miss: the KV allocation was refused with a kept room listed");
+        CHECK(!listed, "kv miss: the kept room is still listed after the KV miss");
+
+        // The pass erases what the miss left of the kept entry and releases nothing: the KV allocation may own the
+        // entry's old block now, and a release of the entry would free it under its new owner.
+        const size_t avail_full = cache->zone_available(vram_zone_id::WEIGHT);
+        cache->process_deferred_frees_public();
+        const size_t pending_after_pass = cache->retired_pending_count_for_test();
+        const bool   room_unchanged     = cache->zone_available(vram_zone_id::WEIGHT) == avail_full;
+        std::printf("  one pass, the KV allocation held: pending=%zu, WEIGHT room unchanged %d\n", pending_after_pass,
+                    room_unchanged ? 1 : 0);
+        CHECK_EQ(pending_after_pass, 0, "kv miss: the pass did not erase the reclaimed entry");
+        CHECK(room_unchanged, "kv miss: the pass gave back room the KV allocation holds");
+        if (kv) {
+            (void) kv.owner.reset();
+        }
+    }
+
+    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "kv miss");  // un-marks it if the miss did not
+    q.wait();
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "kv miss: the room did not all come back");
+}
+
+// Until graph compute orders its own reads against a reclaim, a miss while a graph computes takes no room: a graph may
+// read a block through a pointer it resolved with no lease. A guard: it holds before and after the reclaim lands.
+void lazy_miss_under_graph_compute_takes_no_room(unified_cache * cache, sycl::queue & q) {
+    std::printf("a zone miss while a graph computes takes no kept room:\n");
+    drain_deferred_frees(cache, q, "graph");
+    host_source kept_src(q, 0x68);
+    CHECK(kept_src.ptr != nullptr, "graph: malloc_host for the source failed");
+    if (!kept_src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id kept_key     = next_key();
+    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "graph")) {
+        return;
+    }
+    {
+        zone_fill fill(cache);
+        CHECK(fill.full, "graph: the WEIGHT zone could not be filled");
+        unified_cache_set_graph_compute_active(true);
+        allocation_result weight =
+            unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::WEIGHT, EXPERT_BYTES, GRAIN);
+        unified_cache_set_graph_compute_active(false);
+        bool listed = false;
+        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
+        std::printf("  under graph compute: WEIGHT allocation ok=%d, kept room still listed %d\n", weight ? 1 : 0,
+                    listed ? 1 : 0);
+        CHECK(!weight, "graph: a WEIGHT allocation under graph compute got a kept room");
+        CHECK(listed, "graph: a miss under graph compute took the kept room");
+        if (weight) {
+            (void) weight.owner.reset();
+        }
+    }
+    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "graph");
+    q.wait();
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "graph: the room did not all come back");
+}
+
+// Only a KV or WEIGHT miss takes a kept room: they share the allocator group a kept block goes back to. A RUNTIME miss
+// with a kept WEIGHT room listed takes nothing, and a re-stage of the room's key still revives it with no copy. A
+// guard: it holds before and after the reclaim lands, and it is the negative control of the miss's group check.
+void lazy_runtime_miss_leaves_a_kept_room(unified_cache * cache, sycl::queue & q) {
+    std::printf("a RUNTIME zone miss leaves a kept WEIGHT room listed:\n");
+    drain_deferred_frees(cache, q, "runtime miss");
+    host_source kept_src(q, 0x69);
+    host_source again_src(q, 0x6a);  // other bytes: a copy would show them
+    CHECK(kept_src.ptr != nullptr && again_src.ptr != nullptr, "runtime miss: malloc_host for a source failed");
+    if (!kept_src.ptr || !again_src.ptr) {
+        return;
+    }
+    const size_t runtime_capacity = cache->zone_capacity(vram_zone_id::RUNTIME);
+    CHECK(runtime_capacity != 0, "runtime miss: the mock has no RUNTIME zone, so no RUNTIME miss reaches the reclaim");
+    if (runtime_capacity == 0) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id kept_key     = next_key();
+    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "runtime miss")) {
+        return;
+    }
+    const size_t avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
+    {
+        // Larger than the whole zone, so no block of it fits: the miss a reclaim would answer in KV or WEIGHT.
+        allocation_result runtime = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::RUNTIME,
+                                                                      runtime_capacity + EXPERT_BYTES, GRAIN);
+        bool              listed  = false;
+        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
+        const bool unchanged = cache->zone_available(vram_zone_id::WEIGHT) == avail_kept;
+        std::printf("  RUNTIME miss: allocation ok=%d, kept room still listed %d, WEIGHT room unchanged %d\n",
+                    runtime ? 1 : 0, listed ? 1 : 0, unchanged ? 1 : 0);
+        CHECK(!runtime, "runtime miss: a RUNTIME request larger than its zone was placed");
+        CHECK(listed, "runtime miss: a RUNTIME miss took the kept WEIGHT room");
+        CHECK(unchanged, "runtime miss: a RUNTIME miss gave WEIGHT room back");
+        if (runtime) {
+            (void) runtime.owner.reset();
+        }
+    }
+
+    direct_stage_result again = stage_expert(cache, q, kept_key, again_src.ptr, nullptr);
+    unsigned char       byte  = 0;
+    if (again.ok) {
+        again.event.wait_and_throw();
+        q.memcpy(&byte, again.ptr, 1).wait();
+    }
+    std::printf("  re-stage of the kept key: ok=%d first byte=0x%02x\n", again.ok ? 1 : 0, byte);
+    CHECK(again.ok && byte == 0x69, "runtime miss: the re-stage of the kept key did not revive it");
+
+    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "runtime miss");
+    q.wait();
+    CHECK(drain_retained_handles(true), "runtime miss: the stage's retained copy did not drain");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "runtime miss: the room did not all come back");
+}
+
+// A miss the free bytes and every ready kept room together cannot cover takes no room: it would give the rooms back
+// to the zone and still fail, and each kept entry would lose its revive. A guard: it holds before the reclaim lands
+// and after, and it is the negative control of the miss's fit test.
+void lazy_miss_too_large_to_fit_takes_no_room(unified_cache * cache, sycl::queue & q) {
+    std::printf("a WEIGHT zone miss no kept room can make fit takes none:\n");
+    drain_deferred_frees(cache, q, "too large");
+    host_source kept_src(q, 0x6b);
+    host_source again_src(q, 0x6c);  // other bytes: a copy would show them
+    CHECK(kept_src.ptr != nullptr && again_src.ptr != nullptr, "too large: malloc_host for a source failed");
+    if (!kept_src.ptr || !again_src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id kept_key     = next_key();
+    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "too large")) {
+        return;
+    }
+    const size_t avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
+    {
+        // Larger than the whole arena: neither the free bytes nor the kept room can make it fit.
+        allocation_result weight = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::WEIGHT,
+                                                                     cache->arena_total_size() + EXPERT_BYTES, GRAIN);
+        bool              listed = false;
+        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
+        const bool unchanged = cache->zone_available(vram_zone_id::WEIGHT) == avail_kept;
+        std::printf("  too large: WEIGHT allocation ok=%d, kept room still listed %d, WEIGHT room unchanged %d\n",
+                    weight ? 1 : 0, listed ? 1 : 0, unchanged ? 1 : 0);
+        CHECK(!weight, "too large: a WEIGHT request larger than the arena was placed");
+        CHECK(listed, "too large: a miss that cannot fit took the kept room");
+        CHECK(unchanged, "too large: a miss that cannot fit gave WEIGHT room back");
+        if (weight) {
+            (void) weight.owner.reset();
+        }
+    }
+
+    direct_stage_result again = stage_expert(cache, q, kept_key, again_src.ptr, nullptr);
+    unsigned char       byte  = 0;
+    if (again.ok) {
+        again.event.wait_and_throw();
+        q.memcpy(&byte, again.ptr, 1).wait();
+    }
+    std::printf("  too large, re-stage of the kept key: ok=%d first byte=0x%02x\n", again.ok ? 1 : 0, byte);
+    CHECK(again.ok && byte == 0x6b, "too large: the re-stage of the kept key did not revive it");
+
+    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "too large");
+    q.wait();
+    CHECK(drain_retained_handles(true), "too large: the stage's retained copy did not drain");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "too large: the room did not all come back");
+}
+
 // Leaves one kept entry, its room held, for the shutdown, which must release it while the arena is still there, as
 // any retired entry's room is released there. Not a run_case case: it leaves the room on purpose.
 void leave_a_kept_room_for_the_shutdown(unified_cache * cache, sycl::queue & q) {
@@ -2126,6 +2456,12 @@ int main(int argc, char ** argv) {
     run_case("teardown pass lists and releases", lazy_teardown_pass_releases_a_room_its_own_finalize_lists, cache, q);
     run_case("default retire un-marks", lazy_default_retire_unmarks_a_kept_entry, cache, q);
     run_case("source record", direct_stage_records_its_source_by_identity, cache, q);
+    run_case("WEIGHT miss reclaims", lazy_weight_miss_reclaims_a_kept_room, cache, q);
+    run_case("WEIGHT miss skips a shared room", lazy_weight_miss_skips_a_shared_room, cache, q);
+    run_case("KV miss reclaims", lazy_kv_miss_reclaims_a_kept_weight_room, cache, q);
+    run_case("miss under graph compute", lazy_miss_under_graph_compute_takes_no_room, cache, q);
+    run_case("RUNTIME miss leaves a kept room", lazy_runtime_miss_leaves_a_kept_room, cache, q);
+    run_case("too large a miss takes no room", lazy_miss_too_large_to_fit_takes_no_room, cache, q);
     // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
     run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
              q);

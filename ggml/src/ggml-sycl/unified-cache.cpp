@@ -18609,6 +18609,37 @@ bool unified_cache::test_expert_device_entry_source(ggml_sycl_cache_id key,
     }
     return true;
 }
+
+bool unified_cache::test_expert_retired_room_listed(ggml_sycl_cache_id key, bool * listed) const {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
+    if (it == entries_.end()) {
+        return false;
+    }
+    if (listed) {
+        *listed = it->second.retired_room_sequence != 0 && retired_room_listed_locked(it->second);
+    }
+    return true;
+}
+
+bool unified_cache::test_retain_retired_room_owner_until_event(ggml_sycl_cache_id key, sycl::event event) {
+    mem_handle owner;
+    {
+        std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+        const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
+        if (it == entries_.end() || it->second.retired_room_sequence == 0) {
+            return false;
+        }
+        std::lock_guard<std::mutex> guard(retired_room_mutex_);
+        const auto                  room = retired_rooms_.find(it->second.retired_room_sequence);
+        if (room == retired_rooms_.end()) {
+            return false;
+        }
+        owner = room->second.owner;
+    }
+    retain_handles_until_event({ std::move(owner) }, std::move(event));
+    return true;
+}
 #endif
 
 uint64_t unified_cache::test_entry_pending_load_txn(ggml_sycl_cache_id key, ggml_layout_mode layout) const {
