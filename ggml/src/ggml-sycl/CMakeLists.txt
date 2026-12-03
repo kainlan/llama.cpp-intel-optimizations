@@ -2700,6 +2700,21 @@ set_tests_properties(sycl-chunk-lease-holders PROPERTIES
     TIMEOUT 60
 )
 
+# Which failed pinned staging attempts print their [STAGE-TRACE] line (stage-trace-sampling.hpp): header-only and
+# SYCL-free, so it needs neither SYCL_LINK_ONLY_TEST_OPTIONS nor ggml-base. The source contract
+# tests/test-sycl-stage-trace-sampling-source.py pins that alloc_pinned_stage_handle asks it.
+add_executable(test-stage-trace-sampling
+    tests/test-stage-trace-sampling.cpp
+)
+target_include_directories(test-stage-trace-sampling PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+add_test(NAME sycl-stage-trace-sampling COMMAND test-stage-trace-sampling)
+set_tests_properties(sycl-stage-trace-sampling PROPERTIES
+    LABELS "sycl;hostonly"
+    TIMEOUT 60
+)
+
 # The same suite under ThreadSanitizer (llama.cpp-moua L4 1a fold). Three of the
 # registry's guarantees -- the slot table's shared_lock pin in claim(), the slot
 # spin lock's acquire/release ordering and the generation read under that lock --

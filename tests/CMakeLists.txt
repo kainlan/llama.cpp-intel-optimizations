@@ -5460,6 +5460,19 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
+# Source gate for the failed pinned staging attempt's [STAGE-TRACE] line: alloc_pinned_stage_handle prints it only
+# through stage_alloc_failure_line_due after counting every failure, the terminal entry point and each attempt of
+# mem_copy_submit pass the class of what follows their failure, a refusing caller's stage passes the non-terminal one,
+# and the success line is unchanged. sycl-stage-trace-sampling checks the decision. Host-only, reads the source as
+# text. Same registration shape as test-sycl-chunk-lease-holder-source above.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-stage-trace-sampling-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-stage-trace-sampling-source.py
+        LABEL "sycl;python;source-assert;mutation"
+        TIMEOUT 120)
+endif()
+
 # Source gate for the MXFP4 MoE decode reuse store's graph-local handles: the graph compute drops them on every exit
 # after its start, so the last graph's copy of a tensor handle cannot hold an arena chunk lease into a model release.
 # Host-only, reads the sources as text. Same registration shape as test-sycl-last-release-source above.
