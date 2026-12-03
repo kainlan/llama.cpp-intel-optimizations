@@ -3983,8 +3983,9 @@ int main() {
 
         // Every term counts, and a sum that would wrap is unanswerable: a wrapped sum would size a smaller zone.
         zone_runtime_terms probe   = planning;
-        size_t * const     terms[] = { &probe.base,        &probe.moe_host_scatter, &probe.mmq_src1,
-                                       &probe.dequant_f16, &probe.compute,          &probe.state };
+        size_t * const     terms[] = { &probe.base,     &probe.moe_host_scatter, &probe.moe_mmid_device_pool,
+                                       &probe.mmq_src1, &probe.dequant_f16,      &probe.compute,
+                                       &probe.state };
         for (size_t * term : terms) {
             const size_t kept = *term;
             size_t       sum  = 0;
@@ -3995,6 +3996,38 @@ int main() {
             *term = kept;
         }
         CHECK(!zone_runtime_requirement(probe, nullptr), "a requirement with nowhere to write it was answered");
+    }
+
+    // ---- Case 37a: the MoE MMID workspace's device pool is a RUNTIME term -----------------------------------------
+    // A context allocates the pool from the RUNTIME zone and holds it from its creation to its teardown, so the
+    // requirement counts it. The figures are Inkling-2-Mini's on the B50 at -c 8192, from the tenant replay of a
+    // lifetime-traced run: the ring's RUNTIME part 649396224 and MoE CONTROL 125440 (the base), the host scatter
+    // 73760, the dequant f16 term 4718592, the planned compute term 936378368 and the state term 3833856 sum to
+    // 1594526240, the zone that load sized less 224 bytes of rounding. The pool is 193462272 bytes. Uncounted, it took
+    // that room from the compute buffer, which then left the arena.
+    {
+        using ggml_sycl::zone_runtime_requirement;
+        using ggml_sycl::zone_runtime_terms;
+
+        zone_runtime_terms inkling;
+        inkling.base             = 649396224 + 125440;
+        inkling.moe_host_scatter = 73760;
+        inkling.dequant_f16      = 4718592;
+        inkling.compute          = 936378368;
+        inkling.state            = 3833856;
+        size_t without_pool      = 0;
+        CHECK(zone_runtime_requirement(inkling, &without_pool) && without_pool == 1594526240,
+              "Inkling's RUNTIME requirement without the MMID pool is not the sum of its terms");
+
+        zone_runtime_terms with_pool   = inkling;
+        with_pool.moe_mmid_device_pool = 193462272;
+        size_t with                    = 0;
+        CHECK(zone_runtime_requirement(with_pool, &with) && with == without_pool + 193462272,
+              "the MoE MMID workspace's device pool does not add exactly its 193462272 bytes to the requirement");
+
+        // A pool that would wrap the sum is unanswerable: a wrapped sum would size a smaller zone.
+        with_pool.moe_mmid_device_pool = SIZE_MAX - without_pool + 1;
+        CHECK(!zone_runtime_requirement(with_pool, &with), "a RUNTIME requirement the MMID pool wraps was answered");
     }
 
     // ---- Case 38: a load refused for zones it cannot size says where, how much and why ----------------------------

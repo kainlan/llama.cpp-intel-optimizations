@@ -343,6 +343,7 @@ PLANNER_SETTERS = {
     "unified_cache_set_planned_moe_control_requirement",
     "unified_cache_set_planned_moe_host_scatter_scratch_bytes",
     "unified_cache_set_planned_moe_mmvq_scratch_bytes",
+    "unified_cache_set_planned_moe_mmid_device_pool_bytes",
 }
 # The pair's setter stores the halves and then their total as the sum. The terms' restore stores each under its own
 # group: the halves on their own and the sum by its own setter, so the record can leave the sum out of what it puts back
@@ -417,6 +418,7 @@ KNOWN_GROUP_STORES = (
     ("LOAD_PUBLISHED_GROUP_SCATTER", "unified_cache_set_planned_moe_host_scatter_scratch_bytes("),
     ("LOAD_PUBLISHED_GROUP_ZONE_PLAN", "cache->onednn_zone_plan_store(onednn_zone_plan);"),
     ("LOAD_PUBLISHED_GROUP_MOE_MMVQ", "unified_cache_set_planned_moe_mmvq_scratch_bytes("),
+    ("LOAD_PUBLISHED_GROUP_MOE_MMID", "unified_cache_set_planned_moe_mmid_device_pool_bytes("),
 )
 CALL_RE = re.compile(r"\b\w+\(")
 # The record's zone-plan arm: the plan goes back by a test against what this load left in it.
@@ -854,6 +856,11 @@ def test_witness_restore_drops_the_moe_mmvq_bound():
     assert not claim_failed_load_restores(GS, m)
 
 
+def test_witness_restore_drops_the_mmid_pool_term():
+    m = mutate_in(UC, TERMS_RESTORE_SIG, "unified_cache_set_planned_moe_mmid_device_pool_bytes(", "(void) (")
+    assert not claim_failed_load_restores(GS, m)
+
+
 def test_witness_restore_drops_the_sum():
     m = mutate_in(UC, RECORD_RESTORE_SIG, SUM_CAS, "std::atomic<size_t>{}.compare_exchange_strong(published, "
                   "prior.onednn_stored,")
@@ -961,15 +968,25 @@ def test_every_group_has_its_arms():
         "each known store must sit in its own group's arm alone")
 
 
+def group_count(uh: str) -> int:
+    """The group count LOAD_PUBLISHED_GROUP_ALL names, so a witness follows the enum as groups are added."""
+    every = GROUP_ALL_RE.search(code(uh))
+    assert every, "witness anchor: LOAD_PUBLISHED_GROUP_ALL = (1u << <n>) - 1, is not in the header"
+    return int(every.group(1))
+
+
 def test_witness_enum_gains_a_group_with_no_arms():
-    m = code(UH).replace("LOAD_PUBLISHED_GROUP_ALL = (1u << 11) - 1,",
-                         "LOAD_PUBLISHED_GROUP_LATER = 1u << 11, LOAD_PUBLISHED_GROUP_ALL = (1u << 12) - 1,", 1)
+    n = group_count(UH)
+    m = code(UH).replace(f"LOAD_PUBLISHED_GROUP_ALL = (1u << {n}) - 1,",
+                         f"LOAD_PUBLISHED_GROUP_LATER = 1u << {n}, LOAD_PUBLISHED_GROUP_ALL = (1u << {n + 1}) - 1,", 1)
     assert m != code(UH)
     assert not claim_every_group_has_its_arms(m, UC)
 
 
 def test_witness_all_misses_a_group():
-    m = code(UH).replace("LOAD_PUBLISHED_GROUP_ALL = (1u << 11) - 1,", "LOAD_PUBLISHED_GROUP_ALL = (1u << 10) - 1,", 1)
+    n = group_count(UH)
+    m = code(UH).replace(f"LOAD_PUBLISHED_GROUP_ALL = (1u << {n}) - 1,",
+                         f"LOAD_PUBLISHED_GROUP_ALL = (1u << {n - 1}) - 1,", 1)
     assert m != code(UH)
     assert not claim_every_group_has_its_arms(m, UC)
 

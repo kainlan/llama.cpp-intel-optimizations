@@ -256,9 +256,11 @@ def claim_runtime_line_names_every_term(uc: str) -> bool:
         t in line
         for t in (
             "moe_host_scatter=%.1f KB",
+            "moe_mmid_pool=%.1f MB",
             "mmq_src1=%.1f MB",
             "dequant_f16=%.1f MB",
             "unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev_id) / 1024.0",
+            "unified_cache_get_planned_moe_mmid_device_pool_bytes(dev_id)",
             "unified_cache_get_planned_mmq_src1_scratch_bytes(dev_id)",
             "unified_cache_get_planned_dequant_f16_scratch_bytes(dev_id)",
         )
@@ -297,9 +299,9 @@ def test_zone_figures_are_the_refusals_reading():
 
 def test_runtime_line_names_every_term():
     assert claim_runtime_line_names_every_term(UC), (
-        "the 'Runtime zone raised' line omits a term it sums (the ring's RUNTIME share, host scatter, mmq_src1, "
-        "dequant_f16) or prints the whole ring as moe_onednn, so two lines whose totals differ cannot say which term "
-        "moved"
+        "the 'Runtime zone raised' line omits a term it sums (the ring's RUNTIME share, host scatter, the MoE MMID "
+        "device pool, mmq_src1, dequant_f16) or prints the whole ring as moe_onednn, so two lines whose totals differ "
+        "cannot say which term moved"
     )
 
 
@@ -400,6 +402,10 @@ def test_witness_zone_figures_not_summed_from_the_reading():
 
 def test_witness_runtime_line_without_scatter():
     assert not claim_runtime_line_names_every_term(mutate_in(UC, ENSURE_SIG, "moe_host_scatter=%.1f KB, ", ""))
+
+
+def test_witness_runtime_line_without_the_mmid_pool():
+    assert not claim_runtime_line_names_every_term(mutate_in(UC, ENSURE_SIG, "moe_mmid_pool=%.1f MB, ", ""))
 
 
 def test_witness_runtime_line_prints_the_whole_ring():

@@ -225,7 +225,7 @@ TERMS_FN = ("static void ggml_sycl_put_back_ring_terms(int device, const ggml_sy
 TERMS_BODY = ("{ with_ring.restore(device, ggml_sycl::LOAD_PUBLISHED_GROUP_RING | "
               "ggml_sycl::LOAD_PUBLISHED_GROUP_GRAPH | ggml_sycl::LOAD_PUBLISHED_GROUP_NONFA | "
               "ggml_sycl::LOAD_PUBLISHED_GROUP_CONTROL | ggml_sycl::LOAD_PUBLISHED_GROUP_SCATTER | "
-              "ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ); }")
+              "ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ | ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID); }")
 TERMS_CALL = "ggml_sycl_put_back_ring_terms("
 PLANNING = "const uint32_t planning_n_ubatch = ggml_sycl::placement_load_n_ubatch(g_placement_kv_info.n_ubatch);"
 NO_RING_FN = "static void ggml_sycl_publish_no_pp_moe_onednn_ring(int device) {"
