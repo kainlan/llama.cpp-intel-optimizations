@@ -38443,10 +38443,9 @@ static void placement_plan_hold_moe_swap_host_headroom(placement_plan & plan, co
     // Routed host experts go back to the mapping all of them or none, and a swap can admit only a pinned host triplet,
     // so a plan whose host experts stay mapped can issue no swap: room held for one would only shrink the room the
     // mapped working set has. A mapping load marks its device entries FILE_MAPPED too, so only host entries count.
-    const bool host_experts_mapped =
-        std::any_of(plan.entries.begin(), plan.entries.end(), [](const placement_entry & e) {
-            return e.expert_id >= 0 && !e.on_device && e.host_backing == placement_host_backing::FILE_MAPPED;
-        });
+    const bool host_experts_mapped = std::any_of(
+        plan.entries.begin(), plan.entries.end(),
+        [](const placement_entry & e) { return e.is_routed_host_expert(placement_host_backing::FILE_MAPPED); });
     if (host_experts_mapped) {
         GGML_LOG_WARN(
             "[PLACEMENT-MOE] spread swap headroom: triplets=0 bytes=0 (0.0 MB) in the host WEIGHT zone for %zu device "
@@ -38693,7 +38692,7 @@ static size_t placement_move_host_expert_backing(placement_plan &       plan,
                                                  placement_host_backing to) {
     size_t moved = 0;
     for (placement_entry & e : plan.entries) {
-        if (e.expert_id >= 0 && !e.on_device && e.host_backing == from) {
+        if (e.is_routed_host_expert(from)) {
             plan.uncharge_host_weight(e.host_backing, e.src_size);
             e.host_backing = to;
             plan.charge_host_weight(e.host_backing, e.src_size);

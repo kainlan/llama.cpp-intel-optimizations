@@ -5,10 +5,10 @@
 // synthetic plans: synthetic resident-only weights (resident_only_weights), with and without another device route,
 // then the real types under the plan made with the ring (moe_pp_ring_uses_in_plan): NVFP4 on a plan that holds the
 // window ring and on one whose host experts stay mapped (Task 32a), a staged type, the per-expert SOA staging and a type
-// with no ring use. An expert the plan does
-// not place on a device is on the host, by the plan's own convention (placement_plan::expert_on_device),
-// whether it has a host entry, a name-keyed fallback entry on the host or no entry. The next sections ask (d) through
-// the functions the load stage and the plan dry run call, in the order they call them: the RUNTIME room
+// with no ring use. An expert the plan does not place on a device is on the host, by the plan's own convention
+// (placement_plan::expert_on_device), whether it has a host entry, a name-keyed fallback entry on the host or no entry.
+// The next sections ask (d) through the functions the load stage and the plan dry run call, in the order they call
+// them: the RUNTIME room
 // (moe_pp_ring_runtime_with_ring, moe_pp_ring_runtime_room), the WEIGHT room as the planner reads it
 // (kv_weight_capacity, the pure part of unified_cache_kv_weight_capacity), whether a drop can return room
 // (moe_pp_ring_drop_can_return_room), the decision (moe_pp_ring_decide) and its record
@@ -156,10 +156,12 @@ placement_plan make_plan(const std::vector<weight_spec> &                weights
     return plan;
 }
 
-// The plan states the planner leaves a plan's routed host experts in (moe_pp_ring_plan_holds_window). Pinned: every
-// host expert PINNED and the window ring's room held, the default pinned load. Mapped: every host expert left in its
-// mapping and no room held (GGML_SYCL_MOE_PIN_HOST_EXPERTS=0, or a plan with no ring room). The backing of a device
-// expert is left as it is: the rule asks only the host experts'.
+// The plan states the planner leaves a plan's routed host experts in (moe_pp_ring_plan_holds_window). Pinned
+// (pinned_with_window_ring): every host expert PINNED and the window ring's room held, the default pinned load. Mapped
+// with no room (mapped_without_window_ring): every host expert left in its mapping and no room held, as a plan the ring
+// has no room in leaves them. A mapped plan that keeps its room (GGML_SYCL_MOE_PIN_HOST_EXPERTS=0, which holds it for
+// the expert loan, and a pinned plan over its host budget, which moves its experts back) is the mapped_room case in
+// main. The backing of a device expert is left as it is: the rule asks only the host experts'.
 void set_host_backing(placement_plan & plan, placement_host_backing backing) {
     for (placement_entry & e : plan.entries) {
         if (!e.on_device) {
@@ -363,8 +365,9 @@ void expect_plan_again(const char * what, size_t packed_against, size_t weight_a
 }  // namespace
 
 int main() {
-    // A resident-only weight with another device route (none today): the weight reaches the resident claim alone and
-    // has a device prompt route beside the ring, so the plan displaced experts only with one of them on the host.
+    // A resident-only weight with another device route (NVFP4 on a plan that holds no window ring, Task 32a; synthetic
+    // here): the weight reaches the resident claim alone and has a device prompt route beside the ring, so the plan
+    // displaced experts only with one of them on the host.
     {
         const std::vector<weight_spec> w = inkling_weights(2);
         const auto                     r = resident_only_weights(w);
@@ -456,28 +459,22 @@ int main() {
         expect("inkling all on the host, pinned with ring room, keeps the ring", pinned_all,
                ring_weights(w, pinned_all), { w.size(), false, false, 0, false });
 
-        // Host experts left mapped and no ring room (GGML_SYCL_MOE_PIN_HOST_EXPERTS=0, or no room for the ring):
-        // nothing stages them, the ring serves the resident layers alone and displaced the host ones, so (d) decides,
-        // and on the B50's figures it drops the ring.
+        // Host experts left mapped and no ring room: nothing stages them, the ring serves the resident layers alone and
+        // displaced the host ones, so (d) decides. (d) reads zone figures, not the plan: the "(d) in the load stage"
+        // section below drops this ring on the B50's figures ("inkling b50: ... so dropped").
         const placement_plan mapped = mapped_without_window_ring(tiered);
         expect_flag("inkling mapped without ring room holds no window ring",
                     ggml_sycl::moe_pp_ring_plan_holds_window(mapped), false);
         const auto mapped_r = ring_weights(w, mapped);
         expect("inkling mapped without ring room displaces its host experts", mapped, mapped_r,
                { w.size(), true, true, host, true });
-        moe_pp_ring_drop_marks marks;
-        expect_decision(
-            "inkling mapped without ring room on the b50: dropped",
-            stage_decide(marks, 1, 32, k_b50_budget, k_inkling_b50_weight_with,
-                         ggml_sycl::moe_pp_ring_runtime_room(k_inkling_b50_runtime_with, k_inkling_b50_runtime_without),
-                         { k_inkling_b50_weight_without, false }),
-            moe_pp_ring_decision::DROP);
         const placement_plan mapped_all = mapped_without_window_ring(all_host);
         expect("inkling all on the host, mapped, displaces them all", mapped_all, ring_weights(w, mapped_all),
                { w.size(), true, true, static_cast<int64_t>(w.size()) * k_experts, true });
 
-        // A pinned plan over the host budget moves its experts back to the mapping and keeps the room it held: no
-        // pinned host expert, so no window ring.
+        // A mapped plan that keeps its window-ring room: a pinned plan over the host budget moves its experts back to
+        // the mapping and keeps the room it held, and GGML_SYCL_MOE_PIN_HOST_EXPERTS=0 holds the room for the expert
+        // loan. No pinned host expert, so no window ring.
         placement_plan mapped_room = pinned_with_window_ring(tiered);
         set_host_backing(mapped_room, placement_host_backing::FILE_MAPPED);
         expect("inkling mapped with ring room still held displaces its host experts", mapped_room,

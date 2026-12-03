@@ -61,6 +61,7 @@
 #include "moe-mmvq-tables.hpp"
 #include "unified-cache.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -90,18 +91,14 @@ inline bool moe_pp_ring_staged_use_needs_window(ggml_type type) {
 
 // Whether `plan` holds the prompt phase's window ring: it leaves a routed expert on the host in pinned memory
 // (placement_host_backing::PINNED, the only memory the ring copies a host expert out of) and holds the ring's room
-// (placement_plan::moe_stream_ring_reserve_bytes). Neither holds on a plan whose routed host experts stay mapped, and a
-// multi-device plan holds no room.
+// (placement_plan::moe_stream_ring_reserve_bytes). The first fails on a plan whose routed host experts stay mapped,
+// which may still hold the room: a pinned plan over its host budget moves its experts back and keeps the room, and
+// with GGML_SYCL_MOE_PIN_HOST_EXPERTS=0 the room is held for the expert loan. A multi-device plan holds no room.
 inline bool moe_pp_ring_plan_holds_window(const placement_plan & plan) {
-    if (plan.moe_stream_ring_reserve_bytes == 0) {
-        return false;
-    }
-    for (const placement_entry & e : plan.entries) {
-        if (e.expert_id >= 0 && !e.on_device && e.host_backing == placement_host_backing::PINNED) {
-            return true;
-        }
-    }
-    return false;
+    return plan.moe_stream_ring_reserve_bytes != 0 &&
+           std::any_of(plan.entries.begin(), plan.entries.end(), [](const placement_entry & e) {
+               return e.is_routed_host_expert(placement_host_backing::PINNED);
+           });
 }
 
 // The ring uses an expert weight of `type` reaches under a plan: moe_pp_ring_uses_of_type, less MOE_PP_RING_USE_STAGED

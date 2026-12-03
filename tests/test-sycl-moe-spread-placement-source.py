@@ -29,7 +29,8 @@ equal share of the device slots. This gate holds how the switch is built:
       WEIGHT zone line names no swap_headroom; every headroom line prints the zone total and host_planned_bytes.
   S6  a plan whose routed host experts stay mapped holds no headroom: a swap can admit only a pinned host triplet. The
       hold returns once it has zeroed the headroom and before it holds any, when a host routed expert (not a device
-      entry, which a mapping load also marks FILE_MAPPED) is FILE_MAPPED, and that branch logs one WARN on the
+      entry, which a mapping load also marks FILE_MAPPED: placement_entry::is_routed_host_expert in unified-cache.hpp,
+      pinned whole) is FILE_MAPPED, and that branch logs one WARN on the
       headroom's prefix saying so. The stay-mapped WARN names the swap-headroom lines only when plan.moe_spread is set;
       with it unset, the WARN's format is byte for byte the one the planner printed before the switch existed.
 
@@ -111,8 +112,12 @@ WEIGHT_ZONE_LINE = '"[HOST-PLAN] device=%d WEIGHT zone: host_weights=%zu '
 HEADROOM_FIGURES = "weight_zone_total=%zu host_planned_bytes=%zu"
 HEADROOM_ZEROED = "plan.moe_swap_host_headroom_bytes = 0;"
 MAPPED_DECL = ("const bool host_experts_mapped = std::any_of(plan.entries.begin(), plan.entries.end(), "
-               "[](const placement_entry & e) { return e.expert_id >= 0 && !e.on_device && "
-               "e.host_backing == placement_host_backing::FILE_MAPPED; });")
+               "[](const placement_entry & e) { return e.is_routed_host_expert(placement_host_backing::FILE_MAPPED); "
+               "});")
+# The entry predicate the mapped test asks (unified-cache.hpp): a routed expert left on the host with that backing. A
+# mapping load marks its device entries FILE_MAPPED too, so the predicate leaves them out.
+ROUTED_HOST_HELPER = ("bool is_routed_host_expert(placement_host_backing backing) const { return expert_id >= 0 && "
+                      "!on_device && host_backing == backing; }")
 MAPPED_GUARD = "if (host_experts_mapped) {"
 MAPPED_LINE = "[PLACEMENT-MOE] spread swap headroom: triplets=0 bytes=0 (0.0 MB)"
 MAPPED_REASON = "none held: the routed host experts stay mapped"
@@ -327,6 +332,9 @@ def check(raws: dict[str, str]) -> None:
             or return_at < 0 or return_at > hold.find(FIRST_HOLD)):
         raise ContractError("FAIL [pin S6]: the hold does not return, once it has zeroed the headroom and before it "
                             "holds any, when a host routed expert is FILE_MAPPED")
+    if code[CACHE_HPP].count(squash(ROUTED_HOST_HELPER)) != 1:
+        raise ContractError("FAIL [pin S6]: placement_entry::is_routed_host_expert is not exactly a routed expert "
+                            "left on the host with the backing asked")
     branch = hold[guard_at:return_at]
     mapped_lines = ["".join(_LITERAL.findall(a)) for a in calls(branch, "GGML_LOG_WARN")]
     if (len(mapped_lines) != 1 or not mapped_lines[0].startswith(MAPPED_LINE) or MAPPED_REASON not in mapped_lines[0]
@@ -470,9 +478,12 @@ def self_test(raws: dict[str, str]) -> int:
     expect_fail("stay-mapped-guard-removed", "S6", CACHE_CPP, mapped_block, "")
     expect_fail("stay-mapped-guard-falls-through", "S6", CACHE_CPP, mapped_return,
                 "plan.host_planned_bytes);\n    }\n\n    // Holds `n` triplets")
-    expect_fail("stay-mapped-guard-counts-device-entries", "S6", CACHE_CPP,
-                "return e.expert_id >= 0 && !e.on_device && e.host_backing == placement_host_backing::FILE_MAPPED;",
-                "return e.expert_id >= 0 && e.host_backing == placement_host_backing::FILE_MAPPED;")
+    expect_fail("stay-mapped-guard-counts-device-entries", "S6", CACHE_HPP,
+                "return expert_id >= 0 && !on_device && host_backing == backing;",
+                "return expert_id >= 0 && host_backing == backing;")
+    expect_fail("stay-mapped-guard-asks-pinned", "S6", CACHE_CPP,
+                "e.is_routed_host_expert(placement_host_backing::FILE_MAPPED); });",
+                "e.is_routed_host_expert(placement_host_backing::PINNED); });")
     expect_fail("stay-mapped-guard-gives-no-reason", "S6", CACHE_CPP,
                 '"host experts stay mapped, and a swap can admit only a pinned host triplet\\n",',
                 '"host experts, and a swap can admit only a pinned host triplet\\n",')

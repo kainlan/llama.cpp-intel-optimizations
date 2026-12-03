@@ -494,6 +494,13 @@ struct placement_entry {
         on_device(device_resident),
         target_device(target),
         vram_charge_size(placement_vram_charge_bytes(destination_size)) {}
+
+    // Whether this entry is a routed expert the plan leaves on the host with `backing` as its host memory. A device
+    // entry never is, although a load that maps files marks it FILE_MAPPED (its staging source) and one that maps
+    // none leaves it PINNED.
+    bool is_routed_host_expert(placement_host_backing backing) const {
+        return expert_id >= 0 && !on_device && host_backing == backing;
+    }
 };
 
 struct placement_tensor_info {

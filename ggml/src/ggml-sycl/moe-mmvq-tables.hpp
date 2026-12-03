@@ -281,8 +281,9 @@ namespace ggml_sycl {
 // Q1_0 and NVFP4 host experts run an immutable recipe: a HOST_CPU recipe whose host workspace is planned for the
 // micro-batch (plan_moe_host_workspace) and checked exactly by validate_moe_execution_recipe, never the pinned buffer
 // pool the other host experts share. The prompt CPU island does not run them for that reason
-// (ggml_sycl_moe_pp_cpu_island_runs_type), and, for NVFP4, the ring stages them for the prompt executor all the same
-// (moe_pp_batched_takes_staged_type, Task 29c): immutability is the host recipe's, not a staging rule. On a device
+// (ggml_sycl_moe_pp_cpu_island_runs_type), and, for NVFP4, the window ring stages them for the prompt executor all the
+// same (moe_pp_batched_takes_staged_type, Task 29c): immutability confines that staging to the window ring's pinned
+// slots (moe_pp_ring_staged_use_needs_window in moe-ring-consumer.hpp, Task 32a). On a device
 // they need nothing of their own: the capability query answers the MMVQ_COMPAT id kernel for them, but more
 // narrowly than for other MMVQ id types (only an expert local to the submitting card, in AOS, with a block-aligned K),
 // and validate_moe_execution_recipe checks the direct kernel's recipe by its kernel, not by this type test. They are
@@ -522,7 +523,9 @@ enum moe_pp_ring_use : uint32_t {
 // The ring uses an expert weight of `type` can reach, from the tables the consumers read: the executor's arms
 // (moe_pp_onednn_ring_serves_type), the types the ring stages for a host expert (moe_pp_batched_takes_staged_type) and
 // the f16 arm's MXFP4 row at SOA, which the per-expert path's staging dequantizes. A type with any use is one the ring
-// is planned for. Like moe_pp_onednn_ring_serves_type, the answer asks no runtime knob.
+// is planned for. Like moe_pp_onednn_ring_serves_type, the answer asks no runtime knob. These are a type's uses before
+// any plan: the ring decision reads them under the plan made with the ring (moe_pp_ring_uses_in_plan in
+// moe-ring-consumer.hpp), where NVFP4 loses STAGED on a plan that holds no window ring.
 inline uint32_t moe_pp_ring_uses_of_type(enum ggml_type type) {
     uint32_t uses = MOE_PP_RING_USE_NONE;
     if (moe_pp_onednn_ring_serves_type(type)) {
