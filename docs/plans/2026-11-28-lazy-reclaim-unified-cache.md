@@ -659,17 +659,29 @@ plan or a placement; if it has one, run L0b first (or on `9f4b7c0e3` plus t31w, 
 alloc-zone contract and the lifecycle census on the branch tip, then the gated
 merge (full build, the two Python-only sweeps, device gates on the merge commit). Tell the Inkling lead before the first
 merge of tracks B, C or D, because those tracks change when the cache releases memory.
-8a leaves `sycl-moe-expert-loan` green: it lists only kept rooms, which no production caller makes. The free figure
-changes for every retired room when T9's walk leaves queued zone frees for the miss. Whether LOAN goes red there, or at
-T8c, is said by T9's and T8c's re-anchors. Until they are redrafted, the window rule stays, because of T8c alone:
-between the T8a and T8c merges, no Form 3 sweep (`-L 'cache|mem-handle'`) runs on a merge commit, and
-`sycl-moe-expert-loan`'s first run is at T8c's tip.
-**The T8a-T8c window also binds Track B (round 10, I-8).** T12, T13a, T13b, T14b and T15 each need a lead run of
-`sycl-moe-expert-loan` (T15's evict outcome case, round 10d, M-10; T14a's device case is in
-`test-sycl-file-mapped-bounce`, which the T8a-T8c window does not bind) and have no edge to T8a or T8c.
-Every such run happens on a tree that holds both T8a and T8c, or neither. The lead merges T8a, T8b and T8c back to back,
-with no Track B device run of that suite between them. A Track B branch cut or rebased while master holds T8a but not
-T8c waits for T8c's merge, rebases, and then runs.
+**The device-suite window (round 10, I-8; narrowed on 2026-12-03, llama.cpp-qxue).** It opens at T8b's merge and closes
+at T8c's: no Form 3 sweep (`-L 'cache|mem-handle'`) runs on T8b's merge commit or on any later merge commit that does
+not hold T8c, and `sycl-moe-expert-loan`'s next run is at T8c's tip. Task 8a is outside it. Its parts list only kept
+rooms, which no production caller makes, so no case of that suite or of a Form 3 sweep changes outcome at 8a-1, 8a-2 or
+8a-3. The gated merge of each part runs `sycl-moe-expert-loan` once on its merge commit, in the device hook, and it must
+pass there: a red run stops that merge and reopens llama.cpp-qxue. T8b is the first merge that may change an outcome.
+Its miss takes the ready queued zone frees of every VRAM group, which a full-zone refusal of the suite or one of its
+`reclaim_until` waits may meet, and its section, not re-anchored, does not say. Its re-anchor says whether its merge can
+change an outcome; if it cannot, its merge commit runs the suite as Task 8a's parts do, and the re-anchor moves the
+window's opening, here and in every passage that states it. Outside the window the gate's device hook runs
+`sycl-moe-expert-loan` once on every merge commit, whatever the task, and a red run stops that merge. T9 merges after
+T8c, and its walk changes the free figure for every retired room (it leaves queued zone frees for the miss): T9's
+merge commit runs the suite once in the gate's device hook when it merges outside the window, a red run stops the
+merge, and T9's re-anchor says whether T9 belongs inside the window. Whether T8c's own merge leaves the suite green is
+said by T8c's re-anchor.
+**The device-suite window also binds Track B (round 10, I-8; narrowed on 2026-12-03, llama.cpp-qxue).** T12, T13a,
+T13b, T14b and T15 each need a lead run of `sycl-moe-expert-loan` (T15's evict outcome case, round 10d, M-10; T14a's
+device case is in `test-sycl-file-mapped-bounce`, which the device-suite window does not bind). None but T15 has an
+edge to T8b or T8c; T15 follows both through T9 (graph edge `"9" -> "15"`), so its run always holds T8c's merge.
+Every such run happens on a tree that holds T8c's merge or does not hold T8b's; any part of Task 8a may be on it. A
+Track B task may take its lead run and merge while master holds any part of Task 8a and nothing from the window. The
+lead merges T8b and T8c back to back, with no Track B device run of that suite between them. A Track B branch cut or
+rebased while master holds T8b but not T8c waits for T8c's merge, rebases, and then runs.
 
 ---
 
@@ -1196,10 +1208,10 @@ T22b.
   - every candidate test above that the implementer changed, by name;
   - then CLAUDE.md Form 3: `ctest --test-dir build -N -L 'cache|mem-handle'` lists at least 1 test, then
     `ctest --test-dir build -L 'cache|mem-handle' --output-on-failure -j 1`, with GPU host backing sampled before and
-    after. Not on a tree that holds T8a without T8c: `sycl-moe-expert-loan` carries the `cache` label
-    (`LABELS "sycl;cache;moe"`, ggml/src/ggml-sycl/CMakeLists.txt 3869-3871) and may be red there (the head's window
-    rule, kept because of T8c alone until T9's and T8c's re-anchors). If T22a's tip is such a tree, run the sweep with
-    `-E '^sycl-moe-expert-loan$'` and say so in the review.
+    after. Not on a tree that holds T8b's merge without T8c's: `sycl-moe-expert-loan` carries the `cache` label
+    (`LABELS "sycl;cache;moe"`, ggml/src/ggml-sycl/CMakeLists.txt 3886-3888 at `1ec7b20674`) and may be red there (the
+    head's device-suite window, narrowed on 2026-12-03, llama.cpp-qxue; any part of Task 8a may be on the tree). If
+    T22a's tip is such a tree, run the sweep with `-E '^sycl-moe-expert-loan$'` and say so in the review.
 - [ ] Lead-run, census and gates:
   - each census arm runs once on the branch tip, with T20's lines and scoring. The two GPT-OSS arms carry `-v` (round
     11, I-C; head, the `-v` rule): `[SCRATCH-STATS]` is `GGML_LOG_WARN` (gs 60956-60957) and those arms run
@@ -14664,7 +14676,8 @@ production caller passes REVIVABLE, so no arm's route, md5 or line count changes
 8a lists only kept rooms, which no production caller makes (the reader change the old listing caused comes back with
 T9; see the umbrella). A device run cannot list a room: there is no positive control on a card until a production
 REVIVABLE caller exists. No timing pair: nothing on a production path changes but a mutex taken over an empty list at
-three teardowns.
+three teardowns. The LOAN run on the merge commit is the evidence the head's device-suite window rests on (narrowed on
+2026-12-03, llama.cpp-qxue): a red run there stops the merge and reopens that ticket.
 
 **Commits** (path-scoped, `git commit -F <msgfile> -- <paths>`; each message ends with the implementer's own
 `Co-Authored-By:` trailer and no `Claude-Session:` line, per IMPL-BRIEF):
@@ -15667,6 +15680,10 @@ timing pair the list owes belongs to the first production REVIVABLE caller.
 
 **Track:** C3  **Depends on:** 8a-2.  **Must merge before:** T15 (`llama.cpp-c797`).
 
+**Lead device arm:** `sycl-moe-expert-loan` once on its merge commit, in the gate's device hook, as 8a-1's and 8a-2's
+(the head's device-suite window, narrowed on 2026-12-03, llama.cpp-qxue): a red run stops the merge and reopens that
+ticket. This part adds a Python contract and its registration, which no case of the suite reads.
+
 ```text
 Pins (each with at least one mutant in --self-test):
 - The finalize is the only lister. Revive, default retire, release_entry_allocation_locked and the three ALL_READY
@@ -15722,6 +15739,11 @@ contracts). The plan section is drafted when T8a-2 is merged.
 > sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
 > `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
 > Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+> The head's device-suite window opens at this task's merge (narrowed on 2026-12-03, llama.cpp-qxue): this miss takes
+> ready queued zone frees, which the loan suite's full-zone refusals and waits may meet. The re-anchor states whether
+> this task's merge can change an outcome of `sycl-moe-expert-loan` or of a Form 3 sweep. If it cannot, its merge
+> commit runs the suite once, as Task 8a's parts do, and the re-anchor moves the window's opening to the next merge that
+> can, in the head and in every passage that states the bound.
 
 **Track:** C  **Depends on:** T8a (the `zone_alloc` split; this task edits T8a's wrapper loop), T6 (the event-bound
 deferred frees and `reclaim_event_ready_nonblocking`)
@@ -16147,6 +16169,9 @@ simply not removed, so the queue keeps its order and nothing is rolled back.
 > sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
 > `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
 > Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+> The head's device-suite window closes at this task's merge (narrowed on 2026-12-03, llama.cpp-qxue). The re-anchor
+> keeps the suite's run at this task's tip, or says where the window closes instead, in the head and in every passage
+> that states the bound.
 
 **Track:** C  **Depends on:** T8a (the record, the guard and the keyed-record helpers this task extends), T8b (the
 deferred-free reclaim shape the host half mirrors)
@@ -16206,10 +16231,12 @@ introduce (today the finalize freed those bytes at once). So `host_zone_no_growt
 give now, `host_zone_reclaimable_bytes(zone)`, read with the reclaim's own predicate.
 
 Device cases that wait for an evicted or moved entry's room (zone_available or host_zone_used coming back) read it as
-listed from T8a's tip (device rooms) and this task's (host rooms). This task, whose tip is the first device run since
-T8a, moves those waits to a fixture `reclaim_room_until` that stands in for the miss, and makes the fixture's own
-`lend()` boundary pass reclaim the way the next miss would (round-3 I-A: `lend()`'s arms read the WEIGHT room through
-`sample()` and could never come true otherwise).
+listed from this task's tip (host rooms) and, for device rooms, from the merge that first holds a production retire's
+room back for the miss (the earlier text said T8a's tip; the re-anchored Task 8a lists only kept rooms, which no
+production caller makes, and this section's re-anchor names that merge). This task, whose tip is the suite's next run
+after T8b's merge (the head's device-suite window), moves those waits to a fixture `reclaim_room_until` that stands in
+for the miss, and makes the fixture's own `lend()` boundary pass reclaim the way the next miss would (round-3 I-A:
+`lend()`'s arms read the WEIGHT room through `sample()` and could never come true otherwise).
 
 **Acceptance Criteria:**
 - [ ] The flipped device case `admit_returns_the_host_zone_bytes`: after the admit and the drain the three host
@@ -16242,7 +16269,7 @@ T8a, moves those waits to a fixture `reclaim_room_until` that stands in for the 
 - [ ] T7, T8a and T8b cases still pass on the mock (implementer).
 - [ ] Build `./scripts/sycl-build.sh test-moe-expert-loan test-sycl-lazy-reclaim-mock` (implementer,
   own worktree). The lead runs `ctest --test-dir build -R '^sycl-moe-expert-loan$' --output-on-failure`
-  once, on this task's tip. It is the suite's first run since T8a, whose listed device rooms it also covers.
+  once, on this task's tip. It is the suite's next run after T8b's merge (the head's device-suite window).
 - [ ] The gates from T7's acceptance list pass.
 - [ ] The lifecycle contract accepts the listing's move into the record and still refuses any other release before the
   gated erase (round-4 I3, GREEN step 11):
@@ -17887,6 +17914,11 @@ contracts. Add `ggml-ci`.
 > sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
 > `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
 > Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+> The head's device-suite window (narrowed on 2026-12-03, llama.cpp-qxue) closes at T8c's merge, before this task's.
+> This task's merge commit runs `sycl-moe-expert-loan` once in the gate's device hook when it merges outside the
+> window, and a red run stops the merge. This task's walk changes the free figure for every retired room, so the
+> re-anchor says whether this task belongs inside the window; if it does, the re-anchor moves the window's close, in the
+> head and in every passage that states the bound.
 
 **Track:** C  **Depends on:** T7, T8a, T8b, T8c, T8d, T8e and T8f (every placement reader counts the reclaimable
 room before the boundary stops returning zone frees), T10 (the takes and the room figure reclaim during a graph before
@@ -21078,10 +21110,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ```
 
 **Gotchas:**
-- **The T8a-T8c window (head, round 10, I-8).** The lead runs `sycl-moe-expert-loan` for this task only on a tree that
-  holds both T8a and T8c, or neither. Between those merges the suite may be red (the head's window rule, kept because of
-  T8c alone until T9's and T8c's re-anchors), so a red run there says nothing about this task. Check with
-  `git merge-base --is-ancestor` for both merges before the run.
+- **The device-suite window (head, round 10, I-8; narrowed on 2026-12-03, llama.cpp-qxue).** The lead runs
+  `sycl-moe-expert-loan` for this task only on a tree that holds T8c's merge or does not hold T8b's; any part of Task
+  8a may be on it. Between the T8b and T8c merges the suite may be red (the head's window, whose opening T8b's
+  re-anchor may move), so a red run there says nothing about this task. Check with `git merge-base --is-ancestor` for
+  each of those merges that exists before the run.
 - Implementers never run the GPU half. Build `test-moe-expert-loan` and `llama-cli` in your own worktree and hand the
   two commands to the lead.
 - The parity read-back uses the DMA queue *after* the decode work has drained. Do not call it while
@@ -21183,21 +21216,23 @@ and T18a, which read `host_mapped`, `expert_device_staged_from`, the fixture hel
   8a-1 adds its cases. On the drafts, 13a-1's RED does not apply on top of Task 8a's six patches at exactly those three
   places, and 13a-2 shares no hunk with them. There is no edge between them: whichever merges second rebases those
   hunks.
-- 13a-2: merge before T8a's stack starts, or after T8c has merged; never between. The head's window rule (plan 657-661)
-  says that no run of the device suite `sycl-moe-expert-loan` happens between the T8a and T8c merges, and that suite is
-  13a-2's only device evidence. Before is cheaper: T8a-T8c do not edit `loan_expert_triplet`, its contract or this case,
-  and the case waits on no WEIGHT room, so T8c's step 10 gains no case to fold. Task 8a's redraft leaves the suite green
-  at its tip, but the rule stays because of T8c alone until T9's and T8c's re-anchors. The rule binds while master's
-  plan carries the paragraph "The T8a-T8c window also binds Track B" (plan 652 at `dcce9cda2c`, 656 after Task 14a's
-  fold) with T13a in its list; once that paragraph no longer names T13a, the rule is moot, and the lead's check in
-  13a-2's arms says so. The check, from the repository root:
+- 13a-2: merge before T8b's merge, or after T8c's; never between. Any part of Task 8a may already be on master. The
+  head's device-suite window (round 10, I-8; narrowed on 2026-12-03, llama.cpp-qxue) says that no run of the device
+  suite `sycl-moe-expert-loan` happens between the T8b and T8c merges, and that suite is 13a-2's only device evidence.
+  Before is cheaper: T8b and T8c do not edit `loan_expert_triplet`, its contract or this case, and the case waits on no
+  WEIGHT room, so T8c's step 10 gains no case to fold. Task 8a is outside the window: its parts list only kept rooms,
+  which no production caller makes, and each part's merge commit runs the suite once and must pass. The rule binds
+  while master's plan carries the paragraph "The device-suite window also binds Track B" with T13a in its list; once
+  that paragraph no longer names T13a, the rule is moot, and the lead's check in 13a-2's arms says so. The check, from
+  the repository root:
   ```bash
   git cat-file -p master:docs/plans/2026-11-28-lazy-reclaim-unified-cache.md |
-      awk '/^\*\*The T8a-T8c window also binds Track B/{p=1} p && /^$/{exit} p' | grep -c 'T13a'
+      awk '/^\*\*The device-suite window also binds Track B/{p=1} p && /^$/{exit} p' | grep -c 'T13a'
   ```
-  It prints `1` while the rule binds (measured with master at `dcce9cda2c` and at `302cfeb132`, and on the plan as
-  Task 14a's fold leaves it) and `0` once the paragraph is gone or no longer names T13a (measured on an input without
-  the paragraph).
+  It prints `1` while the rule binds (measured on the plan as llama.cpp-qxue's narrowing leaves it) and `0` once the
+  paragraph is gone or no longer names T13a. It prints `0` on the plan before that narrowing too (measured at
+  `1ec7b20674`), whose paragraph names the window "T8a-T8c" and binds from T8a's merge: run it only on a master that
+  holds the narrowing.
 
 **What the identity rests on** (both parts).
 - **The id.** `mem_handle::owner_control_id()` names the allocation owner control a handle retains. It is minted once
@@ -23574,9 +23609,10 @@ Step 3, checks (implementer, at GREEN, from the worktree root, miniconda first o
    docs/backend/sycl-static-storage-inventory.csv` (regenerated again: GREEN moves lines too).
 
 **Gotchas:**
-- **The T8a-T8c window.** While master's plan carries "The T8a-T8c window also binds Track B" with T13a in its list,
-  the lead runs `sycl-moe-expert-loan` for this part only on a tree that holds both T8a's and T8c's merges, or neither
-  (`git merge-base --is-ancestor` for each). A red run between them says nothing here.
+- **The device-suite window (head, round 10, I-8; narrowed on 2026-12-03, llama.cpp-qxue).** While master's plan
+  carries "The device-suite window also binds Track B" with T13a in its list, the lead runs `sycl-moe-expert-loan` for
+  this part only on a tree that holds T8c's merge or does not hold T8b's; any part of Task 8a may be on it
+  (`git merge-base --is-ancestor` for each of those merges that exists). A red run between them says nothing here.
 - **No production reach.** Nothing in this part hands the loan a mapping owner: the transaction mints pinned storage
   (gs 23048-23056). Do not add a caller; T13b does, after T14b and T16b. Until then a FILE_MAPPED host member exists
   only in the device case.
@@ -23621,8 +23657,9 @@ Step 3, checks (implementer, at GREEN, from the worktree root, miniconda first o
 
 **Lead device arms** (each once; GPU host backing sampled before each run and about 5 s after it,
 `source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib`; abort past ~100 GiB):
-1. At the GREEN tip, in the implementer's worktree build, after the T8a-T8c check (the umbrella's command: when it
-   prints `1`, the tree must hold both T8a's and T8c's merges or neither; when it prints `0`, no check):
+1. At the GREEN tip, in the implementer's worktree build, after the device-suite window check (the umbrella's command,
+   read on a master that holds llama.cpp-qxue's narrowing: when it prints `1`, the tree must hold T8c's merge or not
+   hold T8b's; when it prints `0`, no check):
    `ONEAPI_DEVICE_SELECTOR=level_zero:1 ctest --test-dir build -R '^sycl-moe-expert-loan$' -V 2>&1 | tee <log>`
    (the registration pins the B50 and sets `GGML_SYCL_STRICT_LEASES=1`, `RUN_SERIAL`, `TIMEOUT 120` and
    `SKIP_RETURN_CODE 77`; it loads no model). It passes only when all three hold:
@@ -23773,10 +23810,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ```
 
 **Gotchas:**
-- **The T8a-T8c window (head, round 10, I-8).** The lead runs `sycl-moe-expert-loan` for this task only on a tree that
-  holds both T8a and T8c, or neither. Between those merges the suite may be red (the head's window rule, kept because of
-  T8c alone until T9's and T8c's re-anchors), so a red run there says nothing about this task. Check with
-  `git merge-base --is-ancestor` for both merges before the run.
+- **The device-suite window (head, round 10, I-8; narrowed on 2026-12-03, llama.cpp-qxue).** The lead runs
+  `sycl-moe-expert-loan` for this task only on a tree that holds T8c's merge or does not hold T8b's; any part of Task
+  8a may be on it. Between the T8b and T8c merges the suite may be red (the head's window, whose opening T8b's
+  re-anchor may move), so a red run there says nothing about this task. Check with `git merge-base --is-ancestor` for
+  each of those merges that exists before the run.
 - **Source contracts (head rule, round 10).** Every source contract this task creates or extends follows the head's
   "Source contracts" rule: it pins what each check's name claims, runs absence checks on comment-stripped text, and
   gets a registered `--self-test` with mutants if it guards a safety property.
@@ -23893,8 +23931,9 @@ Abbreviations: the Track B head's (`mo` = `ggml/src/ggml-sycl/mem-ops.cpp`, `uch
    written down. The profiler keys a row by name, category, metadata and device (`sycl-kernel-profiler.cpp` 21-27 and
    191-194), so the bounce's device copies get a row beside `path=mem_ops`. The contract pins it.
 7. **The device case moves to `test-sycl-file-mapped-bounce`.** The earlier text put a probe in the Task 12 loan fixture
-   (gs, `ggml-sycl-test.hpp`, `test-moe-expert-loan.cpp`). Its lead run is `sycl-moe-expert-loan`, which the T8a-T8c
-   window binds (plan head, "The T8a-T8c window also binds Track B"). The file-mapped bounce test is better suited:
+   (gs, `ggml-sycl-test.hpp`, `test-moe-expert-loan.cpp`). Its lead run is `sycl-moe-expert-loan`, which the
+   device-suite window binds (plan head, "The device-suite window also binds Track B"). The file-mapped bounce test is
+   better suited:
    - it already maps a fixture file through the FILE_MAPPED front door (fmb 39-85);
    - it loads no model and runs on the B50 through its registration (scm 9406, 9520);
    - its `bounce` case is the census's positive control in the same binary (fmb 87-111);
@@ -24932,8 +24971,8 @@ comes from the pool's chunks, as the `bounce` case's does), which is its own fin
 
 **Not checked:**
 - The C++ was not compiled. The device case was not built or run.
-- Whether the T8a-T8c window changes `test-sycl-file-mapped-bounce`'s outcome. It uses the cache's queue and the
-  SCRATCH zone, not the loan fixture.
+- Whether a merge inside the device-suite window (T8b to T8c) changes `test-sycl-file-mapped-bounce`'s outcome. It uses
+  the cache's queue and the SCRATCH zone, not the loan fixture.
 - The cold rate on `/models` (mergerfs).
 - Whether Task 14b can allocate a stage under `g_tensor_inventory_mutex` (Gotchas). That is for Task 14b's
   re-anchor.
@@ -25089,10 +25128,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ```
 
 **Gotchas:**
-- **The T8a-T8c window (head, round 10, I-8).** The lead runs `sycl-moe-expert-loan` for this task only on a tree that
-  holds both T8a and T8c, or neither. Between those merges the suite may be red (the head's window rule, kept because of
-  T8c alone until T9's and T8c's re-anchors), so a red run there says nothing about this task. Check with
-  `git merge-base --is-ancestor` for both merges before the run.
+- **The device-suite window (head, round 10, I-8; narrowed on 2026-12-03, llama.cpp-qxue).** The lead runs
+  `sycl-moe-expert-loan` for this task only on a tree that holds T8c's merge or does not hold T8b's; any part of Task
+  8a may be on it. Between the T8b and T8c merges the suite may be red (the head's window, whose opening T8b's
+  re-anchor may move), so a red run there says nothing about this task. Check with `git merge-base --is-ancestor` for
+  each of those merges that exists before the run.
 - **Source contracts (head rule, round 10).** Every source contract this task creates or extends follows the head's
   "Source contracts" rule: it pins what each check's name claims, runs absence checks on comment-stripped text, and
   gets a registered `--self-test` with mutants if it guards a safety property.
@@ -27150,7 +27190,7 @@ B's vehicle").
     bytes, which `test_evict_landed` reads back as each pinned copy's size (gs 25925);
   - T13b's mapped EVICT case (its "The same as an EVICT through `test_named_move`" item) asserts `dropped`, `!minted`
     and `d2h_bytes == 0`.
-  Both fail to compile first, because the fields do not exist. Lead only, under the head's T8a-T8c window rule:
+  Both fail to compile first, because the fields do not exist. Lead only, under the head's device-suite window rule:
   `ctest --test-dir build -R '^sycl-moe-expert-loan$' --output-on-failure`.
 - [ ] Round 10d, M-3: `docs/backend/sycl-env-vars.md` says what the summary now prints (text below).
 - [ ] Host-only: `ctest --test-dir build -R 'test-sycl-moe-swap-driver|sycl-moe-expert-move-validate' --output-on-failure`.
@@ -27443,9 +27483,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 - **Source contracts (head rule, round 10).** Every source contract this task creates or extends follows the head's
   "Source contracts" rule: it pins what each check's name claims, runs absence checks on comment-stripped text, and
   gets a registered `--self-test` with mutants if it guards a safety property.
-- **The T8a-T8c window (head, round 10, I-8; round 10d, M-10).** The lead runs `sycl-moe-expert-loan` for this
-  task's evict outcome case only on a tree that holds both T8a and T8c, or neither. Check with
-  `git merge-base --is-ancestor` for both merges before the run.
+- **The device-suite window (head, round 10, I-8; round 10d, M-10; narrowed on 2026-12-03, llama.cpp-qxue).** The
+  lead runs `sycl-moe-expert-loan` for this task's evict outcome case only on a tree that holds T8c's merge or does not
+  hold T8b's; any part of Task 8a may be on it. Check with `git merge-base --is-ancestor` for each of those merges that
+  exists before the run.
 - `drop` is the plan's claim. The cache's `expert_device_staged_from` is the truth. A cell the view calls a drop that
   the cache does not confirm (staged from somewhere else) mints pinned in `prepare_triplet` and can refuse with
   "host pinned pool exhausted", which is already transient (gs 23043-23046). It is retried, not lost, and it is loud
