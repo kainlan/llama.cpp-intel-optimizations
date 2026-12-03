@@ -9,7 +9,8 @@ landing said "arena RUNTIME zone" for a compute buffer that the same run traced 
 the line carries the landing as a field of its own, and where that field comes from:
 
 - the buffer context's metadata records the landing zone, and `metadata_for_alloc` is the one place that writes it,
-  from the allocation handle, through `ggml_sycl_compute_buffer_zone` (the function the `[SCRATCH-STATS]` line reads);
+  from the allocation handle, through `ggml_sycl_compute_buffer_zone` (the function the `[SCRATCH-STATS]` line reads),
+  which names the handle's own tier and zone; the metadata itself is assigned in one place, from that function;
 - the landing line prints the caller's literal as `route=` and the recorded zone as `zone=`, and no longer calls the
   literal an origin;
 - the zone vocabulary has one definition.
@@ -104,6 +105,11 @@ LANDING_ARGS = (
     "ctx->device, ggml_backend_sycl_buffer_type_get_name(buft), size, origin, ctx->managed_meta.zone, "
     "ggml_sycl_alloc_tier_name(ctx->managed_meta.tier));"
 )
+ZONE_FN_READS = (
+    "if (handle.ptr) {",
+    "if (handle.tier == ggml_sycl::alloc_tier::HOST_PINNED) {",
+    "switch (handle.vram_zone) {",
+)
 ROUTES = ("arena RUNTIME zone", "arena KV zone", "arena SCRATCH zone", "device", "TP shared compute")
 
 
@@ -126,8 +132,17 @@ def claim_metadata_records_the_landing_zone(backend: str) -> bool:
     move_at = owner.find("std::move(h)")
     if read_at == -1 or move_at == -1 or read_at > move_at:
         return False
-    # One writer: nothing else assigns the recorded zone, so the line cannot be handed a zone the handle did not carry.
-    return len(re.findall(r"\bmeta\.zone =(?!=)", c)) == 1 and re.search(r"managed_meta\.zone =(?!=)", c) is None
+    # The name comes from the handle's own fields, not from a constant or the request.
+    zone_fn = block_at(c, c.find(ZONE_FN_SIG))
+    if any(t not in zone_fn for t in ZONE_FN_READS):
+        return False
+    # One writer: nothing else assigns the recorded zone, and the buffer's metadata is assigned whole only from the
+    # handle, so the line cannot be handed a zone the handle did not carry, however the assignment is spelled.
+    return (
+        len(re.findall(r"\bmeta\.zone\s*=(?!=)", c)) == 1
+        and re.search(r"managed_meta\.zone\s*=(?!=)", c) is None
+        and len(re.findall(r"\bmanaged_meta\s*=(?!=)", c)) == 1
+    )
 
 
 def claim_landing_line_prints_route_and_zone(backend: str) -> bool:
@@ -187,6 +202,27 @@ def test_witness_zone_written_by_a_second_site():
         'managed_meta = metadata_for_alloc(h); managed_meta.zone = "runtime";',
     )
     assert not claim_metadata_records_the_landing_zone(second)
+
+
+def test_witness_zone_written_without_spaces():
+    tight = mutate_in_func(BACKEND, FOR_ALLOC_SIG, ZONE_WRITE, ZONE_WRITE + ' meta.zone="runtime";')
+    assert not claim_metadata_records_the_landing_zone(tight)
+
+
+def test_witness_metadata_assigned_whole_by_a_second_site():
+    whole = mutate_in_func(
+        BACKEND, SET_OWNER_SIG, "managed_meta = metadata_for_alloc(h);",
+        "managed_meta = metadata_for_alloc(h); allocation_metadata asked = managed_meta; "
+        'asked.zone = "runtime"; managed_meta = asked;',
+    )
+    assert not claim_metadata_records_the_landing_zone(whole)
+
+
+def test_witness_zone_function_ignores_the_handle():
+    blind = mutate_in_func(
+        BACKEND, ZONE_FN_SIG[:-1], "switch (handle.vram_zone) {", "switch (ggml_sycl::vram_zone_id::RUNTIME) {"
+    )
+    assert not claim_metadata_records_the_landing_zone(blind)
 
 
 def test_witness_owner_reads_a_moved_handle():
