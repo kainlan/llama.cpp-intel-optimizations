@@ -12,8 +12,10 @@ A GPU run shows the bytes arrive; it cannot show that nothing waited or slept, t
 aborted, or that every owner the copy reads outlives it. These pins do, on comment-stripped mem-ops.cpp and
 mem-ops.hpp. mem-ops.cpp is read as production compiles it: every planted-fault block (an `#if` over a
 GGML_SYCL_SCRATCH_MUTANTS macro, scratch-test-mutant.hpp) is resolved by sycl_gate.resolve_mutants and its lines are
-dropped, so a device test's mutant beside a pinned statement leaves the pin reading the statement alone, and an edit
-outside such a block is read as before (the self-test plants one in the hold's destructor of the file as it is):
+dropped, so a device test's mutant beside a pinned statement leaves the pin reading the statement alone, an edit
+outside such a block is read as before (the self-test plants one in the hold's destructor of the file as it is),
+and a pinned statement moved into such a block is read as gone (the self-test moves the hold's keeping statement
+and the refusal's report into the planted-fault blocks beside them):
   - declared: mem-ops.hpp declares the two copies with the caller-site defaults every copy wrapper carries, and the
     stage;
   - no wait: no definition waits for an event or a dependency, sleeps, makes a GGML_ABORT of its own (a missing stage
@@ -193,6 +195,24 @@ def production_text(raw: str) -> str:
 # An edit to the hold's destructor outside a planted-fault block: the resolver must leave it for check() to reject.
 RAW_HOLD_EDIT = ("        if (!owners.empty() && !keep_handles_after_failed_wait(owners)) {",
                  "        if (!owners.empty() && true) {")
+
+
+def raw_hold_keep_in_block(raw: str) -> str:
+    """`raw` with the hold's keeping statement moved into the planted-fault block before it: production would keep
+    nothing a throw left, so check() must reject the resolved text. `raw` unchanged when the layout is not found."""
+    head = "#endif\n" + RAW_HOLD_EDIT[0] + "\n"
+    tail = "                owners.size());\n        }\n"
+    at = raw.find(head)
+    end = raw.find(tail, at) if at >= 0 and raw.count(head) == 1 else -1
+    if end < 0:
+        return raw
+    end += len(tail)
+    return raw[:at] + raw[at + len("#endif\n"):end] + "#endif\n" + raw[end:]
+
+
+# The refusal's report moved into the planted-fault block after it: production would leave *refused false on a refusal.
+RAW_REFUSAL_IN_BLOCK = ("        *refused = true;\n#if defined(GGML_SYCL_SCRATCH_MUTANTS)\n",
+                        "#if defined(GGML_SYCL_SCRATCH_MUTANTS)\n        *refused = true;\n")
 
 
 def strip_comments(text: str) -> str:
@@ -719,6 +739,20 @@ def self_test(raw: str, moh: str) -> int:
         failed += 1
     elif not check(production_text(raw.replace(*RAW_HOLD_EDIT)), moh):
         print("self-test FAIL: an edit to the hold's destructor outside a planted-fault block was not caught")
+        failed += 1
+    # Nor does it hide a pinned statement moved into a planted-fault block: production compiles it out.
+    smuggled = raw_hold_keep_in_block(raw)
+    if smuggled == raw:
+        print("self-test FAIL: the hold's keeping statement could not be moved into the block before it")
+        failed += 1
+    elif not check(production_text(smuggled), moh):
+        print("self-test FAIL: the hold's keeping statement moved into a planted-fault block was not caught")
+        failed += 1
+    if raw.count(RAW_REFUSAL_IN_BLOCK[0]) != 1:
+        print("self-test FAIL: the refusal's report could not be moved into the block after it")
+        failed += 1
+    elif not check(production_text(raw.replace(*RAW_REFUSAL_IN_BLOCK)), moh):
+        print("self-test FAIL: the refusal's report moved into a planted-fault block was not caught")
         failed += 1
     if "x" not in strip_comments("// a /* b\nx\n/* c */"):
         print("self-test FAIL: strip_comments blanks the code after a `/*` inside a `//` comment")

@@ -40,6 +40,11 @@
 //   the hold that keeps the copy's owners parks the destination, the source and the stage, so the parked count rises
 //   by exactly 3, and after the queue drains the buffer reads back the file's bytes in the range and the fill outside
 //   it: the queued copy ran on live memory.
+// Two mutants, runtime seams in mem-ops.cpp, each a registration of its own that passes only on its case's FAIL line:
+// - hold-parks-nothing: the owner hold keeps nothing a throw left, so "publication-throws" sees the parked count rise
+//   by 0. The one owner it releases for good is the stage, which goes back to the pinned pool, whose chunk stays
+//   mapped until the cache goes: the copy still queued reads mapped memory, and the case reaches its FAIL line.
+// - refusal-unreported: a refused stage leaves *refused false, so "refused" reports it unset.
 
 #include "../mem-ops.hpp"
 #include "file-mapped-test-common.hpp"
