@@ -18,13 +18,13 @@ These checks pin where that decision is asked and what each caller passes:
 - the success branch's line is unchanged;
 - no other code in mem-ops.cpp prints a [STAGE-TRACE] line: stage_trace_sample holds the file's one such format, and
   only alloc_pinned_stage_handle and stage_trace_mark call it;
-- stage_trace_sample prints the ordinal at the end of a sampled line, and its comment no longer says that every
-  failure prints.
+- stage_trace_sample prints the ordinal at the end of a sampled line, and neither sentence that stated the old rule,
+  that every failed attempt prints, is in mem-ops.cpp.
 
 Host-only text assertions, no SYCL device. llama_test_pytest hands this file to pytest.main(), so the checks live
 inside test_*() functions. Checks read COMMENT-STRIPPED, whitespace-normalised text unless they say otherwise. Each
 check has a mutation witness that applies the regression it guards inside the one function it names and must make the
-check fail.
+check fail; the stale-comment witness appends the old sentence to the raw file instead, since that part reads comments.
 """
 
 import re

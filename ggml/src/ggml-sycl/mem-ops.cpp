@@ -344,13 +344,13 @@ static std::atomic<size_t>   g_stage_zone_peak{ 0 };
 static std::atomic<uint64_t> g_stage_graph_any_seen{ 0 };
 static std::atomic<uint64_t> g_stage_graph_self_seen{ 0 };
 
-// Sample the STAGING zone and print one line.  With tracing off it is called
-// only for the failures stage_alloc_failure_line_due picks: every attempt of a
-// terminal staging request, whose caller aborts or fails the operation next --
-// the one event where the occupancy at the moment of failure is the whole
-// story, and losing it costs a GPU run to recover -- and a sample of the
-// non-terminal ones, which the caller answers itself and which can repeat once
-// per copy.
+// Sample the STAGING zone and print one line.  With tracing off a success
+// returns at once, and a failure is passed here only when
+// stage_alloc_failure_line_due picks it: every attempt of a terminal staging
+// request, whose caller aborts or fails the operation next -- the one event
+// where the occupancy at the moment of failure is the whole story, and losing
+// it costs a GPU run to recover -- and a sample of the non-terminal ones, which
+// the caller answers itself and which can repeat once per copy.
 // RE-AIMED (llama.cpp-480a, round 2).  Round 1 read
 // unified_cache_host_zone_used(STAGING) and printed 0 on all 76,441 lines while
 // 65,635 staging allocations SUCCEEDED -- the empty-probe trap in pure form.
@@ -606,8 +606,10 @@ static bool alloc_pinned_stage_handle(size_t              size,
         // of its line is the reservoir state at the instant it failed, and a retry
         // that succeeds would otherwise erase the evidence that the pressure was
         // ever there.  A non-terminal one, which the caller answers itself and can
-        // repeat once per copy, is sampled unless tracing is on, and its line then
-        // carries its ordinal.
+        // repeat once per copy, takes the next ordinal whether tracing is on or
+        // not.  With tracing off it prints when that ordinal is sampled, and the
+        // line ends with it so a reader can count the skipped ones; with tracing
+        // on every one prints, nothing is skipped, and the line leaves it out.
         g_stage_alloc_fail.fetch_add(1, std::memory_order_relaxed);
         const bool     trace   = stage_trace_enabled();
         const uint64_t ordinal = attempt_class == stage_alloc_attempt::TERMINAL ?

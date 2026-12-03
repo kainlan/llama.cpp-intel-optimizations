@@ -503,15 +503,16 @@ For the architectural contract and migration history behind these two rows, see
 
 ### `GGML_SYCL_STAGE_TRACE` — the `[STAGE-TRACE]` lines
 
-Read once and cached (`mem-ops.cpp`); any non-zero integer enables it. With it on, every pinned staging allocation
-prints one `[STAGE-TRACE] where=alloc` line on stderr, success or failure, with the pinned pool's and the host zones'
-occupancy, and each `stage_trace_mark` tag prints a `where=mark` line. Each line is a raw `fprintf` to stderr, not
-a ggml log line, so `llama-cli` and `llama-bench` show it without `-v`.
+Read once and cached (`mem-ops.cpp`); any non-zero integer enables it. With it on, every attempt at a pinned staging
+allocation prints one `[STAGE-TRACE] where=alloc` line on stderr, success or failure, with the pinned pool's and the
+host zones' occupancy, and each `stage_trace_mark` tag prints a `where=mark` line. Each line is a raw `fprintf` to
+stderr, not a ggml log line, so `llama-cli` and `llama-bench` show it without `-v`.
 
 With it off only failed attempts print (`ok=0`). Every attempt of a terminal request prints:
-`alloc_pinned_stage_handle_terminal`, and the last attempt of a `mem_copy` stage chain, which an abort follows. A
-non-terminal attempt, one that falls through to another device or `mem_copy_file_mapping_stage_alloc`, whose callers
-refuse, is sampled: the process's first 8 non-terminal failures print, then those whose ordinal is a power of two. A
+`alloc_pinned_stage_handle_terminal`, and the last attempt of a `mem_copy` stage chain, which an abort follows. The
+non-terminal attempts are sampled: the earlier attempts of a cross-device `mem_copy` stage chain, each of which falls
+through to another device, and the one attempt of `mem_copy_file_mapping_stage_alloc`, whose callers refuse. The
+process's first 8 non-terminal failures print, then those whose ordinal is a power of two. A
 sampled line ends with ` nonterminal_fail_n=<ordinal>`, so the non-terminal failures skipped between two sampled lines
 are the difference of their ordinals less one; `alloc_fail=` counts every failure either way. A line printed with the
 trace off carries ` CUMULATIVE-GATED`: its `peak`, `graph_any_n` and `graph_self_n` then cover printed lines only.
