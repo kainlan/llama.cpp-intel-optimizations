@@ -7,12 +7,13 @@ caller's events. A GPU run shows the bytes arrive; it cannot show that nothing w
 reported and not aborted, or that every owner the copy reads outlives it. These pins do, on comment-stripped
 mem-ops.cpp and mem-ops.hpp:
   - declared: mem-ops.hpp declares the function with the caller-site defaults every copy wrapper carries;
-  - no wait: its body waits for no event or dependency, sleeps nowhere, aborts nowhere, submits no barrier or
-    host_task, catches nothing, and takes no other copy path (mem_copy, mem_copy_async, mem_copy_submit, the
-    terminal stage with its retry sleep), and it notes no staged copy: the staged-copy census counts mem_copy_submit's
-    synchronous staged branches only. It calls nothing outside a reviewed list, so a wait cannot hide in a helper,
-    and the hold it declares, whose destructor runs on every exit after it, normal return included, is read the
-    same way;
+  - no wait: its body waits for no event or dependency, sleeps nowhere, makes no GGML_ABORT of its own (a missing
+    stage is refused; only a broken caller contract stops the process, through GGML_ASSERT or require_resolved_range),
+    submits no barrier or host_task, catches nothing, and takes no other copy path (mem_copy, mem_copy_async,
+    mem_copy_submit, the terminal stage with its retry sleep), and it notes no staged copy: the staged-copy census
+    counts mem_copy_submit's synchronous staged branches only. It calls nothing outside a reviewed list, so a wait
+    cannot hide in a helper, and the hold it declares, whose destructor runs on every exit after it, normal return
+    included, is read the same way;
   - one stage, asked once: exactly one alloc_pinned_stage_handle call, of the whole size on the copy queue, with no
     retry count;
   - refusal: a stage that cannot be had sets *refused and returns an empty event, and that is the only place *refused
@@ -81,8 +82,17 @@ STAGE_CALL = (r'alloc_pinned_stage_handle\(\s*size\s*,\s*copy_queue\s*,\s*dst_de
               r'\s*&stage\s*\)')
 REFUSAL = "{ *refused = true; return sycl::event{}; }"
 CLEAR = "*refused = false;"
-# Every name the body may call. Each was read and waits for nothing on this path (mem_copy_direct_submit waits only in
-# its host-to-host branch, which a device destination never takes). A new callee is added only after the same reading.
+# Every name the body may call, each read for what it can block on here; none waits for an event or for device work:
+#   - alloc_pinned_stage_handle: one attempt, so no sleep; the allocator's locks and, when the pool grows, a
+#     synchronous driver allocation (bounded by GGML_SYCL_PINNED_ALLOC_TIMEOUT_MS when set), as for every stage;
+#   - begin_retained_handle_publish: the retained store's lock; retain_handles_until_event_or_keep: that lock, a
+#     snapshot of the CPU job gates and a notify (the process's first publication also starts the drain worker);
+#   - unified_cache_file_mapped_device_copy_note: a thread-local read, a relaxed load and the registry's shared lock;
+#   - mem_copy_direct_submit: an enqueue behind `deps`; it waits only in its host-to-host branch, which a device
+#     destination never takes;
+#   - memcpy: the one read of the mapping, the cost this path accepts (page faults on a cold file included);
+#   - the rest are checks, lookups under a handle's or the cache's lock, and a relaxed counter.
+# A new callee is added only after the same reading.
 CALLS = ("GGML_ASSERT", "alloc_pinned_stage_handle", "begin_retained_handle_publish", "device", "fetch_add", "if",
          "mem_copy_direct_submit", "memcpy", "owner_metadata", "queue_device_or_host", "queue_for_device_or_fallback",
          "require_resolved_range", "resolve", "retain_handles_until_event_or_keep",
@@ -172,9 +182,13 @@ def check(mo: str, moh: str) -> list:
 
     stages = re.findall(r"\balloc_pinned_stage_handle\s*\(", body)
     stage = re.search(r"if \(!" + STAGE_CALL + r"\) ", body)
+    if len(stages) != 1:
+        errors.append("one stage, asked once: the body calls alloc_pinned_stage_handle %d times, wants once"
+                      % len(stages))
+    elif not stage:
+        errors.append("one stage, asked once: the call is not the whole size on the copy queue for the destination's "
+                      "device into `stage` with no retry count, inside `if (!...)` (pattern %r)" % STAGE_CALL)
     if len(stages) != 1 or not stage:
-        errors.append("one stage, asked once: wants one call matching %r inside `if (!...)`, found %d calls"
-                      % (STAGE_CALL, len(stages)))
         return errors
     if not body.startswith(REFUSAL, stage.end()):
         errors.append("refusal: a refused stage does not set *refused and return an empty event (wants %r)" % REFUSAL)
@@ -207,10 +221,11 @@ def check(mo: str, moh: str) -> list:
     read = find_once(body, READ, "order", errors)
     decl = find_once(body, HOLD_DECL, "ownership", errors)
     fill = find_once(body, HOLD_FILL, "ownership", errors)
-    submit = find_once(body, SUBMIT, "order", errors)
+    submit = find_once(body, SUBMIT, "submission (the stage to dst on the copy queue, behind deps, in its own "
+                       "profiler row, under the caller's site)", errors)
     publish = find_once(body, PUBLISH, "ownership", errors)
     ticket = find_once(body, TICKET, "ownership", errors)
-    retained = find_once(body, RETAINED, "ownership", errors)
+    retained = find_once(body, RETAINED, "stage trace", errors)
     if min(note, host, read, decl, fill, submit, publish, ticket, retained) < 0:
         return errors
     if not stage.end() < note < submit:
@@ -229,7 +244,8 @@ def check(mo: str, moh: str) -> list:
         errors.append("ownership: the body names the hold %d times, wants 3 (declared, filled, published): a write in "
                       "between can empty it while the copy runs" % holds)
     if len(re.findall(r"\bpublish_ticket\b", body)) != 1 or not body.startswith("{ " + TICKET):
-        errors.append("ownership: the publish ticket is not the body's first statement, held untouched to the return")
+        errors.append("ownership: the publish ticket is not the body's first statement, held untouched to the return: "
+                      "a graph-boundary drain could then report clear while the stage is allocated and not published")
     returns = len(re.findall(r"\breturn\b", body))
     if returns != 2:
         errors.append("ownership: the body returns %d times, wants 2 (the refusal and its end): a return between the "

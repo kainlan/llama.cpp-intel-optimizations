@@ -1359,7 +1359,9 @@ sycl::event mem_copy_from_file_mapping_async(const mem_handle &               ds
                                              const char *                     file,
                                              int                              line,
                                              const char *                     function) {
-    // Held to the return, so a graph-boundary drain does not report clear between the submission and the publication.
+    // Taken before the stage exists and held to the return, so a graph-boundary drain does not report clear while
+    // the stage is allocated and not yet published, the read into it included (a drain on another thread waits that
+    // read out), nor between the submission and the publication.
     auto               publish_ticket = begin_retained_handle_publish();
     const resolved_ptr d              = dst.resolve();
     const resolved_ptr s              = src.resolve();

@@ -4297,7 +4297,8 @@ false for null (`binbcast.cpp:394`), and then uses null as the kernel source.
   calling thread and copied to the device behind the caller's events. It waits
   for no event and never sleeps; when no stage can be had it copies nothing
   and reports a refusal. Its footprint is the copy's size per copy in flight,
-  held until that copy's event.
+  held until that copy's event. Nothing calls it yet but its device test
+  (`test-sycl-file-mapped-bounce`): no load or inference path reaches it.
 
 ---
 

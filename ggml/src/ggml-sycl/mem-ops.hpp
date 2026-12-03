@@ -53,10 +53,15 @@ sycl::event mem_copy_async(const mem_handle &               dst,
 // behind `deps`. `src` must retain the FILE_MAPPED owner (the mapping's own handle, or a copy or slice of it; a lease
 // on a cache entry served from the mapping retains none), `src_offset` counts from `src`'s first byte (a slice's start,
 // not the mapping's), the range must lie in a mapped segment, and `dst` must resolve on a device. The returned event
-// completes when `dst` holds the bytes, and the stage, `src` and `dst` are retained until it does. When no stage can be
-// had nothing is copied: `*refused` is set and the returned event is an empty one that orders nothing, so a caller
-// tests `*refused` before it chains a reader on the event. The read faults in any page of the file that is not in the
-// page cache, on the calling thread, and a file truncated under the mapping raises SIGBUS there.
+// completes when `dst` holds the bytes, and the stage, `src` and `dst` are retained until it does. `*refused` is
+// written on every return, so a caller need not clear it. It is true when no stage could be had: then nothing is
+// copied, the returned event is an empty one that orders nothing, and the failed attempt has printed one
+// `[STAGE-TRACE] where=alloc ... ok=0` line on stderr, trace on or off; a caller tests `*refused` before it chains a
+// reader on the event. A throw from the submission or its publication reaches the caller with the stage, `src` and
+// `dst` kept, not released, since the copy may already run (released only when not even keeping them can be
+// allocated, which is logged). The read faults in any page of the file that is not in the page cache, on the calling
+// thread, and a page the kernel cannot read (a file truncated under the mapping, or a read error on fault) raises
+// SIGBUS there.
 sycl::event mem_copy_from_file_mapping_async(const mem_handle &               dst,
                                              size_t                           dst_offset,
                                              const mem_handle &               src,
