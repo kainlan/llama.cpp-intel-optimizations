@@ -27,8 +27,9 @@ sites (a load's end, a runtime context transaction and a live bind) keep theirs.
 
 The cache member it calls, unified_cache::release_for_no_live_model, is noexcept and catches. In order: it returns when
 a model is live; waits once for one barrier over the cache's queues; releases the PP MoE oneDNN ring and the oneDNN
-scratchpad pair; drains the queued frees through the existing drain, once; reads the
-arena's holders; unbinds the compute arena; tears the arena down; and only then marks the cache released. Each release
+scratchpad pair; drains the queued frees, and the rooms revivable retires keep, through the existing drain, once,
+with the teardown scope; reads the arena's holders; unbinds the compute arena; tears the arena down; and only then
+marks the cache released. Each release
 that refuses stops it with a line that names the refusal. A held arena is an ERROR with the holders named for a model
 release; one WARN line at a failed load's abort (the failed model's buffers still hold it then); and at a load's start,
 which has its own cause (LOAD_START), a WARN that says a holder still there once the failed model is freed is a leak,
@@ -255,12 +256,16 @@ HOLDERS_LINE = '"[VRAM-ARENA] live in the arena on device %d (MB): %s; "'
 # start. code() leaves one space after the parenthesis when the call breaks its line there.
 HOLDERS_AT_LEVEL = re.compile(r"ggml_log_internal\( ?level, " + re.escape(HOLDERS_LINE))
 
+# The member's drain: a teardown's pass, which releases the retired-room list's rooms as well, behind the barrier
+# it waited for.
+TEARDOWN_DRAIN = "process_deferred_frees_public(reclaim_scope::ALL_READY);"
+
 MEMBER_ORDER = (
     "if (live_model_mask() != 0) { return unified_cache_last_release::MODEL_LIVE; }",
     "submit_barrier_all().wait();",
     "if (!release_pp_moe_onednn_scratch_ring()) {",
     "if (!release_onednn_scratch_pair()) {",
-    "process_deferred_frees_public();",
+    TEARDOWN_DRAIN,
     "zone_arena_holders holders = arena_read_holders(live_zone_used);",
     "if (!zone_arena_rebuild_allowed(holders)) {",
     "compute_arena_unbind();",
@@ -414,8 +419,10 @@ def check_member(uc: str, uh: str) -> list:
         out.append("the member's steps are out of order")
     if body.count("submit_barrier_all()") != 1 or body.count(".wait()") != 1:
         out.append("the member does not wait for exactly one barrier")
-    if body.count("process_deferred_frees_public();") != 1:
+    if body.count("process_deferred_frees_public(") != 1:
         out.append("the member does not drain exactly once")
+    if TEARDOWN_DRAIN not in body:
+        out.append("the member's drain leaves the listed rooms")
     if "catch (...) { GGML_LOG_ERROR(" not in body or not ordered(body, "} catch (...) {",
                                                                   "return unified_cache_last_release::FAILED; } }"):
         out.append("the member does not end an exception with an ERROR line and FAILED")
@@ -838,20 +845,23 @@ def test_witness_step_runs_at_static_destruction():
 
 def test_witness_member_releases_before_the_barrier():
     m = mutate_in(UC, MEMBER_SIG, "submit_barrier_all().wait();", "")
-    assert check_member(mutate_in(m, MEMBER_SIG, "process_deferred_frees_public();",
-                                  "submit_barrier_all().wait(); process_deferred_frees_public();"), UH)
+    assert check_member(mutate_in(m, MEMBER_SIG, TEARDOWN_DRAIN,
+                                  "submit_barrier_all().wait(); " + TEARDOWN_DRAIN), UH)
 
 
 def test_witness_member_drains_after_the_teardown():
-    m = mutate_in(UC, MEMBER_SIG, "process_deferred_frees_public();", "")
+    m = mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, "")
     assert check_member(mutate_in(m, MEMBER_SIG, "arena_released_.store(true, std::memory_order_release);",
-                                  "process_deferred_frees_public(); "
-                                  "arena_released_.store(true, std::memory_order_release);"), UH)
+                                  TEARDOWN_DRAIN + " arena_released_.store(true, std::memory_order_release);"), UH)
 
 
 def test_witness_member_waits_twice():
-    assert check_member(mutate_in(UC, MEMBER_SIG, "process_deferred_frees_public();",
-                                  "process_deferred_frees_public(); queue_.wait();"), UH)
+    assert check_member(mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, TEARDOWN_DRAIN + " queue_.wait();"), UH)
+
+
+def test_witness_member_drains_with_the_default_scope():
+    m = mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, "process_deferred_frees_public();")
+    assert "the member's drain leaves the listed rooms" in check_member(m, UH)
 
 
 def test_witness_member_reserves_after_the_teardown():

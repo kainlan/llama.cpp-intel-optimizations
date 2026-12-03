@@ -9149,8 +9149,9 @@ bool unified_cache::shutdown_resources() {
 
     // Retry registry-row embedded legacy promotion cleanup before dismantling
     // cache state. An independent exact lease keeps the row pending and makes
-    // teardown retryable without retaining a caller-owned pointer.
-    process_deferred_frees_public();
+    // teardown retryable without retaining a caller-owned pointer. The queues
+    // drained above, so the pass releases every listed room too.
+    process_deferred_frees_public(reclaim_scope::ALL_READY);
     if (has_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_))) return false;
     {
         std::lock_guard<std::mutex> lock(onednn_scratch_mutex_);
@@ -10695,16 +10696,45 @@ uint64_t unified_cache_direct_stage_in_place_refusals() noexcept {
     return g_direct_stage_in_place_refusals.load(std::memory_order_relaxed);
 }
 
-direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
-                                                       const void *         src_ptr,
-                                                       size_t               src_size,
-                                                       size_t               dst_size,
-                                                       ggml_layout_mode     layout,
-                                                       cache_layout_fill_fn fill_fn,
-                                                       const void *         fill_ctx,
-                                                       sycl::queue *        queue,
-                                                       mem_handle *         out_handle,
-                                                       const std::vector<sycl::event> & deps) {
+// The allocation a direct stage's source lies in, by identity: the owner control id of the allocation `owner` holds
+// (minted once per control and never reused) and the source's offset from that allocation's first byte. Both stay 0
+// when `owner` retains no owner control (an empty handle, the stage's default, answers id 0) or its allocation does not
+// hold every one of the `bytes` from `src`. The address is compared only here, as a bound, while the caller holds the
+// owner; the entry keeps the id and the offset, so a later allocation at a recycled address can never read as this
+// source.
+struct direct_stage_source {
+    uint64_t control_id = 0;
+    size_t   offset     = 0;
+};
+
+static direct_stage_source direct_stage_source_in(const mem_handle & owner, const void * src, size_t bytes) {
+    direct_stage_source out{};
+    alloc_metadata      md{};
+    const uint64_t      id = owner.owner_control_id();
+    if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) {
+        return out;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);
+    const uintptr_t at   = reinterpret_cast<uintptr_t>(src);
+    if (at < base || at - base > md.size - bytes) {
+        return out;
+    }
+    out.control_id = id;
+    out.offset     = static_cast<size_t>(at - base);
+    return out;
+}
+
+direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id               key,
+                                                       const void *                     src_ptr,
+                                                       size_t                           src_size,
+                                                       size_t                           dst_size,
+                                                       ggml_layout_mode                 layout,
+                                                       cache_layout_fill_fn             fill_fn,
+                                                       const void *                     fill_ctx,
+                                                       sycl::queue *                    queue,
+                                                       mem_handle *                     out_handle,
+                                                       const std::vector<sycl::event> & deps,
+                                                       const mem_handle &               src_owner) {
     file_mapped_materialization_scope materialization_copies;  // its copies are the materialization (§5.3)
 
     auto                load_effect_guard = acquire_bound_load_effect();
@@ -11127,6 +11157,9 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
         return result;
     }
 
+    // The source's allocation, by identity, while the caller still holds its owner: the device entry records it.
+    const direct_stage_source source = direct_stage_source_in(src_owner, src_ptr, src_size);
+
     // 4. Publish canonical cache entry and direct mirror as one transaction.
     // Exact retirement takes the same pair; neither table can win an ABA race.
     std::shared_ptr<mem_handle> direct_handle;
@@ -11139,6 +11172,9 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
         unified_cache_entry entry{};
         entry.device_ptr         = ptr;
         entry.src_ptr            = src_ptr;
+        entry.src_control_id     = source.control_id;
+        entry.src_offset         = source.offset;
+        entry.src_verbatim_bytes = fill_fn ? 0 : src_size;
         entry.content_hash       = 0;
         entry.size               = dst_size;
         entry.type               = cache_entry_type::MOE_EXPERT;
@@ -12070,7 +12106,6 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
     // temporary vector after withdrawal has begun.
     std::shared_ptr<mem_handle> released_mirror_handle;
     size_t                      retired_count  = 0;
-    size_t                      kept_count     = 0;
     bool                        removed_mirror = false;
     const unified_cache_key     direct_key     = make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout);
     {
@@ -12097,14 +12132,15 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
                 pair.second.retired_revivable =
                     revival == expert_retire_revival::REVIVABLE && pair.first == direct_key &&
                     pair.second.location == cache_location::DEVICE && pair.second.device_ptr != nullptr;
-                if (pair.second.retired_revivable) {
-                    kept_count++;
-                }
             } else if (revival == expert_retire_revival::NOT_REVIVABLE) {
                 // Retired already, by an earlier retire. A default retire is how a caller withdraws bytes it no longer
                 // vouches for, so no re-stage takes back an entry one has withdrawn: it clears the mark an earlier
-                // revivable retire set. A revivable retire marks only an entry it retires itself.
+                // revivable retire set, and takes a listed room back to the entry, which the finalize below then
+                // releases as any retired entry. A revivable retire marks only an entry it retires itself.
                 pair.second.retired_revivable = false;
+                if (pair.second.retired_room_sequence != 0) {
+                    (void) take_back_retired_room_locked(pair.second);
+                }
             }
             remap_or_erase_id_mapping_locked(key, pair.first);
         }
@@ -12114,10 +12150,9 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
     // lock held, then attempt immediate reclamation. Live external leases and
     // incomplete ready events leave the retired entry for deferred GC.
     released_mirror_handle.reset();
-    // This finalize would release a kept entry that nothing holds. When one is kept it is skipped, and every retired
-    // entry, a host copy this call retired too, waits for the code that releases any retired entry (a pass or a
-    // later finalize, a drop, an eviction, a model-scoped reclaim, a lifecycle hook, the shutdown), once, by its owner.
-    if (kept_count == 0) {
+    // A kept entry that nothing holds now has its room listed by this finalize rather than released; one still held
+    // is listed by the finalize that finds it free.
+    {
         std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_);
         (void) finalize_retired_entries_locked();
     }
@@ -12183,7 +12218,7 @@ void unified_cache::restore_expert_entry_at_locked(const unified_cache_key & exa
     }
 }
 
-bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) noexcept {
+bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) {
     unified_cache_entry & entry = it->second;
     // The key names the bytes (for a GGUF weight its file, offset, size, type and shape) and the layout is part of it,
     // so the kept block holds what a stage of the key would copy. The source pointer is not compared, as
@@ -12192,6 +12227,11 @@ bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_lay
     if (!entry.retired || !entry.retired_revivable || entry.retired_by_expert_move || entry.device_ptr == nullptr ||
         entry.layout != layout || entry.location != cache_location::DEVICE ||
         entry.state == cache_entry_state::EVICTING || entry.state == cache_entry_state::FAILED) {
+        return false;
+    }
+    // A listed room comes back to the entry before anyone leases it. The record is taken under the list's lock, so a
+    // zone miss either took it first, and the block is gone, or finds it gone.
+    if (entry.retired_room_sequence != 0 && !take_back_retired_room_locked(entry)) {
         return false;
     }
     unretire_entry_locked(it->first, entry);
@@ -14198,6 +14238,10 @@ void unified_cache::register_ready(const ggml_sycl_cache_id & key,
             return;
         }
         if (entry.state == cache_entry_state::READY && entry.src_ptr != src_ptr) {
+            // New bytes over a ready entry, in place. Its source record (src_control_id and the two after it) stays: no
+            // caller registers over an entry whose record counts verbatim bytes (the expert path registers a
+            // fill-function stage; slots and weight stages record nothing). A caller that does must clear the record
+            // here, or it names bytes the entry no longer holds.
             if (entry.in_use_count.load() != 0 || !entry.renew_replacement_generation()) {
                 GGML_LOG_ERROR("[UNIFIED-CACHE] register_ready refused content replacement with live leases or "
                                "exhausted identity\n");
@@ -17371,6 +17415,12 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
         return;
     }
 
+    // A listed room's owner is in its record: every release of the entry takes it back first and releases it below, as
+    // the owner it was. When a zone miss took the record, the block is gone and the entry now says it holds nothing.
+    if (entry.retired_room_sequence != 0) {
+        (void) take_back_retired_room_locked(entry);
+    }
+
     if (entry.allocation_released_via_owner || entry.non_owning_external_host) {
         return;
     }
@@ -17704,6 +17754,14 @@ size_t unified_cache::finalize_retired_entries_locked() {
             entry.has_ready_event = false;
         }
 
+        // A revivable retire keeps its entry's room for a re-stage of the key: nothing holds the entry now, so its
+        // block goes to the retired-room list, where a zone miss may take it, and the entry stays as it is. A listed
+        // entry stays only while it is still marked revivable. One whose mark was cleared is released below, and the
+        // release takes its record back first; one whose record a miss took is erased below, with nothing to release.
+        if (entry.retired_room_sequence != 0 ? entry.retired_revivable && retired_room_listed_locked(entry) :
+                                               list_retired_room_locked(entry)) {
+            continue;
+        }
         release_entry_allocation_locked(entry);
         // The latch would disable graph replay and persistent TG for the whole
         // process, until the next model load, to guard pointers nothing can
@@ -17738,6 +17796,98 @@ size_t unified_cache::finalize_retired_entries_locked() {
     return finalized;
 }
 
+bool unified_cache::list_retired_room_locked(unified_cache_entry & entry) {
+    // Only a block the entry owns whole is kept: a bulk stage's view shares its owner's block (storage_owner), an
+    // entry with no recorded write may have readers no event covers (its free waits behind a barrier on every queue),
+    // an optional layout and a move's retire have their own release and restore, and a pool or budget-charged slot is
+    // not a zone owner's.
+    alloc_metadata md{};
+    if (!entry.retired_revivable || entry.retired_by_expert_move || entry.storage_owner || entry.optional_layout ||
+        entry.pool_allocated || entry.cache_budget_charged || !entry.has_write_event || entry.host_resident ||
+        entry.location != cache_location::DEVICE || !entry.direct_alloc_owner.owner_metadata(&md) || !md.zone_managed ||
+        md.zone != vram_zone_id::WEIGHT || md.ptr != entry.device_ptr) {
+        return false;
+    }
+    // The record is built before the list's lock, so the insert under it allocates nothing.
+    retired_room_list one;
+    try {
+        retired_room_record & record = one[retired_room_sequence_ + 1];
+        record.bytes                 = md.size;
+        record.last_write_event      = entry.last_write_event;
+    } catch (const std::bad_alloc &) {
+        return false;  // the entry keeps its owner and is released as any retired entry is
+    }
+    entry.retired_room_sequence = ++retired_room_sequence_;
+    one.begin()->second.owner   = std::move(entry.direct_alloc_owner);
+    std::lock_guard<std::mutex> guard(retired_room_mutex_);
+    retired_rooms_.insert(one.extract(one.begin()));
+    return true;
+}
+
+bool unified_cache::retired_room_listed_locked(const unified_cache_entry & entry) const {
+    std::lock_guard<std::mutex> guard(retired_room_mutex_);
+    return retired_rooms_.count(entry.retired_room_sequence) != 0;
+}
+
+bool unified_cache::take_back_retired_room_locked(unified_cache_entry & entry) {
+    // An entry that names no record still holds its owner. Marked as holding nothing, its release would queue no free
+    // and its erase would drop the owner behind no event, so a caller that has no record to take back is a bug.
+    GGML_ASSERT(entry.retired_room_sequence != 0 && "take-back of an entry that names no retired-room record");
+    retired_room_list::node_type node;
+    {
+        std::lock_guard<std::mutex> guard(retired_room_mutex_);
+        const auto                  it = retired_rooms_.find(entry.retired_room_sequence);
+        if (it != retired_rooms_.end()) {
+            node = retired_rooms_.extract(it);
+        }
+    }
+    entry.retired_room_sequence = 0;
+    if (node.empty()) {
+        entry.allocation_released_via_owner = true;
+        return false;
+    }
+    entry.direct_alloc_owner = std::move(node.mapped().owner);
+    return true;
+}
+
+bool unified_cache::release_retired_rooms_after_drain_locked() {
+    retired_room_list taken;
+    {
+        std::lock_guard<std::mutex> guard(retired_room_mutex_);
+        // Every caller drained first and the drain completed (reclaim_scope::ALL_READY), so every last write has
+        // completed and the status read returns at once. A status that cannot be read reads not ready: that room
+        // stays listed, as a free whose event cannot be read stays queued.
+        for (auto it = retired_rooms_.begin(); it != retired_rooms_.end();) {
+            const auto next = std::next(it);
+            if (reclaim_event_ready_nonblocking(it->second.last_write_event, /*after_device_drain=*/true)) {
+                taken.insert(retired_rooms_.extract(it));
+            }
+            it = next;
+        }
+    }
+    const bool took = !taken.empty();
+    (void) release_retired_room_owners(taken);
+    return took;
+}
+
+size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
+    if (taken.empty()) {
+        return 0;
+    }
+    has_evictions_.store(true, std::memory_order_release);
+    cache_generation_bump();
+    size_t released = 0;
+    for (auto & pair : taken) {
+        // A holder besides the record (a fill's copy record the retained store has not dropped yet) keeps the block
+        // until it lets go: those bytes did not go back now.
+        if (pair.second.owner.reset_owned_allocation().released()) {
+            released += pair.second.bytes;
+        }
+    }
+    taken.clear();
+    return released;
+}
+
 #if defined(GGML_SYCL_PRIVATE_TESTING)
 bool unified_cache::test_retired_index_incomplete() const {
     std::shared_lock<std::shared_mutex> lock(rw_mutex_);
@@ -17763,15 +17913,15 @@ bool unified_cache::test_retired_index_consistent() const {
 }
 #endif
 
-void unified_cache::process_deferred_frees_public() {
+void unified_cache::process_deferred_frees_public(reclaim_scope scope) {
     if (unified_cache_is_graph_compute_active()) {
         return;
     }
     std::unique_lock<std::shared_mutex> lock(rw_mutex_);
-    process_deferred_frees_locked();
+    process_deferred_frees_locked(scope);
 }
 
-void unified_cache::process_deferred_frees_locked() {
+void unified_cache::process_deferred_frees_locked(reclaim_scope scope) {
     // P7: finalize any completed async D2H evictions first.
     // This reclaims VRAM from entries whose D2H copies have completed.
     // NOTE: Use _locked variant — caller already holds rw_mutex_.
@@ -17779,6 +17929,14 @@ void unified_cache::process_deferred_frees_locked() {
         finalize_evictions_locked();
     }
     (void) finalize_retired_entries_locked();
+    // A teardown, after its own device drain, keeps no room. The walk above lists the room of a kept entry whose last
+    // holder let go since the last pass, so the listed rooms go back after it; when any did, a second walk erases each
+    // entry whose room went back, with nothing to release.
+    if (scope == reclaim_scope::ALL_READY) {
+        if (release_retired_rooms_after_drain_locked()) {
+            (void) finalize_retired_entries_locked();
+        }
+    }
     (void) process_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_));
 
     // Enqueue paths do not necessarily hold rw_mutex_, so serialize all vector
@@ -18427,6 +18585,27 @@ bool unified_cache::test_expert_device_entry_retired(ggml_sycl_cache_id key, boo
     }
     if (revivable) {
         *revivable = it->second.retired_revivable;
+    }
+    return true;
+}
+
+bool unified_cache::test_expert_device_entry_source(ggml_sycl_cache_id key,
+                                                    uint64_t *         control_id,
+                                                    size_t *           offset,
+                                                    size_t *           verbatim_bytes) const {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
+    if (it == entries_.end()) {
+        return false;
+    }
+    if (control_id) {
+        *control_id = it->second.src_control_id;
+    }
+    if (offset) {
+        *offset = it->second.src_offset;
+    }
+    if (verbatim_bytes) {
+        *verbatim_bytes = it->second.src_verbatim_bytes;
     }
     return true;
 }
@@ -19319,6 +19498,11 @@ const char * unified_cache_expert_mapped_parity_mode() {
 //
 // It prints exactly one [EXPERT-MAPPED-PARITY] line, even when it compares nothing, and partitions the model's device
 // experts: device_experts = compared + not_aos + not_mapped + no_source + retired + not_ready + unread + not_located.
+// Outside that partition, `recorded` counts the compared experts whose source record, as direct staging wrote it,
+// agrees with the address read here: a source owner, the same offset from the reservation's base (the registry row
+// and the mapping's owner both start there), and every compared byte verbatim. It decides nothing; it is the one
+// figure a real load gives of what its stages recorded, so a stage that recorded no owner, or another offset, shows
+// as recorded below compared.
 // The line goes to stderr directly, not through the log callback: llama-cli's default threshold drops every WARN, and
 // a scored line must be printed exactly once in every tool.
 void unified_cache::report_expert_mapped_parity(uint32_t slot) {
@@ -19354,7 +19538,8 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
         bool                     owner_view = false;  // `device` is the entry's owner, not a view made at entry_addr
         std::shared_ptr<void>    storage;
         std::vector<sycl::event> deps;
-        bool                     shared = false;
+        bool                     shared   = false;
+        bool                     recorded = false;  // the entry's source record agrees with src
     };
 
     std::vector<parity_source> sources;
@@ -19418,6 +19603,9 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
             s.shared     = e.storage_owner || e.pool_allocated || !e.direct_alloc_owner.owner_metadata(&md) ||
                        md.ptr != e.device_ptr || md.size != e.size || md.cache_backing ||
                        md.tier != alloc_tier::DEVICE_VRAM;
+            // A diagnostic comparison of the record with the address this report reads from; no identity is decided
+            // by it. The record's offset and `offset` are both measured from the reservation's base.
+            s.recorded = e.src_control_id != 0 && e.src_offset == offset && e.src_verbatim_bytes >= bytes;
             if (e.has_ready_event) {
                 s.deps.push_back(e.ready_event);
             }
@@ -19436,6 +19624,7 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     uint64_t   shared       = 0;
     uint64_t   bytes        = 0;
     uint64_t   not_located  = 0;
+    uint64_t   recorded     = 0;
     mem_handle stage;
     if (!sources.empty() && unified_cache_is_graph_compute_active()) {
         std::fprintf(stderr,
@@ -19486,6 +19675,7 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
                 differ_owned += s.shared ? 0 : 1;
             }
             shared += s.shared ? 1 : 0;
+            recorded += s.recorded ? 1 : 0;
             bytes += s.bytes;
         }
     }
@@ -19493,12 +19683,13 @@ void unified_cache::report_expert_mapped_parity(uint32_t slot) {
     std::fprintf(stderr,
                  "[EXPERT-MAPPED-PARITY] device=%d compared=%llu equal=%llu differ=%llu not_aos=%llu not_mapped=%llu "
                  "shared=%llu bytes=%llu differ_owned=%llu slot=%u device_experts=%llu no_source=%llu retired=%llu "
-                 "not_ready=%llu unread=%llu not_located=%llu\n",
+                 "not_ready=%llu unread=%llu not_located=%llu recorded=%llu\n",
                  device_id_, (unsigned long long) compared, (unsigned long long) equal, (unsigned long long) differ,
                  (unsigned long long) not_aos, (unsigned long long) not_mapped, (unsigned long long) shared,
                  (unsigned long long) bytes, (unsigned long long) differ_owned, slot,
                  (unsigned long long) device_experts, (unsigned long long) no_source, (unsigned long long) retired,
-                 (unsigned long long) not_ready, (unsigned long long) unread, (unsigned long long) not_located);
+                 (unsigned long long) not_ready, (unsigned long long) unread, (unsigned long long) not_located,
+                 (unsigned long long) recorded);
     std::fflush(stderr);
 }
 
@@ -26813,13 +27004,15 @@ direct_stage_result unified_cache_direct_stage_expert(int                  devic
                                                       cache_layout_fill_fn fill_fn,
                                                       const void *         fill_ctx,
                                                       sycl::queue *        queue,
-                                                      mem_handle *         out_handle) {
+                                                      mem_handle *         out_handle,
+                                                      const mem_handle &   src_owner) {
     auto * cache = get_unified_cache_for_device(device_id);
     if (!cache) {
         GGML_LOG_ERROR("[DIRECT-STAGE] no cache for device %d\n", device_id);
         return {};
     }
-    return cache->direct_stage_expert(key, src, src_size, dst_size, layout, fill_fn, fill_ctx, queue, out_handle);
+    return cache->direct_stage_expert(key, src, src_size, dst_size, layout, fill_fn, fill_ctx, queue, out_handle, {},
+                                      src_owner);
 }
 
 direct_stage_result unified_cache_direct_stage_expert_tensor(int                                     device_id,
@@ -27599,23 +27792,34 @@ bool shutdown_unified_cache() {
                 g_sycl_shutting_down.store(true, std::memory_order_release);
                 continue;
             }
-            // Result discarded deliberately: a drain failure here is not
-            // fatal to this early pass -- shutdown_resources() drains again,
-            // later in this same shutdown_unified_cache() call, and its own
+            // A drain failure here is not fatal to this early pass --
+            // shutdown_resources() drains again, later in this same
+            // shutdown_unified_cache() call, and its own
             // drain_all_queues_noexcept() return value is what actually
-            // gates teardown (its caller returns false on failure).
+            // gates teardown (its caller returns false on failure). Here
+            // the result only chooses the deferred pass's scope below.
             // Reclaiming the pool here with a possibly-incomplete drain is
             // still safe: onednn_graph_scratch_clear_pool_locked() itself
             // only destructs an entry it finds release-complete, handing an
             // incomplete one to the background drain worker instead (see
             // its own comment).
-            (void) item.second->drain_all_queues_noexcept();
+            const bool drained = item.second->drain_all_queues_noexcept();
 #if GGML_SYCL_DNNL
             item.second->onednn_graph_scratch_reclaim_pool("module shutdown (pre-census)");
 #endif
             // A free whose event a failed drain left incomplete stays queued,
-            // and the census below refuses on its owner, retryably.
-            item.second->process_deferred_frees_public();
+            // and the census below refuses on its owner, retryably. A listed
+            // room goes back here only after a drain that completed, as at
+            // the other two teardowns: its record knows the fill's write
+            // alone, and a failed drain may leave a later reader of the block
+            // in flight. After a failed one the room stays listed, and the
+            // census below refuses on its owner as on a queued free's; a
+            // later call's pass, behind a drain that completed, releases it.
+            if (drained) {
+                item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
+            } else {
+                item.second->process_deferred_frees_public();
+            }
         }
     }
 
@@ -33834,8 +34038,8 @@ unified_cache_last_release unified_cache::release_for_no_live_model(const char *
         onednn_graph_scratch_reclaim_pool("last release");
 #endif
         // The frees queued behind device events, the releases' own and any the model left, run in the existing drain,
-        // after the releases and before the teardown.
-        process_deferred_frees_public();
+        // after the releases and before the teardown; behind the barrier waited above, every listed room goes too.
+        process_deferred_frees_public(reclaim_scope::ALL_READY);
         if (!arena_active()) {
             last_release_deferred_.store(false, std::memory_order_release);
             return unified_cache_last_release::EMPTIED;

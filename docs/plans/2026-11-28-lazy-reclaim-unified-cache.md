@@ -12,8 +12,9 @@ free time. Its room is reclaimed, and any write-back done, only when another all
   without a wait (its allocator group's ready deferred zone frees and ready RECLAIMABLE rooms). Every placement and
   admission reader counts both (T8e, T8f).
 - A zone-allocator miss in any zone reclaims its shortfall from that zone's allocator group, ready deferred zone frees
-  first, then ready RECLAIMABLE rooms oldest first, then retries. If there is still no room, it refuses by name. It
-  never waits under a reclaim lock, and the RECLAIMABLE half takes no cache lock. On a run with queue profiling it is
+  first, then ready RECLAIMABLE rooms oldest first, then retries; a request that free and reclaimable room together
+  cannot cover reclaims nothing. If there is still no room, it refuses by name. It never waits under a reclaim lock,
+  and the RECLAIMABLE half takes no cache lock. On a run with queue profiling it is
   fail-closed (owner ruling 2026-11-28, round 7): it takes only completions already observed. It reads its
   candidates' events, with those locks dropped and in the same call, only at an allowed site: a call shown to hold no
   cache lock and to sit on no path a host task or CPU expert job waits on (T8g). The synchronize's boundary record,
@@ -31,8 +32,9 @@ free time. Its room is reclaimed, and any write-back done, only when another all
   miss; any other retire queues its zone free behind its last write (or a barrier on every queue). A walk releases only
   the deferred frees no zone miss can take (non-zone owners, tracked raw allocations, deferred host frees). Queued zone
   frees (T8b) and listed kept rooms (T8a) wait for the miss that needs them, on a profiling run too (T8g, T9).
-  On a profiling run no walk under `rw_mutex_` queries an event, except `ALL_READY` at the three cache teardowns that
-  wait for the device first (`shutdown_resources`, the module-unload pre-census pass, `release_for_no_live_model`; from
+  On a profiling run no walk under `rw_mutex_` queries an event, except `ALL_READY` at the three cache teardowns, each
+  only after a device drain that completed (`shutdown_resources`, the module-unload pre-census pass, which runs the
+  default walk after a failed drain, and `release_for_no_live_model`; from
   T8g, `note_model_load_abort`, which waits for nothing, reads only observed bits; Ruling 14): a mid-graph
   walk frees only what has been observed, and the synchronize's record observes the rest with the locks dropped, so
   its boundary walk frees it (T8g, T9).
@@ -154,8 +156,10 @@ digraph dependencies {
 }
 ```
 
-Node 8a is 8a-1 then 8a-2. An edge from 8a means from 8a-2, except where a task names 8a-1. 8a-2 also depends on
-llama.cpp-qt6x, which is not a plan task.
+Node 8a is 8a-1 then 8a-2 then 8a-3 (the list's source contract, llama.cpp-w8xp, which blocks T15). An edge from 8a
+means from 8a-2, except where a task names 8a-1 or 8a-3. 8a-1 is built (`task/lr-t8a-1`, `4d77e75005`, which also
+carries Task 13a-1 and Task 21e-1's final tips; it reached master with Task 14c-1 in one gated merge,
+`d0d6b6206d`). 8a-2 also depended on llama.cpp-qt6x, which is not a plan task and was merged at `302cfeb132`.
 
 Node 14c-2 has no outgoing edge: T16b depends on 14c-1, and only T16b's default-on waits, on 14c-2 or on the lead's
 measurement M-b (Task 14c-2, "Task 16b on worker (i) first").
@@ -258,7 +262,9 @@ measurement M-b (Task 14c-2, "Task 16b on worker (i) first").
     `evict_one` calls T8g's `reclaim_zone_shortfall`, and is not an allowed site (fail-closed);
   - T23 then T22a: `tests/test-sycl-raw-gate-source.py`, `scripts/sycl-alloc-zone-contract/README.md` 22-26 and
     `docs/backend/sycl-memory-design.md` 4477-4486;
-  - T8a then T8c: the ALL_READY branch of `process_deferred_frees_locked` (T8a-1 step 2, T8c step 7);
+  - T8a then T8c: the ALL_READY branch of `process_deferred_frees_locked` (T8a-1 step 2, T8c step 7). As built, the
+    branch follows the walk's finalize and runs a second finalize only when `release_retired_rooms_after_drain_locked()`
+    took a record (Task 8a-1, "As implemented"); T8c step 7 is re-anchored on that shape;
   - T8c then T18a: `test_expert_admit_returns_the_host_zone_bytes` (T8c flips it, T18a renames and rewrites it);
   - T8c then T18c: `test_expert_evict_and_admit_cycles_return_the_room` (T8c moves its waits, T18c its BUSY step);
   - T8c then T18a: `readmitted()` and `test_expert_evict_reclaims_a_listed_host_room_when_the_host_zone_is_full` (T8c
@@ -268,7 +274,9 @@ measurement M-b (Task 14c-2, "Task 16b on worker (i) first").
   - T18a then T18b: `test_expert_evict_is_busy_right_after_an_admit` (T18a moves its wait at gs 29133, T18b replaces
     the case from gs 29110 on);
   - T8c then T19a: the comment of `ggml_sycl_moe_swap_host_room` and the private tests beside T8c's new case;
-  - T13a then T18b: `loan_expert_triplet` (uc 12198-12510 at `d4afdf0442`);
+  - T13a then T18b: `loan_expert_triplet` (uc 12198-12510 at `d4afdf0442`, 12258-12570 at `4d77e75005`);
+  - T13a then T14b: `copy_host_triplet_to_device`'s locals (uc 12611-12617 at `4d77e75005`), above which 13a-2 writes
+    a comment that T14b's `src_offset[3]` joins and amends;
   - T14b then T18a: `copy_host_triplet_to_device` (uc 12262-12351);
   - T14b then T18c: `copy_host_triplet_to_device`'s steps 1-3 (uc 12162-12351);
   - T13b then T18b: `ggml_sycl_expert_prepare_triplet`'s host branch (gs 23033-23054), and T1's write-back item
@@ -455,9 +463,11 @@ measurement M-b (Task 14c-2, "Task 16b on worker (i) first").
            gate with `-v` and the trace variable, scored on the answer line and on the absence of
            `[S1-PRELOAD] device expert materialization failed`.
     - **Cache teardown has three sites** (owner ruling, round 10: a failed load's cleanup is cache teardown).
-      - `shutdown_resources` (uc 8747, after `drain_all_queues_noexcept()` at 8712) and `release_for_no_live_model`
-        (uc 33167, after `submit_barrier_all().wait()` at 33139) run `ALL_READY`. That is the full walk plus every
-        ready listed room, with `after_device_drain = true`, and it is the one walk that queries under `rw_mutex_`
+      - `shutdown_resources` (uc 9154 at `4d77e75005`, after `drain_all_queues_noexcept()` at 9118) and
+        `release_for_no_live_model` (uc 34042, after `submit_barrier_all().wait()` at 34014) run `ALL_READY`, and so
+        does the module unload's pre-census pass (uc 27819), but only when its drain completed (uc 27806; the
+        default walk otherwise). That is the full walk, then every ready listed room with `after_device_drain =
+        true`, then a second finalize when a room was taken, and it is the one walk that queries under `rw_mutex_`
         on a profiling run. After their device wait every event is complete, so each read returns at once.
       - `note_model_load_abort` (uc 17872, finalize at 17916, under `rw_mutex_` from uc 17903) waits for no device.
         It calls the finalize directly, which lists or queues the load's rooms, and leaves them to a miss or the next
@@ -610,7 +620,7 @@ Two ordering facts:
 | `ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp` | 4b, 8c (header lines and one `run_case`), 12, 13a, 13b, 14b, 18a, 18b, 18c, 19a | Medium: append-only `run_case` lines |
 | `tests/test-sycl-moe-exec-window-source.py`, `tests/test-sycl-moe-pp-batched-types-source.py` (existing contracts of the batched executor) | 4d (regrades the drain claims; `test-sycl-moe-gate-up-role-source.py` is run, not edited) | None (single task) |
 | `ggml/src/ggml-sycl/tests/test-mem-handle-eviction.cpp` | 2 (T3's findings put Task 7's cases on the mock; 7a and 7b only run it, as a lead arm) | None (single task) |
-| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6a, 6b, 6c, 6d (one case each, in that order, above `host fallback`; 6b's is `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8b and 8g extend; round 10c), 7a (the helper `stage_a_zone_expert` and three cases), 7b (two cases, after 7a's), 13a-1 (one case, `direct_stage_records_its_source_by_identity`, after 7b's, and the PRIVATE_TESTING reader it reads in uh and uc; Track B, no edge to 8a: whichever of 13a-1 and 8a-1 merges second rebases its case and `run_case` line), 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (8a-1's `leave_a_kept_room_for_the_shutdown` in `main`, 8a-2's `stage_a_kept_room`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
+| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6a, 6b, 6c, 6d (one case each, in that order, above `host fallback`; 6b's is `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8b and 8g extend; round 10c), 7a (the helper `stage_a_zone_expert` and three cases), 7b (two cases, after 7a's), 13a-1 (one case, `direct_stage_records_its_source_by_identity`, and the PRIVATE_TESTING reader it reads in uh and uc; merged with 8a-1 on `task/lr-t8a-1` as `e56336bd02`, its case after 8a-1's), 8a (8a-2's six cases and its `run_case` lines after 13a-1's `source record`), 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (8a-1's `leave_a_kept_room_for_the_shutdown` in `main`, 8a-2's `stage_a_kept_room`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
 | `tests/test-sycl-lazy-reclaim-refusal-source.py` | 8d (creates), 10, 8g, 9, 11 | Sequential (8d → 10 → 8g → 9 → 11) |
 | `ggml/src/ggml-sycl/mem-ops.cpp`, `mem-ops.hpp` | 14a, 14c-1 (the stage function and the body, before 14a's function, which becomes the two), 14c-2 (design only: a window entry point after 14c-1's body); 5b reads mem-ops.hpp | Low: sequential, 14a then 14c-1 then 14c-2 |
 | `ggml/src/ggml-sycl/queue-profiling.hpp` | 6d (include only) | None |
@@ -627,7 +637,7 @@ Two ordering facts:
 | `tests/test-sycl-raw-gate-source.py` | 22a, 22b, 23 | Sequential (23 → 22a → 22b) |
 | `tests/test-sycl-moe-expert-loan-source.py`, `tests/test-sycl-moe-expert-admit-source.py` | 9 (loan-source only), 13a, 13b, 14b, 18b, 18c | Medium: each adds its own pins. T18b and T18c merge after T13a, T13b and T14b (the graph orders them). T9, T13a, T13b and T14b all edit the loan-source gate with no edge between T9 and the other three: whichever merges second rebases over the other's pins and re-runs the gate (round-4 M5) |
 | `tests/test-sycl-moe-swap-driver.cpp`, `test-moe-expert-move-validate.cpp` | 15, 17a | Sequential (15 → 17a) |
-| `docs/backend/sycl-static-storage-inventory.csv` | any C++ task that adds or removes static storage: 5c (the refusal counter), 6a-6d (line drift and their private-testing counters; each part regenerates), 7a and 7b (line drift; each part regenerates), 8a-1, 8a-2 (line drift; each part regenerates), 8g (`reclaim_wait_allowed_depth` and the profiling skip counter, moved from Task 6 by its review round 1), 9 (`group_names`), 23 (deletions) (round 10, F6) | Generated: regenerate on the merged tree with `python3 scripts/audit-sycl-static-storage.py`; `--check` must pass |
+| `docs/backend/sycl-static-storage-inventory.csv` | any C++ task that adds or removes static storage: 5c (the refusal counter), 6a-6d (line drift and their private-testing counters; each part regenerates), 7a and 7b (line drift; each part regenerates), 8a-1, 8a-2 (line drift; each part regenerates), 13a-1 and 13a-2 (line drift; each RED and GREEN commit regenerates), 8g (`reclaim_wait_allowed_depth` and the profiling skip counter, moved from Task 6 by its review round 1), 9 (`group_names`), 23 (deletions) (round 10, F6) | Generated: regenerate on the merged tree with `python3 scripts/audit-sycl-static-storage.py`; `--check` must pass |
 | `tests/CMakeLists.txt` | 2, 4a, 4g (the census self-test's TIMEOUT and the registration's comment), 5a, 6b (the model-reclaim release contract; round 10c), 8d, 14a, 14c-1 (the comment of 14a's registration, tcm 1347-1349 at `e069e698de`), 16b, 17b, 21 instances, 22a | Medium: append-only registrations; resolve by keeping both blocks |
 | `ggml/src/ggml-sycl/tests/test-moe-stream-phase.cpp` | 16a, 16b, 17b | Sequential (16a → 16b; 17b lands after them through 13b → 15 → 17a) |
 | `ggml/src/ggml-sycl/tests/test-moe-stream-plan.cpp` | 16a | None |
@@ -13647,50 +13657,32 @@ unchanged, and the revive block runs only for a kept entry, which no production 
 
 ### Task 8a: A kept entry's room is listed, and a KV or WEIGHT zone miss takes the oldest ready one (llama.cpp-0qj1 and llama.cpp-5d4z, in two parts)
 
-**Status:** re-anchored on `d4afdf0442` (the gated merge of Tasks 7a and 7b) by draft-t8a-a1, 2026-11-30 to
-2026-12-02, and split into 8a-1 and 8a-2; revised on 2026-12-02 after plan review rv-t8a-plan-a1 (its findings 1-12;
-the lock check of its finding 4 is done, and its evidence is in 8a-2's "Locks"), and again after rv-t8a-plan-a2 (its
-findings 1-10: the miss also refuses while a graph compute is in flight, seven callers hold a lock at a miss, and
-8a-3's pins are below). Not started. Each part was applied to a scratch checkout of `d4afdf0442` as a RED patch, a
-GREEN patch and a docs patch; the six patches, applied in order, reproduce the edited tree byte for byte, and each
-passes `git apply --check` on the state before it. Measured on that tree, for each part's tip:
-- 8a-1's tip: `audit-sycl-static-storage.py --check` rc 1 before the regeneration (the CSV is stale: 168 rows,
-  line numbers only) and rc 0 after it, `--check-classification` rc 0; `test-sycl-last-release-source.py` rc 0 (86
-  passed, 85 at `d4afdf0442`); `test-sycl-model-reclaim-release-source.py` rc 0 and `--self-test` rc 0 (53 mutants,
-  2 benign); `test-sycl-marked-set-lock-order-gate.py` rc 0 (60 passed); `test-sycl-lifecycle-source-contract.py`
-  with `GGML_SYCL_WITNESS_CHECKS=1` rc 0; `check-sycl-alloc-zone-contract.py --root .` rc 0 and `--witnesses` rc 0
-  (51 checks, 0 wrong).
-- 8a-2's RED: the same, except `--check` rc 1 (its seams move uc and uh lines; the GREEN regenerates the CSV) while
-  `--check-classification` reads rc 0.
-- 8a-2's tip: the same, rc 0 each (the CSV regenerated after the last uc and uh edit: 162 rows, line numbers only);
-  the alloc-zone gate rc 1 without the `L-CALLER` allowlist entry of step 2
-  (`FAIL new L-CALLER unified-cache.cpp:17866 ...`), rc 0 with it.
-- `302cfeb132` (master when this section was written): the six patches applied in order, the two GREENs without
-  their CSV hunks (with them `git apply --check` stops at `docs/backend/sycl-static-storage-inventory.csv:1299`);
-  at 8a-2's tip `--check` rc 1 before the regeneration (168 rows, line numbers only) and rc 0 after it; the other
-  contracts rc 0 with the figures above (86 passed; 53 mutants, 2 benign; 60 passed; 51 checks, 0 wrong); the
-  alloc-zone gate rc 1 without the `L-CALLER` entry (`FAIL new L-CALLER unified-cache.cpp:17886 ...`), rc 0 with it.
-  `--check-classification` was not run there.
+**Status:** 8a-1 implemented and reviewed; 8a-2 re-cut, not started; 8a-3 pins only.
+- **8a-1** (llama.cpp-0qj1) is built, reviewed and on master. It was merged with Task 13a-1 and Task 21e-1 on
+  `task/lr-t8a-1` at `4d77e75005`, which reached master in the gated merge `d0d6b6206d` (2026-12-03, with Task
+  14c-1). Its own status and what it built are under "Task 8a-1".
+- **8a-2** (llama.cpp-5d4z) was re-cut on `4d77e75005` by recut-t8a2-a1 on 2026-12-03: every line at that commit,
+  three new patches, the lock census redone, the cases moved past 13a-1's. Not compiled: the mock was not run and
+  every mock line in 8a-2 is *expected, not run*. What was measured is in its status.
+- **8a-3** (llama.cpp-w8xp) keeps its pins, brought up to 8a-1 as built and 8a-2 as re-cut. Its section is drafted
+  when 8a-2 is merged.
 
-The C++ was not compiled, and the mock was not run: every mock line quoted below is *expected, not run*.
+History: the section was re-anchored on `d4afdf0442` (the gated merge of Tasks 7a and 7b) by draft-t8a-a1 between
+2026-11-30 and 2026-12-02, and split into 8a-1 and 8a-2. It was revised on 2026-12-02 after plan review
+rv-t8a-plan-a1 (its findings 1-12; the lock check of its finding 4 is done, and its evidence is in 8a-2's "Locks")
+and again after rv-t8a-plan-a2 (its findings 1-10: the miss also refuses while a graph compute is in flight, callers
+hold a lock at a miss, and 8a-3's pins). The draft's measurements, on `d4afdf0442` and `302cfeb132`, are history. 8a-1
+was built from master `302cfeb132`, and 8a-2's re-cut replaces them for 8a-2.
 
-**Lines drift.** Every `file:line` here is at `d4afdf0442`. Master has since moved to `dcce9cda2c` (the Inkling merge).
-Against it every uc anchor from 7904 on sits 20 lines lower (those at 1292-2017 sit 2 lower, and 916 does not move),
-every uh anchor 8 lower, and the gs anchors 0 to 108 lower (2668, 5245-5392, 11096 and 13782 do not move; 22820 to 31967
-move 17; 50738 to 78846 move 25; 82125 36; 132441-132443 101; 108986, 125578 and 127040 108); `fattn.cpp` 156-616 sit 2
-lower and 1683 102 lower, `common.hpp` 412 is 408 there, the SYCL `CMakeLists.txt` anchors sit 12 lower, and
-`device-pool.hpp`, `mem-handle.cpp`, `vram-pool.cpp` and `common.cpp` do not move. None falls inside a changed hunk, and
-no statement here changes. On `dcce9cda2c` the six patches apply in order except the static-storage CSV hunks of the two
-GREEN patches, which the regeneration step rewrites anyway. Master moved again while this section was revised, to
-`302cfeb132` (llama.cpp-qt6x merged). There uc, uh, `fattn.cpp`, `vram-pool.cpp`, `device-pool.hpp`, `mem-handle.cpp`,
-the SYCL `CMakeLists.txt`, the mock, canon, the allowlist, the last-release contract and the plan are as at
-`dcce9cda2c`; the gs anchors through 82125 sit as at `dcce9cda2c`, and later ones sit higher than at `d4afdf0442`
-(108986 by 233, 125578 and 127040 by 235, 132441-132443 by 242); `common.hpp` 412 is 408 there too.
-On `302cfeb132` the six patches apply as on `dcce9cda2c`, and 8a-2's tip passes the same contracts there (the last
-item of the measured list above).
-Every anchor below is quoted by its text: re-find it by the text and treat a line number as a hint. A hunk header is at
-the state its block applies to: 8a-1's RED at `d4afdf0442`, 8a-1's GREEN at 8a-1's RED, 8a-2's RED at 8a-1's tip,
-8a-2's GREEN at 8a-2's RED.
+**Lines.** Each part states the commit its lines are read at. 8a-1's prose is the planned text, its lines read at
+`d4afdf0442`. Its code blocks for step 2 and step 4 are its commits, and their hunk headers are at `302cfeb132`, the
+commit it was built from. Its "As implemented" gives lines at `4d77e75005`. 8a-2's lines and hunk headers are all at
+`4d77e75005`. Against `d4afdf0442`, uc anchors at `4d77e75005` sit about 20 to 230 lines lower: 8a-1 itself, Task 13a-1
+and the qt6x and Inkling merges moved them. Re-find an anchor by its quoted text, and treat a line number as a hint.
+Master (`d0d6b6206d`, the gated merge that brought `4d77e75005`) also carries Task 14c-1 (`mem-ops.cpp` and `.hpp`, a uh
+comment near line 10459 that keeps its line count, `tests/CMakeLists.txt`, the file-mapped bounce test and its two
+source contracts, `docs/design/sycl-mmap-host-tier.md`) and the plan. None of it moves a uc, gs, mock or uh line this
+section cites, so 8a-2's lines hold on master.
 
 uc = `ggml/src/ggml-sycl/unified-cache.cpp`, uh = `ggml/src/ggml-sycl/unified-cache.hpp`, gs =
 `ggml/src/ggml-sycl/ggml-sycl.cpp`, mock = `tests/test-sycl-lazy-reclaim-mock.cpp`, canon =
@@ -13728,7 +13720,7 @@ llama.cpp-c797) depends on T9.
 | Part | Behaviour | RED vehicle (mock `run_case`) | Leaves working |
 |------|-----------|-------------------------------|----------------|
 | 8a-1 | A kept entry's room is listed by the finalize that finds nothing holding it, and stays listed through passes and other retires. A revive, a default retire of the key, any release of the entry (a drop, an eviction, a model-scoped reclaim) and a teardown (`reclaim_scope::ALL_READY`) take it back or release it, once, through its owner. | `revivable keep` (rewritten), `kept room and another key`, `second revivable retire`; the shutdown guard | No production caller passes REVIVABLE. A kept entry's room is held until something releases it, as the owner's pool model wants, but no miss takes it yet. |
-| 8a-2 | A KV or WEIGHT zone miss outside a graph compute takes listed rooms that nothing else holds, oldest first, whose last write reads done with no wait, until it has the bytes it is short of, and tries again. A re-stage of a key whose room a miss took stages it afresh. | `WEIGHT miss reclaims`, `WEIGHT miss skips a shared room`, `KV miss reclaims`; guards `miss under graph compute` and `RUNTIME miss leaves a kept room` | Still no production caller. The pool model holds for kept rooms outside a graph compute: a request that fits in free plus kept room reclaims its shortfall in the same call. Until T10, a miss while any graph computes takes nothing, an in-graph expert stage's included, so the reclaim serves only misses outside a graph compute (load, context creation, KV placement). |
+| 8a-2 | A KV or WEIGHT zone miss outside a graph compute takes listed rooms that nothing else holds, oldest first, whose last write reads done with no wait, until it has the bytes it is short of, and tries again; one that the free bytes and those rooms together cannot cover takes none. A re-stage of a key whose room a miss took stages it afresh. | `WEIGHT miss reclaims`, `WEIGHT miss skips a shared room`, `KV miss reclaims`; guards `miss under graph compute`, `RUNTIME miss leaves a kept room` and `too large a miss takes no room` | Still no production caller. The pool model holds for kept rooms outside a graph compute: a request that fits in free plus kept room reclaims its shortfall in the same call. Until T10, a miss while any graph computes takes nothing, an in-graph expert stage's included, so the reclaim serves only misses outside a graph compute (load, context creation, KV placement). |
 
 **Merge order:** 8a-1, then 8a-2. 8a-1 carries `llama.cpp-0qj1`; 8a-2 carries `llama.cpp-5d4z`, which depends on
 llama.cpp-0qj1. The list's source contract is 8a-3 (`llama.cpp-w8xp`), its own task after 8a-2, whose pins close
@@ -13789,6 +13781,11 @@ ones that change what an implementer does.
   `reserve_retired_room_slots_locked`, `retired_room_reclaimed_keys_`, `retired_room_keyed_records_`,
   `sweep_reclaimed_tombstones_locked`, `zone_retired_ready_bytes`, `zone_retired_pending_bytes`,
   `test_retired_room_count`, `test_reclaim_retired_rooms`, `lazy_key`, `lazy_state`, `lazy_drain`.
+- Changed by 8a-1 as built (2026-12-03; "As implemented" under Task 8a-1), for a task re-anchored on it:
+  `retired_room_record` has no `zone`; `release_retired_rooms_after_drain_locked()` returns whether it took a record;
+  an `ALL_READY` pass finalizes, then releases the listed rooms, then finalizes again only when it took one; the
+  module unload's pre-census pass runs `ALL_READY` only after a drain that completed; `take_back_retired_room_locked`
+  asserts that its entry names a record.
 
 The tasks this change leaves to redraft are recorded in the tracker: T8c on `llama.cpp-b695` (c-hezp), T18a-T18c on
 `llama.cpp-40ip` (c-l3sf), and T15 (`llama.cpp-c797`) now depends on T9 (`llama.cpp-pwfm`), with its two new entry
@@ -13814,7 +13811,74 @@ conditions (c-llj1). Each section that still names an old identifier carries a s
 
 ### Task 8a-1: A kept entry's room is listed, and stays listed until a revive, a release or a teardown (llama.cpp-0qj1)
 
-**Status:** not started; as the umbrella above.
+**Status:** implemented and reviewed. The spec review (rv-t8a1-spec-a1, c-tm1x) failed the first tip with 0
+Critical, 2 Important and 2 Minor; its four diffs were applied and verified by tree hash. The quality review
+(rv-t8a1-qual-a1, c-wbm1) passed with 0 Critical, 0 Important and 4 Minor; its diffs were applied the same way. The
+branch is `task/lr-t8a-1`, cut from master `302cfeb132`:
+- `9b055c9419` is the RED, `2203f49639` the GREEN and `451f9fd632` the docs;
+- `fcbd3455e9`, `84de3838db` and `8eb812ec43` are the spec review's fixes, and `7375a2b39b` and `9534917b67` the
+  quality review's;
+- the tip is `9534917b67`.
+
+The branch then merged Task 13a-1's final tip `56401d0679` (`e56336bd02`) and Task 21e-1's `5143a9701f`
+(`4d77e75005`). One gated merge brought all three to master, `d0d6b6206d` on 2026-12-03, and llama.cpp-0qj1 is
+closed. Built and run at `4d77e75005` by the lead (c-oyc6):
+- the build of `ggml-sycl` and `test-sycl-lazy-reclaim-mock` gave rc 0;
+- both mock registrations passed, with every needle of 8a-1's (k2a, k2, k6, k7, tp) found once;
+- the contracts gave rc 0: last-release 86 passed, alloc-zone PASS with 51 witnesses, static-storage `--check`,
+  model-reclaim-release with its self-test (53 mutants, 2 benign).
+
+The device arms run once, on the merge commit (lead decision c-79s5, below). Corrected on 2026-12-03 by recut-t8a2-a1
+to the code as built:
+- step 2's header and source blocks and step 4's docs block below are 8a-1's commits (`git diff 9b055c9419
+  9534917b67`), not the planned hunks;
+- the table row for the teardowns, the lead device arms and "Not checked" are corrected in place (the Locks
+  paragraph and the Gotchas still hold as written);
+- the rest is the planned text, read at `d4afdf0442`.
+Where the planned text and the code differ, the code and the tracker's comments on llama.cpp-0qj1 win.
+
+**As implemented** (read at `4d77e75005`):
+- **The teardown pass finalizes, then releases, then finalizes again** (spec finding 1). `process_deferred_frees_locked`
+  (uc 17924) runs `finalize_retired_entries_locked` first. Under `reclaim_scope::ALL_READY` it then calls
+  `release_retired_rooms_after_drain_locked()` and, only when that took a record, runs the finalize a second time
+  (uc 17931-17939). The planned order, release then finalize, missed a room that the pass's own finalize lists: the
+  room of a kept entry whose last holder let go since the last pass. Behind it, `release_for_no_live_model` would have
+  read the arena as held, and `shutdown_resources` would have erased the entry with its record still holding the
+  block.
+- **The module unload's pre-census pass runs `ALL_READY` only after a drain that completed** (spec finding 2). In
+  `shutdown_unified_cache` (uc 27632) the pre-census loop keeps `drain_all_queues_noexcept()`'s result (uc 27806) and
+  passes `ALL_READY` when it is true, the default scope when it is false (uc 27818-27822). A listed room's record
+  orders its release behind the fill's write alone, so after a failed drain the room stays listed. The census then
+  refuses on its owner, as it does on a queued free's, and a later call's pass, behind a drain that completed,
+  releases it. The other two teardowns (uc 9154, 34042) already ran behind a drain that their caller gates.
+- **`retired_room_record` has no `zone`** (quality finding 2). The record (uh 6836-6843) holds `owner`, `bytes` and
+  `last_write_event`; `zone` was written once, always WEIGHT, and read nowhere.
+- **`release_retired_rooms_after_drain_locked()` returns `bool`** (uh 6860, uc 17853): whether it took a record, so
+  that the second finalize runs only then. `release_retired_room_owners` (uc 17873) keeps its byte count. Bytes were
+  the wrong signal: a taken record whose owner has a second holder releases no bytes, yet its entry names a record
+  that is gone.
+- **`take_back_retired_room_locked` asserts** `entry.retired_room_sequence != 0` (uc 17835; quality finding 3). Its
+  three callers, the un-mark arm (uc 12142), the revive (uc 12234) and `release_entry_allocation_locked` (uc 17421),
+  test the sequence first. Called without a record to take back, it would mark an entry that still holds its owner
+  as holding nothing, and the block would go back behind no event.
+- **Comments the reviews rewrote:** the `reclaim_scope` enum (uh 5462-5467) gives `ALL_READY`'s precondition, a
+  device drain that completed, and its reason. The record's comment says why. The release helper's comment (uc
+  17857-17859) names what leaves a room listed there: a status that cannot be read. The pre-census loop's comment (uc
+  27810-27817) is rewritten. The memory design's *Reap* and *Finalize* terms say what happens to a kept room (quality
+  finding 4).
+- **The mock gained two checks** (spec findings 3 and 4, in `fcbd3455e9`):
+  - `lazy_teardown_pass_releases_a_room_its_own_finalize_lists` (mock 1794, `run_case` "teardown pass lists and
+    releases", mock 2126) keeps a revivable retire under a lease, lets the lease go with no pass, and runs one
+    `ALL_READY` pass. The pass must erase the entry and give the room back. It prints `  teardown pass: entry kept 0,
+    pending=0 zone_available=Z (before the stage Z)`, and at the first tip it failed as the review predicted.
+  - `lazy_rehit_revives_without_copy` runs an `ALL_READY` pass after the revive and checks that the revived block
+    stays (mock 1731-1735).
+- **The code is otherwise the planned code.** The listing, the record built before the lock and moved in by node, the
+  finalize's veto, the un-mark arm's take-back, the revive's take-back, and `release_entry_allocation_locked`'s
+  take-back are as planned. So are the last-release contract's `TEARDOWN_DRAIN` and its witness, and the canon L4
+  row: their blocks below are as built.
+- **Merged with Task 13a-1** (`e56336bd02`): 13a-1's fields follow `retired_room_sequence` in `unified_cache_entry`,
+  and its case `source record` runs after `default retire un-marks` (mock 2127-2128).
 
 **Track:** C3  **Depends on:** 7a and 7b (merged); llama.cpp-qt6x (see the umbrella; 8a-1 itself takes no room
 away from a reader, so it could land before qt6x, but 8a-2 cannot).
@@ -13870,7 +13934,7 @@ owner that is not a WEIGHT zone block at `device_ptr`. A refused entry is releas
 | A second REVIVABLE retire of the key | uc 12036 | Marks nothing (the entry is retired); the finalize leaves the room: DEFERRED. |
 | `drop_expert_entry`, `drop_expert_entries_for_tensor_layout`, `evict_one`, `finalize_evictions_locked`, `note_buffer_owner_dead`, `reclaim_weight_entries` (three modes) | uc 11968, 13212, 15516, 15600, 18263, 18863 | Each calls `release_entry_allocation_locked`, which takes the record back first and releases the owner as it was: queued behind the last write. |
 | `note_model_load_abort` | uc 18425 | Retires through `transition_to_retired_locked`, which refuses an already-retired entry, then runs the finalize, which lists a kept entry instead of releasing it. An aborted load's kept entry, released by the abort at `d4afdf0442`, now stays revivable until a revive, a default retire, a release, a miss or a teardown (FU1 is wider; T15 settles it). |
-| Shutdown, module unload, the last release | uc 9133, 27598, 33818 | `ALL_READY`: after the caller's drain every listed room is released, then the finalize erases each entry with nothing to release. |
+| Shutdown, module unload, the last release | uc 9133, 27598, 33818 | `ALL_READY`, after a device drain that completed (corrected 2026-12-03 to the code as built): the finalize runs first and lists the room of a kept entry whose last holder let go since the last pass; then every listed room is released, and when a record was taken the finalize runs again and erases each entry with nothing to release. The module unload's pre-census pass passes the default scope after a failed drain, so its rooms stay listed and its census refuses on them. |
 
 `retired_pending_count_` and `retired_keys_` count a listed entry as retired, as they count a kept entry at
 `d4afdf0442`: nothing about the count changes. An erase of a listed entry that skipped the choke point would leave its
@@ -14128,13 +14192,15 @@ index d2048d037f..e77bb80e90 100644
      uint64_t   census[4];
 ```
 
-2. **GREEN: the list.** The header:
+2. **GREEN: the list.** The blocks of this step and of step 4 are 8a-1's commits as built (`git diff 9b055c9419
+   9534917b67`; hunk headers at `302cfeb132` plus the RED), which replaced the planned hunks on 2026-12-03.
+   The header:
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.hpp b/ggml/src/ggml-sycl/unified-cache.hpp
-index b061bd34a2..d1853d21cd 100644
+index e65cf7f16e..f3e30975de 100644
 --- a/ggml/src/ggml-sycl/unified-cache.hpp
 +++ b/ggml/src/ggml-sycl/unified-cache.hpp
-@@ -4592,6 +4592,11 @@ struct unified_cache_entry {
+@@ -4600,6 +4600,11 @@ struct unified_cache_entry {
      // retire_expert_entry_exact() sets it, on the device entry a stage, refill or admit put under the direct-stage key.
      // A later default retire of the key clears it, and so does the direct stage that revives the entry.
      bool                  retired_revivable      = false;
@@ -14146,20 +14212,22 @@ index b061bd34a2..d1853d21cd 100644
      // Debug-only (llama.cpp-2wv5): which site most recently took a lease on this
      // entry -- a distinct string literal stamped at each of the ~16 sites that
      // bump in_use_count, whether directly or through acquire_entry_lease().
-@@ -5428,7 +5433,11 @@ class unified_cache {
+@@ -5436,7 +5441,13 @@ class unified_cache {
      // Call it only outside graph_compute_impl, after the queues that could
      // still read the freed memory have drained (for example after queue.wait()
      // in ggml_backend_sycl_synchronize()).
 -    void process_deferred_frees_public();
 +    // What a pass releases. DEFERRED_WALK, every pass but a teardown's: the ready deferred frees and the retired
 +    // entries nothing holds, except a revivable retire's room, which stays listed for a re-stage of its key or a zone
-+    // miss. ALL_READY, a cache teardown's, called after its own device drain: every listed room as well.
++    // miss. ALL_READY, a cache teardown's: every listed room as well. Call it only after a device drain that
++    // completed: a listed room's record orders its release behind the entry's last write alone, and a command on the
++    // block under another event may still be in flight until such a drain.
 +    enum class reclaim_scope { DEFERRED_WALK, ALL_READY };
 +    void process_deferred_frees_public(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);
  
      // Check if there are any pending deferred frees (device or host)
      bool has_pending_deferred_frees() const;
-@@ -6785,8 +6794,37 @@ class unified_cache {
+@@ -6793,8 +6804,40 @@ class unified_cache {
      sycl::event submit_barrier_all();
      // Both helpers require rw_mutex_ exclusively. The public drain acquires it;
      // internal cache mutations call the locked form to avoid recursive locking.
@@ -14170,12 +14238,13 @@ index b061bd34a2..d1853d21cd 100644
 +    // A revivable retire's room, kept for a re-stage of its key until a zone miss needs it. The record holds the
 +    // block's owner; the entry stays in entries_, retired, naming the record by retired_room_sequence.
 +    struct retired_room_record {
-+        mem_handle   owner;
-+        vram_zone_id zone  = vram_zone_id::COUNT;
-+        size_t       bytes = 0;
-+        // The entry's last write. Nothing else reads the block: the room is listed only once nothing holds the entry,
-+        // and only a revive, which takes the record out under retired_room_mutex_ first, leases a retired entry again.
-+        sycl::event  last_write_event;
++        mem_handle  owner;
++        size_t      bytes = 0;
++        // The entry's last write, the one event the record orders a release behind. The room is listed only once
++        // nothing holds the entry, and only a revive, which takes the record out under retired_room_mutex_ first,
++        // leases a retired entry again. A command on the block under another event is not ordered by this one, so a
++        // teardown releases a record only after a device drain that completed (reclaim_scope::ALL_READY).
++        sycl::event last_write_event;
 +    };
 +
 +    using retired_room_list = std::map<uint64_t, retired_room_record>;
@@ -14187,10 +14256,12 @@ index b061bd34a2..d1853d21cd 100644
 +    // Whether the entry's record is still in the list. rw_mutex_ held.
 +    bool                retired_room_listed_locked(const unified_cache_entry & entry) const;
 +    // Gives a listed entry its block's owner back and answers true; or, when the record is gone, marks the entry as
-+    // holding nothing (allocation_released_via_owner) and answers false. rw_mutex_ held exclusively.
++    // holding nothing (allocation_released_via_owner) and answers false. Only for an entry that names a record
++    // (retired_room_sequence != 0): each caller tests that first, and it asserts it. rw_mutex_ held exclusively.
 +    bool                take_back_retired_room_locked(unified_cache_entry & entry);
-+    // Releases every listed room: a teardown's, after its device drain. rw_mutex_ held exclusively.
-+    size_t              release_retired_rooms_after_drain_locked();
++    // Releases every listed room: a teardown's, after its device drain. Answers whether it took a record, whose entry
++    // then names a record that is gone. rw_mutex_ held exclusively.
++    bool                release_retired_rooms_after_drain_locked();
 +    // Releases the owners of records already out of the list, with retired_room_mutex_ not held. A block that goes
 +    // back may be named by a recorded graph or a resolved handle, as a finalize's release may be: this latches
 +    // has_evictions_ and bumps the cache generation first. Returns the bytes that went back.
@@ -14198,7 +14269,7 @@ index b061bd34a2..d1853d21cd 100644
      bool        transition_to_retired_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept;
      // The inverse of transition_to_retired_locked(), with rw_mutex_ held exclusively: a retired entry is live again,
      // with no retire mark, uncounted and out of the retired-key set; a live entry is left as it is. It republishes
-@@ -6794,8 +6832,9 @@ class unified_cache {
+@@ -6802,8 +6845,9 @@ class unified_cache {
      void                unretire_entry_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept;
      // Takes back an entry a revivable retire kept, when it still holds its block in `layout` on the device; false
      // otherwise. The caller holds direct_stage_mutex_ and rw_mutex_, both exclusively, and republishes the mirror and
@@ -14210,7 +14281,7 @@ index b061bd34a2..d1853d21cd 100644
      void        complete_retired_index_locked() noexcept;
      entry_map::iterator erase_entry_locked(entry_map::iterator it) noexcept;
      size_t              erase_entry_locked(const unified_cache_key & key) noexcept;
-@@ -8049,6 +8088,14 @@ class unified_cache {
+@@ -8057,6 +8101,14 @@ class unified_cache {
      // Keys the finalize found naming no retired entry, a bookkeeping slip it repairs; it warns on the 1st, 2nd, 4th, ...
      // so a recurring slip stays visible without flooding the log. Guarded by rw_mutex_.
      uint64_t        retired_index_stale_keys_ = 0;
@@ -14230,10 +14301,10 @@ index b061bd34a2..d1853d21cd 100644
    The source:
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.cpp b/ggml/src/ggml-sycl/unified-cache.cpp
-index 66f031b47b..5a015442b5 100644
+index 114d0a77a2..90efb88556 100644
 --- a/ggml/src/ggml-sycl/unified-cache.cpp
 +++ b/ggml/src/ggml-sycl/unified-cache.cpp
-@@ -9129,8 +9129,9 @@ bool unified_cache::shutdown_resources() {
+@@ -9149,8 +9149,9 @@ bool unified_cache::shutdown_resources() {
  
      // Retry registry-row embedded legacy promotion cleanup before dismantling
      // cache state. An independent exact lease keeps the row pending and makes
@@ -14245,7 +14316,7 @@ index 66f031b47b..5a015442b5 100644
      if (has_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_))) return false;
      {
          std::lock_guard<std::mutex> lock(onednn_scratch_mutex_);
-@@ -12050,7 +12051,6 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
+@@ -12070,7 +12071,6 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
      // temporary vector after withdrawal has begun.
      std::shared_ptr<mem_handle> released_mirror_handle;
      size_t                      retired_count  = 0;
@@ -14253,7 +14324,7 @@ index 66f031b47b..5a015442b5 100644
      bool                        removed_mirror = false;
      const unified_cache_key     direct_key     = make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout);
      {
-@@ -12077,14 +12077,15 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
+@@ -12097,14 +12097,15 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
                  pair.second.retired_revivable =
                      revival == expert_retire_revival::REVIVABLE && pair.first == direct_key &&
                      pair.second.location == cache_location::DEVICE && pair.second.device_ptr != nullptr;
@@ -14273,7 +14344,7 @@ index 66f031b47b..5a015442b5 100644
              }
              remap_or_erase_id_mapping_locked(key, pair.first);
          }
-@@ -12094,10 +12095,9 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
+@@ -12114,10 +12115,9 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
      // lock held, then attempt immediate reclamation. Live external leases and
      // incomplete ready events leave the retired entry for deferred GC.
      released_mirror_handle.reset();
@@ -14287,7 +14358,7 @@ index 66f031b47b..5a015442b5 100644
          std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_);
          (void) finalize_retired_entries_locked();
      }
-@@ -12163,7 +12163,7 @@ void unified_cache::restore_expert_entry_at_locked(const unified_cache_key & exa
+@@ -12183,7 +12183,7 @@ void unified_cache::restore_expert_entry_at_locked(const unified_cache_key & exa
      }
  }
  
@@ -14296,7 +14367,7 @@ index 66f031b47b..5a015442b5 100644
      unified_cache_entry & entry = it->second;
      // The key names the bytes (for a GGUF weight its file, offset, size, type and shape) and the layout is part of it,
      // so the kept block holds what a stage of the key would copy. The source pointer is not compared, as
-@@ -12174,6 +12174,11 @@ bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_lay
+@@ -12194,6 +12194,11 @@ bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_lay
          entry.state == cache_entry_state::EVICTING || entry.state == cache_entry_state::FAILED) {
          return false;
      }
@@ -14308,7 +14379,7 @@ index 66f031b47b..5a015442b5 100644
      unretire_entry_locked(it->first, entry);
      entry.last_access = time_++;
      return true;
-@@ -17351,6 +17356,12 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
+@@ -17371,6 +17376,12 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
          return;
      }
  
@@ -14321,7 +14392,7 @@ index 66f031b47b..5a015442b5 100644
      if (entry.allocation_released_via_owner || entry.non_owning_external_host) {
          return;
      }
-@@ -17684,6 +17695,14 @@ size_t unified_cache::finalize_retired_entries_locked() {
+@@ -17704,6 +17715,14 @@ size_t unified_cache::finalize_retired_entries_locked() {
              entry.has_ready_event = false;
          }
  
@@ -14336,7 +14407,7 @@ index 66f031b47b..5a015442b5 100644
          release_entry_allocation_locked(entry);
          // The latch would disable graph replay and persistent TG for the whole
          // process, until the next model load, to guard pointers nothing can
-@@ -17718,6 +17737,94 @@ size_t unified_cache::finalize_retired_entries_locked() {
+@@ -17738,6 +17757,98 @@ size_t unified_cache::finalize_retired_entries_locked() {
      return finalized;
  }
  
@@ -14356,7 +14427,6 @@ index 66f031b47b..5a015442b5 100644
 +    retired_room_list one;
 +    try {
 +        retired_room_record & record = one[retired_room_sequence_ + 1];
-+        record.zone                  = md.zone;
 +        record.bytes                 = md.size;
 +        record.last_write_event      = entry.last_write_event;
 +    } catch (const std::bad_alloc &) {
@@ -14375,6 +14445,9 @@ index 66f031b47b..5a015442b5 100644
 +}
 +
 +bool unified_cache::take_back_retired_room_locked(unified_cache_entry & entry) {
++    // An entry that names no record still holds its owner. Marked as holding nothing, its release would queue no free
++    // and its erase would drop the owner behind no event, so a caller that has no record to take back is a bug.
++    GGML_ASSERT(entry.retired_room_sequence != 0 && "take-back of an entry that names no retired-room record");
 +    retired_room_list::node_type node;
 +    {
 +        std::lock_guard<std::mutex> guard(retired_room_mutex_);
@@ -14392,13 +14465,13 @@ index 66f031b47b..5a015442b5 100644
 +    return true;
 +}
 +
-+size_t unified_cache::release_retired_rooms_after_drain_locked() {
++bool unified_cache::release_retired_rooms_after_drain_locked() {
 +    retired_room_list taken;
 +    {
 +        std::lock_guard<std::mutex> guard(retired_room_mutex_);
-+        // After the caller's drain every last write has completed and the status read returns at once. A drain that
-+        // failed leaves a write in flight: that room stays listed, as a free queued behind it stays queued, and the
-+        // teardown's census names what still holds the arena.
++        // Every caller drained first and the drain completed (reclaim_scope::ALL_READY), so every last write has
++        // completed and the status read returns at once. A status that cannot be read reads not ready: that room
++        // stays listed, as a free whose event cannot be read stays queued.
 +        for (auto it = retired_rooms_.begin(); it != retired_rooms_.end();) {
 +            const auto next = std::next(it);
 +            if (reclaim_event_ready_nonblocking(it->second.last_write_event, /*after_device_drain=*/true)) {
@@ -14407,7 +14480,9 @@ index 66f031b47b..5a015442b5 100644
 +            it = next;
 +        }
 +    }
-+    return release_retired_room_owners(taken);
++    const bool took = !taken.empty();
++    (void) release_retired_room_owners(taken);
++    return took;
 +}
 +
 +size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
@@ -14431,7 +14506,7 @@ index 66f031b47b..5a015442b5 100644
  #if defined(GGML_SYCL_PRIVATE_TESTING)
  bool unified_cache::test_retired_index_incomplete() const {
      std::shared_lock<std::shared_mutex> lock(rw_mutex_);
-@@ -17743,21 +17850,26 @@ bool unified_cache::test_retired_index_consistent() const {
+@@ -17763,15 +17874,15 @@ bool unified_cache::test_retired_index_consistent() const {
  }
  #endif
  
@@ -14450,30 +14525,64 @@ index 66f031b47b..5a015442b5 100644
      // P7: finalize any completed async D2H evictions first.
      // This reclaims VRAM from entries whose D2H copies have completed.
      // NOTE: Use _locked variant — caller already holds rw_mutex_.
-     if (evictions_in_flight_.load(std::memory_order_relaxed) > 0) {
+@@ -17779,6 +17890,14 @@ void unified_cache::process_deferred_frees_locked() {
          finalize_evictions_locked();
      }
-+    // A teardown, after its own device drain: every listed room is ready and goes back, and the finalize below erases
-+    // each entry it leaves, with nothing to release.
-+    if (scope == reclaim_scope::ALL_READY) {
-+        (void) release_retired_rooms_after_drain_locked();
-+    }
      (void) finalize_retired_entries_locked();
++    // A teardown, after its own device drain, keeps no room. The walk above lists the room of a kept entry whose last
++    // holder let go since the last pass, so the listed rooms go back after it; when any did, a second walk erases each
++    // entry whose room went back, with nothing to release.
++    if (scope == reclaim_scope::ALL_READY) {
++        if (release_retired_rooms_after_drain_locked()) {
++            (void) finalize_retired_entries_locked();
++        }
++    }
      (void) process_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_));
  
-@@ -27594,8 +27706,9 @@ bool shutdown_unified_cache() {
+     // Enqueue paths do not necessarily hold rw_mutex_, so serialize all vector
+@@ -27599,23 +27718,34 @@ bool shutdown_unified_cache() {
+                 g_sycl_shutting_down.store(true, std::memory_order_release);
+                 continue;
+             }
+-            // Result discarded deliberately: a drain failure here is not
+-            // fatal to this early pass -- shutdown_resources() drains again,
+-            // later in this same shutdown_unified_cache() call, and its own
++            // A drain failure here is not fatal to this early pass --
++            // shutdown_resources() drains again, later in this same
++            // shutdown_unified_cache() call, and its own
+             // drain_all_queues_noexcept() return value is what actually
+-            // gates teardown (its caller returns false on failure).
++            // gates teardown (its caller returns false on failure). Here
++            // the result only chooses the deferred pass's scope below.
+             // Reclaiming the pool here with a possibly-incomplete drain is
+             // still safe: onednn_graph_scratch_clear_pool_locked() itself
+             // only destructs an entry it finds release-complete, handing an
+             // incomplete one to the background drain worker instead (see
+             // its own comment).
+-            (void) item.second->drain_all_queues_noexcept();
++            const bool drained = item.second->drain_all_queues_noexcept();
+ #if GGML_SYCL_DNNL
              item.second->onednn_graph_scratch_reclaim_pool("module shutdown (pre-census)");
  #endif
              // A free whose event a failed drain left incomplete stays queued,
 -            // and the census below refuses on its owner, retryably.
 -            item.second->process_deferred_frees_public();
 +            // and the census below refuses on its owner, retryably. A listed
-+            // room goes back here as well, or stays listed the same way.
-+            item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
++            // room goes back here only after a drain that completed, as at
++            // the other two teardowns: its record knows the fill's write
++            // alone, and a failed drain may leave a later reader of the block
++            // in flight. After a failed one the room stays listed, and the
++            // census below refuses on its owner as on a queued free's; a
++            // later call's pass, behind a drain that completed, releases it.
++            if (drained) {
++                item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
++            } else {
++                item.second->process_deferred_frees_public();
++            }
          }
      }
  
-@@ -33814,8 +33927,8 @@ unified_cache_last_release unified_cache::release_for_no_live_model(const char *
+@@ -33834,8 +33964,8 @@ unified_cache_last_release unified_cache::release_for_no_live_model(const char *
          onednn_graph_scratch_reclaim_pool("last release");
  #endif
          // The frees queued behind device events, the releases' own and any the model left, run in the existing drain,
@@ -14600,13 +14709,13 @@ index 8fe073ed2e..22dad48735 100644
    python3 scripts/check-sycl-alloc-zone-contract.py --root .                  # rc 0: PASS
    ```
 
-4. **Docs:** `docs/backend/sycl-memory-design.md`:
+4. **Docs:** `docs/backend/sycl-memory-design.md` (as built: `451f9fd632`, `8eb812ec43`, `9534917b67`):
 ```diff
 diff --git a/docs/backend/sycl-memory-design.md b/docs/backend/sycl-memory-design.md
-index f3c900d450..8050cb221c 100644
+index 235066a595..ffdd238e2a 100644
 --- a/docs/backend/sycl-memory-design.md
 +++ b/docs/backend/sycl-memory-design.md
-@@ -141,14 +141,17 @@ it, that is a host wait at a model boundary, not a wait on a reclaim path that n
+@@ -141,20 +141,24 @@ it, that is a host wait at a model boundary, not a wait on a reclaim path that n
  
  Terms:
  - In the planned code a RECLAIMABLE entry is a revivable retire: `retired_revivable` on the entry, and a record in the
@@ -14632,28 +14741,53 @@ index f3c900d450..8050cb221c 100644
  - RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
    resurrected.
  - Today's `transition_to_retired_locked` sets this state's precursor, and it is reaped eagerly (see "Today's code").
-@@ -173,7 +176,8 @@ Terms:
+ - *Reap* (today's code): the deferred-free walk erases a ready retired entry and returns its room, or releases a ready
+-  deferred free.
+-- *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire.
++  deferred free. A revivable retire whose room the walk lists (the first term) is not reaped: the entry stays.
++- *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire; a
++  revivable retire whose room it lists ends later, at a revive, a release of the entry or a teardown.
+ - *Re-hit*: a later lookup of the same key.
+ 
+ **Where reclaim happens, under the design.**
+@@ -173,10 +177,11 @@ Terms:
    bookkeeping, never a driver call, and neither half needs `rw_mutex_`, so a caller that holds it may still miss and
    reclaim.
  - Under the design `ggml_backend_sycl_synchronize` reclaims no zone room. Its boundary pass completes evictions,
 -  finalizes retires (each finished retire's room is listed as RECLAIMABLE) and releases the deferred frees no zone
-+  finalizes retires (a revivable retire's room is listed as RECLAIMABLE; any other retire's room becomes a
-+  queued zone free) and releases the deferred frees no zone
-   miss can take: owners outside the arena's zones and deferred host frees. A queued zone free
-   and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone free is reclaimed at a free:
-   no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone room.
-@@ -210,8 +214,9 @@ sentence in `CLAUDE.md`.
-   zone-managed owners included, whether or not anything needs that room.
+-  miss can take: owners outside the arena's zones and deferred host frees. A queued zone free
+-  and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone free is reclaimed at a free:
+-  no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone room.
++  finalizes retires (a revivable retire's room is listed as RECLAIMABLE; any other retire's room becomes a queued
++  zone free) and releases the deferred frees no zone miss can take: owners outside the arena's zones and deferred
++  host frees. A queued zone free and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone
++  free is reclaimed at a free: no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone
++  room.
+ 
+ **Free and reclaimable (owner clarification 2026-11-28).** Memory is one pool, reused. Under the design, for any
+ request the cache answers, per zone, two figures: how much is free (the allocator's free bytes), and how much could be
+@@ -206,14 +211,15 @@ sentence in `CLAUDE.md`.
+   room. The two figures and the same-call reclaim are the design, not today's code.
+ - *Eager full reap at synchronize.* `ggml_backend_sycl_synchronize` calls `process_deferred_frees_public()` whenever
+   frees are pending. That call runs `process_deferred_frees_locked`: `finalize_retired_entries_locked` erases every
+-  ready retired entry and returns its room, and the deferred walk releases every ready deferred free, zone blocks and
+-  zone-managed owners included, whether or not anything needs that room.
++  ready retired entry and returns its room, except that it lists a revivable retire's room and keeps the entry, and
++  the deferred walk releases every ready deferred free, zone blocks and zone-managed owners included, whether or not
++  anything needs that room.
  - *Eager reap at cache calls and retires.* With no graph computing, `ensure_cached`, `ensure_cached_alloc`,
    `allocate_slot`, `remove`, `evict` and `evict_and_flush` each run `process_deferred_frees_locked` before their own
 -  work. `retire_expert_entry_exact` (unless a revivable retire kept its entry) and `finish_optional_layout_release` run
 -  `finalize_retired_entries_locked`. So a remove and an expert retire reclaim at free time today. Outside the cache and
-+  work. `retire_expert_entry_exact` and `finish_optional_layout_release` run `finalize_retired_entries_locked`,
-+  which lists a revivable retire's room rather than releasing it. So a remove and an expert retire reclaim at free
-+  time today. Outside the cache and
-   besides the synchronize, three production paths call `process_deferred_frees_public()`, the same full walk: model
-   preload (`ggml_sycl_preload_model_weights`), the between-context refill
+-  besides the synchronize, three production paths call `process_deferred_frees_public()`, the same full walk: model
+-  preload (`ggml_sycl_preload_model_weights`), the between-context refill
++  work. `retire_expert_entry_exact` and `finish_optional_layout_release` run `finalize_retired_entries_locked`, which
++  lists a revivable retire's room rather than releasing it. So a remove and an expert retire reclaim at free time
++  today. Outside the cache and besides the synchronize, three production paths call `process_deferred_frees_public()`,
++  the same full walk: model preload (`ggml_sycl_preload_model_weights`), the between-context refill
    (`ggml_sycl_run_expert_bulk_refill_between_contexts`), and `ggml_sycl_reject_expert_publication`, which calls
+   `retire_expert_entry_exact` and then the walk.
+ - *Write-back of clean weights on a named move's evict.* Each of these copies device bytes to fresh pinned host
 ```
 
 **Gotchas:**
@@ -14677,13 +14811,14 @@ index f3c900d450..8050cb221c 100644
 - **A listed entry keeps `device_ptr`.** The revive republishes it. Nothing reads a retired entry's bytes while it is
   listed: `acquire_entry_lease` refuses a retired entry (uc 14423), and lookup skips it.
 
-**Lead device arms:** each arm of `$S/fmcp/t7b-merge-hook.sh` once at 8a-1's tip and once on its merge commit. No
-production caller passes REVIVABLE, so no arm's route, md5 or line count changes; LOAN runs and stays green, because
-8a lists only kept rooms, which no production caller makes (the reader change the old listing caused comes back with
-T9; see the umbrella). A device run cannot list a room: there is no positive control on a card until a production
-REVIVABLE caller exists. No timing pair: nothing on a production path changes but a mutex taken over an empty list at
-three teardowns. The LOAN run on the merge commit is the evidence the head's device-suite window rests on (narrowed on
-2026-12-03, llama.cpp-qxue): a red run there stops the merge and reopens that ticket.
+**Lead device arms** (corrected 2026-12-03 to the lead's decision c-79s5): each arm of the merge hook once, on the
+merge commit, and none at the tip. A tip run would execute the same reached code, and no model-loading test is run
+twice without a reason. No production caller passes REVIVABLE, so no arm's route, md5 or line count changes. LOAN runs
+and stays green, because 8a lists only kept rooms, which no production caller makes (the reader change the old listing
+caused comes back with T9; see the umbrella). A device run cannot list a room: there is no positive control on a card
+until a production REVIVABLE caller exists. No timing pair: nothing on a production path changes but a mutex taken over
+an empty list at three teardowns. The LOAN run on the merge commit is the evidence the head's device-suite window rests
+on (narrowed on 2026-12-03, llama.cpp-qxue): a red run there stops the merge and reopens that ticket.
 
 **Commits** (path-scoped, `git commit -F <msgfile> -- <paths>`; each message ends with the implementer's own
 `Co-Authored-By:` trailer and no `Claude-Session:` line, per IMPL-BRIEF):
@@ -14697,7 +14832,9 @@ three teardowns. The LOAN run on the merge commit is the evidence the head's dev
   Paths: `docs/backend/sycl-memory-design.md`.
 
 **Not checked (8a-1):**
-- Not compiled; the mock not run. Every RED and GREEN line above is expected.
+- Compiled and run at `4d77e75005` (the status above): the build rc 0, both mock registrations passed with the
+  lead's needles. The RED was built and run at its first fix (c-gpte); the planned RED lines above were not
+  re-scored line by line.
 - A teardown that meets a listed room whose last write is still in flight after a failed drain: the room stays
   listed and the census names it (read, not exercised).
 - `note_model_load_abort` meeting a kept entry (FU1): read, not exercised. 8a-1 widens FU1: the abort's finalize lists
@@ -14710,194 +14847,332 @@ three teardowns. The LOAN run on the merge commit is the evidence the head's dev
 
 ### Task 8a-2: A KV or WEIGHT zone miss takes the oldest ready kept rooms, then tries again (llama.cpp-5d4z)
 
-**Status:** not started; as the umbrella above.
+**Status:** not started. Re-cut on 2026-12-03 by recut-t8a2-a1 on `4d77e75005` (branch `task/lr-t8a-1`: 8a-1 as built,
+with Task 13a-1's and Task 21e-1's final tips merged in; master has the same code since the gated merge `d0d6b6206d`,
+which also brought Task 14c-1: no line this part cites moves, see "Lines" above). Every `file:line` in this part is at
+`4d77e75005` ("BASE") except the mock lines of step 1's own code, which are at step 1's tree: the teardown case's new
+`CHECK` (mock 1821-1824), the RED's FAIL lines (mock 2098-2215) and the KV case's `room unchanged` check (mock 2216).
+Every hunk header is at the state its block applies to: step 1 at BASE, step 2 at step 1's tree, step 3 at step 2's
+tree.
+The three patches, applied in order with a plain `git apply`, each pass `git apply --check` on the state before them.
+They give these trees, each a `git write-tree` of a private index:
+- step 1 (RED): `20dd4c4ddcffd571a17d0b26e301c392a61b762e`;
+- step 2 (GREEN): `62ba5ee8fc208d223863a653e4268afc1257ba7d`;
+- step 3 (docs): `66bd2105fe7ff09ff6b47cc521204a0e17c6c394`.
 
-**Track:** C3  **Depends on:** 8a-1; llama.cpp-qt6x (the umbrella).
+The C++ was not compiled and the mock was not run: every mock line below is *expected, not run*. Measured on those
+trees (no build, nothing on a GPU; each process niced, alone, miniconda first on PATH):
+- The same nine contract runs at BASE, at step 1's tree and at step 2's tree, each rc 0 at all three:
+  - `audit-sycl-static-storage.py --check` and `--check-classification`;
+  - `test-sycl-last-release-source.py` (86 passed);
+  - `test-sycl-model-reclaim-release-source.py` and its `--self-test` (53 mutants, 2 benign);
+  - `test-sycl-marked-set-lock-order-gate.py` (60 passed);
+  - `test-sycl-lifecycle-source-contract.py` with `GGML_SYCL_WITNESS_CHECKS=1`;
+  - `check-sycl-alloc-zone-contract.py --root .` (PASS, `G-CATCH=602` at all three: no new catch) and
+    `--witnesses` (51 checks, 0 wrong).
+- The static-storage CSV: each step regenerates it after its last uc or uh edit, step 1 changing 127 rows and step 2
+  162 rows, line numbers only (compared row by row with every number masked). Without the regeneration, `--check`
+  reads rc 1 at both steps.
+- At step 2's tree, the alloc-zone gate with BASE's allowlist (`--data` pointing at a copy of BASE's
+  `scripts/sycl-alloc-zone-contract/*.json`) gives rc 1: `FAIL new L-CALLER unified-cache.cpp:17929 ...
+  unified_cache::reclaim_retired_room::count-caller:owner_use_count#0`. With step 2's entry it gives rc 0.
+- `clang-format-19 --style=file --lines=...` on every changed range of uh, uc and the mock changes nothing. No added
+  C++ line is longer than 120 columns.
+
+**What the re-cut changed against the draft of 2026-12-02** (that draft's patches were cut at 8a-1's planned tip; the
+code wins where the two differ):
+- 8a-1 landed as reviewed, not as drafted (its "As implemented" above). Nothing in this part's design reads what
+  changed: the miss never reads `retired_room_record::zone` (gone), never calls `take_back_retired_room_locked` (whose
+  new assert its revive-erase and its `evict_one` skip do not reach: both test `retired_room_sequence` or
+  `allocation_released_via_owner` themselves), and does not call `release_retired_rooms_after_drain_locked` (which now
+  returns whether it took a record). `release_retired_room_owners` kept its byte count, which the miss returns.
+- Task 13a-1 added `test_expert_device_entry_source` where step 1's seams went, and the mock case `source record`
+  after `default retire un-marks`. The seams now follow the source seam (uh 5954-5959, uc 18592-18612); the new
+  cases follow `direct_stage_records_its_source_by_identity` (mock 1925) and their `run_case` lines follow
+  `source record` (mock 2128). `direct_stage_expert`'s last parameter is now `const mem_handle & src_owner = {}`;
+  the mock's `stage_expert` passes none, so nothing in the cases changes.
+- The teardown case 8a-1's spec review added (`lazy_teardown_pass_releases_a_room_its_own_finalize_lists`, mock
+  1794) gains the control the quality review asked for once a seam can read "listed" (its item C2): the room is not
+  listed before its teardown pass, so the listing the case relies on is that pass's own. A `CHECK` only, no printed
+  line: the case prints as 8a-1 left it. The other half of that request, "listed after a DEFERRED_WALK pass", is not
+  added to this case: a pass before the teardown pass would make the listing that pass's, not the teardown's. Every
+  new case checks it instead, in `stage_a_kept_room`, after the retire's own finalize (a `DEFERRED_WALK` finalize).
+- The KV case keeps its KV allocation across the pass that erases the reclaimed entry and checks that the pass gives
+  no WEIGHT room back. This is the case for a release after a miss that 8a-1's spec review asked for (its mutant M7: a
+  take-back that finds the record gone but does not mark the entry `allocation_released_via_owner`). Under M7 the
+  finalize's release would free the entry's old pointer, which the KV allocation now owns; the zone's free figure
+  would rise while the allocation is held (read, not run).
+- The lock census was redone at BASE (below, "Locks"). Five callers that hold a lock at a KV or WEIGHT allocation were
+  missing from the draft; all five predate `d4afdf0442`. One runs outside a graph compute and so can reach the list:
+  the runtime context transaction's ring re-plan under `g_tensor_inventory_mutex`. The uh comment on
+  `retired_room_mutex_` and canon's L4 row name it, and say that a miss while a graph computes reaches no lock of the
+  list at all. `kv-offload.cpp` 489 is not a zone caller (host-pinned).
+- The static-storage inventory is regenerated in step 1 as well as step 2: both move uc and uh lines.
+
+**Track:** C3  **Depends on:** 8a-1 (implemented and reviewed; at `4d77e75005`, awaiting master's gate);
+llama.cpp-qt6x (merged at `302cfeb132`).
 
 **Must merge before:** Task 8b (its miss takes the group's queued zone frees in the same loop), and 8a-3
-(`llama.cpp-w8xp`, the list's source contract). **Must merge with:** nothing.
+(`llama.cpp-w8xp`, the list's source contract). **Must merge with:** nothing. **Order against Task 13a-2**
+(`llama.cpp-5r7p`, re-cut on the same BASE at the same time): the two share no function and no hunk; both regenerate
+`docs/backend/sycl-static-storage-inventory.csv`, so the second to merge regenerates it again.
 
-**File scope** (lines at `d4afdf0442`; 8a-1 moves uc and uh by under 200):
-- uh: beside `zone_alloc` (uh 6655): `zone_alloc_miss`, `zone_alloc_once`, `reclaim_retired_room(zone, size)`; the
-  comment on `retired_room_mutex_`; the comment on the scratch pool above `scratch_pool_release_in_progress_` (uh
-  7991-7993); PRIVATE_TESTING, after `test_expert_device_entry_retired` (uh 5916): `test_expert_retired_room_listed`,
-  `test_retain_retired_room_owner_until_event`.
+**File scope** (lines at BASE):
+- uh:
+  - after `zone_alloc` (uh 6698-6704): `reclaim_retired_room(zone, size)`, and one sentence on `zone_alloc`;
+  - after `using zone_registry_commit_fn` (uh 7378): `enum class zone_alloc_miss` and `zone_alloc_once`;
+  - the comment on the scratch pool above `scratch_pool_release_in_progress_` (uh 8067-8069);
+  - the comment on the retired-room list and `retired_room_mutex_` (uh 8128-8132);
+  - PRIVATE_TESTING, after `test_expert_device_entry_source` (uh 5954-5959): `test_expert_retired_room_listed`,
+    `test_retain_retired_room_owner_until_event`.
 - uc:
-  - `zone_alloc` (uc 31627): becomes a loop over `zone_alloc_once` (the old body, which sets `NO_ROOM` at its two
-    no-block exits: after the chunk loop and at the single-chunk end);
-  - `reclaim_retired_room`, after 8a-1's `release_retired_room_owners`: it takes the request's size and computes the
-    shortfall after its group and graph checks;
-  - `direct_stage_expert`'s revive block (uc 10745-10796): erase a kept entry whose room a miss took;
-  - `evict_one`'s scan (uc 15346-15349): skip a listed entry;
-  - the two seams, after `test_expert_device_entry_retired` (uc 18399).
-- mock: five cases (two of them guards), a helper, `main`.
+  - `zone_alloc` (uc 31851): a loop over `zone_alloc_once` (the old body after the identity's mint, uc 31867 on, which
+    sets `NO_ROOM` at its two no-block exits: after the chunk walk, uc 31962, and after the single allocator's
+    attempt, uc 32040);
+  - `reclaim_retired_room`, after 8a-1's `release_retired_room_owners` (uc 17873-17889);
+  - `direct_stage_expert`'s revive block (uc 10794-10845): erase a kept entry whose room a miss took;
+  - `evict_one`'s scan (uc 15411-15413): skip an entry that names a record;
+  - the two seams, after `test_expert_device_entry_source` (uc 18592-18612).
+- mock: a helper, six cases (three of them guards), one `CHECK` in 8a-1's teardown case, `main`.
 - `scripts/sycl-alloc-zone-contract/allowlist.json`: an `L-CALLER` entry for `reclaim_retired_room`, the second caller
   of `owner_use_count()` outside `mem-handle.*` (clause (l) adds an entry as each count consumer lands).
 - canon §12.5 L4 row (the miss's callers and the locks a drop takes); `docs/backend/sycl-memory-design.md` ("Terms",
-  "Today's code"); `docs/backend/sycl-static-storage-inventory.csv` (regenerated).
+  "Today's code"); `docs/backend/sycl-static-storage-inventory.csv` (regenerated in steps 1 and 2).
 
 **Ready** (Q4). A miss takes a listed room when all hold, checked under the list's lock:
 - **No lease.** Structural: a room is listed only by a finalize that found the entry unleased (its `in_use_count`
-  veto, uc 17663), and a listed entry is retired, so nothing leases it again but the revive, which takes the
-  record out under the same lock first. Holders resolved in place drop their counts on a retired entry only after a
-  generation move (trace xstp, 3(ii)); until then they keep the entry unlisted, which is conservative.
-- **The record holds the owner alone** (`owner_use_count() == 1`; c-j3qf). While the record is listed nothing copies
-  its owner but the test seam, under the same lock, so the count cannot rise between the read and the release. The
-  count only picks which rooms to try; the release is `reset_owned_allocation()`, whose `released()` says whether the
-  bytes went back.
-- **The last write reads done with no wait** (`reclaim_event_ready_nonblocking(last_write_event)`): a status poll on a
-  queue with no profiling, not ready on one with profiling (Ruling 13). An entry that records no write is never
-  listed (c-hw23).
-- **No graph computes** (`unified_cache_is_graph_compute_active()` clear and `ggml_sycl_graph_inflight_count() ==
-  0`): until T10 orders graph reads against a reclaim, a miss while a graph computes takes nothing. The flag alone is
-  not enough: the in-graph expert stages (gs 5247, 77422, 78672, 78833) lower it around their stage so that eviction
-  can run, and their WEIGHT miss lands here. The in-flight count is held for the whole of
-  `ggml_backend_sycl_graph_compute_unchecked` (gs 132441-132443) and no stage lowers it.
-A room not ready is skipped. If nothing is taken, the miss returns null as at `d4afdf0442`, and the caller takes the
-path a full zone takes. No host wait is added anywhere: a hit adds a call frame, a miss outside KV and WEIGHT adds a
-group check, and a KV or WEIGHT miss adds two atomic loads (the graph gate), the zone's free figure and one mutex over
-the list.
+  veto, uc 17733), and a listed entry is retired, so nothing leases it again but the revive, which takes the record
+  out under the same lock first (`revive_retired_entry_locked`, uc 12234). Holders resolved in place drop their counts
+  on a retired entry only after a generation move (trace xstp, 3(ii); not re-traced at BASE); until then they keep the
+  entry unlisted, which is conservative. The same veto is what covers a kernel still on the device after its graph
+  compute returned, which the graph gate below does not (the in-flight count drops when the host call ends): per trace
+  xstp, section 3, a device reader of an expert block holds its counted lease until its kernel's event (the opt-in
+  XMX loop qt6x deleted was the one reader that did not), so the entry is not listed while such a kernel runs.
+- **The record holds the owner alone** (`owner_use_count() == 1`, `mem-handle.cpp` 1021-1026; c-j3qf). While the
+  record is listed nothing copies its owner but step 1's test seam, under the same lock, so the count cannot rise
+  between the read and the release. The count only picks which rooms to try; the release is
+  `reset_owned_allocation()` (`mem-handle.cpp` 1740), whose `released()` says whether the bytes went back.
+- **The last write reads done with no wait** (`reclaim_event_ready_nonblocking(last_write_event)`, uc 15806): a status
+  poll on a queue with no profiling, not ready on one with profiling (Ruling 13). An entry that records no write is
+  never listed (c-hw23; `!entry.has_write_event`, uc 17806).
+- **No graph computes** (`unified_cache_is_graph_compute_active()` clear, uc 24769-24775, and
+  `ggml_sycl_graph_inflight_count() == 0`, gs 2668): until T10 orders graph reads against a reclaim, a miss while a
+  graph computes takes nothing. The flag alone is not enough: the in-graph expert stages lower it around their stage
+  so that eviction can run (gs 5247, 77463, 78713, 78874, restored at gs 5392, 77468, 78725, 78887), and
+  `ggml_backend_sycl_graph_compute_unchecked` (gs 132189-134853) lowers it twice more before it records a command graph
+  (gs 134476, 134626). Their WEIGHT and KV misses land here. The in-flight count is raised at gs 132215 for the whole
+  of that function and lowered only by its guard's destructor (gs 132208); no stage writes it. The same two-arm test
+  already guards the swap at a boundary (gs 24775).
+A room not ready is skipped. A request that the zone's free bytes and every ready room together cannot cover takes no
+room: no reclaim can place it, so the scan puts back what it extracted, under the same lock, and each kept entry keeps
+its revive (the ruling reclaims for a request that fits in free plus reclaimable room). If nothing is taken, the miss
+returns null as at BASE, and the caller takes the path a full zone takes. No host wait is added anywhere: a hit adds a
+call frame and a local, a miss outside KV and WEIGHT adds a group compare, and a KV or WEIGHT miss adds two atomic
+loads (the graph gate), the zone's free figure and one uncontended mutex over the list ("What a default run pays",
+below).
 
 **Known limits (until T10, llama.cpp-atlo).**
 - The in-flight count is process-wide. While any model's graph computes, no miss of any model takes a kept room, the
   load-time misses of a second model included. That is the accepted interim until T10, which replaces this gate with
   an ordering of graph reads against a reclaim.
 - A WEIGHT miss inside an in-graph expert stage takes nothing until T10. Through T8a to T9 the reclaim serves only the
-  misses outside a graph compute: load, context creation and KV placement.
+  misses outside a graph compute: model load (the preload stages, gs 49563-50566, and the ring reserve through
+  `ggml_sycl_configure_host_zones_for_plan`, gs 4758), context creation (the KV cache and compute buffers through
+  `ggml_backend_sycl_buffer_type_alloc_buffer`, gs 53292, and `tiered_kv_buft_alloc_buffer`, gs 55311; the ring
+  re-plan, gs 22192) and the expert loan or move at a boundary (`ggml_sycl_device_expert_alloc`, gs 22837).
 - T10 entry item: T10 removes both arms of this early return (the flag and the in-flight count) with the other
   reclaim gates, which lifts both limits. T10's file scope says so from the commit that lands this section.
 
-**Locks** (Q5). The miss takes `retired_room_mutex_` after `zone_alloc_once` let its allocator group's mutex go, so
-the order is (whatever the caller holds) then `retired_room_mutex_`, a leaf: under it the miss takes only a record
-handle's own spin lock, to read its use count (`owner_use_count()`, `mem-handle.cpp` 1024), and asks the SYCL runtime
-for the last write's status (`reclaim_event_ready_nonblocking`, uc 15742: a status query, no wait), which takes no
-lock of the cache's.
-Seven callers of a KV or WEIGHT zone allocation hold a lock of their own at a miss:
-- `reserve_scratch_pool` holds `scratch_pool_mutex_` (uc 29287; `zone_alloc(vram_zone_id::WEIGHT, total_bytes, 64,
-  allocation_id, &exact)`, uc 29381, and `unified_alloc` preferring WEIGHT, uc 29419);
-- `sycl_device_pool::allocate` holds its `mutex_` (`device-pool.hpp` 140, through `device_pool_arena_alloc` at 144,
-  uc 31071), and its one caller, `allocate_slot`, also holds `rw_mutex_` exclusively (uc 13950, the call at 14016);
-- `allocate_slot` holds `rw_mutex_` around `unified_cache_zone_allocate_owner(device, vram_zone_id::WEIGHT, size)`
-  (uc 14030);
-- `load_partial_rows` holds `partial_mutex_` (uc 26590, an L5 lock) around `unified_alloc` preferring WEIGHT (uc
-  26618); its callers are the split-mode secondary weight load (gs 82125) and `resolve_split_weight_ptr` (gs 127040);
-- `init_dev1_kv_cache` holds `g_tp_dev1_kv_cache_mutex` (gs 66340) around two `ggml_sycl_tp_alloc_tmp(...,
-  alloc_role::KV, ...)` calls (gs 66356, 66358), which reach `unified_alloc`'s KV site;
-- `ggml_sycl_fattn_xmx_update_packed_k_from_set_rows` holds `g_packed_k_sidecar_mutex` (`fattn.cpp` 579) around
-  `unified_allocate_owner` preferring KV (`fattn.cpp` 616);
-- `vram_pool::allocate` holds its `mutex_` (`vram-pool.cpp` 39) around `unified_allocate_owner` preferring WEIGHT
-  (`vram-pool.cpp` 83); its callers are tests (`tests/test-vram-pool.cpp`).
-`unified_alloc`'s three sites (uc 22204, 22273, 22308) take no lock of their own before the zone call; the locks above
-are their callers'. The other callers hold none: the expert stages (uc 10404, 10823, 11303), gs 22820, 53363, 55757
-and 55787, `moe-stream-ring.cpp` 147 and 160, `fattn-buffers.cpp` 42, `fattn-onednn.cpp` 553, `fattn.cpp` 1683,
-`kv-offload.cpp` 489, `unified-kernel.cpp` 4890, uc 25941 and 30266. `unified_cache_arena_alloc_weight` (uc 29819),
-`unified_cache_kv_arena_alloc` (uc 29943) and `unified_cache_zone_alloc` (uc 30403) have no caller. No caller holds
-`g_cache_rw_mutex`, `g_runtime_alloc_mutex`, an allocator group's mutex, `deferred_frees_mutex_` or
-`marked_set_mutex_` at the allocation (the marked-set region uc 28520-28960 allocates nothing, and none of uc's 59
-`g_runtime_alloc_mutex` scopes allocates). Each caller's lock is safe to hold there for two reasons: a drop takes none
-of them (check 2), and the allocation each caller makes under its lock already takes every lock a drop takes. The one
-new edge, from a caller's lock to `retired_room_mutex_`, ends at a lock under which no ranked lock is taken.
-`partial_mutex_` is L5 and `retired_room_mutex_` is L4, so that edge takes a lower rank under a higher one. Canon's
-L4 row records it. It closes no cycle, and `load_partial_rows` already takes the L4 `g_cache_rw_mutex` shared under
-`partial_mutex_`. The owners are released after the list's lock goes, under the
-caller's lock. A release takes `g_cache_rw_mutex` shared (`get_cache_shared` through `unified_cache_zone_free`),
-`g_runtime_alloc_mutex` and the allocator group's mutex (`release_registered_allocation_owned`). Canon's L4 row names
-the callers' locks and the drop's, and the scratch-pool header comment (uh 7991-7993) is amended to say what a drop
-under that mutex runs. The check behind this, read at `d4afdf0442` (no build, nothing run):
+**What a default run pays** (no production caller passes `REVIVABLE` at BASE: the only uses are the comparisons in
+`retire_expert_entry_exact`, uc 12133 and 12135, and the mock; production retires pass three arguments, gs 5117, 49410,
+50501, 50627). The list is therefore empty on every production miss. At GREEN:
+- A placement that succeeds: one extra call frame (`zone_alloc` calls `zone_alloc_once`) and a local `zone_alloc_miss`.
+  `zone_alloc_once` is the old body; it adds two stores of `NO_ROOM` on the refusing exits only.
+- A refusal that is not for room (a closed zone, a failed registration): nothing more; the loop returns at once.
+- A miss for room in ONEDNN, RUNTIME or SCRATCH: one call, a `size == 0` test and two `arena_allocator_group_index`
+  switches; no atomic, no lock.
+- A miss for room in KV or WEIGHT: as above, then `unified_cache_is_graph_compute_active()` (one acquire load) and,
+  outside a graph compute, `ggml_sycl_graph_inflight_count()` (one load, a call into gs). Inside a graph compute it
+  returns there. Outside one it reads `zone_available(zone)` (a sum over the zone's chunk allocators' free figures, no
+  lock), takes `retired_room_mutex_` uncontended, finds the map empty, lets it go, and `release_retired_room_owners`
+  returns 0 at its empty test (no latch, no generation bump). `zone_alloc` then returns null as before.
+- Where a KV or WEIGHT miss happens in production: a full zone at load (an expert stage that falls back to a raw
+  device or host copy), at context creation (a KV or compute buffer the zone cannot place, which `unified_alloc` then
+  spills or refuses), and at prompt or decode time inside a graph (an expert stage, a sidecar, a ring slot), where it
+  stops at the two loads. A miss is the slow path in each case: what follows it (a raw device allocation, a host
+  fallback copy, a refusal with a log line) costs far more than the loads and the uncontended lock.
+- No timing pair is needed to merge it: the hit path changes by one call frame, and the added work is on a refusal
+  path that already falls back to something slower. The lead's guard is the device hook's run on the merge commit
+  (below). If the lead wants a timing pair anyway: one interleaved ABBA pair on the B50 (`level_zero:1`) with GPT-OSS
+  20B at full context, with a long real-text prompt arm, against BASE; a load-time stage that misses its zone is the
+  only place a difference could show.
+
+**Locks** (Q5). The miss takes `retired_room_mutex_` after `zone_alloc_once` let its allocator group's mutex go
+(`zone_alloc` takes it at uc 31894 and uc 31992, inside what becomes `zone_alloc_once`), so the order is (whatever the
+caller holds) then `retired_room_mutex_`, a leaf: under it the miss takes only a record handle's own spin lock, to read
+its use count (`mem-handle.cpp` 1024), and asks the SYCL runtime for the last write's status (uc 15806, no wait), which
+takes no lock of the cache's. A miss while a graph computes returns before that lock (the gate above), so a caller
+inside a graph compute gains no edge at all, whatever it holds.
+
+Callers of a KV or WEIGHT zone allocation that hold a lock at the allocation, at BASE (census
+`$S/agent-scratch/recut-t8a2-a1/census/lock-census-base.md`, read, not run):
+- outside a graph compute, so a miss reaches the list:
+  - `reserve_scratch_pool` holds `scratch_pool_mutex_` (uc 29511) at `zone_alloc(vram_zone_id::WEIGHT, total_bytes,
+    64, allocation_id, &exact)` (uc 29605) and at `unified_alloc` preferring WEIGHT (uc 29643); tests only (through
+    `unified_cache_reserve_scratch_pool`, uc 30307; `unified_cache_reserve_moe_q8_1_scratch`, uc 30431, has no caller);
+  - `sycl_device_pool::allocate` holds its `mutex_` (`device-pool.hpp` 140, through `device_pool_arena_alloc` at 144,
+    uc 31291-31295), and its one caller, `allocate_slot`, also holds `rw_mutex_` exclusively (uc 14010, the call at uc
+    14076); tests only;
+  - `allocate_slot` holds `rw_mutex_` around `unified_cache_zone_allocate_owner(device, vram_zone_id::WEIGHT, size)`
+    (uc 14090-14091); tests only (`test-mem-handle-wrong-device.cpp` 701, 756; `test-unified-cache-unpin-event.cpp`
+    623; `test-sycl-moe-handle-resolution.cpp` 124);
+  - `vram_pool::allocate` holds its `mutex_` (`vram-pool.cpp` 39) around `unified_allocate_owner` preferring WEIGHT
+    (`vram-pool.cpp` 83); tests only (`tests/test-vram-pool.cpp`);
+  - `ggml_sycl_run_runtime_context_transaction` (gs 21270) holds `g_tensor_inventory_mutex` (gs 21339, an L1 lock)
+    while it re-plans the PP MoE oneDNN ring (gs 22192, and the rollbacks at gs 22261, 22299, 22309, 22335):
+    `ggml_sycl_replan_pp_moe_onednn_ring` (gs 20894) reaches `reserve_pp_moe_onednn_scratch`, whose slots prefer KV
+    when planned (uc 26137-26141) and are allocated at uc 26182-26187 after its own `pp_moe_onednn_scratch_mutex_`
+    went (uc 26092-26108). Production, at context creation. Missing from the draft (present at `d4afdf0442`).
+- inside a graph compute, so the gate returns before the list's lock:
+  - `load_partial_rows` holds `partial_mutex_` (uc 26801, an L5 lock) around `unified_alloc` preferring WEIGHT (uc
+    26829); its callers are the split-mode secondary weight load (gs 82177) and `resolve_split_weight_ptr` (gs
+    126821), both reached in a graph (gs 82412, 131060);
+  - `init_dev1_kv_cache` holds `g_tp_dev1_kv_cache_mutex` (gs 66381) around two `ggml_sycl_tp_alloc_tmp(...,
+    alloc_role::KV, ...)` calls (gs 66397, 66399), which reach `unified_alloc`'s KV site (uc 22519); its one caller is
+    the TP row-parallel post-op (gs 67983);
+  - `ggml_sycl_fattn_xmx_update_packed_k_from_set_rows` holds `g_packed_k_sidecar_mutex` (`fattn.cpp` 581) around
+    `unified_allocate_owner` preferring KV (`fattn.cpp` 618); its caller is `ggml_sycl_op_set_rows` (`set_rows.cpp`
+    1131);
+  - `ExpertPrefetcher::hint` and `hint_batch` hold its `mutex_` (`expert-prefetch.cpp` 101, 226, 250) around
+    `hint_locked`'s `direct_stage_expert` (185); `moe_hybrid_init_once` (gs 6531) runs under `retryable_moe_init_mutex`
+    (gs 132458) and stages at gs 7137 and 7294; the MMVQ pre-allocations prefer WEIGHT (`mmvq.cpp` 17548, gs 124895)
+    under `g_sycl_graph_compute_mutex` (gs 132245) and `graph_mutex` (gs 132346), as every in-graph caller runs under
+    `graph_mutex` and usually `g_sycl_graph_compute_mutex`. Missing from the draft (present at `d4afdf0442`).
+`unified_alloc`'s three zone sites (uc 22415, 22484, 22519) take no lock of their own before the zone call;
+`unified_allocate_owner` (uc 23477, through uc 23338) and `unified_cache_zone_allocate_owner` (uc 30630-30656) take
+none either. The other callers hold none in their own frame: the expert stages (uc 10425, 10873, 11359, reached from
+the preload, gs 49563-50566, and in-graph), gs 22837, 53404, 55798 and 55828, `moe-stream-ring.cpp` 147 and 160,
+`fattn-buffers.cpp` 42, `fattn-onednn.cpp` 553, `fattn.cpp` 1785, `unified-kernel.cpp` 4890, uc 26152 and uc 30490.
+`unified_cache_arena_alloc_weight` (uc 30038), `unified_cache_kv_arena_alloc` (uc 30162) and `unified_cache_zone_alloc`
+(uc 30622) have no KV or WEIGHT caller; `unified_cache_zone_allocate` (uc 30661) has a test caller only.
+`kv-offload.cpp` 489 is host-pinned (492), not a zone caller. No caller holds `g_cache_rw_mutex`,
+`g_runtime_alloc_mutex`, an allocator group's mutex, `deferred_frees_mutex_` or `marked_set_mutex_` at the allocation
+(the marked-set region uc 28744-29184 allocates nothing, and none of uc's 59 `g_runtime_alloc_mutex` scopes allocates).
+
+Each caller's lock is safe to hold at a miss for two reasons: a drop takes none of them (check 2), and the allocation
+each caller makes under its lock already takes every lock a drop takes. The new edge from a caller's lock to
+`retired_room_mutex_` ends at a lock under which no ranked lock is taken. `g_tensor_inventory_mutex` is L1 and
+`retired_room_mutex_` L4, so that edge keeps the rank order. Of the callers below the gate, `partial_mutex_` is L5;
+it never reaches the list (in-graph), so the draft's recorded non-conformance of that edge no longer arises at BASE,
+but canon keeps naming it: a future out-of-graph caller of `load_partial_rows` would make it real, and it closes no
+cycle (`load_partial_rows` already takes the L4 `g_cache_rw_mutex` shared under `partial_mutex_`). The owners are
+released after the list's lock goes, under the caller's lock. A release takes `g_cache_rw_mutex` shared
+(`get_cache_shared` through `unified_cache_zone_free`), `g_runtime_alloc_mutex` and the allocator group's mutex
+(`release_registered_allocation_owned`). Canon's L4 row names the callers' locks and the drop's, and the scratch-pool
+header comment (uh 8067-8069) is amended to say what a drop under that mutex runs. The check behind this, read at BASE
+(no build, nothing run):
 1. **Who takes the callers' locks, and what they hold.** `g_cache_rw_mutex` (uc 916) and `g_runtime_alloc_mutex`
-   (uc 1292) are file-static in uc, so a taker holds one only through a uc frame on its stack.
-   - `scratch_pool_mutex_` has three takers. uc 9199, in `shutdown_resources`, which `~unified_cache` runs (uc 8836)
-     from `shutdown_unified_cache`'s `caches.clear()` (uc 27637), after that function's `g_cache_rw_mutex` scope (uc
-     27622-27633) has closed. uc 29287, `reserve_scratch_pool`, called by `unified_cache_reserve_scratch_pool` (uc
-     30083) and `unified_cache_reserve_moe_q8_1_scratch` (uc 30207) after each cache lookup let its lock go; the
-     first has only test callers (`tests/test-sycl-moe-q8-scratch.cpp` 103, 120, 127), the second none, and the
+   (uc 1294) are file-static in uc, so a taker holds one only through a uc frame on its stack.
+   - `scratch_pool_mutex_` has three takers. uc 9220, in `shutdown_resources`, which `~unified_cache` runs (uc 8856)
+     from `shutdown_unified_cache`'s `caches.clear()` (uc 27861), after that function's `g_cache_rw_mutex` scope (uc
+     27846-27857) has closed, and which `shutdown_unified_cache` also calls directly (uc 27835) with no global lock
+     held. uc 29511, `reserve_scratch_pool`, called by uc 30307 and uc 30431 after each cache lookup let its lock go;
+     the first has only test callers (`tests/test-sycl-moe-q8-scratch.cpp` 103, 120, 127), the second none, and the
      fixture tests call the method directly (`ggml/src/ggml-sycl/tests/test-unified-runtime-alloc.cpp` 1755, 1796,
-     1836, 1842, 1855, 1966).
-     uc 29449, `test_scratch_pool_owner`, which copies a handle. None holds either global lock.
-   - `sycl_device_pool::mutex_` (`device-pool.hpp` 85-353). `allocate` (140) runs from `allocate_slot` (uc 14016)
-     under `rw_mutex_`, and `allocate_slot` has only test callers
-     (`ggml/src/ggml-sycl/tests/test-mem-handle-wrong-device.cpp` 701, 756; `tests/test-unified-cache-unpin-event.cpp`
-     623). `owns` (225) runs from `release_entry_allocation_locked` (uc
-     17404) under `rw_mutex_`. `reset` (244) and `abandon` (267) run in `shutdown_resources` (uc 9362, 9366, 8977,
-     9049). `set_arena` (85) runs from `compute_arena_bind` and `compute_arena_unbind` (uc 33710, 33716), reached from
-     `ensure_planned_arena_zones` (uc 8588, 8780, 8790, 8812) and `release_for_no_live_model` (uc 33861, 33868; gs
-     11096, after its cache lookup). `seal` (110) runs from `unified_cache_seal_layout_pool` (uc 24864; gs 50738)
-     after its lookup. `is_arena_backed`, `sealed`, `can_fit`, the counters and `grow_one_chunk` (through
-     `pre_grow_layout_pool`, uh 5542) have no caller. None holds `g_runtime_alloc_mutex`. One holds `g_cache_rw_mutex`
-     exclusively: the constructor, under cache creation's lock (uc 21249, 21302, 26748), calls `set_bcs_queue` (uc
-     8025) and, through `ensure_planned_arena_zones` (uc 7982), `set_arena`, on a pool no other thread can reach (the
-     cache is published at uc 21204 after the constructor returns), and neither takes a lock under the pool's.
-   - The four other caller locks. `partial_mutex_`'s takers are uc 26590 (`load_partial_rows`, reached through
-     `unified_cache_load_partial_rows`, uc 26696, after its lookup let its lock go), uc 26672 (`get_split_weight_ptr`,
-     a lookup) and uc 26678 (`free_partial_entries`, whose wrapper uc 26726 has no caller).
-     `g_tp_dev1_kv_cache_mutex` (gs 66335), `g_packed_k_sidecar_mutex` (`fattn.cpp` 156) and `vram_pool::mutex_` are
-     defined and taken outside uc. None of the four is taken with `g_cache_rw_mutex` or `g_runtime_alloc_mutex` held,
-     and none is taken on a drop.
+     1836, 1842, 1855, 1966). uc 29673, `test_scratch_pool_owner`, which copies a handle. None holds either global
+     lock.
+   - `sycl_device_pool::mutex_` (`device-pool.hpp` 85-353). `allocate` (140) runs from `allocate_slot` (uc 14076)
+     under `rw_mutex_`, and `allocate_slot` has only test callers. `owns` (225) runs from
+     `release_entry_allocation_locked` (uc 17474) under `rw_mutex_`. `reset` (244) and `abandon` (267) run in
+     `shutdown_resources` (uc 9383, 9387, 8997, 9069). `set_arena` (85) runs from `compute_arena_bind` and
+     `compute_arena_unbind` (uc 33934, 33940), reached from `ensure_planned_arena_zones` (uc 8608, 8800, 8810, 8832)
+     and `release_for_no_live_model` (uc 34085, 34092; gs 11096, after its cache lookup). `seal` (110) runs from
+     `unified_cache_seal_layout_pool` (uc 25075; gs 50776) after its lookup. None holds `g_runtime_alloc_mutex`. One
+     holds `g_cache_rw_mutex` exclusively: the constructor, under cache creation's lock (uc 21460, 21513, 26959), calls
+     `set_bcs_queue` (uc 8045) and, through `ensure_planned_arena_zones` (uc 8002), `set_arena`, on a pool no other
+     thread can reach (the cache is published at uc 21415 after the constructor returns), and neither takes a lock
+     under the pool's.
+   - The other caller locks. `partial_mutex_`'s takers are uc 26801 (`load_partial_rows`, reached through
+     `unified_cache_load_partial_rows`, uc 26907, after its lookup let its lock go), uc 26883 (a lookup) and uc 26889
+     (`free_partial_entries`, whose wrapper uc 26937 has no caller). `g_tensor_inventory_mutex` (gs, L1),
+     `g_tp_dev1_kv_cache_mutex` (gs 66376), `g_packed_k_sidecar_mutex` (`fattn.cpp` 158), `vram_pool::mutex_`,
+     `ExpertPrefetcher::mutex_`, `retryable_moe_init_mutex`, `graph_mutex` and `g_sycl_graph_compute_mutex` are
+     defined and taken outside uc. None is taken with `g_cache_rw_mutex` or `g_runtime_alloc_mutex` held, and none is
+     taken on a drop.
    - Beneath them today. Under `scratch_pool_mutex_`, the reserve takes the allocator group's mutex and the arena
-     authority's (`zone_alloc`, uc 29381; `zone_free`, uc 29388, with `g_runtime_alloc_mutex` under the group's at uc
-     31618), `g_cache_rw_mutex` shared and `g_runtime_alloc_mutex` (`unified_alloc`, uc 29419: its lookup and uc
-     22636), and drops an owner on a failed resolve (uc 29430). Under the pool's `mutex_`: the group's mutex (144),
+     authority's (`zone_alloc`, uc 29605; `zone_free`, uc 29612, with `g_runtime_alloc_mutex` under the group's at uc
+     31842), `g_cache_rw_mutex` shared and `g_runtime_alloc_mutex` (`unified_alloc`, uc 29643: its lookup and uc
+     22847), and drops an owner on a failed resolve (uc 29654). Under the pool's `mutex_`: the group's mutex (144),
      `g_cache_rw_mutex` shared (the raw gate's lookup at 181; `device_pool_alloc_chunk` at 199, through
-     `unified_alloc`), `g_runtime_alloc_mutex` (uc 22636; `reset`'s `unified_free` at 248, uc 24247) and a whole
-     release (248). Under `rw_mutex_` in `allocate_slot`: the deferred walk's owner drops (uc 13952; `zone_free` uc
-     17878, owner reset uc 17885) and `unified_alloc` (uc 14030). Every lock a drop takes is already beneath each of
-     the three, and beneath each of the other four through that caller's own allocation under its lock.
+     `unified_alloc`), `g_runtime_alloc_mutex` (uc 22847; `reset`'s `unified_free` at 248, uc 24458) and a whole
+     release (248). Under `rw_mutex_` in `allocate_slot`: the deferred walk's owner drops (uc 14012, the default scope,
+     so no listed room goes; `zone_free` uc 18056, owner reset uc 18063) and `unified_alloc` (uc 14090). Under
+     `g_tensor_inventory_mutex`, the ring re-plan's `unified_alloc` takes the lookup's `g_cache_rw_mutex` shared,
+     `g_runtime_alloc_mutex` and the group's mutex. Every lock a drop takes is already beneath each of these, and
+     beneath each in-graph caller's lock through that caller's own allocation under it.
 2. **What a drop takes.** `release_retired_room_owners` calls `reset_owned_allocation()` (`mem-handle.cpp` 1740): the
    handle's spin lock (1743), let go; `*this = mem_handle{}` (1748), which drops the handle's arena authority lease
    (the authority's mutex, `mem-handle.cpp` 554; a kept room's handle holds no entry lease and no chunk lease, so
    `release_lease_state` reaches neither, 1510-1542); then `owner.reset()` (1749): `shared_alloc_owner::reset` (uc
-   1906), `alloc_owner_control::release_ref` (uc 1829), `allocation_release_coordinator::retire` (uc 1994),
-   `release_physical` (uc 2010, 1982), `release_registered_allocation_owned` (uc 1987, 23708).
-   `g_runtime_alloc_mutex` (uc 23715) is let go at uc 23761 before `unified_free_record` (uc 23777), whose zone arm
-   (uc 21502) calls `unified_cache_zone_free` (uc 30743): `get_existing_cache_for_device`, then `get_cache_shared`,
-   holds `g_cache_rw_mutex` shared for the lookup alone (uc 19972); `zone_free` (uc 30745) takes the group's mutex (uc
-   32155, 32184, 32217 or 32242), with the authority's mutex (uc 31598, `mem-handle.cpp` 505) and
-   `g_runtime_alloc_mutex` (uc 31618) under it. Then `g_runtime_alloc_mutex` again (uc 23796), and the coordinator's
-   `admission_mutex_` (uc 1938) or `retry_mutex_` (uc 2017), each a leaf. No hook runs on that arm: the host ledger
-   hook belongs to the HOST_CPU arm (uc 21477), and the claim pause is PRIVATE_TESTING (uc 23772). A drop takes none
-   of `scratch_pool_mutex_`, the pool's `mutex_`, `rw_mutex_` or `retired_room_mutex_`, and reaches no retained-store
-   publication and no lifecycle note.
-3. **`g_cache_rw_mutex` held already.** No caller of `zone_alloc(KV)` or `zone_alloc(WEIGHT)` holds it in either mode,
-   so a drop's shared acquisition is never a second one on its thread. Its shared sections (uc 19493, 19972, 21238,
-   21279, 24527, 24886, 25052, 26737, 27164, 27211, 27236, 27320, 27451, 30332, 30487, 30535, 30717, 30728) allocate
-   no KV or WEIGHT room. They are lookups, reads, an unpin (uc 25056, which takes `rw_mutex_` and allocates nothing),
-   the live-model mask, the load-end and load-abort notes, and the model-slot release. The last (uc 30728) drops owners
-   under the shared lock (`reclaim_weight_entries`'s `wait_then_release_queued_frees`, uc 18944), and each drop's
+   1908), `alloc_owner_control::release_ref` (uc 1831), `allocation_release_coordinator::retire` (uc 1996),
+   `release_physical` (uc 2012, 1984), `release_registered_allocation_owned` (uc 1989, 23919).
+   `g_runtime_alloc_mutex` (uc 23926) is let go at uc 23972 before `unified_free_record` (uc 23988), whose zone arm
+   (uc 21713) calls `unified_cache_zone_free` (uc 30967-30970): `get_existing_cache_for_device`, then
+   `get_cache_shared`, holds `g_cache_rw_mutex` shared for the lookup alone (uc 20183); `zone_free` (uc 32354) takes
+   the group's mutex (uc 32379, 32408, 32441 or 32466), with the authority's mutex (uc 31822, `mem-handle.cpp` 503-505)
+   and `g_runtime_alloc_mutex` (uc 31842) under it. Then `g_runtime_alloc_mutex` again (uc 24007; also uc 23991 on a
+   refused physical release), and the coordinator's `admission_mutex_` (uc 1940) or `retry_mutex_` (uc 2019), each a
+   leaf. No hook runs on that arm: the host ledger hook belongs to the HOST_CPU arm (uc 21688), and the claim pause is
+   PRIVATE_TESTING (uc 23983). A drop takes none of the callers' locks, nor `rw_mutex_` or `retired_room_mutex_`, and
+   reaches no retained-store publication and no lifecycle note.
+3. **`g_cache_rw_mutex` held already.** No caller of a KV or WEIGHT zone allocation holds it in either mode, so a
+   drop's shared acquisition is never a second one on its thread. Its shared sections (uc 19704, 20183, 21449, 21490,
+   24738, 25097, 25263, 26948, 27377, 27424, 27449, 27533, 27664, 30556, 30711, 30759, 30941, 30952) allocate no KV or
+   WEIGHT room. They are lookups, reads, an unpin (uc 25267, which takes `rw_mutex_` and allocates nothing), the
+   live-model mask, the load-end and load-abort notes, and the model-slot release. The last (uc 30952) drops owners
+   under the shared lock (`reclaim_weight_entries`'s `wait_then_release_queued_frees`, uc 19143), and each drop's
    `zone_free` takes `g_cache_rw_mutex` shared again. That second shared acquisition predates 8a, and 8a does not add
-   to it, since no miss runs there. Its exclusive ones are cache creation (uc 21249, 21302, 26748), whose constructor
-   (uc 7904-8147) allocates host memory only (uc 7945-7955), the budget setters (uc 21369-21392) and module unload (uc
-   27623). A cache under construction has an empty list, so a miss there would drop nothing.
-4. **No new cycle.** 8a-2's new edges run from each caller's lock to `retired_room_mutex_` and to a drop's locks.
-   Nothing but a handle's spin lock and the SYCL runtime's status query is beneath `retired_room_mutex_`, so no cycle
-   passes through it (the `partial_mutex_` edge above breaks the rank order, not the graph), and a drop's locks are
-   all beneath each caller's lock at `d4afdf0442` already (check 1): a cycle through them would exist there without
-   8a. The reserve already drops an owner under its mutex (uc 29430), which is why the header comment no longer says
-   every owner is released outside `scratch_pool_mutex_`: it names the published pool owner and the two kinds dropped
-   under the mutex.
+   to it, since no miss runs there. Its exclusive ones are cache creation (uc 21460, 21513, 26959), whose constructor
+   (uc 7924-8167) allocates host memory only (uc 7965-7975), the budget setters (uc 21580, 21589, 21603) and module
+   unload (uc 27847). A cache under construction has an empty list, so a miss there would drop nothing.
+4. **No new cycle.** 8a-2's new edges run from each out-of-graph caller's lock to `retired_room_mutex_` and to a drop's
+   locks. Nothing but a handle's spin lock and the SYCL runtime's status query is beneath `retired_room_mutex_`, so no
+   cycle passes through it, and a drop's locks are all beneath each caller's lock at BASE already (check 1): a cycle
+   through them would exist there without 8a-2. BASE already drops kept-room owners under a cache lock: 8a-1's
+   teardown pass releases them under `rw_mutex_` held exclusively (uc 17853-17871, reached through
+   `process_deferred_frees_locked`, uc 17935-17939), after letting the list's lock go; 8a-2 adds the same drop under
+   the callers' locks above. The reserve already drops an owner under its mutex (uc 29654), which is why the header
+   comment no longer says every owner is released outside `scratch_pool_mutex_`: it names the published pool owner
+   and the two kinds dropped under the mutex.
 
-**The tombstone.** After a miss takes a record, the entry still says it is retired, revivable and listed, and holds no
-owner. The next finalize finds the record gone and erases the entry (8a-1's choke point marks it
-`allocation_released_via_owner`, so nothing is released twice). A stage of the key before that finalize reaches the
-revive block, whose `revive_retired_entry_locked` finds the record gone and marks the entry; the block then erases it,
-and the stage goes on to copy the key afresh.
+**The tombstone.** After a miss takes a record, the entry still says it is retired, revivable and names the record,
+and holds no owner. The next finalize finds the record gone (`retired_room_listed_locked` false, uc 17761) and
+releases the entry, whose release takes the record back first (uc 17420-17421): the take-back finds it gone and marks
+the entry `allocation_released_via_owner` (uc 17844-17847), so nothing is released twice, and the finalize erases it.
+A stage of the key before that finalize reaches the revive block, whose `revive_retired_entry_locked` finds the record
+gone, marks the entry and answers false (uc 12234-12235); step 2's new arm in that block then erases it, and the stage
+goes on to copy the key afresh. At BASE that arm does not exist: the stage would copy and be refused at the
+publication, because a retired entry still sits under the key.
 
 **Acceptance criteria:**
-- [ ] RED, on 8a-1's tip plus step 1, the mock fails with these lines and no other new FAIL (expected, not run).
-  Expected FAIL lines that come from a multi-line `CHECK` or `CHECK_EQ` (1554 at 8a-1, from a two-line `CHECK_EQ`)
-  carry the line the compiler gives a multi-line macro call; score the RED by message text, not by line number.
-  `RUNTIME miss leaves a kept room` passes at RED, because no miss reclaims anything yet: it is a guard, and at GREEN
-  the negative control of the miss's group check. Its two lines read the same at RED and at GREEN.
-  `miss under graph compute` passes at RED too, a guard. It drives the flag arm. The in-flight arm has no seam and is
-  pinned by 8a-3.
+- [ ] RED, on BASE plus step 1, the mock fails with these lines and no other new FAIL (expected, not run). A FAIL that
+  comes from a multi-line `CHECK` or `CHECK_EQ` carries the line the compiler gives a multi-line macro call; score the
+  RED by message text, not by line number. `RUNTIME miss leaves a kept room` passes at RED, because no miss reclaims
+  anything yet: it is a guard, and at GREEN the negative control of the miss's group check. Its two lines read the
+  same at RED and at GREEN. So do the lines of `too large a miss takes no room`, a guard at RED and at GREEN the
+  negative control of the miss's fit test. `miss under graph compute` passes at RED too, a guard. It drives the flag
+  arm. The in-flight arm has no seam and is pinned by 8a-3. The teardown case's new `CHECK` (mock 1821-1824) passes at
+  RED and at GREEN, and so does the KV case's `room unchanged` check (mock 2216): at RED the KV allocation is refused
+  and the pass releases nothing.
   ```text
-  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1909: miss: the stage did not land in the WEIGHT zone
-  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1910: miss: the kept room is still listed after the miss
-  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1920: miss: the re-stage of the reclaimed key did not copy its source afresh
-  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1980: shared: the miss after the drain did not take the room
-  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1981: shared: the room is still listed after the miss that should take it
-  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2015: kv miss: the KV allocation was refused with a kept room listed
-  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2016: kv miss: the kept room is still listed after the KV miss
-  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2024: kv miss: the pass did not erase the reclaimed entry (got 1, want 0)
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2098: miss: the stage did not land in the WEIGHT zone
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2099: miss: the kept room is still listed after the miss
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2109: miss: the re-stage of the reclaimed key did not copy its source afresh
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2169: shared: the miss after the drain did not take the room
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2170: shared: the room is still listed after the miss that should take it
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2204: kv miss: the KV allocation was refused with a kept room listed
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2205: kv miss: the kept room is still listed after the KV miss
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2215: kv miss: the pass did not erase the reclaimed entry (got 1, want 0)
   test-sycl-lazy-reclaim-mock: 8 failure(s)
   ```
 - [ ] GREEN: the mock passes; the new lines read (expected, not run):
@@ -14909,35 +15184,55 @@ and the stage goes on to copy the key afresh.
     shared owner: stage in WEIGHT=0, room listed 1; after the drain: stage in WEIGHT=1, room listed 0
   a KV zone miss reclaims a kept WEIGHT room:
     full zone: KV allocation ok=1, kept room still listed 0
-    one pass: pending=0
+    one pass, the KV allocation held: pending=0, WEIGHT room unchanged 1
   a zone miss while a graph computes takes no kept room:
     under graph compute: WEIGHT allocation ok=0, kept room still listed 1
   a RUNTIME zone miss leaves a kept WEIGHT room listed:
     RUNTIME miss: allocation ok=0, kept room still listed 1, WEIGHT room unchanged 1
     re-stage of the kept key: ok=1 first byte=0x69
+  a WEIGHT zone miss no kept room can make fit takes none:
+    too large: WEIGHT allocation ok=0, kept room still listed 1, WEIGHT room unchanged 1
+    too large, re-stage of the kept key: ok=1 first byte=0x6b
   ...
   test-sycl-lazy-reclaim-mock: all ok
   ```
-- [ ] 8a-1's cases and Task 7's still pass, with the needles of 8a-1's Gotchas.
+  Each case is followed by run_case's `  settled: pending=0 zone_available=<start> graph-retained handles=0`.
+- [ ] 8a-1's cases, Task 7's and Task 13a-1's `source record` still pass, their printed lines unchanged (the needles
+  of 8a-1's Gotchas and 13a-1's).
 - [ ] The contracts in step 3 pass with the return codes given there.
 - [ ] Implementer, host-only: build the mock and every target that compiles uc (Gotchas, "The in-flight count"), then
   run the mock:
-  `./scripts/sycl-build.sh ggml-sycl test-sycl-lazy-reclaim-mock test-unified-cache-fast-path test-mem-handle-wrong-device test-mem-handle-byte-contract test-sycl-runtime-alloc && source /opt/intel/oneapi/setvars.sh --force && ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' --output-on-failure`.
+  ```bash
+  ./scripts/sycl-build.sh ggml-sycl test-sycl-lazy-reclaim-mock test-unified-cache-fast-path \
+      test-mem-handle-wrong-device test-mem-handle-byte-contract test-sycl-runtime-alloc
+  source /opt/intel/oneapi/setvars.sh --force
+  ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock(-pinned-refusal)?$' --output-on-failure
+  ```
   The four fixtures are built to prove they still link; running them is not part of this step.
 
 **Steps:**
 
-1. **RED: the seams and the cases.** The two seams are PRIVATE_TESTING declarations, so the RED compiles and fails
-   for the reason each case names.
+1. **RED: the seams and the cases.** The two seams are PRIVATE_TESTING declarations and definitions (uh after 5959,
+   uc after 18611), so the RED compiles, and it fails for the reason each case names. The RED carries no production
+   code:
+   - `test_expert_retired_room_listed` reads the list through 8a-1's `retired_room_listed_locked`, under `rw_mutex_`
+     shared;
+   - `test_retain_retired_room_owner_until_event` copies a listed record's owner under `rw_mutex_` shared and
+     `retired_room_mutex_` (the only copy of a listed owner, which is why the miss's count of one holds), and hands
+     it to `retain_handles_until_event` after both go.
+   The mock lines that need step 2 are the eight FAILs above. The new lines that print read differently at RED in the
+   values those FAILs name: the WEIGHT case's `full zone` and `re-stage` lines (a re-stage at RED revives, `first
+   byte=0x61`), the shared case's `after the drain` half, and the KV case's two lines (`KV allocation ok=0, kept room
+   still listed 1`; `pending=1, WEIGHT room unchanged 1`). The guards print as at GREEN. The header:
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.hpp b/ggml/src/ggml-sycl/unified-cache.hpp
-index d1853d21cd..231c354322 100644
+index 19a9c8137d..7b22bd6922 100644
 --- a/ggml/src/ggml-sycl/unified-cache.hpp
 +++ b/ggml/src/ggml-sycl/unified-cache.hpp
-@@ -5923,6 +5923,11 @@ class unified_cache {
-     // Whether the AOS device entry direct staging published for key is retired, in *retired, and kept by a revivable
-     // retire, in *revivable; false when there is none.
-     bool     test_expert_device_entry_retired(ggml_sycl_cache_id key, bool * retired, bool * revivable) const;
+@@ -5957,6 +5957,11 @@ class unified_cache {
+                                              uint64_t *         control_id,
+                                              size_t *           offset,
+                                              size_t *           verbatim_bytes) const;
 +    // Whether that entry's room is in the retired-room list, in *listed; false when there is no such entry.
 +    bool     test_expert_retired_room_listed(ggml_sycl_cache_id key, bool * listed) const;
 +    // Copies the owner of that entry's listed room into the retained store until `event`, as a fill's copy record
@@ -14947,12 +15242,14 @@ index d1853d21cd..231c354322 100644
      void     test_reset_evictions_latch() noexcept;
  #endif
 ```
+
+   The source:
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.cpp b/ggml/src/ggml-sycl/unified-cache.cpp
-index 5a015442b5..75973b3c84 100644
+index 83cbcff1a0..23a0c9d94c 100644
 --- a/ggml/src/ggml-sycl/unified-cache.cpp
 +++ b/ggml/src/ggml-sycl/unified-cache.cpp
-@@ -18522,6 +18522,37 @@ bool unified_cache::test_expert_device_entry_retired(ggml_sycl_cache_id key, boo
+@@ -18609,6 +18609,37 @@ bool unified_cache::test_expert_device_entry_source(ggml_sycl_cache_id key,
      }
      return true;
  }
@@ -14991,13 +15288,26 @@ index 5a015442b5..75973b3c84 100644
  
  uint64_t unified_cache::test_entry_pending_load_txn(ggml_sycl_cache_id key, ggml_layout_mode layout) const {
 ```
+
+   The mock:
 ```diff
 diff --git a/tests/test-sycl-lazy-reclaim-mock.cpp b/tests/test-sycl-lazy-reclaim-mock.cpp
-index e77bb80e90..f36ec94c6c 100644
+index dc39560438..0a5eff2f89 100644
 --- a/tests/test-sycl-lazy-reclaim-mock.cpp
 +++ b/tests/test-sycl-lazy-reclaim-mock.cpp
-@@ -1855,6 +1855,274 @@ void lazy_default_retire_unmarks_a_kept_entry(unified_cache * cache, sycl::queue
-     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "un-mark: the pass did not give the room back");
+@@ -1818,6 +1818,10 @@ void lazy_teardown_pass_releases_a_room_its_own_finalize_lists(unified_cache * c
+     q.wait();
+     // The stage copied, and the copy keeps its block's owner in the retained store, which a pass does not drain.
+     CHECK(drain_retained_handles(true), "teardown pass: the stage's retained copy did not drain");
++    // The lease kept the room off the list until now, so the listing below is the teardown pass's own.
++    bool listed_before = true;
++    CHECK(cache->test_expert_retired_room_listed(key, &listed_before) && !listed_before,
++          "teardown pass: the room was listed before the teardown pass");
+     cache->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
+     const bool kept_after_pass = cache->test_expert_device_entry_in_use(key, nullptr);
+     std::printf("  teardown pass: entry kept %d, pending=%zu zone_available=%zu (before the stage %zu)\n",
+@@ -2040,6 +2044,332 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
+              "source record: the retires and a pass did not give the room back");
  }
  
 +// Stages one zone expert and keeps it with a revivable retire, its room listed. False when the setup failed (the CHECK
@@ -15136,7 +15446,7 @@ index e77bb80e90..f36ec94c6c 100644
 +}
 +
 +// KV and WEIGHT share an allocator group, so a KV miss takes a kept WEIGHT room as a WEIGHT miss does. The next pass
-+// erases what the miss left of the kept entry, with nothing to release.
++// erases what the miss left of the kept entry, with nothing to release, while the KV allocation still holds the room.
 +void lazy_kv_miss_reclaims_a_kept_weight_room(unified_cache * cache, sycl::queue & q) {
 +    std::printf("a KV zone miss reclaims a kept WEIGHT room:\n");
 +    drain_deferred_frees(cache, q, "kv miss");
@@ -15159,14 +15469,21 @@ index e77bb80e90..f36ec94c6c 100644
 +        std::printf("  full zone: KV allocation ok=%d, kept room still listed %d\n", kv ? 1 : 0, listed ? 1 : 0);
 +        CHECK(static_cast<bool>(kv), "kv miss: the KV allocation was refused with a kept room listed");
 +        CHECK(!listed, "kv miss: the kept room is still listed after the KV miss");
++
++        // The pass erases what the miss left of the kept entry and releases nothing: the KV allocation may own the
++        // entry's old block now, and a release of the entry would free it under its new owner.
++        const size_t avail_full = cache->zone_available(vram_zone_id::WEIGHT);
++        cache->process_deferred_frees_public();
++        const size_t pending_after_pass = cache->retired_pending_count_for_test();
++        const bool   room_unchanged     = cache->zone_available(vram_zone_id::WEIGHT) == avail_full;
++        std::printf("  one pass, the KV allocation held: pending=%zu, WEIGHT room unchanged %d\n", pending_after_pass,
++                    room_unchanged ? 1 : 0);
++        CHECK_EQ(pending_after_pass, 0, "kv miss: the pass did not erase the reclaimed entry");
++        CHECK(room_unchanged, "kv miss: the pass gave back room the KV allocation holds");
 +        if (kv) {
 +            (void) kv.owner.reset();
 +        }
 +    }
-+    cache->process_deferred_frees_public();
-+    const size_t pending_after_pass = cache->retired_pending_count_for_test();
-+    std::printf("  one pass: pending=%zu\n", pending_after_pass);
-+    CHECK_EQ(pending_after_pass, 0, "kv miss: the pass did not erase the reclaimed entry");
 +
 +    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "kv miss");  // un-marks it if the miss did not
 +    q.wait();
@@ -15268,30 +15585,85 @@ index e77bb80e90..f36ec94c6c 100644
 +    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "runtime miss: the room did not all come back");
 +}
 +
++// A miss the free bytes and every ready kept room together cannot cover takes no room: it would give the rooms back
++// to the zone and still fail, and each kept entry would lose its revive. A guard: it holds before the reclaim lands
++// and after, and it is the negative control of the miss's fit test.
++void lazy_miss_too_large_to_fit_takes_no_room(unified_cache * cache, sycl::queue & q) {
++    std::printf("a WEIGHT zone miss no kept room can make fit takes none:\n");
++    drain_deferred_frees(cache, q, "too large");
++    host_source kept_src(q, 0x6b);
++    host_source again_src(q, 0x6c);  // other bytes: a copy would show them
++    CHECK(kept_src.ptr != nullptr && again_src.ptr != nullptr, "too large: malloc_host for a source failed");
++    if (!kept_src.ptr || !again_src.ptr) {
++        return;
++    }
++    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
++    const ggml_sycl_cache_id kept_key     = next_key();
++    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "too large")) {
++        return;
++    }
++    const size_t avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
++    {
++        // Larger than the whole arena: neither the free bytes nor the kept room can make it fit.
++        allocation_result weight = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::WEIGHT,
++                                                                     cache->arena_total_size() + EXPERT_BYTES, GRAIN);
++        bool              listed = false;
++        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
++        const bool unchanged = cache->zone_available(vram_zone_id::WEIGHT) == avail_kept;
++        std::printf("  too large: WEIGHT allocation ok=%d, kept room still listed %d, WEIGHT room unchanged %d\n",
++                    weight ? 1 : 0, listed ? 1 : 0, unchanged ? 1 : 0);
++        CHECK(!weight, "too large: a WEIGHT request larger than the arena was placed");
++        CHECK(listed, "too large: a miss that cannot fit took the kept room");
++        CHECK(unchanged, "too large: a miss that cannot fit gave WEIGHT room back");
++        if (weight) {
++            (void) weight.owner.reset();
++        }
++    }
++
++    direct_stage_result again = stage_expert(cache, q, kept_key, again_src.ptr, nullptr);
++    unsigned char       byte  = 0;
++    if (again.ok) {
++        again.event.wait_and_throw();
++        q.memcpy(&byte, again.ptr, 1).wait();
++    }
++    std::printf("  too large, re-stage of the kept key: ok=%d first byte=0x%02x\n", again.ok ? 1 : 0, byte);
++    CHECK(again.ok && byte == 0x6b, "too large: the re-stage of the kept key did not revive it");
++
++    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "too large");
++    q.wait();
++    CHECK(drain_retained_handles(true), "too large: the stage's retained copy did not drain");
++    cache->process_deferred_frees_public();
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "too large: the room did not all come back");
++}
++
  // Leaves one kept entry, its room held, for the shutdown, which must release it while the arena is still there, as
  // any retired entry's room is released there. Not a run_case case: it leaves the room on purpose.
  void leave_a_kept_room_for_the_shutdown(unified_cache * cache, sycl::queue & q) {
-@@ -1939,6 +2207,11 @@ int main(int argc, char ** argv) {
-     run_case("revive", lazy_rehit_revives_without_copy, cache, q);
-     run_case("no revive", lazy_restage_does_not_revive_a_default_retire, cache, q);
+@@ -2126,6 +2456,12 @@ int main(int argc, char ** argv) {
+     run_case("teardown pass lists and releases", lazy_teardown_pass_releases_a_room_its_own_finalize_lists, cache, q);
      run_case("default retire un-marks", lazy_default_retire_unmarks_a_kept_entry, cache, q);
+     run_case("source record", direct_stage_records_its_source_by_identity, cache, q);
 +    run_case("WEIGHT miss reclaims", lazy_weight_miss_reclaims_a_kept_room, cache, q);
 +    run_case("WEIGHT miss skips a shared room", lazy_weight_miss_skips_a_shared_room, cache, q);
 +    run_case("KV miss reclaims", lazy_kv_miss_reclaims_a_kept_weight_room, cache, q);
 +    run_case("miss under graph compute", lazy_miss_under_graph_compute_takes_no_room, cache, q);
 +    run_case("RUNTIME miss leaves a kept room", lazy_runtime_miss_leaves_a_kept_room, cache, q);
++    run_case("too large a miss takes no room", lazy_miss_too_large_to_fit_takes_no_room, cache, q);
      // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
      run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
               q);
 ```
 
+   Regenerate the static-storage inventory (the seams move uc and uh lines; line numbers only):
+   `python3 scripts/audit-sycl-static-storage.py` (rc 0), then `--check` (rc 0).
+
 2. **GREEN: the miss.** The header:
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.hpp b/ggml/src/ggml-sycl/unified-cache.hpp
-index 231c354322..2dcc2a287b 100644
+index 7b22bd6922..48311245c2 100644
 --- a/ggml/src/ggml-sycl/unified-cache.hpp
 +++ b/ggml/src/ggml-sycl/unified-cache.hpp
-@@ -6665,7 +6665,8 @@ class unified_cache {
+@@ -6699,7 +6699,8 @@ class unified_cache {
  
      // Sub-allocate from a zone. When allocation_id is non-zero, physical
      // allocation, exact authority registration, and token identity share the
@@ -15301,22 +15673,22 @@ index 231c354322..2dcc2a287b 100644
      void * zone_alloc(vram_zone_id                         zone,
                        size_t                               size,
                        size_t                               align = 256,
-@@ -6674,6 +6675,14 @@ class unified_cache {
+@@ -6708,6 +6709,14 @@ class unified_cache {
                        bool (*registry_commit)(void *, const arena_authority::allocation_record &, void *) noexcept = nullptr,
                        void *                               registry_context = nullptr);
  
 +    // A zone miss's reclaim for a request of `size` bytes: releases listed rooms whose record holds their owner alone
 +    // and whose last write reads done with no wait, oldest first, until the request's shortfall went back (the whole
-+    // request when the zone has the bytes but no block for them) or none is left, and returns the bytes that went back.
-+    // Takes nothing while a graph computes, and nothing for a zone outside KV and WEIGHT's allocator group; both are
-+    // checked before anything else, so a miss elsewhere costs a compare and an atomic load. Takes retired_room_mutex_
-+    // and no other lock, and drops the owners after letting it go.
++    // request when the zone has the bytes but no block for them), and returns the bytes that went back. It takes none
++    // when the free bytes and every such room together are short of the request: no reclaim can place it. Takes nothing
++    // for a zone outside KV and WEIGHT's allocator group, or while a graph computes; both are checked first, so such a
++    // miss costs a compare and at most two atomic loads. Takes retired_room_mutex_ alone; drops the owners after it.
 +    size_t reclaim_retired_room(vram_zone_id zone, size_t size);
 +
      // Free a sub-allocation from a zone (TLSF O(1) free with coalescing).
      // ptr must have been returned by zone_alloc. No size parameter —
      // TLSF recovers block size from the inline block_header.
-@@ -7344,6 +7353,18 @@ class unified_cache {
+@@ -7381,6 +7390,18 @@ class unified_cache {
      // on its barrier, reap, free, and count what reached the zone. No L1 lock.
      void finish_optional_layout_release(optional_layout_release & release, optional_layout_yield_result & result);
      using zone_registry_commit_fn = bool (*)(void *, const arena_authority::allocation_record &, void *) noexcept;
@@ -15335,7 +15707,7 @@ index 231c354322..2dcc2a287b 100644
      bool arena_register_exact(vram_zone_id zone, uint64_t allocation_id, size_t offset, size_t extent) noexcept;
      void arena_unregister_exact(vram_zone_id zone, size_t offset) noexcept;
      bool arena_record_allocation_locked(vram_zone_id zone, void * ptr, uint64_t allocation_id,
-@@ -8032,9 +8053,17 @@ class unified_cache {
+@@ -8069,9 +8090,17 @@ class unified_cache {
      mem_handle              scratch_pool_owner_;
      mutable std::mutex      scratch_pool_mutex_;
      std::condition_variable scratch_pool_cv_;
@@ -15356,7 +15728,7 @@ index 231c354322..2dcc2a287b 100644
      bool                    scratch_pool_release_in_progress_ = false;
  
      std::array<scratch_pool_region, kScratchPoolRegionCount> scratch_pool_regions_;
-@@ -8096,8 +8125,16 @@ class unified_cache {
+@@ -8133,8 +8162,18 @@ class unified_cache {
      // The retired-room list: the rooms revivable retires keep, by sequence, oldest first, which is the order a zone
      // miss takes them in. A listed entry stays retired and counted in retired_pending_count_ and retired_keys_, and the
      // finalize leaves it. retired_room_mutex_ guards the list alone and is a leaf below every other cache lock: it is
@@ -15367,11 +15739,13 @@ index 231c354322..2dcc2a287b 100644
 +    // only a record handle's spin lock (a leaf: a use count, a test's copy) and the SYCL runtime's event status query
 +    // run, and no owner is dropped. The miss drops the owners it took after letting it go, still under the caller's
 +    // lock: scratch_pool_mutex_ (reserve_scratch_pool()), rw_mutex_ and the layout pool's mutex (allocate_slot()),
-+    // partial_mutex_ (load_partial_rows()), and outside this class g_tp_dev1_kv_cache_mutex (ggml-sycl.cpp),
-+    // g_packed_k_sidecar_mutex (fattn.cpp) and vram_pool's mutex. A drop takes g_cache_rw_mutex shared and
-+    // g_runtime_alloc_mutex, one at a time, then the allocator group's mutex with the arena authority's mutex and
-+    // g_runtime_alloc_mutex under it: the allocation each of those callers makes under its lock already takes all of
-+    // them. The sequence is written only under rw_mutex_ held exclusively, where every listing happens.
++    // partial_mutex_ (load_partial_rows()), and outside this class g_tensor_inventory_mutex (ggml-sycl.cpp, a
++    // context's ring re-plan), g_tp_dev1_kv_cache_mutex (ggml-sycl.cpp), g_packed_k_sidecar_mutex (fattn.cpp) and
++    // vram_pool's mutex. A miss while a graph computes reaches neither this lock nor a drop, whatever its caller holds.
++    // A drop takes g_cache_rw_mutex shared and g_runtime_alloc_mutex, one at a time, then the allocator group's mutex
++    // with the arena authority's mutex and g_runtime_alloc_mutex under it: the allocation each of those callers makes
++    // under its lock already takes all of them. The sequence is written only under rw_mutex_ held exclusively, where
++    // every listing happens.
      retired_room_list  retired_rooms_;
      uint64_t           retired_room_sequence_ = 0;
      mutable std::mutex retired_room_mutex_;
@@ -15380,23 +15754,23 @@ index 231c354322..2dcc2a287b 100644
    The source:
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.cpp b/ggml/src/ggml-sycl/unified-cache.cpp
-index 75973b3c84..b1e368e4c2 100644
+index 23a0c9d94c..1b00b9f0f5 100644
 --- a/ggml/src/ggml-sycl/unified-cache.cpp
 +++ b/ggml/src/ggml-sycl/unified-cache.cpp
-@@ -10786,6 +10786,12 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
+@@ -10835,6 +10835,12 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id
                      result.event = entry.ready_event;
                  }
                  result.ok = true;
-+            } else if (it != entries_.end() && it->second.retired && it->second.allocation_released_via_owner) {
++            } else if (it != entries_.end() && it->second.retired && it->second.allocation_released_via_owner &&
++                       it->second.in_use_count.load() == 0 && it->second.state != cache_entry_state::EVICTING) {
 +                // A zone miss took the kept room: the revive found its record gone and marked the entry as holding
-+                // nothing. Nothing leases a listed entry, so nothing holds it: it goes here, as the next finalize would
-+                // erase it, and the miss below stages the key afresh instead of being refused at the publication.
++                // nothing. The finalize's own test holds, so it goes here, and the miss below stages the key afresh.
 +                remap_or_erase_id_mapping_locked(it->first.id, it->first);
 +                (void) erase_entry_locked(it);
              }
          }
          // The replaced mirror owns a cache lease: drop it with neither lock held.
-@@ -15352,6 +15358,11 @@ size_t unified_cache::evict_one(size_t /* new_size */) {
+@@ -15411,6 +15417,11 @@ size_t unified_cache::evict_one(size_t /* new_size */) {
          if (entry.state == cache_entry_state::EVICTING) {
              continue;  // Already being evicted asynchronously
          }
@@ -15408,7 +15782,7 @@ index 75973b3c84..b1e368e4c2 100644
          if (entry.state == cache_entry_state::IN_PROGRESS) {
              if (entry.has_ready_event && event_complete(entry.ready_event)) {
                  entry.state           = cache_entry_state::READY;
-@@ -17825,6 +17836,44 @@ size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
+@@ -17888,6 +17899,51 @@ size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
      return released;
  }
  
@@ -15446,6 +15820,13 @@ index 75973b3c84..b1e368e4c2 100644
 +            }
 +            it = next;
 +        }
++        // The free bytes and every ready room together are short of the request, so no reclaim can place it: taking
++        // the rooms would only cost each kept entry its revive. They stay listed.
++        if (free_bytes + bytes < size) {
++            while (!taken.empty()) {
++                retired_rooms_.insert(taken.extract(taken.begin()));
++            }
++        }
 +    }
 +    return release_retired_room_owners(taken);
 +}
@@ -15453,7 +15834,7 @@ index 75973b3c84..b1e368e4c2 100644
  #if defined(GGML_SYCL_PRIVATE_TESTING)
  bool unified_cache::test_retired_index_incomplete() const {
      std::shared_lock<std::shared_mutex> lock(rw_mutex_);
-@@ -31785,6 +31834,30 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
+@@ -31896,6 +31952,30 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
      if (allocation_id == 0) allocation_id = unified_cache_mint_retention_identity();
      if (allocation_id == 0) return nullptr;
  
@@ -15484,7 +15865,7 @@ index 75973b3c84..b1e368e4c2 100644
      // Audit-only: measure whether alloc/free time is even visible against graph
      // execution. Per the pre-registered rule (llama.cpp-iiff c-c1n3), if it is
      // noise the allocator question closes itself.
-@@ -31880,6 +31953,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
+@@ -31991,6 +32071,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
              if (exact) *exact = committed;
              return ptr;
          }
@@ -15492,7 +15873,7 @@ index 75973b3c84..b1e368e4c2 100644
          if (profile_active) {
              const size_t idx = static_cast<size_t>(zone);
              t_arena_pp_profile.zone_alloc_calls[idx]++;
-@@ -31957,6 +32031,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
+@@ -32068,6 +32149,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
          if (exact) *exact = committed;
          return ptr;
      }
@@ -15505,7 +15886,7 @@ index 75973b3c84..b1e368e4c2 100644
    The canon L4 row:
 ```diff
 diff --git a/docs/design/sycl-canonical-memory-architecture.md b/docs/design/sycl-canonical-memory-architecture.md
-index 22dad48735..5aff02f308 100644
+index 22dad48735..574265bb59 100644
 --- a/docs/design/sycl-canonical-memory-architecture.md
 +++ b/docs/design/sycl-canonical-memory-architecture.md
 @@ -1614,7 +1614,7 @@ The target lock inventory and mandatory order is concrete:
@@ -15513,14 +15894,13 @@ index 22dad48735..5aff02f308 100644
  | L2 | planned `device_execution_mutex[device]`; transitional `g_sycl_graph_compute_mutex` | ascending stable device ID |
  | L3 | planned `owner_registry_mutex` plus keyed `context_graph_mutex[ContextId]`; current `g_sycl_host_weight_extras_mutex`, `g_pending_kv_layer_masks_mutex`, `g_backend_context_by_device_mutex`, `sycl_ctx->graph_mutex`, `g_moe_expert_meta_mutex`, `g_expert_groups_mutex`, `g_expert_popularity_mutex`, `g_routing_indices_cache.mutex`, `moe_discovery_registry::mutex_` (`moe-discovery-state.hpp`), `g_moe_bias_state_mutex` | `(ModelId, ContextId, SessionId, SessionResetEpoch, GraphEpoch)` lexicographic |
 -| L4 | cache/queue registries and metadata: current global `g_cache_rw_mutex`, per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths), `direct_stage_mutex_`, `layer_state_mutex_`, `g_weight_cache_alloc_mutex`, `g_fp16_cache.mtx`, `g_moe_buffers_mutex`, `g_pipeline_copy_queue_mutex`, block-exec function-local `copy_queue_mutex`, `ggml_backend_sycl_context::control_host_allocs_mutex` (`common.hpp`), `managed_host_pinned_buffers_mutex()`, the MoE MMID workspace registry's `moe_mmid_workspace_registry::state::mutex` (`moe-mmid-workspace.cpp`), the retired-room list's `unified_cache::retired_room_mutex_` (taken under `rw_mutex_` and `direct_stage_mutex_` or with no cache lock, never under `deferred_frees_mutex_`; no listed lock is taken and no owner is dropped under it, and a teardown asks the SYCL runtime for an event's status there), and, last, the device cache's SCRATCH marked set `unified_cache::marked_set_mutex_` (taken before any pool call; the pinned pool's `mutex_` is the one listed lock named inside it) | device ID, ContextId (zero if absent), cache instance ID, then listed lock ordinal |
-+| L4 | cache/queue registries and metadata: current global `g_cache_rw_mutex`, per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths), `direct_stage_mutex_`, `layer_state_mutex_`, `g_weight_cache_alloc_mutex`, `g_fp16_cache.mtx`, `g_moe_buffers_mutex`, `g_pipeline_copy_queue_mutex`, block-exec function-local `copy_queue_mutex`, `ggml_backend_sycl_context::control_host_allocs_mutex` (`common.hpp`), `managed_host_pinned_buffers_mutex()`, the MoE MMID workspace registry's `moe_mmid_workspace_registry::state::mutex` (`moe-mmid-workspace.cpp`), the retired-room list's `unified_cache::retired_room_mutex_` (taken under `rw_mutex_` and `direct_stage_mutex_`, with no cache lock, or by a KV or WEIGHT zone miss after `zone_alloc` lets its allocator group's mutex go, under whatever lock the allocation's caller holds, never under `deferred_frees_mutex_` or `marked_set_mutex_`; no listed lock is taken and no owner is dropped under it, only a record handle's own spin lock, a leaf, to read its use count, and the SYCL runtime's event status query. The callers that hold a lock at such a miss: `scratch_pool_mutex_` (`reserve_scratch_pool`), `rw_mutex_` and the layout pool's `sycl_device_pool::mutex_` (`device-pool.hpp`; `allocate_slot`), `partial_mutex_` (`load_partial_rows`), `g_tp_dev1_kv_cache_mutex` (`ggml-sycl.cpp`, `init_dev1_kv_cache`), `g_packed_k_sidecar_mutex` (`fattn.cpp`) and `vram_pool::mutex_` (`vram-pool.cpp`). `partial_mutex_` is L5, so that miss takes this L4 lock under a higher rank: the recorded non-conformance of this lock. It closes no cycle, because no ranked lock is taken under this one; `load_partial_rows`'s own allocation already takes the L4 `g_cache_rw_mutex` shared under `partial_mutex_`. The miss drops the owners it took after letting this lock go, under the caller's lock. A drop takes `g_cache_rw_mutex` shared and `g_runtime_alloc_mutex`, one at a time, then the allocator group's mutex with the arena authority's mutex and `g_runtime_alloc_mutex` under it, all of which the allocation each of those callers makes under its lock already takes), and, last, the device cache's SCRATCH marked set `unified_cache::marked_set_mutex_` (taken before any pool call; the pinned pool's `mutex_` is the one listed lock named inside it) | device ID, ContextId (zero if absent), cache instance ID, then listed lock ordinal |
++| L4 | cache/queue registries and metadata: current global `g_cache_rw_mutex`, per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths), `direct_stage_mutex_`, `layer_state_mutex_`, `g_weight_cache_alloc_mutex`, `g_fp16_cache.mtx`, `g_moe_buffers_mutex`, `g_pipeline_copy_queue_mutex`, block-exec function-local `copy_queue_mutex`, `ggml_backend_sycl_context::control_host_allocs_mutex` (`common.hpp`), `managed_host_pinned_buffers_mutex()`, the MoE MMID workspace registry's `moe_mmid_workspace_registry::state::mutex` (`moe-mmid-workspace.cpp`), the retired-room list's `unified_cache::retired_room_mutex_` (taken under `rw_mutex_` and `direct_stage_mutex_`, with no cache lock, or by a KV or WEIGHT zone miss after `zone_alloc` lets its allocator group's mutex go, under whatever lock the allocation's caller holds, never under `deferred_frees_mutex_` or `marked_set_mutex_`; no listed lock is taken and no owner is dropped under it, only a record handle's own spin lock, a leaf, to read its use count, and the SYCL runtime's event status query. The callers that hold a lock at such a miss: `scratch_pool_mutex_` (`reserve_scratch_pool`), `rw_mutex_` and the layout pool's `sycl_device_pool::mutex_` (`device-pool.hpp`; `allocate_slot`), `partial_mutex_` (`load_partial_rows`), `g_tensor_inventory_mutex` (`ggml-sycl.cpp`, the runtime context transaction's ring re-plan, an L1 lock), `g_tp_dev1_kv_cache_mutex` (`ggml-sycl.cpp`, `init_dev1_kv_cache`), `g_packed_k_sidecar_mutex` (`fattn.cpp`) and `vram_pool::mutex_` (`vram-pool.cpp`). A miss while a graph computes takes neither this lock nor a drop, so the locks a graph compute holds (`g_sycl_graph_compute_mutex`, `graph_mutex`, the MoE init's `retryable_moe_init_mutex` and the expert prefetcher's `ExpertPrefetcher::mutex_`) gain no edge. `partial_mutex_` is L5, so a miss under it takes this L4 lock under a higher rank: the recorded non-conformance of this lock. Its callers run inside a graph compute today, where the miss returns before this lock, so the edge is latent until one runs outside. It closes no cycle, because no ranked lock is taken under this one; `load_partial_rows`'s own allocation already takes the L4 `g_cache_rw_mutex` shared under `partial_mutex_`. The miss drops the owners it took after letting this lock go, under the caller's lock. A drop takes `g_cache_rw_mutex` shared and `g_runtime_alloc_mutex`, one at a time, then the allocator group's mutex with the arena authority's mutex and `g_runtime_alloc_mutex` under it, all of which the allocation each of those callers makes under its lock already takes), and, last, the device cache's SCRATCH marked set `unified_cache::marked_set_mutex_` (taken before any pool call; the pinned pool's `mutex_` is the one listed lock named inside it) | device ID, ContextId (zero if absent), cache instance ID, then listed lock ordinal |
  | L5 | allocation/pool/work locks: first, the pinned host pool's `pinned_chunk_pool::mutex_` (`pinned-pool.hpp`; `grow_into` and the footprint reconcile nest `g_runtime_alloc_mutex` under it); current `vram_zone::alloc_mutex`, `staging_mutex_`, `dma_staging_mutex_`, `onednn_scratch_mutex_`, `pp_moe_onednn_scratch_mutex_`, `persistent_scratch_mutex_`, `prefetch_lifecycle_mutex_`, `prefetch_mutex_`, `partial_mutex_`, `g_runtime_alloc_mutex`, `g_offload_pool_mutex`, `g_offload_host_alloc_by_tag_mutex`, `g_pp_moe_onednn_scratch_slot_state[device].mutex`, the MoE CONTROL reservation ledger's file-local `g_mutex` (`moe-control-plan.cpp`), graph-local `arena_handles_mutex`, the host SCRATCH demand ledger's `host_scratch_ledger::mutex_` and the host holder plan's `host_holder_plans::mutex_` (both `host-zone-plan.hpp`), the host SCRATCH transactions' `unified_cache::host_scratch_txn_mutex_` (`unified-cache.hpp`), the ONEDNN zone plan's `unified_cache::onednn_zone_plan_mutex_` (`unified-cache.hpp`), the dense scratch plan table's `g_planned_load_terms.mutex` (`unified-cache.cpp`; after `onednn_scratch_mutex_`, which is held across a zone sizing that takes it), the placement plans' `g_lifecycle_plan_mutex` (`unified-cache.cpp`), the MMID workspace pools' `registry_pool_state::mutex` and `moe_mmid_workspace_pool::state::mutex` (`moe-mmid-workspace.cpp`), the lazy IO pool registry's `g_lazy_registry_mutex` (`lazy-io-pool.cpp`), the lazy row cache's per-shard `lazy_row_cache::shard::mutex` (`lazy-row-cache.cpp`), the lazy landing slab's per-slot `lazy_landing_slot::lock` (`lazy-io-pool.hpp`), the lazy IO engine's per-pool queue lock `lazy_io_engine::mutex` (`lazy-io-pool.cpp`), the lazy STORAGE decline record's `g_lazy_decline_mutex` (`unified-cache.cpp`), and, last, the retained-handle store's `retained_handle_state::mutex` (`mem-handle.cpp`) | device ID, zone enum, subsystem ordinal above, then allocation ordinal |
  | isolated C | planned `aggregate_completion_mutex[device]` for completion/quarantine queue mechanics | never co-held with L1-L5 or another C lock |
  | isolated D | current `g_residency_diag_mutex`, `g_sycl_canonical_checksum_mutex`, `g_sycl_alloc_trace_mutex`, the zone-reset audit's `zone_audit_state::mutex` (`unified-cache.cpp`), and planned `lifecycle_diagnostic_mutex` | never co-held with L1-L5/C or another D lock; format records before taking D |
 ```
 
-   The alloc-zone allowlist (without it the gate fails rc 1 with
-   `FAIL new L-CALLER unified-cache.cpp:<line> unified-cache.cpp::unified_cache::reclaim_retired_room::count-caller:owner_use_count#0`):
+   The allowlist:
 ```diff
 diff --git a/scripts/sycl-alloc-zone-contract/allowlist.json b/scripts/sycl-alloc-zone-contract/allowlist.json
 index 11b6e2c6e9..d645d289a8 100644
@@ -15543,25 +15923,27 @@ index 11b6e2c6e9..d645d289a8 100644
        "code": "G-CATCH",
 ```
 
-   Regenerate the static-storage inventory as in 8a-1 step 2.
+   Regenerate the static-storage inventory again after the last uc and uh edit (line numbers only).
 
-3. **The contracts**, as 8a-1's:
+3. **The contracts**, at the GREEN tip, with `/home/kainlan/miniconda3/bin` first on PATH, each from the checkout's
+   root (the return codes and totals measured on step 2's tree):
    ```bash
    export PATH=/home/kainlan/miniconda3/bin:$PATH
-   python3 scripts/audit-sycl-static-storage.py --check                        # rc 0 after step 2's regeneration
-   python3 tests/test-sycl-last-release-source.py                              # rc 0: 86 passed
+   python3 scripts/audit-sycl-static-storage.py --check                        # rc 0 after the step's regeneration
+   python3 scripts/audit-sycl-static-storage.py --check-classification         # rc 0
+   python3 -m pytest -q -p no:cacheprovider tests/test-sycl-last-release-source.py   # rc 0: 86 passed
    python3 tests/test-sycl-model-reclaim-release-source.py                     # rc 0: PASS
    python3 tests/test-sycl-model-reclaim-release-source.py --self-test         # rc 0: self-test PASS (53 mutants, 2 benign)
-   python3 tests/test-sycl-marked-set-lock-order-gate.py                       # rc 0: 60 passed
+   python3 -m pytest -q -p no:cacheprovider tests/test-sycl-marked-set-lock-order-gate.py   # rc 0: 60 passed
    GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py   # rc 0: PASS
-   python3 scripts/check-sycl-alloc-zone-contract.py --root .                  # rc 0: PASS (rc 1 without the allowlist entry)
-   python3 scripts/check-sycl-alloc-zone-contract.py --root . --witnesses      # rc 0: 51 check(s), 0 wrong
+   python3 scripts/check-sycl-alloc-zone-contract.py --root .                  # rc 0: PASS (rc 1 without step 2's entry)
+   python3 scripts/check-sycl-alloc-zone-contract.py --root . --witnesses      # rc 0: 51 checks, 0 wrong
    ```
 
 4. **Docs:**
 ```diff
 diff --git a/docs/backend/sycl-memory-design.md b/docs/backend/sycl-memory-design.md
-index 8050cb221c..28aefe5296 100644
+index ffdd238e2a..95c81581bb 100644
 --- a/docs/backend/sycl-memory-design.md
 +++ b/docs/backend/sycl-memory-design.md
 @@ -144,8 +144,10 @@ Terms:
@@ -15570,14 +15952,24 @@ index 8050cb221c..28aefe5296 100644
    nothing holding it moves its block's owner into a record of the list (`retired_rooms_`, under its own
 -  `retired_room_mutex_`), where a pass or another retire's finalize leaves it. `direct_stage_expert` for the same key
 -  and layout takes the room back and revives the entry with no copy. A default retire of the key withdraws the mark and
-+  `retired_room_mutex_`), where a pass or another retire's finalize leaves it. A KV or WEIGHT zone miss may take the
-+  record (`reclaim_retired_room`); the entry then holds nothing, and the next finalize or a stage of its key erases
-+  it. `direct_stage_expert` for the same key and layout takes a room still listed back and revives the entry with no
-+  copy. A default retire of the key withdraws the mark and
++  `retired_room_mutex_`), where a pass or another retire's finalize leaves it. A KV or WEIGHT zone miss outside a graph
++  compute may take the record (`reclaim_retired_room`); the entry then holds nothing, and the next finalize or a stage
++  of its key erases it. `direct_stage_expert` for the same key and layout takes a room still listed back and revives
++  the entry with no copy. A default retire of the key withdraws the mark and
    takes the room back, and the entry is then released as any retired entry is, never revived; a drop, an eviction, a
    model-scoped reclaim and a cache teardown (`reclaim_scope::ALL_READY`) also take it back or release it, once, through
    its owner. A room is listed only when its block is the entry's own whole WEIGHT zone block and its last write is
-@@ -205,9 +207,13 @@ fixes an item deletes it here and rewrites every passage that names it: search t
+@@ -158,7 +160,8 @@ Terms:
+ - *Reap* (today's code): the deferred-free walk erases a ready retired entry and returns its room, or releases a ready
+   deferred free. A revivable retire whose room the walk lists (the first term) is not reaped: the entry stays.
+ - *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire; a
+-  revivable retire whose room it lists ends later, at a revive, a release of the entry or a teardown.
++  revivable retire whose room it lists ends later, at a revive, a release of the entry, a teardown, or the finalize
++  after a zone miss took its room.
+ - *Re-hit*: a later lookup of the same key.
+ 
+ **Where reclaim happens, under the design.**
+@@ -206,9 +209,13 @@ fixes an item deletes it here and rewrites every passage that names it: search t
  `.claude/rules/sycl-backend.md` for the item's title, for "eager reap", and for the section titles "Pre-allocate up
  front, reclaim lazily" and "Reclaim is lazy"; when the last item goes, delete the "today's code still reaps eagerly"
  sentence in `CLAUDE.md`.
@@ -15586,35 +15978,43 @@ index 8050cb221c..28aefe5296 100644
 -  room. The two figures and the same-call reclaim are the design, not today's code.
 +- *A miss reclaims only RECLAIMABLE rooms, and no reader counts a reclaimable figure.* A KV or WEIGHT miss in
 +  `unified_cache::zone_alloc` takes listed rooms that nothing else holds, oldest first, whose last write reads done
-+  with no wait (`reclaim_retired_room`), and tries again; under graph compute it takes none. It does not take the
-+  group's queued zone frees, and a miss in the ONEDNN, RUNTIME and SCRATCH zones and in the host zones'
-+  `pinned_chunk_pool::zone_alloc` reclaims nothing and returns null. No placement or admission reader counts
-+  reclaimable room. The two figures, the deferred-free half of the miss and the other zones' reclaim are the design,
-+  not today's code.
++  with no wait (`reclaim_retired_room`), and tries again; it takes none while a graph computes, or when the free bytes
++  and those rooms together are short of the request. It does not take the group's queued zone frees, and a miss in
++  the ONEDNN, RUNTIME and SCRATCH zones and in the host zones' `pinned_chunk_pool::zone_alloc` reclaims nothing and
++  returns null. No placement or admission reader counts reclaimable room. The two figures, the deferred-free half of
++  the miss, a miss during a graph compute and the other zones' reclaim are the design, not today's code.
  - *Eager full reap at synchronize.* `ggml_backend_sycl_synchronize` calls `process_deferred_frees_public()` whenever
    frees are pending. That call runs `process_deferred_frees_locked`: `finalize_retired_entries_locked` erases every
-   ready retired entry and returns its room, and the deferred walk releases every ready deferred free, zone blocks and
+   ready retired entry and returns its room, except that it lists a revivable retire's room and keeps the entry, and
 ```
 
 **Gotchas:**
-- **The retry reuses the identity.** `zone_alloc` mints it once; an attempt refused for room registered nothing under
-  it (`NO_ROOM` is set only where no allocator had a block, before any registration), and `unified_alloc`'s
-  publication context reads `attempted == false` after such a refusal, so the retry is a first attempt to it.
+- **The retry reuses the identity.** `zone_alloc` mints it once (uc 31865-31866); an attempt refused for room
+  registered nothing under it (`NO_ROOM` is set only where no allocator had a block, before any registration), and
+  `unified_alloc`'s publication context reads `attempted == false` after such a refusal, so the retry is a first
+  attempt to it.
 - **Profiling counters count a refused attempt and then a placement.** `zone_alloc_once` counts each attempt; a miss
-  that reclaims shows one failure and one success in the PP profile and one `zone_alloc_failed` timeline event.
-- **Fragmentation.** `want` is the shortfall in total bytes, computed inside `reclaim_retired_room` after its group
-  and graph checks, or the whole size when the zone has the bytes but no block. Each pass of the loop takes rooms
-  until `want` or the list's end, so a fragmented zone can empty the list before it fits. That is a full zone, as at
-  `d4afdf0442`. The rooms went back to the zone, so nothing leaks, but each kept entry taken is then a tombstone, and
-  its revive is lost even though the request failed. Until 8b, the miss takes kept rooms even when the group's ready
-  queued zone frees would cover the shortfall. 8b puts those frees first in the same loop (Ruling 14, moment 1:
-  deferred frees first, then rooms).
+  that reclaims shows one failure and one success in the PP profile and one `zone_alloc_failed` timeline event; the
+  zone-audit timer times each attempt.
+- **Fragmentation, and a request that cannot fit.** `want` is the shortfall in total bytes, computed inside
+  `reclaim_retired_room` after its group and graph checks, or the whole size when the zone has the bytes but no block.
+  When the free bytes and every ready room together are short of the request (one larger than the zone, or than what
+  the list can give back), the scan puts every record it extracted back, still under the list's lock, and the miss
+  takes nothing: the `too large` guard. Otherwise each pass of the loop takes rooms until `want` or the list's end, so
+  a fragmented zone can empty the list before it fits. That is a full zone, as at BASE. The rooms went back to the
+  zone, so nothing leaks, but each kept entry taken is then a tombstone, and its revive is lost even though the
+  request failed. Until 8b, the miss takes kept rooms even when the group's ready queued zone frees would cover the
+  shortfall. 8b puts those frees first in the same loop (Ruling 14, moment 1: deferred frees first, then rooms), and
+  its fit test counts them with the rooms.
 - **`has_evictions_` and the generation.** `release_retired_room_owners` latches and bumps once per reclaim that took
   a room, as the finalize would have for the entry it releases. The finalize that later erases the tombstone latches
-  again; both are the same latch.
-- **`evict_one` must skip a listed entry.** Its device-to-host copy would read the block with an event the miss does
-  not see. No mock case drives `evict_one` (it needs the legacy budget path): the skip is pinned by 8a-3's source
-  contract, not by a case.
+  again; both are the same latch. The latch disables graph replay and persistent TG until the next model load, so the
+  first production REVIVABLE caller (T15) owes a measurement of what a reclaim at load or context creation costs the
+  decode that follows.
+- **`evict_one` must skip an entry that names a record.** Its device-to-host copy would read the block with an event
+  the miss does not see. No mock case drives `evict_one` (it needs the legacy budget path): the skip is pinned by
+  8a-3's source contract, not by a case. The skip tests `retired_room_sequence` itself and does not call
+  `take_back_retired_room_locked`, so 8a-1's assert there is not reached.
 - **A new `owner_use_count()` caller needs its allowlist entry in the same commit.** The alloc-zone gate's clause (l)
   fails on any caller outside `mem-handle.*` that has no `L-CALLER` entry. Its `L-FREE` half stays quiet here because
   the count only picks which records to extract; the release is in `release_retired_room_owners`, through the
@@ -15623,30 +16023,49 @@ index 8050cb221c..28aefe5296 100644
   its queue; the seam's retained record must not hold up anything the cache submits on `q`.
 - **The KV case is the least sure** (see Not checked).
 - **The in-flight count is a function `ggml-sycl.cpp` defines.** `ggml_sycl_graph_inflight_count()` is declared in
-  `common.hpp` (412), which uc includes (uc 11), and defined at gs 2668. uc already calls functions gs defines
-  (`ggml_backend_sycl_weights_evictable`, uc 7179, defined at gs 13782; `ggml_sycl_get_moe_info`, uc 24774, gs 31967),
+  `common.hpp` (408), which uc includes (uc 11), and defined at gs 2668. uc already calls functions gs defines
+  (`ggml_backend_sycl_weights_evictable`, uc 7199, defined at gs 13782; `ggml_sycl_get_moe_info`, uc 24985, gs 31984),
   so the call adds no new kind of link edge. The four fixtures that list `unified-cache.cpp` among their own sources
-  close its symbols through the static `ggml-sycl` (`ggml/src/ggml-sycl/CMakeLists.txt` 3428-3431):
-  `test-unified-cache-fast-path` (3433), `test-mem-handle-wrong-device` (3648), `test-mem-handle-byte-contract`
-  (3931) and `test-sycl-runtime-alloc` (3974). The mock links the backend's object copy
-  (`ggml-sycl-q1-route-test-objects`, 9059, through `ggml-sycl-private-fixtures`, 9071). Build all of them, not the
+  close its symbols through the static `ggml-sycl` (`ggml/src/ggml-sycl/CMakeLists.txt` 3440-3443):
+  `test-unified-cache-fast-path` (3445), `test-mem-handle-wrong-device` (3660), `test-mem-handle-byte-contract`
+  (3943) and `test-sycl-runtime-alloc` (3986). The mock links the backend's object copy
+  (`ggml-sycl-q1-route-test-objects`, 9071, through `ggml-sycl-private-fixtures`, 9083). Build all of them, not the
   mock alone (the acceptance command). The in-flight arm has no mock seam; 8a-3 pins it.
+- **The static-storage inventory churns in both steps.** Regenerate after the last uc or uh edit of each step;
+  `--check` rc 1 means stale, not wrong. Task 13a-2 regenerates the same file: the second of the two to merge
+  regenerates it again.
+- **The lead's MOCK needles.** No needle of the merge hook's MOCK arm (`$S/fmcp/wave1b-merge-hook.sh`; its needle
+  test `$S/fmcp/wave1-mock-needles-test.sh`) changes: no line 8a-2 adds matches one, and the lines 8a-1, Task 7 and
+  13a-1 print are unchanged. Add the new lines as one fixed-string block, each counted exactly once (`grep -acF`, as
+  the source-record block counts its six): `full zone: stage ok=1 in WEIGHT=1, kept room still listed 0`;
+  `re-stage of the reclaimed key: ok=1 first byte=0x63`; `shared owner: stage in WEIGHT=0, room listed 1; after the
+  drain: stage in WEIGHT=1, room listed 0` (one line); `full zone: KV allocation ok=1, kept room still listed 0`;
+  `one pass, the KV allocation held: pending=0, WEIGHT room unchanged 1`; `under graph compute: WEIGHT allocation
+  ok=0, kept room still listed 1`; `RUNTIME miss: allocation ok=0, kept room still listed 1, WEIGHT room unchanged 1`;
+  `re-stage of the kept key: ok=1 first byte=0x69`; `too large: WEIGHT allocation ok=0, kept room still listed 1, WEIGHT
+  room unchanged 1`; `too large, re-stage of the kept key: ok=1 first byte=0x6b` (each on one line). The case titles go
+  into the hook's printed-something list, with `a WEIGHT zone miss no kept room can make fit takes none:` among them.
 
-**Lead device arms:** as 8a-1's, once at 8a-2's tip and once on its merge commit. A device run cannot reach the reclaim
-(no production REVIVABLE caller, so the list stays empty, and until T10 no miss during a graph compute would take a room
-anyway): its value is the guard that `zone_alloc`'s new loop changed nothing. The lead may add one interleaved ABBA pair
-on the B50 with GPT-OSS 20B at full context, with a long real-text prompt arm, against 8a-1's tip: `zone_alloc` is on
-every expert stage. It is not required by the design (the hit path adds one call frame and a local), and the first
-timing pair the list owes belongs to the first production REVIVABLE caller.
+**Lead device arms** (as 8a-1's, the lead's decision c-79s5): each arm of the merge hook once, on the merge commit, and
+none at the tip. `zone_alloc` is the path of every zone allocation, so the arms that load a model are this part's guard
+that the new loop changed no placement and no token, each against its base reference: among them the Mistral count gate
+on both cards (MC1, MC0), the GPT-OSS B50 chat gate and its long real-text prompt (GG, GL), Qwen on the B70 (QD, QS) and
+Inkling (R5A, IK). `sycl-moe-expert-loan` (LOAN) runs once there as well (the head's device-suite window, narrowed on
+2026-12-03, llama.cpp-qxue: Task 8a is outside it), and it must pass: a red run stops the merge and reopens
+llama.cpp-qxue. MOCK counts the needles above. No production caller passes REVIVABLE, so the list stays empty on a card,
+and until T10 no miss during a graph compute would take a room anyway. A device run cannot reach the reclaim: the mock
+is its only positive control until a production REVIVABLE caller exists. No timing pair is required ("What a default run
+pays").
 
-**Commits** (as 8a-1's):
+**Commits** (path-scoped, `git commit -F <msgfile> -- <paths>`; each message ends with the implementer's own
+`Co-Authored-By:` trailer):
 - RED: `test(sycl): a KV or WEIGHT zone miss must take a kept room nothing else holds (llama.cpp-5d4z)`. Paths:
   `ggml/src/ggml-sycl/unified-cache.hpp`, `ggml/src/ggml-sycl/unified-cache.cpp`,
-  `tests/test-sycl-lazy-reclaim-mock.cpp`.
+  `tests/test-sycl-lazy-reclaim-mock.cpp`, `docs/backend/sycl-static-storage-inventory.csv`.
 - GREEN: `sycl: a KV or WEIGHT zone miss reclaims the oldest ready kept rooms, then tries again (llama.cpp-5d4z)`.
   Paths: `ggml/src/ggml-sycl/unified-cache.hpp`, `ggml/src/ggml-sycl/unified-cache.cpp`,
   `docs/design/sycl-canonical-memory-architecture.md`, `scripts/sycl-alloc-zone-contract/allowlist.json`,
-  `docs/backend/sycl-static-storage-inventory.csv`.
+  `docs/backend/sycl-static-storage-inventory.csv`. The body says no production caller passes REVIVABLE.
 - Docs: `docs(sycl): the memory design says a KV or WEIGHT miss takes kept rooms (llama.cpp-5d4z)`. Paths:
   `docs/backend/sycl-memory-design.md`.
 
@@ -15661,19 +16080,16 @@ timing pair the list owes belongs to the first production REVIVABLE caller.
   ok=0" at GREEN too. Then stop and report the refusal's cause to the lead with the run's output. Do not drop or weaken
   the case without the lead's ruling: it is the only probe of the KV half.
 - The RUNTIME case's route, read, not run: `unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::RUNTIME,
-  ...)` reaches `unified_alloc`'s zone site (uc 22273) with the spill forbidden, and `zone_alloc(RUNTIME)` refuses at
-  the single-allocator exit, which sets `NO_ROOM`; RUNTIME's allocator group is not WEIGHT's, so the reclaim returns
-  at its first check. With that check removed (the mutant this case catches) the miss takes the kept room, and three
-  of the case's CHECKs fire: `took the kept WEIGHT room`, `gave WEIGHT room back` and `did not revive it` (the
-  re-stage stages afresh and reads `first byte=0x6a`). The mutant's lines:
-  `  RUNTIME miss: allocation ok=0, kept room still listed 0, WEIGHT room unchanged 0` and
-  `  re-stage of the kept key: ok=1 first byte=0x6a`. Counted in the case at 8a-2's RED (mock 2073-2124): seven
-  `CHECK`s and one `CHECK_EQ`; `CHECK(!runtime)`, the two set-up `CHECK`s, the drain's and the closing `CHECK_EQ`
-  hold under the mutant (read, not run).
-- Every caller of a KV or WEIGHT zone allocation and the lock it holds (the list in "Locks": the seven lock holders,
-  the expert stages at uc 10404, 10823 and 11303, the rest by file and line) was read, not run.
-  `unified_cache_arena_alloc_weight` and `unified_cache_kv_arena_alloc` have no caller. The lock check in "Locks" was
-  read, not run under a lock-order tool.
+  ...)` reaches `unified_alloc`'s zone site (uc 22484) with the spill forbidden, and `zone_alloc(RUNTIME)` refuses at
+  the single-allocator exit, which sets `NO_ROOM`; RUNTIME's allocator group is not WEIGHT's
+  (`arena_allocator_group_index`, uc 31749-31757), so the reclaim returns at its first check. With that check removed
+  (the mutant this case catches) the miss takes the kept room, and three of the case's CHECKs fire: `took the kept
+  WEIGHT room`, `gave WEIGHT room back` and `did not revive it` (the re-stage stages afresh and reads `first
+  byte=0x6a`). The mutant's lines: `  RUNTIME miss: allocation ok=0, kept room still listed 0, WEIGHT room unchanged 0`
+  and `  re-stage of the kept key: ok=1 first byte=0x6a`.
+- The lock census (above) was read, not run under a lock-order tool. Not traced: whether upstream llama or
+  ggml-backend callers of the buffer-type allocators hold a lock of their own; call chains deeper than one level for
+  the stage functions; trace xstp's 3(ii) at BASE.
 - A stage path other than `direct_stage_expert` meeting a tombstone under its key (a register with
   `replace_existing`, uc 13406): it reads `!retired` and is refused at the publication until the next finalize
   erases the tombstone. Read, not exercised.
@@ -15683,6 +16099,9 @@ timing pair the list owes belongs to the first production REVIVABLE caller.
 ### Task 8a-3: The retired-room list's source contract (llama.cpp-w8xp)
 
 **Status:** not drafted. Its section is drafted when 8a-2 is merged; until then the ticket carries the pins below.
+Re-anchored on 2026-12-03 by recut-t8a2-a1 on 8a-1 as built and 8a-2 as re-cut, both at `4d77e75005` (the
+tracker's c-s3l7 and the quality review's C1 and C3). This block replaces the description's "Pins" and c-2xeh's
+list.
 
 **Track:** C3  **Depends on:** 8a-2.  **Must merge before:** T15 (`llama.cpp-c797`).
 
@@ -15691,50 +16110,107 @@ timing pair the list owes belongs to the first production REVIVABLE caller.
 ticket. This part adds a Python contract and its registration, which no case of the suite reads.
 
 ```text
-Pins (each with at least one mutant in --self-test):
-- The finalize is the only lister. Revive, default retire, release_entry_allocation_locked and the three ALL_READY
-  teardown sites take a listed room back exactly once.
-- The finalize keeps a listed room only while retired_revivable holds.
-- release_entry_allocation_locked takes a listed room back before any release.
-- Every erase_entry_locked of a retired entry is preceded by release_entry_allocation_locked or by the revive block's
+Pins (each with at least one mutant in --self-test; lines at 4d77e75005 plus 8a-2):
+- The finalize is the only lister: list_retired_room_locked has one caller, finalize_retired_entries_locked. The
+  record has the fields owner, bytes and last_write_event, and no zone.
+- take_back_retired_room_locked asserts retired_room_sequence != 0 before it touches the list, and each of its three
+  callers tests the sequence first: the default retire's un-mark arm, revive_retired_entry_locked and
+  release_entry_allocation_locked. Revive, default retire and release_entry_allocation_locked take a listed room back
+  exactly once.
+- The teardown order in process_deferred_frees_locked: the finalize first; then, under reclaim_scope::ALL_READY only,
+  release_retired_rooms_after_drain_locked(); and the second finalize only inside `if (that returned true)`. The
+  DEFERRED_WALK pass runs one finalize and releases no listed room. release_retired_rooms_after_drain_locked returns
+  bool; release_retired_room_owners returns the bytes.
+- The three ALL_READY sites: shutdown_resources and release_for_no_live_model pass ALL_READY unconditionally, each
+  after its own drain. shutdown_unified_cache's pre-census pass passes ALL_READY only in the branch where
+  drain_all_queues_noexcept() returned true, and the default scope otherwise. No other caller passes ALL_READY.
+- The finalize keeps a listed room only while retired_revivable holds and retired_room_listed_locked reads true.
+- release_entry_allocation_locked takes a listed room back before any release, and before its
   allocation_released_via_owner test.
-- evict_one skips an entry with retired_room_sequence != 0 before any copy.
+- Every erase_entry_locked of a retired entry is preceded by release_entry_allocation_locked, or sits in the arm of
+  direct_stage_expert's revive block that tests `retired && allocation_released_via_owner` after
+  revive_retired_entry_locked answered false (8a-2's revive-erase).
+- evict_one skips an entry with retired_room_sequence != 0 before any copy, and before it calls anything that takes
+  the record back.
 - Every read or write of retired_rooms_ is under retired_room_mutex_. retired_room_sequence_ is written only under
   rw_mutex_ held exclusively.
 - Inside every scope that holds retired_room_mutex_ there are only:
-  - map operations on retired_rooms_ (find, count, extract, and insert of node handles);
+  - map operations on retired_rooms_ and on the miss's local list of taken records (find, count, extract, and
+    insert of node handles);
   - owner_use_count();
   - reclaim_event_ready_nonblocking();
-  - under PRIVATE_TESTING, the seam's copy into an empty local.
+  - under PRIVATE_TESTING, the two seams' reads: test_expert_retired_room_listed's lookup, and
+    test_retain_retired_room_owner_until_event's copy of an owner into an empty local, which is handed to the
+    retained store after the scope.
   No other mutex is named or locked, there is no wait, and nothing is allocated: list_retired_room_locked builds its
   record before the guard.
 - No mem_handle move or assignment into a record's owner, no reset_owned_allocation(), and no record destruction
-  inside such a scope. Owners move in before the guard and out after it, and taken records are released by
-  release_retired_room_owners() after the scope.
-- reclaim_retired_room has one caller, zone_alloc. The call comes after zone_alloc_once returned NO_ROOM and outside
-  zone_alloc_once's group-lock scope. It returns before it takes retired_room_mutex_:
-  - when the zone is outside the WEIGHT allocator group;
-  - when the graph gate is set: unified_cache_is_graph_compute_active() or
-    ggml_sycl_graph_inflight_count() != 0.
+  inside such a scope. Taken records are released by release_retired_room_owners() after the scope.
+- The owner's move before the guard (quality review C1). list_retired_room_locked moves the entry's owner into the
+  local node, then takes retired_room_mutex_ (uc 17820-17822 at 4d77e75005). If std::mutex::lock threw
+  std::system_error there, unwinding would drop the block's owner behind no event, and the entry would keep a
+  retired_room_sequence naming a record never inserted. take_back_retired_room_locked does not share this: it moves
+  the owner out after the guard. Recommended choice, recorded here: accept the risk and pin the order. lock() throws
+  only on an error the operating system reports, and a relock by this thread, the one error a program could cause,
+  is excluded by the leaf rule. uc takes every other mutex the same way and has no catch (const std::system_error &)
+  (0 at 4d77e75005): a catch here would handle, for one lock, a failure no other lock handles.
+  The pin: in list_retired_room_locked the owner's move comes after the sequence's write and immediately before the
+  guard, with no call between them that can throw but the guard's lock().
+- reclaim_retired_room has one caller, zone_alloc. The call comes after zone_alloc_once returned null with
+  zone_alloc_miss::NO_ROOM, and outside zone_alloc_once's group-lock scopes. It returns before it takes
+  retired_room_mutex_:
+  - when the size is 0 or the zone is outside the WEIGHT allocator group (arena_allocator_group_index);
+  - when the graph gate is set: unified_cache_is_graph_compute_active() or ggml_sycl_graph_inflight_count() != 0.
+    Both arms, in that order, before zone_available(). The in-flight arm has no mock seam, so this pin is its only
+    test.
+  After its scan, still under the lock, it puts every record it extracted back into retired_rooms_ when the free
+  figure it read plus the extracted bytes is below the size (the fit test; the mock's too-large guard is its
+  negative control).
+  zone_alloc_once sets NO_ROOM only at its two exits where no allocator had a block, before any registration under
+  the identity.
 - The release path takes no lock that a caller of a KV or WEIGHT allocation holds:
   - release_registered_allocation_owned releases g_runtime_alloc_mutex before unified_free_record;
   - get_cache_shared's shared hold covers the lookup only;
   - unified_free_record's zone arm, unified_cache_zone_free and zone_free name none of rw_mutex_,
     direct_stage_mutex_, deferred_frees_mutex_, marked_set_mutex_, scratch_pool_mutex_, sycl_device_pool::mutex_,
-    partial_mutex_, retired_room_mutex_, g_tp_dev1_kv_cache_mutex, g_packed_k_sidecar_mutex or vram_pool::mutex_.
+    partial_mutex_, retired_room_mutex_, g_tensor_inventory_mutex, g_tp_dev1_kv_cache_mutex,
+    g_packed_k_sidecar_mutex or vram_pool::mutex_.
 - No call that can allocate KV or WEIGHT sits inside a scope that holds g_cache_rw_mutex (either mode),
   g_runtime_alloc_mutex, an allocator group mutex or retired_room_mutex_. Such calls are zone_alloc, unified_alloc,
   unified_allocate, unified_allocate_owner, unified_cache_zone_allocate_owner, device_pool_arena_alloc, and
   ggml_sycl_tp_alloc_tmp with the KV role.
-- The set of locks held across such a call, scanned over ggml/src/ggml-sycl, equals the set canon's L4 clause for
-  retired_room_mutex_ names. Today that set is scratch_pool_mutex_, rw_mutex_, sycl_device_pool::mutex_,
-  partial_mutex_, g_tp_dev1_kv_cache_mutex, g_packed_k_sidecar_mutex and vram_pool::mutex_. A new lock-holding caller
-  fails until canon names it, and an L5 holder fails unless canon records it as the non-conformance.
+- The lock holders. The set of locks held across such a call, scanned over ggml/src/ggml-sycl, equals the union of
+  the two lists canon's L4 clause for retired_room_mutex_ names, each by its identifier:
+  - the callers that hold a lock at such a miss: scratch_pool_mutex_, rw_mutex_, sycl_device_pool::mutex_,
+    partial_mutex_, g_tensor_inventory_mutex, g_tp_dev1_kv_cache_mutex, g_packed_k_sidecar_mutex and
+    vram_pool::mutex_;
+  - the locks a graph compute holds: g_sycl_graph_compute_mutex, graph_mutex, retryable_moe_init_mutex and
+    ExpertPrefetcher::mutex_.
+  Canon does not split the first list by graph compute, and the pin does not test the split. The census's split, for
+  the reader: outside a graph compute, where a miss reaches the list, scratch_pool_mutex_, rw_mutex_,
+  sycl_device_pool::mutex_, vram_pool::mutex_ and g_tensor_inventory_mutex (the runtime context transaction's ring
+  re-plan, gs 21339 and 22192 at 4d77e75005); the other three inside one, where the gate returns first.
+  A new lock-holding caller fails until canon names it. An L5 holder fails unless canon records it as the
+  non-conformance, as it records partial_mutex_. The scan follows calls one level deep, as the census did. A deeper
+  holder is a finding to add to canon, not a pass.
+- The tests-only allocators stay tests-only, or canon gains their caller: reserve_scratch_pool (through
+  unified_cache_reserve_scratch_pool), allocate_slot, vram_pool::allocate and unified_cache_zone_allocate have no
+  production caller at 4d77e75005.
 - The alloc-zone allowlist entry E-L-RETIRED-ROOM-SOLE-OWNER keeps count 1: one owner_use_count call, in
-  reclaim_retired_room.
+  reclaim_retired_room. The allowlist's other L-CALLER entry, the loan's, is unchanged.
+- reclaim_retired_room extracts a record only inside one if whose condition is owner_use_count() == 1 &&
+  reclaim_event_ready_nonblocking() on that record's last_write_event, under retired_room_mutex_. No mock case can
+  list a room whose last write is pending (a device expert stage publishes its entry IN_PROGRESS with the fill as its
+  ready event, and the finalize lists it only once that event completed), so this pin is the readiness arm's only
+  test.
 Registered as a ctest per .claude/rules/ctest-registration.md (pure Python, labelled like the existing source
 contracts). The plan section is drafted when T8a-2 is merged.
 ```
+
+Not in 8a-3: the holder report's split of listed rooms from pending retired entries (quality review C3,
+`arena_report_holders`). It belongs with the could-be-free figure (Task 8e or 8f), which is the first reader that has
+to tell kept room from pending frees. It is proposed as its own ticket in the re-cut's report
+(`$P/recut/task-8a-0qj1-report.md`, "Proposed tickets").
 
 ### Task 8b: a miss in any VRAM group also reclaims that group's ready deferred zone frees
 
@@ -17025,9 +17501,10 @@ refusal lines gain `retired_pending=`.
 - [ ] The Python contract passes: both refusal format strings in uc carry `retired_pending=`, `zone_alloc`'s
   declaration carries `__builtin_FUNCTION()` and `__builtin_LINE()`, and the `[ZONE-RECLAIM-REFUSED]` print sits
   under `ext_alloc_trace_enabled()`. It also keeps T8a's teardown witness: `process_deferred_frees_public(
-  reclaim_scope::ALL_READY)` appears exactly twice in uc (uc 8747 and 33167). `--self-test` runs three mutants (the
-  trace gate, the site default, one teardown drain back to the default scope), each of which must fail the check. Run
-  it as `ctest --test-dir build -R '^test-sycl-lazy-reclaim-refusal-source$' --output-on-failure`.
+  reclaim_scope::ALL_READY)` appears exactly twice in uc (uc 9154 and 34042 at `4d77e75005`; the module unload's
+  conditional pass at uc 27819 spells it `unified_cache::reclaim_scope::ALL_READY`). `--self-test` runs three mutants
+  (the trace gate, the site default, one teardown drain back to the default scope), each of which must fail the check.
+  Run it as `ctest --test-dir build -R '^test-sycl-lazy-reclaim-refusal-source$' --output-on-failure`.
 - [ ] The line prints only under the trace; at default verbosity nothing changes (the comment at uc 7409-7412 says why
   a default line would be a false alarm today).
 - [ ] T7, T8a and T8b mock cases still pass, built against T8c's uh (T8c adds no mock case; its cases are in gs),
@@ -17995,11 +18472,12 @@ boundary with nothing owed takes no lock. Three scopes name who frees what (Ruli
 - `BOUNDARY`, the synchronize's scope, runs the same walk as `DEFERRED_WALK`. After A-1 the two differ only in who
   calls them. `BOUNDARY` is the synchronize's guarded call, which this task's contract pins (the guard, the record
   before it, its place before the loan). On a profiling run that record has observed what the walk reads.
-- `ALL_READY`, which T8a defines (its step 10) and T8c extends to the host zones, is used only at teardown (uc 8747,
-  33167). It is the one scope whose device walk does not skip the zone frees: it runs the full walk, then reclaims
-  every ready listed room of every group and host zone, with `after_device_drain = true`. This task changes it only
-  by that: its walk keeps today's full release. Both sites have waited for the device first
-  (`drain_all_queues_noexcept()` uc 8712, `submit_barrier_all().wait()` uc 33139), so T6's
+- `ALL_READY`, which T8a defines (8a-1 step 2) and T8c extends to the host zones, is used only at teardown (uc 9154,
+  34042 and, after a drain that completed, the module unload's pass at uc 27819, all at `4d77e75005`). It is the one
+  scope whose device walk does not skip the zone frees: it runs the full walk, then reclaims every ready listed room
+  of every group and host zone, with `after_device_drain = true`, then finalizes again when a room was taken. This
+  task changes it only by that: its walk keeps today's full release. Each site has waited for the device first
+  (`drain_all_queues_noexcept()` uc 9118, `submit_barrier_all().wait()` uc 34014, the unload's drain uc 27806), so T6's
   `reclaim_event_ready_nonblocking` may query a profiling queue's events there (Ruling 13), and every record is ready
   except a leased one, which is a real holder.
 
@@ -20956,7 +21434,8 @@ Facts that contradict the brief:
 4. gs ~48806 is `configure_expert_preload`. `direct_stage_expert` is uc ~10290-10760, and the device stage call is
    gs 49327-49337.
 5. After an admit or a refill, the device entry records no source: `src_ptr` is null (uc 12233 `entry.src_ptr =
-   nullptr;`; uc 12701 at `d4afdf0442`) and T13a-1's `src_control_id`, `src_offset` and `src_verbatim_bytes` stay 0. An
+   nullptr;`; uc 12701 at `d4afdf0442`, 12761 at `4d77e75005`) and T13a-1's `src_control_id`, `src_offset` and
+   `src_verbatim_bytes` stay 0. An
    admitted expert is therefore never recognised as "staged from the mapping" until T14b's refill records the mapping's
    owner control id, the member's offset and its bytes as verbatim (T13a-2 compares those, never `src_ptr`).
 6. The ring's copies are in moe-stream-plan.cpp `stage_window` (492-599, copy at 565-568). moe-stream-ring.cpp only
@@ -21158,39 +21637,42 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 ### Task 13a: A device expert lent to the file mapping it was staged from goes back with no copy, by its source's identity (llama.cpp-8n7q and llama.cpp-5r7p, in two parts)
 
-**Status:** re-anchored on `d4afdf0442` (local master on 2026-11-30) by draft-t13a-a1, 2026-11-30 to 2026-12-02, and
-split into 13a-1 and 13a-2 after plan review rv-t13a-plan-a1 (FAIL: 0 Critical, 2 Important, 9 Minor), by the lead's
-decision on that review's finding 1; corrected after plan review rv-t13a-plan-a2 (FAIL: 0 Critical, 1 Important,
-8 Minor), whose two diffs are in the patches verbatim and whose finding 3 the lead decided as option (a). Not started.
-Each part was written as a RED patch and a GREEN patch against a scratch checkout of `d4afdf0442`; the four patches,
-applied in order (13a-1 RED, 13a-1 GREEN, 13a-2 RED, 13a-2 GREEN), reproduce the drafter's edited tree byte for byte,
-and each passes `git apply --check` on the state before it, at `d4afdf0442` and at master `302cfeb132` (2026-12-02,
-which contains the `dcce9cda2c` the reviews checked; the report's "Against master" has each result). Measured on the
-scratch trees, each once, niced:
-- `clang-format-19 --style=file --lines=A:B` on every changed hunk of every C++ file, at each of the four states: no
-  change left (the two re-lays it proposed are in the patches: 13a-2's fixture stage call, and the mock's
-  `allocation_result block = ...`, which the longer request size beside it re-aligns). Every added line is 120
-  columns or fewer in C++ and 125 or fewer in Python (flake8's limit here), and the two edited contracts carry no
-  flake8 finding the base does not.
-- the source contracts of each part's step 3, at the base and at each of the four states, with the return codes in the
-  report. Every one is as this section expects. The static-storage `--check` reads the inventory CSV stale at every
-  state (line and evidence columns only; `--check-classification` rc 0), so each commit that moves uc or gs lines
-  carries it regenerated.
+**Status:** 13a-1 (llama.cpp-8n7q) is implemented and review-complete at `56401d0679` (range `302cfeb132..56401d0679`,
+tracker comment c-kjs6), merged with Task 8a-1 into `task/lr-t8a-1` as `e56336bd02`, and on master since the gated
+merge `d0d6b6206d` (2026-12-03; llama.cpp-8n7q is closed); it did not land exactly as drafted, and its own status
+line says where the code departs from its hunks. 13a-2 (llama.cpp-5r7p) is not started.
+It was re-cut by recut-t13a2-a1 on 2026-12-03 on `4d77e75005` (`task/lr-t8a-1`: 13a-1's tip, Task 8a-1 and Task
+21e-1, merged). Call that commit BASE below. Master (`d0d6b6206d`, tree `5ecf604f25`) also carries Task 14c-1 and
+differs from BASE in nine files: the plan, `mem-ops.cpp`, `mem-ops.hpp`, a comment in uh (10462-10463, same line
+count), `ggml/src/ggml-sycl/tests/test-sycl-file-mapped-bounce.cpp`, `tests/CMakeLists.txt`,
+`tests/test-sycl-mem-copy-mapped-bounce-source.py`, `tests/test-sycl-memcpy-site-census-source.py` and
+`docs/design/sycl-mmap-host-tier.md`. Of those, 13a-2 edits uh only, away from that comment, so every BASE line below
+holds there. Both patches apply there with `git apply --check` and give other trees than the report's (RED
+`241eeae1cf`, GREEN `22bcb10bae`); at GREEN there, loan-source (`490 passed`), dsl-source, lifecycle, the static
+`--check` and `--check-classification`, the memcpy census and the mapped-bounce contract pass (plan review
+rv-t13a2-recut-a1). Compare a tree you build with the tree of the state you applied to, not with the report's.
+History: drafted on `d4afdf0442` by draft-t13a-a1, 2026-11-30 to 2026-12-02, split into 13a-1 and 13a-2 after plan
+review rv-t13a-plan-a1 (FAIL: 0 Critical, 2 Important, 9 Minor), by the lead's decision on that review's finding 1;
+corrected after plan review rv-t13a-plan-a2 (FAIL: 0 Critical, 1 Important, 8 Minor), whose two diffs went into the
+patches verbatim and whose finding 3 the lead decided as option (a).
 
-The C++ was not compiled, and neither the mock nor the device suite was run: every mock line and every device result
-below is *expected, not run*.
+13a-2's re-cut is two patches on BASE, RED then GREEN; each passes `git apply --check` on the state before it (the
+re-cut's report has the trees). Measured on the scratch trees, each once, niced:
+- `clang-format-19 --style=file --lines=A:B` on every changed range of every C++ file, at RED and at GREEN: no change
+  left. Every added line is 120 columns or fewer.
+- the host-only contracts of 13a-2's step 3, at BASE, at RED and at GREEN, with the return codes in the report. The
+  loan-source pytest reads `468 passed` at BASE, `20 failed, 470 passed` at RED and `490 passed` at GREEN. The
+  static-storage `--check` reads the inventory CSV stale after each step's edits (line and evidence columns only), so
+  RED and GREEN each carry it regenerated; the re-cut's trees carry the regenerated CSV.
 
-**Lines drift.** Every `file:line` in prose here is at `d4afdf0442`. Master is now `dcce9cda2c`; there every uh cite
-is +8; uc 1804-1808 is +2 (1806-1810) and every other uc cite (all lie in 5340-39615) +20; gs cites below 16337 are
-+0 (3966-7294), from 22164 to 40284 +17 (22783-32564), from 40292 to 40355 +24 (40326), and from 40356 on +25
-(43087-59635, S1-PRELOAD and `ggml_sycl_mapped_buffer_owner` among them, and 77424). Master does not touch hpp,
-loan.cpp, the mock, loan-source, dsl-source or `docs/backend/sycl-mapped-expert-drop-spike.md`. Master has since
-moved to `302cfeb132` (Task qt6x's merge), which changes gs only from `dcce9cda2c`'s line 86064 on, past every cite and
-every hunk here, and leaves the plan as it was: every figure above holds there too. 13a-1 moves uh 5048-5916 by +18
-and uc 11121-17382 by +34 for 13a-2 (the loan, uc 12198-12510 at the base, is 12232-12544 at 13a-1's tip), and
-nothing 13a-2 edits in gs, hpp, loan.cpp or dsl-source. A hunk header in a step is at the state
-its patch applies to: 13a-1's RED at `d4afdf0442`, each later patch at the state the one before it leaves. Re-find
-every anchor by the text quoted beside it; a line number is a hint.
+The C++ of 13a-2 was not compiled, and neither the mock nor the device suite was run for it: every mock line and every
+device result in 13a-2's part is *expected, not run*.
+
+**Lines.** Every `file:line` in 13a-1's part is at `d4afdf0442`, where it was planned; the status line of 13a-1 gives
+the places as built, at BASE. Every `file:line` in this umbrella and in 13a-2's part is at BASE. A hunk header in a step
+of 13a-2 is at the state its patch applies to: RED at BASE, GREEN at RED's tree. Re-find every anchor by the text quoted
+beside it; a line number is a hint. Plan lines (`plan N`) in this umbrella and in 13a-2's part are master's plan at
+`2c02539c0f`; 13a-1's are the plan as it stood when 13a-1 was drafted.
 
 uc = `ggml/src/ggml-sycl/unified-cache.cpp`, uh = `ggml/src/ggml-sycl/unified-cache.hpp`, gs =
 `ggml/src/ggml-sycl/ggml-sycl.cpp`, hpp = `ggml/src/ggml-sycl/ggml-sycl-test.hpp`, loan.cpp =
@@ -21200,28 +21682,26 @@ uc = `ggml/src/ggml-sycl/unified-cache.cpp`, uh = `ggml/src/ggml-sycl/unified-ca
 **Why two parts (the lead's decision on rv-t13a-plan-a1's finding 1).** The first draft answered "was this device entry
 staged from this member's mapping?" by comparing the entry's stored `src_ptr` with the range of the allocation the
 member's owner holds. That uses an address as an identity. `CLAUDE.md` ("SYCL Memory Ownership": a raw pointer is a
-transient view, never stored as an owner or used as a key), Task 7b's fact 2 (plan 12278-12284) and the revive's
-comment (uc 12169-12170, "an address is not an identity") reject that, and the comparison was sound only behind two
+transient view, never stored as an owner or used as a key), Task 7b's fact 2 (plan 12347-12352) and the revive's
+comment (uc 12224-12225, "an address is not an identity") reject that, and the comparison was sound only behind two
 fences nothing pins: load-scoped keys (unified-cache-key.hpp 61-65) and a mapping that lives as long as its load's
 entries can be looked up. So no address is compared as an identity: the entry records its source's identity when it
 is staged (13a-1), and the loan and the query compare that (13a-2).
 
 | Part | Behaviour | RED vehicle | Leaves working |
 |------|-----------|-------------|----------------|
-| 13a-1 (llama.cpp-8n7q) | Direct staging's device publication records on the entry the owner control id of the allocation its source lay in, the source's offset in that allocation, and how many of the entry's bytes are the source's verbatim. S1-PRELOAD hands the stage its tensor's file mapping as that owner. The opt-in mapped-parity report counts, as `recorded`, the compared experts whose record agrees with the address it reads. | mock `run_case("source record", ...)`, read through the new PRIVATE_TESTING reader `test_expert_device_entry_source`; loan-source's `claim_stage_records_its_source_by_identity` and 9 mutants; on a real load, the lead's parity arm (`recorded=6144`) | Only the opt-in parity report reads the three fields, as a diagnostic figure: no default behaviour changes. |
-| 13a-2 (llama.cpp-5r7p) | A loan member whose owner is the file mapping its device entry recorded as its source keeps no copy; `expert_device_staged_from` answers the same test ahead of the loan. | device suite `sycl-moe-expert-loan`, case `loan_from_its_mapping_copies_nothing`; loan-source's `claim_mapped_member_keeps_no_copy` and 19 mutants | No production caller hands the loan a mapping owner: T13b does. |
+| 13a-1 (llama.cpp-8n7q), done | Direct staging's device publication records on the entry the owner control id of the allocation its source lay in, the source's offset in that allocation, and how many of the entry's bytes are the source's verbatim. S1-PRELOAD hands the stage its tensor's file mapping as that owner, by const reference (an empty handle records none). The opt-in mapped-parity report counts, as `recorded`, the compared experts whose record agrees with the address it reads. | mock `run_case("source record", ...)`, read through the PRIVATE_TESTING reader `test_expert_device_entry_source`; loan-source's `claim_stage_records_its_source_by_identity` with its mutants, and the claim that the stage takes its owner by reference with its two; on a real load, the lead's parity arm (`recorded=6144`) | Only the opt-in parity report reads the three fields, as a diagnostic figure: no default behaviour changes. |
+| 13a-2 (llama.cpp-5r7p) | A loan member whose owner is the file mapping its device entry recorded as its source keeps no copy; `expert_device_staged_from` answers the same test ahead of the loan. Direct staging and the loan's source test bound a source's place in its owner with one range helper. | device suite `sycl-moe-expert-loan`, case `loan_from_its_mapping_copies_nothing`; loan-source's `claim_mapped_member_keeps_no_copy` and 19 mutants | No production caller hands the loan a mapping owner: T13b does. |
 
 **Merge order:** 13a-1, then 13a-2 (in the tracker llama.cpp-5r7p depends on llama.cpp-8n7q). Both before T13b, T14b
 and T18a, which read `host_mapped`, `expert_device_staged_from`, the fixture helpers or the record.
 
 **Order against Track C.**
-- 13a-1 has no device suite. It shares three anchors with Task 8a's stack, each an append: its three
-  `unified_cache_entry` fields go after `retired_revivable` (uh 4594), where Task 8a-1 adds `retired_room_sequence`;
-  its PRIVATE_TESTING reader goes after `test_expert_device_entry_retired` (uh 5916, uc 18399-18412), where Task 8a-2
-  adds its own; its mock case and `run_case` line go after Task 7b's (`default retire un-marks`, mock 1809), where Task
-  8a-1 adds its cases. On the drafts, 13a-1's RED does not apply on top of Task 8a's six patches at exactly those three
-  places, and 13a-2 shares no hunk with them. There is no edge between them: whichever merges second rebases those
-  hunks.
+- 13a-1 is merged with Task 8a-1 (`e56336bd02` on `task/lr-t8a-1`); the three anchors they shared (the entry's fields
+  after `retired_revivable`, the PRIVATE_TESTING readers, the mock's cases) were resolved there, keep-both.
+- 13a-2 shares no line with Task 8a-1, which is in BASE. Task 8a-2 (llama.cpp-5d4z) is re-cut on the same BASE: the
+  re-cut's report names every file and function both edit; they share no hunk, and the static-storage CSV, which both
+  regenerate, is the one file the second to merge regenerates again.
 - 13a-2: merge before T8b's merge, or after T8c's; never between. Any part of Task 8a may already be on master. The
   head's device-suite window (round 10, I-8; narrowed on 2026-12-03, llama.cpp-qxue) says that no run of the device
   suite `sycl-moe-expert-loan` happens between the T8b and T8c merges, and that suite is 13a-2's only device evidence.
@@ -21235,35 +21715,35 @@ and T18a, which read `host_mapped`, `expert_device_staged_from`, the fixture hel
   git cat-file -p master:docs/plans/2026-11-28-lazy-reclaim-unified-cache.md |
       awk '/^\*\*The device-suite window also binds Track B/{p=1} p && /^$/{exit} p' | grep -c 'T13a'
   ```
-  It prints `1` while the rule binds (measured on the plan as llama.cpp-qxue's narrowing leaves it) and `0` once the
-  paragraph is gone or no longer names T13a. It prints `0` on the plan before that narrowing too (measured at
-  `1ec7b20674`), whose paragraph names the window "T8a-T8c" and binds from T8a's merge: run it only on a master that
-  holds the narrowing.
+  It prints `1` while the rule binds (measured on the plan as llama.cpp-qxue's narrowing leaves it, and again at
+  `2c02539c0f`) and `0` once the paragraph is gone or no longer names T13a. It prints `0` on the plan before that
+  narrowing too (measured at `1ec7b20674`), whose paragraph names the window "T8a-T8c" and binds from T8a's merge: run
+  it only on a master that holds the narrowing.
 
 **What the identity rests on** (both parts).
 - **The id.** `mem_handle::owner_control_id()` names the allocation owner control a handle retains. It is minted once
-  per control from a process-wide counter (`g_alloc_owner_control_ids`, uc 1804-1808), shared by every copy and slice
+  per control from a process-wide counter (`g_alloc_owner_control_ids`, uc 1806-1810), shared by every copy and slice
   of the owner, and never reused; a lease or an empty handle answers 0 (mem-handle.hpp 562-566, mem-handle.cpp
-  1735-1738). An entry that
-  recorded id N matches only a handle that holds N's control. So **an id of a freed control matches nothing**, and the
-  record needs no clearing when its source goes.
+  1735-1738). An entry that recorded id N matches only a handle that holds N's control. So **an id of a freed control
+  matches nothing**, and the record needs no clearing when its source goes.
 - **What a recycled address can no longer do.** A later allocation at the address a freed mapping had has a new
   control and a new id, so no entry's record can name it, and no loan can serve its bytes in the entry's place. That
-  holds at model teardown, where llama-model.cpp 2568-2575 frees the buffers and with them the file mappings in
-  `pimpl.reset()` before `hooks.unload` reclaims the model's entries, and for as long as a quarantined model's entries
-  live. The address is compared once, at the stage, as a bound, while the caller holds the owner: immediate use of a
-  live pointer, which the ownership rule allows.
+  holds at model teardown, where llama-model.cpp 2576 frees the buffers and with them the file mappings in
+  `pimpl.reset()` before `hooks.unload` (2578) reclaims the model's entries, and for as long as a quarantined model's
+  entries live. The address is compared once, at the stage, as a bound, while the caller holds the owner: immediate
+  use of a live pointer, which the ownership rule allows.
 - **The bytes.** The entry's first `src_verbatim_bytes` bytes are the source's as they were (0 after a fill function,
   counted at the publication). A FILE_MAPPED allocation's bytes at an offset are fixed for its life: its segments are
-  mapped `PROT_READ`, `MAP_SHARED` (file-mapping.cpp 252-253, over a `PROT_NONE` reservation, 246). The limit, as T12
+  mapped `PROT_READ`, `MAP_SHARED` (file-mapping.cpp 253, over a `PROT_NONE` reservation, 246). The limit, as T12
   recorded: a rewrite of the file on disk under a live mapping is outside the cache's model.
 - **The record stays with the bytes.** A direct-stage hit and a Task 7b revive keep the entry, its bytes and its record
-  whatever source the new stage passed: neither compares a source (uc 12169-12170) nor writes the record. Only a miss,
-  after the entry is gone, publishes a new entry with a new record.
+  whatever source the new stage passed: neither compares a source (uc 12224-12225) nor writes the record. Only a miss,
+  after the entry is gone, publishes a new entry with a new record. 13a-1's mock case re-stages its hit and its revive
+  handed the owner, from another offset in it, and reads the first record back.
 - The first draft's fences (load-scoped keys; a mapping held for its load by its buffer) still hold, but the identity
   no longer needs them.
 
-**What changed against the first draft.** The report lists every finding and where it went.
+**What changed against the first draft.** The drafter's report lists every finding and where it went.
 1. **The split** (above). 13a-1 is new. 13a-2 is the first draft's task with its source test rewritten for the
    identity.
 2. **The source test compares ids, not addresses.** `expert_staged_from_mapping(e, control_id, mapping, bytes, offset)`
@@ -21278,11 +21758,11 @@ and T18a, which read `host_mapped`, `expert_device_staged_from`, the fixture hel
    (8), the rollback's untested withdrawal (9), the rollback comment and Gotcha (10), the fold list (11). The proposed
    verbatim-flag ticket is absorbed by 13a-1; the rollback-identity ticket stays, with finding 10's hand-back folded
    in.
-5. **Counts** (measured): loan-source at 13a-1's RED `10 failed, 453 passed`, at its GREEN `463 passed`; at 13a-2's
-   RED `20 failed, 463 passed`, at its GREEN `483 passed`.
+5. Counts at the time (measured on `d4afdf0442`): loan-source at 13a-1's RED `10 failed, 453 passed`, at its GREEN
+   `463 passed`; at 13a-2's RED `20 failed, 463 passed`, at its GREEN `483 passed`. The re-cut's counts are below.
 
-**What changed after the second review (rv-t13a-plan-a2).** The report's "Plan review rv-t13a-plan-a2: applied" has
-each finding, where it went, and the proof that the two diffs went in verbatim.
+**What changed after the second review (rv-t13a-plan-a2).** The drafter's report ("Plan review rv-t13a-plan-a2:
+applied") has each finding, where it went, and the proof that the two diffs went in verbatim.
 1. 13a-2's device case gains the identity control (the review's diff, verbatim): layer 1 expert 0, staged from the
    first mapping, lent to a second mapping of the same bytes, is refused "host storage not the staging source". A loan
    or a query that accepts any recorded owner now fails the case.
@@ -21293,15 +21773,38 @@ each finding, where it went, and the proof that the two diffs went in verbatim.
 4. The texts of review findings 4 to 8: the caller list and "S1-PRELOAD only", "Lines drift", `register_ready` in the
    writer table with a Gotcha, the long real-text prompt arm and the 24 bytes per entry, and the three regions shared
    with Task 8a with the window's check as a command. Finding 9 is in the report's fold list.
-5. Counts: the one new test is the mutant in 13a-1's section (the pin is one more conjunct of the existing claim, not a
-   test), so from 13a-1's RED on every total is one more than the first redraft's: 13a-1's RED fails 10 (was 9) of
-   463, its GREEN passes 463 (was 462); 13a-2's RED fails 20 of 483 with 463 passing (was 462), its GREEN passes 483
-   (was 482).
+5. Counts then: 13a-1's RED failed 10 of 463, its GREEN passed 463; 13a-2's RED failed 20 of 483 with 463 passing,
+   its GREEN passed 483.
+
+**What changed in 13a-2's re-cut on BASE (recut-t13a2-a1, 2026-12-03).** The re-cut's report
+(`task-13a-5r7p-report.md` under `recut/`) has the true/moved/changed/gone table for every statement about code.
+1. **13a-1 as built.** The stage takes its source's owner as `const mem_handle & src_owner = {}` (the lead's ruling on
+   13a-1's quality review, finding 6), so the fixture's stage call hands `*mapping`, not `mapping`. Every other part of
+   the record 13a-2 reads is as drafted: `src_control_id`, `src_offset` and `src_verbatim_bytes` (uh 4618-4620), written
+   only by direct staging's device publication (uc 11175-11177), kept by a hit and a revive.
+2. **Counts.** loan-source has 468 tests at BASE (13a-1's review fixes added five). RED adds 22: the claim and 19
+   mutants of 13a-2's section, and two mutants in 13a-1's section (item 3), which pass at RED because they pin code
+   BASE already has. So RED reads `20 failed, 470 passed` and GREEN `490 passed` (measured).
+3. **13a-1's review follow-ups, folded.** Two pins in 13a-1's claim (RED, each with a mutant): the parity report counts
+   `recorded` only after `++compared;`, and the stage measures its source before the publication's locks. One range
+   helper, `byte_range_inside`, used by `direct_stage_source_in` and by the loan's source test, so the two readers of a
+   source's place in its owner cannot drift apart (GREEN; 13a-1's two pins of the old bound and its wrap mutant follow
+   it). The loan's and the refill's `src_owner[3]` locals keep their names and gain a comment that tells them from the
+   entry's `src_control_id`: a rename would rewrite seven pinned texts in two contracts (loan-source six, admit-source
+   one) and text T14b quotes.
+4. **Anchors.** loan-source's new section goes before `if __name__ == "__main__":` after 13a-1's reference-form
+   mutants (BASE 5205-5207); every other hunk applies at the offsets BASE gives.
+5. **Task 8a-1's retired-room list** meets 13a-2's paths, and the design holds beside it: the loan's retire gives no
+   revival argument, so a lent device entry is never listed, and the rollback's restore needs no take-back (13a-2's
+   Gotcha "The retired-room list").
+6. **Stale cites corrected**: the host entry's two owners (`register_host_expert_owned`, uc 13393-13394), the
+   storage-owner release's early return (uc 17428-17432), the refusal "host copy not pinned" (uc 12678), the readers
+   of a mapped host entry (gs 3957-3968, 5701-5716, 40341-40352, 43119, 43939).
 
 **The rules, as they apply.**
 - Ownership only as a `mem_handle` or an `alloc_owner`: the entry records an id and an offset, which own nothing and
-  keep nothing alive. The stage borrows `src_owner` (`const mem_handle *`) for the call; its caller holds it. No
-  address is stored as an identity, and none is compared as one.
+  keep nothing alive. The stage borrows `src_owner` (`const mem_handle &`, empty for none) for the call; its caller
+  holds it. No address is stored as an identity, and none is compared as one.
 - Allocation only through the unified-cache APIs: neither part allocates in production code. The device case's mapping
   comes from `unified_allocate_file_mapping`, the mock's two-expert source from `unified_allocate_owner`.
 - Hold a handle until the last reader is done: a mapped member's host entry holds the mapping's owner (13a-2's
@@ -21310,13 +21813,60 @@ each finding, where it went, and the proof that the two diffs went in verbatim.
 - Placement decides the executor: a mapped host entry is `HOST_MMAP`, read only by the host executor; no GPU path
   reads it (13a-2's Gotchas).
 - Comments give reasons, never ticket ids or task numbers. C++17 (no designated initializers), 120 columns,
-  `snake_case`. No new `catch (...)`.
+  `snake_case`. No new `catch (...)`: the alloc-zone contract rejects one.
 
 ---
 
 ### Task 13a-1: A direct-staged device entry records its source's owner, offset and verbatim bytes (llama.cpp-8n7q)
 
-**Status:** not started; as the umbrella above.
+**Status:** implemented and review-complete (tracker comment c-kjs6). Range `302cfeb132..56401d0679` on
+`task/lr-t13a-1`: `2c9be42b49` RED, `b04956f337` GREEN, `7738d3d9aa` the spec review's fix, `a16992b195`,
+`5f1a8625f4`, `5f1fc481a8`, `f3659c6e33` and `1985e338a5` the quality review's findings 1-5, `c4d435a946` (RED) and
+`56401d0679` (GREEN) its finding 6. Spec review PASS (c-7l0v), quality review PASS with 6 Minor (c-g51s), Part B
+re-review PASS (c-s61l). Merged with Task 8a-1 into `task/lr-t8a-1` as `e56336bd02`; master has it since that
+branch's gated merge, `d0d6b6206d` (2026-12-03), on which the lead's device arms (below) ran. The code and the
+tracker's departures comments
+(llama.cpp-8n7q) win over the hunks below, which are the planned text, read at `d4afdf0442`.
+
+**As implemented** (read at `4d77e75005`):
+- **The owner is a const reference, not a pointer** (the lead's ruling on the quality review's finding 6, option (a)).
+  `direct_stage_expert` (uh 5068-5078) and `unified_cache_direct_stage_expert` (uh 10731-10741) take
+  `const mem_handle & src_owner = {}`; an empty handle records none, since `owner_control_id()` answers 0 for it. The
+  reason: in the wrapper the owner followed the defaulted `mem_handle * out_handle`, so a caller's `&owner` that left
+  out the out-handle bound to `out_handle` with no diagnostic; a named handle does not convert to `mem_handle *`.
+  `direct_stage_source_in(const mem_handle & owner, ...)` (uc 10710) lost its null test. S1-PRELOAD hands
+  `expert_src_owner` itself (gs 49616-49617, the call at 49753): `ggml_sycl_mapped_buffer_owner` writes the handle only
+  on a true return, so for any other buffer it stays empty, and the flag and the ternary of the planned hunk are gone.
+  The mock's `stage_from` takes `const mem_handle &` and is handed `owner` or `mem_handle()`. Every passage below that
+  shows `const mem_handle * src_owner = nullptr`, `&owner`, `nullptr` for no owner, `owner ?` or
+  `expert_src_mapped ? &expert_src_owner : nullptr` is the planned form; the prose of "How the stage learns its
+  source's owner" and the Gotchas is corrected in place.
+- **The mock case** (`direct_stage_records_its_source_by_identity`, mock 1925, its `run_case` at 2128 after Task 8a-1's
+  cases) re-stages its hit and its revive handed the owner, from the owner's first bytes (offset 0), so a hit or a
+  revive that re-recorded its source would show (spec review finding 1, `7738d3d9aa`); the planned text re-staged both
+  from `elsewhere` with no owner. It names its setup predicate once (`SOURCE_BYTES`, `have_source`) and checks each of
+  the four stages in a CHECK of its own (quality finding 4). Its printed lines are the planned ones. Its RED FAIL lines,
+  measured at `2c9be42b49`, were mock 1839, 1842, 1847, 1858 and 1871, not the planned 1836-1869; the case has since
+  moved with Task 8a-1's cases: score by message.
+- **The contract.** The claim pins one writer of all three fields in the whole cache, as assignments, with two mutants
+  (quality finding 3); a claim that the stage and the wrapper take the owner by const reference, with two mutants
+  (`test_mutant_wrapper_takes_its_owner_by_pointer_fails` among them), came with finding 6. Totals: RED `10 failed,
+  453 passed` and GREEN `463 passed` as planned; `465` after finding 3; then RED `8 failed, 460 passed` and GREEN
+  `468 passed` for finding 6.
+- **Comments the reviews rewrote:** the record's field comment says `src_ptr` is not part of the record and that id 0
+  means no record (uh 4609-4617, finding 1); S1-PRELOAD's comment no longer says every device entry records the mapping
+  (gs 49612-49615, finding 2); `register_ready`'s in-place replacement says why it may keep the record (uc 14241-14244,
+  finding 5).
+- **The caller list** (below, "The callers at `d4afdf0442`") omits the mock's other `direct_stage_expert` call (mock
+  619 at `d4afdf0442`) and the callers in `test-mem-handle-eviction.cpp`, `test-sycl-unregistered-host-refusal.cpp`,
+  `test-unified-runtime-alloc.cpp`, `test-sycl-moe-handle-resolution.cpp` and `test-unified-cache-bugs.cpp` (spec
+  review, c-7l0v): all hand no owner, so the conclusion stands.
+- **Places as built, at `4d77e75005`:** the fields uh 4618-4620; `direct_stage_source_in` uc 10699-10725; the
+  measurement uc 11161 and the writes uc 11175-11177; the PRIVATE_TESTING reader uh 5953-5959 and uc 18592-18611; the
+  parity report's `recorded` uc 19501-19505, 19542, 19608, 19627, 19678, 19686-19692; the spike doc's line format 153.
+- **Follow-ups the reviews named, taken by 13a-2's re-cut:** the pins on `recorded` after `++compared;` and on the
+  source's measurement before the publication's locks; one range helper for the stage and 13a-2's reader; a comment on
+  the loan's `src_owner[3]` local. The device arms below are still the lead's.
 
 **Track:** B  **Depends on:** nothing open. Task 7b (merged at `d4afdf0442`) gives the revive the mock case drives.
 **Must merge before:** 13a-2 (llama.cpp-5r7p). **Must merge with:** nothing.
@@ -21325,8 +21875,9 @@ each finding, where it went, and the proof that the two diffs went in verbatim.
 - uh:
   - `unified_cache_entry`, after `bool retired_revivable = false;` (4594): `src_control_id`, `src_offset`,
     `src_verbatim_bytes` (RED);
-  - `direct_stage_expert`'s declaration (5038-5047): the parameter `const mem_handle * src_owner = nullptr` after
-    `deps` (RED); its comment, after `// a separate lookup table for MoE experts.` (5037) (GREEN);
+  - `direct_stage_expert`'s declaration (5038-5047): the parameter `const mem_handle & src_owner = {}` after
+    `deps` (RED; as planned and as first built, `const mem_handle * src_owner = nullptr`, changed by the quality
+    review's finding 6); its comment, after `// a separate lookup table for MoE experts.` (5037) (GREEN);
   - PRIVATE_TESTING, after `test_expert_device_entry_retired` (5916): `test_expert_device_entry_source` (RED);
   - `unified_cache_direct_stage_expert`'s declaration (10646-10655): `src_owner` after `out_handle` (GREEN).
 - uc:
@@ -21350,8 +21901,10 @@ each finding, where it went, and the proof that the two diffs went in verbatim.
   `  - the cache's checks stay as the guards:` (130) and `PRELOAD_STAGE_END` (4362) (GREEN).
 
 **How the stage learns its source's owner (item 1): a parameter.** `direct_stage_expert` gains
-`const mem_handle * src_owner = nullptr` after `deps`, and the wrapper `unified_cache_direct_stage_expert` gains it
-after `out_handle` and forwards it. One lookup of the live source address in the allocation registry at the stage was
+`const mem_handle & src_owner = {}` after `deps`, and the wrapper `unified_cache_direct_stage_expert` gains it
+after `out_handle` and forwards it; an empty handle records none. (Planned and first built as
+`const mem_handle * src_owner = nullptr`; a reference takes no `&owner` that slipped into the `out_handle` slot.) One
+lookup of the live source address in the allocation registry at the stage was
 checked instead, and rejected:
 - it cannot give the identity 13a-2 compares. `unified_lookup_runtime_allocation` (uc 23674) finds a file mapping's
   reservation (one INTRUSIVE row per reservation, uc 23325-23328) by an interior address, but it returns the row's
@@ -21363,11 +21916,11 @@ checked instead, and rejected:
   `ggml_sycl_mapped_buffer_owner` (declared gs 48593, defined 59635), which hands a copy of the buffer's owner, so the
   id is the mapping's.
 
-The stage measures the source once, before the publication's locks: `direct_stage_source_in` takes the owner's id
-(0 for none) and its allocation's metadata (the handle's own lock, uncontended), and records the id and the offset
-only when the allocation holds every source byte; the end bound is read as a difference, so no sum can wrap. Every
-other caller passes no owner and records none, which is safe: 13a-2 never lends an entry with no recorded owner in
-place. The callers at `d4afdf0442`:
+The stage measures the source once, before the publication's locks: `direct_stage_source_in` takes the owner's id (0 for
+an empty handle) and its allocation's metadata (the handle's own lock, uncontended), and records the id and the offset
+only when the allocation holds every source byte; the end bound is read as a difference, so no sum can wrap. Every other
+caller passes no owner (the default, an empty handle) and records none, which is safe: 13a-2 never lends an entry with
+no recorded owner in place. The callers at `d4afdf0442`:
 - gs 49713, S1-PRELOAD's per-expert stage: wired.
 - gs 49777, S1-PRELOAD's alternate-layout stage: never AOS (it skips AOS at 49751-49752 and 49764-49765), so 13a-2
   never looks its entry up.
@@ -21460,6 +22013,14 @@ the stage can stop writing `src_ptr`.
   no diff (`<base>` is the commit before your first).
 
 **Steps.**
+
+**As built** (the hunks below are the planned text; `git show 56401d0679` has the final one): every hunk line that
+types the owner `const mem_handle *` or hands `&owner`, `nullptr` for no owner or
+`expert_src_mapped ? &expert_src_owner : nullptr` reads, at `56401d0679`, `const mem_handle &`, `owner`,
+`mem_handle()` (or the default `{}`) and `expert_src_owner`. The mock's `stage_from` lambda takes
+`const mem_handle & src_owner`, and its hit and revive re-stage from `md.ptr` handed `owner`; the helper reads
+`owner.owner_control_id()` with no null test; S1-PRELOAD has no `expert_src_mapped`; the contract's `RECORD_GUARD`,
+`RECORD_PRELOAD_OWNER`, `RECORD_PRELOAD_ARG` and `PRELOAD_STAGE_END` pin those texts.
 
 Step 1, RED (one commit). The fields, the parameter (unused), the reader, the mock case and the contract's claim.
 
@@ -22233,10 +22794,13 @@ said:
   a READY entry's content in place when handed another `src_ptr`. Its only caller registers a fill-function stage
   (verbatim 0). A change that makes it register new bytes over an AOS direct-staged entry clears `src_control_id`,
   `src_offset` and `src_verbatim_bytes` where it replaces the content.
-- **The owner is borrowed.** The stage reads `src_owner` during the call and stores no handle. The caller holds it for
-  the call; S1-PRELOAD's local copy lives across the per-expert loop, and its buffer holds the mapping for the load.
+- **The owner is borrowed.** The stage reads `src_owner` (a const reference) during the call and stores no handle or
+  reference. The caller holds it for the call; S1-PRELOAD's local copy lives across the per-expert loop, and its buffer
+  holds the mapping for the load.
 - **The bound is a difference.** `at - base > md.size - bytes`, after `bytes > md.size` is refused; the contract has a
-  mutant for the sum form, which can wrap.
+  mutant for the sum form, which can wrap. (As built at BASE. 13a-2's GREEN replaces the pair with `byte_range_inside`,
+  `offset <= size && size - offset >= bytes`, which accepts exactly what the pair accepts; the contract's pins and its
+  wrap mutant follow it.)
 - **The offset is from the allocation's first byte** (`owner_metadata`), not from the handle's view
   (`resolve().ptr`), which a slice moves; 13a-2 forms its pointer from the allocation's base.
 - **Verbatim is a byte count, not a flag**: `src_size`, never `dst_size` (the padded tail is zeros, not the file's
@@ -22262,8 +22826,16 @@ control on a real load; GPU host backing sampled before each run and about 5 s a
    ```
    It passes when `grep -c 'EXPERT-MAPPED-PARITY' <log>` prints 1, the spike doc's partition scorer prints
    `partition ok`, `grep -cE '^ ?1, 2, 3, 4, 5, 6, 7, 8, 9, 10' <out>` prints 1, and the line carries
-   `compared=6144 equal=6144 differ=0 recorded=6144` (T12's figures at `6bee32d88`; `recorded` new). `recorded` below
-   `compared` means some of S1-PRELOAD's mapped AOS stages recorded no owner, or an offset other than the one the
+   `compared=6144 equal=6144 differ=0` (T12's figures at `6bee32d88`) and `recorded` equal to `compared - shared`.
+   **As measured on the merge commit `d0d6b6206d` (2026-12-03): `shared=1024 recorded=5120`.** The figure first
+   written here, `recorded=6144`, forgot the writer table above: the bulk stage records nothing, and S1-PRELOAD tries
+   it first for every MoE tensor. On this load it takes eight tensors (`blk.20` to `blk.23`, `ffn_gate_up_exps` and
+   `ffn_down_exps`, 128 experts each: 1024 members, the report's `shared`) and the per-expert stage takes the other
+   5120, each with its record. A second load of the same command with `GGML_SYCL_S1_EVENT_TRACE=1` counted both
+   independently of the report: 8 submit lines with `action=stage-device-bulk` (1024 members) and 5120 with
+   `action=stage-device`. The gate's hook asserts all three equalities (members of the bulk lines = `shared`,
+   per-expert lines = `recorded`, `recorded = compared - shared`). `recorded` below `compared - shared`
+   means some of S1-PRELOAD's per-expert mapped AOS stages recorded no owner, or an offset other than the one the
    address gives: the record 13a-2 and T13b lend by is missing or wrong on a real load. Two breaks no contract test
    catches show here: an owner emptied between S1-PRELOAD's owner read and its stage call
    (`expert_src_owner = ggml_sycl::mem_handle{};`, which passes every loan-source test and reads `recorded=0`), and an
@@ -22307,8 +22879,9 @@ expert also kept a host entry. No run counts the cache's entries; the figure is 
 - The revive arm's precondition, that a REVIVABLE retire with no pass in between leaves the entry for the re-stage to
   revive, is Task 7b's own mock case (`revive`), not re-read here line by line.
 - On a real load: whether S1-PRELOAD reaches its per-expert stage, and so the record, for a given model (the bulk stage
-  may take the tensor first; no log line says which). Arm 4 answers it for Inkling-2-Mini on the B70: `recorded=6144`
-  only if every compared expert went through the per-expert stage with the mapping's owner.
+  may take the tensor first; `GGML_SYCL_S1_EVENT_TRACE=1` prints one submit line per stage call and says which). Arm
+  4 answered it for Inkling-2-Mini on the B70: the bulk stage takes eight of the 48 MoE tensors (1024 experts, no
+  record, shared storage) and the per-expert stage the other 5120, each recorded with the mapping's owner.
 - The parity report's new lines were not compiled either. `recorded`'s comparison reads three `unified_cache_entry`
   fields where the report already reads `e.src_ptr` and computes `s.shared`, under the two shared locks it takes there
   (`direct_stage_mutex_` and `rw_mutex_`, uc 19352-19354); the contract pins its text, not the locks around it.
@@ -22317,51 +22890,61 @@ expert also kept a host entry. No run counts the cache's entries; the figure is 
 
 ### Task 13a-2: A device expert lent to the file mapping it recorded as its source goes back with no copy (llama.cpp-5r7p)
 
-**Status:** not started; as the umbrella above.
+**Status:** not started. Re-cut on `4d77e75005` (BASE) by recut-t13a2-a1, 2026-12-03, as the umbrella says; the
+drafter's patches on `d4afdf0442` are history. The re-cut's patches are `13a-2-step1-red.patch` and
+`13a-2-step2-green.patch` under the re-cut's scratch (the report names the paths and the trees); the hunks below are
+those patches.
 
-**Track:** B  **Depends on:** 13a-1 (llama.cpp-8n7q); T12 (llama.cpp-srr3, closed 2026-11-29: the parity spike; see "Why
-the bytes are the mapping's" below)  **Must merge before:** T13b, T14b and T18a, which read `host_mapped`,
-`expert_device_staged_from` or the fixture helpers  **Must merge with:** nothing. **Order against Track C:** the
-umbrella's.
+**Track:** B  **Depends on:** 13a-1 (llama.cpp-8n7q, review-complete; in BASE); T12 (llama.cpp-srr3, closed
+2026-11-29: the parity spike; see "Why the bytes are the mapping's" below)  **Must merge before:** T13b, T14b and T18a,
+which read `host_mapped`, `expert_device_staged_from` or the fixture helpers  **Must merge with:** nothing. **Order
+against Track C:** the umbrella's.
 
-**File scope** (lines at `d4afdf0442`; 13a-1 moves the uh and uc ones as "Lines drift" says):
+**File scope** (lines at BASE):
 - uh:
-  - `expert_move_record` 4308-4322: add `bool host_mapped[3]` after `retired_leases[3]` (4321) (RED); its doc paragraph
-    4291-4307, comment only (GREEN).
-  - `loan_expert_triplet`'s declaration comment, ending at 5107 (GREEN, comment only).
-  - after `bool has_expert_source(ggml_sycl_cache_id key, bool to_device) const;` (5116): declare
+  - `expert_move_record` 4316-4330: add `bool host_mapped[3]` after `retired_leases[3]` (4329) (RED); its doc paragraph
+    4299-4315, comment only (GREEN).
+  - `loan_expert_triplet`'s declaration comment 5120-5138 (GREEN, comment only).
+  - after `bool has_expert_source(ggml_sycl_cache_id key, bool to_device) const;` (5147): declare
     `expert_device_staged_from` (RED).
 - uc:
-  - after `has_expert_source` (12184-12190): the stub (RED), then the helper `expert_staged_from_mapping` and the query
+  - before `direct_stage_source_in`'s comment (10699): the range helper `byte_range_inside`; in
+    `direct_stage_source_in` (10710-10725), its guard and its range test call it (GREEN).
+  - after `has_expert_source` (12244-12250): the stub (RED), then the helper `expert_staged_from_mapping` and the query
     (GREEN).
-  - `loan_expert_triplet` 12198-12510 (GREEN): the head comment 12192-12197, the pre-check comment 12210-12211, the
-    `refusal` declaration (12227) and the member loop after it (12228-12238), step 1 after 12287-12290, the copies
-    12331, step 3's comment 12342-12356, the stamp 12388-12390, step 4 12405-12425, the rollback comment 12440-12448,
-    step 5 12505-12509.
+  - `loan_expert_triplet` 12258-12570 (GREEN): the head comment 12252-12257, the pre-check comment 12266-12271, a
+    comment on the locals (12281-12287), the member loop (12288-12298), step 1 after the size guard (12347-12350), the
+    copies 12384-12399, step 3's comment 12402-12416, the stamp 12448-12449, step 4 12465-12494, the rollback comment
+    12496-12511, step 5 12547-12569.
+  - `copy_host_triplet_to_device` (12588): a comment on the locals (12611-12617) (GREEN, comment only).
 - gs:
-  - the refusal classification's comment 22783-22797 and `final_reasons[]` 22799-22806 (GREEN).
-  - after `test_loan_expert_bytes()` (24812-24814): `test_loan_map_lead_bytes()`, the 96 bytes a mapped layer's file
+  - the refusal classification's comment 22795-22814 and `final_reasons[]` 22816-22823 (GREEN).
+  - after `test_loan_expert_bytes()` (24829-24831): `test_loan_map_lead_bytes()`, the 96 bytes a mapped layer's file
     carries before its first expert (RED).
-  - `test_loan_fixture` (24974-25957): after `map_host_copy` (25889-25918), inside its `#    if !defined(_WIN32)`
-    block, add `mapped_offset`, `map_layer` and `stage_layer_from_mapping`; after that block's `#    endif` (25919),
-    before `host_copy_owner` (25921-25922), add `loan_members` (RED).
+  - `test_loan_fixture` (from 24991): after `map_host_copy` (25906-25935), inside its `#    if !defined(_WIN32)` block
+    (25902-25936), add `mapped_offset`, `map_layer` and `stage_layer_from_mapping`; after that block's `#    endif`
+    (25936), before `host_copy_owner` (25938-25939), add `loan_members` (RED).
   - the case `test_expert_loan_from_its_mapping_copies_nothing`, after
-    `test_expert_loan_rollback_hands_the_id_back_to_the_device_entry` (30133-30202) (RED).
+    `test_expert_loan_rollback_hands_the_id_back_to_the_device_entry` (30150-30219) (RED).
 - hpp: the declaration after `test_expert_loan_rollback_hands_the_id_back_to_the_device_entry();` (755) (RED).
 - loan.cpp: the case's doc entry after the rollback case's (ending at 257), and its `run_case` after the rollback
   case's (436-437) (RED).
-- loan-source: a new section after 13a-1's, before `if __name__ == "__main__":` (RED); the docstring (after 22),
-  `REGISTER` (311-312), `claim_device_free_gated_on_the_copy` (317-325), `test_mutant_host_copy_published_ready_fails`
-  (2224-2228) and `test_mutant_loan_registration_may_replace_fails` (2288-2290) (GREEN).
+- loan-source: two mutants in 13a-1's section, its claim's two new pins and its docstring bullet (RED); a new section
+  after 13a-1's last mutant (`test_mutant_wrapper_takes_its_owner_by_pointer_fails`, 5202-5208), before
+  `if __name__ == "__main__":` (5210) (RED); the docstring (after 22), `REGISTER` (316-317),
+  `claim_device_free_gated_on_the_copy` (from 322), `test_mutant_host_copy_published_ready_fails` (from 2229),
+  `test_mutant_loan_registration_may_replace_fails` (from 2293) and 13a-1's range pins and wrap mutant (GREEN).
 - dsl-source: a source class beside `TEST_PINNED` (113) and a `CALLS` row after `(GS, "stage_bulk", 1)` (135) (RED).
+- `docs/backend/sycl-static-storage-inventory.csv`: regenerated at RED and at GREEN (line and evidence columns only).
 
 **Description.**
 - `loan_expert_triplet` accepts, as a member's host storage, either pinned host storage (as today) or the FILE_MAPPED
   owner its device entry recorded as its source (13a-1). Any other owner is refused `"host storage not pinned"`, as now.
 - For a mapped member, `expert_staged_from_mapping` must hold: the owner's control id is non-zero and is the entry's
   `src_control_id`, the entry's verbatim bytes cover the member's `logical_bytes`, and the recorded offset with those
-  bytes lies inside the owner's allocation. Otherwise the triplet is refused `"host storage not the staging source"` in
-  step 1, after the `"host storage too small"` check, before anything is copied or changed.
+  bytes lies inside the owner's allocation (`byte_range_inside`, the test direct staging measured the source with).
+  Otherwise the triplet is refused `"host storage not the staging source"` in step 1, after the `"host storage too
+  small"` check, before anything is copied or changed.
 - A mapped member gets no device-to-host copy and no stamp: its device entry keeps the fill as its last write, so the
   deferred-free pass frees its storage behind the fill (Task 6d). Its host entry is registered over the mapping's bytes
   at the owner's base plus the recorded offset, holding the owner, with no ready event: READY at once, `HOST_MMAP`, the
@@ -22371,37 +22954,42 @@ umbrella's.
 - `expert_device_staged_from(key, mapping, bytes)` answers the same test ahead of a loan, under the same locks shared,
   for the transaction (T13b) and the evict view (T15).
 - No production caller passes a mapping owner in this task: `ggml_sycl_expert_prepare_triplet` mints pinned storage
-  for every EVICT and LOAN member (gs 23048-23056). T13b makes the choice.
+  for every EVICT and LOAN member (gs 23069-23074). T13b makes the choice.
+- Three follow-ups of 13a-1's reviews ride along: `byte_range_inside` replaces `direct_stage_source_in`'s own bound
+  (GREEN), two pins of 13a-1's claim (RED), and a comment on the loan's and the refill's `src_owner[3]` locals, which
+  are the storage each copy reads, not the entry's recorded source (GREEN).
 
 **Why the bytes are the mapping's (the identity), and what it rests on.**
 - The key names which bytes an entry holds: the GGUF file, offset, size, type and shape, with the layout in the stage
   key. The keys a model load files are load-scoped: model, load transaction, slot and slot generation
   (unified-cache-key.hpp 61-65). This task needs more than that: where in the member's mapping those bytes lie. It
   reads that from what 13a-1's direct staging recorded on the entry, never from an address: the owner control id of
-  the allocation the source lay in, the source's offset there and the count of verbatim bytes. "Staged from the
-  mapping" is: `members[i].owner.owner_control_id()` is non-zero and equal to the entry's `src_control_id`, the owner's
-  allocation is FILE_MAPPED, `src_verbatim_bytes >= logical_bytes`, and `src_offset` with `logical_bytes` lies inside
-  the owner's allocation. The host pointer handed on is the owner's base plus `src_offset`.
+  the allocation the source lay in, the source's offset there and the count of verbatim bytes (uh 4618-4620). "Staged
+  from the mapping" is: `members[i].owner.owner_control_id()` is non-zero and equal to the entry's `src_control_id`,
+  the owner's allocation is FILE_MAPPED, `src_verbatim_bytes >= logical_bytes`, and `src_offset` with `logical_bytes`
+  lies inside the owner's allocation. The host pointer handed on is the owner's base plus `src_offset`.
 - What it rests on: an id of a freed control matches nothing (the umbrella's "What the identity rests on"). The member's
   owner is a live handle, so its id names a live allocation, and an entry that recorded that id was copied from that
   allocation, at the recorded offset. The precondition the first draft needed, that a lookup by a load's key happens
-  only while that load's file mappings are live, no longer carries the argument. At teardown llama-model.cpp 2568-2575
-  frees the buffers, and with them the mappings, in `pimpl.reset()` before `hooks.unload` reclaims the model's entries,
-  so a dead model's device entries keep a `src_ptr` into a released range that a later mapping can reuse. Under an
-  address test only the load-scoped key kept such an entry from being matched. Under the id test a recycled address
-  cannot match at all: the new mapping's control has a new id.
+  only while that load's file mappings are live, no longer carries the argument. At teardown llama-model.cpp 2576
+  frees the buffers, and with them the mappings, in `pimpl.reset()` before `hooks.unload` (2578) reclaims the model's
+  entries, so a dead model's device entries keep a `src_ptr` into a released range that a later mapping can reuse.
+  Under an address test only the load-scoped key kept such an entry from being matched. Under the id test a recycled
+  address cannot match at all: the new mapping's control has a new id.
 - Of the writers of an AOS device entry's source record, only direct staging's device publication records an id
-  (uc 11121), and only when its caller handed an owner whose allocation holds the whole source. The others record none
-  or leave the entry unlendable: the host fallback (10961) is `HOST_PINNED` and refused "not on device"; the bulk stage
-  (11424) has a `storage_owner` and is refused as shared storage; the admit and the refill (12701) and `allocate_slot`
-  (14097) record none, which the test refuses (T14b's refill will record the mapping's id when it reads one).
+  (uc 11175-11177, measured at 11161), and only when its caller handed an owner whose allocation holds the whole
+  source. The others record none or leave the entry unlendable: the host fallback is `HOST_PINNED` and refused "not on
+  device"; the bulk stage (`storage_owner`, uc 11499) is refused as shared storage; the admit and the refill
+  (`copy_host_triplet_to_device`, uc 12588) and `allocate_slot` record none, which the test refuses (T14b's refill
+  will record the mapping's id when it reads one).
 - The device bytes are the source's for `src_verbatim_bytes` bytes, which 13a-1 counts at the publication: 0 after any
   fill function. The test requires them to cover the member, so a reordered or tiled entry is never taken for the file's
-  bytes. At `d4afdf0442` every AOS stage passes no fill function (configure_expert_preload returns AOS with none; the
-  exact runtime stage, the prefetch and the reorders pass one only for a reordered or tiled layout), so for an AOS
-  entry the count is the source's size; the record makes that a fact of the entry rather than of today's callers.
+  bytes. Every AOS stage passes no fill function (configure_expert_preload returns AOS with none; the exact runtime
+  stage, the prefetch and the reorders pass one only for a reordered or tiled layout), so for an AOS entry the count is
+  the source's size; the record makes that a fact of the entry rather than of today's callers.
 - A direct-stage hit and a Task 7b revive keep the entry, its bytes and its record whatever source the new stage passed
-  (the hit compares no source, uc 12169-12170). Only a miss, after the entry is gone, records a new one.
+  (the hit compares no source, uc 12224-12225); 13a-1's mock case re-stages both handed the owner and reads the record
+  back unchanged. Only a miss, after the entry is gone, records a new one.
 - T12 measured that S1-PRELOAD's AOS stages from a mapping hold the mapping's bytes, on real loads at teardown, before
   the buffers went (`GGML_SYCL_EXPERT_MAPPED_PARITY=1`, rows under `docs/backend/data/lazy-reclaim/t12-parity/`):
   Inkling-2-Mini on the B70, 6144 compared, 6144 equal; Qwen3.8 on the B70, 13983 compared, 13983 equal. GPT-OSS 20B
@@ -22410,17 +22998,18 @@ umbrella's.
 
 **Acceptance criteria:**
 - [ ] RED commit: `python3 -m pytest -q tests/test-sycl-moe-expert-loan-source.py` fails exactly the twenty new tests
-  (`test_mapped_member_keeps_no_copy`, whose claim finds none of the new code, and the nineteen `test_mutant_..._fails`
-  of the new section, each because the text it replaces is not there yet and `_once` asserts it is found once); every
-  other test passes: `20 failed, 463 passed` (measured; 463 at 13a-1's tip). dsl-source passes with the new row and
-  fails without it ("unlisted direct-stage mentions"). `scripts/audit-sycl-static-storage.py --check` passes once the
-  RED commit carries the regenerated inventory CSV (the drafter's RED tree reads stale: line and evidence columns only).
-- [ ] RED builds: `./scripts/sycl-build.sh test-moe-expert-loan` (implementer, BUILD_RC=0). At RED the device case
-  fails first, at its positive control (gs 30373 on the RED tree), with `the loan of layer 1 expert 1 to its mapping
+  of the new section (`test_mapped_member_keeps_no_copy`, whose claim finds none of the new code, and the nineteen
+  `test_mutant_..._fails`, each because the text it replaces is not there yet and `_once` asserts it is found once);
+  every other test passes, the two new mutants of 13a-1's section among them: `20 failed, 470 passed` (measured; 468
+  at BASE). `--self-test` reads the same. dsl-source passes with the new row and fails without it ("unlisted
+  direct-stage mentions"). `scripts/audit-sycl-static-storage.py --check` passes once the RED commit carries the
+  regenerated inventory CSV (measured: rc 1 before the regeneration, rc 0 after).
+- [ ] RED builds: `./scripts/sycl-build.sh test-moe-expert-loan` exits 0 (implementer). At RED the device case
+  fails first, at its positive control (gs 30391 on the RED tree), with `the loan of layer 1 expert 1 to its mapping
   was refused (host storage not pinned), not accepted` (expected, not run; the lead does not run it at RED). The RED
   stub refuses every loan before the identity control is reached, so RED fails there for that control too: a loan that
   accepts nothing fails the case at its first assertion.
-- [ ] GREEN commit: the loan-source pytest passes whole, `483 passed` (measured).
+- [ ] GREEN commit: the loan-source pytest passes whole, `490 passed` (measured), and so does `--self-test`.
 - [ ] Lead, at the GREEN tip: the scorer of the lead arms prints `loan_from_its_mapping_copies_nothing: PASS`, and
   every other case of the suite still passes (a pinned member still copies). The case asserts, for layer 1 expert 1
   lent to the mapping it was staged from:
@@ -22440,12 +23029,12 @@ umbrella's.
 
   Where a broken GREEN fails, on the GREEN tree (expected, not run): a loan whose source test accepts any recorded
   owner (a non-zero `src_control_id` whatever the member's), which rv-t13a-plan-a2 measured to pass every claim test of
-  loan-source, passes the positive control and the layer 0 control and fails the case at gs 30479
+  loan-source, passes the positive control and the layer 0 control and fails the case at gs 30497
   (`a triplet lent to another mapping was refused (OK), not as not the staging source`); a query that compares ids but
-  ignores which owner it was handed fails at gs 30487 (`layer 1 slot 0 expert 0 reads as staged from another mapping
+  ignores which owner it was handed fails at gs 30505 (`layer 1 slot 0 expert 0 reads as staged from another mapping
   of its bytes`). A stage that records the offset rounded to a page (13a-1's `direct_stage_source_in`) fails at gs
-  30398 (the host copy is not at the mapping's base plus `mapped_offset(s, 1)`, which carries the 96-byte lead); a
-  source test that refuses any offset off a page fails at gs 30387, the positive control, as a refusal.
+  30416 (the host copy is not at the mapping's base plus `mapped_offset(s, 1)`, which carries the 96-byte lead); a
+  source test that refuses any offset off a page fails at gs 30405, the positive control, as a refusal.
 - [ ] Host-only, by the implementer, at GREEN: the checks of step 3, each rc 0 (the static `--check` after the CSV is
   regenerated).
 - [ ] `git-clang-format-19 --diff <base> HEAD -- <the five C/C++ files>` prints no diff; every changed line is 120
@@ -22453,15 +23042,17 @@ umbrella's.
 
 **Steps.**
 
-Step 1, RED (one commit). The declarations first, so RED compiles and fails on behaviour.
+Step 1, RED (one commit). The declarations first, so RED compiles and fails on behaviour: the RED commit carries the
+`host_mapped` field, `expert_device_staged_from`'s declaration and a stub that answers false, so the fixture, the case
+and the query calls all compile, and the case fails at its positive control.
 
 uh: the record's field and the query's declaration.
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.hpp b/ggml/src/ggml-sycl/unified-cache.hpp
-index b7526a4f25..f22b6c2a26 100644
+index 19a9c8137d..8ed3a9de47 100644
 --- a/ggml/src/ggml-sycl/unified-cache.hpp
 +++ b/ggml/src/ggml-sycl/unified-cache.hpp
-@@ -4319,6 +4319,11 @@ struct expert_move_record {
+@@ -4327,6 +4327,11 @@ struct expert_move_record {
  
      // The lease on each device entry a move to the host retired, for the caller to hold (above).
      std::shared_ptr<mem_handle> retired_leases[3];
@@ -22473,7 +23064,7 @@ index b7526a4f25..f22b6c2a26 100644
  };
  
  // Whole microseconds since `since`, for the expert move's timings.
-@@ -5133,6 +5138,16 @@ class unified_cache {
+@@ -5146,6 +5151,16 @@ class unified_cache {
      // that changes in between is refused there.
      bool has_expert_source(ggml_sycl_cache_id key, bool to_device) const;
  
@@ -22495,10 +23086,10 @@ index b7526a4f25..f22b6c2a26 100644
 uc: the stub, after `has_expert_source`, before the loan's head comment.
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.cpp b/ggml/src/ggml-sycl/unified-cache.cpp
-index bc9404afa2..9e6727b715 100644
+index 83cbcff1a0..3257accc9d 100644
 --- a/ggml/src/ggml-sycl/unified-cache.cpp
 +++ b/ggml/src/ggml-sycl/unified-cache.cpp
-@@ -12223,6 +12223,14 @@ bool unified_cache::has_expert_source(ggml_sycl_cache_id key, bool to_device) co
+@@ -12249,6 +12249,14 @@ bool unified_cache::has_expert_source(ggml_sycl_cache_id key, bool to_device) co
      return it != entries_.end() && !it->second.retired;
  }
  
@@ -22518,15 +23109,16 @@ index bc9404afa2..9e6727b715 100644
 gs: the fixture's helpers and the case. `map_layer` writes a layer's bytes to a file after a 96-byte lead
 (`test_loan_map_lead_bytes()`), maps it, unlinks it and hands the owner; every call maps anew, so a second call is a
 second allocation with its own owner control id, as a reload's mapping of the same file is.
-`stage_layer_from_mapping` calls it, reads the base through `owner_metadata`, and hands each stage the mapping's owner,
-so layer 1's device entries record it; `stage_per_expert` (layer 0) hands none. The case's identity control maps
-layer 1 a second time and lends layer 1 expert 0 to that mapping.
+`stage_layer_from_mapping` calls it, reads the base through `owner_metadata`, and hands each stage the mapping's owner
+(`*mapping`: the stage takes its source's owner by const reference, as 13a-1 built it), so layer 1's device entries
+record it; `stage_per_expert` (layer 0) hands none. The case's identity control maps layer 1 a second time and lends
+layer 1 expert 0 to that mapping.
 ```diff
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 7e8125b9ef..60bd3b8006 100644
+index 825ce6809c..6abe16f8f2 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
-@@ -24813,6 +24813,12 @@ constexpr size_t test_loan_expert_bytes() {
+@@ -24830,6 +24830,12 @@ constexpr size_t test_loan_expert_bytes() {
      return 1024 * 1024;
  }
  
@@ -22539,7 +23131,7 @@ index 7e8125b9ef..60bd3b8006 100644
  // Fixtures whose teardown could not settle: a retained-owner drain that timed out. A destructor cannot return a
  // string, so the runner reads this after each case (test_expert_loan_take_teardown_failures) and fails the run,
  // rather than letting a case pass with copies still in flight on the entries the next case reuses.
-@@ -25916,8 +25922,116 @@ struct test_loan_fixture {
+@@ -25933,8 +25939,116 @@ struct test_loan_fixture {
          const mem_handle owner = mem_handle::from_owned_alloc(std::move(mapped.owner));
          return register_host_copy(layer, slot, expert, owner, ptr);
      }
@@ -22620,7 +23212,7 @@ index 7e8125b9ef..60bd3b8006 100644
 +                    mem_handle   lease;
 +                    auto         stage =
 +                        cache->direct_stage_expert(keys[i], base + mapped_offset(s, e), size, staged_bytes,
-+                                                   GGML_LAYOUT_AOS, nullptr, nullptr, queue, &lease, {}, mapping);
++                                                   GGML_LAYOUT_AOS, nullptr, nullptr, queue, &lease, {}, *mapping);
 +                    if (!stage.ok || !stage.ptr) {
 +                        return test_loan_fail("staging from the mapping refused layer %d slot %d expert %d: %s", layer,
 +                                              s, e, test_loan_stage_refusal(cache, stage).c_str());
@@ -22656,7 +23248,7 @@ index 7e8125b9ef..60bd3b8006 100644
      // The allocation metadata of the owner (layer, slot, expert)'s host entry holds; empty with no entry or owner.
      alloc_metadata host_copy_owner(int layer, int slot, int expert) const {
          alloc_metadata owner{};
-@@ -30201,6 +30315,182 @@ std::string test_expert_loan_rollback_hands_the_id_back_to_the_device_entry() {
+@@ -30218,6 +30332,182 @@ std::string test_expert_loan_rollback_hands_the_id_back_to_the_device_entry() {
      return {};
  }
  
@@ -22840,12 +23432,12 @@ index 7e8125b9ef..60bd3b8006 100644
      // The cache's eviction latch turns off graph replay and persistent TG until the next model load. An expert move's
      // retires stay out of it, since the move's publication bumps the exec-graph epoch, so a named evict and the reap of
 ```
-Every accessor but the five new helpers is existing code at the base: `stage_per_expert`, `plan`, `resolve`,
-`host_entry_present` (25346), `host_copy_owner` (25922), `index`, `keys`, `bytes`, `staged_bytes`, `queue`, `extras`,
+Every accessor but the five new helpers is existing code at BASE: `stage_per_expert` (25159), `plan`, `resolve`,
+`host_entry_present` (25363), `host_copy_owner` (25939), `index`, `keys`, `bytes`, `staged_bytes`, `queue`, `extras`,
 `test_ensure_weight_zone` (8079), `test_id_names`, `test_loan_fail`, `test_loan_stage_refusal`,
 `drain_retained_handles`, `test_fail_next_host_registration_insert`, `test_expert_device_entry_retired`,
 `host_zone_used`, `ggml_sycl_publish_test_plan`. The plan the case publishes is what the coherence check at the loan's
-start (uc 12216-12220, "plan not coherent") reads, and the lambda holds `g_tensor_inventory_mutex`, which the loan's
+start (uc 12276-12279, "plan not coherent") reads, and the lambda holds `g_tensor_inventory_mutex`, which the loan's
 contract asks of its caller. The case holds the mapping's owner in `mapping` for the whole case, and every fill is
 waited before the helper returns, so the stage's source is never freed under a fill (the rule dsl-source guards for
 cache-entry sources).
@@ -22869,10 +23461,10 @@ index 9385540708..a0ee14fbf2 100644
 ```
 ```diff
 diff --git a/ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp b/ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp
-index 9c511405bd..dec0fc1ec0 100644
+index 9c511405bd..d0c62fe123 100644
 --- a/ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp
 +++ b/ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp
-@@ -255,6 +255,16 @@
+@@ -255,6 +255,18 @@
  //                           registration fails is refused "host registration failed" and leaves no host copy; each id
  //                           names its device entry again, each member resolves on the device, and the walk count is
  //                           where it was.
@@ -22883,13 +23475,15 @@ index 9c511405bd..dec0fc1ec0 100644
 +//                           FILE_MAPPED owner and resolves as HOST_MMAP, each device entry is retired DEFERRED with its
 +//                           lease handed back, and the host WEIGHT zone is unchanged. Another layer 1 triplet whose
 +//                           first host registration fails is refused "host registration failed" and goes back to the
-+//                           device with no host copy. The control: a layer 0 triplet with the same owner is refused
-+//                           "host storage not the staging source". The query then names layer 1's remaining triplet
-+//                           alone as staged from the mapping.
++//                           device with no host copy. The controls: a layer 0 triplet, whose entries recorded no
++//                           source, lent with the same owner, and that layer 1 triplet lent to a second mapping of
++//                           the same bytes are each refused "host storage not the staging source". The query then
++//                           names layer 1's remaining triplet alone as staged from the mapping, and none as staged
++//                           from the second.
  //   moves_leave_the_eviction_latch_clear
  //                           The control: a drop of expert 1's device entries outside any move sets the cache's eviction
  //                           latch on their reap. A named evict of expert 0, the reap of its device entries, its admit
-@@ -435,6 +445,7 @@ int main() {
+@@ -435,6 +447,7 @@ int main() {
                     ggml_sycl::test_expert_evict_walks_no_entry_to_hand_over_its_id);
      ok &= run_case("loan_rollback_hands_the_id_back_to_the_device_entry",
                     ggml_sycl::test_expert_loan_rollback_hands_the_id_back_to_the_device_entry);
@@ -22924,22 +23518,99 @@ index 8bbb36219d..81ca14f9cf 100644
      (GS, PRELOAD, 1): (MODEL, "tensor->data"),
 ```
 
-loan-source: the claim and nineteen mutants, after 13a-1's section. The pins name the identity: the guard requires
-`e.src_control_id != control_id` to refuse and `e.src_verbatim_bytes < bytes` to refuse, the range is read as a
-difference, the offset handed back is the recorded one, the query reads `mapping.owner_control_id()` before its locks,
-and no `src_ptr` appears in the helper, the loan or the query. Seven mutants are rv-t13a-plan-a1's finding 3
-(adapted to the id: the wrap, the unchecked range, the zero offset, the pageable tier, a second copy, the source test
-before the size guard, a retired entry); five more break the identity (the id not compared, the verbatim count not
-required, the loan or the query handing the entry's own id, an address compared beside the id). `LOAN_SIG`,
-`LOAN_SIZE_GUARD`, `COPY`, `STAMP_EVENT`, `STAMP_FLAG`, `HOST_EXISTS`, `REFUSE_EARLY`, `REGISTER` and `FINAL_SIG`
-exist at the base (302-414, 910). The claim reads `REGISTER` as GREEN rewrites it, so at RED it fails on that too.
+loan-source, 13a-2's section: the claim and nineteen mutants, after 13a-1's section. The pins name the identity: the
+guard requires `e.src_control_id != control_id` to refuse and `e.src_verbatim_bytes < bytes` to refuse, the range is
+`byte_range_inside` (one definition, `offset <= size && size - offset >= bytes`, called by the helper), the offset
+handed back is the recorded one, the query reads `mapping.owner_control_id()` before its locks, and no `src_ptr`
+appears in the helper, the loan or the query. Seven mutants are rv-t13a-plan-a1's finding 3 (adapted to the id: the
+wrap, the unchecked range, the zero offset, the pageable tier, a second copy, the source test before the size guard,
+a retired entry); five more break the identity (the id not compared, the verbatim count not required, the loan or the
+query handing the entry's own id, an address compared beside the id). `LOAN_SIG`, `COPY`, `STAMP_EVENT`,
+`STAMP_FLAG`, `REGISTER`, `HOST_EXISTS`, `REFUSE_EARLY`, `FINAL_SIG` and `LOAN_SIZE_GUARD` exist at BASE (267-419,
+915, 1631). The claim reads `REGISTER` as GREEN rewrites it, so at RED it fails on that too.
+
+loan-source, 13a-1's section (the follow-ups its reviews named): the claim gains two pins, each with a mutant. The
+parity report counts `recorded` only after `++compared;`, so an expert it did not compare is never counted; the stage
+measures its source before the publication's locks (`direct_stage_source_in`'s call comes before the first
+`std::shared_ptr<mem_handle> direct_handle; std::shared_ptr<mem_handle> replaced_direct_handle; {` after it, the
+device publication's; the host fallback's copy of that text comes earlier in the stage, so the pin finds the
+publication's). Both mutants pass at RED: they pin code BASE has. The docstring bullet says both.
 ```diff
 diff --git a/tests/test-sycl-moe-expert-loan-source.py b/tests/test-sycl-moe-expert-loan-source.py
-index b752195fc7..03479d89ed 100644
+index bfe9292d08..201defe0ec 100644
 --- a/tests/test-sycl-moe-expert-loan-source.py
 +++ b/tests/test-sycl-moe-expert-loan-source.py
-@@ -5141,6 +5141,199 @@ def test_mutant_parity_recorded_skips_the_offset_fails():
+@@ -131,7 +131,8 @@ be larger than the expert and dst_size smaller than its staged size. What this g
+     the allocation its caller's owner holds, with the source's offset there, only when that allocation holds the whole
+     source, and how many bytes it copied verbatim (none after a fill function); the owner is taken by const reference,
+     so an owner handed by name cannot bind to the out-handle slot before it, and an empty one records none; S1-PRELOAD
+-    hands its tensor's file mapping as that owner, through the wrapper, which forwards it;
++    hands its tensor's file mapping as that owner, through the wrapper, which forwards it; the stage measures the
++    source before the publication's locks, and the parity report counts `recorded` only for an expert it compared;
+   - the cache's checks stay as the guards: a loan's device entry or host copy shorter than the expert, and a refill's
+     host copy shorter than the expert or device storage not exactly the staged size, are still refused. So an expert
+     that goes to the host and back does not grow.
+@@ -5043,6 +5044,9 @@ def test_mutant_replan_hands_the_demand_copy_to_another_writer_fails():
+ # out the out-handle bound to that slot with no diagnostic: the stage recorded nothing and wrote its lease into the
+ # caller's owner. By reference the owner is handed by name, which does not convert to `mem_handle *`, and S1-PRELOAD
+ # hands its owner, empty for a buffer that is no mapping, with no flag beside it.
++# Two placements, as the design states them: the report counts `recorded` only for an expert it compared, after the
++# read-back was located, and the stage measures its source before the publication's locks, so the owner's metadata is
++# read under the owner's own lock and never inside the cache's critical section.
+ RECORD_STAGE_SIG = "direct_stage_result unified_cache::direct_stage_expert("
+ RECORD_SOURCE_SIG = "static direct_stage_source direct_stage_source_in("
+ RECORD_GUARD = "if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) { return out; }"
+@@ -5064,6 +5068,11 @@ RECORD_PARITY_TEST = ("s.recorded = e.src_control_id != 0 && e.src_offset == off
+                       "e.src_verbatim_bytes >= bytes;")
+ RECORD_PARITY_COUNT = "recorded += s.recorded ? 1 : 0;"
+ RECORD_PARITY_FIELD = "not_located=%llu recorded=%llu"
++RECORD_PARITY_COMPARED = "++compared;"
++RECORD_PUBLISH = "std::shared_ptr<mem_handle> direct_handle; std::shared_ptr<mem_handle> replaced_direct_handle; {"
++RECORD_PUBLISH_LOCKED = (RECORD_PUBLISH + " std::unique_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, "
++                         "std::defer_lock); std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_, "
++                         "std::defer_lock); std::lock(direct_lock, cache_lock);")
+ RECORD_WRITE_RE = re.compile(r"(?:\.|->)src_(?:control_id|offset|verbatim_bytes) =(?!=)")
+ RECORD_REVIVE_SIG = "bool unified_cache::revive_retired_entry_locked("
+ RECORD_MEMBER_DECL = "direct_stage_result direct_stage_expert("
+@@ -5081,9 +5090,11 @@ def claim_stage_records_its_source_by_identity(cache: str, sycl: str) -> bool:
+     parity_once = (RECORD_PARITY_TEST, RECORD_PARITY_COUNT, RECORD_PARITY_FIELD)
+     return (c.count(RECORD_SOURCE_SIG) == 1 and bool(source_in)
+             and bool(parity) and all(parity.count(x) == 1 for x in parity_once) and ordered(parity, *parity_once)
++            and parity.count(RECORD_PARITY_COMPARED) == 1
++            and ordered(parity, RECORD_PARITY_COMPARED, RECORD_PARITY_COUNT)
+             and all(source_in.count(x) == 1 for x in once) and ordered(source_in, *once)
+             and stage.count(RECORD_CALL) == 1 and stage.count(RECORD_FIELDS) == 1
+-            and ordered(stage, RECORD_CALL, RECORD_FIELDS)
++            and ordered(stage, RECORD_CALL, RECORD_FIELDS) and ordered(stage, RECORD_CALL, RECORD_PUBLISH)
+             and len(RECORD_WRITE_RE.findall(c)) == 3
+             and body(c, RECORD_WRAPPER_SIG).count(RECORD_WRAPPER_FORWARD) == 1
+             and s.count(RECORD_PRELOAD_OWNER) == 1 and s.count(RECORD_PRELOAD_ARG) == 1
+@@ -5171,6 +5182,23 @@ def test_mutant_parity_recorded_skips_the_offset_fails():
          _once_in(CACHE, RECORD_PARITY_SIG, "e.src_offset == offset && ", ""), SYCL)
+ 
+ 
++def test_mutant_parity_recorded_counts_unread_experts_fails():
++    """`recorded` counted before the read-back is located: an expert the report never compared, which not_located
++    counts, would read as recorded."""
++    moved = _once_in(CACHE, RECORD_PARITY_SIG, " " + RECORD_PARITY_COUNT, "")
++    mutant = _once_in(moved, RECORD_PARITY_SIG, "const resolved_ptr view = read.resolve();",
++                      RECORD_PARITY_COUNT + " const resolved_ptr view = read.resolve();")
++    assert not claim_stage_records_its_source_by_identity(mutant, SYCL)
++
++
++def test_mutant_stage_measures_its_source_under_the_locks_fails():
++    """The source measured under the publication's exclusive locks: the owner's metadata read would join the cache's
++    critical section on S1-PRELOAD and on every prompt-miss stage."""
++    mutant = _once_in(CACHE, RECORD_STAGE_SIG, RECORD_CALL + " " + RECORD_PUBLISH_LOCKED,
++                      RECORD_PUBLISH_LOCKED + " " + RECORD_CALL)
++    assert not claim_stage_records_its_source_by_identity(mutant, SYCL)
++
++
+ def declaration(header: str, signature: str) -> str:
+     """The text of the one declaration that starts with `signature`, through its `;`. Empty unless there is exactly
+     one."""
+@@ -5207,6 +5235,203 @@ def test_mutant_wrapper_takes_its_owner_by_pointer_fails():
+     assert not claim_stage_takes_its_owner_by_reference(mutant)
  
  
 +# --- a member lent to the file mapping it was staged from keeps no copy ----------------------------------------------
@@ -22969,10 +23640,13 @@ index b752195fc7..03479d89ed 100644
 +MAPPED_FINAL = ', "host storage not the staging source"'
 +# The source test itself: the owner is the allocation the entry recorded, by its id; the entry's bytes are the
 +# source's as they were for every byte the member names; and the recorded offset with those bytes lies in the owner's
-+# allocation (read as a difference, so no sum can wrap). The offset handed back is the recorded one.
++# allocation, by the one range test direct staging's measurement also uses (read as a difference, so no sum can wrap).
++# The offset handed back is the recorded one.
 +STAGED_FROM_GUARD = ("if (control_id == 0 || e.src_control_id != control_id || mapping.tier != alloc_tier::FILE_MAPPED "
 +                     "|| !mapping.ptr || bytes == 0 || e.src_verbatim_bytes < bytes) { return false; }")
-+STAGED_FROM_RANGE = "if (e.src_offset > mapping.size || mapping.size - e.src_offset < bytes) { return false; }"
++STAGED_FROM_RANGE = "if (!byte_range_inside(e.src_offset, bytes, mapping.size)) { return false; }"
++RANGE_SIG = "static bool byte_range_inside("
++RANGE_TEST = "return offset <= size && size - offset >= bytes;"
 +STAGED_FROM_OFFSET = "*offset = e.src_offset;"
 +# The tier gate: pinned storage, for a copy, or a file mapping, for none; any other owner is refused.
 +TIER_GATE = ("(host_md[i].tier != alloc_tier::HOST_PINNED && host_md[i].tier != alloc_tier::FILE_MAPPED)) "
@@ -22991,7 +23665,7 @@ index b752195fc7..03479d89ed 100644
 +    once = (TIER_GATE, MAPPED_TIER, MAPPED_SOURCE, COPY_UNLESS_MAPPED, STAMP_UNLESS_MAPPED, MAPPED_HOST_PTR, READY,
 +            MAPPED_REPORT)
 +    test = (STAGED_FROM_GUARD, STAGED_FROM_RANGE, STAGED_FROM_OFFSET)
-+    return (c.count(STAGED_FROM_SIG) == 1
++    return (c.count(STAGED_FROM_SIG) == 1 and c.count(RANGE_SIG) == 1 and body(c, RANGE_SIG).count(RANGE_TEST) == 1
 +            and ordered(staged_from, *test) and all(staged_from.count(x) == 1 for x in test)
 +            and all(loan.count(x) == 1 for x in once) and loan.count("expert_staged_from_mapping(") == 1
 +            and loan.count("mem_copy_async(") == 1
@@ -23047,7 +23721,8 @@ index b752195fc7..03479d89ed 100644
 +
 +
 +def test_mutant_source_bound_that_can_wrap_fails():
-+    """The end bound as a sum: an offset near the top of size_t wraps it and reads as inside the mapping."""
++    """The end bound as a sum, beside the shared test: an offset near the top of size_t wraps it and reads as inside
++    the mapping."""
 +    mutant = _once_in(CACHE, STAGED_FROM_SIG, STAGED_FROM_RANGE,
 +                      "if (e.src_offset + bytes > mapping.size) { return false; }")
 +    assert not claim_mapped_member_keeps_no_copy(mutant, SYCL)
@@ -23055,7 +23730,7 @@ index b752195fc7..03479d89ed 100644
 +
 +def test_mutant_source_range_unchecked_fails():
 +    """The recorded offset taken unbounded: a member whose bytes run past the mapping's end would be published there."""
-+    mutant = _once_in(CACHE, STAGED_FROM_SIG, "if (e.src_offset > mapping.size || mapping.size - e.src_offset < bytes) {",
++    mutant = _once_in(CACHE, STAGED_FROM_SIG, "if (!byte_range_inside(e.src_offset, bytes, mapping.size)) {",
 +                      "if (false) {")
 +    assert not claim_mapped_member_keeps_no_copy(mutant, SYCL)
 +
@@ -23140,21 +23815,56 @@ index b752195fc7..03479d89ed 100644
  
 ```
 
-RED run (measured): the loan-source pytest prints `20 failed, 463 passed`, the twenty being
-`test_mapped_member_keeps_no_copy` and the nineteen mutants; dsl-source passes; every other contract of step 3 rc 0
-but the static `--check` (stale; regenerate and commit the CSV with RED). Build `test-moe-expert-loan` (implementer;
-not built by the drafter).
+The inventory: `python3 scripts/audit-sycl-static-storage.py` (no flag) regenerates
+`docs/backend/sycl-static-storage-inventory.csv` after the step's last edit; RED moves gs and uc lines, so `--check`
+reads it stale until then (line and evidence columns only).
+
+RED run (measured on the re-cut's RED tree): the loan-source pytest prints `20 failed, 470 passed`, the twenty being
+`test_mapped_member_keeps_no_copy` and the nineteen mutants of 13a-2's section, each failing because GREEN's text is
+absent (`_once` finds no anchor, or the claim finds no helper); `--self-test` the same. Every other contract of step
+3 rc 0, the static `--check` after the regeneration. Build `test-moe-expert-loan` (implementer; not built by the
+drafter).
 
 Step 2, GREEN (one commit).
 
-uc: the helper and the query replace the stub; the loan's ten edits; the rollback comment says which identity it reads
-(rv-t13a-plan-a1's finding 10, verbatim). The rollback's code is unchanged.
+uc: the range helper before `direct_stage_source_in`, which now calls it; the helper `expert_staged_from_mapping` and
+the query replace the stub; the loan's edits; the rollback comment says which identity it reads (rv-t13a-plan-a1's
+finding 10, verbatim; the rollback's code is unchanged); a comment on the loan's and the refill's locals.
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.cpp b/ggml/src/ggml-sycl/unified-cache.cpp
-index 9e6727b715..7b953ae184 100644
+index 3257accc9d..3f90d257cb 100644
 --- a/ggml/src/ggml-sycl/unified-cache.cpp
 +++ b/ggml/src/ggml-sycl/unified-cache.cpp
-@@ -12223,12 +12223,46 @@ bool unified_cache::has_expert_source(ggml_sycl_cache_id key, bool to_device) co
+@@ -10696,6 +10696,13 @@ uint64_t unified_cache_direct_stage_in_place_refusals() noexcept {
+     return g_direct_stage_in_place_refusals.load(std::memory_order_relaxed);
+ }
+ 
++// Whether the `bytes` bytes from `offset` lie inside an allocation of `size` bytes. The end is read as a difference, so
++// no sum can wrap: an offset or a length near the top of size_t reads as outside. Direct staging measures its source's
++// place in its owner with it, and a reader of what the stage recorded bounds that place with it again.
++static bool byte_range_inside(size_t offset, size_t bytes, size_t size) {
++    return offset <= size && size - offset >= bytes;
++}
++
+ // The allocation a direct stage's source lies in, by identity: the owner control id of the allocation `owner` holds
+ // (minted once per control and never reused) and the source's offset from that allocation's first byte. Both stay 0
+ // when `owner` retains no owner control (an empty handle, the stage's default, answers id 0) or its allocation does not
+@@ -10711,12 +10718,12 @@ static direct_stage_source direct_stage_source_in(const mem_handle & owner, cons
+     direct_stage_source out{};
+     alloc_metadata      md{};
+     const uint64_t      id = owner.owner_control_id();
+-    if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) {
++    if (id == 0 || !owner.owner_metadata(&md) || !md.ptr) {
+         return out;
+     }
+     const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);
+     const uintptr_t at   = reinterpret_cast<uintptr_t>(src);
+-    if (at < base || at - base > md.size - bytes) {
++    if (at < base || !byte_range_inside(static_cast<size_t>(at - base), bytes, md.size)) {
+         return out;
+     }
+     out.control_id = id;
+@@ -12249,12 +12256,46 @@ bool unified_cache::has_expert_source(ggml_sycl_cache_id key, bool to_device) co
      return it != entries_.end() && !it->second.retired;
  }
  
@@ -23177,7 +23887,7 @@ index 9e6727b715..7b953ae184 100644
 +        bytes == 0 || e.src_verbatim_bytes < bytes) {
 +        return false;
 +    }
-+    if (e.src_offset > mapping.size || mapping.size - e.src_offset < bytes) {
++    if (!byte_range_inside(e.src_offset, bytes, mapping.size)) {
 +        return false;
 +    }
 +    if (offset) {
@@ -23206,7 +23916,7 @@ index 9e6727b715..7b953ae184 100644
  }
  
  // llama.cpp-mwmr, c-tdra: lend one resident expert triplet to the host for a prompt phase. The order keeps every
-@@ -12236,7 +12270,9 @@ bool unified_cache::expert_device_staged_from(ggml_sycl_cache_id key, const mem_
+@@ -12262,7 +12303,9 @@ bool unified_cache::expert_device_staged_from(ggml_sycl_cache_id key, const mem_
  // which ran behind every earlier write, so release_entry_allocation_locked() queues the storage's free behind the copy
  // that reads it. The device entry is withdrawn exactly, its host copy is published behind the copy event, and only
  // then does the loan hand the lease that held the withdrawn entry in place to its caller, which drops it once its
@@ -23217,7 +23927,7 @@ index 9e6727b715..7b953ae184 100644
  bool unified_cache::loan_expert_triplet(const expert_move_member members[3], expert_move_record & out) {
      out = expert_move_record{};
      if (!members) {
-@@ -12249,8 +12285,9 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+@@ -12275,8 +12318,9 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
      // first, while nothing has changed. Inside the planned materialization session the registration runs in, it
      // refuses for the load effect, for a plan the cache does not hold, and for a pointer inside no registered row
      // (design 5efe §4.8, §7 C6). The first two cannot change while the caller holds the inventory mutex. The pointer
@@ -23229,7 +23939,16 @@ index 9e6727b715..7b953ae184 100644
      if (acquire_bound_load_effect().failed()) {
          out.reason = "load effect unavailable";
          return false;
-@@ -12266,16 +12303,21 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+@@ -12286,22 +12330,30 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+         return false;
+     }
+ 
++    // src_owner[i] is the device entry's own allocation owner, the storage member i's copy reads, and src_control[i]
++    // its control id, checked again in step 3. Not to be confused with the entry's src_control_id and the fields after
++    // it: the source direct staging copied the entry's bytes from, which a mapped member's check reads.
+     mem_handle               src_owner[3];
+     uint64_t                 src_control[3] = { 0, 0, 0 };
+     size_t                   bytes[3]       = { 0, 0, 0 };
      size_t                   device_size[3] = { 0, 0, 0 };
      std::vector<sycl::event> deps[3];
      alloc_metadata           host_md[3];
@@ -23253,7 +23972,7 @@ index 9e6727b715..7b953ae184 100644
          deps[i].reserve(2);
      }
  
-@@ -12330,6 +12372,16 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+@@ -12356,6 +12408,16 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
                  refusal = "host storage too small";
                  break;
              }
@@ -23270,7 +23989,7 @@ index 9e6727b715..7b953ae184 100644
              // A host id that already has an entry, idle or not, refuses the triplet. Replacing it would free its
              // storage with it, and a loan that then failed could not put it back. A retired entry only waits for the
              // deferred-free pass to erase it, so "host entry retiring" clears by itself; a live one is another
-@@ -12370,7 +12422,10 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+@@ -12396,7 +12458,10 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
      try {
          sycl::queue & dq = get_dma_queue();
          for (int i = 0; i < 3; ++i) {
@@ -23282,7 +24001,7 @@ index 9e6727b715..7b953ae184 100644
          }
      } catch (const ggml_sycl_fallback_error &) {
          throw;
-@@ -12382,20 +12437,20 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+@@ -12408,20 +12473,20 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
      const uint64_t copy_took = expert_move_us_since(copy_from);
  
      // 3. All three or none, under the locks: each device entry is still the one checked. The transaction takes a lease
@@ -23317,7 +24036,7 @@ index 9e6727b715..7b953ae184 100644
      std::shared_ptr<mem_handle>      held[3];
      expert_retire_nodes              device_nodes[3];
      id_map::node_type                spare_mapping[3];
-@@ -12427,9 +12482,13 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+@@ -12453,9 +12518,13 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
          const auto remap_from = std::chrono::steady_clock::now();
          for (int i = 0; i < 3 && !refusal; ++i) {
              const unified_cache_key device_key = expert_device_key(members[i].key);
@@ -23334,7 +24053,7 @@ index 9e6727b715..7b953ae184 100644
              expert_id_hand_over(id_to_key_, members[i].key, device_key, host_key);
              // The move's publication bumps the exec-graph epoch, so this entry's reap leaves has_evictions_ alone.
              device_entry[i]->retired_by_expert_move = true;
-@@ -12444,23 +12503,26 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+@@ -12470,23 +12539,26 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
          return false;
      }
  
@@ -23368,7 +24087,7 @@ index 9e6727b715..7b953ae184 100644
              } catch (const ggml_sycl_fallback_error &) {
                  // G-CATCH requires this clause before catch (...). Nothing in a host registration throws the op
                  // fallback (dispatch control flow), so no loan is stranded by it (llama.cpp-mwmr).
-@@ -12487,7 +12549,14 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+@@ -12513,7 +12585,14 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
          // First each id goes back to its device entry, where step 3 took it from, so withdrawing a host copy walks no
          // entry looking for one to hand it to. A registration that failed after naming its copy under the id handed it
          // back itself (register_host_expert's moved_from). A host key that holds another registrant's live entry keeps
@@ -23384,7 +24103,7 @@ index 9e6727b715..7b953ae184 100644
          {
              std::unique_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, std::defer_lock);
              std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_, std::defer_lock);
-@@ -12547,6 +12616,7 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
+@@ -12573,6 +12652,7 @@ bool unified_cache::loan_expert_triplet(const expert_move_member members[3], exp
      out.remap_us = remap_took;
      for (int i = 0; i < 3; ++i) {
          out.device_bytes += device_size[i];
@@ -23392,17 +24111,29 @@ index 9e6727b715..7b953ae184 100644
      }
      return true;
  }
+@@ -12616,6 +12696,9 @@ bool unified_cache::copy_host_triplet_to_device(const expert_move_member members
+         return false;
+     }
+ 
++    // src_owner[i] is the host copy's own allocation owner, the storage member i's copy reads, and src_control[i] its
++    // control id. Not to be confused with a device entry's src_control_id and the fields after it: the source direct
++    // staging copied that entry's bytes from.
+     void *                   device_ptr[3]  = { nullptr, nullptr, nullptr };
+     size_t                   device_size[3] = { 0, 0, 0 };
+     mem_handle               src_owner[3];
 ```
-`alloc_metadata` initialises its tier to `DEVICE_VRAM` (uh 8794-8797), so a member refused before `owner_metadata`
-reads `mapped[i] == false`, and a refused loan returns before `mapped` is read.
+`alloc_metadata` initialises its tier to `DEVICE_VRAM` (uh 8874-8882), so a member refused before `owner_metadata`
+reads `mapped[i] == false`, and a refused loan returns before `mapped` is read. `direct_stage_source_in` loses its
+`bytes > md.size` guard: `byte_range_inside` refuses that case itself (`offset <= size` and `size - offset >= bytes`
+cannot both hold when `bytes > size`).
 
 uh: the record's doc paragraph and the loan's declaration comment.
 ```diff
 diff --git a/ggml/src/ggml-sycl/unified-cache.hpp b/ggml/src/ggml-sycl/unified-cache.hpp
-index f22b6c2a26..3e22d29486 100644
+index 8ed3a9de47..5db51f6676 100644
 --- a/ggml/src/ggml-sycl/unified-cache.hpp
 +++ b/ggml/src/ggml-sycl/unified-cache.hpp
-@@ -4293,18 +4293,19 @@ struct expert_move_member {
+@@ -4301,18 +4301,19 @@ struct expert_move_member {
  // the host: the entries' sizes, which can exceed the plan's charge by the quantized tail direct staging pads) or took
  // (a move to the device: the staged sizes), and a lease on each member's new entry in handles[i], whose bytes are
  // valid once copy_events[i] completes; the entry carries that event as its ready event, and on the device as its last
@@ -23434,7 +24165,7 @@ index f22b6c2a26..3e22d29486 100644
  struct expert_move_record {
      bool                 accepted     = false;
      const char *         reason       = "none";
-@@ -5128,6 +5129,15 @@ class unified_cache {
+@@ -5141,6 +5142,15 @@ class unified_cache {
      // nothing asks an event's status. The caller holds the inventory mutex, forgets its own record of the device
      // lease, and flips the plan; it holds out.retired_leases until its publication bumps the exec-graph epoch or it
      // sets the eviction latch instead.
@@ -23456,10 +24187,10 @@ gs: the refusal classification. Adding the entry makes clang-format re-lay `fina
 layout is stable.
 ```diff
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 60bd3b8006..a6c78dac53 100644
+index 6abe16f8f2..09d5fd828c 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
-@@ -22783,7 +22783,8 @@ static std::vector<ggml_sycl::expert_placement_key> ggml_sycl_expert_refill_sele
+@@ -22800,7 +22800,8 @@ static std::vector<ggml_sycl::expert_placement_key> ggml_sycl_expert_refill_sele
  // is not one the direction copies from (a loan's for a refill, whole pinned storage in a host zone for an admit), or
  // is gone, or holds fewer bytes than the expert's tensor says one expert has; or the device storage's size is not the
  // one the direction requires. To the host: the host storage is not pinned, which the pinned pool the transaction mints
@@ -23469,7 +24200,7 @@ index 60bd3b8006..a6c78dac53 100644
  // bulk tensor's shared allocation, or shorter than the expert; the host storage is shorter than the expert; or a host
  // id already names a live entry ("host entry exists"), which is another owner's, never replaced, and stays until that
  // owner withdraws it. A refill drops such a triplet from the ledger rather than retrying it at every decode graph,
-@@ -22797,12 +22798,25 @@ static std::vector<ggml_sycl::expert_placement_key> ggml_sycl_expert_refill_sele
+@@ -22814,12 +22815,25 @@ static std::vector<ggml_sycl::expert_placement_key> ggml_sycl_expert_refill_sele
  // bound its retries.
  static bool ggml_sycl_expert_move_refusal_is_final(const char * reason) {
      static const char * const final_reasons[] = {
@@ -23503,16 +24234,18 @@ index 60bd3b8006..a6c78dac53 100644
          if (std::strcmp(reason, final_reason) == 0) {
 ```
 The refusal is final: only a new stage of the expert can change an entry's source. No caller meets it in this task:
-the transaction mints pinned storage for every EVICT and LOAN member (gs 23048-23056), and a loan's refusal ends the
+the transaction mints pinned storage for every EVICT and LOAN member (gs 23069-23074), and a loan's refusal ends the
 loan whatever its class. Listing it makes the first caller that hands the loan a mapping owner (T13b) read it as
 REFUSED, not BUSY.
 
 loan-source: the docstring bullet, `REGISTER` with the named ready event, `READY` in
 `claim_device_free_gated_on_the_copy` (defined later in the file than the claim; Python resolves it at call time),
-and the two existing mutants that read the registration.
+the two existing mutants that read the registration, and 13a-1's pins of the source's bound, which now name
+`byte_range_inside` (`RECORD_GUARD`, `RECORD_RANGE`, the claim's `RANGE_SIG` conjunct and the wrap mutant, which now
+rewrites the helper's test to the sum form).
 ```diff
 diff --git a/tests/test-sycl-moe-expert-loan-source.py b/tests/test-sycl-moe-expert-loan-source.py
-index 03479d89ed..a54cc0e9d8 100644
+index 201defe0ec..8128c893eb 100644
 --- a/tests/test-sycl-moe-expert-loan-source.py
 +++ b/tests/test-sycl-moe-expert-loan-source.py
 @@ -20,6 +20,13 @@ What this gate pins (the retire, the boundary and the ready event are lead rulin
@@ -23529,7 +24262,7 @@ index 03479d89ed..a54cc0e9d8 100644
    - the retire is exact: it withdraws only the device entry's key, and its mirror only while it names that entry, so
      the loan never calls the id-wide retire_expert_entry_exact;
    - a host registration the checks could not foresee failing puts every device entry back (un-retired, recounted,
-@@ -312,8 +319,9 @@ STAMP_FLAG = "device_entry[i]->has_write_event = true;"
+@@ -314,8 +321,9 @@ STAMP_FLAG = "device_entry[i]->has_write_event = true;"
  HOLD = 'held[i] = make_direct_entry_handle(device_key, cache_device, *device_entry[i], "expert_loan/held");'
  ENTRY_CHANGED = '{ refusal = "entry changed"; break; }'
  DEVICE_RETIRE = "out.retire_status[i] = retire_expert_entry_at_locked(device_key, &device_nodes[i]);"
@@ -23540,7 +24273,7 @@ index 03479d89ed..a54cc0e9d8 100644
  DROP_HELD = "for (std::shared_ptr<mem_handle> & lease : held) { lease.reset(); }"
  HAND_HELD = "for (int i = 0; i < 3; ++i) { out.retired_leases[i] = std::move(held[i]); }"
  
-@@ -321,12 +329,12 @@ HAND_HELD = "for (int i = 0; i < 3; ++i) { out.retired_leases[i] = std::move(hel
+@@ -323,12 +331,12 @@ HAND_HELD = "for (int i = 0; i < 3; ++i) { out.retired_leases[i] = std::move(hel
  def claim_device_free_gated_on_the_copy(cache: str, sycl: str) -> bool:
      b = body(norm(cache), LOAN_SIG)
      bodies = loan_bodies(cache, sycl)
@@ -23555,7 +24288,7 @@ index 03479d89ed..a54cc0e9d8 100644
              and b.find(DROP_HELD) > b.find(REGISTER) and b.find(HAND_HELD) > b.find(REGISTER))
  
  
-@@ -2226,10 +2234,10 @@ def test_mutant_copy_not_behind_the_fill_fails():
+@@ -2228,10 +2236,10 @@ def test_mutant_copy_not_behind_the_fill_fails():
  
  
  def test_mutant_host_copy_published_ready_fails():
@@ -23569,7 +24302,7 @@ index 03479d89ed..a54cc0e9d8 100644
  
  
  def test_mutant_loan_uses_the_id_wide_retire_fails():
-@@ -2291,7 +2299,7 @@ def test_mutant_retiring_host_entry_named_as_live_fails():
+@@ -2293,7 +2301,7 @@ def test_mutant_retiring_host_entry_named_as_live_fails():
  
  def test_mutant_loan_registration_may_replace_fails():
      assert not claim_existing_host_entry_never_replaced(
@@ -23578,9 +24311,66 @@ index 03479d89ed..a54cc0e9d8 100644
  
  
  def test_mutant_registration_ignores_replace_existing_fails():
+@@ -5030,13 +5038,14 @@ def test_mutant_replan_hands_the_demand_copy_to_another_writer_fails():
+ 
+ # The device entry direct staging publishes records the allocation its source lay in by the owner control id of the
+ # owner its caller hands with the source, where in that allocation the source began, and how many of its bytes are the
+-# source's as they were. The id and the offset come from one function, and only when the owner's allocation holds
+-# every source byte: the bound is read as a difference, so no sum can wrap, and the offset is measured from the
+-# allocation's first byte, the base a reader forms its pointer from. The verbatim count is the source's size after a
+-# plain copy and 0 after a fill function. Only the device publication records, and S1-PRELOAD hands the stage its
+-# tensor's file mapping, through the wrapper, which forwards it. The mapped-parity report, which already walks every
+-# mapped AOS device expert of a real load with its address-derived offset in hand, counts as `recorded` the compared
+-# experts whose record agrees with that offset: the one figure a load can show of what S1-PRELOAD recorded.
++# source's as they were. The id and the offset come from one function, and only when the owner's allocation holds every
++# source byte: the bound is the range test a reader of the record uses too (RANGE_SIG, below), read as a difference, so
++# no sum can wrap, and the offset is measured from the allocation's first byte, the base a reader forms its pointer
++# from. The verbatim count is the source's size after a plain copy and 0 after a fill function. Only the device
++# publication records, and S1-PRELOAD hands the stage its tensor's file mapping, through the wrapper, which forwards it.
++# The mapped-parity report, which already walks every mapped AOS device expert of a real load with its address-derived
++# offset in hand, counts as `recorded` the compared experts whose record agrees with that offset: the one figure a load
++# can show of what S1-PRELOAD recorded.
+ # The three fields are written nowhere in the cache but at the device publication: a hit or a revive that wrote them
+ # again, or any other writer, would give the entry a second account of where its bytes came from.
+ # The stage and its wrapper take the owner as `const mem_handle &`, defaulted to an empty handle, which records none
+@@ -5049,9 +5058,10 @@ def test_mutant_replan_hands_the_demand_copy_to_another_writer_fails():
+ # read under the owner's own lock and never inside the cache's critical section.
+ RECORD_STAGE_SIG = "direct_stage_result unified_cache::direct_stage_expert("
+ RECORD_SOURCE_SIG = "static direct_stage_source direct_stage_source_in("
+-RECORD_GUARD = "if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) { return out; }"
++RECORD_GUARD = "if (id == 0 || !owner.owner_metadata(&md) || !md.ptr) { return out; }"
+ RECORD_BASE = "const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);"
+-RECORD_RANGE = "if (at < base || at - base > md.size - bytes) { return out; }"
++RECORD_RANGE = ("if (at < base || !byte_range_inside(static_cast<size_t>(at - base), bytes, md.size)) "
++                "{ return out; }")
+ RECORD_ID = "out.control_id = id;"
+ RECORD_OFFSET = "out.offset = static_cast<size_t>(at - base);"
+ RECORD_CALL = "const direct_stage_source source = direct_stage_source_in(src_owner, src_ptr, src_size);"
+@@ -5089,6 +5099,7 @@ def claim_stage_records_its_source_by_identity(cache: str, sycl: str) -> bool:
+     once = (RECORD_GUARD, RECORD_BASE, RECORD_RANGE, RECORD_ID, RECORD_OFFSET)
+     parity_once = (RECORD_PARITY_TEST, RECORD_PARITY_COUNT, RECORD_PARITY_FIELD)
+     return (c.count(RECORD_SOURCE_SIG) == 1 and bool(source_in)
++            and c.count(RANGE_SIG) == 1 and body(c, RANGE_SIG).count(RANGE_TEST) == 1
+             and bool(parity) and all(parity.count(x) == 1 for x in parity_once) and ordered(parity, *parity_once)
+             and parity.count(RECORD_PARITY_COMPARED) == 1
+             and ordered(parity, RECORD_PARITY_COMPARED, RECORD_PARITY_COUNT)
+@@ -5107,9 +5118,10 @@ def test_stage_records_its_source_by_identity():
+ 
+ 
+ def test_mutant_stage_source_bound_that_can_wrap_fails():
+-    """The end bound as a sum: a source near the top of the address space wraps it and reads as inside the owner."""
++    """The range test's end bound as a sum: a source near the top of the address space wraps it and reads as inside
++    the owner."""
+     assert not claim_stage_records_its_source_by_identity(
+-        _once_in(CACHE, RECORD_SOURCE_SIG, "at - base > md.size - bytes", "at + bytes > base + md.size"), SYCL)
++        _once_in(CACHE, RANGE_SIG, RANGE_TEST, "return offset + bytes <= size;"), SYCL)
+ 
+ 
+ def test_mutant_stage_source_range_unchecked_fails():
 ```
 
-GREEN run (measured): the loan-source pytest prints `483 passed`.
+GREEN run (measured on the re-cut's GREEN tree): the loan-source pytest prints `490 passed`, and `--self-test` the
+same; every other contract of step 3 rc 0, the static `--check` after the regeneration.
 
 Step 3, checks (implementer, at GREEN, from the worktree root, miniconda first on `PATH`), each rc 0:
 - the loan-source pytest and `--self-test`; dsl-source and `dsl-source --self-test`;
@@ -23597,7 +24387,7 @@ Step 3, checks (implementer, at GREEN, from the worktree root, miniconda first o
   ggml/src/ggml-sycl/ggml-sycl.cpp ggml/src/ggml-sycl/ggml-sycl-test.hpp
   ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp`
   (base sha: the commit before your first);
-- `./scripts/sycl-build.sh ggml-sycl test-moe-expert-loan`: BUILD_RC=0. No ctest registration changes.
+- `./scripts/sycl-build.sh ggml-sycl test-moe-expert-loan` exits 0. No ctest registration changes.
 
 **Commits** (path-scoped, `git commit -F <msgfile> -- <paths>`; each message ends with your own session's
 `Co-Authored-By:` trailer and no `Claude-Session:` line):
@@ -23607,12 +24397,17 @@ Step 3, checks (implementer, at GREEN, from the worktree root, miniconda first o
    tests/test-sycl-moe-expert-loan-source.py tests/test-sycl-direct-stage-source-lease-source.py
    docs/backend/sycl-static-storage-inventory.csv`.
    Body: the record field, the query's declaration and a stub that answers false; the fixture's mapping helpers and the
-   case; the contract's claim and mutants (red: 20 failed); the direct-stage lease table's row for the fixture's new
-   stage call; the static-storage inventory regenerated for the moved lines.
+   case; the contract's claim and mutants (red: 20 failed, 470 passed), and two pins of the source record's claim, each
+   with a mutant, which pass (the parity report counts `recorded` only for a compared expert; the stage measures its
+   source before the publication's locks); the direct-stage lease table's row for the fixture's new stage call; the
+   static-storage inventory regenerated for the moved lines.
 2. GREEN: `sycl: a device expert lent to the file mapping it recorded as its source goes back to it with no copy
    (llama.cpp-5r7p)`. Paths: `ggml/src/ggml-sycl/unified-cache.hpp ggml/src/ggml-sycl/unified-cache.cpp
    ggml/src/ggml-sycl/ggml-sycl.cpp tests/test-sycl-moe-expert-loan-source.py
-   docs/backend/sycl-static-storage-inventory.csv` (regenerated again: GREEN moves lines too).
+   docs/backend/sycl-static-storage-inventory.csv` (regenerated again: GREEN moves lines too). Body: the loan keeps
+   no copy for a member whose owner is the mapping its device entry recorded as its source, and the query answers the
+   same test; direct staging and that test bound a source's place in its owner with one range helper; comments tell
+   the loan's and the refill's `src_owner[3]` locals from the entry's recorded source.
 
 **Gotchas:**
 - **The device-suite window (head, round 10, I-8; narrowed on 2026-12-03, llama.cpp-qxue).** While master's plan
@@ -23620,38 +24415,56 @@ Step 3, checks (implementer, at GREEN, from the worktree root, miniconda first o
   this part only on a tree that holds T8c's merge or does not hold T8b's; any part of Task 8a may be on it
   (`git merge-base --is-ancestor` for each of those merges that exists). A red run between them says nothing here.
 - **No production reach.** Nothing in this part hands the loan a mapping owner: the transaction mints pinned storage
-  (gs 23048-23056). Do not add a caller; T13b does, after T14b and T16b. Until then a FILE_MAPPED host member exists
+  (gs 23069-23074). Do not add a caller; T13b does, after T14b and T16b. Until then a FILE_MAPPED host member exists
   only in the device case.
 - **Why T13b must not land without T14b and T16b.** A mapped host entry is `HOST_MMAP`, READY, holding the mapping's
-  owner. At the base a refill refuses it `"not a lent copy"` and an admit `"host copy not pinned"` (uc 12618), both
+  owner. At BASE a refill refuses it `"not a lent copy"` and an admit `"host copy not pinned"` (uc 12678), both
   final, so the ledger would drop the triplet; the ring stages only pinned items. A reader resolves it wherever the
-  request allows mmap hosts, and the request's default does (`allow_mmap_host = true`, uh 4377). At the base those
-  readers are gs 3966, gs 5713 for a host-planned expert, and the ring's host lease (gs 40326), whose stage takes only
-  a pinned host-zone owner, so the ring stages no mapped member. The first two are the host executor reading host
-  memory, which is allowed. gs 43087 and 43907 refuse mmap hosts, and the prefetch asks for no host entry. No GPU path
+  request allows mmap hosts, and the request's default does (`allow_mmap_host = true`, uh 4385). At BASE those
+  readers are gs 3957-3968, gs 5701-5716 for a host-planned expert (`allow_mmap_host = !device_planned`, 5713), and
+  the ring's host lease (gs 40341-40352), whose stage takes only a pinned host-zone owner, so the ring stages no mapped
+  member. The first two are the host executor reading host memory, which is allowed. gs 43119 and 43939 refuse mmap
+  hosts, and the prefetch asks for no host entry. No GPU path
   reads it. A new resolve that keeps the request's defaults would reach it, so T13b's Gotchas list the readers again.
-- **The mapping's life.** The host entry holds the owner twice (its `storage_owner` and its `direct_alloc_owner`, as
-  `register_host_expert_owned` sets them, uc 13333-13334 and 13454-13456), so the mapping outlives every reader that
-  holds the entry's handle. Its release stops at the storage owner (uc 17358-17362): no free, no unmap, no
-  `host_zone_free`, and `host_zone_used` never counted it.
+- **The mapping's life.** The host entry holds the owner twice: its `storage_owner`, a copy of the owner aliased to
+  the host pointer (`register_host_expert_owned`, uc 13393-13395), and its `direct_alloc_owner` (set where
+  `register_host_expert` inserts the entry, uc 13514 and 13516), so the mapping outlives every reader that holds the
+  entry's handle. Its release stops at the storage owner (uc 17428-17432): no free, no unmap, no `host_zone_free`, and
+  `host_zone_used` never counted it.
 - **Events.** No copy is submitted, no stamp written, and the registration gets no ready event: the entry is READY at
   once and no reader waits on one. The device entry's free waits for the fill's `last_write_event` if it has one, else
   for the barrier Task 6d puts on every queue. The loan still waits for nothing and asks no event's status.
 - **The rollback.** Its code is unchanged. It first hands each id back to its device entry, unless a live host entry
-  under the id holds an owner whose control id is not the member's (`held_by_another`, uc 12456-12459); then it
+  under the id holds an owner whose control id is not the member's (`held_by_another`, uc 12517-12519); then it
   withdraws each host key this loan registered while the entry there holds an owner with the member's control id
-  (`direct_alloc_owner.owner_control_id() == members[i].owner.owner_control_id()`, uc 12463-12470); then it puts each
-  device entry back. A mapped member's host entry holds copies of the mapping's owner and no storage, so withdrawing it
-  frees and unmaps nothing. One narrowing: a mapped owner's control id is the mapping's, which S1-PRELOAD's mapped host
-  entries of the same file share (gs 49365, which registers with the default `replace_existing=true`). An entry that
-  such a registrant put under one of this loan's host ids between the loan's registration and its rollback, in the
-  same call, would read as the loan's and be withdrawn, and, at the hand-back before it, as not held by another, so
-  the id would go back to the device entry while that entry is live (uc 12456-12459). S1-PRELOAD runs at load; the
-  other replacing registrants at the base (gs 5765, 6066) register no owner, so their control id cannot match. Not
-  reachable in this part (no production caller). GREEN's rollback comment says so, and a proposed ticket asks for a
-  rollback identity that is the entry the loan registered, not its owner's control id, before T13b.
+  (`direct_alloc_owner.owner_control_id() == members[i].owner.owner_control_id()`, uc 12524-12533); then it puts each
+  device entry back (`restore_expert_entry_at_locked`, uc 12535). A mapped member's host entry holds copies of the
+  mapping's owner and no storage, so withdrawing it frees and unmaps nothing. One narrowing: a mapped owner's control id
+  is the mapping's, which S1-PRELOAD's mapped host entries of the same file share (gs 49397, which registers with the
+  default `replace_existing=true`). An entry that such a registrant put under one of this loan's host ids between the
+  loan's registration and its rollback, in the same call, would read as the loan's and be withdrawn, and, at the
+  hand-back before it, as not held by another, so the id would go back to the device entry while that entry is live (uc
+  12517-12519). S1-PRELOAD runs at load; the other replacing registrants at the base (gs 5765, 6066) register no owner,
+  so their control id cannot match. Not reachable in this part (no production caller). GREEN's rollback comment says so,
+  and a proposed ticket asks for a rollback identity that is the entry the loan registered, not its owner's control id,
+  before T13b. The lead creates that ticket when this part merges and adds it to T13b's **Depends on** (plan 23701), so
+  T13b cannot start without it.
+- **The retired-room list (Task 8a-1, in BASE).** The loan retires each device entry through
+  `retire_expert_entry_at_locked` (uc 12184-12201), which takes no revival argument: `transition_to_retired_locked`
+  (uc 17635) leaves `retired_revivable` false, and the loan sets `retired_by_expert_move` before it. The list takes only
+  a revivable entry that no move retired (`list_retired_room_locked`, uc 17799-17825), so a lent device entry is never
+  listed and its `retired_room_sequence` stays 0; a mapped host entry is `HOST_MMAP`, host-resident and holds a
+  `storage_owner`, each of which the list refuses. So the rollback's `restore_expert_entry_at_locked` (uc 12203-12218)
+  puts back an entry with no listed room and needs no take-back (`take_back_retired_room_locked`, uc 17832-17851,
+  asserts `entry.retired_room_sequence != 0` and is not called). Every release takes a listed room back first
+  (`release_entry_allocation_locked`, uc 17420-17422); the device entry's deferred free and a withdrawn host entry's
+  finalize both go through it, with nothing to take back. 13a-2 adds no path that releases an entry. A change that made
+  the loan's retire revivable would list the room, and its restore would then have to take it back first.
 - **One test, two callers.** The loan and `expert_device_staged_from` must answer alike: both call
   `expert_staged_from_mapping`, and the contract pins that the query has no test of its own.
+- **One range test, two readers.** `direct_stage_source_in` measures where a source lies in its owner with
+  `byte_range_inside`, and `expert_staged_from_mapping` bounds the recorded place with it again; the contract pins one
+  definition and both calls. Keep the end bound a difference: a sum can wrap.
 - **No address.** Neither the helper, the loan nor the query may read `src_ptr`; the contract fails if one names it.
   The host pointer is the owner's base plus the recorded offset.
 - **The direct-stage lease table.** Any new `direct_stage_expert(` call in gs, fixture code included, needs its row in
@@ -23661,29 +24474,51 @@ Step 3, checks (implementer, at GREEN, from the worktree root, miniconda first o
 - The case writes two 9 MiB files under `/tmp` (as `map_host_copy` does with 1 MiB) and unlinks each once it is mapped.
 - Implementers never run the device suite.
 
-**Lead device arms** (each once; GPU host backing sampled before each run and about 5 s after it,
-`source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib`; abort past ~100 GiB):
-1. At the GREEN tip, in the implementer's worktree build, after the device-suite window check (the umbrella's command,
-   read on a master that holds llama.cpp-qxue's narrowing: when it prints `1`, the tree must hold T8c's merge or not
-   hold T8b's; when it prints `0`, no check):
-   `ONEAPI_DEVICE_SELECTOR=level_zero:1 ctest --test-dir build -R '^sycl-moe-expert-loan$' -V 2>&1 | tee <log>`
-   (the registration pins the B50 and sets `GGML_SYCL_STRICT_LEASES=1`, `RUN_SERIAL`, `TIMEOUT 120` and
-   `SKIP_RETURN_CODE 77`; it loads no model). It passes only when all three hold:
-   - the log carries `ALL TESTS PASSED` (a skip, exit 77, also gives ctest rc 0, so rc 0 alone is not a pass);
-   - `awk -v n=loan_from_its_mapping_copies_nothing 'index($0, "[TEST] " n " ... "){f=1} f && /PASSED$|FAILED: /{print n": "(/PASSED$/ ? "PASS" : "FAIL"); exit}' <log>`
-     prints `loan_from_its_mapping_copies_nothing: PASS` (the case prints `[TEST] name ... ` with no newline, so a
-     one-line grep cannot score it; this is T4b's scorer, plan 2787);
-   - `grep -c 'FAILED: ' <log>` prints 0.
-   A log with no `[TEST] loan_from_its_mapping_copies_nothing` line comes from a stale binary and is not a pass. The
-   case's positive control is the accepted mapped loan (the RED stub refuses it "host storage not pinned"); its
-   negative controls are the layer 0 refusal (an entry that recorded no owner) and the second-mapping refusal (an entry
-   that recorded another owner). It adds two 9 MiB mappings (the second is only mapped, to be refused) and 12 MiB of
-   WEIGHT zone to the suite; the host backing should not move measurably.
-2. On the merge commit: the same suite once, scored as arm 1. Then, once each on `level_zero:1`: the Mistral count gate
-   of CLAUDE.md (the output starts `1, 2, 3, 4, 5, 6, 7, 8, 9, 10` and stops at 10), and the GPT-OSS B50 chat gate
-   verbatim under `timeout 900`, scored by `grep -cx '1, 2, 3, 4, 5'` on its stdout = 1. Also run the deep-prompt arm
-   as Task 10 does (plan 18579-18583). The suite is the evidence that a pinned member still copies, because every
-   other case lends pinned storage. The gates show only that the merged build loads and decodes right: neither
+**Lead device arms** (each once, through the lead's wrapper `$S/lib/run-one.sh <worktree> <sha> <out> <card> <timeout>
+<cmd...>`). The wrapper takes `GPU.lock`, waits for GPU host backing below 30 GiB, samples it while the command runs
+and 5 s after, kills past 100 GiB, sets `ONEAPI_DEVICE_SELECTOR=level_zero:<card>`, and writes the command's stdout
+and stderr to `<out>` with a last line `CMD_RC=<rc>`. It prints `GUARD KILL`, `SKIPPED by preflight` and
+`kernel_gpu_lines=<n>` on its own stdout, not into `<out>`: keep that stdout beside `<out>`. It aborts on a dirty tree,
+so each arm runs from a clean worktree at the named commit with its own build, never from the shared checkout. Card 1
+is the B50, the card the suite's registration pins (ggml/src/ggml-sycl/CMakeLists.txt 3889 at BASE); `$D` is the
+lead's output directory. An arm passes only when its `<out>` ends `CMD_RC=0` and the wrapper's stdout carries no
+`GUARD KILL` and no `SKIPPED` and reads `kernel_gpu_lines=0` (a 15-minute window: stop at the first failed arm).
+1. At the GREEN tip `<G>`, in the implementer's worktree `<W>`, after the device-suite window check (the umbrella's
+   command, read on a master that holds llama.cpp-qxue's narrowing: when it prints `1`, the tree must hold T8c's merge
+   or not hold T8b's; when it prints `0`, no check):
+   ```bash
+   bash $S/lib/run-one.sh <W> <G> $D/13a2-loan-green.out 1 300 ctest --test-dir build -R '^sycl-moe-expert-loan$' -V
+   ```
+   (the registration, CMakeLists.txt 3886-3895, sets `GGML_SYCL_STRICT_LEASES=1`, `RUN_SERIAL`, `TIMEOUT 120` and
+   `SKIP_RETURN_CODE 77`; the suite loads no model). It passes only when, besides the wrapper's conditions:
+   - `grep -c 'ALL TESTS PASSED' $D/13a2-loan-green.out` prints 1 (a skip, exit 77, also gives ctest rc 0, so
+     `CMD_RC=0` alone is not a pass);
+   - `awk -v n=loan_from_its_mapping_copies_nothing 'index($0, "[TEST] " n " ... "){f=1} f && /PASSED$|FAILED: /{print n": "(/PASSED$/ ? "PASS" : "FAIL"); exit}' $D/13a2-loan-green.out`
+     prints `loan_from_its_mapping_copies_nothing: PASS` (the case prints `[TEST] name ... ` to stderr with no
+     newline, so a one-line grep cannot score it; this is T4b's scorer, plan 2816);
+   - `grep -c 'FAILED: ' $D/13a2-loan-green.out` prints 0.
+   A log with no `[TEST] loan_from_its_mapping_copies_nothing` line comes from a stale binary and is not a pass (the
+   scorer then prints nothing). The case's positive control is the accepted mapped loan (the RED stub refuses it "host
+   storage not pinned"); its negative controls are the layer 0 refusal (an entry that recorded no owner) and the
+   second-mapping refusal (an entry that recorded another owner). It adds two 9 MiB mappings (the second is only
+   mapped, to be refused) and 12 MiB of WEIGHT zone to the suite; the host backing should not move measurably.
+2. On the merge commit `<M>`, from a clean worktree `<MW>` at `<M>` with its build, once each on card 1, in this order:
+   ```bash
+   bash $S/lib/run-one.sh <MW> <M> $D/13a2-loan-merge.out 1 300 ctest --test-dir build -R '^sycl-moe-expert-loan$' -V
+   bash $S/lib/run-one.sh <MW> <M> $D/13a2-mistral.out 1 300 bash -c 'exec "$@" 2>"$0"' $D/13a2-mistral.log ./build/bin/llama-completion -m /models/mistral-7b-v0.1.Q4_0.gguf -p '1, 2, 3, 4, 5,' -n 15 --seed 42 --temp 0
+   bash $S/lib/run-one.sh <MW> <M> $D/13a2-gptoss.out 1 900 bash -c 'exec "$@" 2>"$0"' $D/13a2-gptoss.log ./build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' --reasoning-format none --reasoning-budget 0 -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0
+   bash $S/lib/run-one.sh <MW> <M> $D/13a2-deep.out 1 900 bash -c 'exec "$@" 2>"$0"' $D/13a2-deep.log ./build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' --reasoning-format none --reasoning-budget 0 -f docs/backend/data/lazy-reclaim/deep-prompt.txt -n 256 --seed 42 --temp 0
+   ```
+   The `bash -c 'exec "$@" 2>"$0"' <log>` form sends the model's stderr to `<log>`, so `<out>` holds stdout and the
+   wrapper's `CMD_RC=` line only. The suite is scored as arm 1 on `$D/13a2-loan-merge.out`. Mistral passes when
+   `grep -cE '^ ?1, 2, 3, 4, 5, 6, 7, 8, 9, 10' $D/13a2-mistral.out` prints 1 and the text stops at 10 (CLAUDE.md's
+   count gate). GPT-OSS passes when `grep -cx '1, 2, 3, 4, 5' $D/13a2-gptoss.out` prints 1 (the gate verbatim; the
+   wrapper's 900 s is its `timeout 900`; it carries no `-v`, so no backend WARN line is read from it). The deep-prompt
+   arm is Task 10's (plan 19398-19402: T24's QD prompt, real text, in place of `-p` and with `-n 256`): it passes when
+   it exits 0 with generated text, read for sense, and pp and tg are reported in t/s from its timing lines. None of the
+   model runs carries `-ngl` or `-c`. After the last arm, `journalctl -k --since "1 hour ago" --no-pager | grep -iE
+   'GT reset|guc_id|CAT error'` prints nothing. The suite is the evidence that a pinned member still copies, because
+   every other case lends pinned storage. The gates show only that the merged build loads and decodes right: neither
    reaches a mapped member, and neither is known to run a loan.
 No timing pair: a pinned member runs the same statements plus one flag test, and no production path lends to a
 mapping before T13b. The D2H that this removes is measured at T13b, where it first happens.
@@ -23698,13 +24533,30 @@ mapping before T13b. The D2H that this removes is measured at T13b, where it fir
   written there is 13a-1's mock evidence, on a pinned source, not on a mapping.
 - The rollback's withdrawal of a host entry the loan had already registered for a mapped member:
   `test_fail_next_host_registration_insert` fails the first registration, so the case's rollback arm withdraws
-  nothing. That withdrawing a mapped host entry frees and unmaps nothing is read from uc 17358-17362, not run. The
+  nothing. That withdrawing a mapped host entry frees and unmaps nothing is read from uc 17428-17432, not run. The
   ticket that replaces the rollback's identity adds the arm (a registration failing after the first).
-- The regenerated inventory CSV itself: the drafter ran only the checks (step 3), not the regeneration.
+- The regenerated inventory CSV is in the re-cut's patches (regenerated in the scratch tree at RED and at GREEN,
+  `--check` rc 0 on each); a merge of Task 8a-2 or any uc or gs change before this part lands makes it stale again:
+  regenerate it in each commit, never hand-merge it.
+- Whether S1-PRELOAD records the source on a real load: 13a-1's arm 4 ran on the merge commit `d0d6b6206d`
+  (2026-12-03) and read `compared=6144 shared=1024 recorded=5120` on Inkling-2-Mini on the B70: every expert the
+  per-expert stage took carries the record, and the 1024 members of the eight bulk-staged tensors carry none, as the
+  writer table says. 13a-2 does not depend on the figure: the device case stages layer 1 itself
+  (`stage_layer_from_mapping`, handing its stage the mapping it later lends to), and the contracts read the code. A
+  member whose entry recorded no owner, or another owner, is refused "host storage not the staging source" and left
+  as it was, and `expert_device_staged_from` answers false; a bulk member is refused earlier, as shared storage. What
+  the figure means for T13b: on this model one device expert in six cannot be lent to its mapping one at a time,
+  because the bulk stage put its tensor in one allocation. T13b's **Depends on** names the arm, and T13b decides
+  what a bulk-staged tensor does under pressure (lend the whole tensor, or stage it per expert on a load that maps
+  files).
 
 ### Task 13b: The evict and the loan choose the mapping as storage and publish FILE_MAPPED
 
-**Track:** B  **Depends on:** T13a, T14b, T16b, T1 (it deletes one of T1's open-deviation sub-items)
+**Track:** B  **Depends on:** T13a, T14b, T16b, T1 (it deletes one of T1's open-deviation sub-items), the ticket
+that makes the loan's rollback identify its own host entries by entry (`llama.cpp-nxbg`), and 13a-1's
+arm 4 on the merged tree (measured on `d0d6b6206d`: `compared=6144 shared=1024 recorded=5120` on Inkling-2-Mini on
+the B70. Every mapped loan T13b makes rests on S1-PRELOAD's per-expert record; the 1024 members of the eight
+bulk-staged tensors have none and share storage, so T13b must say what such a tensor does)
 
 **File scope:**
 - Modify `docs/backend/sycl-memory-design.md`: T1's open-deviation sub-item for the write-back of an expert staged from
@@ -23865,9 +24717,9 @@ commits follow them, and where they differ from the text embedded below, the rep
 - Follow-ups: `llama.cpp-xwdh` (device cases for the refusal and throw exits, which no test drives) and
   `llama.cpp-4j97` (the pinned-stage allocator's unconditional failure line floods under a refusing caller). Task 14b
   depends on both.
-- Task 14c-1 (`llama.cpp-xscd`) later splits this function into `mem_copy_file_mapping_stage_alloc` (the stage) and
+- Task 14c-1 (`llama.cpp-xscd`, merged) split this function into `mem_copy_file_mapping_stage_alloc` (the stage) and
   `mem_copy_from_file_mapping_staged_async` (the read, the note, the hold, the submission and the publication), and
-  keeps this function's signature and behaviour. The mo, moh and contract text below is this task's; after Task 14c-1
+  kept this function's signature and behaviour. The mo, moh and contract text below is this task's; after Task 14c-1
   the repository's files are the record.
 
 **Status:** re-anchored on `d4afdf0442` by draft-t14a-a1 (2026-11-30 to 2026-12-02), and checked against master
@@ -25099,7 +25951,9 @@ mapped_src[i]    = in_mapping ? e.device_ptr : nullptr;
 ```
 - The name is `in_mapping`, not `mapped`: the same loop body declares `const auto mapped = id_to_key_.find(key);` at
   uc 12155, and a second `mapped` in that scope does not compile.
-- Declarations, beside `src_owner` (uc 12085-12088), with the same alignment:
+- Declarations, beside `src_owner` (uc 12085-12088; below 13a-2's comment on these locals), with the same alignment.
+  That comment's last words become "the source direct staging, or a refill from a file mapping, copied that entry's
+  bytes from", since this task's refill records a mapped member's source:
   ```cpp
   bool                     mapped_member[3] = { false, false, false };
   size_t                   src_offset[3]    = { 0, 0, 0 };
@@ -25168,29 +26022,72 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 ### Task 14c-1: A file-mapping copy through a stage its caller minted, one body for both entry points (llama.cpp-xscd)
 
-**Status:** drafted by draft-t14c-a1 (2026-12-02) against `e069e698de`, the tip of `task/lr-t14a` (Task 14a as reviewed:
-its RED, GREEN and two review commits; not on master when drafted). Not started. The task was split by the lead's ruling
-on the drafter's design finding (tracker comment c-53md on `llama.cpp-xscd`): this part, 14c-1, is the caller-owned
-stage and the one body, with the read on the calling thread (worker (i)). Task 14c-2 (`llama.cpp-9n0k`, the next
-section) is a window's read on a read pool of its own (worker (ii)), written as a design whose entry conditions are the
-lead's measurements, not as steps. Revised on 2026-12-03 after the plan review `rv-t14c-plan-a1` (tracker comment
-c-eao9): the contract pins the statement counts of the body and of Task 14a's function and the stage function's single
-call, the stage's declaration comment names its three sources, and the caller's ranges, alignment and stage-per-window
-costs are stated (Gotchas). This section was applied to a scratch checkout of `e069e698de` as a RED patch and a GREEN
-patch. The two, in order, reproduce the edited tree byte for byte. Each patch, and their sum, passes `git apply --check`
-at `e069e698de` and on a merge of `e069e698de` into master `302cfeb132` (made with `git merge-tree`, which reported no
-conflict). Measured on the edited tree:
+**Status:** implemented, spec-reviewed and quality-reviewed. Branch `task/lr-t14c-1`, tip `af34456bad`, cut from master
+`1ec7b20674`; merged into master on 2026-12-03 in the merge of `task/lr-wave1` (`d0d6b6206d`). Its commits, in
+order:
+- `da59e79b31` test(sycl): the file-mapping copy has one body, which takes a stage its caller minted (llama.cpp-xscd)
+- `d3eb8c639f` sycl: a file-mapping copy can take a stage its caller minted, through one shared body (llama.cpp-xscd)
+- `054f651351` test(sycl): the file-mapping copy's contract pins its asserts and declarations as written, and the
+  stage's device and role (llama.cpp-xscd)
+- `0796e288c4` sycl: the file-mapping copy's body asserts that its stage is a runtime stage of the destination's device
+  (llama.cpp-xscd)
+- `d0aef039d9` test(sycl): the file-mapping copy's contract reads each pinned statement as a whole statement, and
+  counts the hold's (llama.cpp-xscd)
+- `af34456bad` sycl: the stage function's comment says a zero size or a null stage is asserted, not refused
+  (llama.cpp-xscd)
+
+**As implemented.** The first two commits are this section's RED and GREEN patches with no hunk changed (the lead
+compared their trees with the drafter's: `4ade4ed831` and `547437fc2c`). The four after them are the two reviews' fixes,
+and the text embedded below has been brought to the tip: where it differs from the first two commits, the repository's
+files at `af34456bad` are the record.
+- The spec review (`rv-t14c1-spec-a1`, tracker comment c-9p62: two Important, one Minor) found that the body checked
+  the stage's tier and nothing else. It now also asserts `stage_owner.device == dst.device()` (pinned memory is USM
+  only in the context that allocated it, and another card's slice may fault the copy) and a role of STAGING or
+  EXPERT_STAGING (the read writes the stage, so a host-pinned weight, KV, compute or cache entry must not pass): the
+  lead's rulings, c-rb32. The contract passed four bodies that break what it promises (a template call that waits in a
+  declaration's initializer, a temporary whose destructor waits in an added assert term, and an assert reduced to one
+  term by an added `|| false &&`); it now pins each assert term by term and the declarations as written. The RED
+  commit's sentence that its statement counts keep a wait out of a helper with template arguments or out of a local's
+  destructor held only for a new statement. Commits `054f651351` (the contract, first) and `0796e288c4` (the C++).
+- The quality review (`rv-t14c1-qual-a1`, c-053m: one Important, one Minor) found that the contract still passed a
+  call with template arguments folded in front of a statement the body already makes, with the comma operator, and
+  that the hold's destructor had no statement count. `find_once` now requires its needle to start a statement,
+  `HOLD_STATEMENTS = 5` is counted, and the declaration comment of the stage function says that a zero `size` or a null
+  `stage` is asserted, not refused. Commits `d0aef039d9` (Python only) and `af34456bad` (a comment only).
+- The contract is 745 lines at the tip (673 at the RED commit) and its self-test prints
+  `self-test PASS (76 mutants, 3 benign)`.
+- The lead's device arm ran once on the B50 at `0796e288c4` (after one run at `d3eb8c639f` with the same figures), and
+  passed: five `PASS [` lines, `[FILE-MAPPED-BOUNCE] from-file-mapping-staged bytes=32779 stage_offset=4099
+  staged_h2d_delta=0 counter_delta=0`, and `outside-materialization counter 0 -> 6`. The two commits after it change
+  the contract and comments only, so it was not repeated.
+- Follow-ups are filed (end of this section).
+
+Drafted by draft-t14c-a1 (2026-12-02) against `e069e698de`, the tip of `task/lr-t14a` (Task 14a as reviewed: its RED,
+GREEN and two review commits; not on master when drafted). The task was split by the lead's ruling on the drafter's
+design finding (tracker comment c-53md on `llama.cpp-xscd`): this part, 14c-1, is the caller-owned stage and the one
+body, with the read on the calling thread (worker (i)). Task 14c-2 (`llama.cpp-9n0k`, the next section) is a window's
+read on a read pool of its own (worker (ii)), written as a design whose entry conditions are the lead's measurements,
+not as steps. Revised on 2026-12-03 after the plan review `rv-t14c-plan-a1` (tracker comment c-eao9): the contract pins
+the statement counts of the body and of Task 14a's function and the stage function's single call, the stage's
+declaration comment names its three sources, and the caller's ranges, alignment and stage-per-window costs are stated
+(Gotchas). This section was applied to a scratch checkout of `e069e698de` as a RED patch and a GREEN patch. The two, in
+order, reproduce the edited tree byte for byte. Each patch, and their sum, passes `git apply --check` at `e069e698de`
+and on a merge of `e069e698de` into master `302cfeb132` (made with `git merge-tree`, which reported no conflict).
+Measured by the drafter on the edited tree (the first two commits' text; the review commits changed the figures named
+under "As implemented"):
 - `clang-format-19 --style=file --lines=A:B` over every C++ hunk's range of the four C++ files: its output equals the
   file, so a second pass has nothing to change;
 - every added line within 120 columns;
 - the rewritten source contract: on the BASE sources with only the RED patch applied it exits 1 with the seven lines
-  quoted in step 1; on the edited tree it exits 0, and its self-test prints `self-test PASS (66 mutants, 3 benign)`.
-  Each mutant was checked to apply where it says and to be caught by the pin it targets;
+  quoted in step 1; on the edited tree it exits 0, and its self-test prints `self-test PASS (66 mutants, 3 benign)`
+  (the implementer reproduced both at `da59e79b31` and `d3eb8c639f`). Each mutant was checked to apply where it says
+  and to be caught by the pin it targets;
 - 23 other contracts that read a file this task edits, the alloc-zone contract, the lifecycle contract with
   `GGML_SYCL_WITNESS_CHECKS=1`, the static-storage audit (`--check`, with the CSV unchanged) and the
   gate-registration audit: each rc 0 (step 3 lists all 28 runs).
 
-The C++ was not compiled and the device case was not run: every device line quoted below is *expected, not run*.
+The drafter did not compile the C++ or run the device case. The implementer built it at `d3eb8c639f` (step 4) and the
+lead ran the device case (Lead device arms).
 
 **Lines drift.** Every `file:line` here is at `e069e698de`. Master moves tonight: `302cfeb132` (the qt6x merge)
 changes gs only. A merge of `e069e698de` into it leaves every file this part edits as it is at `e069e698de`, and moves
@@ -25245,8 +26142,12 @@ ring on the copy queue and a recycle point that the code does not have (Task 14c
 5. **The stage is checked through its owner; no pointer is stored.** The body resolves the stage, checks its range
    with `require_resolved_range("mem_copy_from_file_mapping", "stage", stage_ptr, stage_offset, size)` (a null or short
    stage aborts, mo 45-64), and asserts that it does not resolve on a device and that
-   `stage.owner_metadata(&stage_owner)` reports `alloc_tier::HOST_PINNED` (`owner_metadata` reads the retained owner,
-   mhc 1028-1044). The range answers "large enough", the tier answers "pinned". The zone is the caller's business: the
+   `stage.owner_metadata(&stage_owner)` reports `alloc_tier::HOST_PINNED`, `stage_owner.device == dst.device()` and a
+   role of STAGING or EXPERT_STAGING (`owner_metadata` reads the retained owner, mhc 1028-1044). The range answers
+   "large enough", the tier "pinned", the device "this card's context" (pinned memory is USM only in the context that
+   allocated it, so another card's slice may fault the copy) and the role "a runtime stage" (the read writes it, so a
+   host-pinned weight, KV, compute or cache entry must not pass). The draft asserted the tier alone; the spec review
+   added the device and the role. The zone is the caller's business: the
    new function's stage comes from SCRATCH once host zones are configured (uc 21945-21950), from the pinned pool's
    chunks before that, and is a standalone host USM base while a graph records (mo 555-559). `stage_ptr.ptr` is a view
    used inside the call and stored nowhere.
@@ -25286,7 +26187,7 @@ first. **Must merge before:** T14b (`llama.cpp-nacw`), which mints its stages be
 and T16a: it edits uc nothing, gs nothing, the loan fixture nothing, and uch in one comment (Gotchas).
 
 **File scope (at `e069e698de`):**
-- Rewrite `tests/test-sycl-mem-copy-mapped-bounce-source.py` (473 lines at BASE, 639 after), and its registration
+- Rewrite `tests/test-sycl-mem-copy-mapped-bounce-source.py` (473 lines at BASE, 745 at the tip), and its registration
   comment in tcm (1347-1349).
 - Modify mo:
   - two census-site comments (609, 979);
@@ -25313,13 +26214,15 @@ and T16a: it edits uc nothing, gs nothing, the loan fixture nothing, and uch in 
   `dst_device` uses, cohort `mem-copy-file-mapping`, with no retry and so no sleep. It returns false, with `*stage`
   empty, when none can be had; the failed attempt prints one `[STAGE-TRACE] where=alloc cohort=mem-copy-file-mapping
   ... ok=0` line and counts `alloc_fail`, trace on or off (mo 584-590). A null `stage` or a zero size is a
-  `GGML_ASSERT`.
+  `GGML_ASSERT`, the caller's error and not a refusal (a caller with nothing to copy asks for no stage). The stage
+  serves copies to `dst_device` only.
 - `sycl::event mem_copy_from_file_mapping_staged_async(dst, dst_offset, src, src_offset, size, stage, stage_offset,
   queue, deps)`, declared with the three caller-site defaults every copy wrapper carries (moh 13-19), copies `size`
   bytes of a FILE_MAPPED owner's range into a device destination through the caller's stage:
   1. It takes a publish ticket, resolves `dst`, `src` and `stage`, and checks the three ranges.
   2. It asserts its contract: a non-zero size, a device destination, a host source whose retained owner is FILE_MAPPED,
-     and a host stage whose retained owner is HOST_PINNED.
+     and a host stage whose retained owner is HOST_PINNED, of the destination's device and of role STAGING or
+     EXPERT_STAGING.
   3. It notes the copy for the outside-materialization counter, then reads the mapping's range into the stage at
      `stage_offset` on the calling thread.
   4. It holds `dst`, `src` and `stage` in a `mem_copy_owners_hold`, submits the stage-to-device copy from
@@ -25330,9 +26233,11 @@ and T16a: it edits uc nothing, gs nothing, the loan fixture nothing, and uch in 
   copy. Its body is its ticket, its two range checks, its assert (now before the stage, as before), `*refused = false`,
   the stage function, the refusal on false, and the body with the stage at offset 0.
 - **What the caller of the body owes** (it is checked where it can be, and the rest is the caller's):
-  - a `stage` whose retained owner is HOST_PINNED and that resolves to at least `stage_offset + size` bytes from the
-    handle's first byte. The stage function's stage qualifies; any host-pinned owner does. Checked: the range by
-    `require_resolved_range`, the tier by `owner_metadata`, the side by `resolve().on_device`;
+  - a `stage` whose retained owner is HOST_PINNED, records the destination's device and has role STAGING or
+    EXPERT_STAGING, and that resolves to at least `stage_offset + size` bytes from the handle's first byte. The stage
+    function's stage qualifies when it was minted for `dst.device()`; a host-pinned weight, KV, compute or cache entry,
+    or a stage of another device, does not. Checked: the range by `require_resolved_range`, the tier, the device and
+    the role by `owner_metadata`, the side by `resolve().on_device`;
   - the stage range is the copy's from the call until the returned event completes: the caller does not write it or
     pass it to another copy before then. A range reused before that event corrupts the copy, and nothing reports it.
     A caller learns that the event completed without a wait only from a later boundary, so in practice it does not
@@ -25358,9 +26263,10 @@ and T16a: it edits uc nothing, gs nothing, the loan fixture nothing, and uch in 
 **Acceptance criteria:**
 - [ ] `python3 tests/test-sycl-mem-copy-mapped-bounce-source.py`:
   - at the RED commit, rc 1 with the seven lines quoted in step 1;
-  - at the GREEN commit, rc 0 and `file-mapping copy source contract: PASS`.
-- [ ] With `--self-test` at the GREEN commit: rc 0, and the first line reads
-  `file-mapping copy source contract: self-test PASS (66 mutants, 3 benign)`.
+  - at the tip, rc 0 and `file-mapping copy source contract: PASS`.
+- [ ] With `--self-test` at the tip: rc 0, and the first line reads
+  `file-mapping copy source contract: self-test PASS (76 mutants, 3 benign)` (66 at the GREEN commit, 73 after the spec
+  review's contract commit).
 - [ ] Host-only:
   `ctest --test-dir build -R '^test-sycl-mem-copy-mapped-bounce-source$' --output-on-failure` passes.
 - [ ] Every run in step 3 exits 0 on the GREEN tree.
@@ -25370,7 +26276,8 @@ and T16a: it edits uc nothing, gs nothing, the loan fixture nothing, and uch in 
       ggml/src/ggml-sycl/unified-cache.hpp ggml/src/ggml-sycl/tests/test-sycl-file-mapped-bounce.cpp
   ```
 - [ ] Build: `test-sycl-file-mapped-bounce` builds (implementer, in its own worktree; step 4).
-- [ ] Lead only, once (the Lead device arms below): `test-sycl-file-mapped-bounce` passes on the B50, run with `-V` and
+- [ ] Lead only, once (the Lead device arms below; done at `0796e288c4`): `test-sycl-file-mapped-bounce` passes on the
+  B50, run with `-V` and
   teed to a log. The log holds five `PASS [` lines, among them `PASS [from-file-mapping-staged]`, `PASS
   [from-file-mapping]` and `PASS [outside]`, no `FAIL [` or `VOID [` line,
   `[FILE-MAPPED-BOUNCE] from-file-mapping-staged bytes=32779 stage_offset=4099 staged_h2d_delta=0 counter_delta=0`,
@@ -25379,7 +26286,9 @@ and T16a: it edits uc nothing, gs nothing, the loan fixture nothing, and uch in 
 **Steps.**
 
 *Step 1 (RED): the source contract and its registration.* Replace the whole of
-`tests/test-sycl-mem-copy-mapped-bounce-source.py` with exactly this text. It keeps Task 14a's form (a docstring of
+`tests/test-sycl-mem-copy-mapped-bounce-source.py` with this text, which is the file at the tip `af34456bad` (745
+lines). The RED commit `da59e79b31` carried its first version (673 lines; the review commits `054f651351` and
+`d0aef039d9` grew it into this one, as the list after the block says). It keeps Task 14a's form (a docstring of
 pins, `strip_comments` in one pass, `check()` returning a list of errors, `mutants()`, `hpp_mutants()` and `benign()`
 dicts, and `--self-test`), and it refuses a body that undoes what it pins from the start: each definition is read
 against a list of the names it may call, and the body against single counts of its hold, ticket and return.
@@ -25404,12 +26313,15 @@ mem-ops.hpp:
     submits a barrier or a host_task, catches anything, or takes another copy path (mem_copy, mem_copy_async,
     mem_copy_submit, the terminal stage with its retry sleep), and none notes a staged copy: the staged-copy census
     counts mem_copy_submit's synchronous staged branches only. Each calls nothing outside its reviewed list, and the
-    body and the copy in one call make exactly their reviewed number of statements, so a wait cannot hide in a helper,
-    in a call with template arguments or in the destructor of a local of a new type; the hold, whose destructor runs
-    on every exit of the body after it, is read the same way;
+    body and the copy in one call make exactly their reviewed number of statements, each pinned as written (an
+    assert term by term, with no term added; any other as a whole statement, with nothing folded in front of it),
+    so a wait cannot hide in a helper, in a call with template arguments, in an initializer, in an added assert
+    term, in front of a statement or in the destructor of a local or a temporary of a new type; the hold, whose
+    destructor runs on every exit of the body after it, is read against its own list and its own statement count;
   - the body's contract: three resolves, the three ranges (destination, source, stage) and one assert that requires
     a non-zero size, a device destination, a host source whose retained owner is FILE_MAPPED and a host stage whose
-    retained owner is HOST_PINNED, all before the read;
+    retained owner is HOST_PINNED on the destination's device (pinned memory is USM only in the context that
+    allocated it) and of role STAGING or EXPERT_STAGING (the read writes it), all before the read;
   - copy queue: the destination device's, as mem_copy_submit picks it for a host source, chosen in one helper in the
     anonymous namespace that both the stage and the body use;
   - note: the outside-materialization note is made once, after the contract and before the submission;
@@ -25523,25 +26435,31 @@ ONCE = ("begin_retained_handle_publish", "file_mapping_copy_queue", "mem_copy_di
 # after the reading the call lists ask for.
 STAGED_STATEMENTS = 19
 WRAP_STATEMENTS = 12
+HOLD_STATEMENTS = 5
 
 TICKET = "auto publish_ticket = begin_retained_handle_publish();"
 RESOLVES = ("const resolved_ptr d = dst.resolve();", "const resolved_ptr s = src.resolve();")
 STAGE_RESOLVE = "const resolved_ptr stage_ptr = stage.resolve();"
+# The declarations no other pin reads, each pinned as written: a call in an initializer
+# (`alloc_metadata src_owner = (settle<0>(deps), alloc_metadata{});`) is no `name(` token and no new statement.
+STAGED_DECLS = ("alloc_metadata src_owner{};", "alloc_metadata stage_owner{};")
+WRAP_DECLS = ("alloc_metadata src_owner{};", "mem_handle stage;")
 RANGES = ('require_resolved_range("mem_copy_from_file_mapping", "destination", d, dst_offset, size);',
           'require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);')
 STAGE_RANGE = 'require_resolved_range("mem_copy_from_file_mapping", "stage", stage_ptr, stage_offset, size);'
 ASSERT_TERMS = ("size != 0", "d.on_device", "!s.on_device", "src.owner_metadata(&src_owner)",
                 "src_owner.tier == alloc_tier::FILE_MAPPED")
 STAGE_TERMS = ("!stage_ptr.on_device", "stage.owner_metadata(&stage_owner)",
-               "stage_owner.tier == alloc_tier::HOST_PINNED")
+               "stage_owner.tier == alloc_tier::HOST_PINNED", "stage_owner.device == dst.device()",
+               "(stage_owner.role == alloc_role::STAGING || stage_owner.role == alloc_role::EXPERT_STAGING)")
 QUEUE = "sycl::queue & copy_queue = file_mapping_copy_queue(dst.device(), queue);"
 NOTE = "unified_cache_file_mapped_device_copy_note(static_cast<const char *>(s.ptr) + src_offset);"
 READ = ("std::memcpy(static_cast<char *>(stage_ptr.ptr) + stage_offset, static_cast<const char *>(s.ptr) + "
         "src_offset, size);")
 HOLD_DECL = "mem_copy_owners_hold hold;"
 HOLD_FILL = "hold.owners = { dst, src, stage };"
-SUBMIT = ('mem_copy_direct_submit(dst, dst_offset, stage, stage_offset, size, copy_queue, deps, '
-          '"sycl.memcpy.mem_ops", "role=memcpy;path=file_mapping", "copy", file, line, function);')
+SUBMIT = ('const sycl::event event = mem_copy_direct_submit(dst, dst_offset, stage, stage_offset, size, copy_queue, '
+          'deps, "sycl.memcpy.mem_ops", "role=memcpy;path=file_mapping", "copy", file, line, function);')
 PUBLISH = "retain_handles_until_event_or_keep(hold.owners, event);"
 RETAINED = "g_stage_retained.fetch_add(1, std::memory_order_relaxed);"
 TAIL = "return event; }"
@@ -25591,7 +26509,14 @@ def find_once(body: str, needle: str, what: str, errors: list) -> int:
     if n != 1:
         errors.append("%s: wants %r exactly once, found %d" % (what, needle, n))
         return -1
-    return body.find(needle)
+    at = body.find(needle)
+    # Every needle is a whole statement. One that does not start a statement has an expression folded in front of it
+    # (`settle<0>(deps), <needle>`): no new statement, and a call with template arguments is no `name(` token.
+    if body[at - 2:at] not in ("{ ", "; ", "} "):
+        errors.append("%s: %r does not start a statement (%r is folded in front of it): a call the reviewed list "
+                      "cannot see could hide there" % (what, needle, body[max(0, at - 40):at]))
+        return -1
+    return at
 
 
 def no_wait(body: str, allowed: tuple, who: str, errors: list) -> None:
@@ -25635,6 +26560,11 @@ def check_staged(code: str, errors: list) -> None:
     for term in ASSERT_TERMS + STAGE_TERMS:
         if term not in terms:
             errors.append("contract: the body's assert does not require %r" % term)
+    if asserted and terms != list(ASSERT_TERMS + STAGE_TERMS):
+        errors.append("contract: the body's assert is not exactly its terms joined by &&, in order (wants %r): an "
+                      "added term can make the others vacuous or hide a call" % " && ".join(ASSERT_TERMS + STAGE_TERMS))
+    for needle in STAGED_DECLS:
+        find_once(body, needle, "no wait (a declaration as written, so its initializer can call nothing)", errors)
     queue = find_once(body, QUEUE, "copy queue", errors)
     note = find_once(body, NOTE, "note", errors)
     read = find_once(body, READ, "order (the mapping read into the stage at the caller's offset)", errors)
@@ -25733,6 +26663,11 @@ def check_wrapper(code: str, errors: list) -> None:
     for term in ("refused != nullptr",) + ASSERT_TERMS:
         if term not in terms:
             errors.append("contract: the copy in one call does not assert %r before it asks for the stage" % term)
+    if asserted and terms != ["refused != nullptr"] + list(ASSERT_TERMS):
+        errors.append("contract: the copy in one call's assert is not exactly its terms joined by &&, in order: an "
+                      "added term can make the others vacuous or hide a call")
+    for needle in WRAP_DECLS:
+        find_once(body, needle, "no wait (a declaration as written, so its initializer can call nothing)", errors)
     if asserted and (asserted.start() > stage or (clear >= 0 and asserted.start() > clear)):
         errors.append("contract: the assert comes after *refused is written or the stage is asked for")
     ticket_first(body, "the copy in one call", errors)
@@ -25764,6 +26699,7 @@ def check_hold(code: str, errors: list) -> None:
         if needle not in hold:
             errors.append("ownership: the hold can be copied, so two copies would keep the same owners (%r)" % needle)
     no_wait(hold, HOLD_CALLS, "the hold, on every exit of the body,", errors)
+    statements(hold, HOLD_STATEMENTS, "the hold, on every exit of the body,", errors)
 
 
 def check(mo: str, moh: str) -> list:
@@ -25851,6 +26787,11 @@ def mutants() -> dict:
         "a device stage accepted": sub(FN + r" && !stage_ptr\.on_device", r"\1"),
         "a stage of any tier accepted": sub(
             FN + r" &&\s*stage\.owner_metadata\(&stage_owner\) && stage_owner\.tier == alloc_tier::HOST_PINNED",
+            r"\1"),
+        "a stage of another device accepted": sub(FN + r" &&\s*stage_owner\.device == dst\.device\(\)", r"\1"),
+        "a host-pinned weight accepted as a stage": sub(
+            FN + r" &&\s*\(stage_owner\.role == alloc_role::STAGING \|\| "
+                 r"stage_owner\.role == alloc_role::EXPERT_STAGING\)",
             r"\1"),
         "the caller's queue taken whatever its device": sub(
             FN + r"sycl::queue & copy_queue = file_mapping_copy_queue\(dst\.device\(\), queue\);",
@@ -25972,6 +26913,46 @@ def mutants() -> dict:
                 r"\nstruct deps_settler {\n    const std::vector<sycl::event> & deps;\n    ~deps_settler() {\n"
                 r"        for (sycl::event e : deps) {\n            e.wait();\n        }\n    }\n};\n\1"),
             sub(FN + r"(\n    std::memcpy\()", r"\1\n    deps_settler settle{ deps };\2")),
+        # The same, folded into a statement the body already makes, so neither the call lists nor the statement
+        # count sees it.
+        "the deps waited through a template call in an initializer": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(FN + r"alloc_metadata src_owner\{\};",
+                r"\1alloc_metadata src_owner = (settle_deps<0>(deps), alloc_metadata{});")),
+        "the deps waited in the destructor of a temporary in an added assert term": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\nstruct deps_settler {\n    const std::vector<sycl::event> & deps;\n    ~deps_settler() {\n"
+                r"        for (sycl::event e : deps) {\n            e.wait();\n        }\n    }\n};\n\1"),
+            sub(FN + r"(stage_owner\.tier == alloc_tier::HOST_PINNED)", r"\1\2 && (deps_settler{ deps }, true)")),
+        "the body's assert reduced to its destination term": sub(
+            FN + r"GGML_ASSERT\(size != 0 && ", r"\1GGML_ASSERT(d.on_device || false && size != 0 && "),
+        "the copy in one call waits through a template call in its stage's initializer": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(WRAP + r"\n    mem_handle stage;",
+                r"\1\n    mem_handle stage = (settle_deps<0>(deps), mem_handle{});")),
+        "the copy in one call's assert reduced to its refusal term": sub(
+            WRAP + r"GGML_ASSERT\(refused != nullptr && ",
+            r"\1GGML_ASSERT(refused != nullptr || false && refused != nullptr && "),
+        # The same, folded in front of a statement the body already makes, or added to the hold's destructor.
+        "the deps waited through a template call folded in front of the note": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(FN + r"(\n    )(unified_cache_file_mapped_device_copy_note\()", r"\1\2settle_deps<0>(deps), \3")),
+        "the copy in one call waits through a template call folded in front of *refused = false": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(WRAP + r"(\n    )(\*refused = false;)", r"\1\2settle_deps<0>(deps), \3")),
+        "the hold's destructor waits through a template call": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(r"(\n                owners\.size\(\)\);\n        \})", r"\1\n        settle_deps<0>({});")),
     }
 
 
@@ -26077,18 +27058,30 @@ stated reason:
 - **Read and submission.** `READ` and `SUBMIT` carry `stage_offset`. Two new mutants drop it from each.
 - **The stage's checks.** Task 14a's `GGML_ASSERT(stage_ptr && !stage_ptr.on_device)` (`STAGE_HOST`) is replaced by
   the stage's range (which refuses a null view, mo 45-53) and the terms `!stage_ptr.on_device`,
-  `stage.owner_metadata(&stage_owner)` and `stage_owner.tier == alloc_tier::HOST_PINNED` in the one assert: the stage
-  is the caller's now, so its tier is no longer known by construction.
+  `stage.owner_metadata(&stage_owner)`, `stage_owner.tier == alloc_tier::HOST_PINNED`,
+  `stage_owner.device == dst.device()` and the role term (STAGING or EXPERT_STAGING) in the one assert: the stage is
+  the caller's now, so its tier, device and role are no longer known by construction. The last two terms came with the
+  spec review.
 - **Returns and names.** The body returns once (its end). Task 14a's function returns twice (the refusal, the body's
   event) and names its stage three times (declared, asked for, handed on); a fourth name is a write in between.
 - **Call lists.** Task 14a's `CALLS` split into `STAGED_CALLS`, `MINT_CALLS` and `WRAP_CALLS`, each the names that
   definition calls today, each read the same way.
 - **Statement counts (new).** The call lists read `name(` tokens, so a helper called with template arguments
   (`settle_deps<0>(deps)`) or a brace-initialized local whose destructor waits would pass them. The body is pinned
-  at 19 statements and Task 14a's function at 12 (`STAGED_STATEMENTS`, `WRAP_STATEMENTS`, counted with string
-  literals blanked), so any new statement fails until the call lists are re-read and the count moved with them. Task
-  14a's function is also pinned to name `mem_copy_file_mapping_stage_alloc` once, so a second stage under another
-  name fails. Three mutants (the templated helper, the waiting local, the second stage) are caught by these pins.
+  at 19 statements, Task 14a's function at 12 and the hold's destructor at 5 (`STAGED_STATEMENTS`, `WRAP_STATEMENTS`,
+  `HOLD_STATEMENTS`, counted with string literals blanked), so any new statement fails until the call lists are re-read
+  and the count moved with them. Task 14a's function is also pinned to name `mem_copy_file_mapping_stage_alloc` once,
+  so a second stage under another name fails. The draft's three mutants (the templated helper, the waiting local, the
+  second stage) are caught by these pins. The counts alone did not see a call folded into a statement the body already
+  makes, so the two reviews closed that in turn:
+  - the spec review (`054f651351`): each assert must equal its terms joined by `&&`, in order, with no term added
+    (`ASSERT_TERMS`, `STAGE_TERMS`); the declarations no other pin reads are pinned as written (`STAGED_DECLS`,
+    `WRAP_DECLS`); the submission's needle carries its `const sycl::event event = ` prefix;
+  - the quality review (`d0aef039d9`): `find_once` requires its needle to start a statement (after `{ `, `; ` or
+    `} ` in the flattened text), so `settle_deps<0>(deps), <statement>;` fails, and the hold's destructor is counted
+    (`HOLD_STATEMENTS`).
+
+  The mutants total 66 at the GREEN commit, 73 after the first and 76 after the second (3 benign throughout).
 
 Register nothing new: the registration exists (tcm 1347-1354 at BASE). Replace its comment (tcm 1347-1349)
 ```cmake
@@ -26105,6 +27098,10 @@ with
 ```
 The labels (`sycl;source;source-contract;hostonly;python`), `TIMEOUT 120` and `--self-test` stay. The script reads two
 source files and loads no model.
+
+The seven lines below, the RED self-test's 48 lines and the GREEN totals are those of the contract's first version,
+the text `da59e79b31` carried; the implementer reproduced them at `da59e79b31` and `d3eb8c639f` (RED: plain rc 1 with
+the seven lines, `--self-test` rc 1 with 48 lines, 47 `did not apply`, 1 `was rejected`, 0 `was not caught`).
 
 Run, with miniconda first on `PATH`: `python3 tests/test-sycl-mem-copy-mapped-bounce-source.py; echo "rc=$?"`. Measured
 on the BASE sources with this step applied (each `'...'` is a text the script prints in full):
@@ -26149,15 +27146,18 @@ Insert after it, and a blank line, before `sycl::event mem_fill_async(const mem_
 // that may not allocate where it copies, under a lock no unified-cache allocation may run under): one host-pinned
 // EXPERT_STAGING allocation of `size` bytes (the SCRATCH host zone once host zones are configured, the pinned pool's
 // chunks before that, a standalone host USM base while a graph records), asked for once on the queue a copy to
-// `dst_device` uses, with no retry and no sleep. False when none can be had, with *stage empty and one
+// `dst_device` uses, with no retry and no sleep. It serves copies to `dst_device` only: pinned memory is USM only in
+// the context that allocated it. A zero `size` or a null `stage` is the caller's error, asserted, not refused: a
+// caller with nothing to copy asks for no stage. False only when no stage can be had, with *stage empty and one
 // `[STAGE-TRACE] where=alloc ... ok=0` line on stderr, trace on or off. Until it is passed to the staged body it is the
 // caller's alone; the caller drops it before the next graph boundary, whose SCRATCH check refuses a zone holding it.
 bool mem_copy_file_mapping_stage_alloc(int dst_device, size_t size, sycl::queue & queue, mem_handle * stage);
 
 // mem_copy_from_file_mapping_async with a stage the caller owns: the calling thread reads the mapping's range into
 // `stage` at `stage_offset`, and the stage-to-device copy runs on the device behind `deps`, with no host wait. `dst`,
-// `src` and `src_offset` are as for mem_copy_from_file_mapping_async. `stage` must retain a host-pinned owner, as one
-// from mem_copy_file_mapping_stage_alloc does, and resolve to at least `stage_offset + size` bytes. The returned event
+// `src` and `src_offset` are as for mem_copy_from_file_mapping_async. `stage` must retain a host-pinned runtime
+// stage (role STAGING or EXPERT_STAGING) of `dst`'s device, as one from mem_copy_file_mapping_stage_alloc for that
+// device does, and resolve to at least `stage_offset + size` bytes. The returned event
 // completes when `dst` holds the bytes, and the stage, `src` and `dst` are retained until it does, so the caller may
 // drop its own handles at once. Until that event the stage's range is the copy's: a range written or passed to another
 // copy before it corrupts this copy, and nothing reports it. Several copies take disjoint ranges of one stage, each
@@ -26280,13 +27280,18 @@ sycl::event mem_copy_from_file_mapping_staged_async(const mem_handle &          
     require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);
     require_resolved_range("mem_copy_from_file_mapping", "stage", stage_ptr, stage_offset, size);
     // The caller's contract, asserted rather than refused: bytes to copy, a device destination, a host source whose
-    // retained owner is a file mapping, and a host stage whose retained owner is pinned, so the device reads it with a
-    // plain copy-engine transfer and the hold below keeps it alive. The owners answer; no pointer is kept.
+    // retained owner is a file mapping, and a host stage whose retained owner is pinned memory of the destination's
+    // device. Pinned, so the device reads it with a plain copy-engine transfer and the hold below keeps it alive; of
+    // the destination's device, because pinned memory is USM only in the context that allocated it, and another
+    // device's slice may fault the copy (host_endpoint_is_usm_accessible). And a runtime stage, since the read writes
+    // it: a host-pinned weight, KV, compute or cache entry is never one. The owners answer; no pointer is kept.
     alloc_metadata src_owner{};
     alloc_metadata stage_owner{};
     GGML_ASSERT(size != 0 && d.on_device && !s.on_device && src.owner_metadata(&src_owner) &&
                 src_owner.tier == alloc_tier::FILE_MAPPED && !stage_ptr.on_device &&
-                stage.owner_metadata(&stage_owner) && stage_owner.tier == alloc_tier::HOST_PINNED);
+                stage.owner_metadata(&stage_owner) && stage_owner.tier == alloc_tier::HOST_PINNED &&
+                stage_owner.device == dst.device() &&
+                (stage_owner.role == alloc_role::STAGING || stage_owner.role == alloc_role::EXPERT_STAGING));
     sycl::queue & copy_queue = file_mapping_copy_queue(dst.device(), queue);
 
     // Noted where the read is made: this path does not reach mem_copy_submit, whose entry notes the rest.
@@ -26625,6 +27630,10 @@ edited tree, one at a time, niced):
 - `python3 scripts/audit-sycl-static-storage.py --check`
 - `python3 tests/test-sycl-gate-registration-audit.py`
 
+At the tip the implementer ran the contract (rc 0), its `--self-test` (76 mutants caught, 3 benign), the alloc-zone
+contract (PASS), the static-storage `--check` (not stale) and the gate-registration audit (PASS); the memcpy-site
+census contract passed (pytest, 2 passed).
+
 *Step 4 (build, implementer).* In the task's worktree:
 ```
 TMPDIR=$S/tmpdir-build-xscd PATH=/home/kainlan/miniconda3/bin:$PATH \
@@ -26633,7 +27642,10 @@ TMPDIR=$S/tmpdir-build-xscd PATH=/home/kainlan/miniconda3/bin:$PATH \
 It builds `ggml-sycl` and the private fixtures, which compile mo, and the test, which compiles fmb. Then
 `ctest --test-dir build -R '^test-sycl-mem-copy-mapped-bounce-source$' --output-on-failure` after
 `source /opt/intel/oneapi/setvars.sh --force`. Do not run `test-sycl-file-mapped-bounce`: it is GPU work and the
-lead's.
+lead's. Done at `d3eb8c639f`: `ggml-sycl`, `test-sycl-file-mapped-bounce` and `test-sycl-pinned-meminfo-control` built
+with rc 0, and the two host-only ctests (`test-sycl-mem-copy-mapped-bounce-source`, `sycl-unified-private-seams`)
+passed. The review commits were not rebuilt by the implementer: the lead's device arm ran at `0796e288c4`, and the two
+commits after it change Python and a comment.
 
 **Commits (path-scoped, messages written to a file, each ending with the implementer's own `Co-Authored-By:` trailer):**
 1. RED: `test(sycl): the file-mapping copy has one body, which takes a stage its caller minted (llama.cpp-xscd)`
@@ -26642,6 +27654,10 @@ lead's.
    Paths: `ggml/src/ggml-sycl/mem-ops.cpp ggml/src/ggml-sycl/mem-ops.hpp ggml/src/ggml-sycl/unified-cache.hpp
    docs/design/sycl-mmap-host-tier.md tests/test-sycl-memcpy-site-census-source.py
    ggml/src/ggml-sycl/tests/test-sycl-file-mapped-bounce.cpp`
+3. Spec review, contract: `054f651351` (`tests/test-sycl-mem-copy-mapped-bounce-source.py`).
+4. Spec review, C++: `0796e288c4` (`ggml/src/ggml-sycl/mem-ops.cpp`, `ggml/src/ggml-sycl/mem-ops.hpp`).
+5. Quality review, contract: `d0aef039d9` (`tests/test-sycl-mem-copy-mapped-bounce-source.py`).
+6. Quality review, comment: `af34456bad` (`ggml/src/ggml-sycl/mem-ops.hpp`).
 
 The device case is in the GREEN commit because it does not compile without the functions. The RED commit changes no
 compiled file.
@@ -26683,11 +27699,13 @@ compiled file.
 
   The gain is one allocation and at most one refusal line per window or triplet. Which form, and whether a growth may
   happen there, is Task 14b's and Task 16b's re-anchors' decision, not this part's.
-- **The body's tier assert is new for Task 14a's callers.** Task 14a asserted only that its stage was on the host. A
-  stage from `alloc_pinned_stage_handle` is HOST_PINNED by `must_host_pinned` (mo 553; uc 22096-22098), with or
-  without `require_host_usm_base`, so the assert holds for every stage Task 14a's function asks for, except under the
-  private-testing hook `FORCE_TIER_HOST_CPU` (uc 22099-22102), which only `test-sycl-host-ledger-device` sets and
-  which does not reach this copy.
+- **The body's tier, device and role asserts are new for Task 14a's callers.** Task 14a asserted only that its stage
+  was on the host. A stage from `alloc_pinned_stage_handle` is HOST_PINNED by `must_host_pinned` (mo 553; uc
+  22096-22098), with or without `require_host_usm_base`, so the tier assert holds for every stage Task 14a's function
+  asks for, except under the private-testing hook `FORCE_TIER_HOST_CPU` (uc 22099-22102), which only
+  `test-sycl-host-ledger-device` sets and which does not reach this copy. The device and role terms hold for the same
+  stages: the stage function passes the destination's device and asks for an EXPERT_STAGING stage, so the owner records
+  both.
 - **Task 14b mints before its lock.** `ggml_sycl_expert_txn_run` takes `g_tensor_inventory_mutex` (gs 23455) and calls
   `admit_host_triplet` and `refill_lent_triplet` under it (gs 23561, 23564). With this part, Task 14b calls
   `mem_copy_file_mapping_stage_alloc` before the lock, for each mapped member (or once for a triplet at disjoint
@@ -26729,10 +27747,13 @@ compiled file.
    registration pins `ONEAPI_DEVICE_SELECTOR=level_zero:1` (the B50) and `GGML_SYCL_PINNED_CHUNK_MB=64` (scm 9418). It
    loads no model; the file is a 64 KiB fixture.
 
-Expected, not run:
+Observed (the lead, once, on the B50 at `0796e288c4`, run through `GPU.lock`; an earlier run at `d3eb8c639f` printed
+the same figures, and the assert on the staged path changed after it). `test-sycl-pinned-meminfo-control` ran first and
+was Skipped (exit 77) with `VOID [meminfo] no counter moved by 3.5 GiB over 4 GiB of touched pinned host USM`, which the
+bounce test's gate accepts by design. `test-sycl-file-mapped-bounce` Passed, with no kernel GPU log lines:
 - `PASS [bounce]`, the census's positive control: `mem_copy` of the mapping takes the staged branch once;
 - `PASS [inside-materialization]`;
-- `PASS [outside]`, with `[FILE-MAPPED-BOUNCE] outside-materialization counter N -> N+6`: six chokepoints counted,
+- `PASS [outside]`, with `[FILE-MAPPED-BOUNCE] outside-materialization counter 0 -> 6`: six chokepoints counted,
   the new one included;
 - `PASS [from-file-mapping]`, with
   `[FILE-MAPPED-BOUNCE] from-file-mapping bytes=32779 staged_h2d_delta=0 counter_delta=0`;
@@ -26762,7 +27783,9 @@ copies get no device case here; they stay with `llama.cpp-xwdh`, which covers Ta
 same body.
 
 **Not checked:**
-- The C++ was not compiled. The device case was not built or run.
+- The refusal and throw exits of the copies: no device case drives them (`llama.cpp-xwdh`).
+- The device case ran at `0796e288c4` (and `d3eb8c639f`), not at the tip: the two commits after it change Python and a
+  comment.
 - Whether an unaligned stage range costs copy-engine throughput.
 - Whether Task 14b's transaction runs on a thread that a graph boundary can run beside (for the publish ticket around
   its mint), and whether any holder of `g_tensor_inventory_mutex` drains the retained store (a ticket held across the
@@ -26770,13 +27793,26 @@ same body.
 - The memcpy-site census (`GGML_SYCL_MEMCPY_SITE_CENSUS`) at run time. The body forwards the site its caller handed
   it, so a copy through Task 14a's function should record Task 14a's caller.
 
-**Folds.** The folds this section requires in other passages of the plan are listed in the drafter's report
-(`task-14c-xscd-report.md`, "Fold list"), each with its line in the folded plan, the old text and the new text. Apply
-them with this section.
+**Folds.** The folds this section required in other passages of the plan were listed in the drafter's report
+(`task-14c-xscd-report.md`, "Fold list"); all of them are in the plan (checked by text on 2026-12-03).
+
+**Follow-ups filed (2026-12-03, from the two reviews):**
+- `llama.cpp-w41f`: three copies in flight through one stage, a device case, with the read-back helper the two staged
+  device cases share.
+- `llama.cpp-ezjx`: a zone-slice stage copied while a graph records. Decide whether the body asserts against it or the
+  callers are said not to record, before Task 14b or Task 16b gets a production caller.
+- `llama.cpp-a7po`: the one-call form's duplicate work.
+- `llama.cpp-ukb2`: split the staged body's ten-term assert, with the next commit that changes the body, so a failure
+  names its group.
 
 ---
 
 ### Task 14c-2: A window's mapped reads on a read pool, its copies gated on the reads: the design (llama.cpp-9n0k)
+
+> **Status (2026-12-03):** Task 14c-1 (`llama.cpp-xscd`) is merged, with `task/lr-wave1` (its section names the commit).
+> The stage this design mints must carry the role and device the built body asserts: STAGING or EXPERT_STAGING, of
+> the destination's device (not any host-pinned owner). `llama.cpp-ezjx` (a zone-slice stage copied while a graph
+> records) must be decided first if this design's copies can run while a graph records.
 
 **Status:** a design, drafted by draft-t14c-a1 (2026-12-02) against `e069e698de` and revised on 2026-12-03 to carry
 the lead's rulings on the plan review `rv-t14c-plan-a1` (tracker comment c-eao9): the flush is closed under the copy
@@ -26936,7 +27972,8 @@ mem_copy_window_refusal mem_copy_from_file_mapping_window_async(const std::vecto
 queued:
 1. The publish ticket (`begin_retained_handle_publish`, mh 920), held to the return.
 2. Every item's three resolves and ranges and the one assert of Task 14c-1's body (a non-zero size, a device
-   destination, a FILE_MAPPED source, a HOST_PINNED stage), and the stage's range for the window's whole extent.
+   destination, a FILE_MAPPED source, a HOST_PINNED stage of the destination's device whose role is STAGING or
+   EXPERT_STAGING), and the stage's range for the window's whole extent.
    These are the caller's contract: a broken one aborts, as in Task 14c-1.
 3. The runtime refusals, each by name (the returned enum), each counted: an active recording (a copy cannot wait an
    event outside the graph, the reason `moe_cpu_job_device_signal_may` gives at gs 35590-35596, and the recycle point
@@ -29127,14 +30164,16 @@ adds the counts to `ggml_sycl_expert_prepare_triplet`'s host branch that this ta
 
 **File scope:**
 - Modify `ggml/src/ggml-sycl/unified-cache.hpp`:
-  - a public `lease_kept_expert_copy` beside `has_expert_source`, uh 5071-5078;
+  - a public `lease_kept_expert_copy` beside `has_expert_source`, uh 5071-5078 (5141-5147 at `4d77e75005`, before
+    13a-2's `expert_device_staged_from`);
   - a private `revive_kept_host_copy` beside the `register_host_expert` declarations, uh ~8131-8145;
-  - the `loan_expert_triplet` comment, uh 5050-5069;
+  - the `loan_expert_triplet` comment, uh 5050-5069 (5120-5138 at `4d77e75005`, which 13a-2's GREEN extends);
   - the `expert_move_member::owner` comment, uh 4236-4246.
 - Modify `ggml/src/ggml-sycl/unified-cache.cpp`:
-  - `loan_expert_triplet`, uc 12198-12510 at `d4afdf0442` plus T13a's lines (steps 0-4 and the rollback);
-  - the new functions beside `has_expert_source` (uc 12184-12190) and T13a-2's `expert_staged_from_mapping` and
-    `expert_device_staged_from` after it.
+  - `loan_expert_triplet`, uc 12198-12510 at `d4afdf0442` (12258-12570 at `4d77e75005`) plus T13a's lines (steps 0-4
+    and the rollback);
+  - the new functions beside `has_expert_source` (uc 12184-12190; 12244-12250 at `4d77e75005`) and T13a-2's
+    `expert_staged_from_mapping` and `expert_device_staged_from` after it.
 - Modify `ggml/src/ggml-sycl/ggml-sycl.cpp`:
   - `ggml_sycl_expert_prepare_triplet`, gs 23026-23054;
   - `ggml_sycl_expert_move_refusal_is_final` and its comment, gs 22767-22797;

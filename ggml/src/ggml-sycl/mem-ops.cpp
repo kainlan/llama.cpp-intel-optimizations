@@ -606,7 +606,8 @@ bool alloc_pinned_stage_handle_terminal(size_t        size,
 
 // llama.cpp-th86: opt-in census of every copy that reaches
 // mem_copy_direct_submit, keyed by the CALLER's file:line (forwarded from the
-// public mem_copy_async/mem_copy/mem_copy_from_file_mapping_async defaults),
+// public mem_copy_async/mem_copy/mem_copy_from_file_mapping_async/
+// mem_copy_from_file_mapping_staged_async defaults),
 // direction and profile path. The kernel profiler's sycl.memcpy.mem_ops row
 // carries no site, so this is what attributes those launches to the code that
 // issued them.
@@ -976,7 +977,8 @@ static sycl::event mem_copy_direct_submit(const mem_handle &               dst,
     // kernel sees the record-time value forever. Warn once per call site
     // (file:line is the caller of the public mem_copy_async/mem_copy, whose
     // __builtin defaults capture it and mem_copy_submit forwards it here, or of
-    // mem_copy_from_file_mapping_async, which forwards its own; this function
+    // mem_copy_from_file_mapping_staged_async, which forwards its own or the
+    // one mem_copy_from_file_mapping_async hands it; this function
     // takes it with no default, so no copy can name mem-ops.cpp) so
     // this census does not have to be re-derived by hand; this does not fix
     // anything by itself, it only names the suspects for round 3c to check
@@ -1346,7 +1348,76 @@ struct mem_copy_owners_hold {
     }
 };
 
+// The queue mem_copy_submit copies a host source on: the caller's when it is on the destination's device.
+sycl::queue & file_mapping_copy_queue(int dst_device, sycl::queue & queue) {
+    return (dst_device < 0 || queue_device_or_host(queue) == dst_device) ?
+               queue :
+               queue_for_device_or_fallback(dst_device, queue);
+}
+
 }  // namespace
+
+bool mem_copy_file_mapping_stage_alloc(int dst_device, size_t size, sycl::queue & queue, mem_handle * stage) {
+    GGML_ASSERT(stage != nullptr && size != 0);
+    // One stage of the whole size, asked for once. mem_copy_submit's staged branch caps its stage at 64 MiB, waits for
+    // each chunk before it refills the stage, and sleeps between its retries; a refusal here leaves the caller to skip
+    // or defer the copy instead.
+    return alloc_pinned_stage_handle(size, file_mapping_copy_queue(dst_device, queue), dst_device,
+                                     "mem-copy-file-mapping", /*require_host_usm_base=*/false, stage);
+}
+
+sycl::event mem_copy_from_file_mapping_staged_async(const mem_handle &               dst,
+                                                    size_t                           dst_offset,
+                                                    const mem_handle &               src,
+                                                    size_t                           src_offset,
+                                                    size_t                           size,
+                                                    const mem_handle &               stage,
+                                                    size_t                           stage_offset,
+                                                    sycl::queue &                    queue,
+                                                    const std::vector<sycl::event> & deps,
+                                                    const char *                     file,
+                                                    int                              line,
+                                                    const char *                     function) {
+    // Held to the return, so a graph-boundary drain does not report clear while the read fills the stage (a drain on
+    // another thread waits that read out), nor between the submission and the publication.
+    auto               publish_ticket = begin_retained_handle_publish();
+    const resolved_ptr d              = dst.resolve();
+    const resolved_ptr s              = src.resolve();
+    const resolved_ptr stage_ptr      = stage.resolve();
+    require_resolved_range("mem_copy_from_file_mapping", "destination", d, dst_offset, size);
+    require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);
+    require_resolved_range("mem_copy_from_file_mapping", "stage", stage_ptr, stage_offset, size);
+    // The caller's contract, asserted rather than refused: bytes to copy, a device destination, a host source whose
+    // retained owner is a file mapping, and a host stage whose retained owner is pinned memory of the destination's
+    // device. Pinned, so the device reads it with a plain copy-engine transfer and the hold below keeps it alive; of
+    // the destination's device, because pinned memory is USM only in the context that allocated it, and another
+    // device's slice may fault the copy (host_endpoint_is_usm_accessible). And a runtime stage, since the read writes
+    // it: a host-pinned weight, KV, compute or cache entry is never one. The owners answer; no pointer is kept.
+    alloc_metadata src_owner{};
+    alloc_metadata stage_owner{};
+    GGML_ASSERT(size != 0 && d.on_device && !s.on_device && src.owner_metadata(&src_owner) &&
+                src_owner.tier == alloc_tier::FILE_MAPPED && !stage_ptr.on_device &&
+                stage.owner_metadata(&stage_owner) && stage_owner.tier == alloc_tier::HOST_PINNED &&
+                stage_owner.device == dst.device() &&
+                (stage_owner.role == alloc_role::STAGING || stage_owner.role == alloc_role::EXPERT_STAGING));
+    sycl::queue & copy_queue = file_mapping_copy_queue(dst.device(), queue);
+
+    // Noted where the read is made: this path does not reach mem_copy_submit, whose entry notes the rest.
+    unified_cache_file_mapped_device_copy_note(static_cast<const char *>(s.ptr) + src_offset);
+    // The mapping's segments are read-only, so nothing on the host orders this read; `deps` order only the device's
+    // write into `dst`.
+    std::memcpy(static_cast<char *>(stage_ptr.ptr) + stage_offset, static_cast<const char *>(s.ptr) + src_offset, size);
+
+    mem_copy_owners_hold hold;
+    hold.owners = { dst, src, stage };
+    // A profiler row of its own (the metadata is part of a row's key), so a profile tells the bounce from other copies.
+    const sycl::event event =
+        mem_copy_direct_submit(dst, dst_offset, stage, stage_offset, size, copy_queue, deps, "sycl.memcpy.mem_ops",
+                               "role=memcpy;path=file_mapping", "copy", file, line, function);
+    retain_handles_until_event_or_keep(hold.owners, event);
+    g_stage_retained.fetch_add(1, std::memory_order_relaxed);
+    return event;
+}
 
 sycl::event mem_copy_from_file_mapping_async(const mem_handle &               dst,
                                              size_t                           dst_offset,
@@ -1367,45 +1438,21 @@ sycl::event mem_copy_from_file_mapping_async(const mem_handle &               ds
     const resolved_ptr s              = src.resolve();
     require_resolved_range("mem_copy_from_file_mapping", "destination", d, dst_offset, size);
     require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);
-    // The caller's contract, asserted rather than refused: somewhere to report a refusal, bytes to copy, a device
+    // The caller's contract, asserted rather than refused, and before the stage is asked for, so a broken contract
+    // stops the process instead of reading as a refusal: somewhere to report a refusal, bytes to copy, a device
     // destination, and a host source whose retained owner is a file mapping.
     alloc_metadata src_owner{};
     GGML_ASSERT(refused != nullptr && size != 0 && d.on_device && !s.on_device && src.owner_metadata(&src_owner) &&
                 src_owner.tier == alloc_tier::FILE_MAPPED);
     *refused = false;
 
-    // The queue mem_copy_submit copies a host source on: the caller's when it is on the destination's device.
-    const int     dst_device = dst.device();
-    sycl::queue & copy_queue = (dst_device < 0 || queue_device_or_host(queue) == dst_device) ?
-                                   queue :
-                                   queue_for_device_or_fallback(dst_device, queue);
-
-    // One stage of the whole size, asked for once. mem_copy_submit's staged branch caps its stage at 64 MiB, waits for
-    // each chunk before it refills the stage, and sleeps between its retries; a refusal here leaves the caller to skip
-    // or defer the copy instead.
     mem_handle stage;
-    if (!alloc_pinned_stage_handle(size, copy_queue, dst_device, "mem-copy-file-mapping",
-                                   /*require_host_usm_base=*/false, &stage)) {
+    if (!mem_copy_file_mapping_stage_alloc(dst.device(), size, queue, &stage)) {
         *refused = true;
         return sycl::event{};
     }
-    // Noted once the copy is certain to be made: this path does not reach mem_copy_submit, whose entry notes the rest.
-    unified_cache_file_mapped_device_copy_note(static_cast<const char *>(s.ptr) + src_offset);
-    const resolved_ptr stage_ptr = stage.resolve();
-    GGML_ASSERT(stage_ptr && !stage_ptr.on_device);
-    // The mapping's segments are read-only, so nothing on the host orders this read; `deps` order only the device's
-    // write into `dst`.
-    std::memcpy(stage_ptr.ptr, static_cast<const char *>(s.ptr) + src_offset, size);
-
-    mem_copy_owners_hold hold;
-    hold.owners = { dst, src, stage };
-    // A profiler row of its own (the metadata is part of a row's key), so a profile tells the bounce from other copies.
-    const sycl::event event =
-        mem_copy_direct_submit(dst, dst_offset, stage, 0, size, copy_queue, deps, "sycl.memcpy.mem_ops",
-                               "role=memcpy;path=file_mapping", "copy", file, line, function);
-    retain_handles_until_event_or_keep(hold.owners, event);
-    g_stage_retained.fetch_add(1, std::memory_order_relaxed);
-    return event;
+    return mem_copy_from_file_mapping_staged_async(dst, dst_offset, src, src_offset, size, stage, 0, queue, deps, file,
+                                                   line, function);
 }
 
 sycl::event mem_fill_async(const mem_handle &               h,
