@@ -4301,18 +4301,19 @@ struct expert_move_member {
 // the host: the entries' sizes, which can exceed the plan's charge by the quantized tail direct staging pads) or took
 // (a move to the device: the staged sizes), and a lease on each member's new entry in handles[i], whose bytes are
 // valid once copy_events[i] completes; the entry carries that event as its ready event, and on the device as its last
-// write too, the copy or the zero fill of the padded tail behind it. A move to the host also reports each device
-// entry's retire status, DEFERRED because the storage goes back to its zone through a later deferred-free pass, after
-// the entry's leases are gone and behind the copy, which is the entry's last write, and in device_keys[i] the key the
-// device entry was retired under: the caller drops every view it holds on the entry by that key, since a retired
-// entry refuses the resolve a view would otherwise be matched by once the cache generation moves. A move to the
-// device leaves both at their defaults. An accepted move also reports the host time it spent, in microseconds, in its
-// copy step (the submissions; a synchronous staged branch would show here as a wait) and in its handover (each id
-// handed to the new copy and the old one retired, under the cache locks), for the move's summary line. An accepted move
-// to the host hands the caller, in retired_leases[i], the lease that held each retired device entry in place: the
-// entry's retire is left out of the eviction latch because the caller's publication bumps the exec-graph epoch, so the
-// caller keeps the lease, and the deferred-free pass cannot reap the entry, until that bump has run or the caller has
-// set the latch instead. A move to the device leaves them empty.
+// write too, the copy or the zero fill of the padded tail behind it. A member a move to the host lends to the file
+// mapping its device entry was staged from has no copy: its entry is ready at once (host_mapped, below). A move to the
+// host also reports each device entry's retire status, DEFERRED because the storage goes back to its zone through a
+// later deferred-free pass, after the entry's leases are gone and behind the entry's last write, the copy or, for a
+// mapped member, the fill, and in device_keys[i] the key the device entry was retired under: the caller drops every
+// view it holds on the entry by that key, since a retired entry refuses the resolve a view would otherwise be matched
+// by once the cache generation moves. A move to the device leaves both at their defaults. An accepted move also reports
+// the host time it spent, in microseconds, in its copy step (the submissions; a synchronous staged branch would show
+// here as a wait) and in its handover (each id handed to the new copy and the old one retired, under the cache locks),
+// for the move's summary line. An accepted move to the host hands the caller, in retired_leases[i], the lease that held
+// each retired device entry in place: the entry's retire is left out of the eviction latch because the caller's
+// publication bumps the exec-graph epoch, so the caller keeps the lease, and the deferred-free pass cannot reap the
+// entry, until that bump has run or the caller has set the latch instead. A move to the device leaves them empty.
 struct expert_move_record {
     bool                 accepted     = false;
     const char *         reason       = "none";
@@ -4327,6 +4328,11 @@ struct expert_move_record {
 
     // The lease on each device entry a move to the host retired, for the caller to hold (above).
     std::shared_ptr<mem_handle> retired_leases[3];
+
+    // Which members of an accepted move to the host kept no copy: the member's owner is the file mapping its device
+    // entry was staged from, so handles[i] leases the mapping's bytes there, ready at once, copy_events[i] stays
+    // empty, and the device entry keeps its own last write. False for every other member and every other move.
+    bool host_mapped[3] = { false, false, false };
 };
 
 // Whole microseconds since `since`, for the expert move's timings.
@@ -5136,6 +5142,15 @@ class unified_cache {
     // nothing asks an event's status. The caller holds the inventory mutex, forgets its own record of the device
     // lease, and flips the plan; it holds out.retired_leases until its publication bumps the exec-graph epoch or it
     // sets the eviction latch instead.
+    //
+    // Each member's owner is pinned host storage or the file mapping its device entry was staged from; an owner that
+    // is neither pinned nor a file mapping refuses "host storage not pinned". A mapped member keeps no copy, since its
+    // device entry holds the mapping's bytes: the entry must have recorded the owner's control id as its source's,
+    // with the member's logical_bytes verbatim at an offset that lies inside the owner's allocation ("host storage not
+    // the staging source" otherwise, checked with the rest before anything changes). No copy is submitted for it, its
+    // device entry keeps its own last write, so its storage is freed behind the fill, and its host copy is registered
+    // over the mapping's bytes at the recorded offset, holding the owner, with no ready event, as S1-PRELOAD registers
+    // an expert it serves in place. out.host_mapped[i] names it.
     bool loan_expert_triplet(const expert_move_member members[3], expert_move_record & out);
 
     // Whether the cache holds the entry a move copies from, not retired: for a move to the host, the AOS device entry
@@ -5145,6 +5160,16 @@ class unified_cache {
     // Read under direct_stage_mutex_ and rw_mutex_, shared; the move checks again under its own locks, so an entry
     // that changes in between is refused there.
     bool has_expert_source(ggml_sycl_cache_id key, bool to_device) const;
+
+    // Whether the AOS device entry direct staging filed under key, not retired and on the device, was staged from
+    // `mapping`, a file mapping: the entry recorded `mapping`'s owner control id as its source's, its first `bytes` are
+    // that source's verbatim, and the recorded offset with `bytes` from there lies inside the allocation `mapping`
+    // owns. A loan of its triplet with that mapping as each member's owner then copies nothing for it, if the loan
+    // accepts the triplet: shared or still-referenced storage, a short entry and an existing host entry are still
+    // refused. It answers ahead of the loan, for a caller that chooses a member's storage from it. Read under
+    // direct_stage_mutex_ and rw_mutex_, shared; the loan checks again under its own locks, so an entry that changes
+    // in between is refused there ("host storage not the staging source").
+    bool expert_device_staged_from(ggml_sycl_cache_id key, const mem_handle & mapping, size_t bytes) const;
 
     // Whether each device expert of the model in `slot` still holds the mapped file bytes a re-admit would read, the
     // precondition for dropping it to the mapping instead of writing it back. Off unless GGML_SYCL_EXPERT_MAPPED_PARITY
