@@ -2444,6 +2444,80 @@ void lazy_miss_takes_the_oldest_room_it_needs(unified_cache * cache, sycl::queue
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "oldest: the room did not all come back");
 }
 
+// A miss whose zone already has part of the request free takes only the rest: with a pad of free bytes right after the
+// older of two kept rooms and nothing else free, a request of one room plus the pad takes the older room alone, which
+// joins the pad into one block the request fits. A miss that wants the whole request (want = size) takes the newer room
+// too, and fails here.
+void lazy_miss_takes_only_its_shortfall(unified_cache * cache, sycl::queue & q) {
+    std::printf("a WEIGHT zone miss with free bytes present takes only its shortfall:\n");
+    drain_deferred_frees(cache, q, "shortfall");
+    host_source older_src(q, 0x75);
+    host_source newer_src(q, 0x76);
+    CHECK(older_src.ptr != nullptr && newer_src.ptr != nullptr, "shortfall: malloc_host for a source failed");
+    if (!older_src.ptr || !newer_src.ptr) {
+        return;
+    }
+    constexpr size_t         PAD_BYTES    = EXPERT_BYTES / 2;  // a whole number of grains, short of one room
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id older_key    = next_key();
+    const ggml_sycl_cache_id newer_key    = next_key();
+    // The older room, the pad right after it, then the newer room, staged in that order so the older room is listed
+    // first.
+    char * older_ptr = static_cast<char *>(stage_a_zone_expert(cache, q, older_key, older_src.ptr, "shortfall"));
+    if (older_ptr == nullptr) {
+        return;
+    }
+    allocation_result pad = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::WEIGHT, PAD_BYTES, GRAIN);
+    CHECK(static_cast<bool>(pad), "shortfall: the pad was refused");
+    if (!pad) {
+        return;
+    }
+    const bool pad_adjacent = static_cast<char *>(pad.owner.metadata().ptr) == older_ptr + EXPERT_BYTES;
+    CHECK(pad_adjacent, "shortfall: the pad is not right after the older room, so no block can hold the request");
+    if (!pad_adjacent || stage_a_zone_expert(cache, q, newer_key, newer_src.ptr, "shortfall") == nullptr) {
+        (void) pad.owner.reset();
+        (void) cache->retire_expert_entry_exact(older_key, GGML_LAYOUT_AOS, "shortfall");
+        q.wait();
+        cache->process_deferred_frees_public();
+        return;
+    }
+    (void) cache->retire_expert_entry_exact(older_key, GGML_LAYOUT_AOS, "shortfall", expert_retire_revival::REVIVABLE);
+    (void) cache->retire_expert_entry_exact(newer_key, GGML_LAYOUT_AOS, "shortfall", expert_retire_revival::REVIVABLE);
+    bool older_listed = false;
+    bool newer_listed = false;
+    CHECK(cache->test_expert_retired_room_listed(older_key, &older_listed) && older_listed &&
+              cache->test_expert_retired_room_listed(newer_key, &newer_listed) && newer_listed,
+          "shortfall: the revivable retires did not list both rooms");
+    {
+        zone_fill fill(cache);
+        CHECK(fill.full, "shortfall: the WEIGHT zone could not be filled");
+        (void) pad.owner.reset();
+        cache->process_deferred_frees_public();  // the listed rooms stay listed through a pass
+        const size_t free_bytes = cache->zone_available(vram_zone_id::WEIGHT);
+        CHECK_EQ(free_bytes, PAD_BYTES, "shortfall: the pad is not the zone's only free room");
+        raw_gate_closed   closed(cache->arena_total_size());
+        allocation_result weight =
+            unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::WEIGHT, EXPERT_BYTES + PAD_BYTES, GRAIN);
+        (void) cache->test_expert_retired_room_listed(older_key, &older_listed);
+        (void) cache->test_expert_retired_room_listed(newer_key, &newer_listed);
+        std::printf("  %zu bytes free, a request of one room plus them: ok=%d, older listed %d, newer listed %d\n",
+                    free_bytes, weight ? 1 : 0, older_listed ? 1 : 0, newer_listed ? 1 : 0);
+        CHECK(static_cast<bool>(weight), "shortfall: the request was refused with its shortfall listed");
+        CHECK(!older_listed, "shortfall: the miss did not take the older kept room");
+        CHECK(newer_listed, "shortfall: the miss took the newer kept room, which the free bytes made it not need");
+        if (weight) {
+            (void) weight.owner.reset();
+        }
+    }
+
+    for (const ggml_sycl_cache_id & key : { older_key, newer_key }) {
+        (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "shortfall");  // un-marks a room still listed
+    }
+    q.wait();
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "shortfall: the room did not all come back");
+}
+
 // A miss that takes a kept room leaves the eviction latch alone, and so does the pass that erases the entry whose room
 // it took: no recording names a listed block, so the latch would only turn graph replay and persistent TG off for the
 // process at the first miss. The control: a default retire of a zone expert, which the pass releases, still latches.
@@ -2605,6 +2679,7 @@ int main(int argc, char ** argv) {
     run_case("RUNTIME miss leaves a kept room", lazy_runtime_miss_leaves_a_kept_room, cache, q);
     run_case("too large a miss takes no room", lazy_miss_too_large_to_fit_takes_no_room, cache, q);
     run_case("a miss takes the oldest room it needs", lazy_miss_takes_the_oldest_room_it_needs, cache, q);
+    run_case("a miss takes only its shortfall", lazy_miss_takes_only_its_shortfall, cache, q);
     run_case("a miss leaves the eviction latch", lazy_miss_leaves_the_eviction_latch, cache, q);
     // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
     run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
