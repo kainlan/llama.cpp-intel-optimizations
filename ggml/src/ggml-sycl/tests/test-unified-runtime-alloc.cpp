@@ -2510,6 +2510,7 @@ struct planned_terms_found {
     moe_control_requirement            control;
     size_t                             scatter;
     size_t                             moe_mmvq;
+    size_t                             mmid_pool;
 
     explicit planned_terms_found(int d) :
         device(d),
@@ -2528,7 +2529,8 @@ struct planned_terms_found {
         nonfa(unified_cache_get_planned_nonfa_attn_scratch_shape(d)),
         control(unified_cache_get_planned_moe_control_requirement(d)),
         scatter(unified_cache_get_planned_moe_host_scatter_scratch_bytes(d)),
-        moe_mmvq(unified_cache_get_planned_moe_mmvq_scratch_bytes(d)) {}
+        moe_mmvq(unified_cache_get_planned_moe_mmvq_scratch_bytes(d)),
+        mmid_pool(unified_cache_get_planned_moe_mmid_device_pool_bytes(d)) {}
 
     ~planned_terms_found() {
         unified_cache_set_planned_pp_moe_onednn_scratch(device, ring_weight, ring_act, ring_out, ring_depth);
@@ -2541,6 +2543,7 @@ struct planned_terms_found {
         unified_cache_set_planned_moe_control_requirement(device, control);
         unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter);
         unified_cache_set_planned_moe_mmvq_scratch_bytes(device, moe_mmvq);
+        unified_cache_set_planned_moe_mmid_device_pool_bytes(device, mmid_pool);
     }
 };
 
@@ -2554,12 +2557,14 @@ struct planned_terms_found {
 // what the zone was asked for when the run aborted, which shows the case reaches the term. After the restore it is
 // exactly R0, and every planner term reads what the load published, the host scatter term its 4096 bytes and the MoE
 // batched MMVQ bound the vehicle's 40-layer figure at 512 rows (the plan with the room published it at 2048 rows). A
-// second leg moves the CONTROL requirement, the other planner term the RUNTIME requirement counts, and restores it the
-// same way.
+// second leg moves the CONTROL requirement, another planner term the RUNTIME requirement counts, and restores it the
+// same way. A third leg does the same for the MoE MMID workspace's device pool: the load published Inkling's
+// 193462272-byte pool on the device, and a discarded plan that rejected its pools published 0.
 // Engagement: the ring's slots grow from 512 to 2048 rows, the requirement moves by exactly the term moved, and the
 // MMVQ bound reads the discarded plan's figure before the restore.
 // Mutants: a term left out of the snapshot or the restore (its leg reads the discarded plan's value); a restore that
-// writes a constant, zero included (the load's nonzero shapes, host scatter, MMVQ and CONTROL bytes do not read back).
+// writes a constant, zero included (the load's nonzero shapes, host scatter, MMVQ, CONTROL and pool bytes do not read
+// back).
 // No device work: the terms are per-device process state. The case leaves every term it writes as it found it.
 static bool planner_terms_restore_returns_the_runtime_requirement() {
     TEST_BEGIN("planner_terms_restore_returns_the_runtime_requirement");
@@ -2570,6 +2575,8 @@ static bool planner_terms_restore_returns_the_runtime_requirement() {
     // The vehicle's MoE batched MMVQ bound over 40 layers at 512 and at 2048 rows (test-zone-sizing Case 46).
     constexpr size_t    load_mmvq    = 190709760;
     constexpr size_t    wide_mmvq    = 762839040;
+    // Inkling-2-Mini's MoE MMID workspace device pool on its one owner at the planning shape.
+    constexpr size_t    load_pool    = 193462272;
     planned_terms_found found(device);
 
     // The load: a ring of one 64 MiB weight slot whose activation and output slots follow the micro-batch, all of it in
@@ -2592,6 +2599,7 @@ static bool planner_terms_restore_returns_the_runtime_requirement() {
     unified_cache_set_planned_moe_control_requirement(device, moe_control_requirement{ mib, true });
     unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, load_scatter);
     unified_cache_set_planned_moe_mmvq_scratch_bytes(device, load_mmvq);
+    unified_cache_set_planned_moe_mmid_device_pool_bytes(device, load_pool);
     size_t r0 = 0;
     TEST_ASSERT(unified_cache_get_planned_runtime_zone_requirement(device, &r0),
                 "the load's requirement is unanswerable");
@@ -2646,6 +2654,18 @@ static bool planner_terms_restore_returns_the_runtime_requirement() {
     TEST_ASSERT(control.bytes == mib && control.valid, "the restore left the discarded plan's CONTROL requirement");
     TEST_ASSERT(unified_cache_get_planned_runtime_zone_requirement(device, &restored) && restored == r0,
                 "after the CONTROL restore the requirement is not the load's R0");
+
+    // The MoE MMID workspace's device pool: a discarded plan that rejected its pools published 0, which lowers the
+    // requirement by the load's pool, and the restore puts the load's back.
+    unified_cache_set_planned_moe_mmid_device_pool_bytes(device, 0);
+    size_t pool_moved = 0;
+    TEST_ASSERT(unified_cache_get_planned_runtime_zone_requirement(device, &pool_moved) && pool_moved == r0 - load_pool,
+                "a discarded plan's pool of 0 does not lower the requirement by the load's 193462272-byte pool");
+    before.restore(device);
+    TEST_ASSERT(unified_cache_get_planned_moe_mmid_device_pool_bytes(device) == load_pool,
+                "the restore left the discarded plan's MoE MMID device pool term");
+    TEST_ASSERT(unified_cache_get_planned_runtime_zone_requirement(device, &restored) && restored == r0,
+                "after the pool restore the requirement is not the load's R0");
 
     TEST_PASS();
     return true;
@@ -2812,6 +2832,7 @@ static bool fresh_published_terms_are_the_default(int device) {
     unified_cache_set_planned_moe_control_requirement(device, moe_control_requirement{ mib, true });
     unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, 8192);
     unified_cache_set_planned_moe_mmvq_scratch_bytes(device, 16 * mib);
+    unified_cache_set_planned_moe_mmid_device_pool_bytes(device, 32 * mib);
     const uint32_t published = load_published_terms::snapshot(device).differing(start);
     start.restore(device);
     const uint32_t restored = load_published_terms::snapshot(device).differing(start);

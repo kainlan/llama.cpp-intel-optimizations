@@ -16523,11 +16523,13 @@ static ggml_sycl_ring_no_weight_room ggml_sycl_ring_no_weight_room_reason(const 
 // holds it from before the drop: the ring (its slots, depth, KV-zone slots and micro-batch) and the planners' terms,
 // each group through its own setters (load_published_terms::restore), so they read exactly as they did. A ring the
 // decision keeps (moe_pp_ring_decide) goes back through it, and the plan made with the ring stands on the terms it was
-// made with; the load stage and the plan dry run both put a kept ring back here.
+// made with; the load stage and the plan dry run both put a kept ring back here. The MoE MMID device pool is one of
+// those terms: the unpublish puts back the pool from before the plan, and the kept plan needs the pool it settled on.
 static void ggml_sycl_put_back_ring_terms(int device, const ggml_sycl::load_published_terms & with_ring) {
     with_ring.restore(device, ggml_sycl::LOAD_PUBLISHED_GROUP_RING | ggml_sycl::LOAD_PUBLISHED_GROUP_GRAPH |
                                   ggml_sycl::LOAD_PUBLISHED_GROUP_NONFA | ggml_sycl::LOAD_PUBLISHED_GROUP_CONTROL |
-                                  ggml_sycl::LOAD_PUBLISHED_GROUP_SCATTER | ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ);
+                                  ggml_sycl::LOAD_PUBLISHED_GROUP_SCATTER | ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ |
+                                  ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID);
 }
 
 // The per-device planner inputs an inventory carries, as ggml_sycl_inventory_publish_planner_inputs() published them.
@@ -20694,6 +20696,7 @@ static void ggml_sycl_log_ring_refusal_runtime_terms(int device, const ggml_sycl
     const size_t host_scatter = ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(device);
     const size_t compute      = ggml_sycl::unified_cache_get_planned_compute_term_bytes(device);
     const size_t state        = ggml_sycl::unified_cache_get_planned_state_term_bytes(device);
+    const size_t mmid_pool    = ggml_sycl::unified_cache_get_planned_moe_mmid_device_pool_bytes(device);
     const size_t mmq_src1     = ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(device);
     const size_t dequant_f16  = ggml_sycl::unified_cache_get_planned_dequant_f16_scratch_bytes(device);
     const size_t dense        = mmq_src1 > SIZE_MAX - dequant_f16 ? SIZE_MAX : mmq_src1 + dequant_f16;
@@ -20725,8 +20728,8 @@ static void ggml_sycl_log_ring_refusal_runtime_terms(int device, const ggml_sycl
         "headroom=%zu kv_capacity=%zu kv=%zu compute_reserve=%zu largest_block=%zu budget_room=%zu); plan, recomputed "
         "from the terms published now (ring restored to n_ubatch=%u; on a publish dense is this transaction's "
         "re-plan): answerable=%d floor=%zu requirement=%zu zone_for_requirement=%zu fixed=%zu (pipeline=%zu "
-        "control=%zu host_scatter=%zu plan_compute=%zu plan_state=%zu) dense=%zu (mmq_src1=%zu dequant_f16=%zu; "
-        "dense_at_txn_start=%zu) ring_runtime=%zu (ring=%zu restored_kv_zone_part=%zu)\n",
+        "control=%zu host_scatter=%zu plan_compute=%zu plan_state=%zu mmid_pool=%zu) dense=%zu (mmq_src1=%zu "
+        "dequant_f16=%zu; dense_at_txn_start=%zu) ring_runtime=%zu (ring=%zu restored_kv_zone_part=%zu)\n",
         v.probe_mode ? "probe: " : "", device, v.n_ubatch, v.zone_bytes, v.used_bytes, v.available_bytes, pending_bytes,
         pending.dense_scratch_bytes, pending.compute_term_bytes, pending.state_term_bytes, pending.host_scatter_bytes,
         pending.mmid_pools_bytes, unattributed, v.kv_zone ? 1 : 0, v.net_bytes, v.ring_request, v.weight_slot_bytes,
@@ -20734,8 +20737,8 @@ static void ggml_sycl_log_ring_refusal_runtime_terms(int device, const ggml_sycl
         a.activation_in_kv_zone ? 1 : 0, a.output_in_kv_zone ? 1 : 0, a.kv_zone_headroom_bytes,
         v.kv_zone ? v.kv_zone->kv_capacity_bytes : 0, v.kv_zone ? v.kv_zone->kv_bytes : 0, a.compute_reserve_bytes,
         v.kv_largest_block, v.kv_zone ? v.kv_zone->budget_room_bytes : 0, v.restored_n_ubatch, answerable ? 1 : 0,
-        floor_bytes, requirement, planned_zone, fixed, pipeline, control.bytes, host_scatter, compute, state, dense,
-        mmq_src1, dequant_f16, v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring, ring_kv);
+        floor_bytes, requirement, planned_zone, fixed, pipeline, control.bytes, host_scatter, compute, state, mmid_pool,
+        dense, mmq_src1, dequant_f16, v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring, ring_kv);
 }
 
 static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
