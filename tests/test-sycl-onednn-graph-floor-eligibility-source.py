@@ -299,8 +299,13 @@ def test_layers_with_sinks_do_not_count_toward_the_floor() -> None:
     assert all_max < skip.start(), "the sinks skip must come after the all-layers maximum"
     ctx_max = code.index("n_head_ctx_max = std::max(n_head_ctx_max, hparams.n_head(il));")
     assert skip.start() < ctx_max, "the sinks skip must come before the per-class maxima"
-    assert LLAMA_MODEL_CPP.count("llama_model_sycl_attn_sinks_layers(model, ml, ") == 2, (
+    # Lines that are comments do not count: a comment that names the call is not a call.
+    code_lines = [line for line in LLAMA_MODEL_CPP.splitlines() if not line.lstrip().startswith("//")]
+    assert sum(line.count("llama_model_sycl_attn_sinks_layers(model, ml, ") for line in code_lines) == 2, (
         "both inventory builders build the mask, each from the model whose slots it maps to weight layers"
+    )
+    assert sum(line.count("llama_model_sycl_attn_sinks_layers(") for line in code_lines) == 3, (
+        "the mask has one definition and two calls: another overload or call could build it from slot numbers"
     )
 
 
@@ -326,6 +331,13 @@ def sinks_mask_checks(body: str) -> dict:
         "each slot is read from the weight layer that executes it": phys is not None
         and len(layers) == 2
         and all(layer == phys.group(1) for layer in layers),
+        # The slot's own entry is set straight from the two lookups, each true when the tensor is found: a mask written
+        # by weight layer, inverted, or set by a tensor that is missing marks the wrong slots.
+        "a found tensor marks the slot's own entry": bool(
+            re.search(r"\bsinks\[\s*il\s*\]\s*=\s*ml\.weights_map\.find\(", code)
+        )
+        and len(re.findall(r"!=\s*ml\.weights_map\.end\(\)", code)) == 2
+        and not re.search(r"==\s*ml\.weights_map\.end\(\)", code),
     }
 
 
@@ -393,6 +405,33 @@ def test_one_lookup_by_slot_number_is_caught() -> None:
     assert mutated != code, "witness anchor: the projection is not looked up by the weight layer's variable"
     assert not sinks_mask_checks(mutated)["each slot is read from the weight layer that executes it"], (
         "the slot check still passes when one lookup reads the slot number through a cast: it is not a real witness"
+    )
+
+
+def test_writing_the_mask_by_weight_layer_is_caught() -> None:
+    mutated = re.sub(r"\bsinks\[\s*il\s*\]\s*=", "sinks[phys] =", SINKS_LAYERS_BODY)
+    assert mutated != SINKS_LAYERS_BODY, "witness anchor: the mask does not set sinks[il]"
+    checks = sinks_mask_checks(mutated)
+    assert not checks["a found tensor marks the slot's own entry"], (
+        "the entry check still passes when the mask is written by weight layer: it is not a real witness"
+    )
+    assert checks["each slot is read from the weight layer that executes it"], "the mutation broke an unrelated claim"
+
+
+def test_marking_a_missing_tensor_is_caught() -> None:
+    mutated = SINKS_LAYERS_BODY.replace(".str()) != ml.weights_map.end();", ".str()) == ml.weights_map.end();")
+    assert mutated != SINKS_LAYERS_BODY, "witness anchor: the projection's lookup does not end the statement"
+    assert not sinks_mask_checks(mutated)["a found tensor marks the slot's own entry"], (
+        "the entry check still passes when a missing projection marks the slot: it is not a real witness"
+    )
+
+
+def test_inverting_the_mask_is_caught() -> None:
+    mutated = re.sub(r"(\bsinks\[\s*il\s*\]\s*=\s*)", r"\1!(", SINKS_LAYERS_BODY, count=1)
+    mutated = mutated.replace(".str()) != ml.weights_map.end();", ".str()) != ml.weights_map.end());")
+    assert mutated != SINKS_LAYERS_BODY, "witness anchor: the mask does not set sinks[il]"
+    assert not sinks_mask_checks(mutated)["a found tensor marks the slot's own entry"], (
+        "the entry check still passes when the mask is inverted: it is not a real witness"
     )
 
 
