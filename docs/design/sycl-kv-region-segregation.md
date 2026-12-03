@@ -3434,11 +3434,11 @@ L0, and a failed revalidation under L0 is a bug, not a race.
       (`unified-cache.cpp:22176`, the lambda; `:22203`, the tables). Row 73
       (`ggml_sycl_ensure_moe_ptr_table`, `ggml-sycl.cpp:56499`) slices its table part
       (`:56538-56540`), the ids staging is read at `:57592` and `:60689`, and the compact
-      pointers and the missing flag at `mmvq.cpp:16602` and `:16636`. At master those are raw
-      device allocations outside the arena, never freed (§M20.3, .4). 7.14 cited the
-      `moe_transient_ptr_table` cohort (`ggml-sycl.cpp:7645`) as the tables' home; that cohort
-      is the host-pinned source of the H2D copy, whose destination is row 73's table, the
-      row-134 slice. One owner per byte (rulings §M26 I-3):
+      pointers and the missing flag at `mmvq.cpp:16602` and `:16636`. Until Task 21d (the
+      interim below) those were raw device allocations outside the arena, never freed
+      (§M20.3, .4). 7.14 cited the `moe_transient_ptr_table` cohort (`ggml-sycl.cpp:7645`) as
+      the tables' home; that cohort is the host-pinned source of the H2D copy, whose
+      destination is row 73's table, the row-134 slice. One owner per byte (rulings §M26 I-3):
       - **the tables are `moe_ptr_table`'s alone (rulings §Z15),** and row 134's MODEL block is
         k × stride only, one per (model, device), drawn inside the load before `finalize_end`
         (rulings §M26a I-1). 23mk's design converts row 134, and this design cites it.
