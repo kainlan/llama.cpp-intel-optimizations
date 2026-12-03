@@ -1133,6 +1133,445 @@ read at `9f4b7c0e3` (`cat | grep -n` for gs). Every instance names its site, and
 
 ---
 
+### Task f1ob: The ONEDNN zone is sized for what the model can draw from it (llama.cpp-f1ob, in two steps)
+
+**Status:** f1ob-1 is merged (`8a5083ae00`, 2026-12-03) and measured: "As built" under f1ob-1 below. f1ob-2
+(`llama.cpp-8xr5`) is conditional: it has no patch and waits on the instrument ticket `llama.cpp-uj5e` (the ONEDNN
+zone's high-water) and on a lead arm. Drafted at `4d77e75005` by draft-f1ob-a1 on 2026-12-03; the investigation and
+the per-vehicle table are in the drafter's report (lead scratch, `task-f1ob-report.md`), summarised here.
+
+**Lines drift.** Every `file:line` is at `4d77e75005` (`gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc` =
+`ggml/src/ggml-sycl/unified-cache.cpp`, `zs` = `ggml/src/ggml-sycl/zone-sizing.cpp`). Master `2c02539c0f` does not
+touch `src/llama-model.cpp` or the test. It does touch `docs/backend/sycl-memory-design.md`, and the doc patch still
+applies there (checked in a private index, below).
+
+**The finding.** The ticket assumed that the ring is planned in both zones, or that the ONEDNN term is the ring's.
+Neither is true. On Inkling-2-Mini (`inkling2_loop`, 24 weight layers run as 48 KV slots) the ONEDNN zone's 618135552
+bytes are:
+- 603979776, the oneDNN Graph SDPA scratch floor at 24 heads x n_ctx 8192 x n_ubatch 512 x 6 B;
+- 14155776, the primitive-API pair's weights half;
+- 0 for the pair's activations.
+
+(`uc` 8426-8441 → `onednn_planned_pair_and_floor` `uc` 5169-5188 → `zs` 1597-1615.) The Graph SDPA route refuses
+every Inkling attention op: Inkling projects a sink logit from `attn_sink_proj` and hands its attention a sinks
+tensor on every layer (`src/models/inkling2.cpp` 355-369), and `fattn-onednn.cpp` 116 rejects any op with sinks
+(`onednn_sdpa_admitted=0` in every Inkling log). The floor's eligibility mask (`src/llama-model.cpp` 435-445) treats
+only `attn_sinks` as sinks, and it looks up slots by slot number: slots 24-47 have no tensor of their own number,
+and slots 29/35/41/47 are full-attention slots. So the mask counts every slot as eligible, and the floor is planned
+for a route that never runs. The pair's weights half is planned for BF16 attention weights that the pair never
+serves: BF16 gets no `onednn_pp_src1`, `uc` 37067-37077.
+
+The ring is planned once, in RUNTIME (`uc` 4230-4261), and is allocated there (`uc` 26132-26189). It is not the
+ONEDNN zone's tenant and does not move.
+
+**Why two steps.** Each step has one behaviour, with one RED and one GREEN.
+- **f1ob-1 (ships alone).** The mask counts projected sinks and reads each slot from the weight layer that executes
+  it. On Inkling the Graph floor falls from 576 MiB to the 64 MiB minimum. The zone becomes the 256 MiB constant
+  (the plan of 77.5 MiB no longer raises it). 349700096 bytes (333.5 MiB) return to WEIGHT on the B50 and on the
+  B70. It changes the mask for `inkling2` and `inkling2_loop` only. Every gate vehicle (Mistral, GPT-OSS, Qwen) reads
+  the same mask as before.
+- **f1ob-2 (conditional).** This step plans the zone from its tenants, with no constant:
+  - no Graph minimum when no slot is eligible;
+  - no pair when no eligible weight is scratch-served;
+  - a planned term for the primitive scratchpad (unplanned today);
+  - the 256 MiB constant at `uc` 8426 and its twin in the planner's prediction (`uc` 39098) go.
+
+  This moves GPT-OSS (256 MiB → about 26.5 MiB) and Inkling (256 MiB → about 0.1 MiB) as well. The constant is the
+  only room today for draws nobody planned, and no instrument reports the zone's high-water. So f1ob-2 waits for the
+  instrument and a lead arm (f1ob-2, step 0).
+
+**The ticket's acceptance cannot be met by f1ob-1, and is not measurable as written.** The code wins here. The ticket
+asks for "no zone > 64 MiB with `used=0` at the end of a 4K-prompt run".
+- After f1ob-1, Inkling's ONEDNN zone is 256 MiB, because the constant at `uc` 8426 binds.
+- The zone's `used` figure is printed once, at `load_end` (`uc` 30934, the zone_figures report). Every vehicle reads
+  `used=0` there, Mistral included, even though Mistral's Graph scratch peaks at 472.9 MB during the run.
+- At teardown, only the Graph allocator's own high-water is printed, and only when it is above 0 (`uc` 8954-8957,
+  `[UNIFIED-CACHE] oneDNN Graph scratch high-water: <x> MB`; absent in every Inkling and GPT-OSS log, present in
+  Mistral's and Qwen's).
+- No line reports the whole zone's use. The pair's draws are direct `zone_alloc` calls, and the primitive
+  scratchpads are visible only under `GGML_SYCL_UNIFIED_ALLOC_LIFETIME_TRACE`.
+
+f1ob-1's acceptance is stated below in figures the code prints. The ticket's criterion becomes f1ob-2's, once the
+instrument exists.
+
+**Merge order.** f1ob-1 first, on its own gated merge. Then 21e-2 (`llama.cpp-n1r4`), whose RUNTIME term
+(193462272 B) f1ob-1's recovered room pays for. f1ob-2 comes after its instrument ticket, in any order with 21e-2.
+
+**The B50's device experts, in bytes** (NVFP4 expert triplet = 4478976 B; base = `302cfeb132`'s 1795 triplets):
+
+| Change | WEIGHT zone, bytes | Triplets, about |
+|---|---|---|
+| f1ob-1 | +349700096 | +78 |
+| 21e-2 (n1r4) | −193462272 | −43 |
+| f1ob-1 + 21e-2 | **+156237824** (149.0 MiB) | **+34** |
+| f1ob-2 on top (zone 256 MiB → about 0.1 MiB) | up to +268400000 more | up to +59 more |
+
+"About" because the packer places whole triplets per layer in its own order. Four layers carry BF16 experts at
+15925248 B per triplet, so the count is an upper bound. The lead's arm measures it.
+
+---
+
+### Task f1ob-1: A layer that projects its attention sinks, and a looped slot, leave the oneDNN Graph floor (llama.cpp-f1ob)
+
+**Status:** merged as `8a5083ae00` on 2026-12-03 (branch `task/lr-f1ob-1`; spec and quality reviews passed). The
+text below is the section the implementer built from; "As built" says what differs and what was measured.
+
+**As built.**
+- Commits: `007ca40b34` (RED, the contract), `e0f7446966` (GREEN, the function and both call sites), `a7d5d90be9`
+  (the doc sentence), `1cafbe8f57` and `72099d3cdc` (the reviews' contract fixes: the contract also refuses a mask
+  written by weight layer, inverted, or set by a missing tensor, and its call count ignores comments), `d72503b345`
+  (the mask's comment names the under-plan a later edit must not cause). The contract has 18 cases.
+- The hunk of step 2 went in as written; it compiled with no warning on the touched lines.
+- The lead's arms, each once, merged tip against master `d52e4915b3`, host quiet:
+  - A1, Inkling B50: ONEDNN zone 618135552 -> 268435456 bytes; device expert triplets 1795 -> 1873 (+78, the
+    arithmetic's figure); the Graph allocator draws nothing at either.
+  - A2, Inkling B70: 618135552 -> 268435456; `kv` 0 at both (every expert resident).
+  - A3: GPT-OSS B50 268435456 (no Graph high-water line), Mistral B70 1205862400 (one), both unchanged.
+  - The Mistral completion gate and the GPT-OSS B50 chat gate pass.
+  - A4, order B T T B, prompt / decode t/s: 139.85 / 11.68, 140.20 / 11.69, 140.12 / 11.67, 139.01 / 11.50. Not
+    slower in either pair; the small gain in decode the section expected did not show.
+- The merge hook's Inkling B70 arm: the base tree's log of the day prints `ONEDNN zone raised to 589.5 MB`, the
+  merged tree prints no raise line; its text is the base tree's.
+
+**Track:** sizing. **Depends on:** nothing. **Must merge before:** 21e-2's device arm (its WEIGHT figure assumes this
+room).
+
+**File scope** (lines at `4d77e75005`):
+- `src/llama-model.cpp` 435-445 (`llama_model_sycl_attn_sinks_layers`), 848 (`llama_model_sycl_build_early_inventory`),
+  930 (`llama_model_sycl_set_late_inventory`). Read only: 406-420 (`llama_model_sycl_build_kv_layer_arrays`, which
+  already maps slots with `model.layer_phys`), 652-682 (`llama_model_sycl_populate_inventory`, the per-class head
+  maxima and the sinks skip at 668), `src/llama-model.h` 1095 (`virtual int layer_phys(int il) const`).
+- `tests/test-sycl-onednn-graph-floor-eligibility-source.py` 302 and new cases after 305 (registered at
+  `tests/CMakeLists.txt` 3150-3158, label `sycl;python;source-assert;onednn;eligibility`; no registration change).
+- `docs/backend/sycl-memory-design.md` 1117-1121 (the Graph floor's "Eligible" sentence).
+- Read only:
+  - `ggml/src/ggml-sycl/fattn-onednn.cpp` 116, the sinks reject;
+  - `src/models/inkling2.cpp` 121 (`attn_sink_proj` is a required tensor on every weight layer) and 355-369 (the
+    projection, and the sinks tensor handed to `build_attn`);
+  - `src/models/inkling2-loop.cpp` 3-5 (`layer_phys`) and 30-40 (the slot expansion);
+  - `zs` 1597-1615, the floor formula.
+
+**Description.**
+- What the mask is for. `llama_model_sycl_attn_sinks_layers` builds the mask that
+  `llama_model_sycl_populate_inventory` uses to skip a slot before the per-class head maxima (668-682). Those maxima
+  size the Graph floor.
+- What it reads today. It reads `blk.<il>.attn_sinks.weight` by slot number:
+  - it misses `attn_sink_proj`, the second way a model hands its attention a sinks tensor;
+  - in a looped model, a slot past the weight layers (`il >= n_layer_phys`) has no tensor of its own number and is
+    always read as having no sinks.
+- What Inkling looks like in the GGUF header (`/models/Inkling-2-Mini-UD-Q8_K_XL.gguf`):
+  - `attn_sink_proj` BF16 (2304, 24) on all 24 weight layers;
+  - SWA pattern full at 5/11/17/23;
+  - loop core [6, 18), 3 passes, so 48 slots;
+  - full-attention slots at 5, 11, 17, 23, 29, 35, 41 and 47 (the census's "8 full-attention, 40 SWA").
+- Why both clauses. A mask that only added `attn_sink_proj` would still miss slots 29/35/41/47, and the floor would
+  stay at 576 MiB. A mask that only mapped slots would find no `attn_sinks` at all.
+- The fix:
+  - give the function the model;
+  - read each slot from `model.layer_phys(il)`;
+  - mark a slot when its weight layer carries either tensor.
+
+  Both inventories run after `load_hparams`, which sets the loop's `n_phys`, `core_start` and `core_end`
+  (`inkling2-loop.cpp` 7-41): the load calls it at `src/llama.cpp` 353, before `load_tensors` (375), which builds the
+  early plan (`src/llama-model.cpp` 2915) and later the late inventory (3346); a vocab-only load returns at 370-373 and
+  builds neither; the plan dry run calls it at `src/llama-model.cpp` 1024 before its early inventory (1037). The same
+  builders already call `model.layer_phys` (417). So the call is safe at both sites.
+
+**The rules, as they apply.**
+- Sizing only. No allocation, release, routing or eviction changes.
+- The room returns to WEIGHT through the planner's existing subtraction (`uc` 40290-40310,
+  `unified_cache_kv_weight_capacity`).
+- The context is not shrunk.
+- The executor of any op is unchanged: Inkling's attention never ran on the Graph route.
+- The Graph room fit check at context time (gs 20345-20376) sees a demand of 64 MiB against a room of 64 MiB
+  (256 MiB less the pair bound 256 − 64), so it passes as before.
+- `GGML_SYCL_ONEDNN_GRAPH_ZONE_MB`, when set, still overrides the floor.
+
+**Acceptance criteria:**
+- [ ] `tests/test-sycl-onednn-graph-floor-eligibility-source.py` fails on the base for the right reason and passes at
+  GREEN: 15 passed, rc 0.
+- [ ] Inkling B50 (lead arm A1):
+  - `zone_figures dev=0 point=load_end zone=ONEDNN capacity=268435456`;
+  - `name=zone_capacity{ONEDNN}@context_txn value=268435456`;
+  - the device-expert count in the last `[PLACEMENT] KV context room` line rises above the base arm's, by at most 79
+  (349700096 B is 78 NVFP4 triplets and 339968 B; the base's packing slack below one triplet can make it 79).
+- [ ] Inkling B70 (A2): ONEDNN `capacity=268435456`; still no `KV context room` line, because every expert stays
+  resident.
+- [ ] GPT-OSS B50 and Mistral B70 (A3): ONEDNN capacity unchanged (268435456 and 1205862400).
+- [ ] The Mistral completion gate and the GPT-OSS B50 chat gate pass.
+- [ ] Inkling B50 paired interleaved timing A/B (A4): neither prompt-processing nor decode t/s is lower than the base.
+- [ ] `check-sycl-alloc-zone-contract.py`, the lifecycle contract and `audit-sycl-static-storage.py --check` stay at
+  rc 0.
+
+**Steps:**
+
+`PA=/home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/d1d40610-bc78-403a-9635-1c9e14b13800/scratchpad/fmcp/f1ob-patches`
+
+**Step 1 (RED).** `git apply "$PA/f1ob-1-red-test.patch"`. The patch changes line 302 to count
+`llama_model_sycl_attn_sinks_layers(model, ml, ` == 2, and adds:
+- `sinks_mask_checks(body)`, three named claims on the mask's body with comments stripped:
+  - `LLM_TENSOR_ATTN_SINKS` is present;
+  - `LLM_TENSOR_ATTN_SINK_PROJ` is present, and the two lookups are joined by `||` (either tensor alone marks the
+    slot);
+  - the body names the slot's weight layer as `const int <var> = model.layer_phys((int) il);`, and the layer
+    argument of every `"weight", <arg>)` lookup (there are two) is `<var>`: a lookup left on the slot number in any
+    spelling (`il`, `(int) il`, `static_cast<int>(il)`) fails it;
+- `test_projected_sinks_and_looped_slots_count_as_sinks`, the claim;
+- `test_inkling2_attention_still_runs_with_sinks`, the guard: inkling2 loads `attn_sink_proj`, projects with it and
+  passes `sinks` to its attention;
+- four mutation witnesses:
+  - `test_removing_the_projection_clause_is_caught`;
+  - `test_reading_slots_by_number_is_caught`, which needs the exact form
+    `const int <var> = model.layer_phys((int) il);` and a lookup by `<var>`;
+  - `test_requiring_both_tensors_is_caught` (`||` turned into `&&`);
+  - `test_one_lookup_by_slot_number_is_caught` (only the projection's lookup turned into `(int) il`).
+```bash
+PATH=/home/kainlan/miniconda3/bin:$PATH nice -n 19 python3 tests/test-sycl-onednn-graph-floor-eligibility-source.py; echo "rc=$?"
+```
+Expected: `6 failed, 9 passed`, rc 1 (measured). The claim's line:
+`AssertionError: llama_model_sycl_attn_sinks_layers() misses layers whose attention runs with sinks: a sinks
+projection (attn_sink_proj) marks the layer, each slot is read from the weight layer that executes it`.
+The other five failures:
+- `assert 0 == 2` in `test_layers_with_sinks_do_not_count_toward_the_floor`;
+- the four witnesses' anchors: "the projection clause is not in the mask's body", "the mask does not name the
+  slot's weight layer in one variable" (twice) and "the two lookups are not joined by ||".
+
+**Step 2 (GREEN, code).** `git apply "$PA/f1ob-1-green-code.patch"`. The whole hunk (not compiled):
+```cpp
+// Which KV slots run attention with sinks. The oneDNN SDPA path refuses an op with sinks, so those slots never draw
+// oneDNN Graph scratch and the floor's head maxima leave them out. A layer runs with sinks when it carries a sinks
+// vector (attn_sinks) or projects its sink logit from its input (attn_sink_proj, which hands the attention a sinks
+// tensor on every layer that has it). A looped model runs one weight layer for several slots and has no tensor
+// numbered after a slot past its weight layers, so each slot is read from the layer that executes it
+// (llama_model::layer_phys). Read from the file's tensor list, the same source for the early and the late inventory.
+static std::unique_ptr<bool[]> llama_model_sycl_attn_sinks_layers(const llama_model &        model,
+                                                                  const llama_model_loader & ml,
+                                                                  uint32_t                   n_layer) {
+    std::unique_ptr<bool[]> sinks(new bool[n_layer]());
+    const LLM_TN            tn(ml.get_arch());
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const int phys = model.layer_phys((int) il);
+        sinks[il]      = ml.weights_map.find(tn(LLM_TENSOR_ATTN_SINKS, "weight", phys).str()) != ml.weights_map.end() ||
+                    ml.weights_map.find(tn(LLM_TENSOR_ATTN_SINK_PROJ, "weight", phys).str()) != ml.weights_map.end();
+    }
+    return sinks;
+}
+```
+and at both call sites (848 and 930), `llama_model_sycl_attn_sinks_layers(ml, n_layer)` becomes
+`llama_model_sycl_attn_sinks_layers(model, ml, n_layer)`. The continuation line's indent is what
+`clang-format-19 --style=file` produces for the aligned `=`. Do not "fix" it by hand. The format check is clean on
+434-452, 855 and 937 of the patched file.
+
+**Step 3 (GREEN, contracts).** One at a time, `nice -n 19`, miniconda's python first on PATH:
+```bash
+python3 tests/test-sycl-onednn-graph-floor-eligibility-source.py; echo "rc=$?"      # 15 passed, rc 0
+python3 scripts/check-sycl-alloc-zone-contract.py --root .; echo "rc=$?"            # PASS ..., rc 0
+GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py; echo "rc=$?"   # PASS, rc 0
+python3 scripts/audit-sycl-static-storage.py --check; echo "rc=$?"                 # rc 0
+```
+
+**Step 4 (the inventory).** Nothing to regenerate. The audit's file list (`scripts/audit-sycl-static-storage.py`
+46-57) is `ggml/src/ggml-sycl/` only. The hunk adds no static storage: the function was already `static`, and it
+declares no static object. `--check` rc 0 confirms it.
+
+**Step 5 (build and format).** Build what the lead's arms run:
+`TMPDIR=$S/tmpdir-build-f1ob PATH=/home/kainlan/miniconda3/bin:$PATH ./scripts/sycl-build.sh llama-completion llama-cli`.
+That compiles `src/llama-model.cpp` into libllama, and the libllama build is the compile check. Then, after oneAPI
+is sourced, run the contract through ctest:
+`ctest --test-dir build -R '^test-sycl-onednn-graph-floor-eligibility-source$' --output-on-failure`.
+Format check: `git-clang-format-19 --diff <base> HEAD -- src/llama-model.cpp` prints no diff.
+
+**Step 6 (doc).** `git apply "$PA/f1ob-1-green-doc.patch"`. The sentence at `docs/backend/sycl-memory-design.md`
+1117-1121 named only the D-based gate. It now names the sinks refusal, the two tensors, the per-slot weight layer,
+and the consequence (a model with sinks on every layer plans the 64 MiB minimum).
+
+**Measured by the drafter** (host only; `tree` = pristine `4d77e75005`, `edited` = RED and GREEN applied):
+
+| Command | Tree | rc | Result |
+|---|---|---|---|
+| eligibility contract | base | 0 | 9 passed |
+| eligibility contract | RED (test only) | 1 | 6 failed, 9 passed (lines above; re-measured by the lead after the plan review's two added claims) |
+| eligibility contract | GREEN | 0 | 15 passed |
+| `check-sycl-alloc-zone-contract.py --root .` | base / GREEN | 0 / 0 | PASS, identical debt counts |
+| `test-sycl-lifecycle-source-contract.py` (witness checks on) | GREEN | 0 | PASS |
+| `audit-sycl-static-storage.py --check` | GREEN | 0 | 653 explicit static non-local declarations, reconciled |
+| `clang-format-19 --style=file --dry-run -Werror --lines=434:452 --lines=855:855 --lines=937:937` | GREEN | 0 | clean |
+
+Patches, each checked with `git apply --check` on the pristine tree and stacked with `git apply --cached` in a
+private index (`GIT_INDEX_FILE=<scratch>/idx.f1ob-<pid>`, removed after):
+
+| Patch | `--check` | tree at `4d77e75005` (base tree `a1cfc7f0ef`) | tree on master `2c02539c0f` |
+|---|---|---|---|
+| `f1ob-1-red-test.patch` | 0 | `f5c0acdeee6820f8eecd8ac25116fd1ebec10078` | `5afb7f2b11e2eabfe0418d216e1d62951161c093` |
+| `+ f1ob-1-green-code.patch` | 0 | `c335629dfb94edd481c013e7cb6f06935bdbf569` | `b0d603c911ee1b3a242598ec6b0408dc353b2ab2` |
+| `+ f1ob-1-green-doc.patch` | 0 | `2a33662303b813afe9ef706c0ce96f9473b3e725` | `64069dba6893b8413b0492ae827ccfee0b188f44` |
+
+**Lead device arms** (each once, at f1ob-1's tip `T` and at the branch's own base `B`, the commit just before
+f1ob-1's first commit. Sample host backing before each run and about 5 s after it. Each arm goes through the
+census's own wrapper, which takes GPU.lock and pins the card: `ARMS="<arm>" bash $S/lazy-reclaim/census.sh <worktree
+at T or B>`. Each arm writes `$S/lazy-reclaim/census-<sha>/<arm>.log`. An arm whose log already exists at that sha is
+not run again.)
+
+The score lines, with `F` = the arm's log:
+```bash
+z()   { cat "$1" | grep -a 'point=load_end zone=ONEDNN' | tail -1 | sed 's/.*capacity=\([0-9]*\).*/\1/'; }
+zc()  { cat "$1" | grep -a 'name=zone_capacity{ONEDNN}@context_txn' | tail -1 | sed 's/.*value=//'; }
+tri() { cat "$1" | grep -a 'KV context room on device' | tail -1 | sed -n 's/.*MB (\([0-9]*\) triplet(s)) on the device.*/\1/p'; }
+kv()  { cat "$1" | grep -a -c 'KV context room on device'; }
+ghw() { cat "$1" | grep -a -c 'oneDNN Graph scratch high-water:'; }
+```
+
+- **A1, acceptance: Inkling B50** (`inkling-b50`, `-c 8192`, `GGML_SYCL_MOE_MULTI_GPU=0`, the deep prompt).
+  - Pass:
+    - at `T`, `z F` and `zc F` both print `268435456`;
+    - `tri F(T)` > `tri F(B)`, and `tri F(T)` − `tri F(B)` ≤ 79 (78 whole triplets plus the base's slack of less
+      than one: 349700096 = 78 x 4478976 + 339968);
+    - `ghw F` is 0 at both `B` and `T`, so the Graph allocator never drew;
+    - `VALID=1` in the score file;
+    - `CMD_RC=0`.
+  - Expected: `tri` rises by about 78. Fewer is possible if a BF16-expert layer's triplets (15925248 B) are packed
+    first.
+  - Negative control: `z` on `census-302cfeb132/inkling-b50.log` prints `618135552`, so the pass condition fails on
+    the base's line.
+  - Positive control: `z` on `census-9f4b7c0e3/gptoss-b50.log` prints `268435456`, so the scoring line matches that
+    figure in a real log.
+  - `B`'s own arm is the triplet reference. Never use `302cfeb132`'s 1795: the count moved between shas (1988 at
+    `9f4b7c0e3`).
+- **A2: Inkling B70** (`inkling-b70`). Pass: `z` and `zc` print `268435456` at `T` (`618135552` at `B`); `kv F` is 0
+  at both (every expert resident, so the count cannot rise); `VALID=1`. Negative control:
+  `census-9f4b7c0e3/inkling-b70.log` prints `618135552`.
+- **A3: vehicles f1ob-1 must not move.** `gptoss-b50` and `mistral-b70`, at `T` only. Their `B` figures are fixed by
+  code they share with every census since `5b4a0af34`.
+  - Pass:
+    - `z` prints `268435456` for GPT-OSS (its layers carry `attn_sinks`, so it was already at the 64 MiB minimum);
+    - `z` prints `1205862400` for Mistral (no sinks tensor, no loop);
+    - `zc` agrees with `z`;
+    - `ghw` is 1 for Mistral and 0 for GPT-OSS;
+    - `VALID=1`.
+  - Positive control: the same commands on `census-9f4b7c0e3/gptoss-b50.log` and `census-d1c44d68e/mistral-b70.log`
+    print those figures (`VALID=1`, `CMD_RC=0`; Mistral's `ghw` is 1, its line reads 472.9 MB). Not
+    `census-9f4b7c0e3/mistral-b70.log`: that row is `VALID=0`, `CMD_RC=1`, `ghw` 0.
+  - Negative control: the Mistral comparison run on the Inkling base log fails (`618135552` ≠ `1205862400`).
+  - Qwen is not run: it has no sinks tensor and no `layer_phys` override, so its mask is byte-for-byte the same.
+    Four architectures override `layer_phys`: `nanbeige` (`src/models/models.h` 448), `metis16` (`models.h` 1872),
+    `hrm-text` (`src/models/hrm-text.cpp` 101) and `inkling2_loop` (`src/models/inkling2-loop.cpp` 3). Of these only
+    `inkling2_loop` loads a sinks tensor, so its mask is the only one the slot mapping changes.
+- **Gates.** The Mistral completion gate and the GPT-OSS B50 chat gate (CLAUDE.md, verbatim), once each at `T`,
+  each through `bash $S/lib/run-one.sh <worktree at T> <T> <out> <card> 600 <the CLAUDE.md command without its
+  ONEAPI_DEVICE_SELECTOR prefix>` (card 1 for both, as CLAUDE.md pins them), scored as CLAUDE.md says.
+- **A4: timing, Inkling B50, paired and interleaved, order B T T B** (the change gives the B50 more device experts;
+  the ABBA order cancels a steady drift). No trace variables, because the trace slows the run:
+```bash
+S=/home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/d1d40610-bc78-403a-9635-1c9e14b13800/scratchpad
+WB=<clean worktree at B, built>; WT=<clean worktree at T, built>   # run-one.sh refuses a dirty tree or another HEAD
+HB=$(git -C "$WB" rev-parse --short=10 HEAD); HT=$(git -C "$WT" rev-parse --short=10 HEAD)
+D=$S/lazy-reclaim/f1ob-ab; mkdir -p "$D"; i=0
+for X in "$WB $HB" "$WT $HT" "$WT $HT" "$WB $HB"; do set -- $X; i=$((i+1))
+  bash "$S/lib/run-one.sh" "$1" "$2" "$D/$i-$2.log" 1 900 env GGML_SYCL_MOE_MULTI_GPU=0 \
+    "$1/build/bin/llama-completion" -m /models/Inkling-2-Mini-UD-Q8_K_XL.gguf \
+    -c 8192 -no-cnv -f "$S/fmcp/vwmj/deep-prompt.txt" -n 128 --seed 42 --temp 0 > "$D/$i-$2.run" 2>&1
+done
+for f in "$D"/*.log; do echo "$f $(cat $f | grep -a 'common_perf_print: prompt eval time' | sed 's/.*, *\([0-9.]*\) tokens per second.*/pp=\1/') $(cat $f | grep -a 'common_perf_print:        eval time' | sed 's/.*, *\([0-9.]*\) tokens per second.*/tg=\1/') $(cat $f | grep -a '^CMD_RC=')"; done
+```
+  Check the prompt first: `md5sum` of the deep prompt begins `860615ab74d6`, and the prompt is 4480 tokens.
+  - Pass: within each pair, `T`'s pp and tg are not lower than `B`'s by more than 2%, and the mean of `T` is not
+    lower than the mean of `B`.
+  - B50 rule: a move of a few percent is real. Report it, and do not file it as noise.
+  - If a figure fails the rule: run one confirming B A A B set (same commands, files `5-` to `8-`), because a
+    fixed-order pair carries a position bias. If it fails again, f1ob-1 does not merge: the lead files the loss on
+    `llama.cpp-f1ob` with the four pairs, since more device experts should not lower either figure.
+  - Expected: tg up by a little, because about 78 fewer expert triplets are executed on the host per token, and pp
+    flat or up. The reference figures from the traced census run at `302cfeb132` (138.31 / 10.50 t/s) are not a
+    baseline.
+  - The generated text may differ between `B` and `T`: about 78 triplets change executor (host to device). It must
+    read as coherent text, and a byte comparison is not a gate here.
+
+**Gotchas:**
+- The witness `test_reading_slots_by_number_is_caught` needs the exact statement
+  `const int <var> = model.layer_phys((int) il);` and both lookups by `<var>`. A helper lambda that takes the layer
+  as a parameter defeats the witness: the lookups would read `"weight", bid)` and a regression to `il` at the call
+  would pass. Apply the patch; do not restyle it.
+- `model` must be the `llama_model` whose hparams were loaded. Both builders already have it (848 is inside
+  `llama_model_sycl_build_early_inventory(ml, model, ...)`, 930 inside `llama_model_sycl_set_late_inventory(ml,
+  model, ...)`).
+- `docs/plans/2026-11-15-fmcp-width-moe-prompt-micro-batches-above-512-rows.md` 5002-5041 quotes the old signature.
+  It is the record of the task that added the mask: leave it.
+- Every vehicle prints ONEDNN `used=0` at `load_end`, because the zone's tenants allocate during compute. Do not read
+  it as proof of idleness, or of its absence.
+- A commit makes the next `ninja` reconfigure; reconfigure with oneAPI sourced.
+- Every Inkling-2-Mini B50 figure taken before f1ob-1 (the device-expert count, PP and TG t/s, the WEIGHT zone,
+  `zone_capacity{ONEDNN}`) stops being a reference once it merges: about 78 more expert triplets run on the device.
+  The lead tells the peer session, whose Inkling throughput references move with it, and every later A/B takes
+  its reference from the branch's own base at or after f1ob-1, never from a figure taken before it. The B70
+  figures do not move (every expert already resident) except the ONEDNN capacity.
+
+**Commits** (path-scoped, `git commit -F <msgfile> -- <paths>`; each message ends with the implementer's own
+`Co-Authored-By` trailer):
+1. `tests: the Graph floor's sinks mask must count projected sinks and read each slot's weight layer (llama.cpp-f1ob)`
+   -- `tests/test-sycl-onednn-graph-floor-eligibility-source.py`. Body: the contract fails on this commit; the
+   claim's message; Inkling's floor was planned at 576 MiB for an attention route that refuses every one of its ops.
+2. `llama: a layer that projects its attention sinks, and a looped slot, leave the oneDNN Graph floor (llama.cpp-f1ob)`
+   -- `src/llama-model.cpp`. Body: the mask read only attn_sinks and by slot number. Inkling projects its sinks
+   (attn_sink_proj) and runs slots 24-47 on core layers 6-17. The ONEDNN zone falls from 618135552 to the 256 MiB
+   constant on Inkling (349700096 B back to WEIGHT), and no other gate vehicle's mask changes.
+3. `docs: the Graph floor's eligibility names the sinks refusal and the sinks projection (llama.cpp-f1ob)` --
+   `docs/backend/sycl-memory-design.md`.
+
+**Not checked (f1ob-1):**
+- (Since done: the C++ compiled, and the lead's arms loaded the models; +78 triplets measured. See "As built".)
+- `nanbeige`, `metis16` and `hrm-text` override `layer_phys` (`models.h` 448 and 1872, `hrm-text.cpp` 101) and load
+  no sinks tensor, so the mask stays all-false for them before and after; their attention was not traced.
+
+---
+
+### Task f1ob-2: The ONEDNN zone has no constant: it is planned from what its tenants draw (llama.cpp-f1ob; conditional)
+
+**Status:** not started, no patch. It is blocked on step 0. Step 0 needs the instrument proposed in the report
+("ONEDNN zone high-water"), because no line today reports the zone's use after load.
+
+**Track:** sizing. **Depends on:** f1ob-1; the instrument ticket; step 0's arm.
+
+**What it changes** (lines at `4d77e75005`):
+- `uc` 8426: `onednn_zone = 256 * 1024 * 1024` becomes `onednn_zone = planned`. The twin in the planner's prediction
+  (`uc` 39098-39110, with its WARN at 39111) follows.
+- `zs` 1597-1615: `zone_onednn_graph_scratch_floor_bytes` returns 0 when both head maxima are 0, because no slot is
+  eligible and the route can never run. The 64 MiB minimum stays for a model that has an eligible slot.
+  `tests/test-sycl-onednn-graph-floor.cpp` 109-110 pins `floor(0,0,0) == 64 MiB`: that case changes on purpose.
+  Its successor pins `floor(0,0,0) == 0` and `floor(1,0,0) >= 64 MiB`.
+- `uc` 4628-4636 / `zs` 179-188: the pair's weights half comes from `onednn_reorder`, which has no type gate. The pair
+  is only acquired for weights the PP scratch serves (`onednn_pp_src1`, `uc` 37067-37077: Q4_0, Q8_0, MXFP4). So
+  when `onednn_pp_src1_bytes_per_token` is 0, the pair plans 0.
+- `common.hpp` 6977-6999 (`allocate_onednn_scratchpad`, cohorts `onednn_scratchpad` / `onednn_scratchpad_prealloc`
+  at 7065 / 7098): the primitive user scratchpad draws from the zone with no planned term. On Inkling one primitive drew
+  67712 B (life log line 26391). Which primitive is not established: the cohort is shared by every
+  `get_scratchpad_mem` caller (the GEMMs in `gemm.hpp` 489, 533, 751 and the softmax, eltwise and binary primitives in
+  `dnnl-ops.hpp` 83, 204, 303), and the trace line names no op. The measured fact on record is that the fork's matmuls
+  ask for 0 bytes on Battlemage and only the dnnl-ops primitives can ask for more. With no constant to absorb it, it
+  needs a planned term. Its size is per primitive, so step 0 measures it, with the requesting site named.
+
+**Step 0 (lead arm, after the instrument lands).** Use the census arms `inkling-b50`, `gptoss-b50`, `mistral-b70`,
+`qwen-b70`, with the instrument's line. The lines needed, per arm:
+- the ONEDNN high-water;
+- the largest single `onednn_scratchpad*` draw;
+- `onednn_sdpa_admitted`;
+- `onednn_pp_record_mode_acquires`.
+
+The draft continues only if:
+- on Inkling and GPT-OSS the high-water is the scratchpad alone (no pair, no Graph);
+- on Mistral and Qwen it is at or below today's plan.
+
+If GPT-OSS's high-water shows a pair draw, the pair's plan for MXFP4 is right and only Inkling moves.
+
+**Timing it needs.** This step changes the size of the zone the default-on oneDNN prompt path allocates from, and
+that path is worth about 39% of Mistral's PP512. So:
+- a paired interleaved Mistral B70 `-p 512 -n 128` A/B;
+- a GPT-OSS B50 A/B (its zone falls from 256 MiB);
+- both ABBA, against f1ob-2's own base.
+
+**Not checked (f1ob-2):** all of it; no text was compiled or run.
+
+---
+
 ### Task 22a: With an arena active, unified_alloc's raw exit refuses by name (the marked hold spill exempt)
 
 Split from T22. T22a changes behaviour at one place and keeps every existing source pin. T22b removes the hold-spill raw

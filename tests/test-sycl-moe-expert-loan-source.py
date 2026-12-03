@@ -20,6 +20,13 @@ What this gate pins (the retire, the boundary and the ready event are lead rulin
     becomes its copy (has_write_event stamped from the copy, and the copy ran behind the fill), so
     release_entry_allocation_locked queues the free behind the copy; then it retires each entry exactly, registers
     the host copy behind its copy event, and only then hands the leases to the transaction (a rollback drops them);
+  - a member whose owner is the file mapping its device entry was staged from keeps no copy: the loan refuses the
+    triplet "host storage not the staging source", before anything is copied, unless the entry recorded that owner's
+    control id as its source's, its verbatim bytes cover the member and the recorded offset with the member's bytes
+    lies in the owner's allocation (one test, which the cache's query asks too; no address is compared); it submits
+    no copy for the member, leaves its device entry's last write as the fill left it, publishes the mapping's bytes
+    at the recorded offset from the owner's base with no ready event, and reports the member in host_mapped; the
+    transaction treats the refusal as final;
   - the retire is exact: it withdraws only the device entry's key, and its mirror only while it names that entry, so
     the loan never calls the id-wide retire_expert_entry_exact;
   - a host registration the checks could not foresee failing puts every device entry back (un-retired, recounted,
@@ -131,7 +138,8 @@ be larger than the expert and dst_size smaller than its staged size. What this g
     the allocation its caller's owner holds, with the source's offset there, only when that allocation holds the whole
     source, and how many bytes it copied verbatim (none after a fill function); the owner is taken by const reference,
     so an owner handed by name cannot bind to the out-handle slot before it, and an empty one records none; S1-PRELOAD
-    hands its tensor's file mapping as that owner, through the wrapper, which forwards it;
+    hands its tensor's file mapping as that owner, through the wrapper, which forwards it; the stage measures the
+    source before the publication's locks, and the parity report counts `recorded` only for an expert it compared;
   - the cache's checks stay as the guards: a loan's device entry or host copy shorter than the expert, and a refill's
     host copy shorter than the expert or device storage not exactly the staged size, are still refused. So an expert
     that goes to the host and back does not grow.
@@ -313,8 +321,9 @@ STAMP_FLAG = "device_entry[i]->has_write_event = true;"
 HOLD = 'held[i] = make_direct_entry_handle(device_key, cache_device, *device_entry[i], "expert_loan/held");'
 ENTRY_CHANGED = '{ refusal = "entry changed"; break; }'
 DEVICE_RETIRE = "out.retire_status[i] = retire_expert_entry_at_locked(device_key, &device_nodes[i]);"
+# The host copy's ready event: a copied member's copy (a mapped member's copy is none, below, at "keeps no copy").
 REGISTER = ("register_host_expert_owned(m.host_keys[k], host_ptr, bytes[i], GGML_LAYOUT_AOS, "
-            "k == 0 ? &out.handles[i] : nullptr, m.owner, &out.copy_events[i], false, &out.device_keys[i])")
+            "k == 0 ? &out.handles[i] : nullptr, m.owner, ready, false, &out.device_keys[i])")
 DROP_HELD = "for (std::shared_ptr<mem_handle> & lease : held) { lease.reset(); }"
 HAND_HELD = "for (int i = 0; i < 3; ++i) { out.retired_leases[i] = std::move(held[i]); }"
 
@@ -322,12 +331,12 @@ HAND_HELD = "for (int i = 0; i < 3; ++i) { out.retired_leases[i] = std::move(hel
 def claim_device_free_gated_on_the_copy(cache: str, sycl: str) -> bool:
     b = body(norm(cache), LOAN_SIG)
     bodies = loan_bodies(cache, sycl)
-    once = (SRC_IS_OWNER, COPY, STAMP_EVENT, STAMP_FLAG, HOLD, DEVICE_RETIRE, REGISTER)
+    once = (SRC_IS_OWNER, COPY, STAMP_EVENT, STAMP_FLAG, HOLD, DEVICE_RETIRE, READY, REGISTER)
     return (all(bodies) and not any("host_task" in x for x in bodies) and all(b.count(x) == 1 for x in once)
             and all(d in b for d in DEPS) and b.count(DROP_HELD) == 1 and b.count(HAND_HELD) == 1
             and b.count(ENTRY_CHANGED) == 1
             and ordered(b, SRC_IS_OWNER, DMA_QUEUE, COPY, ENTRY_CHANGED, HOLD, STAMP_EVENT, STAMP_FLAG, DEVICE_RETIRE,
-                        REGISTER)
+                        READY, REGISTER)
             and b.find(DROP_HELD) > b.find(REGISTER) and b.find(HAND_HELD) > b.find(REGISTER))
 
 
@@ -2227,10 +2236,10 @@ def test_mutant_copy_not_behind_the_fill_fails():
 
 
 def test_mutant_host_copy_published_ready_fails():
-    """The host entry published READY while its copy is still in flight: a reader could see stale bytes."""
+    """A copied member's host entry published READY while its copy is still in flight: a reader could see stale
+    bytes."""
     assert not claim_device_free_gated_on_the_copy(
-        _once(CACHE, REGISTER, REGISTER.replace(", m.owner, &out.copy_events[i], false,",
-                                                ", m.owner, nullptr, false,")), SYCL)
+        _once(CACHE, READY, "const sycl::event * const ready = nullptr;"), SYCL)
 
 
 def test_mutant_loan_uses_the_id_wide_retire_fails():
@@ -2292,7 +2301,7 @@ def test_mutant_retiring_host_entry_named_as_live_fails():
 
 def test_mutant_loan_registration_may_replace_fails():
     assert not claim_existing_host_entry_never_replaced(
-        _once(CACHE, REGISTER, REGISTER.replace("&out.copy_events[i], false,", "&out.copy_events[i], true,")), SYCL)
+        _once(CACHE, REGISTER, REGISTER.replace(", ready, false,", ", ready, true,")), SYCL)
 
 
 def test_mutant_registration_ignores_replace_existing_fails():
@@ -5029,13 +5038,14 @@ def test_mutant_replan_hands_the_demand_copy_to_another_writer_fails():
 
 # The device entry direct staging publishes records the allocation its source lay in by the owner control id of the
 # owner its caller hands with the source, where in that allocation the source began, and how many of its bytes are the
-# source's as they were. The id and the offset come from one function, and only when the owner's allocation holds
-# every source byte: the bound is read as a difference, so no sum can wrap, and the offset is measured from the
-# allocation's first byte, the base a reader forms its pointer from. The verbatim count is the source's size after a
-# plain copy and 0 after a fill function. Only the device publication records, and S1-PRELOAD hands the stage its
-# tensor's file mapping, through the wrapper, which forwards it. The mapped-parity report, which already walks every
-# mapped AOS device expert of a real load with its address-derived offset in hand, counts as `recorded` the compared
-# experts whose record agrees with that offset: the one figure a load can show of what S1-PRELOAD recorded.
+# source's as they were. The id and the offset come from one function, and only when the owner's allocation holds every
+# source byte: the bound is the range test a reader of the record uses too (RANGE_SIG, below), read as a difference, so
+# no sum can wrap, and the offset is measured from the allocation's first byte, the base a reader forms its pointer
+# from. The verbatim count is the source's size after a plain copy and 0 after a fill function. Only the device
+# publication records, and S1-PRELOAD hands the stage its tensor's file mapping, through the wrapper, which forwards it.
+# The mapped-parity report, which already walks every mapped AOS device expert of a real load with its address-derived
+# offset in hand, counts as `recorded` the compared experts whose record agrees with that offset: the one figure a load
+# can show of what S1-PRELOAD recorded.
 # The three fields are written nowhere in the cache but at the device publication: a hit or a revive that wrote them
 # again, or any other writer, would give the entry a second account of where its bytes came from.
 # The stage and its wrapper take the owner as `const mem_handle &`, defaulted to an empty handle, which records none
@@ -5043,11 +5053,15 @@ def test_mutant_replan_hands_the_demand_copy_to_another_writer_fails():
 # out the out-handle bound to that slot with no diagnostic: the stage recorded nothing and wrote its lease into the
 # caller's owner. By reference the owner is handed by name, which does not convert to `mem_handle *`, and S1-PRELOAD
 # hands its owner, empty for a buffer that is no mapping, with no flag beside it.
+# Two placements, as the design states them: the report counts `recorded` only for an expert it compared, after the
+# read-back was located, and the stage measures its source before the publication's locks, so the owner's metadata is
+# read under the owner's own lock and never inside the cache's critical section.
 RECORD_STAGE_SIG = "direct_stage_result unified_cache::direct_stage_expert("
 RECORD_SOURCE_SIG = "static direct_stage_source direct_stage_source_in("
-RECORD_GUARD = "if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) { return out; }"
+RECORD_GUARD = "if (id == 0 || !owner.owner_metadata(&md) || !md.ptr) { return out; }"
 RECORD_BASE = "const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);"
-RECORD_RANGE = "if (at < base || at - base > md.size - bytes) { return out; }"
+RECORD_RANGE = ("if (at < base || !byte_range_inside(static_cast<size_t>(at - base), bytes, md.size)) "
+                "{ return out; }")
 RECORD_ID = "out.control_id = id;"
 RECORD_OFFSET = "out.offset = static_cast<size_t>(at - base);"
 RECORD_CALL = "const direct_stage_source source = direct_stage_source_in(src_owner, src_ptr, src_size);"
@@ -5064,6 +5078,11 @@ RECORD_PARITY_TEST = ("s.recorded = e.src_control_id != 0 && e.src_offset == off
                       "e.src_verbatim_bytes >= bytes;")
 RECORD_PARITY_COUNT = "recorded += s.recorded ? 1 : 0;"
 RECORD_PARITY_FIELD = "not_located=%llu recorded=%llu"
+RECORD_PARITY_COMPARED = "++compared;"
+RECORD_PUBLISH = "std::shared_ptr<mem_handle> direct_handle; std::shared_ptr<mem_handle> replaced_direct_handle; {"
+RECORD_PUBLISH_LOCKED = (RECORD_PUBLISH + " std::unique_lock<std::shared_mutex> direct_lock(direct_stage_mutex_, "
+                         "std::defer_lock); std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_, "
+                         "std::defer_lock); std::lock(direct_lock, cache_lock);")
 RECORD_WRITE_RE = re.compile(r"(?:\.|->)src_(?:control_id|offset|verbatim_bytes) =(?!=)")
 RECORD_REVIVE_SIG = "bool unified_cache::revive_retired_entry_locked("
 RECORD_MEMBER_DECL = "direct_stage_result direct_stage_expert("
@@ -5080,10 +5099,13 @@ def claim_stage_records_its_source_by_identity(cache: str, sycl: str) -> bool:
     once = (RECORD_GUARD, RECORD_BASE, RECORD_RANGE, RECORD_ID, RECORD_OFFSET)
     parity_once = (RECORD_PARITY_TEST, RECORD_PARITY_COUNT, RECORD_PARITY_FIELD)
     return (c.count(RECORD_SOURCE_SIG) == 1 and bool(source_in)
+            and c.count(RANGE_SIG) == 1 and body(c, RANGE_SIG).count(RANGE_TEST) == 1
             and bool(parity) and all(parity.count(x) == 1 for x in parity_once) and ordered(parity, *parity_once)
+            and parity.count(RECORD_PARITY_COMPARED) == 1
+            and ordered(parity, RECORD_PARITY_COMPARED, RECORD_PARITY_COUNT)
             and all(source_in.count(x) == 1 for x in once) and ordered(source_in, *once)
             and stage.count(RECORD_CALL) == 1 and stage.count(RECORD_FIELDS) == 1
-            and ordered(stage, RECORD_CALL, RECORD_FIELDS)
+            and ordered(stage, RECORD_CALL, RECORD_FIELDS) and ordered(stage, RECORD_CALL, RECORD_PUBLISH)
             and len(RECORD_WRITE_RE.findall(c)) == 3
             and body(c, RECORD_WRAPPER_SIG).count(RECORD_WRAPPER_FORWARD) == 1
             and s.count(RECORD_PRELOAD_OWNER) == 1 and s.count(RECORD_PRELOAD_ARG) == 1
@@ -5096,9 +5118,10 @@ def test_stage_records_its_source_by_identity():
 
 
 def test_mutant_stage_source_bound_that_can_wrap_fails():
-    """The end bound as a sum: a source near the top of the address space wraps it and reads as inside the owner."""
+    """The range test's end bound as a sum: a source near the top of the address space wraps it and reads as inside
+    the owner."""
     assert not claim_stage_records_its_source_by_identity(
-        _once_in(CACHE, RECORD_SOURCE_SIG, "at - base > md.size - bytes", "at + bytes > base + md.size"), SYCL)
+        _once_in(CACHE, RANGE_SIG, RANGE_TEST, "return offset + bytes <= size;"), SYCL)
 
 
 def test_mutant_stage_source_range_unchecked_fails():
@@ -5171,6 +5194,23 @@ def test_mutant_parity_recorded_skips_the_offset_fails():
         _once_in(CACHE, RECORD_PARITY_SIG, "e.src_offset == offset && ", ""), SYCL)
 
 
+def test_mutant_parity_recorded_counts_unread_experts_fails():
+    """`recorded` counted before the read-back is located: an expert the report never compared, which not_located
+    counts, would read as recorded."""
+    moved = _once_in(CACHE, RECORD_PARITY_SIG, " " + RECORD_PARITY_COUNT, "")
+    mutant = _once_in(moved, RECORD_PARITY_SIG, "const resolved_ptr view = read.resolve();",
+                      RECORD_PARITY_COUNT + " const resolved_ptr view = read.resolve();")
+    assert not claim_stage_records_its_source_by_identity(mutant, SYCL)
+
+
+def test_mutant_stage_measures_its_source_under_the_locks_fails():
+    """The source measured under the publication's exclusive locks: the owner's metadata read would join the cache's
+    critical section on S1-PRELOAD and on every prompt-miss stage."""
+    mutant = _once_in(CACHE, RECORD_STAGE_SIG, RECORD_CALL + " " + RECORD_PUBLISH_LOCKED,
+                      RECORD_PUBLISH_LOCKED + " " + RECORD_CALL)
+    assert not claim_stage_records_its_source_by_identity(mutant, SYCL)
+
+
 def declaration(header: str, signature: str) -> str:
     """The text of the one declaration that starts with `signature`, through its `;`. Empty unless there is exactly
     one."""
@@ -5205,6 +5245,203 @@ def test_mutant_wrapper_takes_its_owner_by_pointer_fails():
     mutant = _once(CACHE_HPP, "mem_handle * out_handle = nullptr, " + RECORD_OWNER_PARAM,
                    "mem_handle * out_handle = nullptr, const mem_handle * src_owner = nullptr);")
     assert not claim_stage_takes_its_owner_by_reference(mutant)
+
+
+# --- a member lent to the file mapping it was staged from keeps no copy ----------------------------------------------
+
+# A loan member's owner may be the file mapping its device entry was staged from. Whether it is, is read from what the
+# entry recorded of its source, never from an address: the member's owner has the owner control id the entry recorded,
+# the entry's verbatim bytes cover the member, and the recorded offset with the member's bytes lies in the owner's
+# allocation. Its host copy is then the mapping's bytes there: the loan copies nothing for it, leaves its device entry's
+# last write as the fill left it (so the free goes behind that write), and publishes the mapping's bytes at the
+# recorded offset, from the base of the allocation the owner holds, ready at once. The source test is one function,
+# which the loan and the query that asks it ahead of the loan both call; a member that fails it refuses the triplet
+# before anything is copied, as a final refusal, and the copy of a pinned member stays the loan's only copy.
+STAGED_FROM_SIG = "static bool expert_staged_from_mapping("
+QUERY_SIG = "bool unified_cache::expert_device_staged_from("
+QUERY_ID = "const uint64_t id = mapping.owner_control_id();"
+QUERY_TEST = "expert_staged_from_mapping(it->second, id, md, bytes, nullptr)"
+MAPPED_TIER = "mapped[i] = host_md[i].tier == alloc_tier::FILE_MAPPED;"
+MAPPED_SOURCE = ("if (mapped[i] && !expert_staged_from_mapping(e, members[i].owner.owner_control_id(), host_md[i], "
+                 'members[i].logical_bytes, &mapped_offset[i])) { refusal = "host storage not the staging source"; '
+                 "break; }")
+COPY_UNLESS_MAPPED = "if (!mapped[i]) { " + COPY + " }"
+STAMP_UNLESS_MAPPED = "if (!mapped[i]) { " + STAMP_EVENT + " " + STAMP_FLAG + " }"
+MAPPED_HOST_PTR = ("void * const host_ptr = mapped[i] ? static_cast<uint8_t *>(host_md[i].ptr) + mapped_offset[i] : "
+                   "m.owner.resolve().ptr;")
+READY = "const sycl::event * const ready = mapped[i] ? nullptr : &out.copy_events[i];"
+MAPPED_REPORT = "out.host_mapped[i] = mapped[i];"
+MAPPED_FINAL = ', "host storage not the staging source"'
+# The source test itself: the owner is the allocation the entry recorded, by its id; the entry's bytes are the
+# source's as they were for every byte the member names; and the recorded offset with those bytes lies in the owner's
+# allocation, by the one range test direct staging's measurement also uses (read as a difference, so no sum can wrap).
+# The offset handed back is the recorded one.
+STAGED_FROM_GUARD = ("if (control_id == 0 || e.src_control_id != control_id || mapping.tier != alloc_tier::FILE_MAPPED "
+                     "|| !mapping.ptr || bytes == 0 || e.src_verbatim_bytes < bytes) { return false; }")
+STAGED_FROM_RANGE = "if (!byte_range_inside(e.src_offset, bytes, mapping.size)) { return false; }"
+RANGE_SIG = "static bool byte_range_inside("
+RANGE_TEST = "return offset <= size && size - offset >= bytes;"
+STAGED_FROM_OFFSET = "*offset = e.src_offset;"
+# The tier gate: pinned storage, for a copy, or a file mapping, for none; any other owner is refused.
+TIER_GATE = ("(host_md[i].tier != alloc_tier::HOST_PINNED && host_md[i].tier != alloc_tier::FILE_MAPPED)) "
+             '{ refusal = "host storage not pinned"; }')
+# The query reads the owner's id first, then the device entry, live and on the device, under both locks taken together.
+QUERY_LOCKS = "std::lock(direct_lock, cache_lock); const auto it = entries_.find(expert_device_key(key));"
+QUERY_ENTRY = ("return it != entries_.end() && !it->second.retired && it->second.location == cache_location::DEVICE && "
+               + QUERY_TEST + ";")
+
+
+def claim_mapped_member_keeps_no_copy(cache: str, sycl: str) -> bool:
+    c = norm(cache)
+    loan = body(c, LOAN_SIG)
+    query = body(c, QUERY_SIG)
+    staged_from = body(c, STAGED_FROM_SIG)
+    once = (TIER_GATE, MAPPED_TIER, MAPPED_SOURCE, COPY_UNLESS_MAPPED, STAMP_UNLESS_MAPPED, MAPPED_HOST_PTR, READY,
+            MAPPED_REPORT)
+    test = (STAGED_FROM_GUARD, STAGED_FROM_RANGE, STAGED_FROM_OFFSET)
+    return (c.count(STAGED_FROM_SIG) == 1 and c.count(RANGE_SIG) == 1 and body(c, RANGE_SIG).count(RANGE_TEST) == 1
+            and ordered(staged_from, *test) and all(staged_from.count(x) == 1 for x in test)
+            and all(loan.count(x) == 1 for x in once) and loan.count("expert_staged_from_mapping(") == 1
+            and loan.count("mem_copy_async(") == 1
+            and ordered(loan, TIER_GATE, MAPPED_TIER, LOAN_SIZE_GUARD, MAPPED_SOURCE, HOST_EXISTS, REFUSE_EARLY,
+                        COPY_UNLESS_MAPPED, STAMP_UNLESS_MAPPED, MAPPED_HOST_PTR, READY, REGISTER, MAPPED_REPORT)
+            and query.count(QUERY_ID) == 1 and query.count(QUERY_TEST) == 1
+            and query.count("std::shared_lock<std::shared_mutex>") == 2
+            and query.count(QUERY_LOCKS) == 1 and query.count(QUERY_ENTRY) == 1
+            and ordered(query, QUERY_ID, QUERY_LOCKS, QUERY_ENTRY)
+            and not any("src_ptr" in x for x in (staged_from, query, loan))
+            and MAPPED_FINAL in body(norm(sycl), FINAL_SIG))
+
+
+def test_mapped_member_keeps_no_copy():
+    assert claim_mapped_member_keeps_no_copy(CACHE, SYCL)
+
+
+def test_mutant_mapped_member_copied_fails():
+    """The copy submitted for a mapped member too: the device-to-host copy it exists to avoid, aimed at the
+    mapping's first bytes."""
+    assert not claim_mapped_member_keeps_no_copy(_once(CACHE, COPY_UNLESS_MAPPED, COPY), SYCL)
+
+
+def test_mutant_mapped_member_stamped_with_no_copy_fails():
+    """A mapped member's device entry stamped with a copy event nothing submitted: its free would no longer wait
+    for the fill."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once(CACHE, STAMP_UNLESS_MAPPED, STAMP_EVENT + " " + STAMP_FLAG), SYCL)
+
+
+def test_mutant_mapping_taken_without_its_source_fails():
+    """A mapping owner taken on its tier alone: a triplet staged from elsewhere would be served other bytes."""
+    assert not claim_mapped_member_keeps_no_copy(_once(CACHE, MAPPED_SOURCE, ""), SYCL)
+
+
+def test_mutant_mapped_member_published_at_the_owner_base_fails():
+    """The mapping's base published for every member: each host copy would read the file's first expert."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once(CACHE, MAPPED_HOST_PTR, "void * const host_ptr = m.owner.resolve().ptr;"), SYCL)
+
+
+def test_mutant_mapped_member_published_behind_no_copy_fails():
+    """The registration handed the empty copy event: the entry would be published IN_PROGRESS, with a write
+    event, behind a copy never submitted."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once(CACHE, READY, "const sycl::event * const ready = &out.copy_events[i];"), SYCL)
+
+
+def test_mutant_query_tests_the_source_its_own_way_fails():
+    """A query with its own test of the source could answer yes where the loan refuses."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once_in(CACHE, QUERY_SIG, QUERY_TEST, "it->second.src_control_id == id"), SYCL)
+
+
+def test_mutant_source_bound_that_can_wrap_fails():
+    """The end bound as a sum, beside the shared test: an offset near the top of size_t wraps it and reads as inside
+    the mapping."""
+    mutant = _once_in(CACHE, STAGED_FROM_SIG, STAGED_FROM_RANGE,
+                      "if (e.src_offset + bytes > mapping.size) { return false; }")
+    assert not claim_mapped_member_keeps_no_copy(mutant, SYCL)
+
+
+def test_mutant_source_range_unchecked_fails():
+    """The recorded offset taken unbounded: a member whose bytes run past the mapping's end would be published there."""
+    mutant = _once_in(CACHE, STAGED_FROM_SIG, "if (!byte_range_inside(e.src_offset, bytes, mapping.size)) {",
+                      "if (false) {")
+    assert not claim_mapped_member_keeps_no_copy(mutant, SYCL)
+
+
+def test_mutant_source_offset_from_the_base_fails():
+    """The offset handed back as zero: every member would be published at the mapping's first bytes."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once_in(CACHE, STAGED_FROM_SIG, STAGED_FROM_OFFSET, "*offset = 0;"), SYCL)
+
+
+def test_mutant_tier_gate_takes_pageable_storage_fails():
+    """Pageable storage taken as a member's: the copy would land in memory the device cannot write in place."""
+    mutant = _once_in(CACHE, LOAN_SIG, "host_md[i].tier != alloc_tier::FILE_MAPPED)) {",
+                      "host_md[i].tier != alloc_tier::FILE_MAPPED && host_md[i].tier != alloc_tier::HOST_PAGEABLE)) {")
+    assert not claim_mapped_member_keeps_no_copy(mutant, SYCL)
+
+
+def test_mutant_second_copy_for_a_mapped_member_fails():
+    """A copy submitted for a mapped member beside the guarded one: the copy the loan exists to avoid."""
+    stray = "if (mapped[i]) { (void) mem_copy_async(members[i].owner, src_owner[i], bytes[i], dq, deps[i]); } "
+    mutant = _once_in(CACHE, LOAN_SIG, COPY_UNLESS_MAPPED, stray + COPY_UNLESS_MAPPED)
+    assert not claim_mapped_member_keeps_no_copy(mutant, SYCL)
+
+
+def test_mutant_source_checked_before_the_size_guard_fails():
+    """The source test ahead of the size guard: a member the guard would refuse is measured against its mapping."""
+    moved = _once_in(CACHE, LOAN_SIG, MAPPED_SOURCE, "")
+    mutant = _once_in(moved, LOAN_SIG, LOAN_SIZE_GUARD, MAPPED_SOURCE + " " + LOAN_SIZE_GUARD)
+    assert not claim_mapped_member_keeps_no_copy(mutant, SYCL)
+
+
+def test_mutant_query_reads_a_retired_entry_fails():
+    """A retired entry answered as staged from the mapping: the transaction would lend a triplet already lent."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once_in(CACHE, QUERY_SIG, "!it->second.retired && ", ""), SYCL)
+
+
+def test_mutant_mapped_refusal_retried_fails():
+    """The refusal left out of the final list: a named move that met it would read it BUSY and retry it at every
+    boundary."""
+    assert not claim_mapped_member_keeps_no_copy(CACHE, _once_in(SYCL, FINAL_SIG, MAPPED_FINAL, ""))
+
+
+def test_mutant_source_identity_not_compared_fails():
+    """Any owner's id taken: an entry staged from another allocation would be served the owner's bytes at its
+    offset."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once_in(CACHE, STAGED_FROM_SIG, "e.src_control_id != control_id || ", ""), SYCL)
+
+
+def test_mutant_verbatim_bytes_not_required_fails():
+    """An entry a fill function wrote taken as the source's bytes: a reordered or tiled copy would be dropped for
+    bytes in another layout."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once_in(CACHE, STAGED_FROM_SIG, " || e.src_verbatim_bytes < bytes", ""), SYCL)
+
+
+def test_mutant_loan_compares_the_entry_with_itself_fails():
+    """The loan hands the entry's own id as the owner's: every entry that recorded any source passes."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once(CACHE, MAPPED_SOURCE, MAPPED_SOURCE.replace("members[i].owner.owner_control_id()", "e.src_control_id")),
+        SYCL)
+
+
+def test_mutant_query_compares_the_entry_with_itself_fails():
+    """The query hands the entry's own id as the mapping's: it would name an entry staged from another mapping."""
+    mutant = _once_in(CACHE, QUERY_SIG, QUERY_TEST,
+                      QUERY_TEST.replace("(it->second, id,", "(it->second, it->second.src_control_id,"))
+    assert not claim_mapped_member_keeps_no_copy(mutant, SYCL)
+
+
+def test_mutant_source_compared_by_address_fails():
+    """An address compared beside the identity: a pointer stored at the stage is not an identity, and a later
+    allocation at a recycled address would pass it."""
+    assert not claim_mapped_member_keeps_no_copy(
+        _once_in(CACHE, STAGED_FROM_SIG, STAGED_FROM_RANGE,
+                 STAGED_FROM_RANGE + " if (e.src_ptr < mapping.ptr) { return false; }"), SYCL)
 
 
 if __name__ == "__main__":

@@ -255,6 +255,18 @@
 //                           registration fails is refused "host registration failed" and leaves no host copy; each id
 //                           names its device entry again, each member resolves on the device, and the walk count is
 //                           where it was.
+//   loan_from_its_mapping_copies_nothing
+//                           Layer 1 staged from one file mapping, layer 0 from the fixture's vectors. A loan of a
+//                           layer 1 triplet with the mapping as each member's owner is accepted: each host copy is the
+//                           mapping's bytes at the expert's offset, reads the expert's bytes, holds the mapping's own
+//                           FILE_MAPPED owner and resolves as HOST_MMAP, each device entry is retired DEFERRED with its
+//                           lease handed back, and the host WEIGHT zone is unchanged. Another layer 1 triplet whose
+//                           first host registration fails is refused "host registration failed" and goes back to the
+//                           device with no host copy. The controls: a layer 0 triplet, whose entries recorded no
+//                           source, lent with the same owner, and that layer 1 triplet lent to a second mapping of
+//                           the same bytes are each refused "host storage not the staging source". The query then
+//                           names layer 1's remaining triplet alone as staged from the mapping, and none as staged
+//                           from the second.
 //   moves_leave_the_eviction_latch_clear
 //                           The control: a drop of expert 1's device entries outside any move sets the cache's eviction
 //                           latch on their reap. A named evict of expert 0, the reap of its device entries, its admit
@@ -435,6 +447,7 @@ int main() {
                    ggml_sycl::test_expert_evict_walks_no_entry_to_hand_over_its_id);
     ok &= run_case("loan_rollback_hands_the_id_back_to_the_device_entry",
                    ggml_sycl::test_expert_loan_rollback_hands_the_id_back_to_the_device_entry);
+    ok &= run_case("loan_from_its_mapping_copies_nothing", ggml_sycl::test_expert_loan_from_its_mapping_copies_nothing);
     ok &= run_case("moves_leave_the_eviction_latch_clear", ggml_sycl::test_expert_moves_leave_the_eviction_latch_clear);
     ok &= run_case("move_whose_swap_lost_sets_the_eviction_latch",
                    ggml_sycl::test_expert_move_whose_swap_lost_sets_the_eviction_latch);
