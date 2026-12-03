@@ -16,6 +16,8 @@ These checks pin where that decision is asked and what each caller passes:
 - every attempt in mem_copy_submit passes a class: the ones a fallback follows are non-terminal, and the last attempt
   of each chain, which an abort follows, is terminal and retries;
 - the success branch's line is unchanged;
+- no other code in mem-ops.cpp prints a [STAGE-TRACE] line: stage_trace_sample holds the file's one such format, and
+  only alloc_pinned_stage_handle and stage_trace_mark call it;
 - stage_trace_sample prints the ordinal at the end of a sampled line, and its comment no longer says that every
   failure prints.
 
@@ -192,6 +194,21 @@ def claim_ok_branch_unchanged(mo: str) -> bool:
     return body.count(OK_BRANCH) == 1 and len(re.findall(r"\bstage_trace_sample\(", body)) == 2
 
 
+MARK_SIG = "void stage_trace_mark("
+
+
+def claim_no_line_outside_the_gate(mo: str) -> bool:
+    c = code(mo)
+    sample_body = fn_body(c, SAMPLE_SIG)
+    # One definition, two calls in alloc_pinned_stage_handle (claimed above) and one in stage_trace_mark.
+    return (
+        len(re.findall(r"\bstage_trace_sample\(", c)) == 4
+        and len(re.findall(r"\bstage_trace_sample\(", fn_body(c, MARK_SIG))) == 1
+        and c.count('"[STAGE-TRACE]') == 1
+        and '"[STAGE-TRACE]' in sample_body
+    )
+
+
 SAMPLED_FIELD = (
     'snprintf(sampled, sizeof(sampled), " nonterminal_fail_n=%llu", (unsigned long long) nonterminal_fail_n);'
 )
@@ -248,6 +265,13 @@ def test_submit_attempts_are_classed():
 
 def test_ok_branch_unchanged():
     assert claim_ok_branch_unchanged(MO), "alloc_pinned_stage_handle's success line changed or a third line was added"
+
+
+def test_no_line_outside_the_gate():
+    assert claim_no_line_outside_the_gate(MO), (
+        "mem-ops.cpp prints a [STAGE-TRACE] line other than through stage_trace_sample from alloc_pinned_stage_handle "
+        "or stage_trace_mark, so a failure can print around stage_alloc_failure_line_due"
+    )
 
 
 def test_sampled_line_carries_its_ordinal():
@@ -336,6 +360,29 @@ def test_witness_ok_branch_gated():
             ALLOC_SIG,
             'g_stage_alloc_ok.fetch_add(1, std::memory_order_relaxed); stage_trace_sample("alloc"',
             'g_stage_alloc_ok.fetch_add(1, std::memory_order_relaxed); if (false) stage_trace_sample("alloc"',
+        )
+    )
+
+
+def test_witness_refusing_stage_prints_its_own_line():
+    assert not claim_no_line_outside_the_gate(
+        mutate_in_func(
+            MO,
+            MINT_SIG,
+            "GGML_ASSERT(stage != nullptr && size != 0);",
+            'GGML_ASSERT(stage != nullptr && size != 0); stage_trace_sample("alloc", "mem-copy-file-mapping", size, '
+            "false, dst_device);",
+        )
+    )
+
+
+def test_witness_raw_failure_line_elsewhere():
+    assert not claim_no_line_outside_the_gate(
+        mutate_in_func(
+            MO,
+            MINT_SIG,
+            "GGML_ASSERT(stage != nullptr && size != 0);",
+            'GGML_ASSERT(stage != nullptr && size != 0); fprintf(stderr, "[STAGE-TRACE] where=alloc ok=0\\n");',
         )
     )
 

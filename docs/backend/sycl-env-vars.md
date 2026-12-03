@@ -505,7 +505,8 @@ For the architectural contract and migration history behind these two rows, see
 
 Read once and cached (`mem-ops.cpp`); any non-zero integer enables it. With it on, every pinned staging allocation
 prints one `[STAGE-TRACE] where=alloc` line on stderr, success or failure, with the pinned pool's and the host zones'
-occupancy, and each `stage_trace_mark` tag prints a `where=mark` line.
+occupancy, and each `stage_trace_mark` tag prints a `where=mark` line. Each line is a raw `fprintf` to stderr, not
+a ggml log line, so `llama-cli` and `llama-bench` show it without `-v`.
 
 With it off only failed attempts print (`ok=0`). Every attempt of a terminal request prints:
 `alloc_pinned_stage_handle_terminal`, and the last attempt of a `mem_copy` stage chain, which an abort follows. A

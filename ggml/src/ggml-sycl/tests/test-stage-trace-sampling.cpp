@@ -59,6 +59,13 @@ static void case_later_failures_are_sampled() {
         expect(nonterminal_due(ordinal), "a non-terminal failure whose ordinal is a power of two does not print",
                ordinal);
     }
+    // The top of the range: one past the largest power of two a uint64_t holds, the largest ordinal, and one whose
+    // low 32 bits alone are a power of two. A check that truncates the ordinal to 32 bits, or overflows while it
+    // computes a power of two, prints one of them.
+    for (uint64_t ordinal : { (1ull << 63) + 1, ~0ull, (1ull << 40) + 16 }) {
+        expect(!nonterminal_due(ordinal), "a non-terminal failure past the 8th that is no power of two prints",
+               ordinal);
+    }
 }
 
 // The ordinal is the counter's value after its increment, so a non-terminal failure never carries 0; a 0 is no
