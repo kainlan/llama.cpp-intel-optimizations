@@ -29307,6 +29307,19 @@ each, under `GPU.lock` with the host-backing sample:
 - **M-a.** Whether the stream phase runs while recording. This needs a WARN-level probe counter at `stage_window`'s
   entry reading `ggml_sycl_graph_recording_active()` (a scratch-branch build). One Qwen3.8 B70 prompt run and one
   Inkling run, `level_zero:0`, a long real-text prompt. If it does run while recording, this worker cannot serve it.
+- **M-a, taken** (the lead, 2026-12-03, each arm once; tracker comment c-21e6 on `llama.cpp-9n0k`). The probe
+  counts every `stage_window` call and every call during which `ggml_sycl_graph_recording_active()` or
+  `ggml_sycl_graph_recording_this_thread()` is true (a scratch commit on `396a1945e9`'s tree, on no branch).
+  - Qwen3.8 on the B70, the deep prompt (4065 tokens), `-n 16`, host experts pinned and the stream ring on:
+    at least 4096 calls (M-b counted 4146 windows on the same vehicle), none while a graph recorded, in
+    prompt processing or in decode. Positive control: the probe string is in the library and printed 25
+    lines.
+  - Inkling on the B70, the same prompt, `-c 8192`: no call at all. The model fits the card, every expert is
+    on the device and there is no stream ring, so this arm measures nothing: "not reached", not "does not
+    record".
+  - What it decides: the pool-thread worker can serve `stage_window` on the one vehicle where the stream
+    phase exists today. The design keeps its refusal for a recording: it costs nothing and covers what was
+    not measured (host experts on the B50, the opt-in block graphlets, which record around MoE ops).
 - **M-b.** The window time, the pool's wake, and windows/bounced per graph, all in one run:
   `GGML_SYCL_MOE_EXEC_TRACE=2` and `GGML_SYCL_CPU_EXPERT_TRACE=1`, Qwen3.8 on the B70 with host experts and the stream
   ring, one prompt run. Trace timing is for orientation, not a baseline.
