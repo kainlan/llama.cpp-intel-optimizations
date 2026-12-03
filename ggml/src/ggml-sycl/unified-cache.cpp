@@ -32077,8 +32077,8 @@ void unified_cache::arena_forget_allocation_locked(vram_zone_id zone, void * ptr
 }
 
 // A zone refusal, recorded once per zone_alloc() call: after the attempt found no block and the reclaim gave nothing
-// back. The attempt itself records only its time and the zone's smallest largest-free block, since it runs again after
-// a reclaim that gave room back.
+// back. The attempt runs again after a reclaim that gave room back, so of a refusal it records only its time and, on
+// its single-chunk exit, the zone's smallest largest-free block and the SCRATCH zone's miss note.
 static void zone_alloc_note_refused(vram_zone_id zone, size_t size) {
     if (arena_pp_profile_active()) {
         const size_t idx = static_cast<size_t>(zone);
