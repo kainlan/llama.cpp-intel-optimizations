@@ -107,10 +107,10 @@ SAMPLE_SIG = "static void stage_trace_sample("
 COUNT_FAIL = "g_stage_alloc_fail.fetch_add(1, std::memory_order_relaxed);"
 TRACE = "const bool trace = stage_trace_enabled();"
 ORDINAL = (
-    "const uint64_t ordinal = attempt == stage_alloc_attempt::TERMINAL ? 0 : "
+    "const uint64_t ordinal = attempt_class == stage_alloc_attempt::TERMINAL ? 0 : "
     "g_stage_alloc_nonterminal_fail.fetch_add(1, std::memory_order_relaxed) + 1;"
 )
-GATE = "if (stage_alloc_failure_line_due(attempt, trace, ordinal)) {"
+GATE = "if (stage_alloc_failure_line_due(attempt_class, trace, ordinal)) {"
 FAIL_CALL = (
     'stage_trace_sample("alloc", cohort_id, size, false, device, require_host_usm_base ? 1 : 0, graph_self ? 1 : 0, '
     "graph_any ? 1 : 0, alloc_err, trace ? 0 : ordinal);"
@@ -221,9 +221,9 @@ def claim_sampled_line_carries_its_ordinal(mo: str) -> bool:
 
 def test_failure_line_is_gated():
     assert claim_failure_line_is_gated(MO), (
-        "alloc_pinned_stage_handle reaches its failure line other than through stage_alloc_failure_line_due(attempt, "
-        "trace, ordinal), does not count every failure before that gate, or takes the non-terminal ordinal for a "
-        "terminal attempt"
+        "alloc_pinned_stage_handle reaches its failure line other than through stage_alloc_failure_line_due("
+        "attempt_class, trace, ordinal), does not count every failure before that gate, or takes the non-terminal "
+        "ordinal for a terminal attempt"
     )
 
 
@@ -263,7 +263,7 @@ def test_witness_print_outside_the_gate():
 
 def test_witness_gate_ignores_the_trace_switch():
     assert not claim_failure_line_is_gated(
-        mutate_in_func(MO, ALLOC_SIG, GATE, "if (stage_alloc_failure_line_due(attempt, false, ordinal)) {")
+        mutate_in_func(MO, ALLOC_SIG, GATE, "if (stage_alloc_failure_line_due(attempt_class, false, ordinal)) {")
     )
 
 

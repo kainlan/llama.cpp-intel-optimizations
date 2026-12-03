@@ -17,15 +17,27 @@ enum class stage_alloc_attempt {
     NONTERMINAL,
 };
 
+// Non-terminal failures that always print before sampling starts.
+constexpr uint64_t STAGE_ALLOC_FAILURE_LINES_FIRST = 8;
+
 // Whether a failed attempt prints its line. `nonterminal_ordinal` is the attempt's 1-based place among the process's
 // non-terminal failures; a terminal attempt passes 0.
+//
+// A terminal attempt always prints, and so does every attempt with the stage trace on. Otherwise a non-terminal
+// failure prints when it is one of the first STAGE_ALLOC_FAILURE_LINES_FIRST or its ordinal is a power of two: a
+// refusal that repeats per copy then prints a number of lines logarithmic in its count, and a short burst still prints
+// whole. An ordinal of 0 is no failure and prints nothing.
 inline bool stage_alloc_failure_line_due(stage_alloc_attempt attempt,
                                          bool                trace_enabled,
                                          uint64_t            nonterminal_ordinal) {
-    (void) attempt;
-    (void) trace_enabled;
-    (void) nonterminal_ordinal;
-    return true;
+    if (attempt == stage_alloc_attempt::TERMINAL || trace_enabled) {
+        return true;
+    }
+    if (nonterminal_ordinal == 0) {
+        return false;
+    }
+    return nonterminal_ordinal <= STAGE_ALLOC_FAILURE_LINES_FIRST ||
+           (nonterminal_ordinal & (nonterminal_ordinal - 1)) == 0;
 }
 
 }  // namespace ggml_sycl

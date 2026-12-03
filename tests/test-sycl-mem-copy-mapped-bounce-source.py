@@ -78,7 +78,8 @@ MINT = "mem_copy_file_mapping_stage_alloc"
 MINT_HEAD = "bool " + MINT + "(int dst_device, size_t size, sycl::queue & queue, mem_handle * stage) {"
 MINT_DECL = "bool " + MINT + "(int dst_device, size_t size, sycl::queue & queue, mem_handle * stage);"
 MINT_BODY = ('{ GGML_ASSERT(stage != nullptr && size != 0); return alloc_pinned_stage_handle(size, '
-             'file_mapping_copy_queue(dst_device, queue), dst_device, "mem-copy-file-mapping", false, stage); }')
+             'file_mapping_copy_queue(dst_device, queue), dst_device, "mem-copy-file-mapping", false, stage, '
+             'stage_alloc_attempt::NONTERMINAL); }')
 
 QUEUE_HEAD = "sycl::queue & file_mapping_copy_queue(int dst_device, sycl::queue & queue) {"
 QUEUE_BODY = ("{ return (dst_device < 0 || queue_device_or_host(queue) == dst_device) ? queue : "
@@ -561,7 +562,7 @@ def mutants() -> dict:
                 r"queue_for_device_or_fallback(dst_device, queue);\n}\n")),
         # The stage.
         "the stage asked for with retries": sub(
-            MINT_FN + r"(/\*require_host_usm_base=\*/false, stage)\)", r"\1\2, k_stage_alloc_retries)"),
+            MINT_FN + r"(stage_alloc_attempt::NONTERMINAL)\)", r"\1\2, k_stage_alloc_retries)"),
         "the terminal stage, which sleeps between retries": sub(
             MINT_FN + r"return alloc_pinned_stage_handle\(", r"\1return alloc_pinned_stage_handle_terminal("),
         "the stage asked for on the caller's queue": sub(
@@ -593,7 +594,8 @@ def mutants() -> dict:
             WRAP + r"\n    auto\s+publish_ticket\s*= begin_retained_handle_publish\(\);", r"\1"),
         "the copy in one call allocates its own stage": sub(
             WRAP + r"mem_copy_file_mapping_stage_alloc\(dst\.device\(\), size, queue, &stage\)",
-            r'\1alloc_pinned_stage_handle(size, queue, dst.device(), "mem-copy-file-mapping", false, &stage)'),
+            r'\1alloc_pinned_stage_handle(size, queue, dst.device(), "mem-copy-file-mapping", false, &stage, '
+            r'stage_alloc_attempt::NONTERMINAL)'),
         "the copy in one call reads the mapping itself": sub(
             WRAP + r"(\n    return mem_copy_from_file_mapping_staged_async\()",
             r"\1\n    std::memcpy(stage.resolve().ptr, static_cast<const char *>(s.ptr) + src_offset, size);\2"),
