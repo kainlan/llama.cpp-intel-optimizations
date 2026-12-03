@@ -4601,15 +4601,15 @@ struct unified_cache_entry {
     // A later default retire of the key clears it, and so does the direct stage that revives the entry.
     bool                  retired_revivable      = false;
 
-    // The source direct staging copied this device entry's bytes from, held as an identity, never as an address.
-    // src_control_id is the owner control id of the allocation the source lay in (mem_handle::owner_control_id():
-    // minted once per control and never reused, so it cannot name a later allocation at a recycled address), and
-    // src_offset is where in that allocation the source began. The device publication of direct_stage_expert() sets
-    // both from the owner its caller hands with the source, and only when that owner's allocation holds the whole
-    // source; every other entry keeps 0. src_verbatim_bytes counts the entry's first bytes that are the source's as
-    // they were: the source's size when the publication's fill was a plain copy, 0 when a fill function wrote them, and
-    // 0 on every other entry. A hit or a revive keeps all three with the bytes they describe. A reader that holds an
-    // owner learns from them whether, and where, the entry's bytes lie in that owner's allocation.
+    // The source direct staging copied this device entry's bytes from, held as an identity, never as an address
+    // (src_ptr, the address the stage read, serves only change detection and the parity report). src_control_id is
+    // the owner control id of the allocation the source lay in (mem_handle::owner_control_id(): minted once per control
+    // and never reused, so it cannot name a later allocation at a recycled address), 0 for no record; src_offset is
+    // where in that allocation the source began, meaningful only beside a non-zero id. The device publication of
+    // direct_stage_expert() sets both from the owner its caller hands, only when that owner's allocation holds the
+    // whole source; every other entry keeps 0. src_verbatim_bytes counts the entry's first bytes that are the source's
+    // as they were: the source's size after a plain copy, 0 after a fill function and on every other entry. A hit or a
+    // revive keeps all three with the bytes they describe.
     uint64_t              src_control_id        = 0;
     size_t                src_offset            = 0;
     size_t                src_verbatim_bytes    = 0;
@@ -5057,9 +5057,9 @@ class unified_cache {
     // Stage an expert tensor: same semantics as direct_stage_weight but uses
     // a separate lookup table for MoE experts.
     //
-    // src_owner, when given, owns the allocation src_ptr lies in and is held by the caller for the call. The device
-    // entry the stage publishes records that allocation by identity, with src_ptr's offset in it, when the allocation
-    // holds the whole source (unified_cache_entry::src_control_id); a hit or a revive keeps what the entry recorded.
+    // src_owner, when given, owns the allocation src_ptr lies in and is held by the caller for the call; nullptr
+    // records none. The entry the stage publishes records that allocation by identity, with src_ptr's offset in it,
+    // when the allocation holds the whole source (unified_cache_entry::src_control_id); a hit or a revive keeps it.
     direct_stage_result direct_stage_expert(ggml_sycl_cache_id               key,
                                             const void *                     src_ptr,
                                             size_t                           src_size,
