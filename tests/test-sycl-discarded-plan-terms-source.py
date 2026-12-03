@@ -349,8 +349,10 @@ POOL_BODY = (
     "for (int device : devices) { size_t device_pool_bytes = 0;",
     "if (plan.moe_mmid_workspace_valid) {",
     "for (const moe_mmid_owner_workspace_plan & workspace : plan.moe_mmid_workspaces) {",
-    "if (workspace.valid && workspace.owner_device == device) { device_pool_bytes += workspace.device_pool_bytes; }",
-    "unified_cache_set_planned_moe_mmid_device_pool_bytes(device, device_pool_bytes);",
+    # The setter follows the loop directly, so every device of the plan is written, 0 included: a publish that skipped
+    # a device with no pool would leave an earlier plan's pool on it.
+    "if (workspace.valid && workspace.owner_device == device) { device_pool_bytes += workspace.device_pool_bytes; } } "
+    "} unified_cache_set_planned_moe_mmid_device_pool_bytes(device, device_pool_bytes);",
 )
 
 
@@ -367,6 +369,22 @@ def claim_pool_term_is_the_settled_pools(uc: str) -> bool:
         and all(ordered(body, *POOL_SETTLED) and body.count(POOL_PUBLISH_CALL) == 1 for body in planners)
         and c.count(POOL_PUBLISH_CALL) == 2
     )
+
+
+# ---- the dense-scratch fit check counts the pool with the RUNTIME tenants that do not follow n_ubatch ----
+
+FIT_SIG = "bool unified_cache_dense_scratch_runtime_fit(int device_id,"
+FIT_POOL = (
+    "const size_t moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);",
+    "other = moe_mmid_device_pool > SIZE_MAX - other ? SIZE_MAX : other + moe_mmid_device_pool;",
+    "const bool fits = other <= zone_bytes && need <= zone_bytes - other;",
+)
+
+
+def claim_fit_check_counts_the_pool(uc: str) -> bool:
+    """The dense-scratch fit check adds the pool to `other` before it answers: the zone was raised by the pool, so a
+    rung admitted into that room would take the room the pool holds for the context's lifetime."""
+    return ordered(fn_body(code(uc), FIT_SIG), *FIT_POOL)
 
 
 # ---- the load's late pass sizes the zones from the terms the early pass published, before it packs ----
@@ -447,6 +465,10 @@ def test_the_dry_run_restores_through_the_helper():
 
 def test_the_mmid_pool_term_is_the_pools_the_plan_settled_on():
     assert claim_pool_term_is_the_settled_pools(UC)
+
+
+def test_the_fit_check_counts_the_mmid_pool():
+    assert claim_fit_check_counts_the_pool(UC)
 
 
 def test_the_late_pass_sizes_the_zones_before_it_packs():
@@ -622,6 +644,22 @@ def test_witness_pool_published_for_a_plan_whose_pools_were_rejected():
 
 def test_witness_pool_published_on_a_device_that_owns_none():
     m = mutate_in(UC, POOL_PUBLISH_SIG, "workspace.valid && workspace.owner_device == device", "workspace.valid")
+    assert not claim_pool_term_is_the_settled_pools(m)
+
+
+def test_witness_fit_check_leaves_out_the_mmid_pool():
+    m = mutate_in(UC, FIT_SIG, FIT_POOL[1], "")
+    assert not claim_fit_check_counts_the_pool(m)
+
+
+def test_witness_pool_of_zero_never_published():
+    m = mutate_in(
+        UC,
+        POOL_PUBLISH_SIG,
+        "unified_cache_set_planned_moe_mmid_device_pool_bytes(device, device_pool_bytes);",
+        "if (device_pool_bytes != 0) { "
+        "unified_cache_set_planned_moe_mmid_device_pool_bytes(device, device_pool_bytes); }",
+    )
     assert not claim_pool_term_is_the_settled_pools(m)
 
 

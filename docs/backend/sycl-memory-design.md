@@ -4843,8 +4843,8 @@ the load too.
 A plan that is tried and discarded publishes nothing. While a plan is computed
 the planner publishes terms of its own: the MoE host scatter scratch for the
 experts it moved to host, the MoE CONTROL requirement, the MoE MMID workspace's
-device pools, and the oneDNN Graph and non-FA attention scratch shapes. The
-plan with the room is discarded here, so
+device pools, the MoE batched MMVQ scratch bound, and the oneDNN Graph and
+non-FA attention scratch shapes. The plan with the room is discarded here, so
 before the zones are sized the load puts those terms back as they stood before
 it planned with the room (`ggml_sycl::planner_published_terms` in
 `unified-cache.hpp`, which the plan dry run restores through as well, and which
