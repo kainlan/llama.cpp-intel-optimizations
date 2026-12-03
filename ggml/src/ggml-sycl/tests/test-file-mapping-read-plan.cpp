@@ -10,6 +10,7 @@
 #include "file-mapping-read-plan.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -76,6 +77,15 @@ static void case_spans_valid() {
     },
                4096),
            "a span whose source end overflows is accepted");
+
+    // A read's rows are the int CpuRowWorkers::run takes, so INT_MAX rows is the largest window a read can serve.
+    const size_t                 int_rows = static_cast<size_t>(INT_MAX) * ggml_sycl::FILE_MAPPING_READ_ROW_BYTES;
+    const file_mapping_read_span largest{ 0, 0, int_rows };
+    const file_mapping_read_span too_many{ 0, 0, int_rows + 1 };
+    expect(ggml_sycl::file_mapping_read_rows(int_rows) == INT_MAX, "a read of INT_MAX pages is not INT_MAX rows");
+    expect(ggml_sycl::file_mapping_read_spans_valid(&largest, 1, SIZE_MAX), "a window of INT_MAX rows is refused");
+    expect(!ggml_sycl::file_mapping_read_spans_valid(&too_many, 1, SIZE_MAX),
+           "a window of more than INT_MAX rows is accepted");
 }
 
 static void case_rows() {

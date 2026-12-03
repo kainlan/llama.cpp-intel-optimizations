@@ -55,7 +55,9 @@ inline bool file_mapping_read_spans_valid(const file_mapping_read_span * spans, 
         }
         end = s.stage_offset + s.size;
     }
-    return end <= stage_size && end / FILE_MAPPING_READ_ROW_BYTES < static_cast<size_t>(INT_MAX);
+    // end is at least 1 here, so (end - 1) / FILE_MAPPING_READ_ROW_BYTES is one less than file_mapping_read_rows(end):
+    // a window of exactly INT_MAX rows fits.
+    return end <= stage_size && (end - 1) / FILE_MAPPING_READ_ROW_BYTES < static_cast<size_t>(INT_MAX);
 }
 
 // The stage bytes a read covers: from 0 to the last span's end. A gap between two spans is covered and read by no one.
@@ -64,6 +66,7 @@ inline size_t file_mapping_read_extent(const file_mapping_read_span * spans, siz
 }
 
 // The rows of a read over `extent` stage bytes: the last row is short when `extent` is not a whole number of rows.
+// `extent` is that of spans file_mapping_read_spans_valid accepts, whose rows it checked fit an int.
 inline int file_mapping_read_rows(size_t extent) {
     return static_cast<int>((extent + FILE_MAPPING_READ_ROW_BYTES - 1) / FILE_MAPPING_READ_ROW_BYTES);
 }
