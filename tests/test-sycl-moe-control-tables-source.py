@@ -141,6 +141,7 @@ FROM_GRAPH = (
     "moe_params.n_expert_used = n_experts_used",
     "moe_params.max_batch = 512;",
 )
+INIT_PARAM_WRITE_RE = re.compile(r"\bmoe_params\.(\w+) (?:[-+*/]?=)(?!=)")
 
 
 def check_sized_from_plan(gs: str) -> list:
@@ -161,6 +162,10 @@ def check_sized_from_plan(gs: str) -> list:
     for field in FROM_GRAPH:
         if field in init:
             out.append(f"the graph split's own count reaches the request: {field}")
+    # From nothing else: besides the plan's sizing the init writes only the embedding width, which sizes nothing the
+    # block holds. A write of any other field would size the request from something the zone did not count.
+    for field in sorted(set(INIT_PARAM_WRITE_RE.findall(init)) - {"n_embd"}):
+        out.append(f"the init writes moe_params.{field}, which sizes the block, outside the plan's sizing")
     if init.count(SIZE_CALL) != 1 or init.count(PREALLOC_CALL) != 1:
         out.append("moe_hybrid_init_once does not size the block from the plan exactly once")
     k = init.find(f"if ({SIZE_CALL}) {{")
@@ -201,6 +206,10 @@ def check_request_zoned(uc: str) -> list:
     for spill in ("vram_zone_id::COUNT", "spill_to_kv_zone_before_raw", "forbid_vram_zone_spill = false"):
         if spill in body:
             out.append(f"the block's request can leave the RUNTIME zone: {spill}")
+    # The request reads the last write of each constraint: a second write after the zoned one would override it.
+    for field in ("must_device", "prefer_vram_zone", "forbid_vram_zone_spill"):
+        if len(re.findall(rf"\breq\.intent\.constraints\.{field} =(?!=)", body)) != 1:
+            out.append(f"the block's request does not set {field} exactly once")
     return out
 
 
@@ -276,6 +285,17 @@ def test_witness_block_allocated_outside_the_planned_branch():
     assert k != -1, "witness anchor: the planned branch"
     m = mutate_in(GS, INIT_SIG, f"if ({SIZE_CALL}) {{", f"(void) {SIZE_CALL}; {{")
     assert check_sized_from_plan(m)
+
+
+def test_witness_geometry_written_after_the_plan():
+    m = mutate_in(GS, INIT_SIG, "moe_params.n_embd =", "moe_params.max_batch = 1024; moe_params.n_embd =")
+    assert check_sized_from_plan(m)
+
+
+def test_witness_request_zone_overridden_after_the_zoned_write():
+    override = " req.intent.constraints.prefer_vram_zone = vram_zone_id::SCRATCH;"
+    m = mutate_in(UC, PREALLOC_SIG, ZONED[2], ZONED[2] + override)
+    assert check_request_zoned(m)
 
 
 def test_witness_request_may_land_on_the_host():
