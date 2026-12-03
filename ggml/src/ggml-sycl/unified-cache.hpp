@@ -5143,14 +5143,14 @@ class unified_cache {
     // lease, and flips the plan; it holds out.retired_leases until its publication bumps the exec-graph epoch or it
     // sets the eviction latch instead.
     //
-    // Each member's owner is pinned host storage or the file mapping its device entry was staged from; any other
-    // refuses "host storage not pinned". A mapped member keeps no copy, since its device entry holds the mapping's
-    // bytes: the entry must have recorded the owner's control id as its source's, with the member's logical_bytes
-    // verbatim at an offset that lies inside the owner's allocation ("host storage not the staging source" otherwise,
-    // checked with the rest before anything changes). No copy is submitted for it, its device entry keeps its own last
-    // write, so its storage is freed behind the fill, and its host copy is registered over the mapping's bytes at the
-    // recorded offset, holding the owner, with no ready event, as S1-PRELOAD registers an expert it serves in place.
-    // out.host_mapped[i] names it.
+    // Each member's owner is pinned host storage or the file mapping its device entry was staged from; an owner that
+    // is neither pinned nor a file mapping refuses "host storage not pinned". A mapped member keeps no copy, since its
+    // device entry holds the mapping's bytes: the entry must have recorded the owner's control id as its source's,
+    // with the member's logical_bytes verbatim at an offset that lies inside the owner's allocation ("host storage not
+    // the staging source" otherwise, checked with the rest before anything changes). No copy is submitted for it, its
+    // device entry keeps its own last write, so its storage is freed behind the fill, and its host copy is registered
+    // over the mapping's bytes at the recorded offset, holding the owner, with no ready event, as S1-PRELOAD registers
+    // an expert it serves in place. out.host_mapped[i] names it.
     bool loan_expert_triplet(const expert_move_member members[3], expert_move_record & out);
 
     // Whether the cache holds the entry a move copies from, not retired: for a move to the host, the AOS device entry

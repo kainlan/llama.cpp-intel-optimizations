@@ -36,8 +36,10 @@ Nothing in the tables is an estimate. The scored lines, answer lines and runner 
 - So at staging time the device bytes `[0, nb[2])` equal the file range. The expert's cache key carries that length
   as `ggml_sycl_cache_id::nbytes` (`nb[2]`), which is what the parity report compares.
 - A re-admit of a dropped expert would read the same bytes again: the entry records `src_ptr`, and a re-stage passes
-  the same `tensor->data + e * nb[2]`. Those are the bytes the report compares. (No function named
-  `expert_device_staged_from` exists in this tree; the source the cache knows is the entry's `src_ptr`.)
+  the same `tensor->data + e * nb[2]`. Those are the bytes the report compares. (When this spike ran, no function
+  named `expert_device_staged_from` existed and the source the cache knew was the entry's `src_ptr`. Direct staging
+  now also records the source by its owner's control id, its offset in that owner's allocation and its verbatim byte
+  count, and `unified_cache::expert_device_staged_from` answers from that record, never from an address.)
 
 What reading cannot settle, and the device runs measure: that nothing writes those device bytes afterwards (a reorder
 in place, a SoA conversion over the same storage, a requantisation), which device experts are individually owned,
