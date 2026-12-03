@@ -17773,7 +17773,6 @@ bool unified_cache::list_retired_room_locked(unified_cache_entry & entry) {
     retired_room_list one;
     try {
         retired_room_record & record = one[retired_room_sequence_ + 1];
-        record.zone                  = md.zone;
         record.bytes                 = md.size;
         record.last_write_event      = entry.last_write_event;
     } catch (const std::bad_alloc &) {
@@ -17792,6 +17791,9 @@ bool unified_cache::retired_room_listed_locked(const unified_cache_entry & entry
 }
 
 bool unified_cache::take_back_retired_room_locked(unified_cache_entry & entry) {
+    // An entry that names no record still holds its owner. Marked as holding nothing, its release would queue no free
+    // and its erase would drop the owner behind no event, so a caller that has no record to take back is a bug.
+    GGML_ASSERT(entry.retired_room_sequence != 0 && "take-back of an entry that names no retired-room record");
     retired_room_list::node_type node;
     {
         std::lock_guard<std::mutex> guard(retired_room_mutex_);
@@ -17809,13 +17811,13 @@ bool unified_cache::take_back_retired_room_locked(unified_cache_entry & entry) {
     return true;
 }
 
-size_t unified_cache::release_retired_rooms_after_drain_locked() {
+bool unified_cache::release_retired_rooms_after_drain_locked() {
     retired_room_list taken;
     {
         std::lock_guard<std::mutex> guard(retired_room_mutex_);
-        // After the caller's drain every last write has completed and the status read returns at once. A drain that
-        // failed leaves a write in flight: that room stays listed, as a free queued behind it stays queued, and the
-        // teardown's census names what still holds the arena.
+        // Every caller drained first and the drain completed (reclaim_scope::ALL_READY), so every last write has
+        // completed and the status read returns at once. A status that cannot be read reads not ready: that room
+        // stays listed, as a free whose event cannot be read stays queued.
         for (auto it = retired_rooms_.begin(); it != retired_rooms_.end();) {
             const auto next = std::next(it);
             if (reclaim_event_ready_nonblocking(it->second.last_write_event, /*after_device_drain=*/true)) {
@@ -17824,7 +17826,9 @@ size_t unified_cache::release_retired_rooms_after_drain_locked() {
             it = next;
         }
     }
-    return release_retired_room_owners(taken);
+    const bool took = !taken.empty();
+    (void) release_retired_room_owners(taken);
+    return took;
 }
 
 size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
@@ -17887,11 +17891,12 @@ void unified_cache::process_deferred_frees_locked(reclaim_scope scope) {
     }
     (void) finalize_retired_entries_locked();
     // A teardown, after its own device drain, keeps no room. The walk above lists the room of a kept entry whose last
-    // holder let go since the last pass, so the listed rooms go back after it, and a second walk erases each entry
-    // whose room went back, with nothing to release.
+    // holder let go since the last pass, so the listed rooms go back after it; when any did, a second walk erases each
+    // entry whose room went back, with nothing to release.
     if (scope == reclaim_scope::ALL_READY) {
-        (void) release_retired_rooms_after_drain_locked();
-        (void) finalize_retired_entries_locked();
+        if (release_retired_rooms_after_drain_locked()) {
+            (void) finalize_retired_entries_locked();
+        }
     }
     (void) process_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_));
 
@@ -27733,8 +27738,9 @@ bool shutdown_unified_cache() {
             // room goes back here only after a drain that completed, as at
             // the other two teardowns: its record knows the fill's write
             // alone, and a failed drain may leave a later reader of the block
-            // in flight. After a failed one the room stays listed for
-            // shutdown_resources(), whose own drain gates its pass.
+            // in flight. After a failed one the room stays listed, and the
+            // census below refuses on its owner as on a queued free's; a
+            // later call's pass, behind a drain that completed, releases it.
             if (drained) {
                 item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
             } else {

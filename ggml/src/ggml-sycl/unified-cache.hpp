@@ -5443,7 +5443,9 @@ class unified_cache {
     // in ggml_backend_sycl_synchronize()).
     // What a pass releases. DEFERRED_WALK, every pass but a teardown's: the ready deferred frees and the retired
     // entries nothing holds, except a revivable retire's room, which stays listed for a re-stage of its key or a zone
-    // miss. ALL_READY, a cache teardown's, called after its own device drain: every listed room as well.
+    // miss. ALL_READY, a cache teardown's: every listed room as well. Call it only after a device drain that
+    // completed: a listed room's record orders its release behind the entry's last write alone, and a command on the
+    // block under another event may still be in flight until such a drain.
     enum class reclaim_scope { DEFERRED_WALK, ALL_READY };
     void process_deferred_frees_public(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);
 
@@ -6808,13 +6810,13 @@ class unified_cache {
     // A revivable retire's room, kept for a re-stage of its key until a zone miss needs it. The record holds the
     // block's owner; the entry stays in entries_, retired, naming the record by retired_room_sequence.
     struct retired_room_record {
-        mem_handle   owner;
-        vram_zone_id zone  = vram_zone_id::COUNT;
-        size_t       bytes = 0;
+        mem_handle  owner;
+        size_t      bytes = 0;
         // The entry's last write, the one event the record orders a release behind. The room is listed only once
         // nothing holds the entry, and only a revive, which takes the record out under retired_room_mutex_ first,
-        // leases a retired entry again; a teardown releases a record only after a device drain that completed.
-        sycl::event  last_write_event;
+        // leases a retired entry again. A command on the block under another event is not ordered by this one, so a
+        // teardown releases a record only after a device drain that completed (reclaim_scope::ALL_READY).
+        sycl::event last_write_event;
     };
 
     using retired_room_list = std::map<uint64_t, retired_room_record>;
@@ -6826,10 +6828,12 @@ class unified_cache {
     // Whether the entry's record is still in the list. rw_mutex_ held.
     bool                retired_room_listed_locked(const unified_cache_entry & entry) const;
     // Gives a listed entry its block's owner back and answers true; or, when the record is gone, marks the entry as
-    // holding nothing (allocation_released_via_owner) and answers false. rw_mutex_ held exclusively.
+    // holding nothing (allocation_released_via_owner) and answers false. Only for an entry that names a record
+    // (retired_room_sequence != 0): each caller tests that first, and it asserts it. rw_mutex_ held exclusively.
     bool                take_back_retired_room_locked(unified_cache_entry & entry);
-    // Releases every listed room: a teardown's, after its device drain. rw_mutex_ held exclusively.
-    size_t              release_retired_rooms_after_drain_locked();
+    // Releases every listed room: a teardown's, after its device drain. Answers whether it took a record, whose entry
+    // then names a record that is gone. rw_mutex_ held exclusively.
+    bool                release_retired_rooms_after_drain_locked();
     // Releases the owners of records already out of the list, with retired_room_mutex_ not held. A block that goes
     // back may be named by a recorded graph or a resolved handle, as a finalize's release may be: this latches
     // has_evictions_ and bumps the cache generation first. Returns the bytes that went back.
