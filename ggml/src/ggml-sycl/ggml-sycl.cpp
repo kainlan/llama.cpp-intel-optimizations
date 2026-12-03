@@ -86757,6 +86757,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         free_if(sorted_output, sorted_output_bytes);
         trace_xmx_stage("cleanup-end");
     };
+
     // What a failing exit holds. Every one comes after the token sort was queued, which writes the owned scratch, and
     // some after a GEMM that reads the experts or after the scatter: so copies of the batch's leases and of the scratch
     // owners go behind one barrier on the stream before the scratch is released, as the success path holds the leases.
@@ -86776,6 +86777,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
                            count, kept ? "kept, not released" : "released: no memory was left to keep them");
         }
     };
+
     auto fail_and_cleanup = [&]() -> bool {
         xmx_moe_failure_hold hold;
         hold.handles.reserve(batch.operands.size() + owned_scratch.size());
