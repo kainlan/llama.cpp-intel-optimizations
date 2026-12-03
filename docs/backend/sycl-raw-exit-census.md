@@ -65,7 +65,8 @@ below reran both arms with `-v` and confirms the zeros.
 | qwen-b50 (Qwen3.8 Flash Next IQ4_NL, B50) | **aborted, rc=134** (llama.cpp-hfoy) | uc 30209 (4 tags), until the abort | 7 | 6 | 5 | 4 | 393220 |
 
 The uc 30209 tags are `moe_compact_missing`, `moe_compact_ptrs`, `moe_expert_ptr_tables` and `moe_ids_staging`
-(role CONTROL, category CONTROL).
+(role CONTROL, category CONTROL). Since Task 21d these four are RUNTIME zone requests (`must_device`,
+`forbid_vram_zone_spill`) and leave the census.
 
 `ext_alloc_match=1` on every arm: the extracted lines equal the counter's `ext_alloc_count`.
 
@@ -163,10 +164,10 @@ From here on a GPT-OSS census row is compared against this run, not against the 
 
 | Id | Site | Disposition |
 |---|---|---|
-| T21-a | gs 74653 `ggml_sycl_ensure_moe_ptr_table` own-alloc tables (GPT-OSS B50, 69 x 256 B) | T21: the pointer tables need a planned RUNTIME home sized from the MoE op count. On the B70 the same tables come from the preallocated set, so the B50 path is the fallback branch (`row73_own_alloc`). |
+| T21-a | gs 74653 `ggml_sycl_ensure_moe_ptr_table` own-alloc tables (GPT-OSS B50, 69 x 256 B) | T21: the term is the MoE CONTROL term (one table per expert tensor, not per op); after Task 21d the block holds all 72 tables, but the table index comes from the first split's nodes (`g_moe_layer_seq`), so the 69 tensors of later splits still take the own-alloc branch (`row73_own_alloc`). T21-a gives every expert tensor a slot. |
 | T21-b | common.hpp 7472 `ggml_sycl_runtime_scratch_ensure` (GPT-OSS B70, Inkling B70, Qwen B70) | T21: the replacement path gives no zone preference (`prefer_vram_zone=COUNT`). Route it to RUNTIME or SCRATCH and plan its high-water mark. |
 | T21-c | mmvq 2024 and 2067, the MXFP4 MoE decode reuse buffers (GPT-OSS, both cards) | T21: plan the decode q8 and device scratch at load from the expert shape, in RUNTIME. |
-| T21-d | uc 30209 `moe_preallocate_inference_buffers` (every MoE arm) | T21: the preallocation itself leaves the zones. Its request sets no `prefer_vram_zone`. Give it a planned RUNTIME home. |
+| T21-d | uc 30209 `moe_preallocate_inference_buffers` (every MoE arm) | T21 (Task 21d, llama.cpp-75zh): the home existed (the plan's MoE CONTROL term, in the RUNTIME base); the block is now sized from the plan's control layout, asked as a `must_device` RUNTIME request with `forbid_vram_zone_spill`, and dropped at the last release. The four `moe_*` rows leave every MoE arm. |
 | T21-e | gs 52969 `ggml_backend_sycl_buffer_type_alloc_buffer` RUNTIME request (`ggml_sycl::alloc_request runtime_req{};`), cohort `backend-buffer-runtime-zone` (Inkling B50: 1028870272 bytes at `fdc64e955`, 826134528 at `302cfeb132`) | T21, first in order. Decided (llama.cpp-1zds): the `[EXT-ALLOC]` line is true, the bytes are a raw driver allocation. The `[SYCL-REPORT] landing` line printed the route the request took (`origin="arena RUNTIME zone"`, a literal of the call site), not where the allocator put the bytes. It now prints `route="..." zone=<landing>`, the zone read from the buffer's handle, and reads `zone=raw` for this row. The zone's plan holds the compute term (893.0 MiB planned, 787.9 MiB asked at `302cfeb132`); the buffer misses because the zone also holds the MoE MMID workspace's device pool (cohort `moe_mmid_workspace`, 193462272 bytes, held by the workspace registry for the model's plan), which the placement plan charges to the device total (`account_moe_mmid_workspaces`) and no RUNTIME term counts. The B70's zone at `fdc64e955` held the same 193462272 bytes beside the ring and the state buffer, and there the buffer landed in the KV zone. No zone rebuild is involved at `302cfeb132`. Done on master at `2d67a00509` (llama.cpp-n1r4, 21e-2a): both planners publish the pool as a RUNTIME term and the zone is sized for it; at `396a1945e9` the inkling-b50 and inkling-b70 arms land the compute buffer `zone=runtime`. Open only for a context micro-batch above 512 rows (21e-2b, after llama.cpp-ve38). |
 | T21-f | expert-prefetch 931 `ExpertPredictor::predict_pregate` scores (Inkling B50, 512 B) | T21: its comment says it "tries arena first, falls back to sycl::malloc_device". Give it a planned RUNTIME home. |
 | T21-g | gs 123996 `ggml_sycl_mmvq_soa_pre_allocate_buffers` (Mistral B50, 7.3 MB, prefers WEIGHT) | T21: the bulk SOA MMVQ block prefers the WEIGHT zone but leaves it. Plan it with the weights it serves. Its B70 twin had no row (it fit), so this is a B50 sizing gap. |

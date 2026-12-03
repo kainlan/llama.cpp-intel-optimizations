@@ -5051,13 +5051,17 @@ its terms, and counts as emptied for the two-card MoE flag only when it holds no
 arena; a start that asks no cache leaves the flag as it is. A teardown that
 refuses is an ERROR with its cause. Liveness is process-wide, so a model live on
 either card keeps every device's arena, and the entry ensure's last resort
-(above) stays reachable for that case. The MoE inference buffers the first MoE
-model preallocates outside the arena (`moe_preallocate_inference_buffers()`: the
-expert pointer tables, the IDs staging, the compact pointer list and its missing
-flag) are not released here and are kept for the process: readers hold
-non-owning views into three of them, and a later model that needs larger ones
-falls back to runtime allocations. `tests/test-sycl-last-release-source.py` pins
-the wiring, `last_release_empties_the_arena` in the
+(above) stays reachable for that case. The MoE inference buffers
+(`moe_preallocate_inference_buffers()`: the expert pointer tables, the IDs
+staging, the compact pointer list and its missing flag) are the RUNTIME zone's
+planned MoE CONTROL term: sized from the plan's control layout, asked as a
+device request in the RUNTIME zone that a miss refuses by name, and dropped here
+(the block of the cache's own device), after the oneDNN pair and before the
+drain. The non-owning views readers hold into three of them belong to the
+model's extras and its contexts, gone once no model is live; the next MoE
+model's first graph allocates its own. A second model loaded while the first is
+live still shares the first one's block. `tests/test-sycl-last-release-source.py`
+pins the wiring, `last_release_empties_the_arena` in the
 `sycl-runtime-alloc-last-release-empties-the-arena` ctest (binary
 `test-sycl-runtime-alloc`) drives the step, its refusals and a deferred release
 on a hand-built cache, and arm (j) of `test-sycl-plan-dry-run` ends a refused
