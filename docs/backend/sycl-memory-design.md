@@ -176,11 +176,11 @@ Terms:
   bookkeeping, never a driver call, and neither half needs `rw_mutex_`, so a caller that holds it may still miss and
   reclaim.
 - Under the design `ggml_backend_sycl_synchronize` reclaims no zone room. Its boundary pass completes evictions,
-  finalizes retires (a revivable retire's room is listed as RECLAIMABLE; any other retire's room becomes a
-  queued zone free) and releases the deferred frees no zone
-  miss can take: owners outside the arena's zones and deferred host frees. A queued zone free
-  and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone free is reclaimed at a free:
-  no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone room.
+  finalizes retires (a revivable retire's room is listed as RECLAIMABLE; any other retire's room becomes a queued
+  zone free) and releases the deferred frees no zone miss can take: owners outside the arena's zones and deferred
+  host frees. A queued zone free and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone
+  free is reclaimed at a free: no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone
+  room.
 
 **Free and reclaimable (owner clarification 2026-11-28).** Memory is one pool, reused. Under the design, for any
 request the cache answers, per zone, two figures: how much is free (the allocator's free bytes), and how much could be
@@ -210,15 +210,15 @@ sentence in `CLAUDE.md`.
   room. The two figures and the same-call reclaim are the design, not today's code.
 - *Eager full reap at synchronize.* `ggml_backend_sycl_synchronize` calls `process_deferred_frees_public()` whenever
   frees are pending. That call runs `process_deferred_frees_locked`: `finalize_retired_entries_locked` erases every
-  ready retired entry and returns its room, and the deferred walk releases every ready deferred free, zone blocks and
-  zone-managed owners included, whether or not anything needs that room.
+  ready retired entry and returns its room, except that it lists a revivable retire's room and keeps the entry, and
+  the deferred walk releases every ready deferred free, zone blocks and zone-managed owners included, whether or not
+  anything needs that room.
 - *Eager reap at cache calls and retires.* With no graph computing, `ensure_cached`, `ensure_cached_alloc`,
   `allocate_slot`, `remove`, `evict` and `evict_and_flush` each run `process_deferred_frees_locked` before their own
-  work. `retire_expert_entry_exact` and `finish_optional_layout_release` run `finalize_retired_entries_locked`,
-  which lists a revivable retire's room rather than releasing it. So a remove and an expert retire reclaim at free
-  time today. Outside the cache and
-  besides the synchronize, three production paths call `process_deferred_frees_public()`, the same full walk: model
-  preload (`ggml_sycl_preload_model_weights`), the between-context refill
+  work. `retire_expert_entry_exact` and `finish_optional_layout_release` run `finalize_retired_entries_locked`, which
+  lists a revivable retire's room rather than releasing it. So a remove and an expert retire reclaim at free time
+  today. Outside the cache and besides the synchronize, three production paths call `process_deferred_frees_public()`,
+  the same full walk: model preload (`ggml_sycl_preload_model_weights`), the between-context refill
   (`ggml_sycl_run_expert_bulk_refill_between_contexts`), and `ggml_sycl_reject_expert_publication`, which calls
   `retire_expert_entry_exact` and then the walk.
 - *Write-back of clean weights on a named move's evict.* Each of these copies device bytes to fresh pinned host
