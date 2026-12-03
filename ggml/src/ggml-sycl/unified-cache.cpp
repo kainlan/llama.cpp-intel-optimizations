@@ -34323,9 +34323,9 @@ unified_cache_last_release unified_cache::release_for_no_live_model(const char *
         // The pooled Graph scratch is sized for the last model's attention shape. Its blocks lie outside the arena.
         onednn_graph_scratch_reclaim_pool("last release");
 #endif
-        // The MoE inference buffers (the expert pointer tables and their staging) are the RUNTIME zone's planned
-        // CONTROL term, sized for the last model. Nothing reads them once no model is live and the barrier above is
-        // done, and kept they would hold the arena; the next model's first graph allocates its own.
+        // The MoE inference buffers (the tables, the ids staging, the compact list and its flag) are the RUNTIME
+        // zone's planned CONTROL term, sized for the last model. Nothing reads them once no model is live and the
+        // barrier above is done, and kept they would hold the arena; the next model's first graph allocates its own.
         moe_free_inference_buffers(dev_id);
         // The frees queued behind device events, the releases' own and any the model left, run in the existing drain,
         // after the releases and before the teardown; behind the barrier waited above, every listed room goes too.

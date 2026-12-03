@@ -6541,8 +6541,8 @@ static bool ggml_sycl_moe_buffer_params_from_plan(int device, ggml_sycl::moe_buf
         // and the init runs again on every such graph, since no expert group registers: only a published plan warns.
         if (!plan->entries.empty()) {
             GGML_LOG_WARN(
-                "[MOE-PREALLOC] device %d: no planned MoE CONTROL term to size the MoE inference buffers from "
-                "(layout valid=%d tables=%zu bytes=%zu, published valid=%d bytes=%zu); none of them is pre-allocated\n",
+                "[MOE-PREALLOC] device %d: no planned MoE CONTROL term for the MoE inference buffers (layout valid=%d "
+                "tables=%zu bytes=%zu, published valid=%d bytes=%zu); the MoE ops allocate their own at first use\n",
                 device, static_cast<int>(layout.valid), layout.table_count, layout.total_bytes,
                 static_cast<int>(planned.valid), planned.bytes);
         }
