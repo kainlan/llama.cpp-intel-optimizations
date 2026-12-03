@@ -4242,8 +4242,8 @@ false for null (`binbcast.cpp:394`), and then uses null as the kernel source.
   (`direct_stage_weight` or a fill), **at the instrumented chokepoints** (r2
   m-17):
   - `mem_copy`, `mem_copy_async` and `mem_copy_ptr_async` (`mem-ops.hpp:13-62`);
-  - `mem_copy_from_file_mapping_async` (`mem-ops.hpp`), for a copy that got
-    its stage;
+  - `mem_copy_from_file_mapping_staged_async` (`mem-ops.hpp`), which
+    `mem_copy_from_file_mapping_async` calls for a copy that got its stage;
   - `unified_cache::copy_to_device_async` (`uc:10799`);
   - `stream_dma` (`uc:13959`).
 
@@ -4299,6 +4299,13 @@ false for null (`binbcast.cpp:394`), and then uses null as the kernel source.
   and reports a refusal. Its footprint is the copy's size per copy in flight,
   held until that copy's event. Nothing calls it yet but its device test
   (`test-sycl-file-mapped-bounce`): no load or inference path reaches it.
+- **`mem_copy_from_file_mapping_staged_async`** is the same copy through a
+  stage its caller owns, minted by `mem_copy_file_mapping_stage_alloc` (one
+  attempt, no sleep) before the caller reaches the copy, for a caller that may
+  not allocate where it copies. It refuses nothing: the stage is had. The
+  stage is held from the call to the copy's event, and the caller writes its
+  range or passes it on only after that event. Nothing calls it yet but
+  `mem_copy_from_file_mapping_async` and the device test.
 
 ---
 

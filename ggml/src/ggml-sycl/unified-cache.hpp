@@ -10383,8 +10383,8 @@ uint64_t unified_cache_direct_stage_in_place_refusals() noexcept;
 // A device-bound copy of file-mapped bytes outside a load transaction or a cache materialization
 // (docs/design/sycl-mmap-host-tier.md §5.3 "Gates"). It is noted at the instrumented chokepoints only, once per copy:
 // mem_copy and mem_copy_async (both reach mem_copy_submit, as unified_cache::copy_to_device_async and stream_dma's
-// default copy do), mem_copy_ptr_async, mem_copy_from_file_mapping_async (only a copy that got its stage), and
-// stream_dma's custom copy_fn. A copy through any other path is not counted.
+// default copy do), mem_copy_ptr_async, mem_copy_from_file_mapping_staged_async (which mem_copy_from_file_mapping_async
+// calls only once it has its stage), and stream_dma's custom copy_fn. A copy through any other path is not counted.
 // `src` is the copy's source. `device_dst` is null when the caller has established that the destination is a device;
 // otherwise the note asks the registry whether it is one, after its cheaper checks. A correct load reads 0.
 void     unified_cache_file_mapped_device_copy_note(const void * src, const void * device_dst = nullptr);

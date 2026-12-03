@@ -225,9 +225,9 @@ def check_env_gate(mem: Source) -> None:
 
 def check_site(mem: Source, hpp: Source, files: dict[str, str]) -> None:
     params, _, body = mem.definition("mem_copy_direct_submit")
-    # No defaults at all: every caller is in mem-ops.cpp (mem_copy_submit and mem_copy_from_file_mapping_async) and
-    # must pass the site it was handed, so a default here could only ever name mem-ops.cpp. Without one the compiler
-    # rejects a call that forgets it.
+    # No defaults at all: every caller is in mem-ops.cpp (mem_copy_submit and mem_copy_from_file_mapping_staged_async)
+    # and must pass the site it was handed, so a default here could only ever name mem-ops.cpp. Without one the
+    # compiler rejects a call that forgets it.
     if not takes_site(params):
         raise ContractError("S: mem_copy_direct_submit takes no caller site")
     if "=" in blank(params, strings=True):
