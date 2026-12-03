@@ -1,5 +1,3 @@
-// RED: the declarations of this step, with bodies that decide nothing; the GREEN commit writes them.
-//
 // The pure decisions of a mapped window's read on a file-mapping read pool (mem_copy_from_file_mapping_window_async,
 // mem-ops.cpp): where a window's items lie in its stage, which items a range of the read's rows covers, which refusals
 // print a line, and which flush the copy queue's recycle point frees.
@@ -11,6 +9,7 @@
 
 #include "cpu-job-signal.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -44,23 +43,29 @@ struct file_mapping_read_span {
 // with no overlap, the last ending inside a stage of `stage_size` bytes, with no sum overflowing and a row count that
 // fits the int CpuRowWorkers takes.
 inline bool file_mapping_read_spans_valid(const file_mapping_read_span * spans, size_t n, size_t stage_size) {
-    (void) spans;
-    (void) n;
-    (void) stage_size;
-    return false;
+    if (spans == nullptr || n == 0) {
+        return false;
+    }
+    size_t end = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const file_mapping_read_span & s = spans[i];
+        if (s.size == 0 || s.stage_offset < end || s.stage_offset > SIZE_MAX - s.size ||
+            s.src_offset > SIZE_MAX - s.size) {
+            return false;
+        }
+        end = s.stage_offset + s.size;
+    }
+    return end <= stage_size && end / FILE_MAPPING_READ_ROW_BYTES < static_cast<size_t>(INT_MAX);
 }
 
 // The stage bytes a read covers: from 0 to the last span's end. A gap between two spans is covered and read by no one.
 inline size_t file_mapping_read_extent(const file_mapping_read_span * spans, size_t n) {
-    (void) spans;
-    (void) n;
-    return 0;
+    return n == 0 ? 0 : spans[n - 1].stage_offset + spans[n - 1].size;
 }
 
 // The rows of a read over `extent` stage bytes: the last row is short when `extent` is not a whole number of rows.
 inline int file_mapping_read_rows(size_t extent) {
-    (void) extent;
-    return 0;
+    return static_cast<int>((extent + FILE_MAPPING_READ_ROW_BYTES - 1) / FILE_MAPPING_READ_ROW_BYTES);
 }
 
 // Calls fn(item, offset, bytes) for each piece of an item that lies in stage bytes [lo, hi), in stage order. `offset`
@@ -69,11 +74,24 @@ inline int file_mapping_read_rows(size_t extent) {
 // and throws nothing, so a reader may call it inside CpuRowWorkers::run.
 template <typename F>
 inline void file_mapping_read_visit(const file_mapping_read_span * spans, size_t n, size_t lo, size_t hi, F && fn) {
-    (void) spans;
-    (void) n;
-    (void) lo;
-    (void) hi;
-    (void) fn;
+    // The first span that ends past lo: spans are in stage order, so their ends ascend.
+    size_t first = 0;
+    size_t last  = n;
+    while (first < last) {
+        const size_t mid = first + (last - first) / 2;
+        if (spans[mid].stage_offset + spans[mid].size <= lo) {
+            first = mid + 1;
+        } else {
+            last = mid;
+        }
+    }
+    for (size_t i = first; i < n && spans[i].stage_offset < hi; ++i) {
+        const size_t begin = std::max(lo, spans[i].stage_offset);
+        const size_t end   = std::min(hi, spans[i].stage_offset + spans[i].size);
+        if (begin < end) {
+            fn(i, begin - spans[i].stage_offset, end - begin);
+        }
+    }
 }
 
 // Why mem_copy_from_file_mapping_window_async refused a window. A refused window queued, read, retained and noted
@@ -89,7 +107,22 @@ enum class mem_copy_window_refusal {
 };
 
 inline const char * mem_copy_window_refusal_name(mem_copy_window_refusal r) {
-    (void) r;
+    switch (r) {
+        case mem_copy_window_refusal::NONE:
+            return "none";
+        case mem_copy_window_refusal::RECORDING:
+            return "recording";
+        case mem_copy_window_refusal::POOL_INACTIVE:
+            return "pool-inactive";
+        case mem_copy_window_refusal::NO_RING:
+            return "no-ring";
+        case mem_copy_window_refusal::RING_FULL:
+            return "ring-full";
+        case mem_copy_window_refusal::WRAP_FAILED:
+            return "wrap-failed";
+        case mem_copy_window_refusal::COUNT:
+            break;
+    }
     return "unknown";
 }
 
@@ -97,8 +130,7 @@ inline const char * mem_copy_window_refusal_name(mem_copy_window_refusal r) {
 // so a refusal that repeats per window prints a number of lines logarithmic in its count, and the count itself is in
 // each line. 0 is no refusal and prints nothing.
 inline bool mem_copy_window_refusal_line_due(uint64_t ordinal) {
-    (void) ordinal;
-    return false;
+    return ordinal != 0 && (ordinal & (ordinal - 1)) == 0;
 }
 
 // The flushes of one cache's copy queue, kept under that cache's flush mutex. The windows' entries join `open`; a
@@ -112,16 +144,24 @@ struct copy_job_signal_flushes {
 // its serial, so recycling the later mark frees the earlier one's entries too; its gate serial is the larger of the two
 // for the same reason.
 inline cpu_job_signal_mark cpu_job_signal_mark_later(const cpu_job_signal_mark & a, const cpu_job_signal_mark & b) {
-    (void) b;
-    return a;
+    if (!a) {
+        return b;
+    }
+    if (!b) {
+        return a;
+    }
+    cpu_job_signal_mark later = a.serial >= b.serial ? a : b;
+    later.gate_serial         = std::max(a.gate_serial, b.gate_serial);
+    return later;
 }
 
 // At a recycle point, under the flush mutex: returns the open flush and leaves an empty one, which the next window's
 // first wrap gives a later serial. Every entry of the returned flush was wrapped, and the copy that waits on it
 // submitted, under the same mutex, so before the caller's wait on the copy queue begins.
 inline cpu_job_signal_mark copy_job_signal_flushes_close(copy_job_signal_flushes & f) {
-    (void) f;
-    return cpu_job_signal_mark{};
+    cpu_job_signal_mark closed = f.open;
+    f.open                     = cpu_job_signal_mark{};
+    return closed;
 }
 
 // After the recycle point's wait on the copy queue, under the flush mutex. When the wait returned (`waited`), returns
@@ -131,10 +171,13 @@ inline cpu_job_signal_mark copy_job_signal_flushes_close(copy_job_signal_flushes
 inline cpu_job_signal_mark copy_job_signal_flushes_settle(copy_job_signal_flushes &   f,
                                                           const cpu_job_signal_mark & closed,
                                                           bool                        waited) {
-    (void) f;
-    (void) closed;
-    (void) waited;
-    return cpu_job_signal_mark{};
+    const cpu_job_signal_mark later = cpu_job_signal_mark_later(f.pending, closed);
+    if (!waited) {
+        f.pending = later;
+        return cpu_job_signal_mark{};
+    }
+    f.pending = cpu_job_signal_mark{};
+    return later;
 }
 
 }  // namespace ggml_sycl
