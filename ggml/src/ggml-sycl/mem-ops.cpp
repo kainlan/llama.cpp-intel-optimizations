@@ -1388,13 +1388,18 @@ sycl::event mem_copy_from_file_mapping_staged_async(const mem_handle &          
     require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);
     require_resolved_range("mem_copy_from_file_mapping", "stage", stage_ptr, stage_offset, size);
     // The caller's contract, asserted rather than refused: bytes to copy, a device destination, a host source whose
-    // retained owner is a file mapping, and a host stage whose retained owner is pinned, so the device reads it with a
-    // plain copy-engine transfer and the hold below keeps it alive. The owners answer; no pointer is kept.
+    // retained owner is a file mapping, and a host stage whose retained owner is pinned memory of the destination's
+    // device. Pinned, so the device reads it with a plain copy-engine transfer and the hold below keeps it alive; of
+    // the destination's device, because pinned memory is USM only in the context that allocated it, and another
+    // device's slice may fault the copy (host_endpoint_is_usm_accessible). And a runtime stage, since the read writes
+    // it: a host-pinned weight, KV, compute or cache entry is never one. The owners answer; no pointer is kept.
     alloc_metadata src_owner{};
     alloc_metadata stage_owner{};
     GGML_ASSERT(size != 0 && d.on_device && !s.on_device && src.owner_metadata(&src_owner) &&
                 src_owner.tier == alloc_tier::FILE_MAPPED && !stage_ptr.on_device &&
-                stage.owner_metadata(&stage_owner) && stage_owner.tier == alloc_tier::HOST_PINNED);
+                stage.owner_metadata(&stage_owner) && stage_owner.tier == alloc_tier::HOST_PINNED &&
+                stage_owner.device == dst.device() &&
+                (stage_owner.role == alloc_role::STAGING || stage_owner.role == alloc_role::EXPERT_STAGING));
     sycl::queue & copy_queue = file_mapping_copy_queue(dst.device(), queue);
 
     // Noted where the read is made: this path does not reach mem_copy_submit, whose entry notes the rest.

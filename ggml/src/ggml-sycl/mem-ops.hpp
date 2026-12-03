@@ -78,15 +78,17 @@ sycl::event mem_copy_from_file_mapping_async(const mem_handle &               ds
 // that may not allocate where it copies, under a lock no unified-cache allocation may run under): one host-pinned
 // EXPERT_STAGING allocation of `size` bytes (the SCRATCH host zone once host zones are configured, the pinned pool's
 // chunks before that, a standalone host USM base while a graph records), asked for once on the queue a copy to
-// `dst_device` uses, with no retry and no sleep. False when none can be had, with *stage empty and one
+// `dst_device` uses, with no retry and no sleep. It serves copies to `dst_device` only: pinned memory is USM only in
+// the context that allocated it. False when none can be had, with *stage empty and one
 // `[STAGE-TRACE] where=alloc ... ok=0` line on stderr, trace on or off. Until it is passed to the staged body it is the
 // caller's alone; the caller drops it before the next graph boundary, whose SCRATCH check refuses a zone holding it.
 bool mem_copy_file_mapping_stage_alloc(int dst_device, size_t size, sycl::queue & queue, mem_handle * stage);
 
 // mem_copy_from_file_mapping_async with a stage the caller owns: the calling thread reads the mapping's range into
 // `stage` at `stage_offset`, and the stage-to-device copy runs on the device behind `deps`, with no host wait. `dst`,
-// `src` and `src_offset` are as for mem_copy_from_file_mapping_async. `stage` must retain a host-pinned owner, as one
-// from mem_copy_file_mapping_stage_alloc does, and resolve to at least `stage_offset + size` bytes. The returned event
+// `src` and `src_offset` are as for mem_copy_from_file_mapping_async. `stage` must retain a host-pinned runtime
+// stage (role STAGING or EXPERT_STAGING) of `dst`'s device, as one from mem_copy_file_mapping_stage_alloc for that
+// device does, and resolve to at least `stage_offset + size` bytes. The returned event
 // completes when `dst` holds the bytes, and the stage, `src` and `dst` are retained until it does, so the caller may
 // drop its own handles at once. Until that event the stage's range is the copy's: a range written or passed to another
 // copy before it corrupts this copy, and nothing reports it. Several copies take disjoint ranges of one stage, each
