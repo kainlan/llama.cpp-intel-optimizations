@@ -27,12 +27,13 @@ free time. Its room is reclaimed, and any write-back done, only when another all
   callback, while the op that used it may still run; the single in-order queue orders the next user after that op.
   Neither was ever reclaimable; both are the design, not an eager site and not a limit (round 10b, I1; corrected by
   C1, round 10c). The backend synchronize's boundary
-  pass and every in-cache walk finalize retires, list their rooms, and release only the deferred frees no zone miss
-  can take (non-zone owners, tracked raw allocations, deferred host frees). Zone frees and RECLAIMABLE rooms wait for
-  the miss that needs them, on a profiling run too (T8g, T9).
-  On a profiling run no walk under `rw_mutex_` queries an event, except `ALL_READY` at the two cache teardowns that
-  wait for the device first (from T8g, `note_model_load_abort`, which waits for nothing, reads only observed
-  bits; Ruling 14): a mid-graph
+  pass and every in-cache walk finalize retires: a kept (revivable) entry's room is listed and waits for a revive or a
+  miss; any other retire queues its zone free behind its last write (or a barrier on every queue). A walk releases only
+  the deferred frees no zone miss can take (non-zone owners, tracked raw allocations, deferred host frees). Queued zone
+  frees (T8b) and listed kept rooms (T8a) wait for the miss that needs them, on a profiling run too (T8g, T9).
+  On a profiling run no walk under `rw_mutex_` queries an event, except `ALL_READY` at the three cache teardowns that
+  wait for the device first (`shutdown_resources`, the module-unload pre-census pass, `release_for_no_live_model`; from
+  T8g, `note_model_load_abort`, which waits for nothing, reads only observed bits; Ruling 14): a mid-graph
   walk frees only what has been observed, and the synchronize's record observes the rest with the locks dropped, so
   its boundary walk frees it (T8g, T9).
   Cache teardown has three sites (Ruling 14): `shutdown_resources` and `release_for_no_live_model` reclaim every ready
@@ -136,7 +137,7 @@ digraph dependencies {
     "1" -> "13b"; "13a" -> "13b"; "14b" -> "13b"; "16b" -> "13b";
     "12" -> "14a"; "14a" -> "14c";
     "13a" -> "14b"; "14a" -> "14b"; "14c" -> "14b";
-    "13b" -> "15";
+    "13b" -> "15"; "9" -> "15";
     "15" -> "15b";
     "14a" -> "16a"; "14b" -> "16a";
     "12" -> "16b"; "16a" -> "16b"; "14c" -> "16b";
@@ -152,6 +153,9 @@ digraph dependencies {
     "L0" -> "24"; "L0b" -> "24"; "1" -> "24"; "2" -> "24"; "9" -> "24"; "10" -> "24"; "11" -> "24"; "15b" -> "24"; "17b" -> "24"; "18c" -> "24"; "19a" -> "24"; "22a" -> "24"; "23" -> "24";
 }
 ```
+
+Node 8a is 8a-1 then 8a-2. An edge from 8a means from 8a-2, except where a task names 8a-1. 8a-2 also depends on
+llama.cpp-qt6x, which is not a plan task.
 
 - **Ready at once:** T4a and T12 (each in its review loop on 2026-11-29). Done (round 10): T20
   (llama.cpp-kq3y, 39f67045e) and the lead's baseline capture L0 (62cfb591f). Merged (round 11): T2 (`d672fb0f6`) and
@@ -250,7 +254,7 @@ digraph dependencies {
     `evict_one` calls T8g's `reclaim_zone_shortfall`, and is not an allowed site (fail-closed);
   - T23 then T22a: `tests/test-sycl-raw-gate-source.py`, `scripts/sycl-alloc-zone-contract/README.md` 22-26 and
     `docs/backend/sycl-memory-design.md` 4477-4486;
-  - T8a then T8c: the ALL_READY branch of `process_deferred_frees_locked` (T8a step 10, T8c step 7);
+  - T8a then T8c: the ALL_READY branch of `process_deferred_frees_locked` (T8a-1 step 2, T8c step 7);
   - T8c then T18a: `test_expert_admit_returns_the_host_zone_bytes` (T8c flips it, T18a renames and rewrites it);
   - T8c then T18c: `test_expert_evict_and_admit_cycles_return_the_room` (T8c moves its waits, T18c its BUSY step);
   - T8c then T18a: `readmitted()` and `test_expert_evict_reclaims_a_listed_host_room_when_the_host_zone_is_full` (T8c
@@ -290,14 +294,16 @@ digraph dependencies {
 2. **T8c accepts host entries that carry a `storage_owner`** (uc ~12866, ~12985). It moves both owner references out
    of the record. Otherwise a host reclaim frees nothing.
 3. **T9 owns the meaning of "settled" and of "a drain is owed".**
-   - `has_pending_deferred_frees` subtracts the keyed (revivable) records from `retired_pending_count_` (T9 GREEN step
-     4, reading T8a's counter `retired_room_keyed_records_`), and ignores the queued deferred frees a zone miss can
-     take (T8b's `deferred_free_zone_reclaimable`), which every walk but teardown's leaves for the miss, on every run
-    (Ruling 14). So
-     `cache_settled` (gs 24565) and every other reader ignore listed revivable rooms and queued zone frees,
-     and count only pending moves, the frees the boundary releases and tombstones owed a sweep. That room is counted
-     instead by T8e's `zone_room`. T9's `lazy_keyed_room_owes_no_drain` and
-     `lazy_boundary_keeps_zone_frees_for_the_miss` are the REDs.
+   - `has_pending_deferred_frees` ignores the listed (kept) rooms and the queued deferred frees a zone miss can take
+     (T8b's `deferred_free_zone_reclaimable`), which every walk but teardown's leaves for the miss, on every run (Ruling
+     14). Task 8a keeps no count of listed rooms. T9 adds the count it reads: a count beside `retired_rooms_`, under
+     `retired_room_mutex_`, kept by `list_retired_room_locked`, `take_back_retired_room_locked`,
+     `release_retired_rooms_after_drain_locked` and `reclaim_retired_room`. T9 GREEN step 4 subtracts it from
+     `retired_pending_count_`. So `cache_settled` (gs 24565) and every other reader ignore listed rooms and queued zone
+     frees, and count only pending moves, the frees the boundary releases and tombstones a finalize still owes an erase.
+     T8e's `zone_room` counts that room instead. T9's `lazy_keyed_room_owes_no_drain` and
+     `lazy_boundary_keeps_zone_frees_for_the_miss` are the REDs. Until T9 lands a listed room reads as a pass owed, so
+     no task that makes a production caller pass `expert_retire_revival::REVIVABLE` lands before T9 (finding 2).
    - T18a does not add its own `kept_copy_count_` fallback: a kept host copy is a keyed record, so step 4 already
      covers it.
 4. **T18c stays in scope.** An admit that revives the device copy a move retired, with no H2D, is the design's
@@ -331,20 +337,23 @@ digraph dependencies {
       owners. T8a-T8e and T9-T11 are written on the mock T3 delivers and carry no gate; T3's acceptance list proves the
       mock runs them. T8f converts backend readers and is proven by the lead's device runs.
     - T18b's T13a/T13b block and T19a's T15 note are ordering notes on dependencies, not gates.
-12. **The keyed record is the mark (R-A).** For a revivable room, the retired-room record is the single source of truth:
-    its `owner`, T8c's `storage_owner` and T18a's `kept_for_device_control` live in it, and it is read and written
-    only under `retired_room_guard`. The entry's `retired_room_listed` is a hint, written only under `rw_mutex_`.
-    - The reclaim never writes the entry. It reads the entry's `in_use_count` under the guard, and a lease that
-      reaches a kept copy (T18b, T18c) looks the record up and does its `fetch_add` under the same guard, so a lease
-      and a reclaim cannot both win.
-    - The reclaim removes the record before anything is released, so the entry is unleasable from then on: a lease
-      that finds no record refuses by name ("kept copy reclaimed"). The entry is then a tombstone: a re-stage of its
-      key erases it on the hit path before its miss allocates (T8a step 3c, round 10, F1), and otherwise the tombstone
-      sweep erases it at the next finalize or boundary. The sweep erases only an entry with no keyed record, so a key
-      re-listed after its tombstone was queued is left alone.
+12. **The keyed record is the mark (R-A; rewritten when Task 8a was split, 2026-12-02).** For a revivable room the
+    record in the retired-room list (`retired_rooms_`, guarded by the leaf `retired_room_mutex_`) owns the block: its
+    `owner` is the entry's moved `direct_alloc_owner`. The entry's `retired_room_sequence` names the record. It is a
+    hint, written only under `rw_mutex_` held exclusively, never proof that the record is still there.
+    - A room is listed only by the finalize that found its entry unleased (`in_use_count` 0). A listed entry is retired,
+      so nothing leases it again except a revive, which takes the record out under `retired_room_mutex_` first. A lease
+      and a reclaim cannot both win: whichever extracts the record first owns the block. The reclaim never writes the
+      entry: it reads only the record (`owner_use_count() == 1` and the last write's status).
+    - A lease that reaches a kept copy without reviving the entry (T18b, T18c) takes the record out the same way first
+      (`take_back_retired_room_locked`), or refuses by name ("kept copy reclaimed") when it is gone.
+    - After a miss takes the record, the entry is a tombstone that holds nothing. `take_back_retired_room_locked` marks
+      it `allocation_released_via_owner` when it finds no record. A re-stage of its key erases it in
+      `direct_stage_expert`'s revive block before its miss allocates (T8a-2). Otherwise the next finalize erases it, and
+      the release finds nothing to free. There is no tombstone sweep and no reclaimed-key vector.
     - T18c's `test_expert_retired_device_copy_reclaimed_before_the_admit_is_not_leased` is the race's RED.
 13. **No event query under a reclaim lock on a profiling queue (R-C; amended by the owner's rulings of 2026-11-28,
-    rounds 6 and 7).** Every readiness read the reclaim makes under `retired_room_guard` or `deferred_frees_mutex_` goes
+    rounds 6 and 7).** Every readiness read the reclaim makes under `retired_room_mutex_` or `deferred_frees_mutex_` goes
     through T6's `reclaim_event_ready_nonblocking(event, after_device_drain)` or reads a completion already observed
     (T8g's `events_done`). On a queue with profiling enabled (`ggml_sycl_queue_profiling_enabled()`), the helper
     returns not-ready, unless `after_device_drain` is set (teardown's walk, after its device drain). It counts nothing.
@@ -434,17 +443,12 @@ digraph dependencies {
            clears the tensors' handles, not the cache's rows. The entry is then unleased in `entries_` until a later
            reclaim. Whether a GPT-OSS or Mistral load direct-stages before its final plan, so that this happens on a
            real load, was not read: not confirmed;
-         - from T8a, the listed rooms of retires made before the call, keyed and unkeyed. A zone miss while the final
-           plan stages takes them, only the shortfall (moment 1). That is against the comment at gs 48456-48460,
-           so T8a owns both the check and the comment (round 11, MID_LOAD_REPLAN note; round 12, I-2 and m6): T8a
-           step 12 corrects the comment in T8a's own commit and adds the WEIGHT group's listed-room count and bytes
-           to the `reclaim weight entries(mid-load-replan)` trace line. The check is one declared extra lead run
-           on T8a's merge commit, before master moves: the GPT-OSS B50 chat gate command with `-v` and the trace
-           variable, scored on that line's listed-room count, the answer line, and the absence of
-           `[S1-PRELOAD] device expert materialization failed` (gs 49446-49456, which a `GGML_ABORT` follows at gs
-           49463-49465). If the count is above 0 and the load fails there, the remedy is the other arm of the
-           ruling, done in T8a before master moves: the reclaim also takes the loading model's unkeyed rooms whose
-           in-use count is 0, with a RED.
+         - from T8a, the listed rooms of revivable retires made before the call. No production caller passes
+           `expert_retire_revival::REVIVABLE` before T15, so on a real load the list is empty at T8a's tips and the
+           mid-load replan meets no listed room. T8a adds no trace figure, changes no comment at gs 48456-48460 and owes
+           no lead run. The first task that can list a room on a real load (T15) owns the check: the GPT-OSS B50 chat
+           gate with `-v` and the trace variable, scored on the answer line and on the absence of
+           `[S1-PRELOAD] device expert materialization failed`.
     - **Cache teardown has three sites** (owner ruling, round 10: a failed load's cleanup is cache teardown).
       - `shutdown_resources` (uc 8747, after `drain_all_queues_noexcept()` at 8712) and `release_for_no_live_model`
         (uc 33167, after `submit_barrier_all().wait()` at 33139) run `ALL_READY`. That is the full walk plus every
@@ -591,17 +595,17 @@ Two ordering facts:
 
 | File/Directory | Tasks | Conflict Risk |
 |----------------|-------|---------------|
-| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 4d (R13's row and exits; after 4c), 4e (row P3 and the census intro; after 4d), 4f (rows R5a, R8, R9 and R10; after 4e), 4g (rows R1, R2 and R5c; after 4f), 6b (the no-wait rule's two paragraphs and "Model-scoped reclaim"), 6d (three bullets of the arms of `release_entry_allocation_locked`), 7a (the RECLAIMABLE item under "Terms" and the eager-reap item), 7b (the RECLAIMABLE item; after 7a), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
-| `docs/design/sycl-canonical-memory-architecture.md` | 1, 8a, 9, 18b, 22a, 23 | Low: disjoint lines (T1 184 and 773-785, T22a section 3, the L4 row 1598 for 8a and 23), except the L4 row, where T8a reorders the per-device cache locks to the code's nesting and inserts `retired_room_mutex_`, and T23 drops `managed_allocs_mutex_` (no dependency orders them: whichever merges second rebases over the other's edit of the same line and keeps T8a's order), and except T1's deviation list after 184, one line each for 9, 18b and 22a (unordered among themselves: rebase over the neighbour's one-line change) |
+| `docs/backend/sycl-memory-design.md` | 1, 4a (census table), 4c (the three decode readers' census rows; after 4a), 4d (R13's row and exits; after 4c), 4e (row P3 and the census intro; after 4d), 4f (rows R5a, R8, R9 and R10; after 4e), 4g (rows R1, R2 and R5c; after 4f), 6b (the no-wait rule's two paragraphs and "Model-scoped reclaim"), 6d (three bullets of the arms of `release_entry_allocation_locked`), 7a (the RECLAIMABLE item under "Terms" and the eager-reap item), 7b (the RECLAIMABLE item; after 7a), 8a-1 (the "Terms", "Where reclaim happens" and "Today's code" items), 8a-2 (the "Terms" and "Today's code" items; after 8a-1), 9 (T1's synchronize deviation and edits 6-7), 13b (T1's file-mapping write-back sub-item), 18b (refusal list; T1's pinned write-back sub-item), 22a (raw-gate paragraph; T1's raw-spill item reworded to the hold-spill exemption), 22b, 23 (4483-4484; T1's raw host fallback item) | Low: T1 lands first and 9, 13b, 22a, 23 depend on it (18b through 13b); 13b before 18b and 23 before 22a (ordered edits above); the rest touch other sections |
+| `docs/design/sycl-canonical-memory-architecture.md` | 1, 8a, 9, 18b, 22a, 23 | Low: disjoint lines (T1 184 and 773-785, T22a section 3, the L4 row 1617 for 8a and 23), except the L4 row, where T8a-1 inserts `retired_room_mutex_` before `marked_set_mutex_` and T8a-2 adds the miss to its text, leaving the rest of the order as it is, and T23 drops `managed_allocs_mutex_` (no dependency orders them: whichever merges second rebases over the other's edit of the same line and keeps T8a's insertion), and except T1's deviation list after 184, one line each for 9, 18b and 22a (unordered among themselves: rebase over the neighbour's one-line change) |
 | `.claude/rules/sycl-backend.md`, `CLAUDE.md` | 1 | None (CLAUDE.md only on the lead's yes) |
 | `ggml/src/ggml-sycl/unified-cache.cpp` | 5b, 5c (the expert host fallback, uc 10432-10593), 6a, 6b, 6c, 6d (sequential: 6b, 6c, 6d; 6a any time before 6d), 7a, 7b (sequential, after 6d), 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 11, 12, 13a, 14b, 15b (uc 37225-37336), 18a, 18b, 18c, 21-d (llama.cpp-75zh, `moe_preallocate_inference_buffers` uc 30172, request 30209), 22a, 22b, 23 | **High.** One worktree per task, merged in dependency order. At most 2 concurrent, T21-d counted among them (round 10, M-2), and only when their functions are disjoint: deferred-free/retire/zone code (C) vs loan/admit code (B, D) vs `unified_alloc`/`allocate` (E) vs the load-time planners (15b, 21-d). Rebase before review. |
 | `ggml/src/ggml-sycl/unified-cache.hpp` | 5b, 5c (the refusal counter's declaration), 6a, 6b, 6c, 6d, 7a, 7b, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 12, 13a, 14a (one comment, the file-mapped copy note's chokepoint list, uch 10375-10379), 15b (beside uh 2606), 18a, 18b, 18c, 22b, 23 | High: same rule as uc |
-| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 4d (the batched executor's lease hold, inside the one lambda), 4e (the lease setter, its restore guard and its private seam), 4f (the hold type `moe_ptr_table_bundle_hold` and the decode readers R5a, R8, R9 and R10; after 4e), 4g (R2's hold; the hold type `moe_ptr_table_bundle_hold` leaves for `common.hpp`; R5c is not edited; R1 is in `mmvq.cpp`; after 4f), 8a (step 12: the comment at gs 48456-48460, and nothing else), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 4d (the batched executor's lease hold, inside the one lambda), 4e (the lease setter, its restore guard and its private seam), 4f (the hold type `moe_ptr_table_bundle_hold` and the decode readers R5a, R8, R9 and R10; after 4e), 4g (R2's hold; the hold type `moe_ptr_table_bundle_hold` leaves for `common.hpp`; R5c is not edited; R1 is in `mmvq.cpp`; after 4f), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
 | `ggml/src/ggml-sycl/ggml-sycl-test.hpp` | 4b, 4e, 8c, 12, 13a, 13b, 14b, 18a, 18b, 19a | Medium: append-only declarations |
 | `ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp` | 4b, 8c (header lines and one `run_case`), 12, 13a, 13b, 14b, 18a, 18b, 18c, 19a | Medium: append-only `run_case` lines |
 | `tests/test-sycl-moe-exec-window-source.py`, `tests/test-sycl-moe-pp-batched-types-source.py` (existing contracts of the batched executor) | 4d (regrades the drain claims; `test-sycl-moe-gate-up-role-source.py` is run, not edited) | None (single task) |
 | `ggml/src/ggml-sycl/tests/test-mem-handle-eviction.cpp` | 2 (T3's findings put Task 7's cases on the mock; 7a and 7b only run it, as a lead arm) | None (single task) |
-| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6a, 6b, 6c, 6d (one case each, in that order, above `host fallback`; 6b's is `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8a rewrites and 8b and 8g extend; round 10c), 7a (the helper `stage_a_zone_expert` and three cases), 7b (two cases, after 7a's), 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (T8a's `lazy_drain`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
+| `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6a, 6b, 6c, 6d (one case each, in that order, above `host fallback`; 6b's is `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8b and 8g extend; round 10c), 7a (the helper `stage_a_zone_expert` and three cases), 7b (two cases, after 7a's), 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (8a-1's `leave_a_kept_room_for_the_shutdown` in `main`, 8a-2's `stage_a_kept_room`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
 | `tests/test-sycl-lazy-reclaim-refusal-source.py` | 8d (creates), 10, 8g, 9, 11 | Sequential (8d → 10 → 8g → 9 → 11) |
 | `ggml/src/ggml-sycl/mem-ops.cpp`, `mem-ops.hpp` | 14a, 14c (an entry point beside 14a's, after it; 5b reads mem-ops.hpp) | None |
 | `ggml/src/ggml-sycl/queue-profiling.hpp` | 6d (include only) | None |
@@ -613,12 +617,12 @@ Two ordering facts:
 | `ggml/src/ggml-sycl/expert-prefetch.cpp` | 21-f (llama.cpp-dyrs, `ExpertPredictor::predict_pregate` 860, request 931) | None |
 | `docs/design/sycl-mmap-host-tier.md` | 14a (a Gates bullet after 4244 and a §5.4 bullet after 4292), 16b (the ring bounce named a materialization in the Gates list, 4238-4256 at master, 4238-4258 after 14a; round 10, M-7) | Low: both add a bullet to the Gates list; keep both |
 | `ggml/src/ggml-sycl/zone-sizing.hpp/.cpp` | 21 instances, 22b | Low: one T21 per row, each its own function |
-| `scripts/sycl-alloc-zone-contract/debt.json`, `allowlist.json`, `README.md` | 4d (one allowlist entry), 4f (one allowlist entry), 4g (4f's entry follows the hold type to `common.hpp`), 6b (one debt key), 6d (four debt keys), 21, 22a, 23 | High but mechanical: re-key on merge; never hand-merge, re-run the checker; README 22-26 is 23 → 22a |
+| `scripts/sycl-alloc-zone-contract/debt.json`, `allowlist.json`, `README.md` | 4d (one allowlist entry), 4f (one allowlist entry), 4g (4f's entry follows the hold type to `common.hpp`), 6b (one debt key), 6d (four debt keys), 8a-2 (one allowlist entry, E-L-RETIRED-ROOM-SOLE-OWNER), 21, 22a, 23 | High but mechanical: re-key on merge; never hand-merge, re-run the checker; README 22-26 is 23 → 22a |
 | `scripts/check-sycl-alloc-zone-contract.py` | 22a | None |
 | `tests/test-sycl-raw-gate-source.py` | 22a, 22b, 23 | Sequential (23 → 22a → 22b) |
 | `tests/test-sycl-moe-expert-loan-source.py`, `tests/test-sycl-moe-expert-admit-source.py` | 9 (loan-source only), 13a, 13b, 14b, 18b, 18c | Medium: each adds its own pins. T18b and T18c merge after T13a, T13b and T14b (the graph orders them). T9, T13a, T13b and T14b all edit the loan-source gate with no edge between T9 and the other three: whichever merges second rebases over the other's pins and re-runs the gate (round-4 M5) |
 | `tests/test-sycl-moe-swap-driver.cpp`, `test-moe-expert-move-validate.cpp` | 15, 17a | Sequential (15 → 17a) |
-| `docs/backend/sycl-static-storage-inventory.csv` | any C++ task that adds or removes static storage: 5c (the refusal counter), 6a-6d (line drift and their private-testing counters; each part regenerates), 7a and 7b (line drift; each part regenerates), 8g (`reclaim_wait_allowed_depth` and the profiling skip counter, moved from Task 6 by its review round 1), 9 (`group_names`), 23 (deletions) (round 10, F6) | Generated: regenerate on the merged tree with `python3 scripts/audit-sycl-static-storage.py`; `--check` must pass |
+| `docs/backend/sycl-static-storage-inventory.csv` | any C++ task that adds or removes static storage: 5c (the refusal counter), 6a-6d (line drift and their private-testing counters; each part regenerates), 7a and 7b (line drift; each part regenerates), 8a-1, 8a-2 (line drift; each part regenerates), 8g (`reclaim_wait_allowed_depth` and the profiling skip counter, moved from Task 6 by its review round 1), 9 (`group_names`), 23 (deletions) (round 10, F6) | Generated: regenerate on the merged tree with `python3 scripts/audit-sycl-static-storage.py`; `--check` must pass |
 | `tests/CMakeLists.txt` | 2, 4a, 4g (the census self-test's TIMEOUT and the registration's comment), 5a, 6b (the model-reclaim release contract; round 10c), 8d, 14a, 16b, 17b, 21 instances, 22a | Medium: append-only registrations; resolve by keeping both blocks |
 | `ggml/src/ggml-sycl/tests/test-moe-stream-phase.cpp` | 16a, 16b, 17b | Sequential (16a → 16b; 17b lands after them through 13b → 15 → 17a) |
 | `ggml/src/ggml-sycl/tests/test-moe-stream-plan.cpp` | 16a | None |
@@ -650,12 +654,14 @@ plan or a placement; if it has one, run L0b first (or on `9f4b7c0e3` plus t31w, 
 alloc-zone contract and the lifecycle census on the branch tip, then the gated
 merge (full build, the two Python-only sweeps, device gates on the merge commit). Tell the Inkling lead before the first
 merge of tracks B, C or D, because those tracks change when the cache releases memory.
-Between the T8a and T8c merges, no Form 3 sweep (`-L 'cache|mem-handle'`) runs on a merge commit:
-`sycl-moe-expert-loan` carries the `cache` label and is knowingly red there (T8a's acceptance list); its first run is
-at T8c's tip.
+8a leaves `sycl-moe-expert-loan` green: it lists only kept rooms, which no production caller makes. The free figure
+changes for every retired room when T9's walk leaves queued zone frees for the miss. Whether LOAN goes red there, or at
+T8c, is said by T9's and T8c's re-anchors. Until they are redrafted, the window rule stays, because of T8c alone:
+between the T8a and T8c merges, no Form 3 sweep (`-L 'cache|mem-handle'`) runs on a merge commit, and
+`sycl-moe-expert-loan`'s first run is at T8c's tip.
 **The T8a-T8c window also binds Track B (round 10, I-8).** T12, T13a, T13b, T14b and T15 each need a lead run of
 `sycl-moe-expert-loan` (T15's evict outcome case, round 10d, M-10; T14a's device case is in
-`test-sycl-file-mapped-bounce`, which is not the suite T8a's acceptance lists as red) and have no edge to T8a or T8c.
+`test-sycl-file-mapped-bounce`, which the T8a-T8c window does not bind) and have no edge to T8a or T8c.
 Every such run happens on a tree that holds both T8a and T8c, or neither. The lead merges T8a, T8b and T8c back to back,
 with no Track B device run of that suite between them. A Track B branch cut or rebased while master holds T8a but not
 T8c waits for T8c's merge, rebases, and then runs.
@@ -1186,9 +1192,9 @@ T22b.
   - then CLAUDE.md Form 3: `ctest --test-dir build -N -L 'cache|mem-handle'` lists at least 1 test, then
     `ctest --test-dir build -L 'cache|mem-handle' --output-on-failure -j 1`, with GPU host backing sampled before and
     after. Not on a tree that holds T8a without T8c: `sycl-moe-expert-loan` carries the `cache` label
-    (`LABELS "sycl;cache;moe"`, ggml/src/ggml-sycl/CMakeLists.txt 3869-3871) and is knowingly red there (T8a's
-    acceptance list). If T22a's tip is such a tree, run the sweep with `-E '^sycl-moe-expert-loan$'` and say so in the
-    review.
+    (`LABELS "sycl;cache;moe"`, ggml/src/ggml-sycl/CMakeLists.txt 3869-3871) and may be red there (the head's window
+    rule, kept because of T8c alone until T9's and T8c's re-anchors). If T22a's tip is such a tree, run the sweep with
+    `-E '^sycl-moe-expert-loan$'` and say so in the review.
 - [ ] Lead-run, census and gates:
   - each census arm runs once on the branch tip, with T20's lines and scoring. The two GPT-OSS arms carry `-v` (round
     11, I-C; head, the `-v` rule): `[SCRATCH-STATS]` is `GGML_LOG_WARN` (gs 60956-60957) and those arms run
@@ -9500,6 +9506,14 @@ not this change.
 
 ### Task 6b: A model-scoped reclaim returns the frees queued when it is called, in the same call, after waiting their events (llama.cpp-hrje)
 
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Status:** implemented and reviewed (spec review PASS, quality review PASS). Tip `30c01e9bd8` on `task/lr-t6b`:
 `a41025512e` RED, `775c152fdd` GREEN, `0db648d959` and `30c01e9bd8` the review fixes. The branch then merged master
 `56342ee61a` (`bd2b782d4d`) and 6a's tip (`97940d92fd`). It is merged to master as `1b41c2e968` (the gated merge of
@@ -10377,6 +10391,14 @@ its merge commit. Sample GPU host backing before and about 5 s after each run.
 ---
 
 ### Task 6c: A model-scoped reclaim releases each erased entry once, through its owner (llama.cpp-lhy2)
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
 
 **Status:** not started; anchored on `97940d92fd`, the tree after 6a and 6b (master `1b41c2e968` has the same tree);
 applied by script to a scratch copy; contracts run RED and GREEN there; the C++ was not compiled; the mock was not
@@ -11920,6 +11942,14 @@ void unified_cache::enqueue_deferred_free_behind_all_queues(const managed_alloc_
 
 ### Cross-references to Task 6 in Tasks 7-11, 18 and 19
 
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 Line numbers are in the plan at `4bd013174d`. For a line after this section (Task 7 on), add 5875 for the
 plan with this section folded in: on master `56342ee61a` the text from the end of Task 6 to the end of the file is
 identical to `4bd013174d`'s, and the fold checks the offset on five quoted lines. Lines before the section moved by
@@ -12124,6 +12154,14 @@ gs = ggml/src/ggml-sycl/ggml-sycl.cpp, mh = ggml/src/ggml-sycl/mem-handle.hpp. E
 
 ## Facts the drafter found that the brief gets wrong or leaves out (read before the tasks)
 
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 1. **`zone_alloc` does not run under the cache lock.** `unified_cache::zone_alloc` (uc 30976-31186) takes only the
    allocator-group mutex: `std::lock_guard<std::mutex> lock(arena_allocator_group_mutex(zone))` at uc 31019 (the N-chunk
    KV/WEIGHT path) and uc 31117 (every other zone). `entries_`, `retired_keys_` and every retired entry are under
@@ -12190,6 +12228,14 @@ gs = ggml/src/ggml-sycl/ggml-sycl.cpp, mh = ggml/src/ggml-sycl/mem-handle.hpp. E
 
 ## Existing APIs the code blocks call (re-checked at fdc64e955)
 
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 Test side:
 - `retired_pending_count_for_test` uh 5858; `test_retired_index_consistent` uh 5850;
   `resolve_expert(const expert_resolve_request &)` uh 5146, uc 11186; `expert_resolve_request` uh 4336.
@@ -12212,18 +12258,17 @@ Defined by these tasks:
 - 7a: `expert_retire_revival`, `retired_revivable`, `test_expert_device_entry_retired`; 7b: `unretire_entry_locked`,
   `revive_retired_entry_locked`;
 - T6: `reclaim_event_ready_nonblocking`, `unified_cache_reclaim_skipped_profiling_queue`;
-- T8a: `retired_room_record`, `retired_room_guard`, `retired_room_held_by_me`, `list_retired_room_locked`,
-  `find_keyed_retired_room_locked`, `unlist_retired_room_locked(key, owner_out)`, `reserve_retired_room_slots_locked`,
-  `retired_record_ready_nonblocking`, `reclaim_retired_room`, `zone_alloc_once`, `zone_alloc_miss`,
-  `sweep_reclaimed_tombstones_locked`, `zone_retired_ready_bytes`, `zone_retired_pending_bytes`,
-  `test_retired_room_count`, `test_expert_retired_room_listed`, `test_reclaim_retired_rooms`;
+- T8a: `retired_room_record`, `retired_room_list`, `retired_room_sequence` (entry field), `reclaim_scope`,
+  `list_retired_room_locked`, `retired_room_listed_locked`, `take_back_retired_room_locked`,
+  `release_retired_rooms_after_drain_locked`, `release_retired_room_owners` (8a-1); `zone_alloc_once`,
+  `zone_alloc_miss`, `reclaim_retired_room`, `test_expert_retired_room_listed`,
+  `test_retain_retired_room_owner_until_event` (8a-2);
 - T8b: `reclaim_deferred_zone_frees`, `test_zone_alloc`, `test_zone_free`, `test_enqueue_deferred_zone_free`;
 - T8c: the record's `storage_owner`, `retired_host_rooms_`, `retired_room_host_listed_bytes_`, the
   `unlist_retired_room_locked(key, owner_out, storage_out)` and host `reserve_retired_room_slots_locked` forms,
   `reclaim_retired_host_room`, `test_host_retired_room_count`;
 - T8d: `zone_alloc`'s `site`/`line` defaults;
-- T9: `reclaim_scope`, `process_boundary_completions_public`, `retired_room_counters`, `print_reclaim_summary`
-  (`retired_room_keyed_records_` is T8a's since round 3).
+- T9: `process_boundary_completions_public`, `retired_room_counters`, `print_reclaim_summary`.
 
 ---
 
@@ -13575,1421 +13620,2102 @@ unchanged, and the revive block runs only for a kept entry, which no production 
 
 ---
 
-### Task 8a: per-group retired-room list for cache entries; a WEIGHT/KV zone miss reclaims the oldest ready rooms, then retries
-**Track:** C  **Depends on:** T3, T6 (6a-6d), 7a and 7b, T4c (round 10: the three decode readers retain their own
-table bundles before a miss can reclaim retired room; see Task 4c, "Why it lands before T8a")
+### Task 8a: A kept entry's room is listed, and a KV or WEIGHT zone miss takes the oldest ready one (llama.cpp-0qj1 and llama.cpp-5d4z, in two parts)
 
-Why split: one `zone_alloc` change cannot serve every zone. Cache entries live only in allocator group 0 (KV+WEIGHT),
-and carry identity and revival. The other VRAM groups hold only deferred zone frees, and the host zones have their own
-allocator (`host_arena_->zone_alloc`, uc 28215). So the split is 8a (list, retire and revive bookkeeping, group 0),
-8b (deferred frees in every VRAM group), 8c (host zones) and 8d (the refusal line).
+**Status:** re-anchored on `d4afdf0442` (the gated merge of Tasks 7a and 7b) by draft-t8a-a1, 2026-11-30 to
+2026-12-02, and split into 8a-1 and 8a-2; revised on 2026-12-02 after plan review rv-t8a-plan-a1 (its findings 1-12;
+the lock check of its finding 4 is done, and its evidence is in 8a-2's "Locks"), and again after rv-t8a-plan-a2 (its
+findings 1-10: the miss also refuses while a graph compute is in flight, seven callers hold a lock at a miss, and
+8a-3's pins are below). Not started. Each part was applied to a scratch checkout of `d4afdf0442` as a RED patch, a
+GREEN patch and a docs patch; the six patches, applied in order, reproduce the edited tree byte for byte, and each
+passes `git apply --check` on the state before it. Measured on that tree, for each part's tip:
+- 8a-1's tip: `audit-sycl-static-storage.py --check` rc 1 before the regeneration (the CSV is stale: 168 rows,
+  line numbers only) and rc 0 after it, `--check-classification` rc 0; `test-sycl-last-release-source.py` rc 0 (86
+  passed, 85 at `d4afdf0442`); `test-sycl-model-reclaim-release-source.py` rc 0 and `--self-test` rc 0 (53 mutants,
+  2 benign); `test-sycl-marked-set-lock-order-gate.py` rc 0 (60 passed); `test-sycl-lifecycle-source-contract.py`
+  with `GGML_SYCL_WITNESS_CHECKS=1` rc 0; `check-sycl-alloc-zone-contract.py --root .` rc 0 and `--witnesses` rc 0
+  (51 checks, 0 wrong).
+- 8a-2's RED: the same, except `--check` rc 1 (its seams move uc and uh lines; the GREEN regenerates the CSV) while
+  `--check-classification` reads rc 0.
+- 8a-2's tip: the same, rc 0 each (the CSV regenerated after the last uc and uh edit: 162 rows, line numbers only);
+  the alloc-zone gate rc 1 without the `L-CALLER` allowlist entry of step 2
+  (`FAIL new L-CALLER unified-cache.cpp:17866 ...`), rc 0 with it.
+- `302cfeb132` (master when this section was written): the six patches applied in order, the two GREENs without
+  their CSV hunks (with them `git apply --check` stops at `docs/backend/sycl-static-storage-inventory.csv:1299`);
+  at 8a-2's tip `--check` rc 1 before the regeneration (168 rows, line numbers only) and rc 0 after it; the other
+  contracts rc 0 with the figures above (86 passed; 53 mutants, 2 benign; 60 passed; 51 checks, 0 wrong); the
+  alloc-zone gate rc 1 without the `L-CALLER` entry (`FAIL new L-CALLER unified-cache.cpp:17886 ...`), rc 0 with it.
+  `--check-classification` was not run there.
 
-**File scope:**
-- Modify uh:
-  - private, beside `deferred_free_entry` (uh 6690-6708): new `retired_room_record`, the per-group lists, the
-    `mutable` `retired_room_mutex_` and `retired_room_holder_`, per-group atomics, `retired_room_guard`, and the
-    keyed-record helpers `find_keyed_retired_room_locked`, `unlist_retired_room_locked`,
-    `reserve_retired_room_slots_locked` and `retired_record_ready_nonblocking`;
-  - `unified_cache_entry` (uh 4556-4560): new field `retired_room_listed`;
-  - beside `zone_alloc` (uh 6621-6627): the private `zone_alloc_once` and `zone_alloc_miss`;
-  - public: `retired_room_held_by_me`, `zone_retired_ready_bytes`, `zone_retired_pending_bytes`;
-  - PRIVATE_TESTING: `test_retired_room_count`, `test_expert_retired_room_listed`, `test_reclaim_retired_rooms`,
-    `test_mark_retired_index_incomplete` (round 10, F2);
-  - public uh 5384 and private uh 6736: the teardown scope, `reclaim_scope { DEFERRED_WALK, ALL_READY }`, on
-    `process_deferred_frees_public` and `process_deferred_frees_locked` (step 10).
-- Modify uc:
-  - `process_deferred_frees_public` uc 17240-17246 and `process_deferred_frees_locked` uc 17248-17330: the scope
-    argument and the ALL_READY branch (step 10) (the walk as T6 step 8 left it: the
-    release body is `release_deferred_free_entry_locked`, which the walk's lambda keeps calling unchanged);
-  - the two teardown drains, `shutdown_resources` uc 8747 and `release_for_no_live_model` uc 33167 (step 10);
-  - `zone_alloc` uc 30976-31186: split into `zone_alloc_once` (body unchanged except the miss out-parameter) and a
-    new `zone_alloc`;
-  - `retire_expert_entry_exact` uc 11603-11675 (the keyed listing);
-  - `finalize_retired_entries_locked` uc 17129-17213 (the unkeyed listing and the tombstone sweep);
-  - `erase_entry_locked` uc 17091-17098 (unlist before the erase);
-  - `revive_retired_entry_locked` (from 7b);
-  - `direct_stage_expert`'s revive block, which 7b adds after the hit block (step 3c, round 10, F1: the tombstone
-    erase);
-  - `complete_retired_index_locked` uc 17109-17127 (round 10, F2: skip listed entries);
-  - `evict_one` scan uc 14877-14927 (skip retired);
-  - `ensure_cached` hit uc 9303 and `allocate_slot` hit uc 13492-13501 (treat retired as a miss);
-  - `test_retired_index_consistent` uc 17221-17237.
-- Test: `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's binary). T8a defines `lazy_key`, `lazy_state` and `lazy_drain`
-  (Task 7 defines none), and re-scores Task 7's cases whose last pass no longer returns a listed room (see the RED).
-- Test: `tests/test-sycl-last-release-source.py` (registered at tests/CMakeLists.txt 5339), which pins
-  `release_for_no_live_model`'s drain: `MEMBER_ORDER` 258-269 (the drain at 263), the count at 417-418 and the
-  mutants at 839-854 (step 10, round-3 I-D).
-- Modify `docs/design/sycl-canonical-memory-architecture.md` §12.5: the L4 row (line 1598) is reordered to the
-  code's nesting (`rw_mutex_`, `direct_stage_mutex_`, `retired_room_mutex_`, `deferred_frees_mutex_`) and gains
-  `retired_room_mutex_` (step 11, round-3 I-C).
-- Modify uc, `reclaim_weight_entries` (uc 17964-18416): the listed-room figures read at uc 18021 and printed by the
-  trace at uc 18402-18411 (step 12, round 12, I-2).
-- Modify gs: the comment at gs 48456-48460, in `ggml_sycl_preload_model_weights` (gs 48223), only (step 12).
+The C++ was not compiled, and the mock was not run: every mock line quoted below is *expected, not run*.
 
-**Description:** A retired cache entry whose room is a zone-managed allocation owner hands that owner to a per-group
-list, in retire order. The list is guarded by a new `retired_room_mutex_` that is not `rw_mutex_`, so a zone miss can
-reach it whatever lock its caller holds. A revivable entry is listed under its key and stays in `entries_` (T7). A
-non-revivable entry is listed without a key once its last lease is gone, and the finalize erases it.
+**Lines drift.** Every `file:line` here is at `d4afdf0442`. Master has since moved to `dcce9cda2c` (the Inkling merge).
+Against it every uc anchor from 7904 on sits 20 lines lower (those at 1292-2017 sit 2 lower, and 916 does not move),
+every uh anchor 8 lower, and the gs anchors 0 to 108 lower (2668, 5245-5392, 11096 and 13782 do not move; 22820 to 31967
+move 17; 50738 to 78846 move 25; 82125 36; 132441-132443 101; 108986, 125578 and 127040 108); `fattn.cpp` 156-616 sit 2
+lower and 1683 102 lower, `common.hpp` 412 is 408 there, the SYCL `CMakeLists.txt` anchors sit 12 lower, and
+`device-pool.hpp`, `mem-handle.cpp`, `vram-pool.cpp` and `common.cpp` do not move. None falls inside a changed hunk, and
+no statement here changes. On `dcce9cda2c` the six patches apply in order except the static-storage CSV hunks of the two
+GREEN patches, which the regeneration step rewrites anyway. Master moved again while this section was revised, to
+`302cfeb132` (llama.cpp-qt6x merged). There uc, uh, `fattn.cpp`, `vram-pool.cpp`, `device-pool.hpp`, `mem-handle.cpp`,
+the SYCL `CMakeLists.txt`, the mock, canon, the allowlist, the last-release contract and the plan are as at
+`dcce9cda2c`; the gs anchors through 82125 sit as at `dcce9cda2c`, and later ones sit higher than at `d4afdf0442`
+(108986 by 233, 125578 and 127040 by 235, 132441-132443 by 242); `common.hpp` 412 is 408 there too.
+On `302cfeb132` the six patches apply as on `dcce9cda2c`, and 8a-2's tip passes the same contracts there (the last
+item of the measured list above).
+Every anchor below is quoted by its text: re-find it by the text and treat a line number as a hint. A hunk header is at
+the state its block applies to: 8a-1's RED at `d4afdf0442`, 8a-1's GREEN at 8a-1's RED, 8a-2's RED at 8a-1's tip,
+8a-2's GREEN at 8a-2's RED.
 
-On a miss for lack of room, `zone_alloc` takes the oldest ready records until it has the bytes asked for. Ready means
-no lease, every recorded event complete when polled without a wait (Ruling 13), and no graph compute running (that
-gate lasts until T10). It queues keyed records' tombstones, bumps the generation once, drops their owners with no
-cache lock of its own held, and retries. Nothing calls the driver except the owner's own release.
+uc = `ggml/src/ggml-sycl/unified-cache.cpp`, uh = `ggml/src/ggml-sycl/unified-cache.hpp`, gs =
+`ggml/src/ggml-sycl/ggml-sycl.cpp`, mock = `tests/test-sycl-lazy-reclaim-mock.cpp`, canon =
+`docs/design/sycl-canonical-memory-architecture.md`.
 
-The record is the single source of a keyed room's facts (Ruling 12): its owner, and (T18a) its kept mark. The entry's
-`retired_room_listed` is a hint written under `rw_mutex_`; whoever needs to know whether the room is still there
-reads the record under `retired_room_guard`.
+**What the list holds, and what it does not (a design change).** The earlier text listed two kinds of room: a
+revivable retire's, under its key, and every non-revivable retire's, with no key, in place of the zone free its
+finalize queues. The second kind is dropped. Evidence, at `d4afdf0442`:
+- A non-revivable retire's finalize already gives its room to a reclaimable form that needs no list. The finalize
+  calls `release_entry_allocation_locked` (uc 17348), whose owner arm queues the block's owner behind the entry's last
+  write (`enqueue_deferred_free(ref, entry.last_write_event)`, uc 17372), or behind a barrier on every queue when the
+  entry records no write (uc 17376). Ruling 14 names that queued zone free as the second reclaimable kind, and Task 8b
+  is the miss that takes it.
+- Listing those rooms instead changed what production sees from this task on: `zone_available(WEIGHT)` would exclude
+  every retired expert's room until a miss, so every reader of the free figure, the device suite
+  `sycl-moe-expert-loan` and the lead's LOAN arm would change or stop at this task's tip. The same reader change
+  comes with T9, once the walk leaves queued zone frees for the miss: that is where it belongs, with the miss (T8b)
+  that gives them back already merged.
+- Only a revivable retire has something a queued free cannot keep: its entry, its identity and the revive with no
+  copy. That is what the list is for.
 
-**Acceptance Criteria:**
-- [ ] RED cases fail on T7's tree and pass after GREEN:
-  - `lazy_weight_miss_reclaims_oldest_ready_first`
-  - `lazy_weight_miss_reclaims_only_what_it_needs`
-  - `lazy_weight_miss_skips_leased_and_pending`
-  - `lazy_reclaimed_room_is_not_revived` (round 10, F1: it now requires the re-stage to succeed)
-  - `lazy_reclaimed_key_restages_without_a_sweep` (round 10, F1; model id 941): fails without step 3c at "the
-    re-stage was refused at the publication"
-  - `lazy_index_rebuild_skips_listed_rooms` (round 10, F2; model id 942): fails without the rebuild's skip at "the
-    rebuilt index handed a listed room to the finalize"
-  - `lazy_kv_miss_reclaims_retired_weights`
-  - `lazy_miss_with_scattered_rooms`
-  - `lazy_optional_layout_yield_is_not_listed` (round-4 C1): fails only on a GREEN without the `optional_layout`
-    refusal; it is a guard on T7's tree, where nothing lists
-  - `lazy_closed_zone_never_reclaims` (runs last: it abandons the arena)
-- [ ] The device test that already pins the yield's accounting still passes, lead-run once on this task's tip
-  (label `cache`, so Form 3, alone, with monitoring, selector pinned by its registration at tests/CMakeLists.txt
-  4038-4043): `ctest --test-dir build -R '^test-sycl-optional-layout-yield$' --output-on-failure`. Its
-  `test_yield_returns_bytes_to_zone` (tests/test-sycl-optional-layout-yield.cpp 149-174) asserts `freed == 1`, which a
-  listed copy breaks.
-- [ ] `lazy_reclaim_under_rw_mutex_caller` passes: `allocate_slot`, which holds `rw_mutex_` unique, reaches the miss
-  and returns a pointer, with no deadlock and no witness failure.
-- [ ] Every case ends with its rooms back: `zone_available(WEIGHT)` equals its value at the case's start, less the
-  dense slot `lazy_reclaim_under_rw_mutex_caller` cannot erase (it runs second to last) and except the closed-zone
-  case (it runs last).
-- [ ] Teardown drains the lists: the closed-zone case leaves a listed room, `main` checks that it is listed, and
-  `shutdown_unified_cache()` then returns true. Without step 10 the default walk leaves the owner listed and
-  `arena_destroy` (uc 32169), called by `shutdown_resources` at uc 9124 after its drain, refuses, so shutdown returns
-  false. (Its other refusing callers are uc 8400, the zone re-plan, and uc 33211, the last release.)
-- [ ] Source witness: `cat ggml/src/ggml-sycl/unified-cache.cpp | grep -c 'process_deferred_frees_public(reclaim_scope::ALL_READY)'`
-  prints `2`. T8d's Python contract keeps this check from then on.
-- [ ] Every T7 case still passes. `test_retired_index_consistent()` counts the listed entries too.
-- [ ] `lazy_model_reclaim_returns_its_zone_frees` (T6's RED; owner ruling 2026-11-28, round 10c) is rewritten for
-  the listing. From this task a non-revivable retire lists its zone room unkeyed instead of queueing its owner, so
-  T6's setup no longer queues a free. The arms after this task:
-  - `LOAD_BOUNDARY` with a dead model's room: stage an expert and retire it revivable (T7's `expert_retire_revival`),
-    so it is listed under its key and stays in `entries_`; `set_live_model_mask(0)`;
-    `reset_model_weight_entries(LOAD_BOUNDARY)` erases it (untagged with no live model is reclaimable,
-    `weight_entry_reclaimable` uc 17603-17633), step 3b queues its owner, and T6 step 8 returns it in the same call:
-    `zone_available(WEIGHT)` is back at its value before the stage and `test_retired_room_count()` is 0;
-  - `MID_LOAD_REPLAN`: the same with `reset_model_weight_entries(MID_LOAD_REPLAN)`, which reclaims whatever the mask;
-  - a live model keeps its identity: `set_live_model_mask(1)`, the same keyed listed room, `LOAD_BOUNDARY`: the entry
-    is not erased (untagged with a nonzero mask, uc 17629), `test_expert_retired_room_listed` still reads true, and
-    `zone_available(WEIGHT)` does not grow: the release takes no listed room;
-  - an unkeyed listed room (a non-revivable retire) stays listed through `release_model_slot(0)`:
-    `test_retired_room_count()` is unchanged by the call.
-  A `MODEL_TEARDOWN` arm that erases a listed room needs a tagged entry (`note_model_load_end`, uc 17925-17950), and
-  the mock has no load transaction (head, "Mock facts" 9), so it is not expressible here. T8b restores a
-  `MODEL_TEARDOWN` arm with a queued free; the erase at a real teardown is covered by T6's lead check (the
-  profiling teardown line), which the lead runs once more on this task's merged tree and reports as not verified if
-  no teardown line shows `erased` above 0.
-- [ ] Not run at this tip: the device suite `sycl-moe-expert-loan`. From this task on, a retired device entry's
-  WEIGHT room is listed, not freed, and `zone_available(WEIGHT)` excludes listed rooms. Every wait in the suite whose
-  predicate reads that room never comes true until T8c: the fixture's own `lend()` poll and boundary arms
-  (`test_loan_fixture::sample()` gs 25210-25212, `reclaimed` 25574-25576, POLL 25590, AT_BOUNDARY 25592-25596), and
-  the case waits T8c step 10 lists (e.g. `evict_and_admit_swap_in_one_call` gs 29255-29257,
-  `refill_readmits_one_triplet_per_call` 26659). T8c moves them to a reclaim that stands in for the miss. The lead runs
-  the suite once, at T8c's tip (round-2 finding, corrected in round 3, I-A). The suite carries the `cache` label
-  (`LABELS "sycl;cache;moe"`, ggml/src/ggml-sycl/CMakeLists.txt 3869-3871), so no CLAUDE.md Form 3 sweep
-  (`-L 'cache|mem-handle'`) runs on a tree that holds T8a without T8c, nor on a merge commit between the T8a and T8c
-  merges (round-5 Minor 12). Track B's lead runs of the suite (T12, T13a, T13b, T14b) follow the same rule, and the
-  lead merges T8a, T8b and T8c back to back (head, round 10, I-8).
-- [ ] `tests/test-sycl-last-release-source.py` follows step 10, and
-  `ctest --test-dir build -R '^test-sycl-(last-release|moe-expert-loan)-source$' --output-on-failure` passes (the
-  loan-source gate is unchanged here and must stay green).
-- [ ] The canonical lock table names the new lock in the code's order (step 11). Each command prints `1` (the second
-  prints `0` on the row at fdc64e955; both were checked on a scratch copy of the doc with step 11 applied):
-```bash
-cat docs/design/sycl-canonical-memory-architecture.md | grep -c 'unified_cache::retired_room_mutex_'
-cat docs/design/sycl-canonical-memory-architecture.md | grep -c '^| L4 |.*`unified_cache::rw_mutex_`.*`unified_cache::direct_stage_mutex_`.*`unified_cache::retired_room_mutex_`.*`unified_cache::deferred_frees_mutex_`.*`unified_cache::marked_set_mutex_`'
-```
-- [ ] `has_evictions_` has one setter per retire (round 3, M-d; step 3): the finalize's (uc 17200-17203) for an
-  unkeyed record, the reclaim's for a keyed one. This command prints `1`:
-  `cat ggml/src/ggml-sycl/unified-cache.cpp | grep -c 'r.latch *= keyed &&'`
-  The device suite's control (`moves_leave_the_eviction_latch_clear`, gs 30063-30078) drops
-  with the default `NOT_REVIVABLE`, so its unkeyed records still latch at the reap, as at fdc64e955.
-- [ ] Implementer, host-only:
-  `./scripts/sycl-build.sh test-sycl-lazy-reclaim-mock && source /opt/intel/oneapi/setvars.sh --force && ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' --output-on-failure`.
-- [ ] The gates in T7's acceptance list (alloc-zone contract, lifecycle source contract with
-  `GGML_SYCL_WITNESS_CHECKS=1`, static-storage audit) pass.
-- [ ] The lead runs the Mistral and GPT-OSS B50 gates (CLAUDE.md) once on the merged tree: tokens unchanged.
-- [ ] Lead, the mid-load replan check of step 12 (round 12, I-2): ONE declared extra run (End-to-End, "Declared
-  exceptions"), on T8a's merge commit before master moves, in a worktree `M` built at that commit. It is not the
-  verbatim gate above, which runs once as it is. Under `GPU.lock`, host backing sampled before and after:
-  `GGML_SYCL_MOE_DIRECT_LOG=1 ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 $M/build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf -v -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' --reasoning-format none --reasoning-budget 0 -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' -n 48 --seed 42 --temp 0 > $S/lr-t8a-mlr.out 2> $S/lr-t8a-mlr.err`
-  (`-v` because the trace line is INFO and `llama-cli`'s threshold is ERROR; head, the `-v` rule). Score:
-  `cat $S/lr-t8a-mlr.err | grep -a 'reclaim weight entries(mid-load-replan):' | grep -o 'listed_rooms=[0-9]*'`.
-  - No such line: "not verified: no mid-load replan on this vehicle".
-  - Every count 0: "not verified: no listed rooms at the mid-load replan on this vehicle".
-  - A count above 0: `cat $S/lr-t8a-mlr.out | grep -cx '1, 2, 3, 4, 5'` is 1 and
-    `cat $S/lr-t8a-mlr.err | grep -ac '\[S1-PRELOAD\] device expert materialization failed'` is 0. That line is the
-    per-expert stage's `GGML_LOG_ERROR` (gs 49446-49456), which the `GGML_ABORT` at gs 49463-49465 follows. A failure
-    is the remedy case of the head's `MID_LOAD_REPLAN` item, done in this task before master moves.
-  The reason this run is an exception to "once": the verbatim gate cannot carry `-v` and the trace variable without
-  ceasing to be the verbatim gate, and the check needs both.
+So from this task the list holds only the rooms of kept entries (`retired_revivable`). No production caller passes
+`expert_retire_revival::REVIVABLE` (the only `REVIVABLE` uses outside the mock are uc 12078, the mark itself), so
+neither part changes what production does. Each part lands on its own gate, or both as a stack on one gate as 7a and
+7b did. Nothing in Tasks 8b-8f has to share it.
 
-**Implementation Guide:**
+A listed entry stays retired and counted in `retired_pending_count_`, so `has_pending_deferred_frees()` reads true
+while any room is listed. The backend's boundary (gs 108986) then runs a full pass at every synchronize, and the swap
+driver's `cache_settled` (gs 24589) reads false. With no production caller this never happens at 8a's tips. T9
+(llama.cpp-pwfm; Ruling 3) makes both ignore listed rooms, so the first production REVIVABLE caller (T15,
+llama.cpp-c797) depends on T9.
 
-RED. Add to `tests/test-sycl-lazy-reclaim-mock.cpp`, after 7b's cases (`run_case("no revive", ...)`) and above
-`host fallback dropped`. Task 7 defines no `lazy_key`, `lazy_state` or `lazy_drain`, so define them first. The mock's
-WEIGHT zone is real (T3: `make_mock` exits 77 unless `arena_active()` and the WEIGHT capacity is non-zero), and it is
-the cache `unified_cache_zone_allocate_owner` resolves by device (drafter's fact 10), so the miss these cases drive is
-the one production takes. Each case fills the zone with its own model id, reads counts as deltas, and hands every room
-back before it returns.
+**Why two parts.** The plan's rule is the smallest shippable task: one behaviour, one RED, one GREEN.
 
-Suggested definitions of `lazy_key` and `lazy_state`, not compiled (`lazy_drain` follows):
-```cpp
-ggml_sycl_cache_id lazy_key(uint64_t model_id, uint64_t aux_id, size_t nbytes) {
-    ggml_sycl_cache_id id = make_id(aux_id, nbytes);
-    id.model_id           = model_id;
-    id.name_hash          = model_id ^ aux_id;
-    return id;
-}
+| Part | Behaviour | RED vehicle (mock `run_case`) | Leaves working |
+|------|-----------|-------------------------------|----------------|
+| 8a-1 | A kept entry's room is listed by the finalize that finds nothing holding it, and stays listed through passes and other retires. A revive, a default retire of the key, any release of the entry (a drop, an eviction, a model-scoped reclaim) and a teardown (`reclaim_scope::ALL_READY`) take it back or release it, once, through its owner. | `revivable keep` (rewritten), `kept room and another key`, `second revivable retire`; the shutdown guard | No production caller passes REVIVABLE. A kept entry's room is held until something releases it, as the owner's pool model wants, but no miss takes it yet. |
+| 8a-2 | A KV or WEIGHT zone miss outside a graph compute takes listed rooms that nothing else holds, oldest first, whose last write reads done with no wait, until it has the bytes it is short of, and tries again. A re-stage of a key whose room a miss took stages it afresh. | `WEIGHT miss reclaims`, `WEIGHT miss skips a shared room`, `KV miss reclaims`; guards `miss under graph compute` and `RUNTIME miss leaves a kept room` | Still no production caller. The pool model holds for kept rooms outside a graph compute: a request that fits in free plus kept room reclaims its shortfall in the same call. Until T10, a miss while any graph computes takes nothing, an in-graph expert stage's included, so the reclaim serves only misses outside a graph compute (load, context creation, KV placement). |
 
-struct lazy_entry_state {
-    bool     present = false;
-    uint32_t in_use  = 0;
-    bool     retired = false;
-};
+**Merge order:** 8a-1, then 8a-2. 8a-1 carries `llama.cpp-0qj1`; 8a-2 carries `llama.cpp-5d4z`, which depends on
+llama.cpp-0qj1. The list's source contract is 8a-3 (`llama.cpp-w8xp`), its own task after 8a-2, whose pins close
+this section; it blocks T15 (`llama.cpp-c797`). **Depends on (both):**
+Tasks 7a and 7b (merged at `d4afdf0442`), and llama.cpp-qt6x, the deletion of the opt-in XMX sorted path's
+per-expert loop: that loop reads an expert's device bytes through a storage record's payload pointer with no hold of
+its own on its failure exits (trace llama.cpp-xstp, its report's section 3, row 8), so it is the one reader that could
+read a block a miss reclaimed. qt6x also adds the census doc's paragraphs "Where a table's contents come from" and
+"A slot as a counted holder"; expect master to carry both before 8a-2 starts. qt6x was merged into master at
+`302cfeb132` while this section was revised, with both paragraphs (`docs/backend/sycl-memory-design.md` 2246 and
+2274 there).
 
-lazy_entry_state lazy_state(const unified_cache * cache, ggml_sycl_cache_id key) {
-    lazy_entry_state s;
-    s.present = cache->test_expert_device_entry_in_use(key, &s.in_use);
-    if (s.present) {
-        (void) cache->test_expert_device_entry_retired(key, &s.retired, nullptr);
-    }
-    return s;
-}
-```
+**What changed against the earlier text (read at `d4afdf0442`).** The report lists every statement; these are the
+ones that change what an implementer does.
+1. **The unkeyed listing is dropped** (above). With it go the tombstone sweep (old step 5), the reserved
+   reclaimed-key vector (old step 6), the per-group lists, `retired_room_holder_`, `retired_room_guard`,
+   `retired_room_held_by_me`, the figures `zone_retired_ready_bytes` and `zone_retired_pending_bytes` (a reader of
+   them belongs to the task that adds the reader), the `MID_LOAD_REPLAN` trace figure and its lead run (old step 12),
+   the rewrite of T6's `lazy model reclaim` case, and 8a's part in the LOAN window: 8a no longer makes the loan suite
+   red (the reader change that did comes back with T9; see the evidence above).
+2. **7a's `if (kept_count == 0)` skip goes** (uc 12100). The finalize leaves a listed room, so the retire runs it
+   always.
+3. **A second REVIVABLE retire of a kept key answers DEFERRED and keeps it** (c-9wns 1). At `d4afdf0442` it runs the
+   finalize, which releases the entry: the retire answers NOT_FOUND on the next call.
+4. **The record is built before the list's lock and moved in by node** (`std::map` extract and insert), so the insert
+   under the lock allocates nothing and needs no reserve. A `bad_alloc` while building it leaves the entry with its
+   owner, released as any retired entry is.
+5. **The readiness poll is the existing `reclaim_event_ready_nonblocking`** (uc 15742): it reads not ready on a
+   queue with profiling (Ruling 13) and polls without a wait otherwise. No new `retired_record_ready_nonblocking`.
+6. **"Owned by its record alone" is a readiness condition** (c-j3qf). A fill's copy record holds the block's owner
+   until the retained store drains it after the copy's event. A miss that dropped the record's reference then would
+   free nothing, so it skips that room. The `fill_fn` branch makes no difference: both fills retain `{dst, src}`.
+7. **No change to `ensure_cached` or `allocate_slot`.** The only production `ensure_cached` caller uses
+   `DENSE_WEIGHT` keys (gs 125578), which never name a kept `MOE_EXPERT` entry, and `allocate_slot` has no
+   production caller. `evict_one` gets a narrower skip than the old step 7: a listed entry only (8a-2).
+8. **Three teardown sites, not two:** `shutdown_resources` (uc 9133), the module-unload pre-census pass (uc 27598)
+   and `release_for_no_live_model` (uc 33818) all call `process_deferred_frees_public()` before a census.
+9. **The canon L4 row gains the new lock; the rest of its order is not changed** (the old step 11 reordered it).
+   The marked-set gate requires `marked_set_mutex_` last, which the new text keeps. 8a-2 adds to that text the miss's
+   callers that hold a lock and the locks a drop takes (8a-2, "Locks").
 
-Define `lazy_drain` as follows, because a listed room is no longer finalized by the deferred walk:
-```cpp
-// Every room a case left retired goes back: the reclaim takes every ready listed room of group 0 (no miss is needed
-// for that in a test), then the walk sweeps the keyed tombstones it left and finalizes the rest.
-void lazy_drain(unified_cache * cache) {
-    settle();
-    (void) cache->test_reclaim_retired_rooms(vram_zone_id::WEIGHT);
-    cache->process_deferred_frees_public();
-    settle();
-}
-```
-Task 7's cases call `process_deferred_frees_public()` directly and expect the pass to return the room. From T8a on, a
-REVIVABLE retire's room is a keyed record out of `retired_keys_`, and the finalize lists a default retire's room
-unkeyed instead of releasing it, so a bare pass returns neither. T8a's GREEN commit, which lists the rooms, re-scores
-them:
-- 7a's `lazy_revivable_retire_keeps_room`: after its `process_deferred_frees_public()`, the entry is kept. Print
-  `one pass: entry kept %d, pending=%zu ...` as before and check `kept_after_pass`, pending 1, the room still
-  `avail_staged` and the generation unmoved (messages `keep: the pass released a listed kept room`, and so on). Then
-  call `lazy_drain(cache)` and check the entry gone, pending 0, the room back to `avail_before` and the generation
-  moved (the reclaim bumps it, step 10);
-- 7a's `lazy_model_reclaim_releases_a_kept_entry_once`: check that the erase unlists the room, through T8a's
-  `erase_entry_locked`;
-- 7b's `lazy_rehit_revives_without_copy` and `lazy_restage_does_not_revive_a_default_retire`: replace the
-  `cache->process_deferred_frees_public();` before each final room check by `lazy_drain(cache);`. The check itself
-  stays. This edit passes before and after T8a's GREEN, so it may go in T8a's RED.
+**Names the earlier text used, and what replaced them:**
+- `retired_room_listed` (field) becomes `retired_room_sequence`, a hint, not proof.
+- `retired_room_guard` becomes `std::lock_guard<std::mutex>` on `retired_room_mutex_`.
+- `find_keyed_retired_room_locked` becomes `retired_room_listed_locked(entry)`.
+- `unlist_retired_room_locked(key, owner_out)` becomes `take_back_retired_room_locked(entry)`; there is no host
+  `storage_out` form.
+- `retired_record_ready_nonblocking` becomes T6's `reclaim_event_ready_nonblocking`.
+- `reclaim_retired_room(zone, bytes, after_device_drain)` becomes `reclaim_retired_room(zone, size)`, which takes the
+  request's size and computes the shortfall itself. The teardown is `release_retired_rooms_after_drain_locked()` under
+  `reclaim_scope::ALL_READY`.
+- `zone_alloc_once`, `zone_alloc_miss`, `reclaim_scope` and `retired_room_record` keep their names.
+- `retired_room_mutex_` keeps its name; it is now a leaf, not between `direct_stage_mutex_` and
+  `deferred_frees_mutex_`.
+- `test_expert_retired_room_listed` keeps its name (8a-2's seam). 8a-2 also adds
+  `test_retain_retired_room_owner_until_event`.
+- Not defined by 8a, so any task that needs one defines it: `retired_room_holder_`, `retired_room_held_by_me`,
+  `reserve_retired_room_slots_locked`, `retired_room_reclaimed_keys_`, `retired_room_keyed_records_`,
+  `sweep_reclaimed_tombstones_locked`, `zone_retired_ready_bytes`, `zone_retired_pending_bytes`,
+  `test_retired_room_count`, `test_reclaim_retired_rooms`, `lazy_key`, `lazy_state`, `lazy_drain`.
 
-```cpp
-// Stage experts of `bytes` under model `model` until one is not served by the WEIGHT zone; returns how many staged,
-// all in VRAM. On the mock a WEIGHT miss never refuses (the mock has no placement plan): it is served by a raw device
-// block outside the arena, or by the host fallback under raw_gate_closed. That stage is retired at once and ends
-// the fill.
-size_t lazy_fill_weight_zone(unified_cache * cache, sycl::queue & q, uint64_t model, size_t bytes,
-                             std::vector<unsigned char> & src) {
-    size_t n = 0;
-    for (;; ++n) {
-        const auto key    = lazy_key(model, 1000 + n, bytes);
-        auto       staged = cache->direct_stage_expert(key, src.data(), bytes, bytes, GGML_LAYOUT_AOS, nullptr, nullptr,
-                                                       &q, nullptr);
-        if (!staged.ok) {
-            return n;
-        }
-        staged.event.wait_and_throw();
-        if (!cache->vram_owns(staged.ptr)) {
-            (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "test-lazy-fill-host-fallback");
-            return n;
-        }
-    }
-}
+The tasks this change leaves to redraft are recorded in the tracker: T8c on `llama.cpp-b695` (c-hezp), T18a-T18c on
+`llama.cpp-40ip` (c-l3sf), and T15 (`llama.cpp-c797`) now depends on T9 (`llama.cpp-pwfm`), with its two new entry
+conditions (c-llj1). Each section that still names an old identifier carries a status note pointing here.
 
-// Whether a stage was served by the WEIGHT zone: it succeeded and its storage is in the arena. A miss the reclaim did
-// not serve is served elsewhere on the mock, so `ok` alone proves nothing.
-bool lazy_zone_served(unified_cache * cache, const direct_stage_result & r) {
-    return r.ok && cache->vram_owns(r.ptr);
-}
-
-// Retire, with the default (finalizing) revival, every expert of `model` still live, then hand every room back.
-void lazy_release_model(unified_cache * cache, uint64_t model, size_t n, size_t bytes) {
-    for (size_t i = 0; i < n; ++i) {
-        const auto key = lazy_key(model, 1000 + i, bytes);
-        const auto s   = lazy_state(cache, key);
-        if (s.present && !s.retired) {
-            (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "test-lazy-release");
-        }
-    }
-    for (const uint64_t aux : { 5000ull, 5001ull }) {
-        const auto key = lazy_key(model, aux, bytes);
-        if (lazy_state(cache, key).present && !lazy_state(cache, key).retired) {
-            (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "test-lazy-release");
-        }
-    }
-    lazy_drain(cache);
-}
-
-void case_lazy_weight_miss_reclaims_oldest_ready_first(unified_cache * cache, sycl::queue & q) {
-    const size_t               avail0 = cache->zone_available(vram_zone_id::WEIGHT);
-    const size_t               bytes  = 1u << 20;
-    std::vector<unsigned char> src(bytes, 0x61);
-    const size_t               n = lazy_fill_weight_zone(cache, q, 920, bytes, src);
-    CHECK(n >= 3, "lazy miss: the zone held fewer than three experts");
-    const auto   oldest = lazy_key(920, 1000, bytes);
-    const auto   newer  = lazy_key(920, 1001, bytes);
-    const size_t listed = cache->test_retired_room_count(vram_zone_id::WEIGHT);
-    (void) cache->retire_expert_entry_exact(oldest, GGML_LAYOUT_AOS, "t-oldest", expert_retire_revival::REVIVABLE);
-    (void) cache->retire_expert_entry_exact(newer, GGML_LAYOUT_AOS, "t-newer", expert_retire_revival::REVIVABLE);
-    settle();
-    CHECK_EQ(cache->test_retired_room_count(vram_zone_id::WEIGHT), listed + 2, "lazy miss: both retires were not listed");
-
-    const uint64_t gen   = cache_generation();
-    auto           fresh = cache->direct_stage_expert(lazy_key(920, 5000, bytes), src.data(), bytes, bytes,
-                                                      GGML_LAYOUT_AOS, nullptr, nullptr, &q, nullptr);
-    CHECK(lazy_zone_served(cache, fresh), "lazy miss: a full zone with ready retired rooms refused the stage");
-    if (fresh.ok) {
-        fresh.event.wait_and_throw();
-    }
-    CHECK(cache_generation() > gen, "lazy miss: the reclaim did not bump the cache generation");
-    CHECK(!cache->test_expert_retired_room_listed(oldest, GGML_LAYOUT_AOS), "lazy miss: the oldest was not reclaimed");
-    CHECK(cache->test_expert_retired_room_listed(newer, GGML_LAYOUT_AOS),
-          "lazy miss: the reclaim took more rooms than the request needed");
-    lazy_release_model(cache, 920, n, bytes);
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail0, "lazy miss: the case did not hand its rooms back");
-}
-
-void case_lazy_weight_miss_reclaims_only_what_it_needs(unified_cache * cache, sycl::queue & q) {
-    const size_t               avail0 = cache->zone_available(vram_zone_id::WEIGHT);
-    const size_t               bytes  = 1u << 20;
-    std::vector<unsigned char> src(bytes, 0x65);
-    const size_t               n = lazy_fill_weight_zone(cache, q, 924, bytes, src);
-    CHECK(n >= 3, "lazy only-needed: the zone held fewer than three experts");
-    for (size_t i = 0; i < 3; ++i) {
-        (void) cache->retire_expert_entry_exact(lazy_key(924, 1000 + i, bytes), GGML_LAYOUT_AOS, "t-three",
-                                                expert_retire_revival::REVIVABLE);
-    }
-    settle();
-    const size_t listed = cache->test_retired_room_count(vram_zone_id::WEIGHT);
-    auto fresh = cache->direct_stage_expert(lazy_key(924, 5000, bytes), src.data(), bytes, bytes, GGML_LAYOUT_AOS,
-                                            nullptr, nullptr, &q, nullptr);
-    CHECK(lazy_zone_served(cache, fresh), "lazy only-needed: the stage that should reclaim one room failed");
-    if (fresh.ok) {
-        fresh.event.wait_and_throw();
-    }
-    CHECK_EQ(cache->test_retired_room_count(vram_zone_id::WEIGHT), listed - 1,
-             "lazy only-needed: a one-room request took other than exactly one record");
-    lazy_release_model(cache, 924, n, bytes);
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail0, "lazy only-needed: rooms not handed back");
-}
-
-void case_lazy_weight_miss_skips_leased_and_pending(unified_cache * cache, sycl::queue & q) {
-    const size_t               avail0 = cache->zone_available(vram_zone_id::WEIGHT);
-    const size_t               bytes  = 1u << 20;
-    std::vector<unsigned char> src(bytes, 0x62);
-    const size_t               n      = lazy_fill_weight_zone(cache, q, 921, bytes, src);
-    const auto                 leased = lazy_key(921, 1000, bytes);
-    {
-        mem_handle lease;
-        // Re-hit for a lease on the oldest, then retire it while the lease lives.
-        auto hit = cache->direct_stage_expert(leased, src.data(), bytes, bytes, GGML_LAYOUT_AOS, nullptr, nullptr, &q,
-                                              &lease);
-        CHECK(hit.ok && lease.valid(), "lazy skip: no lease on the oldest");
-        (void) cache->retire_expert_entry_exact(leased, GGML_LAYOUT_AOS, "t-leased", expert_retire_revival::REVIVABLE);
-        const auto ready = lazy_key(921, 1001, bytes);
-        (void) cache->retire_expert_entry_exact(ready, GGML_LAYOUT_AOS, "t-ready", expert_retire_revival::REVIVABLE);
-        settle();
-        auto fresh = cache->direct_stage_expert(lazy_key(921, 5000, bytes), src.data(), bytes, bytes, GGML_LAYOUT_AOS,
-                                                nullptr, nullptr, &q, nullptr);
-        CHECK(lazy_zone_served(cache, fresh), "lazy skip: the stage was refused though a ready room was listed");
-        if (fresh.ok) {
-            fresh.event.wait_and_throw();
-        }
-        CHECK(cache->test_expert_retired_room_listed(leased, GGML_LAYOUT_AOS), "lazy skip: a leased room was reclaimed");
-        CHECK(lease.resolve().ptr == hit.ptr, "lazy skip: the live lease was invalidated");
-        CHECK(!cache->test_expert_retired_room_listed(ready, GGML_LAYOUT_AOS), "lazy skip: the ready room was not taken");
-    }
-    lazy_release_model(cache, 921, n, bytes);
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail0, "lazy skip: rooms not handed back");
-}
-
-void case_lazy_reclaimed_room_is_not_revived(unified_cache * cache, sycl::queue & q) {
-    const size_t               avail0 = cache->zone_available(vram_zone_id::WEIGHT);
-    const size_t               bytes  = 1u << 20;
-    std::vector<unsigned char> src(bytes, 0x63);
-    const size_t               n      = lazy_fill_weight_zone(cache, q, 922, bytes, src);
-    const auto                 victim = lazy_key(922, 1000, bytes);
-    (void) cache->retire_expert_entry_exact(victim, GGML_LAYOUT_AOS, "t-victim", expert_retire_revival::REVIVABLE);
-    settle();
-    auto fresh = cache->direct_stage_expert(lazy_key(922, 5000, bytes), src.data(), bytes, bytes, GGML_LAYOUT_AOS,
-                                            nullptr, nullptr, &q, nullptr);
-    CHECK(lazy_zone_served(cache, fresh), "lazy no-revive: the stage that should reclaim failed");
-    if (fresh.ok) {
-        fresh.event.wait_and_throw();
-    }
-    // The victim's room now belongs to `fresh`. A re-hit must not revive it onto the new tenant's bytes, and must not
-    // be refused either: give it a ready room a miss can take, so its success rests on the hit path's
-    // tombstone erase and not on a raw allocation outside the arena (the mock has no placement plan).
-    (void) cache->retire_expert_entry_exact(lazy_key(922, 1001, bytes), GGML_LAYOUT_AOS, "t-spare",
-                                            expert_retire_revival::REVIVABLE);
-    settle();
-    auto again = cache->direct_stage_expert(victim, src.data(), bytes, bytes, GGML_LAYOUT_AOS, nullptr, nullptr, &q,
-                                            nullptr);
-    CHECK(again.ok, "lazy no-revive: the re-stage of a reclaimed key was refused (its tombstone was not erased)");
-    CHECK(!again.ok || again.ptr != fresh.ptr, "lazy no-revive: a reclaimed room was revived onto its new tenant");
-    if (again.ok) {
-        again.event.wait_and_throw();
-        (void) cache->retire_expert_entry_exact(victim, GGML_LAYOUT_AOS, "test-lazy-release");
-    }
-    lazy_release_model(cache, 922, n, bytes);
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail0, "lazy no-revive: rooms not handed back");
-}
-
-// A re-stage of a key whose room a miss reclaimed publishes with no walk or sweep in between.
-void case_lazy_reclaimed_key_restages_without_a_sweep(unified_cache * cache, sycl::queue & q) {
-    const size_t               avail0 = cache->zone_available(vram_zone_id::WEIGHT);
-    const size_t               bytes  = 1u << 20;
-    std::vector<unsigned char> src(bytes, 0x6a);
-    const size_t               n      = lazy_fill_weight_zone(cache, q, 941, bytes, src);
-    CHECK(n >= 2, "lazy restage: the zone held fewer than two experts");
-    const auto victim = lazy_key(941, 1000, bytes);
-    (void) cache->retire_expert_entry_exact(victim, GGML_LAYOUT_AOS, "t-victim", expert_retire_revival::REVIVABLE);
-    settle();
-    CHECK(cache->test_reclaim_retired_rooms(vram_zone_id::WEIGHT) >= bytes, "lazy restage: the room was not reclaimed");
-    CHECK(!cache->test_expert_retired_room_listed(victim, GGML_LAYOUT_AOS), "lazy restage: the record survived");
-    // The zone now has the victim's bytes free and the victim is a tombstone. No walk, no sweep:
-    auto again = cache->direct_stage_expert(victim, src.data(), bytes, bytes, GGML_LAYOUT_AOS, nullptr, nullptr, &q,
-                                            nullptr);
-    CHECK(again.ok, "lazy restage: the re-stage was refused at the publication");
-    if (again.ok) {
-        again.event.wait_and_throw();
-        const auto s = lazy_state(cache, victim);
-        CHECK(s.present && !s.retired, "lazy restage: the re-staged key is not live");
-    }
-    CHECK(cache->test_retired_index_consistent(), "lazy restage: the retired index is inconsistent");
-    lazy_release_model(cache, 941, n, bytes);
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail0, "lazy restage: rooms not handed back");
-}
-
-// An index rebuild after a failed insert does not hand a keyed listed room back to the finalize.
-void case_lazy_index_rebuild_skips_listed_rooms(unified_cache * cache, sycl::queue & q) {
-    const size_t               avail0 = cache->zone_available(vram_zone_id::WEIGHT);
-    const size_t               bytes  = 1u << 20;
-    std::vector<unsigned char> src(bytes, 0x6b);
-    const auto                 key = lazy_key(942, 1, bytes);
-    auto staged = cache->direct_stage_expert(key, src.data(), bytes, bytes, GGML_LAYOUT_AOS, nullptr, nullptr, &q,
-                                             nullptr);
-    CHECK(staged.ok, "lazy rebuild: stage failed");
-    staged.event.wait_and_throw();
-    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "t-rebuild", expert_retire_revival::REVIVABLE);
-    settle();
-    CHECK(cache->test_expert_retired_room_listed(key, GGML_LAYOUT_AOS), "lazy rebuild: the retire did not list");
-    cache->test_mark_retired_index_incomplete();
-    cache->process_deferred_frees_public();
-    CHECK(cache->test_expert_retired_room_listed(key, GGML_LAYOUT_AOS),
-          "lazy rebuild: the rebuilt index handed a listed room to the finalize");
-    CHECK(cache->test_retired_index_consistent(), "lazy rebuild: the retired index is inconsistent");
-    lazy_drain(cache);
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail0, "lazy rebuild: room not handed back");
-}
-
-void case_lazy_kv_miss_reclaims_retired_weights(unified_cache * cache, sycl::queue & q) {
-    const size_t               avail0 = cache->zone_available(vram_zone_id::WEIGHT);
-    const size_t               bytes  = 1u << 20;
-    std::vector<unsigned char> src(bytes, 0x64);
-    const size_t               n = lazy_fill_weight_zone(cache, q, 923, bytes, src);
-    (void) cache->retire_expert_entry_exact(lazy_key(923, 1000, bytes), GGML_LAYOUT_AOS, "t-kv",
-                                            expert_retire_revival::REVIVABLE);
-    settle();
-    {
-        // KV and WEIGHT are one allocator on the mock's arena, so a KV miss reclaims the retired weight.
-        allocation_result kv = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::KV, bytes);
-        CHECK(static_cast<bool>(kv), "lazy kv: a KV miss did not reclaim the retired weight it shares an allocator with");
-    }
-    lazy_release_model(cache, 923, n, bytes);
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail0, "lazy kv: rooms not handed back");
-}
-
-void case_lazy_miss_with_scattered_rooms(unified_cache * cache, sycl::queue & q) {
-    // Every other expert retired: the rooms are not adjacent, so "oldest first until enough bytes" frees the
-    // request's bytes and still may not hold one block of it. The loop must end, served or refused, never spin.
-    const size_t               avail0 = cache->zone_available(vram_zone_id::WEIGHT);
-    const size_t               bytes  = 1u << 20;
-    std::vector<unsigned char> src(2 * bytes, 0x66);
-    const size_t               n = lazy_fill_weight_zone(cache, q, 925, bytes, src);
-    CHECK(n >= 4, "lazy scattered: the zone held fewer than four experts");
-    for (size_t i = 0; i < n; i += 2) {
-        (void) cache->retire_expert_entry_exact(lazy_key(925, 1000 + i, bytes), GGML_LAYOUT_AOS, "t-scattered",
-                                                expert_retire_revival::REVIVABLE);
-    }
-    settle();
-    const size_t listed = cache->test_retired_room_count(vram_zone_id::WEIGHT);
-    auto wide = cache->direct_stage_expert(lazy_key(925, 5001, 2 * bytes), src.data(), 2 * bytes, 2 * bytes,
-                                           GGML_LAYOUT_AOS, nullptr, nullptr, &q, nullptr);
-    if (wide.ok) {
-        wide.event.wait_and_throw();
-    }
-    std::printf("  scattered: a 2x request after %zu scattered retires: ok=%d, %zu of %zu records left\n",
-                (n + 1) / 2, wide.ok ? 1 : 0, cache->test_retired_room_count(vram_zone_id::WEIGHT), listed);
-    CHECK(cache->test_retired_room_count(vram_zone_id::WEIGHT) < listed,
-          "lazy scattered: the miss reclaimed nothing although ready rooms were listed");
-    if (wide.ok) {
-        (void) cache->retire_expert_entry_exact(lazy_key(925, 5001, 2 * bytes), GGML_LAYOUT_AOS, "test-lazy-release");
-    }
-    lazy_release_model(cache, 925, n, bytes);
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail0, "lazy scattered: rooms not handed back");
-}
-
-void case_lazy_reclaim_under_rw_mutex_caller(unified_cache * cache, sycl::queue & q) {
-    // allocate_slot holds rw_mutex_ unique from its entry (uc 13482) through its zone allocation (uc 13563), so its
-    // miss reaches reclaim_retired_room with rw_mutex_ held: the lock order the reclaim allows.
-    const size_t               avail0 = cache->zone_available(vram_zone_id::WEIGHT);
-    const size_t               bytes  = 1u << 20;
-    std::vector<unsigned char> src(bytes, 0x67);
-    const size_t               n = lazy_fill_weight_zone(cache, q, 926, bytes, src);
-    (void) cache->retire_expert_entry_exact(lazy_key(926, 1000, bytes), GGML_LAYOUT_AOS, "t-rw",
-                                            expert_retire_revival::REVIVABLE);
-    settle();
-    const size_t listed = cache->test_retired_room_count(vram_zone_id::WEIGHT);
-    const auto   slot_key = lazy_key(926, 5000, bytes);
-    void *       slot = cache->allocate_slot(slot_key, bytes, GGML_LAYOUT_AOS, cache_entry_type::DENSE_WEIGHT, -1, -1);
-    CHECK(slot != nullptr, "lazy rw: allocate_slot's miss under rw_mutex_ did not reclaim the retired room");
-    CHECK(cache->test_retired_room_count(vram_zone_id::WEIGHT) < listed,
-          "lazy rw: the retired room is still listed after allocate_slot's miss");
-    lazy_release_model(cache, 926, n, bytes);
-    // The dense slot stays live: allocate_slot has no erase by key. Its one room is this case's residue, which is
-    // why the case runs second to last, before the arena is abandoned.
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT) + (slot != nullptr ? bytes : 0), avail0,
-             "lazy rw: rooms other than the dense slot's not handed back");
-}
-
-void case_lazy_optional_layout_yield_is_not_listed(unified_cache * cache, sycl::queue & q) {
-    // An optional-layout copy's yield finalizes its retire and takes the owner back as a deferred free; the listing
-    // must refuse it, or the record keeps the owner and the yield counts nothing freed.
-    std::vector<unsigned char> weight(1u << 20, 0x75);  // the key derives from this pointer (test_make_cache_id)
-    const ggml_sycl_cache_id   key    = ggml_sycl::test_make_cache_id(weight.data());
-    auto staged = cache->direct_stage_weight(key, weight.data(), weight.size(), weight.size(), GGML_LAYOUT_ONEDNN_WOQ,
-                                             nullptr, nullptr, &q, nullptr);
-    CHECK(staged.ok && staged.ptr, "lazy optional: stage failed");
-    staged.event.wait_and_throw();
-    CHECK(ggml_sycl::drain_retained_handles(true), "lazy optional: the fill's retained reference did not drain");
-    CHECK(cache->mark_optional_layout(key, GGML_LAYOUT_ONEDNN_WOQ), "lazy optional: mark failed");
-    const size_t        listed0 = cache->test_retired_room_count(vram_zone_id::WEIGHT);
-    const size_t        avail0  = cache->zone_available(vram_zone_id::WEIGHT);
-    // One more KV layer than the zone can place now, the device test's one_more_layer
-    // (tests/test-sycl-optional-layout-yield.cpp 141-147): the request a yield of this copy can serve.
-    std::vector<size_t> layers(avail0 / weight.size() + 2, weight.size());
-    layers.resize(cache->kv_layers_allocatable(layers) + 1);
-    const auto          snapshot = cache->optional_layouts_snapshot();
-    const auto          picks    = ggml_sycl::plan_optional_layout_yield(snapshot.fit, layers);
-    CHECK(!picks.empty(), "lazy optional: the fit picked no copy to yield");
-    if (picks.empty()) {
-        return;  // nothing below would test the listing
-    }
-    auto                release  = cache->yield_optional_layouts_begin(snapshot.pick_groups(picks));
-    const auto                result   = cache->yield_optional_layouts_finish(release, layers);
-    CHECK(result.retired == 1 && result.freed == 1 && result.freed_bytes == weight.size(),
-          "lazy optional: the yield did not free the copy (its owner was listed, not returned as a deferred free)");
-    CHECK_EQ(cache->test_retired_room_count(vram_zone_id::WEIGHT), listed0,
-             "lazy optional: the yielded copy was listed");
-    CHECK(cache->zone_available(vram_zone_id::WEIGHT) >= avail0 + weight.size(), "lazy optional: the room is not back");
-}
-
-// Runs last in main: it abandons the arena, which no later case can use.
-void case_lazy_closed_zone_never_reclaims(unified_cache * cache, sycl::queue & q) {
-    const size_t               bytes = 1u << 20;
-    std::vector<unsigned char> src(bytes, 0x68);
-    (void) lazy_fill_weight_zone(cache, q, 927, bytes, src);
-    const auto kept = lazy_key(927, 1000, bytes);
-    (void) cache->retire_expert_entry_exact(kept, GGML_LAYOUT_AOS, "t-closed", expert_retire_revival::REVIVABLE);
-    settle();
-    cache->arena_abandon();
-    auto fresh = cache->direct_stage_expert(lazy_key(927, 5000, bytes), src.data(), bytes, bytes, GGML_LAYOUT_AOS,
-                                            nullptr, nullptr, &q, nullptr);
-    if (fresh.ok) {
-        fresh.event.wait_and_throw();
-    }
-    // The CLOSED exit (uc 31021/31124) must not reclaim: the room it would free belongs to an arena that is gone.
-    CHECK(cache->test_expert_retired_room_listed(kept, GGML_LAYOUT_AOS),
-          "lazy closed: a miss on an abandoned arena reclaimed a listed room");
-}
-```
-Call them from T3's `main`, after 7b's cases and above `host fallback dropped` (which stays last), in the order written,
-with `case_lazy_reclaim_under_rw_mutex_caller` second to last and `case_lazy_closed_zone_never_reclaims` last of T8a's
-cases (so `case_lazy_optional_layout_yield_is_not_listed` runs before `case_lazy_reclaim_under_rw_mutex_caller`). That
-case needs `#include "kv-runtime-demotion.hpp"` (`plan_optional_layout_yield`, kv-runtime-demotion.hpp 252) and
-`#include "ggml-sycl-test.hpp"` (`test_make_cache_id`, ggml-sycl-test.hpp 585) in the mock, as
-tests/test-sycl-optional-layout-yield.cpp has. If T3's CPU-device mock cannot stage a `GGML_LAYOUT_ONEDNN_WOQ` weight
-(the case's first CHECK fails on T7's tree), drop the case: the device test named in the acceptance
-(`test_yield_returns_bytes_to_zone`) is then the RED, and the lead runs it red on a GREEN without the refusal before
-running it green. T8a's re-anchor confirms that `case_lazy_closed_zone_never_reclaims` leaves no closed zone for
-`host fallback dropped`. `main`'s tail after them becomes (T3 wrote the last `settle()` and shutdown lines; the check
-before them is new):
-```cpp
-    case_lazy_reclaim_under_rw_mutex_caller(cache, q);
-    case_lazy_closed_zone_never_reclaims(cache, q);
-    // The closed case leaves a listed room. Teardown must take it (its ALL_READY walk), or arena_destroy refuses on a
-    // live owner and shutdown returns false.
-    CHECK(cache->test_retired_room_count(vram_zone_id::WEIGHT) >= 1, "teardown: the closed case left no listed room");
-    settle();
-    CHECK(shutdown_unified_cache(), "the cache did not shut down");
-```
-Later tasks insert their cases before `case_lazy_reclaim_under_rw_mutex_caller`, so this tail stays last.
-
-Why they fail first: `test_retired_room_count`, `test_expert_retired_room_listed` and `test_reclaim_retired_rooms` do
-not exist. Once they do (declared, returning 0 and false), `zone_alloc` returns null on a full zone (uc 31165-31185)
-and nothing reclaims, so `fresh.ok` is false, and `slot` is null.
-
-GREEN.
-
-1. uh, private section after `deferred_host_free_entry` (uh 6708):
-```cpp
-    // One retired cache entry's room, held by its allocation owner until a zone miss reclaims it (lazy reclaim).
-    // `key_valid` names the retired entry that stays in entries_ for a re-hit; an unkeyed record's entry is gone.
-    // A keyed record is the single source of its room's facts: whoever asks whether the room is still there reads
-    // the record under retired_room_guard, never the entry.
-    struct retired_room_record {
-        unified_cache_key     key{};
-        bool                  key_valid   = false;
-        uint64_t              sequence    = 0;  // retire order within the cache
-        size_t                bytes       = 0;
-        mem_handle            owner;            // moved out of the entry: the list is the room's cache-side owner
-        unified_cache_entry * entry       = nullptr;  // keyed only: read for in_use_count, a stable node
-        bool                  latch       = false;    // keyed only: has_evictions_ is set when the reclaim frees it
-        bool                  has_ready   = false;
-        sycl::event           ready_event;
-        bool                  has_write   = false;
-        sycl::event           write_event;  // the retire's last-command event (the entry's last_write_event)
-    };
-    static constexpr size_t k_retired_room_groups = 4;  // arena_allocator_group_index() groups
-    // Lock order: rw_mutex_ -> direct_stage_mutex_ -> retired_room_mutex_ -> deferred_frees_mutex_ -> allocator group
-    // mutex. Nothing is released under it: owners are moved out and dropped after it is released. Mutable, so a const
-    // reader (a room figure, a test accessor) can take it.
-    mutable std::mutex                   retired_room_mutex_;
-    mutable std::atomic<std::thread::id> retired_room_holder_{};
-    uint64_t                             retired_room_sequence_ = 0;             // guarded by retired_room_mutex_
-    std::vector<retired_room_record>     retired_rooms_[k_retired_room_groups];  // guarded, in retire order
-    std::vector<unified_cache_key>       retired_room_reclaimed_keys_;           // guarded: keyed tombstones to erase
-    // Keyed records listed now, in every list: written only under the guard, read without it by
-    // has_pending_deferred_frees. Invariant under the guard:
-    // retired_room_reclaimed_keys_.capacity() >= retired_room_reclaimed_keys_.size() + retired_room_keyed_records_,
-    // so every keyed record's tombstone push_back at reclaim has its slot.
-    std::atomic<size_t>                  retired_room_keyed_records_{ 0 };
-    std::atomic<size_t>                  retired_room_listed_bytes_[k_retired_room_groups]{};
-
-    struct retired_room_guard {
-        const unified_cache & cache;
-        explicit retired_room_guard(const unified_cache & c) : cache(c) {
-            cache.retired_room_mutex_.lock();
-            cache.retired_room_holder_.store(std::this_thread::get_id(), std::memory_order_relaxed);
-        }
-        ~retired_room_guard() {
-            cache.retired_room_holder_.store(std::thread::id{}, std::memory_order_relaxed);
-            cache.retired_room_mutex_.unlock();
-        }
-        retired_room_guard(const retired_room_guard &)             = delete;
-        retired_room_guard & operator=(const retired_room_guard &) = delete;
-    };
-    // Lists `entry`'s room. Caller holds rw_mutex_ exclusively and retired_room_guard. False when the room is not a
-    // zone owner's or the list cannot allocate: the entry then stays on the finalize path.
-    bool   list_retired_room_locked(const unified_cache_key & key, unified_cache_entry & entry, bool keyed);
-    // The keyed record for key, or null when there is none (never listed, unlisted, or reclaimed). Caller holds
-    // retired_room_guard.
-    retired_room_record *       find_keyed_retired_room_locked(const unified_cache_key & key) noexcept;
-    const retired_room_record * find_keyed_retired_room_locked(const unified_cache_key & key) const noexcept;
-    // Remove key's keyed record and hand its owner to *owner_out, dropping nothing: the caller drops or keeps it after
-    // the guard. False when there is no record. Caller holds retired_room_guard; owner_out is never null.
-    bool   unlist_retired_room_locked(const unified_cache_key & key, mem_handle * owner_out) noexcept;
-    // Reserve record and tombstone slots for `n` more keyed listings in zone's group, so a listing inside a block
-    // that must not allocate normally finds its slots. Not a guarantee: the guard is dropped between this reserve and
-    // that listing, and a concurrent listing in the same group may use the slots. The listing's own reserve then
-    // allocates, and its bad_alloc leaves the entry on the finalize path (benign). Throws std::bad_alloc; false only
-    // for a zone with no group. Caller holds retired_room_guard.
-    bool   reserve_retired_room_slots_locked(vram_zone_id zone, size_t n);
-    // A record is reclaimable now: no lease, and every recorded event complete when polled without a wait
-    // (reclaim_event_ready_nonblocking). Caller holds retired_room_guard.
-    static bool retired_record_ready_nonblocking(const retired_room_record & r, bool after_device_drain = false);
-    // The zone-miss reclaim. Caller holds NO allocator group mutex, NOT retired_room_mutex_ and NOT
-    // deferred_frees_mutex_; it may hold rw_mutex_ and direct_stage_mutex_. Returns bytes released.
-    // after_device_drain: the caller drained every queue first (teardown), so the readiness query may be made on a
-    // profiling queue too.
-    size_t reclaim_retired_room(vram_zone_id zone, size_t bytes, bool after_device_drain = false);
-    // Erase the tombstones a reclaim left (keyed entries whose record it took). Caller holds rw_mutex_ unique.
-    void   sweep_reclaimed_tombstones_locked();
-    enum class zone_alloc_miss : uint8_t { NONE, NO_ROOM, CLOSED, PUBLICATION };
-    // zone_alloc's body, once, reporting why it returned null. The commit callback is written out as zone_alloc's
-    // declaration above writes it: the zone_registry_commit_fn alias is declared later in the class (uh 7217).
-    void * zone_alloc_once(vram_zone_id zone, size_t size, size_t align, uint64_t allocation_id,
-                           arena_authority::allocation_record * exact,
-                           bool (*registry_commit)(void *, const arena_authority::allocation_record &, void *) noexcept,
-                           void * registry_context, zone_alloc_miss * miss);
-```
-   `unified_cache_entry` gets one more field, after `retired_revivable`:
-```cpp
-    // Its room is in the lazy-reclaim list (retired_room_record), not in direct_alloc_owner. A hint guarded by
-    // rw_mutex_: the record, read under retired_room_guard, says whether the room is still there.
-    bool                  retired_room_listed    = false;
-```
-   Public, beside `zone_available` (uh 5656):
-```cpp
-    // Retired bytes in the zone's allocator group whose records are ready now / listed in all.
-    size_t zone_retired_ready_bytes(vram_zone_id zone) const;
-    size_t zone_retired_pending_bytes(vram_zone_id zone) const;
-    // Whether this thread holds retired_room_guard: a caller that may reach a reclaim asserts it does not.
-    bool   retired_room_held_by_me() const noexcept {
-        return retired_room_holder_.load(std::memory_order_relaxed) == std::this_thread::get_id();
-    }
-```
-   PRIVATE_TESTING, beside `test_retired_index_consistent` (uh 5850):
-```cpp
-    // Listed records in zone's allocator group, and whether key's device entry at layout has a keyed record.
-    size_t test_retired_room_count(vram_zone_id zone) const;
-    bool   test_expert_retired_room_listed(ggml_sycl_cache_id key, ggml_layout_mode layout) const;
-    // Reclaim every ready listed room of zone's group, as a miss for unbounded bytes would: the seam a test uses to
-    // stand in for a zone miss. Returns the bytes released.
-    size_t test_reclaim_retired_rooms(vram_zone_id zone) { return reclaim_retired_room(zone, SIZE_MAX); }
-    // Stand in for a failed retired-key insert, so the next finalize rebuilds the index.
-    void   test_mark_retired_index_incomplete() {
-        std::unique_lock<std::shared_mutex> lock(rw_mutex_);
-        retired_index_incomplete_ = true;
-    }
-```
-   Their bodies (round 10, F7), in uc beside `test_retired_index_consistent` (uc 17221) and under the same
-   `#if defined(GGML_SYCL_PRIVATE_TESTING)`. The second reads the keyed record, not the entry's `retired_room_listed`,
-   which a tombstone also carries (Ruling 12): a test that read the hint would report a reclaimed room as listed.
-```cpp
-size_t unified_cache::test_retired_room_count(vram_zone_id zone) const {
-    const size_t g = arena_allocator_group_index(zone);
-    if (g >= k_retired_room_groups) {
-        return 0;
-    }
-    retired_room_guard guard(*this);
-    return retired_rooms_[g].size();
-}
-
-bool unified_cache::test_expert_retired_room_listed(ggml_sycl_cache_id key, ggml_layout_mode layout) const {
-    const unified_cache_key cache_key = make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout);
-    retired_room_guard      guard(*this);
-    return find_keyed_retired_room_locked(cache_key) != nullptr;
-}
-```
-2. `zone_alloc` (uc 30976). Rename the current function to `zone_alloc_once`, with the trailing
-   `zone_alloc_miss * miss` parameter. Set `*miss` at each exit:
-   - CLOSED at uc 30984-30985 (`!arena_base_`), 31021 and 31124-31128;
-   - PUBLICATION where `arena_register_exact` or `arena_record_allocation_locked` fails (uc 31037-31049,
-     31072-31084, 31146-31157);
-   - NO_ROOM at uc 31103 and 31185.
-   Hoist the mint at uc 30990-30991 into the new wrapper, so a retry does not mint twice. The mint stays behind
-   today's first exit (uc 30983-30986): the wrapper repeats that exit before it mints, so a closed arena or an empty
-   request takes no retention identity, as today (round-4 M4). `zone_alloc_once` keeps the same test and reports it as
-   CLOSED. The wrapper keeps the declaration at uh 6621-6627 as it is:
-```cpp
-void * unified_cache::zone_alloc(vram_zone_id zone, size_t size, size_t align, uint64_t allocation_id,
-                                 arena_authority::allocation_record * exact,
-                                 bool (*registry_commit)(void *, const arena_authority::allocation_record &, void *) noexcept,
-                                 void * registry_context) {
-    if (exact) {
-        *exact = {};
-    }
-    // Today's first exit, ahead of the mint: a closed arena or an empty request mints no identity.
-    if (!arena_base_ || size == 0) {
-        return nullptr;
-    }
-    if (allocation_id == 0) {
-        allocation_id = unified_cache_mint_retention_identity();
-    }
-    if (allocation_id == 0) {
-        return nullptr;
-    }
-    zone_alloc_miss miss = zone_alloc_miss::NONE;
-    void *          ptr  = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context,
-                                           &miss);
-    // Only a zone out of room reclaims: a closed group or a failed publication would refuse again, and
-    // reclaiming for it would hand back room nobody asked for. Each pass reclaims the shortfall only: the bytes the
-    // zone lacks, or, when its free bytes already cover the request (a fragmentation miss), the request's size.
-    while (!ptr && miss == zone_alloc_miss::NO_ROOM) {
-        const size_t free = zone_available(zone);
-        const size_t want = free < size ? size - free : size;
-        if (reclaim_retired_room(zone, want) == 0) {
-            break;
-        }
-        ptr = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context, &miss);
-    }
-    return ptr;
-}
-```
-   The loop ends because each pass removes at least one record, or returns 0. The fragmentation risk is in Gotchas.
-   Reclaiming the shortfall, not `size`, keeps revivable rooms a request did not need (round-5 item 3: asking for
-   `size` on a zone that already held most of it took up to twice the request). T8b puts the deferred-free reclaim
-   ahead of the retired rooms in the same pass.
-3. Listing and the keyed-record helpers (uc, after `revive_retired_entry_locked`):
-```cpp
-bool unified_cache::list_retired_room_locked(const unified_cache_key & key, unified_cache_entry & entry, bool keyed) {
-    GGML_SYCL_WITNESS(retired_room_held_by_me(), "[LAZY-RECLAIM] listing a room without retired_room_mutex_");
-    alloc_metadata meta{};
-    // An optional-layout copy is never listed: its yield (finish_optional_layout_release,
-    // uc 12592-12665) finalizes the retire and takes each copy's owner back as a deferred free, then counts the copy
-    // freed only when its reference is the last; a record holding the owner would make every yield report 0 freed.
-    if (entry.retired_room_listed || entry.optional_layout || entry.storage_owner || entry.cache_budget_charged ||
-        entry.allocation_released_via_owner || !entry.direct_alloc_owner.valid() ||
-        !entry.direct_alloc_owner.owner_metadata(&meta) || !meta.zone_managed || meta.zone == vram_zone_id::COUNT) {
-        return false;
-    }
-    retired_room_record r{};
-    r.key       = key;
-    r.key_valid = keyed;
-    r.sequence  = ++retired_room_sequence_;
-    r.bytes     = entry.size;
-    r.entry     = keyed ? &entry : nullptr;
-    // One setter per retire: the latch fires where the entry's identity ends. An unkeyed record is
-    // listed by finalize_retired_entries_locked, which erases the entry and sets has_evictions_ itself
-    // (uc 17200-17203, unchanged), so its record carries false and the reclaim does not set it again. A keyed record
-    // is never walked by the finalize (it leaves retired_keys_), and its identity ends at the reclaim, so the
-    // reclaim is its one setter. Same predicate as uc 17200-17201; the listing refused storage_owner above.
-    r.latch     = keyed && entry.device_ptr && !entry.host_resident && !entry.optional_layout &&
-                  !entry.retired_by_expert_move;
-    if (entry.state == cache_entry_state::IN_PROGRESS && entry.has_ready_event) {
-        r.has_ready   = true;
-        r.ready_event = entry.ready_event;
-    }
-    if (entry.has_write_event) {
-        r.has_write   = true;
-        r.write_event = entry.last_write_event;
-    }
-    const size_t g = arena_allocator_group_index(meta.zone);
-    try {
-        retired_rooms_[g].reserve(retired_rooms_[g].size() + 1);
-        if (keyed) {
-            // The reclaim's tombstone push_back must never allocate: reserve a slot for every keyed record still
-            // listed, plus this one. size() + 1 alone would under-reserve once two keyed records are listed.
-            retired_room_reclaimed_keys_.reserve(retired_room_reclaimed_keys_.size() +
-                                                 retired_room_keyed_records_.load(std::memory_order_relaxed) + 1);
-        }
-    } catch (const std::bad_alloc &) {
-        return false;  // the entry stays on the finalize path; nothing has moved yet
-    }
-    r.owner = std::move(entry.direct_alloc_owner);
-    retired_rooms_[g].push_back(std::move(r));
-    retired_room_listed_bytes_[g].fetch_add(entry.size, std::memory_order_relaxed);
-    entry.retired_room_listed           = true;
-    entry.allocation_released_via_owner = true;  // release_entry_allocation_locked must not free the listed room
-    if (keyed) {
-        retired_room_keyed_records_.fetch_add(1, std::memory_order_release);  // its tombstone slot was reserved above
-    }
-    return true;
-}
-
-unified_cache::retired_room_record * unified_cache::find_keyed_retired_room_locked(
-    const unified_cache_key & key) noexcept {
-    for (std::vector<retired_room_record> & rooms : retired_rooms_) {
-        for (retired_room_record & r : rooms) {
-            if (r.key_valid && r.key == key) {
-                return &r;
-            }
-        }
-    }
-    return nullptr;
-}
-
-const unified_cache::retired_room_record * unified_cache::find_keyed_retired_room_locked(
-    const unified_cache_key & key) const noexcept {
-    return const_cast<unified_cache *>(this)->find_keyed_retired_room_locked(key);
-}
-
-bool unified_cache::unlist_retired_room_locked(const unified_cache_key & key, mem_handle * owner_out) noexcept {
-    GGML_SYCL_WITNESS(retired_room_held_by_me(), "[LAZY-RECLAIM] unlisting a room without retired_room_mutex_");
-    for (size_t g = 0; g < k_retired_room_groups; ++g) {
-        std::vector<retired_room_record> & rooms = retired_rooms_[g];
-        for (auto it = rooms.begin(); it != rooms.end(); ++it) {
-            if (it->key_valid && it->key == key) {
-                retired_room_listed_bytes_[g].fetch_sub(it->bytes, std::memory_order_relaxed);
-                *owner_out = std::move(it->owner);  // nothing dropped under the guard
-                rooms.erase(it);                    // noexcept moves (vector-compact.hpp's static_assert holds)
-                // a keyed record leaves without a tombstone; its slot stays spare
-                retired_room_keyed_records_.fetch_sub(1, std::memory_order_release);
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-bool unified_cache::reserve_retired_room_slots_locked(vram_zone_id zone, size_t n) {
-    if (zone == vram_zone_id::COUNT) {
-        return false;
-    }
-    const size_t g = arena_allocator_group_index(zone);
-    retired_rooms_[g].reserve(retired_rooms_[g].size() + n);
-    retired_room_reclaimed_keys_.reserve(retired_room_reclaimed_keys_.size() +
-                                         retired_room_keyed_records_.load(std::memory_order_relaxed) + n);
-    return true;
-}
-```
-   A keyed record is found by a linear scan of the group lists. The lists hold only retired rooms, and a lookup runs
-   once per revive, lease or erase of a listed entry, never per token; if a profile shows the scan, a key index under
-   the same guard is the follow-up.
-   **Its size at a real teardown (round 10d, m7).** The GPT-OSS B50 gate's teardown erases 2619 cache entries. Step
-   3b runs the scan only for an entry whose `retired_room_listed` hint is set, so the cost is (listed entries erased)
-   x (records listed), at most 2619 x 2619, about 6.9 million key compares, under `rw_mutex_` and the guard, once per
-   model teardown. How many of the 2619 are listed at that teardown was not measured. No index is added: an index
-   must change at every list, unlist, reclaim (`vector_compact_visit` moves records) and tombstone sweep, under the
-   same guard, and its own allocation could throw inside `unlist_retired_room_locked`, which is `noexcept`; that is a
-   second structure to keep exact for a cost paid once per model unload and never on a decode or prompt path. If the
-   lead's teardown timing shows the scan, the index is the follow-up named above.
-
-   Where the listing is called:
-   - **Keyed records (revivable retires).** In `retire_expert_entry_exact`, right after T7's
-     `retired_revivable = ...` line (inside the same `rw_mutex_` scope), when the revival is REVIVABLE:
-```cpp
-                if (pair.second.retired_revivable) {
-                    retired_room_guard g(*this);
-                    if (list_retired_room_locked(pair.first, pair.second, /*keyed=*/true)) {
-                        // The list owns it now; the finalize no longer walks it.
-                        retired_keys_.erase(pair.first);
-                    }
-                }
-```
-     With the kept entry listed and its key out of `retired_keys_`, 7a's `if (kept_count == 0)` skip of the retire's
-     finalize is no longer needed for the kept entry. Remove it in the same hunk, so that the copies the same call
-     retired are finalized in the call again.
-     Keep `retired_pending_count_` counting it, so `retired_pending_count_ == |retired_keys_| + keyed records` holds.
-     Update `test_retired_index_consistent` (uc 17221-17237) to accept a retired entry that has `retired_room_listed`
-     and is absent from the set. Under `retired_room_guard` it also checks step 6's invariant (round 3, M-e):
-     `retired_room_keyed_records_` equals the number of `key_valid` records across every list, and
-     `retired_room_reclaimed_keys_.capacity() >= retired_room_reclaimed_keys_.size() + retired_room_keyed_records_`.
-     Every mock case that already calls it (T7's and T8a's) then pins the invariant after each listing, reclaim,
-     unlist and sweep.
-   - **The index rebuild skips listed entries (round 10, F2).** `complete_retired_index_locked` (uc 17109-17127)
-     re-inserts every retired entry into `retired_keys_` when `retired_index_incomplete_` is set, keyed listed entries
-     and tombstones included. That breaks the invariant above, and the next finalize would erase a keyed listed
-     entry, unlisting its record and dropping its owner: a revivable room freed early. Its loop body (uc 17119-17121)
-     becomes:
-```cpp
-            // A listed entry (keyed room or tombstone) is the list's or the sweep's, never the finalize's.
-            if (pair.second.retired && !pair.second.retired_room_listed) {
-                retired_keys_.insert(pair.first);
-            }
-```
-     The consistency test above then holds after a rebuild too. RED: T8a's
-     `lazy_index_rebuild_skips_listed_rooms` (mock, model id 942) lists one keyed room, sets the incomplete flag
-     through a new PRIVATE_TESTING `test_mark_retired_index_incomplete()` (`retired_index_incomplete_ = true` under
-     `rw_mutex_` unique), runs `process_deferred_frees_public()`, and checks the record is still listed and
-     `test_retired_index_consistent()` holds. Without the skip the finalize erases the entry and the record goes.
-   - **Unkeyed records (non-revivable).** In `finalize_retired_entries_locked`, at uc 17181, the release becomes:
-```cpp
-        bool listed = false;
-        {
-            retired_room_guard g(*this);
-            listed = list_retired_room_locked(key, entry, /*keyed=*/false);
-        }
-        if (!listed) {
-            release_entry_allocation_locked(entry);
-        }
-```
-     where `key` is the finalize loop's key for `entry`. The latch, remap, erase and bump that follow are unchanged:
-     the finalize's latch (uc 17200-17203) stays the only setter for an unkeyed record, whose `r.latch` is false
-     (step 3), so a reclaim of it never sets `has_evictions_` a second time. A keyed record's latch is set once, by
-     the reclaim (step 4's `if (latch)`).
-     Only the entry's identity goes, and the room waits for a miss.
-4. Readiness and reclaim:
-```cpp
-bool unified_cache::retired_record_ready_nonblocking(const retired_room_record & r, bool after_device_drain) {
-    if (r.entry != nullptr && r.entry->in_use_count.load() != 0) {
-        return false;  // a lease, counted under the same guard by whoever took it
-    }
-    if (r.has_ready && !reclaim_event_ready_nonblocking(r.ready_event, after_device_drain)) {
-        return false;
-    }
-    return !r.has_write || reclaim_event_ready_nonblocking(r.write_event, after_device_drain);
-}
-
-size_t unified_cache::reclaim_retired_room(vram_zone_id zone, size_t bytes, bool after_device_drain) {
-    // Until the expert pointer table holds a lease per publication, a graph in flight may still
-    // read a retired expert's pages through it.
-    if (g_graph_compute_active.load(std::memory_order_acquire)) {
-        return 0;
-    }
-    const size_t            g = arena_allocator_group_index(zone);
-    std::vector<mem_handle> released;
-    size_t                  taken = 0;
-    bool                    latch = false;
-    {
-        retired_room_guard guard(*this);
-        try {
-            released.reserve(retired_rooms_[g].size());
-        } catch (const std::bad_alloc &) {
-            return 0;
-        }
-        ggml_sycl::vector_compact_visit(retired_rooms_[g], [&](retired_room_record & r) {
-            if (taken >= bytes || !retired_record_ready_nonblocking(r, after_device_drain)) {
-                return false;
-            }
-            taken += r.bytes;
-            latch = latch || r.latch;
-            retired_room_listed_bytes_[g].fetch_sub(r.bytes, std::memory_order_relaxed);
-            if (r.key_valid) {
-                // The entry stays in entries_ as a tombstone until a rw_mutex_ holder erases it; it is retired, so no
-                // resolver reaches it, and its record's absence makes every revive and lease refuse it.
-                retired_room_reclaimed_keys_.push_back(r.key);  // reserved by the listing: never allocates
-                retired_room_keyed_records_.fetch_sub(1, std::memory_order_release);  // its slot is now the tombstone
-            }
-            released.push_back(std::move(r.owner));  // moved out as the visit's last step (vector-compact.hpp 20-26)
-            return true;
-        });
-    }
-    if (taken == 0) {
-        return 0;
-    }
-    if (latch) {
-        has_evictions_.store(true, std::memory_order_release);
-    }
-    cache_generation_bump();  // a stale handle on a reclaimed key resolves to null, never to the new tenant
-    size_t freed = 0;
-    for (mem_handle & owner : released) {
-        const size_t extent = owner.size();
-        if (owner.reset_owned_allocation().released()) {
-            freed += extent;
-        }
-    }
-    return freed;
-}
-```
-   The reclaim never writes the entry: it runs without `rw_mutex_`, and the entry's fields are under it. The record
-   is what says the room is there. `revive_retired_entry_locked` (7b) gains, after its state checks and before
-   `unretire_entry_locked`:
-```cpp
-    if (entry.retired_room_listed) {
-        retired_room_guard g(*this);
-        if (!unlist_retired_room_locked(it->first, &entry.direct_alloc_owner)) {
-            return false;  // reclaimed: the hit path erases the tombstone before the miss allocates
-        }
-        entry.retired_room_listed           = false;
-        entry.allocation_released_via_owner = false;
-    }
-```
-3c. **The hit path erases a tombstone before the miss allocates (round 10, F1).** At 9f4b7c0e3 a re-stage of a key whose
-   room was reclaimed would allocate, fill, and then be refused at the publication, which refuses any retired entry
-   under the key (uc 10712-10717 → `can_replace_cache_entry_locked` uc 9859-9878 → `defer_unpublished_ptr_until_event`),
-   until the next sweep. So in 7b's revive block of `direct_stage_expert` (after the hit block, 7b step 2), under the
-   `direct_stage_mutex_` and `rw_mutex_` it holds, add an `else` arm to
-   `if (it != entries_.end() && revive_retired_entry_locked(it, layout))`:
-```cpp
-            if (it != entries_.end() && it->second.retired && it->second.retired_room_listed) {
-                bool keyed_record = false;
-                {
-                    retired_room_guard g(*this);
-                    keyed_record = find_keyed_retired_room_locked(cache_key) != nullptr;
-                }
-                if (!keyed_record) {
-                    // A tombstone: a miss reclaimed its room. Erase it now, so this stage's miss
-                    // publishes instead of being refused at the publication (can_replace_cache_entry_locked()).
-                    remap_or_erase_id_mapping_locked(key, cache_key);
-                    (void) erase_entry_locked(it);  // finds no record; its key stays queued for the sweep, which skips it
-                    it = entries_.end();
-                }
-            }
-```
-   Every entry that stays in `entries_` under a direct-stage key with `retired_room_listed` set was listed keyed, under
-   `retired_revivable` (T8a's keyed listing, T18c's device retire), so 7b's `kept_at_key` test admits every tombstone
-   this arm erases.
-
-   A listed entry with a record that the revive refused (a layout or state mismatch; 7b compares no size and no source)
-   is not a tombstone and is left alone: the miss still refuses it by name, as 7a says. The guard is dropped before
-   `erase_entry_locked`, which takes it itself (step 3b), so the order stays L4. The tombstone's key stays in
-   `retired_room_reclaimed_keys_`, and a later live or newly listed entry under the same key must not be erased by the
-   sweep: step 5's sweep therefore erases only an entry that has no keyed record under the guard (its code below checks
-   it). `retired_room_listed` is written only under `rw_mutex_`: by the listing, the revive, a demote or keyed unlist
-   (T18b, T18c) and the tombstone erase (this step and the sweep).
-
-3a. **The listed entry must not be releasable.** With its owner moved out and `device_ptr` still set,
-   `release_entry_allocation_locked` (uc 16851-16919) would skip the owner branch (16867) and reach `vram_owns(ptr)`
-   -> `zone_free(arena_zone, ptr)` (16889-16894): a free of a room the list owns, or after a reclaim, of a new
-   tenant's room. Every teardown, model reset and weight reclaim that releases entries would do it. So
-   `list_retired_room_locked` sets the existing early-return flag `entry.allocation_released_via_owner = true`
-   (tested at uc 16857, the early return at 16858), and the revive clears it. Budget: the owner branch subtracts
-   `saturating_sub_used(entry.size)` when `cache_budget_charged` (uc 16876). Direct-staged entries are not charged:
-   the flag defaults to false (uh 4510), and the direct-stage paths never set it. It is set by `ensure_cached` (uc
-   9489, 9687; true unless host resident), `allocate_slot` (uc 13648; true unless pool-allocated) and
-   `ensure_cached_alloc` (uc 27054, 27133; true) (corrected in round 10d: an earlier text named only the last two, and
-   cited uh 6565, which is about `allocate_slot`'s arena entries). So the listing refuses an entry with
-   `cache_budget_charged` set, which leaves it on the finalize path, and no re-charge API is needed.
-3b. **Erasing a listed entry unlists its record.** `erase_entry_locked` (uc 17091) frees the node `r.entry` points to.
-   Its body becomes:
-```cpp
-unified_cache::entry_map::iterator unified_cache::erase_entry_locked(entry_map::iterator it) noexcept {
-    // A listed entry's room goes with it: the record names this node, which the erase frees. The owner is dropped
-    // after the guard, under rw_mutex_ only, which its release does not take (Gotchas, lock rules).
-    mem_handle listed_owner;
-    if (it->second.retired_room_listed) {
-        retired_room_guard g(*this);
-        (void) unlist_retired_room_locked(it->first, &listed_owner);
-    }
-    if (listed_owner.valid()) {
-        // The room is freed behind the entry's last write, as release_entry_allocation_locked frees
-        // every other entry (uc 16867-16877), not by the owner's destructor here.
-        managed_alloc_ref ref{};
-        ref.ptr      = it->second.device_ptr;
-        ref.size     = it->second.size;
-        ref.device   = listed_owner.device();
-        ref.alloc_id = listed_owner.debug_info().canonical_allocation_id;
-        ref.owner    = listed_owner;
-        try {
-            enqueue_deferred_free(ref, it->second.has_write_event ? it->second.last_write_event : sycl::event{});
-        } catch (const std::bad_alloc &) {
-            // No room to queue it: listed_owner is dropped at the return. Every caller has read the entry's ready
-            // event complete first, and a direct-staged entry's write event is its ready event (uc 10699-10707).
-        }
-    }
-    if (it->second.retired) {
-        const size_t previous = retired_pending_count_.fetch_sub(1, std::memory_order_acq_rel);
-        GGML_ASSERT(previous != 0 && "retired entry erased without matching retirement count");
-        retired_keys_.erase(it->first);
-    }
-    return entries_.erase(it);
-}
-```
-   `listed_owner` is destroyed at the return, after the guard; the queued free holds its own copy in `ref.owner`, so
-   the block goes back when a miss or a walk takes that free, or, when the erase is a model-scoped reclaim's, in that
-   same call (T6 step 8 waits and releases the frees queued when it is called; round 10c, snapshot form round 10d). In
-   `reclaim_weight_entries` T6 step 2b's `release_entry_allocation_locked(entry)` runs first and returns at once for
-   a listed entry (`allocation_released_via_owner`, 3a), so this erase is the one release of its room. Unlike T7's
-   note, `erase_entry_locked` does change here.
-   **Why the queue (round 10, F8, the stricter option).** Every caller that can reach a keyed listed entry checks its
-   lease and its ready event first (r8a F8: `drop_expert_entry` uc 11493-11507, `drop_expert_entries_for_tensor_layout`
-   uc 12732-12742, the finalize uc 17157-17176, `reclaim_weight_entries` uc 17984-17996, shutdown uc 8964), so a
-   direct-dropped owner would be safe today. That safety would then rest on the callers' checks and on T4a/T4b's
-   pointer-table leases, which this erase cannot see; the queue makes the erase obey the same rule as every other
-   release, whoever calls it. What the queue covers is the entry's writer. A reader that holds no lease is no more
-   covered here than in any release; that cover is T6's premise (readers hold leases), not this step's. The profiling
-   rule holds: this is an ordinary deferred free with an event, and T6 step 5b (which T8a follows) records the event
-   unprobed on a profiling run, so nothing here reads an event under `rw_mutex_`. Lock order: the guard is dropped
-   before the enqueue, which takes `deferred_frees_mutex_` under `rw_mutex_` alone (L4: rw -> deferred). No caller of
-   `erase_entry_locked` holds `deferred_frees_mutex_` (read at 9f4b7c0e3: the finalize at uc 12630 and 17255 runs
-   before the deferred lock is taken at 12632 and 17260). The `try` keeps the function `noexcept`.
-5. Tombstone sweep: a new helper `sweep_reclaimed_tombstones_locked()` (rw_mutex_ unique; defined here and called
-   first in `finalize_retired_entries_locked`, uc 17130, and by T9's boundary pass):
-```cpp
-void unified_cache::sweep_reclaimed_tombstones_locked() {
-    std::vector<unified_cache_key> reclaimed;
-    {
-        retired_room_guard g(*this);
-        try {
-            // A copy, not a swap: a swap would carry away the capacity the listings reserved for keyed records still
-            // listed, and their reclaim's push_back would then allocate inside vector_compact_visit.
-            reclaimed.assign(retired_room_reclaimed_keys_.begin(), retired_room_reclaimed_keys_.end());
-        } catch (const std::bad_alloc &) {
-            return;  // the tombstones stay queued for the next sweep; a tombstone is retired, so no resolver reaches it
-        }
-        retired_room_reclaimed_keys_.clear();  // keeps the capacity
-    }
-    for (const unified_cache_key & key : reclaimed) {
-        const auto it = entries_.find(key);
-        if (it == entries_.end() || !it->second.retired || !it->second.retired_room_listed) {
-            continue;  // already erased (the hit path's erase), or a live entry published under the key since
-        }
-        bool keyed_record = false;
-        {
-            retired_room_guard g(*this);
-            keyed_record = find_keyed_retired_room_locked(key) != nullptr;
-        }
-        if (!keyed_record) {  // a key re-listed since its tombstone was queued is a room, not a tombstone
-            remap_or_erase_id_mapping_locked(key.id, key);
-            (void) erase_entry_locked(it);
-        }
-    }
-}
-```
-   No generation bump is needed, because the reclaim bumped it. The sweep copies the keys and `clear()`s the
-   vector, which keeps its capacity; the copy is the sweep's only allocation, made under `rw_mutex_` outside any
-   allocation-free block, and a `bad_alloc` there only defers the sweep. That includes the teardown's sweep in step
-   10's ALL_READY branch: under an out-of-memory there, the reclaimed rooms are already freed but their tombstones stay
-   in `entries_` as retired entries, so the teardown census can count them; the next sweep (or the cache's
-   destruction) erases them.
-6. Reserving `retired_room_reclaimed_keys_` (round 3, M-e): the invariant is `capacity() >= size() +
-   retired_room_keyed_records_` under the guard. A keyed listing reserves `size() + retired_room_keyed_records_ + 1`
-   and then increments the count; a reclaim's `push_back` turns one counted slot into a tombstone and decrements it;
-   an unlist decrements it and leaves a spare slot; the sweep's `clear()` keeps the capacity. So the `push_back` in
-   the reclaim never allocates. `reserve_retired_room_slots_locked` reserves `size() + retired_room_keyed_records_ +
-   n` for the same reason.
-7. `evict_one` (uc 14877): add `if (entry.retired) { continue; }` as the first statement of the loop. A retired entry
-   is the list's or the finalize's, and evicting it would release a room the list owns.
-8. `ensure_cached` (uc 9303) and `allocate_slot` (uc 13492): change `if (it != entries_.end())` to
-   `if (it != entries_.end() && !it->second.retired)`. In `allocate_slot`, also add a retired entry to the
-   "evict old entry" refusal branch, so it returns nullptr rather than releasing a listed room.
-9. The room figures and the accessors:
-```cpp
-size_t unified_cache::zone_retired_ready_bytes(vram_zone_id zone) const {
-    if (zone == vram_zone_id::COUNT) {
-        return 0;
-    }
-    const size_t       g     = arena_allocator_group_index(zone);
-    size_t             ready = 0;
-    retired_room_guard guard(*this);
-    for (const retired_room_record & r : retired_rooms_[g]) {
-        if (retired_record_ready_nonblocking(r)) {
-            ready += r.bytes;
-        }
-    }
-    return ready;
-}
-
-size_t unified_cache::zone_retired_pending_bytes(vram_zone_id zone) const {
-    return zone == vram_zone_id::COUNT ?
-               0 :
-               retired_room_listed_bytes_[arena_allocator_group_index(zone)].load(std::memory_order_relaxed);
-}
-```
-   On a profiling queue `zone_retired_ready_bytes` reads every record with an event as not ready (Ruling 13) until a
-   miss has observed it (T8g's `events_done`), so the room reads low there, the safe side. The two test accessors (under `GGML_SYCL_PRIVATE_TESTING`) take the guard and
-   count `retired_rooms_[g].size()`, or search for `make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout)`
-   with `find_keyed_retired_room_locked`.
-10. **Teardown drains the lists (Ruling 14).** A listed owner is a live allocation: `arena_destroy` (uc 32169) and the
-   shutdown census refuse on it, so this task, which creates the lists, also drains them at teardown.
-   - uh 5384, the public declaration (its comment at uh 5378-5383 stays until T10), becomes:
-```cpp
-    // Who frees what. DEFERRED_WALK is the pre-lazy-reclaim walk, and every existing caller keeps it.
-    // ALL_READY, teardown's only, also reclaims every ready listed room and may query a profiling queue's events,
-    // because its callers have waited for the device.
-    enum class reclaim_scope : uint8_t { DEFERRED_WALK, ALL_READY };
-    void process_deferred_frees_public(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);
-```
-     and uh 6736, the private declaration, becomes
-     `void process_deferred_frees_locked(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);`.
-   - uc 17240-17248:
-```cpp
-void unified_cache::process_deferred_frees_public(reclaim_scope scope) {
-    if (unified_cache_is_graph_compute_active()) {
-        return;
-    }
-    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
-    process_deferred_frees_locked(scope);
-}
-
-void unified_cache::process_deferred_frees_locked(reclaim_scope scope) {
-```
-   - In `process_deferred_frees_locked`, the deferred walks (uc 17260 to the end of the host walk) run under
-     `std::lock_guard<std::mutex> deferred_lock(deferred_frees_mutex_)` at function scope. Wrap them, from the
-     `deferred_lock` line to the end of the host walk, in `{` `}` braces so the lock is released at the closing brace,
-     and append after it:
-```cpp
-    if (scope == reclaim_scope::ALL_READY) {
-        // Teardown only: both callers have waited for the device, so the reclaim may query a profiling queue.
-        // rw_mutex_ is held, which the reclaim allows (lock order above); deferred_frees_mutex_ is not.
-        for (const vram_zone_id z : { vram_zone_id::WEIGHT, vram_zone_id::ONEDNN, vram_zone_id::RUNTIME,
-                                      vram_zone_id::SCRATCH }) {
-            (void) reclaim_retired_room(z, SIZE_MAX, /*after_device_drain=*/true);
-        }
-        sweep_reclaimed_tombstones_locked();  // the reclaim's tombstones, so the census sees no retired entry for them
-    }
-```
-     T8c adds the host zones to this branch.
-   - uc 8747 (`shutdown_resources`, after `drain_all_queues_noexcept()` at uc 8712) and uc 33167
-     (`release_for_no_live_model`, after `submit_barrier_all().wait()` at uc 33139) become
-     `process_deferred_frees_public(reclaim_scope::ALL_READY);`. Both have waited for the device, which is what makes
-     `after_device_drain = true` true; every record left unready is a leased one, a real holder.
-   - The closed-zone case: after `arena_abandon()` the reclaim still drops each listed owner, whose release returns the
-     block to the abandoned arena's allocator; `arena_destroy` then finds no live owner.
-   - The last-release gate, `tests/test-sycl-last-release-source.py`. RED: with the uc 33167 edit applied and the gate
-     unchanged, `check_member` returns "the member's steps are out of order" and "the member does not drain exactly
-     once", because `"process_deferred_frees_public();"` no longer occurs in the member. GREEN, in the gate:
-     - before `MEMBER_ORDER` (258), add
-       `TEARDOWN_DRAIN = "process_deferred_frees_public(reclaim_scope::ALL_READY);"`;
-     - `MEMBER_ORDER`'s fifth item (263) becomes `TEARDOWN_DRAIN`;
-     - 417 becomes `if body.count(TEARDOWN_DRAIN) != 1:`;
-     - the three mutants that name the drain use `TEARDOWN_DRAIN` in place of the literal
-       `"process_deferred_frees_public();"` (round-4 M1: every replacement string spelled out). Each still asserts
-       that `check_member` reports an error. The bodies become:
-```python
-def test_witness_member_releases_before_the_barrier():
-    m = mutate_in(UC, MEMBER_SIG, "submit_barrier_all().wait();", "")
-    assert check_member(mutate_in(m, MEMBER_SIG, TEARDOWN_DRAIN, "submit_barrier_all().wait(); " + TEARDOWN_DRAIN),
-                        UH)
-
-
-def test_witness_member_drains_after_the_teardown():
-    m = mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, "")
-    assert check_member(mutate_in(m, MEMBER_SIG, "arena_released_.store(true, std::memory_order_release);",
-                                  TEARDOWN_DRAIN + " "
-                                  "arena_released_.store(true, std::memory_order_release);"), UH)
-
-
-def test_witness_member_waits_twice():
-    assert check_member(mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, TEARDOWN_DRAIN + " queue_.wait();"), UH)
-```
-       In order: 841-842's search string `"process_deferred_frees_public();"` becomes `TEARDOWN_DRAIN` and its
-       replacement `"submit_barrier_all().wait(); process_deferred_frees_public();"` becomes
-       `"submit_barrier_all().wait(); " + TEARDOWN_DRAIN`; 846's search string becomes `TEARDOWN_DRAIN`; the split
-       literal at 848, `"process_deferred_frees_public(); "`, becomes `TEARDOWN_DRAIN + " "`. Python joins the two
-       adjacent literals first, so `TEARDOWN_DRAIN + " " "arena_released_..."` reads as
-       `TEARDOWN_DRAIN + (" " "arena_released_...")`, the same string as before; 853's search string becomes
-       `TEARDOWN_DRAIN` and 854's replacement `"process_deferred_frees_public(); queue_.wait();"` becomes
-       `TEARDOWN_DRAIN + " queue_.wait();"`.
-     - Add one mutant after them:
-```python
-def test_witness_member_drains_with_the_default_scope():
-    """A default walk leaves the listed rooms to arena_destroy, which refuses on a live owner."""
-    assert check_member(mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, "process_deferred_frees_public();"), UH)
-```
-       Checked on a scratch copy of the tree with the uc 33167 edit and these gate edits: the gate's 86 pytest cases
-       pass, the four drain mutants among them (`mutate_in` asserts each search string is in the member, so none
-       passes vacuously).
-11. **The canonical lock inventory (round-3 I-C; reordered in round 3 after the coordinator's L4 ruling).**
-   `docs/design/sycl-canonical-memory-architecture.md` §12.5 says its table "is exhaustive" (line 1612) and that an
-   unclassified lock is a failing census item. Its tie-break column orders same-rank locks by "listed lock ordinal", so
-   the L4 row's listed order is the lock order. In the L4 row (line 1598), replace
-   `` per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and
-   taken by the enqueue paths), `managed_allocs_mutex_`, `direct_stage_mutex_`, `layer_state_mutex_`, `` with
-   `` per-device `unified_cache::rw_mutex_`, `unified_cache::direct_stage_mutex_`, `unified_cache::retired_room_mutex_`
-   (the retired-room lists; never held around an owner release or an allocator group mutex),
-   `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths),
-   `managed_allocs_mutex_`, `layer_state_mutex_`, ``
-   and leave every other entry where it is (`marked_set_mutex_` stays last).
-   - **The reorder corrects the row to the order the code already takes.** At fdc64e955 the row lists
-     `deferred_frees_mutex_` before `direct_stage_mutex_`, but the code nests them the other way. The fixed nestings:
-     - `rw_mutex_ -> direct_stage_mutex_`: `evict_one` takes `direct_stage_mutex_` (uc 15056) under the unique
-       `rw_mutex_` its callers hold (`evict` uc 14774 -> 14782, `ensure_cached` uc 9290, `allocate_slot` uc 13482,
-       uc 18484 -> 18496).
-     - `direct_stage_mutex_ -> deferred_frees_mutex_`: the direct-stage replace path holds both locks (uc 10513-10515)
-       and calls `release_entry_allocation_locked` (uc 10554), which enqueues a deferred free under
-       `deferred_frees_mutex_` (uc 16874-16875 -> 16959, 16985, 17010).
-     - `rw_mutex_ -> deferred_frees_mutex_`: uc 12629-12632.
-     Every other site that holds both `direct_stage_mutex_` and `rw_mutex_` takes them together with `std::lock`
-     (uc 10513-10515, 10682-10684, 10951-10953, 11621-11623, 11717-11719, 11774-11776, 11896-11898, 11982-11984,
-     12115-12117, 12271-12273, 12432-12434, 12528-12530, 12906-12908, 17755-17757, 17766-17768), which fixes no order.
-     The comments at uc 18089-18090 and 18382-18384 point opposite ways and fix no order either. The first says nesting
-     `direct_stage_mutex_` inside `rw_mutex_` would invert the order; the second says taking `rw_mutex_` while holding
-     `direct_stage_mutex_` would. Neither site nests the two.
-   - `managed_allocs_mutex_` (uc 28300, 28341, 28356) and `layer_state_mutex_` (uc 14635-14712) keep their places. Each
-     is taken alone in uc: nothing is acquired under either, and `allocate()` cannot run under `rw_mutex_`, because
-     it takes it through `evict_and_flush` (uc 28257). `release_layer` drops `layer_state_mutex_` before
-     `unpin_layer_weights` takes `rw_mutex_` (uc 14727).
-   - T23 drops `` `managed_allocs_mutex_`, `` from the same row; no edge orders the two tasks, so whichever merges
-     second rebases over the other's edit. After this step the row reads `rw_mutex_`, `direct_stage_mutex_`,
-     `retired_room_mutex_`, `deferred_frees_mutex_`, `managed_allocs_mutex_`, `layer_state_mutex_`, ..., and T23's
-     removal leaves the other five in that order.
-   - `tests/test-sycl-marked-set-lock-order-gate.py` reads this row by position only for `marked_set_mutex_` (last
-     in L4, 436-438) and `pinned_chunk_pool::mutex_` (first in L5, 439-441). Its census (`canon_census_names`,
-     405-416) picks up `retired_room_mutex_` by name. The reorder leaves both position checks true.
-
-12. **The mid-load replan comment and its trace figure (round 11, MID_LOAD_REPLAN note; round 12, I-2 and m5).**
-    From this task, rooms listed by an earlier plan survive `MID_LOAD_REPLAN` (head, "What `MID_LOAD_REPLAN` leaves
-    allocated"), which the comment at gs 48456-48460 does not allow for. That comment has two sentences:
-    "S1 can be reached more than once during model load as early and final inventory snapshots arrive." and "The
-    final plan must own the materialized weight zone; keeping early-plan entries and freeing them piecemeal fragments
-    the TLSF arena enough to reject later planned experts even when total free bytes are sufficient."
-    - gs: keep the first sentence, and the second up to and including its semicolon ("The final plan must own the
-      materialized weight zone;"). Replace the clause after the semicolon with: "the reset below frees the early
-      plan's live entries in one call, so they are not freed piecemeal (which fragments the TLSF arena enough to
-      reject later planned experts even when total free bytes are sufficient), and the early plan's listed retired
-      rooms stay listed until a zone miss while the final plan stages takes them, only its shortfall." Re-wrap only
-      those comment lines (48456-48460). No other gs line changes: the next comment (gs 48463-48467) points at "the
-      TLSF fragmentation the comment above warns about", which the kept parenthesis still names (round 13, m-1).
-    - uc, `reclaim_weight_entries`: read the WEIGHT group's listed rooms at the call, beside `weight_used_before`
-      (uc 18021), with no cache lock held there (the function's first lock is `direct_stage_mutex_` at uc 18038), and
-      only when the trace is on:
-```cpp
-    // The WEIGHT group's listed retired rooms at the call: what an earlier plan left for the next plan's misses.
-    size_t listed_rooms_before = 0;
-    size_t listed_bytes_before = 0;
-    if (trace_reset) {
-        const size_t       g = arena_allocator_group_index(vram_zone_id::WEIGHT);
-        retired_room_guard guard(*this);
-        listed_rooms_before = retired_rooms_[g].size();
-        for (const retired_room_record & r : retired_rooms_[g]) {
-            listed_bytes_before += r.bytes;
-        }
-    }
-```
-      and the trace at uc 18402-18411 prints them after `queued_free`. Its format text becomes
-      `"[UNIFIED-CACHE] reclaim weight entries(%s): entries seen=%zu erased=%zu preserved_live=%zu "`
-      `"queued_free=%.1f MB listed_rooms=%zu listed_room_bytes=%.1f MB direct_before weight=%zu expert=%zu "`
-      `"weight_zone used %.1f->%.1f MB avail %.1f->%.1f MB largest %.1f->%.1f MB\n"`, with
-      `listed_rooms_before, listed_bytes_before / (1024.0 * 1024.0),` after `bytes_erased / (1024.0 * 1024.0),`.
-      The line is `GGML_LOG_INFO`, printed only when `moe_direct_trace_enabled()` (uc 11060-11070) reads
-      `GGML_SYCL_MOE_ROUTE_LOG` or `GGML_SYCL_MOE_DIRECT_LOG` as a non-zero integer (the answer is cached for the
-      process). `trace_reset` is that answer (uc 18020).
-    The lead's check of both is the acceptance line below.
-
-**Commit:** `sycl: a zone miss reclaims the oldest ready retired rooms of its allocator group, then retries`. Paths:
-uh, uc, gs (step 12's comment only), `tests/test-sycl-lazy-reclaim-mock.cpp`, `tests/test-sycl-last-release-source.py`,
-`docs/design/sycl-canonical-memory-architecture.md`, and the static-storage CSV if it changed.
-
-**Gotchas:**
-- **Source contracts (head rule, round 10).** Every source contract this task creates or extends follows the head's
-  "Source contracts" rule: it pins what each check's name claims, runs absence checks on comment-stripped text, and
-  gets a registered `--self-test` with mutants if it guards a safety property.
-- **Lock rules.** `reclaim_retired_room` must be entered with no allocator group mutex held. That is why
-  `zone_alloc` is split: the `lock_guard`s at uc 31019 and 31117 are inside `zone_alloc_once` and are released
-  before the reclaim.
-  - The reclaim drops owners after `retired_room_mutex_` is released. An owner release goes to the registry and then
-    `zone_free` (uc ~20666-20672 -> 31479), which takes the group mutex.
-  - Confirmed in the drafting read: the owner release path does not take `rw_mutex_`. The registry release reaches
-    `unified_cache_zone_free` (uc ~20666-20672), which calls `get_existing_cache_for_device` and `zone_free`, and that
-    takes only the group mutex (the `lock_guard`s 26 and 55 lines into `zone_free`, uc 31479). The proof is that today
-    `process_deferred_frees_locked` already drops managed owners while its caller holds `rw_mutex_` unique. The global
-    `g_cache_rw_mutex` (uc ~20560) is a separate lock. Do not enter a reclaim while holding it.
-  - `direct_stage_expert` runs no deferred-free pass before its hit test (uc 10290-10345, read), so T7's revive case
-    is not finalized first.
-  - A caller that may reach a reclaim and could hold the guard asserts `!retired_room_held_by_me()` first (T19a does).
-- **No waits (Ruling 13).** Every readiness query here goes through `retired_record_ready_nonblocking`, which calls
-  T6's `reclaim_event_ready_nonblocking`. On a queue without profiling that is a status poll. On a profiling queue it
-  reads not ready (the skip is counted by T8g's observe, once per call; round 10, F3), so until T8g a profiling run reclaims nothing on a miss and refuses by name
-  instead (T8g reads the candidates' events with the guard dropped); only a caller that drained the device first
-  (teardown, step 10's ALL_READY) passes `after_device_drain = true` and gets the query. Never call `event_complete` directly in this task, and never under an allocator group mutex.
-- **The graph gate.** The `g_graph_compute_active` early return keeps today's guarantee (uc 9291-9294) until T10.
-  While it holds, a miss during graph compute reclaims nothing; today's deferred walks also skip while a graph runs.
-  A model-scoped reclaim never read the gate; from 6b its same-call release does not either (6b, "The graph gate").
-- **Fragmentation.** The rule "oldest first, until enough bytes" frees the shortfall in total, not one contiguous
-  block. If the freed rooms are not adjacent, the retry misses again with free bytes that cover the request, and each
-  further pass takes the request's size from the next oldest. The worst case drains
-  the group's list for one request. Accepted, and named in T1's docs. `lazy_miss_with_scattered_rooms` pins that the
-  loop terminates, served or refused, and reclaims what it can.
-- **Room readers are not updated here** (fact 8). The KV-spill predicate (uc 21364-21368), `kv_layers_allocatable`
-  (uc 12486-12492) and the other placement readers still read listed bytes as used until T8e (the cache's readers)
-  and T8f (the backend's) move them to `zone_room`'s free + reclaimable; T8c corrects the host room. The swap driver's
-  refusal figures (gs 23385, 24521) stay the allocator's. Do not change the readers in this task.
-- **Ownership.** The record's `owner` is the only cache-side owner of the room. A weight lease minted on a listed
-  entry (T18b, T18c) carries no owner (the entry's is in the record), so what keeps the room is the lease's
-  `in_use_count`, which `retired_record_ready_nonblocking` reads under the same guard the lease was counted under.
-- **`reset_owned_allocation().released()` false.** Someone else still holds the owner, for example the retained store
-  of `retain_handles_until_event`. The bytes are not counted, the record is gone, and the holder frees the room when
-  its event completes. Do not reap the retained store from here: its reap must be called "with no L1-L5 lock held"
-  (mh 1061-1062), and a miss may be under `rw_mutex_`.
-- **What stays on the finalize path.** Entries whose room is not a zone owner keep the eager finalize: tensor-bulk
-  views (`storage_owner`, uc 16861-16865; T8c lists a registered host copy's), `layout_pool_` rooms, raw `vram_owns`
-  pointers (uc 16889-16894) and non-arena owners. Name them in T1 as a deviation.
-- **Comments and catches.** Code comments give reasons, never ticket ids. No new `catch (...)`: the `bad_alloc`
-  catches are typed.
-- **`vector_compact_visit` needs noexcept moves** (vector-compact.hpp 37-40, a `static_assert`). `retired_room_record`
-  holds a `unified_cache_key`, a `mem_handle` and two `sycl::event`s. `deferred_free_entry` already passes the assert
-  with a handle and an event. Confirm `unified_cache_key`'s move is noexcept (if it holds a `std::string`, it is). If
-  it is not, store a key index instead. The visit must move `owner` out as its last step (vector-compact.hpp 24-26),
-  after the `push_back` into the reserved `retired_room_reclaimed_keys_`. `unlist_retired_room_locked`'s
-  `vector::erase` relies on the same noexcept move.
-
-**Interfaces this task reads (fixed, no gate):**
-- T3: the mock binary, `make_mock`, `MOCK_DEVICE`, `settle`; the registered mock is the cache the zone API resolves by
-  device (fact 10), which is why every case runs on it.
-- T6: `reclaim_event_ready_nonblocking` and `last_write_event` as the retire's last-command event.
-- 7a: `expert_retire_revival`, `retired_revivable`, `test_expert_device_entry_retired`; 7b: `unretire_entry_locked`,
-  `revive_retired_entry_locked`. `lazy_key`, `lazy_state` and `lazy_drain` are T8a's own.
+**The rules, as they apply.**
+- Allocation only through the unified-cache APIs: neither part allocates device memory. The list holds owners
+  (`mem_handle` with an owned allocation); the miss releases them through `reset_owned_allocation()`.
+- Ownership only as a `mem_handle` or an `alloc_owner`: the record holds the entry's own `direct_alloc_owner`, moved,
+  never a raw pointer. The entry's `device_ptr` is kept as a transient view the revive republishes; no one reads it
+  while the record holds the owner.
+- A handle held until the event that last reads the allocation: a room is listed only when nothing leases its entry,
+  and a miss takes it only when its last write reads done and no other holder shares its owner.
+- No forced eviction, reaping or reset of a live handle: the miss takes only rooms whose entry is unleased and whose
+  owner the record holds alone.
+- Reclaim is lazy: nothing is listed or released at a free; the room is given back at a miss that needs it, a
+  teardown, or a release of the entry.
+- No host wait on a dispatch path: the miss polls; under graph compute it takes nothing.
+- Comments give reasons, never ticket ids or task numbers. C++17, 120 columns, `snake_case`. No new `catch (...)`: the
+  one new catch is `const std::bad_alloc &`.
 
 ---
 
+### Task 8a-1: A kept entry's room is listed, and stays listed until a revive, a release or a teardown (llama.cpp-0qj1)
+
+**Status:** not started; as the umbrella above.
+
+**Track:** C3  **Depends on:** 7a and 7b (merged); llama.cpp-qt6x (see the umbrella; 8a-1 itself takes no room
+away from a reader, so it could land before qt6x, but 8a-2 cannot).
+
+**Must merge before:** 8a-2. **Must merge with:** nothing.
+
+**File scope** (lines at `d4afdf0442`):
+- uh:
+  - `unified_cache_entry`, after `retired_revivable` (uh 4594): the field `retired_room_sequence`;
+  - public, before `process_deferred_frees_public()` (uh 5431): `enum class reclaim_scope { DEFERRED_WALK,
+    ALL_READY }` and the parameter;
+  - private, `process_deferred_frees_locked()` (uh 6788) gains the parameter; beside it `retired_room_record`,
+    `retired_room_list` and the helpers `list_retired_room_locked`, `retired_room_listed_locked`,
+    `take_back_retired_room_locked`, `release_retired_rooms_after_drain_locked`, `release_retired_room_owners`;
+  - `revive_retired_entry_locked` (uh 6798) loses `noexcept`;
+  - members after `retired_index_stale_keys_` (uh 8051): `retired_rooms_`, `retired_room_sequence_`,
+    `retired_room_mutex_`.
+- uc:
+  - `release_entry_allocation_locked` (uc 17348): take a listed room back before any release;
+  - `finalize_retired_entries_locked` (uc 17634): list a kept room instead of releasing it; leave a listed one while
+    its entry is still marked revivable;
+  - the new helpers, after the finalize;
+  - `process_deferred_frees_public` / `process_deferred_frees_locked` (uc 17746, 17754): the scope;
+  - `retire_expert_entry_exact` (uc 12036): `kept_count` goes (uc 12053, 12081, 12100); the un-mark arm takes a
+    listed room back;
+  - `revive_retired_entry_locked` (uc 12166): take the room back first; no `noexcept`;
+  - the three teardown drains: uc 9133, 27598, 33818.
+- `tests/test-sycl-lazy-reclaim-mock.cpp`: `lazy_revivable_retire_keeps_room` (mock 1407-1456 at `d4afdf0442`:
+  1442-1455 rewritten, and its title and comment), two new cases, the shutdown guard, `main`.
+- `tests/test-sycl-last-release-source.py`: the member's drain (MEMBER_ORDER 258-269, the drain at 263, the count at
+  417-418, the mutants at 841-854).
+- canon §12.5, the L4 row (canon 1617).
+- `docs/backend/sycl-memory-design.md` ("Terms", "Where reclaim happens", "Today's code").
+- `docs/backend/sycl-static-storage-inventory.csv` (regenerated).
+
+**The record and its key** (Q2). The finalize lists a kept entry's room: when it finds the entry retired, revivable
+and unleased, it moves the entry's `direct_alloc_owner` into a `retired_room_record` keyed by a new sequence number,
+and writes that number into the entry's `retired_room_sequence`. The record is the room's owner (Ruling 12: the keyed
+record is the mark of the room). The entry's sequence is a hint: written only under `rw_mutex_` held exclusively,
+read under it, never proof that the record is still there. Only a block the entry owns whole is listed: refused are a
+move's retire, a bulk view (`storage_owner`), an optional layout, a pool or budget-charged slot, a host-resident or
+non-DEVICE entry, an entry that records no write (c-hw23: its free must stay behind a barrier on every queue), and an
+owner that is not a WEIGHT zone block at `device_ptr`. A refused entry is released as any retired entry is.
+
+**Who meets a listed room, at 8a-1's tip** (Q3; every releaser at `d4afdf0442` goes through
+`release_entry_allocation_locked`, and 8a-1 makes that the one place a listed room comes back):
+
+| Path | `d4afdf0442` line | What it does with a listed room |
+|------|-------------------|---------------------------------|
+| A deferred-free pass, another key's retire, `finish_optional_layout_release` (every `finalize_retired_entries_locked`) | uc 17634 | Leaves it while the entry is still marked revivable (`retired_revivable && retired_room_listed_locked`), `continue`. A listed entry whose mark was cleared is released: the release takes the record back first. |
+| A revive (`direct_stage_expert`'s kept-key block) | uc 12166 | Takes the record back under the list's lock and revives the entry. |
+| A default retire of the key (the un-mark arm) | uc 12083-12088 | Takes the record back; the entry is then released as any retired entry is. |
+| A second REVIVABLE retire of the key | uc 12036 | Marks nothing (the entry is retired); the finalize leaves the room: DEFERRED. |
+| `drop_expert_entry`, `drop_expert_entries_for_tensor_layout`, `evict_one`, `finalize_evictions_locked`, `note_buffer_owner_dead`, `reclaim_weight_entries` (three modes) | uc 11968, 13212, 15516, 15600, 18263, 18863 | Each calls `release_entry_allocation_locked`, which takes the record back first and releases the owner as it was: queued behind the last write. |
+| `note_model_load_abort` | uc 18425 | Retires through `transition_to_retired_locked`, which refuses an already-retired entry, then runs the finalize, which lists a kept entry instead of releasing it. An aborted load's kept entry, released by the abort at `d4afdf0442`, now stays revivable until a revive, a default retire, a release, a miss or a teardown (FU1 is wider; T15 settles it). |
+| Shutdown, module unload, the last release | uc 9133, 27598, 33818 | `ALL_READY`: after the caller's drain every listed room is released, then the finalize erases each entry with nothing to release. |
+
+`retired_pending_count_` and `retired_keys_` count a listed entry as retired, as they count a kept entry at
+`d4afdf0442`: nothing about the count changes. An erase of a listed entry that skipped the choke point would leave its
+record, which still owns the block: the teardown releases it. No such erase exists at `d4afdf0442` (each erase of a
+retired entry above is preceded by the release).
+
+**Locks** (Q5). `retired_room_mutex_` guards the list alone and is a leaf: taken under `rw_mutex_` (and
+`direct_stage_mutex_` in the revive block, which takes both with `std::lock`), never under `deferred_frees_mutex_` or
+`marked_set_mutex_`; no other cache lock is taken under it (the teardown's readiness read under it is a SYCL status
+query), and no owner is dropped under it. The owners a teardown releases are dropped after the list's lock goes, under
+`rw_mutex_`, where the finalize already drops owners at `d4afdf0442`. 8a-2 adds a record handle's spin lock beneath
+it (8a-2, "Locks").
+
+**Acceptance criteria:**
+- [ ] RED, on `d4afdf0442` plus step 1, the mock fails with these lines and no other new FAIL (expected, not run;
+  score by message text, as 8a-2's RED says):
+  ```text
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1456: keep: a pass released the kept entry
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1457: keep: a pass gave the kept room back (got N, want S)
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1458: keep: a pass bumped the generation over a kept entry
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1507: another key: the other key's retire released the kept entry
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1508: another key: the kept entry is not the one entry pending (got 0, want 1)
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1515: another key: the pass gave the kept room back
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1554: second: the second revivable retire did not answer DEFERRED (got 1, want 3)
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1555: second: the second revivable retire released the kept entry
+  test-sycl-lazy-reclaim-mock: 8 failure(s)
+  ```
+- [ ] GREEN: the mock passes; the new lines read (expected, not run):
+  ```text
+  a revivable retire keeps its entry and its room through a deferred-free pass:
+    revivable retire: status=3 present=1 retired=1 revivable=1 pending=1 zone_available=S (staged S) generation moved=0
+    one pass: present=1 retired=1 revivable=1 pending=1 zone_available=S (staged S) generation moved=0
+    default retire and one pass: entry kept 0, pending=0 zone_available=B (before the stage B) generation moved=1
+  a kept entry's room survives another key's default retire:
+    other key's retire: status=2, kept entry present=1 retired=1 revivable=1 pending=1
+    one pass: zone_available=P (kept K, before the stages B)            <- K < P < B
+  a second revivable retire of a kept key keeps its entry and its room:
+    second revivable retire: status=3 (first 3) present=1 retired=1 revivable=1 pending=1 zone_available=K (kept K)
+  ...
+  a kept entry's room left for the shutdown:
+    kept for the shutdown: present=1 retired=1 revivable=1 zone_available=Z (start W)
+  shutdown: returned 1, state clean 1, census ok 1: ...
+  test-sycl-lazy-reclaim-mock: all ok
+  ```
+- [ ] Task 7's cases still pass (the lead's needles: see Gotchas for k2).
+- [ ] The source witness: `cat ggml/src/ggml-sycl/unified-cache.cpp | grep -c 'process_deferred_frees_public(reclaim_scope::ALL_READY)'` prints `2`, and `... | grep -c 'process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY)'` prints `1`.
+- [ ] `cat docs/design/sycl-canonical-memory-architecture.md | grep -c 'unified_cache::retired_room_mutex_'` prints `1`.
+- [ ] The contracts in step 3 pass with the return codes given there.
+- [ ] Implementer, host-only:
+  `./scripts/sycl-build.sh test-sycl-lazy-reclaim-mock && source /opt/intel/oneapi/setvars.sh --force && ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' --output-on-failure`.
+
+**Steps:**
+
+1. **RED: the cases.** No test-only declaration is new: the cases read `test_expert_device_entry_retired`,
+   `test_expert_device_entry_in_use` and `retired_pending_count_for_test`, which exist at `d4afdf0442`.
+```diff
+diff --git a/tests/test-sycl-lazy-reclaim-mock.cpp b/tests/test-sycl-lazy-reclaim-mock.cpp
+index d2048d037f..e77bb80e90 100644
+--- a/tests/test-sycl-lazy-reclaim-mock.cpp
++++ b/tests/test-sycl-lazy-reclaim-mock.cpp
+@@ -1403,9 +1403,10 @@ void * stage_a_zone_expert(unified_cache *            cache,
+ }
+ 
+ // A revivable retire withdraws the expert from lookup and keeps its entry, its room and its identity: no finalize, no
+-// generation bump. The next deferred-free pass finalizes it, gives the room back and bumps the generation.
++// generation bump. A deferred-free pass keeps them too. A default retire of the key and the pass after it release the
++// entry, give the room back and bump the generation.
+ void lazy_revivable_retire_keeps_room(unified_cache * cache, sycl::queue & q) {
+-    std::printf("a revivable retire keeps its entry and its room until a deferred-free pass:\n");
++    std::printf("a revivable retire keeps its entry and its room through a deferred-free pass:\n");
+     drain_deferred_frees(cache, q, "keep");
+     host_source src(q, 0x41);
+     CHECK(src.ptr != nullptr, "keep: malloc_host for the source failed");
+@@ -1442,17 +1443,122 @@ void lazy_revivable_retire_keeps_room(unified_cache * cache, sycl::queue & q) {
+     CHECK(cache_generation() == gen_staged, "keep: the revivable retire bumped the generation");
+     CHECK(cache->has_pending_deferred_frees(), "keep: a kept entry does not read as a pass owed");
+ 
+-    // The pass releases a kept entry as it releases any retired one: its fill is done and nothing holds it.
++    // A pass keeps the room: the entry's block is listed for a re-stage of its key or a zone miss, not released.
+     cache->process_deferred_frees_public();
+-    const bool kept_after_pass = cache->test_expert_device_entry_in_use(key, nullptr);
++    retired                       = false;
++    revivable                     = false;
++    const bool present_after_pass = cache->test_expert_device_entry_retired(key, &retired, &revivable);
++    std::printf(
++        "  one pass: present=%d retired=%d revivable=%d pending=%zu zone_available=%zu (staged %zu) generation "
++        "moved=%d\n",
++        present_after_pass ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0, cache->retired_pending_count_for_test(),
++        cache->zone_available(vram_zone_id::WEIGHT), avail_staged, cache_generation() != gen_staged ? 1 : 0);
++    CHECK(present_after_pass && retired && revivable, "keep: a pass released the kept entry");
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_staged, "keep: a pass gave the kept room back");
++    CHECK(cache_generation() == gen_staged, "keep: a pass bumped the generation over a kept entry");
++
++    // A default retire of the key withdraws the mark and takes the block back from the list. Its finalize queues the
++    // block's free behind the entry's last write, and one pass gives the room back and bumps the generation.
++    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "keep");
++    cache->process_deferred_frees_public();
++    const bool kept_after_default = cache->test_expert_device_entry_in_use(key, nullptr);
+     std::printf(
+-        "  one pass: entry kept %d, pending=%zu zone_available=%zu (before the stage %zu) generation moved=%d\n",
+-        kept_after_pass ? 1 : 0, cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT),
+-        avail_before, cache_generation() != gen_staged ? 1 : 0);
+-    CHECK(!kept_after_pass, "keep: the pass did not finalize the kept entry");
+-    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "keep: the pass left the kept entry counted pending");
+-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "keep: the pass did not give the room back");
+-    CHECK(cache_generation() != gen_staged, "keep: the finalize of the kept entry did not bump the generation");
++        "  default retire and one pass: entry kept %d, pending=%zu zone_available=%zu (before the stage %zu) "
++        "generation moved=%d\n",
++        kept_after_default ? 1 : 0, cache->retired_pending_count_for_test(),
++        cache->zone_available(vram_zone_id::WEIGHT), avail_before, cache_generation() != gen_staged ? 1 : 0);
++    CHECK(!kept_after_default, "keep: the default retire and a pass did not release the kept entry");
++    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "keep: the release left the entry counted pending");
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before,
++             "keep: the default retire and a pass did not give the room back");
++    CHECK(cache_generation() != gen_staged, "keep: the release of the kept entry did not bump the generation");
++}
++
++// Another key's retire runs a finalize, which releases each retired entry nothing holds; a kept entry's room is not
++// one of them. The pass after it gives back the other key's room only.
++void lazy_listed_room_survives_another_keys_retire(unified_cache * cache, sycl::queue & q) {
++    std::printf("a kept entry's room survives another key's default retire:\n");
++    drain_deferred_frees(cache, q, "another key");
++    host_source kept_src(q, 0x45);
++    host_source other_src(q, 0x46);
++    CHECK(kept_src.ptr != nullptr && other_src.ptr != nullptr, "another key: malloc_host for a source failed");
++    if (!kept_src.ptr || !other_src.ptr) {
++        return;
++    }
++    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
++    const ggml_sycl_cache_id kept_key     = next_key();
++    const ggml_sycl_cache_id other_key    = next_key();
++    if (stage_a_zone_expert(cache, q, kept_key, kept_src.ptr, "another key") == nullptr ||
++        stage_a_zone_expert(cache, q, other_key, other_src.ptr, "another key") == nullptr) {
++        return;
++    }
++    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "another key", expert_retire_revival::REVIVABLE);
++    const size_t               avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
++    const expert_retire_status other_status =
++        cache->retire_expert_entry_exact(other_key, GGML_LAYOUT_AOS, "another key");
++    bool       retired   = false;
++    bool       revivable = false;
++    const bool present   = cache->test_expert_device_entry_retired(kept_key, &retired, &revivable);
++    std::printf("  other key's retire: status=%d, kept entry present=%d retired=%d revivable=%d pending=%zu\n",
++                static_cast<int>(other_status), present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0,
++                cache->retired_pending_count_for_test());
++    CHECK_EQ(static_cast<int>(other_status), static_cast<int>(expert_retire_status::WITHDRAWN),
++             "another key: the other key's retire did not withdraw its entry");
++    CHECK(present && retired && revivable, "another key: the other key's retire released the kept entry");
++    CHECK_EQ(cache->retired_pending_count_for_test(), 1, "another key: the kept entry is not the one entry pending");
++
++    cache->process_deferred_frees_public();
++    const size_t avail_pass = cache->zone_available(vram_zone_id::WEIGHT);
++    std::printf("  one pass: zone_available=%zu (kept %zu, before the stages %zu)\n", avail_pass, avail_kept,
++                avail_before);
++    CHECK(avail_pass > avail_kept, "another key: the pass did not give the other key's room back");
++    CHECK(avail_pass < avail_before, "another key: the pass gave the kept room back");
++
++    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "another key");
++    cache->process_deferred_frees_public();
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before,
++             "another key: the default retire and a pass did not give the kept room back");
++}
++
++// A second revivable retire of a kept key keeps it. The entry is retired already, so this retire marks nothing, and
++// the finalize it runs does not release a listed room: it answers DEFERRED, as the first one did.
++void lazy_second_revivable_retire_keeps_the_room(unified_cache * cache, sycl::queue & q) {
++    std::printf("a second revivable retire of a kept key keeps its entry and its room:\n");
++    drain_deferred_frees(cache, q, "second");
++    host_source src(q, 0x48);
++    CHECK(src.ptr != nullptr, "second: malloc_host for the source failed");
++    if (!src.ptr) {
++        return;
++    }
++    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
++    const ggml_sycl_cache_id key          = next_key();
++    if (stage_a_zone_expert(cache, q, key, src.ptr, "second") == nullptr) {
++        return;
++    }
++    const expert_retire_status first =
++        cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "second", expert_retire_revival::REVIVABLE);
++    const size_t               avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
++    const expert_retire_status again =
++        cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "second", expert_retire_revival::REVIVABLE);
++    bool       retired   = false;
++    bool       revivable = false;
++    const bool present   = cache->test_expert_device_entry_retired(key, &retired, &revivable);
++    std::printf(
++        "  second revivable retire: status=%d (first %d) present=%d retired=%d revivable=%d pending=%zu "
++        "zone_available=%zu (kept %zu)\n",
++        static_cast<int>(again), static_cast<int>(first), present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0,
++        cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT), avail_kept);
++    CHECK_EQ(static_cast<int>(first), static_cast<int>(expert_retire_status::DEFERRED),
++             "second: the first revivable retire did not keep its entry");
++    CHECK_EQ(static_cast<int>(again), static_cast<int>(expert_retire_status::DEFERRED),
++             "second: the second revivable retire did not answer DEFERRED");
++    CHECK(present && retired && revivable, "second: the second revivable retire released the kept entry");
++    CHECK(cache->test_retired_index_consistent(), "second: the retired-key set disagrees after the second retire");
++
++    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "second");
++    cache->process_deferred_frees_public();
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before,
++             "second: the default retire and a pass did not give the room back");
+ }
+ 
+ // A revivable retire keeps only a device entry. The host fallback's owned pinned copy, published under the same key,
+@@ -1749,6 +1855,30 @@ void lazy_default_retire_unmarks_a_kept_entry(unified_cache * cache, sycl::queue
+     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "un-mark: the pass did not give the room back");
+ }
+ 
++// Leaves one kept entry, its room held, for the shutdown, which must release it while the arena is still there, as
++// any retired entry's room is released there. Not a run_case case: it leaves the room on purpose.
++void leave_a_kept_room_for_the_shutdown(unified_cache * cache, sycl::queue & q) {
++    std::printf("a kept entry's room left for the shutdown:\n");
++    host_source src(q, 0x49);
++    CHECK(src.ptr != nullptr, "shutdown room: malloc_host for the source failed");
++    if (!src.ptr) {
++        return;
++    }
++    const ggml_sycl_cache_id key = next_key();
++    if (stage_a_zone_expert(cache, q, key, src.ptr, "shutdown room") == nullptr) {
++        return;
++    }
++    // No pass: it would release the frees the cases above leave for the shutdown's own pass.
++    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "shutdown room", expert_retire_revival::REVIVABLE);
++    bool       retired   = false;
++    bool       revivable = false;
++    const bool present   = cache->test_expert_device_entry_retired(key, &retired, &revivable);
++    std::printf("  kept for the shutdown: present=%d retired=%d revivable=%d zone_available=%zu (start %zu)\n",
++                present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0, cache->zone_available(vram_zone_id::WEIGHT),
++                g_weight_start);
++    CHECK(present && retired && revivable, "shutdown room: the revivable retire did not keep its entry");
++}
++
+ }  // namespace
+ 
+ int main(int argc, char ** argv) {
+@@ -1802,6 +1932,8 @@ int main(int argc, char ** argv) {
+     run_case("lease bag", case_lease_bag_replacement_keeps_both_sets_on_a_throw, cache, q);
+     // Each runs a deferred-free pass or a model-scoped reclaim, so they stay above the last case.
+     run_case("revivable keep", lazy_revivable_retire_keeps_room, cache, q);
++    run_case("kept room and another key", lazy_listed_room_survives_another_keys_retire, cache, q);
++    run_case("second revivable retire", lazy_second_revivable_retire_keeps_the_room, cache, q);
+     run_case("revivable host copy", lazy_revivable_retire_does_not_keep_a_host_copy, cache, q);
+     run_case("revivable model reclaim", lazy_model_reclaim_releases_a_kept_entry_once, cache, q);
+     run_case("revive", lazy_rehit_revives_without_copy, cache, q);
+@@ -1820,6 +1952,9 @@ int main(int argc, char ** argv) {
+     // them before its census; with none queued here, that pass would go unexercised.
+     CHECK(cache->has_pending_deferred_frees(),
+           "end: no queued free reaches the shutdown, so its pre-census pass is not exercised");
++    // After the end figure, which it would lower, and after the check above, which a kept entry would pass on its own
++    // (it counts as a pass owed): the shutdown below must release this room before its arena goes.
++    leave_a_kept_room_for_the_shutdown(cache, q);
+     const bool shut  = shutdown_unified_cache();
+     const bool clean = unified_cache_shutdown_state_clean();
+     uint64_t   census[4];
+```
+
+2. **GREEN: the list.** The header:
+```diff
+diff --git a/ggml/src/ggml-sycl/unified-cache.hpp b/ggml/src/ggml-sycl/unified-cache.hpp
+index b061bd34a2..d1853d21cd 100644
+--- a/ggml/src/ggml-sycl/unified-cache.hpp
++++ b/ggml/src/ggml-sycl/unified-cache.hpp
+@@ -4592,6 +4592,11 @@ struct unified_cache_entry {
+     // retire_expert_entry_exact() sets it, on the device entry a stage, refill or admit put under the direct-stage key.
+     // A later default retire of the key clears it, and so does the direct stage that revives the entry.
+     bool                  retired_revivable      = false;
++    // Non-zero while a revivable retire's block is in the retired-room list: the sequence of its record there, which
++    // holds the block's owner, so direct_alloc_owner is empty meanwhile. Written only under rw_mutex_. A zone miss
++    // takes a record under retired_room_mutex_ alone, so the value says where to look, never that the record is still
++    // there: with no record, the block went back to its zone and the entry holds nothing.
++    uint64_t              retired_room_sequence  = 0;
+     // Debug-only (llama.cpp-2wv5): which site most recently took a lease on this
+     // entry -- a distinct string literal stamped at each of the ~16 sites that
+     // bump in_use_count, whether directly or through acquire_entry_lease().
+@@ -5428,7 +5433,11 @@ class unified_cache {
+     // Call it only outside graph_compute_impl, after the queues that could
+     // still read the freed memory have drained (for example after queue.wait()
+     // in ggml_backend_sycl_synchronize()).
+-    void process_deferred_frees_public();
++    // What a pass releases. DEFERRED_WALK, every pass but a teardown's: the ready deferred frees and the retired
++    // entries nothing holds, except a revivable retire's room, which stays listed for a re-stage of its key or a zone
++    // miss. ALL_READY, a cache teardown's, called after its own device drain: every listed room as well.
++    enum class reclaim_scope { DEFERRED_WALK, ALL_READY };
++    void process_deferred_frees_public(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);
+ 
+     // Check if there are any pending deferred frees (device or host)
+     bool has_pending_deferred_frees() const;
+@@ -6785,8 +6794,37 @@ class unified_cache {
+     sycl::event submit_barrier_all();
+     // Both helpers require rw_mutex_ exclusively. The public drain acquires it;
+     // internal cache mutations call the locked form to avoid recursive locking.
+-    void        process_deferred_frees_locked();
++    void        process_deferred_frees_locked(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);
+     size_t      finalize_retired_entries_locked();
++
++    // A revivable retire's room, kept for a re-stage of its key until a zone miss needs it. The record holds the
++    // block's owner; the entry stays in entries_, retired, naming the record by retired_room_sequence.
++    struct retired_room_record {
++        mem_handle   owner;
++        vram_zone_id zone  = vram_zone_id::COUNT;
++        size_t       bytes = 0;
++        // The entry's last write. Nothing else reads the block: the room is listed only once nothing holds the entry,
++        // and only a revive, which takes the record out under retired_room_mutex_ first, leases a retired entry again.
++        sycl::event  last_write_event;
++    };
++
++    using retired_room_list = std::map<uint64_t, retired_room_record>;
++    // The list's helpers. Each takes retired_room_mutex_ around the list alone and drops no owner under it.
++    // A revivable retire's entry that nothing holds moves its block's owner into a record, when the block is its own
++    // whole WEIGHT zone block and its last write is recorded; false leaves the entry as it was. rw_mutex_ held
++    // exclusively.
++    bool                list_retired_room_locked(unified_cache_entry & entry);
++    // Whether the entry's record is still in the list. rw_mutex_ held.
++    bool                retired_room_listed_locked(const unified_cache_entry & entry) const;
++    // Gives a listed entry its block's owner back and answers true; or, when the record is gone, marks the entry as
++    // holding nothing (allocation_released_via_owner) and answers false. rw_mutex_ held exclusively.
++    bool                take_back_retired_room_locked(unified_cache_entry & entry);
++    // Releases every listed room: a teardown's, after its device drain. rw_mutex_ held exclusively.
++    size_t              release_retired_rooms_after_drain_locked();
++    // Releases the owners of records already out of the list, with retired_room_mutex_ not held. A block that goes
++    // back may be named by a recorded graph or a resolved handle, as a finalize's release may be: this latches
++    // has_evictions_ and bumps the cache generation first. Returns the bytes that went back.
++    size_t              release_retired_room_owners(retired_room_list & taken);
+     bool        transition_to_retired_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept;
+     // The inverse of transition_to_retired_locked(), with rw_mutex_ held exclusively: a retired entry is live again,
+     // with no retire mark, uncounted and out of the retired-key set; a live entry is left as it is. It republishes
+@@ -6794,8 +6832,9 @@ class unified_cache {
+     void                unretire_entry_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept;
+     // Takes back an entry a revivable retire kept, when it still holds its block in `layout` on the device; false
+     // otherwise. The caller holds direct_stage_mutex_ and rw_mutex_, both exclusively, and republishes the mirror and
+-    // the id mapping.
+-    bool                revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) noexcept;
++    // the id mapping. A listed entry takes its block's owner back from the retired-room list; one whose record a zone
++    // miss took is not revived.
++    bool                revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout);
+     void        complete_retired_index_locked() noexcept;
+     entry_map::iterator erase_entry_locked(entry_map::iterator it) noexcept;
+     size_t              erase_entry_locked(const unified_cache_key & key) noexcept;
+@@ -8049,6 +8088,14 @@ class unified_cache {
+     // Keys the finalize found naming no retired entry, a bookkeeping slip it repairs; it warns on the 1st, 2nd, 4th, ...
+     // so a recurring slip stays visible without flooding the log. Guarded by rw_mutex_.
+     uint64_t        retired_index_stale_keys_ = 0;
++    // The retired-room list: the rooms revivable retires keep, by sequence, oldest first, which is the order a zone
++    // miss takes them in. A listed entry stays retired and counted in retired_pending_count_ and retired_keys_, and the
++    // finalize leaves it. retired_room_mutex_ guards the list alone and is a leaf below every other cache lock: it is
++    // taken under rw_mutex_ (and direct_stage_mutex_) or with no cache lock, no other cache lock is taken under it, and
++    // no owner is dropped under it. The sequence is written only under rw_mutex_ held exclusively, as every listing is.
++    retired_room_list  retired_rooms_;
++    uint64_t           retired_room_sequence_ = 0;
++    mutable std::mutex retired_room_mutex_;
+ 
+     struct inflight_unpin_entry {
+         ggml_sycl_cache_id key       = {};
+```
+
+   The source:
+```diff
+diff --git a/ggml/src/ggml-sycl/unified-cache.cpp b/ggml/src/ggml-sycl/unified-cache.cpp
+index 66f031b47b..5a015442b5 100644
+--- a/ggml/src/ggml-sycl/unified-cache.cpp
++++ b/ggml/src/ggml-sycl/unified-cache.cpp
+@@ -9129,8 +9129,9 @@ bool unified_cache::shutdown_resources() {
+ 
+     // Retry registry-row embedded legacy promotion cleanup before dismantling
+     // cache state. An independent exact lease keeps the row pending and makes
+-    // teardown retryable without retaining a caller-owned pointer.
+-    process_deferred_frees_public();
++    // teardown retryable without retaining a caller-owned pointer. The queues
++    // drained above, so the pass releases every listed room too.
++    process_deferred_frees_public(reclaim_scope::ALL_READY);
+     if (has_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_))) return false;
+     {
+         std::lock_guard<std::mutex> lock(onednn_scratch_mutex_);
+@@ -12050,7 +12051,6 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
+     // temporary vector after withdrawal has begun.
+     std::shared_ptr<mem_handle> released_mirror_handle;
+     size_t                      retired_count  = 0;
+-    size_t                      kept_count     = 0;
+     bool                        removed_mirror = false;
+     const unified_cache_key     direct_key     = make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout);
+     {
+@@ -12077,14 +12077,15 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
+                 pair.second.retired_revivable =
+                     revival == expert_retire_revival::REVIVABLE && pair.first == direct_key &&
+                     pair.second.location == cache_location::DEVICE && pair.second.device_ptr != nullptr;
+-                if (pair.second.retired_revivable) {
+-                    kept_count++;
+-                }
+             } else if (revival == expert_retire_revival::NOT_REVIVABLE) {
+                 // Retired already, by an earlier retire. A default retire is how a caller withdraws bytes it no longer
+                 // vouches for, so no re-stage takes back an entry one has withdrawn: it clears the mark an earlier
+-                // revivable retire set. A revivable retire marks only an entry it retires itself.
++                // revivable retire set, and takes a listed room back to the entry, which the finalize below then
++                // releases as any retired entry. A revivable retire marks only an entry it retires itself.
+                 pair.second.retired_revivable = false;
++                if (pair.second.retired_room_sequence != 0) {
++                    (void) take_back_retired_room_locked(pair.second);
++                }
+             }
+             remap_or_erase_id_mapping_locked(key, pair.first);
+         }
+@@ -12094,10 +12095,9 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
+     // lock held, then attempt immediate reclamation. Live external leases and
+     // incomplete ready events leave the retired entry for deferred GC.
+     released_mirror_handle.reset();
+-    // This finalize would release a kept entry that nothing holds. When one is kept it is skipped, and every retired
+-    // entry, a host copy this call retired too, waits for the code that releases any retired entry (a pass or a
+-    // later finalize, a drop, an eviction, a model-scoped reclaim, a lifecycle hook, the shutdown), once, by its owner.
+-    if (kept_count == 0) {
++    // A kept entry that nothing holds now has its room listed by this finalize rather than released; one still held
++    // is listed by the finalize that finds it free.
++    {
+         std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_);
+         (void) finalize_retired_entries_locked();
+     }
+@@ -12163,7 +12163,7 @@ void unified_cache::restore_expert_entry_at_locked(const unified_cache_key & exa
+     }
+ }
+ 
+-bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) noexcept {
++bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) {
+     unified_cache_entry & entry = it->second;
+     // The key names the bytes (for a GGUF weight its file, offset, size, type and shape) and the layout is part of it,
+     // so the kept block holds what a stage of the key would copy. The source pointer is not compared, as
+@@ -12174,6 +12174,11 @@ bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_lay
+         entry.state == cache_entry_state::EVICTING || entry.state == cache_entry_state::FAILED) {
+         return false;
+     }
++    // A listed room comes back to the entry before anyone leases it. The record is taken under the list's lock, so a
++    // zone miss either took it first, and the block is gone, or finds it gone.
++    if (entry.retired_room_sequence != 0 && !take_back_retired_room_locked(entry)) {
++        return false;
++    }
+     unretire_entry_locked(it->first, entry);
+     entry.last_access = time_++;
+     return true;
+@@ -17351,6 +17356,12 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
+         return;
+     }
+ 
++    // A listed room's owner is in its record: every release of the entry takes it back first and releases it below, as
++    // the owner it was. When a zone miss took the record, the block is gone and the entry now says it holds nothing.
++    if (entry.retired_room_sequence != 0) {
++        (void) take_back_retired_room_locked(entry);
++    }
++
+     if (entry.allocation_released_via_owner || entry.non_owning_external_host) {
+         return;
+     }
+@@ -17684,6 +17695,14 @@ size_t unified_cache::finalize_retired_entries_locked() {
+             entry.has_ready_event = false;
+         }
+ 
++        // A revivable retire keeps its entry's room for a re-stage of the key: nothing holds the entry now, so its
++        // block goes to the retired-room list, where a zone miss may take it, and the entry stays as it is. A listed
++        // entry stays only while it is still marked revivable. One whose mark was cleared is released below, and the
++        // release takes its record back first; one whose record a miss took is erased below, with nothing to release.
++        if (entry.retired_room_sequence != 0 ? entry.retired_revivable && retired_room_listed_locked(entry) :
++                                               list_retired_room_locked(entry)) {
++            continue;
++        }
+         release_entry_allocation_locked(entry);
+         // The latch would disable graph replay and persistent TG for the whole
+         // process, until the next model load, to guard pointers nothing can
+@@ -17718,6 +17737,94 @@ size_t unified_cache::finalize_retired_entries_locked() {
+     return finalized;
+ }
+ 
++bool unified_cache::list_retired_room_locked(unified_cache_entry & entry) {
++    // Only a block the entry owns whole is kept: a bulk stage's view shares its owner's block (storage_owner), an
++    // entry with no recorded write may have readers no event covers (its free waits behind a barrier on every queue),
++    // an optional layout and a move's retire have their own release and restore, and a pool or budget-charged slot is
++    // not a zone owner's.
++    alloc_metadata md{};
++    if (!entry.retired_revivable || entry.retired_by_expert_move || entry.storage_owner || entry.optional_layout ||
++        entry.pool_allocated || entry.cache_budget_charged || !entry.has_write_event || entry.host_resident ||
++        entry.location != cache_location::DEVICE || !entry.direct_alloc_owner.owner_metadata(&md) || !md.zone_managed ||
++        md.zone != vram_zone_id::WEIGHT || md.ptr != entry.device_ptr) {
++        return false;
++    }
++    // The record is built before the list's lock, so the insert under it allocates nothing.
++    retired_room_list one;
++    try {
++        retired_room_record & record = one[retired_room_sequence_ + 1];
++        record.zone                  = md.zone;
++        record.bytes                 = md.size;
++        record.last_write_event      = entry.last_write_event;
++    } catch (const std::bad_alloc &) {
++        return false;  // the entry keeps its owner and is released as any retired entry is
++    }
++    entry.retired_room_sequence = ++retired_room_sequence_;
++    one.begin()->second.owner   = std::move(entry.direct_alloc_owner);
++    std::lock_guard<std::mutex> guard(retired_room_mutex_);
++    retired_rooms_.insert(one.extract(one.begin()));
++    return true;
++}
++
++bool unified_cache::retired_room_listed_locked(const unified_cache_entry & entry) const {
++    std::lock_guard<std::mutex> guard(retired_room_mutex_);
++    return retired_rooms_.count(entry.retired_room_sequence) != 0;
++}
++
++bool unified_cache::take_back_retired_room_locked(unified_cache_entry & entry) {
++    retired_room_list::node_type node;
++    {
++        std::lock_guard<std::mutex> guard(retired_room_mutex_);
++        const auto                  it = retired_rooms_.find(entry.retired_room_sequence);
++        if (it != retired_rooms_.end()) {
++            node = retired_rooms_.extract(it);
++        }
++    }
++    entry.retired_room_sequence = 0;
++    if (node.empty()) {
++        entry.allocation_released_via_owner = true;
++        return false;
++    }
++    entry.direct_alloc_owner = std::move(node.mapped().owner);
++    return true;
++}
++
++size_t unified_cache::release_retired_rooms_after_drain_locked() {
++    retired_room_list taken;
++    {
++        std::lock_guard<std::mutex> guard(retired_room_mutex_);
++        // After the caller's drain every last write has completed and the status read returns at once. A drain that
++        // failed leaves a write in flight: that room stays listed, as a free queued behind it stays queued, and the
++        // teardown's census names what still holds the arena.
++        for (auto it = retired_rooms_.begin(); it != retired_rooms_.end();) {
++            const auto next = std::next(it);
++            if (reclaim_event_ready_nonblocking(it->second.last_write_event, /*after_device_drain=*/true)) {
++                taken.insert(retired_rooms_.extract(it));
++            }
++            it = next;
++        }
++    }
++    return release_retired_room_owners(taken);
++}
++
++size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
++    if (taken.empty()) {
++        return 0;
++    }
++    has_evictions_.store(true, std::memory_order_release);
++    cache_generation_bump();
++    size_t released = 0;
++    for (auto & pair : taken) {
++        // A holder besides the record (a fill's copy record the retained store has not dropped yet) keeps the block
++        // until it lets go: those bytes did not go back now.
++        if (pair.second.owner.reset_owned_allocation().released()) {
++            released += pair.second.bytes;
++        }
++    }
++    taken.clear();
++    return released;
++}
++
+ #if defined(GGML_SYCL_PRIVATE_TESTING)
+ bool unified_cache::test_retired_index_incomplete() const {
+     std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+@@ -17743,21 +17850,26 @@ bool unified_cache::test_retired_index_consistent() const {
+ }
+ #endif
+ 
+-void unified_cache::process_deferred_frees_public() {
++void unified_cache::process_deferred_frees_public(reclaim_scope scope) {
+     if (unified_cache_is_graph_compute_active()) {
+         return;
+     }
+     std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+-    process_deferred_frees_locked();
++    process_deferred_frees_locked(scope);
+ }
+ 
+-void unified_cache::process_deferred_frees_locked() {
++void unified_cache::process_deferred_frees_locked(reclaim_scope scope) {
+     // P7: finalize any completed async D2H evictions first.
+     // This reclaims VRAM from entries whose D2H copies have completed.
+     // NOTE: Use _locked variant — caller already holds rw_mutex_.
+     if (evictions_in_flight_.load(std::memory_order_relaxed) > 0) {
+         finalize_evictions_locked();
+     }
++    // A teardown, after its own device drain: every listed room is ready and goes back, and the finalize below erases
++    // each entry it leaves, with nothing to release.
++    if (scope == reclaim_scope::ALL_READY) {
++        (void) release_retired_rooms_after_drain_locked();
++    }
+     (void) finalize_retired_entries_locked();
+     (void) process_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_));
+ 
+@@ -27594,8 +27706,9 @@ bool shutdown_unified_cache() {
+             item.second->onednn_graph_scratch_reclaim_pool("module shutdown (pre-census)");
+ #endif
+             // A free whose event a failed drain left incomplete stays queued,
+-            // and the census below refuses on its owner, retryably.
+-            item.second->process_deferred_frees_public();
++            // and the census below refuses on its owner, retryably. A listed
++            // room goes back here as well, or stays listed the same way.
++            item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
+         }
+     }
+ 
+@@ -33814,8 +33927,8 @@ unified_cache_last_release unified_cache::release_for_no_live_model(const char *
+         onednn_graph_scratch_reclaim_pool("last release");
+ #endif
+         // The frees queued behind device events, the releases' own and any the model left, run in the existing drain,
+-        // after the releases and before the teardown.
+-        process_deferred_frees_public();
++        // after the releases and before the teardown; behind the barrier waited above, every listed room goes too.
++        process_deferred_frees_public(reclaim_scope::ALL_READY);
+         if (!arena_active()) {
+             last_release_deferred_.store(false, std::memory_order_release);
+             return unified_cache_last_release::EMPTIED;
+```
+
+   The last-release contract (the member's drain now names the scope; a new witness pins it):
+```diff
+diff --git a/tests/test-sycl-last-release-source.py b/tests/test-sycl-last-release-source.py
+index 30f9641590..07468fc601 100644
+--- a/tests/test-sycl-last-release-source.py
++++ b/tests/test-sycl-last-release-source.py
+@@ -27,8 +27,9 @@ sites (a load's end, a runtime context transaction and a live bind) keep theirs.
+ 
+ The cache member it calls, unified_cache::release_for_no_live_model, is noexcept and catches. In order: it returns when
+ a model is live; waits once for one barrier over the cache's queues; releases the PP MoE oneDNN ring and the oneDNN
+-scratchpad pair; drains the queued frees through the existing drain, once; reads the
+-arena's holders; unbinds the compute arena; tears the arena down; and only then marks the cache released. Each release
++scratchpad pair; drains the queued frees, and the rooms revivable retires keep, through the existing drain, once,
++with the teardown scope; reads the arena's holders; unbinds the compute arena; tears the arena down; and only then
++marks the cache released. Each release
+ that refuses stops it with a line that names the refusal. A held arena is an ERROR with the holders named for a model
+ release; one WARN line at a failed load's abort (the failed model's buffers still hold it then); and at a load's start,
+ which has its own cause (LOAD_START), a WARN that says a holder still there once the failed model is freed is a leak,
+@@ -255,12 +256,16 @@ HOLDERS_LINE = '"[VRAM-ARENA] live in the arena on device %d (MB): %s; "'
+ # start. code() leaves one space after the parenthesis when the call breaks its line there.
+ HOLDERS_AT_LEVEL = re.compile(r"ggml_log_internal\( ?level, " + re.escape(HOLDERS_LINE))
+ 
++# The member's drain: a teardown's pass, which releases the retired-room list's rooms as well, behind the barrier
++# it waited for.
++TEARDOWN_DRAIN = "process_deferred_frees_public(reclaim_scope::ALL_READY);"
++
+ MEMBER_ORDER = (
+     "if (live_model_mask() != 0) { return unified_cache_last_release::MODEL_LIVE; }",
+     "submit_barrier_all().wait();",
+     "if (!release_pp_moe_onednn_scratch_ring()) {",
+     "if (!release_onednn_scratch_pair()) {",
+-    "process_deferred_frees_public();",
++    TEARDOWN_DRAIN,
+     "zone_arena_holders holders = arena_read_holders(live_zone_used);",
+     "if (!zone_arena_rebuild_allowed(holders)) {",
+     "compute_arena_unbind();",
+@@ -414,8 +419,10 @@ def check_member(uc: str, uh: str) -> list:
+         out.append("the member's steps are out of order")
+     if body.count("submit_barrier_all()") != 1 or body.count(".wait()") != 1:
+         out.append("the member does not wait for exactly one barrier")
+-    if body.count("process_deferred_frees_public();") != 1:
++    if body.count("process_deferred_frees_public(") != 1:
+         out.append("the member does not drain exactly once")
++    if TEARDOWN_DRAIN not in body:
++        out.append("the member's drain leaves the listed rooms")
+     if "catch (...) { GGML_LOG_ERROR(" not in body or not ordered(body, "} catch (...) {",
+                                                                   "return unified_cache_last_release::FAILED; } }"):
+         out.append("the member does not end an exception with an ERROR line and FAILED")
+@@ -838,20 +845,23 @@ def test_witness_step_runs_at_static_destruction():
+ 
+ def test_witness_member_releases_before_the_barrier():
+     m = mutate_in(UC, MEMBER_SIG, "submit_barrier_all().wait();", "")
+-    assert check_member(mutate_in(m, MEMBER_SIG, "process_deferred_frees_public();",
+-                                  "submit_barrier_all().wait(); process_deferred_frees_public();"), UH)
++    assert check_member(mutate_in(m, MEMBER_SIG, TEARDOWN_DRAIN,
++                                  "submit_barrier_all().wait(); " + TEARDOWN_DRAIN), UH)
+ 
+ 
+ def test_witness_member_drains_after_the_teardown():
+-    m = mutate_in(UC, MEMBER_SIG, "process_deferred_frees_public();", "")
++    m = mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, "")
+     assert check_member(mutate_in(m, MEMBER_SIG, "arena_released_.store(true, std::memory_order_release);",
+-                                  "process_deferred_frees_public(); "
+-                                  "arena_released_.store(true, std::memory_order_release);"), UH)
++                                  TEARDOWN_DRAIN + " arena_released_.store(true, std::memory_order_release);"), UH)
+ 
+ 
+ def test_witness_member_waits_twice():
+-    assert check_member(mutate_in(UC, MEMBER_SIG, "process_deferred_frees_public();",
+-                                  "process_deferred_frees_public(); queue_.wait();"), UH)
++    assert check_member(mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, TEARDOWN_DRAIN + " queue_.wait();"), UH)
++
++
++def test_witness_member_drains_with_the_default_scope():
++    m = mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, "process_deferred_frees_public();")
++    assert "the member's drain leaves the listed rooms" in check_member(m, UH)
+ 
+ 
+ def test_witness_member_reserves_after_the_teardown():
+```
+
+   The canon L4 row:
+```diff
+diff --git a/docs/design/sycl-canonical-memory-architecture.md b/docs/design/sycl-canonical-memory-architecture.md
+index 8fe073ed2e..22dad48735 100644
+--- a/docs/design/sycl-canonical-memory-architecture.md
++++ b/docs/design/sycl-canonical-memory-architecture.md
+@@ -1614,7 +1614,7 @@ The target lock inventory and mandatory order is concrete:
+ | L1 | planned `lifecycle_registry_mutex`; current `g_tensor_inventory_mutex`, `g_sycl_load_summary_mutex`, `g_sycl_weight_identity_mutex`, `g_sycl_weight_usage_mutex`, `g_sycl_usage_unknown_mutex`, `g_layer_map_mutex`, `g_moe_phase_tiled_demoted_mutex`, `g_moe_phase_i8_demoted_mutex` | one process registry; transitional globals use sentinel rule below |
+ | L2 | planned `device_execution_mutex[device]`; transitional `g_sycl_graph_compute_mutex` | ascending stable device ID |
+ | L3 | planned `owner_registry_mutex` plus keyed `context_graph_mutex[ContextId]`; current `g_sycl_host_weight_extras_mutex`, `g_pending_kv_layer_masks_mutex`, `g_backend_context_by_device_mutex`, `sycl_ctx->graph_mutex`, `g_moe_expert_meta_mutex`, `g_expert_groups_mutex`, `g_expert_popularity_mutex`, `g_routing_indices_cache.mutex`, `moe_discovery_registry::mutex_` (`moe-discovery-state.hpp`), `g_moe_bias_state_mutex` | `(ModelId, ContextId, SessionId, SessionResetEpoch, GraphEpoch)` lexicographic |
+-| L4 | cache/queue registries and metadata: current global `g_cache_rw_mutex`, per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths), `direct_stage_mutex_`, `layer_state_mutex_`, `g_weight_cache_alloc_mutex`, `g_fp16_cache.mtx`, `g_moe_buffers_mutex`, `g_pipeline_copy_queue_mutex`, block-exec function-local `copy_queue_mutex`, `ggml_backend_sycl_context::control_host_allocs_mutex` (`common.hpp`), `managed_host_pinned_buffers_mutex()`, the MoE MMID workspace registry's `moe_mmid_workspace_registry::state::mutex` (`moe-mmid-workspace.cpp`), and, last, the device cache's SCRATCH marked set `unified_cache::marked_set_mutex_` (taken before any pool call; the pinned pool's `mutex_` is the one listed lock named inside it) | device ID, ContextId (zero if absent), cache instance ID, then listed lock ordinal |
++| L4 | cache/queue registries and metadata: current global `g_cache_rw_mutex`, per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths), `direct_stage_mutex_`, `layer_state_mutex_`, `g_weight_cache_alloc_mutex`, `g_fp16_cache.mtx`, `g_moe_buffers_mutex`, `g_pipeline_copy_queue_mutex`, block-exec function-local `copy_queue_mutex`, `ggml_backend_sycl_context::control_host_allocs_mutex` (`common.hpp`), `managed_host_pinned_buffers_mutex()`, the MoE MMID workspace registry's `moe_mmid_workspace_registry::state::mutex` (`moe-mmid-workspace.cpp`), the retired-room list's `unified_cache::retired_room_mutex_` (taken under `rw_mutex_` and `direct_stage_mutex_` or with no cache lock, never under `deferred_frees_mutex_`; no listed lock is taken and no owner is dropped under it, and a teardown asks the SYCL runtime for an event's status there), and, last, the device cache's SCRATCH marked set `unified_cache::marked_set_mutex_` (taken before any pool call; the pinned pool's `mutex_` is the one listed lock named inside it) | device ID, ContextId (zero if absent), cache instance ID, then listed lock ordinal |
+ | L5 | allocation/pool/work locks: first, the pinned host pool's `pinned_chunk_pool::mutex_` (`pinned-pool.hpp`; `grow_into` and the footprint reconcile nest `g_runtime_alloc_mutex` under it); current `vram_zone::alloc_mutex`, `staging_mutex_`, `dma_staging_mutex_`, `onednn_scratch_mutex_`, `pp_moe_onednn_scratch_mutex_`, `persistent_scratch_mutex_`, `prefetch_lifecycle_mutex_`, `prefetch_mutex_`, `partial_mutex_`, `g_runtime_alloc_mutex`, `g_offload_pool_mutex`, `g_offload_host_alloc_by_tag_mutex`, `g_pp_moe_onednn_scratch_slot_state[device].mutex`, the MoE CONTROL reservation ledger's file-local `g_mutex` (`moe-control-plan.cpp`), graph-local `arena_handles_mutex`, the host SCRATCH demand ledger's `host_scratch_ledger::mutex_` and the host holder plan's `host_holder_plans::mutex_` (both `host-zone-plan.hpp`), the host SCRATCH transactions' `unified_cache::host_scratch_txn_mutex_` (`unified-cache.hpp`), the ONEDNN zone plan's `unified_cache::onednn_zone_plan_mutex_` (`unified-cache.hpp`), the dense scratch plan table's `g_planned_load_terms.mutex` (`unified-cache.cpp`; after `onednn_scratch_mutex_`, which is held across a zone sizing that takes it), the placement plans' `g_lifecycle_plan_mutex` (`unified-cache.cpp`), the MMID workspace pools' `registry_pool_state::mutex` and `moe_mmid_workspace_pool::state::mutex` (`moe-mmid-workspace.cpp`), the lazy IO pool registry's `g_lazy_registry_mutex` (`lazy-io-pool.cpp`), the lazy row cache's per-shard `lazy_row_cache::shard::mutex` (`lazy-row-cache.cpp`), the lazy landing slab's per-slot `lazy_landing_slot::lock` (`lazy-io-pool.hpp`), the lazy IO engine's per-pool queue lock `lazy_io_engine::mutex` (`lazy-io-pool.cpp`), the lazy STORAGE decline record's `g_lazy_decline_mutex` (`unified-cache.cpp`), and, last, the retained-handle store's `retained_handle_state::mutex` (`mem-handle.cpp`) | device ID, zone enum, subsystem ordinal above, then allocation ordinal |
+ | isolated C | planned `aggregate_completion_mutex[device]` for completion/quarantine queue mechanics | never co-held with L1-L5 or another C lock |
+ | isolated D | current `g_residency_diag_mutex`, `g_sycl_canonical_checksum_mutex`, `g_sycl_alloc_trace_mutex`, the zone-reset audit's `zone_audit_state::mutex` (`unified-cache.cpp`), and planned `lifecycle_diagnostic_mutex` | never co-held with L1-L5/C or another D lock; format records before taking D |
+```
+
+   Regenerate the static-storage inventory (uc line numbers move; nothing else changes):
+   `python3 scripts/audit-sycl-static-storage.py` (rc 0), then `python3 scripts/audit-sycl-static-storage.py --check`
+   (rc 0). Commit the regenerated `docs/backend/sycl-static-storage-inventory.csv`.
+
+3. **The contracts**, with `/home/kainlan/miniconda3/bin` first on PATH, each from the checkout's root:
+   ```bash
+   export PATH=/home/kainlan/miniconda3/bin:$PATH
+   python3 scripts/audit-sycl-static-storage.py --check                        # rc 0 after step 2's regeneration
+   python3 tests/test-sycl-last-release-source.py                              # rc 0: 86 passed (85 at d4afdf0442: the new witness)
+   python3 tests/test-sycl-model-reclaim-release-source.py                     # rc 0: PASS
+   python3 tests/test-sycl-model-reclaim-release-source.py --self-test         # rc 0: self-test PASS (53 mutants, 2 benign)
+   python3 tests/test-sycl-marked-set-lock-order-gate.py                       # rc 0: 60 passed
+   GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py   # rc 0: PASS
+   python3 scripts/check-sycl-alloc-zone-contract.py --root .                  # rc 0: PASS
+   ```
+
+4. **Docs:** `docs/backend/sycl-memory-design.md`:
+```diff
+diff --git a/docs/backend/sycl-memory-design.md b/docs/backend/sycl-memory-design.md
+index f3c900d450..8050cb221c 100644
+--- a/docs/backend/sycl-memory-design.md
++++ b/docs/backend/sycl-memory-design.md
+@@ -141,14 +141,17 @@ it, that is a host wait at a model boundary, not a wait on a reclaim path that n
+ 
+ Terms:
+ - In the planned code a RECLAIMABLE entry is a revivable retire: `retired_revivable` on the entry, and a record in the
+-  retired-room list that owns its room. The mark exists: `retire_expert_entry_exact` with
+-  `expert_retire_revival::REVIVABLE` keeps the device entry direct staging published, with its room, until the code
+-  that releases any retired entry releases it (a pass or a later finalize, a drop, an eviction, a model-scoped reclaim,
+-  a lifecycle hook or the shutdown), and `direct_stage_expert` for the same key and layout before then revives it with
+-  no copy. A default retire of the key withdraws the mark, and the entry is then released as any retired entry is,
+-  never revived. No production caller asks for REVIVABLE yet, and the list does not exist. Otherwise only a loan's own
+-  rollback (`restore_expert_entry_at_locked`) un-retires an entry. "Retired" in one of those planned identifiers means
+-  RECLAIMABLE; in prose this document says RECLAIMABLE.
++  retired-room list that owns its room. Both exist: `retire_expert_entry_exact` with
++  `expert_retire_revival::REVIVABLE` keeps the device entry direct staging published, and the finalize that finds
++  nothing holding it moves its block's owner into a record of the list (`retired_rooms_`, under its own
++  `retired_room_mutex_`), where a pass or another retire's finalize leaves it. `direct_stage_expert` for the same key
++  and layout takes the room back and revives the entry with no copy. A default retire of the key withdraws the mark and
++  takes the room back, and the entry is then released as any retired entry is, never revived; a drop, an eviction, a
++  model-scoped reclaim and a cache teardown (`reclaim_scope::ALL_READY`) also take it back or release it, once, through
++  its owner. A room is listed only when its block is the entry's own whole WEIGHT zone block and its last write is
++  recorded; any other marked entry is released as a default retire's is. No production caller asks for REVIVABLE yet.
++  Otherwise only a loan's own rollback (`restore_expert_entry_at_locked`) un-retires an entry. "Retired" in one of
++  those planned identifiers means RECLAIMABLE; in prose this document says RECLAIMABLE.
+ - RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
+   resurrected.
+ - Today's `transition_to_retired_locked` sets this state's precursor, and it is reaped eagerly (see "Today's code").
+@@ -173,7 +176,8 @@ Terms:
+   bookkeeping, never a driver call, and neither half needs `rw_mutex_`, so a caller that holds it may still miss and
+   reclaim.
+ - Under the design `ggml_backend_sycl_synchronize` reclaims no zone room. Its boundary pass completes evictions,
+-  finalizes retires (each finished retire's room is listed as RECLAIMABLE) and releases the deferred frees no zone
++  finalizes retires (a revivable retire's room is listed as RECLAIMABLE; any other retire's room becomes a
++  queued zone free) and releases the deferred frees no zone
+   miss can take: owners outside the arena's zones and deferred host frees. A queued zone free
+   and a RECLAIMABLE room wait for the miss that needs them. No entry and no queued zone free is reclaimed at a free:
+   no walk outside a zone miss, a cache teardown or a model-scoped reclaim returns zone room.
+@@ -210,8 +214,9 @@ sentence in `CLAUDE.md`.
+   zone-managed owners included, whether or not anything needs that room.
+ - *Eager reap at cache calls and retires.* With no graph computing, `ensure_cached`, `ensure_cached_alloc`,
+   `allocate_slot`, `remove`, `evict` and `evict_and_flush` each run `process_deferred_frees_locked` before their own
+-  work. `retire_expert_entry_exact` (unless a revivable retire kept its entry) and `finish_optional_layout_release` run
+-  `finalize_retired_entries_locked`. So a remove and an expert retire reclaim at free time today. Outside the cache and
++  work. `retire_expert_entry_exact` and `finish_optional_layout_release` run `finalize_retired_entries_locked`,
++  which lists a revivable retire's room rather than releasing it. So a remove and an expert retire reclaim at free
++  time today. Outside the cache and
+   besides the synchronize, three production paths call `process_deferred_frees_public()`, the same full walk: model
+   preload (`ggml_sycl_preload_model_weights`), the between-context refill
+   (`ggml_sycl_run_expert_bulk_refill_between_contexts`), and `ggml_sycl_reject_expert_publication`, which calls
+```
+
+**Gotchas:**
+- **The lead's k2 needle still counts 1, for another line.** The keep case's old "one pass" line is gone; the new
+  "default retire and one pass: entry kept 0, pending=0 zone_available=N (before the stage N) generation moved=1"
+  contains the old needle as a substring, so `$S/fmcp/t7b-dev.sh`'s k2 keeps matching, now on the default retire's
+  release. Replace it with two needles:
+  `one pass: present=1 retired=1 revivable=1 pending=1 zone_available=([0-9]+) \(staged \1\) generation moved=0$` (the
+  keep) and `default retire and one pass: entry kept 0, pending=0 zone_available=([0-9]+) \(before the stage \1\)
+  generation moved=1$` (the release), each counting 1. k1, k3, k4, k5 and r1-r5 are unchanged.
+- **The static-storage inventory churns on every uc edit.** Regenerate it after the last uc edit of the step, never
+  before; `--check` rc 1 means it is stale, not that the change is wrong.
+- **`revive_retired_entry_locked` is no longer `noexcept`.** It calls `take_back_retired_room_locked`, which takes a
+  `std::mutex` (`lock()` may throw `std::system_error`). Its one caller is inside `direct_stage_expert`, which may
+  throw.
+- **`std::map` node handling.** The record is built in a one-node map before the lock, then moved in with
+  `extract`/`insert`, which allocates nothing. Do not replace it with `emplace` under the lock.
+- **The shutdown guard runs after `main`'s end figure and after its queued-free check.** It lowers
+  `zone_available(WEIGHT)`, and a kept entry counts as a pass owed, so before that check it would pass the check on its
+  own. It must not run a pass: the cases above leave queued frees for the shutdown's own pass, which `main` checks.
+- **A listed entry keeps `device_ptr`.** The revive republishes it. Nothing reads a retired entry's bytes while it is
+  listed: `acquire_entry_lease` refuses a retired entry (uc 14423), and lookup skips it.
+
+**Lead device arms:** each arm of `$S/fmcp/t7b-merge-hook.sh` once at 8a-1's tip and once on its merge commit. No
+production caller passes REVIVABLE, so no arm's route, md5 or line count changes; LOAN runs and stays green, because
+8a lists only kept rooms, which no production caller makes (the reader change the old listing caused comes back with
+T9; see the umbrella). A device run cannot list a room: there is no positive control on a card until a production
+REVIVABLE caller exists. No timing pair: nothing on a production path changes but a mutex taken over an empty list at
+three teardowns.
+
+**Commits** (path-scoped, `git commit -F <msgfile> -- <paths>`; each message ends with the implementer's own
+`Co-Authored-By:` trailer and no `Claude-Session:` line, per IMPL-BRIEF):
+- RED: `test(sycl): a kept expert's room must survive passes, another key's retire and a second revivable retire (llama.cpp-0qj1)`.
+  Paths: `tests/test-sycl-lazy-reclaim-mock.cpp`.
+- GREEN: `sycl: a kept expert's room is listed until a revive, a release or a teardown takes it (llama.cpp-0qj1)`.
+  Paths: `ggml/src/ggml-sycl/unified-cache.hpp`, `ggml/src/ggml-sycl/unified-cache.cpp`,
+  `tests/test-sycl-last-release-source.py`, `docs/design/sycl-canonical-memory-architecture.md`,
+  `docs/backend/sycl-static-storage-inventory.csv`. The body says no production caller passes REVIVABLE.
+- Docs: `docs(sycl): the memory design names the retired-room list and who takes a room back (llama.cpp-0qj1)`.
+  Paths: `docs/backend/sycl-memory-design.md`.
+
+**Not checked (8a-1):**
+- Not compiled; the mock not run. Every RED and GREEN line above is expected.
+- A teardown that meets a listed room whose last write is still in flight after a failed drain: the room stays
+  listed and the census names it (read, not exercised).
+- `note_model_load_abort` meeting a kept entry (FU1): read, not exercised. 8a-1 widens FU1: the abort's finalize lists
+  a kept entry rather than releasing it. A production REVIVABLE caller (T15) must make the abort clear the mark on its
+  load's entries; since the finalize keeps a listed room only while its entry is marked (the pass row of the table
+  above), that alone releases the room. T15 must also settle FU-A (a bulk stage of a tensor with a kept expert still
+  refuses) and land after T9.
+
+---
+
+### Task 8a-2: A KV or WEIGHT zone miss takes the oldest ready kept rooms, then tries again (llama.cpp-5d4z)
+
+**Status:** not started; as the umbrella above.
+
+**Track:** C3  **Depends on:** 8a-1; llama.cpp-qt6x (the umbrella).
+
+**Must merge before:** Task 8b (its miss takes the group's queued zone frees in the same loop), and 8a-3
+(`llama.cpp-w8xp`, the list's source contract). **Must merge with:** nothing.
+
+**File scope** (lines at `d4afdf0442`; 8a-1 moves uc and uh by under 200):
+- uh: beside `zone_alloc` (uh 6655): `zone_alloc_miss`, `zone_alloc_once`, `reclaim_retired_room(zone, size)`; the
+  comment on `retired_room_mutex_`; the comment on the scratch pool above `scratch_pool_release_in_progress_` (uh
+  7991-7993); PRIVATE_TESTING, after `test_expert_device_entry_retired` (uh 5916): `test_expert_retired_room_listed`,
+  `test_retain_retired_room_owner_until_event`.
+- uc:
+  - `zone_alloc` (uc 31627): becomes a loop over `zone_alloc_once` (the old body, which sets `NO_ROOM` at its two
+    no-block exits: after the chunk loop and at the single-chunk end);
+  - `reclaim_retired_room`, after 8a-1's `release_retired_room_owners`: it takes the request's size and computes the
+    shortfall after its group and graph checks;
+  - `direct_stage_expert`'s revive block (uc 10745-10796): erase a kept entry whose room a miss took;
+  - `evict_one`'s scan (uc 15346-15349): skip a listed entry;
+  - the two seams, after `test_expert_device_entry_retired` (uc 18399).
+- mock: five cases (two of them guards), a helper, `main`.
+- `scripts/sycl-alloc-zone-contract/allowlist.json`: an `L-CALLER` entry for `reclaim_retired_room`, the second caller
+  of `owner_use_count()` outside `mem-handle.*` (clause (l) adds an entry as each count consumer lands).
+- canon §12.5 L4 row (the miss's callers and the locks a drop takes); `docs/backend/sycl-memory-design.md` ("Terms",
+  "Today's code"); `docs/backend/sycl-static-storage-inventory.csv` (regenerated).
+
+**Ready** (Q4). A miss takes a listed room when all hold, checked under the list's lock:
+- **No lease.** Structural: a room is listed only by a finalize that found the entry unleased (its `in_use_count`
+  veto, uc 17663), and a listed entry is retired, so nothing leases it again but the revive, which takes the
+  record out under the same lock first. Holders resolved in place drop their counts on a retired entry only after a
+  generation move (trace xstp, 3(ii)); until then they keep the entry unlisted, which is conservative.
+- **The record holds the owner alone** (`owner_use_count() == 1`; c-j3qf). While the record is listed nothing copies
+  its owner but the test seam, under the same lock, so the count cannot rise between the read and the release. The
+  count only picks which rooms to try; the release is `reset_owned_allocation()`, whose `released()` says whether the
+  bytes went back.
+- **The last write reads done with no wait** (`reclaim_event_ready_nonblocking(last_write_event)`): a status poll on a
+  queue with no profiling, not ready on one with profiling (Ruling 13). An entry that records no write is never
+  listed (c-hw23).
+- **No graph computes** (`unified_cache_is_graph_compute_active()` clear and `ggml_sycl_graph_inflight_count() ==
+  0`): until T10 orders graph reads against a reclaim, a miss while a graph computes takes nothing. The flag alone is
+  not enough: the in-graph expert stages (gs 5247, 77422, 78672, 78833) lower it around their stage so that eviction
+  can run, and their WEIGHT miss lands here. The in-flight count is held for the whole of
+  `ggml_backend_sycl_graph_compute_unchecked` (gs 132441-132443) and no stage lowers it.
+A room not ready is skipped. If nothing is taken, the miss returns null as at `d4afdf0442`, and the caller takes the
+path a full zone takes. No host wait is added anywhere: a hit adds a call frame, a miss outside KV and WEIGHT adds a
+group check, and a KV or WEIGHT miss adds two atomic loads (the graph gate), the zone's free figure and one mutex over
+the list.
+
+**Known limits (until T10, llama.cpp-atlo).**
+- The in-flight count is process-wide. While any model's graph computes, no miss of any model takes a kept room, the
+  load-time misses of a second model included. That is the accepted interim until T10, which replaces this gate with
+  an ordering of graph reads against a reclaim.
+- A WEIGHT miss inside an in-graph expert stage takes nothing until T10. Through T8a to T9 the reclaim serves only the
+  misses outside a graph compute: load, context creation and KV placement.
+- T10 entry item: T10 removes both arms of this early return (the flag and the in-flight count) with the other
+  reclaim gates, which lifts both limits. T10's file scope says so from the commit that lands this section.
+
+**Locks** (Q5). The miss takes `retired_room_mutex_` after `zone_alloc_once` let its allocator group's mutex go, so
+the order is (whatever the caller holds) then `retired_room_mutex_`, a leaf: under it the miss takes only a record
+handle's own spin lock, to read its use count (`owner_use_count()`, `mem-handle.cpp` 1024), and asks the SYCL runtime
+for the last write's status (`reclaim_event_ready_nonblocking`, uc 15742: a status query, no wait), which takes no
+lock of the cache's.
+Seven callers of a KV or WEIGHT zone allocation hold a lock of their own at a miss:
+- `reserve_scratch_pool` holds `scratch_pool_mutex_` (uc 29287; `zone_alloc(vram_zone_id::WEIGHT, total_bytes, 64,
+  allocation_id, &exact)`, uc 29381, and `unified_alloc` preferring WEIGHT, uc 29419);
+- `sycl_device_pool::allocate` holds its `mutex_` (`device-pool.hpp` 140, through `device_pool_arena_alloc` at 144,
+  uc 31071), and its one caller, `allocate_slot`, also holds `rw_mutex_` exclusively (uc 13950, the call at 14016);
+- `allocate_slot` holds `rw_mutex_` around `unified_cache_zone_allocate_owner(device, vram_zone_id::WEIGHT, size)`
+  (uc 14030);
+- `load_partial_rows` holds `partial_mutex_` (uc 26590, an L5 lock) around `unified_alloc` preferring WEIGHT (uc
+  26618); its callers are the split-mode secondary weight load (gs 82125) and `resolve_split_weight_ptr` (gs 127040);
+- `init_dev1_kv_cache` holds `g_tp_dev1_kv_cache_mutex` (gs 66340) around two `ggml_sycl_tp_alloc_tmp(...,
+  alloc_role::KV, ...)` calls (gs 66356, 66358), which reach `unified_alloc`'s KV site;
+- `ggml_sycl_fattn_xmx_update_packed_k_from_set_rows` holds `g_packed_k_sidecar_mutex` (`fattn.cpp` 579) around
+  `unified_allocate_owner` preferring KV (`fattn.cpp` 616);
+- `vram_pool::allocate` holds its `mutex_` (`vram-pool.cpp` 39) around `unified_allocate_owner` preferring WEIGHT
+  (`vram-pool.cpp` 83); its callers are tests (`tests/test-vram-pool.cpp`).
+`unified_alloc`'s three sites (uc 22204, 22273, 22308) take no lock of their own before the zone call; the locks above
+are their callers'. The other callers hold none: the expert stages (uc 10404, 10823, 11303), gs 22820, 53363, 55757
+and 55787, `moe-stream-ring.cpp` 147 and 160, `fattn-buffers.cpp` 42, `fattn-onednn.cpp` 553, `fattn.cpp` 1683,
+`kv-offload.cpp` 489, `unified-kernel.cpp` 4890, uc 25941 and 30266. `unified_cache_arena_alloc_weight` (uc 29819),
+`unified_cache_kv_arena_alloc` (uc 29943) and `unified_cache_zone_alloc` (uc 30403) have no caller. No caller holds
+`g_cache_rw_mutex`, `g_runtime_alloc_mutex`, an allocator group's mutex, `deferred_frees_mutex_` or
+`marked_set_mutex_` at the allocation (the marked-set region uc 28520-28960 allocates nothing, and none of uc's 59
+`g_runtime_alloc_mutex` scopes allocates). Each caller's lock is safe to hold there for two reasons: a drop takes none
+of them (check 2), and the allocation each caller makes under its lock already takes every lock a drop takes. The one
+new edge, from a caller's lock to `retired_room_mutex_`, ends at a lock under which no ranked lock is taken.
+`partial_mutex_` is L5 and `retired_room_mutex_` is L4, so that edge takes a lower rank under a higher one. Canon's
+L4 row records it. It closes no cycle, and `load_partial_rows` already takes the L4 `g_cache_rw_mutex` shared under
+`partial_mutex_`. The owners are released after the list's lock goes, under the
+caller's lock. A release takes `g_cache_rw_mutex` shared (`get_cache_shared` through `unified_cache_zone_free`),
+`g_runtime_alloc_mutex` and the allocator group's mutex (`release_registered_allocation_owned`). Canon's L4 row names
+the callers' locks and the drop's, and the scratch-pool header comment (uh 7991-7993) is amended to say what a drop
+under that mutex runs. The check behind this, read at `d4afdf0442` (no build, nothing run):
+1. **Who takes the callers' locks, and what they hold.** `g_cache_rw_mutex` (uc 916) and `g_runtime_alloc_mutex`
+   (uc 1292) are file-static in uc, so a taker holds one only through a uc frame on its stack.
+   - `scratch_pool_mutex_` has three takers. uc 9199, in `shutdown_resources`, which `~unified_cache` runs (uc 8836)
+     from `shutdown_unified_cache`'s `caches.clear()` (uc 27637), after that function's `g_cache_rw_mutex` scope (uc
+     27622-27633) has closed. uc 29287, `reserve_scratch_pool`, called by `unified_cache_reserve_scratch_pool` (uc
+     30083) and `unified_cache_reserve_moe_q8_1_scratch` (uc 30207) after each cache lookup let its lock go; the
+     first has only test callers (`tests/test-sycl-moe-q8-scratch.cpp` 103, 120, 127), the second none, and the
+     fixture tests call the method directly (`ggml/src/ggml-sycl/tests/test-unified-runtime-alloc.cpp` 1755, 1796,
+     1836, 1842, 1855, 1966).
+     uc 29449, `test_scratch_pool_owner`, which copies a handle. None holds either global lock.
+   - `sycl_device_pool::mutex_` (`device-pool.hpp` 85-353). `allocate` (140) runs from `allocate_slot` (uc 14016)
+     under `rw_mutex_`, and `allocate_slot` has only test callers
+     (`ggml/src/ggml-sycl/tests/test-mem-handle-wrong-device.cpp` 701, 756; `tests/test-unified-cache-unpin-event.cpp`
+     623). `owns` (225) runs from `release_entry_allocation_locked` (uc
+     17404) under `rw_mutex_`. `reset` (244) and `abandon` (267) run in `shutdown_resources` (uc 9362, 9366, 8977,
+     9049). `set_arena` (85) runs from `compute_arena_bind` and `compute_arena_unbind` (uc 33710, 33716), reached from
+     `ensure_planned_arena_zones` (uc 8588, 8780, 8790, 8812) and `release_for_no_live_model` (uc 33861, 33868; gs
+     11096, after its cache lookup). `seal` (110) runs from `unified_cache_seal_layout_pool` (uc 24864; gs 50738)
+     after its lookup. `is_arena_backed`, `sealed`, `can_fit`, the counters and `grow_one_chunk` (through
+     `pre_grow_layout_pool`, uh 5542) have no caller. None holds `g_runtime_alloc_mutex`. One holds `g_cache_rw_mutex`
+     exclusively: the constructor, under cache creation's lock (uc 21249, 21302, 26748), calls `set_bcs_queue` (uc
+     8025) and, through `ensure_planned_arena_zones` (uc 7982), `set_arena`, on a pool no other thread can reach (the
+     cache is published at uc 21204 after the constructor returns), and neither takes a lock under the pool's.
+   - The four other caller locks. `partial_mutex_`'s takers are uc 26590 (`load_partial_rows`, reached through
+     `unified_cache_load_partial_rows`, uc 26696, after its lookup let its lock go), uc 26672 (`get_split_weight_ptr`,
+     a lookup) and uc 26678 (`free_partial_entries`, whose wrapper uc 26726 has no caller).
+     `g_tp_dev1_kv_cache_mutex` (gs 66335), `g_packed_k_sidecar_mutex` (`fattn.cpp` 156) and `vram_pool::mutex_` are
+     defined and taken outside uc. None of the four is taken with `g_cache_rw_mutex` or `g_runtime_alloc_mutex` held,
+     and none is taken on a drop.
+   - Beneath them today. Under `scratch_pool_mutex_`, the reserve takes the allocator group's mutex and the arena
+     authority's (`zone_alloc`, uc 29381; `zone_free`, uc 29388, with `g_runtime_alloc_mutex` under the group's at uc
+     31618), `g_cache_rw_mutex` shared and `g_runtime_alloc_mutex` (`unified_alloc`, uc 29419: its lookup and uc
+     22636), and drops an owner on a failed resolve (uc 29430). Under the pool's `mutex_`: the group's mutex (144),
+     `g_cache_rw_mutex` shared (the raw gate's lookup at 181; `device_pool_alloc_chunk` at 199, through
+     `unified_alloc`), `g_runtime_alloc_mutex` (uc 22636; `reset`'s `unified_free` at 248, uc 24247) and a whole
+     release (248). Under `rw_mutex_` in `allocate_slot`: the deferred walk's owner drops (uc 13952; `zone_free` uc
+     17878, owner reset uc 17885) and `unified_alloc` (uc 14030). Every lock a drop takes is already beneath each of
+     the three, and beneath each of the other four through that caller's own allocation under its lock.
+2. **What a drop takes.** `release_retired_room_owners` calls `reset_owned_allocation()` (`mem-handle.cpp` 1740): the
+   handle's spin lock (1743), let go; `*this = mem_handle{}` (1748), which drops the handle's arena authority lease
+   (the authority's mutex, `mem-handle.cpp` 554; a kept room's handle holds no entry lease and no chunk lease, so
+   `release_lease_state` reaches neither, 1510-1542); then `owner.reset()` (1749): `shared_alloc_owner::reset` (uc
+   1906), `alloc_owner_control::release_ref` (uc 1829), `allocation_release_coordinator::retire` (uc 1994),
+   `release_physical` (uc 2010, 1982), `release_registered_allocation_owned` (uc 1987, 23708).
+   `g_runtime_alloc_mutex` (uc 23715) is let go at uc 23761 before `unified_free_record` (uc 23777), whose zone arm
+   (uc 21502) calls `unified_cache_zone_free` (uc 30743): `get_existing_cache_for_device`, then `get_cache_shared`,
+   holds `g_cache_rw_mutex` shared for the lookup alone (uc 19972); `zone_free` (uc 30745) takes the group's mutex (uc
+   32155, 32184, 32217 or 32242), with the authority's mutex (uc 31598, `mem-handle.cpp` 505) and
+   `g_runtime_alloc_mutex` (uc 31618) under it. Then `g_runtime_alloc_mutex` again (uc 23796), and the coordinator's
+   `admission_mutex_` (uc 1938) or `retry_mutex_` (uc 2017), each a leaf. No hook runs on that arm: the host ledger
+   hook belongs to the HOST_CPU arm (uc 21477), and the claim pause is PRIVATE_TESTING (uc 23772). A drop takes none
+   of `scratch_pool_mutex_`, the pool's `mutex_`, `rw_mutex_` or `retired_room_mutex_`, and reaches no retained-store
+   publication and no lifecycle note.
+3. **`g_cache_rw_mutex` held already.** No caller of `zone_alloc(KV)` or `zone_alloc(WEIGHT)` holds it in either mode,
+   so a drop's shared acquisition is never a second one on its thread. Its shared sections (uc 19493, 19972, 21238,
+   21279, 24527, 24886, 25052, 26737, 27164, 27211, 27236, 27320, 27451, 30332, 30487, 30535, 30717, 30728) allocate
+   no KV or WEIGHT room. They are lookups, reads, an unpin (uc 25056, which takes `rw_mutex_` and allocates nothing),
+   the live-model mask, the load-end and load-abort notes, and the model-slot release. The last (uc 30728) drops owners
+   under the shared lock (`reclaim_weight_entries`'s `wait_then_release_queued_frees`, uc 18944), and each drop's
+   `zone_free` takes `g_cache_rw_mutex` shared again. That second shared acquisition predates 8a, and 8a does not add
+   to it, since no miss runs there. Its exclusive ones are cache creation (uc 21249, 21302, 26748), whose constructor
+   (uc 7904-8147) allocates host memory only (uc 7945-7955), the budget setters (uc 21369-21392) and module unload (uc
+   27623). A cache under construction has an empty list, so a miss there would drop nothing.
+4. **No new cycle.** 8a-2's new edges run from each caller's lock to `retired_room_mutex_` and to a drop's locks.
+   Nothing but a handle's spin lock and the SYCL runtime's status query is beneath `retired_room_mutex_`, so no cycle
+   passes through it (the `partial_mutex_` edge above breaks the rank order, not the graph), and a drop's locks are
+   all beneath each caller's lock at `d4afdf0442` already (check 1): a cycle through them would exist there without
+   8a. The reserve already drops an owner under its mutex (uc 29430), which is why the header comment no longer says
+   every owner is released outside `scratch_pool_mutex_`: it names the published pool owner and the two kinds dropped
+   under the mutex.
+
+**The tombstone.** After a miss takes a record, the entry still says it is retired, revivable and listed, and holds no
+owner. The next finalize finds the record gone and erases the entry (8a-1's choke point marks it
+`allocation_released_via_owner`, so nothing is released twice). A stage of the key before that finalize reaches the
+revive block, whose `revive_retired_entry_locked` finds the record gone and marks the entry; the block then erases it,
+and the stage goes on to copy the key afresh.
+
+**Acceptance criteria:**
+- [ ] RED, on 8a-1's tip plus step 1, the mock fails with these lines and no other new FAIL (expected, not run).
+  Expected FAIL lines that come from a multi-line `CHECK` or `CHECK_EQ` (1554 at 8a-1, from a two-line `CHECK_EQ`)
+  carry the line the compiler gives a multi-line macro call; score the RED by message text, not by line number.
+  `RUNTIME miss leaves a kept room` passes at RED, because no miss reclaims anything yet: it is a guard, and at GREEN
+  the negative control of the miss's group check. Its two lines read the same at RED and at GREEN.
+  `miss under graph compute` passes at RED too, a guard. It drives the flag arm. The in-flight arm has no seam and is
+  pinned by 8a-3.
+  ```text
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1909: miss: the stage did not land in the WEIGHT zone
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1910: miss: the kept room is still listed after the miss
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1920: miss: the re-stage of the reclaimed key did not copy its source afresh
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1980: shared: the miss after the drain did not take the room
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:1981: shared: the room is still listed after the miss that should take it
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2015: kv miss: the KV allocation was refused with a kept room listed
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2016: kv miss: the kept room is still listed after the KV miss
+  FAIL: <root>/tests/test-sycl-lazy-reclaim-mock.cpp:2024: kv miss: the pass did not erase the reclaimed entry (got 1, want 0)
+  test-sycl-lazy-reclaim-mock: 8 failure(s)
+  ```
+- [ ] GREEN: the mock passes; the new lines read (expected, not run):
+  ```text
+  a WEIGHT zone miss reclaims a kept entry's room:
+    full zone: stage ok=1 in WEIGHT=1, kept room still listed 0
+    re-stage of the reclaimed key: ok=1 first byte=0x63
+  a WEIGHT zone miss skips a kept room whose owner another holder shares:
+    shared owner: stage in WEIGHT=0, room listed 1; after the drain: stage in WEIGHT=1, room listed 0
+  a KV zone miss reclaims a kept WEIGHT room:
+    full zone: KV allocation ok=1, kept room still listed 0
+    one pass: pending=0
+  a zone miss while a graph computes takes no kept room:
+    under graph compute: WEIGHT allocation ok=0, kept room still listed 1
+  a RUNTIME zone miss leaves a kept WEIGHT room listed:
+    RUNTIME miss: allocation ok=0, kept room still listed 1, WEIGHT room unchanged 1
+    re-stage of the kept key: ok=1 first byte=0x69
+  ...
+  test-sycl-lazy-reclaim-mock: all ok
+  ```
+- [ ] 8a-1's cases and Task 7's still pass, with the needles of 8a-1's Gotchas.
+- [ ] The contracts in step 3 pass with the return codes given there.
+- [ ] Implementer, host-only: build the mock and every target that compiles uc (Gotchas, "The in-flight count"), then
+  run the mock:
+  `./scripts/sycl-build.sh ggml-sycl test-sycl-lazy-reclaim-mock test-unified-cache-fast-path test-mem-handle-wrong-device test-mem-handle-byte-contract test-sycl-runtime-alloc && source /opt/intel/oneapi/setvars.sh --force && ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' --output-on-failure`.
+  The four fixtures are built to prove they still link; running them is not part of this step.
+
+**Steps:**
+
+1. **RED: the seams and the cases.** The two seams are PRIVATE_TESTING declarations, so the RED compiles and fails
+   for the reason each case names.
+```diff
+diff --git a/ggml/src/ggml-sycl/unified-cache.hpp b/ggml/src/ggml-sycl/unified-cache.hpp
+index d1853d21cd..231c354322 100644
+--- a/ggml/src/ggml-sycl/unified-cache.hpp
++++ b/ggml/src/ggml-sycl/unified-cache.hpp
+@@ -5923,6 +5923,11 @@ class unified_cache {
+     // Whether the AOS device entry direct staging published for key is retired, in *retired, and kept by a revivable
+     // retire, in *revivable; false when there is none.
+     bool     test_expert_device_entry_retired(ggml_sycl_cache_id key, bool * retired, bool * revivable) const;
++    // Whether that entry's room is in the retired-room list, in *listed; false when there is no such entry.
++    bool     test_expert_retired_room_listed(ggml_sycl_cache_id key, bool * listed) const;
++    // Copies the owner of that entry's listed room into the retained store until `event`, as a fill's copy record
++    // holds a block's owner until its copy's event and the store's drain; false when the entry has no listed room.
++    bool     test_retain_retired_room_owner_until_event(ggml_sycl_cache_id key, sycl::event event);
+     // Clear has_evictions_, as reclaim_weight_entries() does, so a case starts from a clean latch.
+     void     test_reset_evictions_latch() noexcept;
+ #endif
+```
+```diff
+diff --git a/ggml/src/ggml-sycl/unified-cache.cpp b/ggml/src/ggml-sycl/unified-cache.cpp
+index 5a015442b5..75973b3c84 100644
+--- a/ggml/src/ggml-sycl/unified-cache.cpp
++++ b/ggml/src/ggml-sycl/unified-cache.cpp
+@@ -18522,6 +18522,37 @@ bool unified_cache::test_expert_device_entry_retired(ggml_sycl_cache_id key, boo
+     }
+     return true;
+ }
++
++bool unified_cache::test_expert_retired_room_listed(ggml_sycl_cache_id key, bool * listed) const {
++    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
++    const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
++    if (it == entries_.end()) {
++        return false;
++    }
++    if (listed) {
++        *listed = it->second.retired_room_sequence != 0 && retired_room_listed_locked(it->second);
++    }
++    return true;
++}
++
++bool unified_cache::test_retain_retired_room_owner_until_event(ggml_sycl_cache_id key, sycl::event event) {
++    mem_handle owner;
++    {
++        std::shared_lock<std::shared_mutex> lock(rw_mutex_);
++        const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
++        if (it == entries_.end() || it->second.retired_room_sequence == 0) {
++            return false;
++        }
++        std::lock_guard<std::mutex> guard(retired_room_mutex_);
++        const auto                  room = retired_rooms_.find(it->second.retired_room_sequence);
++        if (room == retired_rooms_.end()) {
++            return false;
++        }
++        owner = room->second.owner;
++    }
++    retain_handles_until_event({ std::move(owner) }, std::move(event));
++    return true;
++}
+ #endif
+ 
+ uint64_t unified_cache::test_entry_pending_load_txn(ggml_sycl_cache_id key, ggml_layout_mode layout) const {
+```
+```diff
+diff --git a/tests/test-sycl-lazy-reclaim-mock.cpp b/tests/test-sycl-lazy-reclaim-mock.cpp
+index e77bb80e90..f36ec94c6c 100644
+--- a/tests/test-sycl-lazy-reclaim-mock.cpp
++++ b/tests/test-sycl-lazy-reclaim-mock.cpp
+@@ -1855,6 +1855,274 @@ void lazy_default_retire_unmarks_a_kept_entry(unified_cache * cache, sycl::queue
+     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "un-mark: the pass did not give the room back");
+ }
+ 
++// Stages one zone expert and keeps it with a revivable retire, its room listed. False when the setup failed (the CHECK
++// names it).
++bool stage_a_kept_room(unified_cache *            cache,
++                       sycl::queue &              q,
++                       const ggml_sycl_cache_id & key,
++                       const void *               src,
++                       const char *               name) {
++    char msg[192];
++    if (stage_a_zone_expert(cache, q, key, src, name) == nullptr) {
++        return false;
++    }
++    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, name, expert_retire_revival::REVIVABLE);
++    bool listed = false;
++    std::snprintf(msg, sizeof(msg), "%s: the revivable retire did not list the kept room", name);
++    CHECK(cache->test_expert_retired_room_listed(key, &listed) && listed, msg);
++    return listed;
++}
++
++// A WEIGHT zone miss takes a kept entry's listed room, which nothing holds, and the stage lands in the zone in the same
++// call. The kept entry then holds nothing: a re-stage of its key copies its source afresh into a new block.
++void lazy_weight_miss_reclaims_a_kept_room(unified_cache * cache, sycl::queue & q) {
++    std::printf("a WEIGHT zone miss reclaims a kept entry's room:\n");
++    drain_deferred_frees(cache, q, "miss");
++    host_source kept_src(q, 0x61);
++    host_source new_src(q, 0x62);
++    host_source again_src(q, 0x63);  // not the kept block's bytes: a revive would read 0x61
++    CHECK(kept_src.ptr != nullptr && new_src.ptr != nullptr && again_src.ptr != nullptr,
++          "miss: malloc_host for a source failed");
++    if (!kept_src.ptr || !new_src.ptr || !again_src.ptr) {
++        return;
++    }
++    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
++    const ggml_sycl_cache_id kept_key     = next_key();
++    const ggml_sycl_cache_id new_key      = next_key();
++    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "miss")) {
++        return;
++    }
++    {
++        // The kept room is the only WEIGHT room a stage can get, and with the raw gate closed the mock cannot serve the
++        // miss from a raw device block.
++        zone_fill fill(cache);
++        CHECK(fill.full, "miss: the WEIGHT zone could not be filled");
++        raw_gate_closed     closed(cache->arena_total_size());
++        direct_stage_result staged = stage_expert(cache, q, new_key, new_src.ptr, nullptr);
++        if (staged.ok) {
++            staged.event.wait_and_throw();
++        }
++        bool listed = true;
++        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
++        std::printf("  full zone: stage ok=%d in WEIGHT=%d, kept room still listed %d\n", staged.ok ? 1 : 0,
++                    staged.ok && cache->vram_owns(staged.ptr) ? 1 : 0, listed ? 1 : 0);
++        CHECK(staged.ok && cache->vram_owns(staged.ptr), "miss: the stage did not land in the WEIGHT zone");
++        CHECK(!listed, "miss: the kept room is still listed after the miss");
++    }
++
++    direct_stage_result again = stage_expert(cache, q, kept_key, again_src.ptr, nullptr);
++    unsigned char       byte  = 0;
++    if (again.ok) {
++        again.event.wait_and_throw();
++        q.memcpy(&byte, again.ptr, 1).wait();
++    }
++    std::printf("  re-stage of the reclaimed key: ok=%d first byte=0x%02x\n", again.ok ? 1 : 0, byte);
++    CHECK(again.ok && byte == 0x63, "miss: the re-stage of the reclaimed key did not copy its source afresh");
++
++    (void) cache->retire_expert_entry_exact(new_key, GGML_LAYOUT_AOS, "miss");
++    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "miss");
++    q.wait();
++    CHECK(drain_retained_handles(true), "miss: the stages' retained copies did not drain");
++    cache->process_deferred_frees_public();
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "miss: the room did not all come back");
++}
++
++// A miss takes only a room whose owner its record holds alone. While a copy record in the retained store holds it
++// too, as a fill's does until the store drains it after its copy's event, dropping the record's reference would free
++// nothing: the miss leaves the room listed, and the stage takes the path a full zone takes. Once the event completes
++// and the store drains, the next miss takes the room.
++void lazy_weight_miss_skips_a_shared_room(unified_cache * cache, sycl::queue & q) {
++    std::printf("a WEIGHT zone miss skips a kept room whose owner another holder shares:\n");
++    drain_deferred_frees(cache, q, "shared");
++    host_source kept_src(q, 0x64);
++    host_source first_src(q, 0x65);
++    host_source second_src(q, 0x66);
++    CHECK(kept_src.ptr != nullptr && first_src.ptr != nullptr && second_src.ptr != nullptr,
++          "shared: malloc_host for a source failed");
++    if (!kept_src.ptr || !first_src.ptr || !second_src.ptr) {
++        return;
++    }
++    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
++    const ggml_sycl_cache_id kept_key     = next_key();
++    const ggml_sycl_cache_id first_key    = next_key();
++    const ggml_sycl_cache_id second_key   = next_key();
++    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "shared")) {
++        return;
++    }
++    sycl::queue gate_queue(q.get_context(), q.get_device());  // no barrier the cache submits on q waits for the gate
++    event_gate  gate(gate_queue);
++    CHECK(cache->test_retain_retired_room_owner_until_event(kept_key, gate.event),
++          "shared: the kept room's owner could not be retained");
++    {
++        zone_fill fill(cache);
++        CHECK(fill.full, "shared: the WEIGHT zone could not be filled");
++        raw_gate_closed     closed(cache->arena_total_size());
++        direct_stage_result first = stage_expert(cache, q, first_key, first_src.ptr, nullptr);
++        if (first.ok) {
++            first.event.wait_and_throw();
++        }
++        bool listed_shared = false;
++        (void) cache->test_expert_retired_room_listed(kept_key, &listed_shared);
++        gate.open();
++        CHECK(drain_retained_handles(true), "shared: the retained owner did not drain");
++        direct_stage_result second = stage_expert(cache, q, second_key, second_src.ptr, nullptr);
++        if (second.ok) {
++            second.event.wait_and_throw();
++        }
++        bool listed_after = true;
++        (void) cache->test_expert_retired_room_listed(kept_key, &listed_after);
++        std::printf(
++            "  shared owner: stage in WEIGHT=%d, room listed %d; after the drain: stage in WEIGHT=%d, room listed %d\n",
++            first.ok && cache->vram_owns(first.ptr) ? 1 : 0, listed_shared ? 1 : 0,
++            second.ok && cache->vram_owns(second.ptr) ? 1 : 0, listed_after ? 1 : 0);
++        CHECK(!(first.ok && cache->vram_owns(first.ptr)), "shared: a stage took a room whose owner is shared");
++        CHECK(listed_shared, "shared: the miss unlisted a room whose owner is shared");
++        CHECK(second.ok && cache->vram_owns(second.ptr), "shared: the miss after the drain did not take the room");
++        CHECK(!listed_after, "shared: the room is still listed after the miss that should take it");
++    }
++
++    (void) cache->retire_expert_entry_exact(first_key, GGML_LAYOUT_AOS, "shared");
++    (void) cache->retire_expert_entry_exact(second_key, GGML_LAYOUT_AOS, "shared");
++    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "shared");
++    q.wait();
++    CHECK(drain_retained_handles(true), "shared: the stages' retained copies did not drain");
++    cache->process_deferred_frees_public();
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "shared: the room did not all come back");
++}
++
++// KV and WEIGHT share an allocator group, so a KV miss takes a kept WEIGHT room as a WEIGHT miss does. The next pass
++// erases what the miss left of the kept entry, with nothing to release.
++void lazy_kv_miss_reclaims_a_kept_weight_room(unified_cache * cache, sycl::queue & q) {
++    std::printf("a KV zone miss reclaims a kept WEIGHT room:\n");
++    drain_deferred_frees(cache, q, "kv miss");
++    host_source kept_src(q, 0x67);
++    CHECK(kept_src.ptr != nullptr, "kv miss: malloc_host for the source failed");
++    if (!kept_src.ptr) {
++        return;
++    }
++    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
++    const ggml_sycl_cache_id kept_key     = next_key();
++    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "kv miss")) {
++        return;
++    }
++    {
++        zone_fill fill(cache);
++        CHECK(fill.full, "kv miss: the WEIGHT zone could not be filled");
++        allocation_result kv = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::KV, EXPERT_BYTES, GRAIN);
++        bool              listed = true;
++        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
++        std::printf("  full zone: KV allocation ok=%d, kept room still listed %d\n", kv ? 1 : 0, listed ? 1 : 0);
++        CHECK(static_cast<bool>(kv), "kv miss: the KV allocation was refused with a kept room listed");
++        CHECK(!listed, "kv miss: the kept room is still listed after the KV miss");
++        if (kv) {
++            (void) kv.owner.reset();
++        }
++    }
++    cache->process_deferred_frees_public();
++    const size_t pending_after_pass = cache->retired_pending_count_for_test();
++    std::printf("  one pass: pending=%zu\n", pending_after_pass);
++    CHECK_EQ(pending_after_pass, 0, "kv miss: the pass did not erase the reclaimed entry");
++
++    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "kv miss");  // un-marks it if the miss did not
++    q.wait();
++    cache->process_deferred_frees_public();
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "kv miss: the room did not all come back");
++}
++
++// Until graph compute orders its own reads against a reclaim, a miss while a graph computes takes no room: a graph may
++// read a block through a pointer it resolved with no lease. A guard: it holds before and after the reclaim lands.
++void lazy_miss_under_graph_compute_takes_no_room(unified_cache * cache, sycl::queue & q) {
++    std::printf("a zone miss while a graph computes takes no kept room:\n");
++    drain_deferred_frees(cache, q, "graph");
++    host_source kept_src(q, 0x68);
++    CHECK(kept_src.ptr != nullptr, "graph: malloc_host for the source failed");
++    if (!kept_src.ptr) {
++        return;
++    }
++    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
++    const ggml_sycl_cache_id kept_key     = next_key();
++    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "graph")) {
++        return;
++    }
++    {
++        zone_fill fill(cache);
++        CHECK(fill.full, "graph: the WEIGHT zone could not be filled");
++        unified_cache_set_graph_compute_active(true);
++        allocation_result weight =
++            unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::WEIGHT, EXPERT_BYTES, GRAIN);
++        unified_cache_set_graph_compute_active(false);
++        bool listed = false;
++        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
++        std::printf("  under graph compute: WEIGHT allocation ok=%d, kept room still listed %d\n", weight ? 1 : 0,
++                    listed ? 1 : 0);
++        CHECK(!weight, "graph: a WEIGHT allocation under graph compute got a kept room");
++        CHECK(listed, "graph: a miss under graph compute took the kept room");
++        if (weight) {
++            (void) weight.owner.reset();
++        }
++    }
++    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "graph");
++    q.wait();
++    cache->process_deferred_frees_public();
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "graph: the room did not all come back");
++}
++
++// Only a KV or WEIGHT miss takes a kept room: they share the allocator group a kept block goes back to. A RUNTIME miss
++// with a kept WEIGHT room listed takes nothing, and a re-stage of the room's key still revives it with no copy. A
++// guard: it holds before and after the reclaim lands, and it is the negative control of the miss's group check.
++void lazy_runtime_miss_leaves_a_kept_room(unified_cache * cache, sycl::queue & q) {
++    std::printf("a RUNTIME zone miss leaves a kept WEIGHT room listed:\n");
++    drain_deferred_frees(cache, q, "runtime miss");
++    host_source kept_src(q, 0x69);
++    host_source again_src(q, 0x6a);  // other bytes: a copy would show them
++    CHECK(kept_src.ptr != nullptr && again_src.ptr != nullptr, "runtime miss: malloc_host for a source failed");
++    if (!kept_src.ptr || !again_src.ptr) {
++        return;
++    }
++    const size_t runtime_capacity = cache->zone_capacity(vram_zone_id::RUNTIME);
++    CHECK(runtime_capacity != 0, "runtime miss: the mock has no RUNTIME zone, so no RUNTIME miss reaches the reclaim");
++    if (runtime_capacity == 0) {
++        return;
++    }
++    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
++    const ggml_sycl_cache_id kept_key     = next_key();
++    if (!stage_a_kept_room(cache, q, kept_key, kept_src.ptr, "runtime miss")) {
++        return;
++    }
++    const size_t avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
++    {
++        // Larger than the whole zone, so no block of it fits: the miss a reclaim would answer in KV or WEIGHT.
++        allocation_result runtime = unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::RUNTIME,
++                                                                      runtime_capacity + EXPERT_BYTES, GRAIN);
++        bool              listed  = false;
++        (void) cache->test_expert_retired_room_listed(kept_key, &listed);
++        const bool unchanged = cache->zone_available(vram_zone_id::WEIGHT) == avail_kept;
++        std::printf("  RUNTIME miss: allocation ok=%d, kept room still listed %d, WEIGHT room unchanged %d\n",
++                    runtime ? 1 : 0, listed ? 1 : 0, unchanged ? 1 : 0);
++        CHECK(!runtime, "runtime miss: a RUNTIME request larger than its zone was placed");
++        CHECK(listed, "runtime miss: a RUNTIME miss took the kept WEIGHT room");
++        CHECK(unchanged, "runtime miss: a RUNTIME miss gave WEIGHT room back");
++        if (runtime) {
++            (void) runtime.owner.reset();
++        }
++    }
++
++    direct_stage_result again = stage_expert(cache, q, kept_key, again_src.ptr, nullptr);
++    unsigned char       byte  = 0;
++    if (again.ok) {
++        again.event.wait_and_throw();
++        q.memcpy(&byte, again.ptr, 1).wait();
++    }
++    std::printf("  re-stage of the kept key: ok=%d first byte=0x%02x\n", again.ok ? 1 : 0, byte);
++    CHECK(again.ok && byte == 0x69, "runtime miss: the re-stage of the kept key did not revive it");
++
++    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "runtime miss");
++    q.wait();
++    CHECK(drain_retained_handles(true), "runtime miss: the stage's retained copy did not drain");
++    cache->process_deferred_frees_public();
++    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "runtime miss: the room did not all come back");
++}
++
+ // Leaves one kept entry, its room held, for the shutdown, which must release it while the arena is still there, as
+ // any retired entry's room is released there. Not a run_case case: it leaves the room on purpose.
+ void leave_a_kept_room_for_the_shutdown(unified_cache * cache, sycl::queue & q) {
+@@ -1939,6 +2207,11 @@ int main(int argc, char ** argv) {
+     run_case("revive", lazy_rehit_revives_without_copy, cache, q);
+     run_case("no revive", lazy_restage_does_not_revive_a_default_retire, cache, q);
+     run_case("default retire un-marks", lazy_default_retire_unmarks_a_kept_entry, cache, q);
++    run_case("WEIGHT miss reclaims", lazy_weight_miss_reclaims_a_kept_room, cache, q);
++    run_case("WEIGHT miss skips a shared room", lazy_weight_miss_skips_a_shared_room, cache, q);
++    run_case("KV miss reclaims", lazy_kv_miss_reclaims_a_kept_weight_room, cache, q);
++    run_case("miss under graph compute", lazy_miss_under_graph_compute_takes_no_room, cache, q);
++    run_case("RUNTIME miss leaves a kept room", lazy_runtime_miss_leaves_a_kept_room, cache, q);
+     // Last: a later case's deferred-free pass would release the queued frees the cases above leave for the shutdown.
+     run_case("host fallback dropped", host_fallback_entry_dropped_by_its_layout_leaves_its_free_to_the_shutdown, cache,
+              q);
+```
+
+2. **GREEN: the miss.** The header:
+```diff
+diff --git a/ggml/src/ggml-sycl/unified-cache.hpp b/ggml/src/ggml-sycl/unified-cache.hpp
+index 231c354322..2dcc2a287b 100644
+--- a/ggml/src/ggml-sycl/unified-cache.hpp
++++ b/ggml/src/ggml-sycl/unified-cache.hpp
+@@ -6665,7 +6665,8 @@ class unified_cache {
+ 
+     // Sub-allocate from a zone. When allocation_id is non-zero, physical
+     // allocation, exact authority registration, and token identity share the
+-    // same allocator-group transaction.
++    // same allocator-group transaction. A request the zone has no block for
++    // reclaims kept rooms (reclaim_retired_room()) and is tried again.
+     void * zone_alloc(vram_zone_id                         zone,
+                       size_t                               size,
+                       size_t                               align = 256,
+@@ -6674,6 +6675,14 @@ class unified_cache {
+                       bool (*registry_commit)(void *, const arena_authority::allocation_record &, void *) noexcept = nullptr,
+                       void *                               registry_context = nullptr);
+ 
++    // A zone miss's reclaim for a request of `size` bytes: releases listed rooms whose record holds their owner alone
++    // and whose last write reads done with no wait, oldest first, until the request's shortfall went back (the whole
++    // request when the zone has the bytes but no block for them) or none is left, and returns the bytes that went back.
++    // Takes nothing while a graph computes, and nothing for a zone outside KV and WEIGHT's allocator group; both are
++    // checked before anything else, so a miss elsewhere costs a compare and an atomic load. Takes retired_room_mutex_
++    // and no other lock, and drops the owners after letting it go.
++    size_t reclaim_retired_room(vram_zone_id zone, size_t size);
++
+     // Free a sub-allocation from a zone (TLSF O(1) free with coalescing).
+     // ptr must have been returned by zone_alloc. No size parameter —
+     // TLSF recovers block size from the inline block_header.
+@@ -7344,6 +7353,18 @@ class unified_cache {
+     // on its barrier, reap, free, and count what reached the zone. No L1 lock.
+     void finish_optional_layout_release(optional_layout_release & release, optional_layout_yield_result & result);
+     using zone_registry_commit_fn = bool (*)(void *, const arena_authority::allocation_record &, void *) noexcept;
++    // Why zone_alloc_once() returned nullptr: NO_ROOM when the zone's allocators had no block for the request, the one
++    // refusal a reclaim can turn into a placement; NONE for every other one (a closed zone, a failed registration).
++    enum class zone_alloc_miss { NONE, NO_ROOM };
++    // One placement attempt, zone_alloc()'s body, with the identity already minted. On a refusal it sets `*miss`.
++    void * zone_alloc_once(vram_zone_id                         zone,
++                           size_t                               size,
++                           size_t                               align,
++                           uint64_t                             allocation_id,
++                           arena_authority::allocation_record * exact,
++                           zone_registry_commit_fn              registry_commit,
++                           void *                               registry_context,
++                           zone_alloc_miss *                    miss);
+     bool arena_register_exact(vram_zone_id zone, uint64_t allocation_id, size_t offset, size_t extent) noexcept;
+     void arena_unregister_exact(vram_zone_id zone, size_t offset) noexcept;
+     bool arena_record_allocation_locked(vram_zone_id zone, void * ptr, uint64_t allocation_id,
+@@ -8032,9 +8053,17 @@ class unified_cache {
+     mem_handle              scratch_pool_owner_;
+     mutable std::mutex      scratch_pool_mutex_;
+     std::condition_variable scratch_pool_cv_;
+-    // Canonical owner destruction may run arbitrary allocation teardown and is
+-    // therefore performed outside scratch_pool_mutex_. This flag keeps reserve
+-    // and shutdown transactions from observing the owner in transit.
++    // A published pool owner is released outside scratch_pool_mutex_, because
++    // its destruction may run arbitrary allocation teardown. This flag keeps
++    // reserve and shutdown transactions from observing the owner in transit.
++    // Two kinds of owner are still dropped under the mutex, both inside
++    // reserve_scratch_pool(): a block the reserve has not published (a failed
++    // admission's zone_free, a failed resolve's reset), and the kept rooms of
++    // retired experts that a WEIGHT zone miss there takes. Each kept room is
++    // one WEIGHT zone block whose handle holds no entry or chunk lease, so
++    // dropping it runs nothing but that block's free: g_cache_rw_mutex shared,
++    // g_runtime_alloc_mutex and the allocator group's mutex, which the reserve
++    // already takes under this mutex, and leaf locks.
+     bool                    scratch_pool_release_in_progress_ = false;
+ 
+     std::array<scratch_pool_region, kScratchPoolRegionCount> scratch_pool_regions_;
+@@ -8096,8 +8125,16 @@ class unified_cache {
+     // The retired-room list: the rooms revivable retires keep, by sequence, oldest first, which is the order a zone
+     // miss takes them in. A listed entry stays retired and counted in retired_pending_count_ and retired_keys_, and the
+     // finalize leaves it. retired_room_mutex_ guards the list alone and is a leaf below every other cache lock: it is
+-    // taken under rw_mutex_ (and direct_stage_mutex_) or with no cache lock, no other cache lock is taken under it, and
+-    // no owner is dropped under it. The sequence is written only under rw_mutex_ held exclusively, as every listing is.
++    // taken under rw_mutex_ (and direct_stage_mutex_), with no cache lock, or by a KV or WEIGHT zone miss after
++    // zone_alloc_once() let its allocator group's mutex go, under whatever lock the allocation's caller holds. Under it
++    // only a record handle's spin lock (a leaf: a use count, a test's copy) and the SYCL runtime's event status query
++    // run, and no owner is dropped. The miss drops the owners it took after letting it go, still under the caller's
++    // lock: scratch_pool_mutex_ (reserve_scratch_pool()), rw_mutex_ and the layout pool's mutex (allocate_slot()),
++    // partial_mutex_ (load_partial_rows()), and outside this class g_tp_dev1_kv_cache_mutex (ggml-sycl.cpp),
++    // g_packed_k_sidecar_mutex (fattn.cpp) and vram_pool's mutex. A drop takes g_cache_rw_mutex shared and
++    // g_runtime_alloc_mutex, one at a time, then the allocator group's mutex with the arena authority's mutex and
++    // g_runtime_alloc_mutex under it: the allocation each of those callers makes under its lock already takes all of
++    // them. The sequence is written only under rw_mutex_ held exclusively, where every listing happens.
+     retired_room_list  retired_rooms_;
+     uint64_t           retired_room_sequence_ = 0;
+     mutable std::mutex retired_room_mutex_;
+```
+
+   The source:
+```diff
+diff --git a/ggml/src/ggml-sycl/unified-cache.cpp b/ggml/src/ggml-sycl/unified-cache.cpp
+index 75973b3c84..b1e368e4c2 100644
+--- a/ggml/src/ggml-sycl/unified-cache.cpp
++++ b/ggml/src/ggml-sycl/unified-cache.cpp
+@@ -10786,6 +10786,12 @@ direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
+                     result.event = entry.ready_event;
+                 }
+                 result.ok = true;
++            } else if (it != entries_.end() && it->second.retired && it->second.allocation_released_via_owner) {
++                // A zone miss took the kept room: the revive found its record gone and marked the entry as holding
++                // nothing. Nothing leases a listed entry, so nothing holds it: it goes here, as the next finalize would
++                // erase it, and the miss below stages the key afresh instead of being refused at the publication.
++                remap_or_erase_id_mapping_locked(it->first.id, it->first);
++                (void) erase_entry_locked(it);
+             }
+         }
+         // The replaced mirror owns a cache lease: drop it with neither lock held.
+@@ -15352,6 +15358,11 @@ size_t unified_cache::evict_one(size_t /* new_size */) {
+         if (entry.state == cache_entry_state::EVICTING) {
+             continue;  // Already being evicted asynchronously
+         }
++        // A listed room is a zone miss's to take, and the miss orders its release behind the fill's write alone: an
++        // eviction's device-to-host copy would read the block with no event the miss sees.
++        if (entry.retired_room_sequence != 0) {
++            continue;
++        }
+         if (entry.state == cache_entry_state::IN_PROGRESS) {
+             if (entry.has_ready_event && event_complete(entry.ready_event)) {
+                 entry.state           = cache_entry_state::READY;
+@@ -17825,6 +17836,44 @@ size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
+     return released;
+ }
+ 
++size_t unified_cache::reclaim_retired_room(vram_zone_id zone, size_t size) {
++    // A kept block went back to the allocators KV and WEIGHT share; no other zone draws on them.
++    if (size == 0 || arena_allocator_group_index(zone) != arena_allocator_group_index(vram_zone_id::WEIGHT)) {
++        return 0;
++    }
++    // A computing graph may read a block through a pointer it resolved with no lease: until graph compute orders those
++    // reads against a reclaim, a miss under it takes nothing. The flag alone does not say a graph computes: the
++    // in-graph expert stages clear it around their stage so that eviction can run (ggml-sycl.cpp,
++    // ggml_sycl_update_moe_ptr_table and the two layout materializers), and their miss lands here. The in-flight count
++    // is held for the whole of a graph compute and no stage lowers it.
++    if (unified_cache_is_graph_compute_active() || ggml_sycl_graph_inflight_count() != 0) {
++        return 0;
++    }
++    // The shortfall in total bytes, or the whole request when the zone has the bytes but no block for them.
++    const size_t      free_bytes = zone_available(zone);
++    const size_t      want       = free_bytes < size ? size - free_bytes : size;
++    retired_room_list taken;
++    {
++        std::lock_guard<std::mutex> guard(retired_room_mutex_);
++        size_t                      bytes = 0;
++        for (auto it = retired_rooms_.begin(); it != retired_rooms_.end() && bytes < want;) {
++            const auto next = std::next(it);
++            // The count only picks which rooms to try; the release itself is the reset below. While the record is
++            // listed nothing copies its owner except under this lock, so a count of one stays one until the reset. A
++            // second holder (a fill's copy record the retained store has not dropped) keeps the room listed: dropping
++            // the record's reference now would free nothing. The status read does not wait, and on a queue with
++            // profiling it reads not ready.
++            if (it->second.owner.owner_use_count() == 1 &&
++                reclaim_event_ready_nonblocking(it->second.last_write_event)) {
++                bytes += it->second.bytes;
++                taken.insert(retired_rooms_.extract(it));
++            }
++            it = next;
++        }
++    }
++    return release_retired_room_owners(taken);
++}
++
+ #if defined(GGML_SYCL_PRIVATE_TESTING)
+ bool unified_cache::test_retired_index_incomplete() const {
+     std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+@@ -31785,6 +31834,30 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
+     if (allocation_id == 0) allocation_id = unified_cache_mint_retention_identity();
+     if (allocation_id == 0) return nullptr;
+ 
++    // A request the zone has no block for reclaims its shortfall from the kept rooms in the same call, and is tried
++    // again (ruling 2026-11-28). An attempt refused for room registered nothing under the identity, so the retry reuses
++    // it. A reclaim that returns bytes takes records off a finite list, so the loop ends; one that returns none is the
++    // answer.
++    for (;;) {
++        zone_alloc_miss miss = zone_alloc_miss::NONE;
++        void * ptr = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context, &miss);
++        if (ptr != nullptr || miss != zone_alloc_miss::NO_ROOM) {
++            return ptr;
++        }
++        if (reclaim_retired_room(zone, size) == 0) {
++            return nullptr;
++        }
++    }
++}
++
++void * unified_cache::zone_alloc_once(vram_zone_id                         zone,
++                                      size_t                               size,
++                                      size_t                               align,
++                                      uint64_t                             allocation_id,
++                                      arena_authority::allocation_record * exact,
++                                      zone_registry_commit_fn              registry_commit,
++                                      void *                               registry_context,
++                                      zone_alloc_miss *                    miss) {
+     // Audit-only: measure whether alloc/free time is even visible against graph
+     // execution. Per the pre-registered rule (llama.cpp-iiff c-c1n3), if it is
+     // noise the allocator question closes itself.
+@@ -31880,6 +31953,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
+             if (exact) *exact = committed;
+             return ptr;
+         }
++        *miss = zone_alloc_miss::NO_ROOM;
+         if (profile_active) {
+             const size_t idx = static_cast<size_t>(zone);
+             t_arena_pp_profile.zone_alloc_calls[idx]++;
+@@ -31957,6 +32031,7 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
+         if (exact) *exact = committed;
+         return ptr;
+     }
++    *miss = zone_alloc_miss::NO_ROOM;
+     if (scratch) {
+         zone_scratch_use_note_miss(scratch_zone_use_, size);
+     }
+```
+
+   The canon L4 row:
+```diff
+diff --git a/docs/design/sycl-canonical-memory-architecture.md b/docs/design/sycl-canonical-memory-architecture.md
+index 22dad48735..5aff02f308 100644
+--- a/docs/design/sycl-canonical-memory-architecture.md
++++ b/docs/design/sycl-canonical-memory-architecture.md
+@@ -1614,7 +1614,7 @@ The target lock inventory and mandatory order is concrete:
+ | L1 | planned `lifecycle_registry_mutex`; current `g_tensor_inventory_mutex`, `g_sycl_load_summary_mutex`, `g_sycl_weight_identity_mutex`, `g_sycl_weight_usage_mutex`, `g_sycl_usage_unknown_mutex`, `g_layer_map_mutex`, `g_moe_phase_tiled_demoted_mutex`, `g_moe_phase_i8_demoted_mutex` | one process registry; transitional globals use sentinel rule below |
+ | L2 | planned `device_execution_mutex[device]`; transitional `g_sycl_graph_compute_mutex` | ascending stable device ID |
+ | L3 | planned `owner_registry_mutex` plus keyed `context_graph_mutex[ContextId]`; current `g_sycl_host_weight_extras_mutex`, `g_pending_kv_layer_masks_mutex`, `g_backend_context_by_device_mutex`, `sycl_ctx->graph_mutex`, `g_moe_expert_meta_mutex`, `g_expert_groups_mutex`, `g_expert_popularity_mutex`, `g_routing_indices_cache.mutex`, `moe_discovery_registry::mutex_` (`moe-discovery-state.hpp`), `g_moe_bias_state_mutex` | `(ModelId, ContextId, SessionId, SessionResetEpoch, GraphEpoch)` lexicographic |
+-| L4 | cache/queue registries and metadata: current global `g_cache_rw_mutex`, per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths), `direct_stage_mutex_`, `layer_state_mutex_`, `g_weight_cache_alloc_mutex`, `g_fp16_cache.mtx`, `g_moe_buffers_mutex`, `g_pipeline_copy_queue_mutex`, block-exec function-local `copy_queue_mutex`, `ggml_backend_sycl_context::control_host_allocs_mutex` (`common.hpp`), `managed_host_pinned_buffers_mutex()`, the MoE MMID workspace registry's `moe_mmid_workspace_registry::state::mutex` (`moe-mmid-workspace.cpp`), the retired-room list's `unified_cache::retired_room_mutex_` (taken under `rw_mutex_` and `direct_stage_mutex_` or with no cache lock, never under `deferred_frees_mutex_`; no listed lock is taken and no owner is dropped under it, and a teardown asks the SYCL runtime for an event's status there), and, last, the device cache's SCRATCH marked set `unified_cache::marked_set_mutex_` (taken before any pool call; the pinned pool's `mutex_` is the one listed lock named inside it) | device ID, ContextId (zero if absent), cache instance ID, then listed lock ordinal |
++| L4 | cache/queue registries and metadata: current global `g_cache_rw_mutex`, per-device `unified_cache::rw_mutex_`, `unified_cache::deferred_frees_mutex_` (held around owner releases and taken by the enqueue paths), `direct_stage_mutex_`, `layer_state_mutex_`, `g_weight_cache_alloc_mutex`, `g_fp16_cache.mtx`, `g_moe_buffers_mutex`, `g_pipeline_copy_queue_mutex`, block-exec function-local `copy_queue_mutex`, `ggml_backend_sycl_context::control_host_allocs_mutex` (`common.hpp`), `managed_host_pinned_buffers_mutex()`, the MoE MMID workspace registry's `moe_mmid_workspace_registry::state::mutex` (`moe-mmid-workspace.cpp`), the retired-room list's `unified_cache::retired_room_mutex_` (taken under `rw_mutex_` and `direct_stage_mutex_`, with no cache lock, or by a KV or WEIGHT zone miss after `zone_alloc` lets its allocator group's mutex go, under whatever lock the allocation's caller holds, never under `deferred_frees_mutex_` or `marked_set_mutex_`; no listed lock is taken and no owner is dropped under it, only a record handle's own spin lock, a leaf, to read its use count, and the SYCL runtime's event status query. The callers that hold a lock at such a miss: `scratch_pool_mutex_` (`reserve_scratch_pool`), `rw_mutex_` and the layout pool's `sycl_device_pool::mutex_` (`device-pool.hpp`; `allocate_slot`), `partial_mutex_` (`load_partial_rows`), `g_tp_dev1_kv_cache_mutex` (`ggml-sycl.cpp`, `init_dev1_kv_cache`), `g_packed_k_sidecar_mutex` (`fattn.cpp`) and `vram_pool::mutex_` (`vram-pool.cpp`). `partial_mutex_` is L5, so that miss takes this L4 lock under a higher rank: the recorded non-conformance of this lock. It closes no cycle, because no ranked lock is taken under this one; `load_partial_rows`'s own allocation already takes the L4 `g_cache_rw_mutex` shared under `partial_mutex_`. The miss drops the owners it took after letting this lock go, under the caller's lock. A drop takes `g_cache_rw_mutex` shared and `g_runtime_alloc_mutex`, one at a time, then the allocator group's mutex with the arena authority's mutex and `g_runtime_alloc_mutex` under it, all of which the allocation each of those callers makes under its lock already takes), and, last, the device cache's SCRATCH marked set `unified_cache::marked_set_mutex_` (taken before any pool call; the pinned pool's `mutex_` is the one listed lock named inside it) | device ID, ContextId (zero if absent), cache instance ID, then listed lock ordinal |
+ | L5 | allocation/pool/work locks: first, the pinned host pool's `pinned_chunk_pool::mutex_` (`pinned-pool.hpp`; `grow_into` and the footprint reconcile nest `g_runtime_alloc_mutex` under it); current `vram_zone::alloc_mutex`, `staging_mutex_`, `dma_staging_mutex_`, `onednn_scratch_mutex_`, `pp_moe_onednn_scratch_mutex_`, `persistent_scratch_mutex_`, `prefetch_lifecycle_mutex_`, `prefetch_mutex_`, `partial_mutex_`, `g_runtime_alloc_mutex`, `g_offload_pool_mutex`, `g_offload_host_alloc_by_tag_mutex`, `g_pp_moe_onednn_scratch_slot_state[device].mutex`, the MoE CONTROL reservation ledger's file-local `g_mutex` (`moe-control-plan.cpp`), graph-local `arena_handles_mutex`, the host SCRATCH demand ledger's `host_scratch_ledger::mutex_` and the host holder plan's `host_holder_plans::mutex_` (both `host-zone-plan.hpp`), the host SCRATCH transactions' `unified_cache::host_scratch_txn_mutex_` (`unified-cache.hpp`), the ONEDNN zone plan's `unified_cache::onednn_zone_plan_mutex_` (`unified-cache.hpp`), the dense scratch plan table's `g_planned_load_terms.mutex` (`unified-cache.cpp`; after `onednn_scratch_mutex_`, which is held across a zone sizing that takes it), the placement plans' `g_lifecycle_plan_mutex` (`unified-cache.cpp`), the MMID workspace pools' `registry_pool_state::mutex` and `moe_mmid_workspace_pool::state::mutex` (`moe-mmid-workspace.cpp`), the lazy IO pool registry's `g_lazy_registry_mutex` (`lazy-io-pool.cpp`), the lazy row cache's per-shard `lazy_row_cache::shard::mutex` (`lazy-row-cache.cpp`), the lazy landing slab's per-slot `lazy_landing_slot::lock` (`lazy-io-pool.hpp`), the lazy IO engine's per-pool queue lock `lazy_io_engine::mutex` (`lazy-io-pool.cpp`), the lazy STORAGE decline record's `g_lazy_decline_mutex` (`unified-cache.cpp`), and, last, the retained-handle store's `retained_handle_state::mutex` (`mem-handle.cpp`) | device ID, zone enum, subsystem ordinal above, then allocation ordinal |
+ | isolated C | planned `aggregate_completion_mutex[device]` for completion/quarantine queue mechanics | never co-held with L1-L5 or another C lock |
+ | isolated D | current `g_residency_diag_mutex`, `g_sycl_canonical_checksum_mutex`, `g_sycl_alloc_trace_mutex`, the zone-reset audit's `zone_audit_state::mutex` (`unified-cache.cpp`), and planned `lifecycle_diagnostic_mutex` | never co-held with L1-L5/C or another D lock; format records before taking D |
+```
+
+   The alloc-zone allowlist (without it the gate fails rc 1 with
+   `FAIL new L-CALLER unified-cache.cpp:<line> unified-cache.cpp::unified_cache::reclaim_retired_room::count-caller:owner_use_count#0`):
+```diff
+diff --git a/scripts/sycl-alloc-zone-contract/allowlist.json b/scripts/sycl-alloc-zone-contract/allowlist.json
+index 11b6e2c6e9..d645d289a8 100644
+--- a/scripts/sycl-alloc-zone-contract/allowlist.json
++++ b/scripts/sycl-alloc-zone-contract/allowlist.json
+@@ -486,6 +486,14 @@
+       "count": 1,
+       "reason": "The expert loan's exact-owner check (llama.cpp-mwmr, tracker ruling c-sepd): a resident expert's AOS device entry is lent only when its direct_alloc_owner is held by the entry alone, under direct_stage_mutex_ and rw_mutex_. A count other than 1 means a copy, a recording or a view still retains the storage, so the loan refuses the whole triplet with \"storage still referenced\" before anything is copied or published. The count decides a refusal, never a free: the lent entry is retired, and its storage is released by the deferred-free pass only when its last handle drops, as for any retired entry. This is the residual refusal of the design's replace_within classification (a non-zero residual is SHARED, old unconsumed), applied to a loan."
+     },
++    {
++      "id": "E-L-RETIRED-ROOM-SOLE-OWNER",
++      "code": "L-CALLER",
++      "file": "unified-cache.cpp",
++      "function": "unified_cache::reclaim_retired_room",
++      "count": 1,
++      "reason": "A KV or WEIGHT zone miss takes kept rooms off the retired-room list, under retired_room_mutex_. A count other than 1 means a second holder (a fill's copy record the retained store has not dropped yet) still keeps the block, so dropping the record's reference would give no room back: the miss leaves that record listed and tries the next. The count picks which records to take, never a free: a taken record's owner is released by release_retired_room_owners() through mem_handle::reset_owned_allocation(), which frees the block only when that owner is its last holder. While a record is listed nothing copies its owner except under the same lock, so a count of 1 read under the lock is still 1 at the release."
++    },
+     {
+       "id": "E-KJOC-ASYNC-HANDLER",
+       "code": "G-CATCH",
+```
+
+   Regenerate the static-storage inventory as in 8a-1 step 2.
+
+3. **The contracts**, as 8a-1's:
+   ```bash
+   export PATH=/home/kainlan/miniconda3/bin:$PATH
+   python3 scripts/audit-sycl-static-storage.py --check                        # rc 0 after step 2's regeneration
+   python3 tests/test-sycl-last-release-source.py                              # rc 0: 86 passed
+   python3 tests/test-sycl-model-reclaim-release-source.py                     # rc 0: PASS
+   python3 tests/test-sycl-model-reclaim-release-source.py --self-test         # rc 0: self-test PASS (53 mutants, 2 benign)
+   python3 tests/test-sycl-marked-set-lock-order-gate.py                       # rc 0: 60 passed
+   GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py   # rc 0: PASS
+   python3 scripts/check-sycl-alloc-zone-contract.py --root .                  # rc 0: PASS (rc 1 without the allowlist entry)
+   python3 scripts/check-sycl-alloc-zone-contract.py --root . --witnesses      # rc 0: 51 check(s), 0 wrong
+   ```
+
+4. **Docs:**
+```diff
+diff --git a/docs/backend/sycl-memory-design.md b/docs/backend/sycl-memory-design.md
+index 8050cb221c..28aefe5296 100644
+--- a/docs/backend/sycl-memory-design.md
++++ b/docs/backend/sycl-memory-design.md
+@@ -144,8 +144,10 @@ Terms:
+   retired-room list that owns its room. Both exist: `retire_expert_entry_exact` with
+   `expert_retire_revival::REVIVABLE` keeps the device entry direct staging published, and the finalize that finds
+   nothing holding it moves its block's owner into a record of the list (`retired_rooms_`, under its own
+-  `retired_room_mutex_`), where a pass or another retire's finalize leaves it. `direct_stage_expert` for the same key
+-  and layout takes the room back and revives the entry with no copy. A default retire of the key withdraws the mark and
++  `retired_room_mutex_`), where a pass or another retire's finalize leaves it. A KV or WEIGHT zone miss may take the
++  record (`reclaim_retired_room`); the entry then holds nothing, and the next finalize or a stage of its key erases
++  it. `direct_stage_expert` for the same key and layout takes a room still listed back and revives the entry with no
++  copy. A default retire of the key withdraws the mark and
+   takes the room back, and the entry is then released as any retired entry is, never revived; a drop, an eviction, a
+   model-scoped reclaim and a cache teardown (`reclaim_scope::ALL_READY`) also take it back or release it, once, through
+   its owner. A room is listed only when its block is the entry's own whole WEIGHT zone block and its last write is
+@@ -205,9 +207,13 @@ fixes an item deletes it here and rewrites every passage that names it: search t
+ `.claude/rules/sycl-backend.md` for the item's title, for "eager reap", and for the section titles "Pre-allocate up
+ front, reclaim lazily" and "Reclaim is lazy"; when the last item goes, delete the "today's code still reaps eagerly"
+ sentence in `CLAUDE.md`.
+-- *No reclaim on a miss, and no reclaimable figure.* A zone miss reclaims nothing: `unified_cache::zone_alloc` and
+-  the host zones' `pinned_chunk_pool::zone_alloc` return null. No placement or admission reader counts reclaimable
+-  room. The two figures and the same-call reclaim are the design, not today's code.
++- *A miss reclaims only RECLAIMABLE rooms, and no reader counts a reclaimable figure.* A KV or WEIGHT miss in
++  `unified_cache::zone_alloc` takes listed rooms that nothing else holds, oldest first, whose last write reads done
++  with no wait (`reclaim_retired_room`), and tries again; under graph compute it takes none. It does not take the
++  group's queued zone frees, and a miss in the ONEDNN, RUNTIME and SCRATCH zones and in the host zones'
++  `pinned_chunk_pool::zone_alloc` reclaims nothing and returns null. No placement or admission reader counts
++  reclaimable room. The two figures, the deferred-free half of the miss and the other zones' reclaim are the design,
++  not today's code.
+ - *Eager full reap at synchronize.* `ggml_backend_sycl_synchronize` calls `process_deferred_frees_public()` whenever
+   frees are pending. That call runs `process_deferred_frees_locked`: `finalize_retired_entries_locked` erases every
+   ready retired entry and returns its room, and the deferred walk releases every ready deferred free, zone blocks and
+```
+
+**Gotchas:**
+- **The retry reuses the identity.** `zone_alloc` mints it once; an attempt refused for room registered nothing under
+  it (`NO_ROOM` is set only where no allocator had a block, before any registration), and `unified_alloc`'s
+  publication context reads `attempted == false` after such a refusal, so the retry is a first attempt to it.
+- **Profiling counters count a refused attempt and then a placement.** `zone_alloc_once` counts each attempt; a miss
+  that reclaims shows one failure and one success in the PP profile and one `zone_alloc_failed` timeline event.
+- **Fragmentation.** `want` is the shortfall in total bytes, computed inside `reclaim_retired_room` after its group
+  and graph checks, or the whole size when the zone has the bytes but no block. Each pass of the loop takes rooms
+  until `want` or the list's end, so a fragmented zone can empty the list before it fits. That is a full zone, as at
+  `d4afdf0442`. The rooms went back to the zone, so nothing leaks, but each kept entry taken is then a tombstone, and
+  its revive is lost even though the request failed. Until 8b, the miss takes kept rooms even when the group's ready
+  queued zone frees would cover the shortfall. 8b puts those frees first in the same loop (Ruling 14, moment 1:
+  deferred frees first, then rooms).
+- **`has_evictions_` and the generation.** `release_retired_room_owners` latches and bumps once per reclaim that took
+  a room, as the finalize would have for the entry it releases. The finalize that later erases the tombstone latches
+  again; both are the same latch.
+- **`evict_one` must skip a listed entry.** Its device-to-host copy would read the block with an event the miss does
+  not see. No mock case drives `evict_one` (it needs the legacy budget path): the skip is pinned by 8a-3's source
+  contract, not by a case.
+- **A new `owner_use_count()` caller needs its allowlist entry in the same commit.** The alloc-zone gate's clause (l)
+  fails on any caller outside `mem-handle.*` that has no `L-CALLER` entry. Its `L-FREE` half stays quiet here because
+  the count only picks which records to extract; the release is in `release_retired_room_owners`, through the
+  handle. Do not fold the reset into the scan loop: that would put a release under a count-dependent condition.
+- **The shared-room case needs its gate on a second queue.** The event gate's host task blocks barriers submitted on
+  its queue; the seam's retained record must not hold up anything the cache submits on `q`.
+- **The KV case is the least sure** (see Not checked).
+- **The in-flight count is a function `ggml-sycl.cpp` defines.** `ggml_sycl_graph_inflight_count()` is declared in
+  `common.hpp` (412), which uc includes (uc 11), and defined at gs 2668. uc already calls functions gs defines
+  (`ggml_backend_sycl_weights_evictable`, uc 7179, defined at gs 13782; `ggml_sycl_get_moe_info`, uc 24774, gs 31967),
+  so the call adds no new kind of link edge. The four fixtures that list `unified-cache.cpp` among their own sources
+  close its symbols through the static `ggml-sycl` (`ggml/src/ggml-sycl/CMakeLists.txt` 3428-3431):
+  `test-unified-cache-fast-path` (3433), `test-mem-handle-wrong-device` (3648), `test-mem-handle-byte-contract`
+  (3931) and `test-sycl-runtime-alloc` (3974). The mock links the backend's object copy
+  (`ggml-sycl-q1-route-test-objects`, 9059, through `ggml-sycl-private-fixtures`, 9071). Build all of them, not the
+  mock alone (the acceptance command). The in-flight arm has no mock seam; 8a-3 pins it.
+
+**Lead device arms:** as 8a-1's, once at 8a-2's tip and once on its merge commit. A device run cannot reach the reclaim
+(no production REVIVABLE caller, so the list stays empty, and until T10 no miss during a graph compute would take a room
+anyway): its value is the guard that `zone_alloc`'s new loop changed nothing. The lead may add one interleaved ABBA pair
+on the B50 with GPT-OSS 20B at full context, with a long real-text prompt arm, against 8a-1's tip: `zone_alloc` is on
+every expert stage. It is not required by the design (the hit path adds one call frame and a local), and the first
+timing pair the list owes belongs to the first production REVIVABLE caller.
+
+**Commits** (as 8a-1's):
+- RED: `test(sycl): a KV or WEIGHT zone miss must take a kept room nothing else holds (llama.cpp-5d4z)`. Paths:
+  `ggml/src/ggml-sycl/unified-cache.hpp`, `ggml/src/ggml-sycl/unified-cache.cpp`,
+  `tests/test-sycl-lazy-reclaim-mock.cpp`.
+- GREEN: `sycl: a KV or WEIGHT zone miss reclaims the oldest ready kept rooms, then tries again (llama.cpp-5d4z)`.
+  Paths: `ggml/src/ggml-sycl/unified-cache.hpp`, `ggml/src/ggml-sycl/unified-cache.cpp`,
+  `docs/design/sycl-canonical-memory-architecture.md`, `scripts/sycl-alloc-zone-contract/allowlist.json`,
+  `docs/backend/sycl-static-storage-inventory.csv`.
+- Docs: `docs(sycl): the memory design says a KV or WEIGHT miss takes kept rooms (llama.cpp-5d4z)`. Paths:
+  `docs/backend/sycl-memory-design.md`.
+
+**Not checked (8a-2):**
+- Not compiled; the mock not run.
+- The alloc-zone gate's mutation matrix (`--mutation-matrix --shard K/8`, eight ctests): not run. Its plain run and
+  `--witnesses` pass; the matrix's clause (l) cases drop every `L-CALLER` entry or plant a new caller, which holds
+  with two entries as with one (read).
+- The KV case: that `unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::KV, ...)` reaches the KV zone in the
+  mock's single-chunk arena (KV's authority accepts its generation; `arena_make_authority` gives KV and WEIGHT the
+  whole arena) was read, not run. If the mock's KV zone refuses for another reason, the case reads "KV allocation
+  ok=0" at GREEN too. Then stop and report the refusal's cause to the lead with the run's output. Do not drop or weaken
+  the case without the lead's ruling: it is the only probe of the KV half.
+- The RUNTIME case's route, read, not run: `unified_cache_zone_allocate_owner(MOCK_DEVICE, vram_zone_id::RUNTIME,
+  ...)` reaches `unified_alloc`'s zone site (uc 22273) with the spill forbidden, and `zone_alloc(RUNTIME)` refuses at
+  the single-allocator exit, which sets `NO_ROOM`; RUNTIME's allocator group is not WEIGHT's, so the reclaim returns
+  at its first check. With that check removed (the mutant this case catches) the miss takes the kept room, and three
+  of the case's CHECKs fire: `took the kept WEIGHT room`, `gave WEIGHT room back` and `did not revive it` (the
+  re-stage stages afresh and reads `first byte=0x6a`). The mutant's lines:
+  `  RUNTIME miss: allocation ok=0, kept room still listed 0, WEIGHT room unchanged 0` and
+  `  re-stage of the kept key: ok=1 first byte=0x6a`. Counted in the case at 8a-2's RED (mock 2073-2124): seven
+  `CHECK`s and one `CHECK_EQ`; `CHECK(!runtime)`, the two set-up `CHECK`s, the drain's and the closing `CHECK_EQ`
+  hold under the mutant (read, not run).
+- Every caller of a KV or WEIGHT zone allocation and the lock it holds (the list in "Locks": the seven lock holders,
+  the expert stages at uc 10404, 10823 and 11303, the rest by file and line) was read, not run.
+  `unified_cache_arena_alloc_weight` and `unified_cache_kv_arena_alloc` have no caller. The lock check in "Locks" was
+  read, not run under a lock-order tool.
+- A stage path other than `direct_stage_expert` meeting a tombstone under its key (a register with
+  `replace_existing`, uc 13406): it reads `!retired` and is refused at the publication until the next finalize
+  erases the tombstone. Read, not exercised.
+
+---
+
+### Task 8a-3: The retired-room list's source contract (llama.cpp-w8xp)
+
+**Status:** not drafted. Its section is drafted when 8a-2 is merged; until then the ticket carries the pins below.
+
+**Track:** C3  **Depends on:** 8a-2.  **Must merge before:** T15 (`llama.cpp-c797`).
+
+```text
+Pins (each with at least one mutant in --self-test):
+- The finalize is the only lister. Revive, default retire, release_entry_allocation_locked and the three ALL_READY
+  teardown sites take a listed room back exactly once.
+- The finalize keeps a listed room only while retired_revivable holds.
+- release_entry_allocation_locked takes a listed room back before any release.
+- Every erase_entry_locked of a retired entry is preceded by release_entry_allocation_locked or by the revive block's
+  allocation_released_via_owner test.
+- evict_one skips an entry with retired_room_sequence != 0 before any copy.
+- Every read or write of retired_rooms_ is under retired_room_mutex_. retired_room_sequence_ is written only under
+  rw_mutex_ held exclusively.
+- Inside every scope that holds retired_room_mutex_ there are only:
+  - map operations on retired_rooms_ (find, count, extract, and insert of node handles);
+  - owner_use_count();
+  - reclaim_event_ready_nonblocking();
+  - under PRIVATE_TESTING, the seam's copy into an empty local.
+  No other mutex is named or locked, there is no wait, and nothing is allocated: list_retired_room_locked builds its
+  record before the guard.
+- No mem_handle move or assignment into a record's owner, no reset_owned_allocation(), and no record destruction
+  inside such a scope. Owners move in before the guard and out after it, and taken records are released by
+  release_retired_room_owners() after the scope.
+- reclaim_retired_room has one caller, zone_alloc. The call comes after zone_alloc_once returned NO_ROOM and outside
+  zone_alloc_once's group-lock scope. It returns before it takes retired_room_mutex_:
+  - when the zone is outside the WEIGHT allocator group;
+  - when the graph gate is set: unified_cache_is_graph_compute_active() or
+    ggml_sycl_graph_inflight_count() != 0.
+- The release path takes no lock that a caller of a KV or WEIGHT allocation holds:
+  - release_registered_allocation_owned releases g_runtime_alloc_mutex before unified_free_record;
+  - get_cache_shared's shared hold covers the lookup only;
+  - unified_free_record's zone arm, unified_cache_zone_free and zone_free name none of rw_mutex_,
+    direct_stage_mutex_, deferred_frees_mutex_, marked_set_mutex_, scratch_pool_mutex_, sycl_device_pool::mutex_,
+    partial_mutex_, retired_room_mutex_, g_tp_dev1_kv_cache_mutex, g_packed_k_sidecar_mutex or vram_pool::mutex_.
+- No call that can allocate KV or WEIGHT sits inside a scope that holds g_cache_rw_mutex (either mode),
+  g_runtime_alloc_mutex, an allocator group mutex or retired_room_mutex_. Such calls are zone_alloc, unified_alloc,
+  unified_allocate, unified_allocate_owner, unified_cache_zone_allocate_owner, device_pool_arena_alloc, and
+  ggml_sycl_tp_alloc_tmp with the KV role.
+- The set of locks held across such a call, scanned over ggml/src/ggml-sycl, equals the set canon's L4 clause for
+  retired_room_mutex_ names. Today that set is scratch_pool_mutex_, rw_mutex_, sycl_device_pool::mutex_,
+  partial_mutex_, g_tp_dev1_kv_cache_mutex, g_packed_k_sidecar_mutex and vram_pool::mutex_. A new lock-holding caller
+  fails until canon names it, and an L5 holder fails unless canon records it as the non-conformance.
+- The alloc-zone allowlist entry E-L-RETIRED-ROOM-SOLE-OWNER keeps count 1: one owner_use_count call, in
+  reclaim_retired_room.
+Registered as a ctest per .claude/rules/ctest-registration.md (pure Python, labelled like the existing source
+contracts). The plan section is drafted when T8a-2 is merged.
+```
+
 ### Task 8b: a miss in any VRAM group also reclaims that group's ready deferred zone frees
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Track:** C  **Depends on:** T8a (the `zone_alloc` split; this task edits T8a's wrapper loop), T6 (the event-bound
 deferred frees and `reclaim_event_ready_nonblocking`)
 
@@ -15406,6 +16132,15 @@ simply not removed, so the queue keeps its order and nothing is rolled back.
 ---
 
 ### Task 8c: a host-zone miss reclaims the host WEIGHT zone's retired rooms and ready deferred host frees
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Track:** C  **Depends on:** T8a (the record, the guard and the keyed-record helpers this task extends), T8b (the
 deferred-free reclaim shape the host half mirrors)
 
@@ -16205,6 +16940,15 @@ cat ggml/src/ggml-sycl/ggml-sycl.cpp | grep -c 'reclaim_until('
 ---
 
 ### Task 8d: a zone refusal names the zone, the bytes asked, the retired bytes still pending, and the caller's site
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Track:** C  **Depends on:** T8a, T8b (this task edits the wrapper loop T8b's condition left), T8c (round 3, M-b:
 T8c adds no mock case, but it changes the uh the mock compiles (the record's `storage_owner`, the host lists) and
 T8a's ALL_READY branch, whose two teardown drains this task's Python contract pins; its acceptance runs the mock and
@@ -16506,6 +17250,15 @@ void * unified_cache::zone_alloc(vram_zone_id zone, size_t size, size_t align, u
 ---
 
 ### Task 8e: every zone answers "free" and "reclaimable"; the cache's own placement readers count both
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Track:** C  **Depends on:** T8a, T8b, T8c (the record, the takes and their predicates this task reads), T8d (the last
 earlier edit of `zone_alloc`'s wrapper and of the mock; this task serializes behind it)
 
@@ -17119,6 +17872,15 @@ contracts. Add `ggml-ci`.
 ---
 
 ### Task 9: the synchronize's pass becomes a named boundary scope that reclaims no zone room; a per-zone reclaim summary at the end of a run
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Track:** C  **Depends on:** T7, T8a, T8b, T8c, T8d, T8e and T8f (every placement reader counts the reclaimable
 room before the boundary stops returning zone frees), T10 (the takes and the room figure reclaim during a graph before
 the boundary leaves zone frees for them; this task extends T10's Python scaffolding and puts its mock cases after
@@ -18511,6 +19273,15 @@ the message (it changes the boundary of every graph).
 ---
 
 ### Task 10: `g_graph_compute_active` stops gating reclaim
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Track:** C  **Depends on:** T4a, T4b (T4b's device case proves each pointer-table publication holds an event-bound
 lease), T8a, T8b, T8c, T8e (this task removes the gates T8a-T8c added and T8e's matching gate in the room figure; its
 mock case follows T8e's). It lands before T9 (round 5): T9's boundary leaves zone frees for the miss, and a miss inside
@@ -18522,8 +19293,12 @@ a graph must be able to take them, or a RUNTIME request mid-graph refuses room t
     14825-14827 (`evict_and_flush`), 14862-14869 (`evict_one`), 17241-17243 (`process_deferred_frees_public`),
     26901-26903 (`ensure_cached_alloc`);
   - the early returns T8a, T8b and T8c added in `reclaim_retired_room`, `reclaim_deferred_zone_frees` and
-    `reclaim_retired_host_room`, and T8e's `takeable` gate in `collect_reclaimable_rooms_locked`, which mirrors them
-    so the room figure counts what the takes would take.
+    `reclaim_retired_host_room`, and T8e's `takeable` gate in `collect_reclaimable_rooms_locked`, which mirrors them so
+    the room figure counts what the takes would take. T8a-2's early return has two arms,
+    `unified_cache_is_graph_compute_active()` and `ggml_sycl_graph_inflight_count() != 0`; both go, and T8e's mirror
+    reads both. The in-flight count is process-wide: until this task, no miss of any model takes a kept room while any
+    model's graph computes, and a WEIGHT miss inside an in-graph expert stage (gs 5247, 77422, 78672, 78833 lower the
+    flag around their stage) takes none.
 - Modify uh 5378-5383: the comment above `process_deferred_frees_public`, which says never to call it during
   graph compute.
 - Keep: `g_graph_compute_active` itself (uc 1196), its setter and getter (uc 23726-23732), uc 9766 (a log field),
@@ -18765,6 +19540,15 @@ uc, uh, `tests/test-sycl-lazy-reclaim-mock.cpp`, `tests/test-sycl-lazy-reclaim-r
 ---
 
 ### Task 8g: a profiling run's miss at an allowed site reads its candidates' events with the reclaim locks dropped, and reclaims in the same call
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Track:** C  **Depends on:** T8a, T8b, T8c (the takes this task gives an observed set), T8e (the room figure and
 `zone_reclaim_for`, which call the new shortfall helper), T8f (its five "follows" rows become this task's gs allowed
 site), T10 (this task writes ungated code into the takes T10 ungated, and edits T10's refusal-contract scaffolding).
@@ -19916,6 +20700,15 @@ locks dropped`. Paths: uh, uc, gs, `tests/test-sycl-lazy-reclaim-mock.cpp`, `ggm
 ---
 
 ### Task 11: `evict_one` may reclaim
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Track:** C  **Depends on:** T5a and T5b (together they show every BCS copy holds owners on its source and
 destination until its event), T8a, T10 (this task rewrites the head of `evict_one` after T10 deleted its gate), T9
 (the last earlier edit of `tests/test-sycl-lazy-reclaim-refusal-source.py` and of the mock's `main`; this task's check
@@ -20277,8 +21070,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 **Gotchas:**
 - **The T8a-T8c window (head, round 10, I-8).** The lead runs `sycl-moe-expert-loan` for this task only on a tree that
-  holds both T8a and T8c, or neither. Between those merges the suite is knowingly red (T8a's acceptance list), so a red
-  run there says nothing about this task. Check with `git merge-base --is-ancestor` for both merges before the run.
+  holds both T8a and T8c, or neither. Between those merges the suite may be red (the head's window rule, kept because of
+  T8c alone until T9's and T8c's re-anchors), so a red run there says nothing about this task. Check with
+  `git merge-base --is-ancestor` for both merges before the run.
 - Implementers never run the GPU half. Build `test-moe-expert-loan` and `llama-cli` in your own worktree and hand the
   two commands to the lead.
 - The parity read-back uses the DMA queue *after* the decode work has drained. Do not call it while
@@ -20536,8 +21330,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 **Gotchas:**
 - **The T8a-T8c window (head, round 10, I-8).** The lead runs `sycl-moe-expert-loan` for this task only on a tree that
-  holds both T8a and T8c, or neither. Between those merges the suite is knowingly red (T8a's acceptance list), so a red
-  run there says nothing about this task. Check with `git merge-base --is-ancestor` for both merges before the run.
+  holds both T8a and T8c, or neither. Between those merges the suite may be red (the head's window rule, kept because of
+  T8c alone until T9's and T8c's re-anchors), so a red run there says nothing about this task. Check with
+  `git merge-base --is-ancestor` for both merges before the run.
 - **Source contracts (head rule, round 10).** Every source contract this task creates or extends follows the head's
   "Source contracts" rule: it pins what each check's name claims, runs absence checks on comment-stripped text, and
   gets a registered `--self-test` with mutants if it guards a safety property.
@@ -20664,8 +21459,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 **Gotchas:**
 - **The T8a-T8c window (head, round 10, I-8).** The lead runs `sycl-moe-expert-loan` for this task only on a tree that
-  holds both T8a and T8c, or neither. Between those merges the suite is knowingly red (T8a's acceptance list), so a red
-  run there says nothing about this task. Check with `git merge-base --is-ancestor` for both merges before the run.
+  holds both T8a and T8c, or neither. Between those merges the suite may be red (the head's window rule, kept because of
+  T8c alone until T9's and T8c's re-anchors), so a red run there says nothing about this task. Check with
+  `git merge-base --is-ancestor` for both merges before the run.
 - **Source contracts (head rule, round 10).** Every source contract this task creates or extends follows the head's
   "Source contracts" rule: it pins what each check's name claims, runs absence checks on comment-stripped text, and
   gets a registered `--self-test` with mutants if it guards a safety property.
@@ -21961,8 +22757,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 **Gotchas:**
 - **The T8a-T8c window (head, round 10, I-8).** The lead runs `sycl-moe-expert-loan` for this task only on a tree that
-  holds both T8a and T8c, or neither. Between those merges the suite is knowingly red (T8a's acceptance list), so a red
-  run there says nothing about this task. Check with `git merge-base --is-ancestor` for both merges before the run.
+  holds both T8a and T8c, or neither. Between those merges the suite may be red (the head's window rule, kept because of
+  T8c alone until T9's and T8c's re-anchors), so a red run there says nothing about this task. Check with
+  `git merge-base --is-ancestor` for both merges before the run.
 - **Source contracts (head rule, round 10).** Every source contract this task creates or extends follows the head's
   "Source contracts" rule: it pins what each check's name claims, runs absence checks on comment-stripped text, and
   gets a registered `--self-test` with mutants if it guards a safety property.
@@ -23348,6 +24145,14 @@ this pass. Cites to the T7/T8a-T8c interfaces follow the reconciliation section 
 
 ## Reconciled against the T7/T8a-T8d/T9 drafts (tasks-reclaim.md); this section overrides the task text below
 
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 I read the sibling draft `tasks-reclaim.md` after writing the tasks. Where its interface differs from what the task
 bodies below assume, this section wins. Each task body carries a pointer back here.
 
@@ -23495,6 +24300,14 @@ source tests and `docs/backend/sycl-memory-design.md`, which are outside track D
 
 ## What the code says (read before the tasks)
 
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Keying: neither a pair map nor a second map.** The cache already stores an expert's two copies under two keys of
 `entries_`:
 - `expert_device_key(id)` is the AOS direct-stage key (uc 9808-9810).
@@ -23636,6 +24449,14 @@ this:
 ---
 
 ### Task 18a: An admit or refill keeps its clean host copy
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
 
 **Track:** D  **Depends on:** 7, 8a, 8c, 9, 13a, 13b (13a and 13b edit the same loan and admit bodies, so they merge
 first). Read the reconciliation section first; Rulings 3 and 12 fix the mark's home and the "settled" reader.
@@ -24000,6 +24821,14 @@ End the message with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 ---
 
 ### Task 18b: An evict or loan revives the kept host copy: no D2H, no pinned mint
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
 
 **Track:** D  **Depends on:** 18a, 8a, 8c, 13b, 15 (13b: see the ordering note at the end; 15, round 10d, I-1: T15
 adds the counts to `ggml_sycl_expert_prepare_triplet`'s host branch that this task's block keeps)
@@ -24651,6 +25480,14 @@ code. Neither drops the mapped arm.
 
 ### Task 18c: An admit or refill revives the device copy a move retired: no H2D, no WEIGHT mint
 
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
+
 **Track:** D  **Depends on:** 18b
 
 **File scope:**
@@ -25300,6 +26137,14 @@ with the paths above. End the message with `Co-Authored-By: Claude Opus 5.5 <nor
 ---
 
 ### Task 19a: A batch move leases its kept host copies before any triplet mints
+
+> **Status (2026-12-02):** Task 8a was re-anchored and split into 8a-1 (llama.cpp-0qj1) and 8a-2 (llama.cpp-5d4z).
+> It lists only revivable retires' rooms, keyed by sequence, under the leaf `retired_room_mutex_`. It has no unkeyed
+> listing, no per-group list, no `retired_room_guard`, `retired_room_held_by_me`, `find_keyed_retired_room_locked`,
+> `unlist_retired_room_locked`, `reserve_retired_room_slots_locked`, `retired_room_keyed_records_`, tombstone
+> sweep, `zone_retired_ready_bytes` / `zone_retired_pending_bytes`, `test_retired_room_count`,
+> `test_reclaim_retired_rooms` or `lazy_drain`. Where this section names one of them, the text predates that change.
+> Task 8a's "Names the earlier text used" maps each one, and this section is re-anchored before it starts.
 
 **Track:** D  **Depends on:** 18b, 8c, 15 (round 2, I2: T8c now owns the no-growth pre-check reclaim and the host room
 that counts listed rooms, so this task keeps the batch lease pre-pass and the kept-copy room note; the former T19b is
