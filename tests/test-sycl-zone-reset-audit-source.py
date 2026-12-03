@@ -205,6 +205,9 @@ def evaluate(cache, backend, common, header):
     watchdog = body_of(common, "static void watchdog_thread_fn(")
     reserve_onednn = body_of(cache, "bool unified_cache::reserve_onednn_scratch(")
     arena_forget = body_of(cache, "void unified_cache::arena_forget_allocation_locked(")
+    # The timer is a struct; its text runs to the struct's column-0 close.
+    timer_at = cache.find("struct zone_audit_timer {")
+    timer = cache[timer_at:cache.find("\n};\n", timer_at)] if timer_at >= 0 else ""
     arena_destroy = body_of(cache, "bool unified_cache::arena_destroy(")
 
     # llama.cpp-37ba: the segment of host_zone_settle() between its level-2
@@ -282,6 +285,7 @@ def evaluate(cache, backend, common, header):
         "arena_forget_allocation_locked erases its registry row":
             "".join(m.group(0) for m in re.finditer(REGISTRY_ERASE_PATTERN, arena_forget)),
         "unified_cache::arena_destroy body": arena_destroy,
+        "zone_audit_timer struct": timer,
     }
 
     checks = {
@@ -424,11 +428,20 @@ def evaluate(cache, backend, common, header):
         # Timing instrumentation on all four zone alloc/free entry points -- the
         # measurement the pre-registered allocator decision rule (c-c1n3) needs.
         # The VRAM alloc timer is in the attempt, and the entry point places a block only through the attempt, so a
-        # caller of zone_alloc() is still timed (a placement a reclaim rescued is timed as two attempts).
+        # caller of zone_alloc() is still timed. A placement a reclaim rescued runs the attempt twice: the timer adds
+        # both attempts' time and counts one call, the first attempt's, so the per-call mean is per placement.
         'a zone_alloc attempt is timed':
             "zone_audit_timer" in zone_alloc_once,
         'zone_alloc places through the timed attempt':
             "zone_alloc_once(" in zone_alloc,
+        'a placement a reclaim rescued is counted as one zone_alloc call':
+            "zone_audit_timer audit_timer(zone_audit_vram_timing(zone), false, size, !after_reclaim);"
+            in zone_alloc_once
+            and re.search(r"zone_alloc_once\(zone,[^;]*&miss,\s*reclaimed != 0\);", zone_alloc) is not None
+            and precedes(timer, "t->alloc_ns.fetch_add(", "if (counts_call) {")
+            and precedes(timer, "if (counts_call) {", "t->alloc_calls.fetch_add(")
+            and precedes(timer, "if (counts_call) {", "t->alloc_bytes.fetch_add(")
+            and precedes(timer, "if (counts_call) {", "t->allocs_this_graph.fetch_add("),
         'zone_free is timed':
             "zone_audit_timer" in zone_free,
         'host_zone_alloc is timed':
@@ -658,11 +671,16 @@ MUTANTS = {
     # The VRAM alloc timer taken out of the attempt: no placement is timed any more.
     "a zone_alloc attempt is timed": (
         "cache",
-        [("    const zone_audit_timer audit_timer(zone_audit_vram_timing(zone), false, size);\n", "")]),
+        [("    const zone_audit_timer audit_timer(zone_audit_vram_timing(zone), false, size, !after_reclaim);\n", "")]),
     # The entry point placing through something other than the timed attempt.
     "zone_alloc places through the timed attempt": (
         "cache",
         [("void * ptr = zone_alloc_once(zone,", "void * ptr = zone_alloc_untimed(zone,")]),
+    # The retry after a reclaim counted as a call of its own: a rescued placement reads as two calls.
+    "a placement a reclaim rescued is counted as one zone_alloc call": (
+        "cache",
+        [("zone_audit_vram_timing(zone), false, size, !after_reclaim);",
+          "zone_audit_vram_timing(zone), false, size, true);")]),
 }
 
 
