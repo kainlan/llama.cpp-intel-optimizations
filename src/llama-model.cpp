@@ -433,11 +433,13 @@ static llama_model_sycl_kv_layer_arrays llama_model_sycl_build_kv_layer_arrays(c
 }
 
 // Which KV slots run attention with sinks. The oneDNN SDPA path refuses an op with sinks, so those slots never draw
-// oneDNN Graph scratch and the floor's head maxima leave them out. A layer runs with sinks when it carries a sinks
-// vector (attn_sinks) or projects its sink logit from its input (attn_sink_proj, which hands the attention a sinks
-// tensor on every layer that has it). A looped model runs one weight layer for several slots and has no tensor
-// numbered after a slot past its weight layers, so each slot is read from the layer that executes it
-// (llama_model::layer_phys). Read from the file's tensor list, the same source for the early and the late inventory.
+// oneDNN Graph scratch and the floor's head maxima leave them out. Mark a slot only when every attention op it runs
+// carries sinks: a marked slot the route still serves draws Graph scratch the floor did not plan for. A layer runs
+// with sinks when it carries a sinks vector (attn_sinks) or projects its sink logit from its input (attn_sink_proj,
+// which hands the attention a sinks tensor on every layer that has it). A looped model runs one weight layer for
+// several slots and has no tensor numbered for a slot past its weight layers, so each slot is read from the layer
+// that executes it (llama_model::layer_phys). Read from the file's tensor list, the same source for the early and
+// the late inventory.
 static std::unique_ptr<bool[]> llama_model_sycl_attn_sinks_layers(const llama_model &        model,
                                                                   const llama_model_loader & ml,
                                                                   uint32_t                   n_layer) {
