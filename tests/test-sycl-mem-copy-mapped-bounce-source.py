@@ -18,12 +18,14 @@ mem-ops.hpp:
     submits a barrier or a host_task, catches anything, or takes another copy path (mem_copy, mem_copy_async,
     mem_copy_submit, the terminal stage with its retry sleep), and none notes a staged copy: the staged-copy census
     counts mem_copy_submit's synchronous staged branches only. Each calls nothing outside its reviewed list, and the
-    body and the copy in one call make exactly their reviewed number of statements, so a wait cannot hide in a helper,
-    in a call with template arguments or in the destructor of a local of a new type; the hold, whose destructor runs
-    on every exit of the body after it, is read the same way;
+    body and the copy in one call make exactly their reviewed number of statements, each pinned as written (an
+    assert term by term, with no term added), so a wait cannot hide in a helper, in a call with template
+    arguments, in an initializer, in an added assert term or in the destructor of a local or a temporary of a new
+    type; the hold, whose destructor runs on every exit of the body after it, is read the same way;
   - the body's contract: three resolves, the three ranges (destination, source, stage) and one assert that requires
     a non-zero size, a device destination, a host source whose retained owner is FILE_MAPPED and a host stage whose
-    retained owner is HOST_PINNED, all before the read;
+    retained owner is HOST_PINNED on the destination's device (pinned memory is USM only in the context that
+    allocated it) and of role STAGING or EXPERT_STAGING (the read writes it), all before the read;
   - copy queue: the destination device's, as mem_copy_submit picks it for a host source, chosen in one helper in the
     anonymous namespace that both the stage and the body use;
   - note: the outside-materialization note is made once, after the contract and before the submission;
@@ -141,21 +143,26 @@ WRAP_STATEMENTS = 12
 TICKET = "auto publish_ticket = begin_retained_handle_publish();"
 RESOLVES = ("const resolved_ptr d = dst.resolve();", "const resolved_ptr s = src.resolve();")
 STAGE_RESOLVE = "const resolved_ptr stage_ptr = stage.resolve();"
+# The declarations no other pin reads, each pinned as written: a call in an initializer
+# (`alloc_metadata src_owner = (settle<0>(deps), alloc_metadata{});`) is no `name(` token and no new statement.
+STAGED_DECLS = ("alloc_metadata src_owner{};", "alloc_metadata stage_owner{};")
+WRAP_DECLS = ("alloc_metadata src_owner{};", "mem_handle stage;")
 RANGES = ('require_resolved_range("mem_copy_from_file_mapping", "destination", d, dst_offset, size);',
           'require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);')
 STAGE_RANGE = 'require_resolved_range("mem_copy_from_file_mapping", "stage", stage_ptr, stage_offset, size);'
 ASSERT_TERMS = ("size != 0", "d.on_device", "!s.on_device", "src.owner_metadata(&src_owner)",
                 "src_owner.tier == alloc_tier::FILE_MAPPED")
 STAGE_TERMS = ("!stage_ptr.on_device", "stage.owner_metadata(&stage_owner)",
-               "stage_owner.tier == alloc_tier::HOST_PINNED")
+               "stage_owner.tier == alloc_tier::HOST_PINNED", "stage_owner.device == dst.device()",
+               "(stage_owner.role == alloc_role::STAGING || stage_owner.role == alloc_role::EXPERT_STAGING)")
 QUEUE = "sycl::queue & copy_queue = file_mapping_copy_queue(dst.device(), queue);"
 NOTE = "unified_cache_file_mapped_device_copy_note(static_cast<const char *>(s.ptr) + src_offset);"
 READ = ("std::memcpy(static_cast<char *>(stage_ptr.ptr) + stage_offset, static_cast<const char *>(s.ptr) + "
         "src_offset, size);")
 HOLD_DECL = "mem_copy_owners_hold hold;"
 HOLD_FILL = "hold.owners = { dst, src, stage };"
-SUBMIT = ('mem_copy_direct_submit(dst, dst_offset, stage, stage_offset, size, copy_queue, deps, '
-          '"sycl.memcpy.mem_ops", "role=memcpy;path=file_mapping", "copy", file, line, function);')
+SUBMIT = ('const sycl::event event = mem_copy_direct_submit(dst, dst_offset, stage, stage_offset, size, copy_queue, '
+          'deps, "sycl.memcpy.mem_ops", "role=memcpy;path=file_mapping", "copy", file, line, function);')
 PUBLISH = "retain_handles_until_event_or_keep(hold.owners, event);"
 RETAINED = "g_stage_retained.fetch_add(1, std::memory_order_relaxed);"
 TAIL = "return event; }"
@@ -249,6 +256,11 @@ def check_staged(code: str, errors: list) -> None:
     for term in ASSERT_TERMS + STAGE_TERMS:
         if term not in terms:
             errors.append("contract: the body's assert does not require %r" % term)
+    if asserted and terms != list(ASSERT_TERMS + STAGE_TERMS):
+        errors.append("contract: the body's assert is not exactly its terms joined by &&, in order (wants %r): an "
+                      "added term can make the others vacuous or hide a call" % " && ".join(ASSERT_TERMS + STAGE_TERMS))
+    for needle in STAGED_DECLS:
+        find_once(body, needle, "no wait (a declaration as written, so its initializer can call nothing)", errors)
     queue = find_once(body, QUEUE, "copy queue", errors)
     note = find_once(body, NOTE, "note", errors)
     read = find_once(body, READ, "order (the mapping read into the stage at the caller's offset)", errors)
@@ -347,6 +359,11 @@ def check_wrapper(code: str, errors: list) -> None:
     for term in ("refused != nullptr",) + ASSERT_TERMS:
         if term not in terms:
             errors.append("contract: the copy in one call does not assert %r before it asks for the stage" % term)
+    if asserted and terms != ["refused != nullptr"] + list(ASSERT_TERMS):
+        errors.append("contract: the copy in one call's assert is not exactly its terms joined by &&, in order: an "
+                      "added term can make the others vacuous or hide a call")
+    for needle in WRAP_DECLS:
+        find_once(body, needle, "no wait (a declaration as written, so its initializer can call nothing)", errors)
     if asserted and (asserted.start() > stage or (clear >= 0 and asserted.start() > clear)):
         errors.append("contract: the assert comes after *refused is written or the stage is asked for")
     ticket_first(body, "the copy in one call", errors)
@@ -465,6 +482,11 @@ def mutants() -> dict:
         "a device stage accepted": sub(FN + r" && !stage_ptr\.on_device", r"\1"),
         "a stage of any tier accepted": sub(
             FN + r" &&\s*stage\.owner_metadata\(&stage_owner\) && stage_owner\.tier == alloc_tier::HOST_PINNED",
+            r"\1"),
+        "a stage of another device accepted": sub(FN + r" &&\s*stage_owner\.device == dst\.device\(\)", r"\1"),
+        "a host-pinned weight accepted as a stage": sub(
+            FN + r" &&\s*\(stage_owner\.role == alloc_role::STAGING \|\| "
+                 r"stage_owner\.role == alloc_role::EXPERT_STAGING\)",
             r"\1"),
         "the caller's queue taken whatever its device": sub(
             FN + r"sycl::queue & copy_queue = file_mapping_copy_queue\(dst\.device\(\), queue\);",
@@ -586,6 +608,30 @@ def mutants() -> dict:
                 r"\nstruct deps_settler {\n    const std::vector<sycl::event> & deps;\n    ~deps_settler() {\n"
                 r"        for (sycl::event e : deps) {\n            e.wait();\n        }\n    }\n};\n\1"),
             sub(FN + r"(\n    std::memcpy\()", r"\1\n    deps_settler settle{ deps };\2")),
+        # The same, folded into a statement the body already makes, so neither the call lists nor the statement
+        # count sees it.
+        "the deps waited through a template call in an initializer": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(FN + r"alloc_metadata src_owner\{\};",
+                r"\1alloc_metadata src_owner = (settle_deps<0>(deps), alloc_metadata{});")),
+        "the deps waited in the destructor of a temporary in an added assert term": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\nstruct deps_settler {\n    const std::vector<sycl::event> & deps;\n    ~deps_settler() {\n"
+                r"        for (sycl::event e : deps) {\n            e.wait();\n        }\n    }\n};\n\1"),
+            sub(FN + r"(stage_owner\.tier == alloc_tier::HOST_PINNED)", r"\1\2 && (deps_settler{ deps }, true)")),
+        "the body's assert reduced to its destination term": sub(
+            FN + r"GGML_ASSERT\(size != 0 && ", r"\1GGML_ASSERT(d.on_device || false && size != 0 && "),
+        "the copy in one call waits through a template call in its stage's initializer": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(WRAP + r"\n    mem_handle stage;",
+                r"\1\n    mem_handle stage = (settle_deps<0>(deps), mem_handle{});")),
+        "the copy in one call's assert reduced to its refusal term": sub(
+            WRAP + r"GGML_ASSERT\(refused != nullptr && ",
+            r"\1GGML_ASSERT(refused != nullptr || false && refused != nullptr && "),
     }
 
 
