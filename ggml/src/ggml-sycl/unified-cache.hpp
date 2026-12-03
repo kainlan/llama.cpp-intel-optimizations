@@ -3806,6 +3806,14 @@ moe_control_requirement unified_cache_get_planned_moe_control_requirement(int de
 void   unified_cache_set_planned_moe_host_scatter_scratch_bytes(int device_id, size_t bytes);
 size_t unified_cache_get_planned_moe_host_scatter_scratch_bytes(int device_id);
 
+// The MoE MMID workspace's device pools whose owner is the device, in bytes: the pools a context allocates from the
+// RUNTIME zone and holds from its creation to its teardown. publish_moe_mmid_device_pool_term publishes them with every
+// plan, from the pools the plan settled on (0 for a plan that holds none, rejected one, or put no owner on the device),
+// and unified_cache_get_planned_runtime_zone_requirement() folds them in, so the zone the experts are packed beside
+// already holds them. A plan publishes after it packs; the load's next pass sizes the zones before it packs again.
+void   unified_cache_set_planned_moe_mmid_device_pool_bytes(int device_id, size_t bytes);
+size_t unified_cache_get_planned_moe_mmid_device_pool_bytes(int device_id);
+
 // The MoE batched MMVQ scratch bound the SCRATCH zone is sized to hold (zone_scratch_zone_plan): every expert op's Q8_1
 // activations and ids at the context's micro-batch (placement_plan::moe_mmvq_scratch_bytes). populate_host_zone_sizing
 // publishes it with every plan, 0 for a model with no admitted expert op or a bound that overflows. A context's runtime
@@ -3815,26 +3823,28 @@ void   unified_cache_set_planned_moe_mmvq_scratch_bytes(int device_id, size_t by
 size_t unified_cache_raise_planned_moe_mmvq_scratch_bytes(int device_id, size_t bytes);
 size_t unified_cache_get_planned_moe_mmvq_scratch_bytes(int device_id);
 
-// pp_pipeline + pp_moe_onednn + MoE CONTROL for one device, with every addition
-// checked. Returns false without writing *out when the device's CONTROL
-// requirement could not be computed, which is what stops an unsizable plan from
-// silently becoming a smaller RUNTIME zone.
+// The RUNTIME zone's requirement for one device: this function fills every zone_runtime_terms field from the terms as
+// published now, and zone_runtime_requirement() adds them, each addition checked: a field left unfilled here adds 0.
+// Returns false without writing *out when the device's MoE CONTROL requirement could not be computed or when the sum
+// would wrap, so an unsizable plan never silently becomes a smaller RUNTIME zone.
 bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * out);
 
-// The terms the placement planners publish for a device while they compute a plan (populate_host_zone_sizing() and
-// publish_moe_host_scatter_term()): the MoE CONTROL requirement and the MoE host scatter scratch, both in the RUNTIME
-// zone's requirement, the oneDNN Graph and non-FA attention scratch shapes, which floor zones the same ensure sizes,
-// and the MoE batched MMVQ scratch bound, which raises the SCRATCH zone. A plan that is computed and then discarded
-// publishes nothing, so a caller that may discard one takes this snapshot before it plans and restores it when it does.
-// Each setter stores what its getter reads, so the restore is exact. A term the planners start to publish is added
-// here, not at a caller. It lives beside the getters and setters it calls, so a test that links the cache without the
-// backend checks the restore against the cache's own state.
+// The terms the placement planners publish for a device while they compute a plan (populate_host_zone_sizing(),
+// publish_moe_host_scatter_term() and publish_moe_mmid_device_pool_term()): the MoE CONTROL requirement, the MoE host
+// scatter scratch and the MoE MMID workspace's device pools, all in the RUNTIME zone's requirement, the oneDNN Graph
+// and non-FA attention scratch shapes, which floor zones the same ensure sizes, and the MoE batched MMVQ scratch bound,
+// which raises the SCRATCH zone. A plan that is computed and then discarded publishes nothing, so a caller that may
+// discard one takes this snapshot before it plans and restores it when it does. Each setter stores what its getter
+// reads, so the restore is exact. A term the planners start to publish is added here, not at a caller. It lives beside
+// the getters and setters it calls, so a test that links the cache without the backend checks the restore against the
+// cache's own state.
 struct planner_published_terms {
     onednn_graph_scratch_planned_shape graph{};
     nonfa_attn_scratch_planned_shape   nonfa{};
     moe_control_requirement            control{};
-    size_t                             scatter  = 0;
-    size_t                             moe_mmvq = 0;
+    size_t                             scatter   = 0;
+    size_t                             moe_mmvq  = 0;
+    size_t                             mmid_pool = 0;
 
     static planner_published_terms snapshot(int device);
     void                           restore(int device) const;
@@ -3868,7 +3878,8 @@ enum load_published_group : uint32_t {
     LOAD_PUBLISHED_GROUP_ZONE_PLAN   = 1u << 9,  // the plan the device's cache stores for its ONEDNN zone
     // the planners' MoE batched MMVQ scratch bound
     LOAD_PUBLISHED_GROUP_MOE_MMVQ    = 1u << 10,
-    LOAD_PUBLISHED_GROUP_ALL         = (1u << 11) - 1,
+    LOAD_PUBLISHED_GROUP_MOE_MMID    = 1u << 11,  // the planners' MoE MMID workspace device pools
+    LOAD_PUBLISHED_GROUP_ALL         = (1u << 12) - 1,
 };
 
 struct load_published_terms {

@@ -1052,7 +1052,8 @@ bool zone_runtime_requirement(const zone_runtime_terms & terms, size_t * out) {
     if (out == nullptr) {
         return false;
     }
-    const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16, terms.compute, terms.state };
+    const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16,
+                             terms.compute,          terms.state,    terms.moe_mmid_device_pool };
     size_t       total   = terms.base;
     for (const size_t term : added) {
         if (term > SIZE_MAX - total) {

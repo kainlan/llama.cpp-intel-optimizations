@@ -3053,6 +3053,23 @@ size_t unified_cache_get_planned_moe_host_scatter_scratch_bytes(int device_id) {
     return g_planned_moe_host_scatter_bytes[device_id].load(std::memory_order_acquire);
 }
 
+// The MoE MMID workspace's device pools a context holds in the RUNTIME zone; see the declaration.
+static std::atomic<size_t> g_planned_moe_mmid_device_pool_bytes[GGML_SYCL_MAX_DEVICES]{};
+
+void unified_cache_set_planned_moe_mmid_device_pool_bytes(int device_id, size_t bytes) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    g_planned_moe_mmid_device_pool_bytes[device_id].store(bytes, std::memory_order_release);
+}
+
+size_t unified_cache_get_planned_moe_mmid_device_pool_bytes(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return 0;
+    }
+    return g_planned_moe_mmid_device_pool_bytes[device_id].load(std::memory_order_acquire);
+}
+
 // The MoE batched MMVQ scratch bound the SCRATCH zone is sized to hold; see the declaration.
 static std::atomic<size_t> g_planned_moe_mmvq_scratch_bytes[GGML_SYCL_MAX_DEVICES]{};
 
@@ -3849,6 +3866,10 @@ bool unified_cache_dense_scratch_runtime_fit(int        device_id,
     // The host-expert MoE scatter scratch (llama.cpp-cre6) does not follow n_ubatch either.
     const size_t moe_host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);
     other                         = moe_host_scatter > SIZE_MAX - other ? SIZE_MAX : other + moe_host_scatter;
+    // Nor does the MoE MMID workspace's device pool the plan sized, which a context holds for its lifetime: the zone
+    // was raised by it, so a rung is not admitted into the room the pool holds.
+    const size_t moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);
+    other = moe_mmid_device_pool > SIZE_MAX - other ? SIZE_MAX : other + moe_mmid_device_pool;
     if (capacity) {
         *capacity = zone_bytes;
     }
@@ -4250,22 +4271,25 @@ bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * 
     const size_t state       = unified_cache_get_planned_state_term_bytes(device_id);
     // The sum is the pure helper's, which checks every addition: a wrapped sum would be a SMALLER zone, not a refusal.
     zone_runtime_terms terms;
-    terms.base             = base;
-    terms.moe_host_scatter = moe_host_scatter;
-    terms.mmq_src1         = mmq_src1;
-    terms.dequant_f16      = dequant_f16;
-    terms.compute          = compute;
-    terms.state            = state;
+    terms.base                 = base;
+    terms.moe_host_scatter     = moe_host_scatter;
+    // The MoE MMID workspace's device pools: a context holds them in this zone from its creation to its teardown.
+    terms.moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);
+    terms.mmq_src1             = mmq_src1;
+    terms.dequant_f16          = dequant_f16;
+    terms.compute              = compute;
+    terms.state                = state;
     return zone_runtime_requirement(terms, out);
 }
 
 planner_published_terms planner_published_terms::snapshot(int device) {
     planner_published_terms terms;
-    terms.graph    = unified_cache_get_planned_onednn_graph_scratch_shape(device);
-    terms.nonfa    = unified_cache_get_planned_nonfa_attn_scratch_shape(device);
-    terms.control  = unified_cache_get_planned_moe_control_requirement(device);
-    terms.scatter  = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device);
-    terms.moe_mmvq = unified_cache_get_planned_moe_mmvq_scratch_bytes(device);
+    terms.graph     = unified_cache_get_planned_onednn_graph_scratch_shape(device);
+    terms.nonfa     = unified_cache_get_planned_nonfa_attn_scratch_shape(device);
+    terms.control   = unified_cache_get_planned_moe_control_requirement(device);
+    terms.scatter   = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device);
+    terms.moe_mmvq  = unified_cache_get_planned_moe_mmvq_scratch_bytes(device);
+    terms.mmid_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device);
     return terms;
 }
 
@@ -4276,6 +4300,7 @@ void planner_published_terms::restore(int device) const {
     unified_cache_set_planned_moe_control_requirement(device, control);
     unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter);
     unified_cache_set_planned_moe_mmvq_scratch_bytes(device, moe_mmvq);
+    unified_cache_set_planned_moe_mmid_device_pool_bytes(device, mmid_pool);
 }
 
 // The oneDNN scratchpad pair's two halves, without the sum the pair's setter stores after them: a failed load's restore
@@ -4342,7 +4367,8 @@ uint32_t load_published_terms::differing(const load_published_terms & other) con
            bit(a.control.bytes != b.control.bytes || a.control.valid != b.control.valid, LOAD_PUBLISHED_GROUP_CONTROL) |
            bit(a.scatter != b.scatter, LOAD_PUBLISHED_GROUP_SCATTER) |
            bit(!zone_onednn_plan_same(onednn_zone_plan, other.onednn_zone_plan), LOAD_PUBLISHED_GROUP_ZONE_PLAN) |
-           bit(a.moe_mmvq != b.moe_mmvq, LOAD_PUBLISHED_GROUP_MOE_MMVQ);
+           bit(a.moe_mmvq != b.moe_mmvq, LOAD_PUBLISHED_GROUP_MOE_MMVQ) |
+           bit(a.mmid_pool != b.mmid_pool, LOAD_PUBLISHED_GROUP_MOE_MMID);
 }
 
 void load_published_terms::take_groups(const load_published_terms & from, uint32_t groups) {
@@ -4389,6 +4415,9 @@ void load_published_terms::take_groups(const load_published_terms & from, uint32
     }
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMVQ) {
         planner.moe_mmvq = from.planner.moe_mmvq;
+    }
+    if (groups & LOAD_PUBLISHED_GROUP_MOE_MMID) {
+        planner.mmid_pool = from.planner.mmid_pool;
     }
 }
 
@@ -4446,6 +4475,9 @@ void load_published_terms::restore(int device, uint32_t groups) const noexcept {
     }
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMVQ) {
         unified_cache_set_planned_moe_mmvq_scratch_bytes(device, planner.moe_mmvq);
+    }
+    if (groups & LOAD_PUBLISHED_GROUP_MOE_MMID) {
+        unified_cache_set_planned_moe_mmid_device_pool_bytes(device, planner.mmid_pool);
     }
 }
 
@@ -8550,11 +8582,13 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         GGML_LOG_INFO(
             "[UNIFIED-CACHE] Runtime zone raised to %.1f MB for PP scratch planning "
             "(pipeline=%.1f MB, moe_onednn=%.1f MB, moe_onednn_in_kv=%.1f MB, moe_control=%.1f MB, "
-            "moe_host_scatter=%.1f KB, mmq_src1=%.1f MB, dequant_f16=%.1f MB, compute=%.1f MB, state=%.1f MB)\n",
+            "moe_host_scatter=%.1f KB, moe_mmid_pool=%.1f MB, mmq_src1=%.1f MB, dequant_f16=%.1f MB, compute=%.1f MB, "
+            "state=%.1f MB)\n",
             runtime_zone / (1024.0 * 1024.0), planned_pp_pipeline / (1024.0 * 1024.0),
             ring_in_runtime / (1024.0 * 1024.0), ring_in_kv / (1024.0 * 1024.0),
             planned_moe_control.bytes / (1024.0 * 1024.0),
             unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev_id) / 1024.0,
+            unified_cache_get_planned_moe_mmid_device_pool_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_mmq_src1_scratch_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_dequant_f16_scratch_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_compute_term_bytes(dev_id) / (1024.0 * 1024.0),
@@ -37821,6 +37855,36 @@ static void publish_moe_host_scatter_term(const placement_plan &                
     }
 }
 
+// The MoE MMID workspace's device pools, published per device as a RUNTIME zone term. A context allocates each owner's
+// pool from that zone when it is created and holds it until its teardown, so a zone sized without them hands their
+// room to whatever comes after, and the compute buffer the zone was sized for no longer fits. The figures are the pools
+// this plan settled on: a plan whose pools were rejected materializes none, so it publishes 0, as does a device that
+// owns no pool. This runs after populate_host_zone_sizing(), the last step that can reject the pools. The plan keeps
+// one workspace per owner and checked their total when it planned them, so the per-device sum cannot wrap.
+static void publish_moe_mmid_device_pool_term(const placement_plan & plan) {
+    std::vector<int> devices = plan.devices;
+    if (devices.empty()) {
+        devices.push_back(plan.device_id);
+    }
+    for (int device : devices) {
+        size_t device_pool_bytes = 0;
+        if (plan.moe_mmid_workspace_valid) {
+            for (const moe_mmid_owner_workspace_plan & workspace : plan.moe_mmid_workspaces) {
+                if (workspace.valid && workspace.owner_device == device) {
+                    device_pool_bytes += workspace.device_pool_bytes;
+                }
+            }
+        }
+        unified_cache_set_planned_moe_mmid_device_pool_bytes(device, device_pool_bytes);
+        // At WARN like the plan's other MoE workspace lines: the tools drop INFO by default, and this figure is
+        // what moved the RUNTIME zone and the experts packed beside it.
+        if (device_pool_bytes != 0) {
+            GGML_LOG_WARN("[SYCL-PLAN] MoE MMID device pool on device %d: %zu bytes (%.1f MB) in the RUNTIME zone\n",
+                          device, device_pool_bytes, device_pool_bytes / (1024.0 * 1024.0));
+        }
+    }
+}
+
 size_t placement_entry_host_weight_bytes(const placement_entry & entry) {
     return entry.src_size;
 }
@@ -40881,6 +40945,7 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     }
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   host_experts_pinned);
+    publish_moe_mmid_device_pool_term(plan);
 
     // Build the name->index lookup for O(1) queries
     plan.build_index();
@@ -42983,6 +43048,7 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
     // The multi-device builder sizes no window ring, so its routed experts are never pinned for one.
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   /*host_experts_pinned=*/false);
+    publish_moe_mmid_device_pool_term(plan);
 
     plan.build_index();
     publish_moe_host_scatter_term(plan, tensor_inventory, n_experts, kv_info.n_expert_used);

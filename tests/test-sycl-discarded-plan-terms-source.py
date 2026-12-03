@@ -13,6 +13,14 @@ These checks pin the fix:
 The RUNTIME zone's requirement is the sum of its terms as published, computed by the pure zone_runtime_requirement
 (test-zone-sizing Case 37 checks the arithmetic, the run's 92160 bytes included), which the cache's getter feeds.
 
+The MoE MMID workspace's device pools are one of those terms (test-zone-sizing Case 37a): a context allocates each
+owner's pool from the RUNTIME zone and holds it until its teardown. publish_moe_mmid_device_pool_term() publishes, per
+device, the pools the plan settled on: both planners call it after the pools are planned, validated, charged or
+rejected, and after the host-side sizing, which can reject them too, so a plan whose pools were rejected publishes 0.
+The term is published after the plan packs, so the zone holds it from the load's next pass on: both passes run the
+stage, whose entry ensure sizes the zones before the first plan packs, and load_tensors runs the early pass before the
+late one.
+
 One helper, ggml_sycl::planner_published_terms (declared in unified-cache.hpp, defined in unified-cache.cpp beside the
 getters and setters it calls), snapshots and restores every term the planner publishes: every
 unified_cache_set_planned_* call in the planner's own functions, and every unified_cache_publish_planned_* call (a
@@ -23,10 +31,11 @@ the sycl-runtime-alloc ctest (binary test-sycl-runtime-alloc, source
 ggml/src/ggml-sycl/tests/test-unified-runtime-alloc.cpp) checks the restore against the cache's own state.
 
 The scan for the planner's terms reads a fixed list of function bodies in unified-cache.cpp (PLANNER_SIGS):
-populate_host_zone_sizing, publish_moe_host_scatter_term, record_host_ledger_plan, placement_plan_size_host_side,
-compute_placement_plan and compute_multi_device_plan. It does not follow the calls those bodies make, so a setter
-reached only through a function outside the list is not seen: a planner function that starts to publish a term joins
-the list. PLANNER_TERMS_TODAY keeps a scan that reads the wrong bodies from passing by finding nothing.
+populate_host_zone_sizing, publish_moe_host_scatter_term, publish_moe_mmid_device_pool_term, record_host_ledger_plan,
+placement_plan_size_host_side, compute_placement_plan and compute_multi_device_plan. It does not follow the calls those
+bodies make, so a setter reached only through a function outside the list is not seen: a planner function that starts
+to publish a term joins the list. PLANNER_TERMS_TODAY keeps a scan that reads the wrong bodies from passing by finding
+nothing.
 
 The stage takes the snapshot after the entry ensure and before the plan with the room, and its fallback restores it
 after it publishes the planning shape again and before it sizes the zones.
@@ -45,6 +54,7 @@ GS = (SYCL / "ggml-sycl.cpp").read_text()
 UC = (SYCL / "unified-cache.cpp").read_text()
 UCH = (SYCL / "unified-cache.hpp").read_text()
 ZS = (SYCL / "zone-sizing.cpp").read_text()
+MODEL = (ROOT / "src/llama-model.cpp").read_text()
 
 _LEXEME_RE = re.compile(
     r'"(?:\\.|[^"\\\n])*"'  # string literal (kept)
@@ -172,6 +182,7 @@ PURE_SIG = "bool zone_runtime_requirement(const zone_runtime_terms & terms, size
 REQ_FIELDS = (
     "terms.base = base;",
     "terms.moe_host_scatter = moe_host_scatter;",
+    "terms.moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);",
     "terms.mmq_src1 = mmq_src1;",
     "terms.dequant_f16 = dequant_f16;",
     "terms.compute = compute;",
@@ -179,7 +190,8 @@ REQ_FIELDS = (
 )
 REQ_RETURN = "return zone_runtime_requirement(terms, out);"
 PURE_ADDED = (
-    "const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16, terms.compute, terms.state };"
+    "const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16, terms.compute, terms.state, "
+    "terms.moe_mmid_device_pool };"
 )
 PURE_LOOP = (
     "size_t total = terms.base;",
@@ -217,6 +229,7 @@ RESTORE_SIG = "void planner_published_terms::restore(int device) const"
 PLANNER_SIGS = (
     "static void populate_host_zone_sizing(",
     "static void publish_moe_host_scatter_term(",
+    "static void publish_moe_mmid_device_pool_term(",
     "static void record_host_ledger_plan(",
     "static void placement_plan_size_host_side(",
     "placement_plan compute_placement_plan(",
@@ -234,6 +247,7 @@ PLANNER_TERMS_TODAY = {
     "onednn_graph_scratch_shape",
     "nonfa_attn_scratch_shape",
     "moe_mmvq_scratch_bytes",
+    "moe_mmid_device_pool_bytes",
 }
 
 
@@ -310,6 +324,99 @@ def claim_fallback_restores_before_the_ensure(gs: str) -> bool:
     return bool(fallback) and ordered(fallback, REPUBLISH, RESTORE, FALLBACK_ENSURE, FALLBACK_PLAN)
 
 
+# ---- the MoE MMID workspace's device pools are published from the pools the plan settled on ----
+
+POOL_PUBLISH_SIG = "static void publish_moe_mmid_device_pool_term(const placement_plan & plan)"
+POOL_PUBLISH_CALL = "publish_moe_mmid_device_pool_term(plan);"
+SINGLE_SIG = "placement_plan compute_placement_plan(const std::vector<placement_tensor_info> & tensor_inventory,"
+# Both planners have an overload taking (name, size) pairs that only forwards, so each signature names the
+# placement_tensor_info inventory to reach the body that plans.
+MULTI_SIG = (
+    "placement_plan compute_multi_device_plan(const std::vector<device_budget> & device_budgets, "
+    "const std::vector<placement_tensor_info> & tensor_inventory,"
+)
+# What settles the pools, in the order both planners run it, then the publish: the host-side sizing can still reject
+# them (populate_host_zone_sizing), so the publish comes after it.
+POOL_SETTLED = (
+    "plan_moe_mmid_workspaces(plan, tensor_inventory, kv_info.n_expert_used);",
+    "validate_moe_mmid_execution_owners(plan);",
+    "reject_moe_mmid_workspaces(plan);",
+    "placement_plan_size_host_side(",
+    POOL_PUBLISH_CALL,
+)
+POOL_BODY = (
+    "std::vector<int> devices = plan.devices; if (devices.empty()) { devices.push_back(plan.device_id); }",
+    "for (int device : devices) { size_t device_pool_bytes = 0;",
+    "if (plan.moe_mmid_workspace_valid) {",
+    "for (const moe_mmid_owner_workspace_plan & workspace : plan.moe_mmid_workspaces) {",
+    # The setter follows the loop directly, so every device of the plan is written, 0 included: a publish that skipped
+    # a device with no pool would leave an earlier plan's pool on it.
+    "if (workspace.valid && workspace.owner_device == device) { device_pool_bytes += workspace.device_pool_bytes; } } "
+    "} unified_cache_set_planned_moe_mmid_device_pool_bytes(device, device_pool_bytes);",
+)
+
+
+def claim_pool_term_is_the_settled_pools(uc: str) -> bool:
+    """publish_moe_mmid_device_pool_term() publishes, for every device of the plan, the device pools of the
+    workspaces that device owns, and 0 when the plan's pools are not valid. Both planners call it once, after every
+    step that can reject the pools."""
+    c = code(uc)
+    publish = fn_body(c, POOL_PUBLISH_SIG)
+    planners = (fn_body(c, SINGLE_SIG), fn_body(c, MULTI_SIG))
+    return (
+        bool(publish)
+        and ordered(publish, *POOL_BODY)
+        and all(ordered(body, *POOL_SETTLED) and body.count(POOL_PUBLISH_CALL) == 1 for body in planners)
+        and c.count(POOL_PUBLISH_CALL) == 2
+    )
+
+
+# ---- the dense-scratch fit check counts the pool with the RUNTIME tenants that do not follow n_ubatch ----
+
+FIT_SIG = "bool unified_cache_dense_scratch_runtime_fit(int device_id,"
+FIT_POOL = (
+    "const size_t moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);",
+    "other = moe_mmid_device_pool > SIZE_MAX - other ? SIZE_MAX : other + moe_mmid_device_pool;",
+    "const bool fits = other <= zone_bytes && need <= zone_bytes - other;",
+)
+
+
+def claim_fit_check_counts_the_pool(uc: str) -> bool:
+    """The dense-scratch fit check adds the pool to `other` before it answers: the zone was raised by the pool, so a
+    rung admitted into that room would take the room the pool holds for the context's lifetime."""
+    return ordered(fn_body(code(uc), FIT_SIG), *FIT_POOL)
+
+
+# ---- the load's late pass sizes the zones from the terms the early pass published, before it packs ----
+
+EARLY_SIG = "static int ggml_sycl_compute_placement_plan_early_impl("
+LATE_SIG = "static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_set_tensor_inventory_impl("
+STAGE_CALL = "if (!compute_and_store_plan_for_inventory(ctx, vram_budget, budget_pct)) {"
+MULTI_PLAN = "plan_candidate = plan_multi_device();"
+LOAD_SIG = "bool llama_model_base::load_tensors(llama_model_loader & ml)"
+EARLY_CALL = "llama_model_sycl_compute_early_plan(ml, *this, use_mlock, __func__);"
+LATE_CALL = "llama_model_sycl_set_late_inventory(ml, *this, use_mlock, __func__);"
+
+
+def claim_late_pass_sizes_the_zones_before_it_packs(gs: str, model: str) -> bool:
+    """A term a plan publishes after it packs reaches the zones at the next pass: the early and the late inventory
+    pass both run the stage, the stage's entry ensure comes before any plan it makes, single-device or multi-device,
+    and load_tensors runs the early pass before the late one."""
+    c = code(gs)
+    stage = fn_body(c, COMPUTE_SIG)
+    ensure_at = stage.find(ENTRY_ENSURE)
+    load = fn_body(code(model), LOAD_SIG)
+    return (
+        STAGE_CALL in fn_body(c, EARLY_SIG)
+        and STAGE_CALL in fn_body(c, LATE_SIG)
+        and ensure_at != -1
+        and "plan_candidate =" not in stage[:ensure_at]
+        and ordered(stage, ENTRY_ENSURE, MULTI_PLAN)
+        and ordered(stage, ENTRY_ENSURE, FIRST_PLAN)
+        and ordered(load, EARLY_CALL, LATE_CALL)
+    )
+
+
 # ---- the plan dry run restores through the same helper ----
 
 DRY_SIG = "struct ggml_sycl_plan_dry_run_saved_state"
@@ -354,6 +461,18 @@ def test_the_fallback_restores_before_it_sizes_the_zones():
 
 def test_the_dry_run_restores_through_the_helper():
     assert claim_dry_run_restores_through_the_helper(UC, GS)
+
+
+def test_the_mmid_pool_term_is_the_pools_the_plan_settled_on():
+    assert claim_pool_term_is_the_settled_pools(UC)
+
+
+def test_the_fit_check_counts_the_mmid_pool():
+    assert claim_fit_check_counts_the_pool(UC)
+
+
+def test_the_late_pass_sizes_the_zones_before_it_packs():
+    assert claim_late_pass_sizes_the_zones_before_it_packs(GS, MODEL)
 
 
 # ---- mutation witnesses: each applies the regression a check guards and must make it fail ----
@@ -477,6 +596,89 @@ def test_witness_dry_run_keeps_its_own_write_back():
 def test_witness_dry_run_never_restores():
     m = mutate_in(GS, DRY_SIG, DRY_RESTORE, "")
     assert not claim_dry_run_restores_through_the_helper(UC, m)
+
+
+def test_witness_getter_leaves_out_the_mmid_pool_term():
+    m = mutate_in(
+        UC, REQ_SIG, "terms.moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);", ""
+    )
+    assert not claim_requirement_is_the_pure_sum(m, ZS)
+
+
+def test_witness_pure_sum_leaves_out_the_mmid_pool_term():
+    m = mutate_in(ZS, PURE_SIG, ", terms.moe_mmid_device_pool }", " }")
+    assert not claim_requirement_is_the_pure_sum(UC, m)
+
+
+def test_witness_restore_leaves_the_mmid_pool_term_published():
+    m = mutate_in(UC, RESTORE_SIG, "unified_cache_set_planned_moe_mmid_device_pool_bytes(device, mmid_pool);", "")
+    assert not claim_helper_restores_every_planner_term(m, UCH, GS)
+
+
+def test_witness_snapshot_never_reads_the_mmid_pool_term():
+    m = mutate_in(
+        UC,
+        SNAPSHOT_SIG,
+        "terms.mmid_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device);",
+        "terms.mmid_pool = 0;",
+    )
+    assert not claim_helper_restores_every_planner_term(m, UCH, GS)
+
+
+def test_witness_pool_published_before_the_host_side_sizing():
+    m = mutate_in(UC, SINGLE_SIG, POOL_PUBLISH_CALL, "")
+    m = mutate_in(m, SINGLE_SIG, "placement_plan_size_host_side(",
+                  POOL_PUBLISH_CALL + " placement_plan_size_host_side(")
+    assert not claim_pool_term_is_the_settled_pools(m)
+
+
+def test_witness_multi_device_planner_never_publishes_the_pool():
+    m = mutate_in(UC, MULTI_SIG, POOL_PUBLISH_CALL, "")
+    assert not claim_pool_term_is_the_settled_pools(m)
+
+
+def test_witness_pool_published_for_a_plan_whose_pools_were_rejected():
+    m = mutate_in(UC, POOL_PUBLISH_SIG, "if (plan.moe_mmid_workspace_valid) {", "if (true) {")
+    assert not claim_pool_term_is_the_settled_pools(m)
+
+
+def test_witness_pool_published_on_a_device_that_owns_none():
+    m = mutate_in(UC, POOL_PUBLISH_SIG, "workspace.valid && workspace.owner_device == device", "workspace.valid")
+    assert not claim_pool_term_is_the_settled_pools(m)
+
+
+def test_witness_fit_check_leaves_out_the_mmid_pool():
+    m = mutate_in(UC, FIT_SIG, FIT_POOL[1], "")
+    assert not claim_fit_check_counts_the_pool(m)
+
+
+def test_witness_pool_of_zero_never_published():
+    m = mutate_in(
+        UC,
+        POOL_PUBLISH_SIG,
+        "unified_cache_set_planned_moe_mmid_device_pool_bytes(device, device_pool_bytes);",
+        "if (device_pool_bytes != 0) { "
+        "unified_cache_set_planned_moe_mmid_device_pool_bytes(device, device_pool_bytes); }",
+    )
+    assert not claim_pool_term_is_the_settled_pools(m)
+
+
+def test_witness_stage_plans_before_its_entry_ensure():
+    m = mutate_in(GS, COMPUTE_SIG, MULTI_PLAN, "")
+    m = mutate_in(m, COMPUTE_SIG, "ggml_sycl::zone_arena_refusal refusal;",
+                  MULTI_PLAN + " ggml_sycl::zone_arena_refusal refusal;")
+    assert not claim_late_pass_sizes_the_zones_before_it_packs(m, MODEL)
+
+
+def test_witness_late_pass_skips_the_stage():
+    m = mutate_in(GS, LATE_SIG, STAGE_CALL, "if (false) {")
+    assert not claim_late_pass_sizes_the_zones_before_it_packs(m, MODEL)
+
+
+def test_witness_load_runs_the_late_pass_first():
+    m = mutate_in(MODEL, LOAD_SIG, EARLY_CALL, "")
+    m = mutate_in(m, LOAD_SIG, LATE_CALL, LATE_CALL + " " + EARLY_CALL)
+    assert not claim_late_pass_sizes_the_zones_before_it_packs(GS, m)
 
 
 # ---- the witnesses' own anchors: a scan that reads nothing must not pass ----

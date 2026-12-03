@@ -1098,12 +1098,15 @@ bool zone_arena_scratch_accepts(const zone_arena_reserve_shape & shape, size_t o
 // ensure_planned_arena_zones() sizes. Each is the term as published now, so the requirement follows whatever was
 // published last: a term left behind by a plan that was then discarded is still asked for.
 struct zone_runtime_terms {
-    size_t base             = 0;  // PP pipeline scratch + the ring's RUNTIME part + MoE CONTROL, checked as one sum
-    size_t moe_host_scatter = 0;  // the host-expert MoE scatter scratch, published by the placement plan
-    size_t mmq_src1         = 0;  // the dense MMQ/MMVQ Q8_1 src1 buffer
-    size_t dequant_f16      = 0;  // the dense f16 dequant buffer
-    size_t compute          = 0;  // the compute buffer the load measured
-    size_t state            = 0;  // the context memory the load measured on the plain buffer type
+    size_t base                 = 0;  // PP pipeline scratch + the ring's RUNTIME part + MoE CONTROL, checked as one sum
+    size_t moe_host_scatter     = 0;  // the host-expert MoE scatter scratch, published by the placement plan
+    // The MoE MMID workspace's device pools whose owner is the device, published by the placement plan: a context
+    // holds them from its creation to its teardown, so the zone is sized for them like any other tenant.
+    size_t moe_mmid_device_pool = 0;
+    size_t mmq_src1             = 0;  // the dense MMQ/MMVQ Q8_1 src1 buffer
+    size_t dequant_f16          = 0;  // the dense f16 dequant buffer
+    size_t compute              = 0;  // the compute buffer the load measured
+    size_t state                = 0;  // the context memory the load measured on the plain buffer type
 };
 
 // The RUNTIME zone's requirement: the sum of `terms`. False, with *out unwritten, when the sum would wrap or `out` is

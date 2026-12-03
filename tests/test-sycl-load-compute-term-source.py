@@ -932,7 +932,9 @@ def claim_requirement_folds_in_the_state_term(cache: str, zone: str = ZONE) -> b
             and ordered(req, "const size_t compute = unified_cache_get_planned_compute_term_bytes(device_id);",
                         "const size_t state = unified_cache_get_planned_state_term_bytes(device_id);",
                         "terms.state = state;", "return zone_runtime_requirement(terms, out);")
-            and ordered(pure, "terms.compute, terms.state }", "if (term > SIZE_MAX - total) { return false; }",
+            # Not "terms.state }": a later term may follow the state term in the list; the claim is its place after
+            # the compute term.
+            and ordered(pure, "terms.compute, terms.state", "if (term > SIZE_MAX - total) { return false; }",
                         "total += term;"))
 
 
@@ -1010,7 +1012,7 @@ def test_mutant_state_publish_not_the_merge_fails():
 
 def test_mutant_requirement_without_the_state_term_fails():
     assert not claim_requirement_folds_in_the_state_term(
-        CACHE, _once(ZONE, "terms.compute, terms.state }", "terms.compute }"))
+        CACHE, _once(ZONE, "terms.compute, terms.state", "terms.compute"))
 
 
 def test_mutant_requirement_never_hands_over_the_state_term_fails():
