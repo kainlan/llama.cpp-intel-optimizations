@@ -2292,7 +2292,7 @@ void lazy_runtime_miss_leaves_a_kept_room(unified_cache * cache, sycl::queue & q
         // from the capacity, the request passes the fit test only while the RUNTIME zone is wholly free.
         allocation_result runtime = unified_cache_zone_allocate_owner(
             MOCK_DEVICE, vram_zone_id::RUNTIME, cache->zone_available(vram_zone_id::RUNTIME) + EXPERT_BYTES, GRAIN);
-        bool              listed  = false;
+        bool listed = false;
         (void) cache->test_expert_retired_room_listed(kept_key, &listed);
         const bool unchanged = cache->zone_available(vram_zone_id::WEIGHT) == avail_kept;
         std::printf("  RUNTIME miss: allocation ok=%d, kept room still listed %d, WEIGHT room unchanged %d\n",

@@ -7399,7 +7399,7 @@ class unified_cache {
     // Why zone_alloc_once() returned nullptr: NO_ROOM when the zone's allocators had no block for the request, the one
     // refusal a reclaim can turn into a placement; NONE for every other one (a closed zone, a failed registration).
     enum class zone_alloc_miss { NONE, NO_ROOM };
-    // One placement attempt, zone_alloc()'s body, with the identity already minted. On a refusal it sets `*miss`.
+    // One placement attempt, zone_alloc()'s body, with the identity already minted. It writes only NO_ROOM to `*miss`.
     void * zone_alloc_once(vram_zone_id                         zone,
                            size_t                               size,
                            size_t                               align,
