@@ -3983,8 +3983,9 @@ int main() {
 
         // Every term counts, and a sum that would wrap is unanswerable: a wrapped sum would size a smaller zone.
         zone_runtime_terms probe   = planning;
-        size_t * const     terms[] = { &probe.base,        &probe.moe_host_scatter, &probe.mmq_src1,
-                                       &probe.dequant_f16, &probe.compute,          &probe.state };
+        size_t * const     terms[] = { &probe.base,     &probe.moe_host_scatter, &probe.moe_mmid_device_pool,
+                                       &probe.mmq_src1, &probe.dequant_f16,      &probe.compute,
+                                       &probe.state };
         for (size_t * term : terms) {
             const size_t kept = *term;
             size_t       sum  = 0;
