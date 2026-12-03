@@ -14232,6 +14232,10 @@ void unified_cache::register_ready(const ggml_sycl_cache_id & key,
             return;
         }
         if (entry.state == cache_entry_state::READY && entry.src_ptr != src_ptr) {
+            // New bytes over a ready entry, in place. Its source record (src_control_id and the two after it) stays: no
+            // caller registers over an entry whose record counts verbatim bytes (the expert path registers a
+            // fill-function stage; slots and weight stages record nothing). A caller that does must clear the record
+            // here, or it names bytes the entry no longer holds.
             if (entry.in_use_count.load() != 0 || !entry.renew_replacement_generation()) {
                 GGML_LOG_ERROR("[UNIFIED-CACHE] register_ready refused content replacement with live leases or "
                                "exhausted identity\n");
