@@ -1767,8 +1767,9 @@ sycl::event copy_as_a_fill(sycl::queue &                    queue,
 // source's as they were. One expert is staged from a host-pinned allocation of two experts and a lead, SOURCE_LEAD
 // bytes past its first expert, and its record read back. The controls: a stage handed no owner records no owner, a
 // stage whose fill function wrote the bytes records none of them as verbatim, and a stage handed an owner whose
-// allocation does not hold the source records no owner. A re-stage of the first key from another source with no
-// owner, once as a hit and once as a revive, keeps the first stage's record, since neither writes the entry's bytes.
+// allocation does not hold the source records no owner. A re-stage of the first key from another source that the
+// same owner holds, handed that owner as S1-PRELOAD hands its mapping, once as a hit and once as a revive, keeps the
+// first stage's record, since neither writes the entry's bytes.
 void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::queue & q) {
     std::printf("a direct-staged device entry records its source's owner, offset and verbatim bytes:\n");
     drain_deferred_frees(cache, q, "source record");
@@ -1849,9 +1850,9 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
     CHECK(r_outside.present && r_outside.id == 0 && r_outside.offset == 0,
           "source record: a stage handed an owner that does not hold the source recorded that owner");
 
-    // The hit: the entry and its bytes stay, and so does what they were copied from.
-    CHECK(stage_from(owned, elsewhere.ptr, nullptr, nullptr),
-          "source record: the re-stage of a live entry was refused");
+    // The hit: the entry and its bytes stay, and so does what they were copied from. The re-stage hands the owner
+    // with a source it holds at another offset (its first bytes), so a hit that recorded its own source would show.
+    CHECK(stage_from(owned, md.ptr, &owner, nullptr), "source record: the re-stage of a live entry was refused");
     const source_record r_hit = record_of("after a hit from another source", owned);
     CHECK(
         r_hit.present && r_hit.id == id && r_hit.offset == EXPERT_BYTES + SOURCE_LEAD && r_hit.verbatim == EXPERT_BYTES,
@@ -1859,8 +1860,7 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
 
     // The revive: a revivable retire keeps the entry, and the re-stage takes it back with no copy.
     (void) cache->retire_expert_entry_exact(owned, GGML_LAYOUT_AOS, "source record", expert_retire_revival::REVIVABLE);
-    CHECK(stage_from(owned, elsewhere.ptr, nullptr, nullptr),
-          "source record: the re-stage of a kept entry was refused");
+    CHECK(stage_from(owned, md.ptr, &owner, nullptr), "source record: the re-stage of a kept entry was refused");
     bool retired   = true;
     bool revivable = true;
     CHECK(cache->test_expert_device_entry_retired(owned, &retired, &revivable) && !retired && !revivable,
