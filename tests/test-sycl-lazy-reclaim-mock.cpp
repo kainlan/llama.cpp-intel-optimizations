@@ -1775,25 +1775,26 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
     drain_deferred_frees(cache, q, "source record");
     // GGUF aligns tensor data to 32 bytes, so a production source's offset in its owner is no page multiple: the
     // second expert starts this far past EXPERT_BYTES, where an offset a page or a segment rounded would show.
-    constexpr size_t SOURCE_LEAD = 96;
-    alloc_request    req         = pinned_source_request(q);
-    req.size                     = 2 * EXPERT_BYTES + SOURCE_LEAD;
-    allocation_result block      = unified_allocate_owner(req);
+    constexpr size_t SOURCE_LEAD  = 96;
+    constexpr size_t SOURCE_BYTES = 2 * EXPERT_BYTES + SOURCE_LEAD;
+    alloc_request    req          = pinned_source_request(q);
+    req.size                      = SOURCE_BYTES;
+    allocation_result block       = unified_allocate_owner(req);
     CHECK(block, "source record: the two-expert host-pinned source was refused");
     if (!block) {
         return;
     }
     const mem_handle owner = mem_handle::from_owned_alloc(std::move(block.owner));
+    const uint64_t   id    = owner.owner_control_id();
     alloc_metadata   md{};
-    const uint64_t   id = owner.owner_control_id();
-    CHECK(id != 0 && owner.owner_metadata(&md) && md.ptr != nullptr && md.size >= 2 * EXPERT_BYTES + SOURCE_LEAD,
-          "source record: the source's owner has no control id or no allocation of two experts");
+    const bool       have_source = id != 0 && owner.owner_metadata(&md) && md.ptr != nullptr && md.size >= SOURCE_BYTES;
+    CHECK(have_source, "source record: the source's owner has no control id or no allocation of two experts");
     host_source elsewhere(q, 0x62);
     CHECK(elsewhere.ptr != nullptr, "source record: malloc_host for the other source failed");
-    if (id == 0 || md.ptr == nullptr || md.size < 2 * EXPERT_BYTES + SOURCE_LEAD || elsewhere.ptr == nullptr) {
+    if (!have_source || elsewhere.ptr == nullptr) {
         return;
     }
-    std::memset(md.ptr, 0x61, 2 * EXPERT_BYTES + SOURCE_LEAD);
+    std::memset(md.ptr, 0x61, SOURCE_BYTES);
     const unsigned char * const second = static_cast<const unsigned char *>(md.ptr) + EXPERT_BYTES + SOURCE_LEAD;
 
     // Stages key from src as stage_expert() does, handed src_owner as the source's owner and fill as its fill, and
@@ -1828,10 +1829,15 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
     const ggml_sycl_cache_id ownerless    = next_key();
     const ggml_sycl_cache_id filled       = next_key();
     const ggml_sycl_cache_id outside      = next_key();
-    const bool staged = stage_from(owned, second, &owner, nullptr) && stage_from(ownerless, second, nullptr, nullptr) &&
-                        stage_from(filled, second, &owner, copy_as_a_fill) &&
-                        stage_from(outside, elsewhere.ptr, &owner, nullptr);
-    CHECK(staged, "source record: a stage was refused or did not land in the WEIGHT zone");
+    // One CHECK per stage, so a refused stage is named and the stages after it still run.
+    CHECK(stage_from(owned, second, &owner, nullptr),
+          "source record: the stage from the owner's second expert was refused or missed the WEIGHT zone");
+    CHECK(stage_from(ownerless, second, nullptr, nullptr),
+          "source record: the stage handed no owner was refused or missed the WEIGHT zone");
+    CHECK(stage_from(filled, second, &owner, copy_as_a_fill),
+          "source record: the stage through a fill function was refused or missed the WEIGHT zone");
+    CHECK(stage_from(outside, elsewhere.ptr, &owner, nullptr),
+          "source record: the stage from outside the owner was refused or missed the WEIGHT zone");
 
     const source_record r_owned = record_of("owner's second expert", owned);
     CHECK(r_owned.present && r_owned.id == id && r_owned.offset == EXPERT_BYTES + SOURCE_LEAD &&
@@ -1870,7 +1876,8 @@ void direct_stage_records_its_source_by_identity(unified_cache * cache, sycl::qu
               r_revived.verbatim == EXPERT_BYTES,
           "source record: a revive from another source did not keep the entry's record");
 
-    // Every stage copied, and each copy keeps its block's owner in the retained store, which a pass does not drain.
+    // The first four stages copied (the hit and the revive copied nothing), and each copy keeps its block's owner in
+    // the retained store, which a pass does not drain.
     for (const ggml_sycl_cache_id & key : { owned, ownerless, filled, outside }) {
         (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "source record");
     }
