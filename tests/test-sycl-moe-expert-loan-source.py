@@ -5020,6 +5020,122 @@ def test_mutant_replan_hands_the_demand_copy_to_another_writer_fails():
     assert not claim_the_runtime_replan_shares_its_demand_entries(mutant)
 
 
+# --- a direct-staged device entry records its source by identity ---------------------------------------------------
+
+# The device entry direct staging publishes records the allocation its source lay in by the owner control id of the
+# owner its caller hands with the source, where in that allocation the source began, and how many of its bytes are the
+# source's as they were. The id and the offset come from one function, and only when the owner's allocation holds
+# every source byte: the bound is read as a difference, so no sum can wrap, and the offset is measured from the
+# allocation's first byte, the base a reader forms its pointer from. The verbatim count is the source's size after a
+# plain copy and 0 after a fill function. Only the device publication records, and S1-PRELOAD hands the stage its
+# tensor's file mapping, through the wrapper, which forwards it. The mapped-parity report, which already walks every
+# mapped AOS device expert of a real load with its address-derived offset in hand, counts as `recorded` the compared
+# experts whose record agrees with that offset: the one figure a load can show of what S1-PRELOAD recorded.
+RECORD_STAGE_SIG = "direct_stage_result unified_cache::direct_stage_expert("
+RECORD_SOURCE_SIG = "static direct_stage_source direct_stage_source_in("
+RECORD_GUARD = "if (id == 0 || !owner->owner_metadata(&md) || !md.ptr || bytes > md.size) { return out; }"
+RECORD_BASE = "const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);"
+RECORD_RANGE = "if (at < base || at - base > md.size - bytes) { return out; }"
+RECORD_ID = "out.control_id = id;"
+RECORD_OFFSET = "out.offset = static_cast<size_t>(at - base);"
+RECORD_CALL = "const direct_stage_source source = direct_stage_source_in(src_owner, src_ptr, src_size);"
+RECORD_FIELDS = ("entry.device_ptr = ptr; entry.src_ptr = src_ptr; entry.src_control_id = source.control_id; "
+                 "entry.src_offset = source.offset; entry.src_verbatim_bytes = fill_fn ? 0 : src_size;")
+RECORD_WRAPPER_SIG = "direct_stage_result unified_cache_direct_stage_expert("
+RECORD_WRAPPER_FORWARD = ("return cache->direct_stage_expert(key, src, src_size, dst_size, layout, fill_fn, fill_ctx, "
+                          "queue, out_handle, {}, src_owner);")
+RECORD_PRELOAD_OWNER = ("ggml_sycl::mem_handle expert_src_owner; const bool expert_src_mapped = "
+                        "ggml_sycl_mapped_buffer_owner(tensor->buffer, &expert_src_owner);")
+RECORD_PRELOAD_ARG = "moe_preload_q, &handle, expert_src_mapped ? &expert_src_owner : nullptr);"
+RECORD_PARITY_SIG = "void unified_cache::report_expert_mapped_parity("
+RECORD_PARITY_TEST = ("s.recorded = e.src_control_id != 0 && e.src_offset == offset && "
+                      "e.src_verbatim_bytes >= bytes;")
+RECORD_PARITY_COUNT = "recorded += s.recorded ? 1 : 0;"
+RECORD_PARITY_FIELD = "not_located=%llu recorded=%llu"
+
+
+def claim_stage_records_its_source_by_identity(cache: str, sycl: str) -> bool:
+    c = norm(cache)
+    s = norm(sycl)
+    source_in = body(c, RECORD_SOURCE_SIG)
+    stage = body(c, RECORD_STAGE_SIG)
+    parity = body(c, RECORD_PARITY_SIG)
+    once = (RECORD_GUARD, RECORD_BASE, RECORD_RANGE, RECORD_ID, RECORD_OFFSET)
+    parity_once = (RECORD_PARITY_TEST, RECORD_PARITY_COUNT, RECORD_PARITY_FIELD)
+    return (c.count(RECORD_SOURCE_SIG) == 1 and bool(source_in)
+            and bool(parity) and all(parity.count(x) == 1 for x in parity_once) and ordered(parity, *parity_once)
+            and all(source_in.count(x) == 1 for x in once) and ordered(source_in, *once)
+            and stage.count(RECORD_CALL) == 1 and stage.count(RECORD_FIELDS) == 1
+            and ordered(stage, RECORD_CALL, RECORD_FIELDS)
+            and stage.count("src_control_id") == 1 and stage.count("src_verbatim_bytes") == 1
+            and body(c, RECORD_WRAPPER_SIG).count(RECORD_WRAPPER_FORWARD) == 1
+            and s.count(RECORD_PRELOAD_OWNER) == 1 and s.count(RECORD_PRELOAD_ARG) == 1
+            and ordered(s, RECORD_PRELOAD_OWNER, PRELOAD_STAGE + " expert_fill_fn, expert_fill_ctx, " + RECORD_PRELOAD_ARG))
+
+
+def test_stage_records_its_source_by_identity():
+    assert claim_stage_records_its_source_by_identity(CACHE, SYCL)
+
+
+def test_mutant_stage_source_bound_that_can_wrap_fails():
+    """The end bound as a sum: a source near the top of the address space wraps it and reads as inside the owner."""
+    assert not claim_stage_records_its_source_by_identity(
+        _once_in(CACHE, RECORD_SOURCE_SIG, "at - base > md.size - bytes", "at + bytes > base + md.size"), SYCL)
+
+
+def test_mutant_stage_source_range_unchecked_fails():
+    """Any owner taken as the source's: an entry staged from elsewhere would name an allocation that never held its
+    bytes, and a reader would lend that allocation's bytes in their place."""
+    assert not claim_stage_records_its_source_by_identity(_once_in(CACHE, RECORD_SOURCE_SIG, RECORD_RANGE, ""), SYCL)
+
+
+def test_mutant_stage_source_offset_from_zero_fails():
+    """The offset recorded as zero: a reader would find every expert at the allocation's first bytes."""
+    assert not claim_stage_records_its_source_by_identity(
+        _once_in(CACHE, RECORD_SOURCE_SIG, RECORD_OFFSET, "out.offset = 0;"), SYCL)
+
+
+def test_mutant_stage_source_measured_from_the_handle_fails():
+    """The offset measured from the handle's own first byte: for a slice of the allocation that is not the base a
+    reader forms its pointer from, so the reader would land beside the expert."""
+    mutant = _once_in(CACHE, RECORD_SOURCE_SIG, RECORD_BASE,
+                      "const uintptr_t base = reinterpret_cast<uintptr_t>(owner->resolve().ptr);")
+    assert not claim_stage_records_its_source_by_identity(mutant, SYCL)
+
+
+def test_mutant_stage_counts_a_fill_as_verbatim_fails():
+    """A fill function's output counted as the source's bytes: a reordered or tiled entry would read as the file's."""
+    assert not claim_stage_records_its_source_by_identity(
+        _once_in(CACHE, RECORD_STAGE_SIG, "entry.src_verbatim_bytes = fill_fn ? 0 : src_size;",
+                 "entry.src_verbatim_bytes = src_size;"), SYCL)
+
+
+def test_mutant_stage_counts_the_zeroed_tail_as_verbatim_fails():
+    """The padded size counted: the zeroed tail past the source would read as the bytes that follow it in the file."""
+    assert not claim_stage_records_its_source_by_identity(
+        _once_in(CACHE, RECORD_STAGE_SIG, "entry.src_verbatim_bytes = fill_fn ? 0 : src_size;",
+                 "entry.src_verbatim_bytes = fill_fn ? 0 : dst_size;"), SYCL)
+
+
+def test_mutant_preload_hands_no_owner_fails():
+    """S1-PRELOAD without its mapping: no production entry would record a source, and none could be lent in place."""
+    assert not claim_stage_records_its_source_by_identity(
+        CACHE, _once(SYCL, RECORD_PRELOAD_ARG, "moe_preload_q, &handle);"))
+
+
+def test_mutant_wrapper_drops_the_owner_fails():
+    """The wrapper that does not forward the owner: S1-PRELOAD's mapping would never reach the stage."""
+    assert not claim_stage_records_its_source_by_identity(
+        _once_in(CACHE, RECORD_WRAPPER_SIG, "out_handle, {}, src_owner);", "out_handle);"), SYCL)
+
+
+def test_mutant_parity_recorded_skips_the_offset_fails():
+    """The parity report's `recorded` without the offset: a stage that recorded a rounded or shifted offset, which a
+    loan would serve as the expert's bytes, would still read as recorded on a real load."""
+    assert not claim_stage_records_its_source_by_identity(
+        _once_in(CACHE, RECORD_PARITY_SIG, "e.src_offset == offset && ", ""), SYCL)
+
+
 if __name__ == "__main__":
     import sys
 

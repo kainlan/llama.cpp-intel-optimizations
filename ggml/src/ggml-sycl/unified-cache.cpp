@@ -10695,16 +10695,18 @@ uint64_t unified_cache_direct_stage_in_place_refusals() noexcept {
     return g_direct_stage_in_place_refusals.load(std::memory_order_relaxed);
 }
 
-direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id   key,
-                                                       const void *         src_ptr,
-                                                       size_t               src_size,
-                                                       size_t               dst_size,
-                                                       ggml_layout_mode     layout,
-                                                       cache_layout_fill_fn fill_fn,
-                                                       const void *         fill_ctx,
-                                                       sycl::queue *        queue,
-                                                       mem_handle *         out_handle,
-                                                       const std::vector<sycl::event> & deps) {
+direct_stage_result unified_cache::direct_stage_expert(ggml_sycl_cache_id               key,
+                                                       const void *                     src_ptr,
+                                                       size_t                           src_size,
+                                                       size_t                           dst_size,
+                                                       ggml_layout_mode                 layout,
+                                                       cache_layout_fill_fn             fill_fn,
+                                                       const void *                     fill_ctx,
+                                                       sycl::queue *                    queue,
+                                                       mem_handle *                     out_handle,
+                                                       const std::vector<sycl::event> & deps,
+                                                       const mem_handle *               src_owner) {
+    GGML_UNUSED(src_owner);
     file_mapped_materialization_scope materialization_copies;  // its copies are the materialization (§5.3)
 
     auto                load_effect_guard = acquire_bound_load_effect();
@@ -18427,6 +18429,27 @@ bool unified_cache::test_expert_device_entry_retired(ggml_sycl_cache_id key, boo
     }
     if (revivable) {
         *revivable = it->second.retired_revivable;
+    }
+    return true;
+}
+
+bool unified_cache::test_expert_device_entry_source(ggml_sycl_cache_id key,
+                                                    uint64_t *         control_id,
+                                                    size_t *           offset,
+                                                    size_t *           verbatim_bytes) const {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    const auto it = entries_.find(make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, GGML_LAYOUT_AOS));
+    if (it == entries_.end()) {
+        return false;
+    }
+    if (control_id) {
+        *control_id = it->second.src_control_id;
+    }
+    if (offset) {
+        *offset = it->second.src_offset;
+    }
+    if (verbatim_bytes) {
+        *verbatim_bytes = it->second.src_verbatim_bytes;
     }
     return true;
 }

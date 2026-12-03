@@ -4600,6 +4600,19 @@ struct unified_cache_entry {
     // retire_expert_entry_exact() sets it, on the device entry a stage, refill or admit put under the direct-stage key.
     // A later default retire of the key clears it, and so does the direct stage that revives the entry.
     bool                  retired_revivable      = false;
+
+    // The source direct staging copied this device entry's bytes from, held as an identity, never as an address.
+    // src_control_id is the owner control id of the allocation the source lay in (mem_handle::owner_control_id():
+    // minted once per control and never reused, so it cannot name a later allocation at a recycled address), and
+    // src_offset is where in that allocation the source began. The device publication of direct_stage_expert() sets
+    // both from the owner its caller hands with the source, and only when that owner's allocation holds the whole
+    // source; every other entry keeps 0. src_verbatim_bytes counts the entry's first bytes that are the source's as
+    // they were: the source's size when the publication's fill was a plain copy, 0 when a fill function wrote them, and
+    // 0 on every other entry. A hit or a revive keeps all three with the bytes they describe. A reader that holds an
+    // owner learns from them whether, and where, the entry's bytes lie in that owner's allocation.
+    uint64_t              src_control_id        = 0;
+    size_t                src_offset            = 0;
+    size_t                src_verbatim_bytes    = 0;
     // Debug-only (llama.cpp-2wv5): which site most recently took a lease on this
     // entry -- a distinct string literal stamped at each of the ~16 sites that
     // bump in_use_count, whether directly or through acquire_entry_lease().
@@ -5043,16 +5056,17 @@ class unified_cache {
 
     // Stage an expert tensor: same semantics as direct_stage_weight but uses
     // a separate lookup table for MoE experts.
-    direct_stage_result direct_stage_expert(ggml_sycl_cache_id   key,
-                                            const void *         src_ptr,
-                                            size_t               src_size,
-                                            size_t               dst_size,
-                                            ggml_layout_mode     layout,
-                                            cache_layout_fill_fn fill_fn,
-                                            const void *         fill_ctx,
-                                            sycl::queue *        queue,
-                                            mem_handle *         out_handle = nullptr,
-                                            const std::vector<sycl::event> & deps = {});
+    direct_stage_result direct_stage_expert(ggml_sycl_cache_id               key,
+                                            const void *                     src_ptr,
+                                            size_t                           src_size,
+                                            size_t                           dst_size,
+                                            ggml_layout_mode                 layout,
+                                            cache_layout_fill_fn             fill_fn,
+                                            const void *                     fill_ctx,
+                                            sycl::queue *                    queue,
+                                            mem_handle *                     out_handle = nullptr,
+                                            const std::vector<sycl::event> & deps       = {},
+                                            const mem_handle *               src_owner  = nullptr);
 
     // Stage a contiguous run of experts from one MoE tensor into one
     // cache-owned WEIGHT allocation, then publish per-expert smart handles as
@@ -5922,6 +5936,12 @@ class unified_cache {
     // Whether the AOS device entry direct staging published for key is retired, in *retired, and kept by a revivable
     // retire, in *revivable; false when there is none.
     bool     test_expert_device_entry_retired(ggml_sycl_cache_id key, bool * retired, bool * revivable) const;
+    // The source the AOS device entry direct staging published for key records: its owner control id, its offset and
+    // its verbatim byte count (unified_cache_entry::src_control_id and the two after it); false when there is none.
+    bool     test_expert_device_entry_source(ggml_sycl_cache_id key,
+                                             uint64_t *         control_id,
+                                             size_t *           offset,
+                                             size_t *           verbatim_bytes) const;
     // Clear has_evictions_, as reclaim_weight_entries() does, so a case starts from a clean latch.
     void     test_reset_evictions_latch() noexcept;
 #endif
