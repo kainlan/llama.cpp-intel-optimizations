@@ -3823,10 +3823,10 @@ void   unified_cache_set_planned_moe_mmvq_scratch_bytes(int device_id, size_t by
 size_t unified_cache_raise_planned_moe_mmvq_scratch_bytes(int device_id, size_t bytes);
 size_t unified_cache_get_planned_moe_mmvq_scratch_bytes(int device_id);
 
-// pp_pipeline + pp_moe_onednn + MoE CONTROL for one device, with every addition
-// checked. Returns false without writing *out when the device's CONTROL
-// requirement could not be computed, which is what stops an unsizable plan from
-// silently becoming a smaller RUNTIME zone.
+// The RUNTIME zone's requirement for one device: the checked sum of every zone_runtime_terms field as published now,
+// added by zone_runtime_requirement(), the one place that lists the terms. Returns false without writing *out when
+// the device's MoE CONTROL requirement could not be computed or when the sum would wrap, so an unsizable plan never
+// silently becomes a smaller RUNTIME zone.
 bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * out);
 
 // The terms the placement planners publish for a device while they compute a plan (populate_host_zone_sizing(),
