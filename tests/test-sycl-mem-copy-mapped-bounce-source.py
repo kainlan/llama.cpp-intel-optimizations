@@ -10,7 +10,12 @@ Three definitions in ggml/src/ggml-sycl/mem-ops.cpp make the copy, with one body
     and hands the copy to the body.
 A GPU run shows the bytes arrive; it cannot show that nothing waited or slept, that a refusal is reported and not
 aborted, or that every owner the copy reads outlives it. These pins do, on comment-stripped mem-ops.cpp and
-mem-ops.hpp:
+mem-ops.hpp. mem-ops.cpp is read as production compiles it: every planted-fault block (an `#if` over a
+GGML_SYCL_SCRATCH_MUTANTS macro, scratch-test-mutant.hpp) is resolved by sycl_gate.resolve_mutants and its lines are
+dropped, so a device test's mutant beside a pinned statement leaves the pin reading the statement alone, an edit
+outside such a block is read as before (the self-test plants one in the hold's destructor of the file as it is),
+and a pinned statement moved into such a block is read as gone (the self-test moves the hold's keeping statement
+and the refusal's report into the planted-fault blocks beside them):
   - declared: mem-ops.hpp declares the two copies with the caller-site defaults every copy wrapper carries, and the
     stage;
   - no wait: no definition waits for an event or a dependency, sleeps, makes a GGML_ABORT of its own (a missing stage
@@ -50,6 +55,10 @@ mem-ops.hpp:
 import re
 import sys
 from pathlib import Path
+
+# sycl_gate sits beside this file. `python3 -I` leaves the script's directory off sys.path, so it is appended.
+sys.path.append(str(Path(__file__).resolve().parent))
+from sycl_gate import resolve_mutants  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MO = ROOT / "ggml/src/ggml-sycl/mem-ops.cpp"
@@ -175,6 +184,53 @@ REFUSAL = "{ *refused = true; return sycl::event{}; }"
 CLEAR = "*refused = false;"
 WRAP_TAIL = ("return " + STAGED + "(dst, dst_offset, src, src_offset, size, stage, 0, queue, deps, file, line, "
              "function); }")
+
+
+def production_text(raw: str) -> str:
+    """`raw` as production compiles it: the lines of every planted-fault block dropped, every other line as it is."""
+    resolved = resolve_mutants(raw).split("\n")
+    kept = [line for line, seen in zip(raw.split("\n"), resolved) if not (line and not seen)]
+    return "\n".join(kept)
+
+
+# An edit to the hold's destructor outside a planted-fault block: the resolver must leave it for check() to reject.
+RAW_HOLD_EDIT = ("        if (!owners.empty() && !keep_handles_after_failed_wait(owners)) {",
+                 "        if (!owners.empty() && true) {")
+
+
+def raw_hold_keep_in_block(raw: str) -> str:
+    """`raw` with the hold's keeping statement moved into the planted-fault block before it: production would keep
+    nothing a throw left, so check() must reject the resolved text. `raw` unchanged when the layout is not found."""
+    head = "#endif\n" + RAW_HOLD_EDIT[0] + "\n"
+    tail = "                owners.size());\n        }\n"
+    at = raw.find(head)
+    end = raw.find(tail, at) if at >= 0 and raw.count(head) == 1 else -1
+    if end < 0:
+        return raw
+    end += len(tail)
+    return raw[:at] + raw[at + len("#endif\n"):end] + "#endif\n" + raw[end:]
+
+
+# The refusal's report moved into the planted-fault block after it: production would leave *refused false on a refusal.
+RAW_REFUSAL_IN_BLOCK = ("        *refused = true;\n#if defined(GGML_SYCL_SCRATCH_MUTANTS)\n",
+                        "#if defined(GGML_SYCL_SCRATCH_MUTANTS)\n        *refused = true;\n")
+
+
+def raw_once(old: str, new: str):
+    """An edit of the raw file that replaces `old` only where it occurs exactly once; `raw` unchanged otherwise."""
+    def mutate(raw: str) -> str:
+        return raw.replace(old, new) if raw.count(old) == 1 else raw
+    return mutate
+
+
+def raw_mutants() -> dict:
+    """Edits of mem-ops.cpp as it is, planted-fault blocks included, that check() must reject once production_text has
+    resolved them: the resolver hides no edit outside a block and no pinned statement moved into one."""
+    return {
+        "the hold's destructor edited outside a planted-fault block": raw_once(*RAW_HOLD_EDIT),
+        "the hold's keeping statement moved into the planted-fault block before it": raw_hold_keep_in_block,
+        "the refusal's report moved into the planted-fault block after it": raw_once(*RAW_REFUSAL_IN_BLOCK),
+    }
 
 
 def strip_comments(text: str) -> str:
@@ -692,8 +748,17 @@ def benign() -> dict:
     }
 
 
-def self_test(mo: str, moh: str) -> int:
+def self_test(raw: str, moh: str) -> int:
     failed = 0
+    mo = production_text(raw)
+    for name, mutate in raw_mutants().items():
+        mutated = mutate(raw)
+        if mutated == raw:
+            print("self-test FAIL: raw mutant '%s' did not apply" % name)
+            failed += 1
+        elif not check(production_text(mutated), moh):
+            print("self-test FAIL: raw mutant '%s' was not caught" % name)
+            failed += 1
     if "x" not in strip_comments("// a /* b\nx\n/* c */"):
         print("self-test FAIL: strip_comments blanks the code after a `/*` inside a `//` comment")
         failed += 1
@@ -725,16 +790,16 @@ def self_test(mo: str, moh: str) -> int:
             failed += 1
     if failed == 0:
         print("file-mapping copy source contract: self-test PASS (%d mutants, %d benign)" %
-              (len(mutants()) + len(hpp_mutants()), len(benign())))
+              (len(raw_mutants()) + len(mutants()) + len(hpp_mutants()), len(benign())))
     return failed
 
 
 def main() -> int:
-    mo = MO.read_text()
+    raw = MO.read_text()
     moh = MOH.read_text()
-    if "--self-test" in sys.argv and self_test(mo, moh) != 0:
+    if "--self-test" in sys.argv and self_test(raw, moh) != 0:
         return 1
-    errors = check(mo, moh)
+    errors = check(production_text(raw), moh)
     for e in errors:
         print("FAIL: " + e)
     if errors:

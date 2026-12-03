@@ -1,8 +1,9 @@
 //
 // mem_copy of a mapped source takes the bounce, mem_copy_from_file_mapping_async copies one through its own stage with
-// no staged branch, mem_copy_from_file_mapping_staged_async copies one through a stage its caller minted, at the
-// caller's offset, and the outside-materialization counter counts a device-bound copy of mapped bytes at each named
-// chokepoint outside a materialization and none inside one
+// no staged branch, reports a stage it cannot mint with nothing copied or parked, and keeps the copy's owners when a
+// publication throws after the copy is queued, mem_copy_from_file_mapping_staged_async copies one through a stage its
+// caller minted, at the caller's offset, and the outside-materialization counter counts a device-bound copy of mapped
+// bytes at each named chokepoint outside a materialization and none inside one
 // (docs/design/sycl-mmap-host-tier.md §5.3 "Gates", §7 C4 test-sycl-file-mapped-bounce).
 //
 // MIT license
@@ -30,9 +31,28 @@
 //   "from-file-mapping" through it at that offset, with a materialization scope open. The device buffer reads back as
 //   in "from-file-mapping", the stage's head still holds the case's fill (the read went to the offset), and neither
 //   the census nor the counter moves.
+// - "refused": the same range as "from-file-mapping", behind a host task that holds the queue, with the host ledger's
+//   COORDINATOR_NULL point failing the test thread's owner requests, so the stage is refused at its one attempt.
+//   mem_copy_from_file_mapping_async sets *refused, the point fired once, the event it returns is complete while the
+//   host task still holds the queue (a default event; a copy behind the held queue could not be), no handle is parked,
+//   and once the host task is let go and the queue drained the filled buffer still holds the fill in every byte.
+// - "publication-throws": the same range as "from-file-mapping", with the next retained-handle publication made to
+//   throw. The copy is submitted before the publication, so the call throws std::bad_alloc after its copy is queued;
+//   the hold that keeps the copy's owners parks the destination, the source and the stage, so the parked count rises
+//   by exactly 3, and after the queue drains the buffer reads back the file's bytes in the range and the fill outside
+//   it: the queued copy ran on live memory.
+// Two mutants, runtime seams in mem-ops.cpp, each a registration of its own that passes only on its case's FAIL line:
+// - hold-parks-nothing: the owner hold keeps nothing a throw left, so "publication-throws" sees the parked count rise
+//   by 0. The one owner it releases for good is the stage, which goes back to the pinned pool, whose chunk stays
+//   mapped until the cache goes: the copy still queued reads mapped memory, and the case reaches its FAIL line.
+// - refusal-unreported: a refused stage leaves *refused false, so "refused" reports it unset.
 
 #include "../mem-ops.hpp"
 #include "file-mapped-test-common.hpp"
+
+#include <atomic>
+#include <new>
+#include <thread>
 
 using namespace ggml_sycl;
 using scratch_return_test::checks;
@@ -228,18 +248,49 @@ int run_outside(checks & c) {
     return c.status();
 }
 
+// The range "from-file-mapping" copies, which the staged, the refused and the publication-throws cases copy too: it
+// starts and ends inside a page of the 16-page mapping and lands one page into the destination.
+struct copy_range {
+    size_t page;
+    size_t src_offset;
+    size_t dst_offset;
+    size_t bytes;
+};
+
+copy_range copy_range_inside_pages(const bounce_fixture & f) {
+    const size_t page = f.file.size / 16;
+    return { page, 3 * page + 5, page, 8 * page + 11 };
+}
+
+// The byte those cases fill the destination with before they copy; outside the range it reads back unchanged.
+constexpr int k_dst_fill = 0x5a;
+
+// The filled buffer reads back the file's bytes in the range when `copied`, and the fill in every other byte. One
+// FAIL line, at the first byte that differs.
+void expect_readback(checks & c, bounce_fixture & f, sycl::queue & q, const copy_range & r, bool copied) {
+    std::vector<uint8_t> out(f.file.size, 0);
+    mem_copy(mem_handle::from_direct(out.data(), GGML_LAYOUT_AOS, false, mem_handle::HOST_DEVICE, f.file.size), f.dst,
+             f.file.size, q);
+    for (size_t i = 0; i < f.file.size; ++i) {
+        const bool          in_range = copied && i >= r.dst_offset && i < r.dst_offset + r.bytes;
+        const unsigned char want     = in_range ? file_mapped_test::pattern(r.src_offset + (i - r.dst_offset)) :
+                                                  static_cast<unsigned char>(k_dst_fill);
+        if (out[i] != want) {
+            c.fail("the device buffer reads byte " + std::to_string(i) + " back as " + std::to_string(out[i]) +
+                   ", expected " + std::to_string(want) + (in_range ? " (the file's)" : " (the fill)"));
+            return;
+        }
+    }
+}
+
 int run_from_file_mapping(checks & c) {
     bounce_fixture f;
     if (!bounce_open(c, f)) {
         return c.status();
     }
-    sycl::queue & q          = f.cache->get_queue();
-    const size_t  page       = f.file.size / 16;
-    const size_t  src_offset = 3 * page + 5;
-    const size_t  dst_offset = page;
-    const size_t  bytes      = 8 * page + 11;
-    constexpr int fill       = 0x5a;
-    mem_fill(f.dst, fill, f.file.size, q);
+    sycl::queue &    q = f.cache->get_queue();
+    const copy_range r = copy_range_inside_pages(f);
+    mem_fill(f.dst, k_dst_fill, f.file.size, q);
 
     const uint64_t staged_before  = mem_copy_staged_wait_census_this_thread().staged_h2d;
     const uint64_t counter_before = unified_cache_file_mapped_device_copies_outside_materialization();
@@ -247,12 +298,13 @@ int run_from_file_mapping(checks & c) {
     sycl::event    copied;
     {
         file_mapped_materialization_scope materialization;
-        copied = mem_copy_from_file_mapping_async(f.dst, dst_offset, f.mapping, src_offset, bytes, q, {}, &refused);
+        copied =
+            mem_copy_from_file_mapping_async(f.dst, r.dst_offset, f.mapping, r.src_offset, r.bytes, q, {}, &refused);
     }
     const uint64_t staged  = mem_copy_staged_wait_census_this_thread().staged_h2d - staged_before;
     const uint64_t counted = unified_cache_file_mapped_device_copies_outside_materialization() - counter_before;
     if (refused) {
-        c.void_case("mem_copy_from_file_mapping_async found no pinned stage of " + std::to_string(bytes) + " bytes");
+        c.void_case("mem_copy_from_file_mapping_async found no pinned stage of " + std::to_string(r.bytes) + " bytes");
         return c.status();
     }
     copied.wait_and_throw();
@@ -261,21 +313,9 @@ int run_from_file_mapping(checks & c) {
     c.expect(counted == 0, "mem_copy_from_file_mapping_async inside a materialization moved the counter by " +
                                std::to_string(counted) + ", expected 0");
 
-    std::vector<uint8_t> out(f.file.size, 0);
-    mem_copy(mem_handle::from_direct(out.data(), GGML_LAYOUT_AOS, false, mem_handle::HOST_DEVICE, f.file.size), f.dst,
-             f.file.size, q);
-    for (size_t i = 0; i < f.file.size; ++i) {
-        const bool          in_range = i >= dst_offset && i < dst_offset + bytes;
-        const unsigned char want =
-            in_range ? file_mapped_test::pattern(src_offset + (i - dst_offset)) : static_cast<unsigned char>(fill);
-        if (out[i] != want) {
-            c.fail("the device buffer reads byte " + std::to_string(i) + " back as " + std::to_string(out[i]) +
-                   ", expected " + std::to_string(want) + (in_range ? " (the file's)" : " (the fill)"));
-            break;
-        }
-    }
+    expect_readback(c, f, q, r, /*copied=*/true);
     fprintf(stderr, "[FILE-MAPPED-BOUNCE] from-file-mapping bytes=%zu staged_h2d_delta=%llu counter_delta=%llu\n",
-            bytes, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
+            r.bytes, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
     return c.status();
 }
 
@@ -284,20 +324,16 @@ int run_from_file_mapping_staged(checks & c) {
     if (!bounce_open(c, f)) {
         return c.status();
     }
-    sycl::queue & q            = f.cache->get_queue();
-    const size_t  page         = f.file.size / 16;
-    const size_t  src_offset   = 3 * page + 5;
-    const size_t  dst_offset   = page;
-    const size_t  bytes        = 8 * page + 11;
-    const size_t  stage_offset = page + 3;
-    constexpr int fill         = 0x5a;
-    constexpr int head_fill    = 0xa5;
-    mem_fill(f.dst, fill, f.file.size, q);
+    sycl::queue &    q            = f.cache->get_queue();
+    const copy_range r            = copy_range_inside_pages(f);
+    const size_t     stage_offset = r.page + 3;
+    constexpr int    head_fill    = 0xa5;
+    mem_fill(f.dst, k_dst_fill, f.file.size, q);
 
     mem_handle stage;
-    if (!mem_copy_file_mapping_stage_alloc(f.dst.device(), stage_offset + bytes, q, &stage)) {
+    if (!mem_copy_file_mapping_stage_alloc(f.dst.device(), stage_offset + r.bytes, q, &stage)) {
         c.void_case("mem_copy_file_mapping_stage_alloc found no pinned stage of " +
-                    std::to_string(stage_offset + bytes) + " bytes");
+                    std::to_string(stage_offset + r.bytes) + " bytes");
         return c.status();
     }
     const resolved_ptr stage_view = stage.resolve();
@@ -312,7 +348,7 @@ int run_from_file_mapping_staged(checks & c) {
     sycl::event    copied;
     {
         file_mapped_materialization_scope materialization;
-        copied = mem_copy_from_file_mapping_staged_async(f.dst, dst_offset, f.mapping, src_offset, bytes, stage,
+        copied = mem_copy_from_file_mapping_staged_async(f.dst, r.dst_offset, f.mapping, r.src_offset, r.bytes, stage,
                                                          stage_offset, q, {});
     }
     const uint64_t staged  = mem_copy_staged_wait_census_this_thread().staged_h2d - staged_before;
@@ -333,23 +369,142 @@ int run_from_file_mapping_staged(checks & c) {
         }
     }
 
-    std::vector<uint8_t> out(f.file.size, 0);
-    mem_copy(mem_handle::from_direct(out.data(), GGML_LAYOUT_AOS, false, mem_handle::HOST_DEVICE, f.file.size), f.dst,
-             f.file.size, q);
-    for (size_t i = 0; i < f.file.size; ++i) {
-        const bool          in_range = i >= dst_offset && i < dst_offset + bytes;
-        const unsigned char want =
-            in_range ? file_mapped_test::pattern(src_offset + (i - dst_offset)) : static_cast<unsigned char>(fill);
-        if (out[i] != want) {
-            c.fail("the device buffer reads byte " + std::to_string(i) + " back as " + std::to_string(out[i]) +
-                   ", expected " + std::to_string(want) + (in_range ? " (the file's)" : " (the fill)"));
-            break;
-        }
-    }
+    expect_readback(c, f, q, r, /*copied=*/true);
     fprintf(stderr,
             "[FILE-MAPPED-BOUNCE] from-file-mapping-staged bytes=%zu stage_offset=%zu staged_h2d_delta=%llu "
             "counter_delta=%llu\n",
-            bytes, stage_offset, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
+            r.bytes, stage_offset, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
+    return c.status();
+}
+
+// The COORDINATOR_NULL point fails an owner request at its coordinator lookup. A stage request is pinned, not
+// HOST_CPU, so it takes no ledger charge, and that lookup is the first hook it passes: the refusal comes from the
+// stage and from nothing before it. Only the test thread's requests fire, so a backend worker's allocation is not
+// refused and does not move the count.
+std::thread::id  g_refuse_thread;
+std::atomic<int> g_refuse_fired{ 0 };
+
+int32_t refuse_stage_hook(int32_t point, int32_t /*arg*/) {
+    if (point != GGML_SYCL_TEST_HOST_LEDGER_POINT_COORDINATOR_NULL || std::this_thread::get_id() != g_refuse_thread) {
+        return 0;
+    }
+    g_refuse_fired.fetch_add(1, std::memory_order_acq_rel);
+    return 1;
+}
+
+// Read by the host task that holds the queue. A global, so a task that runs after the case returned still reads live
+// memory.
+std::atomic<bool> g_queue_hold_open{ false };
+
+// Lets the holding host task go and takes the hook off, on every exit of the case.
+struct refuse_scope {
+    refuse_scope() {
+        g_refuse_thread = std::this_thread::get_id();
+        g_refuse_fired.store(0, std::memory_order_release);
+        g_queue_hold_open.store(false, std::memory_order_release);
+    }
+
+    refuse_scope(const refuse_scope &)             = delete;
+    refuse_scope & operator=(const refuse_scope &) = delete;
+
+    ~refuse_scope() {
+        disarm();
+        release();
+    }
+
+    void arm() {
+        (void) ggml_sycl_test_host_ledger_hook(GGML_SYCL_TEST_HOST_LEDGER_POINT_COORDINATOR_NULL, refuse_stage_hook);
+    }
+
+    void disarm() {
+        (void) ggml_sycl_test_host_ledger_hook(GGML_SYCL_TEST_HOST_LEDGER_POINT_COORDINATOR_NULL, nullptr);
+    }
+
+    void release() { g_queue_hold_open.store(true, std::memory_order_release); }
+};
+
+int run_refused(checks & c) {
+    bounce_fixture f;
+    if (!bounce_open(c, f)) {
+        return c.status();
+    }
+    sycl::queue &    q = f.cache->get_queue();
+    const copy_range r = copy_range_inside_pages(f);
+    mem_fill(f.dst, k_dst_fill, f.file.size, q);
+
+    refuse_scope      scope;
+    // A copy submitted behind this task cannot complete before the case lets it go, so an event that reads complete
+    // while it holds the queue is no copy's.
+    const sycl::event held = q.submit([](sycl::handler & cgh) {
+        cgh.host_task([] {
+            while (!g_queue_hold_open.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        });
+    });
+
+    const size_t retained_before = graph_retained_handle_count();
+    bool         refused         = false;
+    scope.arm();
+    const sycl::event copied =
+        mem_copy_from_file_mapping_async(f.dst, r.dst_offset, f.mapping, r.src_offset, r.bytes, q, { held }, &refused);
+    scope.disarm();
+    const bool complete_while_held =
+        copied.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
+    const size_t retained_after = graph_retained_handle_count();
+    const int    fired          = g_refuse_fired.load(std::memory_order_acquire);
+    scope.release();
+    q.wait();
+
+    c.expect(refused, "mem_copy_from_file_mapping_async did not set *refused when its stage was refused");
+    c.expect(fired == 1, "the COORDINATOR_NULL point fired " + std::to_string(fired) +
+                             " time(s) on the test thread, expected 1: one stage, asked once");
+    c.expect(complete_while_held,
+             "the refusal returned an event not complete while the queue is held: no default event");
+    c.expect(retained_after == retained_before, "the refusal moved the parked-handle count from " +
+                                                    std::to_string(retained_before) + " to " +
+                                                    std::to_string(retained_after) + ", expected no change");
+    expect_readback(c, f, q, r, /*copied=*/false);
+    fprintf(stderr, "[FILE-MAPPED-BOUNCE] refused bytes=%zu refused=%d fired=%d parked %zu -> %zu\n", r.bytes,
+            refused ? 1 : 0, fired, retained_before, retained_after);
+    return c.status();
+}
+
+int run_publication_throws(checks & c) {
+    bounce_fixture f;
+    if (!bounce_open(c, f)) {
+        return c.status();
+    }
+    sycl::queue &    q = f.cache->get_queue();
+    const copy_range r = copy_range_inside_pages(f);
+    mem_fill(f.dst, k_dst_fill, f.file.size, q);
+
+    const size_t retained_before = graph_retained_handle_count();
+    bool         refused         = false;
+    bool         threw           = false;
+    fail_next_retained_handle_publication_for_test();
+    try {
+        (void) mem_copy_from_file_mapping_async(f.dst, r.dst_offset, f.mapping, r.src_offset, r.bytes, q, {}, &refused);
+    } catch (const std::bad_alloc &) {
+        threw = true;
+    }
+    const size_t retained_after = graph_retained_handle_count();
+    if (!threw && refused) {
+        c.void_case("mem_copy_from_file_mapping_async found no pinned stage of " + std::to_string(r.bytes) +
+                    " bytes, so it published nothing that could throw");
+        return c.status();
+    }
+    c.expect(threw, "mem_copy_from_file_mapping_async did not throw when its retained-handle publication failed");
+    c.expect(retained_after == retained_before + 3,
+             "the parked-handle count rose by " + std::to_string(retained_after - retained_before) +
+                 " after the publication threw, expected 3: the destination, the source and the stage");
+    q.wait();
+    expect_readback(c, f, q, r, /*copied=*/true);
+    fprintf(stderr, "[FILE-MAPPED-BOUNCE] publication-throws bytes=%zu threw=%d parked %zu -> %zu\n", r.bytes,
+            threw ? 1 : 0, retained_before, retained_after);
+    // The copy is done, so the parked owners may go, and nothing else in this child would let them go: left parked,
+    // they keep the destination, the mapping and the stage live after the fixture releases its own handles.
+    release_graph_retained_handles();
     return c.status();
 }
 
@@ -373,6 +528,12 @@ int run_case(const scratch_return_test::child_args & a) {
     if (a.case_name == "from-file-mapping-staged") {
         return run_from_file_mapping_staged(c);
     }
+    if (a.case_name == "refused") {
+        return run_refused(c);
+    }
+    if (a.case_name == "publication-throws") {
+        return run_publication_throws(c);
+    }
     fprintf(stderr, "unknown case '%s'\n", a.case_name.c_str());
     return 2;
 }
@@ -380,7 +541,9 @@ int run_case(const scratch_return_test::child_args & a) {
 }  // namespace
 
 int main(int argc, char ** argv) {
-    static const std::vector<const char *> all = { "bounce", "inside-materialization", "outside", "from-file-mapping",
-                                                   "from-file-mapping-staged" };
+    static const std::vector<const char *> all = {
+        "bounce",  "inside-materialization", "outside", "from-file-mapping", "from-file-mapping-staged",
+        "refused", "publication-throws"
+    };
     return file_mapped_test::gated_main(argc, argv, all, run_case, std::chrono::minutes(2));
 }
