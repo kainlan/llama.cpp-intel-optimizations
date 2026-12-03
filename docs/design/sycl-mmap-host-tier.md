@@ -4242,6 +4242,8 @@ false for null (`binbcast.cpp:394`), and then uses null as the kernel source.
   (`direct_stage_weight` or a fill), **at the instrumented chokepoints** (r2
   m-17):
   - `mem_copy`, `mem_copy_async` and `mem_copy_ptr_async` (`mem-ops.hpp:13-62`);
+  - `mem_copy_from_file_mapping_async` (`mem-ops.hpp`), for a copy that got
+    its stage;
   - `unified_cache::copy_to_device_async` (`uc:10799`);
   - `stream_dma` (`uc:13959`).
 
@@ -4290,6 +4292,12 @@ false for null (`binbcast.cpp:394`), and then uses null as the kernel source.
   classified non-USM (`host_ptr_is_usm_accessible`, `mem-ops.cpp:700`). C4's
   device-labelled RED pins that, since a mis-classified mapped source would
   take the direct-copy path instead.
+- **`mem_copy_from_file_mapping_async`** is the bounce without the waits: one
+  `EXPERT_STAGING` stage of the whole copy, asked for once, filled on the
+  calling thread and copied to the device behind the caller's events. It waits
+  for no event and never sleeps; when no stage can be had it copies nothing
+  and reports a refusal. Its footprint is the copy's size per copy in flight,
+  held until that copy's event.
 
 ---
 

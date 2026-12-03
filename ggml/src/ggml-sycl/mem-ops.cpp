@@ -1320,6 +1320,89 @@ sycl::event mem_copy_async(const mem_handle &               dst,
     return mem_copy_submit(dst, dst_offset, src, src_offset, size, queue, deps, true, file, line, function);
 }
 
+namespace {
+
+// The owners a submitted copy reads or writes, held from just before its submission. A publication that succeeds
+// takes them all for the retained store, which releases them after the copy's event. A submission or a publication
+// that throws leaves them here (retain_handles_until_event_or_keep takes nothing then) while the copy may be running,
+// so they are kept, not released: parked by keep_handles_after_failed_wait, or leaked when even that fails. Nothing
+// here waits.
+struct mem_copy_owners_hold {
+    std::vector<mem_handle> owners;
+
+    mem_copy_owners_hold()                                         = default;
+    mem_copy_owners_hold(const mem_copy_owners_hold &)             = delete;
+    mem_copy_owners_hold & operator=(const mem_copy_owners_hold &) = delete;
+
+    ~mem_copy_owners_hold() {
+        if (!owners.empty() && !keep_handles_after_failed_wait(owners)) {
+            GGML_LOG_ERROR(
+                "[MEM-OPS] %zu owners of a submitted copy could not be kept after a throw; they are released\n",
+                owners.size());
+        }
+    }
+};
+
+}  // namespace
+
+sycl::event mem_copy_from_file_mapping_async(const mem_handle &               dst,
+                                             size_t                           dst_offset,
+                                             const mem_handle &               src,
+                                             size_t                           src_offset,
+                                             size_t                           size,
+                                             sycl::queue &                    queue,
+                                             const std::vector<sycl::event> & deps,
+                                             bool *                           refused,
+                                             const char *                     file,
+                                             int                              line,
+                                             const char *                     function) {
+    // Held to the return, so a graph-boundary drain does not report clear between the submission and the publication.
+    auto               publish_ticket = begin_retained_handle_publish();
+    const resolved_ptr d              = dst.resolve();
+    const resolved_ptr s              = src.resolve();
+    require_resolved_range("mem_copy_from_file_mapping", "destination", d, dst_offset, size);
+    require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);
+    // The caller's contract, asserted rather than refused: somewhere to report a refusal, bytes to copy, a device
+    // destination, and a host source whose retained owner is a file mapping.
+    alloc_metadata src_owner{};
+    GGML_ASSERT(refused != nullptr && size != 0 && d.on_device && !s.on_device && src.owner_metadata(&src_owner) &&
+                src_owner.tier == alloc_tier::FILE_MAPPED);
+    *refused = false;
+
+    // The queue mem_copy_submit copies a host source on: the caller's when it is on the destination's device.
+    const int     dst_device = dst.device();
+    sycl::queue & copy_queue = (dst_device < 0 || queue_device_or_host(queue) == dst_device) ?
+                                   queue :
+                                   queue_for_device_or_fallback(dst_device, queue);
+
+    // One stage of the whole size, asked for once. mem_copy_submit's staged branch caps its stage at 64 MiB, waits for
+    // each chunk before it refills the stage, and sleeps between its retries; a refusal here leaves the caller to skip
+    // or defer the copy instead.
+    mem_handle stage;
+    if (!alloc_pinned_stage_handle(size, copy_queue, dst_device, "mem-copy-file-mapping",
+                                   /*require_host_usm_base=*/false, &stage)) {
+        *refused = true;
+        return sycl::event{};
+    }
+    // Noted once the copy is certain to be made: this path does not reach mem_copy_submit, whose entry notes the rest.
+    unified_cache_file_mapped_device_copy_note(static_cast<const char *>(s.ptr) + src_offset);
+    const resolved_ptr stage_ptr = stage.resolve();
+    GGML_ASSERT(stage_ptr && !stage_ptr.on_device);
+    // The mapping's segments are read-only, so nothing on the host orders this read; `deps` order only the device's
+    // write into `dst`.
+    std::memcpy(stage_ptr.ptr, static_cast<const char *>(s.ptr) + src_offset, size);
+
+    mem_copy_owners_hold hold;
+    hold.owners = { dst, src, stage };
+    // A profiler row of its own (the metadata is part of a row's key), so a profile tells the bounce from other copies.
+    const sycl::event event =
+        mem_copy_direct_submit(dst, dst_offset, stage, 0, size, copy_queue, deps, "sycl.memcpy.mem_ops",
+                               "role=memcpy;path=file_mapping", "copy", file, line, function);
+    retain_handles_until_event_or_keep(hold.owners, event);
+    g_stage_retained.fetch_add(1, std::memory_order_relaxed);
+    return event;
+}
+
 sycl::event mem_fill_async(const mem_handle &               h,
                            int                              value,
                            size_t                           size,

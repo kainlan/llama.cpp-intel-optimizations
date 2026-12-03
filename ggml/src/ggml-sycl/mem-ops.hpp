@@ -48,6 +48,27 @@ sycl::event mem_copy_async(const mem_handle &               dst,
                            int                              line     = __builtin_LINE(),
                            const char *                     function = __builtin_FUNCTION());
 
+// A range of a file mapping copied to a device through one pinned stage, with no host wait: the calling thread reads
+// the mapping into a fresh EXPERT_STAGING stage of the whole size, and the stage-to-device copy runs on the device
+// behind `deps`. `src` must retain the FILE_MAPPED owner (the mapping's own handle, or a copy or slice of it; a lease
+// on a cache entry served from the mapping retains none), `src_offset` counts from `src`'s first byte (a slice's start,
+// not the mapping's), the range must lie in a mapped segment, and `dst` must resolve on a device. The returned event
+// completes when `dst` holds the bytes, and the stage, `src` and `dst` are retained until it does. When no stage can be
+// had nothing is copied: `*refused` is set and the returned event is an empty one that orders nothing, so a caller
+// tests `*refused` before it chains a reader on the event. The read faults in any page of the file that is not in the
+// page cache, on the calling thread, and a file truncated under the mapping raises SIGBUS there.
+sycl::event mem_copy_from_file_mapping_async(const mem_handle &               dst,
+                                             size_t                           dst_offset,
+                                             const mem_handle &               src,
+                                             size_t                           src_offset,
+                                             size_t                           size,
+                                             sycl::queue &                    queue,
+                                             const std::vector<sycl::event> & deps,
+                                             bool *                           refused,
+                                             const char *                     file     = __builtin_FILE(),
+                                             int                              line     = __builtin_LINE(),
+                                             const char *                     function = __builtin_FUNCTION());
+
 sycl::event mem_fill_async(const mem_handle &               h,
                            int                              value,
                            size_t                           size,
@@ -153,8 +174,9 @@ constexpr size_t k_mem_copy_staged_wait_site_slots = 16;
 // many of each kind and their summed wall time, the same per copy-caller site in a fixed table (a site that finds no
 // free slot counts into overflow). Off, a wait costs one cached flag test and reads no clock. staged_d2h and
 // staged_h2d, how many copies took the staged branch in each direction, count with the trace off too (llama.cpp-36j0):
-// a caller reads its own thread's delta around its own copies to learn whether they were direct. The submitting
-// thread prints its own on each [MOE-HOSTPATH-WAITS] line and then resets it.
+// a caller reads its own thread's delta around its own copies to learn whether they were direct. A copy through
+// mem_copy_from_file_mapping_async is in neither: it takes no staged branch and waits for nothing, though it goes
+// through a stage. The submitting thread prints its own on each [MOE-HOSTPATH-WAITS] line and then resets it.
 struct mem_copy_staged_wait_census {
     uint64_t                  count[MEM_COPY_STAGED_WAIT_KIND_COUNT]   = {};
     double                    us[MEM_COPY_STAGED_WAIT_KIND_COUNT]      = {};
@@ -202,10 +224,12 @@ void mem_copy_staged_wait_census_format(const mem_copy_staged_wait_census & cens
 // site, the block-exec dense host stage, the per-call MoE ids stage and the
 // expert loan fixture's mapping bounce probe; in unified-cache.cpp the expert
 // mapped-parity report's read-back stage.  The staging sites inside mem-ops.cpp
-// still call the static alloc_pinned_stage_handle() directly with
-// k_stage_alloc_retries, and that is deliberate rather than a
-// half-finished migration: they are in the same TU as the static, so routing
-// them through this exported wrapper would add a call layer and buy nothing.
+// still call the static alloc_pinned_stage_handle() directly, with
+// k_stage_alloc_retries on a terminal attempt (mem_copy_from_file_mapping_async
+// makes no attempt of that kind: it refuses instead of sleeping), and that is
+// deliberate rather than a half-finished migration: they are in the same TU as
+// the static, so routing them through this exported wrapper would add a call
+// layer and buy nothing.
 // This entry point exists for callers that CANNOT see the static.  Do not
 // "complete" the migration on the assumption that uniformity is the goal.
 //
