@@ -89,12 +89,16 @@ def function_body(source: str, signature: str) -> str:
 
 
 def gated_records(body: str, record: str) -> bool:
+    """Whether `body` makes `record` once, inside an `if (e2e_tg_profile_enabled())` block that waits for nothing.
+    An ungated record answers False rather than raising, so the caller names the claim it breaks."""
     found = positions(body, record)
-    for at in found:
-        _, gate_close = assert_record_is_gated(body, at)
-        if record not in body[at:gate_close]:
-            return False
-    return len(found) == 1
+    if len(found) != 1:
+        return False
+    try:
+        _, gate_close = assert_record_is_gated(body, found[0])
+    except (AssertionError, ValueError):
+        return False
+    return record in body[found[0] : gate_close]
 
 
 def zone_record_violations(src: str) -> list[str]:
@@ -157,6 +161,13 @@ def test_witness_every_placement_is_recorded_as_reclaimed() -> None:
 def test_witness_the_refusal_is_not_recorded() -> None:
     mutated = _mutated("            " + REFUSED_CALL + "\n", "")
     assert "does not record its refusal" in " ".join(zone_record_violations(mutated))
+
+
+def test_witness_the_refusal_record_is_not_gated() -> None:
+    # the refusal recorded whether or not the profile is on
+    mutated = _mutated("    if (e2e_tg_profile_enabled()) {\n        " + REFUSED_RECORD + ";\n    }\n",
+                       "    " + REFUSED_RECORD + ";\n")
+    assert "one gated record" in " ".join(zone_record_violations(mutated))
 
 
 def test_peer_host_bounce_measure_records_transfer_stage() -> None:

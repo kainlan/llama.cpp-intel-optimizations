@@ -646,13 +646,15 @@ whole process at the first miss, for no pointer anything can still replay:
   block off the list.
 - A holder of the block's owner besides the record (a fill's copy record the retained store has not dropped yet)
   makes the miss skip that room: the pick takes a record only when the record holds the sole reference.
-- The miss runs only outside graph compute (the compute flag and the in-flight count), and it takes a room only once
-  the fill's last write reads complete, with no wait. A reader that holds its entry until its kernel's event
-  (`retired_room_record`'s rule) is not in flight when the room goes back. Two eager paths let go sooner, and the
-  first is on a default path (the hybrid dispatch of `ggml_sycl_mul_mat_id`, which decode reaches with no opt-in,
-  calls it): `ggml_sycl_retain_expert_entry_leases_until_event` re-resolves each lease after the kernels are queued
-  and retains only those that resolve, and `ggml_sycl_get_data_ptr_slow`'s unified-cache arm keeps a pointer it took
-  through `lookup()` with no lease. No production caller keeps a room yet; both must be closed before one does.
+- The miss runs only outside graph compute's host call (the compute flag and the in-flight count), and it takes a
+  room only once the fill's last write reads complete, with no wait. A reader that holds its entry until its kernel's
+  event (`retired_room_record`'s rule) is not in flight when the room goes back. Three reads are outside that rule,
+  and `retired_room_record` names them: a graph compute's read through a pointer it resolved with no lease, whose
+  kernels can outlive the host call the gate covers; `ggml_sycl_retain_expert_entry_leases_until_event`, on a default
+  path (the hybrid dispatch of `ggml_sycl_mul_mat_id`, which decode reaches with no opt-in, calls it), which
+  re-resolves each lease after the kernels are queued and retains only those that resolve; and
+  `ggml_sycl_get_data_ptr_slow`'s unified-cache arm, which keeps a pointer it took through `lookup()` with no lease.
+  No production caller keeps a room yet; each must be ordered against the miss before one does.
 - A teardown releases its listed rooms after its device drain, when no model is left to replay.
 A miss that takes a kept room leaves the latch clear, and the finalize's release of a default retire still sets it,
 which `lazy_miss_leaves_the_eviction_latch` holds as its control.
