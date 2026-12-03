@@ -160,6 +160,7 @@ Node 8a is 8a-1 then 8a-2 then 8a-3 (the list's source contract, llama.cpp-w8xp,
 means from 8a-2, except where a task names 8a-1 or 8a-3. 8a-1 is built (`task/lr-t8a-1`, `4d77e75005`, which also
 carries Task 13a-1 and Task 21e-1's final tips; it reached master with Task 14c-1 in one gated merge,
 `d0d6b6206d`). 8a-2 also depended on llama.cpp-qt6x, which is not a plan task and was merged at `302cfeb132`.
+8a-3 reached master in the gated merge `628a08c977` (2026-12-03).
 
 Node 14c-2 has no outgoing edge: T16b depends on 14c-1, and only T16b's default-on waits, on 14c-2 or on the lead's
 measurement M-b (Task 14c-2, "Task 16b on worker (i) first").
@@ -14820,15 +14821,16 @@ unchanged, and the revive block runs only for a kept entry, which no production 
 
 ### Task 8a: A kept entry's room is listed, and a KV or WEIGHT zone miss takes the oldest ready one (llama.cpp-0qj1 and llama.cpp-5d4z, in two parts)
 
-**Status:** 8a-1 and 8a-2 implemented, reviewed and on master; 8a-3 pins only.
+**Status:** 8a-1, 8a-2 and 8a-3 implemented, reviewed and on master.
 - **8a-1** (llama.cpp-0qj1) is built, reviewed and on master. It was merged with Task 13a-1 and Task 21e-1 on
   `task/lr-t8a-1` at `4d77e75005`, which reached master in the gated merge `d0d6b6206d` (2026-12-03, with Task
   14c-1). Its own status and what it built are under "Task 8a-1".
 - **8a-2** (llama.cpp-5d4z) is built, reviewed and on master since the gated merge `718c294ed7` (2026-12-03, with
   Task 13a-2). It was re-cut on `4d77e75005` by recut-t8a2-a1 on 2026-12-03 (every line at that commit, three
   patches, the lock census redone, the cases moved past 13a-1's). Its status says what was built beyond them.
-- **8a-3** (llama.cpp-w8xp) keeps its pins, brought up to 8a-1 as built and 8a-2 as re-cut. Its section is the
-  next to draft; 8a-2's reviews left it entry conditions (8a-2's status lists them).
+- **8a-3** (llama.cpp-w8xp) is built, reviewed and on master since the gated merge `628a08c977` (2026-12-03). It is
+  the list's source contract, and it answers the entry conditions 8a-2's reviews left it: a miss that takes a
+  kept room sets no eviction latch, and a zone call is recorded once. Its status says what was built.
 
 History: the section was re-anchored on `d4afdf0442` (the gated merge of Tasks 7a and 7b) by draft-t8a-a1 between
 2026-11-30 and 2026-12-02, and split into 8a-1 and 8a-2. It was revised on 2026-12-02 after plan review
@@ -16047,6 +16049,10 @@ caller of the revivable retire (Task 15):
   timed as two attempts. Record it as itself.
 - No test reaches `want = size - free` with free bytes present, nor the N-chunk `NO_ROOM` exit.
 
+Task 8a-3 answers the four: 8a-3b the latch and the re-trace (two eager readers stay T15 entry conditions), 8a-3c
+the records, 8a-3d `want = size - free`; the N-chunk `NO_ROOM` exit is pinned from source by R13
+(`llama.cpp-9gk7`).
+
 History: re-cut on 2026-12-03 by recut-t8a2-a1 on `4d77e75005` (branch `task/lr-t8a-1`: 8a-1 as built,
 with Task 13a-1's and Task 21e-1's final tips merged in; master has the same code since the gated merge `d0d6b6206d`,
 which also brought Task 14c-1: no line this part cites moves, see "Lines" above). Every `file:line` in this part is at
@@ -17206,11 +17212,12 @@ index ffdd238e2a..95c81581bb 100644
   request failed. Until 8b, the miss takes kept rooms even when the group's ready queued zone frees would cover the
   shortfall. 8b puts those frees first in the same loop (Ruling 14, moment 1: deferred frees first, then rooms), and
   its fit test counts them with the rooms.
-- **`has_evictions_` and the generation.** `release_retired_room_owners` latches and bumps once per reclaim that took
-  a room, as the finalize would have for the entry it releases. The finalize that later erases the tombstone latches
-  again; both are the same latch. The latch disables graph replay and persistent TG until the next model load, so the
-  first production REVIVABLE caller (T15) owes a measurement of what a reclaim at load or context creation costs the
-  decode that follows.
+- **`has_evictions_` and the generation.** `release_retired_room_owners` bumps the cache generation once per
+  reclaim that took a room. Since Task 8a-3b it leaves `has_evictions_` alone, and so does the finalize that later
+  erases the entry whose room the miss took (the doc: "A kept room a zone miss takes stays out of the latch
+  too"). No recording a replay runs can name a listed block, so the first production REVIVABLE caller (T15) owes
+  no measurement of a latched replay. The two drop paths still latch for such an entry (`llama.cpp-2gy5`, before
+  T15).
 - **`evict_one` must skip an entry that names a record.** Its device-to-host copy would read the block with an event
   the miss does not see. No mock case drives `evict_one` (it needs the legacy budget path): the skip is pinned by
   8a-3's source contract, not by a case. The skip tests `retired_room_sequence` itself and does not call
@@ -17296,19 +17303,521 @@ pays").
 
 ---
 
-### Task 8a-3: The retired-room list's source contract (llama.cpp-w8xp)
+### Task 8a-3: The retired-room list's contract, a miss outside the latch, a zone call recorded once (llama.cpp-w8xp)
 
-**Status:** not drafted; the next to draft now that 8a-2 is merged (`718c294ed7`). The ticket carries the pins below
-and the entry conditions 8a-2's status lists (c-3ay3, c-d0v0).
-Re-anchored on 2026-12-03 by recut-t8a2-a1 on 8a-1 as built and 8a-2 as re-cut, both at `4d77e75005` (the
-tracker's c-s3l7 and the quality review's C1 and C3). This block replaces the description's "Pins" and c-2xeh's
-list.
+**Status:** done. On master since the gated merge `628a08c977` (2026-12-03, with `llama.cpp-4j97` and
+`llama.cpp-xwdh`); llama.cpp-w8xp is closed. As built, on `task/lr-w8xp`, range `58766ee38c..3b0bb8873f`:
+- `5d04c816eb` (8a-3a, the contract: R1-R18, 42 mutants), `368c71d2ce` RED and `1e6fea82eb` GREEN (8a-3b),
+  `8a2ba80973` RED and `5bbbcda465` GREEN (8a-3c), `292e8ae028` (8a-3d): the section's six patches (the
+  regenerated inventory aside) with the four text changes this section asks for (R18 and its mutant, two
+  comments of 8a-3b's GREEN, the rewrapped docstring, the `zone_alloc_once` comment).
+- `26fb4c1a3b`: two texts the lead asked for after the interim report. The comment on
+  `zone_alloc_note_refused` says what an attempt records, and the kept-room paragraph of
+  `docs/backend/sycl-memory-design.md` names the two eager readers that drop their hold before their kernel's
+  event.
+- `a59510d38f`: the spec review's four Minor (rv-w8xp-spec-a1, PASS, c-5svs). The reviewer's diff, verbatim.
+- `3b0bb8873f`: the quality review's four Minor (rv-w8xp-qual-a1, PASS, c-236i). The reviewer's diff, verbatim.
+- The branch adds two mock cases, `lazy_miss_takes_only_its_shortfall` and
+  `lazy_miss_leaves_the_eviction_latch` (its control inside it). The implementer's last mock build was at
+  `26fb4c1a3b` (rc 0, the mock passed); the two commits after it change comments, a doc and contracts. The
+  merge gate built the merged tree, scored both cases' lines in the mock's output and ran
+  `sycl-moe-expert-loan` once on the merge commit.
 
-**Track:** C3  **Depends on:** 8a-2.  **Must merge before:** T15 (`llama.cpp-c797`).
+Where the code wins over the text below: every line this section cites is at `718c294ed7`, and the commits are
+on `58766ee38c`, where uc, uh and gs moved as the paragraph under the table says.
 
-**Lead device arm:** `sycl-moe-expert-loan` once on its merge commit, in the gate's device hook, as 8a-1's and 8a-2's
-(the head's device-suite window, narrowed on 2026-12-03, llama.cpp-qxue): a red run stops the merge and reopens that
-ticket. This part adds a Python contract and its registration, which no case of the suite reads.
+Follow-ups: `llama.cpp-2gy5` (the two drop paths still latch for an entry whose kept room a miss took; before
+T15) and `llama.cpp-q71w` (the reclaim's own time is in no instrument).
+
+History: drafted on 2026-12-03 by `draft-t8a3-a1` at `718c294ed7` (8a-2 and 13a-2 merged). Four steps, each its own
+RED and GREEN, each shippable alone: 8a-3a, 8a-3b, 8a-3c, 8a-3d. Investigation, trace tables and evidence:
+`$P/task-8a3-w8xp-report.md`. Patches (checked with `git apply --check` on the state before each, tree ids from a
+private index): `$S/agent-scratch/draft-t8a3-a1/patches/`. The drafter walked the base through all six patches
+in order (every tree id matched, every host-only gate rc 0 at each GREEN state, the 8a-3c RED contracts rc 1 as below)
+and ran the pure-Python sweep at the last state: it differs from the lead's reference only by the new contract, rc 0
+(report, section 7). No C++ was compiled and no ctest was run.
+Plan-reviewed on 2026-12-03 by `rv-t8a3-plan-a1` (`$S/agent-scratch/rv-t8a3-plan-a1/review.txt`, tracker comment
+c-q6qk): NOT PASS with 4 Important and 8 Minor findings, all twelve applied here verbatim (the reviewer's stacked
+text); the lead accepts Part C (no latch, no epoch bump) on the review's re-derivation. The implementation base is
+master `58766ee38c`, whose source tree is `396a1945e9`'s (the two differ in two docs files only), so the paragraph
+below on a later base is the one that applies. Tickets filed from the draft and the review: `llama.cpp-yhgo` (T-A1),
+`llama.cpp-4dtf` (T-A2), `llama.cpp-kjgk` (T-B1, widened), `llama.cpp-e3hd` (T-B2), `llama.cpp-rx14` (T-B3, blocks
+T15), `llama.cpp-9gk7` (T-E1); T-T15 and the `lookup()` reader are entry conditions on `llama.cpp-c797` and
+`llama.cpp-l956`.
+
+**Track:** C3  **Depends on:** 8a-2 (merged at `718c294ed7`).  **Must merge before:** T15 (`llama.cpp-c797`).
+
+**Order and parallelism:** 8a-3a -> 8a-3b -> 8a-3c -> 8a-3d, one implementer in one worktree. 8a-3b and 8a-3c both
+edit `unified-cache.cpp`, `unified-cache.hpp` and the static-storage CSV, so they cannot run in parallel; 8a-3a's
+contract reads the lines both touch and is the gate each later step runs; 8a-3d needs only 8a-3b (the mock file) and
+may go before 8a-3c. Each step's patch applies to the state its predecessor leaves.
+
+| Step | Patch(es) | Tree after |
+|---|---|---|
+| 8a-3a | `8a3a-retired-room-list-contract.patch` | `1992560ea4932437b2bc127cb9116a597960aeaf` |
+| 8a-3b RED | `8a3b-1-red-mock-latch-case.patch` | `9dcb3e07036d5e76a7de1016440fb056bf07e81a` |
+| 8a-3b GREEN | `8a3b-2-green-miss-leaves-latch.patch` | `0f8803f69227507d11a37f4f8e1eb2439b24600e` |
+| 8a-3c RED | `8a3c-1-red-zone-records-once.patch` | `2ab22ab4e399efca917b00c3e162765a4860b622` |
+| 8a-3c GREEN | `8a3c-2-green-zone-records-once.patch` | `31a42e22db911d4ed5b6b90f686082a0183c343e` |
+| 8a-3d | `8a3d-mock-shortfall-case.patch` | `61152ddfc7fb470de574c38975ca120bc7d607ce` |
+
+The tree ids are on `718c294ed7` (the plan review re-derived all six with a private index: they match). On a later
+base they differ. On `396a1945e9` (task/lr-t21e-2 with master merged, the next master) every hunk applies except the
+CSV hunks of `8a3b-2` and `8a3c-2` (`patch failed: docs/backend/sycl-static-storage-inventory.csv:1298`): apply those
+two with `--exclude=docs/backend/sycl-static-storage-inventory.csv` and regenerate the CSV as each GREEN says. Every
+uc and uh line this section cites moves there (uc +32 for 4450-8553, so `zone_audit_timer` starts at 6916, and +34
+from 8558 on; uh +11 from 3872 on; gs +3 from 20697 on): re-derive each `--lines=` range before you use it.
+
+**File scope (lines at `718c294ed7`):**
+- Create `tests/test-sycl-retired-room-list-source.py` (8a-3a).
+- Modify `tests/CMakeLists.txt`: the new contract's registration after the loan contract's `endif()` (line 6039)
+  (8a-3a).
+- Modify uc:
+  - `release_retired_room_owners` 17977-17993: the latch store at 17981 goes (8a-3b);
+  - `finalize_retired_entries_locked`'s latch 17870-17891: comment and condition (8a-3b);
+  - `zone_audit_timer` 6884-6916: a `counts_call` flag (8a-3c);
+  - two new file-static helpers above `zone_alloc` (before 32032), `zone_alloc` 32032-32063 and `zone_alloc_once`
+    32065-32268 (its timer at 32076), its NO_ROOM exits at 32168-32184 (the N-chunk path) and 32246-32267 (the
+    single-chunk path) (8a-3c).
+- Modify uh: the `release_retired_room_owners` comment 6906-6908 and the `has_evictions_` comment 8278-8288 (8a-3b);
+  the `zone_alloc_once` declaration 7427-7435 (8a-3c).
+- Modify `docs/backend/sycl-memory-design.md`: a paragraph after line 637 (8a-3b).
+- Modify `tests/test-sycl-lazy-reclaim-mock.cpp`: two cases after `lazy_miss_takes_the_oldest_room_it_needs`
+  (ends at 2445), each registered by a `run_case` line after line 2539 (8a-3b, 8a-3d; 8a-3d's goes before 8a-3b's).
+- Modify the contracts 8a-3c re-points: `tests/test-sycl-e2e-profile-memory-source.py` 72-80,
+  `tests/test-sycl-timeline-cache-source.py` 36, `tests/test-sycl-zone-reset-audit-source.py` 191-207, 426-431,
+  658-665 and its anchors table, `tests/test-sycl-zone-own-bytes-source.py` 182-184, 380, 425-433.
+- Regenerate `docs/backend/sycl-static-storage-inventory.csv` in 8a-3b and in 8a-3c (lines of uc move).
+
+**Description.** 8a-2 made a KV or WEIGHT zone miss take the oldest ready kept rooms. Before a production caller
+keeps a room (T15), four things are settled:
+- **8a-3a.** The list's rules are pinned from source: who lists, who takes back and in what order, what runs under
+  `retired_room_mutex_`, the teardown's release behind a drain, the miss's gates and shortfall, the locks the release
+  path takes, and the allocators only tests call. A value case cannot reach these.
+- **8a-3b.** A miss that takes a kept room does not latch `has_evictions_`, and neither does the erase of the entry
+  whose room it took. The latch turns graph replay and persistent TG off for the whole process until the next model
+  load; it guards pointers a replayed recording baked, and no replayed recording can name a listed block (lines at
+  `396a1945e9`):
+  - the whole-graph exec graph pauses at every `MUL_MAT_ID` and runs it eagerly (gs 119292-119330), and keyed segment
+    slots, legacy segments and persistent TG record no expert kernel (report, section 2.1, rows 8-11);
+  - the opt-in block graphlets, the one recording behind the latch that bakes an expert pointer, keep a counted copy
+    of every expert handle they bake in the recording's own sink for the recording's life (gs 124137-124170; a copy
+    counts its entry, mem-handle.cpp 1896-1931), so the entry never reaches in-use 0 and is never listed;
+  - the opt-in direct-dispatch and sequence graphlets were never behind the latch (report, section 2.3; T-B2).
+  The cache generation is still bumped, so a stale handle resolves to null. An exec-graph epoch bump instead would cost
+  every context a drain and a re-record per miss, for nothing. Eager readers are c-3ay3's question, not the latch's:
+  a reader that holds the entry until its kernel's event is ordered against the miss by the lease veto at listing and
+  the sole-owner pick, with no host wait and nothing new at run time (report, section 2). Two readers do not hold it
+  that long. Neither matters while no production caller lists a room; both are T15 entry conditions (below).
+- **8a-3c.** A zone call is recorded once. The attempt runs again after a reclaim gave room back, so it records no
+  failure: `zone_alloc` records a refusal once, after the reclaim gave nothing (`zone_alloc_note_refused`: the PP
+  profile's call, failure and bytes, the e2e `zone_alloc_failed` event, the timeline span), and a placement a reclaim
+  rescued once (`zone_alloc_note_reclaimed`: e2e `zone_alloc_reclaimed`, a timeline span with `bytes=` and
+  `reclaimed=`). The zone audit timer stays in the attempt (the lead's ruling, `$P/t8a2-contract-findings.md`) and
+  counts one call: the retry adds its time and nothing else. Not recorded, as a non-room failure never was: a call
+  whose reclaim gave room back and whose retry then fails for another reason (a closed group or zone, a failed
+  registration), which at base its first attempt's `zone_alloc_failed` stood for. The kept rooms a call took that
+  still ends refused show in no record either. The caller's refusal by name is unchanged.
+- **8a-3d.** A value test for `want = size - free` with free bytes present.
+
+**Default path: unchanged, and why.** Nothing in the tree passes `expert_retire_revival::REVIVABLE` (only uc 12146
+reads it; the production retires at gs 5117, 49722, 50813 and 50939 use the default), so the retired-room list is
+always empty on a default Mistral, GPT-OSS, Qwen or Inkling run. 8a-3b's two changes run only when a record was taken
+(`release_retired_room_owners` returns before it on an empty list; `allocation_released_via_owner` is set only by the
+take-back that found its record gone, uc 17950). 8a-3c changes only what the profilers and the audit record, all
+env-gated (`GGML_SYCL_E2E_TG_PROFILE`, the timeline, the PP profile, `GGML_SYCL_ZONE_RESET_AUDIT`); the placement
+logic and its return values are the same.
+
+**The rules as they apply.**
+- Allocation only through the unified-cache APIs: no step adds an allocation; the mock cases allocate through
+  `unified_cache_zone_allocate_owner` and stage through `direct_stage_expert`.
+- Ownership only as a `mem_handle` or an `alloc_owner`: the miss still releases each room through the record's owner
+  (`reset_owned_allocation`), never a raw pointer.
+- Pre-allocate up front, reclaim lazily: unchanged; the miss still reclaims its shortfall in the same call.
+- No forced eviction, reap or zone reset of an entry with a live handle; evict only in-use-0 entries: a room is listed
+  only at in-use 0, and `evict_one` still skips a listed or reclaimed entry (R8).
+- Placement decides the executor; a refusal is by name, never a silent re-route: `zone_alloc` still answers nullptr on
+  a refusal, and the caller's refusal by name is unchanged.
+- No host wait added: no step adds a wait; the miss's status read stays non-blocking (R17).
+
+**Acceptance criteria.**
+- [ ] 8a-3a: `python3 tests/test-sycl-retired-room-list-source.py` prints `PASS: ...`, rc 0; with `--self-test`:
+  `SELF-TEST PASS: 42 mutants caught by their pins, unmodified tree passes`, rc 0, on every later step's tree too.
+- [ ] 8a-3a: `python3 tests/test-sycl-gate-registration-audit.py` rc 0; after 8a-3b's first build (its configure
+  reads the registration), `ctest --test-dir build -R '^test-sycl-retired-room-list-source$' --output-on-failure`
+  passes.
+- [ ] 8a-3b: `lazy_miss_leaves_the_eviction_latch` fails before GREEN on its first `!latched` CHECK and passes after;
+  its control (a default retire latches) passes on both.
+- [ ] 8a-3b: the kv-layer-sizing and loan source contracts still pass (their latch exemptions and mutants).
+- [ ] 8a-3c: the e2e-profile-memory, timeline-cache and zone-reset-audit contracts fail at the 8a-3b state on the new
+  claims and pass after GREEN; own-bytes passes on both (re-pointed in GREEN).
+- [ ] 8a-3d: `lazy_miss_takes_only_its_shortfall` passes; with uc's `want` line mutated to `const size_t want = size;`
+  it fails on its `newer_listed` CHECK.
+- [ ] Every step: `scripts/audit-sycl-static-storage.py --check` rc 0 and `--check-classification` rc 0; the
+  alloc-zone checker (`--root .` and `--witnesses`) and the lifecycle contract rc 0.
+- [ ] The whole pure-Python sweep at the last step differs from the base's only in the contracts this task adds or
+  changes.
+- [ ] `test-sycl-lazy-reclaim-mock` passes as a whole (every case, `run_case`'s WEIGHT-back checks included).
+- [ ] The lead's standing device arm passes once on the merge commit (below).
+
+---
+
+#### 8a-3a: the source contract
+
+RED is the contract itself: it is new, and its `--self-test` shows each of its 42 mutants failing on the pin it names
+(every failing line for the patch's 41: `$S/agent-scratch/draft-t8a3-a1/explore/selftest-a.txt`; the 42nd is R18's,
+below). Apply `8a3a-retired-room-list-contract.patch`, then add R18. The pins, R1-R18, are in the file's docstring. The
+plan's pins it changes
+(report, section 6): the lock-holder census is not testable from source (a name scan reports 56 holders; R10, R13, R14
+and R15 stand in, and a zone-aware census is its own ticket); `evict_one`'s skip is the code's two-field form; the
+tests-only allocators include the second wrapper, `unified_cache_reserve_moe_q8_1_scratch` (uc 30588).
+
+R18, not in the patch. 8a-3b's exemption from the latch (`!entry.allocation_released_via_owner`) is safe only while
+the flag has one writer, the take-back that found its record gone (uc 17950; 17984 at `396a1945e9`). A second writer
+would take a pressure eviction or a default retire out of the latch, and no case would notice. Add to the docstring
+"R18 allocation_released_via_owner is set in one place, the take-back that found its record gone", and to
+`check_finalize_release_and_erase`, after R8:
+```python
+    # R18: one writer of the flag that exempts an erase from the latch, inside the take-back's gone-record arm.
+    need_count(uc, "allocation_released_via_owner = true;", 1, "R18", "the released-via-owner flag's writers")
+    need_in(fn(uc, TAKE_BACK, "R18", "the take-back"),
+            "if (node.empty()) { entry.allocation_released_via_owner = true; return false; }", "R18",
+            "the take-back marks the entry only when its record is gone")
+```
+and to the self-test, before R12's mutants:
+```python
+    # R18: a second writer of the released-via-owner flag.
+    expect_fail("second-released-flag-writer", "R18", U,
+                [("bool unified_cache::take_back_retired_room_locked(unified_cache_entry & entry) {\n",
+                  "static void mark_released(unified_cache_entry & e) {\n"
+                  "    e.allocation_released_via_owner = true;\n}\n\n"
+                  "bool unified_cache::take_back_retired_room_locked(unified_cache_entry & entry) {\n")])
+```
+The plan review ran exactly this on all six patches over `396a1945e9`: PASS, and `SELF-TEST PASS: 42 mutants`, the
+new one `caught by R18`.
+
+Commands:
+```bash
+export PATH=/home/kainlan/miniconda3/bin:$PATH
+python3 tests/test-sycl-retired-room-list-source.py; echo "rc=$?"   # PASS: the finalize alone lists ..., rc=0
+python3 tests/test-sycl-retired-room-list-source.py --self-test; echo "rc=$?"  # SELF-TEST PASS: 42 mutants ..., rc=0
+python3 tests/test-sycl-gate-registration-audit.py; echo "rc=$?"               # rc=0
+```
+No build in this step: `./scripts/sycl-build.sh -r` with no target reconfigures and then builds every target
+(`scripts/sycl-build.sh` 281, 365-371). The next configure reads the registration; 8a-3b's mock build runs one, since
+`tests/CMakeLists.txt` changed, and the new contract's ctest runs there.
+
+Commit (path-scoped): `tests/test-sycl-retired-room-list-source.py tests/CMakeLists.txt`
+- `test(sycl): the retired-room list's contract pins who lists, who takes back and what a miss holds (llama.cpp-w8xp)`
+
+#### 8a-3b: a miss that takes a kept room leaves the eviction latch clear
+
+**RED** (`8a3b-1-red-mock-latch-case.patch`, mock only; it compiles at base, every name it uses exists):
+```cpp
+// A miss that takes a kept room leaves the eviction latch alone, and so does the pass that erases the entry whose room
+// it took: no recording names a listed block, so the latch would only turn graph replay and persistent TG off for the
+// process at the first miss. The control: a default retire of a zone expert, which the pass releases, still latches.
+void lazy_miss_leaves_the_eviction_latch(unified_cache * cache, sycl::queue & q) {
+    // control: stage a zone expert, reset the latch, default retire, pass: CHECK(control_latched, ...)
+    // stage_a_kept_room, reset the latch; zone_fill + raw_gate_closed; stage a new key (the miss takes the room):
+    CHECK(staged.ok && cache->vram_owns(staged.ptr) && !listed, "latch: the miss did not take the kept room");
+    CHECK(!latched, "latch: the miss that took a kept room latched has_evictions_");
+    // reset the latch; a pass erases the kept entry, whose room the miss took, and releases nothing:
+    CHECK_EQ(cache->retired_pending_count_for_test(), pending_before - 1,
+             "latch: the pass did not erase the entry whose room the miss took");
+    CHECK(!latched_after_pass, "latch: the erase of the entry whose room a miss took latched has_evictions_");
+    // cleanup: retire the new key, wait, drain the retained store, pass; the room all comes back; reset the latch
+}
+```
+(Full text in the patch: 68 lines, plus `run_case("a miss leaves the eviction latch", ...)` after the oldest-room
+case.)
+
+```bash
+# after the lead's build go, in your own worktree at the task's branch (no BUILD.lock); mkdir -p $S/tmpdir-build-w8xp
+TMPDIR=$S/tmpdir-build-w8xp PATH=/home/kainlan/miniconda3/bin:$PATH ./scripts/sycl-build.sh test-sycl-lazy-reclaim-mock
+source /opt/intel/oneapi/setvars.sh --force
+ctest --test-dir build -R '^test-sycl-retired-room-list-source$' --output-on-failure   # Passed (8a-3a's registration)
+ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' --output-on-failure; echo "rc=$?"
+# RED, rc != 0. Expected failing lines (8a-3b RED state):
+#   FAIL: .../tests/test-sycl-lazy-reclaim-mock.cpp:2493: latch: the miss that took a kept room latched has_evictions_
+#   FAIL: ...mock.cpp:2505: latch: the erase of the entry whose room a miss took latched has_evictions_
+# The control line "control, a default retire and its pass: latched=1" must print; latched=0 there means the case
+# cannot see the latch and proves nothing.
+```
+The first FAIL is the store at uc 17981; the second is the finalize's latch at uc 17888-17891 (the entry still has
+`device_ptr`, and nothing exempts it). The mock is pinned by its registration to `opencl:cpu`: no GPU.
+
+**GREEN** (`8a3b-2-green-miss-leaves-latch.patch`):
+- uc `release_retired_room_owners`: delete `has_evictions_.store(true, std::memory_order_release);` and give the
+  reason; keep `cache_generation_bump();`. The patch's reason says a recording "holds a lease on its entry ... or a
+  copy of its owner, which a miss's pick skips"; only a fill's copy record holds a bare owner copy. Write: "No
+  eviction latch: it would turn graph replay and persistent TG off for the whole process at the first miss. The one
+  recording behind the latch that bakes an expert pointer, a block graphlet, keeps a counted handle on its entry in
+  its sink, which keeps the entry off the list; a fill's copy record that still holds the owner makes a miss's pick
+  skip the room; a teardown releases after its device drain, with no model to replay."
+- uc finalize: "Two releases" becomes "Three releases", a third bullet for the entry whose kept room a zone miss took,
+  and the condition gains `&& !entry.allocation_released_via_owner`. The flag is also set for an entry whose record a
+  teardown took (`release_retired_rooms_after_drain_locked`), so the bullet's "the block went back in the miss, which
+  leaves the latch alone ..., and this erase frees nothing" becomes "the block went back in a zone miss, which leaves
+  the latch alone for the reason release_retired_room_owners() gives, or in a teardown's release behind its drain;
+  this erase frees nothing".
+- uh 6906-6908 and 8278-8288: the same in the declarations' comments.
+- the doc: "**A kept room a zone miss takes stays out of the latch too.**", after the expert-move paragraph.
+- the static-storage CSV, regenerated.
+
+```bash
+clang-format-19 --style=file --dry-run --lines=17868:17900 --lines=17981:17998 \
+    ggml/src/ggml-sycl/unified-cache.cpp   # silent
+clang-format-19 --style=file --dry-run --lines=6906:6908 --lines=8278:8291 \
+    ggml/src/ggml-sycl/unified-cache.hpp   # silent
+python3 scripts/audit-sycl-static-storage.py              # regenerate (about 70 s)
+python3 scripts/audit-sycl-static-storage.py --check; echo "rc=$?"                    # rc=0
+python3 scripts/audit-sycl-static-storage.py --check-classification; echo "rc=$?"     # rc=0
+TMPDIR=$S/tmpdir-build-w8xp PATH=/home/kainlan/miniconda3/bin:$PATH ./scripts/sycl-build.sh test-sycl-lazy-reclaim-mock
+ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' --output-on-failure          # Passed
+python3 tests/test-sycl-kv-layer-sizing-source.py; echo "rc=$?"                       # rc=0
+python3 tests/test-sycl-moe-expert-loan-source.py; echo "rc=$?"                       # rc=0
+python3 tests/test-sycl-retired-room-list-source.py --self-test; echo "rc=$?"         # rc=0
+```
+Commits (path-scoped):
+- RED: `tests/test-sycl-lazy-reclaim-mock.cpp` —
+  `test(sycl): a miss that takes a kept room must leave the eviction latch clear (llama.cpp-w8xp)`
+- GREEN: `ggml/src/ggml-sycl/unified-cache.cpp ggml/src/ggml-sycl/unified-cache.hpp`
+  `docs/backend/sycl-memory-design.md docs/backend/sycl-static-storage-inventory.csv` —
+  `sycl: a miss that takes a kept room leaves the eviction latch clear (llama.cpp-w8xp)`
+
+#### 8a-3c: a zone call recorded once
+
+**RED** (`8a3c-1-red-zone-records-once.patch`, contracts only):
+- `tests/test-sycl-e2e-profile-memory-source.py`: the zone half of
+  `test_unified_cache_records_host_fallback_and_zone_failures`
+  becomes `test_a_zone_placement_is_recorded_once`, over `zone_record_violations(src)`:
+  ```python
+  if "zone_alloc_failures" in attempt or "e2e_tg_profile_record_cache_event" in attempt:
+      found.append("the attempt records a failure, so a placement a reclaim rescued is also recorded as failed")
+  if refused.count("zone_alloc_failures") != 1 or not gated_records(refused, REFUSED_RECORD):
+      found.append("the refusal helper does not count one failure and make one gated record")
+  if src.count('e2e_tg_profile_record_cache_event("zone_alloc_failed"') != 1:
+      found.append("a zone refusal is recorded at a site other than the refusal helper")
+  if not gated_records(reclaimed, RECLAIMED_RECORD):
+      found.append("the reclaimed-placement helper does not make one gated record")
+  # zone_alloc: one zone_alloc_note_refused(zone, size); after reclaim_retired_room(zone, size), before return nullptr;
+  #             one zone_alloc_note_reclaimed(size, reclaimed); inside if (ptr != nullptr && reclaimed != 0) {
+  ```
+  with three witnesses (the attempt records its failure again; every placement recorded as reclaimed; the refusal not
+  recorded).
+- `tests/test-sycl-timeline-cache-source.py`: `zone_alloc_failed` pairs `>= 1` (was `>= 2`), and a new
+  `test_zone_alloc_reclaimed_e2e_sites_also_record_timeline_cache_spans`.
+- `tests/test-sycl-zone-reset-audit-source.py`: the claim `'a placement a reclaim rescued is counted as one zone_alloc
+  call'` (the attempt's timer is `zone_audit_timer audit_timer(zone_audit_vram_timing(zone), false, size,
+  !after_reclaim);`, `zone_alloc` passes `reclaimed != 0`, and the timer adds `alloc_ns` before `if (counts_call) {`
+  guards `alloc_calls`, `alloc_bytes` and `allocs_this_graph`), its mutant (`!after_reclaim` -> `true`), the
+  `zone_audit_timer struct` anchor, and the timer-removal mutant's anchor re-pointed.
+
+```bash
+python3 tests/test-sycl-e2e-profile-memory-source.py; echo "rc=$?"
+#   rc=1: FAILED test_a_zone_placement_is_recorded_once
+#         AssertionError: assert ['zone_alloc,...s is missing'] == []      (plus the three witnesses)
+python3 tests/test-sycl-timeline-cache-source.py; echo "rc=$?"
+#   rc=1: FAILED test_zone_alloc_reclaimed_e2e_sites_also_record_timeline_cache_spans
+python3 tests/test-sycl-zone-reset-audit-source.py --self-test; echo "rc=$?"
+#   rc=1: FAIL: a placement a reclaim rescued is counted as one zone_alloc call
+python3 tests/test-sycl-zone-own-bytes-source.py; echo "rc=$?"     # rc=0 (unchanged until GREEN)
+```
+The e2e RED is a naming RED: its main assertion fails because `zone_alloc_note_refused` and
+`zone_alloc_note_reclaimed` do not exist yet (`... is missing`), and its three witnesses anchor on GREEN text, so at
+RED they fail with "witness anchor not in the source once". The claims are exercised only at GREEN, where each witness
+must fail as named. Expected: do not read the "missing" line as a broken contract.
+
+**GREEN** (`8a3c-2-green-zone-records-once.patch`):
+- uc `zone_audit_timer`: `bool counts_call = true;`, a fourth constructor parameter `bool counts = true`, and in the
+  destructor `alloc_ns` always, `alloc_calls`, `allocs_this_graph` and `alloc_bytes` under `if (counts_call)`.
+- uc, above `zone_alloc`: `static void zone_alloc_note_refused(vram_zone_id zone, size_t size)` and
+  `static void zone_alloc_note_reclaimed(size_t size, size_t reclaimed)`.
+- uc `zone_alloc`:
+  ```cpp
+  size_t reclaimed = 0;
+  for (;;) {
+      zone_alloc_miss miss = zone_alloc_miss::NONE;
+      void * ptr = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context, &miss,
+                                   reclaimed != 0);
+      if (ptr != nullptr && reclaimed != 0) {
+          zone_alloc_note_reclaimed(size, reclaimed);
+      }
+      if (ptr != nullptr || miss != zone_alloc_miss::NO_ROOM) {
+          return ptr;
+      }
+      const size_t room = reclaim_retired_room(zone, size);
+      if (room == 0) {
+          zone_alloc_note_refused(zone, size);
+          return nullptr;
+      }
+      reclaimed += room;
+  }
+  ```
+- uc `zone_alloc_once`: a last parameter `bool after_reclaim`; the timer gets `!after_reclaim`; both NO_ROOM exits
+  keep `*miss`, the time (`zone_alloc_us`), the single-chunk exit's `zone_largest_free_min` and the SCRATCH note, and
+  lose the call, failure and byte counts, the e2e event and the timeline span.
+- uh: the declaration's new parameter and comment. The patch's comment says the attempt "records a placement but no
+  refusal"; its NO_ROOM exits still record the refusal's time, and the single-chunk exit the zone's smallest
+  largest-free block and the SCRATCH miss note (uc 32258-32264 and 32326-32338 after GREEN on `396a1945e9`). Write:
+  "It writes only NO_ROOM to `*miss`, and of a refusal records only its time, the zone's smallest largest-free block
+  and the SCRATCH zone's miss note: the refusal itself is zone_alloc()'s to record."
+- `tests/test-sycl-zone-own-bytes-source.py`: `ENTRY_CALLS` gains the two helpers, which must write no zone counter,
+  call no allocator and call only the profilers (`NOTE_CALLS`); `ENTRY_GIVE_UP` follows the new give-up; a witness
+  that a helper placing a block fails.
+- the static-storage CSV, regenerated.
+
+```bash
+clang-format-19 --style=file --dry-run --lines=6883:6922 --lines=32042:32076 --lines=32093:32116 \
+    --lines=32124:32135 --lines=32222:32230 --lines=32290:32306 ggml/src/ggml-sycl/unified-cache.cpp    # silent
+clang-format-19 --style=file --dry-run --lines=7427:7438 ggml/src/ggml-sycl/unified-cache.hpp           # silent
+python3 scripts/audit-sycl-static-storage.py                                     # regenerate (about 70 s)
+python3 scripts/audit-sycl-static-storage.py --check; echo "rc=$?"                    # rc=0
+python3 scripts/audit-sycl-static-storage.py --check-classification; echo "rc=$?"     # rc=0
+python3 tests/test-sycl-e2e-profile-memory-source.py; echo "rc=$?"      # 6 passed, rc=0
+python3 tests/test-sycl-timeline-cache-source.py; echo "rc=$?"          # 3 passed, rc=0
+# self-test PASS (25 mutants, 2 anchor mutants); PASS (43 checks):
+python3 tests/test-sycl-zone-reset-audit-source.py --self-test; echo "rc=$?"
+python3 tests/test-sycl-zone-own-bytes-source.py; echo "rc=$?"          # 22 passed, rc=0
+python3 tests/test-sycl-retired-room-list-source.py --self-test; echo "rc=$?"  # rc=0 (R13's zone_alloc text kept)
+TMPDIR=$S/tmpdir-build-w8xp PATH=/home/kainlan/miniconda3/bin:$PATH ./scripts/sycl-build.sh test-sycl-lazy-reclaim-mock
+ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' --output-on-failure   # Passed (no case reads the records)
+```
+Commits (path-scoped):
+- RED: `tests/test-sycl-e2e-profile-memory-source.py tests/test-sycl-timeline-cache-source.py`
+  `tests/test-sycl-zone-reset-audit-source.py` —
+  `test(sycl): a placement a reclaim rescued must be recorded once, as reclaimed, and a refusal once (llama.cpp-w8xp)`
+- GREEN: `ggml/src/ggml-sycl/unified-cache.cpp ggml/src/ggml-sycl/unified-cache.hpp`
+  `tests/test-sycl-zone-own-bytes-source.py docs/backend/sycl-static-storage-inventory.csv` —
+  `sycl: zone_alloc records a refusal once and a placement a reclaim rescued as reclaimed (llama.cpp-w8xp)`
+
+#### 8a-3d: a miss with free bytes present takes only its shortfall
+
+A test gap, not a defect: the case passes on the base code. Its RED is a named mutant of production code.
+`8a3d-mock-shortfall-case.patch` adds `lazy_miss_takes_only_its_shortfall` and its `run_case` line:
+- stage the older room, then a pad of `EXPERT_BYTES / 2` (`unified_cache_zone_allocate_owner`), then the newer room;
+  CHECK the pad's address is the older room's plus `EXPERT_BYTES`;
+- retire both revivably (both listed), fill the zone, release the pad, run a pass; CHECK the free bytes equal the pad;
+- close the raw gate and ask for `EXPERT_BYTES + PAD_BYTES`: free = pad, so `want` = one room; the miss takes the
+  older room, which joins the pad into one block the request fits;
+- CHECK the request placed, the older room was taken and the newer room is still listed; cleanup by default retires
+  and a pass, and the room all comes back.
+
+```bash
+TMPDIR=$S/tmpdir-build-w8xp PATH=/home/kainlan/miniconda3/bin:$PATH ./scripts/sycl-build.sh test-sycl-lazy-reclaim-mock
+ctest --test-dir build -R '^test-sycl-lazy-reclaim-mock$' --output-on-failure    # Passed
+# The mutant, in a scratch edit never committed: uc reclaim_retired_room,
+#   const size_t want = free_bytes < size ? size - free_bytes : size;   ->   const size_t want = size;
+# rebuild the mock and run it once: rc != 0 with
+#   FAIL: ...mock.cpp:2507: shortfall: the miss took the newer kept room, which the free bytes made it not need
+# Revert the mutant by reapplying the GREEN file from git (git show HEAD:ggml/src/ggml-sycl/unified-cache.cpp), rebuild.
+```
+Commit (path-scoped): `tests/test-sycl-lazy-reclaim-mock.cpp` —
+`test(sycl): a miss with free bytes present takes only its shortfall (llama.cpp-w8xp)`
+
+No N-chunk case: the mock's arena is one chunk (`ggml/src/ggml-sycl/CMakeLists.txt` 4502-4504), so the N-chunk
+branch (uc 32098-32185) is unreachable there; R13 pins its NO_ROOM exit from source (report, section 5; ticket T-E1).
+
+---
+
+**Builds and tests the implementer runs (nothing here was compiled by the drafter).** No C++ hunk has been compiled.
+Every build is the one named target, `test-sycl-lazy-reclaim-mock`, written as in 8a-3b's RED block: after the lead's
+build go, in your own worktree at the task's branch (it takes no `BUILD.lock`), with `TMPDIR` in your scratch and
+miniconda first on `PATH`. The target compiles every backend source under the testing defines (it links
+`ggml-sycl-q1-route-test-objects`, `ggml/src/ggml-sycl/CMakeLists.txt` 9070-9089), so a uc or uh hunk that does not
+compile shows there; no changed line sits behind a testing macro, and the merge gate builds the rest. Never
+`./scripts/sycl-build.sh` with no target, and never `-r` alone: it reconfigures and then builds every target. 8a-3d's
+mutant rebuilds the same way. Before any ctest, `source /opt/intel/oneapi/setvars.sh --force`: a SYCL test run
+without it prints SKIP and exits 0, which reads as a pass. Host-only ctests: `test-sycl-lazy-reclaim-mock`
+(opencl:cpu), `test-sycl-retired-room-list-source`. Every pure-Python contract named above. Before the merge, the
+pure-Python sweep (`$S/agent-scratch/lead-t6c/run-contracts.sh <tree> <out>`) against the lead's reference.
+
+**Static-storage inventory.** 8a-3b and 8a-3c move lines of uc: regenerate the CSV in each GREEN commit
+(`python3 scripts/audit-sycl-static-storage.py`), then `--check` and `--check-classification` rc 0. 8a-3c adds no
+static storage (two file-static functions); 8a-3b adds none. 8a-3a and 8a-3d touch no backend line.
+
+**Gotchas.**
+- `git clang-format` does not exist here; use `clang-format-19 --dry-run --lines=...` on your own ranges. The one-line
+  `if (exact) *exact = ...;` and `if (allocation_id == 0) ...` lines in `zone_alloc_once` (uc 32084, 32091-32092,
+  32221, 32289 after 8a-3c GREEN) and uh 6910 warn at base too: drift that is not yours, leave it.
+- Run `audit-sycl-static-storage.py --check` with `; echo rc=$?`, never through a pipe.
+- The mock prints its control first (`latched=1`). If the control reads 0, the case proves nothing: look at
+  `test_reset_evictions_latch` and whether the default retire's pass released the entry.
+- 8a-3d asserts its own preconditions (adjacency, free bytes = pad) and says which failed; if one does, the case
+  measured nothing: fix the setup, never loosen the CHECK.
+- 8a-3c's `zone_alloc_once` call wraps after `&miss,`; the reset-audit claim reads it with a regex across the break, and
+  own-bytes reads squashed text. Keep `void * ptr = zone_alloc_once(zone,` on one line: reset-audit's
+  `zone_alloc places through the timed attempt` mutant anchors on it.
+- The PP profile never sees a reclaim today (it is active only inside graph compute, where the miss's gate refuses),
+  so its figures do not move; the e2e, timeline and audit figures move only when a miss took a kept room, which no
+  default run does.
+- Do not put the refusal record back into the attempt "for the SCRATCH zone": SCRATCH reaches no kept room, so its
+  attempt runs once and `zone_alloc` records its refusal once already.
+- `8a3c-1` leaves one line over 120 columns: `tests/test-sycl-e2e-profile-memory-source.py` line 102, the second line
+  of `zone_record_violations`'s new docstring (121). Rewrap it before the RED commit:
+  ```python
+      """A zone placement is recorded once. The attempt runs again after a reclaim that gave room back, so it records no
+      failure: zone_alloc() records a refusal once, after the reclaim gave nothing, and a placement a reclaim rescued
+      once, as reclaimed."""
+  ```
+
+**Lead device arms.** The standing arm only: `ctest --test-dir build -R '^sycl-moe-expert-loan$' -V` once on the merge
+commit, in the gate's device hook (a red run stops the merge). Positive control: the suite's own pass lines; negative
+control: its full-zone refusal cases, which must still refuse. No other arm: no default run keeps a room (no
+REVIVABLE caller), so no model-loading run can reach the changed code; 8a-3c changes only env-gated records. A model
+arm that sets `GGML_SYCL_E2E_TG_PROFILE` would see no `zone_alloc_reclaimed` line and the same `zone_alloc_failed`
+count as before, which proves nothing about the change; it is not asked for.
+
+The fold list below was applied when the merge `628a08c977` was recorded; the old pins block is kept after this
+section, as history.
+
+**Fold list (replaces the plan rows of report section 9).** Plan lines on master at `ea3fa8ce41`, the same on
+`396a1945e9`. The report's rows carry `718c294ed7` numbers (each has moved by +734 to +736), and `ea3fa8ce41` rewrote
+the status text its row quotes.
+- plan 17184-17188 (8a-2, "`has_evictions_` and the generation"), replaced whole, since its last three sentences go
+  false too: "- **`has_evictions_` and the generation.** `release_retired_room_owners` bumps the cache generation once
+  per reclaim that took a room. Since Task 8a-3b it leaves `has_evictions_` alone, and so does the finalize that later
+  erases the entry whose room the miss took (the doc: 'A kept room a zone miss takes stays out of the latch too'). No
+  recording a replay runs can name a listed block, so the first production REVIVABLE caller (T15) owes no measurement
+  of a latched replay."
+- plan 16016-16023 (8a-2's entry conditions for 8a-3): add after the list "Task 8a-3 answers the four: 8a-3b the
+  latch and the re-trace (two eager readers stay T15 entry conditions), 8a-3c the records, 8a-3d `want = size - free`;
+  the N-chunk `NO_ROOM` exit is pinned from source by R13 (ticket T-E1)."
+- plan 17274-17277 (the 8a-3 heading and status): this section's heading and status.
+- plan 17382-17383 ("Registered as a ctest per .claude/rules/ctest-registration.md (pure Python, labelled like the
+  existing source contracts). The plan section is drafted when T8a-2 is merged."): "Registered as
+  `test-sycl-retired-room-list-source` with `--self-test` (8a-3a)."
+- plan 32665-32667 (Task 18c, "The latch") names a record field `latch` that 8a-1 never built, and after 8a-3b no
+  zone miss latches at all. Its first two sentences become: "No zone miss latches `has_evictions_` (Task 8a-3b), so
+  a reclaim of a keyed device record from a loan leaves it clear."
+- Every other row of report section 9 stands.
+
+**What this leaves for T15 (the conditions on a production keeper).** Report, section 2.4: the miss's graph gate
+stays (uc 18006), so an in-graph expert stage reclaims no kept room; lifting it is T15's decision, on the reader trace
+for every reader inside a graph compute and a device arm with a keeper. A kept room must be the entry's own whole
+WEIGHT-zone device block with a recorded last write, not an optional layout, a move's retire, a pool or a
+budget-charged slot (uc 17904-17914, R1 and R5).
+
+Two eager readers drop their hold on the entry before their kernel's event (lines at `396a1945e9`). Close each, with a
+source pin and a mutant, before T15 lists a room:
+- `ggml_sycl_retain_expert_entry_leases_until_event` (gs 88902-88913; callers gs 89970, the secondary route, and gs
+  100256, the hybrid primary route) re-resolves each dispatch lease after the kernels are queued and retains only the
+  ones that resolve. A counted handle whose entry was retired after a generation move resolves to null, and the
+  resolve releases its count (mem-handle.cpp 1362-1373; `acquire_entry_lease` refuses a retired entry, uc
+  14633-14635). Once the route's entry vector goes out of scope nothing holds the entry, while the kernels still read
+  it. Fix: retain every valid lease without resolving it (`if (e.lease.valid()) { handles.push_back(e.lease); }`).
+- `ggml_sycl_get_data_ptr_slow`'s unified-cache arm (gs 39001-39013) takes a pointer through `lookup()` with no lease
+  (`try_get_cached_fast` probes the `MOE_EXPERT` direct-stage key, uc 13988-14042) and keeps it in the data-pointer
+  cache, whose hit test checks the tenant generation and the tensor's own slice identity, not the cache entry (gs
+  32549-32596). Whether an expert key reaches it is untraced (`llama.cpp-l956`, comment c-gr71). Trace it; if one can,
+  the reader takes a lease.
+
+---
+
+#### The pins as the plan carried them before the draft (history)
+
+The contract's docstring (R1-R18) is the list as built. Where it differs from this block, 8a-3a above says why.
 
 ```text
 Pins (each with at least one mutant in --self-test; lines at 4d77e75005 plus 8a-2):
@@ -17404,8 +17913,7 @@ Pins (each with at least one mutant in --self-test; lines at 4d77e75005 plus 8a-
   list a room whose last write is pending (a device expert stage publishes its entry IN_PROGRESS with the fill as its
   ready event, and the finalize lists it only once that event completed), so this pin is the readiness arm's only
   test.
-Registered as a ctest per .claude/rules/ctest-registration.md (pure Python, labelled like the existing source
-contracts). The plan section is drafted when T8a-2 is merged.
+Registered as `test-sycl-retired-room-list-source` with `--self-test` (8a-3a).
 ```
 
 Not in 8a-3: the holder report's split of listed rooms from pending retired entries (quality review C3,
@@ -25945,9 +26453,27 @@ commits follow them, and where they differ from the text embedded below, the rep
   lines, the outside counter 0 -> 5. `test-sycl-pinned-meminfo-control`, run first, recorded VOID for that boot,
   which the bounce test's gate accepts; the arm ran it with `--output-on-failure`, which prints nothing for a
   skipped test, so which VOID it was is not known. Run a control with `-V`.
-- Follow-ups: `llama.cpp-xwdh` (device cases for the refusal and throw exits, which no test drives) and
-  `llama.cpp-4j97` (the pinned-stage allocator's unconditional failure line floods under a refusing caller). Task 14b
-  depends on both.
+- Follow-ups, both built, reviewed and on master since the gated merge `628a08c977` (2026-12-03, with Task 8a-3);
+  both tickets are closed. Task 14b depended on both.
+  - `llama.cpp-xwdh`: `test-sycl-file-mapped-bounce` drives the copy's two other exits on the device. A stage
+    refused at its one attempt sets `*refused`, returns a default event, parks nothing and copies nothing. A
+    retained-handle publication that throws after the copy is queued leaves the destination, the source and the
+    stage parked (the parked count rises by 3), and the queued copy lands. Two registered mutants show that each
+    case can fail (`hold-parks-nothing`, `refusal-unreported`). Range `396a1945e9..18f5f9e0e3`; the spec review
+    (rv-xwdh-spec-a1, one Important and one Minor) and the quality review (rv-xwdh-qual-a1, PASS, five Minor)
+    are fixed with the reviewers' diffs. Left open: `llama.cpp-0pka` (a mutant registration cannot reject a
+    crash after its FAIL line) and `llama.cpp-te70` (a VOID publication-throws leaves the one-shot publication
+    failure armed).
+  - `llama.cpp-4j97`: a failed staging attempt that its caller answers itself (the one attempt of
+    `mem_copy_file_mapping_stage_alloc`, and the earlier attempts of a cross-device `mem_copy` stage chain)
+    prints a sampled `[STAGE-TRACE] ... ok=0` line: the process's first 8 such failures, then each whose ordinal
+    is a power of two, each line ending ` nonterminal_fail_n=<ordinal>`. A terminal attempt prints every time,
+    and `GGML_SYCL_STAGE_TRACE=1` prints every attempt (`stage-trace-sampling.hpp`;
+    `docs/backend/sycl-env-vars.md`, "`GGML_SYCL_STAGE_TRACE`"). Range `396a1945e9..76505720bf`; the spec
+    review (rv-4j97-spec-a1, one Important and three Minor) and the quality review (rv-4j97-qual-a1, PASS, three
+    Minor) are fixed. Left open: `llama.cpp-yqrr` (the per-op MoE ids stage refuses through the terminal entry).
+  - The gate's device hook ran the bounce test and its two mutant registrations once on the merge commit; the
+    refused case's failure line there ends ` nonterminal_fail_n=1`.
 - Task 14c-1 (`llama.cpp-xscd`, merged) split this function into `mem_copy_file_mapping_stage_alloc` (the stage) and
   `mem_copy_from_file_mapping_staged_async` (the read, the note, the hold, the submission and the publication), and
   kept this function's signature and behaviour. The mo, moh and contract text below is this task's; after Task 14c-1
@@ -29011,10 +29537,11 @@ A log without these lines measured nothing: a run without `setvars.sh` prints SK
 pass: the pinned pool refused a 36 KiB stage on an idle card (the fixture configures no host zones, so the stage comes
 from the pool's chunks, as the `bounce` case's does), which is its own finding. The refusal and throw exits of the
 copies get no device case here; they stay with `llama.cpp-xwdh`, which covers Task 14a's function and now reaches the
-same body.
+same body. (Done since: `llama.cpp-xwdh` is on master at `628a08c977`.)
 
 **Not checked:**
-- The refusal and throw exits of the copies: no device case drives them (`llama.cpp-xwdh`).
+- (Done since, `llama.cpp-xwdh`, on master at `628a08c977`: the refusal and throw exits of the copies have device
+  cases, through Task 14a's function.)
 - The device case ran at `0796e288c4` (and `d3eb8c639f`), not at the tip: the two commits after it change Python and a
   comment.
 - Whether an unaligned stage range costs copy-engine throughput.
@@ -32720,8 +33247,8 @@ with the paths above. End the message with `Co-Authored-By: Claude Opus 5.5 <nor
   - A WEIGHT zone miss in the same batch (another admit's mint) must skip it.
   - T8a's `reclaim_retired_room` reads `in_use_count` under `retired_room_guard` and skips a leased record, so it does.
     The lease is counted under the same guard (above), so no reclaim can fall between the record check and the count.
-- **The latch.** T8a's record stores `latch = … && !entry.retired_by_expert_move`. A keyed device record from a loan
-  keeps `retired_by_expert_move` set until the revive, so a reclaim of it never sets `has_evictions_`. That is the
+- **The latch.** No zone miss latches `has_evictions_` (Task 8a-3b), so a reclaim of a keyed device record from a
+  loan leaves it clear. That is the
   `moves_leave_the_eviction_latch_clear` case (gs 30023, read through `fx.cache->has_evictions()`).
 - **Graph-recorded pointers.** The drop of the device entry's views at the evict (gs 23562-23574) has already happened.
   The revived entry gets fresh views from `remember_moe_storage_handle` (gs 23581). Nothing may assume a revived pointer
