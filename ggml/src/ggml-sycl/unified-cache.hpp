@@ -6811,8 +6811,9 @@ class unified_cache {
         mem_handle   owner;
         vram_zone_id zone  = vram_zone_id::COUNT;
         size_t       bytes = 0;
-        // The entry's last write. Nothing else reads the block: the room is listed only once nothing holds the entry,
-        // and only a revive, which takes the record out under retired_room_mutex_ first, leases a retired entry again.
+        // The entry's last write, the one event the record orders a release behind. The room is listed only once
+        // nothing holds the entry, and only a revive, which takes the record out under retired_room_mutex_ first,
+        // leases a retired entry again; a teardown releases a record only after a device drain that completed.
         sycl::event  last_write_event;
     };
 

@@ -17885,12 +17885,14 @@ void unified_cache::process_deferred_frees_locked(reclaim_scope scope) {
     if (evictions_in_flight_.load(std::memory_order_relaxed) > 0) {
         finalize_evictions_locked();
     }
-    // A teardown, after its own device drain: every listed room is ready and goes back, and the finalize below erases
-    // each entry it leaves, with nothing to release.
+    (void) finalize_retired_entries_locked();
+    // A teardown, after its own device drain, keeps no room. The walk above lists the room of a kept entry whose last
+    // holder let go since the last pass, so the listed rooms go back after it, and a second walk erases each entry
+    // whose room went back, with nothing to release.
     if (scope == reclaim_scope::ALL_READY) {
         (void) release_retired_rooms_after_drain_locked();
+        (void) finalize_retired_entries_locked();
     }
-    (void) finalize_retired_entries_locked();
     (void) process_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_));
 
     // Enqueue paths do not necessarily hold rw_mutex_, so serialize all vector
@@ -27711,24 +27713,33 @@ bool shutdown_unified_cache() {
                 g_sycl_shutting_down.store(true, std::memory_order_release);
                 continue;
             }
-            // Result discarded deliberately: a drain failure here is not
-            // fatal to this early pass -- shutdown_resources() drains again,
-            // later in this same shutdown_unified_cache() call, and its own
+            // A drain failure here is not fatal to this early pass --
+            // shutdown_resources() drains again, later in this same
+            // shutdown_unified_cache() call, and its own
             // drain_all_queues_noexcept() return value is what actually
-            // gates teardown (its caller returns false on failure).
+            // gates teardown (its caller returns false on failure). Here
+            // the result only chooses the deferred pass's scope below.
             // Reclaiming the pool here with a possibly-incomplete drain is
             // still safe: onednn_graph_scratch_clear_pool_locked() itself
             // only destructs an entry it finds release-complete, handing an
             // incomplete one to the background drain worker instead (see
             // its own comment).
-            (void) item.second->drain_all_queues_noexcept();
+            const bool drained = item.second->drain_all_queues_noexcept();
 #if GGML_SYCL_DNNL
             item.second->onednn_graph_scratch_reclaim_pool("module shutdown (pre-census)");
 #endif
             // A free whose event a failed drain left incomplete stays queued,
             // and the census below refuses on its owner, retryably. A listed
-            // room goes back here as well, or stays listed the same way.
-            item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
+            // room goes back here only after a drain that completed, as at
+            // the other two teardowns: its record knows the fill's write
+            // alone, and a failed drain may leave a later reader of the block
+            // in flight. After a failed one the room stays listed for
+            // shutdown_resources(), whose own drain gates its pass.
+            if (drained) {
+                item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
+            } else {
+                item.second->process_deferred_frees_public();
+            }
         }
     }
 
