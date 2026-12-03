@@ -59,7 +59,8 @@ free time. Its room is reclaimed, and any write-back done, only when another all
   in `ggml/src/ggml-sycl/CMakeLists.txt`, label `sycl;hostonly;tdd`), selector `opencl:cpu`, linked against
   `ggml-sycl-private-fixtures` with `GGML_SYCL_PRIVATE_TESTING`. Every reclaim case of T5b-T11 lives there.
   `test-sycl-retained-reap` is only the template T3 copies its `gate` from.
-- Device tests: `mem-handle-eviction` and `sycl-moe-expert-loan` on the B50/B70. Only the lead runs them.
+- Device tests: `mem-handle-eviction` and `sycl-moe-expert-loan` on the B50/B70, and `test-sycl-file-mapped-bounce` on
+  the B50 (T14a's case; `test-sycl-pinned-meminfo-control` runs first in the same boot). Only the lead runs them.
 - Python source contracts under `tests/`, plus `scripts/check-sycl-alloc-zone-contract.py`, the lifecycle census and the
   static-storage audit.
 - Model gates and runs through the lead's `run-one.sh`, under GPU.lock.
@@ -98,7 +99,7 @@ on each merge commit.
 |-------|-------|-------------|
 | A | 1 | Docs: intent, life cycle, reclaim rule, staging extension, open deviations |
 | C | 2, 3, 4a, 4b, 4c, 4d, 4e, 4f, 4g, 5a, 5b, 5c, 6a, 6b, 6c, 6d, 7, 8a, 8b, 8c, 8d, 8e, 8f, 10, 8g, 9, 11 | Lease proof, then the RECLAIMABLE state (revivable retire), reclaim on a miss, the free + reclaimable room figure and its readers, guard removal, a profiling run's miss, lazy synchronize |
-| B | 12, 13a, 14a, 14b, 16a, 16b, 13b, 15, 17a, 17b | Evict as a drop to the file mapping, admit from the mapping, ring staging, pricing |
+| B | 12, 13a, 14a, 14c, 14b, 16a, 16b, 13b, 15, 17a, 17b | Evict as a drop to the file mapping, admit from the mapping, ring staging, pricing |
 | D | 18a, 18b, 18c, 19a | Keep clean copies; a batch keeps its own kept copies from its mints' reclaim |
 | E | 20, 21 (one per census row), 22a, 23 | Census, sizing fixes, the raw device exit refuses by name, the dead host fallback goes |
 | — | L0 | Lead baseline capture at `9f4b7c0e3`, before the first B, C or D merge (not an implementer task; done, 62cfb591f) |
@@ -133,12 +134,12 @@ digraph dependencies {
     "5a" -> "11"; "5b" -> "11"; "8a" -> "11"; "8g" -> "11"; "9" -> "11"; "10" -> "11"; "22a" -> "11";
     "12" -> "13a";
     "1" -> "13b"; "13a" -> "13b"; "14b" -> "13b"; "16b" -> "13b";
-    "12" -> "14a";
-    "13a" -> "14b"; "14a" -> "14b";
+    "12" -> "14a"; "14a" -> "14c";
+    "13a" -> "14b"; "14a" -> "14b"; "14c" -> "14b";
     "13b" -> "15";
     "15" -> "15b";
     "14a" -> "16a"; "14b" -> "16a";
-    "12" -> "16b"; "16a" -> "16b";
+    "12" -> "16b"; "16a" -> "16b"; "14c" -> "16b";
     "12" -> "17a"; "15" -> "17a";
     "17a" -> "17b";
     "7" -> "18a"; "8a" -> "18a"; "8c" -> "18a"; "9" -> "18a"; "13a" -> "18a"; "13b" -> "18a";
@@ -310,8 +311,9 @@ digraph dependencies {
      completes, checked without blocking.
    - A reviewer fails any GREEN that adds `wait()`, `wait_and_throw()` or `staged_wait_deps` to a reclaim, retire or
      free path.
-   - The one sanctioned host-side cost is T14a/T16b's memcpy from the mapping. T12 measures it, and T16b's detail gate
-     decides whether it moves to a pool thread.
+   - The one sanctioned host-side cost is T14a/T16b's memcpy from the mapping. T12 measured it: T14a's form reads on the
+     calling thread (T14b, at the swap boundary), and the stream phase's read runs on a pool thread through Task 14c's
+     form (T16b).
    - One exception, on a run with queue profiling only (owner rulings 2026-11-28, rounds 6 and 7): a miss at one of
      T8g's allowed sites, and T9's boundary record after the synchronize's own wait, read candidates' events with
      `event_complete` with the reclaim locks dropped, and that read blocks while a candidate's device-kernel command
@@ -324,10 +326,10 @@ digraph dependencies {
 11. **Detail gates.**
     - A task whose section ends in a "Detail gate (spike Tn)" block is not spawned until the lead has written the
       spike's answers into that task as a plan amendment commit.
-    - The gates are T3 (T6, T7), T12 (T13a, T14a, T16b), T20 (T21, T22a), T22b's spike S1 (T22b, out of this plan),
-      T4a's step 1 (the gs ~99835 grade) and T5b's read of the DMA staging owners. T8a-T8e and T9-T11 are written on
-      the mock T3 delivers and carry no gate; T3's acceptance list proves the mock runs them. T8f converts backend
-      readers and is proven by the lead's device runs.
+    - The gates are T3 (T6, T7), T12 (T13a, T16b; T14a's facts 4 and 5 are written into its section), T20 (T21, T22a),
+      T22b's spike S1 (T22b, out of this plan), T4a's step 1 (the gs ~99835 grade) and T5b's read of the DMA staging
+      owners. T8a-T8e and T9-T11 are written on the mock T3 delivers and carry no gate; T3's acceptance list proves the
+      mock runs them. T8f converts backend readers and is proven by the lead's device runs.
     - T18b's T13a/T13b block and T19a's T15 note are ordering notes on dependencies, not gates.
 12. **The keyed record is the mark (R-A).** For a revivable room, the retired-room record is the single source of truth:
     its `owner`, T8c's `storage_owner` and T18a's `kept_for_device_control` live in it, and it is read and written
@@ -593,15 +595,15 @@ Two ordering facts:
 | `docs/design/sycl-canonical-memory-architecture.md` | 1, 8a, 9, 18b, 22a, 23 | Low: disjoint lines (T1 184 and 773-785, T22a section 3, the L4 row 1598 for 8a and 23), except the L4 row, where T8a reorders the per-device cache locks to the code's nesting and inserts `retired_room_mutex_`, and T23 drops `managed_allocs_mutex_` (no dependency orders them: whichever merges second rebases over the other's edit of the same line and keeps T8a's order), and except T1's deviation list after 184, one line each for 9, 18b and 22a (unordered among themselves: rebase over the neighbour's one-line change) |
 | `.claude/rules/sycl-backend.md`, `CLAUDE.md` | 1 | None (CLAUDE.md only on the lead's yes) |
 | `ggml/src/ggml-sycl/unified-cache.cpp` | 5b, 5c (the expert host fallback, uc 10432-10593), 6a, 6b, 6c, 6d (sequential: 6b, 6c, 6d; 6a any time before 6d), 7a, 7b (sequential, after 6d), 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 11, 12, 13a, 14b, 15b (uc 37225-37336), 18a, 18b, 18c, 21-d (llama.cpp-75zh, `moe_preallocate_inference_buffers` uc 30172, request 30209), 22a, 22b, 23 | **High.** One worktree per task, merged in dependency order. At most 2 concurrent, T21-d counted among them (round 10, M-2), and only when their functions are disjoint: deferred-free/retire/zone code (C) vs loan/admit code (B, D) vs `unified_alloc`/`allocate` (E) vs the load-time planners (15b, 21-d). Rebase before review. |
-| `ggml/src/ggml-sycl/unified-cache.hpp` | 5b, 5c (the refusal counter's declaration), 6a, 6b, 6c, 6d, 7a, 7b, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 12, 13a, 15b (beside uh 2606), 18a, 18b, 18c, 22b, 23 | High: same rule as uc |
-| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 4d (the batched executor's lease hold, inside the one lambda), 4e (the lease setter, its restore guard and its private seam), 4f (the hold type `moe_ptr_table_bundle_hold` and the decode readers R5a, R8, R9 and R10; after 4e), 4g (R2's hold; the hold type `moe_ptr_table_bundle_hold` leaves for `common.hpp`; R5c is not edited; R1 is in `mmvq.cpp`; after 4f), 8a (step 12: the comment at gs 48456-48460, and nothing else), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14a (probe case), 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
-| `ggml/src/ggml-sycl/ggml-sycl-test.hpp` | 4b, 4e, 8c, 12, 13a, 13b, 14a, 14b, 18a, 18b, 19a | Medium: append-only declarations |
-| `ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp` | 4b, 8c (header lines and one `run_case`), 12, 13a, 13b, 14a, 14b, 18a, 18b, 18c, 19a | Medium: append-only `run_case` lines |
+| `ggml/src/ggml-sycl/unified-cache.hpp` | 5b, 5c (the refusal counter's declaration), 6a, 6b, 6c, 6d, 7a, 7b, 8a, 8b, 8c, 8d, 8e, 10, 8g, 9, 12, 13a, 14a (one comment, the file-mapped copy note's chokepoint list, uch 10375-10379), 15b (beside uh 2606), 18a, 18b, 18c, 22b, 23 | High: same rule as uc |
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 4a, 4b, 4c (the three hot decode readers, gs 93749-93755, 96357-96366, 96500-96507; `mmvq.cpp` is read, not edited), 4d (the batched executor's lease hold, inside the one lambda), 4e (the lease setter, its restore guard and its private seam), 4f (the hold type `moe_ptr_table_bundle_hold` and the decode readers R5a, R8, R9 and R10; after 4e), 4g (R2's hold; the hold type `moe_ptr_table_bundle_hold` leaves for `common.hpp`; R5c is not edited; R1 is in `mmvq.cpp`; after 4f), 8a (step 12: the comment at gs 48456-48460, and nothing else), 8c, 8f, 8g (the reader helper and T8f's five rows), 9, 10 (read), 12, 13a, 13b, 14b, 15 (round 10d, I-1: the move outcome, `prepare_triplet`'s counts, the prepare call site, the swap callback and the evict outcome case, gs 22611-24680 and 28878-28953), 17a, 17b, 18a, 18b, 18c, 19a, 21-a (llama.cpp-nskj, gs 74653), 21-e (llama.cpp-1zds, gs 52969), 21-g (llama.cpp-ichb, gs 124050), 22b | High: same rule; the codescout index is blind here (use `cat … \| grep -n`) |
+| `ggml/src/ggml-sycl/ggml-sycl-test.hpp` | 4b, 4e, 8c, 12, 13a, 13b, 14b, 18a, 18b, 19a | Medium: append-only declarations |
+| `ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp` | 4b, 8c (header lines and one `run_case`), 12, 13a, 13b, 14b, 18a, 18b, 18c, 19a | Medium: append-only `run_case` lines |
 | `tests/test-sycl-moe-exec-window-source.py`, `tests/test-sycl-moe-pp-batched-types-source.py` (existing contracts of the batched executor) | 4d (regrades the drain claims; `test-sycl-moe-gate-up-role-source.py` is run, not edited) | None (single task) |
 | `ggml/src/ggml-sycl/tests/test-mem-handle-eviction.cpp` | 2 (T3's findings put Task 7's cases on the mock; 7a and 7b only run it, as a lead arm) | None (single task) |
 | `tests/test-sycl-lazy-reclaim-mock.cpp` (T3's mock) | 3 (creates), 5b, 4e (one case, after 5b), 5c (`stage_host_fallback` and the probe), 6a, 6b, 6c, 6d (one case each, in that order, above `host fallback`; 6b's is `lazy_model_reclaim_returns_its_zone_frees`, whose arms 8a rewrites and 8b and 8g extend; round 10c), 7a (the helper `stage_a_zone_expert` and three cases), 7b (two cases, after 7a's), 8a, 8b, 8c (read), 8d, 8e, 10, 8g, 9, 11 | **Sequential**, in dependency order: each task appends cases and edits earlier helpers (T8a's `lazy_drain`, T8d's and T8g's `set_mock_environment`, T8g's `main`) |
 | `tests/test-sycl-lazy-reclaim-refusal-source.py` | 8d (creates), 10, 8g, 9, 11 | Sequential (8d → 10 → 8g → 9 → 11) |
-| `ggml/src/ggml-sycl/mem-ops.cpp`, `mem-ops.hpp` | 14a (5b reads mem-ops.hpp) | None |
+| `ggml/src/ggml-sycl/mem-ops.cpp`, `mem-ops.hpp` | 14a, 14c (an entry point beside 14a's, after it; 5b reads mem-ops.hpp) | None |
 | `ggml/src/ggml-sycl/queue-profiling.hpp` | 6d (include only) | None |
 | `ggml/src/ggml-sycl/moe-stream-plan.hpp`, `moe-stream-plan.cpp` | 15, 16a, 16b (the bounce arm and the window trace's `bounced` count), 19a (read) | Sequential (16a → 16b → 13b → 15) |
 | `ggml/src/ggml-sycl/moe-swap-driver.hpp`, `moe-swap-policy.hpp` | 15, 17a; 8c and 19a read it | Sequential (15 → 17a) |
@@ -609,7 +611,7 @@ Two ordering facts:
 | `ggml/src/ggml-sycl/common.hpp` | 4g (the hold type `moe_ptr_table_bundle_hold` arrives from gs), 17b, 21-b (llama.cpp-6v2m, `ggml_sycl_runtime_scratch_ensure` common.hpp 6474, request 7472) | Low: disjoint functions |
 | `ggml/src/ggml-sycl/mmvq.cpp` | 4g (the MMVQ entry `ggml_sycl_mul_mat_id_vec_q`: its own table build goes, R1 holds its caller's bundle), 21-c (llama.cpp-c5lx, the MXFP4 decode reuse buffers, requests 2024 and 2067); 4c reads it | Low: disjoint functions |
 | `ggml/src/ggml-sycl/expert-prefetch.cpp` | 21-f (llama.cpp-dyrs, `ExpertPredictor::predict_pregate` 860, request 931) | None |
-| `docs/design/sycl-mmap-host-tier.md` | 16b (the ring bounce named a materialization in the Gates list, 4238-4256; round 10, M-7) | None |
+| `docs/design/sycl-mmap-host-tier.md` | 14a (a Gates bullet after 4244 and a §5.4 bullet after 4292), 16b (the ring bounce named a materialization in the Gates list, 4238-4256 at master, 4238-4258 after 14a; round 10, M-7) | Low: both add a bullet to the Gates list; keep both |
 | `ggml/src/ggml-sycl/zone-sizing.hpp/.cpp` | 21 instances, 22b | Low: one T21 per row, each its own function |
 | `scripts/sycl-alloc-zone-contract/debt.json`, `allowlist.json`, `README.md` | 4d (one allowlist entry), 4f (one allowlist entry), 4g (4f's entry follows the hold type to `common.hpp`), 6b (one debt key), 6d (four debt keys), 21, 22a, 23 | High but mechanical: re-key on merge; never hand-merge, re-run the checker; README 22-26 is 23 → 22a |
 | `scripts/check-sycl-alloc-zone-contract.py` | 22a | None |
@@ -633,6 +635,8 @@ Two ordering facts:
 | `tests/test-sycl-lifecycle-source-contract.py` | 8c (the retirement release check and one mutant) | None |
 | `tests/test-sycl-moe-stream-enqueue-source.py` | 16a, 16b | Sequential (16a → 16b): disjoint pins |
 | `tests/test-sycl-mem-copy-mapped-bounce-source.py`, `tests/test-sycl-moe-stream-bounce-source.py` | 14a, 16b (each creates its own) | None |
+| `ggml/src/ggml-sycl/tests/test-sycl-file-mapped-bounce.cpp` | 14a (a case and a chokepoint) | None |
+| `tests/test-sycl-memcpy-site-census-source.py` | 14a (one comment) | None |
 | New single-task source contracts: `test-sycl-mem-handle-eviction-gate-source.py` (2), `test-sycl-moe-ptr-table-lease-census-source.py` (4a, then 4c, 4d, 4e, 4f, 4g, sequential), `test-sycl-direct-stage-source-lease-source.py` (5a; 5c adds a pinned block and its table row), `test-sycl-model-reclaim-release-source.py` (6b creates, then 6c and 6d extend, sequential; round 10c), `test-sycl-mem-copy-mapped-bounce-source.py` (14a), `test-sycl-<cohort>-zone-source.py` (each T21), `test-sycl-moe-swap-driver-source.py` (15, read) | as listed | None |
 | `ggml/src/ggml-sycl/CMakeLists.txt` (test registrations) | 2, 3, 5c (the mock's pinned-refusal registration, after T3's block; round 10d), 8g (the mock's profiling registration, after T3's block), 16a | Low: disjoint blocks |
 | New docs: `docs/backend/sycl-lazy-reclaim-mock-findings.md`, `sycl-mapped-expert-drop-spike.md`, `sycl-raw-exit-census.md`, `artifacts/lazy-reclaim-census/`, `docs/backend/data/lazy-reclaim/` | 3, 6d (the findings doc's item 8), 12, 20 (its census reads uc, uh and gs and edits none), L0 (done: `baseline-9f4b7c0e3.md`), L0b (`baseline-<M0b>.md`; round 10d, M-2), 24 (`README.md`) | None |
@@ -649,11 +653,12 @@ merge of tracks B, C or D, because those tracks change when the cache releases m
 Between the T8a and T8c merges, no Form 3 sweep (`-L 'cache|mem-handle'`) runs on a merge commit:
 `sycl-moe-expert-loan` carries the `cache` label and is knowingly red there (T8a's acceptance list); its first run is
 at T8c's tip.
-**The T8a-T8c window also binds Track B (round 10, I-8).** T12, T13a, T13b, T14a, T14b and T15 each need a lead run of
-`sycl-moe-expert-loan` (T14a's probe case, round 10d, M-1; T15's evict outcome case, round 10d, M-10) and have no
-edge to T8a or T8c. Every such run happens on a tree that holds both T8a and T8c, or
-neither. The lead merges T8a, T8b and T8c back to back, with no Track B device run of that suite between them. A Track B
-branch cut or rebased while master holds T8a but not T8c waits for T8c's merge, rebases, and then runs.
+**The T8a-T8c window also binds Track B (round 10, I-8).** T12, T13a, T13b, T14b and T15 each need a lead run of
+`sycl-moe-expert-loan` (T15's evict outcome case, round 10d, M-10; T14a's device case is in
+`test-sycl-file-mapped-bounce`, which is not the suite T8a's acceptance lists as red) and have no edge to T8a or T8c.
+Every such run happens on a tree that holds both T8a and T8c, or neither. The lead merges T8a, T8b and T8c back to back,
+with no Track B device run of that suite between them. A Track B branch cut or rebased while master holds T8a but not
+T8c waits for T8c's merge, rebases, and then runs.
 
 ---
 
@@ -20679,71 +20684,743 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 ---
 
-### Task 14a: A copy from a file mapping to the device through pinned staging, with no host wait
+### Task 14a: A copy from a file mapping to the device through one pinned stage, with no host wait (llama.cpp-trwu)
 
-**Track:** B  **Depends on:** T12 (facts 4 and 5)
+**As implemented.** Branch `task/lr-t14a`, four commits on `dcce9cda2c`: `85a05c6eec` (RED) and `569a643374` (GREEN) are
+this section's two patches with no hunk changed, and everything below describes those two commits. Two review
+commits follow them, and where they differ from the text embedded below, the repository's files are the record:
+- `8c392347d8` (spec review, one Important and three Minor findings). The source contract checked that each statement
+  of the function was present and in order, not that nothing else in the body undid it, and it never read the hold's
+  destructor: 10 of the reviewer's 16 broken bodies passed it. It gained the checks and 8 mutants, so its self-test
+  reads `self-test PASS (42 mutants, 2 benign)` from this commit on (34 at the GREEN commit, as the steps below
+  say). Two comments in `mem-ops.cpp` were corrected: the hold releases its owners, and says so at ERROR, only when
+  not even keeping them can be allocated; and the memcpy-site census's two comments name this function among the
+  callers that forward their site. The GREEN commit's body called `mem_copy_submit`'s staged branch the only other
+  way a mapped source reaches a device; `mem_copy_ptr_async`, a plain `queue.memcpy`, is another, and the `outside`
+  case counts it.
+- `e069e698de` (quality review, four Minor findings, all text). The publish ticket's comment says why the ticket is
+  taken before the stage; the declaration's comment says that `*refused` is written on every return, that a refusal
+  prints an unconditional `[STAGE-TRACE] ... ok=0` line, that the owners are kept after a throw and that a read error
+  on fault also raises SIGBUS; the design doc's bullet says nothing but the device test calls the function; four of
+  the contract's texts were corrected.
+- The lead's device arm (B50, once, at `569a643374`): `test-sycl-file-mapped-bounce` Passed with the four expected
+  lines, the outside counter 0 -> 5. `test-sycl-pinned-meminfo-control`, run first, recorded VOID for that boot,
+  which the bounce test's gate accepts; the arm ran it with `--output-on-failure`, which prints nothing for a
+  skipped test, so which VOID it was is not known. Run a control with `-V`.
+- Follow-ups: `llama.cpp-xwdh` (device cases for the refusal and throw exits, which no test drives) and
+  `llama.cpp-4j97` (the pinned-stage allocator's unconditional failure line floods under a refusing caller). Task 14b
+  depends on both.
 
-**File scope:**
-- Modify `mo`: a new function after `mem_copy_async`, built from `alloc_pinned_stage_handle` (531-596),
-  `staged_copy_note` (912-919) and `mem_copy_direct_submit` (954-1037).
-- Modify `mem-ops.hpp` (declaration near 40-50) and its census comment near 150-158.
-- Test: a hostonly source contract, `tests/test-sycl-mem-copy-mapped-bounce-source.py`, new and registered in
-  `tests/CMakeLists.txt` beside 1330-1340.
-- Test: one device case in the T12 probe file (lead-run).
+**Status:** re-anchored on `d4afdf0442` by draft-t14a-a1 (2026-11-30 to 2026-12-02), and checked against master
+`dcce9cda2c`. Not started. One part, not split (see "Why one part"). The section was applied to a scratch checkout of
+`d4afdf0442` as a RED patch and a GREEN patch. The two, in order, reproduce the edited tree byte for byte, and each
+patch, and their sum, passes `git apply --check` at `d4afdf0442` and at `dcce9cda2c`. Measured on the edited tree:
+- `clang-format-19 --style=file --lines=A:B` on every C++ hunk's range, then a second pass that changed nothing;
+- every added line within 120 columns;
+- the new source contract: at `d4afdf0442` it exits 1 with the two lines quoted in step 1; on the edited tree it exits
+  0, and its self-test prints `self-test PASS (34 mutants, 2 benign)`; each mutant was checked to apply where
+  it says and to be caught by the pin it targets;
+- 23 existing contracts that read a file this task edits, each rc 0, and the alloc-zone contract, the
+  lifecycle contract with `GGML_SYCL_WITNESS_CHECKS=1`, the static-storage audit (`--check`) and the gate-registration
+  audit, each rc 0 (step 3 lists them all);
+- on `dcce9cda2c` with both patches applied: the new contract's self-test, the staged-wait census, the memcpy-site
+  census, the two contracts that merge changed (`moe-stream-enqueue-source`, `window-path-submit-census-source`) and
+  the same four audits, each rc 0.
+
+The C++ was not compiled and the device case was not run: every device line quoted below is *expected, not run*.
+
+**Lines drift.** Every `file:line` here is at `d4afdf0442`. Master moved to `dcce9cda2c` (the Inkling merge) on
+2026-11-30. That merge leaves mo, moh, mh, mhc, fmb, design, the spike, the plan and both census contracts as they
+were. It moves uch (1174 is 1171, and 10375-10379 is 10383-10387), tcm (+10: 1329-1336 is 1339-1346), scm (+12), uc
+(+20) and gs (+17 to +108), and every quoted text is unchanged. Each patch passes `git apply --check` at `dcce9cda2c`.
+Later merges move lines again: re-find each anchor by the text quoted beside it, never by its number. Step 1 touches no
+file that step 2 edits, so every line number in both steps is `d4afdf0442`'s.
+
+Abbreviations: the Track B head's (`mo` = `ggml/src/ggml-sycl/mem-ops.cpp`, `uch` = `unified-cache.hpp`, `gs` =
+`ggml-sycl.cpp`, `msp` = `moe-stream-plan`), and `moh` = `ggml/src/ggml-sycl/mem-ops.hpp`, `mh`/`mhc` =
+`ggml/src/ggml-sycl/mem-handle.hpp`/`.cpp`, `uc` = `unified-cache.cpp`, `fmb` =
+`ggml/src/ggml-sycl/tests/test-sycl-file-mapped-bounce.cpp`, `scm` = `ggml/src/ggml-sycl/CMakeLists.txt`, `tcm` =
+`tests/CMakeLists.txt`, `design` = `docs/design/sycl-mmap-host-tier.md`, `spike` =
+`docs/backend/sycl-mapped-expert-drop-spike.md`.
+
+**What changed against the earlier text (read at `d4afdf0442`).**
+1. **No staged-copy note, so `staged_h2d` does not move.** The earlier GREEN called
+   `staged_copy_note(/*device_to_host=*/false)` and its acceptance had `staged_h2d` rise by 1. Three things at BASE say
+   no:
+   - The census counts "how many copies took the staged branch" of `mem_copy_submit` (moh 152-157).
+   - Its contract requires exactly one `staged_copy_note(false)` and one `staged_copy_note(true)` in mo
+     (`tests/test-sycl-mem-ops-staged-wait-census-source.py` 303-307, pin C), so a second call turns it red.
+   - Task 12's detail gate, fact 4, asks that the stage-to-device copy's `staged_h2d_delta` be 0, and the spike measured
+     0 on both cards (spike 409-410 and 418).
+
+   The loan fixture also reads a staged copy as "a synchronous bounce the boundary thread would wait on" (gs
+   28335-28338, 26682, 26848). This copy notes nothing in the census. Task 14b's acceptance folds (the fold list
+   below).
+2. **The owners survive a publication that throws.** The earlier text published with
+   `retain_handles_until_event({ dst, src, stage }, event, std::move(publish_ticket))`. That overload takes the vector
+   by value (mh 967-969). When the publication throws (mhc 2947-2987; a build with
+   `GGML_SYCL_RETAINED_PUBLICATION_TESTING` injects that throw at mhc 2955-2959), the three handles die in that frame
+   while the stage-to-device copy may still read the stage. `mem_copy_submit`'s retained branches have the same shape
+   (mo 1095, 1122, 1168, 1205; a proposed ticket in the report). The GREEN holds the three in a `mem_copy_owners_hold`
+   from before the submission and publishes with
+   `retain_handles_until_event_or_keep` (mh 978-983), which leaves them whole on a throw. The hold's destructor then
+   parks them with `keep_handles_after_failed_wait` (mh 989-995): they are kept, never released, and never waited for.
+   The precedent is `moe_bf16_grouped_hold` (gs 91593-91625).
+3. **The note follows the stage.** The earlier note ran before the stage was asked for, so a refused copy counted as a
+   device copy of mapped bytes. The note now runs once the stage is had, before the submission.
+4. **The copy queue.** The earlier text copied on the caller's queue whatever its device. `mem_copy_submit` copies a
+   host source on the destination device's queue when the caller's queue is another device's (mo 1129-1137, the
+   host-source arm 1133-1134). The GREEN makes the same choice and asks for the stage on that queue.
+5. **No retry argument.** `alloc_pinned_stage_handle`'s `retries` defaults to 0: one attempt and no sleep (mo 531-596;
+   a retry sleeps `k_stage_alloc_retry_us`, 2 ms, at mo 594). The earlier call passed `0` explicitly. The GREEN passes
+   nothing, and the contract forbids `k_stage_alloc_retries` and `alloc_pinned_stage_handle_terminal` in the body.
+6. **A profiler row of its own.** The earlier text's metadata `role=memcpy;path=file_mapping` is kept, for a reason now
+   written down. The profiler keys a row by name, category, metadata and device (`sycl-kernel-profiler.cpp` 21-27 and
+   191-194), so the bounce's device copies get a row beside `path=mem_ops`. The contract pins it.
+7. **The device case moves to `test-sycl-file-mapped-bounce`.** The earlier text put a probe in the Task 12 loan fixture
+   (gs, `ggml-sycl-test.hpp`, `test-moe-expert-loan.cpp`). Its lead run is `sycl-moe-expert-loan`, which the T8a-T8c
+   window binds (plan head, "The T8a-T8c window also binds Track B"). The file-mapped bounce test is better suited:
+   - it already maps a fixture file through the FILE_MAPPED front door (fmb 39-85);
+   - it loads no model and runs on the B50 through its registration (scm 9406, 9520);
+   - its `bounce` case is the census's positive control in the same binary (fmb 87-111);
+   - no other task edits it.
+
+   This task adds one case there and one chokepoint to its `outside` case. It edits no gs file.
+8. **Text the new function makes false is rewritten in the GREEN:**
+   - the chokepoint list in uch (10375-10379);
+   - the design doc's Gates list (design 4244) and §5.4 (after design 4292);
+   - the census comment (moh 156-157), which says a zero delta means a direct copy;
+   - the terminal wrapper's comment (moh 204-208);
+   - the memcpy-site contract's comment that names `mem_copy_submit` as the only caller of `mem_copy_direct_submit`
+     (`tests/test-sycl-memcpy-site-census-source.py` 228-229).
+9. **Still true at BASE:**
+   - the building blocks the earlier file scope names: `alloc_pinned_stage_handle` (mo 531-596), `staged_copy_note`
+     (mo 907-919) and `mem_copy_direct_submit` (mo 954-1037);
+   - the offset `mem_copy_async` overload (mo 1310-1321) and its declaration (moh 40-49);
+   - Track B fact 7: the note is at `mem_copy_submit`'s entry (mo 1055-1059), so this path must make its own;
+   - Track B fact 8: the staged H2D branch aborts on a refused stage (mo 1146), retries with a sleep (mo 1145 with 594),
+     and waits on its deps (mo 1149);
+   - the T12 worker verdict (spike 435-468): (i), the calling thread, for Task 14b; (ii), a `cpu_job_signal`, for the
+     stream phase (Task 16b). This task builds (i). Task 14c (`llama.cpp-xscd`) builds (ii): an entry point beside
+     this one whose stage the caller supplies and whose read runs as a pool job.
+
+**Why one part.** This is one behaviour: a mapped range reaches a device through a stage of its own, with no wait, and a
+missing stage is reported, not aborted. The contract and the device case test that behaviour. The comment and doc edits
+are what it makes false. No piece ships alone.
+
+**Track:** B  **Depends on:** T12 (merged as `3bcf490fc`; its facts 4 and 5 are written into this section, so no
+detail gate remains)
+**Must merge before:** T14b, which calls it, and Task 14c, which adds an entry point beside it for T16b. **Must merge
+with:** nothing. It can be implemented and merged in
+parallel with T13a and with T8a's stack: they share no file, and the one shared file, uch, is touched here in one
+comment far from their lines (Gotchas).
+
+**File scope (at `d4afdf0442`):**
+- Create `tests/test-sycl-mem-copy-mapped-bounce-source.py`, and register it in tcm after the
+  `test-sycl-mem-ops-host-provenance-source` block (tcm 1329-1336).
+- Modify mo: two definitions inserted after the offset `mem_copy_async` overload (mo 1310-1321), before
+  `sycl::event mem_fill_async(` (mo 1323).
+- Modify moh:
+  - the declaration after the offset `mem_copy_async` declaration (moh 40-49);
+  - the census comment's last two lines (moh 156-157);
+  - the terminal wrapper's comment (moh 204-208).
+- Modify uch: the chokepoint comment above `unified_cache_file_mapped_device_copy_note` (uch 10375-10379).
+- Modify design: the Gates list (one bullet after 4244) and §5.4 (one bullet after 4292).
+- Modify `tests/test-sycl-memcpy-site-census-source.py`: the comment at 228-229.
+- Modify fmb:
+  - the header (2-3) and the `outside` bullet (18-20);
+  - a new bullet and a new case `from-file-mapping` (between `run_outside`, which ends at 200, and `run_case`, 202);
+  - one branch in `run_outside`'s `copy_through` (after 151) and one row in its `points` (165-171);
+  - `run_case` (after 215) and `main`'s case list (223).
 
 **Description:**
-- A new primitive copies a range of a FILE_MAPPED owner into device memory. It takes one EXPERT_STAGING allocation
-  of the whole size, with no retry sleep, and memcpys into it on the calling thread.
-- The H2D is submitted with the caller's `deps`, so nothing waits on the host. All three owners are retained until the
-  H2D event.
-- It refuses by returning an empty event and `*refused = true` when no stage can be had: never `GGML_ABORT`. It counts
-  itself in `staged_h2d` and notes the mapped source to the materialization counter.
+- `mem_copy_from_file_mapping_async(dst, dst_offset, src, src_offset, size, queue, deps, &refused)` copies `size` bytes
+  of a FILE_MAPPED owner's range into a device destination. It is declared in moh with the three caller-site defaults
+  every copy wrapper carries (moh 13-19).
+- The steps:
+  1. It asks `alloc_pinned_stage_handle` once for one EXPERT_STAGING stage of the whole size, on the copy queue, with no
+     retry and so no sleep.
+  2. It reads the mapping's range into the stage on the calling thread.
+  3. It submits the stage-to-device copy with `mem_copy_direct_submit`, behind the caller's `deps`.
+  4. It returns that copy's event. Nothing waits on the host.
+- **Ownership.** `dst`, `src` and the stage are held from before the submission and published until the copy's event by
+  `retain_handles_until_event_or_keep`. A throw in the submission or the publication parks them with
+  `keep_handles_after_failed_wait`. A publish ticket is held across both, so a graph-boundary drain cannot report clear
+  in between. No raw pointer outlives the call.
+- **The refusal.** When no stage can be had, it sets `*refused`, copies, notes and retains nothing, and returns an empty
+  `sycl::event{}`. The failed attempt still prints one `[STAGE-TRACE] where=alloc cohort=mem-copy-file-mapping ...
+  ok=0` line on stderr and counts `alloc_fail`, with the trace off too (mo 584-590, 446): a refusal is visible, not
+  silent. It never aborts on that path at the default `GGML_SYCL_HOST_ALLOC_PHASE_GATE`; with the gate at 2, a stage
+  that would grow a host zone during PP or TG asserts inside the pool (pinned-pool.cpp 738-741), as every stage does.
+  A broken caller contract stops the process instead:
+  - a null `refused` or a zero size, a destination not on a device, or a source that does not retain a FILE_MAPPED
+    owner: `GGML_ASSERT`;
+  - an out-of-range offset: `GGML_ABORT` through `require_resolved_range` (mo 55-64).
+- **The counters.** A copy that got its stage notes `unified_cache_file_mapped_device_copy_note` once, which counts
+  only outside a load or a `file_mapped_materialization_scope` (uc 19234-19248). It notes nothing in the staged-copy
+  census.
+- It has no production caller in this task. Task 14b (the admit and refill) calls it. Task 16b (the prompt ring) calls
+  Task 14c's entry point, which takes the same source.
 
-**Acceptance Criteria:**
-- [ ] The source contract passes and its self-test shows each mutant caught:
-  - the body names none of `wait(`, `wait_and_throw`, `staged_wait_`, `sleep_for`, `GGML_ABORT`, `host_task`;
-  - it calls `alloc_pinned_stage_handle(` with `0` retries;
-  - it passes `deps` to `mem_copy_direct_submit`;
-  - it calls `retain_handles_until_event(` with `{ dst, src, stage }`;
-  - it calls `unified_cache_file_mapped_device_copy_note(`;
-  - it calls `staged_copy_note(/*device_to_host=*/false)`.
-- [ ] Host-only: `ctest --test-dir build -R '^test-sycl-mem-copy-mapped-bounce-source$' --output-on-failure`.
-- [ ] Lead only: the probe case copies an expert from a mapping. The device bytes are equal, `staged_h2d` rose by 1,
-  and `unified_cache_file_mapped_device_copies_outside_materialization()` rose by 1 outside a scope and by 0 inside a
-  `file_mapped_materialization_scope`.
-- [ ] The alloc-zone contract: the new allocation goes through `unified_allocate_owner` inside
-  `alloc_pinned_stage_handle`, which is an existing sanctioned site, so no new site is added. The lifecycle source
-  contract, the static-storage audit and clang-format also pass.
+**Acceptance criteria:**
+- [ ] `python3 tests/test-sycl-mem-copy-mapped-bounce-source.py`:
+  - at the RED commit, rc 1 with the two lines quoted in step 1;
+  - at the GREEN commit, rc 0 and `file-mapping copy source contract: PASS`.
+- [ ] With `--self-test` at the GREEN commit: rc 0, and the first line reads
+  `file-mapping copy source contract: self-test PASS (34 mutants, 2 benign)`.
+- [ ] Host-only:
+  `ctest --test-dir build -R '^test-sycl-mem-copy-mapped-bounce-source$' --output-on-failure` passes.
+- [ ] Every contract in step 3 exits 0 on the GREEN tree, together with:
+  - `python3 scripts/check-sycl-alloc-zone-contract.py --root .`;
+  - `GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py`;
+  - `python3 scripts/audit-sycl-static-storage.py --check`;
+  - `python3 tests/test-sycl-gate-registration-audit.py`.
+- [ ] Formatting: this prints no diff, and every changed line is 120 columns or fewer:
+  ```
+  git-clang-format-19 --diff <base> HEAD -- ggml/src/ggml-sycl/mem-ops.cpp ggml/src/ggml-sycl/mem-ops.hpp \
+      ggml/src/ggml-sycl/unified-cache.hpp ggml/src/ggml-sycl/tests/test-sycl-file-mapped-bounce.cpp
+  ```
+- [ ] Build: `test-sycl-file-mapped-bounce` builds (implementer, in its own worktree; step 4).
+- [ ] Lead only, once (the Lead device arms below): `test-sycl-file-mapped-bounce` passes on the B50, run with `-V` and
+  teed to a log (arm 3). The log holds four `PASS [` lines, among them `PASS [from-file-mapping]` and `PASS [outside]`,
+  no `FAIL [` or `VOID [` line, and `[FILE-MAPPED-BOUNCE] from-file-mapping bytes=32779 staged_h2d_delta=0
+  counter_delta=0`, each behind ctest's `<n>: ` prefix.
 
-**Implementation Guide:**
+**Steps.**
 
-RED (the Python contract, in the style of the existing `*-source.py` files: `norm`, `body`, a mutant list, and
-`--self-test`):
+*Step 1 (RED): the source contract and its registration.* Create `tests/test-sycl-mem-copy-mapped-bounce-source.py`
+with exactly this text. It follows `tests/test-sycl-model-reclaim-release-source.py`'s form: a docstring of pins,
+`strip_comments` in one pass, `check()` returning a list of errors, `mutants()` and `benign()` dicts, and `--self-test`.
 ```python
-SIG = "sycl::event mem_copy_from_file_mapping_async("
-FORBIDDEN = ("wait(", "wait_and_throw", "staged_wait_", "sleep_for", "GGML_ABORT", "host_task")
-REQUIRED = ("alloc_pinned_stage_handle(size, queue, dst_device, \"mem-copy-file-mapping\", false, &stage, 0)",
-            "mem_copy_direct_submit(dst, dst_offset, stage, 0, size, queue, deps,",
-            "retain_handles_until_event({ dst, src, stage }, event, std::move(publish_ticket));",
-            "unified_cache_file_mapped_device_copy_note(",
-            "staged_copy_note(/*device_to_host=*/false);")
+#!/usr/bin/env python3
+"""A copy from a file mapping to a device goes through one pinned stage of its own and makes no host wait.
+
+mem_copy_from_file_mapping_async (ggml/src/ggml-sycl/mem-ops.cpp) is how a file-mapped expert reaches a device: the
+calling thread reads the mapping into a fresh EXPERT_STAGING stage, and the stage-to-device copy runs behind the
+caller's events. A GPU run shows the bytes arrive; it cannot show that nothing waited or slept, that a refusal is
+reported and not aborted, or that every owner the copy reads outlives it. These pins do, on comment-stripped
+mem-ops.cpp and mem-ops.hpp:
+  - declared: mem-ops.hpp declares the function with the caller-site defaults every copy wrapper carries;
+  - no wait: its body waits for no event or dependency, sleeps nowhere, aborts nowhere, submits no barrier or
+    host_task, catches nothing, and takes no other copy path (mem_copy, mem_copy_async, mem_copy_submit, the
+    terminal stage with its retry sleep), and it notes no staged copy: the staged-copy census counts mem_copy_submit's
+    synchronous staged branches only. It calls nothing outside a reviewed list, so a wait cannot hide in a helper;
+  - one stage, asked once: exactly one alloc_pinned_stage_handle call, of the whole size on the copy queue, with no
+    retry count;
+  - refusal: a stage that cannot be had sets *refused and returns an empty event, and that is the only place *refused
+    is set true; it is set false before the stage is asked for;
+  - contract: both ranges are checked, and one assert requires a refusal flag, a non-zero size, a device destination
+    and a host source whose retained owner is FILE_MAPPED;
+  - copy queue: the destination device's, as mem_copy_submit picks it for a host source;
+  - note: the outside-materialization note is made once, after the stage is had and before the submission;
+  - order: the read from the mapping into the stage comes after the stage and before the submission, which copies
+    the stage to the destination behind the caller's deps, under a profiler row of its own, and names the caller's
+    file, line and function;
+  - ownership: the destination, the source and the stage are held in a mem_copy_owners_hold from before the
+    submission, published until the copy's event by retain_handles_until_event_or_keep after it, and kept (never
+    released) by the hold's destructor when the submission or the publication throws; a publish ticket is taken before
+    the submission; the stage counts as retained in the stage trace; the event is returned.
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MO = ROOT / "ggml/src/ggml-sycl/mem-ops.cpp"
+MOH = ROOT / "ggml/src/ggml-sycl/mem-ops.hpp"
+
+NAME = "mem_copy_from_file_mapping_async"
+DEF_HEAD = ("sycl::event " + NAME + "(const mem_handle & dst, size_t dst_offset, const mem_handle & src, "
+            "size_t src_offset, size_t size, sycl::queue & queue, const std::vector<sycl::event> & deps, "
+            "bool * refused, const char * file, int line, const char * function) {")
+DECL = ("sycl::event " + NAME + "(const mem_handle & dst, size_t dst_offset, const mem_handle & src, "
+        "size_t src_offset, size_t size, sycl::queue & queue, const std::vector<sycl::event> & deps, "
+        "bool * refused, const char * file = __builtin_FILE(), int line = __builtin_LINE(), "
+        "const char * function = __builtin_FUNCTION());")
+HOLD_HEAD = "struct mem_copy_owners_hold {"
+HOLD_DTOR = ("~mem_copy_owners_hold() { if (!owners.empty() && !keep_handles_after_failed_wait(owners)) { "
+             "GGML_LOG_ERROR(")
+HOLD_NO_COPY = ("mem_copy_owners_hold(const mem_copy_owners_hold &) = delete;",
+                "mem_copy_owners_hold & operator=(const mem_copy_owners_hold &) = delete;")
+
+# Each is a way to wait, sleep, abort or copy through a path that does; matched on the comment-stripped body.
+FORBIDDEN = (
+    (r"\bwait\s*\(", "an event wait"),
+    (r"\bwait_and_throw\b", "an event wait"),
+    (r"\bwait_deps\s*\(", "a dependency wait"),
+    (r"\bstaged_wait_\w+\s*\(", "a census-wrapped wait"),
+    (r"\bsleep_for\b|\bsleep_until\b|\busleep\b", "a sleep"),
+    (r"\bGGML_ABORT\b", "an abort"),
+    (r"\bhost_task\b", "a host_task, which holds every later command on the queue until a runtime thread runs it"),
+    (r"\bext_oneapi_submit_barrier\b", "a queue barrier"),
+    (r"\bcatch\b", "a handler"),
+    (r"\bmem_copy_submit\s*\(|\bmem_copy_async\s*\(|\bmem_copy\s*\(", "a copy path with a staged branch that waits"),
+    (r"\balloc_pinned_stage_handle_terminal\b|\bk_stage_alloc_retries\b", "a stage that retries with a sleep"),
+    (r"\bstaged_copy_note\s*\(", "a staged-copy note, which counts mem_copy_submit's synchronous branches only"),
+    (r"\bretain_handles_until_event\s*\(", "a publication that releases its owners when it throws"),
+)
+STAGE_CALL = (r'alloc_pinned_stage_handle\(\s*size\s*,\s*copy_queue\s*,\s*dst_device\s*,\s*"[^"]+"\s*,\s*false\s*,'
+              r'\s*&stage\s*\)')
+REFUSAL = "{ *refused = true; return sycl::event{}; }"
+CLEAR = "*refused = false;"
+# Every name the body may call. Each was read and waits for nothing on this path (mem_copy_direct_submit waits only in
+# its host-to-host branch, which a device destination never takes). A new callee is added only after the same reading.
+CALLS = ("GGML_ASSERT", "alloc_pinned_stage_handle", "begin_retained_handle_publish", "device", "fetch_add", "if",
+         "mem_copy_direct_submit", "memcpy", "owner_metadata", "queue_device_or_host", "queue_for_device_or_fallback",
+         "require_resolved_range", "resolve", "retain_handles_until_event_or_keep",
+         "unified_cache_file_mapped_device_copy_note")
+RANGES = ('require_resolved_range("mem_copy_from_file_mapping", "destination", d, dst_offset, size);',
+          'require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);')
+RESOLVES = ("const resolved_ptr d = dst.resolve();", "const resolved_ptr s = src.resolve();")
+ASSERT_TERMS = ("refused != nullptr", "size != 0", "d.on_device", "!s.on_device", "src.owner_metadata(&src_owner)",
+                "src_owner.tier == alloc_tier::FILE_MAPPED")
+QUEUE = ("sycl::queue & copy_queue = (dst_device < 0 || queue_device_or_host(queue) == dst_device) ? queue : "
+         "queue_for_device_or_fallback(dst_device, queue);")
+DEVICE = "const int dst_device = dst.device();"
+NOTE = "unified_cache_file_mapped_device_copy_note(static_cast<const char *>(s.ptr) + src_offset);"
+READ = "std::memcpy(stage_ptr.ptr, static_cast<const char *>(s.ptr) + src_offset, size);"
+STAGE_HOST = "GGML_ASSERT(stage_ptr && !stage_ptr.on_device);"
+HOLD_DECL = "mem_copy_owners_hold hold;"
+HOLD_FILL = "hold.owners = { dst, src, stage };"
+SUBMIT = ('mem_copy_direct_submit(dst, dst_offset, stage, 0, size, copy_queue, deps, "sycl.memcpy.mem_ops", '
+          '"role=memcpy;path=file_mapping", "copy", file, line, function);')
+PUBLISH = "retain_handles_until_event_or_keep(hold.owners, event);"
+TICKET = "auto publish_ticket = begin_retained_handle_publish();"
+RETAINED = "g_stage_retained.fetch_add(1, std::memory_order_relaxed);"
+TAIL = "return event; }"
 
 
-def claim_bounce_never_waits(src: str) -> bool:
-    b = body(norm(strip_comments(src)), SIG)
-    return bool(b) and not any(t in b for t in FORBIDDEN) and all(norm(r) in b for r in REQUIRED)
+def strip_comments(text: str) -> str:
+    # One pass, so the comment that opens first wins: a `/*` inside a `//` comment is part of that comment.
+    return re.sub(r"//[^\n]*|/\*.*?\*/",
+                  lambda m: "" if m.group(0).startswith("//") else re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.S)
+
+
+def flat(text: str) -> str:
+    # Whitespace collapsed, and none kept just inside parentheses, so a wrapped call reads as one line.
+    text = re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\( ", "(", re.sub(r" \)", ")", text))
+
+
+def block_at(text: str, open_at: int) -> str:
+    depth = 0
+    for i in range(open_at, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_at:i + 1]
+    return ""
+
+
+def flat_definition(code: str, head: str) -> str:
+    """The flattened definition whose flattened text starts with `head` (which ends at its opening brace), or ""."""
+    text = flat(code)
+    at = text.find(head)
+    if at < 0:
+        return ""
+    return head[:-1] + block_at(text, at + len(head) - 1)
+
+
+def find_once(body: str, needle: str, what: str, errors: list) -> int:
+    n = body.count(needle)
+    if n != 1:
+        errors.append("%s: wants %r exactly once, found %d" % (what, needle, n))
+        return -1
+    return body.find(needle)
+
+
+def check(mo: str, moh: str) -> list:
+    errors = []
+    hpp = flat(strip_comments(moh))
+    if DECL not in hpp:
+        errors.append("declared: mem-ops.hpp declares no %s with the caller-site defaults (wants %r)" % (NAME, DECL))
+    code = strip_comments(mo)
+    fn = flat_definition(code, DEF_HEAD)
+    if not fn:
+        errors.append("defined: mem-ops.cpp defines no %s with the expected parameters (wants %r)" % (NAME, DEF_HEAD))
+        return errors
+    body = fn[len(DEF_HEAD) - 1:]
+
+    for pattern, what in FORBIDDEN:
+        found = re.search(pattern, body)
+        if found:
+            errors.append("no wait: the body makes %s (%r)" % (what, found.group(0)))
+    unlisted = sorted(set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", body)) - set(CALLS))
+    if unlisted:
+        errors.append("no wait: the body calls %s, outside the reviewed list CALLS (a wait could hide there)"
+                      % ", ".join(unlisted))
+
+    stages = re.findall(r"\balloc_pinned_stage_handle\s*\(", body)
+    stage = re.search(r"if \(!" + STAGE_CALL + r"\) ", body)
+    if len(stages) != 1 or not stage:
+        errors.append("one stage, asked once: wants one call matching %r inside `if (!...)`, found %d calls"
+                      % (STAGE_CALL, len(stages)))
+        return errors
+    if not body.startswith(REFUSAL, stage.end()):
+        errors.append("refusal: a refused stage does not set *refused and return an empty event (wants %r)" % REFUSAL)
+    if body.count("*refused = true;") != 1:
+        errors.append("refusal: *refused is set true somewhere other than the refused stage")
+    clear = find_once(body, CLEAR, "refusal", errors)
+    if clear >= 0 and clear > stage.start():
+        errors.append("refusal: *refused is cleared after the stage is asked for")
+
+    for needle in RESOLVES + RANGES:
+        find_once(body, needle, "contract", errors)
+    asserted = re.search(r"GGML_ASSERT\(([^;]*src_owner[^;]*)\);", body)
+    terms = asserted.group(1).split(" && ") if asserted else []
+    for term in ASSERT_TERMS:
+        if term not in terms:
+            errors.append("contract: the caller's assert does not require %r" % term)
+    if asserted and clear >= 0 and asserted.start() > clear:
+        errors.append("contract: *refused is written before the assert that checks it is not null")
+
+    device = find_once(body, DEVICE, "copy queue", errors)
+    queue = find_once(body, QUEUE, "copy queue", errors)
+    if 0 <= queue < device or (queue >= 0 and queue > stage.start()):
+        errors.append("copy queue: the queue is not chosen from the destination's device before the stage is asked for")
+
+    note = find_once(body, NOTE, "note", errors)
+    host = find_once(body, STAGE_HOST, "order", errors)
+    read = find_once(body, READ, "order", errors)
+    decl = find_once(body, HOLD_DECL, "ownership", errors)
+    fill = find_once(body, HOLD_FILL, "ownership", errors)
+    submit = find_once(body, SUBMIT, "order", errors)
+    publish = find_once(body, PUBLISH, "ownership", errors)
+    ticket = find_once(body, TICKET, "ownership", errors)
+    retained = find_once(body, RETAINED, "ownership", errors)
+    if min(note, host, read, decl, fill, submit, publish, ticket, retained) < 0:
+        return errors
+    if not stage.end() < note < submit:
+        errors.append("note: the note is not made after the stage is had and before the submission")
+    if not stage.end() < host < read < submit:
+        errors.append("order: the mapping is not read into a host stage after the stage is had and before the "
+                      "submission")
+    if not decl < fill < submit < publish < retained:
+        errors.append("ownership: the owners are not held before the submission and published after it")
+    if ticket > submit:
+        errors.append("ownership: the publish ticket is taken after the submission")
+    if not body.endswith(TAIL):
+        errors.append("ownership: the body does not end by returning the copy's event")
+
+    hold = flat_definition(code, HOLD_HEAD)
+    if not hold:
+        errors.append("ownership: mem-ops.cpp defines no %r" % HOLD_HEAD)
+        return errors
+    if "std::vector<mem_handle> owners;" not in hold or HOLD_DTOR not in hold:
+        errors.append("ownership: the hold's destructor does not keep the owners a throw left (wants %r)" % HOLD_DTOR)
+    for needle in HOLD_NO_COPY:
+        if needle not in hold:
+            errors.append("ownership: the hold can be copied, so two copies would keep the same owners (%r)" % needle)
+    return errors
+
+
+def sub(pattern: str, repl: str, count: int = 1):
+    def mutate(text: str) -> str:
+        return re.sub(pattern, repl, text, count=count, flags=re.S)
+    return mutate
+
+
+def chain(*edits):
+    def mutate(text: str) -> str:
+        for edit in edits:
+            text = edit(text)
+        return text
+    return mutate
+
+
+FN = r"(sycl::event mem_copy_from_file_mapping_async\([^)]*\) \{.*?)"
+# The submission statement, through its closing `function);`: its own arguments hold a `;` inside a string.
+SUBMIT_STMT = r"(\n    const sycl::event event =\n.*?file, line, function\);)"
+NOTE_LINE = "\n    unified_cache_file_mapped_device_copy_note(static_cast<const char *>(s.ptr) + src_offset);"
+
+
+def mutants() -> dict:
+    return {
+        "the deps waited on the host before the read": sub(
+            FN + r"(\n    std::memcpy\(stage_ptr\.ptr)",
+            r"\1\n    staged_wait_deps(deps, MEM_COPY_STAGED_WAIT_KIND_H2D_DEPS, file, line);\2"),
+        "the deps waited through the static sycl::event::wait": sub(
+            FN + r"(\n    std::memcpy\(stage_ptr\.ptr)", r"\1\n    sycl::event::wait(deps);\2"),
+        "the deps waited in a helper": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\nstatic void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(FN + r"(\n    std::memcpy\(stage_ptr\.ptr)", r"\1\n    settle_deps(deps);\2")),
+        "the copy's event waited before the return": sub(
+            FN + r"(\n    return event;\n\})", r"\1\n    event.wait_and_throw();\2"),
+        "the stage asked for with retries": sub(
+            FN + r"(/\*require_host_usm_base=\*/false, &stage)\)", r"\1\2, k_stage_alloc_retries)"),
+        "the terminal stage, which sleeps between retries": sub(
+            FN + r"alloc_pinned_stage_handle\(size, copy_queue",
+            r"\1alloc_pinned_stage_handle_terminal(size, copy_queue"),
+        "a refused stage aborts": sub(
+            FN + r"\*refused = true;\n        return sycl::event\{\};",
+            r'\1GGML_ABORT("[MEM-OPS] no stage for a file-mapping copy");'),
+        "a refused stage is not reported": sub(FN + r"\n        \*refused = true;", r"\1"),
+        "a refused stage returns a submitted copy's event": sub(
+            FN + r"(\*refused = true;\n        )return sycl::event\{\};",
+            r"\1return mem_copy_direct_submit(dst, dst_offset, src, src_offset, size, copy_queue, deps, "
+            r'"sycl.memcpy.mem_ops", "role=memcpy;path=file_mapping", "copy", file, line, function);'),
+        "*refused never cleared": sub(FN + r"\n    \*refused = false;", r"\1"),
+        "*refused also set on success": sub(FN + r"(\n    return event;\n\})", r"\1\n    *refused = true;\2"),
+        "the tier not checked": sub(r" &&\n\s*src_owner\.tier == alloc_tier::FILE_MAPPED", ""),
+        "the source range not checked": sub(
+            r'\n    require_resolved_range\("mem_copy_from_file_mapping", "source", s, src_offset, size\);', ""),
+        "the caller's queue taken whatever its device": sub(
+            FN + r"sycl::queue & copy_queue = \(dst_device < 0 \|\| [^;]*;", r"\1sycl::queue & copy_queue = queue;"),
+        "the deps dropped from the copy": sub(FN + r"(stage, 0, size, copy_queue, )deps,", r"\1\2{},"),
+        "the copy made by mem_copy_async": sub(
+            FN + r"mem_copy_direct_submit\(dst, dst_offset, stage, 0, size, copy_queue, deps,"
+            r".*?file, line, function\);",
+            r"\1mem_copy_async(dst, dst_offset, stage, 0, size, copy_queue, deps, file, line, function);"),
+        "the copy counted in the other copies' profiler row": sub(
+            FN + r'"role=memcpy;path=file_mapping"', r'\1"role=memcpy;path=mem_ops"'),
+        "the copy names mem-ops.cpp, not its caller": sub(
+            FN + r'("copy", )file, line, function\);', r"\1\2__FILE__, __LINE__, __func__);"),
+        "a staged copy noted": sub(
+            FN + r"(\n    unified_cache_file_mapped_device_copy_note)",
+            r"\1\n    staged_copy_note(/*device_to_host=*/false);\2"),
+        "the note dropped": sub(
+            FN + r"\n    unified_cache_file_mapped_device_copy_note\([^;]*;", r"\1"),
+        "the note made before the stage is had": chain(
+            sub(FN + re.escape(NOTE_LINE), r"\1"),
+            sub(FN + r"(\n    mem_handle stage;)", r"\1" + NOTE_LINE + r"\2")),
+        "the note made after the submission": chain(
+            sub(FN + re.escape(NOTE_LINE), r"\1"),
+            sub(FN + SUBMIT_STMT, r"\1\2" + NOTE_LINE)),
+        "the mapping read after the submission": sub(
+            FN + r"(\n    std::memcpy\(stage_ptr\.ptr[^;]*;)(.*?)" + SUBMIT_STMT, r"\1\3\4\2"),
+        "the owners held in a plain struct, which releases them on a throw": sub(
+            FN + r"\n    mem_copy_owners_hold hold;", r"\1\n    struct { std::vector<mem_handle> owners; } hold;"),
+        "the stage left out of the hold": sub(r"hold\.owners = \{ dst, src, stage \};", "hold.owners = { dst, src };"),
+        "the owners held only after the submission": sub(
+            r"(\n    hold\.owners = \{ dst, src, stage \};)(\n    //[^\n]*)?" + SUBMIT_STMT, r"\2\3\1"),
+        "the publish ticket taken after the submission": chain(
+            sub(FN + r"\n    auto\s+publish_ticket\s*= begin_retained_handle_publish\(\);", r"\1"),
+            sub(FN + SUBMIT_STMT, r"\1\2\n    auto publish_ticket = begin_retained_handle_publish();")),
+        "a publication that releases on a throw": sub(
+            r"retain_handles_until_event_or_keep\(hold\.owners, event\);",
+            "retain_handles_until_event(std::move(hold.owners), event);"),
+        "the hold releases what a throw left behind": sub(
+            r"(~mem_copy_owners_hold\(\) \{\n        if \(!owners\.empty\(\) && )"
+            r"!keep_handles_after_failed_wait\(owners\)", r"\1true"),
+        "the hold can be copied": sub(
+            r"\n    mem_copy_owners_hold\(const mem_copy_owners_hold &\)\s*= delete;", ""),
+        "no publish ticket": sub(FN + r"\n    auto\s+publish_ticket\s*= begin_retained_handle_publish\(\);", r"\1"),
+        "the stage not counted as retained": sub(
+            FN + r"\n    g_stage_retained\.fetch_add\(1, std::memory_order_relaxed\);", r"\1"),
+    }
+
+
+def hpp_mutants() -> dict:
+    return {
+        "the declaration dropped": sub(r"sycl::event mem_copy_from_file_mapping_async\([^;]*;\n", ""),
+        "the declaration without its caller-site defaults": sub(
+            r"(sycl::event mem_copy_from_file_mapping_async\([^;]*?const char \*\s+file)\s*= __builtin_FILE\(\)",
+            r"\1"),
+    }
+
+
+def benign() -> dict:
+    # Edits the contract must accept: the forbid-list reads comment-stripped text, and clang-format may wrap a call.
+    return {
+        "a comment in the body that names wait() and sleep_for": sub(
+            FN + r"(\n    \*refused = false;)", r"\1\n    // nothing here may wait() or sleep_for a stage\2"),
+        "the submission wrapped another way": sub(
+            r"mem_copy_direct_submit\(dst, dst_offset, stage, 0, size, copy_queue, deps, "
+            r"\"sycl\.memcpy\.mem_ops\",\n\s*",
+            'mem_copy_direct_submit(\n        dst, dst_offset, stage, 0, size, copy_queue, deps, '
+            '"sycl.memcpy.mem_ops", '),
+    }
+
+
+def self_test(mo: str, moh: str) -> int:
+    failed = 0
+    if "x" not in strip_comments("// a /* b\nx\n/* c */"):
+        print("self-test FAIL: strip_comments blanks the code after a `/*` inside a `//` comment")
+        failed += 1
+    for name, edit in benign().items():
+        edited = edit(mo)
+        if edited == mo:
+            print("self-test FAIL: benign case '%s' did not apply" % name)
+            failed += 1
+            continue
+        errors = check(edited, moh)
+        if errors:
+            print("self-test FAIL: benign case '%s' was rejected: %s" % (name, "; ".join(errors)))
+            failed += 1
+    for name, mutate in mutants().items():
+        mutated = mutate(mo)
+        if mutated == mo:
+            print("self-test FAIL: mutant '%s' did not apply" % name)
+            failed += 1
+        elif not check(mutated, moh):
+            print("self-test FAIL: mutant '%s' was not caught" % name)
+            failed += 1
+    for name, mutate in hpp_mutants().items():
+        mutated = mutate(moh)
+        if mutated == moh:
+            print("self-test FAIL: mutant '%s' did not apply" % name)
+            failed += 1
+        elif not check(mo, mutated):
+            print("self-test FAIL: mutant '%s' was not caught" % name)
+            failed += 1
+    if failed == 0:
+        print("file-mapping copy source contract: self-test PASS (%d mutants, %d benign)" %
+              (len(mutants()) + len(hpp_mutants()), len(benign())))
+    return failed
+
+
+def main() -> int:
+    mo = MO.read_text()
+    moh = MOH.read_text()
+    if "--self-test" in sys.argv and self_test(mo, moh) != 0:
+        return 1
+    errors = check(mo, moh)
+    for e in errors:
+        print("FAIL: " + e)
+    if errors:
+        return 1
+    print("file-mapping copy source contract: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 ```
-- `staged_copy_note(/*device_to_host=*/false);` reads `staged_copy_note();` after `strip_comments`, so the pin must
-  match the stripped form. Read `strip_comments` in admit-source.py 154 and write the pin to suit it.
-- Command: `python3 tests/test-sycl-mem-copy-mapped-bounce-source.py --self-test`. It fails because the function does
-  not exist.
+Register it in tcm. The anchor is the end of the `test-sycl-mem-ops-host-provenance-source` block (tcm 1335-1336):
+```cmake
+    set_tests_properties(test-sycl-mem-ops-host-provenance-source PROPERTIES
+        LABELS "sycl;source;source-contract;hostonly;python" TIMEOUT 120)
+```
+Insert this block after it, before `# Host MoE experts must read the activation row of their own slot, not row 0`:
+```cmake
+    # A copy from a file mapping to a device goes through one pinned stage of its own: it waits for no event, never
+    # sleeps, reports a missing stage instead of aborting, and keeps every owner it reads until the copy's event. A
+    # GPU run shows only that the bytes arrive. Run WITH --self-test so each pin is proven to catch its mutant.
+    add_test(NAME test-sycl-mem-copy-mapped-bounce-source
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-mem-copy-mapped-bounce-source.py --self-test)
+    set_tests_properties(test-sycl-mem-copy-mapped-bounce-source PROPERTIES
+        LABELS "sycl;source;source-contract;hostonly;python" TIMEOUT 120)
+```
+The labels and the `--self-test` argument are the mem-ops contracts' (tcm 1312-1336). The script reads
+two source files and loads no model, so it needs none of the labels the full sweep excludes
+(`.claude/rules/ctest-registration.md`: a model loader carries `model`, `cache` or `mem-handle`), and
+`scripts/check-ctest-safety-net.sh` has nothing to name: no fixture, no `model` label.
 
-GREEN (mo):
+Run, with miniconda first on `PATH`:
+`python3 tests/test-sycl-mem-copy-mapped-bounce-source.py; echo "rc=$?"`. Measured at `d4afdf0442`:
+```
+FAIL: declared: mem-ops.hpp declares no mem_copy_from_file_mapping_async with the caller-site defaults (wants '...')
+FAIL: defined: mem-ops.cpp defines no mem_copy_from_file_mapping_async with the expected parameters (wants '...')
+rc=1
+```
+Each `'...'` stands for the declaration or the definition head the script prints in full. The function is absent, so
+both pins fail. The script found both files: a missing file would raise `FileNotFoundError`, not print a `FAIL:` line.
+`--self-test` at RED fails too (rc 1), because no case applies: each of the 2 benign cases prints
+`self-test FAIL: benign case '...' did not apply` and each of the 34 mutants
+`self-test FAIL: mutant '...' did not apply`. The registered ctest is red at this commit.
+
+Commit (the RED commit below).
+
+*Step 2 (GREEN).*
+
+(a) moh: the declaration. The anchor is the offset `mem_copy_async` declaration (moh 40-49), which ends:
 ```cpp
-// A file mapping's bytes copied to the device through one pinned stage (docs/design/sycl-mmap-host-tier.md §5.3):
-// the CPU reads the mapping into the stage now, on this thread, and the H2D runs behind `deps` on the device, so
-// nothing here waits on an event. The mapping is read-only, so no dep guards the read. The stage is the copy's own
-// and is freed when the H2D completes. A refused stage is the caller's to handle: `*refused` and an empty event.
+                           const char *                     file     = __builtin_FILE(),
+                           int                              line     = __builtin_LINE(),
+                           const char *                     function = __builtin_FUNCTION());
+```
+Insert after it, and a blank line, before `sycl::event mem_fill_async(const mem_handle &               h,`:
+```cpp
+// A range of a file mapping copied to a device through one pinned stage, with no host wait: the calling thread reads
+// the mapping into a fresh EXPERT_STAGING stage of the whole size, and the stage-to-device copy runs on the device
+// behind `deps`. `src` must retain the FILE_MAPPED owner (the mapping's own handle, or a copy or slice of it; a lease
+// on a cache entry served from the mapping retains none), `src_offset` counts from `src`'s first byte (a slice's start,
+// not the mapping's), the range must lie in a mapped segment, and `dst` must resolve on a device. The returned event
+// completes when `dst` holds the bytes, and the stage, `src` and `dst` are retained until it does. When no stage can be
+// had nothing is copied: `*refused` is set and the returned event is an empty one that orders nothing, so a caller
+// tests `*refused` before it chains a reader on the event. The read faults in any page of the file that is not in the
+// page cache, on the calling thread, and a file truncated under the mapping raises SIGBUS there.
+sycl::event mem_copy_from_file_mapping_async(const mem_handle &               dst,
+                                             size_t                           dst_offset,
+                                             const mem_handle &               src,
+                                             size_t                           src_offset,
+                                             size_t                           size,
+                                             sycl::queue &                    queue,
+                                             const std::vector<sycl::event> & deps,
+                                             bool *                           refused,
+                                             const char *                     file     = __builtin_FILE(),
+                                             int                              line     = __builtin_LINE(),
+                                             const char *                     function = __builtin_FUNCTION());
+```
+
+(b) moh: the census comment (moh 152-157). Replace its last two lines (moh 156-157)
+```cpp
+// a caller reads its own thread's delta around its own copies to learn whether they were direct. The submitting
+// thread prints its own on each [MOE-HOSTPATH-WAITS] line and then resets it.
+```
+with
+```cpp
+// a caller reads its own thread's delta around its own copies to learn whether they were direct. A copy through
+// mem_copy_from_file_mapping_async is in neither: it takes no staged branch and waits for nothing, though it goes
+// through a stage. The submitting thread prints its own on each [MOE-HOSTPATH-WAITS] line and then resets it.
+```
+
+(c) moh: the terminal wrapper's comment (moh 204-208). Replace
+```cpp
+// mapped-parity report's read-back stage.  The staging sites inside mem-ops.cpp
+// still call the static alloc_pinned_stage_handle() directly with
+// k_stage_alloc_retries, and that is deliberate rather than a
+// half-finished migration: they are in the same TU as the static, so routing
+// them through this exported wrapper would add a call layer and buy nothing.
+```
+with
+```cpp
+// mapped-parity report's read-back stage.  The staging sites inside mem-ops.cpp
+// still call the static alloc_pinned_stage_handle() directly, with
+// k_stage_alloc_retries on a terminal attempt (mem_copy_from_file_mapping_async
+// makes no attempt of that kind: it refuses instead of sleeping), and that is
+// deliberate rather than a half-finished migration: they are in the same TU as
+// the static, so routing them through this exported wrapper would add a call
+// layer and buy nothing.
+```
+
+(d) mo: the hold and the function. The anchor is the end of the offset `mem_copy_async` overload (mo 1320-1321):
+```cpp
+    return mem_copy_submit(dst, dst_offset, src, src_offset, size, queue, deps, true, file, line, function);
+}
+```
+Insert after it, and a blank line, before `sycl::event mem_fill_async(const mem_handle &               h,` (mo 1323):
+```cpp
+namespace {
+
+// The owners a submitted copy reads or writes, held from just before its submission. A publication that succeeds
+// takes them all for the retained store, which releases them after the copy's event. A submission or a publication
+// that throws leaves them here (retain_handles_until_event_or_keep takes nothing then) while the copy may be running,
+// so they are kept, not released: parked by keep_handles_after_failed_wait, or leaked when even that fails. Nothing
+// here waits.
+struct mem_copy_owners_hold {
+    std::vector<mem_handle> owners;
+
+    mem_copy_owners_hold()                                         = default;
+    mem_copy_owners_hold(const mem_copy_owners_hold &)             = delete;
+    mem_copy_owners_hold & operator=(const mem_copy_owners_hold &) = delete;
+
+    ~mem_copy_owners_hold() {
+        if (!owners.empty() && !keep_handles_after_failed_wait(owners)) {
+            GGML_LOG_ERROR(
+                "[MEM-OPS] %zu owners of a submitted copy could not be kept after a throw; they are released\n",
+                owners.size());
+        }
+    }
+};
+
+}  // namespace
+
 sycl::event mem_copy_from_file_mapping_async(const mem_handle &               dst,
                                              size_t                           dst_offset,
                                              const mem_handle &               src,
@@ -20755,61 +21432,401 @@ sycl::event mem_copy_from_file_mapping_async(const mem_handle &               ds
                                              const char *                     file,
                                              int                              line,
                                              const char *                     function) {
-    *refused            = false;
-    auto publish_ticket = begin_retained_handle_publish();
-    resolved_ptr d      = dst.resolve();
-    resolved_ptr s      = src.resolve();
+    // Held to the return, so a graph-boundary drain does not report clear between the submission and the publication.
+    auto               publish_ticket = begin_retained_handle_publish();
+    const resolved_ptr d              = dst.resolve();
+    const resolved_ptr s              = src.resolve();
     require_resolved_range("mem_copy_from_file_mapping", "destination", d, dst_offset, size);
     require_resolved_range("mem_copy_from_file_mapping", "source", s, src_offset, size);
-    alloc_metadata md{};
-    GGML_ASSERT(d.on_device && !s.on_device && src.owner_metadata(&md) && md.tier == alloc_tier::FILE_MAPPED);
-    unified_cache_file_mapped_device_copy_note(static_cast<const char *>(s.ptr) + src_offset);
-    // d.on_device is asserted above; mem_copy_submit derives the destination device the same way (mo 1061).
-    const int  dst_device = dst.device();
+    // The caller's contract, asserted rather than refused: somewhere to report a refusal, bytes to copy, a device
+    // destination, and a host source whose retained owner is a file mapping.
+    alloc_metadata src_owner{};
+    GGML_ASSERT(refused != nullptr && size != 0 && d.on_device && !s.on_device && src.owner_metadata(&src_owner) &&
+                src_owner.tier == alloc_tier::FILE_MAPPED);
+    *refused = false;
+
+    // The queue mem_copy_submit copies a host source on: the caller's when it is on the destination's device.
+    const int     dst_device = dst.device();
+    sycl::queue & copy_queue = (dst_device < 0 || queue_device_or_host(queue) == dst_device) ?
+                                   queue :
+                                   queue_for_device_or_fallback(dst_device, queue);
+
+    // One stage of the whole size, asked for once. mem_copy_submit's staged branch caps its stage at 64 MiB, waits for
+    // each chunk before it refills the stage, and sleeps between its retries; a refusal here leaves the caller to skip
+    // or defer the copy instead.
     mem_handle stage;
-    if (!alloc_pinned_stage_handle(size, queue, dst_device, "mem-copy-file-mapping", false, &stage, 0)) {
+    if (!alloc_pinned_stage_handle(size, copy_queue, dst_device, "mem-copy-file-mapping",
+                                   /*require_host_usm_base=*/false, &stage)) {
         *refused = true;
-        return {};
+        return sycl::event{};
     }
-    staged_copy_note(/*device_to_host=*/false);
-    resolved_ptr stage_ptr = stage.resolve();
+    // Noted once the copy is certain to be made: this path does not reach mem_copy_submit, whose entry notes the rest.
+    unified_cache_file_mapped_device_copy_note(static_cast<const char *>(s.ptr) + src_offset);
+    const resolved_ptr stage_ptr = stage.resolve();
+    GGML_ASSERT(stage_ptr && !stage_ptr.on_device);
+    // The mapping's segments are read-only, so nothing on the host orders this read; `deps` order only the device's
+    // write into `dst`.
     std::memcpy(stage_ptr.ptr, static_cast<const char *>(s.ptr) + src_offset, size);
-    sycl::event event = mem_copy_direct_submit(dst, dst_offset, stage, 0, size, queue, deps, "sycl.memcpy.mem_ops",
-                                               "role=memcpy;path=file_mapping", "copy", file, line, function);
-    retain_handles_until_event({ dst, src, stage }, event, std::move(publish_ticket));
+
+    mem_copy_owners_hold hold;
+    hold.owners = { dst, src, stage };
+    // A profiler row of its own (the metadata is part of a row's key), so a profile tells the bounce from other copies.
+    const sycl::event event =
+        mem_copy_direct_submit(dst, dst_offset, stage, 0, size, copy_queue, deps, "sycl.memcpy.mem_ops",
+                               "role=memcpy;path=file_mapping", "copy", file, line, function);
+    retain_handles_until_event_or_keep(hold.owners, event);
+    g_stage_retained.fetch_add(1, std::memory_order_relaxed);
     return event;
 }
 ```
-- The device derivation is `mem_copy_submit`'s (mo 1061: `d.on_device ? dst.device() : mem_handle::HOST_DEVICE`),
-  reduced to its device arm by the assert. The queue is the caller's, as `mem_copy_submit` takes it.
-- `GGML_ASSERT` on a caller contract is the codebase's form. It is not a recoverable refusal.
-- The declaration takes the three defaulted `__builtin_FILE()`, `__builtin_LINE()` and `__builtin_FUNCTION()`
-  parameters, as mo.hpp 14-19 asks.
+Notes on this block:
+- Every name it uses is already in scope above the insertion point:
+  - mo: `require_resolved_range` 55-64, `queue_device_or_host` 80, `queue_for_device_or_fallback` 121,
+    `g_stage_retained` 335, `alloc_pinned_stage_handle` 531, `mem_copy_direct_submit` 954;
+  - mh, which moh includes: `begin_retained_handle_publish` 920, `retain_handles_until_event_or_keep` 983,
+    `keep_handles_after_failed_wait` 995;
+  - uch, which mo already calls at 1058: `unified_cache_file_mapped_device_copy_note`.
+- `mem_copy_owners_hold` sits in an anonymous namespace inside `ggml_sycl`: its destructor is inline, and a second
+  struct of that name in another TU would otherwise be an ODR violation no linker reports.
+- `GGML_ASSERT` on a broken caller contract is the codebase's form (mo 1151 asserts the stage the same way). It is not
+  the refusal: the refusal is only a stage that cannot be had.
+- The destructor neither throws nor waits. `keep_handles_after_failed_wait` is `noexcept`, and `GGML_LOG_ERROR` is the
+  only other call.
+- C++17: no designated initializer, and `alloc_metadata src_owner{}` is value-initialised.
 
-**Commit:** `sycl: copy a file mapping's bytes to the device through a pinned stage with no host wait`
-Paths: `ggml/src/ggml-sycl/mem-ops.cpp ggml/src/ggml-sycl/mem-ops.hpp tests/test-sycl-mem-copy-mapped-bounce-source.py tests/CMakeLists.txt ggml/src/ggml-sycl/ggml-sycl.cpp ggml/src/ggml-sycl/ggml-sycl-test.hpp ggml/src/ggml-sycl/tests/test-moe-expert-loan.cpp`
-(the last three hold the lead-run probe case, beside T12's)
+(e) uch: the chokepoint comment (uch 10375-10379). Replace
+```cpp
+// default copy do), mem_copy_ptr_async, and stream_dma's custom copy_fn. A copy through any other path is not counted.
 ```
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+with
+```cpp
+// default copy do), mem_copy_ptr_async, mem_copy_from_file_mapping_async (only a copy that got its stage), and
+// stream_dma's custom copy_fn. A copy through any other path is not counted.
 ```
+
+(f) design: two bullets.
+- In §5.3's Gates list, after `` - `mem_copy`, `mem_copy_async` and `mem_copy_ptr_async` (`mem-ops.hpp:13-62`); ``
+  (design 4244), insert:
+```markdown
+  - `mem_copy_from_file_mapping_async` (`mem-ops.hpp`), for a copy that got
+    its stage;
+```
+- In §5.4, after the bullet **When it engages.**, which ends `take the direct-copy path instead.` (design 4289-4292),
+  insert:
+```markdown
+- **`mem_copy_from_file_mapping_async`** is the bounce without the waits: one
+  `EXPERT_STAGING` stage of the whole copy, asked for once, filled on the
+  calling thread and copied to the device behind the caller's events. It waits
+  for no event and never sleeps; when no stage can be had it copies nothing
+  and reports a refusal. Its footprint is the copy's size per copy in flight,
+  held until that copy's event.
+```
+
+(g) `tests/test-sycl-memcpy-site-census-source.py`: the comment in `check_site` (228-229). Replace
+```python
+    # No defaults at all: every caller is in mem_copy_submit and must pass the site it was handed, so a
+    # default here could only ever name mem-ops.cpp. Without one the compiler rejects a call that forgets it.
+```
+with
+```python
+    # No defaults at all: every caller is in mem-ops.cpp (mem_copy_submit and mem_copy_from_file_mapping_async) and
+    # must pass the site it was handed, so a default here could only ever name mem-ops.cpp. Without one the compiler
+    # rejects a call that forgets it.
+```
+
+(h) fmb, the device case.
+- The header (fmb 2-3). Replace
+```cpp
+// mem_copy of a mapped source takes the bounce, and the outside-materialization counter counts a device-bound copy of
+// mapped bytes at each named chokepoint outside a materialization and none inside one
+```
+  with
+```cpp
+// mem_copy of a mapped source takes the bounce, mem_copy_from_file_mapping_async copies one through its own stage with
+// no staged branch, and the outside-materialization counter counts a device-bound copy of mapped bytes at each named
+// chokepoint outside a materialization and none inside one
+```
+- The `outside` bullet's tail (fmb 18-20). Replace
+```cpp
+//   exactly 1: mem_copy, mem_copy_async, mem_copy_ptr_async and unified_cache::copy_to_device_async. stream_dma refuses
+//   a mapped source before it copies, so its chokepoint moves the counter by 0 here. Then the `[FILE-MAPPED] counters:`
+//   line prints, and its two fields read the two counters.
+```
+  with (the `outside` bullet's tail, then a new bullet)
+```cpp
+//   exactly 1: mem_copy, mem_copy_async, mem_copy_ptr_async, unified_cache::copy_to_device_async and
+//   mem_copy_from_file_mapping_async. stream_dma refuses a mapped source before it copies, so its chokepoint moves the
+//   counter by 0 here. Then the `[FILE-MAPPED] counters:` line prints, and its two fields read the two counters.
+// - "from-file-mapping": mem_copy_from_file_mapping_async copies a range of the mapping that starts and ends inside a
+//   page into an offset of the filled device buffer, with a materialization scope open. The buffer reads back the
+//   file's bytes in the range and the fill outside it, the submitting thread's staged-copy census does not move (the
+//   copy takes no staged branch, and "bounce" shows the census counting one), and neither does the counter.
+```
+- In `run_outside`'s `copy_through` lambda, after the `copy_to_device_async` branch (fmb 150-151:
+  `f.cache->copy_to_device_async_for_testing(f.dst_ptr, f.mapped, bytes).wait_and_throw();`), insert the branch:
+```cpp
+        } else if (std::strcmp(name, "mem_copy_from_file_mapping_async") == 0) {
+            bool        refused = true;
+            sycl::event copied  = mem_copy_from_file_mapping_async(f.dst, 0, f.mapping, 0, bytes, q, {}, &refused);
+            c.expect(!refused, "mem_copy_from_file_mapping_async found no pinned stage");
+            if (!refused) {
+                copied.wait_and_throw();
+            }
+```
+  The case waits on the copy's event, as its siblings do (fmb 147, 149, 151): a test may wait, and the counter is read
+  after the copy is done.
+- `run_outside`'s `points` (fmb 165-171) becomes:
+```cpp
+    const chokepoint points[] = {
+        { "mem_copy",                         1 },
+        { "mem_copy_async",                   1 },
+        { "mem_copy_ptr_async",               1 },
+        { "copy_to_device_async",             1 },
+        { "mem_copy_from_file_mapping_async", 1 },
+        { "stream_dma",                       0 },
+    };
+```
+  clang-format realigns the whole table for the longer name.
+- Before `int run_case(const scratch_return_test::child_args & a) {` (fmb 202), after `run_outside`'s closing brace
+  (fmb 200) and the blank line after it, insert this function, followed by a blank line:
+```cpp
+int run_from_file_mapping(checks & c) {
+    bounce_fixture f;
+    if (!bounce_open(c, f)) {
+        return c.status();
+    }
+    sycl::queue & q          = f.cache->get_queue();
+    const size_t  page       = f.file.size / 16;
+    const size_t  src_offset = 3 * page + 5;
+    const size_t  dst_offset = page;
+    const size_t  bytes      = 8 * page + 11;
+    constexpr int fill       = 0x5a;
+    mem_fill(f.dst, fill, f.file.size, q);
+
+    const uint64_t staged_before  = mem_copy_staged_wait_census_this_thread().staged_h2d;
+    const uint64_t counter_before = unified_cache_file_mapped_device_copies_outside_materialization();
+    bool           refused        = true;
+    sycl::event    copied;
+    {
+        file_mapped_materialization_scope materialization;
+        copied = mem_copy_from_file_mapping_async(f.dst, dst_offset, f.mapping, src_offset, bytes, q, {}, &refused);
+    }
+    const uint64_t staged  = mem_copy_staged_wait_census_this_thread().staged_h2d - staged_before;
+    const uint64_t counted = unified_cache_file_mapped_device_copies_outside_materialization() - counter_before;
+    if (refused) {
+        c.void_case("mem_copy_from_file_mapping_async found no pinned stage of " + std::to_string(bytes) + " bytes");
+        return c.status();
+    }
+    copied.wait_and_throw();
+    c.expect(staged == 0, "mem_copy_from_file_mapping_async took " + std::to_string(staged) +
+                              " staged host->device branch(es), expected 0");
+    c.expect(counted == 0, "mem_copy_from_file_mapping_async inside a materialization moved the counter by " +
+                               std::to_string(counted) + ", expected 0");
+
+    std::vector<uint8_t> out(f.file.size, 0);
+    mem_copy(mem_handle::from_direct(out.data(), GGML_LAYOUT_AOS, false, mem_handle::HOST_DEVICE, f.file.size), f.dst,
+             f.file.size, q);
+    for (size_t i = 0; i < f.file.size; ++i) {
+        const bool          in_range = i >= dst_offset && i < dst_offset + bytes;
+        const unsigned char want =
+            in_range ? file_mapped_test::pattern(src_offset + (i - dst_offset)) : static_cast<unsigned char>(fill);
+        if (out[i] != want) {
+            c.fail("the device buffer reads byte " + std::to_string(i) + " back as " + std::to_string(out[i]) +
+                   ", expected " + std::to_string(want) + (in_range ? " (the file's)" : " (the fill)"));
+            break;
+        }
+    }
+    fprintf(stderr, "[FILE-MAPPED-BOUNCE] from-file-mapping bytes=%zu staged_h2d_delta=%llu counter_delta=%llu\n",
+            bytes, static_cast<unsigned long long>(staged), static_cast<unsigned long long>(counted));
+    return c.status();
+}
+```
+- In `run_case`, after the `outside` branch (fmb 213-215), insert:
+```cpp
+    if (a.case_name == "from-file-mapping") {
+        return run_from_file_mapping(c);
+    }
+```
+- `main`'s list (fmb 223) becomes:
+```cpp
+    static const std::vector<const char *> all = { "bounce", "inside-materialization", "outside", "from-file-mapping" };
+```
+  The fixture file is 16 pages (`fixture_file file{ 16 }`, fmb 32; `fixture_file` sizes it as pages times
+  `sysconf(_SC_PAGESIZE)`, `file-mapped-test-common.hpp` 153-161), so `page` is the OS page. With 4 KiB pages
+  `bytes` = 32779, the range read is file bytes [12293, 45072), and the range written is device bytes [4096, 36875).
+  Both start and end inside a page. The fill (`0x5a`) is the negative control: the copy must write the range and
+  nothing outside it.
+
+Run `python3 tests/test-sycl-mem-copy-mapped-bounce-source.py --self-test; echo "rc=$?"`. Measured on the edited tree:
+```
+file-mapping copy source contract: self-test PASS (34 mutants, 2 benign)
+file-mapping copy source contract: PASS
+rc=0
+```
+
+*Step 3 (checks, every one from the worktree root with miniconda first on `PATH`).* Each exits 0 (measured on the
+edited tree, one at a time):
+- `python3 tests/test-sycl-mem-copy-mapped-bounce-source.py --self-test`
+- `python3 tests/test-sycl-mem-ops-host-provenance-source.py --self-test`
+- `python3 tests/test-sycl-mem-ops-staged-wait-census-source.py --self-test`
+- `python3 tests/test-sycl-moe-hostpath-no-host-wait-source.py --self-test`
+- `python3 tests/test-sycl-host-zone-boundary-owner-source.py --self-test`
+- `python3 -I tests/test-sycl-mapped-loader-source.py --self-test`
+- `python3 -I tests/test-sycl-c4-coverage-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-memcpy-site-census-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-mem-ops-host-scope-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-alloc-tier-census-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-buffer-base-alignment-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-fattn-packed-k-live-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-h2d-probe-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-host-role-routing-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-kernel-profiler-source-row-mem-ops.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-moe-stream-enqueue-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-window-path-submit-census-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-configure-refusal-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-marked-set-lock-order-gate.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-raw-mmap-allowlist-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-scratch-owner-end-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-scratch-trial-return-source.py`
+- `python3 -m pytest -q -p no:cacheprovider tests/test-sycl-timeline-flush-source.py`
+- `python3 tests/test-sycl-unified-private-seams.py` (the source half; the registered
+  `sycl-unified-private-seams` also reads the built library, so run it with ctest after step 4's
+  build: it loads nothing onto a device)
+- `python3 scripts/check-sycl-alloc-zone-contract.py --root .`
+- `GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py`
+- `python3 scripts/audit-sycl-static-storage.py --check`
+- `python3 tests/test-sycl-gate-registration-audit.py`
+
+*Step 4 (build, implementer).* In the task's worktree:
+```
+TMPDIR=$S/tmpdir-build-trwu PATH=/home/kainlan/miniconda3/bin:$PATH \
+    ./scripts/sycl-build.sh test-sycl-file-mapped-bounce
+```
+It builds `ggml-sycl` and the private fixtures, which compile mo, and the test, which compiles fmb. Then
+`ctest --test-dir build -R '^test-sycl-mem-copy-mapped-bounce-source$' --output-on-failure` after
+`source /opt/intel/oneapi/setvars.sh --force`. Do not run `test-sycl-file-mapped-bounce`: it is GPU work and the
+lead's.
+
+**Commits (path-scoped, messages written to a file, each ending with the implementer's own `Co-Authored-By:` trailer):**
+1. RED: `test(sycl): a copy from a file mapping must take one stage of its own and wait for nothing (llama.cpp-trwu)`
+   Paths: `tests/test-sycl-mem-copy-mapped-bounce-source.py tests/CMakeLists.txt`
+2. GREEN: `sycl: a file mapping's bytes reach the device through one pinned stage, with no host wait (llama.cpp-trwu)`
+   Paths: `ggml/src/ggml-sycl/mem-ops.cpp ggml/src/ggml-sycl/mem-ops.hpp ggml/src/ggml-sycl/unified-cache.hpp
+   docs/design/sycl-mmap-host-tier.md tests/test-sycl-memcpy-site-census-source.py
+   ggml/src/ggml-sycl/tests/test-sycl-file-mapped-bounce.cpp`
+
+The device case is in the GREEN commit because it does not compile without the function. A RED commit must not break
+the build of a target that exists at its base.
 
 **Gotchas:**
-- **Source contracts (head rule, round 10).** Every source contract this task creates or extends follows the head's
-  "Source contracts" rule: it pins what each check's name claims, runs absence checks on comment-stripped text, and
-  gets a registered `--self-test` with mutants if it guards a safety property.
-- The registration carries `LABELS "sycl;source;source-contract;hostonly;python"` and is registered with
-  `--self-test` (as tests/CMakeLists.txt 1330-1340 does). Read `.claude/rules/ctest-registration.md`.
-- A full-size stage is deliberate. Chunking would need a wait between chunks (mo 1156). Experts are a few MB;
-  `require_resolved_range` bounds the size.
-- `staged_h2d` is per thread and counts with the trace off (mo 905-911). Callers read their own delta.
-- The memcpy faults in cold pages on the calling thread. T12 fact 3 sizes that cost, and T16b decides whether a worker
-  takes it.
-- If the lifecycle census counts `alloc_pinned_stage_handle` callers, a new call breaks it. Run
-  `GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py` before handing back.
-- **The T8a-T8c window (head, round 10, I-8; round 10d, M-1).** The probe case lives in the `test-moe-expert-loan`
-  fixture (T12's file scope), so its lead run is a run of `sycl-moe-expert-loan`. The lead runs it only on a tree that
-  holds both T8a and T8c, or neither. Between those merges the suite is knowingly red (T8a's acceptance list), so a red
-  run there says nothing about this task. Check with `git merge-base --is-ancestor` for both merges before the run.
+- **The project's rules, as this task keeps them:**
+  - **Allocation.** The stage comes from `alloc_pinned_stage_handle`, an existing sanctioned site through
+    `unified_allocate_owner` (mo 571), so no allocation site is added.
+  - **Ownership.** Only `mem_handle`s are held. `s.ptr` and `stage_ptr.ptr` are views used inside the call and stored
+    nowhere.
+  - **Lifetime.** Every allocation the copy reads or writes is held until the copy's event.
+  - **No GPU read of host memory.** The device reads the stage through a copy-engine transfer from host-pinned memory,
+    the same transfer as every staged H2D. No kernel reads the mapping or the stage.
+  - **No host wait.** The contract forbids every wait, sleep, abort and barrier in the body.
+  - **No new `catch`.** The body has none, and the contract forbids one (the alloc-zone contract rejects a handler that
+    swallows).
+- **`src` must retain the FILE_MAPPED owner.** Pass the mapping's own handle, or a copy or a slice of it. A lease on a
+  cache entry served from the mapping retains no owner: `leased_entry_alloc_owner` keeps only HOST_PINNED owners (mhc
+  1445-1462), so `owner_metadata` answers false and the assert fires. Task 16b's GREEN passes the ring item's lease
+  (`host`) and must change (the fold list).
+- **The memcpy faults pages in on the calling thread.** The spike's figures (spike 409-410 and 458-468) give a warm
+  rate near 10.2 GB/s (4194304 / 412.2 µs on the B50, / 405.0 µs on the B70) and a cold one of 1.80 and 1.61 GB/s.
+  Estimated per member from sizes:
+  - Inkling-2-Mini's largest member, a BF16 `gate_up` of 10,616,832 bytes
+    (`docs/backend/data/inkling2/blockers-2026-11-21/b70-load.err` 204): about 1.0 ms warm and 5.9 to 6.6 ms cold;
+  - a GPT-OSS 20B member of about 4 MiB: 0.41 ms warm and 2.3 to 2.6 ms cold;
+  - a Qwen3.8 member of 921,600 bytes: about 90 µs warm and 0.51 to 0.57 ms cold.
+
+  The cold figures are from an ext4 file written with `O_DIRECT` (spike 185-188 and 295). `/models` is a mergerfs
+  mount, and its cold rate was not measured.
+- **The stage comes from the SCRATCH host zone.** EXPERT_STAGING routes there (uc 21924-21929). The zone is committed
+  at "at least live oneDNN scratch + max_copied_tensor_bytes + 32 MiB" (uch 1174). A stage that the zone's free room
+  cannot serve grows it by a fresh chunk. During PP or TG that prints `[HOST-POOL] grow_zone(...) during ... phase
+  site=grow_zone; planner should pre-size` (pinned-pool.cpp 733-737), and it asserts under
+  `GGML_SYCL_HOST_ALLOC_PHASE_GATE=2` (pinned-pool.cpp 738-741). A zone whose budget is spent refuses, and the call
+  reports `*refused`. Every other `alloc_pinned_stage_handle` caller takes from the same zone, and each stage is held
+  until its copy's event.
+- **Task 14b's caller holds `g_tensor_inventory_mutex`.** `ggml_sycl_expert_txn_run` takes it (gs 23438) and calls
+  `admit_host_triplet` and `refill_lent_triplet` under it (gs 23544, 23547). The transaction's stated rule is that no
+  unified-cache allocation runs under that lock (gs 22435-22438), and this function allocates its stage. Task 14b's
+  re-anchor must either show that the stage is safe under that lock or mint its stages before the lock and pass them
+  to Task 14c's entry point, which takes a caller-owned stage. This task does not decide that for Task 14b.
+- **The returned event on a refusal orders nothing.** A default `sycl::event{}` is complete. A caller tests `*refused`
+  before it chains a reader on the event or sets a ready event from it.
+- **Graph recording.** Under a recording, `alloc_pinned_stage_handle` makes the stage a standalone host USM base (mo
+  555-559), and the publication goes to the recording's sink, which holds the owners until the graph is freed (mhc
+  2961-2967, 283-296). The mapping is read once, at record time. The callers planned so far (the swap boundary and the
+  prompt ring's `stage_window`) do not record it.
+- **`MAP_SHARED`.** Segments are mapped `PROT_READ, MAP_SHARED` (`file-mapping.cpp` 253), so a model file rewritten on
+  disk while loaded is read as rewritten (spike 501-504). Nothing on the host orders the read, and nothing needs to:
+  the process never writes the mapping.
+- **What the read can do to the process.** The memcpy is a plain read of the mapping on the calling thread. A file
+  truncated while mapped raises `SIGBUS` there and ends the process (design §5.2 "`SIGBUS`", 4186-4190: recorded, not
+  mitigated). `require_resolved_range` checks the range against the owner's extent, the whole reservation; a range in a
+  part of the reservation no segment maps reads `PROT_NONE` memory and faults. A caller passes a range inside one
+  mapped segment, with `src_offset` counted from `src`'s own first byte: the reservation's base for the mapping's own
+  handle, a slice's start for a slice (owner_metadata() names the whole mapping either way).
+- **Registration time.** fmb's registration gives the whole test `TIMEOUT 120` (scm 9520), and `gated_main` runs each
+  case as a child process that starts its own SYCL backend, with two minutes per case (fmb 224; 291 after the edit).
+  This task adds a fourth child; the new case copies 32 KiB. The wall time of the three cases at BASE is recorded
+  nowhere. If the lead's run ends on ctest's timeout (`***Timeout`) rather than on a case's outcome, the run is void,
+  not red: the implementer adds one commit that changes that line to `TIMEOUT 300` (the meminfo control's, scm 9516),
+  path `ggml/src/ggml-sycl/CMakeLists.txt`, message
+  `test(sycl): the file-mapped bounce test runs four children, give it their time (llama.cpp-trwu)`, and the lead runs
+  arm 3 once more (the test loads no model).
+- **uch is shared with T13a and T8a's stack.** This task edits one comment there, at uch 10375-10379. Nothing else in
+  uch changes.
+
+**Lead device arms (lead only, once, under `GPU.lock`, host backing sampled before each run and about 5 s after it):**
+1. Build in the task's worktree:
+   `./scripts/sycl-build.sh test-sycl-pinned-meminfo-control test-sycl-file-mapped-bounce`.
+2. `source /opt/intel/oneapi/setvars.sh --force`, then
+   `ctest --test-dir build -R '^test-sycl-pinned-meminfo-control$' --output-on-failure` first. The bounce test reads
+   that control's outcome from this boot and exits 77 with one VOID line without it (scm 9509-9515).
+3. `ctest --test-dir build -R '^test-sycl-file-mapped-bounce$' -V 2>&1 | tee <log>`, with `<log>` a file in the lead's
+   scratch. `-V`, not `--output-on-failure`: ctest prints a passing test's output only under `-V`, and it prefixes each
+   line of it with the test's number and `: ` (for example `7: PASS [bounce]`). The registration pins
+   `ONEAPI_DEVICE_SELECTOR=level_zero:1` (the B50) and `GGML_SYCL_PINNED_CHUNK_MB=64` (scm 9406). It loads no model;
+   the file is a 64 KiB fixture.
+
+Expected, not run:
+- `PASS [bounce]`, the census's positive control: `mem_copy` of the mapping takes the staged branch once;
+- `PASS [inside-materialization]`;
+- `PASS [outside]`, with `[FILE-MAPPED-BOUNCE] outside-materialization counter N -> N+5`: five chokepoints counted, the
+  new one included;
+- `PASS [from-file-mapping]`, with
+  `[FILE-MAPPED-BOUNCE] from-file-mapping bytes=32779 staged_h2d_delta=0 counter_delta=0`.
+
+Score `<log>`:
+- `grep -cE '^([0-9]+: )?PASS \[' <log>` prints 4;
+- `grep -cE '^([0-9]+: )?(FAIL|VOID) \[' <log>` prints 0;
+- `grep -cE '\[FILE-MAPPED-BOUNCE\] from-file-mapping bytes=32779 staged_h2d_delta=0 counter_delta=0$' <log>` prints 1;
+- `grep -oE 'outside-materialization counter [0-9]+ -> [0-9]+' <log>` prints one line whose second figure is the first
+  plus 5;
+- ctest's line for the test reads `Passed`.
+A log without these lines measured nothing: a run without `setvars.sh` prints SKIP and exits 0.
+A `VOID [from-file-mapping] mem_copy_from_file_mapping_async found no pinned stage of 32779 bytes` is not
+a pass: the pinned pool refused a 32 KiB stage on an idle card (the fixture configures no host zones, so the stage
+comes from the pool's chunks, as the `bounce` case's does), which is its own finding.
+
+**Not checked:**
+- The C++ was not compiled. The device case was not built or run.
+- Whether the T8a-T8c window changes `test-sycl-file-mapped-bounce`'s outcome. It uses the cache's queue and the
+  SCRATCH zone, not the loan fixture.
+- The cold rate on `/models` (mergerfs).
+- Whether Task 14b can allocate a stage under `g_tensor_inventory_mutex` (Gotchas). That is for Task 14b's
+  re-anchor.
+- How Task 16b obtains the FILE_MAPPED owner of a ring item (the fold list).
+- The memcpy-site census (`GGML_SYCL_MEMCPY_SITE_CENSUS`) at run time. The submission forwards the caller's
+  `file, line, function`, so it should record the caller's site.
+- The bounce test's wall time with four children under the registration's 120 s (Gotchas).
+
+**Folds.** The 23 folds this section required in other passages of the plan were applied with it.
 
 ---
 
@@ -20835,18 +21852,30 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
   stays 0. The device entry records the mapped address as its `src_ptr`, so a later evict can drop it again.
 - The host entry retires as before. Its storage is the mapping, so no host-zone bytes come back. A refused stage is a
   transient refusal.
+- **The bounce allocates under the inventory lock.** `admit_host_triplet` and `refill_lent_triplet` run under
+  `g_tensor_inventory_mutex` (gs 23438, 23544, 23547 at d4afdf0442; 23455, 23561, 23564 at dcce9cda2c), and the
+  transaction's rule is that no unified-cache allocation runs under it (gs 22435-22438; 22452-22455 at dcce9cda2c).
+  `mem_copy_from_file_mapping_async` allocates its stage. The re-anchor shows that the stage allocation is safe under
+  that lock, or it mints the stages before the lock and passes them to the entry point Task 14c (`llama.cpp-xscd`) adds,
+  which takes a caller-owned stage. The stage can also print under that lock: the `[HOST-POOL] grow_zone(SCRATCH, ...)
+  during TG phase` WARN when the zone's free room cannot hold a whole member (pinned-pool.cpp 733-737; an Inkling-2-Mini
+  member is 10,616,832 bytes), against the same comment's "every WARN is emitted after it is released", and an
+  unconditional `[STAGE-TRACE] ... ok=0` line on every refusal (mem-ops.cpp 584-590). The re-anchor sizes the SCRATCH
+  room the boundary's stages need or takes them from a caller-owned stage.
 
 **Acceptance Criteria:**
 - [ ] `admit_refuses_a_file_mapped_member` (gs 28217-28285) becomes `admit_moves_a_file_mapped_member`. Both triplets
-  are accepted with `n_admitted == 2` and `bytes_admitted == 6 * bytes`, and both outcomes are `"OK"`. The mapped
-  gate member's device bytes equal the file's bytes. The thread's `staged_h2d` delta is exactly 1, because only the
-  gate member was mapped.
+  are accepted with `n_admitted == 2` and `bytes_admitted == 6 * bytes`, and both outcomes are `"OK"`. The mapped gate
+  member's device bytes equal the file's bytes. The thread's `staged_h2d` delta is 0: the mapped gate member goes
+  through its own stage, which takes no staged branch (T14a), and the two pinned members copy directly. The gate
+  member's bytes and its `src_ptr` show that the bounce ran.
 - [ ] In the same case: `unified_cache_file_mapped_device_copies_outside_materialization()` does not change over the
   admit.
 - [ ] A new case `refill_of_a_dropped_triplet_copies_from_the_mapping`, which follows T13a's mapped loan: the refill
   is accepted, and the device entry's `src_ptr` is the mapped address, so `expert_device_staged_from` is true again.
-- [ ] `admit_zero_fills_a_padded_tail` (gs 28098-28215) still asserts no staged copy (28154-28161): a pinned member
-  must not take the bounce.
+- [ ] `admit_zero_fills_a_padded_tail` (gs 28098-28215) still asserts no staged copy (28154-28161): a pinned member must
+  not take `mem_copy_submit`'s staged branch. (It cannot take the mapped bounce, which asserts a FILE_MAPPED source, and
+  that bounce would not move the census.)
 - [ ] Lead only: `ctest --test-dir build -R '^sycl-moe-expert-loan$' --output-on-failure`.
 - [ ] Host-only: `ctest --test-dir build -R 'test-sycl-moe-expert-admit-source|test-sycl-moe-expert-loan-source' --output-on-failure`.
 - [ ] The alloc-zone contract, the lifecycle contract with `GGML_SYCL_WITNESS_CHECKS=1`, the static-storage audit,
@@ -20958,6 +21987,19 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 - The `deps[i]` of a mapped member are the host entry's events. A HOST_MMAP entry registered with no ready event has
   none, so `deps` is empty or holds the destination's. The primitive passes them to the H2D, never waiting.
 - Implementers never run the GPU half.
+
+---
+
+### Task 14c: a file-mapping copy whose stage and read the caller supplies (`llama.cpp-xscd`)
+
+**Status:** a stub. It depends on T14a and must deliver one entry point beside T14a's: the caller supplies a pinned
+stage it owns; the read of the mapping into that stage runs as a `cpu_job_signal` pool job; the stage-to-device copy
+depends on that job's signal; the destination, the source and the stage are held until the copy's event and kept on
+a throw, as in T14a; and a copy it cannot make is refused by name. T16b depends on it (T12's worker (ii) for the
+stream phase, spike 457-461); T14b's re-anchor decides whether T14b does. It absorbs the two follow-ups T14a's draft
+proposed (a stage minted before `g_tensor_inventory_mutex` is taken, and the read on a pool thread) and T16a's
+planned-room follow-up (plan 21863-21864 at `d4afdf0442`). Section not yet drafted: no implementer starts from this
+stub.
 
 ---
 
@@ -21860,9 +22902,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
     flight (`2 * region_slots * slot_bytes`), because each stage is released by the drain worker after its H2D event (round 10, M-7).
   - Under host-zone pressure, T14a's no-retry stage refuses, and that item is not staged (T16b).
   - If T20's census shows the stages firing as `[EXT-ALLOC]` sites, make planned room a follow-up task. That task
-    reserves `2 * region_slots * slot_bytes` of EXPERT_STAGING at ring reserve, and T14a gains an overload that takes
-    a caller-owned stage. Size it from the ring geometry, not from a model constant (memory: "a scratch reservation
-    sized from a model constant shows its cost only in decode").
+    reserves `2 * region_slots * slot_bytes` of EXPERT_STAGING at ring reserve, and Task 14c (`llama.cpp-xscd`) adds an
+    entry point that takes a caller-owned stage. Size it from the ring geometry, not from a model constant (memory: "a
+    scratch reservation sized from a model constant shows its cost only in decode").
 - The comment at msp.hpp 296-301 says a mapped item stages NONE. It becomes false here: rewrite it in the same commit.
 - `moe_stream_owner_streamable` (msp.hpp 572-575) stays as it is. The bounce is a separate arm in T16b, not a widened
   owner check (ruling: a missing path is written, not widened).
@@ -21871,31 +22913,38 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 ### Task 16b: stage_window bounces a mapped expert into its ring slot
 
-**Track:** B  **Depends on:** T16a, T12 (fact 5)
+**Track:** B  **Depends on:** T16a, T12 (fact 5), T14c (the file-mapping copy whose stage and read the caller supplies)
 
 **File scope:** Modify `moe-stream-plan.cpp` `stage_window` 492-599: the owner check 533-537 and the copy 565-568;
 `report_window` 713-721 (the trace line gains the bounce count); `moe-stream-plan.hpp` `stage_counts` 1191-1195 (a
 `bounced` field). Docs: `docs/backend/sycl-env-vars.md` 744 (the trace line's catalog entry) and
-`docs/design/sycl-mmap-host-tier.md` 4238-4256 (the Gates list names the ring bounce a materialization; round 10,
-M-7).
+`docs/design/sycl-mmap-host-tier.md` 4238-4258 after T14a (the Gates list names the ring bounce a materialization; round
+10, M-7).
 Test: a new source pin `tests/test-sycl-moe-stream-bounce-source.py`, plus a lead GPU run.
 Test: `tests/test-sycl-moe-stream-enqueue-source.py`, whose `OWNER_CALL` (521, used at 544, 552 and 558) and
 `NO_LEASE_SKIP` (1294-1295, used at 1313 and 1330-1331) pin the owner check this task rewrites.
 
 **Description:**
-- An item marked `bounce`, whose host lease is a FILE_MAPPED owner, is copied into its acquired AOS slot by
-  `mem_copy_from_file_mapping_async`, behind the same `deps` (the region gate, the ready event and the reuse gate).
+- An item marked `bounce`, whose host entry is served from a file mapping, is copied into its acquired AOS slot by
+  `mem_copy_from_file_mapping_async`, behind the same `deps` (the region gate, the ready event and the reuse gate). The
+  copy's `src` is a handle that retains the mapping's FILE_MAPPED owner, with the item's offset into it. The item's
+  lease retains none (`leased_entry_alloc_owner` keeps only HOST_PINNED owners, mem-handle.cpp 1445-1462), so the lease
+  is kept to the copy's event, but it is not the copy's source.
 - A refused stage counts `n.exhausted`, the same as a ring with no free slot, and the item gets no table entry, so it
   runs where the executor sends a missing item today. The ring has no slot give-back (moe-stream-ring.cpp 202-215
   only advances `r.next`). The acquired slot therefore stays unwritten until the region flips at `epoch_boundary`
   (moe-stream-ring.cpp 222-236). That is harmless, because no table entry names it, and it costs one slot of that
   window.
-- The memcpy's thread is T12's verdict.
+- The memcpy's thread is T12's verdict: (ii), a `cpu_job_signal` (spike 457-461). T14a's function reads on the calling
+  thread, worker (i); T16b uses Task 14c's entry point (`llama.cpp-xscd`), whose read runs as a pool job and whose
+  stage-to-device copy depends on that job's signal.
 
 **Acceptance Criteria:**
 - [ ] A source pin (in the ring's existing `*-source.py`, or a new one registered `hostonly`):
-  - the bounce arm calls `mem_copy_from_file_mapping_async(aos, 0, host, 0, item.src_bytes, cache.get_bcs_queue(), deps, &refused)`
-    (matched with whitespace collapsed, since clang-format wraps it);
+  - the bounce arm calls `mem_copy_from_file_mapping_async(aos, 0, <mapping owner>, <offset>, item.src_bytes,
+    cache.get_bcs_queue(), deps, &refused)`, where `<mapping owner>` and `<offset>` are the names T16b's re-anchor gives
+    the item's FILE_MAPPED owner handle and the expert's offset into it (matched with whitespace collapsed, since
+    clang-format wraps it);
   - it lies inside the existing `try`;
   - it names no `wait`;
   - the bounce arm declares a `file_mapped_materialization_scope` before the call (round 10, M-7), and a mutant that
@@ -21958,9 +23007,9 @@ GREEN, hunk 1, the owner check (moe-stream-plan.cpp 533-537). `alloc_metadata ow
 ```cpp
         alloc_metadata owner{};
         const bool     has_owner = host.valid() && host.owner_metadata(&owner);
-        // A lease on a file mapping is copied through a pinned stage; any other owner must be one the ring copies
-        // directly. The tier check reads the parent reservation, which is all owner_metadata gives here.
-        const bool     bounce    = item.bounce && has_owner && owner.tier == alloc_tier::FILE_MAPPED;
+        // An item left in its mapping is copied through a pinned stage from the mapping's own owner: its lease retains
+        // none (a lease keeps only a host-pinned owner). Any other lease must be one the ring copies directly.
+        const bool     bounce    = item.bounce && <mapping owner>.valid();
         if (!host.valid() || host_bytes < item.src_bytes ||
             !(bounce || (has_owner && moe_stream_owner_streamable(owner, device)))) {
             continue;  // no lease, or a lease the ring copies neither directly nor through a stage
@@ -21975,12 +23024,13 @@ and the three lines from `copied = mem_copy_async(...)` to `retain_handles_until
 ```cpp
             if (bounce) {
                 // The mapping's bytes go through a pinned stage; the copy still waits only on the device for the
-                // gates. The lease resolves to the expert itself, as the direct copy below reads it from offset 0.
+                // gates. Its source is the mapping's own owner at the expert's offset: the lease retains no
+                // FILE_MAPPED owner.
                 // Staging a claimed expert into its ring slot is a cache materialization (design §5.3 "Gates"), so
                 // the copy is not a device read of the file.
                 file_mapped_materialization_scope ring_stage;
-                copied = mem_copy_from_file_mapping_async(aos, 0, host, 0, item.src_bytes, cache.get_bcs_queue(), deps,
-                                                          &refused);
+                copied = mem_copy_from_file_mapping_async(aos, 0, <mapping owner>, <offset>, item.src_bytes,
+                                                          cache.get_bcs_queue(), deps, &refused);
                 n.bounced += refused ? 0 : 1;
             } else {
                 copied = mem_copy_async(aos, host, item.src_bytes, cache.get_bcs_queue(), deps);
@@ -21994,10 +23044,11 @@ and the three lines from `copied = mem_copy_async(...)` to `retain_handles_until
 The `catch` clauses after the `try` are unchanged.
 - **Round 10, M-7 and I-3(b): the bounce is a materialization, and it is counted.**
   - Without the scope, T14a's note (`unified_cache_file_mapped_device_copy_note`) counts every ring bounce in
-    `file_mapped_device_copies_outside_materialization`, which docs/design/sycl-mmap-host-tier.md 4238-4256 and
-    6194-6195 treat as a violation (the lead's load gate reads it as 0). The scope is thread-local
-    (uc 18640-18650 at 9f4b7c0e3), and the memcpy and the note both run on this thread under worker (i). Under worker
-    (ii) (detail gate) the scope opens on the worker thread around the memcpy instead.
+    `file_mapped_device_copies_outside_materialization`, which docs/design/sycl-mmap-host-tier.md 4238-4258 and
+    6202-6203 (both after T14a) treat as a violation (the lead's load gate reads it as 0). The scope is thread-local (uc
+    18640-18650 at 9f4b7c0e3), and the memcpy and the note both run on this thread under worker (i), which is what
+    T14a's function does. Under worker (ii) (detail gate) the note must run where the scope is open; Task 14c's entry
+    point decides where.
   - The design doc's Gates list gains the ring bounce beside `direct_stage_weight` and the fills: "or a prompt-ring
     stage of a claimed expert left in its mapping (`stage_window`'s bounce)".
   - `stage_counts` gains `int bounced = 0;  // copied through a pinned stage from a file mapping`, and the window trace
@@ -22160,7 +23211,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 **Detail gate (spike T12):** fact 3, the bounce GB/s per card. If it is within 10% of the direct H2D rate, the admit
 term stays `h2d` and nothing more is written. If it is lower, add a third leg to T17b's probe that times
-`mem_copy_from_file_mapping_async` from a scratch mapping, and store it as a record field the way T17b stores
+`mem_copy_from_file_mapping_async` from a scratch mapping made through `unified_allocate_file_mapping` (an anonymous
+`mmap` has no FILE_MAPPED owner and fires the function's assert), and store it as a record field the way T17b stores
 `d2h_gbps`. This task's admit term then becomes `std::min(h2d, bounce)` for a view whose admissible cells are
 FILE_MAPPED. That is a T17b amendment; no function for it exists until then.
 
