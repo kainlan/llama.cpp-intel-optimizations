@@ -17903,7 +17903,7 @@ size_t unified_cache::finalize_retired_entries_locked() {
         release_entry_allocation_locked(entry);
         // The latch would disable graph replay and persistent TG for the whole
         // process, until the next model load, to guard pointers nothing can
-        // replay any more. Two releases are left out of it for that reason:
+        // replay any more. Three releases are left out of it for that reason:
         //  - An optional layout copy is released only by
         //    yield_optional_layouts_begin(), from a context's KV admission, and
         //    that transaction also bumps the optional-layout epoch
@@ -17917,10 +17917,15 @@ size_t unified_cache::finalize_retired_entries_locked() {
         //    MUL_MAT_ID (should_use_persistent_tg's MoE probe counts each one),
         //    so it never holds an expert's pointer. A move whose publication did
         //    not run sets the latch itself (latch_evictions()).
+        //  - An entry whose kept room a zone miss took (allocation_released_via_owner,
+        //    set by the take-back that found its record gone): the block went
+        //    back in a zone miss, which leaves the latch alone for the reason
+        //    release_retired_room_owners() gives, or in a teardown's release
+        //    behind its drain; this erase frees nothing.
         // The mark is per retire, not per kind of entry: a pressure eviction, a
         // drop or an async evict of an expert entry still latches.
         if (!entry.storage_owner && entry.device_ptr && !entry.host_resident && !entry.optional_layout &&
-            !entry.retired_by_expert_move) {
+            !entry.retired_by_expert_move && !entry.allocation_released_via_owner) {
             has_evictions_.store(true, std::memory_order_release);
         }
         const unified_cache_key key = it->first;
@@ -18012,7 +18017,10 @@ size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
     if (taken.empty()) {
         return 0;
     }
-    has_evictions_.store(true, std::memory_order_release);
+    // No eviction latch: it would turn graph replay and persistent TG off for the whole process at the first miss. The
+    // one recording behind the latch that bakes an expert pointer, a block graphlet, keeps a counted handle on its
+    // entry in its sink, which keeps the entry off the list; a fill's copy record that still holds the owner makes a
+    // miss's pick skip the room; a teardown releases after its device drain, with no model to replay.
     cache_generation_bump();
     size_t released = 0;
     for (auto & pair : taken) {
