@@ -16,12 +16,23 @@ void file_mapping_read_pool::start(int n_threads, int spin_us) {
         if (running_) {
             return;
         }
+    }
+    // The threads before the flag. A thread that cannot be made throws out of here with the pool still stopped, so
+    // submit() refuses the jobs no thread would run and stop() finds no thread to join. Until the flag is set the new
+    // thread waits on a queue submit() keeps empty.
+    const int readers = std::max(n_threads, 1);
+    try {
+        readers_.start(readers, spin_us);
+        thread_ = std::thread(&file_mapping_read_pool::worker, this);
+    } catch (...) {
+        readers_.stop();
+        throw;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
         running_  = true;
         stopping_ = false;
     }
-    const int readers = std::max(n_threads, 1);
-    readers_.start(readers, spin_us);
-    thread_ = std::thread(&file_mapping_read_pool::worker, this);
     n_threads_.store(readers_.n_threads(), std::memory_order_release);
     active_.store(true, std::memory_order_release);
 }

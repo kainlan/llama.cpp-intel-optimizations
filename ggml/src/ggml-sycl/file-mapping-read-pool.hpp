@@ -55,7 +55,8 @@ class file_mapping_read_pool {
     file_mapping_read_pool & operator=(file_mapping_read_pool &&)      = delete;
 
     // Starts the pool's thread and n_threads - 1 row workers that poll for spin_us after a job's last chunk (clamped
-    // as CpuRowWorkers::start clamps it). Does nothing while the pool runs; a stopped pool starts again.
+    // as CpuRowWorkers::start clamps it). Does nothing while the pool runs; a stopped pool starts again. A start that
+    // cannot make a thread throws std::system_error and leaves the pool stopped.
     void start(int n_threads, int spin_us);
 
     // Stops taking jobs, lets the queued ones run, and joins the threads. Calls from several threads run one after

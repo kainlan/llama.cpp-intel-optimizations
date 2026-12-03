@@ -4,9 +4,10 @@
 // What this proves: a job runs on the pool's thread, not its submitter's, and reads through n_threads readers; jobs run
 // in submission order; a pool that is not running refuses a job and destroys it unrun before submit() returns; stop()
 // runs every job queued before it and refuses every job after it, also when submit() races it; a stopped pool starts
-// again; and the totals count every job. What it does not prove: that a window's job signals its device event after its
-// reads (the source contract test-sycl-file-mapping-window-source.py and the device case test-sycl-file-mapped-bounce
-// "window" do).
+// again; a start that cannot make a thread throws and leaves the pool stopped (where RLIMIT_NPROC binds); and the
+// totals count every job. What it does not prove: that a window's job signals its device event after its reads (the
+// source contract test-sycl-file-mapping-window-source.py and the device case test-sycl-file-mapped-bounce "window"
+// do).
 
 #include "file-mapping-read-pool.hpp"
 
@@ -16,8 +17,13 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <system_error>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+#    include <sys/resource.h>
+#endif
 
 using ggml_sycl::CpuRowWorkers;
 using ggml_sycl::file_mapping_read_pool;
@@ -232,6 +238,43 @@ static void case_restart_and_stats() {
     pool.stop();
 }
 
+// A start that cannot make a thread throws and leaves the pool stopped: it refuses a job no thread would run, stop()
+// has no thread to join, and a later start runs. A soft RLIMIT_NPROC of 1 makes an unprivileged process's thread
+// creation fail; where the limit does not bind (root), the failure cannot be made and the case says so.
+static void case_start_that_cannot_make_a_thread() {
+#if defined(__linux__)
+    rlimit saved{};
+    if (getrlimit(RLIMIT_NPROC, &saved) != 0) {
+        return;
+    }
+    for (const int readers : { 1, 3 }) {
+        file_mapping_read_pool pool;
+        rlimit                 one = saved;
+        one.rlim_cur               = 1;
+        bool threw                 = false;
+        if (setrlimit(RLIMIT_NPROC, &one) == 0) {
+            try {
+                pool.start(readers, 0);
+            } catch (const std::system_error &) {
+                threw = true;
+            }
+            setrlimit(RLIMIT_NPROC, &saved);
+        }
+        if (!threw) {
+            std::fprintf(stderr, "note: no thread creation failed under RLIMIT_NPROC 1; a failed start is untested\n");
+            return;
+        }
+        std::shared_future<void> done;
+        expect(!pool.is_active() && pool.n_threads() == 0, "a pool whose start threw reads active");
+        expect(!pool.submit([](CpuRowWorkers &) {}, &done), "a pool whose start threw queued a job no thread runs");
+        pool.stop();
+        pool.start(readers, 0);
+        expect(pool.is_active() && pool.submit([](CpuRowWorkers &) {}, &done) && ready(done),
+               "a pool whose start threw does not start again");
+    }
+#endif
+}
+
 int main() {
     case_job_runs_on_pool_threads();
     case_one_job_reads_on_several_readers();
@@ -240,6 +283,7 @@ int main() {
     case_stop_drains();
     case_submit_races_stop();
     case_restart_and_stats();
+    case_start_that_cannot_make_a_thread();
     if (g_failures != 0) {
         std::fprintf(stderr, "test-file-mapping-read-pool: %d failure(s)\n", g_failures);
         return 1;
