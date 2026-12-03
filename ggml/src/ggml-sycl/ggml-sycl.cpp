@@ -30430,12 +30430,17 @@ std::string test_expert_loan_from_its_mapping_copies_nothing() {
             if (!resolved || resolved.location != cache_location::HOST_MMAP) {
                 return test_loan_fail("after the loan slot %d expert 1 does not resolve in the mapping", s);
             }
-            bool retired   = false;
-            bool revivable = true;
-            if (!fx.cache->test_expert_device_entry_retired(fx.keys[fx.index(1, s, 1)], &retired, &revivable) ||
-                !retired || revivable || rec.retire_status[s] != expert_retire_status::DEFERRED ||
+            bool       retired   = false;
+            bool       revivable = true;
+            const bool found =
+                fx.cache->test_expert_device_entry_retired(fx.keys[fx.index(1, s, 1)], &retired, &revivable);
+            if (!found || !retired || revivable || rec.retire_status[s] != expert_retire_status::DEFERRED ||
                 !rec.retired_leases[s]) {
-                return test_loan_fail("slot %d's device entry was not retired as a loan retires it", s);
+                return test_loan_fail(
+                    "slot %d's device entry reads found=%d retired=%d revivable=%d, retire status %d, lease %s: not "
+                    "retired as a loan retires it (retired, not revivable, DEFERRED, its lease handed back)",
+                    s, (int) found, (int) retired, (int) revivable, (int) rec.retire_status[s],
+                    rec.retired_leases[s] ? "handed back" : "missing");
             }
         }
         if (fx.cache->host_zone_used(host_zone_id::WEIGHT) != zone_used) {
@@ -30513,9 +30518,12 @@ std::string test_expert_loan_from_its_mapping_copies_nothing() {
         if (!fx.cache->expert_device_staged_from(fx.keys[fx.index(1, s, 0)], mapping, bytes)) {
             return test_loan_fail("layer 1 slot %d expert 0 does not read as staged from its mapping", s);
         }
-        if (fx.cache->expert_device_staged_from(fx.keys[fx.index(1, s, 1)], mapping, bytes) ||
-            fx.cache->expert_device_staged_from(fx.keys[fx.index(0, s, 0)], mapping, bytes)) {
-            return test_loan_fail("slot %d of the lent triplet or of layer 0 reads as staged from the mapping", s);
+        if (fx.cache->expert_device_staged_from(fx.keys[fx.index(1, s, 1)], mapping, bytes)) {
+            return test_loan_fail("layer 1 slot %d expert 1, lent and retired, reads as staged from the mapping", s);
+        }
+        if (fx.cache->expert_device_staged_from(fx.keys[fx.index(0, s, 0)], mapping, bytes)) {
+            return test_loan_fail(
+                "layer 0 slot %d expert 0, which recorded no source, reads as staged from the mapping", s);
         }
     }
     return {};

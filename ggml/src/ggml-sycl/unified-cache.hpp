@@ -5166,9 +5166,9 @@ class unified_cache {
     // that source's verbatim, and the recorded offset with `bytes` from there lies inside the allocation `mapping`
     // owns. A loan of its triplet with that mapping as each member's owner then copies nothing for it, if the loan
     // accepts the triplet: shared or still-referenced storage, a short entry and an existing host entry are still
-    // refused. The transaction asks before it chooses a member's storage. Read under direct_stage_mutex_ and
-    // rw_mutex_, shared; the loan checks again under its own locks, so an entry that changes in between is refused
-    // there ("host storage not the staging source").
+    // refused. It answers ahead of the loan, for a caller that chooses a member's storage from it. Read under
+    // direct_stage_mutex_ and rw_mutex_, shared; the loan checks again under its own locks, so an entry that changes
+    // in between is refused there ("host storage not the staging source").
     bool expert_device_staged_from(ggml_sycl_cache_id key, const mem_handle & mapping, size_t bytes) const;
 
     // Whether each device expert of the model in `slot` still holds the mapped file bytes a re-admit would read, the
