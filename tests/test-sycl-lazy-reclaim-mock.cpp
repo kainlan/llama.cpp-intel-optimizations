@@ -1403,9 +1403,10 @@ void * stage_a_zone_expert(unified_cache *            cache,
 }
 
 // A revivable retire withdraws the expert from lookup and keeps its entry, its room and its identity: no finalize, no
-// generation bump. The next deferred-free pass finalizes it, gives the room back and bumps the generation.
+// generation bump. A deferred-free pass keeps them too. A default retire of the key and the pass after it release the
+// entry, give the room back and bump the generation.
 void lazy_revivable_retire_keeps_room(unified_cache * cache, sycl::queue & q) {
-    std::printf("a revivable retire keeps its entry and its room until a deferred-free pass:\n");
+    std::printf("a revivable retire keeps its entry and its room through a deferred-free pass:\n");
     drain_deferred_frees(cache, q, "keep");
     host_source src(q, 0x41);
     CHECK(src.ptr != nullptr, "keep: malloc_host for the source failed");
@@ -1442,17 +1443,122 @@ void lazy_revivable_retire_keeps_room(unified_cache * cache, sycl::queue & q) {
     CHECK(cache_generation() == gen_staged, "keep: the revivable retire bumped the generation");
     CHECK(cache->has_pending_deferred_frees(), "keep: a kept entry does not read as a pass owed");
 
-    // The pass releases a kept entry as it releases any retired one: its fill is done and nothing holds it.
+    // A pass keeps the room: the entry's block is listed for a re-stage of its key or a zone miss, not released.
     cache->process_deferred_frees_public();
-    const bool kept_after_pass = cache->test_expert_device_entry_in_use(key, nullptr);
+    retired                       = false;
+    revivable                     = false;
+    const bool present_after_pass = cache->test_expert_device_entry_retired(key, &retired, &revivable);
     std::printf(
-        "  one pass: entry kept %d, pending=%zu zone_available=%zu (before the stage %zu) generation moved=%d\n",
-        kept_after_pass ? 1 : 0, cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT),
-        avail_before, cache_generation() != gen_staged ? 1 : 0);
-    CHECK(!kept_after_pass, "keep: the pass did not finalize the kept entry");
-    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "keep: the pass left the kept entry counted pending");
-    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "keep: the pass did not give the room back");
-    CHECK(cache_generation() != gen_staged, "keep: the finalize of the kept entry did not bump the generation");
+        "  one pass: present=%d retired=%d revivable=%d pending=%zu zone_available=%zu (staged %zu) generation "
+        "moved=%d\n",
+        present_after_pass ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0, cache->retired_pending_count_for_test(),
+        cache->zone_available(vram_zone_id::WEIGHT), avail_staged, cache_generation() != gen_staged ? 1 : 0);
+    CHECK(present_after_pass && retired && revivable, "keep: a pass released the kept entry");
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_staged, "keep: a pass gave the kept room back");
+    CHECK(cache_generation() == gen_staged, "keep: a pass bumped the generation over a kept entry");
+
+    // A default retire of the key withdraws the mark and takes the block back from the list. Its finalize queues the
+    // block's free behind the entry's last write, and one pass gives the room back and bumps the generation.
+    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "keep");
+    cache->process_deferred_frees_public();
+    const bool kept_after_default = cache->test_expert_device_entry_in_use(key, nullptr);
+    std::printf(
+        "  default retire and one pass: entry kept %d, pending=%zu zone_available=%zu (before the stage %zu) "
+        "generation moved=%d\n",
+        kept_after_default ? 1 : 0, cache->retired_pending_count_for_test(),
+        cache->zone_available(vram_zone_id::WEIGHT), avail_before, cache_generation() != gen_staged ? 1 : 0);
+    CHECK(!kept_after_default, "keep: the default retire and a pass did not release the kept entry");
+    CHECK_EQ(cache->retired_pending_count_for_test(), 0, "keep: the release left the entry counted pending");
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before,
+             "keep: the default retire and a pass did not give the room back");
+    CHECK(cache_generation() != gen_staged, "keep: the release of the kept entry did not bump the generation");
+}
+
+// Another key's retire runs a finalize, which releases each retired entry nothing holds; a kept entry's room is not
+// one of them. The pass after it gives back the other key's room only.
+void lazy_listed_room_survives_another_keys_retire(unified_cache * cache, sycl::queue & q) {
+    std::printf("a kept entry's room survives another key's default retire:\n");
+    drain_deferred_frees(cache, q, "another key");
+    host_source kept_src(q, 0x45);
+    host_source other_src(q, 0x46);
+    CHECK(kept_src.ptr != nullptr && other_src.ptr != nullptr, "another key: malloc_host for a source failed");
+    if (!kept_src.ptr || !other_src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id kept_key     = next_key();
+    const ggml_sycl_cache_id other_key    = next_key();
+    if (stage_a_zone_expert(cache, q, kept_key, kept_src.ptr, "another key") == nullptr ||
+        stage_a_zone_expert(cache, q, other_key, other_src.ptr, "another key") == nullptr) {
+        return;
+    }
+    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "another key", expert_retire_revival::REVIVABLE);
+    const size_t               avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
+    const expert_retire_status other_status =
+        cache->retire_expert_entry_exact(other_key, GGML_LAYOUT_AOS, "another key");
+    bool       retired   = false;
+    bool       revivable = false;
+    const bool present   = cache->test_expert_device_entry_retired(kept_key, &retired, &revivable);
+    std::printf("  other key's retire: status=%d, kept entry present=%d retired=%d revivable=%d pending=%zu\n",
+                static_cast<int>(other_status), present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0,
+                cache->retired_pending_count_for_test());
+    CHECK_EQ(static_cast<int>(other_status), static_cast<int>(expert_retire_status::WITHDRAWN),
+             "another key: the other key's retire did not withdraw its entry");
+    CHECK(present && retired && revivable, "another key: the other key's retire released the kept entry");
+    CHECK_EQ(cache->retired_pending_count_for_test(), 1, "another key: the kept entry is not the one entry pending");
+
+    cache->process_deferred_frees_public();
+    const size_t avail_pass = cache->zone_available(vram_zone_id::WEIGHT);
+    std::printf("  one pass: zone_available=%zu (kept %zu, before the stages %zu)\n", avail_pass, avail_kept,
+                avail_before);
+    CHECK(avail_pass > avail_kept, "another key: the pass did not give the other key's room back");
+    CHECK(avail_pass < avail_before, "another key: the pass gave the kept room back");
+
+    (void) cache->retire_expert_entry_exact(kept_key, GGML_LAYOUT_AOS, "another key");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before,
+             "another key: the default retire and a pass did not give the kept room back");
+}
+
+// A second revivable retire of a kept key keeps it. The entry is retired already, so this retire marks nothing, and
+// the finalize it runs does not release a listed room: it answers DEFERRED, as the first one did.
+void lazy_second_revivable_retire_keeps_the_room(unified_cache * cache, sycl::queue & q) {
+    std::printf("a second revivable retire of a kept key keeps its entry and its room:\n");
+    drain_deferred_frees(cache, q, "second");
+    host_source src(q, 0x48);
+    CHECK(src.ptr != nullptr, "second: malloc_host for the source failed");
+    if (!src.ptr) {
+        return;
+    }
+    const size_t             avail_before = cache->zone_available(vram_zone_id::WEIGHT);
+    const ggml_sycl_cache_id key          = next_key();
+    if (stage_a_zone_expert(cache, q, key, src.ptr, "second") == nullptr) {
+        return;
+    }
+    const expert_retire_status first =
+        cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "second", expert_retire_revival::REVIVABLE);
+    const size_t               avail_kept = cache->zone_available(vram_zone_id::WEIGHT);
+    const expert_retire_status again =
+        cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "second", expert_retire_revival::REVIVABLE);
+    bool       retired   = false;
+    bool       revivable = false;
+    const bool present   = cache->test_expert_device_entry_retired(key, &retired, &revivable);
+    std::printf(
+        "  second revivable retire: status=%d (first %d) present=%d retired=%d revivable=%d pending=%zu "
+        "zone_available=%zu (kept %zu)\n",
+        static_cast<int>(again), static_cast<int>(first), present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0,
+        cache->retired_pending_count_for_test(), cache->zone_available(vram_zone_id::WEIGHT), avail_kept);
+    CHECK_EQ(static_cast<int>(first), static_cast<int>(expert_retire_status::DEFERRED),
+             "second: the first revivable retire did not keep its entry");
+    CHECK_EQ(static_cast<int>(again), static_cast<int>(expert_retire_status::DEFERRED),
+             "second: the second revivable retire did not answer DEFERRED");
+    CHECK(present && retired && revivable, "second: the second revivable retire released the kept entry");
+    CHECK(cache->test_retired_index_consistent(), "second: the retired-key set disagrees after the second retire");
+
+    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "second");
+    cache->process_deferred_frees_public();
+    CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before,
+             "second: the default retire and a pass did not give the room back");
 }
 
 // A revivable retire keeps only a device entry. The host fallback's owned pinned copy, published under the same key,
@@ -1749,6 +1855,30 @@ void lazy_default_retire_unmarks_a_kept_entry(unified_cache * cache, sycl::queue
     CHECK_EQ(cache->zone_available(vram_zone_id::WEIGHT), avail_before, "un-mark: the pass did not give the room back");
 }
 
+// Leaves one kept entry, its room held, for the shutdown, which must release it while the arena is still there, as
+// any retired entry's room is released there. Not a run_case case: it leaves the room on purpose.
+void leave_a_kept_room_for_the_shutdown(unified_cache * cache, sycl::queue & q) {
+    std::printf("a kept entry's room left for the shutdown:\n");
+    host_source src(q, 0x49);
+    CHECK(src.ptr != nullptr, "shutdown room: malloc_host for the source failed");
+    if (!src.ptr) {
+        return;
+    }
+    const ggml_sycl_cache_id key = next_key();
+    if (stage_a_zone_expert(cache, q, key, src.ptr, "shutdown room") == nullptr) {
+        return;
+    }
+    // No pass: it would release the frees the cases above leave for the shutdown's own pass.
+    (void) cache->retire_expert_entry_exact(key, GGML_LAYOUT_AOS, "shutdown room", expert_retire_revival::REVIVABLE);
+    bool       retired   = false;
+    bool       revivable = false;
+    const bool present   = cache->test_expert_device_entry_retired(key, &retired, &revivable);
+    std::printf("  kept for the shutdown: present=%d retired=%d revivable=%d zone_available=%zu (start %zu)\n",
+                present ? 1 : 0, retired ? 1 : 0, revivable ? 1 : 0, cache->zone_available(vram_zone_id::WEIGHT),
+                g_weight_start);
+    CHECK(present && retired && revivable, "shutdown room: the revivable retire did not keep its entry");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1802,6 +1932,8 @@ int main(int argc, char ** argv) {
     run_case("lease bag", case_lease_bag_replacement_keeps_both_sets_on_a_throw, cache, q);
     // Each runs a deferred-free pass or a model-scoped reclaim, so they stay above the last case.
     run_case("revivable keep", lazy_revivable_retire_keeps_room, cache, q);
+    run_case("kept room and another key", lazy_listed_room_survives_another_keys_retire, cache, q);
+    run_case("second revivable retire", lazy_second_revivable_retire_keeps_the_room, cache, q);
     run_case("revivable host copy", lazy_revivable_retire_does_not_keep_a_host_copy, cache, q);
     run_case("revivable model reclaim", lazy_model_reclaim_releases_a_kept_entry_once, cache, q);
     run_case("revive", lazy_rehit_revives_without_copy, cache, q);
@@ -1820,6 +1952,9 @@ int main(int argc, char ** argv) {
     // them before its census; with none queued here, that pass would go unexercised.
     CHECK(cache->has_pending_deferred_frees(),
           "end: no queued free reaches the shutdown, so its pre-census pass is not exercised");
+    // After the end figure, which it would lower, and after the check above, which a kept entry would pass on its own
+    // (it counts as a pass owed): the shutdown below must release this room before its arena goes.
+    leave_a_kept_room_for_the_shutdown(cache, q);
     const bool shut  = shutdown_unified_cache();
     const bool clean = unified_cache_shutdown_state_clean();
     uint64_t   census[4];
