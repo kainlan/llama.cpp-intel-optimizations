@@ -1344,6 +1344,14 @@ if (Python3_Interpreter_FOUND)
                 ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-mem-ops-host-provenance-source.py --self-test)
     set_tests_properties(test-sycl-mem-ops-host-provenance-source PROPERTIES
         LABELS "sycl;source;source-contract;hostonly;python" TIMEOUT 120)
+    # A copy from a file mapping to a device goes through one pinned stage of its own: it waits for no event, never
+    # sleeps, reports a missing stage instead of aborting, and keeps every owner it reads until the copy's event. A
+    # GPU run shows only that the bytes arrive. Run WITH --self-test so each pin is proven to catch its mutant.
+    add_test(NAME test-sycl-mem-copy-mapped-bounce-source
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-mem-copy-mapped-bounce-source.py --self-test)
+    set_tests_properties(test-sycl-mem-copy-mapped-bounce-source PROPERTIES
+        LABELS "sycl;source;source-contract;hostonly;python" TIMEOUT 120)
     # Host MoE experts must read the activation row of their own slot, not row 0
     # (llama.cpp-4hg7: GPT-OSS down-projection decode garbage under host-tiered
     # experts). Run WITH --self-test so each anchor is proven load-bearing.
@@ -5347,6 +5355,18 @@ if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-raw-gate-source
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-raw-gate-source.py
+        LABEL "sycl;python;source-assert;mutation"
+        TIMEOUT 120)
+endif()
+
+# Source gate for the landing report of a backend buffer: the buffer's metadata records the zone its allocation handle
+# landed in (one writer, through the function the [SCRATCH-STATS] line reads), and the [SYCL-REPORT] landing line prints
+# the caller's literal as route= and that zone as zone=, so a request that asked for the RUNTIME zone and left the arena
+# reads as raw. Host-only, reads the source as text. Same registration shape as test-sycl-raw-gate-source above.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-buffer-landing-zone-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-buffer-landing-zone-source.py
         LABEL "sycl;python;source-assert;mutation"
         TIMEOUT 120)
 endif()

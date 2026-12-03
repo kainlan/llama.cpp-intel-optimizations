@@ -40878,6 +40878,9 @@ GGML_API void ggml_backend_sycl_get_gpu_list(int * id_list, int max_len) try {
 struct ggml_backend_sycl_buffer_context;
 static void ggml_sycl_release_buffer_provenance(ggml_backend_sycl_buffer_context * ctx) noexcept;
 
+// Names where an allocation's bytes are; defined beside the compute buffer's landing line, which reads it too.
+static const char * ggml_sycl_compute_buffer_zone(const ggml_sycl::alloc_handle & handle);
+
 // sycl buffer
 struct ggml_backend_sycl_buffer_context {
     struct allocation_metadata {
@@ -40886,6 +40889,9 @@ struct ggml_backend_sycl_buffer_context {
         int                   device = -1;
         ggml_sycl::alloc_tier tier   = ggml_sycl::alloc_tier::DEVICE_VRAM;
         uint64_t              id     = 0;
+        // Where the allocator placed the bytes: an arena zone, "raw" for device memory outside the arena, or
+        // "host-pinned". Named from the owner handle, with the tier, by the function the [SCRATCH-STATS] line reads.
+        const char *          zone   = "none";
 
         bool valid() const { return ptr != nullptr; }
     };
@@ -40961,6 +40967,7 @@ struct ggml_backend_sycl_buffer_context {
         meta.device = h.device;
         meta.tier   = h.tier;
         meta.id     = h.alloc_id;
+        meta.zone   = ggml_sycl_compute_buffer_zone(h);
         return meta;
     }
 
@@ -53077,10 +53084,13 @@ static ggml_backend_buffer_t ggml_backend_sycl_buffer_publish(ggml_backend_buffe
     ctx->buffer_owner = ggml_sycl_mint_buffer_owner(ctx->managed_meta.id);
     if (ggml_sycl_dump_report_armed()) {
         // Where this backend buffer landed, and what the zones it competes for hold afterwards: the
-        // RUNTIME and SCRATCH rooms G0 prints next to the planned terms.
+        // RUNTIME and SCRATCH rooms G0 prints next to the planned terms. The caller's literal is the route that
+        // produced the buffer, which is what was asked for: a request for the RUNTIME zone that the zone could not
+        // hold is served by the KV zone or by raw device memory outside the arena, and still arrives here by the
+        // RUNTIME route. So the landing is printed from the zone the buffer's own handle carried.
         char line[256];
-        std::snprintf(line, sizeof(line), "landing dev=%d buft=%s size=%zu origin=\"%s\" tier=%s", ctx->device,
-                      ggml_backend_sycl_buffer_type_get_name(buft), size, origin,
+        std::snprintf(line, sizeof(line), "landing dev=%d buft=%s size=%zu route=\"%s\" zone=%s tier=%s", ctx->device,
+                      ggml_backend_sycl_buffer_type_get_name(buft), size, origin, ctx->managed_meta.zone,
                       ggml_sycl_alloc_tier_name(ctx->managed_meta.tier));
         ggml_sycl::unified_cache_dump_report(line);
         ggml_sycl::unified_cache_dump_report_zone_figures(ctx->device, "after_backend_buffer",
