@@ -1572,6 +1572,705 @@ that path is worth about 39% of Mistral's PP512. So:
 
 ---
 
+### Task 21e-2: The RUNTIME zone plans the MoE MMID workspace's device pool (llama.cpp-n1r4, in two steps)
+
+**Status:** drafted at `d0d6b6206d` by draft-t21e2-a1 on 2026-12-03. 21e-2a has RED and GREEN as checked patches
+(applied in a scratch checkout, host contracts measured, not compiled). 21e-2b is conditional: it has no patch, and
+its first step is blocked on `llama.cpp-ve38`. The investigation, the per-vehicle table and the evidence are in
+`$P/task-21e2-n1r4-report.md`.
+
+**Base and lines.** Every `file:line` is at `d0d6b6206d` (the lazy-reclaim wave merged onto master `bc6fa88559`).
+Abbreviations: `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc` = `ggml/src/ggml-sycl/unified-cache.cpp`, `uch` =
+`ggml/src/ggml-sycl/unified-cache.hpp`, `zs` = `ggml/src/ggml-sycl/zone-sizing.cpp`, `zsh` =
+`ggml/src/ggml-sycl/zone-sizing.hpp`. **The task starts on `8a5083ae00`**, master today: the gated merge of f1ob-1
+(`task/lr-f1ob-1`, through `94900bce4b`); its first parent `d52e4915b3` is master before f1ob-1. From `d0d6b6206d`
+to `8a5083ae00` four files change: `src/llama-model.cpp` (+9 lines at 432-445, so its cites from 446 on move by 9:
+861-883 is 870-892, 2915 is 2924, 3323-3346 is 3332-3355, 3602 is 3611), `docs/backend/sycl-memory-design.md` (+7
+lines at 1115, so 4402 is 4409, 4822-4823 is 4829-4830, 4903-4905 is 4910-4912), the plan, and
+`tests/test-sycl-onednn-graph-floor-eligibility-source.py`. Every `gs`, `uc`, `uch`, `zs` and `zsh` line is the same
+at both. No patch here touches f1ob-1's hunks, and `src/llama-model.cpp` is only read. The patches were checked on
+`d0d6b6206d`, on its merge with `a7d5d90be9`, and by the reviewer on `8a5083ae00` (list under 21e-2a).
+
+**The finding, in short.**
+- The tenant. The context materializes each owner's MoE MMID device pool from the RUNTIME zone
+  (`materialize_moe_mmid_workspaces_impl`, uc 23617; cohort `moe_mmid_workspace` at 23694; `prefer_vram_zone =
+  RUNTIME`, no `forbid_vram_zone_spill`), and holds it from context creation to teardown. On Inkling-2-Mini at `-c
+  8192` it is 193462272 bytes on each owner card.
+- No zone term counts it. `zone_runtime_terms` (zsh 1100) has no field for it, so the RUNTIME zone is sized
+  without it. The planner charges it only to `plan.vram_bytes` (`account_moe_mmid_workspaces`, uc 37359). So the pool
+  takes 184.5 MiB of the room the zone planned for the compute buffer, and the compute buffer leaves the arena (B50,
+  a raw 826134528-byte allocation) or lands in the KV zone (B70).
+- Which vehicles have a pool. A pool is planned only for a Q1_0 or NVFP4 expert weight
+  (`moe_type_has_immutable_host_recipe`, `moe-mmvq-tables.hpp` 292; the filter at uc 37265). Inkling's experts
+  are NVFP4. GPT-OSS (MXFP4), Qwen3.8 (IQ4_NL) and Mistral (dense) plan no pool, publish 0, and their zones do not
+  move.
+- When the size is known. The pool's rows are `c = min(n_ctx, n_ubatch)` (`moe_mmid_capacity`,
+  `moe-mmid-workspace.cpp` 153-160; `n_seq_max` is ignored), with the load's planning `n_ctx` (uc 40121, 512 for
+  every census load: `over planner n_ctx=512` in the `[PLACEMENT]` line) and its micro-batch (uc 40122). The owners
+  are the devices that hold the expert on the device (uc 37283-37307), so the size is known only after the plan
+  packs the experts.
+- Why a term published by the plan still reaches the zone before the experts are packed. The load runs the planning
+  stage twice. `compute_and_store_plan_for_inventory` (gs 17592) sizes the zones at its entry
+  (`ggml_sycl_ensure_load_arena_zones`, gs 17631) before any plan it makes, single-device (gs 17784-17837) or
+  multi-device (gs 17695, 17701). `load_tensors` runs the early pass first (`src/llama-model.cpp` 2915, the stage at
+  gs 18101), then the probe that publishes the compute term (3323-3343), then the late pass (3346, the stage at
+  gs 18377). The backend buffers are created only after that (3602 and later). So the early plan's published pool
+  is in the zone when the late plan packs: the same route the probe's compute term already takes.
+
+**The design (21e-2a).** Both planners publish, per device, the device pools of the workspaces that device owns
+(`publish_moe_mmid_device_pool_term`), after `populate_host_zone_sizing`, the last step that can reject or invalidate
+the pools. `unified_cache_get_planned_runtime_zone_requirement` adds the term, and the planner's snapshot/restore and
+the load's published-record restore keep it with the planner's other terms, so a discarded plan or a failed load
+leaves nothing behind. Nothing is published from the context transaction's growth tail: see 21e-2b.
+
+**Why two steps.** Each step has one behaviour, with one RED and one GREEN.
+- **21e-2a (ships alone).** The load plans the pool as a RUNTIME term. It is exact for every shape whose pool does not
+  grow at the context: every auto micro-batch (the MoE auto fitter stops at 512 rows) and every explicit `-ub` of
+  512 or less. The context transaction re-plans with the context's shape (gs 21375-21376, 21742). A demand no larger
+  than the load's pools keeps them (uc 37440-37449), so the published term is exactly the allocation.
+- **21e-2b (conditional).** A context whose micro-batch is above 512 rows grows its pools in the re-plan's growth tail
+  (uc 37450-37506), past the term: the zone is short by the growth, and the compute buffer spills as today. The fix
+  plans the pool at the context's shape (`plan.context_n_ctx`/`context_n_ubatch`, the precedent the MMVQ scratch
+  takes at uc 38664) and makes the explicit micro-batch's room (`runtime_fixed_bytes`, uc 4542) count the pool as
+  following the micro-batch. Any MoE run above 512 rows is unsafe until `llama.cpp-ve38` is fixed (an intermittent
+  engine CAT error at `-ub 1024`, open), so 21e-2b's step 0 cannot run now.
+
+**Merge order.** f1ob-1 first (its room pays for this term), then 21e-2a on its own gated merge. 21e-2b after
+`llama.cpp-ve38` (and with or after `llama.cpp-ohkx`, which lifts the 512-row ceiling).
+
+**What each vehicle pays** (B50 NVFP4 expert triplet = 4478976 B; triplets are "about", because the packer places
+whole triplets per layer in its own order):
+
+| Vehicle | Card | MMID device pool | RUNTIME zone, base → 21e-2a | WEIGHT zone | Device experts |
+|---|---|---|---|---|---|
+| Inkling-2-Mini `-c 8192` | B50 | 193462272 | 1594526464 → 1787988736 (+193462272) | −193462272 | about −43 triplets |
+| Inkling-2-Mini `-c 8192` | B70 | 193462272 | 1488900352 → 1682362624 (+193462272) | −193462272 | 0 (all resident) |
+| GPT-OSS 20B (MXFP4) | B50, B70 | 0 | 1835112960, unchanged | 0 | 0 |
+| Qwen3.8 (IQ4_NL) | B70, B50 | 0 | 3118479616 / 3208485120, unchanged | 0 | 0 |
+| Mistral 7B (dense) | B50, B70 | 0 | 536870912, unchanged | 0 | 0 |
+
+With f1ob-1 on Inkling B50: f1ob-1 +349700096 (about +78 triplets), 21e-2a −193462272 (about −43), together
++156237824 (about +34) above master before f1ob-1. Against the branch's own base (master with f1ob-1) 21e-2a is a loss
+of about 43 triplets: that is the price of counting the pool, and the timing arm measures it. The Inkling, GPT-OSS B50
+and Mistral B70 figures are `B`'s, from `$S/lazy-reclaim/census-94900bce4b/` (the f1ob-1 merge's own arms; its tree
+`9dc4bf9eec` is `8a5083ae00`'s), where Inkling B50 has 1873 device triplets against 1795 at `d52e4915b3`
+(`census-d52e4915b3/`, master before f1ob-1); Qwen's and GPT-OSS B70's are from `census-9f4b7c0e3`. The arms take
+their reference from the branch's own base. On the B70 at `B` the compute buffer is 830853120 bytes, exactly its
+planned compute term, and the RUNTIME zone has 642208000 bytes free when it asks (`did not fit the RUNTIME zone
+(612.5 MB free)`). With the pool counted it has 835670272 and the buffer fits with 4817152 to spare, so A2 passes
+only while every other RUNTIME tenant stays within its term.
+
+---
+
+### Task 21e-2a: The planner publishes the MoE MMID workspace's device pool as a RUNTIME zone term (llama.cpp-n1r4)
+
+**Status:** implemented and reviewed on `task/lr-t21e-2` (`342adb1308..cfe2f2ab13`), not merged; no device arm has
+run yet. `7d8b8b86c6` RED, `a44f1e45ad` GREEN and `b83fa4b61b` doc are the patches below, the regenerated inventory
+and one joined string literal aside (c-e074, c-p61k). Spec review rv-t21e2-spec-a1: PASS, 3 Minor (c-zytf), applied
+as `89fc0fc3cc` (the reviewer's diff: two contract pins, one doc sentence) and `09e73b2b6b` (the comment on
+`unified_cache_get_planned_runtime_zone_requirement`). Quality review rv-t21e2-qual-a1: PASS, 2 Minor (c-slzt),
+applied as `cfe2f2ab13` (the reviewer's diff: Case 37 probes the pool too; the comment says the getter fills every
+field). Host: the four targets build, `zone-sizing` passes, every contract returns what master's does. Left for the
+lead: the device test, arms A1 to A4, the two gates, then the gated merge. Follow-ups filed: `llama.cpp-b8jh`,
+`llama.cpp-cqhp`, `llama.cpp-nvm8`, `llama.cpp-lcje`, `llama.cpp-gzob`, `llama.cpp-v5fe`.
+
+**Track:** sizing. **Depends on:** 21e-1 (`llama.cpp-1zds`, merged: its landing line names the zone), f1ob-1
+(`llama.cpp-f1ob`, the room). **Must merge before:** 21e-2b.
+
+**File scope** (lines at `d0d6b6206d`):
+- `zsh` 1100-1107, `struct zone_runtime_terms`: a field `moe_mmid_device_pool` after `moe_host_scatter` (RED).
+- `zs` 1055, `zone_runtime_requirement`'s checked sum: the field is the last addend (GREEN).
+- `uch` 3806-3807 (the scatter setter and getter: the new pair goes after them), 3824-3840 (the
+  `planner_published_terms` comment and fields at 3836-3837), 3870-3871 (`load_published_group`: a new group and
+  `LOAD_PUBLISHED_GROUP_ALL`).
+- `uc`:
+  - 3040-3055, the scatter term's storage, setter and getter: the new term's go after them;
+  - 3800-3855, `unified_cache_dense_scratch_runtime_fit`: the pool joins `other` (3842-3851);
+  - 4230-4260, `unified_cache_get_planned_runtime_zone_requirement`: the terms block at 4253-4258;
+  - 4262-4279, `planner_published_terms::snapshot` and `restore`;
+  - 4316-4346 `differing`, 4348-4393 `take_groups`, 4395-4450 `restore` of `load_published_terms`;
+  - 8545-8562, the "Runtime zone raised" INFO line;
+  - 37573-37616, `publish_moe_host_scatter_term`: the new function goes after it;
+  - 40675-40676 and 42777-42778, the two planners' `placement_plan_size_host_side(...)` calls: the new call goes right
+    after each, before `plan.build_index()`.
+- `gs` 20679-20742, `ggml_sycl_log_ring_refusal_runtime_terms`: the planned zone's breakdown names the pool.
+- `gs` 16522-16531, `ggml_sycl_put_back_ring_terms`: its group list gains `LOAD_PUBLISHED_GROUP_MOE_MMID`, and its
+  comment says why (GREEN). `tests/test-sycl-moe-ring-drop-source.py` 225-228, `TERMS_BODY` (that function's pinned
+  body), gains the group (RED).
+- `ggml/src/ggml-sycl/tests/test-zone-sizing.cpp`: Case 37a between Case 37 (3943) and Case 38 (4000).
+- `ggml/src/ggml-sycl/tests/test-unified-runtime-alloc.cpp` 2495 (`struct planned_terms_found`: fields to 2512,
+  constructor 2514, destructor 2533), 2564-2652 (`planner_terms_restore_returns_the_runtime_requirement`), 2814 (in
+  `fresh_published_terms_are_the_default`, 2793).
+- `tests/test-sycl-discarded-plan-terms-source.py`, `tests/test-sycl-load-zone-refusal-source.py`,
+  `tests/test-sycl-arena-zone-refusal-source.py`. No registration change (`tests/CMakeLists.txt` 5331, 5418, 5431,
+  5871).
+- `tests/test-sycl-load-compute-term-source.py` 935 and 1013: two anchors that pin the state term as the sum's last
+  addend (`"terms.compute, terms.state }"`).
+- `docs/backend/sycl-static-storage-inventory.csv` (regenerated), `docs/backend/sycl-memory-design.md` 4402, 4822-4823,
+  4903-4905.
+- Read only:
+  - uc 37237-37357 (`plan_moe_mmid_workspaces`), 37359 (`account_moe_mmid_workspaces`), 37395-37514
+    (`replan_moe_mmid_workspaces_for_runtime`), 37516 (`reject_moe_mmid_workspaces`), 37523
+    (`validate_moe_mmid_execution_owners`), 23617-23700 (the materialization);
+  - gs 17592-17840 (the planning stage), 18079-18101 (early pass), 18377 (late pass), 21375-21376 and 21742 (the
+    context's re-plan), 22140-22150 (the ring's pending MMID pools);
+  - `src/llama-model.cpp` 2915, 3323-3346 (the load's two passes and the probe between them);
+  - `moe-mmid-workspace.cpp` 153-160 (`moe_mmid_capacity`), `moe-mmvq-tables.hpp` 292.
+
+**Description.**
+- **The term.** `zone_runtime_terms::moe_mmid_device_pool`, the device pools whose owner is the device. The checked
+  sum in `zone_runtime_requirement` adds it last. No place in the list leaves every contract's anchor intact: the
+  scatter-claim contract pins the list's head (`{ terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16`,
+  `tests/test-sycl-moe-host-scatter-plan-claim-source.py` 183, 622), and the compute-term contract pins its tail
+  (`terms.compute, terms.state }`, `tests/test-sycl-load-compute-term-source.py` 935, 1013). Last is the place whose
+  amendment keeps both claims' meaning: the compute-term claim is "the state term is added after the compute term", so
+  its two anchors drop the closing brace (`"terms.compute, terms.state"`, and the mutant removes `", terms.state"`).
+  Measured: without the amendment the GREEN sweep fails that contract's `test_the_requirement_folds_in_the_state_term`
+  and `test_mutant_requirement_without_the_state_term_fails`.
+- **Storage.** A per-device `std::atomic<size_t>` beside the scatter term, with
+  `unified_cache_set_planned_moe_mmid_device_pool_bytes` / `unified_cache_get_planned_moe_mmid_device_pool_bytes`
+  (bounds-checked, release store, acquire load: the pattern of every planner term).
+- **The publish.** `publish_moe_mmid_device_pool_term(plan)` walks `plan.devices` (or `plan.device_id` when the list
+  is empty), sums each device's valid workspaces' `device_pool_bytes`, publishes 0 when `moe_mmid_workspace_valid` is
+  false, and prints one WARN line per device with a pool. It is called once in each planner, right after
+  `placement_plan_size_host_side(...)` and before `plan.build_index()`. Not after the scatter publish: the scatter
+  term's contract pins `plan.build_index(); publish_moe_host_scatter_term(...)` and, in its mutants, the
+  `log_moe_placement_diagnostics(...)` line right after it (`tests/test-sycl-moe-host-scatter-plan-claim-source.py`
+  157, 461-485), and a call between them fails two of its mutants (measured). The publish reads only
+  `plan.devices`, `plan.device_id` and the workspaces, not the index.
+- **The readers.**
+  - The requirement (uc 4253): assigns the getter in the terms block.
+  - The dense-scratch fit check (uc 3842-3851): the pool joins `other`. Without it the fit check would admit a dense
+    rung into the room the zone was raised by for the pool; with it, the check's answer is the base's for every
+    rung (the zone and `other` grow by the same bytes).
+  - The "Runtime zone raised" INFO line and the ring refusal's WARN term line name it.
+- **Discarded plans and failed loads.** `planner_published_terms` gains `mmid_pool` (snapshot reads it, restore
+  writes it). `load_published_terms` gains a group `LOAD_PUBLISHED_GROUP_MOE_MMID` (bit 11; `ALL` becomes
+  `(1u << 12) - 1`) with its `differing`, `take_groups` and `restore` arms, so a failed load puts the previous value
+  back and the last release (`load_published_terms{}.restore`, all groups) resets it to 0.
+- **A kept ring puts the pool back.** `ggml_sycl_put_back_ring_terms` (gs 16527) names its groups one by one, so it
+  gains the new one. A ring drop first unpublishes: the planner terms go back to the snapshot from before the plan,
+  the pool included (gs 17452, reached from 17493 in the stage; gs 19046 in the dry run). A ring the decision keeps
+  is put back through that function (gs 17516 through `put_back`, gs 19054), and the plan made with it stands.
+  Without the group the kept plan's pools stay unpublished: the term reads the value from before the plan (0 in a
+  first load's early pass), the late pass sizes the zone without the pool, and the spill returns. No gate vehicle
+  reaches that path today (an NVFP4 expert is a resident-or-staged ring use, so `displaces_experts()` is false and
+  the stage keeps the ring at gs 17485 before it writes anything), so no device arm can show it; the ring-drop
+  contract pins it.
+- **No double count to remove.** `account_moe_mmid_workspaces` still charges the pools to `plan.vram_bytes`. No reader
+  adds the zones to `vram_bytes` (the report lists them), so after this task the pools are counted in the device
+  budget and in the RUNTIME zone, and the only effect is that the budget figures are conservative by the pool. The
+  experts are packed against `unified_cache_kv_weight_capacity` (uc 30079), which already excludes the RUNTIME zone:
+  that is where the pool's room now comes from.
+- **The spill flag stays.** The device pool's request keeps no `forbid_vram_zone_spill`. A refused materialization
+  refuses the context (gs 22305-22311), and the flag with its exemption list is T22a's (`llama.cpp-k62o`).
+
+**The rules, as they apply.**
+- Allocation is unchanged: the pool is still allocated by `materialize_moe_mmid_workspaces_impl` through the
+  unified-cache API, in the same zone. Only the zone's size changes.
+- Pre-allocate up front: the zone is sized at the load for the pool it will hold.
+- Room only for the requested context: the term is the pools the plan settled on at the load's shape, 0 for every
+  model without a Q1_0/NVFP4 expert. The context is not shrunk.
+- No eviction, reap or zone reset is added. No host wait is added (the publish is a store).
+- Placement decides the executor: the experts the WEIGHT zone no longer holds (B50, about 43 triplets) run on the host
+  tier, where the planner places them; no op is re-routed.
+- A refusal stays by name: a zone that cannot be sized refuses the load with the existing line, which now names the
+  pool.
+
+**Acceptance criteria:**
+- [ ] RED: `zone-sizing` fails at Case 37a for the right reason; the three source contracts fail on their new claims
+  (lines under Step 1), and the ring-drop contract fails at its pin `K1`; the compute-term contract passes (its
+  amendment only loosens an anchor). GREEN: all pass (counts under "Measured"; the ring-drop script's `PASS` line
+  under Step 3).
+- [ ] `sycl-runtime-alloc` passes (lead, one run; it uses the B50).
+- [ ] Inkling B50 (lead arm A1), against the branch's own base `B`:
+  - `[SYCL-PLAN] MoE MMID device pool on device 0: 193462272 bytes` at `T`, absent at `B`;
+  - RUNTIME `capacity` at `point=after_backend_buffer` is exactly 193462272 higher at `T` than at `B`;
+  - the compute buffer's landing line reads `zone=runtime` (it reads `zone=raw` at `B`), its `[SCRATCH-STATS]
+    ... compute_buffer=SYCL0` line `zone=runtime`, and no `[EXT-ALLOC]` line has `cohort=backend-buffer-runtime-zone`;
+  - the device-expert triplet count is lower at `T` by at most 44.
+- [ ] Inkling B70 (A2): the pool line reads 193462272; the compute buffer lands `zone=runtime`; no `did not fit the
+  RUNTIME zone` line; `hold_spills_kv_zone_full=0`.
+- [ ] GPT-OSS B50 and Mistral B70 (A3): no pool line, RUNTIME capacity unchanged.
+- [ ] The Mistral completion gate and the GPT-OSS B50 chat gate pass.
+- [ ] Timing (A4): Inkling B50 is not slower than master before f1ob-1; the cost against `B` is reported.
+- [ ] `check-sycl-alloc-zone-contract.py --root .` and `--witnesses`, the lifecycle contract, and
+  `audit-sycl-static-storage.py --check` and `--check-classification` are at rc 0.
+
+**Steps:**
+
+```bash
+S=/home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/d1d40610-bc78-403a-9635-1c9e14b13800/scratchpad
+PA=$S/agent-scratch/draft-t21e2-a1/patches
+```
+
+All host Python runs one at a time, `nice -n 19`, with `/home/kainlan/miniconda3/bin` first on `PATH`.
+
+**Step 1 (RED).** `git apply "$PA/21e2a-1-red.patch"`. It carries:
+- `zsh`: the field `moe_mmid_device_pool` (the declaration the RED commit needs so the test compiles; `zs` still
+  ignores it, so the requirement leaves it out);
+- `test-zone-sizing.cpp` Case 37a (Inkling's B50 terms from the tenant replay: base 649396224 + 125440, scatter
+  73760, dequant f16 4718592, compute 936378368, state 3833856, sum 1594526240; the pool 193462272; then a pool that
+  wraps the sum must be refused);
+- `tests/test-sycl-discarded-plan-terms-source.py`: the requirement's getter and the pure sum name the pool; the
+  planner's terms list gains `moe_mmid_device_pool_bytes`; a claim `claim_pool_term_is_the_settled_pools` (the
+  publish's body, and in both planners the order plan → validate → reject → host-side sizing → publish, once each);
+  a claim `claim_late_pass_sizes_the_zones_before_it_packs` (both passes run the stage, the stage's entry ensure
+  comes before any plan, and `load_tensors` runs the early pass first: it pins the precondition
+  the design stands on and passes at the base on purpose); 11 mutation witnesses;
+- `tests/test-sycl-load-zone-refusal-source.py`: the setter is a planner setter and `LOAD_PUBLISHED_GROUP_MOE_MMID`
+  a known group store; a witness for a restore that drops the term; the enum witnesses count the groups from
+  `LOAD_PUBLISHED_GROUP_ALL` instead of a hard-coded 11;
+- `tests/test-sycl-arena-zone-refusal-source.py`: the "Runtime zone raised" line names `moe_mmid_pool=%.1f MB` and
+  its getter; a witness;
+- `tests/test-sycl-load-compute-term-source.py`: the state-term claim's anchor and its mutant without the closing
+  brace (see "The term"). It passes at the base, at RED and at GREEN.
+- `tests/test-sycl-moe-ring-drop-source.py` 225-228 (not in the RED patch: apply
+  `$S/agent-scratch/rv-t21e2-plan-a1/finding-1-code-ring-drop-contract.diff` after it): `TERMS_BODY` ends
+  `"ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ | ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID); }")`. Measured by the
+  reviewer with `--self-test` (as ctest runs it): rc 1 at RED (`self-test: unmodified tree FAILS: FAIL [pin K1]: the
+  put-back of the ring terms must restore the ring's group and every planner group the unpublish writes`), rc 1 at
+  GREEN without the put-back hunk, rc 0 with it.
+
+```bash
+PATH=/home/kainlan/miniconda3/bin:$PATH nice -n 19 python3 -B -m pytest -q -p no:cacheprovider \
+  tests/test-sycl-discarded-plan-terms-source.py tests/test-sycl-load-zone-refusal-source.py \
+  tests/test-sycl-arena-zone-refusal-source.py tests/test-sycl-load-compute-term-source.py; echo "rc=$?"
+PATH=/home/kainlan/miniconda3/bin:$PATH nice -n 19 python3 -B tests/test-sycl-moe-ring-drop-source.py --self-test
+echo "rc=$?"
+```
+Expected at RED: see "Measured" (failures and their lines). After the build (Step 5), `ctest --test-dir build -R
+'^zone-sizing$' --output-on-failure` prints `FAIL: .../test-zone-sizing.cpp:4024: the MoE MMID workspace's device pool
+does not add exactly its 193462272 bytes to the requirement` (`CHECK` returns at its first failure; 4024 is the line
+of the `CHECK`).
+
+**Step 2 (GREEN, code).** `git apply "$PA/21e2a-2-green.patch"` (not compiled). The publish, whole:
+```cpp
+// The MoE MMID workspace's device pools, published per device as a RUNTIME zone term. A context allocates each owner's
+// pool from that zone when it is created and holds it until its teardown, so a zone sized without them hands their
+// room to whatever comes after, and the compute buffer the zone was sized for no longer fits. The figures are the pools
+// this plan settled on: a plan whose pools were rejected materializes none, so it publishes 0, as does a device that
+// owns no pool. This runs after populate_host_zone_sizing(), the last step that can reject the pools. The plan keeps
+// one workspace per owner and checked their total when it planned them, so the per-device sum cannot wrap.
+static void publish_moe_mmid_device_pool_term(const placement_plan & plan) {
+    std::vector<int> devices = plan.devices;
+    if (devices.empty()) {
+        devices.push_back(plan.device_id);
+    }
+    for (int device : devices) {
+        size_t device_pool_bytes = 0;
+        if (plan.moe_mmid_workspace_valid) {
+            for (const moe_mmid_owner_workspace_plan & workspace : plan.moe_mmid_workspaces) {
+                if (workspace.valid && workspace.owner_device == device) {
+                    device_pool_bytes += workspace.device_pool_bytes;
+                }
+            }
+        }
+        unified_cache_set_planned_moe_mmid_device_pool_bytes(device, device_pool_bytes);
+        // At WARN like the plan's other MoE workspace lines: the tools drop INFO by default, and this figure is
+        // what moved the RUNTIME zone and the experts packed beside it.
+        if (device_pool_bytes != 0) {
+            GGML_LOG_WARN("[SYCL-PLAN] MoE MMID device pool on device %d: %zu bytes (%.1f MB) in the RUNTIME zone\n",
+                          device, device_pool_bytes, device_pool_bytes / (1024.0 * 1024.0));
+        }
+    }
+}
+```
+The other hunks, in the patch:
+- `zs` 1055: `const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16,` /
+  `terms.compute, terms.state, terms.moe_mmid_device_pool };` (two lines, as clang-format aligns them).
+- `uc` 4274-4281 in the edited tree (4253-4258 at the base):
+  `terms.moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);`
+  inside the terms block. Assign the getter there, not through a local: the block's alignment is what clang-format
+  produces only in that form, and the range before it carries drift it would otherwise re-align.
+- `uc` 3869-3872 in the edited tree (3842-3851 at the base): the fit check's `other` gains the pool, saturating like
+  the scatter addition above it.
+- `uch`: the setter/getter declarations with their comment after the scatter pair; the `planner_published_terms`
+  comment names the pools and `publish_moe_mmid_device_pool_term()`; fields `scatter`, `moe_mmvq`, `mmid_pool`;
+  `LOAD_PUBLISHED_GROUP_MOE_MMID = 1u << 11` and `LOAD_PUBLISHED_GROUP_ALL = (1u << 12) - 1`.
+- `gs` 20697 and 20729-20740 in the edited tree (20697 and 20729-20730 at the base): `const size_t mmid_pool =
+  ...getter(device);`, and the format names `mmid_pool=%zu`
+  inside the planned zone's parenthesis, after `plan_state`.
+- `test-unified-runtime-alloc.cpp`: `planned_terms_found` saves and restores the pool term; the restore case publishes
+  a 193462272-byte pool before `r0` and checks that setting it to 0 lowers the requirement by exactly that, and that
+  the restore brings both back; `fresh_published_terms_are_the_default` publishes a pool, because it asserts that
+  every group but `ZONE_PLAN` differs from the default.
+- `gs` 16522-16531 (not in the GREEN patch: apply
+  `$S/agent-scratch/rv-t21e2-plan-a1/finding-1-code-put-back-ring-terms-gs.diff` after it): the put-back's last line
+  becomes `ggml_sycl::LOAD_PUBLISHED_GROUP_SCATTER | ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ |`, a new line
+  `ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID);` follows at the same indent, and the comment above the function ends
+  "The MoE MMID device pool is one of those terms: the unpublish puts back the pool from before the plan, and the kept
+  plan needs the pool it settled on." Format: `--lines=16523:16533`, rc 0 (measured by the reviewer).
+
+Format: each changed range passes `clang-format-19 --style=file --dry-run -Werror --lines=A:B` (ranges under
+"Measured"). Never `-i`.
+
+**Step 3 (GREEN, contracts).**
+```bash
+python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-discarded-plan-terms-source.py \
+  tests/test-sycl-load-zone-refusal-source.py tests/test-sycl-arena-zone-refusal-source.py \
+  tests/test-sycl-load-compute-term-source.py tests/test-sycl-moe-host-scatter-plan-claim-source.py; echo "rc=$?"
+python3 scripts/check-sycl-alloc-zone-contract.py --root .; echo "rc=$?"
+python3 scripts/check-sycl-alloc-zone-contract.py --root . --witnesses; echo "rc=$?"
+GGML_SYCL_WITNESS_CHECKS=1 python3 tests/test-sycl-lifecycle-source-contract.py; echo "rc=$?"
+python3 -B tests/test-sycl-moe-ring-drop-source.py --self-test; echo "rc=$?"
+```
+Expected: see "Measured"; every rc 0 at GREEN. The ring-drop script ends `SELF-TEST PASS: 95 mutants caught by their
+pins, unmodified tree passes` (measured by the reviewer).
+
+**Step 4 (the inventory).** The new atomic array is static storage in `ggml/src/ggml-sycl/`, so the inventory gains
+one row. Regenerate and check, after the last edit to `uc` and `gs`:
+```bash
+python3 scripts/audit-sycl-static-storage.py; echo "rc=$?"
+python3 scripts/audit-sycl-static-storage.py --check; echo "rc=$?"
+python3 scripts/audit-sycl-static-storage.py --check-classification; echo "rc=$?"
+```
+Do not apply `"$PA/21e2a-2-inventory.patch"` with the put-back hunk (Step 2): that hunk moves the lexical-candidate
+line of every later `gs` row by 2, so the patched CSV fails `--check` (`ERROR: ... is stale; regenerate without
+--check`, rc 1); regenerated, it passes `--check` and `--check-classification` (rc 0, 654; measured by the
+reviewer). The CSV gains one row,
+`ggml/src/ggml-sycl/unified-cache.cpp,3057,g_planned_moe_mmid_device_pool_bytes,std::atomic<size_t>
+[GGML_SYCL_MAX_DEVICES],namespace:ggml_sycl,mutable,intrinsic:atomic,...` (1734 → 1735 rows, 653 → 654 explicit static
+non-local declarations), and the line number of every row after it moves. If the line numbers moved under you, the
+regeneration rewrites them; commit what it writes, in commit 2.
+
+**Step 5 (build, host tests, format).**
+- Build what the tests and arms run, only after the lead's build go and only in your own worktree at the task's
+  branch (it takes no `BUILD.lock`; never build in the shared checkout; the plan's rule, lines 1080-1081 of the plan
+  on master: implementers build only their own targets and do no GPU work):
+  `mkdir -p $S/tmpdir-build-n1r4 && TMPDIR=$S/tmpdir-build-n1r4 PATH=/home/kainlan/miniconda3/bin:$PATH
+  ./scripts/sycl-build.sh test-zone-sizing test-sycl-runtime-alloc llama-completion llama-cli`. This compiles `zs`,
+  `uc`, `gs` and both tests.
+- Host test (any agent): `ctest --test-dir build -R '^zone-sizing$' --output-on-failure` passes.
+- Device test (lead only, one run): `ctest --test-dir build -R '^sycl-runtime-alloc$' --output-on-failure` (the
+  registration pins `level_zero:1`).
+- The touched source contracts through ctest (host-only):
+  `ctest --test-dir build -R '^test-sycl-(discarded-plan-terms|load-zone-refusal|arena-zone-refusal)-source$'
+  --output-on-failure` and
+  `ctest --test-dir build -R '^test-sycl-(load-compute-term|moe-host-scatter-plan-claim|moe-ring-drop)-source$'
+  --output-on-failure`.
+- Format: `clang-format-19 --dry-run -Werror` with `--lines` on each changed range of `zs`, `zsh`, `uc`, `uch`, `gs`
+  and the two C++ tests. Not `git-clang-format-19 --staged` while others work in the checkout.
+
+**Step 6 (doc).** `git apply "$PA/21e2a-3-doc.patch"`. In `docs/backend/sycl-memory-design.md`: a bullet after "A
+host staging-zone sizing overflow keeps the workspaces..." (4402) says the zone is sized for the pools, where the
+term is published, why the load's two passes put it in the zone before the late plan packs, the planning shape and
+the growth it does not cover, and that `vram_bytes` still carries the pools. The two lists of the planner's terms
+(4822-4823, 4903-4905) gain "the MoE MMID workspace's device pools".
+
+**Measured by the drafter** (host only; `tree` = pristine `d0d6b6206d`, `red` = the RED patch on it, `edited` = RED
+and GREEN and doc):
+
+Each contract ran from its tree's root as `PATH=/home/kainlan/miniconda3/bin:$PATH nice -n 19 python3 -B -m pytest -q
+-p no:cacheprovider <file>` (a file without `def test_` as `python3 -B <file>`), one process at a time. Logs:
+`$S/agent-scratch/draft-t21e2-a1/res/`.
+
+| Check | base (`tree`) | RED (`red`) | GREEN (`edited`) |
+|---|---|---|---|
+| `tests/test-sycl-discarded-plan-terms-source.py` | rc 0, 25 passed | rc 1, 12 failed, 26 passed | rc 0, 38 passed |
+| `tests/test-sycl-load-zone-refusal-source.py` | rc 0, 83 passed | rc 1, 3 failed, 81 passed | rc 0, 84 passed |
+| `tests/test-sycl-arena-zone-refusal-source.py` | rc 0, 22 passed | rc 1, 2 failed, 21 passed | rc 0, 23 passed |
+| `tests/test-sycl-load-compute-term-source.py` | rc 0, 88 passed | rc 0, 88 passed | rc 0, 88 passed |
+| `tests/test-sycl-moe-host-scatter-plan-claim-source.py` | rc 0, 61 passed | rc 0, 61 passed | rc 0, 61 passed |
+| 13 related contracts (below) | rc 0 each | rc 0, same counts | rc 0, same counts |
+| `scripts/check-sycl-alloc-zone-contract.py --root .` | rc 0, `PASS` | rc 0, `PASS` | rc 0, `PASS` |
+| the same with `--witnesses` | rc 0, 51 checks, 0 wrong | rc 0, 51, 0 wrong | rc 0, 51, 0 wrong |
+| the lifecycle contract with `GGML_SYCL_WITNESS_CHECKS=1` (Step 3) | rc 0, `PASS` | rc 0, `PASS` | rc 0, `PASS` |
+| `audit-sycl-static-storage.py --check` | rc 0, 653 explicit static non-local | rc 0, 653 | rc 0, 654 (1735 rows) |
+| the same with `--check-classification` | rc 0 | rc 0 | rc 0 |
+| All 225 host-only Python contracts (`contracts-all.txt`) | 225 at rc 0 | not run | 225 at rc 0 (below) |
+
+The GREEN sweep: 224 at rc 0, and `load-compute-term` at rc 1 before its amendment and rc 0 after it (re-run).
+
+The 13 related contracts, with their counts at all three trees: `explicit-ubatch-placement` 134,
+`load-stage-effect-pass` 27, `mmid-owner-exposed-count` 12, `dense-scratch-owner` 143, `mmid-publish-parity` 4,
+`mmq-src1-plan` (script) PASS, `mmid-deferral-contract` (script) PASS, `onednn-graph-allocator` 34, `mmid-admission` 3,
+`moe-ring-drop` (script) PASS, `mmq-src1-plan-claim` 25, `last-release` 86, `plan-dry-run` 40. In the full sweep only
+the three contracts above change their count (25 → 38, 83 → 84, 22 → 23).
+
+What the measurement changed in the draft (each failure is in the logs):
+- With the publish placed after `publish_moe_host_scatter_term(...)`, the scatter-claim contract failed
+  `test_mutant_term_published_before_the_index_fails` and `test_mutant_one_planner_never_publishes_fails` (rc 1, 2
+  failed, 59 passed). The call now sits after the host-side sizing.
+- The first full GREEN sweep failed `tests/test-sycl-load-compute-term-source.py` (rc 1, 2 failed, 86 passed:
+  `test_the_requirement_folds_in_the_state_term`, and its mutant's anchor `'terms.compute, terms.state }' x0`). Hence
+  its amendment, after which it passes at all three trees.
+- `compute_multi_device_plan` has a pairs overload that forwards, defined first (uc 41675 before 41688 in `edited`),
+  so the contract's multi-device signature names its second parameter.
+
+RED failures (the lines a reviewer checks):
+- `test-sycl-discarded-plan-terms-source.py`:
+  - three claims: `test_the_runtime_requirement_is_the_pure_sum`,
+    `test_one_helper_restores_every_term_the_planner_publishes`,
+    `test_the_mmid_pool_term_is_the_pools_the_plan_settled_on`;
+  - the scan: `test_the_planner_scan_finds_the_terms_published_today` (`planner_published(UC) >=
+    PLANNER_TERMS_TODAY`: the scan finds the five terms of the base, not `moe_mmid_device_pool_bytes`);
+  - eight witnesses (`getter_leaves_out`, `pure_sum_leaves_out`, `restore_leaves_..._published`, `snapshot_never_reads`,
+    `pool_published_before_the_host_side_sizing`, `multi_device_planner_never_publishes`,
+    `published_for_a_plan_whose_pools_were_rejected`, `published_on_a_device_that_owns_none`). They fail at RED as
+    `witness anchor ... is not in ...`: the code they mutate does not exist yet. That is the expected RED form for a
+    witness; at GREEN each passes because the claim rejects its mutant.
+- `test-sycl-load-zone-refusal-source.py`: `test_a_failed_load_puts_back_what_it_published` ("a failed load does not
+  put back the device-wide terms it published"), `test_every_group_has_its_arms` ("a load_published_group lacks an
+  arm"), and the witness `test_witness_restore_drops_the_mmid_pool_term` (anchor).
+- `test-sycl-arena-zone-refusal-source.py`: `test_runtime_line_names_every_term` ("the 'Runtime zone raised' line omits
+  a term it sums ..."), and the witness `test_witness_runtime_line_without_the_mmid_pool` (anchor).
+- `zone-sizing`: not built; expected line under Step 1.
+
+Format: `clang-format-19 --style=file --dry-run -Werror --lines=A:B` on exactly the added lines of both patches, rc 0
+for every file (script `$S/agent-scratch/draft-t21e2-a1/py/fmtcheck.py`):
+- `zone-sizing.hpp` 1101:1109; `tests/test-zone-sizing.cpp` 4000:4031; `zone-sizing.cpp` 1055:1056;
+- `unified-cache.hpp` 3809:3816 3832:3840 3845:3847 3881:3882;
+- `unified-cache.cpp` 3056:3072 3869:3872 4274:4281 4287:4292 4303 4370:4371 4419:4421 4479:4481 8585:8586 8591
+  37651:37680 40741 42844;
+- `ggml-sycl.cpp` 20697 20729:20730 20739:20740;
+- `tests/test-unified-runtime-alloc.cpp` 2513 2532:2533 2546 2560:2562 2566:2567 2578:2579 2602 2658:2669 2835.
+
+**Patches**, each checked with `git apply --check` on the pristine tree (rc 0 for each; they touch disjoint files) and
+stacked with `git apply --cached` in a private index (`GIT_INDEX_FILE=<scratch>/idx.n1r4-<pid>`, removed after), on
+the base, on the base merged with f1ob-1 (`git merge-tree --write-tree d0d6b6206d a7d5d90be9`: rc 0, clean, tree
+`cc417e301bbeb5e948a6b29b5eac8777812f6215`), and by the reviewer on `8a5083ae00` (tree `9dc4bf9eec`). Script:
+`$S/agent-scratch/draft-t21e2-a1/check-patches.sh`. Each patch applies at rc 0 on all three. The stack's trees, on
+`d0d6b6206d` (base tree `5ecf604f25`), on `d0d6b6206d` + f1ob-1, and on `8a5083ae00`:
+- `21e2a-1-red.patch` (6 files): `ec4e340f17a846dd134d3e8a4c8ae9efeb4fe2b2`;
+  `3b0624d85a07d3bc44205fef07c8a8ca8e699fe6`; `baae468f895853f860fbafc60fb8f36ea3414461`.
+- `+ 21e2a-2-green.patch` (5 files): `558da7b8b634e35a74a7b3771686d8fc18289325`;
+  `382561ec219cffbc83b6af3955eefc836ff05f81`; `0eb8046a6d398b3c90a47ab84ebd5d44effc3d25`.
+- `+ 21e2a-2-inventory.patch`: `c9f68dc00cb991014f9e8f95df1cb751bbf8f920`;
+  `71ad904281d0e1358a2c41ca0b6dda7bb0431df6`; `b976e224b641db49ea32373ac0eac9e6d3b7f365`.
+- `+ 21e2a-3-doc.patch`: `a5e1a71aff427406697dec11423a64ba266422f8`;
+  `2ca16da0007f65cab75eb6ff1621c6e7787265d6`; `bf22e058e9da3187abd1b4c46913e2f2b007bfb8`.
+- Two branches in review edit `uc`, `uch` and the CSV: `task/lr-t8a-2` (`e3f126f743`) and `task/lr-t13a-2`
+  (`a2ac395da0`). RED, GREEN and the doc patch apply (rc 0) on each tip and on their merge (`git merge-tree
+  --write-tree e3f126f743 a2ac395da0`, which conflicts only in the CSV). The inventory patch applies on none of the
+  three (its CSV hunks): regenerate it (Step 4) after whichever lands first.
+
+`21e2a-2-inventory.patch` is the regenerated `docs/backend/sycl-static-storage-inventory.csv` (1.5 MB: the regeneration
+rewrites the line number of every row below the new storage). Apply it when it applies; when it does not (another
+merge moved `uc` or `gs`), regenerate instead (Step 4): the result is what the script writes, not this file.
+
+**Lead device arms.** Each runs once per sha, at 21e-2a's tip `T` and at the branch's own base `B` (the commit just
+before 21e-2a's first commit: master with f1ob-1). Sample GPU host backing before each run and about 5 s after it.
+Each arm goes through the census wrapper, which takes `GPU.lock`, pins the card and refuses a dirty or moved tree:
+`ARMS="<arm>" bash $S/lazy-reclaim/census.sh <worktree at T or B>`. Each writes
+`$S/lazy-reclaim/census-<short sha>/<arm>.log` and `.score.txt`; an arm whose log exists at that sha is not run again.
+`B`'s four arms exist and are not run again. When the task starts on `8a5083ae00` (master today), `B` is that
+commit, and the f1ob-1 merge's census `$S/lazy-reclaim/census-94900bce4b/` ran `inkling-b50`, `inkling-b70`,
+`gptoss-b50` and `mistral-b70` on its tree (`git rev-parse 8a5083ae00^{tree} 94900bce4b^{tree}` prints
+`9dc4bf9eec62636ef5952e8686788b23af5726b3` twice; every `.score.txt` there has `VALID=1`). The wrapper keys its
+directory by the short sha and would not find them: score `B` from that directory. If `B` is a later commit whose
+tree differs outside `docs/`, its arms run, once.
+
+The score lines, with `F` = an arm's log:
+```bash
+pool() { cat "$1" | grep -a '\[SYCL-PLAN\] MoE MMID device pool on device 0:' | tail -1 |
+         sed -n 's/.*device 0: \([0-9]*\) bytes.*/\1/p'; }
+npool(){ cat "$1" | grep -a -c '\[SYCL-PLAN\] MoE MMID device pool on device 0:'; }
+rcap() { cat "$1" | grep -a 'point=after_backend_buffer zone=RUNTIME' | head -1 |
+         sed -n 's/.*capacity=\([0-9]*\).*/\1/p'; }
+rused(){ cat "$1" | grep -a 'point=after_backend_buffer zone=RUNTIME' | sed -n 's/.*used=\([0-9]*\).*/\1/p' |
+         tr '\n' ' '; }
+land() { cat "$1" | grep -a 'landing dev=0 buft=SYCL0' | tail -1 | sed -n 's/.* zone=\([a-z]*\) .*/\1/p'; }
+land1(){ cat "$1" | grep -a 'landing dev=0 buft=SYCL0' | head -1 | sed -n 's/.* zone=\([a-z]*\) .*/\1/p'; }
+cbz()  { cat "$1" | grep -a 'SCRATCH-STATS\] device=0 compute_buffer=' | tail -1 |
+         sed -n 's/.* zone=\([a-z]*\) .*/\1/p'; }
+rawc() { cat "$1" | grep -a -c 'cohort=backend-buffer-runtime-zone'; }
+nofit(){ cat "$1" | grep -a -c 'did not fit the RUNTIME zone'; }
+full() { cat "$1" | grep -a 'hold_spills_kv_zone_full=' | tail -1 |
+         sed -n 's/.*hold_spills_kv_zone_full=\([0-9]*\) .*/\1/p'; }
+tri()  { cat "$1" | grep -a 'KV context room on device' | tail -1 |
+         sed -n 's/.*MB (\([0-9]*\) triplet(s)) on the device.*/\1/p'; }
+kv()   { cat "$1" | grep -a -c 'KV context room on device'; }
+warnp(){ cat "$1" | grep -a -c 'W \[SYCL-PLAN\] MoE host recipe workspace:'; }
+ringroom(){ cat "$1" | grep -a 'MoE window ring room on device 0:' | tail -1 |
+            sed -n 's/.*device 0: held \([0-9.]*\) MB.*/\1/p'; }
+kvroom(){ cat "$1" | grep -a 'KV context room on device 0:' | tail -1 |
+          sed -n 's/.*; held \([0-9.]* MB of [0-9.]*\) MB for .*/\1/p'; }
+```
+Controls, measured on existing logs (`K` by the reviewer, the others by the drafter;
+`H=$S/fmcp/t21e1-merge-hook-85e907eb0b/CEN.out`, Inkling B50 at `85e907eb0b`, `VALID=1`;
+`K=$S/lazy-reclaim/census-94900bce4b/inkling-b70.log`, Inkling B70 at `B`'s tree, `VALID=1`;
+`G=$S/lazy-reclaim/census-9f4b7c0e3/gptoss-b50.log`, `VALID=1`;
+`M=$S/lazy-reclaim/census-d1c44d68e/mistral-b70.log`, `VALID=1`):
+
+| Function | `H` (B50) | `K` (B70) | `G` / `M` | Pass at `T` |
+|---|---|---|---|---|
+| `pool` / `npool` | empty / 0 | empty / 0 | empty / 0 | `193462272` / 2 (Inkling); empty / 0 (A3) |
+| `warnp` | 2 | 2 | 0 / 0 | ≥ 1 (Inkling: the WARN `[SYCL-PLAN]` positive control) |
+| `rcap` | `1594526464` | `1488900352` | `1835112960` / `536870912` | `rcap(B)` + 193462272 (Inkling); `rcap(B)` (A3) |
+| `rused` | `846766336 846766336` | `846692352 846692352` | | second − first ≥ the compute buffer's landing `size=` |
+| `land` / `land1` | `raw` / `runtime` | `kv` / `runtime` | | `runtime` / `runtime` |
+| `cbz` | `raw` | `kv` | | `runtime` |
+| `rawc` | 1 | 0 | | 0 |
+| `nofit` | 0 | 1 | | 0 |
+| `full` | empty (no summary line) | `1` | | `0` on the B70 |
+| `tri` / `kv` | `1795` / 2 | empty / 0 | | B50: `tri(B)` − `tri(T)` in 1..44; B70: `kv` 0 |
+
+- **A1, acceptance: Inkling B50** (`inkling-b50`: `-c 8192`, `GGML_SYCL_MOE_MULTI_GPU=0`, the deep prompt, trace and
+  counter dump on).
+  - Pass at `T`:
+    - `pool F` prints `193462272`, and `warnp F` ≥ 1;
+    - `rcap F(T)` − `rcap F(B)` = 193462272 exactly (the requirement moves by the pool, and the pool is a multiple of
+      the 256-byte rounding);
+    - `land F` and `cbz F` print `runtime`, and `rawc F` is 0 (score: `counter ext_alloc_arena=4`, four `moe_*`
+      cohorts);
+    - `rused F` prints two figures, and the second less the first is at least the compute buffer's landing `size=`
+      (826134528 at `85e907eb0b`; the size may differ by the graph, the zone may not);
+    - `tri F(B)` − `tri F(T)` is between 1 and 44 (43 whole triplets and 0.19 of one: 193462272 = 43 x 4478976 +
+      850304; the base's slack can make it 44);
+    - `ringroom F` prints `364.5` and `kvroom F` prints `400.0 MB of 400.0`, at `T` as at `B`
+      (`census-94900bce4b/inkling-b50.log`), so the triplet difference is the pool's and not a room that moved; if
+      either differs, the bound does not apply: report both;
+    - `VALID=1` and `CMD_RC=0`.
+  - Negative control: `pool`, `land` and `cbz` on `H` print nothing, `raw` and `raw`, and `rawc H` is 1, so each pass
+    condition fails on the base's lines.
+  - Positive control: `warnp H` is 1 or more (a WARN `[SYCL-PLAN]` line reaches a census log), `land` on the state
+    buffer's line (`head -1` instead of `tail -1`) prints `runtime`, and `rcap H` prints `1594526464`.
+- **A2: Inkling B70** (`inkling-b70`). Pass at `T`: `pool F` prints `193462272`; `rcap F(T)` − `rcap F(B)` =
+  193462272; `cbz F` and `land F` print `runtime`; `nofit F` is 0; `full F` prints `0`; `kv F` is 0 at both (every
+  expert stays resident, so no expert moves); `VALID=1`. Negative control: on `K` (`B`'s own log), `cbz` and `land`
+  print `kv`, `nofit` 1, `full` 1. The margin at `T` is 4817152 bytes ("What each vehicle pays"): if A2 fails with
+  `did not fit the RUNTIME zone`, compare the landing `size=` with 830853120 before blaming the pool.
+- **A3: vehicles 21e-2a must not move.** `gptoss-b50` and `mistral-b70`, at `T` (and at `B` only if their logs do not
+  exist there already). Pass: `pool F` prints nothing; `rcap F(T)` = `rcap F(B)`; `VALID=1`. Positive control:
+  `cat F | grep -a -c 'W \[SYCL-PLAN\]'` is at least 1 (5 on `gptoss-b50` and 2 on `mistral-b70` at `B`), so a
+  WARN plan line reaches the log whose empty `pool` is the pass. If `B`'s log does not
+  exist and is not run, compare with the newest census log of that arm and say which. Qwen is not run: its experts are
+  IQ4_NL, so `plan_moe_mmid_workspaces` plans no pool (uc 37265), and its zones read the same terms.
+- **Gates.** The Mistral completion gate and the GPT-OSS B50 chat gate (CLAUDE.md, verbatim), once each at `T`, each
+  through `bash $S/lib/run-one.sh <worktree at T> <T> <out> 1 <timeout> <the CLAUDE.md command without its
+  ONEAPI_DEVICE_SELECTOR prefix>`, scored as CLAUDE.md says. `<timeout>` is 600 for Mistral and 900 for GPT-OSS, as
+  `scripts/sycl-canonical-gates.sh` runs them (its lines 380 and 412): the GPT-OSS gate runs at the default context.
+- **Device test.** `sycl-runtime-alloc` once at `T` (Step 5).
+- **A4: timing, Inkling B50, one palindromic set B0 B T T B B0.** `B0` is `d52e4915b3` (`8a5083ae00^1`, master just
+  before the f1ob-1 merge: the base this pair of changes must not make slower); `B` is the branch's own base. No
+  trace variables:
+```bash
+S=/home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/d1d40610-bc78-403a-9635-1c9e14b13800/scratchpad
+W0=<clean worktree at B0, built>; WB=<clean worktree at B, built>; WT=<clean worktree at T, built>
+H0=$(git -C "$W0" rev-parse --short=10 HEAD); HB=$(git -C "$WB" rev-parse --short=10 HEAD)
+HT=$(git -C "$WT" rev-parse --short=10 HEAD)
+D=$S/lazy-reclaim/n1r4-ab; mkdir -p "$D"; i=0
+for X in "$W0 $H0" "$WB $HB" "$WT $HT" "$WT $HT" "$WB $HB" "$W0 $H0"; do set -- $X; i=$((i+1))
+  bash "$S/lib/run-one.sh" "$1" "$2" "$D/$i-$2.log" 1 900 env GGML_SYCL_MOE_MULTI_GPU=0 \
+    "$1/build/bin/llama-completion" -m /models/Inkling-2-Mini-UD-Q8_K_XL.gguf \
+    -c 8192 -no-cnv -f "$S/fmcp/vwmj/deep-prompt.txt" -n 128 --seed 42 --temp 0 > "$D/$i-$2.run" 2>&1
+done
+pp() { cat "$1" | grep -a 'common_perf_print: prompt eval time' | sed 's/.*, *\([0-9.]*\) tokens per second.*/\1/'; }
+tg() { cat "$1" | grep -a 'common_perf_print:        eval time' | sed 's/.*, *\([0-9.]*\) tokens per second.*/\1/'; }
+for f in "$D"/*.log; do echo "$f pp=$(pp "$f") tg=$(tg "$f") $(cat "$f" | grep -a '^CMD_RC=')"; done
+```
+  Check the prompt first: `md5sum` of the deep prompt begins `860615ab74d6` (4480 tokens).
+  - Gate, for pp and for tg separately: the mean of `T`'s two runs is at least 0.98 times the mean of `B0`'s two
+    runs. The pair f1ob-1 + 21e-2a leaves about 34 more device triplets than `B0`, so neither figure should fall.
+    One set gives two runs per arm: it shows a move of a few percent on the B50, not the spread of one. Positive
+    control for the scoring: `pp` and `tg` print `126.41` and `10.06` on `census-94900bce4b/inkling-b50.log`.
+  - Reported, not gated: `T` against `B`. Expected: tg a little lower (about 43 triplets run on the host per token
+    instead of the device), pp flat. It is the price of counting the pool, which the owner's ruling chose.
+  - B50 rule: a move of a few percent is real. Report it; do not file it as noise.
+  - If the gate fails: one confirming set in the order `B B0 T T B0 B` (files `7-` to `12-`). If it fails again,
+    21e-2a does not merge: the lead puts the twelve runs on `llama.cpp-n1r4` and decides between the options in the
+    report ("If the timing gate fails").
+  - The text may differ between `B` and `T` (about 43 triplets change executor). It must read as coherent text; a byte
+    comparison is not a gate here.
+
+**Gotchas:**
+- The term must stay a plan-time publish. Do not add a publish to the context transaction's growth tail
+  (`replan_moe_mmid_workspaces_for_runtime`): it works on a copy of the plan that may be discarded or refused, and the
+  arena's zones cannot grow at context time.
+- The early pass is what puts the term in the zone before the late plan packs. If the early pass is skipped
+  (`ml.no_alloc`, an empty `weights_map`, or a failed early inventory: `src/llama-model.cpp` 861-883), the late plan
+  packs without it, as today. The pass/fail lines of A1 show it: `pool F` prints two lines in a normal load (early and
+  late).
+- If the early and the late plan settle on different pools (a different owner set), the zone is sized for the early
+  one: short (or long) by the difference. The landing line (`zone=runtime` vs `zone=raw`/`kv`) is the observable.
+- The term is global per device: a second model loaded beside the first replaces it; the last release resets it to 0
+  (`load_published_terms{}.restore`). This is how every planner term behaves today.
+- In a two-card plan the secondary caches are registered after the stage's entry ensure (gs 17660-17680), so the
+  secondary card's zones are not re-sized from any planner term, this one included. Pre-existing for every planner
+  term; proposed as its own ticket.
+- `llama-completion` prints WARN but not INFO: the publish line is WARN so the arms can read it; the "Runtime zone
+  raised" line stays INFO and is not a scoring line.
+- Do not reorder `added[]` in `zs`: the pool is last so that `test-sycl-moe-host-scatter-plan-claim-source.py` 183
+  still matches its prefix, and the compute-term contract's amended anchor (`terms.compute, terms.state`) still matches
+  its middle.
+- `fresh_published_terms_are_the_default` must publish a pool: it asserts that every group but `ZONE_PLAN` differs from
+  the default, and the new group would otherwise not.
+- `ggml/src/ggml-sycl/tests/test-sycl-plan-dry-run.cpp`'s `device_planner_state` (348-401: its fields, `operator==`,
+  `read_planner_state`, `write_planner_state`, `sentinel_planner_state`) holds neither the MMVQ scratch term nor this
+  one, so the device test that checks a dry run leaves the planner's terms as it found them sees neither. Its
+  inventories plan no pool, but the publish writes 0 over a non-zero sentinel, so a field `mmid_pool` would catch a
+  dry run that does not restore the term. Not part of 21e-2a (it is a `gpu-serial` device test): a follow-up adds
+  both fields.
+- A commit makes the next `ninja` reconfigure; reconfigure with oneAPI sourced.
+- Every Inkling B50 figure taken before 21e-2a (device-expert count, pp and tg, WEIGHT and RUNTIME capacities) stops
+  being a reference once it merges. The lead tells the peer session.
+
+**Commits** (path-scoped, `git commit -F <msgfile> -- <paths>`; each message ends with the implementer's own
+`Co-Authored-By` trailer):
+1. `tests: the RUNTIME requirement and the planner's published terms count the MoE MMID device pool (llama.cpp-n1r4)`
+   -- `ggml/src/ggml-sycl/zone-sizing.hpp`, `ggml/src/ggml-sycl/tests/test-zone-sizing.cpp`,
+   `tests/test-sycl-discarded-plan-terms-source.py`, `tests/test-sycl-load-zone-refusal-source.py`,
+   `tests/test-sycl-arena-zone-refusal-source.py`, `tests/test-sycl-load-compute-term-source.py`,
+   `tests/test-sycl-moe-ring-drop-source.py`. Body: the contracts and `zone-sizing` fail on this commit (their lines);
+   the compute-term contract no longer pins the state term as the sum's last addend; the ring-drop contract pins the
+   new group in the kept ring's put-back; the field is declared so the test compiles; on Inkling the pool took
+   184.5 MiB of the compute buffer's planned room.
+2. `sycl: the planner publishes the MoE MMID workspace's device pool as a RUNTIME zone term (llama.cpp-n1r4)` --
+   `ggml/src/ggml-sycl/zone-sizing.cpp`, `ggml/src/ggml-sycl/unified-cache.hpp`, `ggml/src/ggml-sycl/unified-cache.cpp`,
+   `ggml/src/ggml-sycl/ggml-sycl.cpp`, `ggml/src/ggml-sycl/tests/test-unified-runtime-alloc.cpp`,
+   `docs/backend/sycl-static-storage-inventory.csv`. Body: where the term is published and why the load's two passes
+   put it in the zone before the late plan packs; Inkling B50's RUNTIME zone grows by 193462272 and its WEIGHT zone
+   shrinks by the same; no other gate vehicle plans a pool; a kept ring's put-back restores the pool's term too.
+3. `docs: the RUNTIME zone is sized for the MoE MMID workspace's device pools (llama.cpp-n1r4)` --
+   `docs/backend/sycl-memory-design.md`.
+
+**After A1 and A2 pass (fold, lead or implementer):** `docs/backend/sycl-raw-exit-census.md` 60 (the inkling-b50 row
+loses its `backend-buffer-runtime-zone` sub-row), 76-80 (the hold-spill note becomes history), 164 (the T21-e
+disposition becomes "done"), and the plan's T21-e row and bullet. The report's fold list has the old and new texts.
+
+**Not checked (21e-2a):**
+- The C++ was not compiled. No model was loaded; every device figure above is arithmetic on existing logs.
+- The B70's pool size is inferred (`fdc64e955` figures in 21e-0), not traced at this base.
+- The two-card plan's figures (no census arm runs it: `GGML_SYCL_MOE_MULTI_GPU=0`).
+
+---
+
+### Task 21e-2b: The pool's term follows the context's micro-batch (llama.cpp-n1r4; conditional)
+
+**Status:** not started, no patch. Blocked on `llama.cpp-ve38`: its step 0 needs an Inkling run with an explicit
+micro-batch above 512 rows, and any MoE run above 512 rows can fault the card until ve38 is fixed.
+
+**Track:** sizing. **Depends on:** 21e-2a; `llama.cpp-ve38`; step 0.
+
+**The gap 21e-2a leaves** (lines at `d0d6b6206d`). The load plans the pools at `c = min(512, load n_ubatch)`. The
+context transaction re-plans them at `c = min(n_ctx, n_ubatch)` of the context (gs 21375-21376, 21742). A demand above
+the load's pools takes the growth tail (uc 37450-37506): the pools grow, `vram_bytes` is re-charged, and the RUNTIME
+zone, fixed since the load, is short by the growth. Only an explicit `-ub` above 512 gets there: the MoE auto fitter
+stops at 512 (`MOE_GPU_UBATCH_MAX`).
+
+**What it would change.**
+- Plan the pool at the context's shape: `plan.context_n_ctx` and `plan.context_n_ubatch` (set at uc 40151-40152 and
+  41683-41684 from the caller's context and micro-batch), as the MMVQ scratch does at uc 38664, so the load publishes
+  the pool the context will hold.
+- `runtime_fixed_bytes` (uc 4542) treats every term of the requirement but the ring, the MMQ src1 and the dequant f16
+  as fixed. After 21e-2a that includes the pool, which grows with the micro-batch above 512. The explicit room
+  (`moe-scratch-admission.cpp` 317-350) cancels `fixed` between the default and the explicit shape, so the pool's
+  growth must be its own term there.
+- A source claim in `tests/test-sycl-discarded-plan-terms-source.py` and a `test-zone-sizing` case for the room.
+
+**Step 0 (lead arm, after ve38).** One Inkling B50 run, under ve38's capture protocol (`fmcp/prof/wideppl-soak2.sh`),
+nothing queued behind it: the census `inkling-b50` command with `-ub 1024` added and
+`GGML_SYCL_UNIFIED_ALLOC_LIFETIME_TRACE=1`. Lines needed: the `moe_mmid_workspace` cohort's sizes at context creation,
+the `[SYCL-PLAN] MoE MMID device pool` lines, the compute buffer's landing line and `[SCRATCH-STATS] ...
+compute_buffer=` zone, and any `[SYCL-PLAN] runtime context update rejected` line. The draft continues only if the
+pool grows past the published term and the compute buffer leaves the zone; if the explicit micro-batch is refused by
+name first, 21e-2b has nothing to fix at that width.
+
+**Not checked (21e-2b):** all of it; no text was compiled or run.
+
+---
+
 ### Task 22a: With an arena active, unified_alloc's raw exit refuses by name (the marked hold spill exempt)
 
 Split from T22. T22a changes behaviour at one place and keeps every existing source pin. T22b removes the hold-spill raw
@@ -14096,15 +14795,15 @@ unchanged, and the revive block runs only for a kept entry, which no production 
 
 ### Task 8a: A kept entry's room is listed, and a KV or WEIGHT zone miss takes the oldest ready one (llama.cpp-0qj1 and llama.cpp-5d4z, in two parts)
 
-**Status:** 8a-1 implemented and reviewed; 8a-2 re-cut, not started; 8a-3 pins only.
+**Status:** 8a-1 and 8a-2 implemented, reviewed and on master; 8a-3 pins only.
 - **8a-1** (llama.cpp-0qj1) is built, reviewed and on master. It was merged with Task 13a-1 and Task 21e-1 on
   `task/lr-t8a-1` at `4d77e75005`, which reached master in the gated merge `d0d6b6206d` (2026-12-03, with Task
   14c-1). Its own status and what it built are under "Task 8a-1".
-- **8a-2** (llama.cpp-5d4z) was re-cut on `4d77e75005` by recut-t8a2-a1 on 2026-12-03: every line at that commit,
-  three new patches, the lock census redone, the cases moved past 13a-1's. Not compiled: the mock was not run and
-  every mock line in 8a-2 is *expected, not run*. What was measured is in its status.
-- **8a-3** (llama.cpp-w8xp) keeps its pins, brought up to 8a-1 as built and 8a-2 as re-cut. Its section is drafted
-  when 8a-2 is merged.
+- **8a-2** (llama.cpp-5d4z) is built, reviewed and on master since the gated merge `718c294ed7` (2026-12-03, with
+  Task 13a-2). It was re-cut on `4d77e75005` by recut-t8a2-a1 on 2026-12-03 (every line at that commit, three
+  patches, the lock census redone, the cases moved past 13a-1's). Its status says what was built beyond them.
+- **8a-3** (llama.cpp-w8xp) keeps its pins, brought up to 8a-1 as built and 8a-2 as re-cut. Its section is the
+  next to draft; 8a-2's reviews left it entry conditions (8a-2's status lists them).
 
 History: the section was re-anchored on `d4afdf0442` (the gated merge of Tasks 7a and 7b) by draft-t8a-a1 between
 2026-11-30 and 2026-12-02, and split into 8a-1 and 8a-2. It was revised on 2026-12-02 after plan review
@@ -15286,7 +15985,44 @@ on (narrowed on 2026-12-03, llama.cpp-qxue): a red run there stops the merge and
 
 ### Task 8a-2: A KV or WEIGHT zone miss takes the oldest ready kept rooms, then tries again (llama.cpp-5d4z)
 
-**Status:** not started. Re-cut on 2026-12-03 by recut-t8a2-a1 on `4d77e75005` (branch `task/lr-t8a-1`: 8a-1 as built,
+**Status:** done. On master since the gated merge `718c294ed7` (2026-12-03, with Task 13a-2); llama.cpp-5d4z is
+closed. As built, on `task/lr-t8a-2`, range `d52e4915b3..ab3a0c4ea8`:
+- `6764c79ff1` RED, `ec4ee5b697` GREEN, `e3f126f743` docs: the re-cut's three patches (the regenerated inventory
+  aside).
+- Spec review rv-t8a2-spec-a1 (FAIL: 2 Important, 3 Minor; c-wahm), fixed as `ad9fbfa13e` and `444684d85a` under
+  the lead's rulings (c-p1rr):
+  - The comments claimed an ordering the code does not get from a drain. The miss releases a listed room behind
+    its last write alone, on one rule: every other command on the block is a reader that held a lease until its
+    kernel's event. `retired_room_record`'s comment states the rule and its limit: a graph's read through a
+    pointer resolved with no lease is outside it, and the miss's gate covers only the graph's host call. So a
+    caller that lists rooms must first order those reads against the miss.
+  - A new mock case, `lazy_miss_takes_the_oldest_room_it_needs`: two kept rooms, a full zone, one stage; the miss
+    takes the older room alone. It fails under both mutants (the implementer's runs, the lead's needle control):
+    a miss that takes every ready room (rc 8, both rooms gone) and a walk that starts with the newest (rc 8, the
+    older room still listed).
+  - The three Minor: `evict_one` also passes by an entry whose room a miss took; the RUNTIME guard asks for one
+    room more than the RUNTIME zone's free bytes, so it no longer depends on an empty zone; the design doc and
+    the `expert_retire_revival` comment name the miss among the ways a kept room ends.
+- Quality review rv-t8a2-qual-a1 (PASS, 2 Minor; c-x48n), fixed as `e9fb8f2cd9` (the reviewer's diff, verbatim).
+- Two registered source contracts read `zone_alloc`'s body by its signature and failed on the branch, unseen by
+  the re-cut, the implementer and both reviews: `tests/test-sycl-zone-own-bytes-source.py` and
+  `tests/test-sycl-zone-reset-audit-source.py`. The lead's run of every pure-Python contract before the gate found
+  them. `6606420cfb` re-points them to `zone_alloc_once`'s arms and pins the loop: it writes no counter, calls no
+  allocator and places only through the attempt. `ab3a0c4ea8` (review rv-t8a2-ctr-a1, c-pxzk, its diff verbatim)
+  adds: with the zone it was asked for.
+- The mock (host only) at the spec fixes' tip: rc 0, the new case's lines once each. The merge gate scored the
+  twelve miss lines on the merge commit.
+
+Entry conditions this part leaves on Task 8a-3 (llama.cpp-w8xp; c-3ay3, c-d0v0), each before any production
+caller of the revivable retire (Task 15):
+- Re-trace the graph-side reads of a kept expert's pointer that hold no lease, and order them against the miss.
+- A miss that takes a room latches `has_evictions_`, which turns graph replay and persistent TG off until the
+  next load or unload. Decide whether the miss belongs in the latch or bumps the exec-graph epoch instead.
+- A placement a reclaim rescued is first recorded as `zone_alloc_failed` (profile counts, e2e, timeline) and is
+  timed as two attempts. Record it as itself.
+- No test reaches `want = size - free` with free bytes present, nor the N-chunk `NO_ROOM` exit.
+
+History: re-cut on 2026-12-03 by recut-t8a2-a1 on `4d77e75005` (branch `task/lr-t8a-1`: 8a-1 as built,
 with Task 13a-1's and Task 21e-1's final tips merged in; master has the same code since the gated merge `d0d6b6206d`,
 which also brought Task 14c-1: no line this part cites moves, see "Lines" above). Every `file:line` in this part is at
 `4d77e75005` ("BASE") except the mock lines of step 1's own code, which are at step 1's tree: the teardown case's new
@@ -16509,7 +17245,7 @@ pays").
   `docs/backend/sycl-memory-design.md`.
 
 **Not checked (8a-2):**
-- Not compiled; the mock not run.
+- (Done since: compiled, and the mock ran; see the status.)
 - The alloc-zone gate's mutation matrix (`--mutation-matrix --shard K/8`, eight ctests): not run. Its plain run and
   `--witnesses` pass; the matrix's clause (l) cases drop every `L-CALLER` entry or plant a new caller, which holds
   with two entries as with one (read).
@@ -16537,7 +17273,8 @@ pays").
 
 ### Task 8a-3: The retired-room list's source contract (llama.cpp-w8xp)
 
-**Status:** not drafted. Its section is drafted when 8a-2 is merged; until then the ticket carries the pins below.
+**Status:** not drafted; the next to draft now that 8a-2 is merged (`718c294ed7`). The ticket carries the pins below
+and the entry conditions 8a-2's status lists (c-3ay3, c-d0v0).
 Re-anchored on 2026-12-03 by recut-t8a2-a1 on 8a-1 as built and 8a-2 as re-cut, both at `4d77e75005` (the
 tracker's c-s3l7 and the quality review's C1 and C3). This block replaces the description's "Pins" and c-2xeh's
 list.
@@ -22079,7 +22816,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 **Status:** 13a-1 (llama.cpp-8n7q) is implemented and review-complete at `56401d0679` (range `302cfeb132..56401d0679`,
 tracker comment c-kjs6), merged with Task 8a-1 into `task/lr-t8a-1` as `e56336bd02`, and on master since the gated
 merge `d0d6b6206d` (2026-12-03; llama.cpp-8n7q is closed); it did not land exactly as drafted, and its own status
-line says where the code departs from its hunks. 13a-2 (llama.cpp-5r7p) is not started.
+line says where the code departs from its hunks. 13a-2 (llama.cpp-5r7p) is implemented and review-complete at
+`a1755e306d` (range `d52e4915b3..a1755e306d`, tracker comment c-bh9i) and on master since the gated merge
+`718c294ed7` (2026-12-03, with Task 8a-2; llama.cpp-5r7p is closed); its own status says where the code wins over
+its text.
 It was re-cut by recut-t13a2-a1 on 2026-12-03 on `4d77e75005` (`task/lr-t8a-1`: 13a-1's tip, Task 8a-1 and Task
 21e-1, merged). Call that commit BASE below. Master (`d0d6b6206d`, tree `5ecf604f25`) also carries Task 14c-1 and
 differs from BASE in nine files: the plan, `mem-ops.cpp`, `mem-ops.hpp`, a comment in uh (10462-10463, same line
@@ -22130,7 +22870,7 @@ is staged (13a-1), and the loan and the query compare that (13a-2).
 | Part | Behaviour | RED vehicle | Leaves working |
 |------|-----------|-------------|----------------|
 | 13a-1 (llama.cpp-8n7q), done | Direct staging's device publication records on the entry the owner control id of the allocation its source lay in, the source's offset in that allocation, and how many of the entry's bytes are the source's verbatim. S1-PRELOAD hands the stage its tensor's file mapping as that owner, by const reference (an empty handle records none). The opt-in mapped-parity report counts, as `recorded`, the compared experts whose record agrees with the address it reads. | mock `run_case("source record", ...)`, read through the PRIVATE_TESTING reader `test_expert_device_entry_source`; loan-source's `claim_stage_records_its_source_by_identity` with its mutants, and the claim that the stage takes its owner by reference with its two; on a real load, the lead's parity arm (`recorded=6144`) | Only the opt-in parity report reads the three fields, as a diagnostic figure: no default behaviour changes. |
-| 13a-2 (llama.cpp-5r7p) | A loan member whose owner is the file mapping its device entry recorded as its source keeps no copy; `expert_device_staged_from` answers the same test ahead of the loan. Direct staging and the loan's source test bound a source's place in its owner with one range helper. | device suite `sycl-moe-expert-loan`, case `loan_from_its_mapping_copies_nothing`; loan-source's `claim_mapped_member_keeps_no_copy` and 19 mutants | No production caller hands the loan a mapping owner: T13b does. |
+| 13a-2 (llama.cpp-5r7p), done | A loan member whose owner is the file mapping its device entry recorded as its source keeps no copy; `expert_device_staged_from` answers the same test ahead of the loan. Direct staging and the loan's source test bound a source's place in its owner with one range helper. | device suite `sycl-moe-expert-loan`, case `loan_from_its_mapping_copies_nothing`; loan-source's `claim_mapped_member_keeps_no_copy` and 19 mutants | No production caller hands the loan a mapping owner: T13b does. |
 
 **Merge order:** 13a-1, then 13a-2 (in the tracker llama.cpp-5r7p depends on llama.cpp-8n7q). Both before T13b, T14b
 and T18a, which read `host_mapped`, `expert_device_staged_from`, the fixture helpers or the record.
@@ -23329,7 +24069,32 @@ expert also kept a host entry. No run counts the cache's entries; the figure is 
 
 ### Task 13a-2: A device expert lent to the file mapping it recorded as its source goes back with no copy (llama.cpp-5r7p)
 
-**Status:** not started. Re-cut on `4d77e75005` (BASE) by recut-t13a2-a1, 2026-12-03, as the umbrella says; the
+**Status:** done. On master since the gated merge `718c294ed7` (2026-12-03, with Task 8a-2); llama.cpp-5r7p is
+closed. As built, on `task/lr-t13a-2`, range `d52e4915b3..a1755e306d`:
+- `ea022b759d` RED and `a2ac395da0` GREEN: the re-cut's two patches (the regenerated inventory aside).
+- `e61b736249`: the spec review's two Minor (rv-t13a2-spec-a1, PASS, c-e1cx): the spike doc said the query did not
+  exist; the loan's declaration comment gave the wrong refusal text. The reviewer's diff, verbatim.
+- `a1755e306d`: the quality review's two Minor (rv-t13a2-qual-a1, PASS, c-tnja): a comment named a caller the
+  transaction does not have yet; two failure messages of the device case each folded several conditions into one.
+  The reviewer's diff, verbatim.
+- Device evidence, B50, `ctest --test-dir build -R '^sycl-moe-expert-loan$' -V`, each once: at RED 1 FAILED of 55
+  (`refused (host storage not pinned), not accepted`); at GREEN and at `a1755e306d` 0 FAILED of 55 and
+  `loan_from_its_mapping_copies_nothing: PASS`. The merge gate ran the suite once more, on the merge commit.
+
+Where the code wins over the text below (the spec review's list):
+- A FILE_MAPPED owner that is not the recorded source refuses `"host storage not the staging source"`, not
+  `"host storage not pinned"` (corrected in place below).
+- The pinned path gains about five flag tests and two stores, not one flag test; every statement of the base
+  still runs, unchanged, in the same order (corrected in place below).
+- Three cites read at BASE sit elsewhere at the tip: `register_host_expert_owned`'s two owners at uc 13484-13486,
+  the insert at uc 13605 and 13607, `release_entry_allocation_locked`'s early return at uc 17519-17523.
+- The RED commit's body says the stub's loan refuses; at RED the base tier gate refuses first, with `"host
+  storage not pinned"`, as the lead's RED arm shows.
+
+Open for Task 13b (llama.cpp-67pb, c-vd5f): nothing asserts `host_mapped == false` for a pinned member; mixed
+pinned-and-mapped triplets and the rollback of a mapped host entry have no device coverage (llama.cpp-nxbg).
+
+History: re-cut on `4d77e75005` (BASE) by recut-t13a2-a1, 2026-12-03, as the umbrella says; the
 drafter's patches on `d4afdf0442` are history. The re-cut's patches are `13a-2-step1-red.patch` and
 `13a-2-step2-green.patch` under the re-cut's scratch (the report names the paths and the trees); the hunks below are
 those patches.
@@ -23378,7 +24143,8 @@ against Track C:** the umbrella's.
 
 **Description.**
 - `loan_expert_triplet` accepts, as a member's host storage, either pinned host storage (as today) or the FILE_MAPPED
-  owner its device entry recorded as its source (13a-1). Any other owner is refused `"host storage not pinned"`, as now.
+  owner its device entry recorded as its source (13a-1). A FILE_MAPPED owner that is not that source is refused
+  `"host storage not the staging source"`; any other owner `"host storage not pinned"`, as now.
 - For a mapped member, `expert_staged_from_mapping` must hold: the owner's control id is non-zero and is the entry's
   `src_control_id`, the entry's verbatim bytes cover the member's `logical_bytes`, and the recorded offset with those
   bytes lies inside the owner's allocation (`byte_range_inside`, the test direct staging measured the source with).
@@ -24959,11 +25725,12 @@ lead's output directory. An arm passes only when its `<out>` ends `CMD_RC=0` and
    'GT reset|guc_id|CAT error'` prints nothing. The suite is the evidence that a pinned member still copies, because
    every other case lends pinned storage. The gates show only that the merged build loads and decodes right: neither
    reaches a mapped member, and neither is known to run a loan.
-No timing pair: a pinned member runs the same statements plus one flag test, and no production path lends to a
+No timing pair: a pinned member runs the same statements plus about five flag tests and two stores, and no
+production path lends to a
 mapping before T13b. The D2H that this removes is measured at T13b, where it first happens.
 
 **Not checked (13a-2):**
-- The C++ was not compiled; the device case was not run.
+- (Done since: the C++ compiled and the device case ran; see the status.)
 - That `unified_allocate_file_mapping` on the B50 accepts two 9 MiB `alloc_role::WEIGHT` reservations of the same
   bytes at once in this fixture as it accepts `map_host_copy`'s 1 MiB one (expected: same API, same role; each call
   maps its own file, so the two share no descriptor).
