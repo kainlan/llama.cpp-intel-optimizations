@@ -1109,9 +1109,16 @@ ticket reproduced on:
   `n_head_swa_max`, and `placement_plan::planner_n_head_ctx_max`/
   `planner_n_head_swa_max`, mirroring how `n_ubatch`/`n_ctx` already flow
   through those same three layers. "Eligible" replicates
-  `ggml_sycl_flash_attn_ext_onednn_plan()`'s D-based gate
-  (`fattn-onednn.cpp`) since `llama-model.cpp` cannot include that
-  SYCL-only source directly; the two copies are kept in sync by
+  `ggml_sycl_flash_attn_ext_onednn_plan()`'s D-based gate and its refusal
+  of an op with attention sinks (`fattn-onednn.cpp`) since
+  `llama-model.cpp` cannot include that SYCL-only source directly. A KV
+  slot counts as having sinks when the weight layer that executes it
+  (`llama_model::layer_phys`, so a looped model's repeated slots read
+  their core layer) carries a sinks vector (`attn_sinks`, GPT-OSS) or a
+  sinks projection (`attn_sink_proj`, Inkling 2, which hands its
+  attention a sinks tensor on every layer); such slots are left out of
+  both per-class maxima, so a model whose every layer has sinks plans the
+  64 MiB minimum. The two copies are kept in sync by
   `test-sycl-onednn-graph-floor-eligibility-source.py`. Fed by
   `unified_cache_publish_planned_onednn_graph_scratch_shape()`, which
   records `unified_cache_plan_onednn_graph_scratch_shape()`'s answer from
