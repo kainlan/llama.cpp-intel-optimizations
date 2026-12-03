@@ -431,3 +431,36 @@ Read GPU host backing instead: `source scripts/sycl-host-backing.sh; sycl_gpu_ho
 the meminfo remainder). It reads 12.7 GiB idle and 65.4 GiB in the Qwen3.8 default-mode load that left `Shmem`
 flat. A positive control is a load known to pin host memory: if the sum does not rise for it, the instrument is
 wrong. Measurements and thresholds: `docs/backend/sycl-host-safety.md`, section 10.
+
+## 12. A whole-output text md5 is a reference only for the day and the placement it was taken under
+
+Added 2026-12-03. A merge hook that scores a greedy run by the md5 of its whole text failed twice on one binary
+whose behaviour had not changed. Two things outside the tree decide that text.
+
+**The date (GPT-OSS).** The model's embedded chat template writes `Current date: <today>` into the prompt:
+`strftime_now` in `common/jinja/value.cpp` reads the clock that `common/chat.h` takes from
+`std::chrono::system_clock::now()`. No command-line flag overrides it. Every GPT-OSS text taken through
+`llama-cli` is therefore a different prompt on a different calendar date: the texts of one binary on 2026-11-30
+and 2026-12-02 part at byte 1395 of the output. The canonical gate is not affected, because it scores the answer
+line alone (`grep -cx '1, 2, 3, 4, 5'`); any md5 of a whole output is.
+
+**The placement (Qwen3.8, and any model with host experts).** The load decides from free host memory whether the
+routed host experts are pinned or stay file-mapped, and that decides which executor computes them during a
+prompt. The same binary printed
+`[PLACEMENT] routed host experts pinned for the window ring: 51811.5 MB` with 127 GB available and
+`[PLACEMENT] routed host experts stay mapped, so prompts run them on the CPU` with 68 GB available, and gave two
+different greedy texts. Both texts are correct runs of two different arithmetic paths. Throughput moves with it
+too: a prompt figure taken under one placement is not comparable with one taken under the other.
+Inkling-2-Mini on the B50 is a third case: on a host short of memory its window-ring experts are either pinned
+(9.4 GB) or left file-mapped, and token generation on that card differs by about 3% between the two
+(`llama.cpp-3x8s`).
+
+Rules for a hook or a script that scores a text md5:
+- Take every reference from the base tree, in the same session and on the same calendar date as the run it
+  judges, and store the date beside it. Refuse to score when the stored date is not today's. A gate that would
+  cross local midnight takes its GPT-OSS references after midnight.
+- Before comparing two texts of a model with host experts, compare the `[PLACEMENT] routed host experts` line of
+  both logs. If one says `pinned for the window ring` and the other `stay mapped`, the comparison is void: say
+  so, and do not report a text change.
+- When a text does not match, run the base tree first, before reading code. A base tree that gives the "new"
+  text too means the cause is outside the change.
