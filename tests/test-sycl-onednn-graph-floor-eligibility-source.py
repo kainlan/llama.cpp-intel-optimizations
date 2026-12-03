@@ -299,12 +299,12 @@ def test_layers_with_sinks_do_not_count_toward_the_floor() -> None:
     assert all_max < skip.start(), "the sinks skip must come after the all-layers maximum"
     ctx_max = code.index("n_head_ctx_max = std::max(n_head_ctx_max, hparams.n_head(il));")
     assert skip.start() < ctx_max, "the sinks skip must come before the per-class maxima"
-    # Lines that are comments do not count: a comment that names the call is not a call.
-    code_lines = [line for line in LLAMA_MODEL_CPP.splitlines() if not line.lstrip().startswith("//")]
-    assert sum(line.count("llama_model_sycl_attn_sinks_layers(model, ml, ") for line in code_lines) == 2, (
+    # Comments do not count, whole-line, trailing or block: a comment that names the call is not a call.
+    file_code = strip_comments(LLAMA_MODEL_CPP)
+    assert file_code.count("llama_model_sycl_attn_sinks_layers(model, ml, ") == 2, (
         "both inventory builders build the mask, each from the model whose slots it maps to weight layers"
     )
-    assert sum(line.count("llama_model_sycl_attn_sinks_layers(") for line in code_lines) == 3, (
+    assert file_code.count("llama_model_sycl_attn_sinks_layers(") == 3, (
         "the mask has one definition and two calls: another overload or call could build it from slot numbers"
     )
 
