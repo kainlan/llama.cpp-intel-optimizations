@@ -3,14 +3,17 @@
 KV and WEIGHT can share one physical allocator (a single-chunk arena gives WEIGHT none of its own; an N-chunk arena
 serves both from the weight chunks). A zone counter that stored the allocator's total took the other zone's bytes as
 its own, and a WEIGHT free that stored into KV's counter never lowered WEIGHT: a freed model read as live WEIGHT
-bytes and refused the next load's zone rebuild. These checks pin the rule in unified_cache::zone_alloc() and
-unified_cache::zone_free():
+bytes and refused the next load's zone rebuild. These checks pin the rule in unified_cache::zone_alloc_once(), whose
+arms place a block, and unified_cache::zone_free(). unified_cache::zone_alloc() is the loop over zone_alloc_once()
+that retries after a zone miss reclaims room:
 
 - no arm writes a zone counter itself (an allocator total stored, or a delta applied by hand): every write goes
   through zone_used_allocate() / zone_used_free() (zone-used-count.hpp), which move a counter by exactly the
   allocator's delta for that one operation, and test-zone-sizing Case 34 checks that arithmetic;
-- every charge in zone_alloc(), and every rollback of one, moves the counter of the zone the caller asked for, which is
-  the zone arena_record_allocation_locked() records for the block, never another zone's counter;
+- every charge in zone_alloc_once(), and every rollback of one, moves the counter of the zone the caller asked for,
+  which is the zone arena_record_allocation_locked() records for the block, never another zone's counter;
+- zone_alloc() itself touches no counter and no allocator: it places a block only by calling zone_alloc_once(),
+  with the zone it was asked for;
 - a free lowers the counter of the zone the exact-allocation record names, which
   arena_unregister_exact_if_unleased_locked() reads from the record it unregisters, never the zone the caller names;
 - so a WEIGHT free writes no other zone's counter.
@@ -92,7 +95,9 @@ def mutate_in_func(src: str, sig: str, old: str, new: str, nth: int = 0) -> str:
     return c[:b] + body[:k] + new + body[k + len(old) :] + c[b + len(body) :]
 
 
-ALLOC_SIG = "void * unified_cache::zone_alloc("
+# The arms that place a block are in the attempt; the entry point is the loop that calls it.
+ALLOC_SIG = "void * unified_cache::zone_alloc_once("
+ENTRY_SIG = "void * unified_cache::zone_alloc("
 FREE_SIG = "bool unified_cache::zone_free(vram_zone_id zone, void * ptr)"
 UNREG_SIG = "bool unified_cache::arena_unregister_exact_if_unleased_locked("
 
@@ -102,6 +107,8 @@ COUNTER_WRITE_RE = re.compile(
 )
 # A call of a physical allocator outside the helper: allocate()/allocate_at()/... or free() reached through `.` or `->`.
 RAW_ALLOCATOR_RE = re.compile(r"(?:->|\.)\s*(?:allocate\w*|free)\s*\(")
+# An assignment to the `zone` parameter: after it, a charge and its record name a zone the caller did not ask for.
+ZONE_REBIND_RE = re.compile(r"(?<![\w.>])zone\s*=(?!=)")
 UNREG_CALL = "arena_unregister_exact_if_unleased_locked(zone, ptr, record_zone)"
 RECORD_COUNTER = "arena_zones_[static_cast<int>(record_zone)].used"
 HELPER_FREE = "zone_used_free("
@@ -156,7 +163,7 @@ def claim_alloc_charges_the_zone_it_records(uc: str) -> bool:
         # z is the counter of the zone the caller asked for, and that zone is never rebound
         and alloc.count("auto & z = ") == 1
         and ALLOC_ZONE_DECL in alloc
-        and not re.search(r"(?<![\w.>])zone\s*=(?!=)", alloc)
+        and not ZONE_REBIND_RE.search(alloc)
         # every charge and every rollback in every arm moves z, never another zone's counter ...
         and "zone_used_allocate" in alloc
         and all(counter == "z.used" for counter in charges)
@@ -168,8 +175,42 @@ def claim_alloc_charges_the_zone_it_records(uc: str) -> bool:
 
 def claim_no_arm_writes_a_counter_itself(uc: str) -> bool:
     c = code(uc)
-    bodies = (fn_body(c, ALLOC_SIG), fn_body(c, FREE_SIG))
+    bodies = (fn_body(c, ALLOC_SIG), fn_body(c, ENTRY_SIG), fn_body(c, FREE_SIG))
     return all(b for b in bodies) and not any(COUNTER_WRITE_RE.search(b) for b in bodies)
+
+
+# The calls zone_alloc()'s own body may make: the identity mint, the attempt and the miss's reclaim, which only gives
+# room back. Any other call could place a block outside the attempt, where no check above reads it.
+ENTRY_CALLS = {"if", "for", "unified_cache_mint_retention_identity", "zone_alloc_once", "reclaim_retired_room"}
+
+
+def claim_entry_places_only_through_the_attempt(uc: str) -> bool:
+    entry = fn_body(code(uc), ENTRY_SIG)
+    calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", entry))
+    returned = re.findall(r"\breturn\b\s*([^;]*);", entry)
+    ptr_sources = re.findall(r"\bptr\s*=(?!=)\s*([^;]*);", entry)
+    attempt_zones = [
+        top_level_args(call_args(entry, m.start()))[0] for m in re.finditer(r"\bzone_alloc_once\(", entry)
+    ]
+    return (
+        bool(entry)
+        # it never rebinds the zone, and every attempt is for the zone the caller asked for ...
+        and not ZONE_REBIND_RE.search(entry)
+        and bool(attempt_zones)
+        and all(zone == "zone" for zone in attempt_zones)
+        # it writes no zone counter and calls no allocator or counter helper itself ...
+        and not COUNTER_WRITE_RE.search(entry)
+        and not RAW_ALLOCATOR_RE.search(entry)
+        and "zone_used_allocate" not in entry
+        and "zone_used_free" not in entry
+        # ... it calls the attempt, and nothing else it calls can place a block ...
+        and "zone_alloc_once" in calls
+        and calls <= ENTRY_CALLS
+        # ... and the only block it returns is one the attempt returned
+        and bool(ptr_sources)
+        and all(source.startswith("zone_alloc_once(") for source in ptr_sources)
+        and all(value in ("nullptr", "ptr") for value in returned)
+    )
 
 
 def claim_free_takes_the_record_zone(uc: str) -> bool:
@@ -230,15 +271,23 @@ def claim_arms_call_the_helper(uc: str) -> bool:
 
 def test_alloc_charges_the_zone_it_records():
     assert claim_alloc_charges_the_zone_it_records(UC), (
-        "a zone_alloc() arm charges or refunds a counter other than the one of the zone it was asked for, which is the "
-        "zone arena_record_allocation_locked() records: a KV charge for a WEIGHT block is the cross-zone count"
+        "a zone_alloc_once() arm charges or refunds a counter other than the one of the zone it was asked for, which "
+        "is the zone arena_record_allocation_locked() records: a KV charge for a WEIGHT block is the cross-zone count"
     )
 
 
 def test_no_arm_writes_a_counter_itself():
     assert claim_no_arm_writes_a_counter_itself(UC), (
-        "zone_alloc() or zone_free() writes a zone counter itself (an allocator total stored, or a delta applied by "
-        "hand) instead of through zone_used_allocate() / zone_used_free()"
+        "zone_alloc_once(), zone_alloc() or zone_free() writes a zone counter itself (an allocator total stored, or a "
+        "delta applied by hand) instead of through zone_used_allocate() / zone_used_free()"
+    )
+
+
+def test_entry_places_only_through_the_attempt():
+    assert claim_entry_places_only_through_the_attempt(UC), (
+        "zone_alloc() touches a zone counter or an allocator itself, asks zone_alloc_once() for a zone other than its "
+        "own, calls something that could place a block, or returns a block that zone_alloc_once() did not: a "
+        "placement there escapes the per-zone checks on the attempt"
     )
 
 
@@ -258,8 +307,8 @@ def test_weight_free_writes_no_other_counter():
 
 def test_arms_call_the_helper():
     assert claim_arms_call_the_helper(UC), (
-        "zone_alloc() or zone_free() calls a physical allocator directly instead of through zone_used_allocate() / "
-        "zone_used_free(), so its counter can drift from the allocator"
+        "zone_alloc_once() or zone_free() calls a physical allocator directly instead of through zone_used_allocate() "
+        "/ zone_used_free(), so its counter can drift from the allocator"
     )
 
 
@@ -325,6 +374,63 @@ def test_witness_alloc_rollback_bypasses_the_helper():
 
 def test_witness_free_bypasses_the_helper():
     assert not claim_arms_call_the_helper(mutate_in_func(UC, FREE_SIG, ARM_FREE, "alloc->free(zone_offset);", 1))
+
+
+ENTRY_MISS = "zone_alloc_miss miss = zone_alloc_miss::NONE;"
+ENTRY_GIVE_UP = "if (reclaim_retired_room(zone, size) == 0) { return nullptr; }"
+
+
+def test_witness_entry_writes_a_counter():
+    mutant = mutate_in_func(
+        UC,
+        ENTRY_SIG,
+        ENTRY_MISS,
+        ENTRY_MISS + " arena_zones_[static_cast<int>(zone)].used.fetch_add(size, std::memory_order_relaxed);",
+    )
+    assert not claim_entry_places_only_through_the_attempt(mutant)
+    assert not claim_no_arm_writes_a_counter_itself(mutant)
+
+
+def test_witness_entry_calls_an_allocator():
+    assert not claim_entry_places_only_through_the_attempt(
+        mutate_in_func(
+            UC,
+            ENTRY_SIG,
+            ENTRY_MISS,
+            ENTRY_MISS + " arena_zones_[static_cast<int>(zone)].allocator->allocate(size, align);",
+        )
+    )
+
+
+def test_witness_entry_rebinds_the_zone():
+    # the attempt then charges and records KV for a WEIGHT request: the cross-zone count, moved into the wrapper
+    assert not claim_entry_places_only_through_the_attempt(
+        mutate_in_func(UC, ENTRY_SIG, ENTRY_MISS, "zone = vram_zone_id::KV; " + ENTRY_MISS)
+    )
+
+
+def test_witness_entry_asks_for_another_zone():
+    assert not claim_entry_places_only_through_the_attempt(
+        mutate_in_func(UC, ENTRY_SIG, "zone_alloc_once(zone,", "zone_alloc_once(vram_zone_id::KV,")
+    )
+
+
+def test_witness_entry_bypasses_the_attempt():
+    assert not claim_entry_places_only_through_the_attempt(
+        mutate_in_func(UC, ENTRY_SIG, "void * ptr = zone_alloc_once(", "void * ptr = zone_alloc_unchecked(")
+    )
+
+
+def test_witness_entry_places_a_block_after_the_miss():
+    # a fallback after a miss that reclaimed nothing, placing a block the attempt never saw
+    assert not claim_entry_places_only_through_the_attempt(
+        mutate_in_func(
+            UC,
+            ENTRY_SIG,
+            ENTRY_GIVE_UP,
+            "if (reclaim_retired_room(zone, size) == 0) { return zone_alloc_raw_device(zone, size, align); }",
+        )
+    )
 
 
 if __name__ == "__main__":
