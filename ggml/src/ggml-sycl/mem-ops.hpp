@@ -79,7 +79,8 @@ sycl::event mem_copy_from_file_mapping_async(const mem_handle &               ds
 // EXPERT_STAGING allocation of `size` bytes (the SCRATCH host zone once host zones are configured, the pinned pool's
 // chunks before that, a standalone host USM base while a graph records), asked for once on the queue a copy to
 // `dst_device` uses, with no retry and no sleep. It serves copies to `dst_device` only: pinned memory is USM only in
-// the context that allocated it. False when none can be had, with *stage empty and one
+// the context that allocated it. A zero `size` or a null `stage` is the caller's error, asserted, not refused: a
+// caller with nothing to copy asks for no stage. False only when no stage can be had, with *stage empty and one
 // `[STAGE-TRACE] where=alloc ... ok=0` line on stderr, trace on or off. Until it is passed to the staged body it is the
 // caller's alone; the caller drops it before the next graph boundary, whose SCRATCH check refuses a zone holding it.
 bool mem_copy_file_mapping_stage_alloc(int dst_device, size_t size, sycl::queue & queue, mem_handle * stage);
