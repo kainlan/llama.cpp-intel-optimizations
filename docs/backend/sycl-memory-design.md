@@ -4066,14 +4066,27 @@ context fits now has not been measured.
 The rule is the header comment of `moe-ring-consumer.hpp`: its clauses (a) to
 (d), and where (d) fails. This section records how the load stage and the plan
 dry run apply it and what was measured. The ring uses of a type come from
-`moe_pp_ring_uses_of_type` in `moe-mmvq-tables.hpp`, and (b)'s other device
-route is the MMID direct route (`moe_mmid_direct_route_runs_type`, Q1_0 and
-NVFP4), so the drop set was NVFP4 alone until Task 29c (2026-11-30) made NVFP4
-a staged type; it is empty today. A model whose IQ1_S, IQ1_M, IQ4_XS or NVFP4
-experts overflow a card therefore keeps the ring and pays its room, which
-stages those host experts for prompts; a later context's RUNTIME room for it
-is llama.cpp-0c4a (Task 29i). No load drops a ring today; the measured
-paragraphs below are from before Task 29c.
+`moe_pp_ring_uses_of_type` in `moe-mmvq-tables.hpp`, read under the plan made
+with the ring (`moe_pp_ring_uses_in_plan` in `moe-ring-consumer.hpp`), and
+(b)'s other device route is the MMID direct route
+(`moe_mmid_direct_route_runs_type`, Q1_0 and NVFP4). Task 29c (2026-11-30) made
+NVFP4 a staged type, but its host experts run an immutable host recipe, so only
+the prompt phase's window ring stages them, out of pinned memory. A plan that
+holds that ring (a routed host expert left PINNED and window-ring room held,
+`moe_pp_ring_plan_holds_window`; the default pinned load) gives NVFP4 its STAGED
+use, and its ring is kept. A plan that holds none (`GGML_SYCL_MOE_PIN_HOST_EXPERTS=0`,
+a plan with no ring room or over its host budget, any multi-device plan) stages
+no NVFP4 host expert, so NVFP4 reaches the resident claim alone and the drop
+set is NVFP4 again, as before Task 29c (Task 32a, llama.cpp-17my). Between Task
+29c and Task 32a such a plan kept the ring silently: on the B50, with Inkling's
+experts mapped, that cost 116 triplet groups of device room (2172 against 2288)
+and about 3% of decode (llama.cpp-3x8s). The drop's re-plan publishes no ring
+weight slot, so it holds no window-ring room and leaves its host experts mapped:
+a drop cannot flip the pin decision back. A model whose IQ1_S, IQ1_M or IQ4_XS
+experts, or whose pinned NVFP4 experts, overflow a card keeps the ring and pays
+its room, which stages those host experts for prompts; a later context's
+RUNTIME room for it is llama.cpp-0c4a (Task 29i). The measured paragraphs below
+are from before Task 29c, on a mapped Inkling plan, which drops the ring again.
 
 A ring that serves only resident layers serves a layer only when every expert
 of the weight is on the card, and it stages no host expert. Its room comes out

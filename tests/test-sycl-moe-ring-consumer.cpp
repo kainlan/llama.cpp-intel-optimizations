@@ -2,13 +2,14 @@
 // comment of moe-ring-consumer.hpp; the figures measured on the cards are in docs/backend/sycl-memory-design.md.
 //
 // The first sections ask (a) to (c) (moe_pp_ring_check_resident_only, moe_pp_ring_resident_check::displaces_experts) on
-// synthetic plans: synthetic resident-only weights (resident_only_weights), with and without another device route,
-// then the real types: a staged type, the per-expert SOA staging and a type with no ring use. An expert the plan does
-// not place on a device is on the host, by the plan's own convention (placement_plan::expert_on_device),
-// whether it has a host entry, a name-keyed fallback entry on the host or no entry. The next sections ask (d) through
-// the functions the load stage and the plan dry run call, in the order they call them: the RUNTIME room
-// (moe_pp_ring_runtime_with_ring, moe_pp_ring_runtime_room), the WEIGHT room as the planner reads it
-// (kv_weight_capacity, the pure part of unified_cache_kv_weight_capacity), whether a drop can return room
+// synthetic plans: synthetic resident-only weights (resident_only_weights), with and without another device route, then
+// the real types under the plan made with the ring (moe_pp_ring_uses_in_plan): NVFP4 on a plan that holds the window
+// ring and on one whose host experts stay mapped (Task 32a), a staged type, the per-expert SOA staging and a type with
+// no ring use. An expert the plan does not place on a device is on the host, by the plan's own convention
+// (placement_plan::expert_on_device), whether it has a host entry, a name-keyed fallback entry on the host or no entry.
+// The next sections ask (d) through the functions the load stage and the plan dry run call, in the order they call
+// them: the RUNTIME room (moe_pp_ring_runtime_with_ring, moe_pp_ring_runtime_room), the WEIGHT room as the planner
+// reads it (kv_weight_capacity, the pure part of unified_cache_kv_weight_capacity), whether a drop can return room
 // (moe_pp_ring_drop_can_return_room), the decision (moe_pp_ring_decide) and its record
 // (moe_pp_ring_drop_marks::record). The zone figures are the ones the lead's B50 runs printed, not a model of the
 // arena's layout. The last sections pin the second plan after a kept give-back rebuild (moe_pp_ring_kept_plan_again)
@@ -39,6 +40,7 @@ using ggml_sycl::moe_pp_ring_resident_check;
 using ggml_sycl::moe_pp_ring_weight;
 using ggml_sycl::moe_pp_ring_zone_answer;
 using ggml_sycl::placement_entry;
+using ggml_sycl::placement_host_backing;
 using ggml_sycl::placement_plan;
 
 // Whether code outside the drop marks can call their mark() or their record(). Access is checked as part of the
@@ -60,10 +62,13 @@ static_assert(marks_record_callable<moe_pp_ring_drop_marks>::value, "a load's pa
 static_assert(!marks_mark_callable<moe_pp_ring_drop_marks>::value,
               "only record() marks a device, and only for a drop: mark() is not callable outside the marks");
 
-constexpr int    k_experts = 4;
-constexpr size_t k_bytes   = 4096;
-constexpr int    k_host    = -1;
-constexpr size_t k_mib     = 1024 * 1024;
+constexpr int    k_experts          = 4;
+constexpr size_t k_bytes            = 4096;
+constexpr int    k_host             = -1;
+constexpr size_t k_mib              = 1024 * 1024;
+// Window-ring room a plan holds (placement_plan::moe_stream_ring_reserve_bytes): any nonzero figure, since the rule
+// asks only whether the plan holds room.
+constexpr size_t k_window_ring_room = 64 * k_mib;
 
 // A figure the runs printed in MB (MiB) to one decimal, in whole tenths of a MiB rounded up to a byte, so that the
 // figures' differences are exact.
@@ -150,26 +155,56 @@ placement_plan make_plan(const std::vector<weight_spec> &                weights
     return plan;
 }
 
-// The ring weights of `weights`, as the stage lists them from its inventory: each with its expert count, its bytes
-// (k_bytes per expert), the uses its type reaches and whether the MMID direct route runs its type. `extra_experts` asks
-// about experts the plan has no entry for.
-std::vector<moe_pp_ring_weight> ring_weights(const std::vector<weight_spec> & weights, int extra_experts = 0) {
+// The plan states the planner leaves a plan's routed host experts in (moe_pp_ring_plan_holds_window). Pinned
+// (pinned_with_window_ring): every host expert PINNED and the window ring's room held, the default pinned load. Mapped
+// with no room (mapped_without_window_ring): every host expert left in its mapping and no room held, as a plan the ring
+// has no room in leaves them. A mapped plan that keeps its room (GGML_SYCL_MOE_PIN_HOST_EXPERTS=0, which holds it for
+// the expert loan, and a pinned plan over its host budget, which moves its experts back) is the mapped_room case in
+// main. The backing of a device expert is left as it is: the rule asks only the host experts'.
+void set_host_backing(placement_plan & plan, placement_host_backing backing) {
+    for (placement_entry & e : plan.entries) {
+        if (!e.on_device) {
+            e.host_backing = backing;
+        }
+    }
+}
+
+placement_plan pinned_with_window_ring(placement_plan plan, size_t room = k_window_ring_room) {
+    set_host_backing(plan, placement_host_backing::PINNED);
+    plan.moe_stream_ring_reserve_bytes = room;
+    return plan;
+}
+
+placement_plan mapped_without_window_ring(placement_plan plan) {
+    set_host_backing(plan, placement_host_backing::FILE_MAPPED);
+    plan.moe_stream_ring_reserve_bytes = 0;
+    return plan;
+}
+
+// The ring weights of `weights`, as the stage lists them from its inventory for `plan`, the plan made with the ring
+// (ggml_sycl_inventory_ring_weights): each with its expert count, its bytes (k_bytes per expert), the uses its type
+// reaches under that plan (moe_pp_ring_uses_in_plan) and whether the MMID direct route runs its type. `extra_experts`
+// asks about experts the plan has no entry for.
+std::vector<moe_pp_ring_weight> ring_weights(const std::vector<weight_spec> & weights,
+                                             const placement_plan &           plan,
+                                             int                              extra_experts = 0) {
+    const bool                      holds_window = ggml_sycl::moe_pp_ring_plan_holds_window(plan);
     std::vector<moe_pp_ring_weight> out;
     for (const weight_spec & w : weights) {
         moe_pp_ring_weight r;
         r.name                      = w.name.c_str();
         r.n_experts                 = k_experts + extra_experts;
         r.bytes                     = k_bytes * static_cast<size_t>(k_experts + extra_experts);
-        r.uses                      = moe_pp_ring_uses_of_type(w.type);
+        r.uses                      = ggml_sycl::moe_pp_ring_uses_in_plan(w.type, holds_window);
         r.other_device_prompt_route = moe_mmid_direct_route_runs_type(w.type);
         out.push_back(r);
     }
     return out;
 }
 
-// `r` as a resident-only ring weight with another device route: the shape the drop rule (a)-(c) acts on. No type has
-// it today (Task 29c made NVFP4 staged), so the rule's cases make it, and the Inkling cases below read each type's own
-// uses through ring_weights.
+// `r` as a resident-only ring weight with another device route: the shape the drop rule (a)-(c) acts on, whatever
+// the plan. The rule's cases make it; the Inkling cases below read each type's own uses under their plan through
+// ring_weights, where NVFP4 has it only on a plan that holds no window ring (Task 32a).
 void set_resident_only(moe_pp_ring_weight & r) {
     r.uses                      = MOE_PP_RING_USE_RESIDENT;
     r.other_device_prompt_route = true;
@@ -177,7 +212,7 @@ void set_resident_only(moe_pp_ring_weight & r) {
 
 // The weights of `weights`, each set resident-only (set_resident_only).
 std::vector<moe_pp_ring_weight> resident_only_weights(const std::vector<weight_spec> & weights, int extra_experts = 0) {
-    std::vector<moe_pp_ring_weight> out = ring_weights(weights, extra_experts);
+    std::vector<moe_pp_ring_weight> out = ring_weights(weights, placement_plan{}, extra_experts);
     for (moe_pp_ring_weight & r : out) {
         set_resident_only(r);
     }
@@ -329,8 +364,9 @@ void expect_plan_again(const char * what, size_t packed_against, size_t weight_a
 }  // namespace
 
 int main() {
-    // A resident-only weight with another device route (none today): the weight reaches the resident claim alone and
-    // has a device prompt route beside the ring, so the plan displaced experts only with one of them on the host.
+    // A resident-only weight with another device route (NVFP4 on a plan that holds no window ring, Task 32a; synthetic
+    // here): the weight reaches the resident claim alone and has a device prompt route beside the ring, so the plan
+    // displaced experts only with one of them on the host.
     {
         const std::vector<weight_spec> w = inkling_weights(2);
         const auto                     r = resident_only_weights(w);
@@ -381,91 +417,168 @@ int main() {
                { n, true, true, static_cast<int64_t>(n) * k_experts, true });
     }
 
-    // Inkling keeps its ring (Task 29c): NVFP4 reaches STAGED use, so its host experts are what the ring serves, on
-    // the B50's tiered plan as on a card that holds every expert.
+    // The types whose STAGED use needs the window ring (moe_pp_ring_staged_use_needs_window), and the uses each type
+    // reaches under a plan (moe_pp_ring_uses_in_plan): NVFP4 alone, from the predicates and not by name, and under a
+    // plan that holds the window ring every type reaches the uses its tables give it.
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const ggml_type type        = static_cast<ggml_type>(t);
+        const bool      needs       = ggml_sycl::moe_pp_ring_staged_use_needs_window(type);
+        const uint32_t  uses        = moe_pp_ring_uses_of_type(type);
+        const uint32_t  with_window = ggml_sycl::moe_pp_ring_uses_in_plan(type, true);
+        const uint32_t  no_window   = ggml_sycl::moe_pp_ring_uses_in_plan(type, false);
+        const uint32_t  want_no     = needs ? (uses & ~static_cast<uint32_t>(MOE_PP_RING_USE_STAGED)) : uses;
+        if (needs != (type == GGML_TYPE_NVFP4) || with_window != uses || no_window != want_no) {
+            std::printf("FAIL: type=%d (%s): needs_window=%d uses=0x%x with_window=0x%x no_window=0x%x\n", t,
+                        ggml_blck_size(type) != 0 ? ggml_type_name(type) : "removed", needs ? 1 : 0, uses, with_window,
+                        no_window);
+            ++failures;
+        }
+    }
+    expect_flag("nvfp4 under a plan with no window ring reaches the resident claim alone",
+                ggml_sycl::moe_pp_ring_uses_in_plan(GGML_TYPE_NVFP4, false) == MOE_PP_RING_USE_RESIDENT, true);
+
+    // Inkling on the B50 (Task 32a, llama.cpp-17my): NVFP4 reaches STAGED use only through the window ring, so whether
+    // its ring is kept follows the plan's host experts. 14 layers resident and the rest on the host.
     {
         constexpr int                  k_inkling_layers  = 24;
         constexpr int                  k_resident_layers = 14;
         const std::vector<weight_spec> w                 = inkling_weights(k_inkling_layers);
-        const placement_plan           tiered =
+        const int64_t        host = static_cast<int64_t>(k_inkling_layers - k_resident_layers) * 2 * k_experts;
+        const placement_plan tiered =
             make_plan(w, [&](size_t i, int) { return w[i].layer < k_resident_layers ? on_device(0) : on_host(); });
-        expect("inkling 14 layers resident and the rest on the host keeps the ring", tiered, ring_weights(w),
-               { w.size(), false, false, 0, false });
         const placement_plan all_host = make_plan(w, [](size_t, int) { return on_host(); });
-        expect("inkling all on the host keeps the ring", all_host, ring_weights(w),
+
+        // Pinned host experts and window-ring room (the default load): the ring stages them, so it is kept.
+        const placement_plan pinned = pinned_with_window_ring(tiered);
+        expect_flag("inkling pinned with ring room holds the window ring",
+                    ggml_sycl::moe_pp_ring_plan_holds_window(pinned), true);
+        expect("inkling pinned with ring room keeps the ring", pinned, ring_weights(w, pinned),
                { w.size(), false, false, 0, false });
+        const placement_plan pinned_all = pinned_with_window_ring(all_host);
+        expect("inkling all on the host, pinned with ring room, keeps the ring", pinned_all,
+               ring_weights(w, pinned_all), { w.size(), false, false, 0, false });
+
+        // Host experts left mapped and no ring room: nothing stages them, the ring serves the resident layers alone and
+        // displaced the host ones, so (d) decides. (d) reads zone figures, not the plan: the "(d) in the load stage"
+        // section below drops this ring on the B50's figures ("inkling b50: ... so dropped").
+        const placement_plan mapped = mapped_without_window_ring(tiered);
+        expect_flag("inkling mapped without ring room holds no window ring",
+                    ggml_sycl::moe_pp_ring_plan_holds_window(mapped), false);
+        const auto mapped_r = ring_weights(w, mapped);
+        expect("inkling mapped without ring room displaces its host experts", mapped, mapped_r,
+               { w.size(), true, true, host, true });
+        const placement_plan mapped_all = mapped_without_window_ring(all_host);
+        expect("inkling all on the host, mapped, displaces them all", mapped_all, ring_weights(w, mapped_all),
+               { w.size(), true, true, static_cast<int64_t>(w.size()) * k_experts, true });
+
+        // A mapped plan that keeps its window-ring room: a pinned plan over the host budget moves its experts back to
+        // the mapping and keeps the room it held, and GGML_SYCL_MOE_PIN_HOST_EXPERTS=0 holds the room for the expert
+        // loan. No pinned host expert, so no window ring.
+        placement_plan mapped_room = pinned_with_window_ring(tiered);
+        set_host_backing(mapped_room, placement_host_backing::FILE_MAPPED);
+        expect("inkling mapped with ring room still held displaces its host experts", mapped_room,
+               ring_weights(w, mapped_room), { w.size(), true, true, host, true });
+
+        // Pinned host experts but no ring room: nothing streams the copies (the planner moves them back to the
+        // mapping), and the ring is asked as for a mapped plan.
+        const placement_plan pinned_no_room = pinned_with_window_ring(tiered, 0);
+        expect("inkling pinned without ring room displaces its host experts", pinned_no_room,
+               ring_weights(w, pinned_no_room), { w.size(), true, true, host, true });
+
+        // Every expert on the device, ring room held, every entry PINNED (a load that maps no files): no host expert,
+        // so no window ring and nothing displaced. A device expert's backing is not a pinned host expert.
+        const placement_plan resident      = make_plan(w, [](size_t, int) { return on_device(0); });
+        const placement_plan resident_room = pinned_with_window_ring(resident);
+        expect_flag("inkling all on device 0 with ring room holds no window ring",
+                    ggml_sycl::moe_pp_ring_plan_holds_window(resident_room), false);
+        expect("inkling all on device 0 with ring room displaces none", resident_room, ring_weights(w, resident_room),
+               { w.size(), true, true, 0, false });
     }
 
-    // NVFP4 in the separate gate, up and down shape (Qwen3.6 NVFP4) keeps its ring too: NVFP4 reaches STAGED use since
-    // Task 29c, so a host expert is staged, not displaced.
+    // NVFP4 in the separate gate, up and down shape (Qwen3.6 NVFP4) follows the same plan states as Inkling.
     for (const ggml_type type : { GGML_TYPE_NVFP4 }) {
-        const std::vector<weight_spec> w        = triplet_weights(type, 1);
-        const std::string              name     = ggml_type_name(type);
-        const placement_plan           resident = make_plan(w, [](size_t, int) { return on_device(0); });
-        expect(name + " all on device 0 keeps the ring", resident, ring_weights(w),
-               { w.size(), false, false, 0, false });
+        const std::vector<weight_spec> w    = triplet_weights(type, 1);
+        const std::string              name = ggml_type_name(type);
+        const placement_plan resident = pinned_with_window_ring(make_plan(w, [](size_t, int) { return on_device(0); }));
+        expect(name + " all on device 0 with ring room displaces none", resident, ring_weights(w, resident),
+               { w.size(), true, true, 0, false });
         const placement_plan one_host =
             make_plan(w, [](size_t i, int e) { return i == 2 && e == 0 ? on_host() : on_device(0); });
-        expect(name + " one expert on the host keeps the ring: its host experts stage", one_host, ring_weights(w),
-               { w.size(), false, false, 0, false });
+        const placement_plan one_pinned = pinned_with_window_ring(one_host);
+        expect(name + " one expert on the host, pinned with ring room, keeps the ring: it stages", one_pinned,
+               ring_weights(w, one_pinned), { w.size(), false, false, 0, false });
+        const placement_plan one_mapped = mapped_without_window_ring(one_host);
+        expect(name + " one expert on the host, mapped, displaces it", one_mapped, ring_weights(w, one_mapped),
+               { w.size(), true, true, 1, true });
     }
 
     // IQ1_S, IQ1_M and IQ4_XS now have MMVQ-ID decode kernels (Track C Task H1) and reach the staged claim too,
-    // so like IQ4_NL their ring is kept (resident_only is false) regardless of host-tiered experts.
+    // so like IQ4_NL their ring is kept (resident_only is false) regardless of host-tiered experts and of the window
+    // ring: their staged use does not need it.
     for (const ggml_type type : { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS }) {
         const std::vector<weight_spec> w    = triplet_weights(type, 2);
         const std::string              name = ggml_type_name(type);
         const placement_plan           tiered =
             make_plan(w, [&](size_t i, int) { return w[i].layer == 0 ? on_device(0) : on_host(); });
-        expect(name + " with host experts keeps the ring: now staged alongside its MMVQ-ID kernel", tiered,
-               ring_weights(w), { w.size(), false, false, 0, false });
+        for (const placement_plan & plan : { pinned_with_window_ring(tiered), mapped_without_window_ring(tiered) }) {
+            expect(name + " with host experts keeps the ring: now staged alongside its MMVQ-ID kernel", plan,
+                   ring_weights(w, plan), { w.size(), false, false, 0, false });
+        }
     }
 
-    // A ring with an NVFP4 weight beside an IQ4_XS one keeps the ring: IQ4_XS and NVFP4 both reach STAGED use (NVFP4
-    // since Task 29c), so resident_only is false whatever the NVFP4 layer's host experts.
+    // A ring with an NVFP4 weight beside an IQ4_XS one keeps the ring on either plan: IQ4_XS reaches STAGED use
+    // whatever the plan, so resident_only is false whatever the NVFP4 layer's host experts.
     {
         std::vector<weight_spec> w = inkling_weights(1);
         w.push_back({ "blk.1.ffn_down_exps.weight", GGML_TYPE_IQ4_XS, expert_tensor_role::DOWN, 1 });
         const placement_plan mixed =
             make_plan(w, [&](size_t i, int) { return w[i].type == GGML_TYPE_NVFP4 ? on_host() : on_device(0); });
-        expect("an iq4_xs weight beside nvfp4 ones keeps the ring", mixed, ring_weights(w),
+        const placement_plan pinned = pinned_with_window_ring(mixed);
+        expect("an iq4_xs weight beside nvfp4 ones, pinned with ring room, keeps the ring", pinned,
+               ring_weights(w, pinned), { w.size(), false, false, 0, false });
+        const placement_plan mapped = mapped_without_window_ring(mixed);
+        expect("an iq4_xs weight beside nvfp4 ones, mapped, keeps the ring", mapped, ring_weights(w, mapped),
                { w.size(), false, false, 0, false });
     }
 
-    // Qwen: IQ4_NL reaches the staged claim too, so its ring is not asked about however many experts are on the host.
+    // Qwen: IQ4_NL reaches the staged claim too, so its ring is not asked about however many experts are on the host,
+    // on a mapped plan as on a pinned one.
     {
         const std::vector<weight_spec> w = triplet_weights(GGML_TYPE_IQ4_NL, 2);
-        const auto                     r = ring_weights(w);
 
-        const placement_plan tiered = make_plan(w, [](size_t, int e) { return e == 0 ? on_device(0) : on_host(); });
-        expect("iq4_nl (qwen) host-tiered keeps the ring", tiered, r, { w.size(), false, false, 0, false });
+        const placement_plan tiered =
+            mapped_without_window_ring(make_plan(w, [](size_t, int e) { return e == 0 ? on_device(0) : on_host(); }));
+        expect("iq4_nl (qwen) host-tiered, mapped, keeps the ring", tiered, ring_weights(w, tiered),
+               { w.size(), false, false, 0, false });
 
-        const placement_plan all_host = make_plan(w, [](size_t, int) { return on_host(); });
-        expect("iq4_nl (qwen) all on the host keeps the ring", all_host, r, { w.size(), false, false, 0, false });
+        const placement_plan all_host = pinned_with_window_ring(make_plan(w, [](size_t, int) { return on_host(); }));
+        expect("iq4_nl (qwen) all on the host, pinned, keeps the ring", all_host, ring_weights(w, all_host),
+               { w.size(), false, false, 0, false });
     }
 
     // GPT-OSS: MXFP4 reaches the per-expert SOA staging too, so its ring is not asked about either.
     {
         const std::vector<weight_spec> w = triplet_weights(GGML_TYPE_MXFP4, 2);
-        const auto                     r = ring_weights(w);
 
-        const placement_plan hybrid = make_plan(
-            w, [](size_t, int e) { return e == 0 ? on_device(0, GGML_LAYOUT_SOA) : on_host(GGML_LAYOUT_SOA); });
-        expect("mxfp4 (gpt-oss) hybrid keeps the ring", hybrid, r, { w.size(), false, false, 0, false });
+        const placement_plan hybrid = mapped_without_window_ring(make_plan(
+            w, [](size_t, int e) { return e == 0 ? on_device(0, GGML_LAYOUT_SOA) : on_host(GGML_LAYOUT_SOA); }));
+        expect("mxfp4 (gpt-oss) hybrid, mapped, keeps the ring", hybrid, ring_weights(w, hybrid),
+               { w.size(), false, false, 0, false });
 
         const placement_plan resident = make_plan(w, [](size_t, int) { return on_device(0, GGML_LAYOUT_XMX_TILED); });
-        expect("mxfp4 (gpt-oss) all on device 0 keeps the ring", resident, r, { w.size(), false, false, 0, false });
+        expect("mxfp4 (gpt-oss) all on device 0 keeps the ring", resident, ring_weights(w, resident),
+               { w.size(), false, false, 0, false });
     }
 
-    // A ring with one staged weight beside resident-only ones (synthetic: none today) keeps today's behaviour: the
-    // staged weight's host experts are what the ring serves. (a) asks every weight, not any.
+    // A ring with one staged weight beside NVFP4 or resident-only ones keeps the ring: the staged weight's host experts
+    // are what the ring serves. (a) asks every weight, not any. The plan is mapped, so NVFP4 is resident-only here.
     {
         std::vector<weight_spec> w = inkling_weights(1);
         w.push_back({ "blk.1.ffn_down_exps.weight", GGML_TYPE_IQ4_NL, expert_tensor_role::DOWN, 1 });
-        const placement_plan mixed = make_plan(w, [](size_t, int) { return on_host(); });
-        expect("an iq4_nl weight beside nvfp4 ones keeps the ring", mixed, ring_weights(w),
+        const placement_plan mixed = mapped_without_window_ring(make_plan(w, [](size_t, int) { return on_host(); }));
+        expect("an iq4_nl weight beside mapped nvfp4 ones keeps the ring", mixed, ring_weights(w, mixed),
                { w.size(), false, false, 0, false });
-        auto r = ring_weights(w);
+        auto r = ring_weights(w, mixed);
         for (size_t i = 0; i + 1 < r.size(); ++i) {
             set_resident_only(r[i]);
         }
@@ -477,23 +590,21 @@ int main() {
     {
         const std::vector<weight_spec> q1      = triplet_weights(GGML_TYPE_Q1_0, 1);
         const placement_plan           q1_host = make_plan(q1, [](size_t, int) { return on_host(); });
-        expect("q1_0 weights alone ask nothing", q1_host, ring_weights(q1), { 0, false, false, 0, false });
+        expect("q1_0 weights alone ask nothing", q1_host, ring_weights(q1, q1_host), { 0, false, false, 0, false });
 
         std::vector<weight_spec> w = inkling_weights(1);
         w.push_back({ "blk.1.ffn_down_exps.weight", GGML_TYPE_Q1_0, expert_tensor_role::DOWN, 1 });
         const placement_plan beside =
             make_plan(w, [&](size_t i, int) { return w[i].type == GGML_TYPE_Q1_0 ? on_host() : on_device(0); });
-        expect("a q1_0 weight on the host beside resident nvfp4 keeps the ring", beside, ring_weights(w),
-               { 2, false, false, 0, false });
-        // The same beside resident-only weights (synthetic: none today): the Q1_0 weight is skipped, so the two
-        // resident-only weights alone are asked about, and none of their experts is on the host.
-        auto r = ring_weights(w);
-        for (size_t i = 0; i < r.size(); ++i) {
-            if (w[i].type == GGML_TYPE_NVFP4) {
-                set_resident_only(r[i]);
-            }
-        }
-        expect("a q1_0 weight on the host beside resident-only weights is skipped", beside, r,
+        // Pinned with ring room (the Q1_0 host experts are pinned with every routed expert): NVFP4 stages, so the
+        // ring is kept.
+        const placement_plan pinned = pinned_with_window_ring(beside);
+        expect("a q1_0 weight on the host, pinned with ring room, beside resident nvfp4 keeps the ring", pinned,
+               ring_weights(w, pinned), { 2, false, false, 0, false });
+        // Mapped: the two NVFP4 weights are resident-only and the Q1_0 weight is skipped, so the NVFP4 weights alone
+        // are asked about, and none of their experts is on the host.
+        const placement_plan mapped = mapped_without_window_ring(beside);
+        expect("a q1_0 weight on the host, mapped, beside resident nvfp4 is skipped", mapped, ring_weights(w, mapped),
                { 2, true, true, 0, false });
     }
 
@@ -706,10 +817,12 @@ int main() {
     }
 
     // The experts' worth of room a held ring keeps from its weights (moe_pp_ring_experts_worth): the room over the ring
-    // weights' mean expert size, rounded down, a weight with no ring use skipped.
+    // weights' mean expert size, rounded down, a weight with no ring use skipped. The weights are listed as the stage
+    // lists them for a held keep, under a plan whose ring displaced experts: Inkling's host experts mapped.
     {
-        const std::vector<weight_spec>        w     = inkling_weights(2);
-        const std::vector<moe_pp_ring_weight> r     = ring_weights(w);
+        const std::vector<weight_spec> w = inkling_weights(2);
+        const placement_plan mapped = mapped_without_window_ring(make_plan(w, [](size_t, int) { return on_host(); }));
+        const std::vector<moe_pp_ring_weight> r     = ring_weights(w, mapped);
         const auto                            worth = [](const std::vector<moe_pp_ring_weight> & weights, size_t room) {
             return ggml_sycl::moe_pp_ring_experts_worth(weights.data(), weights.size(), room);
         };
@@ -728,7 +841,7 @@ int main() {
         expect_worth("one weight three times the size: a mean of 1.5 k_bytes, so 2 k_bytes hold one expert",
                      worth(mixed, 2 * k_bytes), 1);
         const std::vector<weight_spec> q1 = triplet_weights(GGML_TYPE_Q1_0, 1);
-        expect_worth("weights with no ring use hold none", worth(ring_weights(q1), 3 * k_bytes), 0);
+        expect_worth("weights with no ring use hold none", worth(ring_weights(q1, mapped), 3 * k_bytes), 0);
         expect_worth("a null list holds none", ggml_sycl::moe_pp_ring_experts_worth(nullptr, 4, 3 * k_bytes), 0);
     }
 

@@ -1194,9 +1194,11 @@ int main() {
     }
 
     // 18. Immutability of the host recipe is not staging (ruling 2026-11-30, Task 29c): NVFP4's host experts keep their
-    // immutable CPU recipe for decode and the CPU island's refusal, and the ring stages them for the prompt executor
-    // all the same, since NVFP4 has an MMVQ-ID kernel and an f16 row at AOS. Q1_0 has no f16 row, so it is still never
-    // staged.
+    // immutable CPU recipe for decode and the CPU island's refusal, and the window ring stages them for the prompt
+    // executor all the same, since NVFP4 has an MMVQ-ID kernel and an f16 row at AOS. The immutable recipe makes that
+    // staging the window ring's alone, so a plan that holds no window ring stages none of them; the ring decision asks
+    // that of the plan (moe_pp_ring_uses_in_plan in moe-ring-consumer.hpp, Task 32a), not this type question. Q1_0 has
+    // no f16 row, so it is still never staged.
     {
         if (!moe_pp_batched_takes_staged_type(GGML_TYPE_NVFP4) ||
             !ggml_sycl::moe_type_has_immutable_host_recipe(GGML_TYPE_NVFP4)) {
@@ -1215,9 +1217,11 @@ int main() {
     // types from these tables, and both are pinned here by name. The resident-only set is the types that reach the
     // resident claim alone, and the drop set is the resident-only types the MMID direct route also runs
     // (moe_mmid_direct_route_runs_type). A load drops a ring only when its weights are all of the drop set and the plan
-    // made with it leaves one of their experts on the host. The resident-only set and the drop set are empty since Task
-    // 29c (2026-11-30): NVFP4 reaches STAGED like IQ4_NL. IQ1_S, IQ1_M and IQ4_XS reach it since Track C H1, beside
-    // MXFP4's per-expert SOA staging, so they keep their ring. Q1_0 and F32 reach none.
+    // made with it leaves one of their experts on the host. These are the type's uses before any plan: the resident-only
+    // set and the drop set are empty here since Task 29c (2026-11-30), NVFP4 reaching STAGED like IQ4_NL. Under a plan
+    // that holds no window ring NVFP4 loses its STAGED use and joins both sets again (moe_pp_ring_uses_in_plan, Task
+    // 32a); tests/test-sycl-moe-ring-consumer.cpp pins that. IQ1_S, IQ1_M and IQ4_XS reach STAGED since Track C H1,
+    // beside MXFP4's per-expert SOA staging, so they keep their ring. Q1_0 and F32 reach none.
     {
         const auto check_uses = [&](ggml_type type, uint32_t want, const char * why) {
             const uint32_t got = moe_pp_ring_uses_of_type(type);

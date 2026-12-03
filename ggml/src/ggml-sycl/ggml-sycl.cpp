@@ -16383,19 +16383,21 @@ static bool ggml_sycl_inventory_ring_has_consumer(const ggml_sycl_tensor_invento
     return false;
 }
 
-// The expert weights of a planner view that a ring consumer runs, with each one's bytes, the ring uses of its type and
-// whether a resident prompt node of it keeps a device route without the ring, as the ring decision reads them
-// (moe_pp_ring_check_resident_only, moe_pp_ring_experts_worth). The filter is the one the ring's sizing reads
-// (ggml_sycl_inventory_ring_has_consumer): a gate, up, down or gate_up expert with a shape. The names point into
-// `detail`, which outlives the list at every caller.
+// The expert weights of a planner view that a ring consumer runs, with each one's bytes, the ring uses of its type under
+// the plan made with the ring (moe_pp_ring_uses_in_plan, `plan_holds_window` being moe_pp_ring_plan_holds_window's
+// answer for that plan) and whether a resident prompt node of it keeps a device route without the ring, as the ring
+// decision reads them (moe_pp_ring_check_resident_only, moe_pp_ring_experts_worth). The filter is the one the ring's
+// sizing reads (ggml_sycl_inventory_ring_has_consumer): a gate, up, down or gate_up expert with a shape. The names point
+// into `detail`, which outlives the list at every caller.
 static std::vector<ggml_sycl::moe_pp_ring_weight> ggml_sycl_inventory_ring_weights(
-    const std::vector<ggml_sycl::placement_tensor_info> & detail) {
+    const std::vector<ggml_sycl::placement_tensor_info> & detail,
+    bool                                                  plan_holds_window) {
     std::vector<ggml_sycl::moe_pp_ring_weight> weights;
     for (const ggml_sycl::placement_tensor_info & info : detail) {
         if (moe_classify_tensor(info.name.c_str()) == MOE_TENSOR_UNKNOWN || !info.has_shape()) {
             continue;
         }
-        const uint32_t uses = moe_pp_ring_uses_of_type(info.type);
+        const uint32_t uses = ggml_sycl::moe_pp_ring_uses_in_plan(info.type, plan_holds_window);
         if (uses == MOE_PP_RING_USE_NONE) {
             continue;
         }
@@ -16412,7 +16414,8 @@ static std::vector<ggml_sycl::moe_pp_ring_weight> ggml_sycl_inventory_ring_weigh
 
 // What the plan made with `device`'s published PP MoE oneDNN scratch ring says about that ring: the one decision the
 // load stage (ggml_sycl_stage_drop_displacing_ring) and the plan dry run (ggml_sycl_plan_dry_run_drop_displacing_ring)
-// both act on. A device with no ring published has nothing to decide.
+// both act on. A device with no ring published has nothing to decide. The weights' uses are the ones `plan` lets them
+// reach: a plan that holds no window ring stages no NVFP4 host expert (moe_pp_ring_uses_in_plan, Task 32a).
 static ggml_sycl::moe_pp_ring_resident_check ggml_sycl_plan_ring_resident_check(
     int                                                   device,
     const std::vector<ggml_sycl::placement_tensor_info> & detail,
@@ -16420,7 +16423,8 @@ static ggml_sycl::moe_pp_ring_resident_check ggml_sycl_plan_ring_resident_check(
     if (ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0) {
         return {};
     }
-    const std::vector<ggml_sycl::moe_pp_ring_weight> weights = ggml_sycl_inventory_ring_weights(detail);
+    const std::vector<ggml_sycl::moe_pp_ring_weight> weights =
+        ggml_sycl_inventory_ring_weights(detail, ggml_sycl::moe_pp_ring_plan_holds_window(plan));
     return ggml_sycl::moe_pp_ring_check_resident_only(plan, weights.data(), weights.size());
 }
 
@@ -17466,7 +17470,10 @@ enum class ggml_sycl_stage_ring_drop {
 };
 
 // Decides `device`'s PP MoE oneDNN scratch ring after the plan made with it, by the rule in moe-ring-consumer.hpp; its
-// measured outcomes are in docs/backend/sycl-memory-design.md. (a) to (c) keep the ring before anything is written.
+// measured outcomes are in docs/backend/sycl-memory-design.md. (a) to (c) keep the ring before anything is written;
+// (a) reads the uses the plan lets each weight reach, so an NVFP4 ring on a plan that holds no window ring (its routed
+// host experts mapped, or no window-ring room) is asked the rest of the rule, as before Task 29c (Task 32a). The plan
+// made once more after a drop publishes no ring weight slot, so it holds no window-ring room and pins no host expert.
 // Otherwise the stage reads the RUNTIME zone the plan made with the ring holds
 // (ggml_sycl_ring_runtime_with_ring_bytes), publishes the device as a model with no ring consumer plans it
 // (ggml_sycl_stage_unpublish_ring), and reads the room the ring takes there and the WEIGHT room that plan was packed
@@ -17541,8 +17548,8 @@ static ggml_sycl_stage_ring_drop ggml_sycl_stage_drop_displacing_ring(
                              "more with it" :
                              "the plan made with it stands");
         } else if (decision == ggml_sycl::moe_pp_ring_decision::KEEP_HELD) {
-            const std::vector<ggml_sycl::moe_pp_ring_weight> weights =
-                ggml_sycl_inventory_ring_weights(g_tensor_inventory_detail);
+            const std::vector<ggml_sycl::moe_pp_ring_weight> weights = ggml_sycl_inventory_ring_weights(
+                g_tensor_inventory_detail, ggml_sycl::moe_pp_ring_plan_holds_window(plan));
             GGML_LOG_WARN(
                 "[SYCL-PLAN] device %d keeps its PP MoE oneDNN scratch ring (%.1f MB) although the plan made with it "
                 "left %" PRId64

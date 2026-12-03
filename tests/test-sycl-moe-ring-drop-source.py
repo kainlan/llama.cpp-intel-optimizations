@@ -11,8 +11,10 @@ see: which backend functions call them, in what order, through which getter, and
 back, refuses and records a drop. These checks pin it:
 
   U2  the backend defines no direct-route type set of its own, and the route's admission asks the tables' set;
-  W1  the backend's ring weight list takes the ring sizing's filter, ne[2] experts, their bytes and the direct route's
-      type set;
+  W1  the backend's ring weight list takes the ring sizing's filter, ne[2] experts, their bytes, the uses the plan lets
+      each type reach (moe_pp_ring_uses_in_plan, Task 32a) and the direct route's type set; its two callers (the
+      resident check and the stage's held keep) pass the window ring the plan holds (moe_pp_ring_plan_holds_window)
+      and nothing else;
   D1  one decision: the backend's resident check answers nothing for a device with no ring published and is the only
       caller of the rule; the stage and the dry run are the only callers of the resident check, of the decision (each
       deciding once) and of moe_pp_ring_drop_can_return_room, and with the capped helper the only readers of the
@@ -119,10 +121,11 @@ ARENA_RUNTIME_CALL = "ggml_sycl_ring_arena_runtime_zone_bytes("
 CACHE_WORDS = ("unified_cache_for_device(", "cache->")
 DIRECT_ADMISSION = "moe_mmid_direct_route_runs_type(src0->type) && direct_layout == GGML_LAYOUT_AOS"
 WEIGHTS_FN = ("static std::vector<ggml_sycl::moe_pp_ring_weight> ggml_sycl_inventory_ring_weights( "
-              "const std::vector<ggml_sycl::placement_tensor_info> & detail) {")
+              "const std::vector<ggml_sycl::placement_tensor_info> & detail, bool plan_holds_window) {")
 WEIGHTS_BODY = ("{ std::vector<ggml_sycl::moe_pp_ring_weight> weights; for (const ggml_sycl::placement_tensor_info & "
                 "info : detail) { if (moe_classify_tensor(info.name.c_str()) == MOE_TENSOR_UNKNOWN || "
-                "!info.has_shape()) { continue; } const uint32_t uses = moe_pp_ring_uses_of_type(info.type); if (uses "
+                "!info.has_shape()) { continue; } const uint32_t uses = ggml_sycl::moe_pp_ring_uses_in_plan(info.type, "
+                "plan_holds_window); if (uses "
                 "== MOE_PP_RING_USE_NONE) { continue; } ggml_sycl::moe_pp_ring_weight weight; weight.name = "
                 "info.name.c_str(); weight.n_experts = info.ne[2] > 0 ? info.ne[2] : 1; weight.bytes = info.size; "
                 "weight.uses = uses; "
@@ -131,9 +134,13 @@ WEIGHTS_BODY = ("{ std::vector<ggml_sycl::moe_pp_ring_weight> weights; for (cons
 DECIDE_FN = ("static ggml_sycl::moe_pp_ring_resident_check ggml_sycl_plan_ring_resident_check( int device, "
              "const std::vector<ggml_sycl::placement_tensor_info> & detail, const ggml_sycl::placement_plan & plan) {")
 DECIDE_BODY = ("{ if (ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0) { return {}; } "
-               "const std::vector<ggml_sycl::moe_pp_ring_weight> weights = ggml_sycl_inventory_ring_weights(detail); "
+               "const std::vector<ggml_sycl::moe_pp_ring_weight> weights = ggml_sycl_inventory_ring_weights(detail, "
+               "ggml_sycl::moe_pp_ring_plan_holds_window(plan)); "
                "return ggml_sycl::moe_pp_ring_check_resident_only(plan, weights.data(), weights.size()); }")
 DECIDE_CALL = "ggml_sycl_plan_ring_resident_check("
+WEIGHTS_CALL = "ggml_sycl_inventory_ring_weights("
+HELD_WEIGHTS = ("const std::vector<ggml_sycl::moe_pp_ring_weight> weights = ggml_sycl_inventory_ring_weights( "
+                "g_tensor_inventory_detail, ggml_sycl::moe_pp_ring_plan_holds_window(plan));")
 RULE_CALL = "moe_pp_ring_check_resident_only("
 STAGE_FN = ("static ggml_sycl_stage_ring_drop ggml_sycl_stage_drop_displacing_ring( int device, "
             "const ggml_sycl::placement_plan & plan, const ggml_sycl::planner_published_terms & published_before) {")
@@ -465,7 +472,12 @@ def check_decision(s: Sources) -> None:
     # W1
     if fn(be, WEIGHTS_FN, "W1", "the backend's ring weight list") != squash(WEIGHTS_BODY):
         raise ContractError("FAIL [pin W1]: the ring weight list must take the ring sizing's filter, ne[2] experts, "
-                            "their bytes and the direct route's type set")
+                            "their bytes, the uses under the plan and the direct route's type set")
+    if be.count(squash(WEIGHTS_CALL)) != 3:
+        raise ContractError(f"FAIL [pin W1]: `{WEIGHTS_CALL}` must appear three times (its definition, the resident "
+                            f"check and the held keep), not {be.count(squash(WEIGHTS_CALL))}")
+    need_once(fn(be, STAGE_FN, "W1", "the stage"), HELD_WEIGHTS, "W1",
+              "the held keep lists the weights under the plan's window ring")
     # D1
     stage_and_dry = {"the stage": STAGE_FN, "the dry run": DRY_FN}
     if fn(be, DECIDE_FN, "D1", "the resident check") != squash(DECIDE_BODY):
@@ -706,6 +718,19 @@ def self_test(raws: dict[str, str]) -> int:
     expect_fail("weights-route-for-any-type", "W1", B,
                 [("weight.other_device_prompt_route = moe_mmid_direct_route_runs_type(info.type);",
                   "weight.other_device_prompt_route = moe_mmid_direct_route_runs_type(info.type) || true;")])
+    expect_fail("weights-uses-ignore-the-plan", "W1", B,
+                [("ggml_sycl::moe_pp_ring_uses_in_plan(info.type, plan_holds_window);",
+                  "moe_pp_ring_uses_of_type(info.type);")])
+    expect_fail("weights-plan-always-holds-the-window", "W1", B,
+                [("ggml_sycl::moe_pp_ring_uses_in_plan(info.type, plan_holds_window);",
+                  "ggml_sycl::moe_pp_ring_uses_in_plan(info.type, true);")])
+    expect_fail("held-keep-lists-weights-without-the-plan", "W1", B,
+                [("ggml_sycl_inventory_ring_weights(\n                g_tensor_inventory_detail, "
+                  "ggml_sycl::moe_pp_ring_plan_holds_window(plan));",
+                  "ggml_sycl_inventory_ring_weights(\n                g_tensor_inventory_detail, true);")])
+    expect_fail("decision-ignores-the-window", "D1", B,
+                [("ggml_sycl_inventory_ring_weights(detail, ggml_sycl::moe_pp_ring_plan_holds_window(plan));",
+                  "ggml_sycl_inventory_ring_weights(detail, true);")])
     expect_fail("decision-ignores-depth", "D1", B,
                 [("    if (ggml_sycl::unified_cache_get_planned_pp_moe_onednn_ring_depth(device) == 0) {\n"
                   "        return {};\n    }\n    const std::vector<ggml_sycl::moe_pp_ring_weight> weights",
