@@ -8,8 +8,9 @@ requirement sums, is that layout's total. These checks pin that the block is tha
 
 The block is sized from the plan's control layout, never from the graph split the first compute sees: a split holds
 only its own MUL_MAT_ID nodes, so sizing from it under-counts every expert tensor of a later split and over-counts a
-tensor several nodes use. The sizing reads the device's published requirement and gives no block (a WARN that names
-it) when that is not the layout's total, so the request can never ask the zone for more than the plan put there.
+tensor several nodes use. The sizing reads the device's published requirement and gives no block when that is not the
+layout's total, so the request can never ask the zone for more than the plan put there. That is a WARN naming both
+figures once a model's plan is published, and silent with none (a hand-built graph runs the init again each time).
 
 Each of the block's requests is a device request in the RUNTIME zone that a miss refuses by name
 (must_device, prefer_vram_zone = RUNTIME, forbid_vram_zone_spill): the consumers read the block as device memory, so
@@ -125,6 +126,8 @@ PUBLISHED = ("const ggml_sycl::moe_control_requirement planned = "
              "ggml_sycl::unified_cache_get_planned_moe_control_requirement(device);")
 REFUSE_HEAD = ("if (!layout.valid || layout.table_count == 0 || !planned.valid || "
                "planned.bytes != layout.total_bytes) {")
+# The refusal warns exactly when a model's plan is published: with none, every hand-built graph would print it.
+WARN_GUARD = "if (!plan->entries.empty()) { GGML_LOG_WARN("
 # Every field the request's arithmetic reads, from the layout: the table count and width, the routed rows and the
 # micro-batch ceiling. n_embd sizes nothing the block holds.
 FROM_LAYOUT = (
@@ -157,6 +160,8 @@ def check_sized_from_plan(gs: str) -> list:
     refuse = block_at(size, size.find(REFUSE_HEAD) + len(REFUSE_HEAD) - 1) if REFUSE_HEAD in size else ""
     if "GGML_LOG_WARN(" not in refuse or not refuse.endswith("return false; }"):
         out.append("a device with no planned term for the block is not a WARN that gives no block")
+    elif refuse.count("GGML_LOG_WARN(") != 1 or WARN_GUARD not in refuse:
+        out.append("the refusal's WARN is not given exactly when a model's plan is published")
     if not ordered(size, REFUSE_HEAD, *FROM_LAYOUT, "return true; }"):
         out.append("the block's geometry is not the plan's control layout")
     for field in FROM_GRAPH:
@@ -273,6 +278,10 @@ def test_witness_published_requirement_not_compared():
 def test_witness_no_term_is_logged_below_warn():
     m = mutate_in(GS, SIZE_SIG, "GGML_LOG_WARN(", "GGML_LOG_INFO(")
     assert check_sized_from_plan(m)
+
+
+def test_witness_no_term_warns_with_no_plan_published():
+    assert check_sized_from_plan(mutate_in(GS, SIZE_SIG, "if (!plan->entries.empty()) {", "if (true) {"))
 
 
 def test_witness_no_term_still_allocates():

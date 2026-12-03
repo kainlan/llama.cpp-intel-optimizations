@@ -6537,11 +6537,15 @@ static bool ggml_sycl_moe_buffer_params_from_plan(int device, ggml_sycl::moe_buf
     const ggml_sycl::moe_control_requirement      planned =
         ggml_sycl::unified_cache_get_planned_moe_control_requirement(device);
     if (!layout.valid || layout.table_count == 0 || !planned.valid || planned.bytes != layout.total_bytes) {
-        GGML_LOG_WARN(
-            "[MOE-PREALLOC] device %d: no planned MoE CONTROL term to size the expert pointer tables from (layout "
-            "valid=%d tables=%zu bytes=%zu, published valid=%d bytes=%zu); they are not pre-allocated\n",
-            device, static_cast<int>(layout.valid), layout.table_count, layout.total_bytes,
-            static_cast<int>(planned.valid), planned.bytes);
+        // With no model's plan published (a graph built by hand, as test-backend-ops builds them) nothing is missing,
+        // and the init runs again on every such graph, since no expert group registers: only a published plan warns.
+        if (!plan->entries.empty()) {
+            GGML_LOG_WARN(
+                "[MOE-PREALLOC] device %d: no planned MoE CONTROL term to size the MoE inference buffers from "
+                "(layout valid=%d tables=%zu bytes=%zu, published valid=%d bytes=%zu); none of them is pre-allocated\n",
+                device, static_cast<int>(layout.valid), layout.table_count, layout.total_bytes,
+                static_cast<int>(planned.valid), planned.bytes);
+        }
         return false;
     }
     params.n_experts     = layout.n_expert;
