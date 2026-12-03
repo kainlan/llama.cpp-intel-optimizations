@@ -4407,6 +4407,22 @@ no larger than the one the load sized it for, when it keeps the load's ring (see
   wrapper returns `NOT_APPLICABLE` before the implementation's `INVALID` check
   is reached. A host staging-zone sizing overflow keeps the workspaces but
   marks the plan invalid, and that check refuses it.
+- The RUNTIME zone is sized for the device pools the plan holds. A context
+  allocates each owner's pool from that zone and holds it until its teardown.
+  Both planners publish, per device, the device pools of the workspaces that
+  device owns (`publish_moe_mmid_device_pool_term()`, after the host-side
+  sizing, the last step that can reject them; 0 for a rejected plan or a device
+  that owns none), and `unified_cache_get_planned_runtime_zone_requirement()`
+  adds them, so the zone the experts are packed beside already holds them. A
+  plan publishes after it packs, so the term reaches the zone at the load's next
+  pass: the early pass publishes it, and the late pass's entry ensure sizes the
+  zones from it before the late plan packs. The figure is the pools at the
+  load's planning shape: `c = min(n_ctx, n_ubatch)` with the load's planning
+  n_ctx of 512, so pools of at most 512 rows. A context whose micro-batch is
+  above that grows its pools past the term (the runtime re-plan's growth tail),
+  and that growth is not in the zone's plan.
+  `vram_bytes` still carries the pools: no reader of it adds the zones to it, so
+  counting the pools in both only makes those figures conservative.
 - The KV-zone part may use only `headroom - reserve`. `headroom` is the device's
   KV capacity less the plan's device KV (with the allocator's per-layer slack).
   The capacity is `ggml_sycl_kv_capacity_live()`, the one number the KV re-fit
@@ -4826,8 +4842,9 @@ the load too.
 
 A plan that is tried and discarded publishes nothing. While a plan is computed
 the planner publishes terms of its own: the MoE host scatter scratch for the
-experts it moved to host, the MoE CONTROL requirement, and the oneDNN Graph and
-non-FA attention scratch shapes. The plan with the room is discarded here, so
+experts it moved to host, the MoE CONTROL requirement, the MoE MMID workspace's
+device pools, and the oneDNN Graph and non-FA attention scratch shapes. The
+plan with the room is discarded here, so
 before the zones are sized the load puts those terms back as they stood before
 it planned with the room (`ggml_sycl::planner_published_terms` in
 `unified-cache.hpp`, which the plan dry run restores through as well, and which
@@ -4907,10 +4924,10 @@ load. Any term can be the one:
 whatever holds the arena keeps the zones at the size an earlier load gave them,
 and the device-wide terms the load publishes from its inventory before the
 entry check (the PP MoE ring, the PP pipeline scratch) are this load's alone.
-The planner's own terms (the MoE CONTROL requirement, the host scatter scratch)
-are published by the plan after that check, so the entry check reads them as
-they stand: the last plan's on the device, or what an uncommitted load put
-back.
+The planner's own terms (the MoE CONTROL requirement, the host scatter scratch,
+the MoE MMID workspace's device pools) are published by the plan after that
+check, so the entry check reads them as they stand: the last plan's on the
+device, or what an uncommitted load put back.
 
 The stage returns `GGML_SYCL_LIFECYCLE_PLAN_REJECTED` from either pass, the
 loader throws, and `llama_model_load` returns NULL, so the tool prints its own
