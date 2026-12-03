@@ -86025,7 +86025,7 @@ static bool ggml_sycl_mul_mat_id_fused(ggml_backend_sycl_context &           ctx
 
 // XMX Sorted MoE path (experimental)
 
-// Enabled via: GGML_SYCL_XMX_MOE=1
+// Enabled via: GGML_SYCL_XMX_MOE_SORTED=1 (diagnostic only; GGML_SYCL_XMX_MOE=0 turns it off)
 //
 // Three-phase implementation:
 // 1. GPU-side token sorting by expert (using moe-sort.hpp functions)
@@ -86397,30 +86397,33 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
 
     std::vector<xmx_moe_owned_scratch> owned_scratch;
 
-    // What an exception thrown through this function leaves to the work it already queued. The hold takes a copy of
-    // the batch's leases here and of each scratch owner as it is allocated. A return has released or published what it
-    // owns by then, so on a return the copies go with the hold. When an exception leaves the function, the destructor,
-    // which runs before the scratch vector's, keeps them (parked, or leaked) instead: the scratch would otherwise go
-    // back to its zone at once while the sort, a GEMM or the scatter may still use it. Nothing waits.
-    struct xmx_moe_unwind_hold {
+    // What this function holds for the work it queues: a copy of the batch's leases, taken here, and of each scratch
+    // owner, taken as allocate_owned_scratch makes it. Releasing a scratch buffer drops only the scratch vector's
+    // reference, so its memory goes back to its zone when the hold lets its copy go. A failing return publishes the
+    // copies behind a barrier on the stream (fail_and_cleanup). A successful return retains the leases to a barrier
+    // itself and lets the copies go with the hold at the end of the function: its scatter waited for every kernel of
+    // the op, or its buffers are the graph's. When an exception leaves the function, that barrier's or its
+    // publication's included, the destructor keeps the copies (parked, or leaked) instead, since the sort, a GEMM or
+    // the scatter may still use them. Nothing waits.
+    struct xmx_moe_work_hold {
         std::vector<ggml_sycl::mem_handle> handles;
         const int                          exceptions = std::uncaught_exceptions();
 
-        ~xmx_moe_unwind_hold() {
+        ~xmx_moe_work_hold() {
             if (handles.empty() || std::uncaught_exceptions() <= exceptions) {
                 return;
             }
-            const size_t count         = handles.size();
-            const bool   kept_on_throw = ggml_sycl::keep_handles_after_failed_wait(handles);
+            const size_t count = handles.size();
+            const bool   kept  = ggml_sycl::keep_handles_after_failed_wait(handles);
             GGML_LOG_ERROR("[XMX MoE] an exception left %zu handles under queued work; they are %s\n", count,
-                           kept_on_throw ? "kept, not released" : "released: no memory was left to keep them");
+                           kept ? "kept, not released" : "released: no memory was left to keep them");
         }
     };
 
-    xmx_moe_unwind_hold unwind_hold;
-    unwind_hold.handles.reserve(batch.operands.size());
+    xmx_moe_work_hold work_hold;
+    work_hold.handles.reserve(batch.operands.size());
     for (const auto & operand : batch.operands) {
-        unwind_hold.handles.push_back(operand.lease());
+        work_hold.handles.push_back(operand.lease());
     }
     auto                               allocate_owned_scratch = [&](size_t bytes, const char * tag) -> void * {
         if (!owns_buffers || bytes == 0 || !stream) {
@@ -86457,7 +86460,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         scratch.owner                   = std::move(owner);
         scratch.ptr                     = resolved.ptr;
         scratch.bytes                   = bytes;
-        unwind_hold.handles.push_back(scratch.owner);
+        work_hold.handles.push_back(scratch.owner);
         return resolved.ptr;
     };
     auto release_owned_scratch = [&](void * ptr, size_t bytes) {
@@ -86674,14 +86677,14 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         moe_convert_f32_to_f16(tokens_f32, tokens_f16_input, n_tokens, in_dim, ne11, nb1, nb2, *stream);
         convert_event = sycl::event();  // Empty event for dependency
     }
-    // Allocate buffers for pre-quantized tokens before the sort is queued: the conversion above waits (the in-order
-    // stream then has nothing running), so a failed allocation below frees scratch no queued kernel uses.
-
-    // Q8_0 quantization: int8 values + fp16 scales (one per QK8_0 elements)
-    int64_t      max_batch      = total_pairs;  // Upper bound on tokens per expert
-    const size_t q_tokens_bytes = static_cast<size_t>(max_batch) * static_cast<size_t>(in_dim) * sizeof(int8_t);
+    // Allocate buffers for pre-quantized tokens before the sort is queued, so a failed allocation below frees scratch
+    // no queued kernel uses: outside graph recording the conversion above waits, and the in-order stream then has
+    // nothing running; under recording the buffers are the graph's and nothing is freed.
+    // The tokens' Q8_0 quantization, every sorted (token, expert) pair at once: int8 values and one fp16 scale per
+    // QK8_0 elements.
+    const size_t q_tokens_bytes = static_cast<size_t>(total_pairs) * static_cast<size_t>(in_dim) * sizeof(int8_t);
     const size_t token_scales_bytes =
-        static_cast<size_t>(max_batch) * static_cast<size_t>(in_dim / QK8_0) * sizeof(sycl::half);
+        static_cast<size_t>(total_pairs) * static_cast<size_t>(in_dim / QK8_0) * sizeof(sycl::half);
     int8_t * q_tokens =
 
         use_graph_buffers ? ctx.xmx_moe_buffers.q_tokens :
@@ -86725,11 +86728,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     // For Q8_0 SoA or MXFP4 SoA, we have a graph-compatible fused path available.
     const bool has_graph_compatible_fused = is_soa && (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_MXFP4);
 
-    int64_t actual_pairs = total_pairs;
-
     int64_t num_k_blocks = in_dim / QK8_0;
-    // For SoA format, compute d_offset (byte offset from qs to scales)
-
     // SoA layout is FLAT across all experts:
     //   [all qs for all experts][all scales for all experts]
     // nblocks_per_expert = out_dim * (in_dim / 32)
@@ -86738,7 +86737,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     const int64_t nblocks_per_expert = out_dim * num_k_blocks;
     const int64_t total_nblocks      = nblocks_per_expert * n_experts;
     // For Q8_0: qs = 32 bytes/block, d = 2 bytes/block
-    const int64_t soa_total_qs_q8    = total_nblocks * QK8_0;       // Total qs region for flat SoA
+    const int64_t soa_total_qs_q8    = total_nblocks * QK8_0;  // Total qs region for flat SoA
     // For MXFP4: qs = 16 bytes/block, e = 1 byte/block
 
     constexpr int64_t MXFP4_QS_BYTES_PER_BLOCK = 16;                                   // QK_MXFP4 / 2
@@ -86784,38 +86783,13 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         trace_xmx_stage("cleanup-end");
     };
 
-    // What a failing exit holds. Every one comes after the token sort was queued, which writes the owned scratch, and
-    // some after a GEMM that reads the experts or after the scatter: so copies of the batch's leases and of the scratch
-    // owners go behind one barrier on the stream before the scratch is released, as the success path holds the leases.
-    // A barrier or a publication that throws leaves them here (retain_handles_until_event_or_keep), and the destructor
-    // keeps them (parked, or leaked) rather than release them under work that may still run. Keeping is noexcept, so
-    // the exception goes on to the caller's handler with nothing released.
-    struct xmx_moe_failure_hold {
-        std::vector<ggml_sycl::mem_handle> handles;
-
-        ~xmx_moe_failure_hold() {
-            if (handles.empty()) {
-                return;
-            }
-            const size_t count = handles.size();
-            const bool   kept  = ggml_sycl::keep_handles_after_failed_wait(handles);
-            GGML_LOG_ERROR("[XMX MoE] a failing exit's %zu handles could not be held until a barrier; they are %s\n",
-                           count, kept ? "kept, not released" : "released: no memory was left to keep them");
-        }
-    };
-
+    // A failing exit. Every one comes after the token sort was queued, which writes the owned scratch, and some after a
+    // GEMM that reads the experts or after the scatter: so the work hold's copies of the batch's leases and of every
+    // scratch owner go behind one barrier on the stream before the scratch is released. A barrier or a publication
+    // that throws leaves them in the hold (retain_handles_until_event_or_keep), whose destructor keeps them as the
+    // exception leaves the function.
     auto fail_and_cleanup = [&]() -> bool {
-        xmx_moe_failure_hold hold;
-        hold.handles.reserve(batch.operands.size() + owned_scratch.size());
-        for (const auto & operand : batch.operands) {
-            hold.handles.push_back(operand.lease());
-        }
-        for (const xmx_moe_owned_scratch & scratch : owned_scratch) {
-            if (scratch.owner.valid()) {
-                hold.handles.push_back(scratch.owner);
-            }
-        }
-        ggml_sycl::retain_handles_until_event_or_keep(hold.handles, stream->ext_oneapi_submit_barrier());
+        ggml_sycl::retain_handles_until_event_or_keep(work_hold.handles, stream->ext_oneapi_submit_barrier());
         cleanup_all();
         return false;
     };
@@ -86823,7 +86797,8 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         trace_xmx_stage("scatter-cleanup-begin");
         free_if(q_tokens, q_tokens_bytes);
         free_if(token_scales, token_scales_bytes);
-        // Phase 3: Scatter results back to original positions with F16->F32 conversion
+        // Phase 3: Scatter results back to original positions with F16->F32 conversion. It reads all total_pairs
+        // entries, taking every pair to name an expert the sort placed.
         // Use byte strides for proper output tensor layout (ESIMD-compatible)
         char *        final_output = static_cast<char *>(ggml_sycl_resolve_tensor_ptr(dst, ctx.device));
         const int64_t out_nb1      = dst->nb[1];  // Byte stride between id slots
@@ -86834,20 +86809,19 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
                         (long) dst->nb[2], (long) dst->nb[3]);
         if (g_ggml_sycl_graph_recording || use_graph_buffers) {
             trace_xmx_stage("scatter-submit-async");
-            moe_scatter_results_f16_to_f32_async(sorted_output, final_output, token_map, actual_pairs, out_dim, n_ids,
-
+            moe_scatter_results_f16_to_f32_async(sorted_output, final_output, token_map, total_pairs, out_dim, n_ids,
                                                  out_nb1, out_nb2, *stream);
         } else {
             try {
                 trace_xmx_stage("scatter-submit-sync");
-                moe_scatter_results_f16_to_f32(sorted_output, final_output, token_map, actual_pairs, out_dim, n_ids,
+                moe_scatter_results_f16_to_f32(sorted_output, final_output, token_map, total_pairs, out_dim, n_ids,
                                                out_nb1, out_nb2, *stream);
                 trace_xmx_stage("scatter-sync-done");
             } catch (const sycl::exception & exc) {
                 fprintf(stderr,
-                        "[XMX-MOE-FAIL] scatter wait failed tensor=%s actual_pairs=%lld out_dim=%lld n_ids=%lld "
+                        "[XMX-MOE-FAIL] scatter wait failed tensor=%s total_pairs=%lld out_dim=%lld n_ids=%lld "
                         "out_nb1=%lld out_nb2=%lld error=%s\n",
-                        src0->name ? src0->name : "?", (long long) actual_pairs, (long long) out_dim, (long long) n_ids,
+                        src0->name ? src0->name : "?", (long long) total_pairs, (long long) out_dim, (long long) n_ids,
                         (long long) out_nb1, (long long) out_nb2, exc.what());
                 return fail_and_cleanup();
             }
@@ -86957,10 +86931,6 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
             if (!g_ggml_sycl_graph_recording && owns_buffers) {
                 gemm_event.wait();
             }
-            // Set actual_pairs for scatter-back (use total_pairs as safe upper bound)
-
-            // All sorted token entries are valid, so scatter will write correct results
-            actual_pairs = total_pairs;
             GGML_SYCL_DEBUG("[MoE] Graph-compatible fused XMX path succeeded\n");
             return scatter_and_cleanup();
         }
@@ -87022,7 +86992,6 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
             ctx.device, *stream);
         if (ok) {
             GGML_SYCL_DEBUG("[MoE] XMX MXFP4 tiled path succeeded\n");
-            actual_pairs = total_pairs;
             // The fused tiled GEMM reads owned scratch (q_tokens/token_scales)
             // that scatter_and_cleanup releases before scatter. Match the SoA
             // fused path and keep those handles live until the GEMM event has
@@ -87074,7 +87043,6 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
                 *stream);
             if (fused_ok) {
                 GGML_SYCL_DEBUG("[MoE] Fused MXFP4 XMX path succeeded\n");
-                actual_pairs = total_pairs;
                 // During graph recording, don't call wait() - use in-order queue semantics
                 // During normal execution, wait before scatter-back
                 if (!g_ggml_sycl_graph_recording && owns_buffers) {
@@ -124937,8 +124905,6 @@ static void ggml_sycl_xmx_moe_pre_allocate_buffers(ggml_backend_sycl_context & c
         static_cast<size_t>(max_total_pairs) * static_cast<size_t>(max_in_dim) * sizeof(int8_t);
     const size_t token_scales_bytes =
         static_cast<size_t>(max_total_pairs) * static_cast<size_t>(max_blocks) * sizeof(sycl::half);
-    const size_t expert_scale_bytes =
-        static_cast<size_t>(max_out_dim) * static_cast<size_t>(max_blocks) * sizeof(sycl::half);
     const size_t sorted_ids_bytes = static_cast<size_t>(max_total_pairs) * sizeof(int32_t);
     if (!buffers.allocate_buffers(stream, max_total_pairs, max_in_dim, max_out_dim, max_n_experts, max_n_input_rows,
                                   "xmx_moe_graph")) {
