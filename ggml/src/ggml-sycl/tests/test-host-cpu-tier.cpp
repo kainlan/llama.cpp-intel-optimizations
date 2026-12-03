@@ -374,6 +374,27 @@ void role_bytes_with_a_device_cache() {
     std::cout << "PASS role-bytes-with-a-device-cache\n";
 }
 
+// SYCL_KV_Host's intent (Inkling Task 31a, llama.cpp-ip6l). The buffer holds the KV of the layers the runtime-context
+// transaction demoted to the host, and supports_op declines every op with a SYCL_KV_Host operand, so only the CPU reads
+// or writes it. Memory only the CPU touches is the HOST_CPU tier, not pinned USM: no device reads it, and the pinned
+// pool's budget is a load-time snapshot that 28-33 GB of demoted KV does not fit. The intent is the backend's own
+// builder's, read through its testing export. A pure function of the intent (device 0 names no cache here), so it
+// allocates nothing.
+void kv_host_intent_selects_host_cpu() {
+    const alloc_intent intent = kv_host_buft_intent_for_testing();
+    check(intent.constraints.must_host_cpu, "the SYCL_KV_Host intent does not carry must_host_cpu");
+    check(!intent.constraints.must_host_pinned, "the SYCL_KV_Host intent carries must_host_pinned");
+    check(intent.role == alloc_role::KV, "the SYCL_KV_Host intent lost role KV");
+    check(intent.lifetime == alloc_lifetime::CONTEXT, "the SYCL_KV_Host intent lost lifetime CONTEXT");
+
+    alloc_request req{};
+    req.device = 0;
+    req.size   = 1u << 20;
+    req.intent = intent;
+    check(unified_select_tier(req) == alloc_tier::HOST_CPU, "the SYCL_KV_Host intent does not select HOST_CPU");
+    std::cout << "PASS kv-host-intent-selects-host-cpu\n";
+}
+
 void device_mappable_by_tier() {
     memory_location loc{};
     loc.ptr  = (void *) 0x1000;
@@ -394,7 +415,14 @@ int main(int argc, char ** argv) {
         role_bytes_with_a_device_cache();
         return 0;
     }
+    // The SYCL_KV_Host arms alone. They open no device, where the full run's role-bytes arm enumerates the devices
+    // through ggml_backend_sycl_reg(), so this mode runs where touching a device is off limits.
+    if (argc > 1 && std::strcmp(argv[1], "--kv-host-buft") == 0) {
+        kv_host_intent_selects_host_cpu();
+        return 0;
+    }
     tier_selection_maps_must_host_cpu();
+    kv_host_intent_selects_host_cpu();
     tier_identity_registry_census_and_release();
     owner_class_does_not_follow_the_role();
     refusals_leave_nothing_behind();

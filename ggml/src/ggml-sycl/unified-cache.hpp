@@ -9577,6 +9577,10 @@ std::vector<void *> unified_alloc_registry_host_cpu_ptrs_for_test();
 // growth against the plan's host bytes.
 void configure_host_zones_for_plan_for_testing(unified_cache * cache, int device, const placement_plan & plan);
 
+// The intent SYCL_KV_Host's alloc_buffer allocates with, from the backend's own builder (ggml-sycl.cpp), so
+// test-sycl-host-cpu-tier reads the intent the buft sends and not a copy of it.
+alloc_intent kv_host_buft_intent_for_testing();
+
 // How often unified_free_record reached ::free and sycl::free, so a test can tell a file mapping that was
 // unmapped from one that fell through to another branch.
 void unified_cache_test_free_branch_counts(uint64_t * malloc_free, uint64_t * sycl_free) noexcept;

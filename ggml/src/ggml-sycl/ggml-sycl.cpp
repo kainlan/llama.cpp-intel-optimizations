@@ -59744,6 +59744,12 @@ static ggml_backend_buffer_t ggml_backend_sycl_kv_host_buffer_type_alloc_buffer(
     return ggml_sycl_host_buft_alloc(buft, size, ggml_sycl_host_buft_intent(ggml_sycl_host_buft_kind::KV_HOST));
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+ggml_sycl::alloc_intent ggml_sycl::kv_host_buft_intent_for_testing() {
+    return ggml_sycl_host_buft_intent(ggml_sycl_host_buft_kind::KV_HOST);
+}
+#endif
+
 // Dedicated pinned-host buft for runtime-demoted KV layers: SYCL_Host's buffer type with three slots overridden, its
 // own alloc_buffer and get_max_size over the host builder with role KV (above), and its own .get_name. Every other slot
 // is the generic host buft's, and its buffers are the same wrapped CPU buffers (same free/clear/accessors). A copy that
