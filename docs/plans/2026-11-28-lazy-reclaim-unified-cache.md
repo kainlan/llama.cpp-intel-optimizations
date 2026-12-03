@@ -1111,9 +1111,15 @@ read at `9f4b7c0e3` (`cat | grep -n` for gs). Every instance names its site, and
   the ticket asks, rather than moving it. A move to RUNTIME (the reasoning at common.hpp 6460-6468, which dropped an
   unverified WEIGHT-tail claim for the MMVQ Q8 buffers) is a separate change, not this instance. Its lead check needs
   llama.cpp-t31w on master (the mistral-b50 arm is refused by name before it, L0b).
-- **T21-e follows its step-2 branch.** t31w's finding (its comment c-jsaa) is that the `[SYCL-REPORT] landing` line
-  mislabels a raw hold spill, so the bytes did leave the zone: the rebuilt RUNTIME zone is sized from the plan's
-  compute term (step 2), not the template's zone-plus-forbid fix.
+- **T21-e is three steps, and no zone rebuild is involved (corrected 2026-12-03).** t31w's finding (its comment c-jsaa)
+  stands: the `[SYCL-REPORT] landing` line named the route the request took, not where the bytes are, and the bytes did
+  leave the zone. Task 21e-1 (llama.cpp-1zds) makes that line print `route=` and `zone=`, the zone read from the
+  buffer's own handle. The lead's device arm on master `302cfeb132` (Inkling B50, 2026-12-03) refuted the earlier
+  sentence here, that the rebuilt RUNTIME zone had to be sized from the plan's compute term: the zone's plan already
+  carries that term (893.0 MiB; the buffer asks 787.9 MiB). The buffer misses because the zone also holds the MoE MMID
+  workspace's device pool (cohort `moe_mmid_workspace`, 193462272 bytes), which no RUNTIME term counts. Task 21e-2
+  (llama.cpp-n1r4, after llama.cpp-f1ob) plans that pool as a RUNTIME term. T22a (llama.cpp-k62o) stays blocked until
+  21e-2's device arm shows no `arena=1` row for cohort `backend-buffer-runtime-zone`.
 
 ---
 
