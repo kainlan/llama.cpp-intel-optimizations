@@ -69,6 +69,10 @@ The uc 30209 tags are `moe_compact_missing`, `moe_compact_ptrs`, `moe_expert_ptr
 
 `ext_alloc_match=1` on every arm: the extracted lines equal the counter's `ext_alloc_count`.
 
+Since `2d67a00509` (llama.cpp-n1r4, Task 21e-2a) the inkling-b50 arm has no `backend-buffer-runtime-zone` row: at
+`396a1945e9` its `ext_alloc_count` is 4, the four uc 30209 tags, and the compute buffer's landing line reads
+`zone=runtime`. The table above stays as this census's record.
+
 ### Counters and other lines
 
 - `zone_plan_refusal`: 1 on both Mistral arms, 0 elsewhere. `zone_cascade_miss`, `zone_unconverted_miss` and
@@ -77,7 +81,9 @@ The uc 30209 tags are `moe_compact_missing`, `moe_compact_ptrs`, `moe_expert_ptr
   hold_spills_kv_zone_full_bytes=974542.0 KB`. That is one 952 MiB spill into the KV zone. It is not a raw exit
   (T22a's exempt marked hold spill only covers the raw case). It is not planned either: the buffer's planned home is
   the RUNTIME zone, which was full, and the counter is the zone-full one (`unified_cache_note_zone_full_kv_placement`).
-  It is T21-e's defect on the card whose KV zone had room.
+  It is T21-e's defect on the card whose KV zone had room. At `396a1945e9` (Task 21e-2a) the B70 arm has no hold spill:
+  the RUNTIME zone holds the pool and the compute buffer, the landing line reads `zone=runtime`, and the
+  hold-spill summary line is not printed at all.
 - Qwen B70 prints its `[HOST-PLAN] lazy` lines with `refusal=none`.
 - Kernel log: 0 `GT reset|guc_id|GPU hang|CAT error` lines after every arm.
 
@@ -161,7 +167,7 @@ From here on a GPT-OSS census row is compared against this run, not against the 
 | T21-b | common.hpp 7472 `ggml_sycl_runtime_scratch_ensure` (GPT-OSS B70, Inkling B70, Qwen B70) | T21: the replacement path gives no zone preference (`prefer_vram_zone=COUNT`). Route it to RUNTIME or SCRATCH and plan its high-water mark. |
 | T21-c | mmvq 2024 and 2067, the MXFP4 MoE decode reuse buffers (GPT-OSS, both cards) | T21: plan the decode q8 and device scratch at load from the expert shape, in RUNTIME. |
 | T21-d | uc 30209 `moe_preallocate_inference_buffers` (every MoE arm) | T21: the preallocation itself leaves the zones. Its request sets no `prefer_vram_zone`. Give it a planned RUNTIME home. |
-| T21-e | gs 52969 `ggml_backend_sycl_buffer_type_alloc_buffer` RUNTIME request (`ggml_sycl::alloc_request runtime_req{};`), cohort `backend-buffer-runtime-zone` (Inkling B50: 1028870272 bytes at `fdc64e955`, 826134528 at `302cfeb132`) | T21, first in order. Decided (llama.cpp-1zds): the `[EXT-ALLOC]` line is true, the bytes are a raw driver allocation. The `[SYCL-REPORT] landing` line printed the route the request took (`origin="arena RUNTIME zone"`, a literal of the call site), not where the allocator put the bytes. It now prints `route="..." zone=<landing>`, the zone read from the buffer's handle, and reads `zone=raw` for this row. The zone's plan holds the compute term (893.0 MiB planned, 787.9 MiB asked at `302cfeb132`); the buffer misses because the zone also holds the MoE MMID workspace's device pool (cohort `moe_mmid_workspace`, 193462272 bytes, held by the workspace registry for the model's plan), which the placement plan charges to the device total (`account_moe_mmid_workspaces`) and no RUNTIME term counts. The B70's zone at `fdc64e955` held the same 193462272 bytes beside the ring and the state buffer, and there the buffer landed in the KV zone. No zone rebuild is involved at `302cfeb132`. Open: plan the pool's RUNTIME term (21e-2). |
+| T21-e | gs 52969 `ggml_backend_sycl_buffer_type_alloc_buffer` RUNTIME request (`ggml_sycl::alloc_request runtime_req{};`), cohort `backend-buffer-runtime-zone` (Inkling B50: 1028870272 bytes at `fdc64e955`, 826134528 at `302cfeb132`) | T21, first in order. Decided (llama.cpp-1zds): the `[EXT-ALLOC]` line is true, the bytes are a raw driver allocation. The `[SYCL-REPORT] landing` line printed the route the request took (`origin="arena RUNTIME zone"`, a literal of the call site), not where the allocator put the bytes. It now prints `route="..." zone=<landing>`, the zone read from the buffer's handle, and reads `zone=raw` for this row. The zone's plan holds the compute term (893.0 MiB planned, 787.9 MiB asked at `302cfeb132`); the buffer misses because the zone also holds the MoE MMID workspace's device pool (cohort `moe_mmid_workspace`, 193462272 bytes, held by the workspace registry for the model's plan), which the placement plan charges to the device total (`account_moe_mmid_workspaces`) and no RUNTIME term counts. The B70's zone at `fdc64e955` held the same 193462272 bytes beside the ring and the state buffer, and there the buffer landed in the KV zone. No zone rebuild is involved at `302cfeb132`. Done on master at `2d67a00509` (llama.cpp-n1r4, 21e-2a): both planners publish the pool as a RUNTIME term and the zone is sized for it; at `396a1945e9` the inkling-b50 and inkling-b70 arms land the compute buffer `zone=runtime`. Open only for a context micro-batch above 512 rows (21e-2b, after llama.cpp-ve38). |
 | T21-f | expert-prefetch 931 `ExpertPredictor::predict_pregate` scores (Inkling B50, 512 B) | T21: its comment says it "tries arena first, falls back to sycl::malloc_device". Give it a planned RUNTIME home. |
 | T21-g | gs 123996 `ggml_sycl_mmvq_soa_pre_allocate_buffers` (Mistral B50, 7.3 MB, prefers WEIGHT) | T21: the bulk SOA MMVQ block prefers the WEIGHT zone but leaves it. Plan it with the weights it serves. Its B70 twin had no row (it fit), so this is a B50 sizing gap. |
 

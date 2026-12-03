@@ -1103,7 +1103,7 @@ read at `9f4b7c0e3` (`cat | grep -n` for gs). Every instance names its site, and
 
 | Label | Tracker | Site at 9f4b7c0e3 (function, request line) | Census rows | Zone |
 |---|---|---|---|---|
-| T21-e (first) | llama.cpp-1zds | gs `ggml_backend_sycl_buffer_type_alloc_buffer` 52873, request 52969 (cohort `backend-buffer-runtime-zone`) | inkling-b50, 1.03 GB | RUNTIME; see below |
+| T21-e (first), done | llama.cpp-1zds, llama.cpp-n1r4 | gs `ggml_backend_sycl_buffer_type_alloc_buffer` 52873, request 52969 (cohort `backend-buffer-runtime-zone`) | inkling-b50, 1.03 GB (826134528 B at `302cfeb132`); inkling-b70 (KV-zone spill) | RUNTIME; see below |
 | T21-a | llama.cpp-nskj | gs `ggml_sycl_ensure_moe_ptr_table` 74558, request 74653 (own-alloc branch) | gptoss-b50, 69 x 256 B | RUNTIME |
 | T21-b | llama.cpp-6v2m | common.hpp `ggml_backend_sycl_context::graph_input_stage` 7446, request 7472 | gptoss-b70, inkling-b70, qwen-b70 | RUNTIME; see below |
 | T21-c | llama.cpp-c5lx | mmvq.cpp `mxfp4_moe_tg_reuse_get_or_alloc_q8` 2004 (request 2024) and `..._device_scratch` 2050 (request 2067) | gptoss-b50, gptoss-b70 | RUNTIME |
@@ -1127,9 +1127,12 @@ read at `9f4b7c0e3` (`cat | grep -n` for gs). Every instance names its site, and
   buffer's own handle. The lead's device arm on master `302cfeb132` (Inkling B50, 2026-12-03) refuted the earlier
   sentence here, that the rebuilt RUNTIME zone had to be sized from the plan's compute term: the zone's plan already
   carries that term (893.0 MiB; the buffer asks 787.9 MiB). The buffer misses because the zone also holds the MoE MMID
-  workspace's device pool (cohort `moe_mmid_workspace`, 193462272 bytes), which no RUNTIME term counts. Task 21e-2
-  (llama.cpp-n1r4, after llama.cpp-f1ob) plans that pool as a RUNTIME term. T22a (llama.cpp-k62o) stays blocked until
-  21e-2's device arm shows no `arena=1` row for cohort `backend-buffer-runtime-zone`.
+  workspace's device pool (cohort `moe_mmid_workspace`, 193462272 bytes), which no RUNTIME term counted. Task
+  21e-2a (llama.cpp-n1r4, after llama.cpp-f1ob; on master since `2d67a00509`) plans that pool as a RUNTIME term: both
+  planners publish it after the host-side sizing, and the load's late pass sizes the zone from it before it
+  packs. A context micro-batch above 512 rows grows the pool past the term (21e-2b, after llama.cpp-ve38).
+  The condition on T22a (llama.cpp-k62o) is met: at `396a1945e9` the Inkling arms show no `arena=1` row for cohort
+  `backend-buffer-runtime-zone`, and the compute buffer lands `zone=runtime` on the B50 and the B70.
 
 ---
 
@@ -1574,10 +1577,10 @@ that path is worth about 39% of Mistral's PP512. So:
 
 ### Task 21e-2: The RUNTIME zone plans the MoE MMID workspace's device pool (llama.cpp-n1r4, in two steps)
 
-**Status:** drafted at `d0d6b6206d` by draft-t21e2-a1 on 2026-12-03. 21e-2a has RED and GREEN as checked patches
-(applied in a scratch checkout, host contracts measured, not compiled). 21e-2b is conditional: it has no patch, and
-its first step is blocked on `llama.cpp-ve38`. The investigation, the per-vehicle table and the evidence are in
-`$P/task-21e2-n1r4-report.md`.
+**Status:** 21e-2a is done: on master since the gated merge `2d67a00509` (2026-12-03); its own status has the as-built
+list and the lead's arms. 21e-2b is conditional: it has no patch, and its first step is blocked on
+`llama.cpp-ve38`; llama.cpp-n1r4 stays open for it. Drafted at `d0d6b6206d` by draft-t21e2-a1 on 2026-12-03; the
+investigation, the per-vehicle table and the evidence are in `$P/task-21e2-n1r4-report.md`.
 
 **Base and lines.** Every `file:line` is at `d0d6b6206d` (the lazy-reclaim wave merged onto master `bc6fa88559`).
 Abbreviations: `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc` = `ggml/src/ggml-sycl/unified-cache.cpp`, `uch` =
@@ -1664,15 +1667,36 @@ only while every other RUNTIME tenant stays within its term.
 
 ### Task 21e-2a: The planner publishes the MoE MMID workspace's device pool as a RUNTIME zone term (llama.cpp-n1r4)
 
-**Status:** implemented and reviewed on `task/lr-t21e-2` (`342adb1308..cfe2f2ab13`), not merged; no device arm has
-run yet. `7d8b8b86c6` RED, `a44f1e45ad` GREEN and `b83fa4b61b` doc are the patches below, the regenerated inventory
+**Status:** done. On master since the gated merge `2d67a00509` (2026-12-03). As built, on `task/lr-t21e-2`
+(`342adb1308..396a1945e9`):
+`7d8b8b86c6` RED, `a44f1e45ad` GREEN and `b83fa4b61b` doc are the patches below, the regenerated inventory
 and one joined string literal aside (c-e074, c-p61k). Spec review rv-t21e2-spec-a1: PASS, 3 Minor (c-zytf), applied
 as `89fc0fc3cc` (the reviewer's diff: two contract pins, one doc sentence) and `09e73b2b6b` (the comment on
 `unified_cache_get_planned_runtime_zone_requirement`). Quality review rv-t21e2-qual-a1: PASS, 2 Minor (c-slzt),
 applied as `cfe2f2ab13` (the reviewer's diff: Case 37 probes the pool too; the comment says the getter fills every
-field). Host: the four targets build, `zone-sizing` passes, every contract returns what master's does. Left for the
-lead: the device test, arms A1 to A4, the two gates, then the gated merge. Follow-ups filed: `llama.cpp-b8jh`,
-`llama.cpp-cqhp`, `llama.cpp-nvm8`, `llama.cpp-lcje`, `llama.cpp-gzob`, `llama.cpp-v5fe`.
+field). The branch then merged master `ea3fa8ce41` (Tasks 13a-2 and 8a-2) as `396a1945e9`: the inventory regenerated on
+the merged sources, each side's diff with its patch-id outside it (c-dwkq). Host at `396a1945e9`: the five targets
+build, `zone-sizing` and the lazy-reclaim mock pass, every contract returns what master's does. Follow-ups filed:
+`llama.cpp-b8jh`, `llama.cpp-cqhp`, `llama.cpp-nvm8`, `llama.cpp-lcje`, `llama.cpp-gzob`, `llama.cpp-v5fe`.
+
+The lead's arms at `T` = `396a1945e9` against `B` = `718c294ed7` (master's code; its two Inkling arms ran once that day
+and equal `census-94900bce4b` in every scored figure), each once (c-xanw):
+- A1, Inkling B50: pass. `pool` 193462272 on both plan passes; `rcap` 1594526464 to 1787988736, the pool exactly;
+  `land` and `cbz` `raw` to `runtime`; `rawc` 1 to 0 (`ext_alloc_arena` 5 to 4); `rused`'s second figure less its
+  first is the landing size 826134528; `tri` 1873 to 1830 (43); `ringroom` 364.5 and `kvroom` 400.0 of 400.0 at
+  both.
+- A2, Inkling B70: pass. `pool` 193462272 (traced now, no longer inferred); `rcap` 1488900352 to 1682362624; `land`
+  and `cbz` `kv` to `runtime`; `nofit` 1 to 0; `kv` 0 at both. The code wins over the arm's text in one place:
+  `full` prints nothing at `T`, not `0`. No hold spill happens at all, so the hold-spill summary line is not
+  printed (at `B` it printed `hold_spills_kv_zone_full=1`).
+- A3: pass. `gptoss-b50` and `mistral-b70` print no pool line; `rcap` 1835112960 and 536870912, as at `B`; 5 and 2
+  WARN plan lines (the control).
+- `sycl-runtime-alloc`: passed. The Mistral completion gate and the GPT-OSS B50 chat gate: passed. (The Mistral
+  gate's text is split by a WARN line in the wrapper's combined log: score it with log lines stripped.)
+- A4, Inkling B50, `B0 B T T B B0`, in t/s: pp 139.40 137.69 138.47 138.88 139.32 138.20; tg 11.29 11.39 11.58
+  11.53 11.60 11.46. `T` against `B0`: pp 0.999, tg 1.016 (the gate is 0.98). `T` against `B`: pp 1.001, tg 1.005:
+  the small tg loss expected from 43 host triplets does not show in one set. The generated text is the same at
+  `B` and `T` on both cards.
 
 **Track:** sizing. **Depends on:** 21e-1 (`llama.cpp-1zds`, merged: its landing line names the zone), f1ob-1
 (`llama.cpp-f1ob`, the room). **Must merge before:** 21e-2b.
@@ -2225,14 +2249,15 @@ for f in "$D"/*.log; do echo "$f pp=$(pp "$f") tg=$(tg "$f") $(cat "$f" | grep -
 3. `docs: the RUNTIME zone is sized for the MoE MMID workspace's device pools (llama.cpp-n1r4)` --
    `docs/backend/sycl-memory-design.md`.
 
-**After A1 and A2 pass (fold, lead or implementer):** `docs/backend/sycl-raw-exit-census.md` 60 (the inkling-b50 row
-loses its `backend-buffer-runtime-zone` sub-row), 76-80 (the hold-spill note becomes history), 164 (the T21-e
-disposition becomes "done"), and the plan's T21-e row and bullet. The report's fold list has the old and new texts.
+**After A1 and A2 passed (done by the lead with the merge's fold):** `docs/backend/sycl-raw-exit-census.md` gained a
+note under its table (the inkling-b50 arm has no `backend-buffer-runtime-zone` row at `396a1945e9`), a sentence on the
+hold-spill bullet and the T21-e disposition's "done"; the plan's T21-e row and bullet were brought up to it.
 
 **Not checked (21e-2a):**
-- The C++ was not compiled. No model was loaded; every device figure above is arithmetic on existing logs.
-- The B70's pool size is inferred (`fdc64e955` figures in 21e-0), not traced at this base.
+- (Done since: compiled, and every arm ran; the B70's pool is traced. See the status.)
 - The two-card plan's figures (no census arm runs it: `GGML_SYCL_MOE_MULTI_GPU=0`).
+- Qwen was not run: its experts are IQ4_NL and the planner plans no pool for it.
+- One timing set shows a move of a few percent on the B50, not the spread of one.
 
 ---
 
@@ -29282,6 +29307,19 @@ each, under `GPU.lock` with the host-backing sample:
 - **M-a.** Whether the stream phase runs while recording. This needs a WARN-level probe counter at `stage_window`'s
   entry reading `ggml_sycl_graph_recording_active()` (a scratch-branch build). One Qwen3.8 B70 prompt run and one
   Inkling run, `level_zero:0`, a long real-text prompt. If it does run while recording, this worker cannot serve it.
+- **M-a, taken** (the lead, 2026-12-03, each arm once; tracker comment c-21e6 on `llama.cpp-9n0k`). The probe
+  counts every `stage_window` call and every call during which `ggml_sycl_graph_recording_active()` or
+  `ggml_sycl_graph_recording_this_thread()` is true (a scratch commit on `396a1945e9`'s tree, on no branch).
+  - Qwen3.8 on the B70, the deep prompt (4065 tokens), `-n 16`, host experts pinned and the stream ring on:
+    at least 4096 calls (M-b counted 4146 windows on the same vehicle), none while a graph recorded, in
+    prompt processing or in decode. Positive control: the probe string is in the library and printed 25
+    lines.
+  - Inkling on the B70, the same prompt, `-c 8192`: no call at all. The model fits the card, every expert is
+    on the device and there is no stream ring, so this arm measures nothing: "not reached", not "does not
+    record".
+  - What it decides: the pool-thread worker can serve `stage_window` on the one vehicle where the stream
+    phase exists today. The design keeps its refusal for a recording: it costs nothing and covers what was
+    not measured (host experts on the B50, the opt-in block graphlets, which record around MoE ops).
 - **M-b.** The window time, the pool's wake, and windows/bounced per graph, all in one run:
   `GGML_SYCL_MOE_EXEC_TRACE=2` and `GGML_SYCL_CPU_EXPERT_TRACE=1`, Qwen3.8 on the B70 with host experts and the stream
   ring, one prompt run. Trace timing is for orientation, not a baseline.
@@ -29294,6 +29332,26 @@ each, under `GPU.lock` with the host-backing sample:
     (every window line) bound this design's entries per graph either way (N per window); the bounced windows per
     graph need Task 16b's arm on a load with mapped claimed experts, which Task 16b on worker (i) behind its opt-in
     provides.
+- **M-b, taken** (the lead, 2026-12-03, once; tracker comment c-dai6 on `llama.cpp-9n0k`). Qwen3.8 on the B70
+  at `396a1945e9`, the deep prompt (4065 tokens), `-n 16`, `-v`, `GGML_SYCL_MOE_EXEC_TRACE=2`, a full build
+  running beside it. The routed host experts were pinned for the window ring that day (52510.3 MB), so every
+  staged expert came from pinned memory and `bounced` is 0 by construction.
+  - The code wins over this section: `GGML_SYCL_CPU_EXPERT_TRACE` does not exist in the tree. The pool's wake is
+    read from the window gaps against the pool's spin (`spin 2000 us` in its start line).
+  - Per graph (a 512-token ubatch): 474 to 522 windows, 28182 to 31308 items of 921600 bytes, 24.8 to 27.5 GB
+    copied, 2.2 to 3.0 s.
+  - Per window: 68 items and 62.7 MB at the median; `submit_us` median 1371, p90 1571, p99 3103; `copy_us`
+    median 2094, p90 2661; `readers_wait_us` 0 on every window; `start_lag_us` median 584, p90 12850.
+  - Gap from one window's staging to the next in a layer: median 2004 us, p90 10881. At a layer change: median
+    21516. 2258 of 4136 gaps are longer than the 2000 us spin.
+  - What it decides: worker (i) is not the default. At the spike's 89 us per mapped Qwen expert a 68-item
+    window costs its submitting thread about 6.1 ms, three times the window's 2.1 ms on the device, so Task
+    12's rule says worker (ii). Three readers (D3) are the floor: they bring the read to the window's own time,
+    and M-c should try 3 and 4. A read pool that spins 2000 us is asleep at about half of the windows: the
+    design says what the readers do between windows, and M-c reports the wake's cost. With one read per window
+    (D2) a graph takes about 500 window entries of the copy ring per reader job: check the recycle point
+    against 522 windows a graph.
+  - Not measured: the bounced count and a mapped read's real time on this load, Inkling, the B50.
 - **M-c.** The bounce throughput with N readers belongs to this task's own device case once drafted, not before.
 
 **File scope when drafted (at `e069e698de`):**
