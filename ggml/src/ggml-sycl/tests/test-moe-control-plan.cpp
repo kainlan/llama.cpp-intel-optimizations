@@ -617,6 +617,10 @@ static void case_planned_bytes_sum_and_poison() {
 // four never ask for more than the layout's total, the term the zone holds, and on the vehicles named here they are
 // exactly it. A zone whose free room is exactly the term beside one other tenant's exact room places the four and that
 // tenant in every order of claims: the zero margin of the Inkling B70, where the other tenant is the dequant f16 term.
+// Each vehicle's term is the layout's total worked by hand from its GGUF header: the tables at align256(n_expert x 8)
+// each, then the ids (n_expert_used x 512 x 4), the compact list (n_expert_used x 512 x 8) and the flag, each region
+// 256-aligned. The planner publishes that total as the device's MoE CONTROL term, so a planner constant that changes
+// the layout changes it.
 static void case_inference_buffers_fill_the_control_term() {
     struct vehicle {
         const char *             name;
@@ -624,7 +628,7 @@ static void case_inference_buffers_fill_the_control_term() {
         std::vector<std::string> roles;
         int                      n_expert;
         int                      n_expert_used;
-        size_t                   term;  // the plan section's figure; 0 where it states none
+        size_t                   term;  // the layout's total worked by hand (above); 0 where none is pinned
     };
 
     const vehicle vehicles[] = {
@@ -633,7 +637,8 @@ static void case_inference_buffers_fill_the_control_term() {
         { "qwen3.8-flash-next", 48, { "gate_exps", "up_exps", "down_exps" }, 512, 10, 651520 },
         { "sixty-experts",      4,  { "gate_exps", "up_exps", "down_exps" }, 60,  4,  0      },
     };
-    constexpr size_t other_tenant = 4718592;  // the Inkling B70 dequant f16 term
+    constexpr size_t other_tenant   = 4718592;  // the Inkling B70 dequant f16 term
+    constexpr size_t zone_alignment = 64;       // unified_alloc's zone alignment for a request that names none
 
     for (const vehicle & v : vehicles) {
         const std::string name   = v.name;
@@ -646,12 +651,13 @@ static void case_inference_buffers_fill_the_control_term() {
         const size_t sizes[] = { bytes.tables, bytes.ids, bytes.compact, bytes.missing };
         size_t       rounded = 0;
         for (size_t size : sizes) {
-            check(size > 0, name + ": every buffer is asked for");
-            rounded += ggml_sycl::tlsf_allocator::round_request(size, 64);
+            check(size > 0, name + ": a buffer is asked for with no bytes");
+            rounded += ggml_sycl::tlsf_allocator::round_request(size, zone_alignment);
         }
         check(rounded <= layout.total_bytes, name + ": the four requests ask the zone for more than the term");
         if (v.term != 0) {
-            check(layout.total_bytes == v.term, name + ": the term is not the figure the plan section states");
+            check(layout.total_bytes == v.term,
+                  name + ": the layout's total is not the term worked out above (recompute it if a constant changed)");
             check(rounded == layout.total_bytes, name + ": the four requests do not round to the term");
         }
 
@@ -662,7 +668,8 @@ static void case_inference_buffers_fill_the_control_term() {
         do {
             ggml_sycl::tlsf_allocator zone(layout.total_bytes + other_tenant);
             for (size_t size : claims) {
-                check(zone.allocate(size, 64) != SIZE_MAX, name + ": a claim found no room in an exact zone");
+                check(zone.allocate(size, zone_alignment) != SIZE_MAX,
+                      name + ": a claim found no room in an exact zone");
             }
         } while (std::next_permutation(claims.begin(), claims.end()));
     }
