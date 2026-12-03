@@ -2,15 +2,14 @@
 // comment of moe-ring-consumer.hpp; the figures measured on the cards are in docs/backend/sycl-memory-design.md.
 //
 // The first sections ask (a) to (c) (moe_pp_ring_check_resident_only, moe_pp_ring_resident_check::displaces_experts) on
-// synthetic plans: synthetic resident-only weights (resident_only_weights), with and without another device route,
-// then the real types under the plan made with the ring (moe_pp_ring_uses_in_plan): NVFP4 on a plan that holds the
-// window ring and on one whose host experts stay mapped (Task 32a), a staged type, the per-expert SOA staging and a type
-// with no ring use. An expert the plan does not place on a device is on the host, by the plan's own convention
+// synthetic plans: synthetic resident-only weights (resident_only_weights), with and without another device route, then
+// the real types under the plan made with the ring (moe_pp_ring_uses_in_plan): NVFP4 on a plan that holds the window
+// ring and on one whose host experts stay mapped (Task 32a), a staged type, the per-expert SOA staging and a type with
+// no ring use. An expert the plan does not place on a device is on the host, by the plan's own convention
 // (placement_plan::expert_on_device), whether it has a host entry, a name-keyed fallback entry on the host or no entry.
 // The next sections ask (d) through the functions the load stage and the plan dry run call, in the order they call
-// them: the RUNTIME room
-// (moe_pp_ring_runtime_with_ring, moe_pp_ring_runtime_room), the WEIGHT room as the planner reads it
-// (kv_weight_capacity, the pure part of unified_cache_kv_weight_capacity), whether a drop can return room
+// them: the RUNTIME room (moe_pp_ring_runtime_with_ring, moe_pp_ring_runtime_room), the WEIGHT room as the planner
+// reads it (kv_weight_capacity, the pure part of unified_cache_kv_weight_capacity), whether a drop can return room
 // (moe_pp_ring_drop_can_return_room), the decision (moe_pp_ring_decide) and its record
 // (moe_pp_ring_drop_marks::record). The zone figures are the ones the lead's B50 runs printed, not a model of the
 // arena's layout. The last sections pin the second plan after a kept give-back rebuild (moe_pp_ring_kept_plan_again)
