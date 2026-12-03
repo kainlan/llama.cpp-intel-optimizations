@@ -376,4 +376,22 @@ moe_control_reservation_snapshot moe_control_reservation_state_for(int device_id
 // code releases by plan id; a global clear would discard a live plan's ledger.
 void moe_control_reset_all_state();
 
+// The four buffers moe_preallocate_inference_buffers asks for, in the order it asks: the expert pointer tables (one
+// request for all of them), the ids staging, the compact pointer list and its missing flag. These are the sizes the
+// request names, before the zone rounds each one to its grain.
+struct moe_inference_buffer_bytes {
+    size_t tables  = 0;
+    size_t ids     = 0;
+    size_t compact = 0;
+    size_t missing = 0;
+};
+
+// The MoE inference buffers' request sizes: n_tables tables of n_expert pointers, and the ids staging and the compact
+// list at n_expert_used x max_batch rows. moe_preallocate_inference_buffers asks for exactly these, so a host test
+// that holds them against the plan's MoE CONTROL layout tests the sizes the cache asks for.
+moe_inference_buffer_bytes moe_inference_buffer_bytes_for(size_t n_tables,
+                                                          int    n_expert,
+                                                          int    n_expert_used,
+                                                          int    max_batch);
+
 }  // namespace ggml_sycl

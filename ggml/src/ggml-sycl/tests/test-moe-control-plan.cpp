@@ -12,9 +12,12 @@
 // first half.
 
 #include "moe-control-plan.hpp"
+#include "tlsf-allocator.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -606,6 +609,65 @@ static void case_planned_bytes_sum_and_poison() {
     check(moe_planned_control_bytes_for_device(0).bytes == 0, "reset clears everything");
 }
 
+// --- the MoE inference buffers against the plan's term ---------------------------
+
+// moe_preallocate_inference_buffers asks for its four buffers with the sizes moe_inference_buffer_bytes_for gives for
+// the params ggml_sycl_moe_buffer_params_from_plan fills from the plan's layout (the table count, the expert count, the
+// routed rows and the micro-batch ceiling), and the RUNTIME zone's TLSF rounds each request to its grain. Rounded, the
+// four never ask for more than the layout's total, the term the zone holds, and on the vehicles named here they are
+// exactly it. A zone whose free room is exactly the term beside one other tenant's exact room places the four and that
+// tenant in every order of claims: the zero margin of the Inkling B70, where the other tenant is the dequant f16 term.
+static void case_inference_buffers_fill_the_control_term() {
+    struct vehicle {
+        const char *             name;
+        int                      n_layers;
+        std::vector<std::string> roles;
+        int                      n_expert;
+        int                      n_expert_used;
+        size_t                   term;  // the plan section's figure; 0 where it states none
+    };
+
+    const vehicle vehicles[] = {
+        { "gpt-oss-20b",        24, { "gate_exps", "up_exps", "down_exps" }, 32,  4,  43264  },
+        { "inkling",            24, { "gate_up_exps", "down_exps" },         128, 8,  98560  },
+        { "qwen3.8-flash-next", 48, { "gate_exps", "up_exps", "down_exps" }, 512, 10, 651520 },
+        { "sixty-experts",      4,  { "gate_exps", "up_exps", "down_exps" }, 60,  4,  0      },
+    };
+    constexpr size_t other_tenant = 4718592;  // the Inkling B70 dequant f16 term
+
+    for (const vehicle & v : vehicles) {
+        const std::string name   = v.name;
+        const auto        plan   = moe_build_ptr_table_plan(build_inventory(v.n_layers, v.roles), v.n_expert);
+        const auto        layout = moe_build_context_control_layout(plan, v.n_expert_used, MOE_GPU_UBATCH_MAX);
+        check(layout.valid && layout.table_count > 0, name + ": the layout must be valid");
+
+        const auto bytes = ggml_sycl::moe_inference_buffer_bytes_for(
+            layout.table_count, layout.n_expert, layout.n_expert_used, static_cast<int>(layout.n_ubatch));
+        const size_t sizes[] = { bytes.tables, bytes.ids, bytes.compact, bytes.missing };
+        size_t       rounded = 0;
+        for (size_t size : sizes) {
+            check(size > 0, name + ": every buffer is asked for");
+            rounded += ggml_sycl::tlsf_allocator::round_request(size, 64);
+        }
+        check(rounded <= layout.total_bytes, name + ": the four requests ask the zone for more than the term");
+        if (v.term != 0) {
+            check(layout.total_bytes == v.term, name + ": the term is not the figure the plan section states");
+            check(rounded == layout.total_bytes, name + ": the four requests do not round to the term");
+        }
+
+        // Every order of the four claims and the other tenant's, in a zone of exactly their rooms.
+        std::vector<size_t> claims(std::begin(sizes), std::end(sizes));
+        claims.push_back(other_tenant);
+        std::sort(claims.begin(), claims.end());
+        do {
+            ggml_sycl::tlsf_allocator zone(layout.total_bytes + other_tenant);
+            for (size_t size : claims) {
+                check(zone.allocate(size, 64) != SIZE_MAX, name + ": a claim found no room in an exact zone");
+            }
+        } while (std::next_permutation(claims.begin(), claims.end()));
+    }
+}
+
 int main() {
     struct test_case {
         const char * name;
@@ -638,6 +700,7 @@ int main() {
         { "authorization-respects-competitors",  case_authorization_respects_competing_reservations   },
         { "release-during-conversion",           case_release_during_conversion_defers_to_rollback    },
         { "planned-bytes-sum-and-poison",        case_planned_bytes_sum_and_poison                    },
+        { "inference-buffers-fill-the-term",     case_inference_buffers_fill_the_control_term         },
     };
 
     for (const test_case & entry : cases) {

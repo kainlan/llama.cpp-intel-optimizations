@@ -937,4 +937,15 @@ void moe_control_reset_all_state() {
     g_planned_bytes.clear();
 }
 
+moe_inference_buffer_bytes moe_inference_buffer_bytes_for(size_t n_tables,
+                                                          int    n_expert,
+                                                          int    n_expert_used,
+                                                          int    max_batch) {
+    (void) n_tables;
+    (void) n_expert;
+    (void) n_expert_used;
+    (void) max_batch;
+    return {};
+}
+
 }  // namespace ggml_sycl
