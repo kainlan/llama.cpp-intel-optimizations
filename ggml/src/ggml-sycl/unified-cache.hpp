@@ -7437,7 +7437,10 @@ class unified_cache {
     // Why zone_alloc_once() returned nullptr: NO_ROOM when the zone's allocators had no block for the request, the one
     // refusal a reclaim can turn into a placement; NONE for every other one (a closed zone, a failed registration).
     enum class zone_alloc_miss { NONE, NO_ROOM };
-    // One placement attempt, zone_alloc()'s body, with the identity already minted. It writes only NO_ROOM to `*miss`.
+    // One placement attempt, zone_alloc()'s body, with the identity already minted. It writes only NO_ROOM to `*miss`,
+    // and of a refusal records only its time, the zone's smallest largest-free block and the SCRATCH zone's miss note:
+    // the refusal itself is zone_alloc()'s to record. `after_reclaim` marks the retry after a reclaim gave room back,
+    // which the zone audit times as part of the call the first attempt counted.
     void * zone_alloc_once(vram_zone_id                         zone,
                            size_t                               size,
                            size_t                               align,
@@ -7445,7 +7448,8 @@ class unified_cache {
                            arena_authority::allocation_record * exact,
                            zone_registry_commit_fn              registry_commit,
                            void *                               registry_context,
-                           zone_alloc_miss *                    miss);
+                           zone_alloc_miss *                    miss,
+                           bool                                 after_reclaim);
     bool arena_register_exact(vram_zone_id zone, uint64_t allocation_id, size_t offset, size_t extent) noexcept;
     void arena_unregister_exact(vram_zone_id zone, size_t offset) noexcept;
     bool arena_record_allocation_locked(vram_zone_id zone, void * ptr, uint64_t allocation_id,
