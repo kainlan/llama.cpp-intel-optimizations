@@ -6525,6 +6525,33 @@ bool        ggml_sycl_should_skip_blind_preload(int64_t n_experts);
 // over-plan check reads the nodes the plan folded through it.
 static bool ggml_sycl_host_holder_host_experts(const ggml_tensor * src0, int device, bool * known, const char ** cause);
 
+// The MoE inference buffers (the expert pointer tables, the ids staging, the compact pointer list and its missing
+// flag) are the RUNTIME zone's planned MoE CONTROL term: the plan's control layout counted one table per expert tensor
+// of the model at the GPU micro-batch ceiling, and the zone holds those bytes. They are sized from that layout and
+// from nothing else, so the request cannot ask the zone for more than it holds. A graph split sees only its own nodes:
+// sized from it, the block under-counts every tensor of a later split and over-counts a tensor that several nodes use.
+// A device whose published term is not that layout's has no planned room for them, and gets no block.
+static bool ggml_sycl_moe_buffer_params_from_plan(int device, ggml_sycl::moe_buffer_params & params) {
+    const auto                                    plan   = ggml_sycl_global_plan_owner();
+    const ggml_sycl::moe_context_control_layout & layout = plan->base_context_control_layout;
+    const ggml_sycl::moe_control_requirement      planned =
+        ggml_sycl::unified_cache_get_planned_moe_control_requirement(device);
+    if (!layout.valid || layout.table_count == 0 || !planned.valid || planned.bytes != layout.total_bytes) {
+        GGML_LOG_WARN(
+            "[MOE-PREALLOC] device %d: no planned MoE CONTROL term to size the expert pointer tables from (layout "
+            "valid=%d tables=%zu bytes=%zu, published valid=%d bytes=%zu); they are not pre-allocated\n",
+            device, static_cast<int>(layout.valid), layout.table_count, layout.total_bytes,
+            static_cast<int>(planned.valid), planned.bytes);
+        return false;
+    }
+    params.n_experts     = layout.n_expert;
+    params.n_expert_used = layout.n_expert_used;
+    params.max_batch     = static_cast<int>(layout.n_ubatch);
+    params.n_moe_layers  = static_cast<int>(layout.table_count);
+    params.n_moe_tensors = 1;
+    return true;
+}
+
 // Scan a compute graph for MUL_MAT_ID nodes, register experts with the unified cache,
 // and set up prefetcher + predictor.
 // Called once per device via std::call_once.
@@ -7694,23 +7721,18 @@ static void moe_hybrid_init_once(ggml_backend_sycl_context & ctx, ggml_cgraph * 
     // IDs staging) via the unified cache allocation API.  This eliminates
     // runtime malloc_device calls during graph_compute_impl.
     //
-    // n_moe_layers here counts total MUL_MAT_ID nodes (gate+up+down for each
-    // block), so use n_moe_tensors=1 and the sequential index from
-    // g_moe_layer_seq as the table_index directly.
+    // One table per expert tensor of the model, as the plan counted them, so
+    // n_moe_tensors=1; the sequential index from g_moe_layer_seq is the
+    // table_index.
     // -----------------------------------------------------------------------
-    {
-        ggml_sycl::moe_buffer_params moe_params{};
-        moe_params.n_experts     = n_experts_per_layer;
-        moe_params.n_expert_used = n_experts_used > 0 ? n_experts_used : 4;
-        moe_params.max_batch     = 512;
-        moe_params.n_moe_layers  = n_moe_layers;  // total MUL_MAT_ID nodes
-        moe_params.n_moe_tensors = 1;             // seq index is per-tensor already
-        moe_params.n_embd        = graph_needs.K > 0 ? graph_needs.K : 4096;
+    ggml_sycl::moe_buffer_params moe_params{};
+    if (ggml_sycl_moe_buffer_params_from_plan(device, moe_params)) {
+        moe_params.n_embd = graph_needs.K > 0 ? graph_needs.K : 4096;
         if (ggml_sycl::moe_preallocate_inference_buffers(device, moe_params)) {
             GGML_LOG_INFO(
                 "[MOE-HYBRID] Phase 4: pre-allocated MoE inference buffers "
                 "(device=%d, tables=%d, experts=%d)\n",
-                device, n_moe_layers, n_experts_per_layer);
+                device, moe_params.n_moe_layers, moe_params.n_experts);
         } else {
             GGML_LOG_WARN(
                 "[MOE-HYBRID] Phase 4: MoE buffer pre-allocation failed "

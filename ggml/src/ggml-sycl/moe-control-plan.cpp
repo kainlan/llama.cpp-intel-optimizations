@@ -941,11 +941,15 @@ moe_inference_buffer_bytes moe_inference_buffer_bytes_for(size_t n_tables,
                                                           int    n_expert,
                                                           int    n_expert_used,
                                                           int    max_batch) {
-    (void) n_tables;
-    (void) n_expert;
-    (void) n_expert_used;
-    (void) max_batch;
-    return {};
+    const size_t experts = n_expert > 0 ? static_cast<size_t>(n_expert) : 0;
+    const size_t rows =
+        n_expert_used > 0 && max_batch > 0 ? static_cast<size_t>(n_expert_used) * static_cast<size_t>(max_batch) : 0;
+    moe_inference_buffer_bytes bytes;
+    bytes.tables  = n_tables * experts * sizeof(void *);
+    bytes.ids     = rows * sizeof(int32_t);
+    bytes.compact = rows * sizeof(void *);
+    bytes.missing = sizeof(int);
+    return bytes;
 }
 
 }  // namespace ggml_sycl

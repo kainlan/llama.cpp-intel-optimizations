@@ -31272,15 +31272,15 @@ bool moe_preallocate_inference_buffers(int device_id, const moe_buffer_params & 
         return true;  // Already done.
     }
 
-    const int    n_tables          = params.n_moe_layers * std::max(params.n_moe_tensors, 1);
-    const size_t table_bytes       = static_cast<size_t>(params.n_experts) * sizeof(void *);
-    const size_t total_table_bytes = static_cast<size_t>(n_tables) * table_bytes;
-
-    // IDs staging: n_expert_used * max_batch * sizeof(int32_t)
-    const size_t ids_bytes =
-        static_cast<size_t>(params.n_expert_used) * static_cast<size_t>(params.max_batch) * sizeof(int32_t);
-    const size_t compact_bytes =
-        static_cast<size_t>(params.n_expert_used) * static_cast<size_t>(params.max_batch) * sizeof(void *);
+    const int                        n_tables    = params.n_moe_layers * std::max(params.n_moe_tensors, 1);
+    const size_t                     table_bytes = static_cast<size_t>(params.n_experts) * sizeof(void *);
+    // The four sizes come from the function test-moe-control-plan holds against the plan's MoE CONTROL term.
+    const moe_inference_buffer_bytes sizes       = moe_inference_buffer_bytes_for(
+        static_cast<size_t>(std::max(n_tables, 0)), params.n_experts, params.n_expert_used, params.max_batch);
+    const size_t total_table_bytes = sizes.tables;
+    const size_t ids_bytes         = sizes.ids;
+    const size_t compact_bytes     = sizes.compact;
+    const size_t flag_bytes        = sizes.missing;
 
     GGML_LOG_INFO(
         "[MOE-PREALLOC] device %d: n_tables=%d table_bytes=%zu "
@@ -31368,10 +31368,10 @@ bool moe_preallocate_inference_buffers(int device_id, const moe_buffer_params & 
         }
 
         bool missing_on_device = false;
-        if (!allocate_moe_handle(sizeof(int), "moe_compact_missing", bufs.compact_missing_handle, missing_on_device)) {
+        if (!allocate_moe_handle(flag_bytes, "moe_compact_missing", bufs.compact_missing_handle, missing_on_device)) {
             GGML_LOG_ERROR("[MOE-PREALLOC] failed to allocate compact missing flag\n");
         } else {
-            bufs.compact_missing_bytes     = sizeof(int);
+            bufs.compact_missing_bytes     = flag_bytes;
             bufs.compact_missing_on_device = missing_on_device;
         }
     }
