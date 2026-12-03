@@ -4187,10 +4187,11 @@ enum class expert_retire_status : uint8_t {
 
 // What an exact retire does with the device entry direct staging published for the key. NOT_REVIVABLE, the default,
 // finalizes it at once when nothing holds it, and withdraws an earlier REVIVABLE retire's mark from it when something
-// does. REVIVABLE keeps it, with its room and its identity, until the code that releases any retired entry (a
-// deferred-free pass, a model-scoped reclaim) releases it; direct_stage_expert() for the same key and layout before
-// then takes it back with no copy, and the bulk stage refuses it. Pass REVIVABLE only while the entry's bytes stay
-// what a stage of the key would write: neither the revive nor the hit compares them again.
+// does. REVIVABLE keeps it, with its room and its identity, until a release of the entry (a drop, a model-scoped
+// reclaim), a teardown or a KV or WEIGHT zone miss (reclaim_retired_room) takes the room; direct_stage_expert() for
+// the same key and layout before then takes it back with no copy, and the bulk stage refuses it. Pass REVIVABLE only
+// while the entry's bytes stay what a stage of the key would write: neither the revive nor the hit compares them
+// again.
 enum class expert_retire_revival : uint8_t {
     NOT_REVIVABLE = 0,
     REVIVABLE     = 1,
@@ -5462,8 +5463,8 @@ class unified_cache {
     // What a pass releases. DEFERRED_WALK, every pass but a teardown's: the ready deferred frees and the retired
     // entries nothing holds, except a revivable retire's room, which stays listed for a re-stage of its key or a zone
     // miss. ALL_READY, a cache teardown's: every listed room as well. Call it only after a device drain that
-    // completed: a listed room's record orders its release behind the entry's last write alone, and a command on the
-    // block under another event may still be in flight until such a drain.
+    // completed: on a queue with profiling only a drain lets the pass read a listed room's last write as done
+    // (reclaim_event_ready_nonblocking). Which other commands may touch a listed block: retired_room_record.
     enum class reclaim_scope { DEFERRED_WALK, ALL_READY };
     void process_deferred_frees_public(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);
 
@@ -6852,8 +6853,13 @@ class unified_cache {
         size_t      bytes = 0;
         // The entry's last write, the one event the record orders a release behind. The room is listed only once
         // nothing holds the entry, and only a revive, which takes the record out under retired_room_mutex_ first,
-        // leases a retired entry again. A command on the block under another event is not ordered by this one, so a
-        // teardown releases a record only after a device drain that completed (reclaim_scope::ALL_READY).
+        // leases a retired entry again. A zone miss (reclaim_retired_room) releases a record behind this event alone,
+        // with no drain. That holds on one rule: every other command on the block is a reader that held a lease until
+        // its kernel's event, so none is in flight once nothing holds the entry. A graph compute's read through a
+        // pointer resolved with no lease is outside that rule: the miss's gate covers only the graph's host call, so
+        // no caller may list a room while such a read of its block can outlive that call; a caller that lists rooms
+        // must first order those reads against the miss. A teardown releases a record only after a device drain
+        // that completed (reclaim_scope::ALL_READY).
         sycl::event last_write_event;
     };
 

@@ -15418,8 +15418,10 @@ size_t unified_cache::evict_one(size_t /* new_size */) {
             continue;  // Already being evicted asynchronously
         }
         // A listed room is a zone miss's to take, and the miss orders its release behind the fill's write alone: an
-        // eviction's device-to-host copy would read the block with no event the miss sees.
-        if (entry.retired_room_sequence != 0) {
+        // eviction's device-to-host copy would read the block with no event the miss sees. An entry whose room a miss
+        // took holds no block (a default retire's take-back found the record gone and the finalize has not erased it
+        // yet): its device_ptr may name another owner's bytes, and evicting it frees nothing.
+        if (entry.retired_room_sequence != 0 || entry.allocation_released_via_owner) {
             continue;
         }
         if (entry.state == cache_entry_state::IN_PROGRESS) {
@@ -17908,7 +17910,8 @@ size_t unified_cache::reclaim_retired_room(vram_zone_id zone, size_t size) {
     // reads against a reclaim, a miss under it takes nothing. The flag alone does not say a graph computes: the
     // in-graph expert stages clear it around their stage so that eviction can run (ggml-sycl.cpp,
     // ggml_sycl_update_moe_ptr_table and the two layout materializers), and their miss lands here. The in-flight count
-    // is held for the whole of a graph compute and no stage lowers it.
+    // is held for the whole of graph compute's host call and no stage lowers it. Neither covers the kernels that call
+    // submitted once it returns: what orders those against this release is retired_room_record's rule.
     if (unified_cache_is_graph_compute_active() || ggml_sycl_graph_inflight_count() != 0) {
         return 0;
     }
@@ -27897,11 +27900,11 @@ bool shutdown_unified_cache() {
             // A free whose event a failed drain left incomplete stays queued,
             // and the census below refuses on its owner, retryably. A listed
             // room goes back here only after a drain that completed, as at
-            // the other two teardowns: its record knows the fill's write
-            // alone, and a failed drain may leave a later reader of the block
-            // in flight. After a failed one the room stays listed, and the
-            // census below refuses on its owner as on a queued free's; a
-            // later call's pass, behind a drain that completed, releases it.
+            // the other two teardowns: on a queue with profiling only a
+            // drain lets the pass read its last write as done. After a
+            // failed one the room stays listed, and the census below refuses
+            // on its owner as on a queued free's; a later call's pass, behind
+            // a drain that completed, releases it.
             if (drained) {
                 item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
             } else {

@@ -63,9 +63,10 @@ room. The owner stated this on 2026-11-27, after the decode-start probe found th
 3.5 s reaping some 11000 retired expert entries right after one swap boundary. That was eager reclamation work on a
 hot path, and nothing needed the room.
 
-This section states the design. Today's code does not do it yet. Today a zone miss reclaims nothing, no reader counts
-reclaimable room, and several paths reclaim eagerly, at a free or at a cache call. "Today's code" at the end of this
-section lists each place where the code differs.
+This section states the design. Today's code does not do it yet. Today only a KV or WEIGHT zone miss reclaims, and
+only kept rooms, which no production caller keeps yet; no reader counts reclaimable room, and several paths reclaim
+eagerly, at a free or at a cache call. "Today's code" at the end of this section lists each place where the code
+differs.
 
 The reclaim rule below governs cache entries (keyed weights and experts, which a later lookup of the same key can
 revive) and queued deferred zone frees. A zone block that is neither goes back to its zone's free room when it is
@@ -147,21 +148,21 @@ Terms:
   `retired_room_mutex_`), where a pass or another retire's finalize leaves it. A KV or WEIGHT zone miss outside a graph
   compute may take the record (`reclaim_retired_room`); the entry then holds nothing, and the next finalize or a stage
   of its key erases it. `direct_stage_expert` for the same key and layout takes a room still listed back and revives
-  the entry with no copy. A default retire of the key withdraws the mark and
-  takes the room back, and the entry is then released as any retired entry is, never revived; a drop, an eviction, a
-  model-scoped reclaim and a cache teardown (`reclaim_scope::ALL_READY`) also take it back or release it, once, through
-  its owner. A room is listed only when its block is the entry's own whole WEIGHT zone block and its last write is
-  recorded; any other marked entry is released as a default retire's is. No production caller asks for REVIVABLE yet.
-  Otherwise only a loan's own rollback (`restore_expert_entry_at_locked`) un-retires an entry. "Retired" in one of
-  those planned identifiers means RECLAIMABLE; in prose this document says RECLAIMABLE.
+  the entry with no copy. A default retire of the key withdraws the mark and takes the room back, and the entry is then
+  released as any retired entry is, never revived; a drop, a model-scoped reclaim and a cache teardown
+  (`reclaim_scope::ALL_READY`) also take it back or release it, once, through its owner. An eviction passes a listed
+  room by (`evict_one`). A room is listed only when its block is the entry's own whole WEIGHT zone block and its last
+  write is recorded; any other marked entry is released as a default retire's is. No production caller asks for
+  REVIVABLE yet. Otherwise only a loan's own rollback (`restore_expert_entry_at_locked`) un-retires an entry.
+  "Retired" in one of those planned identifiers means RECLAIMABLE; in prose this document says RECLAIMABLE.
 - RECLAIMABLE is not the terminal RETIRED of a graph epoch in canonical contract section 12.2, which is never
   resurrected.
 - Today's `transition_to_retired_locked` sets this state's precursor, and it is reaped eagerly (see "Today's code").
 - *Reap* (today's code): the deferred-free walk erases a ready retired entry and returns its room, or releases a ready
   deferred free. A revivable retire whose room the walk lists (the first term) is not reaped: the entry stays.
 - *Retire*: mark an entry as no longer served while it keeps its room. *Finalize*: the pass that ends a retire; a
-  revivable retire whose room it lists ends later, at a revive, a release of the entry, a teardown, or the finalize
-  after a zone miss took its room.
+  revivable retire whose room it lists ends later, at a revive, a release of the entry, a teardown, or, after a zone
+  miss took its room, at the next finalize or a stage of its key.
 - *Re-hit*: a later lookup of the same key.
 
 **Where reclaim happens, under the design.**
