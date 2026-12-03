@@ -22800,7 +22800,8 @@ static std::vector<ggml_sycl::expert_placement_key> ggml_sycl_expert_refill_sele
 // is not one the direction copies from (a loan's for a refill, whole pinned storage in a host zone for an admit), or
 // is gone, or holds fewer bytes than the expert's tensor says one expert has; or the device storage's size is not the
 // one the direction requires. To the host: the host storage is not pinned, which the pinned pool the transaction mints
-// from never changes; the device entry is gone, not on the device, in a layout the copy cannot read, a view into a
+// from never changes, or is a file mapping the device entry was not staged from, which only a new stage of the
+// expert could change; the device entry is gone, not on the device, in a layout the copy cannot read, a view into a
 // bulk tensor's shared allocation, or shorter than the expert; the host storage is shorter than the expert; or a host
 // id already names a live entry ("host entry exists"), which is another owner's, never replaced, and stays until that
 // owner withdraws it. A refill drops such a triplet from the ledger rather than retrying it at every decode graph,
@@ -22814,12 +22815,25 @@ static std::vector<ggml_sycl::expert_placement_key> ggml_sycl_expert_refill_sele
 // bound its retries.
 static bool ggml_sycl_expert_move_refusal_is_final(const char * reason) {
     static const char * const final_reasons[] = {
-        "invalid arguments", "invalid member",       "device storage not owned",
-        "not lent",          "not on host",          "layout",
-        "not a lent copy",   "host copy not pinned", "host copy not published",
-        "host copy size",    "device storage size",  "host storage not pinned",
-        "not resident",      "not on device",        ggml_sycl::MOE_EXPERT_MOVE_SHARED_STORAGE,
-        "device entry size", "host entry exists",    "host storage too small"
+        "invalid arguments",
+        "invalid member",
+        "device storage not owned",
+        "not lent",
+        "not on host",
+        "layout",
+        "not a lent copy",
+        "host copy not pinned",
+        "host copy not published",
+        "host copy size",
+        "device storage size",
+        "host storage not pinned",
+        "not resident",
+        "not on device",
+        ggml_sycl::MOE_EXPERT_MOVE_SHARED_STORAGE,
+        "device entry size",
+        "host entry exists",
+        "host storage too small",
+        "host storage not the staging source",
     };
     for (const char * final_reason : final_reasons) {
         if (std::strcmp(reason, final_reason) == 0) {

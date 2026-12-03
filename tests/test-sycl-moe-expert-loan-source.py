@@ -20,6 +20,13 @@ What this gate pins (the retire, the boundary and the ready event are lead rulin
     becomes its copy (has_write_event stamped from the copy, and the copy ran behind the fill), so
     release_entry_allocation_locked queues the free behind the copy; then it retires each entry exactly, registers
     the host copy behind its copy event, and only then hands the leases to the transaction (a rollback drops them);
+  - a member whose owner is the file mapping its device entry was staged from keeps no copy: the loan refuses the
+    triplet "host storage not the staging source", before anything is copied, unless the entry recorded that owner's
+    control id as its source's, its verbatim bytes cover the member and the recorded offset with the member's bytes
+    lies in the owner's allocation (one test, which the cache's query asks too; no address is compared); it submits
+    no copy for the member, leaves its device entry's last write as the fill left it, publishes the mapping's bytes
+    at the recorded offset from the owner's base with no ready event, and reports the member in host_mapped; the
+    transaction treats the refusal as final;
   - the retire is exact: it withdraws only the device entry's key, and its mirror only while it names that entry, so
     the loan never calls the id-wide retire_expert_entry_exact;
   - a host registration the checks could not foresee failing puts every device entry back (un-retired, recounted,
@@ -314,8 +321,9 @@ STAMP_FLAG = "device_entry[i]->has_write_event = true;"
 HOLD = 'held[i] = make_direct_entry_handle(device_key, cache_device, *device_entry[i], "expert_loan/held");'
 ENTRY_CHANGED = '{ refusal = "entry changed"; break; }'
 DEVICE_RETIRE = "out.retire_status[i] = retire_expert_entry_at_locked(device_key, &device_nodes[i]);"
+# The host copy's ready event: a copied member's copy (a mapped member's copy is none, below, at "keeps no copy").
 REGISTER = ("register_host_expert_owned(m.host_keys[k], host_ptr, bytes[i], GGML_LAYOUT_AOS, "
-            "k == 0 ? &out.handles[i] : nullptr, m.owner, &out.copy_events[i], false, &out.device_keys[i])")
+            "k == 0 ? &out.handles[i] : nullptr, m.owner, ready, false, &out.device_keys[i])")
 DROP_HELD = "for (std::shared_ptr<mem_handle> & lease : held) { lease.reset(); }"
 HAND_HELD = "for (int i = 0; i < 3; ++i) { out.retired_leases[i] = std::move(held[i]); }"
 
@@ -323,12 +331,12 @@ HAND_HELD = "for (int i = 0; i < 3; ++i) { out.retired_leases[i] = std::move(hel
 def claim_device_free_gated_on_the_copy(cache: str, sycl: str) -> bool:
     b = body(norm(cache), LOAN_SIG)
     bodies = loan_bodies(cache, sycl)
-    once = (SRC_IS_OWNER, COPY, STAMP_EVENT, STAMP_FLAG, HOLD, DEVICE_RETIRE, REGISTER)
+    once = (SRC_IS_OWNER, COPY, STAMP_EVENT, STAMP_FLAG, HOLD, DEVICE_RETIRE, READY, REGISTER)
     return (all(bodies) and not any("host_task" in x for x in bodies) and all(b.count(x) == 1 for x in once)
             and all(d in b for d in DEPS) and b.count(DROP_HELD) == 1 and b.count(HAND_HELD) == 1
             and b.count(ENTRY_CHANGED) == 1
             and ordered(b, SRC_IS_OWNER, DMA_QUEUE, COPY, ENTRY_CHANGED, HOLD, STAMP_EVENT, STAMP_FLAG, DEVICE_RETIRE,
-                        REGISTER)
+                        READY, REGISTER)
             and b.find(DROP_HELD) > b.find(REGISTER) and b.find(HAND_HELD) > b.find(REGISTER))
 
 
@@ -2228,10 +2236,10 @@ def test_mutant_copy_not_behind_the_fill_fails():
 
 
 def test_mutant_host_copy_published_ready_fails():
-    """The host entry published READY while its copy is still in flight: a reader could see stale bytes."""
+    """A copied member's host entry published READY while its copy is still in flight: a reader could see stale
+    bytes."""
     assert not claim_device_free_gated_on_the_copy(
-        _once(CACHE, REGISTER, REGISTER.replace(", m.owner, &out.copy_events[i], false,",
-                                                ", m.owner, nullptr, false,")), SYCL)
+        _once(CACHE, READY, "const sycl::event * const ready = nullptr;"), SYCL)
 
 
 def test_mutant_loan_uses_the_id_wide_retire_fails():
@@ -2293,7 +2301,7 @@ def test_mutant_retiring_host_entry_named_as_live_fails():
 
 def test_mutant_loan_registration_may_replace_fails():
     assert not claim_existing_host_entry_never_replaced(
-        _once(CACHE, REGISTER, REGISTER.replace("&out.copy_events[i], false,", "&out.copy_events[i], true,")), SYCL)
+        _once(CACHE, REGISTER, REGISTER.replace(", ready, false,", ", ready, true,")), SYCL)
 
 
 def test_mutant_registration_ignores_replace_existing_fails():
@@ -5030,13 +5038,14 @@ def test_mutant_replan_hands_the_demand_copy_to_another_writer_fails():
 
 # The device entry direct staging publishes records the allocation its source lay in by the owner control id of the
 # owner its caller hands with the source, where in that allocation the source began, and how many of its bytes are the
-# source's as they were. The id and the offset come from one function, and only when the owner's allocation holds
-# every source byte: the bound is read as a difference, so no sum can wrap, and the offset is measured from the
-# allocation's first byte, the base a reader forms its pointer from. The verbatim count is the source's size after a
-# plain copy and 0 after a fill function. Only the device publication records, and S1-PRELOAD hands the stage its
-# tensor's file mapping, through the wrapper, which forwards it. The mapped-parity report, which already walks every
-# mapped AOS device expert of a real load with its address-derived offset in hand, counts as `recorded` the compared
-# experts whose record agrees with that offset: the one figure a load can show of what S1-PRELOAD recorded.
+# source's as they were. The id and the offset come from one function, and only when the owner's allocation holds every
+# source byte: the bound is the range test a reader of the record uses too (RANGE_SIG, below), read as a difference, so
+# no sum can wrap, and the offset is measured from the allocation's first byte, the base a reader forms its pointer
+# from. The verbatim count is the source's size after a plain copy and 0 after a fill function. Only the device
+# publication records, and S1-PRELOAD hands the stage its tensor's file mapping, through the wrapper, which forwards it.
+# The mapped-parity report, which already walks every mapped AOS device expert of a real load with its address-derived
+# offset in hand, counts as `recorded` the compared experts whose record agrees with that offset: the one figure a load
+# can show of what S1-PRELOAD recorded.
 # The three fields are written nowhere in the cache but at the device publication: a hit or a revive that wrote them
 # again, or any other writer, would give the entry a second account of where its bytes came from.
 # The stage and its wrapper take the owner as `const mem_handle &`, defaulted to an empty handle, which records none
@@ -5049,9 +5058,10 @@ def test_mutant_replan_hands_the_demand_copy_to_another_writer_fails():
 # read under the owner's own lock and never inside the cache's critical section.
 RECORD_STAGE_SIG = "direct_stage_result unified_cache::direct_stage_expert("
 RECORD_SOURCE_SIG = "static direct_stage_source direct_stage_source_in("
-RECORD_GUARD = "if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) { return out; }"
+RECORD_GUARD = "if (id == 0 || !owner.owner_metadata(&md) || !md.ptr) { return out; }"
 RECORD_BASE = "const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);"
-RECORD_RANGE = "if (at < base || at - base > md.size - bytes) { return out; }"
+RECORD_RANGE = ("if (at < base || !byte_range_inside(static_cast<size_t>(at - base), bytes, md.size)) "
+                "{ return out; }")
 RECORD_ID = "out.control_id = id;"
 RECORD_OFFSET = "out.offset = static_cast<size_t>(at - base);"
 RECORD_CALL = "const direct_stage_source source = direct_stage_source_in(src_owner, src_ptr, src_size);"
@@ -5089,6 +5099,7 @@ def claim_stage_records_its_source_by_identity(cache: str, sycl: str) -> bool:
     once = (RECORD_GUARD, RECORD_BASE, RECORD_RANGE, RECORD_ID, RECORD_OFFSET)
     parity_once = (RECORD_PARITY_TEST, RECORD_PARITY_COUNT, RECORD_PARITY_FIELD)
     return (c.count(RECORD_SOURCE_SIG) == 1 and bool(source_in)
+            and c.count(RANGE_SIG) == 1 and body(c, RANGE_SIG).count(RANGE_TEST) == 1
             and bool(parity) and all(parity.count(x) == 1 for x in parity_once) and ordered(parity, *parity_once)
             and parity.count(RECORD_PARITY_COMPARED) == 1
             and ordered(parity, RECORD_PARITY_COMPARED, RECORD_PARITY_COUNT)
@@ -5107,9 +5118,10 @@ def test_stage_records_its_source_by_identity():
 
 
 def test_mutant_stage_source_bound_that_can_wrap_fails():
-    """The end bound as a sum: a source near the top of the address space wraps it and reads as inside the owner."""
+    """The range test's end bound as a sum: a source near the top of the address space wraps it and reads as inside
+    the owner."""
     assert not claim_stage_records_its_source_by_identity(
-        _once_in(CACHE, RECORD_SOURCE_SIG, "at - base > md.size - bytes", "at + bytes > base + md.size"), SYCL)
+        _once_in(CACHE, RANGE_SIG, RANGE_TEST, "return offset + bytes <= size;"), SYCL)
 
 
 def test_mutant_stage_source_range_unchecked_fails():
