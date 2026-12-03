@@ -129,8 +129,9 @@ be larger than the expert and dst_size smaller than its staged size. What this g
     returns only whether the entry is there, not retired;
   - direct staging's device publication records its source by identity, never by address: the owner control id of
     the allocation its caller's owner holds, with the source's offset there, only when that allocation holds the whole
-    source, and how many bytes it copied verbatim (none after a fill function); S1-PRELOAD hands its tensor's file
-    mapping as that owner, through the wrapper, which forwards it;
+    source, and how many bytes it copied verbatim (none after a fill function); the owner is taken by const reference,
+    so an owner handed by name cannot bind to the out-handle slot before it, and an empty one records none; S1-PRELOAD
+    hands its tensor's file mapping as that owner, through the wrapper, which forwards it;
   - the cache's checks stay as the guards: a loan's device entry or host copy shorter than the expert, and a refill's
     host copy shorter than the expert or device storage not exactly the staged size, are still refused. So an expert
     that goes to the host and back does not grow.
@@ -4363,8 +4364,7 @@ PRELOAD_SLOT = ("expert_preload_bytes = ggml_sycl_expert_stage_bytes(*plan_owner
                 "static_cast<int>(e), expert_preload_layout, expert_preload_bytes);")
 PRELOAD_STAGE = ("ggml_sycl::unified_cache_direct_stage_expert(device, key, expert_aos, expert_size, "
                  "expert_preload_bytes, expert_preload_layout,")
-PRELOAD_STAGE_END = (PRELOAD_STAGE + " expert_fill_fn, expert_fill_ctx, moe_preload_q, &handle, expert_src_mapped ? "
-                     "&expert_src_owner : nullptr);")
+PRELOAD_STAGE_END = PRELOAD_STAGE + " expert_fill_fn, expert_fill_ctx, moe_preload_q, &handle, expert_src_owner);"
 # Layer 0 is a layer: the sizing runs for every planned layer, and only an expert the plan does not place on this
 # device (layer -1) stages at its own size.
 PRELOAD_GUARD = "if (expert_slot_layer >= 0) { " + PRELOAD_SLOT + " }"
@@ -5038,9 +5038,14 @@ def test_mutant_replan_hands_the_demand_copy_to_another_writer_fails():
 # experts whose record agrees with that offset: the one figure a load can show of what S1-PRELOAD recorded.
 # The three fields are written nowhere in the cache but at the device publication: a hit or a revive that wrote them
 # again, or any other writer, would give the entry a second account of where its bytes came from.
+# The stage and its wrapper take the owner as `const mem_handle &`, defaulted to an empty handle, which records none
+# (its owner control id is 0). As a pointer after the defaulted `mem_handle * out_handle`, a caller's `&owner` that left
+# out the out-handle bound to that slot with no diagnostic: the stage recorded nothing and wrote its lease into the
+# caller's owner. By reference the owner is handed by name, which does not convert to `mem_handle *`, and S1-PRELOAD
+# hands its owner, empty for a buffer that is no mapping, with no flag beside it.
 RECORD_STAGE_SIG = "direct_stage_result unified_cache::direct_stage_expert("
 RECORD_SOURCE_SIG = "static direct_stage_source direct_stage_source_in("
-RECORD_GUARD = "if (id == 0 || !owner->owner_metadata(&md) || !md.ptr || bytes > md.size) { return out; }"
+RECORD_GUARD = "if (id == 0 || !owner.owner_metadata(&md) || !md.ptr || bytes > md.size) { return out; }"
 RECORD_BASE = "const uintptr_t base = reinterpret_cast<uintptr_t>(md.ptr);"
 RECORD_RANGE = "if (at < base || at - base > md.size - bytes) { return out; }"
 RECORD_ID = "out.control_id = id;"
@@ -5051,9 +5056,9 @@ RECORD_FIELDS = ("entry.device_ptr = ptr; entry.src_ptr = src_ptr; entry.src_con
 RECORD_WRAPPER_SIG = "direct_stage_result unified_cache_direct_stage_expert("
 RECORD_WRAPPER_FORWARD = ("return cache->direct_stage_expert(key, src, src_size, dst_size, layout, fill_fn, fill_ctx, "
                           "queue, out_handle, {}, src_owner);")
-RECORD_PRELOAD_OWNER = ("ggml_sycl::mem_handle expert_src_owner; const bool expert_src_mapped = "
-                        "ggml_sycl_mapped_buffer_owner(tensor->buffer, &expert_src_owner);")
-RECORD_PRELOAD_ARG = "moe_preload_q, &handle, expert_src_mapped ? &expert_src_owner : nullptr);"
+RECORD_PRELOAD_OWNER = ("ggml_sycl::mem_handle expert_src_owner; "
+                        "(void) ggml_sycl_mapped_buffer_owner(tensor->buffer, &expert_src_owner);")
+RECORD_PRELOAD_ARG = "moe_preload_q, &handle, expert_src_owner);"
 RECORD_PARITY_SIG = "void unified_cache::report_expert_mapped_parity("
 RECORD_PARITY_TEST = ("s.recorded = e.src_control_id != 0 && e.src_offset == offset && "
                       "e.src_verbatim_bytes >= bytes;")
@@ -5061,6 +5066,9 @@ RECORD_PARITY_COUNT = "recorded += s.recorded ? 1 : 0;"
 RECORD_PARITY_FIELD = "not_located=%llu recorded=%llu"
 RECORD_WRITE_RE = re.compile(r"(?:\.|->)src_(?:control_id|offset|verbatim_bytes) =(?!=)")
 RECORD_REVIVE_SIG = "bool unified_cache::revive_retired_entry_locked("
+RECORD_MEMBER_DECL = "direct_stage_result direct_stage_expert("
+RECORD_WRAPPER_DECL = "direct_stage_result unified_cache_direct_stage_expert("
+RECORD_OWNER_PARAM = "const mem_handle & src_owner = {});"
 
 
 def claim_stage_records_its_source_by_identity(cache: str, sycl: str) -> bool:
@@ -5109,7 +5117,7 @@ def test_mutant_stage_source_measured_from_the_handle_fails():
     """The offset measured from the handle's own first byte: for a slice of the allocation that is not the base a
     reader forms its pointer from, so the reader would land beside the expert."""
     mutant = _once_in(CACHE, RECORD_SOURCE_SIG, RECORD_BASE,
-                      "const uintptr_t base = reinterpret_cast<uintptr_t>(owner->resolve().ptr);")
+                      "const uintptr_t base = reinterpret_cast<uintptr_t>(owner.resolve().ptr);")
     assert not claim_stage_records_its_source_by_identity(mutant, SYCL)
 
 
@@ -5131,8 +5139,9 @@ def test_mutant_stage_hit_records_its_new_source_fails():
     """A hit handed an owner records its own source's offset: the kept entry would name the new stage's source, not
     the one its bytes were copied from."""
     mutant = _once_in(CACHE, RECORD_STAGE_SIG, "result.ok = true; return result; } kept_at_key",
-                      "if (src_owner) { it->second.src_offset = direct_stage_source_in(src_owner, src_ptr, "
-                      "src_size).offset; } result.ok = true; return result; } kept_at_key")
+                      "if (src_owner.owner_control_id() != 0) { it->second.src_offset = "
+                      "direct_stage_source_in(src_owner, src_ptr, src_size).offset; } result.ok = true; return result; "
+                      "} kept_at_key")
     assert not claim_stage_records_its_source_by_identity(mutant, SYCL)
 
 
@@ -5160,6 +5169,42 @@ def test_mutant_parity_recorded_skips_the_offset_fails():
     loan would serve as the expert's bytes, would still read as recorded on a real load."""
     assert not claim_stage_records_its_source_by_identity(
         _once_in(CACHE, RECORD_PARITY_SIG, "e.src_offset == offset && ", ""), SYCL)
+
+
+def declaration(header: str, signature: str) -> str:
+    """The text of the one declaration that starts with `signature`, through its `;`. Empty unless there is exactly
+    one."""
+    if header.count(signature) != 1:
+        return ""
+    at = header.find(signature)
+    end = header.find(";", at)
+    return header[at:end + 1] if end >= 0 else ""
+
+
+def claim_stage_takes_its_owner_by_reference(header: str) -> bool:
+    h = norm(header)
+    decls = (declaration(h, RECORD_MEMBER_DECL), declaration(h, RECORD_WRAPPER_DECL))
+    return all(d.endswith(RECORD_OWNER_PARAM) and d.count("src_owner") == 1 for d in decls)
+
+
+def test_stage_takes_its_owner_by_reference():
+    assert claim_stage_takes_its_owner_by_reference(CACHE_HPP)
+
+
+def test_mutant_stage_takes_its_owner_by_pointer_fails():
+    """The member's owner as a pointer again: a caller's `&owner` with the out-handle and deps left out binds to the
+    out-handle slot, records nothing and has the entry's lease written into the owner."""
+    mutant = _once(CACHE_HPP, "const std::vector<sycl::event> & deps = {}, " + RECORD_OWNER_PARAM,
+                   "const std::vector<sycl::event> & deps = {}, const mem_handle * src_owner = nullptr);")
+    assert not claim_stage_takes_its_owner_by_reference(mutant)
+
+
+def test_mutant_wrapper_takes_its_owner_by_pointer_fails():
+    """The wrapper's owner as a pointer again: S1-PRELOAD's `&expert_src_owner` with the out-handle left out binds to
+    out_handle, the slot right before it."""
+    mutant = _once(CACHE_HPP, "mem_handle * out_handle = nullptr, " + RECORD_OWNER_PARAM,
+                   "mem_handle * out_handle = nullptr, const mem_handle * src_owner = nullptr);")
+    assert not claim_stage_takes_its_owner_by_reference(mutant)
 
 
 if __name__ == "__main__":
