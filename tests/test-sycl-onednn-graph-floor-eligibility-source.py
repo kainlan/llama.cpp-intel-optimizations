@@ -299,8 +299,100 @@ def test_layers_with_sinks_do_not_count_toward_the_floor() -> None:
     assert all_max < skip.start(), "the sinks skip must come after the all-layers maximum"
     ctx_max = code.index("n_head_ctx_max = std::max(n_head_ctx_max, hparams.n_head(il));")
     assert skip.start() < ctx_max, "the sinks skip must come before the per-class maxima"
-    assert LLAMA_MODEL_CPP.count("llama_model_sycl_attn_sinks_layers(ml, ") == 2, (
-        "both inventory builders build the mask"
+    assert LLAMA_MODEL_CPP.count("llama_model_sycl_attn_sinks_layers(model, ml, ") == 2, (
+        "both inventory builders build the mask, each from the model whose slots it maps to weight layers"
+    )
+
+
+SINKS_LAYERS_BODY = extract_function_body(
+    LLAMA_MODEL_CPP, "static std::unique_ptr<bool[]> llama_model_sycl_attn_sinks_layers("
+)
+INKLING2_CPP = (ROOT / "src/models/inkling2.cpp").read_text(encoding="utf-8")
+
+
+def sinks_mask_checks(body: str) -> dict:
+    """What the sinks mask must read for every KV slot, on a body with its comments stripped. A function so the
+    mutation witnesses below can run it on a mutated copy and see the one claim they target go false."""
+    code = strip_comments(body)
+    phys = re.search(r"const\s+int\s+(\w+)\s*=\s*model\.layer_phys\(\s*\(int\)\s*il\s*\)\s*;", code)
+    # The layer argument of every tensor-name lookup, whatever its spelling ((int) il, static_cast, another variable):
+    # each one must be the weight layer's variable, so one lookup left on the slot number is caught.
+    layers = re.findall(r'"weight"\s*,\s*([^)]*?)\s*\)', code)
+    return {
+        "a sinks vector (attn_sinks) marks the layer": "LLM_TENSOR_ATTN_SINKS" in code,
+        # Either tensor alone marks the slot: the two lookups are joined by ||, not &&.
+        "a sinks projection (attn_sink_proj) marks the layer": "LLM_TENSOR_ATTN_SINK_PROJ" in code
+        and bool(re.search(r"weights_map\.end\(\)\s*\|\|\s*ml\.weights_map\.find\(", code)),
+        "each slot is read from the weight layer that executes it": phys is not None
+        and len(layers) == 2
+        and all(layer == phys.group(1) for layer in layers),
+    }
+
+
+def test_projected_sinks_and_looped_slots_count_as_sinks() -> None:
+    # Inkling 2 projects a per-token sink logit from its input (attn_sink_proj), folds it into the relative-position
+    # table, and hands the attention a sinks tensor on every layer, so the real gate refuses every one of its attention
+    # ops (SINKS_UNSUPPORTED). Its looped variant runs one weight layer for several KV slots, and a slot past the
+    # weight layers has no tensor of its own number. A mask that read only attn_sinks, by slot number, counted all of
+    # them, and the floor was planned at 24 heads x n_ctx 8192 x n_ubatch 512 x 6 B (576 MiB) on a model that draws none.
+    checks = sinks_mask_checks(SINKS_LAYERS_BODY)
+    failed = [name for name, ok in checks.items() if not ok]
+    assert not failed, "llama_model_sycl_attn_sinks_layers() misses layers whose attention runs with sinks: " + (
+        ", ".join(failed)
+    )
+
+
+def test_inkling2_attention_still_runs_with_sinks() -> None:
+    # The guard for the claim above: the model that loads attn_sink_proj hands its attention a sinks tensor. If it
+    # stops doing so, its layers become eligible again and the projection clause must go.
+    assert "LLM_TENSOR_ATTN_SINK_PROJ" in INKLING2_CPP, "inkling2 no longer loads attn_sink_proj: revisit this test"
+    assert re.search(r"build_lora_mm\(\s*layer\.attn_sink_proj\s*,", INKLING2_CPP), (
+        "inkling2 no longer projects its sink logit from attn_sink_proj: revisit this test"
+    )
+    assert re.search(r"Qcur\s*,\s*Kcur\s*,\s*Vcur\s*,\s*table\s*,\s*sinks\s*,", INKLING2_CPP), (
+        "inkling2's attention no longer receives a sinks tensor: revisit this test"
+    )
+
+
+def test_removing_the_projection_clause_is_caught() -> None:
+    mutated = SINKS_LAYERS_BODY.replace("LLM_TENSOR_ATTN_SINK_PROJ", "LLM_TENSOR_ATTN_SINKS")
+    assert mutated != SINKS_LAYERS_BODY, "witness anchor: the projection clause is not in the mask's body"
+    checks = sinks_mask_checks(mutated)
+    assert not checks["a sinks projection (attn_sink_proj) marks the layer"], (
+        "the projection check still passes with the clause removed: it is not a real witness"
+    )
+    assert checks["a sinks vector (attn_sinks) marks the layer"], "the mutation broke an unrelated claim"
+
+
+def test_reading_slots_by_number_is_caught() -> None:
+    code = strip_comments(SINKS_LAYERS_BODY)
+    phys = re.search(r"const\s+int\s+(\w+)\s*=\s*model\.layer_phys\(\s*\(int\)\s*il\s*\)\s*;", code)
+    assert phys, "witness anchor: the mask does not name the slot's weight layer in one variable"
+    mutated = re.sub(r'"weight"\s*,\s*' + phys.group(1) + r"\s*\)", '"weight", il)', code)
+    assert mutated != code, "witness anchor: no tensor lookup by the weight layer's variable to replace"
+    checks = sinks_mask_checks(mutated)
+    assert not checks["each slot is read from the weight layer that executes it"], (
+        "the slot check still passes when a tensor is looked up by slot number: it is not a real witness"
+    )
+
+
+def test_requiring_both_tensors_is_caught() -> None:
+    mutated = SINKS_LAYERS_BODY.replace(".end() ||", ".end() &&")
+    assert mutated != SINKS_LAYERS_BODY, "witness anchor: the two lookups are not joined by ||"
+    assert not sinks_mask_checks(mutated)["a sinks projection (attn_sink_proj) marks the layer"], (
+        "the projection check still passes when a slot needs both tensors: it is not a real witness"
+    )
+
+
+def test_one_lookup_by_slot_number_is_caught() -> None:
+    code = strip_comments(SINKS_LAYERS_BODY)
+    phys = re.search(r"const\s+int\s+(\w+)\s*=\s*model\.layer_phys\(\s*\(int\)\s*il\s*\)\s*;", code)
+    assert phys, "witness anchor: the mask does not name the slot's weight layer in one variable"
+    lookup = 'LLM_TENSOR_ATTN_SINK_PROJ, "weight", ' + phys.group(1) + ")"
+    mutated = code.replace(lookup, 'LLM_TENSOR_ATTN_SINK_PROJ, "weight", (int) il)')
+    assert mutated != code, "witness anchor: the projection is not looked up by the weight layer's variable"
+    assert not sinks_mask_checks(mutated)["each slot is read from the weight layer that executes it"], (
+        "the slot check still passes when one lookup reads the slot number through a cast: it is not a real witness"
     )
 
 
