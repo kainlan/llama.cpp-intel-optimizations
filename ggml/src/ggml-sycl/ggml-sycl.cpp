@@ -49602,6 +49602,11 @@ static void ggml_sycl_preload_model_weights() {
                         moe_cached++;
                         continue;
                     }
+                    // The file mapping this tensor's experts are staged from, when its buffer is one: each device
+                    // entry records it as its source's owner, so a later reader finds the expert's bytes in the
+                    // mapping by identity. Any other buffer hands none, and its entries record no owner.
+                    ggml_sycl::mem_handle expert_src_owner;
+                    const bool expert_src_mapped = ggml_sycl_mapped_buffer_owner(tensor->buffer, &expert_src_owner);
                     for (int64_t e = 0; e < n_experts; ++e) {
                         const bool  s1_trace                = ggml_sycl_s1_trace_expert_match(tname, e);
                         layout_mode expert_requested_layout = preload_layout;
@@ -49737,7 +49742,8 @@ static void ggml_sycl_preload_model_weights() {
                         ggml_sycl::mem_handle handle;
                         auto                  result = ggml_sycl::unified_cache_direct_stage_expert(
                             device, key, expert_aos, expert_size, expert_preload_bytes, expert_preload_layout,
-                            expert_fill_fn, expert_fill_ctx, moe_preload_q, &handle);
+                            expert_fill_fn, expert_fill_ctx, moe_preload_q, &handle,
+                            expert_src_mapped ? &expert_src_owner : nullptr);
                         if (s1_trace) {
                             fprintf(stderr,
                                     "[S1-TRACE] tensor=%s expert=%lld device=%d action=stage-device ok=%d ptr=%p "

@@ -127,6 +127,10 @@ be larger than the expert and dst_size smaller than its staged size. What this g
     those bytes, never from an entry's size or from dst_size;
   - the query reads its entry under direct_stage_mutex_ and rw_mutex_, shared, taken together with std::lock, and
     returns only whether the entry is there, not retired;
+  - direct staging's device publication records its source by identity, never by address: the owner control id of
+    the allocation its caller's owner holds, with the source's offset there, only when that allocation holds the whole
+    source, and how many bytes it copied verbatim (none after a fill function); S1-PRELOAD hands its tensor's file
+    mapping as that owner, through the wrapper, which forwards it;
   - the cache's checks stay as the guards: a loan's device entry or host copy shorter than the expert, and a refill's
     host copy shorter than the expert or device storage not exactly the staged size, are still refused. So an expert
     that goes to the host and back does not grow.
@@ -4359,7 +4363,8 @@ PRELOAD_SLOT = ("expert_preload_bytes = ggml_sycl_expert_stage_bytes(*plan_owner
                 "static_cast<int>(e), expert_preload_layout, expert_preload_bytes);")
 PRELOAD_STAGE = ("ggml_sycl::unified_cache_direct_stage_expert(device, key, expert_aos, expert_size, "
                  "expert_preload_bytes, expert_preload_layout,")
-PRELOAD_STAGE_END = PRELOAD_STAGE + " expert_fill_fn, expert_fill_ctx, moe_preload_q, &handle);"
+PRELOAD_STAGE_END = (PRELOAD_STAGE + " expert_fill_fn, expert_fill_ctx, moe_preload_q, &handle, expert_src_mapped ? "
+                     "&expert_src_owner : nullptr);")
 # Layer 0 is a layer: the sizing runs for every planned layer, and only an expert the plan does not place on this
 # device (layer -1) stages at its own size.
 PRELOAD_GUARD = "if (expert_slot_layer >= 0) { " + PRELOAD_SLOT + " }"
@@ -5070,7 +5075,8 @@ def claim_stage_records_its_source_by_identity(cache: str, sycl: str) -> bool:
             and stage.count("src_control_id") == 1 and stage.count("src_verbatim_bytes") == 1
             and body(c, RECORD_WRAPPER_SIG).count(RECORD_WRAPPER_FORWARD) == 1
             and s.count(RECORD_PRELOAD_OWNER) == 1 and s.count(RECORD_PRELOAD_ARG) == 1
-            and ordered(s, RECORD_PRELOAD_OWNER, PRELOAD_STAGE + " expert_fill_fn, expert_fill_ctx, " + RECORD_PRELOAD_ARG))
+            and ordered(s, RECORD_PRELOAD_OWNER,
+                        PRELOAD_STAGE + " expert_fill_fn, expert_fill_ctx, " + RECORD_PRELOAD_ARG))
 
 
 def test_stage_records_its_source_by_identity():

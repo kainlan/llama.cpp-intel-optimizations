@@ -5056,6 +5056,10 @@ class unified_cache {
 
     // Stage an expert tensor: same semantics as direct_stage_weight but uses
     // a separate lookup table for MoE experts.
+    //
+    // src_owner, when given, owns the allocation src_ptr lies in and is held by the caller for the call. The device
+    // entry the stage publishes records that allocation by identity, with src_ptr's offset in it, when the allocation
+    // holds the whole source (unified_cache_entry::src_control_id); a hit or a revive keeps what the entry recorded.
     direct_stage_result direct_stage_expert(ggml_sycl_cache_id               key,
                                             const void *                     src_ptr,
                                             size_t                           src_size,
@@ -10680,7 +10684,8 @@ direct_stage_result unified_cache_direct_stage_expert(int                  devic
                                                       cache_layout_fill_fn fill_fn,
                                                       const void *         fill_ctx,
                                                       sycl::queue *        queue,
-                                                      mem_handle *         out_handle = nullptr);
+                                                      mem_handle *         out_handle = nullptr,
+                                                      const mem_handle *   src_owner  = nullptr);
 
 direct_stage_result unified_cache_direct_stage_expert_tensor(int                                     device_id,
                                                              const std::vector<ggml_sycl_cache_id> & keys,
