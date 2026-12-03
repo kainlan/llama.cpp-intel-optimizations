@@ -86176,7 +86176,6 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     const bool   is_soa       = (layout == GGML_LAYOUT_SOA);
     const bool   is_coalesced = (layout == GGML_LAYOUT_COALESCED);
     const bool   is_tiled     = (layout == GGML_LAYOUT_XMX_TILED);
-    const bool   is_aos       = (layout == GGML_LAYOUT_AOS);
     const char * layout_name  = is_tiled ? "xmx_tiled" : (is_coalesced ? "coalesced" : (is_soa ? "soa" : "aos"));
     GGML_SYCL_DEBUG("[XMX MoE] Weight layout: %s\n", layout_name);
     // EARLY BAIL-OUT for graph recording compatibility
@@ -86739,7 +86738,6 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     const int64_t nblocks_per_expert = out_dim * num_k_blocks;
     const int64_t total_nblocks      = nblocks_per_expert * n_experts;
     // For Q8_0: qs = 32 bytes/block, d = 2 bytes/block
-    const int64_t soa_d_offset       = nblocks_per_expert * QK8_0;  // Per-expert offset (for non-flat SoA)
     const int64_t soa_total_qs_q8    = total_nblocks * QK8_0;       // Total qs region for flat SoA
     // For MXFP4: qs = 16 bytes/block, e = 1 byte/block
 
