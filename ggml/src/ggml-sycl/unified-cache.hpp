@@ -4600,6 +4600,11 @@ struct unified_cache_entry {
     // retire_expert_entry_exact() sets it, on the device entry a stage, refill or admit put under the direct-stage key.
     // A later default retire of the key clears it, and so does the direct stage that revives the entry.
     bool                  retired_revivable      = false;
+    // Non-zero while a revivable retire's block is in the retired-room list: the sequence of its record there, which
+    // holds the block's owner, so direct_alloc_owner is empty meanwhile. Written only under rw_mutex_. A zone miss
+    // takes a record under retired_room_mutex_ alone, so the value says where to look, never that the record is still
+    // there: with no record, the block went back to its zone and the entry holds nothing.
+    uint64_t              retired_room_sequence  = 0;
     // Debug-only (llama.cpp-2wv5): which site most recently took a lease on this
     // entry -- a distinct string literal stamped at each of the ~16 sites that
     // bump in_use_count, whether directly or through acquire_entry_lease().
@@ -5436,7 +5441,11 @@ class unified_cache {
     // Call it only outside graph_compute_impl, after the queues that could
     // still read the freed memory have drained (for example after queue.wait()
     // in ggml_backend_sycl_synchronize()).
-    void process_deferred_frees_public();
+    // What a pass releases. DEFERRED_WALK, every pass but a teardown's: the ready deferred frees and the retired
+    // entries nothing holds, except a revivable retire's room, which stays listed for a re-stage of its key or a zone
+    // miss. ALL_READY, a cache teardown's, called after its own device drain: every listed room as well.
+    enum class reclaim_scope { DEFERRED_WALK, ALL_READY };
+    void process_deferred_frees_public(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);
 
     // Check if there are any pending deferred frees (device or host)
     bool has_pending_deferred_frees() const;
@@ -6793,8 +6802,37 @@ class unified_cache {
     sycl::event submit_barrier_all();
     // Both helpers require rw_mutex_ exclusively. The public drain acquires it;
     // internal cache mutations call the locked form to avoid recursive locking.
-    void        process_deferred_frees_locked();
+    void        process_deferred_frees_locked(reclaim_scope scope = reclaim_scope::DEFERRED_WALK);
     size_t      finalize_retired_entries_locked();
+
+    // A revivable retire's room, kept for a re-stage of its key until a zone miss needs it. The record holds the
+    // block's owner; the entry stays in entries_, retired, naming the record by retired_room_sequence.
+    struct retired_room_record {
+        mem_handle   owner;
+        vram_zone_id zone  = vram_zone_id::COUNT;
+        size_t       bytes = 0;
+        // The entry's last write. Nothing else reads the block: the room is listed only once nothing holds the entry,
+        // and only a revive, which takes the record out under retired_room_mutex_ first, leases a retired entry again.
+        sycl::event  last_write_event;
+    };
+
+    using retired_room_list = std::map<uint64_t, retired_room_record>;
+    // The list's helpers. Each takes retired_room_mutex_ around the list alone and drops no owner under it.
+    // A revivable retire's entry that nothing holds moves its block's owner into a record, when the block is its own
+    // whole WEIGHT zone block and its last write is recorded; false leaves the entry as it was. rw_mutex_ held
+    // exclusively.
+    bool                list_retired_room_locked(unified_cache_entry & entry);
+    // Whether the entry's record is still in the list. rw_mutex_ held.
+    bool                retired_room_listed_locked(const unified_cache_entry & entry) const;
+    // Gives a listed entry its block's owner back and answers true; or, when the record is gone, marks the entry as
+    // holding nothing (allocation_released_via_owner) and answers false. rw_mutex_ held exclusively.
+    bool                take_back_retired_room_locked(unified_cache_entry & entry);
+    // Releases every listed room: a teardown's, after its device drain. rw_mutex_ held exclusively.
+    size_t              release_retired_rooms_after_drain_locked();
+    // Releases the owners of records already out of the list, with retired_room_mutex_ not held. A block that goes
+    // back may be named by a recorded graph or a resolved handle, as a finalize's release may be: this latches
+    // has_evictions_ and bumps the cache generation first. Returns the bytes that went back.
+    size_t              release_retired_room_owners(retired_room_list & taken);
     bool        transition_to_retired_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept;
     // The inverse of transition_to_retired_locked(), with rw_mutex_ held exclusively: a retired entry is live again,
     // with no retire mark, uncounted and out of the retired-key set; a live entry is left as it is. It republishes
@@ -6802,8 +6840,9 @@ class unified_cache {
     void                unretire_entry_locked(const unified_cache_key & key, unified_cache_entry & entry) noexcept;
     // Takes back an entry a revivable retire kept, when it still holds its block in `layout` on the device; false
     // otherwise. The caller holds direct_stage_mutex_ and rw_mutex_, both exclusively, and republishes the mirror and
-    // the id mapping.
-    bool                revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) noexcept;
+    // the id mapping. A listed entry takes its block's owner back from the retired-room list; one whose record a zone
+    // miss took is not revived.
+    bool                revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout);
     void        complete_retired_index_locked() noexcept;
     entry_map::iterator erase_entry_locked(entry_map::iterator it) noexcept;
     size_t              erase_entry_locked(const unified_cache_key & key) noexcept;
@@ -8057,6 +8096,14 @@ class unified_cache {
     // Keys the finalize found naming no retired entry, a bookkeeping slip it repairs; it warns on the 1st, 2nd, 4th, ...
     // so a recurring slip stays visible without flooding the log. Guarded by rw_mutex_.
     uint64_t        retired_index_stale_keys_ = 0;
+    // The retired-room list: the rooms revivable retires keep, by sequence, oldest first, which is the order a zone
+    // miss takes them in. A listed entry stays retired and counted in retired_pending_count_ and retired_keys_, and the
+    // finalize leaves it. retired_room_mutex_ guards the list alone and is a leaf below every other cache lock: it is
+    // taken under rw_mutex_ (and direct_stage_mutex_) or with no cache lock, no other cache lock is taken under it, and
+    // no owner is dropped under it. The sequence is written only under rw_mutex_ held exclusively, as every listing is.
+    retired_room_list  retired_rooms_;
+    uint64_t           retired_room_sequence_ = 0;
+    mutable std::mutex retired_room_mutex_;
 
     struct inflight_unpin_entry {
         ggml_sycl_cache_id key       = {};

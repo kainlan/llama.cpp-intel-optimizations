@@ -9149,8 +9149,9 @@ bool unified_cache::shutdown_resources() {
 
     // Retry registry-row embedded legacy promotion cleanup before dismantling
     // cache state. An independent exact lease keeps the row pending and makes
-    // teardown retryable without retaining a caller-owned pointer.
-    process_deferred_frees_public();
+    // teardown retryable without retaining a caller-owned pointer. The queues
+    // drained above, so the pass releases every listed room too.
+    process_deferred_frees_public(reclaim_scope::ALL_READY);
     if (has_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_))) return false;
     {
         std::lock_guard<std::mutex> lock(onednn_scratch_mutex_);
@@ -12070,7 +12071,6 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
     // temporary vector after withdrawal has begun.
     std::shared_ptr<mem_handle> released_mirror_handle;
     size_t                      retired_count  = 0;
-    size_t                      kept_count     = 0;
     bool                        removed_mirror = false;
     const unified_cache_key     direct_key     = make_direct_stage_key(cache_entry_type::MOE_EXPERT, key, layout);
     {
@@ -12097,14 +12097,15 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
                 pair.second.retired_revivable =
                     revival == expert_retire_revival::REVIVABLE && pair.first == direct_key &&
                     pair.second.location == cache_location::DEVICE && pair.second.device_ptr != nullptr;
-                if (pair.second.retired_revivable) {
-                    kept_count++;
-                }
             } else if (revival == expert_retire_revival::NOT_REVIVABLE) {
                 // Retired already, by an earlier retire. A default retire is how a caller withdraws bytes it no longer
                 // vouches for, so no re-stage takes back an entry one has withdrawn: it clears the mark an earlier
-                // revivable retire set. A revivable retire marks only an entry it retires itself.
+                // revivable retire set, and takes a listed room back to the entry, which the finalize below then
+                // releases as any retired entry. A revivable retire marks only an entry it retires itself.
                 pair.second.retired_revivable = false;
+                if (pair.second.retired_room_sequence != 0) {
+                    (void) take_back_retired_room_locked(pair.second);
+                }
             }
             remap_or_erase_id_mapping_locked(key, pair.first);
         }
@@ -12114,10 +12115,9 @@ expert_retire_status unified_cache::retire_expert_entry_exact(ggml_sycl_cache_id
     // lock held, then attempt immediate reclamation. Live external leases and
     // incomplete ready events leave the retired entry for deferred GC.
     released_mirror_handle.reset();
-    // This finalize would release a kept entry that nothing holds. When one is kept it is skipped, and every retired
-    // entry, a host copy this call retired too, waits for the code that releases any retired entry (a pass or a
-    // later finalize, a drop, an eviction, a model-scoped reclaim, a lifecycle hook, the shutdown), once, by its owner.
-    if (kept_count == 0) {
+    // A kept entry that nothing holds now has its room listed by this finalize rather than released; one still held
+    // is listed by the finalize that finds it free.
+    {
         std::unique_lock<std::shared_mutex> cache_lock(rw_mutex_);
         (void) finalize_retired_entries_locked();
     }
@@ -12183,7 +12183,7 @@ void unified_cache::restore_expert_entry_at_locked(const unified_cache_key & exa
     }
 }
 
-bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) noexcept {
+bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_layout_mode layout) {
     unified_cache_entry & entry = it->second;
     // The key names the bytes (for a GGUF weight its file, offset, size, type and shape) and the layout is part of it,
     // so the kept block holds what a stage of the key would copy. The source pointer is not compared, as
@@ -12192,6 +12192,11 @@ bool unified_cache::revive_retired_entry_locked(entry_map::iterator it, ggml_lay
     if (!entry.retired || !entry.retired_revivable || entry.retired_by_expert_move || entry.device_ptr == nullptr ||
         entry.layout != layout || entry.location != cache_location::DEVICE ||
         entry.state == cache_entry_state::EVICTING || entry.state == cache_entry_state::FAILED) {
+        return false;
+    }
+    // A listed room comes back to the entry before anyone leases it. The record is taken under the list's lock, so a
+    // zone miss either took it first, and the block is gone, or finds it gone.
+    if (entry.retired_room_sequence != 0 && !take_back_retired_room_locked(entry)) {
         return false;
     }
     unretire_entry_locked(it->first, entry);
@@ -17371,6 +17376,12 @@ void unified_cache::release_entry_allocation_locked(unified_cache_entry & entry,
         return;
     }
 
+    // A listed room's owner is in its record: every release of the entry takes it back first and releases it below, as
+    // the owner it was. When a zone miss took the record, the block is gone and the entry now says it holds nothing.
+    if (entry.retired_room_sequence != 0) {
+        (void) take_back_retired_room_locked(entry);
+    }
+
     if (entry.allocation_released_via_owner || entry.non_owning_external_host) {
         return;
     }
@@ -17704,6 +17715,14 @@ size_t unified_cache::finalize_retired_entries_locked() {
             entry.has_ready_event = false;
         }
 
+        // A revivable retire keeps its entry's room for a re-stage of the key: nothing holds the entry now, so its
+        // block goes to the retired-room list, where a zone miss may take it, and the entry stays as it is. A listed
+        // entry stays only while it is still marked revivable. One whose mark was cleared is released below, and the
+        // release takes its record back first; one whose record a miss took is erased below, with nothing to release.
+        if (entry.retired_room_sequence != 0 ? entry.retired_revivable && retired_room_listed_locked(entry) :
+                                               list_retired_room_locked(entry)) {
+            continue;
+        }
         release_entry_allocation_locked(entry);
         // The latch would disable graph replay and persistent TG for the whole
         // process, until the next model load, to guard pointers nothing can
@@ -17738,6 +17757,94 @@ size_t unified_cache::finalize_retired_entries_locked() {
     return finalized;
 }
 
+bool unified_cache::list_retired_room_locked(unified_cache_entry & entry) {
+    // Only a block the entry owns whole is kept: a bulk stage's view shares its owner's block (storage_owner), an
+    // entry with no recorded write may have readers no event covers (its free waits behind a barrier on every queue),
+    // an optional layout and a move's retire have their own release and restore, and a pool or budget-charged slot is
+    // not a zone owner's.
+    alloc_metadata md{};
+    if (!entry.retired_revivable || entry.retired_by_expert_move || entry.storage_owner || entry.optional_layout ||
+        entry.pool_allocated || entry.cache_budget_charged || !entry.has_write_event || entry.host_resident ||
+        entry.location != cache_location::DEVICE || !entry.direct_alloc_owner.owner_metadata(&md) || !md.zone_managed ||
+        md.zone != vram_zone_id::WEIGHT || md.ptr != entry.device_ptr) {
+        return false;
+    }
+    // The record is built before the list's lock, so the insert under it allocates nothing.
+    retired_room_list one;
+    try {
+        retired_room_record & record = one[retired_room_sequence_ + 1];
+        record.zone                  = md.zone;
+        record.bytes                 = md.size;
+        record.last_write_event      = entry.last_write_event;
+    } catch (const std::bad_alloc &) {
+        return false;  // the entry keeps its owner and is released as any retired entry is
+    }
+    entry.retired_room_sequence = ++retired_room_sequence_;
+    one.begin()->second.owner   = std::move(entry.direct_alloc_owner);
+    std::lock_guard<std::mutex> guard(retired_room_mutex_);
+    retired_rooms_.insert(one.extract(one.begin()));
+    return true;
+}
+
+bool unified_cache::retired_room_listed_locked(const unified_cache_entry & entry) const {
+    std::lock_guard<std::mutex> guard(retired_room_mutex_);
+    return retired_rooms_.count(entry.retired_room_sequence) != 0;
+}
+
+bool unified_cache::take_back_retired_room_locked(unified_cache_entry & entry) {
+    retired_room_list::node_type node;
+    {
+        std::lock_guard<std::mutex> guard(retired_room_mutex_);
+        const auto                  it = retired_rooms_.find(entry.retired_room_sequence);
+        if (it != retired_rooms_.end()) {
+            node = retired_rooms_.extract(it);
+        }
+    }
+    entry.retired_room_sequence = 0;
+    if (node.empty()) {
+        entry.allocation_released_via_owner = true;
+        return false;
+    }
+    entry.direct_alloc_owner = std::move(node.mapped().owner);
+    return true;
+}
+
+size_t unified_cache::release_retired_rooms_after_drain_locked() {
+    retired_room_list taken;
+    {
+        std::lock_guard<std::mutex> guard(retired_room_mutex_);
+        // After the caller's drain every last write has completed and the status read returns at once. A drain that
+        // failed leaves a write in flight: that room stays listed, as a free queued behind it stays queued, and the
+        // teardown's census names what still holds the arena.
+        for (auto it = retired_rooms_.begin(); it != retired_rooms_.end();) {
+            const auto next = std::next(it);
+            if (reclaim_event_ready_nonblocking(it->second.last_write_event, /*after_device_drain=*/true)) {
+                taken.insert(retired_rooms_.extract(it));
+            }
+            it = next;
+        }
+    }
+    return release_retired_room_owners(taken);
+}
+
+size_t unified_cache::release_retired_room_owners(retired_room_list & taken) {
+    if (taken.empty()) {
+        return 0;
+    }
+    has_evictions_.store(true, std::memory_order_release);
+    cache_generation_bump();
+    size_t released = 0;
+    for (auto & pair : taken) {
+        // A holder besides the record (a fill's copy record the retained store has not dropped yet) keeps the block
+        // until it lets go: those bytes did not go back now.
+        if (pair.second.owner.reset_owned_allocation().released()) {
+            released += pair.second.bytes;
+        }
+    }
+    taken.clear();
+    return released;
+}
+
 #if defined(GGML_SYCL_PRIVATE_TESTING)
 bool unified_cache::test_retired_index_incomplete() const {
     std::shared_lock<std::shared_mutex> lock(rw_mutex_);
@@ -17763,20 +17870,25 @@ bool unified_cache::test_retired_index_consistent() const {
 }
 #endif
 
-void unified_cache::process_deferred_frees_public() {
+void unified_cache::process_deferred_frees_public(reclaim_scope scope) {
     if (unified_cache_is_graph_compute_active()) {
         return;
     }
     std::unique_lock<std::shared_mutex> lock(rw_mutex_);
-    process_deferred_frees_locked();
+    process_deferred_frees_locked(scope);
 }
 
-void unified_cache::process_deferred_frees_locked() {
+void unified_cache::process_deferred_frees_locked(reclaim_scope scope) {
     // P7: finalize any completed async D2H evictions first.
     // This reclaims VRAM from entries whose D2H copies have completed.
     // NOTE: Use _locked variant — caller already holds rw_mutex_.
     if (evictions_in_flight_.load(std::memory_order_relaxed) > 0) {
         finalize_evictions_locked();
+    }
+    // A teardown, after its own device drain: every listed room is ready and goes back, and the finalize below erases
+    // each entry it leaves, with nothing to release.
+    if (scope == reclaim_scope::ALL_READY) {
+        (void) release_retired_rooms_after_drain_locked();
     }
     (void) finalize_retired_entries_locked();
     (void) process_pending_legacy_promotion_cleanup(get_device_id_from_queue(queue_));
@@ -27614,8 +27726,9 @@ bool shutdown_unified_cache() {
             item.second->onednn_graph_scratch_reclaim_pool("module shutdown (pre-census)");
 #endif
             // A free whose event a failed drain left incomplete stays queued,
-            // and the census below refuses on its owner, retryably.
-            item.second->process_deferred_frees_public();
+            // and the census below refuses on its owner, retryably. A listed
+            // room goes back here as well, or stays listed the same way.
+            item.second->process_deferred_frees_public(unified_cache::reclaim_scope::ALL_READY);
         }
     }
 
@@ -33834,8 +33947,8 @@ unified_cache_last_release unified_cache::release_for_no_live_model(const char *
         onednn_graph_scratch_reclaim_pool("last release");
 #endif
         // The frees queued behind device events, the releases' own and any the model left, run in the existing drain,
-        // after the releases and before the teardown.
-        process_deferred_frees_public();
+        // after the releases and before the teardown; behind the barrier waited above, every listed room goes too.
+        process_deferred_frees_public(reclaim_scope::ALL_READY);
         if (!arena_active()) {
             last_release_deferred_.store(false, std::memory_order_release);
             return unified_cache_last_release::EMPTIED;
