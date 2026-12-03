@@ -1590,7 +1590,7 @@ XMX_REFUSE = "if (ggml_sycl::moe_batch_names_staged_ring(batch)) { return reject
 XMX_STEPS = (
     "const ggml_sycl_xmx_moe_policy xmx_policy = ggml_sycl_get_xmx_moe_policy();",
     "ggml_sycl_upload_moe_ptr_table_from_batch(",
-    "expert_weights = expert_ptrs_host[e];",
+    "ggml_sycl_build_moe_layout_ptr_payload(",
 )
 
 
@@ -1600,8 +1600,9 @@ def claim_staged_batch_refused_by_name(sycl: str) -> bool:
     submit queue: a batch naming a staged slot throws a fallback error directly after the batched executor's try and
     the direct MMID route's exit that follows it, before the path's scratch setup claims the oneDNN scratch slot,
     allocates its staging or refuses on a failed allocation, and before its first route and its multiply.
-    try_xmx_sorted_moe reads each expert through a payload with no staged slot: it rejects such a batch at its head,
-    before the policy check and before any upload, instead of through the payload's missing entry."""
+    try_xmx_sorted_moe builds a storage-record payload with no staged slot and decides from it whether its fused
+    kernels may run: it rejects such a batch at its head, before the policy check, before any upload and before the
+    payload is built, instead of through the payload's missing entry."""
     n = norm(sycl)
     mmid = body(n, MMID_SIG)
     xmx = body(n, XMX_SIG)

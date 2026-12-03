@@ -8051,9 +8051,6 @@ struct ggml_backend_sycl_context {
         int8_t *     q_tokens     = nullptr;  // Quantized tokens [total_pairs * in_dim]
         sycl::half * token_scales = nullptr;  // Token scales [total_pairs * (in_dim / QK8_0)]
 
-        // Expert scale buffer for AoS Q8_0
-        sycl::half * expert_scale_buf = nullptr;  // [out_dim * (in_dim / QK8_0)]
-
         // Sorted token IDs for fused path
         int32_t * sorted_token_ids = nullptr;  // [total_pairs]
 
@@ -8073,7 +8070,6 @@ struct ggml_backend_sycl_context {
         ggml_sycl::mem_handle sorted_output_handle{};
         ggml_sycl::mem_handle q_tokens_handle{};
         ggml_sycl::mem_handle token_scales_handle{};
-        ggml_sycl::mem_handle expert_scale_buf_handle{};
         ggml_sycl::mem_handle sorted_token_ids_handle{};
         ggml_sycl::mem_handle tile_mapping_handle[2] = {};
 
@@ -8121,11 +8117,6 @@ struct ggml_backend_sycl_context {
         size_t bytes_token_scales() const {
             const size_t blocks = static_cast<size_t>(max_in_dim / QK8_0);
             return static_cast<size_t>(max_total_pairs) * blocks * sizeof(sycl::half);
-        }
-
-        size_t bytes_expert_scale_buf() const {
-            const size_t blocks = static_cast<size_t>(max_in_dim / QK8_0);
-            return static_cast<size_t>(max_out_dim) * blocks * sizeof(sycl::half);
         }
 
         size_t bytes_sorted_token_ids() const { return static_cast<size_t>(max_total_pairs) * sizeof(int32_t); }
@@ -8249,9 +8240,6 @@ struct ggml_backend_sycl_context {
                 allocate_buffer(&token_scales, token_scales_handle, q,
                                 static_cast<size_t>(max_total_pairs) * static_cast<size_t>(max_in_dim / QK8_0),
                                 cohort_prefix) &&
-                allocate_buffer(&expert_scale_buf, expert_scale_buf_handle, q,
-                                static_cast<size_t>(max_out_dim) * static_cast<size_t>(max_in_dim / QK8_0),
-                                cohort_prefix) &&
                 allocate_buffer(&sorted_token_ids, sorted_token_ids_handle, q, static_cast<size_t>(max_total_pairs),
                                 cohort_prefix);
 
@@ -8294,7 +8282,6 @@ struct ggml_backend_sycl_context {
             release_buffer(sorted_output, sorted_output_handle, stream);
             release_buffer(q_tokens, q_tokens_handle, stream);
             release_buffer(token_scales, token_scales_handle, stream);
-            release_buffer(expert_scale_buf, expert_scale_buf_handle, stream);
             release_buffer(sorted_token_ids, sorted_token_ids_handle, stream);
             release_buffer(expert_tile_offsets, tile_mapping_handle[0], stream);
             release_buffer(total_tiles, tile_mapping_handle[1], stream);
