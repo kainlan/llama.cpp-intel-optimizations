@@ -2974,6 +2974,37 @@ GGML_SYCL_MOE_MULTI_GPU=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 900 ./buil
 11. Commit the evidence files, a row in `docs/backend/sycl-perf-baselines.md` for Inkling only if step 7 is REAL-UP
     (Mistral and GPT-OSS baselines do not move), and the plan's acceptance block.
 
+### Executed (lead, 2026-12-02, on `dcce9cda2c` = fork/master; base `db401488b3` in `inkling/wt-base-t30`)
+
+Evidence: `docs/backend/data/inkling2/t30-device-dcce9cda2c.txt`, `t30-default-ctx-b70.txt`, `t30-default-ctx-b50.txt`,
+`t30-speed-abba-dcce9cda2c.txt`.
+
+1. PASS. `GGML_SYCL:BOOL=ON`, 2 SYCL libraries.
+2. PASS. The seven rel-bias ctests pass, 7/7. The two fixed sweeps ran on `c646b4d052` (the same Task 30 content) with
+   only the three known reds.
+3. Not run. `inkling2_loop` faults the card on trees without Task 30 as well (llama.cpp-wu9h).
+4. Covered by 30h-2's run: `FLASH_ATTN_EXT n_bucket=1025` passed 33/33 on both cards, with a binary built after the
+   last `fattn*` commit. No `fattn*` file changed after it.
+5. As expected. The 150,637.7 MiB term is gone on both cards: the compute slot is 1095.7 MiB on the B70 and
+   935.0 MiB on the B50. The load then fails on KV room:
+   - B70: 28,672 MB of host KV over 7 demoted layers.
+   - B50: 32,768 MB over 8 layers.
+   - On both, a 2 GiB `SYCL_KV_Host` host-pinned allocation fails.
+   Filed as llama.cpp-ri1g.
+6. PASS, with the chat count gate on the B50, the B70 and both cards (`w-pushgate-dcce`). Step 5 completed on
+   neither card, so there was nothing to compare.
+7. ABBA, 8 reps, 0 of 238 busy samples:
+   - Inkling B70 pp512: 752 → 801 t/s, REAL-UP.
+   - Inkling B70 tg128: 31.4 → 31.9 t/s, REAL-UP.
+   - Mistral B70: NOISE.
+   - GPT-OSS B50: MIXED within 0.5%. In the earlier ABBA against master `d4afdf0442` it was flat.
+   - Inkling B50 tg128: 13.33 → 12.90 t/s, REAL down, about -3%. The range also holds master merges and 0194, so this
+     is filed for a bisect (llama.cpp-3x8s), not charged to Task 30.
+8. B70, `prompt-1208.txt`: prompt 444.5 → 482.1 t/s, decode 28.6 → 29.3 t/s. The 64-token text is identical.
+9. PASS: Mistral B70 and GPT-OSS B50 (`w-pushgate-dcce`).
+10. Clean: no GT reset, CAT error or GPU hang.
+11. This block, and the Inkling B70 rows in `docs/backend/sycl-perf-baselines.md`.
+
 ---
 
 ## Known limits

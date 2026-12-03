@@ -490,6 +490,27 @@ rather than from their own logs.
 
 ---
 
+## Inkling 2 Mini UD-Q8_K_XL, FA-on — 2026-12-02, fork/master `dcce9cda2c`, driver 26.44
+
+These come from Inkling Task 30j's interleaved ABBA against `db401488b3` (8 reps per arm, 0 of 238 busy samples). The
+evidence is in `docs/backend/data/inkling2/t30-speed-abba-dcce9cda2c.txt`. The run used `GGML_SYCL_MOE_MULTI_GPU=0`,
+no `-ngl`, and llama-bench's own context (`-p 512 -n 128`). The cells are the medians of the two `dcce9cda2c` arms.
+
+| Device (selector) | PP512 t/s | TG128 t/s | Against `db401488b3` |
+|---|---:|---:|---|
+| Arc Pro B70 (`level_zero:0`), all weights in VRAM | **801** (803, 800) | **31.9** (31.9, 31.8) | both REAL-UP |
+| Arc Pro B50 (`level_zero:1`), host-tiered experts | not measured in this ABBA | 12.9 (13.0, 12.8): NOT a baseline | REAL down, about -3%: llama.cpp-3x8s |
+
+- The B50 TG figure is a regression under bisect. Its gate stays at the base's 13.3 t/s until llama.cpp-3x8s closes.
+- B50 real-text prompt, `-c 8192`, the 4752-token prompt in `inkling/lead/prompt-long-raw.txt`: 135.2 and 136.3 t/s
+  for the prompt and 10.5 t/s for decode. That is the push ABBA of 2026-11-30 (`w-prepush-abba3`). On master
+  `d4afdf0442`, which has no prompt ring for host-tiered NVFP4, the same cell gives 48.4 and 48.6 t/s.
+- B70, `docs/backend/data/inkling2/prompt-1208.txt`, `-c 8192`: 482.1 t/s prompt, 29.3 t/s decode (one run).
+- The default context (1M) does not load on either card yet: the host-tier KV cannot get its pinned buffers
+  (llama.cpp-ri1g).
+
+---
+
 ## MoE executor: Qwen3.8 B70 prefill and the GPT-OSS B50 control (2026-10, llama.cpp-36j0)
 
 The executor cost model and the prefill expert ring (epic `llama.cpp-36j0`) exist to move prompt

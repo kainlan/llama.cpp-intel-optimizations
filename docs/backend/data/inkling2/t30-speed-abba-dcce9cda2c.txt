@@ -1,0 +1,242 @@
+# Inkling Task 30j steps 7, 8, 10 (lead, 2026-12-02). base db401488b3 (inkling/wt-base-t30), new dcce9cda2c (feat/inkling2 = fork/master).
+# Script: inkling/lead/t30j-speed.sh (t7a/abba.sh, 8 reps; runner guards on GPU host backing).
+start 19:55:59  X db401488b3 0 dirty  W dcce9cda2c 0 dirty
+2026-12-02_19:24:21 /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/inkling/wt-base-t30/build/bin/libggml-sycl.so.1.0.0
+2026-11-30_20:12:43 /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt/build/bin/libggml-sycl.so.1.0.0
+[7] abba rc=0
+== arm a  2026-12-02T19:56:03-05:00  shmem=6GB  load=6.87
+== arm b  2026-12-02T19:57:24-05:00  shmem=6GB  load=7.38
+== arm b2  2026-12-02T19:58:43-05:00  shmem=6GB  load=6.39
+== arm a2  2026-12-02T20:00:02-05:00  shmem=6GB  load=7.64
+== inkling b70 rc=0
+== arm a  2026-12-02T20:01:26-05:00  shmem=6GB  load=11.20
+== arm b  2026-12-02T20:02:20-05:00  shmem=6GB  load=13.47
+== arm b2  2026-12-02T20:03:12-05:00  shmem=6GB  load=12.41
+== arm a2  2026-12-02T20:04:03-05:00  shmem=6GB  load=9.57
+== mistral rc=0
+== arm a  2026-12-02T20:04:57-05:00  shmem=6GB  load=11.16
+== arm b  2026-12-02T20:05:53-05:00  shmem=6GB  load=9.16
+== arm b2  2026-12-02T20:06:51-05:00  shmem=6GB  load=6.84
+== arm a2  2026-12-02T20:07:49-05:00  shmem=6GB  load=6.05
+== gptoss rc=0
+== arm a  2026-12-02T20:08:49-05:00  shmem=6GB  load=6.56
+== arm b  2026-12-02T20:10:46-05:00  shmem=6GB  load=8.84
+== arm b2  2026-12-02T20:12:44-05:00  shmem=6GB  load=11.19
+== arm a2  2026-12-02T20:14:48-05:00  shmem=6GB  load=11.67
+== inkling b50 rc=0
+busy samples with any builder or ctest: 0 of 238
+t30-abba-inkling-b70 pp medians a=752.15 b=803.39 b2=799.62 a2=749.64 -> REAL-UP (both above both base)
+t30-abba-inkling-b70 tg medians a=31.49 b=31.91 b2=31.81 a2=31.26 -> REAL-UP (both above both base)
+t30-abba-mistral-b70 pp medians a=3332.84 b=3335.11 b2=3335.74 a2=3338.77 -> NOISE (inside base range)
+t30-abba-mistral-b70 tg medians a=110.86 b=110.86 b2=111.02 a2=111.39 -> NOISE (inside base range)
+t30-abba-gptoss-b50 pp medians a=882.57 b=878.44 b2=873.90 a2=877.28 -> MIXED (one outside, not both on one side)
+t30-abba-gptoss-b50 tg medians a=40.23 b=40.26 b2=40.22 a2=40.19 -> MIXED (one outside, not both on one side)
+t30-abba-inkling-b50-tg tg medians a=13.11 b=12.99 b2=12.82 a2=13.55 -> REAL (both below both base)
+[8] lock take rc=0 20:16:39
+[8-base] backing before 6.1 GiB  load 9.23 9.68 9.84  builders ninja=0 icpx=0
+[8-base] rc=0 peak backing 16.2 GiB
+[8-base] pp: 1208 tokens (    2.25 ms per token,   444.52 tokens per second
+[8-base] tg: 63 runs   (   34.94 ms per token,    28.62 tokens per second
+[8-base] tail: 1, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420,   
+[8-new] backing before 6.8 GiB  load 7.63 9.21 9.67  builders ninja=0 icpx=0
+[8-new] rc=0 peak backing 16.1 GiB
+[8-new] pp: 1208 tokens (    2.07 ms per token,   482.11 tokens per second
+[8-new] tg: 63 runs   (   34.14 ms per token,    29.29 tokens per second
+[8-new] tail: 1, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420,   
+[8] base and new text identical
+[10] kernel-log check done 20:18:11
+lock released rc=0 20:18:11
+
+## abba.log
+quiet (no ninja, icpx, ctest) at 2026-12-02T19:56:00-05:00 after 0s
+host: load average: 6.87, 8.82, 10.72  ninja=0 icpx=0
+driver: libze_intel_gpu.so.1.18.40734
+arm a: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/inkling/wt-base-t30 head=db401488b tracked-changes=0 lib-newer-than-source=yes
+arm b: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt head=dcce9cda2 tracked-changes=0 lib-newer-than-source=yes
+arm b2: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt head=dcce9cda2 tracked-changes=0 lib-newer-than-source=yes
+arm a2: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/inkling/wt-base-t30 head=db401488b tracked-changes=0 lib-newer-than-source=yes
+lock wait: 0s
+== arm a  2026-12-02T19:56:03-05:00  shmem=6GB  load=6.87
+  preflight: drm/0000:04:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=7.28 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 17650  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT a pp512 avg=752.77 t/s stddev=4.20 samples=[755.29 753.54 748.88 750.77 746.92 756.46 759.53 750.74]
+  RESULT a tg128 avg=31.32 t/s stddev=0.48 samples=[30.13 31.47 31.37 31.51 31.60 31.51 31.49 31.49]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm b  2026-12-02T19:57:24-05:00  shmem=6GB  load=7.38
+  preflight: drm/0000:04:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=6.64 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 16503  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT b pp512 avg=803.51 t/s stddev=5.49 samples=[800.46 807.79 802.53 803.90 792.50 808.77 802.89 809.26]
+  RESULT b tg128 avg=31.76 t/s stddev=0.48 samples=[30.59 31.99 32.03 31.94 31.97 31.86 31.89 31.86]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm b2  2026-12-02T19:58:43-05:00  shmem=6GB  load=6.39
+  preflight: drm/0000:04:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=7.33 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 16503  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT b2 pp512 avg=780.47 t/s stddev=55.95 samples=[805.11 806.73 797.50 801.74 795.00 808.73 643.22 785.73]
+  RESULT b2 tg128 avg=31.66 t/s stddev=0.46 samples=[30.53 31.90 31.82 31.80 31.82 31.87 31.78 31.74]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm a2  2026-12-02T20:00:02-05:00  shmem=6GB  load=7.64
+  preflight: drm/0000:04:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=11.65 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 17650  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT a2 pp512 avg=748.41 t/s stddev=5.07 samples=[750.04 749.47 743.03 747.68 739.58 749.82 755.90 751.72]
+  RESULT a2 tg128 avg=31.10 t/s stddev=0.47 samples=[29.97 31.34 31.20 31.25 31.07 31.27 31.36 31.35]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+DONE rc=0 2026-12-02T20:01:23-05:00
+lock released
+== inkling b70 rc=0
+quiet (no ninja, icpx, ctest) at 2026-12-02T20:01:23-05:00 after 0s
+host: load average: 11.74, 9.29, 10.23  ninja=0 icpx=0
+driver: libze_intel_gpu.so.1.18.40734
+arm a: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/inkling/wt-base-t30 head=db401488b tracked-changes=0 lib-newer-than-source=yes
+arm b: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt head=dcce9cda2 tracked-changes=0 lib-newer-than-source=yes
+arm b2: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt head=dcce9cda2 tracked-changes=0 lib-newer-than-source=yes
+arm a2: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/inkling/wt-base-t30 head=db401488b tracked-changes=0 lib-newer-than-source=yes
+lock wait: 0s
+== arm a  2026-12-02T20:01:26-05:00  shmem=6GB  load=11.20
+  preflight: drm/0000:04:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=12.29 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 5281  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT a pp512 avg=3332.77 t/s stddev=7.72 samples=[3327.98 3338.16 3324.04 3346.64 3330.76 3335.77 3323.89 3334.92]
+  RESULT a tg128 avg=110.77 t/s stddev=0.30 samples=[110.06 111.01 110.87 110.85 110.90 110.84 110.88 110.77]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm b  2026-12-02T20:02:20-05:00  shmem=6GB  load=13.47
+  preflight: drm/0000:04:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=12.74 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 5281  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT b pp512 avg=3336.13 t/s stddev=6.18 samples=[3327.33 3344.73 3339.63 3329.35 3335.57 3334.65 3334.43 3343.33]
+  RESULT b tg128 avg=110.81 t/s stddev=0.38 samples=[109.93 111.12 111.12 110.81 111.02 110.90 110.80 110.82]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm b2  2026-12-02T20:03:12-05:00  shmem=6GB  load=12.41
+  preflight: drm/0000:04:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=10.03 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 5281  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT b2 pp512 avg=3334.42 t/s stddev=5.93 samples=[3337.04 3333.14 3336.77 3320.89 3334.72 3340.37 3338.08 3334.35]
+  RESULT b2 tg128 avg=110.95 t/s stddev=0.29 samples=[110.26 111.12 111.19 111.05 111.05 110.96 111.00 110.99]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm a2  2026-12-02T20:04:03-05:00  shmem=6GB  load=9.57
+  preflight: drm/0000:04:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=11.63 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 5281  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT a2 pp512 avg=3337.49 t/s stddev=6.85 samples=[3349.48 3339.81 3327.48 3339.40 3336.85 3339.63 3329.10 3338.13]
+  RESULT a2 tg128 avg=111.34 t/s stddev=0.34 samples=[110.59 111.72 111.60 111.39 111.39 111.41 111.36 111.26]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+DONE rc=0 2026-12-02T20:04:54-05:00
+lock released
+== mistral rc=0
+quiet (no ninja, icpx, ctest) at 2026-12-02T20:04:54-05:00 after 0s
+host: load average: 11.16, 10.48, 10.53  ninja=0 icpx=0
+driver: libze_intel_gpu.so.1.18.40734
+arm a: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/inkling/wt-base-t30 head=db401488b tracked-changes=0 lib-newer-than-source=yes
+arm b: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt head=dcce9cda2 tracked-changes=0 lib-newer-than-source=yes
+arm b2: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt head=dcce9cda2 tracked-changes=0 lib-newer-than-source=yes
+arm a2: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/inkling/wt-base-t30 head=db401488b tracked-changes=0 lib-newer-than-source=yes
+lock wait: 0s
+== arm a  2026-12-02T20:04:57-05:00  shmem=6GB  load=11.16
+  preflight: drm/0000:09:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=9.76 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 5195  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT a pp512 avg=882.00 t/s stddev=14.52 samples=[889.46 881.89 901.69 859.08 876.43 897.48 883.26 866.66]
+  RESULT a tg128 avg=40.21 t/s stddev=0.11 samples=[39.97 40.30 40.23 40.15 40.20 40.30 40.24 40.25]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm b  2026-12-02T20:05:53-05:00  shmem=6GB  load=9.16
+  preflight: drm/0000:09:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=7.37 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 5193  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT b pp512 avg=879.12 t/s stddev=15.21 samples=[889.16 876.70 897.11 852.62 874.01 896.53 880.18 866.63]
+  RESULT b tg128 avg=40.26 t/s stddev=0.17 samples=[39.95 40.41 40.49 40.36 40.30 40.18 40.22 40.19]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm b2  2026-12-02T20:06:51-05:00  shmem=6GB  load=6.84
+  preflight: drm/0000:09:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=6.34 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 5193  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT b2 pp512 avg=869.24 t/s stddev=26.47 samples=[813.43 875.61 896.91 853.30 872.20 892.53 882.49 867.47]
+  RESULT b2 tg128 avg=40.21 t/s stddev=0.17 samples=[39.86 40.40 40.40 40.27 40.15 40.16 40.23 40.21]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm a2  2026-12-02T20:07:49-05:00  shmem=6GB  load=6.05
+  preflight: drm/0000:09:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=6.66 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 5195  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT a2 pp512 avg=877.68 t/s stddev=14.62 samples=[886.46 875.86 898.29 854.55 872.12 892.31 878.70 863.18]
+  RESULT a2 tg128 avg=40.21 t/s stddev=0.16 samples=[39.96 40.40 40.38 40.38 40.20 40.18 40.10 40.10]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+DONE rc=0 2026-12-02T20:08:46-05:00
+lock released
+== gptoss rc=0
+quiet (no ninja, icpx, ctest) at 2026-12-02T20:08:46-05:00 after 0s
+host: load average: 6.56, 8.42, 9.69  ninja=0 icpx=0
+driver: libze_intel_gpu.so.1.18.40734
+arm a: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/inkling/wt-base-t30 head=db401488b tracked-changes=0 lib-newer-than-source=yes
+arm b: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt head=dcce9cda2 tracked-changes=0 lib-newer-than-source=yes
+arm b2: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt head=dcce9cda2 tracked-changes=0 lib-newer-than-source=yes
+arm a2: /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/inkling/wt-base-t30 head=db401488b tracked-changes=0 lib-newer-than-source=yes
+lock wait: 0s
+== arm a  2026-12-02T20:08:49-05:00  shmem=6GB  load=6.56
+  preflight: drm/0000:09:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=9.45 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 15549  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT a tg128 avg=12.48 t/s stddev=1.59 samples=[8.63 12.35 12.77 13.08 13.30 13.14 13.32 13.28]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm b  2026-12-02T20:10:46-05:00  shmem=6GB  load=8.84
+  preflight: drm/0000:09:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=11.81 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 15118  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT b tg128 avg=12.96 t/s stddev=0.09 samples=[12.76 12.94 13.02 12.98 12.90 13.01 13.03 13.04]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm b2  2026-12-02T20:12:44-05:00  shmem=6GB  load=11.19
+  preflight: drm/0000:09:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=12.88 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 15118  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT b2 tg128 avg=12.80 t/s stddev=0.09 samples=[12.60 12.90 12.77 12.83 12.79 12.80 12.83 12.84]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+== arm a2  2026-12-02T20:14:48-05:00  shmem=6GB  load=11.67
+  preflight: drm/0000:09:00.0/vram0 holds 39 MiB
+  arm env: none  builders: ninja=0 icpx=0
+  arm end: load=9.46 builders: ninja=0 icpx=0  (a builder at either end makes this arm's tg a lower bound)
+  rc=0  err lines: 15549  refusals: 0  tripwire: 0  abort lines: 0
+  RESULT a2 tg128 avg=13.52 t/s stddev=0.14 samples=[13.20 13.53 13.47 13.62 13.57 13.59 13.61 13.54]
+  settle: shmem=6GB
+  kernel fault lines since start: 0
+DONE rc=0 2026-12-02T20:16:37-05:00
+lock released
+== inkling b50 rc=0
+busy samples with any builder or ctest: 0 of 238
+t30-abba-inkling-b70 pp medians a=752.15 b=803.39 b2=799.62 a2=749.64 -> REAL-UP (both above both base)
+t30-abba-inkling-b70 tg medians a=31.49 b=31.91 b2=31.81 a2=31.26 -> REAL-UP (both above both base)
+t30-abba-mistral-b70 pp medians a=3332.84 b=3335.11 b2=3335.74 a2=3338.77 -> NOISE (inside base range)
+t30-abba-mistral-b70 tg medians a=110.86 b=110.86 b2=111.02 a2=111.39 -> NOISE (inside base range)
+t30-abba-gptoss-b50 pp medians a=882.57 b=878.44 b2=873.90 a2=877.28 -> MIXED (one outside, not both on one side)
+t30-abba-gptoss-b50 tg medians a=40.23 b=40.26 b2=40.22 a2=40.19 -> MIXED (one outside, not both on one side)
+t30-abba-inkling-b50-tg tg medians a=13.11 b=12.99 b2=12.82 a2=13.55 -> REAL (both below both base)

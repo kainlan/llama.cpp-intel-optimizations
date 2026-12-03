@@ -1,0 +1,77 @@
+# Inkling Task 30j steps 1, 2 and 5 (lead, 2026-12-02), W dcce9cda2c. Script: inkling/lead/t30j-device.sh
+lock take rc=0 19:22:26
+ 19:22:26 up 4 days,  6:39,  5 users,  load average: 50.99, 18.61, 8.59
+W dcce9cda2c 0 dirty
+driver: libze_intel_gpu.so.1.18.40734
+GGML_SYCL:BOOL=ON
+ldd sycl libs: 2
+[S2] backing before: 7.3 GiB  19:22:31  load 52.27 19.41 8.90
+[S2] rc=0 100% tests passed, 0 tests failed out of 7
+[b70] backing before: 6.3 GiB  19:23:08  load 57.93 24.56 11.02
+[b70] rc=1 peak backing=28.2 GiB
+[b70] backing after: 7.5 GiB
+[b70] rc=1  150637 term: 0  counts to 10: 0
+0.02.718.206 W [PLACEMENT] KV context room on device 0: refused for every layer without weighing: the routed experts include bf16/nvfp4, with no measured CPU rate, so none of the 32912.0 MB for n_ctx_context=1048576 over planner n_ctx=512 (
+0.03.392.369 W [PLACEMENT] KV context room on device 0: refused for every layer without weighing: the routed experts include bf16/nvfp4, with no measured CPU rate, so none of the 32912.0 MB for n_ctx_context=1048576 over planner n_ctx=512 (
+0.06.151.477 W load_tensors: [LOAD-PLAN] compute slot on device 0: probe bound 1095.7 MiB reserved in RUNTIME, admitted 1095.7 MiB (1 of 1 recorded); measured at n_ctx 1048576 ubatch 512, the context and micro-batch this load was told (the 
+0.54.891.816 W [HOSTMEM] phase=load-end | process: rss_anon=0.61 rss_file=20.47 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 8.00 GB zones(used/cap GB): dev0{pool=8.00 GB chunks=4 WEIGHT=0.00/0.06 KV=0.00/0.06 STAGING=0.00/2.55 SCRATCH
+0.54.894.140 W [FILE-MAPPED] counters: stream_dma_refusals=0 device_copies_outside_materialization=0
+0.54.929.025 W [SYCL-PLAN] KV overflow re-placed to host tier: 7 layer(s) demoted, 0 SWA (28672.0 MB host KV, layers 11..47) on device 0 for n_ctx=1048576; the device has 4817.3 MB free for KV. Their KV lives in host memory and their attent
+1.00.926.775 E [UNIFIED-ALLOC] allocation failed: 2147483648 bytes, tier=host_pinned. All inference allocations must go through the unified cache zone system. Consider increasing host zone budgets or enabling dynamic pool growth.
+1.00.926.776 E [SYCL] FATAL: host buffer alloc (2048.0 MB) failed — cannot allocate host buffer. All host buffers must be USM-pinned for GPU DMA access.
+1.00.926.778 E ggml_backend_buft_alloc_buffer_n_default: failed to allocate SYCL_KV_Host buffer of size 2147483648
+1.00.967.346 E llama_init_from_model: failed to initialize the context: failed to allocate buffer for kv cache
+1.00.967.367 E cmn  common_init_: failed to create context with model '/models/Inkling-2-Mini-UD-Q8_K_XL.gguf'
+1.00.967.368 E cmn  common_init_: failed to create context with model '/models/Inkling-2-Mini-UD-Q8_K_XL.gguf'
+1.00.967.376 E llama_completion: error: unable to create context
+1.01.598.338 W [FILE-MAPPED] counters: stream_dma_refusals=0 device_copies_outside_materialization=0
+[b50] backing before: 7.4 GiB  19:24:19  load 49.11 29.01 13.56
+[b50] rc=1 peak backing=32.6 GiB
+[b50] backing after: 7.2 GiB
+[b50] rc=1  150637 term: 0  counts to 10: 0
+0.02.428.583 W [SYCL-PLAN] MoE window ring room on device 0: held 364.5 MB in the WEIGHT zone before the routed experts for the prompt phase's window ring (128 slots x 2.85 MB, 64 per region, sized in 2 round(s)); it cost 363.1 MB of device
+0.02.431.757 W [PLACEMENT] KV context room on device 0: refused for every layer without weighing: the routed experts include bf16/nvfp4, with no measured CPU rate, so none of the 32912.0 MB for n_ctx_context=1048576 over planner n_ctx=512 (
+0.02.808.311 W [SYCL-PLAN] MoE window ring room on device 0: held 364.5 MB in the WEIGHT zone before the routed experts for the prompt phase's window ring (128 slots x 2.85 MB, 64 per region, sized in 2 round(s)); it cost 367.3 MB of device
+0.02.810.054 W [PLACEMENT] KV context room on device 0: refused for every layer without weighing: the routed experts include bf16/nvfp4, with no measured CPU rate, so none of the 32912.0 MB for n_ctx_context=1048576 over planner n_ctx=512 (
+0.07.572.398 W load_tensors: [LOAD-PLAN] compute slot on device 0: probe bound 935.0 MiB reserved in RUNTIME, admitted 935.0 MiB (1 of 1 recorded); measured at n_ctx 1048576 ubatch 512, the context and micro-batch this load was told (the tr
+1.08.190.754 W [HOSTMEM] phase=load-end | process: rss_anon=0.61 rss_file=21.50 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 22.00 GB zones(used/cap GB): dev0{pool=22.00 GB chunks=11 WEIGHT=10.87/10.94 KV=0.00/0.06 STAGING=0.00/2.55 SC
+1.08.192.199 W [FILE-MAPPED] counters: stream_dma_refusals=0 device_copies_outside_materialization=0
+1.08.204.390 W [SYCL-PLAN] KV overflow re-placed to host tier: 8 layer(s) demoted, 0 SWA (32768.0 MB host KV, layers 5..47) on device 0 for n_ctx=1048576; the device has 463.7 MB free for KV. Their KV lives in host memory and their attentio
+1.08.795.631 E [UNIFIED-ALLOC] allocation failed: 2147483648 bytes, tier=host_pinned. All inference allocations must go through the unified cache zone system. Consider increasing host zone budgets or enabling dynamic pool growth.
+1.08.795.632 E [SYCL] FATAL: host buffer alloc (2048.0 MB) failed — cannot allocate host buffer. All host buffers must be USM-pinned for GPU DMA access.
+1.08.795.634 E ggml_backend_buft_alloc_buffer_n_default: failed to allocate SYCL_KV_Host buffer of size 2147483648
+1.08.806.238 E llama_init_from_model: failed to initialize the context: failed to allocate buffer for kv cache
+1.08.806.251 E cmn  common_init_: failed to create context with model '/models/Inkling-2-Mini-UD-Q8_K_XL.gguf'
+1.08.806.252 E cmn  common_init_: failed to create context with model '/models/Inkling-2-Mini-UD-Q8_K_XL.gguf'
+1.08.806.258 E llama_completion: error: unable to create context
+1.09.424.634 W [FILE-MAPPED] counters: stream_dma_refusals=0 device_copies_outside_materialization=0
+kernel-log check done 19:25:40
+lock released rc=0 19:25:40
+
+## S2 ctest log
+Test project /home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/upstream-merge/wt/build
+    Start  218: sycl-fattn-rel-bucket
+1/7 Test  #218: sycl-fattn-rel-bucket .....................   Passed    0.01 sec
+    Start  625: test-inkling2-rel-attn-alloc
+2/7 Test  #625: test-inkling2-rel-attn-alloc ..............   Passed    1.46 sec
+    Start  626: test-flash-attn-rel-bias
+3/7 Test  #626: test-flash-attn-rel-bias ..................   Passed   23.42 sec
+    Start 1104: test-sycl-fattn-src-slots-source
+4/7 Test #1104: test-sycl-fattn-src-slots-source ..........   Passed    4.63 sec
+    Start 1105: test-sycl-fattn-rel-bias-source
+5/7 Test #1105: test-sycl-fattn-rel-bias-source ...........   Passed    2.42 sec
+    Start 1106: test-flash-attn-rel-bias-decline-source
+6/7 Test #1106: test-flash-attn-rel-bias-decline-source ...   Passed    2.60 sec
+    Start 1107: test-inkling2-rel-switch-source
+7/7 Test #1107: test-inkling2-rel-switch-source ...........   Passed    1.68 sec
+
+100% tests passed, 0 tests failed out of 7
+
+Label Time Summary:
+fattn            =   0.01 sec*proc (1 test)
+hostonly         =  24.89 sec*proc (3 tests)
+python           =  11.33 sec*proc (4 tests)
+source-assert    =  11.33 sec*proc (4 tests)
+sycl             =   7.05 sec*proc (3 tests)
+
+Total Test time (real) =  36.26 sec
