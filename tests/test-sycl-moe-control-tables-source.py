@@ -11,6 +11,15 @@ only its own MUL_MAT_ID nodes, so sizing from it under-counts every expert tenso
 tensor several nodes use. The sizing reads the device's published requirement and gives no block (a WARN that names
 it) when that is not the layout's total, so the request can never ask the zone for more than the plan put there.
 
+Each of the block's requests is a device request in the RUNTIME zone that a miss refuses by name
+(must_device, prefer_vram_zone = RUNTIME, forbid_vram_zone_spill): the consumers read the block as device memory, so
+it may not land on the host, and the zone counted it, so it may not leave the zones.
+
+The block lives until the last model is released: the cache's last release drops it once, behind the barrier its
+device work waited for and after the oneDNN pair, before the drain that frees what the drop queues. A zoned block kept
+past that point would hold the arena it lives in, and the release would leave the arena reserved. It is freed nowhere
+else, and the free takes the handles out under its lock and drops them after it.
+
 Host-only text assertions, no SYCL device. llama_test_pytest hands this file to pytest.main(), so the checks live inside
 test_*() functions. Checks read COMMENT-STRIPPED, whitespace-normalised text. Each check has a mutation witness that
 applies the regression it guards and must make the check fail.
@@ -21,6 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GS_RAW = (ROOT / "ggml/src/ggml-sycl/ggml-sycl.cpp").read_text()
+UC_RAW = (ROOT / "ggml/src/ggml-sycl/unified-cache.cpp").read_text()
 
 _LEXEME_RE = re.compile(
     r'"(?:\\.|[^"\\\n])*"'  # string literal (kept)
@@ -47,6 +57,14 @@ def code(src: str) -> str:
 
 
 GS = code(GS_RAW)
+UC = code(UC_RAW)
+# The backend's other C++ sources, its tests excluded: a free called from any of them is a second release site.
+_NAMED = ("ggml-sycl.cpp", "unified-cache.cpp")
+OTHER_SOURCES = [
+    code(p.read_text())
+    for p in sorted((ROOT / "ggml/src/ggml-sycl").rglob("*"))
+    if p.suffix in (".cpp", ".hpp", ".h") and "tests" not in p.relative_to(ROOT).parts and p.name not in _NAMED
+]
 
 
 def block_at(text: str, start: int) -> str:
@@ -153,11 +171,75 @@ def check_sized_from_plan(gs: str) -> list:
     return out
 
 
+PREALLOC_SIG = "bool moe_preallocate_inference_buffers(int device_id, const moe_buffer_params & params)"
+FREE_SIG = "void moe_free_inference_buffers(int device_id)"
+MEMBER_SIG = ("unified_cache_last_release unified_cache::release_for_no_live_model(const char * site, "
+              "unified_cache_release_cause cause) noexcept")
+ZONED = (
+    "req.intent.constraints.must_device = true;",
+    "req.intent.constraints.prefer_vram_zone = vram_zone_id::RUNTIME;",
+    "req.intent.constraints.forbid_vram_zone_spill = true;",
+)
+REQUEST_TAIL = "alloc_handle moe_owner{}; if (!unified_alloc(req, &moe_owner) || !moe_owner.ptr) { return false; }"
+FREE_CALL = "moe_free_inference_buffers(dev_id);"
+BARRIER = "submit_barrier_all().wait();"
+PAIR_REFUSED = "return unified_cache_last_release::PAIR_HELD; }"
+DRAIN = "process_deferred_frees_public(reclaim_scope::ALL_READY);"
+FREE_LOCK = "std::lock_guard<std::mutex> lock(g_moe_buffers_mutex);"
+FREE_CALL_RE = re.compile(r"(?<!void )\bmoe_free_inference_buffers\(")
+
+
+def check_request_zoned(uc: str) -> list:
+    body = fn_body(uc, PREALLOC_SIG)
+    if not body:
+        return ["moe_preallocate_inference_buffers is missing"]
+    out = []
+    if body.count("alloc_request req{};") != 1 or body.count("unified_alloc(") != 1:
+        out.append("the block's buffers are not asked for through the one request")
+    if not ordered(body, "alloc_request req{};", "req.intent.role = alloc_role::CONTROL;", *ZONED, REQUEST_TAIL):
+        out.append("the block's request is not a device request in the RUNTIME zone that a miss refuses by name")
+    for spill in ("vram_zone_id::COUNT", "spill_to_kv_zone_before_raw", "forbid_vram_zone_spill = false"):
+        if spill in body:
+            out.append(f"the block's request can leave the RUNTIME zone: {spill}")
+    return out
+
+
+def check_released_at_last_release(uc: str, gs: str, others=None) -> list:
+    member = fn_body(uc, MEMBER_SIG)
+    free = fn_body(uc, FREE_SIG)
+    if not member or not free:
+        return ["the cache's last release member or the MoE buffers' free is missing"]
+    out = []
+    if member.count(FREE_CALL) != 1 or not ordered(member, BARRIER, PAIR_REFUSED, FREE_CALL, DRAIN):
+        out.append("the last release does not drop the MoE inference buffers once, behind its barrier and the pair, "
+                   "before its drain")
+    # Every call in the backend's sources: the definition and the declaration are the two names after "void ".
+    sources = (uc, gs, *(OTHER_SOURCES if others is None else others))
+    if sum(len(FREE_CALL_RE.findall(src)) for src in sources) != 1:
+        out.append("the MoE inference buffers are freed somewhere other than the last release")
+    k = free.find(FREE_LOCK)
+    locked = block_at(free, free.rfind("{", 0, k)) if k != -1 else ""
+    if not locked or locked == free or not ordered(free, "moe_inference_buffers released;", locked):
+        out.append("the MoE buffers' free does not take the handles out in a block of its own under its lock")
+    elif not ordered(locked, FREE_LOCK, "released = std::move(g_moe_buffers[device_id]);",
+                     "g_moe_buffers[device_id] = {};"):
+        out.append("the MoE buffers' free does not move the handles out under its lock")
+    return out
+
+
 # ---- the checks on the tree ----
 
 
 def test_block_is_sized_from_the_plans_control_layout():
     assert check_sized_from_plan(GS) == []
+
+
+def test_block_request_is_refused_by_name_in_the_runtime_zone():
+    assert check_request_zoned(UC) == []
+
+
+def test_block_is_dropped_at_the_last_release():
+    assert check_released_at_last_release(UC, GS) == []
 
 
 # ---- mutation witnesses: each applies the regression its check guards ----
@@ -194,6 +276,49 @@ def test_witness_block_allocated_outside_the_planned_branch():
     assert k != -1, "witness anchor: the planned branch"
     m = mutate_in(GS, INIT_SIG, f"if ({SIZE_CALL}) {{", f"(void) {SIZE_CALL}; {{")
     assert check_sized_from_plan(m)
+
+
+def test_witness_request_may_land_on_the_host():
+    assert check_request_zoned(mutate_in(UC, PREALLOC_SIG, ZONED[0], ""))
+
+
+def test_witness_request_outside_the_zones():
+    m = mutate_in(UC, PREALLOC_SIG, ZONED[1], "req.intent.constraints.prefer_vram_zone = vram_zone_id::COUNT;")
+    assert check_request_zoned(m)
+
+
+def test_witness_request_may_spill_on_a_miss():
+    assert check_request_zoned(mutate_in(UC, PREALLOC_SIG, ZONED[2], ""))
+
+
+def test_witness_last_release_keeps_the_block():
+    assert check_released_at_last_release(mutate_in(UC, MEMBER_SIG, FREE_CALL, ""), GS)
+
+
+def test_witness_block_dropped_after_the_drain():
+    m = mutate_in(UC, MEMBER_SIG, FREE_CALL, "")
+    assert check_released_at_last_release(mutate_in(m, MEMBER_SIG, DRAIN, DRAIN + " " + FREE_CALL), GS)
+
+
+def test_witness_block_dropped_before_the_barrier():
+    m = mutate_in(UC, MEMBER_SIG, FREE_CALL, "")
+    assert check_released_at_last_release(mutate_in(m, MEMBER_SIG, BARRIER, FREE_CALL + " " + BARRIER), GS)
+
+
+def test_witness_block_freed_at_another_site():
+    m = mutate_in(GS, INIT_SIG, "moe_params.n_embd =", "ggml_sycl::moe_free_inference_buffers(device); "
+                  "moe_params.n_embd =")
+    assert check_released_at_last_release(UC, m)
+
+
+def test_witness_block_freed_in_another_source():
+    others = OTHER_SOURCES + ["void f() { ggml_sycl::moe_free_inference_buffers(0); }"]
+    assert check_released_at_last_release(UC, GS, others)
+
+
+def test_witness_block_dropped_under_the_lock():
+    m = mutate_in(UC, FREE_SIG, "moe_inference_buffers released; {", "{ moe_inference_buffers released;")
+    assert check_released_at_last_release(m, GS)
 
 
 if __name__ == "__main__":
