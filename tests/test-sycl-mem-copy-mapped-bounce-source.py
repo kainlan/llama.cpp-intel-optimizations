@@ -19,9 +19,10 @@ mem-ops.hpp:
     mem_copy_submit, the terminal stage with its retry sleep), and none notes a staged copy: the staged-copy census
     counts mem_copy_submit's synchronous staged branches only. Each calls nothing outside its reviewed list, and the
     body and the copy in one call make exactly their reviewed number of statements, each pinned as written (an
-    assert term by term, with no term added), so a wait cannot hide in a helper, in a call with template
-    arguments, in an initializer, in an added assert term or in the destructor of a local or a temporary of a new
-    type; the hold, whose destructor runs on every exit of the body after it, is read the same way;
+    assert term by term, with no term added; any other as a whole statement, with nothing folded in front of it),
+    so a wait cannot hide in a helper, in a call with template arguments, in an initializer, in an added assert
+    term, in front of a statement or in the destructor of a local or a temporary of a new type; the hold, whose
+    destructor runs on every exit of the body after it, is read against its own list and its own statement count;
   - the body's contract: three resolves, the three ranges (destination, source, stage) and one assert that requires
     a non-zero size, a device destination, a host source whose retained owner is FILE_MAPPED and a host stage whose
     retained owner is HOST_PINNED on the destination's device (pinned memory is USM only in the context that
@@ -139,6 +140,7 @@ ONCE = ("begin_retained_handle_publish", "file_mapping_copy_queue", "mem_copy_di
 # after the reading the call lists ask for.
 STAGED_STATEMENTS = 19
 WRAP_STATEMENTS = 12
+HOLD_STATEMENTS = 5
 
 TICKET = "auto publish_ticket = begin_retained_handle_publish();"
 RESOLVES = ("const resolved_ptr d = dst.resolve();", "const resolved_ptr s = src.resolve();")
@@ -212,7 +214,14 @@ def find_once(body: str, needle: str, what: str, errors: list) -> int:
     if n != 1:
         errors.append("%s: wants %r exactly once, found %d" % (what, needle, n))
         return -1
-    return body.find(needle)
+    at = body.find(needle)
+    # Every needle is a whole statement. One that does not start a statement has an expression folded in front of it
+    # (`settle<0>(deps), <needle>`): no new statement, and a call with template arguments is no `name(` token.
+    if body[at - 2:at] not in ("{ ", "; ", "} "):
+        errors.append("%s: %r does not start a statement (%r is folded in front of it): a call the reviewed list "
+                      "cannot see could hide there" % (what, needle, body[max(0, at - 40):at]))
+        return -1
+    return at
 
 
 def no_wait(body: str, allowed: tuple, who: str, errors: list) -> None:
@@ -395,6 +404,7 @@ def check_hold(code: str, errors: list) -> None:
         if needle not in hold:
             errors.append("ownership: the hold can be copied, so two copies would keep the same owners (%r)" % needle)
     no_wait(hold, HOLD_CALLS, "the hold, on every exit of the body,", errors)
+    statements(hold, HOLD_STATEMENTS, "the hold, on every exit of the body,", errors)
 
 
 def check(mo: str, moh: str) -> list:
@@ -632,6 +642,22 @@ def mutants() -> dict:
         "the copy in one call's assert reduced to its refusal term": sub(
             WRAP + r"GGML_ASSERT\(refused != nullptr && ",
             r"\1GGML_ASSERT(refused != nullptr || false && refused != nullptr && "),
+        # The same, folded in front of a statement the body already makes, or added to the hold's destructor.
+        "the deps waited through a template call folded in front of the note": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(FN + r"(\n    )(unified_cache_file_mapped_device_copy_note\()", r"\1\2settle_deps<0>(deps), \3")),
+        "the copy in one call waits through a template call folded in front of *refused = false": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(WRAP + r"(\n    )(\*refused = false;)", r"\1\2settle_deps<0>(deps), \3")),
+        "the hold's destructor waits through a template call": chain(
+            sub(r"(\nstruct mem_copy_owners_hold \{)",
+                r"\ntemplate <int N> static void settle_deps(const std::vector<sycl::event> & deps) {\n"
+                r"    for (sycl::event e : deps) {\n        e.wait();\n    }\n}\n\1"),
+            sub(r"(\n                owners\.size\(\)\);\n        \})", r"\1\n        settle_deps<0>({});")),
     }
 
 
