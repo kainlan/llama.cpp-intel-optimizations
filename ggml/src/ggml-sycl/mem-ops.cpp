@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 #include "ggml-impl.h"
+#include "scratch-test-mutant.hpp"
 #include "sycl-kernel-profiler.hpp"
 
 #include <algorithm>
@@ -1340,6 +1341,12 @@ struct mem_copy_owners_hold {
     mem_copy_owners_hold & operator=(const mem_copy_owners_hold &) = delete;
 
     ~mem_copy_owners_hold() {
+#if defined(GGML_SYCL_SCRATCH_MUTANTS)
+        // The hold as a plain struct: a throw's owners go with it while the queued copy may still read them.
+        if (scratch_test_mutant_on(scratch_test_mutant::HOLD_PARKS_NOTHING)) {
+            return;
+        }
+#endif
         if (!owners.empty() && !keep_handles_after_failed_wait(owners)) {
             GGML_LOG_ERROR(
                 "[MEM-OPS] %zu owners of a submitted copy could not be kept after a throw; they are released\n",
@@ -1449,6 +1456,12 @@ sycl::event mem_copy_from_file_mapping_async(const mem_handle &               ds
     mem_handle stage;
     if (!mem_copy_file_mapping_stage_alloc(dst.device(), size, queue, &stage)) {
         *refused = true;
+#if defined(GGML_SYCL_SCRATCH_MUTANTS)
+        // A refusal the caller is not told of: it takes the empty event for its copy's.
+        if (scratch_test_mutant_on(scratch_test_mutant::REFUSAL_UNREPORTED)) {
+            *refused = false;
+        }
+#endif
         return sycl::event{};
     }
     return mem_copy_from_file_mapping_staged_async(dst, dst_offset, src, src_offset, size, stage, 0, queue, deps, file,

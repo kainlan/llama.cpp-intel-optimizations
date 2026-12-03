@@ -9529,7 +9529,13 @@ if not [l for l in compiled.splitlines() if "failpoint" in l.lower()]:
     ggml_sycl_scratch_return_test(test-sycl-file-mapped-stream-refusal TIMEOUT 120 MUTANTS
         refusal-after-copy-fn with-copy-fn
             "FAIL \\[with-copy-fn\\] stream_dma over a FILE_MAPPED view with a copy_fn was not refused")
-    ggml_sycl_scratch_return_test(test-sycl-file-mapped-bounce TIMEOUT 120)
+    # The file-mapping copy's two exits no other case reaches: the owner hold made a plain struct parks nothing when the
+    # publication throws, and a refused stage left unreported reads as a copy.
+    ggml_sycl_scratch_return_test(test-sycl-file-mapped-bounce TIMEOUT 120 MUTANTS
+        hold-parks-nothing publication-throws
+            "FAIL \\[publication-throws\\] the parked-handle count rose by 0 after the publication threw, expected 3"
+        refusal-unreported refused
+            "FAIL \\[refused\\] mem_copy_from_file_mapping_async did not set \\*refused when its stage was refused")
     ggml_sycl_scratch_return_test(test-sycl-file-mapped-expert-owner TIMEOUT 120)
     ggml_sycl_scratch_return_test(test-sycl-file-mapped-resolve-abort TIMEOUT 120)
     # register_host_expert and register_host_weight refuse a pointer no registry knows (§4.8, §7 C6). It reads no

@@ -6057,7 +6057,8 @@ I-5, §F2). It is the commit that changes every SYCL load.
     nothing; a retained-handle publication that throws after the copy is
     queued leaves the destination, the source and the stage parked by the
     copy's owner hold (the parked count rises by 3), and the queued copy
-    lands.
+    lands. Mutants: the hold as a plain struct, which parks nothing; a
+    refused stage that leaves `*refused` false.
   - `test-sycl-file-mapped-expert-owner`: `register_host_expert` over a mapped
     slice stores the owner, and the mapping outlives the buffer while an entry
     holds it.
