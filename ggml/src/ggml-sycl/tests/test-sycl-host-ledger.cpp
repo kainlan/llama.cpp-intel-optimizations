@@ -89,6 +89,7 @@ void ledger_settle() {
         host_ledger_credit(committed);
     }
     ggml_sycl_test_host_ledger_store_budget(0);
+    ggml_sycl_test_host_ledger_seed_pinned_share(UINT64_MAX);
     log_clear();
 }
 
@@ -629,6 +630,44 @@ arm_result arm_r() {
     expect(r, host_ledger_room() == 40, "a second read gives the same room");
     ggml_sycl_test_host_ledger_store_budget(50);
     expect(r, host_ledger_room() == 0, "a budget below committed is no room, never a wrapped one");
+    ledger_settle();
+    return r;
+}
+
+// (s) host_ledger_room() less the pinned growth since the budget's sample (Inkling Task 31b): the pinned pools charge
+// no ledger bytes, and the budget took off the pinned share only as the load's sample read it, so a pool that grew
+// after that sample (a zone configured for the plan) holds host memory the budget still counts as room. The room drops
+// by that growth, saturating at 0, and never rises when the share falls below the sample.
+// Engagement: the stored budget is the sample's computed one, and the room with the share at the sample is budget less
+// committed. Mutants: the growth ignored (the room stays 20 GiB); the growth against 0 instead of the sample (16 GiB at
+// the sample's own share); unsigned subtraction (a growth above the room, or a share below the sample, wraps).
+arm_result arm_s() {
+    arm_result r;
+    ledger_settle();
+    host_budget_sample s{};
+    s.total_bytes     = 64 * GiB;  // pct 100: pct_cap 64 GiB; host_headroom 16 GiB
+    s.available_bytes = 40 * GiB;
+    s.budget_pct      = 100;
+    s.pinned_bytes    = 4 * GiB;
+    ggml_sycl_test_host_ledger_seed_pinned_share(4 * GiB);
+    // min(64 - 4, 0 + (40 - 16)) GiB
+    if (host_ledger_store_budget(s) != 24 * GiB) {
+        void_arm(r, "the stored budget is not the sample's computed 24 GiB");
+    }
+    if (!charge(4 * GiB).charged) {
+        void_arm(r, "the arm could not charge its baseline");
+    }
+    if (host_ledger_room() != 20 * GiB) {
+        void_arm(r, "with the share at the sample the room is not budget 24 GiB less committed 4 GiB");
+    }
+    ggml_sycl_test_host_ledger_seed_pinned_share(7 * GiB);
+    expect(r, host_ledger_room() == 17 * GiB,
+           "a pinned share 3 GiB above the sample's drops the room by 3 GiB, to " + num(host_ledger_room()));
+    ggml_sycl_test_host_ledger_seed_pinned_share(30 * GiB);
+    expect(r, host_ledger_room() == 0, "a pinned growth above the room is no room, never a wrapped one");
+    ggml_sycl_test_host_ledger_seed_pinned_share(1 * GiB);
+    expect(r, host_ledger_room() == 20 * GiB, "a pinned share below the sample's does not raise the room");
+    expect(r, host_ledger_committed() == 4 * GiB, "reading the room charges nothing");
     ledger_settle();
     return r;
 }
@@ -1198,6 +1237,7 @@ int main(int argc, char ** argv) {
         { "h: a budget below committed and an overflowing sum both refuse; the credit saturates", arm_h },
         { "i: the budget function saturates and the override caps it",                            arm_i },
         { "r: the room for a HOST_CPU charge is budget less committed, saturating, read only",    arm_r },
+        { "s: the room drops by the pinned growth since the budget's sample, never rises",        arm_s },
         { "plan terms: the commit terms are what configuring the zones commits",                  leg_t },
         { "zone check: growth past the plan logs one [HOST-PLAN-BUG] naming both numbers",        leg_c },
         { "re-plan, KV: the KV refresh carries host KV on HOST_CPU, not in the pinned KV zone",   leg_k },

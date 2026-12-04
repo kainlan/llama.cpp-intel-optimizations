@@ -2654,6 +2654,9 @@ GGML_BACKEND_API bool ggml_sycl_test_host_ledger_hook(int32_t point, ggml_sycl_t
 // Seeds the stored budget without counting a store, so a store count read after seeding is still 0. The seeded budget
 // is not the headroom refusal: the refusal's flag is cleared, and the stored sample's figures are kept.
 GGML_BACKEND_API void ggml_sycl_test_host_ledger_store_budget(uint64_t budget);
+// Seeds the pinned share the ledger reads (the bytes the pinned pools hold) in place of the live sum over the caches,
+// which a host-only fixture cannot grow; UINT64_MAX restores the live sum.
+GGML_BACKEND_API void ggml_sycl_test_host_ledger_seed_pinned_share(uint64_t bytes);
 // The committed bytes; the budget stores made by the pass scope's store (the setter's are not counted); and the sum of
 // charged_bytes over the live HOST_CPU registry rows. Each returns false, writing nothing, for a null pointer.
 GGML_BACKEND_API bool ggml_sycl_test_host_ledger_committed(uint64_t * committed);

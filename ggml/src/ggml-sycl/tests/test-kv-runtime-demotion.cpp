@@ -3354,6 +3354,48 @@ static int case_t31b_host_room_budget_path() {
     return 0;
 }
 
+// Inkling Task 31b: a host-room refusal of the residency fit names the device whose demotion took the host tier over
+// the room, and names none only when no device was fitted. Each device's fit counts the whole host tier so far, so
+// with a device list the fit of that device refuses; the check after the loop refuses only for an empty device list,
+// where the load's own host-tier layers are over the room. Mutants: the refusal naming the first device, or the last
+// device fitted rather than the one that overflowed; an empty device list admitting host-tier KV over the room.
+static int case_t31b_host_room_refusal_device() {
+    const size_t gib   = 1024ull * 1024ull * 1024ull;
+    const size_t slack = kv_host_alloc_slack_per_layer;
+
+    // Two devices of four 1 GiB layers. Device 0 demotes one layer (inside the room), device 1 two more (over it).
+    kv_residency_input in;
+    in.load_kv_device = { 0, 0, 0, 0, 1, 1, 1, 1 };
+    in.layer_kv_bytes.assign(8, gib);
+    in.swa_layer_mask.assign(8, 0);
+    in.devices   = { 0, 1 };
+    in.available = { 3 * gib + 4 * kv_alloc_slack_per_layer, 2 * gib + 4 * kv_alloc_slack_per_layer };
+    in.host_room = 2 * gib + 2 * slack;
+
+    const kv_residency_result over = plan_runtime_kv_residency(in);
+    CHECK(!over.fits && !over.host_fits, "t31b device: three host-tier layers do not fit two layers' room");
+    CHECK_EQ(over.refused_device, 1, "t31b device: device 1's demotion took the host tier over the room");
+    CHECK_EQ(over.per_device.size(), 2, "t31b device: device 0 was fitted inside the room first");
+    CHECK_EQ(over.per_device[0].demoted_layers.size(), 1, "t31b device: device 0 demoted one layer");
+    CHECK_EQ(over.host_need_bytes, 3 * gib + 3 * slack, "t31b device: the need counts both devices' demotions");
+
+    in.host_room = 3 * gib + 3 * slack;
+    CHECK(plan_runtime_kv_residency(in).fits, "t31b device: the exact room for three layers fits");
+
+    // No device fitted: the load's two host-tier layers alone are over one layer's room.
+    kv_residency_input none;
+    none.load_kv_device = { -1, -1, 0 };
+    none.layer_kv_bytes.assign(3, gib);
+    none.swa_layer_mask.assign(3, 0);
+    none.host_room                   = gib + slack;
+    const kv_residency_result loaded = plan_runtime_kv_residency(none);
+    CHECK(!loaded.fits && !loaded.host_fits, "t31b device: no device fitted, the load's host tier is over the room");
+    CHECK_EQ(loaded.refused_device, -1, "t31b device: no device fitted, none is named");
+    CHECK_EQ(loaded.host_need_bytes, 2 * gib + 2 * slack, "t31b device: the load's host-tier layers are the need");
+    case_figure("device %d refused", over.refused_device);
+    return 0;
+}
+
 // Runs a case unless KRT_ONLY names another one (a RED capture runs one case alone).
 static int run_case(const char * name, int (*fn)()) {
     const char * only = std::getenv("KRT_ONLY");
@@ -4360,6 +4402,9 @@ int main() {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_budget_path", case_t31b_host_room_budget_path)) {
+        return rc;
+    }
+    if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {
         return rc;
     }
     std::printf("test-kv-runtime-demotion: all ok\n");

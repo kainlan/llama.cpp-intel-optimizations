@@ -1351,6 +1351,8 @@ static host_ledger_yielder_slot g_host_ledger_yielders[2 * GGML_SYCL_MAX_DEVICES
 // The charge-protocol seams (th32 §11 T2): one hook per point, and the count of budget stores the pass scope made.
 static std::atomic<ggml_sycl_test_host_ledger_hook_fn> g_test_host_ledger_hooks[GGML_SYCL_TEST_HOST_LEDGER_POINT_COUNT];
 static std::atomic<uint64_t>                           g_test_host_ledger_stores{ 0 };
+// The seeded pinned share, or UINT64_MAX for the live sum (ggml_sycl_test_host_ledger_seed_pinned_share).
+static std::atomic<uint64_t>                           g_test_host_ledger_pinned_share_seed{ UINT64_MAX };
 
 static int32_t host_ledger_hook_fire(int32_t point, int32_t arg) {
     const ggml_sycl_test_host_ledger_hook_fn fn = g_test_host_ledger_hooks[point].load(std::memory_order_acquire);
@@ -1741,6 +1743,10 @@ GGML_BACKEND_API void ggml_sycl_test_host_ledger_store_budget(uint64_t budget) {
     // the load's P3 sample and the headroom the plan's working-set input, and a seed does not resample either.
     ggml_sycl::g_host_ledger_headroom_exhausted.store(false, std::memory_order_release);
     ggml_sycl::g_host_ledger_budget.store(static_cast<size_t>(budget), std::memory_order_release);
+}
+
+GGML_BACKEND_API void ggml_sycl_test_host_ledger_seed_pinned_share(uint64_t bytes) {
+    ggml_sycl::g_test_host_ledger_pinned_share_seed.store(bytes, std::memory_order_release);
 }
 
 GGML_BACKEND_API bool ggml_sycl_test_host_ledger_committed(uint64_t * committed) {
@@ -20463,6 +20469,12 @@ bool multi_device_plan_subtracts_arena(int device_id) {
 // allocated() takes that pool's own mutex (L5): a writer of the cache map never waits on a pool's growth through this
 // reader. In GLOBAL mode every index resolves to one cache, which is counted once.
 static size_t host_ledger_pinned_share() {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    const uint64_t seed = g_test_host_ledger_pinned_share_seed.load(std::memory_order_acquire);
+    if (seed != UINT64_MAX) {
+        return static_cast<size_t>(seed);
+    }
+#endif
     const unified_cache * counted[GGML_SYCL_MAX_DEVICES] = {};
     size_t                n_counted                      = 0;
     size_t                share                          = 0;

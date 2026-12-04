@@ -1007,6 +1007,7 @@ TRY_DEMOTE_SIGNATURE = "static bool ggml_sycl_try_demote_runtime_kv"
 # The budget path's demotion input, built for try_demote and for its host-room refusal's -c (Inkling Task 31b).
 DEMOTION_INPUT_SIGNATURE = "static ggml_sycl::kv_demotion_input ggml_sycl_runtime_kv_demotion_input"
 CTX_HINT_SIGNATURE = "static std::string ggml_sycl_all_vram_ctx_hint"
+HOST_ROOM_REFUSAL_SIGNATURE = "static void ggml_sycl_log_kv_host_room_refusal("
 LLAMA_CONTEXT_CTOR_SIGNATURE = "llama_context::llama_context("
 RESYNC_SIGNATURE = "sched_reserve_result llama_context::sycl_publish_runtime_context(bool flash_attn)"
 PLAN_OWNED_BLOCK = "if (kv_plan && kv_geometry.valid()) {"
@@ -1223,6 +1224,14 @@ def kv_demotion_message_violations(sycl_cpp: str) -> list[str]:
     hint = function_or_none(sycl_cpp, CTX_HINT_SIGNATURE)
     if hint is None or "fits >= 256" not in strip_comments(hint):
         found.append("the -c hint helper does not drop an answer of 0")
+    # Inkling Task 31b: the host-room refusal names the context's whole KV and the share the host tier must take, and
+    # a device only when one was fitted (no "device -1").
+    refusal = function_or_none(sycl_cpp, HOST_ROOM_REFUSAL_SIGNATURE)
+    refusal = strip_comments(refusal) if refusal is not None else ""
+    if "MB, of which %.1f MB must go to the host tier" not in refusal:
+        found.append("the host-room refusal does not name the context's KV and its host-tier share")
+    if not re.search(r"if\s*\(\s*device\s*>=\s*0\s*\)", refusal):
+        found.append("the host-room refusal can name device -1")
     over = re.search(r"const\s+bool\s+plan_over_budget\s*=\s*replan_reason\s*==\s*"
                      r"ggml_sycl::moe_mmid_runtime_reason::BUDGET_EXCEEDED\s*;", txn)
     if over is None or not re.search(r"if\s*\(\s*plan_over_budget\s*\)\s*\{\s*const\s+uint32_t\s+fits\s*=", txn):
@@ -1676,6 +1685,21 @@ def test_mutation_hint_quotes_zero_is_witnessed() -> None:
     cpp = GGML_SYCL_CPP.read_text()
     mutated = cpp.replace("return fits >= 256 ?", "return fits >= 0 ?", 1)
     _assert_witnessed(cpp, mutated, kv_demotion_message_violations, "does not drop an answer of 0", "0 quoted")
+
+
+def test_mutation_host_room_refusal_drops_the_total_is_witnessed() -> None:
+    cpp = GGML_SYCL_CPP.read_text()
+    mutated = cpp.replace("MB, of which %.1f MB must go to the host tier", "MB must go to the host tier", 1)
+    _assert_witnessed(cpp, mutated, kv_demotion_message_violations, "does not name the context's KV",
+                      "the host-room refusal without the total")
+
+
+def test_mutation_host_room_refusal_names_device_minus_one_is_witnessed() -> None:
+    cpp = GGML_SYCL_CPP.read_text()
+    body = function(cpp, HOST_ROOM_REFUSAL_SIGNATURE)
+    mutated = cpp.replace(body, re.sub(r"if\s*\(\s*device\s*>=\s*0\s*\)", "if (true)", body), 1)
+    _assert_witnessed(cpp, mutated, kv_demotion_message_violations, "can name device -1",
+                      "the host-room refusal's device unguarded")
 
 
 def test_mutation_mmid_refusal_quotes_c_is_witnessed() -> None:
