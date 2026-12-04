@@ -619,6 +619,8 @@ arm_result arm_h() {
 arm_result arm_r() {
     arm_result r;
     ledger_settle();
+    // A seeded pinned share: the real one enumerates the devices' caches, which initialises SYCL. Arm (s) scores it.
+    ggml_sycl_test_host_ledger_seed_pinned_share(0);
     expect(r, host_ledger_room() == 0, "no budget stored: no room");
     ggml_sycl_test_host_ledger_store_budget(100);
     if (!charge(60).charged) {
@@ -1223,6 +1225,8 @@ int witness_child(const char * mode) {
     std::fprintf(stderr, "witness-child reached held=%zu enabled=%d\n", kv_lock_witness::held_count(),
                  g_sycl_witness_enabled ? 1 : 0);
     std::fflush(stderr);
+    // A seeded pinned share: the real one enumerates the devices' caches, which initialises SYCL.
+    ggml_sycl_test_host_ledger_seed_pinned_share(0);
     (void) host_ledger_sample();
     std::fprintf(stderr, "witness-child returned\n");
     std::fflush(stderr);
