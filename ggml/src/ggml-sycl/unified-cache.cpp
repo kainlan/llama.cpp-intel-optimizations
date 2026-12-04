@@ -39575,7 +39575,7 @@ static void populate_host_zone_sizing(placement_plan &                          
         weight_terms.layout_copies, weight_terms.tlsf_bound, weight_terms.total(),
         weight_terms.total() / (1024.0 * 1024.0), record_terms.loader_zone, zone_terms.weight,
         zone_terms.weight / (1024.0 * 1024.0), loader_role);
-    plan.host_zone_kv_bytes      = placement_plan_host_zone_kv_size(plan);
+    plan.host_zone_kv_bytes      = placement_plan_host_zone_kv_size(plan);  // the floor: host-tier KV is on HOST_CPU
     plan.host_zone_staging_bytes = std::max<size_t>(k_min_zone_bytes, host_staging_total);
     GGML_LOG_INFO(
         "[SYCL-PLAN] Host staging zone: s1_window=%zu per_inflight=%.1f MB total=%.1f MB copied_max=%.1f MB "

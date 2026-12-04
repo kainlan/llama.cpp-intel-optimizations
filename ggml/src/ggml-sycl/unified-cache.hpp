@@ -1857,9 +1857,9 @@ struct placement_plan {
         vram_bytes += moe_stream_ring_reserve_bytes;
         // Host-tier KV is not in the pinned KV zone (Inkling Task 31a): SYCL_KV_Host allocates it on HOST_CPU, which
         // the host ledger charges when the buffer is allocated, so kv_host_bytes and host_bytes carry it, like
-        // host_cpu_owned_bytes, and host_zone_kv_bytes and the plan's zone terms stay as recorded. Raising the zone
-        // here would record a pinned zone the pool never commits. The runtime-context transaction plans this room
-        // against the ledger (Inkling Task 31b).
+        // host_cpu_owned_bytes, and host_zone_kv_bytes (the load's floor, placement_plan_host_zone_kv_size()) and the
+        // plan's zone terms stay as recorded. The runtime-context transaction plans this room against the ledger
+        // (Inkling Task 31b).
     }
 
     bool rebuild_runtime_per_device_vram() noexcept {
@@ -2724,17 +2724,19 @@ inline void host_zone_commit_terms_round(host_zone_commit_terms & terms) {
 }
 
 // The pinned KV zone's size for `plan`, which the load's zone sizing records as host_zone_kv_bytes
-// (populate_host_zone_sizing()).
+// (populate_host_zone_sizing()): its 64 MiB floor, whatever host-tier KV `plan` has. Host-tier KV is on HOST_CPU
+// (SYCL_KV_Host), never in the pinned KV zone, so a zone sized to it would be pinned memory nothing uses, and the
+// runtime transaction's host room would take it off twice (host_ledger_room()). Only the GGML_SYCL_KV_HOST / KV_HOT
+// debug overrides put KV in this zone, and the tier layout that honours them grows the zone itself.
 inline size_t placement_plan_host_zone_kv_size(const placement_plan & plan) {
-    constexpr size_t k_min_kv_zone_bytes = 64ull * 1024ull * 1024ull;
-    return std::max<size_t>(k_min_kv_zone_bytes, plan.kv_host_bytes);
+    (void) plan;
+    return 64ull * 1024ull * 1024ull;
 }
 
 // The host bytes configuring `plan`'s zones commits on a fresh pinned pool of `chunk_bytes` chunks, with
 // `onednn_live_bytes` of oneDNN scratch already reserved (the SCRATCH zone's floor), and those two inputs. All zero but
 // the inputs when the plan has no entries, as the configure step then configures nothing. Inline, as is the re-record
-// below it, because the KV refresh inside placement_plan re-records, and tests that use the plan without libggml-sycl
-// call that refresh.
+// below it, so tests that use the plan without libggml-sycl can call both.
 inline host_zone_commit_terms placement_plan_host_zone_commit_terms(const placement_plan & plan,
                                                                     size_t                 onednn_live_bytes,
                                                                     size_t                 chunk_bytes) {
@@ -2875,10 +2877,10 @@ std::string placement_lazy_refusal_text(const placement_plan & plan);
 // Re-records `plan`'s host figures after a re-plan moved one of its zone terms past the record (th32 §4.2): the commit
 // terms, from the inputs the record took, and their total, host_planned_bytes. Each writer that moves a term after the
 // record re-records what it moved: the runtime MMID re-plan when its host pool grows host_zone_weight_bytes. (The KV
-// refresh moves no zone term: host-tier KV is on HOST_CPU, Inkling Task 31b.) Any other write after the record records
-// nothing, so configuring that plan names the bytes it does not count (§10's zone check). A plan never recorded holds
-// no chunk, so its terms stay empty. Nothing is logged: the would-refuse line is the planner pass's own, and the
-// runtime transaction re-plans on every probe.
+// refresh moves no zone term: host-tier KV is on HOST_CPU.) Any other write after the record records nothing, so
+// configuring that plan names the bytes it does not count (§10's zone check). A plan never recorded holds no chunk,
+// so its terms stay empty. Nothing is logged: the would-refuse line is the planner pass's own, and the runtime
+// transaction re-plans on every probe.
 inline void placement_plan_rerecord_host_zone_terms(placement_plan & plan) {
     plan.host_zone_terms =
         placement_plan_host_zone_commit_terms(plan, plan.host_zone_terms.onednn_live, plan.host_zone_terms.chunk);
@@ -9494,13 +9496,13 @@ size_t host_ledger_yieldable_bytes();  // one atomic load of the yieldable bytes
 
 // The room a HOST_CPU charge that does not yield has now: the stored budget less the committed bytes, less the growth
 // of the pinned share since the budget's sample, each step saturating at 0 (0 before the first store). The pinned
-// pools charge no ledger bytes and the budget took off only the share its sample read, so a zone committed later
-// (the plan's host zones, a pinned KV zone) would otherwise count as room; a share below the sample's raises nothing.
-// It charges, reserves and stores nothing. It reads the pinned share, which takes the cache lock and each pool's mutex
-// as host_ledger_sample() does, so call it with no lock held but the replan token: the lock witness aborts it when
-// another is held (the transaction reads it before its inventory lock). The
-// yieldable bytes are not room, since such a charge never yields. The runtime-context transaction plans the demoted KV
-// (SYCL_KV_Host, a may_yield = false HOST_CPU charge) against it before any KV buffer is allocated (Inkling Task 31b).
+// pools charge no ledger bytes and the budget took off only the share its sample read, so a zone committed later (the
+// plan's host zones) would otherwise count as room; a share below the sample's raises nothing. It charges, reserves
+// and stores nothing. It reads the pinned share, which takes the cache lock and each pool's mutex as
+// host_ledger_sample() does, so call it with no lock held but the replan token: the lock witness aborts it when another
+// is held (the transaction reads it before its inventory lock). The yieldable bytes are not room, since such a charge
+// never yields. The runtime-context transaction plans the demoted KV (SYCL_KV_Host, a may_yield = false HOST_CPU
+// charge) against it before any KV buffer is allocated (Inkling Task 31b).
 size_t host_ledger_room();
 
 // One atomic load: whether the stored budget is GGML_SYCL_HOST_RESERVE_MB's override (false: computed, or none stored).

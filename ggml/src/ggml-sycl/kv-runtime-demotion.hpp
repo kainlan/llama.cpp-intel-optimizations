@@ -82,6 +82,9 @@ constexpr size_t kv_host_alloc_slack_per_layer = 3 * 2 * 1024 * 1024;
 // Saturating. The vectors share kv_demotion_input's indexing.
 size_t kv_host_need_bytes(const std::vector<int> & kv_device, const std::vector<size_t> & layer_kv_bytes);
 
+// kv_device with each of demoted_layers on the host tier (-1).
+std::vector<int> kv_device_after_demotion(const std::vector<int> & kv_device, const std::vector<int> & demoted_layers);
+
 // Pure decision: which device-resident KV layers must move to the host tier so
 // vram_bytes fits vram_budget. Full-attention layers first, latest first; then,
 // with demote_swa, SWA layers, latest first. Already-host layers and layers

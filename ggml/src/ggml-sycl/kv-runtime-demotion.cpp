@@ -20,6 +20,14 @@ size_t kv_host_need_bytes(const std::vector<int> & kv_device, const std::vector<
     return need;
 }
 
+std::vector<int> kv_device_after_demotion(const std::vector<int> & kv_device, const std::vector<int> & demoted_layers) {
+    std::vector<int> out = kv_device;
+    for (int l : demoted_layers) {
+        out[static_cast<size_t>(l)] = -1;
+    }
+    return out;
+}
+
 kv_demotion_result plan_runtime_kv_demotion(const kv_demotion_input & in) {
     kv_demotion_result r;
     r.vram_bytes_after = in.vram_bytes;
@@ -27,11 +35,8 @@ kv_demotion_result plan_runtime_kv_demotion(const kv_demotion_input & in) {
     // The host-tier KV once the demotion is done, against the host room: a
     // demotion the room cannot hold is a refusal, not another residency.
     auto finish = [&]() {
-        std::vector<int> kv_device = in.kv_device;
-        for (int l : r.demoted_layers) {
-            kv_device[static_cast<size_t>(l)] = -1;
-        }
-        r.host_need_bytes = kv_host_need_bytes(kv_device, in.layer_kv_bytes);
+        r.host_need_bytes =
+            kv_host_need_bytes(kv_device_after_demotion(in.kv_device, r.demoted_layers), in.layer_kv_bytes);
         r.host_fits       = r.host_need_bytes <= in.host_room;
         r.fits            = r.vram_bytes_after <= in.vram_budget && r.host_fits;
         return r;
@@ -234,8 +239,9 @@ std::vector<size_t> kv_layer_bytes_at_n_ctx(const std::vector<size_t> &  layer_k
     return out;
 }
 
-// The largest k in [1, k_max] with fits(k * 256), or 0: fits is monotone (true up to some k, false after it).
-template <typename fits_fn> static uint32_t kv_largest_fitting_steps(uint32_t n_ctx, fits_fn fits) {
+// The largest multiple of 256 below n_ctx for which fits() holds, or 0 (n_ctx <= 256, or none fits): fits is monotone
+// (true up to some context, false past it).
+template <typename fits_fn> static uint32_t kv_largest_fitting_multiple_of_256(uint32_t n_ctx, fits_fn fits) {
     if (n_ctx <= 256) {
         return 0;
     }
@@ -257,7 +263,7 @@ template <typename fits_fn> static uint32_t kv_largest_fitting_steps(uint32_t n_
 }
 
 uint32_t kv_largest_fitting_n_ctx(const kv_residency_input & in, uint32_t n_ctx) {
-    return kv_largest_fitting_steps(n_ctx, [&](uint32_t n_ctx_to) {
+    return kv_largest_fitting_multiple_of_256(n_ctx, [&](uint32_t n_ctx_to) {
         kv_residency_input at = in;
         at.layer_kv_bytes     = kv_layer_bytes_at_n_ctx(in.layer_kv_bytes, in.swa_layer_mask, n_ctx, n_ctx_to);
         return plan_runtime_kv_residency(at).fits;
@@ -268,17 +274,17 @@ uint32_t kv_largest_fitting_n_ctx(const kv_demotion_input & in, uint32_t n_ctx) 
     size_t device_kv = 0;
     for (size_t l = 0; l < in.kv_device.size() && l < in.layer_kv_bytes.size(); ++l) {
         if (in.kv_device[l] >= 0) {
-            device_kv += in.layer_kv_bytes[l];
+            device_kv += std::min(in.layer_kv_bytes[l], SIZE_MAX - device_kv);
         }
     }
     const size_t non_kv = in.vram_bytes > device_kv ? in.vram_bytes - device_kv : 0;
-    return kv_largest_fitting_steps(n_ctx, [&](uint32_t n_ctx_to) {
+    return kv_largest_fitting_multiple_of_256(n_ctx, [&](uint32_t n_ctx_to) {
         kv_demotion_input at = in;
         at.layer_kv_bytes    = kv_layer_bytes_at_n_ctx(in.layer_kv_bytes, in.swa_layer_mask, n_ctx, n_ctx_to);
         at.vram_bytes        = non_kv;
         for (size_t l = 0; l < at.kv_device.size() && l < at.layer_kv_bytes.size(); ++l) {
             if (at.kv_device[l] >= 0) {
-                at.vram_bytes += at.layer_kv_bytes[l];
+                at.vram_bytes += std::min(at.layer_kv_bytes[l], SIZE_MAX - at.vram_bytes);
             }
         }
         return plan_runtime_kv_demotion(at).fits;

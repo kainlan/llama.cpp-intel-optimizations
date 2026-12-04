@@ -66,6 +66,7 @@ using ggml_sycl::kv_buffer_device_bytes;
 using ggml_sycl::kv_buffer_layer_owner;
 using ggml_sycl::kv_demotion_input;
 using ggml_sycl::kv_demotion_result;
+using ggml_sycl::kv_device_after_demotion;
 using ggml_sycl::kv_device_fit_input;
 using ggml_sycl::kv_device_residency_changed;
 using ggml_sycl::kv_host_alloc_slack_per_layer;
@@ -3314,6 +3315,10 @@ static int case_t31b_host_room_budget_path() {
     CHECK(unplanned.fits && unplanned.host_fits, "t31b budget: no host room named, none planned");
     CHECK_EQ(unplanned.demoted_layers.size(), 4, "t31b budget: four layers demote");
     CHECK_EQ(unplanned.host_need_bytes, 5 * gib + 5 * slack, "t31b budget: the already-host layer is in the need");
+    CHECK(kv_device_after_demotion(in.kv_device, unplanned.demoted_layers) ==
+              std::vector<int>({ -1, 0, 0, 0, -1, -1, -1, -1 }),
+          "t31b budget: the residency after the demotion has the four latest layers on the host tier too");
+    CHECK(in.kv_device == std::vector<int>({ -1, 0, 0, 0, 0, 0, 0, 0 }), "t31b budget: the input residency is kept");
 
     in.host_room                    = 4 * gib + 4 * slack;
     const kv_demotion_result short_ = plan_runtime_kv_demotion(in);
