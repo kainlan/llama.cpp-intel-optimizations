@@ -7,7 +7,8 @@
 // again; a start that cannot make a thread throws and leaves the pool stopped (where RLIMIT_NPROC binds); and the
 // totals count every job. What it does not prove: that a window's job signals its device event after its reads (the
 // source contract test-sycl-file-mapping-window-source.py and the device case test-sycl-file-mapped-bounce "window"
-// do).
+// do), nor that a failed start stops the row workers it had made: under RLIMIT_NPROC 1 no row worker exists when
+// start() throws, so the pool passes here without its stop guard.
 
 #include "file-mapping-read-pool.hpp"
 
@@ -240,11 +241,13 @@ static void case_restart_and_stats() {
 
 // A start that cannot make a thread throws and leaves the pool stopped: it refuses a job no thread would run, stop()
 // has no thread to join, and a later start runs. A soft RLIMIT_NPROC of 1 makes an unprivileged process's thread
-// creation fail; where the limit does not bind (root), the failure cannot be made and the case says so.
+// creation fail at the first thread, so start(1) fails at the pool's own thread and start(3) at its first row worker,
+// both with no row worker made. Where the failure cannot be made (root, no limit to read, not Linux), the case says so.
 static void case_start_that_cannot_make_a_thread() {
 #if defined(__linux__)
     rlimit saved{};
     if (getrlimit(RLIMIT_NPROC, &saved) != 0) {
+        std::fprintf(stderr, "note: RLIMIT_NPROC could not be read; a failed start is untested\n");
         return;
     }
     for (const int readers : { 1, 3 }) {
@@ -272,6 +275,8 @@ static void case_start_that_cannot_make_a_thread() {
         expect(pool.is_active() && pool.submit([](CpuRowWorkers &) {}, &done) && ready(done),
                "a pool whose start threw does not start again");
     }
+#else
+    std::fprintf(stderr, "note: the failed-start case runs only on Linux; a failed start is untested\n");
 #endif
 }
 
