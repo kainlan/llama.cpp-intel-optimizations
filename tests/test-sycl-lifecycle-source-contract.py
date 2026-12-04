@@ -778,6 +778,9 @@ INTERNAL_WRAPPER_SITES = {
     }),
     "ggml_sycl_global_plan_owner": Counter({
         "!ggml_sycl_placement_plan_uses_other_device((*ggml_sycl_global_plan_owner()), current_device);": 1,
+        # The MoE inference buffers' sizing (ggml_sycl_moe_buffer_params_from_plan) reads the published plan once, at
+        # the device's first graph, for the control layout whose total is the RUNTIME zone's planned MoE CONTROL term.
+        "const auto plan = ggml_sycl_global_plan_owner();": 1,
         "const auto plan_owner = ggml_sycl_global_plan_owner();": 2,
         # The hold-spill fit (ggml_sycl_hold_spill_fit) reads the published plan once for the explicit micro-batch it
         # placed, whose RUNTIME zone holds the planned compute term: the fit credits a buffer no larger at that rung.

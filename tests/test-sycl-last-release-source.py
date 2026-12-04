@@ -27,9 +27,10 @@ sites (a load's end, a runtime context transaction and a live bind) keep theirs.
 
 The cache member it calls, unified_cache::release_for_no_live_model, is noexcept and catches. In order: it returns when
 a model is live; waits once for one barrier over the cache's queues; releases the PP MoE oneDNN ring and the oneDNN
-scratchpad pair; drains the queued frees, and the rooms revivable retires keep, through the existing drain, once,
-with the teardown scope; reads the arena's holders; unbinds the compute arena; tears the arena down; and only then
-marks the cache released. Each release
+scratchpad pair; drops the device's MoE inference buffers (the RUNTIME zone's planned CONTROL term, sized for the last
+model, which would otherwise hold the arena); drains the queued frees, and the rooms revivable retires keep, through
+the existing drain, once, with the teardown scope; reads the arena's holders; unbinds the compute arena; tears the
+arena down; and only then marks the cache released. Each release
 that refuses stops it with a line that names the refusal. A held arena is an ERROR with the holders named for a model
 release; one WARN line at a failed load's abort (the failed model's buffers still hold it then); and at a load's start,
 which has its own cause (LOAD_START), a WARN that says a holder still there once the failed model is freed is a leak,
@@ -259,12 +260,16 @@ HOLDERS_AT_LEVEL = re.compile(r"ggml_log_internal\( ?level, " + re.escape(HOLDER
 # The member's drain: a teardown's pass, which releases the retired-room list's rooms as well, behind the barrier
 # it waited for.
 TEARDOWN_DRAIN = "process_deferred_frees_public(reclaim_scope::ALL_READY);"
+# The MoE inference buffers live in the RUNTIME zone, sized for the last model: dropped behind the barrier and before
+# the drain, which frees what the drop queues, so they do not hold the arena the teardown below gives back.
+MOE_BUFFERS_FREE = "moe_free_inference_buffers(dev_id);"
 
 MEMBER_ORDER = (
     "if (live_model_mask() != 0) { return unified_cache_last_release::MODEL_LIVE; }",
     "submit_barrier_all().wait();",
     "if (!release_pp_moe_onednn_scratch_ring()) {",
     "if (!release_onednn_scratch_pair()) {",
+    MOE_BUFFERS_FREE,
     TEARDOWN_DRAIN,
     "zone_arena_holders holders = arena_read_holders(live_zone_used);",
     "if (!zone_arena_rebuild_allowed(holders)) {",
@@ -853,6 +858,15 @@ def test_witness_member_drains_after_the_teardown():
     m = mutate_in(UC, MEMBER_SIG, TEARDOWN_DRAIN, "")
     assert check_member(mutate_in(m, MEMBER_SIG, "arena_released_.store(true, std::memory_order_release);",
                                   TEARDOWN_DRAIN + " arena_released_.store(true, std::memory_order_release);"), UH)
+
+
+def test_witness_member_keeps_the_moe_buffers():
+    assert check_member(mutate_in(UC, MEMBER_SIG, MOE_BUFFERS_FREE, ""), UH)
+
+
+def test_witness_member_drops_the_moe_buffers_after_the_drain():
+    m = mutate_in(UC, MEMBER_SIG, MOE_BUFFERS_FREE, "")
+    assert check_member(mutate_in(m, MEMBER_SIG, TEARDOWN_DRAIN, TEARDOWN_DRAIN + " " + MOE_BUFFERS_FREE), UH)
 
 
 def test_witness_member_waits_twice():
