@@ -138,8 +138,9 @@ INSTALL_SIG = r"\bstatic\s+bool\s+ggml_sycl_host_tenants_install\s*\("
 RESERVE_SIG = r"\bstatic\s+bool\s+ggml_sycl_reserve_host_tenants\s*\("
 SLOT_OF_SIG = r"\bstatic\s+ggml_sycl_host_tenant_slot\s*\*\s*ggml_sycl_host_tenant_slot_of\s*\("
 SLOT_MAKE_SIG = r"\bstatic\s+ggml_sycl::kv_region_handle\s+ggml_sycl_host_tenant_slot_make\s*\("
-# The host bufts' one allocation path (design 5efe section 4.4): SYCL_Host's and SYCL_KV_Host's alloc_buffer delegate
-# to it with their builder's intent, so the claim-before-allocation shape lives there.
+# The pinned host bufts' one allocation path (design 5efe section 4.4), where the claim-before-allocation shape lives.
+# SYCL_Host's alloc_buffer (and the CpuActivation clone's) delegates to it with its builder's intent; SYCL_KV_Host
+# allocates on the HOST_CPU tier through its own alloc_buffer and takes no claim (Inkling Task 31a).
 ALLOC_SIG = r"\bstatic\s+ggml_backend_buffer_t\s+ggml_sycl_host_buft_alloc\s*\("
 CLAIM_SLOT_SIG = r"\bstatic\s+bool\s+ggml_backend_sycl_host_buffer_claim_slot\s*\("
 WRAP_SIG = r"\bstatic\s+ggml_backend_buffer_t\s+ggml_backend_sycl_host_buffer_wrap\s*\("

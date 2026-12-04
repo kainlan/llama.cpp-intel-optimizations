@@ -613,7 +613,8 @@ Owned per inference context; reset between requests or at context free:
 | State | Zone / location | Reset boundary |
 |---|---|---|
 | KV cache buffers | `vram_zone_id::KV` | Context free or `llama_kv_cache_clear` |
-| KV host fallback buffers | Host zone / `kv_host_bytes` | Context free |
+| KV host fallback buffers (the tiered KV buffer's host layers) | Host zone / `kv_host_bytes` | Context free |
+| Demoted KV (`SYCL_KV_Host`, executed by the CPU) | `alloc_tier::HOST_CPU`, charged to the host ledger, owned by its buffer (Inkling Task 31a) | Its buffer's free (context free) |
 | RUNTIME compute buffers | `vram_zone_id::RUNTIME` | `arena_reserve` at graph compute boundary |
 | SCRATCH per-token buffers | `vram_zone_id::SCRATCH` | Each graph compute step (`ggml-sycl.cpp:86003`) |
 | oneDNN scratch | `vram_zone_id::ONEDNN` | Acquired/released per graph compute |

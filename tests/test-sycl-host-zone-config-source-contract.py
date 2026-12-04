@@ -156,6 +156,10 @@ texts = {
         "static ggml_backend_buffer_t ggml_backend_sycl_kv_host_buffer_type_alloc_buffer("
         "ggml_backend_buffer_type_t buft,"),
     "kv_buft_fn": function_window(sycl_cpp, "ggml_backend_buffer_type_t ggml_backend_sycl_kv_host_buffer_type() {"),
+    "kv_intent_fn": function_window(sycl_cpp, "static ggml_sycl::alloc_intent ggml_sycl_kv_host_buft_intent() {"),
+    "kv_request_fn": function_window(
+        sycl_cpp,
+        "static ggml_sycl::alloc_request ggml_sycl_kv_host_buft_request(int device, size_t size, uint64_t owner_id) {"),
     "hc_get_max_size_fn": function_window(
         sycl_cpp,
         "static size_t ggml_backend_sycl_host_compute_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {"),
@@ -280,9 +284,7 @@ def witness_a3(t):
 # own device. The select_zone call over the builder's intent is written once, in ggml_sycl_host_buft_zone, and each
 # get_max_size asks that helper for its own kind. Whitespace is flattened, so alignment never decides a check.
 HOST_INTENT = "ggml_sycl_host_buft_intent(ggml_sycl_host_buft_kind::HOST)"
-KV_INTENT = "ggml_sycl_host_buft_intent(ggml_sycl_host_buft_kind::KV_HOST)"
 HOST_ZONE = "ggml_sycl_host_buft_zone(ggml_sycl_host_buft_kind::HOST)"
-KV_ZONE = "ggml_sycl_host_buft_zone(ggml_sycl_host_buft_kind::KV_HOST)"
 TP_ZONE = "ggml_sycl_host_buft_zone(ggml_sycl_host_buft_kind::HOST_COMPUTE_TP)"
 ZONE_FROM_INTENT = ("const ggml_sycl::alloc_intent intent = ggml_sycl_host_buft_intent(kind); "
                     "return ggml_sycl::select_zone(intent.role, intent.category, intent.lifetime, "
@@ -335,23 +337,38 @@ def witness_b_no_zone_no_current_device(t):
 
 
 # SYCL_KV_Host is SYCL_Host's buffer type with three slots overridden: its own get_name, and alloc_buffer and
-# get_max_size slots that call the builder with role KV. A copy that kept SYCL_Host's alloc_buffer would allocate host
-# KV with SYCL_Host's role (design 5efe section M57 (a)).
+# get_max_size slots of its own. A copy that kept SYCL_Host's alloc_buffer would allocate host KV as pinned USM with
+# SYCL_Host's role (design 5efe section M57 (a)). Since Inkling Task 31a (llama.cpp-ip6l) its memory is the HOST_CPU
+# tier: only the CPU reads it (supports_op declines every op with a SYCL_KV_Host operand). Its alloc_buffer hands the
+# owner entry the request its own builder makes, never the pinned host bufts' path; the builder asks for role KV and
+# must_host_cpu, never must_host_pinned; and its get_max_size is the host chunk cap alone, never a zone's largest
+# free block or a pinned-pool chunk.
 KV_OVERRIDES = (
     "t.iface.get_name = ggml_backend_sycl_kv_host_buffer_type_name;",
     "t.iface.alloc_buffer = ggml_backend_sycl_kv_host_buffer_type_alloc_buffer;",
     "t.iface.get_max_size = ggml_backend_sycl_kv_host_buffer_type_get_max_size;",
 )
+KV_CHUNK_CAP = "return ggml_backend_sycl_host_buffer_type_chunk_cap();"
+KV_OWNER_ALLOC = "ggml_sycl::unified_allocate_owner(ggml_sycl_kv_host_buft_request(device, size, owner_id))"
+KV_REQUEST_INTENT = "req.intent = ggml_sycl_kv_host_buft_intent();"
+KV_DEVICE = "const int device = ggml_sycl_host_buft_device(buft);"
 
 
 def check_b_kv_own_iface(t):
     buft = flat_ws(t["kv_buft_fn"])
+    size_fn = flat_ws(t["kv_get_max_size_fn"])
+    alloc_fn = flat_ws(t["kv_alloc_buffer_fn"])
+    intent_fn = flat_ws(t["kv_intent_fn"])
     return (
         "ggml_backend_buffer_type t = *ggml_backend_sycl_host_buffer_type();" in buft
         and all(o in buft for o in KV_OVERRIDES)
-        and KV_ZONE in flat_ws(t["kv_get_max_size_fn"])
-        and "return ggml_sycl_host_buft_alloc(buft, size, " + KV_INTENT + ");" in t["kv_alloc_buffer_fn"]
-        and "intent.role      = ggml_sycl::alloc_role::KV;" in t["intent_fn"]
+        and KV_CHUNK_CAP in size_fn and "ggml_sycl_host_buft_max_size(" not in size_fn
+        and KV_DEVICE in alloc_fn and KV_OWNER_ALLOC in alloc_fn and "ggml_sycl_host_buft_alloc(" not in alloc_fn
+        and KV_REQUEST_INTENT in flat_ws(t["kv_request_fn"])
+        and "intent.role = ggml_sycl::alloc_role::KV;" in intent_fn
+        and "intent.constraints.must_host_cpu = true;" in intent_fn
+        and "must_host_pinned" not in intent_fn
+        and "KV_HOST" not in t["intent_fn"]
     )
 
 
@@ -359,6 +376,27 @@ def witness_b_kv_own_iface(t):
     # SYCL_KV_Host copied from SYCL_Host with its alloc_buffer left as SYCL_Host's.
     t["kv_buft_fn"] = t["kv_buft_fn"].replace(
         "t.iface.alloc_buffer       = ggml_backend_sycl_kv_host_buffer_type_alloc_buffer;\n", "")
+    return t
+
+
+def witness_b_kv_pinned(t):
+    # SYCL_KV_Host's builder back on pinned USM, the tier whose load-time pinned-pool budget cannot hold demoted KV.
+    t["kv_intent_fn"] = t["kv_intent_fn"].replace("intent.constraints.must_host_cpu = true;",
+                                                  "intent.constraints.must_host_pinned = true;")
+    return t
+
+
+def witness_b_kv_zone_max_size(t):
+    # SYCL_KV_Host's get_max_size back on the pinned KV zone's largest free block.
+    t["kv_get_max_size_fn"] = t["kv_get_max_size_fn"].replace(
+        KV_CHUNK_CAP, "return ggml_sycl_host_buft_max_size(buft, -1, ggml_sycl::host_zone_id::KV);")
+    return t
+
+
+def witness_b_kv_shared_alloc(t):
+    # SYCL_KV_Host's alloc_buffer back on the pinned bufts' shared path with SYCL_Host's intent, past the owner entry.
+    t["kv_alloc_buffer_fn"] = t["kv_alloc_buffer_fn"].replace(
+        KV_OWNER_ALLOC, "ggml_sycl_host_buft_alloc(buft, size, ggml_sycl_host_buft_intent(ggml_sycl_host_buft_kind::HOST))")
     return t
 
 
@@ -793,6 +831,12 @@ checks = [
      check_b_no_zone_no_current_device, witness_b_no_zone_no_current_device),
     ("B: SYCL_KV_Host is SYCL_Host's buffer type with its own get_name, alloc_buffer and get_max_size (role KV)",
      check_b_kv_own_iface, witness_b_kv_own_iface),
+    ("B: SYCL_KV_Host's builder asks for the HOST_CPU tier, never pinned USM (Inkling Task 31a)",
+     check_b_kv_own_iface, witness_b_kv_pinned),
+    ("B: SYCL_KV_Host's get_max_size is the host chunk cap alone, never a zone's largest block (Inkling Task 31a)",
+     check_b_kv_own_iface, witness_b_kv_zone_max_size),
+    ("B: SYCL_KV_Host's alloc_buffer goes through the owner entry, never the pinned bufts' shared path (Inkling Task 31a)",
+     check_b_kv_own_iface, witness_b_kv_shared_alloc),
     ("B: SYCL_HostCompute's own get_max_size asks the TP predicate and delegates to the device buft outside TP",
      check_b_host_compute, witness_b_host_compute),
     ("B: select_zone has no category clause for WEIGHT and sends UNOWNED to WEIGHT",

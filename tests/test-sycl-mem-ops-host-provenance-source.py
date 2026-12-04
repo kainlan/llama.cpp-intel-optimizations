@@ -131,8 +131,9 @@ ALLOCATE_SIG = r"\nmem_handle unified_allocate\(const alloc_request & req\)\s*\{
 POOL_INIT_SIG = r"void PinnedBufferPool::init\(sycl::queue & q, int device_id, size_t max_experts, size_t act_dim, size_t out_dim\)\s*\{"
 SCATTER_SIG = r"static void moe_host_scatter_submit_flagged\([^)]*\)\s*\{"
 ENTRY_SIG = r"struct moe_ids_cache_entry\s*\{"
-# The host bufts share one allocation path over their intent builder (design 5efe section 4.4); SYCL_Host's and
-# SYCL_KV_Host's alloc_buffer only delegate to it, so the allocator this pin reads is that path.
+# The pinned host bufts share one allocation path over their intent builder (design 5efe section 4.4); SYCL_Host's
+# alloc_buffer only delegates to it, so the allocator this pin reads is that path. SYCL_KV_Host allocates on the
+# HOST_CPU tier through a builder of its own (Inkling Task 31a), an owner host_endpoint_owner_in_scope refuses by tier.
 HOST_ALLOC_SIG = r"static ggml_backend_buffer_t ggml_sycl_host_buft_alloc\([^)]*\)\s*\{"
 HOST_WRAP_SIG = r"static ggml_backend_buffer_t ggml_backend_sycl_host_buffer_wrap\([^)]*\)\s*\{"
 # The host bufts' intent builder sets their role and category, so the role pin reads it like an allocator body.
@@ -519,8 +520,8 @@ def check_storage(s: dict) -> None:
     intent = flat_body(s["backend"], HOST_INTENT_SIG, "T")
     intent_roles = re.findall(r"intent\.role = ([^;]+);", intent)
     if len(intent_roles) < 3:
-        fail("T", "the host bufts' intent builder sets fewer roles than its three kinds, so the role pin would pass "
-                  "vacuously")
+        fail("T", "the host bufts' intent builder sets fewer roles than its three role writes (SYCL_Host in and after "
+                  "a model load, the TP buffer), so the role pin would pass vacuously")
     for role in intent_roles:
         if role not in BACKEND_BUFFER_ROLES:
             fail("T", f"the host bufts' intent builder requests role {role!r}; a backend buffer's owner must stay out "

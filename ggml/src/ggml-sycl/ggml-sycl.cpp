@@ -59204,20 +59204,21 @@ static int ggml_sycl_host_buft_device(ggml_backend_buffer_type_t buft) {
     return ggml_sycl_device_id_from_backend_dev(buft ? buft->device : nullptr);
 }
 
-// Which host buft an intent is built for.
+// Which pinned host buft an intent is built for. SYCL_KV_Host is not one: its memory is the HOST_CPU tier, and it has
+// a builder of its own (ggml_sycl_kv_host_buft_intent).
 enum class ggml_sycl_host_buft_kind {
     HOST,             // SYCL_Host, and the CpuActivation clone that shares its iface
-    KV_HOST,          // SYCL_KV_Host
     HOST_COMPUTE_TP,  // SYCL_HostCompute in tensor-parallel mode
 };
 
-// The one intent builder of the host bufts (§4.4 "One intent builder per host buft, shared by its get_max_size and
-// its alloc_buffer"), so ggml-alloc chunks a buffer against the zone its allocation reaches. SYCL_Host takes role
+// The one intent builder of the pinned host bufts (§4.4 "One intent builder per host buft, shared by its get_max_size
+// and its alloc_buffer"), so ggml-alloc chunks a buffer against the zone its allocation reaches. SYCL_Host takes role
 // WEIGHT, lifetime MODEL, only inside a model load. A post-load SYCL_Host buffer (compute, output, inputs, a CPU
 // layer's LoRA or control vector) is a context's: role COMPUTE, lifetime CONTEXT, which select_zone sends to
-// SCRATCH. SYCL_KV_Host is host KV: role KV, cohort kv_host_buffer, lifetime CONTEXT, so the KV zone. The TP
-// HostCompute buffer is a context's compute buffer. The owner is filled in by ggml_sycl_host_buft_alloc: the loading
-// model's for a SYCL_Host buffer of a model load, the buffer's own serial for every other.
+// SCRATCH. The TP HostCompute buffer is a context's compute buffer. The owner is filled in by
+// ggml_sycl_host_buft_alloc: the loading model's for a SYCL_Host buffer of a model load, the buffer's own serial for
+// every other. The tier flag is the one write every kind shares, so a host buft on another tier (SYCL_KV_Host) has a
+// builder of its own rather than a kind here.
 static ggml_sycl::alloc_intent ggml_sycl_host_buft_intent(ggml_sycl_host_buft_kind kind) {
     ggml_sycl::alloc_intent intent{};
     intent.category                     = ggml_sycl::runtime_category::HOST_COMPUTE;
@@ -59234,11 +59235,6 @@ static ggml_sycl::alloc_intent ggml_sycl_host_buft_intent(ggml_sycl_host_buft_ki
             }
             intent.cohort_id = "backend_host_buffer";
             break;
-        case ggml_sycl_host_buft_kind::KV_HOST:
-            intent.role      = ggml_sycl::alloc_role::KV;
-            intent.lifetime  = ggml_sycl::alloc_lifetime::CONTEXT;
-            intent.cohort_id = "kv_host_buffer";
-            break;
         case ggml_sycl_host_buft_kind::HOST_COMPUTE_TP:
             intent.role     = ggml_sycl::alloc_role::COMPUTE;
             intent.lifetime = ggml_sycl::alloc_lifetime::CONTEXT;
@@ -59248,7 +59244,8 @@ static ggml_sycl::alloc_intent ggml_sycl_host_buft_intent(ggml_sycl_host_buft_ki
 }
 
 // The zone a host buft's allocation of `kind` lands in: select_zone, the function the allocation itself reaches, over
-// the intent the buft's alloc_buffer builds. Every host buft's get_max_size asks it.
+// the intent the buft's alloc_buffer builds. Every pinned host buft's get_max_size asks it (SYCL_KV_Host's is the chunk
+// cap alone).
 static ggml_sycl::host_zone_id ggml_sycl_host_buft_zone(ggml_sycl_host_buft_kind kind) {
     const ggml_sycl::alloc_intent intent = ggml_sycl_host_buft_intent(kind);
     return ggml_sycl::select_zone(intent.role, intent.category, intent.lifetime, intent.constraints.persistent_owner,
@@ -59308,6 +59305,9 @@ struct sycl_host_buf_ctx {
     // Device whose queues DMA into and out of this pinned USM allocation, and
     // the CPU buffer iface this buffer was built from. Both exist so the
     // host-access accessors below can order against the GPU before delegating.
+    // A SYCL_KV_Host buffer keeps its buft's device too, but its memory is the
+    // HOST_CPU tier, which no device copies into or out of, so the accessors'
+    // queue wait is only overhead there (a follow-up task tracks dropping it).
     int                   device = -1;
     ggml_backend_buffer_i cpu_iface{};
     // Set when the buffer was built over a claimed tenant slot (inside a claim scope); free_buffer
@@ -59608,7 +59608,8 @@ static ggml_backend_buffer_t ggml_backend_sycl_host_buffer_wrap(ggml_backend_buf
     return buffer;
 }
 
-// The host bufts' one allocation path, over the intent their builder made. The device is the buft's, never the
+// The pinned host bufts' allocation path (SYCL_Host and the CpuActivation clone), over the intent their builder made;
+// SYCL_KV_Host allocates on the HOST_CPU tier through its own alloc_buffer. The device is the buft's, never the
 // current device's. An allocation is owned by the buffer it backs, so its owner is the buffer's serial, minted here
 // before the allocation and checked at the buffer's free_buffer; a SYCL_Host chunk of a model load is the model's.
 static ggml_backend_buffer_t ggml_sycl_host_buft_alloc(ggml_backend_buffer_type_t buft,
@@ -59738,30 +59739,100 @@ static const char * ggml_backend_sycl_kv_host_buffer_type_name(ggml_backend_buff
     return GGML_SYCL_NAME "_KV_Host";
 }
 
-// SYCL_KV_Host's two sizing and allocation slots: the host builder with role KV (§4.4 "SYCL_KV_Host gets its own
-// alloc_buffer, with role KV"), so demoted host KV and the indexer cache land in the KV zone and ggml-alloc chunks
-// them against that zone.
-static size_t ggml_backend_sycl_kv_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
-    const int device = ggml_sycl_host_buft_device(buft);
-    return ggml_sycl_host_buft_max_size(buft, device, ggml_sycl_host_buft_zone(ggml_sycl_host_buft_kind::KV_HOST));
+// SYCL_KV_Host's intent (Inkling Task 31a, llama.cpp-ip6l). The buffer holds the KV of the layers the runtime-context
+// transaction demoted to the host, and the indexer cache. supports_op declines every op with a SYCL_KV_Host operand
+// (with GGML_SYCL_ATTN_HOST_DISPATCH the backend's funnel runs those FA reads and SET_ROWS writes on the host instead),
+// so the CPU writes and reads it and no device kernel does: it is CPU memory, the HOST_CPU tier (one mlocked anonymous
+// mapping, charged to the host ledger by the owner entry), not pinned USM. Pinning bought nothing, and the pinned
+// pool's budget is a snapshot taken when the cache was built, which 28-33 GB of demoted KV does not fit. Role KV,
+// lifetime CONTEXT and cohort kv_host_buffer as before. The owner is the buffer's serial, written by the request.
+static ggml_sycl::alloc_intent ggml_sycl_kv_host_buft_intent() {
+    ggml_sycl::alloc_intent intent{};
+    intent.role                      = ggml_sycl::alloc_role::KV;
+    intent.category                  = ggml_sycl::runtime_category::KV_CACHE;
+    intent.lifetime                  = ggml_sycl::alloc_lifetime::CONTEXT;
+    intent.cohort_id                 = "kv_host_buffer";
+    intent.constraints.must_host_cpu = true;
+    return intent;
 }
 
+// The request SYCL_KV_Host's alloc_buffer hands the owner entry: the intent above, owned by the buffer whose serial is
+// `owner_id`. A HOST_CPU request carries no queue (the mapping is CPU memory, the device only names its owner's release
+// coordinator), no pinned-pool or zone constraint, and the allocator's default alignment: the mapping is page-aligned,
+// past every CPU buffer alignment ggml-alloc asks for.
+static ggml_sycl::alloc_request ggml_sycl_kv_host_buft_request(int device, size_t size, uint64_t owner_id) {
+    ggml_sycl::alloc_request req{};
+    req.device       = device;
+    req.size         = size;
+    req.intent       = ggml_sycl_kv_host_buft_intent();
+    req.intent.owner = { ggml_sycl::alloc_owner_kind::BUFFER, owner_id };
+    return req;
+}
+
+// A chunk is bounded by the host chunk cap alone: the allocation is one HOST_CPU mapping, so no pinned zone's largest
+// free block and no pinned-pool chunk bounds it.
+static size_t ggml_backend_sycl_kv_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return ggml_backend_sycl_host_buffer_type_chunk_cap();
+}
+
+// Owner first: the buffer's serial is minted before the allocation, the owner entry charges the host ledger and maps
+// the memory, and the buffer holds the mem_handle until its free_buffer drops it (the sole release point, which
+// credits the ledger), followed by the buffer-owned check. Never a tenant claim (KV is not a compute buffer) and never
+// the pinned pool. The device is the buft's.
 static ggml_backend_buffer_t ggml_backend_sycl_kv_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
                                                                                 size_t                     size) {
-    return ggml_sycl_host_buft_alloc(buft, size, ggml_sycl_host_buft_intent(ggml_sycl_host_buft_kind::KV_HOST));
+    const int device = ggml_sycl_host_buft_device(buft);
+    if (device < 0) {
+        return nullptr;
+    }
+    const uint64_t               owner_id = ggml_sycl::host_zone_owner_next_id();
+    ggml_sycl::allocation_result got =
+        ggml_sycl::unified_allocate_owner(ggml_sycl_kv_host_buft_request(device, size, owner_id));
+    if (!got) {
+        GGML_LOG_ERROR("[SYCL] SYCL_KV_Host alloc of %.1f MB on the HOST_CPU tier failed (device %d, error %d)\n",
+                       size / (1024.0 * 1024.0), device, (int) got.error);
+        return nullptr;
+    }
+    ggml_sycl::mem_handle handle       = ggml_sycl::mem_handle::from_owned_alloc(std::move(got.owner), GGML_LAYOUT_AOS);
+    const ggml_sycl::resolved_ptr view = handle.resolve();
+    if (!view || view.extent < size) {
+        // the allocation did not resolve for the CPU; dropping the handle releases it
+        GGML_LOG_ERROR("[SYCL] SYCL_KV_Host alloc of %.1f MB on device %d did not resolve to a CPU view\n",
+                       size / (1024.0 * 1024.0), device);
+        return nullptr;
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_sycl_host_buffer_wrap(
+        buft, view.ptr, size, std::move(handle), device, nullptr, owner_id, ggml_sycl::alloc_lifetime::CONTEXT, 0);
+    if (buffer != nullptr) {
+        // one line per buffer, so a run can tell where its demoted KV went and which serial owns it
+        GGML_LOG_INFO("[SYCL] KV host buffer: %.1f MB on HOST_CPU (device %d, owner buffer/%llu)\n",
+                      size / (1024.0 * 1024.0), device, (unsigned long long) owner_id);
+    }
+    return buffer;
 }
 
-// Dedicated pinned-host buft for runtime-demoted KV layers: SYCL_Host's buffer type with three slots overridden, its
-// own alloc_buffer and get_max_size over the host builder with role KV (above), and its own .get_name. Every other slot
-// is the generic host buft's, and its buffers are the same wrapped CPU buffers (same free/clear/accessors). A copy that
-// left alloc_buffer or get_max_size as SYCL_Host's would allocate or chunk host KV with SYCL_Host's role and route it
-// to SCRATCH (§M57 (a)). The distinct identity matters twice. The structural residency decline
-// (ggml_sycl_tensor_is_in_kv_host_buft) and any diagnostics key on exactly this buft and never perturb other
-// pinned-host consumers (e.g. the pinned-host overflow branch of ggml_sycl_select_buffer_for_tensor, which must keep
-// resolving to the generic host buft). The keying mechanism is the .get_name FUNCTION POINTER, not buft-struct
-// identity: ggml_backend_sycl_device_supports_buft (and the analogous checks near it) compare
-// `buft->iface.get_name == ggml_backend_sycl_host_buffer_type_name`, so a buft that reused the generic name function
-// would silently defeat the decline.
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+ggml_sycl::alloc_intent ggml_sycl::kv_host_buft_intent_for_testing() {
+    return ggml_sycl_kv_host_buft_intent();
+}
+
+ggml_sycl::alloc_request ggml_sycl::kv_host_buft_request_for_testing(int device, size_t size, uint64_t owner_id) {
+    return ggml_sycl_kv_host_buft_request(device, size, owner_id);
+}
+#endif
+
+// Dedicated host buft for runtime-demoted KV layers: SYCL_Host's buffer type with three slots overridden, its own
+// alloc_buffer and get_max_size over the HOST_CPU tier with role KV (above), and its own .get_name. Every other slot is
+// the generic host buft's (is_host among them), and its buffers are the same wrapped CPU buffers (same
+// free/clear/accessors). A copy that left alloc_buffer or get_max_size as SYCL_Host's would allocate host KV as pinned
+// USM with SYCL_Host's role, routed to SCRATCH (§M57 (a)), or chunk it against that zone. The distinct identity matters
+// twice. The structural residency decline (ggml_sycl_tensor_is_in_kv_host_buft) and any diagnostics key on exactly
+// this buft and never perturb other pinned-host consumers (e.g. the pinned-host overflow branch of
+// ggml_sycl_select_buffer_for_tensor, which must keep resolving to the generic host buft). The keying mechanism is the
+// .get_name FUNCTION POINTER, not buft-struct identity: ggml_backend_sycl_device_supports_buft (and the analogous
+// checks near it) compare `buft->iface.get_name == ggml_backend_sycl_host_buffer_type_name`, so a buft that reused
+// the generic name function would silently defeat the decline.
 ggml_backend_buffer_type_t ggml_backend_sycl_kv_host_buffer_type() {
     sycl_module_mutation_guard module_guard;
     if (!module_guard) return nullptr;
@@ -136225,9 +136296,10 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
     // FLASH_ATTN_EXT and the checkpoint/rollback CPY/SET_ROWS family write a
     // dst that lives elsewhere while READING the demoted layer's KV as a SRC
     // -- supports_buft is only ever consulted for where an op's own result
-    // lives, never for its operands. Decline explicitly here so a pinned
-    // USM-host KV operand is never read by a SYCL-dispatched kernel (the
-    // forbidden zero-copy) regardless of which tensor in the op carries the
+    // lives, never for its operands. Decline explicitly here so a host-tier
+    // KV operand (HOST_CPU memory since Inkling Task 31a, which no device can
+    // map) is never read by a SYCL-dispatched kernel (the forbidden
+    // zero-copy) regardless of which tensor in the op carries the
     // host residency; ggml_backend_sched then routes the whole op to the CPU
     // backend, which accepts any is_host buffer. Keyed strictly on the
     // dedicated buft identity (Task 6) -- never on is_host or the generic

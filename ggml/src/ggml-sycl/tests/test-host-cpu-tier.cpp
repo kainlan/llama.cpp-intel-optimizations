@@ -374,6 +374,88 @@ void role_bytes_with_a_device_cache() {
     std::cout << "PASS role-bytes-with-a-device-cache\n";
 }
 
+// SYCL_KV_Host's intent (Inkling Task 31a, llama.cpp-ip6l). The buffer holds the KV of the layers the runtime-context
+// transaction demoted to the host, and supports_op declines every op with a SYCL_KV_Host operand (with
+// GGML_SYCL_ATTN_HOST_DISPATCH the backend's funnel runs those FA reads and SET_ROWS writes on the host instead), so only
+// the CPU reads or writes it. Memory only the CPU touches is the HOST_CPU tier, not pinned USM: no device reads it, and
+// the pinned pool's budget is a load-time snapshot that 28-33 GB of demoted KV does not fit. The intent is the backend's
+// own builder's, read through its testing export. A pure function of the intent (device 0 names no cache here), so it
+// allocates nothing.
+void kv_host_intent_selects_host_cpu() {
+    const alloc_intent intent = kv_host_buft_intent_for_testing();
+    check(intent.constraints.must_host_cpu, "the SYCL_KV_Host intent does not carry must_host_cpu");
+    check(!intent.constraints.must_host_pinned, "the SYCL_KV_Host intent carries must_host_pinned");
+    check(intent.role == alloc_role::KV, "the SYCL_KV_Host intent lost role KV");
+    check(intent.category == runtime_category::KV_CACHE, "the SYCL_KV_Host intent lost category KV_CACHE");
+    check(intent.lifetime == alloc_lifetime::CONTEXT, "the SYCL_KV_Host intent lost lifetime CONTEXT");
+    check(intent.cohort_id != nullptr && std::strcmp(intent.cohort_id, "kv_host_buffer") == 0,
+          "the SYCL_KV_Host intent lost cohort kv_host_buffer");
+
+    alloc_request req{};
+    req.device = 0;
+    req.size   = 1u << 20;
+    req.intent = intent;
+    check(unified_select_tier(req) == alloc_tier::HOST_CPU, "the SYCL_KV_Host intent does not select HOST_CPU");
+    std::cout << "PASS kv-host-intent-selects-host-cpu\n";
+}
+
+// The request SYCL_KV_Host's alloc_buffer hands the owner entry, from the backend's own request builder, served by the
+// real front door: owned by the buffer's serial, no pinned pool, on the HOST_CPU tier with role KV and lifetime
+// CONTEXT, charged to the host ledger at its mapped size and never counted as host-pinned. Dropping the buffer's
+// mem_handle, its sole release point, credits the ledger and leaves no record of the owner, so the buffer-owned check
+// free_buffer runs is silent; while the handle lives the same check reports the row, its positive control.
+void kv_host_request_allocates_host_cpu() {
+    const size_t        size     = 3u * 1024u * 1024u;
+    const uint64_t      owner_id = 0x31a;
+    const alloc_request req      = kv_host_buft_request_for_testing(0, size, owner_id);
+    check(req.device == 0 && req.size == size, "the request lost the buft's device or the size");
+    check(req.queue == nullptr, "the HOST_CPU request carries a queue");
+    check(!req.intent.constraints.use_pinned_pool, "the SYCL_KV_Host request asks for the pinned pool");
+    check(req.intent.owner.kind == alloc_owner_kind::BUFFER && req.intent.owner.id == owner_id,
+          "the SYCL_KV_Host request is not owned by the buffer's serial");
+
+    // Every reading below is the registry's or the ledger's: the shutdown census builds the device list, which
+    // enumerates the devices, and this arm runs where that is off limits.
+    const size_t mapped           = host_cpu_mapped_size(size);
+    const size_t committed_before = host_ledger_committed();
+    size_t       host_before      = 0;
+    size_t       file_before      = 0;
+    size_t       host_cpu_before  = 0;
+    unified_alloc_registry_sums_for_test(&host_before, &file_before);
+    unified_alloc_registry_host_cpu_sum_for_test(&host_cpu_before);
+
+    allocation_result allocation = unified_allocate_owner(req);
+    skip_if_unlockable(allocation, mapped);
+    check(static_cast<bool>(allocation), "the owner entry refused the SYCL_KV_Host request");
+    const alloc_metadata meta = allocation.owner.metadata();
+    check(meta.tier == alloc_tier::HOST_CPU, "the SYCL_KV_Host allocation is not on the HOST_CPU tier");
+    check(meta.role == alloc_role::KV && meta.lifetime == alloc_lifetime::CONTEXT,
+          "the SYCL_KV_Host record lost role KV or lifetime CONTEXT");
+    check(meta.size == size, "the SYCL_KV_Host record is not the requested size");
+    check(meta.owner.kind == alloc_owner_kind::BUFFER && meta.owner.id == owner_id,
+          "the SYCL_KV_Host record is not the buffer's");
+    check(host_ledger_committed() == committed_before + mapped,
+          "the SYCL_KV_Host allocation was not charged to the host ledger at its mapped size");
+    size_t host_during     = 0;
+    size_t file_during     = 0;
+    size_t host_cpu_during = 0;
+    unified_alloc_registry_sums_for_test(&host_during, &file_during);
+    unified_alloc_registry_host_cpu_sum_for_test(&host_cpu_during);
+    check(host_cpu_during == host_cpu_before + size, "the registry does not count the allocation as HOST_CPU");
+    check(host_during == host_before, "the SYCL_KV_Host allocation was counted in the host-pinned sum");
+
+    mem_handle         handle = mem_handle::from_owned_alloc(std::move(allocation.owner));
+    const resolved_ptr view   = handle.resolve();
+    check(view.ptr == meta.ptr && view.extent >= size, "the handle does not give the CPU the whole allocation");
+    check(unified_cache_host_zone_owner_check(alloc_lifetime::CONTEXT, { alloc_owner_kind::BUFFER, owner_id }) == 1,
+          "the buffer-owned check does not see the live row: its silence below would prove nothing");
+    handle = {};
+    check(host_ledger_committed() == committed_before, "dropping the handle did not credit the host ledger");
+    check(unified_cache_host_zone_owner_check(alloc_lifetime::CONTEXT, { alloc_owner_kind::BUFFER, owner_id }) == 0,
+          "a record of the buffer's owner outlived its handle");
+    std::cout << "PASS kv-host-request-allocates-host-cpu\n";
+}
+
 void device_mappable_by_tier() {
     memory_location loc{};
     loc.ptr  = (void *) 0x1000;
@@ -394,10 +476,20 @@ int main(int argc, char ** argv) {
         role_bytes_with_a_device_cache();
         return 0;
     }
+    // The SYCL_KV_Host arms alone. They open no device, where the full run's shutdown-census and role-bytes readings
+    // enumerate the devices (building the device list constructs dpct::dev_mgr), so this mode runs where touching a
+    // device is off limits.
+    if (argc > 1 && std::strcmp(argv[1], "--kv-host-buft") == 0) {
+        kv_host_intent_selects_host_cpu();
+        kv_host_request_allocates_host_cpu();
+        return 0;
+    }
     tier_selection_maps_must_host_cpu();
+    kv_host_intent_selects_host_cpu();
     tier_identity_registry_census_and_release();
     owner_class_does_not_follow_the_role();
     refusals_leave_nothing_behind();
+    kv_host_request_allocates_host_cpu();
     a_cohort_cannot_inherit_host_cpu();
     device_mappable_by_tier();
     role_bytes_reading();

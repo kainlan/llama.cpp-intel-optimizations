@@ -146,10 +146,11 @@ ggml_backend_sycl_mapped_buffer_from_file(ggml_backend_dev_t                    
                                           size_t                                       n_lazy_ranges,
                                           uint64_t *                                   out_base_file_offset);
 
-// Dedicated pinned-host buffer type for runtime-demoted KV layers (distinct
+// Dedicated host buffer type for runtime-demoted KV layers (distinct
 // identity/name "SYCL_KV_Host" from the generic host buft above, so the
 // structural residency decline and diagnostics key on exactly this buft
-// without perturbing other pinned-host consumers).
+// without perturbing other pinned-host consumers). Only the CPU executes
+// ops on it, so its memory is the CPU-only HOST_CPU tier, not pinned USM.
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_host_buffer_type(void);
 
 // Compute-buffer type for the CPU backend: the same pinned host memory as the

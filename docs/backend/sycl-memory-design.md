@@ -1915,6 +1915,27 @@ after the last model is released. Checks: `test-sycl-kv-owned-extras-source`
 extra-release case of `test-sycl-kv-view-extra-reuse` (the `tensor_extra`
 lease count before the buffer, after init and after the free, on a device).
 
+## Demoted KV lives on the HOST_CPU tier (Inkling Task 31a, `llama.cpp-ip6l`)
+
+When the runtime-context transaction demotes full-attention KV layers to the host, `llama_kv_cache` allocates them in
+`SYCL_KV_Host`, and `supports_op` declines every op with a `SYCL_KV_Host` operand (with `GGML_SYCL_ATTN_HOST_DISPATCH`
+the backend's funnel runs those FA reads and SET_ROWS writes on the host instead), so the CPU writes and reads that KV
+and no device kernel does. By "Placement decides the executor" that memory is the CPU's, so its tier is
+`HOST_CPU`, not pinned USM. Pinning bought no device access, and the pinned pool's budget is a snapshot taken when the
+cache was built (8 GB on the B70 and 22 GB on the B50 on 2026-12-02), which 28-33 GB of demoted KV does not fit. The
+buft's `alloc_buffer` goes owner-first: its own builder (`ggml_sycl_kv_host_buft_intent`, role KV, lifetime CONTEXT,
+cohort `kv_host_buffer`, `must_host_cpu`) and a request owned by the buffer's serial go through
+`unified_allocate_owner`. That charges the host ledger at the mapping's size and maps one mlocked anonymous region,
+and it never touches the pinned pool or a host zone. The buffer holds the `mem_handle` until its `free_buffer`
+drops it, which credits the ledger, and the buffer-owned check then runs. Its `get_max_size` is the host chunk cap
+alone (`GGML_SYCL_HOST_BUFFER_CHUNK_MB`, 2 GiB by default), not the KV zone's largest free block. The buffer still
+reports `is_host` and keeps its own `.get_name`, so the KV decline and `llama-kv-cache.cpp` see no change. The memory
+shows in `RssAnon` and `VmLck`, not in the GPU host-backing figure (`Shmem` plus the remainder). Planning that room
+before any buffer is allocated is Task 31b. Each buffer logs one INFO line, `[SYCL] KV host buffer: <MB> MB on
+HOST_CPU (device <d>, owner buffer/<serial>)`. Checks: `test-sycl-host-cpu-tier-kv-host-buft` (the binary's
+`--kv-host-buft` mode: the intent, the request and its charge, credit and owner check, with no device opened) and the
+KV clauses of `test-sycl-host-zone-config-source-contract`.
+
 ## The rules that fall out of this
 
 These are the practical do/don'ts (the CLAUDE.md "SYCL Memory Ownership" section

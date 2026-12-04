@@ -1519,6 +1519,10 @@ created") describes a path that does not run.
     allocates it in the plain device buft (`src/llama-memory-recurrent.cpp:97-103`,
     `llama_recurrent_sycl_kv_buft`). rev 3c's "plus a small recurrent state"
     beside the host-KV figure is withdrawn.
+  - **Superseded 2026-12 by Inkling Task 31a (`llama.cpp-ip6l`):**
+    `SYCL_KV_Host` allocates on the HOST_CPU tier, owner-first, and reaches
+    no host zone; see `docs/backend/sycl-memory-design.md`, "Demoted KV
+    lives on the HOST_CPU tier".
 - **The demotion counts the indexer** (lead ruling on r3 B: the indexer is
   in the printed figure).
   - Today the demotion's per-layer bytes come from
@@ -5097,12 +5101,15 @@ I-5, §F2). It is the commit that changes every SYCL load.
       to WEIGHT.
     - `SYCL_Host` takes role `WEIGHT` only under `in_model_load`.
       `SYCL_KV_Host` has its own `alloc_buffer`, with role `KV`, and keeps
-      its own `get_name` (r3 B).
+      its own `get_name` (r3 B). Since Inkling Task 31a that `alloc_buffer`
+      is on the HOST_CPU tier (§4.4's supersession note).
     - **The host bufts' size and alloc share one builder** (addendum 11
       (2); r4 I-A). The gate pins the functions each iface actually names.
       `SYCL_Host`'s `get_max_size` and `alloc_buffer` both call the host
       builder and pass its intent to `select_zone`. `SYCL_KV_Host` has its
-      own iface, whose two slots call the builder with role `KV`.
+      own iface, whose two slots call the builder with role `KV`. Since
+      Inkling Task 31a they call its own HOST_CPU builder and the chunk cap
+      instead (§4.4's supersession note).
       `SYCL_HostCompute`'s iface names its own `get_max_size`, which calls
       `ggml_sycl_host_compute_is_tp()`, the predicate its `alloc_buffer`
       calls, and outside TP mode delegates to
@@ -5249,7 +5256,9 @@ I-5, §F2). It is the commit that changes every SYCL load.
     - The graph-boundary check: a `CONTEXT`, a `MODEL`, a `DEVICE` and an
       `UNOWNED` record pass it, and a `GRAPH` record trips it.
     - Role `KV` from the `SYCL_KV_Host` intent selects zone 1, and the
-      post-load `SYCL_Host` intent selects zone 3.
+      post-load `SYCL_Host` intent selects zone 3. Since Inkling Task 31a the
+      `SYCL_KV_Host` row is gone: that intent selects HOST_CPU, not a zone
+      (§4.4's supersession note).
     - **The owner-boundary checks** (addendum 7 (b)):
       - a buffer-owned `CONTEXT` record still live after its buffer's
         `free_buffer` prints the `[HOST-ZONE] leaked CONTEXT record` WARN,
