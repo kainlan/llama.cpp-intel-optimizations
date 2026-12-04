@@ -1937,21 +1937,30 @@ HOST_CPU (device <d>, owner buffer/<serial>)`. Checks: `test-sycl-host-cpu-tier-
 KV clauses of `test-sycl-host-zone-config-source-contract`.
 
 The runtime-context transaction plans that room before any KV buffer is allocated (Inkling Task 31b,
-`llama.cpp-sfx0`). It reads the host ledger's room for a HOST_CPU charge once, through `host_ledger_room()` (the stored
-budget less the committed bytes, saturating; never a fresh `MemAvailable` read, and not the yieldable bytes, since the
-KV charge does not yield), adds back an admitted context's own host KV, which the ledger already counts, and hands it
+`llama.cpp-sfx0`). It reads the host ledger's room for a HOST_CPU charge once, before its inventory lock, through
+`host_ledger_room()`: the stored budget less the committed bytes, less the growth of the pinned pools' share since the
+budget's sample, each step saturating. The pinned pools charge no ledger bytes and the budget took off only the share
+its sample read, so without that term a zone committed after the sample (the plan's host zones, a pinned KV zone)
+would count as room. It is never a fresh `MemAvailable` read, and not the yieldable bytes, since the KV charge does not
+yield. The charge itself (`host_ledger_try_charge`) does not yet take off that growth; that is a ledger-wide follow-up.
+The transaction adds back an admitted context's own host KV, which the ledger already counts, and hands the room
 to both demotion passes as `host_room` (`kv_residency_input`, `kv_device_fit_input`, `kv_demotion_input`). The fit
 holds every host-tier layer to that room, the layers the load put on the host tier and every device's demotions
 together, each at its bytes plus `kv_host_alloc_slack_per_layer` (three 2 MiB pages: each buffer's mapping is charged
 in whole pages). The demotion is the same with or without the room: a host tier larger than the room is a refusal,
-not another residency. The refusal is an ERROR (INFO in a probe) naming the device, the host room the KV needs and the
-room the host has, then "the largest context that fits is about -c N", the context `kv_largest_fitting_n_ctx()` finds
+not another residency. The refusal is an ERROR (INFO in a probe) naming the device (none when no device was fitted),
+the context's whole KV, the share of it the host tier must take and the host room that takes, and the room the host
+has, then "the largest context that fits is about -c N", the context `kv_largest_fitting_n_ctx()` finds
 by re-running the same fit with every full-attention layer scaled to it (SWA layers held). It names that context and
 applies nothing. Once the plan fits, `kv_host_bytes` and `host_bytes` carry the host-tier KV, like
 `host_cpu_owned_bytes`; `refresh_kv_byte_totals()` no longer raises `host_zone_kv_bytes` to it, since the pinned KV
 zone holds none of it and raising it recorded a pinned zone the pool never commits. The `KV overflow re-placed` WARN
 ends its cause with "host room X MB of Y MB": the context's host-tier KV need and the room it was planned against.
-Checks: the `t31b_*` cases of `test-kv-runtime-demotion`, arm (room) and leg K of `test-sycl-host-ledger`.
+The re-fit refuses before any optional layout copy is released when its first fit already overflows the room; after
+the second fit (its copies released and some groups skipped) it can refuse with copies gone, which costs only their
+prompt-processing speed, since the resident primary layout serves those tensors, and allocates no KV buffer.
+Checks: the `t31b_*` cases of `test-kv-runtime-demotion`, arms (r) and (s) and leg K of `test-sycl-host-ledger`, and
+the host-room refusal's text in `test-sycl-kv-layer-sizing-source.py`.
 
 ## The rules that fall out of this
 

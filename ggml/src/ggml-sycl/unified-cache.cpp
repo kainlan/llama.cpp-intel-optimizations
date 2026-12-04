@@ -1310,8 +1310,8 @@ thread_local bool g_allocating_cache_backing = false;
 // starts at 0, at which host_ledger_try_charge refuses every charge until the first store. Phase (a)'s owner entry
 // passes warn_only, so its charge there logs a would-refuse WARN and is made.
 //
-// The committed bytes, the stored budget, its sample's MemAvailable, MemTotal and headroom, its override and
-// headroom-exhausted flags, and the two yieldable counters publish no other data: each is read for its own value alone,
+// The committed bytes, the stored budget, its sample's MemAvailable, MemTotal, pinned share and headroom, its override
+// and headroom-exhausted flags, and the two yieldable counters publish no other data: each is read for its own value alone,
 // so the acquire, release and acq_rel orders on them order nothing else. The orders are kept as documentation of
 // intent, not relaxed. The yielder slots below are different: their handshake orders the callback.
 static std::atomic<size_t> g_host_ledger_committed{ 0 };
@@ -1319,6 +1319,10 @@ static std::atomic<size_t> g_host_ledger_budget{ 0 };
 // The MemAvailable of the sample the stored budget was computed from, stored by the same writer beside it, so a load's
 // P3 reading (th32 §4.3 step 4) is the same sample as its budget, once per load transaction.
 static std::atomic<size_t> g_host_ledger_mem_available{ 0 };
+// The pinned share that sample read, stored by the same writer beside the budget it was subtracted from. The pinned
+// pools charge no ledger bytes, so a pool that grows after the sample holds host memory the budget still counts as
+// room: host_ledger_room() subtracts the growth since this figure (Inkling Task 31b).
+static std::atomic<size_t> g_host_ledger_pinned_at_sample{ 0 };
 // Whether that budget is GGML_SYCL_HOST_RESERVE_MB's override, the smaller of it and the computed one (design 5efe
 // §4.5), stored by the same writer from the same sample, so the plan lines (th32 §10) name the source of the budget
 // they print.
@@ -1415,7 +1419,10 @@ size_t host_ledger_yieldable_bytes() {
 size_t host_ledger_room() {
     const size_t budget    = g_host_ledger_budget.load(std::memory_order_acquire);
     const size_t committed = g_host_ledger_committed.load(std::memory_order_acquire);
-    return host_ledger_sat_sub(budget, committed);
+    const size_t at_sample = g_host_ledger_pinned_at_sample.load(std::memory_order_acquire);
+    // A share below the sample's raises nothing: the budget was computed with the sample's share taken off.
+    const size_t grown     = host_ledger_sat_sub(host_ledger_pinned_share(), at_sample);
+    return host_ledger_sat_sub(host_ledger_sat_sub(budget, committed), grown);
 }
 
 void host_ledger_yieldable_add(size_t bytes) {
@@ -1519,6 +1526,7 @@ size_t host_ledger_store_budget(const host_budget_sample & sample) {
     g_host_ledger_headroom_exhausted.store(b.status == host_budget_status::HEADROOM_EXHAUSTED,
                                            std::memory_order_release);
     g_host_ledger_budget_overridden.store(b.override_binds, std::memory_order_release);
+    g_host_ledger_pinned_at_sample.store(sample.pinned_bytes, std::memory_order_release);
     g_host_ledger_budget.store(budget, std::memory_order_release);
 #if defined(GGML_SYCL_PRIVATE_TESTING)
     g_test_host_ledger_stores.fetch_add(1, std::memory_order_acq_rel);
@@ -1594,7 +1602,8 @@ host_ledger_charge_result host_ledger_try_charge(const host_ledger_charge_reques
     for (;;) {
         size_t committed = g_host_ledger_committed.load(std::memory_order_acquire);
         // committed <= budget first, so budget - committed cannot wrap, and the ask is compared with what is left,
-        // so committed + ask is never formed
+        // so committed + ask is never formed. Unlike host_ledger_room(), the charge does not take off the pinned
+        // growth since the budget's sample; that ledger-wide gap is a follow-up of its own, so this check is unchanged.
         while (committed <= result.budget && req.bytes <= result.budget - committed) {
             (void) GGML_SYCL_HOST_LEDGER_HOOK(CHARGE_BEFORE_CAS, 0);
             if (g_host_ledger_committed.compare_exchange_weak(committed, committed + req.bytes,

@@ -1228,7 +1228,7 @@ def kv_demotion_message_violations(sycl_cpp: str) -> list[str]:
     # a device only when one was fitted (no "device -1").
     refusal = function_or_none(sycl_cpp, HOST_ROOM_REFUSAL_SIGNATURE)
     refusal = strip_comments(refusal) if refusal is not None else ""
-    if "MB, of which %.1f MB must go to the host tier" not in refusal:
+    if "of which %.1f MB must go to the host tier" not in refusal:
         found.append("the host-room refusal does not name the context's KV and its host-tier share")
     if not re.search(r"if\s*\(\s*device\s*>=\s*0\s*\)", refusal):
         found.append("the host-room refusal can name device -1")
@@ -1689,7 +1689,7 @@ def test_mutation_hint_quotes_zero_is_witnessed() -> None:
 
 def test_mutation_host_room_refusal_drops_the_total_is_witnessed() -> None:
     cpp = GGML_SYCL_CPP.read_text()
-    mutated = cpp.replace("MB, of which %.1f MB must go to the host tier", "MB must go to the host tier", 1)
+    mutated = cpp.replace("of which %.1f MB must go to the host tier", "%.1f MB must go to the host tier", 1)
     _assert_witnessed(cpp, mutated, kv_demotion_message_violations, "does not name the context's KV",
                       "the host-room refusal without the total")
 

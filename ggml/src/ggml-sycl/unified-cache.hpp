@@ -9485,8 +9485,12 @@ size_t host_ledger_mem_available();    // one atomic load of the stored budget's
 size_t host_ledger_committed();        // one atomic load of the committed bytes
 size_t host_ledger_yieldable_bytes();  // one atomic load of the yieldable bytes
 
-// The room a HOST_CPU charge that does not yield has now: the stored budget less the committed bytes, saturating at 0
-// (0 before the first store). One atomic load of each and nothing else: it charges, reserves and samples nothing. The
+// The room a HOST_CPU charge that does not yield has now: the stored budget less the committed bytes, less the growth
+// of the pinned share since the budget's sample, each step saturating at 0 (0 before the first store). The pinned
+// pools charge no ledger bytes and the budget took off only the share its sample read, so a zone committed later
+// (the plan's host zones, a pinned KV zone) would otherwise count as room; a share below the sample's raises nothing.
+// It charges, reserves and stores nothing. It reads the pinned share, which takes the cache lock and each pool's mutex
+// as host_ledger_sample() does, so call it with no lock held (the transaction reads it before its inventory lock). The
 // yieldable bytes are not room, since such a charge never yields. The runtime-context transaction plans the demoted KV
 // (SYCL_KV_Host, a may_yield = false HOST_CPU charge) against it before any KV buffer is allocated (Inkling Task 31b).
 size_t host_ledger_room();
