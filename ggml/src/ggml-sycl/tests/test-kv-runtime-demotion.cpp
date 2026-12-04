@@ -68,7 +68,10 @@ using ggml_sycl::kv_demotion_input;
 using ggml_sycl::kv_demotion_result;
 using ggml_sycl::kv_device_fit_input;
 using ggml_sycl::kv_device_residency_changed;
+using ggml_sycl::kv_host_alloc_slack_per_layer;
 using ggml_sycl::kv_hot_layers_override_active;
+using ggml_sycl::kv_largest_fitting_n_ctx;
+using ggml_sycl::kv_layer_bytes_at_n_ctx;
 using ggml_sycl::kv_layer_cells;
 using ggml_sycl::kv_layer_desc;
 using ggml_sycl::kv_layer_tensor_bytes;
@@ -3235,6 +3238,121 @@ static int case_qwen38_indexer_budget_c10240() {
     return 0;
 }
 
+// Inkling Task 31b: the residency fit holds the host-tier KV to the host room it is given. One device, 16
+// full-attention layers of 2 GiB at n_ctx 1048576, and 4 GiB of KV headroom past the slack, so 14 layers demote: 28 GiB
+// of host-tier KV. With 10 GiB of host room the fit refuses by the host room, and the largest context that fits is one
+// whose KV the fit holds and whose next 256 cells it does not. With 60 GiB it fits and records the 28 GiB.
+// Mutants: a fit that ignores host_room (fits at 10 GiB); host need without the per-layer slack, or without the layers
+// it demotes (the recorded need differs); a largest-context search that returns n_ctx, 0 or a context whose next step
+// also fits.
+static int case_t31b_host_room_refit() {
+    const size_t   gib      = 1024ull * 1024ull * 1024ull;
+    const uint32_t n_ctx    = 1048576;
+    const size_t   n_layers = 16;
+
+    kv_residency_input in;
+    in.load_kv_device.assign(n_layers, 0);
+    in.layer_kv_bytes.assign(n_layers, 2 * gib);
+    in.swa_layer_mask.assign(n_layers, 0);
+    in.devices   = { 0 };
+    in.available = { 4 * gib + n_layers * kv_alloc_slack_per_layer };
+    CHECK(in.host_room == SIZE_MAX, "t31b: an input that names no host room plans none (SIZE_MAX)");
+
+    in.host_room                     = 10 * gib;
+    const kv_residency_result short_ = plan_runtime_kv_residency(in);
+    CHECK(!short_.fits, "t31b: 28 GiB of host-tier KV does not fit 10 GiB of host room");
+    CHECK(!short_.host_fits, "t31b: the refusal is the host room's");
+    CHECK_EQ(short_.refused_device, 0, "t31b: the refusal names the device whose KV overflowed to the host");
+    CHECK_EQ(short_.per_device.size(), 1, "t31b: one device fitted");
+    CHECK_EQ(short_.per_device[0].demoted_layers.size(), 14, "t31b: 14 layers demote past the 4 GiB of headroom");
+    CHECK_EQ(short_.per_device[0].host_kv_bytes_added, 28 * gib, "t31b: 28 GiB demoted");
+    CHECK_EQ(short_.host_need_bytes, 28 * gib + 14 * kv_host_alloc_slack_per_layer,
+             "t31b: the host need is the host-tier bytes plus the slack per host-tier layer");
+
+    const uint32_t fits = kv_largest_fitting_n_ctx(in, n_ctx);
+    CHECK(fits >= 256 && fits % 256 == 0 && fits < n_ctx, "t31b: a context of 256 or more, a multiple of 256, fits");
+    kv_residency_input at = in;
+    at.layer_kv_bytes     = kv_layer_bytes_at_n_ctx(in.layer_kv_bytes, in.swa_layer_mask, n_ctx, fits);
+    CHECK(plan_runtime_kv_residency(at).fits, "t31b: the fitting context's KV fits VRAM and the host room");
+    at.layer_kv_bytes = kv_layer_bytes_at_n_ctx(in.layer_kv_bytes, in.swa_layer_mask, n_ctx, fits + 256);
+    CHECK(!plan_runtime_kv_residency(at).fits, "t31b: the next 256 cells do not fit");
+    // Independent bound: the whole KV at the answer is at most the 4 GiB of VRAM plus the 10 GiB of host room.
+    CHECK((uint64_t) fits * n_layers * (2 * gib / n_ctx) <= 14 * gib, "t31b: the answer is within VRAM plus host room");
+
+    in.host_room                  = 60 * gib;
+    const kv_residency_result fit = plan_runtime_kv_residency(in);
+    CHECK(fit.fits && fit.host_fits, "t31b: 28 GiB of host-tier KV fits 60 GiB of host room");
+    CHECK_EQ(fit.per_device[0].host_kv_bytes_added, 28 * gib, "t31b: the fit records the 28 GiB it demotes");
+    CHECK_EQ(fit.host_need_bytes, 28 * gib + 14 * kv_host_alloc_slack_per_layer,
+             "t31b: the fit records the host room the host-tier KV takes");
+    CHECK_EQ(std::count(fit.kv_device.begin(), fit.kv_device.end(), -1), 14, "t31b: 14 layers on the host tier");
+    case_figure("10 GiB of host room refuses, about -c %u fits; 60 GiB fits", fits);
+    return 0;
+}
+
+// Inkling Task 31b: the budget path's demotion (plan_runtime_kv_demotion) counts every host-tier layer of its input
+// against the host room, the ones already on the host tier as well as the ones it demotes, and plan_device_kv_fit counts
+// the host tier but not another device's layers. Mutants: a host need of the demoted layers alone (fits at 4 GiB);
+// another device's layers counted as host-tier (the device fit refuses at its exact room).
+static int case_t31b_host_room_budget_path() {
+    const size_t   gib   = 1024ull * 1024ull * 1024ull;
+    const size_t   slack = kv_host_alloc_slack_per_layer;
+    const uint32_t n_ctx = 65536;
+
+    // 2 GiB of weights and 8 layers of 1 GiB, layer 0 already on the host tier; 3 GiB of KV room, so 4 layers demote.
+    kv_demotion_input in;
+    in.vram_budget = 5 * gib;
+    in.vram_bytes  = 9 * gib;
+    in.layer_kv_bytes.assign(8, gib);
+    in.kv_device.assign(8, 0);
+    in.kv_device[0] = -1;
+    in.swa_layer_mask.assign(8, 0);
+    in.demote_swa = true;
+
+    const kv_demotion_result unplanned = plan_runtime_kv_demotion(in);
+    CHECK(unplanned.fits && unplanned.host_fits, "t31b budget: no host room named, none planned");
+    CHECK_EQ(unplanned.demoted_layers.size(), 4, "t31b budget: four layers demote");
+    CHECK_EQ(unplanned.host_need_bytes, 5 * gib + 5 * slack, "t31b budget: the already-host layer is in the need");
+
+    in.host_room                    = 4 * gib;
+    const kv_demotion_result short_ = plan_runtime_kv_demotion(in);
+    CHECK(!short_.fits && !short_.host_fits, "t31b budget: 4 GiB of room does not hold 5 GiB of host-tier KV");
+    CHECK_EQ(short_.vram_bytes_after, 5 * gib, "t31b budget: the VRAM side still fits; the host room refuses");
+    const uint32_t fits = kv_largest_fitting_n_ctx(in, n_ctx);
+    CHECK(fits >= 256 && fits % 256 == 0 && fits < n_ctx, "t31b budget: a context of 256 or more fits");
+    kv_demotion_input at = in;
+    at.layer_kv_bytes    = kv_layer_bytes_at_n_ctx(in.layer_kv_bytes, in.swa_layer_mask, n_ctx, fits);
+    at.vram_bytes        = 2 * gib + 7 * at.layer_kv_bytes[1];
+    CHECK(plan_runtime_kv_demotion(at).fits, "t31b budget: the fitting context fits");
+    at.layer_kv_bytes = kv_layer_bytes_at_n_ctx(in.layer_kv_bytes, in.swa_layer_mask, n_ctx, fits + 256);
+    at.vram_bytes     = 2 * gib + 7 * at.layer_kv_bytes[1];
+    CHECK(!plan_runtime_kv_demotion(at).fits, "t31b budget: the next 256 cells do not");
+
+    in.host_room = 5 * gib + 5 * slack;
+    CHECK(plan_runtime_kv_demotion(in).fits, "t31b budget: the exact host need fits");
+
+    // The device fit: device 0 holds two layers, device 1 one, one layer is on the host tier; 1 GiB of capacity, so
+    // one of device 0's layers demotes. The host tier then holds two layers; device 1's layer is not host-tier.
+    kv_device_fit_input dev;
+    dev.device         = 0;
+    dev.capacity       = gib;
+    dev.layer_kv_bytes = { gib, gib, gib, gib };
+    dev.kv_device      = { -1, 0, 0, 1 };
+    dev.swa_layer_mask = { 0, 0, 0, 0 };
+    dev.host_room      = 2 * gib + 2 * slack;
+    const kv_demotion_result exact = plan_device_kv_fit(dev);
+    CHECK(exact.fits && exact.demoted_layers == std::vector<int>({ 2 }), "t31b device fit: layer 2 demotes and fits");
+    CHECK_EQ(exact.host_need_bytes, 2 * gib + 2 * slack, "t31b device fit: the host tier, not device 1's layer");
+    dev.host_room = 2 * gib + 2 * slack - 1;
+    CHECK(!plan_device_kv_fit(dev).host_fits, "t31b device fit: one byte short refuses by the host room");
+
+    // kv_layer_bytes_at_n_ctx: a full-attention layer scales with the context, rounded up; an SWA layer is held.
+    const std::vector<size_t> scaled = kv_layer_bytes_at_n_ctx({ 2 * gib, 3, 7 }, { 0, 0, 1 }, 1048576, 524288);
+    CHECK(scaled == std::vector<size_t>({ gib, 2, 7 }), "t31b: full-attention scales (rounded up), SWA is held");
+    case_figure("about -c %u fits 4 GiB of host room", fits);
+    return 0;
+}
+
 // Runs a case unless KRT_ONLY names another one (a RED capture runs one case alone).
 static int run_case(const char * name, int (*fn)()) {
     const char * only = std::getenv("KRT_ONLY");
@@ -4235,6 +4353,12 @@ int main() {
         return rc;
     }
     if (int rc = run_case("qwen38_indexer_budget_c10240", case_qwen38_indexer_budget_c10240)) {
+        return rc;
+    }
+    if (int rc = run_case("t31b_host_room_refit", case_t31b_host_room_refit)) {
+        return rc;
+    }
+    if (int rc = run_case("t31b_host_room_budget_path", case_t31b_host_room_budget_path)) {
         return rc;
     }
     std::printf("test-kv-runtime-demotion: all ok\n");

@@ -609,6 +609,30 @@ arm_result arm_h() {
     return r;
 }
 
+// (room) host_ledger_room(), the room the runtime-context transaction plans demoted KV against (Inkling Task 31b): the
+// stored budget less the committed bytes, saturating at 0, with no side effect. The yieldable bytes are not room: the
+// KV charge does not yield.
+// Engagement: the baseline charge lands, so committed is 60 when the room is read.
+// Mutants: unsigned subtraction (a budget below committed reads near SIZE_MAX); the yieldable bytes counted as room;
+// the read charging or reserving anything (committed moves); the budget alone (100, not 40).
+arm_result arm_room() {
+    arm_result r;
+    ledger_settle();
+    expect(r, host_ledger_room() == 0, "no budget stored: no room");
+    ggml_sycl_test_host_ledger_store_budget(100);
+    if (!charge(60).charged) {
+        void_arm(r, "the arm could not charge its baseline");
+    }
+    yieldable_chunks chunks(2, 25);
+    expect(r, host_ledger_room() == 40, "budget 100 less committed 60 is 40, the yieldable bytes not counted");
+    expect(r, host_ledger_committed() == 60, "reading the room charges nothing");
+    expect(r, host_ledger_room() == 40, "a second read gives the same room");
+    ggml_sycl_test_host_ledger_store_budget(50);
+    expect(r, host_ledger_room() == 0, "a budget below committed is no room, never a wrapped one");
+    ledger_settle();
+    return r;
+}
+
 // (i) The budget function saturates: a pinned share above total x pct, or an available reading at or below
 // host_headroom(total) (design 5efe §4.5), gives a budget at or below committed that refuses by name, never a
 // near-SIZE_MAX admit; an accepted GGML_SYCL_HOST_RESERVE_MB caps the budget, exactly the budget below the computed
@@ -916,15 +940,17 @@ void expect_rerecorded(arm_result & r, const std::string & name, const placement
            at + "configuring the re-planned plan names bytes it counts: " + log_line_with("[HOST-PLAN-BUG]"));
 }
 
-// The runtime transaction's KV update re-records the terms it grows (th32 §4.2). update_runtime_kv_sizes() and the KV
-// refresh run on a recorded plan whose KV is on the host tier, as the runtime context transaction runs them on its copy
-// of the published plan: the host KV grows past the KV zone the plan recorded, the refresh raises the zone, and the
-// plan's terms and host_planned_bytes follow, so configuring it commits nothing the plan does not count.
-// Engagement: the update raises the host KV zone past the recorded KV term by more than two chunks, so a stale record
-// undercounts the pool by whole chunks.
-// Mutants: the refresh not re-recording (the plan holds the old kv term and the check names the bytes); a re-record
-// from the default or the cache's chunk instead of the record's (the rounding differs); a re-record through the
-// planner's record (a plan line).
+// The runtime transaction's KV update carries host-tier KV on the HOST_CPU tier's terms, not in the pinned KV zone
+// (Inkling Task 31b). Since Task 31a, SYCL_KV_Host allocates on HOST_CPU, charged to the ledger when the buffer is
+// allocated, so the pinned pool's KV zone holds none of it. update_runtime_kv_sizes() and the KV refresh run on a
+// recorded plan whose KV is on the host tier, as the runtime context transaction runs them on its copy of the published
+// plan: the host KV grows to four times what the plan recorded, kv_host_bytes and host_bytes carry it, and the KV zone,
+// the plan's terms and host_planned_bytes stay as recorded, so configuring it commits nothing the plan does not count
+// and no pinned zone for KV the pinned pool never holds.
+// Engagement: the update grows the host KV past the recorded KV term by more than two chunks, so a refresh that raised
+// the zone would move the term by whole chunks.
+// Mutants: the refresh raising the pinned KV zone to the host KV again (the zone and the kv term move); host_bytes not
+// counting the host KV (it stays at the recorded figure).
 arm_result leg_k() {
     arm_result r;
     ggml_sycl_test_host_ledger_store_budget(64 * GiB);
@@ -935,18 +961,27 @@ arm_result leg_k() {
     plan.kv_per_layer = 16 * MiB;
     plan.refresh_kv_byte_totals();  // 64 MiB of host KV, the KV zone the load plan sized
     record_terms(plan);
-    const size_t recorded_kv = plan.host_zone_terms.kv;
+    const host_zone_commit_terms recorded         = plan.host_zone_terms;
+    const size_t                 recorded_zone    = plan.host_zone_kv_bytes;
+    const size_t                 recorded_planned = plan.host_planned_bytes;
 
     log_clear();
     plan.update_runtime_kv_sizes(/*n_ctx=*/8192, /*full_kv_per_layer=*/64 * MiB, /*swa_kv_per_layer=*/0);
-    if (plan.kv_host_bytes != 256 * MiB || plan.host_zone_kv_bytes != plan.kv_host_bytes ||
-        plan.host_zone_kv_bytes < recorded_kv + 2 * k_record_chunk) {
-        void_arm(r, "the KV update did not raise the host KV zone past the recorded kv term " + num(recorded_kv) +
-                        " by two chunks: host KV " + num(plan.kv_host_bytes) + ", zone " +
-                        num(plan.host_zone_kv_bytes));
+    if (plan.kv_host_bytes != 256 * MiB || plan.kv_host_bytes < recorded.kv + 2 * k_record_chunk) {
+        void_arm(r, "the KV update did not grow the host KV past the recorded kv term " + num(recorded.kv) +
+                        " by two chunks: host KV " + num(plan.kv_host_bytes));
         ledger_settle();
         return r;
     }
+    expect(r, plan.host_bytes == plan.kv_host_bytes, "host_bytes " + num(plan.host_bytes) + " does not carry the " +
+                                                           num(plan.kv_host_bytes) + " of host-tier KV");
+    expect(r, plan.host_zone_kv_bytes == recorded_zone,
+           "the refresh moved the pinned KV zone from " + num(recorded_zone) + " to " + num(plan.host_zone_kv_bytes));
+    expect(r, plan.host_zone_terms.kv == recorded.kv && plan.host_zone_terms.rounding == recorded.rounding,
+           "the refresh moved the plan's kv term from " + num(recorded.kv) + " to " + num(plan.host_zone_terms.kv));
+    expect(r, plan.host_planned_bytes == recorded_planned,
+           "the refresh moved host_planned_bytes from " + num(recorded_planned) + " to " +
+               num(plan.host_planned_bytes));
     expect_rerecorded(r, "the KV refresh", plan);
     ledger_settle();
     return r;
@@ -1161,9 +1196,10 @@ int main(int argc, char ** argv) {
         { "g: the unregister waits for the yield in flight",                                      arm_g },
         { "h: a budget below committed and an overflowing sum both refuse; the credit saturates", arm_h },
         { "i: the budget function saturates and the override caps it",                            arm_i },
+        { "room: the room for a HOST_CPU charge is budget less committed, saturating, read only",  arm_room },
         { "plan terms: the commit terms are what configuring the zones commits",                  leg_t },
         { "zone check: growth past the plan logs one [HOST-PLAN-BUG] naming both numbers",        leg_c },
-        { "re-plan, KV: the KV refresh re-records the terms it grows",                            leg_k },
+        { "re-plan, KV: the KV refresh carries host KV on HOST_CPU, not in the pinned KV zone",   leg_k },
         { "re-plan, MMID: the runtime MMID re-plan re-records its host pool growth",              leg_m },
         { "sample: host_ledger_sample aborts with a witnessed lock held, the replan token aside", leg_w },
     };
