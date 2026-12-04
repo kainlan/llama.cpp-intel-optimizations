@@ -1410,6 +1410,12 @@ size_t host_ledger_yieldable_bytes() {
     return g_host_ledger_yieldable_bytes.load(std::memory_order_acquire);
 }
 
+size_t host_ledger_room() {
+    const size_t budget    = g_host_ledger_budget.load(std::memory_order_acquire);
+    const size_t committed = g_host_ledger_committed.load(std::memory_order_acquire);
+    return host_ledger_sat_sub(budget, committed);
+}
+
 void host_ledger_yieldable_add(size_t bytes) {
     g_host_ledger_yieldable_bytes.fetch_add(bytes, std::memory_order_acq_rel);
     g_host_ledger_yieldable_chunks.fetch_add(1, std::memory_order_acq_rel);

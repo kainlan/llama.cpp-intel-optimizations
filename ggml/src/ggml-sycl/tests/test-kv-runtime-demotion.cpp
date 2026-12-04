@@ -3340,6 +3340,7 @@ static int case_t31b_host_room_budget_path() {
     dev.kv_device      = { -1, 0, 0, 1 };
     dev.swa_layer_mask = { 0, 0, 0, 0 };
     dev.host_room      = 2 * gib + 2 * slack;
+
     const kv_demotion_result exact = plan_device_kv_fit(dev);
     CHECK(exact.fits && exact.demoted_layers == std::vector<int>({ 2 }), "t31b device fit: layer 2 demotes and fits");
     CHECK_EQ(exact.host_need_bytes, 2 * gib + 2 * slack, "t31b device fit: the host tier, not device 1's layer");

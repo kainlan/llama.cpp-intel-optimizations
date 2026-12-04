@@ -48,21 +48,48 @@ struct kv_demotion_input {
     // Demote SWA layers too, after every full-attention layer, when that is
     // not enough. Off: SWA layers are never demoted.
     bool                 demote_swa = false;
+    // The host room the input's host-tier KV may take (Inkling Task 31b): every
+    // layer on the host tier once the demotion is done, the ones already there
+    // and the ones it demotes, at kv_host_need_bytes(). The runtime-context
+    // transaction passes the host ledger's room for a HOST_CPU charge
+    // (host_ledger_room()), the tier SYCL_KV_Host allocates on, plus an
+    // admitted context's own host KV, which the ledger already counts.
+    // SIZE_MAX: the caller plans no host room.
+    size_t               host_room  = SIZE_MAX;
 };
 
 struct kv_demotion_result {
     std::vector<int> demoted_layers;  // in demotion order (latest full-attn first)
     size_t           vram_bytes_after    = 0;
     size_t           host_kv_bytes_added = 0;
-    bool             fits                = false;  // vram_bytes_after <= vram_budget
+    // The host room the host-tier KV takes once the demotion is done
+    // (kv_host_need_bytes()), and whether it is within host_room.
+    size_t           host_need_bytes     = 0;
+    bool             host_fits           = true;
+    bool             fits                = false;  // vram_bytes_after <= vram_budget && host_fits
 };
+
+// The host room a host-tier KV layer asks beyond its bytes. llama_kv_cache puts
+// the host-tier layers' tensors in SYCL_KV_Host buffers, each one HOST_CPU
+// mapping that the host ledger charges at whole 2 MiB pages
+// (host_cpu_mapped_size()), so a buffer charges up to one page more than its
+// bytes. Each of a layer's tensors (its K, its V, and an indexer's keys) can end
+// a buffer, so three pages a layer bound it.
+constexpr size_t kv_host_alloc_slack_per_layer = 3 * 2 * 1024 * 1024;
+
+// The host room the host-tier layers of a residency take: each layer with
+// kv_device < 0 and bytes > 0, at its bytes plus kv_host_alloc_slack_per_layer.
+// Saturating. The vectors share kv_demotion_input's indexing.
+size_t kv_host_need_bytes(const std::vector<int> & kv_device, const std::vector<size_t> & layer_kv_bytes);
 
 // Pure decision: which device-resident KV layers must move to the host tier so
 // vram_bytes fits vram_budget. Full-attention layers first, latest first; then,
 // with demote_swa, SWA layers, latest first. Already-host layers and layers
 // with 0 recorded bytes (nothing to move) are never touched. Does NOT mutate
 // any plan -- the caller (ggml-sycl.cpp runtime update) applies the result to
-// placement_plan::kv_device.
+// placement_plan::kv_device. The demotion does not depend on host_room: a
+// host-tier KV larger than the room is a refusal (fits false, host_fits false),
+// never a different residency, since no other tier can take it.
 kv_demotion_result plan_runtime_kv_demotion(const kv_demotion_input & in);
 
 // How many bytes of weights plus KV one device can hold before anything is
@@ -271,6 +298,10 @@ struct kv_residency_input {
     // no cap.
     std::vector<size_t>  fit_capacity;
     size_t               per_layer_slack = kv_alloc_slack_per_layer;
+    // The host room the new residency's host-tier KV may take: the layers the
+    // load put on the host tier and every device's demotions together, since
+    // the host ledger is one for the process (kv_demotion_input::host_room).
+    size_t               host_room       = SIZE_MAX;
 };
 
 struct kv_residency_result {
@@ -283,6 +314,11 @@ struct kv_residency_result {
     // when yield_bytes[i] is 0), which the caller hands to the yield as its
     // pick list.
     std::vector<kv_optional_layout_yield> yields;
+    // The host room the new residency's host-tier KV takes, and whether it is
+    // within host_room. false: refused_device is the device whose demotion
+    // overflowed the room (-1 when none was fitted).
+    size_t                                host_need_bytes = 0;
+    bool                                  host_fits       = true;
 };
 
 // Starts from load_kv_device. A device whose KV, plus per_layer_slack per
@@ -294,8 +330,28 @@ struct kv_residency_result {
 // (yields), and its KV is held to the leading layers the zone places once they
 // go. Only what is still over then demotes the device's latest full-attention
 // layers, then its latest SWA layers, to the host tier, with a device's KV
-// also held to its fit_capacity. It refuses only when even that cannot fit.
+// also held to its fit_capacity. It refuses only when even that cannot fit, or
+// when the host-tier KV that leaves is larger than host_room (host_fits false).
 kv_residency_result plan_runtime_kv_residency(const kv_residency_input & in);
+
+// `layer_kv_bytes`, sized at n_ctx, at n_ctx_to: a full-attention layer's bytes
+// scale with the context, rounded up; an SWA layer's (swa_layer_mask) are kept,
+// since its cells stop at the window, so at a smaller context they are at most
+// that: conservative.
+std::vector<size_t> kv_layer_bytes_at_n_ctx(const std::vector<size_t> &  layer_kv_bytes,
+                                            const std::vector<uint8_t> & swa_layer_mask,
+                                            uint32_t                     n_ctx,
+                                            uint32_t                     n_ctx_to);
+
+// The largest context below n_ctx, a multiple of 256 (llama_context pads n_ctx
+// to 256, which would round any other suggestion back up), whose KV the fit
+// holds with the input's VRAM headroom and host room, every layer taken at that
+// context (kv_layer_bytes_at_n_ctx()); 0 when no context of 256 or more fits.
+// A binary search: a smaller context never needs more room. The residency
+// form runs plan_runtime_kv_residency(); the demotion form runs
+// plan_runtime_kv_demotion() with vram_bytes less its device-resident KV held.
+uint32_t kv_largest_fitting_n_ctx(const kv_residency_input & in, uint32_t n_ctx);
+uint32_t kv_largest_fitting_n_ctx(const kv_demotion_input & in, uint32_t n_ctx);
 
 // devices' KV layers in allocation order (load_kv_device order), as the bytes
 // each asks its zone for (kv_layer_alloc_bytes).
@@ -315,6 +371,10 @@ struct kv_device_fit_input {
     std::vector<int>     kv_device;
     std::vector<uint8_t> swa_layer_mask;
     bool                 demote_swa = false;  // see kv_demotion_input
+    // The room for every host-tier layer of kv_device once this device's
+    // demotion is done (kv_demotion_input::host_room): layers another device
+    // owns are not host-tier and take none of it.
+    size_t               host_room  = SIZE_MAX;
 };
 
 // Which of `device`'s KV layers must move to the host tier so its KV fits

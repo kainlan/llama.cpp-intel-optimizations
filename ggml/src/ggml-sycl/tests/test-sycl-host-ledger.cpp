@@ -609,13 +609,13 @@ arm_result arm_h() {
     return r;
 }
 
-// (room) host_ledger_room(), the room the runtime-context transaction plans demoted KV against (Inkling Task 31b): the
+// (r) host_ledger_room(), the room the runtime-context transaction plans demoted KV against (Inkling Task 31b): the
 // stored budget less the committed bytes, saturating at 0, with no side effect. The yieldable bytes are not room: the
 // KV charge does not yield.
 // Engagement: the baseline charge lands, so committed is 60 when the room is read.
 // Mutants: unsigned subtraction (a budget below committed reads near SIZE_MAX); the yieldable bytes counted as room;
 // the read charging or reserving anything (committed moves); the budget alone (100, not 40).
-arm_result arm_room() {
+arm_result arm_r() {
     arm_result r;
     ledger_settle();
     expect(r, host_ledger_room() == 0, "no budget stored: no room");
@@ -973,15 +973,16 @@ arm_result leg_k() {
         ledger_settle();
         return r;
     }
-    expect(r, plan.host_bytes == plan.kv_host_bytes, "host_bytes " + num(plan.host_bytes) + " does not carry the " +
-                                                           num(plan.kv_host_bytes) + " of host-tier KV");
+    expect(
+        r, plan.host_bytes == plan.kv_host_bytes,
+        "host_bytes " + num(plan.host_bytes) + " does not carry the " + num(plan.kv_host_bytes) + " of host-tier KV");
     expect(r, plan.host_zone_kv_bytes == recorded_zone,
            "the refresh moved the pinned KV zone from " + num(recorded_zone) + " to " + num(plan.host_zone_kv_bytes));
     expect(r, plan.host_zone_terms.kv == recorded.kv && plan.host_zone_terms.rounding == recorded.rounding,
            "the refresh moved the plan's kv term from " + num(recorded.kv) + " to " + num(plan.host_zone_terms.kv));
-    expect(r, plan.host_planned_bytes == recorded_planned,
-           "the refresh moved host_planned_bytes from " + num(recorded_planned) + " to " +
-               num(plan.host_planned_bytes));
+    expect(
+        r, plan.host_planned_bytes == recorded_planned,
+        "the refresh moved host_planned_bytes from " + num(recorded_planned) + " to " + num(plan.host_planned_bytes));
     expect_rerecorded(r, "the KV refresh", plan);
     ledger_settle();
     return r;
@@ -1196,7 +1197,7 @@ int main(int argc, char ** argv) {
         { "g: the unregister waits for the yield in flight",                                      arm_g },
         { "h: a budget below committed and an overflowing sum both refuse; the credit saturates", arm_h },
         { "i: the budget function saturates and the override caps it",                            arm_i },
-        { "room: the room for a HOST_CPU charge is budget less committed, saturating, read only",  arm_room },
+        { "r: the room for a HOST_CPU charge is budget less committed, saturating, read only",    arm_r },
         { "plan terms: the commit terms are what configuring the zones commits",                  leg_t },
         { "zone check: growth past the plan logs one [HOST-PLAN-BUG] naming both numbers",        leg_c },
         { "re-plan, KV: the KV refresh carries host KV on HOST_CPU, not in the pinned KV zone",   leg_k },

@@ -1194,9 +1194,6 @@ struct host_zone_commit_terms {
     size_t total() const { return zones() + runtime + rounding + loader_grown; }
 };
 
-// Defined below the plan, with the commit terms it recomputes: the KV refresh inside placement_plan calls it.
-inline void placement_plan_rerecord_host_zone_terms(placement_plan & plan);
-
 // Defined with the lazy table's body below; the plan records each table's residency.
 enum class lazy_residency : uint8_t;
 
@@ -1858,11 +1855,11 @@ struct placement_plan {
         host_bytes = weight_host_bytes + host_cpu_owned_bytes + kv_host_bytes + locked_mapped_weight_bytes();
         // The window ring's room is not KV: it stays held, since the ring is reserved again at every prompt.
         vram_bytes += moe_stream_ring_reserve_bytes;
-        if (kv_host_bytes > host_zone_kv_bytes) {
-            host_zone_kv_bytes = kv_host_bytes;
-            // the KV zone grew past the plan's record, so the plan's host figures follow it (th32 §4.2)
-            placement_plan_rerecord_host_zone_terms(*this);
-        }
+        // Host-tier KV is not in the pinned KV zone (Inkling Task 31a): SYCL_KV_Host allocates it on HOST_CPU, which
+        // the host ledger charges when the buffer is allocated, so kv_host_bytes and host_bytes carry it, like
+        // host_cpu_owned_bytes, and host_zone_kv_bytes and the plan's zone terms stay as recorded. Raising the zone
+        // here would record a pinned zone the pool never commits. The runtime-context transaction plans this room
+        // against the ledger (Inkling Task 31b).
     }
 
     bool rebuild_runtime_per_device_vram() noexcept {
@@ -2870,8 +2867,8 @@ std::string placement_lazy_refusal_text(const placement_plan & plan);
 
 // Re-records `plan`'s host figures after a re-plan moved one of its zone terms past the record (th32 §4.2): the commit
 // terms, from the inputs the record took, and their total, host_planned_bytes. Each writer that moves a term after the
-// record re-records what it moved: the KV refresh when it raises host_zone_kv_bytes, and the runtime MMID re-plan when
-// its host pool grows host_zone_weight_bytes. Any other write after the record records nothing, so configuring that
+// record re-records what it moved: the runtime MMID re-plan when its host pool grows host_zone_weight_bytes. (The KV
+// refresh moves no zone term: host-tier KV is on HOST_CPU, Inkling Task 31b.) Any other write after the record records nothing, so configuring that
 // plan names the bytes it does not count (§10's zone check). A plan never recorded holds no chunk, so its terms stay
 // empty. Nothing is logged: the would-refuse line is the planner pass's own, and the runtime transaction re-plans on
 // every probe.
@@ -9487,6 +9484,12 @@ size_t host_ledger_budget();           // one atomic load of the stored budget
 size_t host_ledger_mem_available();    // one atomic load of the stored budget's sample MemAvailable (0: none stored)
 size_t host_ledger_committed();        // one atomic load of the committed bytes
 size_t host_ledger_yieldable_bytes();  // one atomic load of the yieldable bytes
+
+// The room a HOST_CPU charge that does not yield has now: the stored budget less the committed bytes, saturating at 0
+// (0 before the first store). One atomic load of each and nothing else: it charges, reserves and samples nothing. The
+// yieldable bytes are not room, since such a charge never yields. The runtime-context transaction plans the demoted KV
+// (SYCL_KV_Host, a may_yield = false HOST_CPU charge) against it before any KV buffer is allocated (Inkling Task 31b).
+size_t host_ledger_room();
 
 // One atomic load: whether the stored budget is GGML_SYCL_HOST_RESERVE_MB's override (false: computed, or none stored).
 bool host_ledger_budget_overridden();

@@ -19575,34 +19575,18 @@ uint64_t ggml_backend_sycl_compute_buffer_host_fallbacks(int device) {
         }                                              \
     } while (0)
 
-// Attempts to move KV overflow for `plan` -- a scratch COPY of the
-// runtime-update candidate -- onto the host tier (full-attention layers first,
-// then SWA layers: never shrink context) and re-validate through
-// the same MMID gate every other plan goes through. `plan` is mutated in
-// place regardless of outcome; per the copy-on-attempt discipline the caller
-// must adopt it ONLY when this returns true. On false, `plan` is not a valid
-// candidate and must be discarded -- never merged into the plan the caller
-// keeps, so a failed attempt cannot leave that plan (or the numbers a
-// subsequent refusal prints) partially demoted.
-static bool ggml_sycl_try_demote_runtime_kv(ggml_sycl::placement_plan &                           plan,
-                                            const std::vector<std::pair<int, size_t>> &           old_mmid_charges,
-                                            const std::vector<ggml_sycl::placement_tensor_info> & tensor_inventory,
-                                            int                                                   n_expert_used,
-                                            uint32_t                                              n_ctx,
-                                            size_t                               old_moe_mmid_device_pool_bytes,
-                                            ggml_sycl::kv_demotion_result *      out_demotion,
-                                            ggml_sycl::moe_mmid_runtime_reason * out_reason,
-                                            bool                                 probe_mode = false) {
-    // Retained for a future multi-device demotion path; the hard refusal
-    // below means it is not read on the branch that would have used it.
-    GGML_UNUSED(old_mmid_charges);
-
+// The budget path's demotion input for `plan` (single device): its VRAM against its budget, every layer's KV at the
+// plan's own shape, and the host room its host-tier KV may take (kv_demotion_input::host_room). One builder, so the
+// demotion and the "-c" its host-room refusal quotes read one input.
+static ggml_sycl::kv_demotion_input ggml_sycl_runtime_kv_demotion_input(const ggml_sycl::placement_plan & plan,
+                                                                        size_t                            host_room) {
     const size_t n_layers = plan.kv_layer_count();
 
     ggml_sycl::kv_demotion_input kv_demotion_in;
     kv_demotion_in.vram_budget = plan.vram_budget;
     kv_demotion_in.vram_bytes  = plan.vram_bytes;
     kv_demotion_in.demote_swa  = true;
+    kv_demotion_in.host_room   = host_room;
     kv_demotion_in.kv_device.resize(n_layers);
     kv_demotion_in.swa_layer_mask.assign(plan.swa_layer_mask.begin(), plan.swa_layer_mask.end());
     // llama.cpp-3aos: THIS layer's own bytes via placement_plan::kv_size_for_layer()
@@ -19617,8 +19601,74 @@ static bool ggml_sycl_try_demote_runtime_kv(ggml_sycl::placement_plan &         
         kv_demotion_in.kv_device[l]      = plan.get_kv_device((int) l);
         kv_demotion_in.layer_kv_bytes[l] = plan.kv_demand_for_layer(static_cast<uint32_t>(l));
     }
+    return kv_demotion_in;
+}
 
-    const ggml_sycl::kv_demotion_result demotion_result = ggml_sycl::plan_runtime_kv_demotion(kv_demotion_in);
+// The host room `plan`'s host-tier KV takes at its own shape (kv_host_need_bytes()).
+static size_t ggml_sycl_plan_kv_host_need(const ggml_sycl::placement_plan & plan) {
+    const ggml_sycl::kv_demotion_input in = ggml_sycl_runtime_kv_demotion_input(plan, SIZE_MAX);
+    return ggml_sycl::kv_host_need_bytes(in.kv_device, in.layer_kv_bytes);
+}
+
+// The refusal of a context whose KV the device's VRAM and the host's room cannot hold together (Inkling Task 31b),
+// logged before any KV buffer is allocated: the device, the host room the host-tier KV needs, the room the host ledger
+// has for it, and the largest context that fits, worded like the budget refusal's "-c" line. It applies nothing: never
+// shrink the context. ERROR on publish, INFO in a probe (GGML_SYCL_RUNTIME_TXN_REFUSAL).
+static void ggml_sycl_log_kv_host_room_refusal(bool     probe_mode,
+                                               int      device,
+                                               uint32_t n_ctx,
+                                               size_t   host_need,
+                                               size_t   host_room,
+                                               uint32_t fits) {
+    const double mb = 1024.0 * 1024.0;
+    GGML_SYCL_RUNTIME_TXN_REFUSAL(probe_mode,
+                                  "[SYCL-PLAN] runtime KV update rejected: device %d's KV for n_ctx=%u needs %.1f MB "
+                                  "on the host tier, and the host has %.1f MB of room for it\n",
+                                  device, n_ctx, host_need / mb, host_room / mb);
+    if (fits >= 256) {
+        GGML_SYCL_RUNTIME_TXN_REFUSAL(probe_mode,
+                                      "[SYCL-PLAN] the KV cache for this context does not fit the device's VRAM and "
+                                      "the host's room; the largest context that fits is about -c %u\n",
+                                      fits);
+    } else {
+        GGML_SYCL_RUNTIME_TXN_REFUSAL(probe_mode,
+                                      "[SYCL-PLAN] the KV cache for this context does not fit the device's VRAM and "
+                                      "the host's room; no context of 256 or more fits\n");
+    }
+}
+
+// Attempts to move KV overflow for `plan` -- a scratch COPY of the
+// runtime-update candidate -- onto the host tier (full-attention layers first,
+// then SWA layers: never shrink context) and re-validate through
+// the same MMID gate every other plan goes through. `plan` is mutated in
+// place regardless of outcome; per the copy-on-attempt discipline the caller
+// must adopt it ONLY when this returns true. On false, `plan` is not a valid
+// candidate and must be discarded -- never merged into the plan the caller
+// keeps, so a failed attempt cannot leave that plan (or the numbers a
+// subsequent refusal prints) partially demoted. `host_room` is the room the
+// plan's host-tier KV may take (kv_demotion_input::host_room). A demotion that
+// room cannot hold returns false with *out_demotion filled (host_fits false)
+// and `plan` untouched, so the caller refuses by the host room.
+static bool ggml_sycl_try_demote_runtime_kv(ggml_sycl::placement_plan &                           plan,
+                                            const std::vector<std::pair<int, size_t>> &           old_mmid_charges,
+                                            const std::vector<ggml_sycl::placement_tensor_info> & tensor_inventory,
+                                            int                                                   n_expert_used,
+                                            uint32_t                                              n_ctx,
+                                            size_t                               old_moe_mmid_device_pool_bytes,
+                                            size_t                               host_room,
+                                            ggml_sycl::kv_demotion_result *      out_demotion,
+                                            ggml_sycl::moe_mmid_runtime_reason * out_reason,
+                                            bool                                 probe_mode = false) {
+    // Retained for a future multi-device demotion path; the hard refusal
+    // below means it is not read on the branch that would have used it.
+    GGML_UNUSED(old_mmid_charges);
+
+    const ggml_sycl::kv_demotion_result demotion_result =
+        ggml_sycl::plan_runtime_kv_demotion(ggml_sycl_runtime_kv_demotion_input(plan, host_room));
+    if (!demotion_result.host_fits) {
+        *out_demotion = demotion_result;
+        return false;
+    }
     // fits==true with an empty demoted_layers list would mean the plan
     // already fit without moving anything -- impossible for a plan this
     // helper is only ever called on (already refused as over budget on a KV
@@ -21497,6 +21547,15 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // An admitted context's own allocated KV, which the live headroom in the
     // "-c" hints below already excludes.
     const ggml_sycl::placement_plan * admitted_kv = ctx->runtime_kv_admitted ? current->plan.get() : nullptr;
+
+    // The host room this context's host-tier KV may take (Inkling Task 31b). SYCL_KV_Host allocates on HOST_CPU, which
+    // the host ledger charges when the buffer is allocated, without a yield, so the room is the ledger's room for such
+    // a charge, read through the cache's own accessor (never a fresh MemAvailable read). Read once, so both demotion
+    // passes, the refusal and the WARN quote one number. An admitted context's own host-tier KV is already charged, so
+    // it is added back, as its device KV is to the VRAM headroom (ggml_sycl_kv_capacity_live). Both passes hold the
+    // host-tier KV to it, and a context it cannot hold is refused here, before any KV buffer is allocated.
+    const size_t kv_host_room = ggml_sycl::host_ledger_sat_add(
+        ggml_sycl::host_ledger_room(), admitted_kv ? ggml_sycl_plan_kv_host_need(*admitted_kv) : 0);
     // GLOBAL cache mode has one cache for every device, so a multi-device plan
     // has no per-device KV headroom (see kv_reads_device_arena()).
     if (next_plan.multi_device && next_plan.devices.size() > 1 && ggml_sycl::unified_cache_mode_is_global()) {
@@ -21538,7 +21597,8 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
             in.load_kv_device[l] = load_it == next_plan.load_kv_device.end() ? -1 : load_it->second;
             in.layer_kv_bytes[l] = next_plan.kv_demand_for_layer(static_cast<uint32_t>(l));  // at the next shape
         }
-        in.devices = next_plan.multi_device ? next_plan.devices : std::vector<int>{ next_plan.device_id };
+        in.devices   = next_plan.multi_device ? next_plan.devices : std::vector<int>{ next_plan.device_id };
+        in.host_room = kv_host_room;
         std::vector<ggml_sycl::optional_layout_snapshot> optional_layouts;
         for (int device : in.devices) {
             // No admitted plan: KV still allocated counts as used (see above).
@@ -21672,6 +21732,11 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
                 residency = ggml_sycl::plan_runtime_kv_residency(in);
             }
         }
+        if (!residency.fits && !residency.host_fits) {
+            ggml_sycl_log_kv_host_room_refusal(probe_mode, residency.refused_device, n_ctx, residency.host_need_bytes,
+                                               kv_host_room, ggml_sycl::kv_largest_fitting_n_ctx(in, n_ctx));
+            return refuse("the KV exceeds the device's KV headroom plus the host's room");
+        }
         if (!residency.fits) {
             GGML_SYCL_RUNTIME_TXN_REFUSAL(
                 probe_mode,
@@ -21768,9 +21833,10 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
         ggml_sycl::placement_plan          demoted_plan = next_plan;
         ggml_sycl::kv_demotion_result      demotion_result;
         ggml_sycl::moe_mmid_runtime_reason demote_reason = ggml_sycl::moe_mmid_runtime_reason::OK;
-        if (ggml_sycl_try_demote_runtime_kv(
-                demoted_plan, old_mmid_charges, g_tensor_inventory_detail, next_kv_info.n_expert_used, n_ctx,
-                current->plan->moe_mmid_device_pool_bytes, &demotion_result, &demote_reason, probe_mode)) {
+        if (ggml_sycl_try_demote_runtime_kv(demoted_plan, old_mmid_charges, g_tensor_inventory_detail,
+                                            next_kv_info.n_expert_used, n_ctx,
+                                            current->plan->moe_mmid_device_pool_bytes, kv_host_room, &demotion_result,
+                                            &demote_reason, probe_mode)) {
             // Only a single-device plan reaches this path (see
             // ggml_sycl_try_demote_runtime_kv).
             const uint32_t fits = ggml_sycl_largest_fitting_n_ctx_live(
@@ -21785,6 +21851,14 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
             // mixed, as after the re-fit, so the dense block executor declines it.
             next_plan.refresh_layer_block_kv_devices();
             replan_ok = true;
+        } else if (!demotion_result.host_fits) {
+            // VRAM plus the host's room cannot hold this context's KV (Inkling Task 31b): refused before any KV
+            // buffer is allocated, naming the context that fits. demoted_plan is still the plan the demotion read.
+            ggml_sycl_log_kv_host_room_refusal(
+                probe_mode, demoted_plan.device_id, n_ctx, demotion_result.host_need_bytes, kv_host_room,
+                ggml_sycl::kv_largest_fitting_n_ctx(ggml_sycl_runtime_kv_demotion_input(demoted_plan, kv_host_room),
+                                                    n_ctx));
+            return refuse("the KV exceeds the device's VRAM budget plus the host's room");
         } else if (demote_reason != ggml_sycl::moe_mmid_runtime_reason::OK) {
             // The demotion actually moved KV and re-validated through the
             // gate, which then refused it for a DIFFERENT reason than the
@@ -21873,6 +21947,9 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // another device changes. A probe re-places nothing, so it only predicts,
     // at INFO (llama.cpp-tsfl).
     auto announce_kv_host_demotions = [&](const ggml_sycl::placement_plan & final_plan) {
+        // The host room the context's host-tier KV takes, every device's together, of the room it was planned
+        // against (Inkling Task 31b): one figure for the context, from the final plan, so it is the same on each line.
+        const size_t host_need = ggml_sycl_plan_kv_host_need(final_plan);
         for (const kv_host_demotion & rec : kv_host_demotions) {
             // Full-attention layers are demoted first, then SWA layers, each
             // latest first, so the list is not one contiguous range.
@@ -21887,16 +21964,17 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
                                                        final_plan.kv_device, rec.device)) {
                 GGML_LOG_WARN(
                     "[SYCL-PLAN] KV overflow re-placed to host tier: %zu layer(s) demoted, %zu SWA (%.1f MB host KV, "
-                    "layers %d..%d) on device %d for n_ctx=%u; %s. Their KV lives in host memory and their attention "
-                    "runs on the CPU.%s\n",
+                    "layers %d..%d) on device %d for n_ctx=%u; %s; host room %.1f MB of %.1f MB. Their KV lives in "
+                    "host memory and their attention runs on the CPU.%s\n",
                     rec.layers.size(), swa, rec.host_bytes / mb, lo, hi, rec.device, n_ctx, rec.cause.c_str(),
-                    rec.ctx_hint.c_str());
+                    host_need / mb, kv_host_room / mb, rec.ctx_hint.c_str());
             } else {
                 GGML_LOG_INFO(
                     "[SYCL-PLAN] %sKV overflow %s on the host tier: %zu layer(s), %zu SWA (%.1f MB host KV, layers "
-                    "%d..%d) on device %d for n_ctx=%u; %s\n",
+                    "%d..%d) on device %d for n_ctx=%u; %s; host room %.1f MB of %.1f MB\n",
                     probe_mode ? "probe: " : "", probe_mode ? "would be re-placed" : "stays", rec.layers.size(), swa,
-                    rec.host_bytes / mb, lo, hi, rec.device, n_ctx, rec.cause.c_str());
+                    rec.host_bytes / mb, lo, hi, rec.device, n_ctx, rec.cause.c_str(), host_need / mb,
+                    kv_host_room / mb);
             }
         }
     };

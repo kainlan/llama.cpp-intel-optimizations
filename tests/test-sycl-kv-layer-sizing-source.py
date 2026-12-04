@@ -1004,6 +1004,8 @@ KV_WEIGHT_CAPACITY_SIGNATURE = "size_t unified_cache_kv_weight_capacity("
 LIVE_HINT_SIGNATURE = "static uint32_t ggml_sycl_largest_fitting_n_ctx_live"
 KV_CAPACITY_SIGNATURE = "static size_t ggml_sycl_kv_capacity_live"
 TRY_DEMOTE_SIGNATURE = "static bool ggml_sycl_try_demote_runtime_kv"
+# The budget path's demotion input, built for try_demote and for its host-room refusal's -c (Inkling Task 31b).
+DEMOTION_INPUT_SIGNATURE = "static ggml_sycl::kv_demotion_input ggml_sycl_runtime_kv_demotion_input"
 CTX_HINT_SIGNATURE = "static std::string ggml_sycl_all_vram_ctx_hint"
 LLAMA_CONTEXT_CTOR_SIGNATURE = "llama_context::llama_context("
 RESYNC_SIGNATURE = "sched_reserve_result llama_context::sycl_publish_runtime_context(bool flash_attn)"
@@ -1211,7 +1213,9 @@ def kv_publish_order_violations(ctx_cpp: str) -> list[str]:
 def kv_demotion_message_violations(sycl_cpp: str) -> list[str]:
     found: list[str] = []
     demote = strip_comments(function(sycl_cpp, TRY_DEMOTE_SIGNATURE))
-    if not re.search(r"kv_demotion_in\.demote_swa\s*=\s*true\s*;", demote):
+    builder = function_or_none(sycl_cpp, DEMOTION_INPUT_SIGNATURE)
+    if builder is None or "ggml_sycl_runtime_kv_demotion_input(plan, host_room)" not in demote or \
+            not re.search(r"kv_demotion_in\.demote_swa\s*=\s*true\s*;", strip_comments(builder)):
         found.append("the budget-path demotion never demotes SWA")
     txn = strip_comments(function(sycl_cpp, TRANSACTION_SIGNATURE))
     if "Largest all-VRAM context is about -c %u" in txn:
@@ -1501,8 +1505,8 @@ def test_mutation_probe_announces_before_rollback_is_witnessed() -> None:
 
 def test_mutation_hint_computed_in_announcement_is_witnessed() -> None:
     cpp = GGML_SYCL_CPP.read_text()
-    mutated = cpp.replace("                    rec.ctx_hint.c_str());",
-                          "                    ggml_sycl_all_vram_ctx_hint(ggml_sycl_largest_fitting_n_ctx_live(\n"
+    mutated = cpp.replace(" rec.ctx_hint.c_str());",
+                          " ggml_sycl_all_vram_ctx_hint(ggml_sycl_largest_fitting_n_ctx_live(\n"
                           "                        final_plan, next_kv_info, rec.device, admitted_kv)).c_str());", 1)
     _assert_witnessed(cpp, mutated, kv_overflow_announcement_violations,
                       "the announcement computes the -c hint after publication", "the hint computed at announce time")

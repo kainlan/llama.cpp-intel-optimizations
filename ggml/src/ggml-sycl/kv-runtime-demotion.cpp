@@ -8,13 +8,37 @@
 
 namespace ggml_sycl {
 
+size_t kv_host_need_bytes(const std::vector<int> & kv_device, const std::vector<size_t> & layer_kv_bytes) {
+    size_t need = 0;
+    for (size_t l = 0; l < kv_device.size() && l < layer_kv_bytes.size(); ++l) {
+        if (kv_device[l] >= 0 || layer_kv_bytes[l] == 0) {
+            continue;
+        }
+        const size_t layer = layer_kv_bytes[l] + std::min(kv_host_alloc_slack_per_layer, SIZE_MAX - layer_kv_bytes[l]);
+        need += std::min(layer, SIZE_MAX - need);
+    }
+    return need;
+}
+
 kv_demotion_result plan_runtime_kv_demotion(const kv_demotion_input & in) {
     kv_demotion_result r;
     r.vram_bytes_after = in.vram_bytes;
 
-    if (in.vram_bytes <= in.vram_budget) {
-        r.fits = true;
+    // The host-tier KV once the demotion is done, against the host room: a
+    // demotion the room cannot hold is a refusal, not another residency.
+    auto finish = [&]() {
+        std::vector<int> kv_device = in.kv_device;
+        for (int l : r.demoted_layers) {
+            kv_device[static_cast<size_t>(l)] = -1;
+        }
+        r.host_need_bytes = kv_host_need_bytes(kv_device, in.layer_kv_bytes);
+        r.host_fits       = r.host_need_bytes <= in.host_room;
+        r.fits            = r.vram_bytes_after <= in.vram_budget && r.host_fits;
         return r;
+    };
+
+    if (in.vram_bytes <= in.vram_budget) {
+        return finish();
     }
 
     // One pass over the device-resident layers of one kind, latest first.
@@ -53,9 +77,7 @@ kv_demotion_result plan_runtime_kv_demotion(const kv_demotion_input & in) {
     if (r.vram_bytes_after > in.vram_budget && in.demote_swa) {
         demote_pass(true);
     }
-
-    r.fits = r.vram_bytes_after <= in.vram_budget;
-    return r;
+    return finish();
 }
 
 size_t kv_weight_capacity(size_t vram_budget, size_t shared_zone_capacity) {
@@ -72,11 +94,16 @@ kv_demotion_result plan_device_kv_fit(const kv_device_fit_input & in) {
     one.layer_kv_bytes.assign(n_layers, 0);
     one.swa_layer_mask = in.swa_layer_mask;
     one.demote_swa     = in.demote_swa;
+    one.host_room      = in.host_room;
     for (size_t l = 0; l < n_layers; ++l) {
-        if (in.kv_device[l] != in.device) {
+        const size_t bytes = l < in.layer_kv_bytes.size() ? in.layer_kv_bytes[l] : 0;
+        if (in.kv_device[l] < 0) {
+            one.layer_kv_bytes[l] = bytes;  // host-tier already: takes host room, never demoted again
             continue;
         }
-        const size_t bytes = l < in.layer_kv_bytes.size() ? in.layer_kv_bytes[l] : 0;
+        if (in.kv_device[l] != in.device) {
+            continue;  // another device's: neither this device's VRAM nor host-tier
+        }
         if (bytes > SIZE_MAX - kv_bytes) {
             return overflow;  // fits == false: an unrepresentable total is not a fit
         }
@@ -120,6 +147,9 @@ kv_residency_result plan_runtime_kv_residency(const kv_residency_input & in) {
     fit.layer_kv_bytes = in.layer_kv_bytes;
     fit.swa_layer_mask = in.swa_layer_mask;
     fit.demote_swa     = true;  // never shrink context: place all of its KV rather than refuse
+    // One host room for every device: each fit counts the whole host tier so far (the load's host-tier layers and
+    // the earlier devices' demotions) against it.
+    fit.host_room      = in.host_room;
     for (size_t i = 0; i < in.devices.size(); ++i) {
         fit.device    = in.devices[i];
         fit.kv_device = r.kv_device;
@@ -163,12 +193,96 @@ kv_residency_result plan_runtime_kv_residency(const kv_residency_input & in) {
         }
         r.per_device.push_back(demotion);
         if (!demotion.fits) {
-            r.fits           = false;
-            r.refused_device = fit.device;
+            r.fits            = false;
+            r.refused_device  = fit.device;
+            r.host_need_bytes = demotion.host_need_bytes;
+            r.host_fits       = demotion.host_fits;
             return r;
         }
     }
+    // The whole host tier once every device is fitted: the last fit counted it already, and this also holds a
+    // residency no device was fitted for (the load's host-tier layers alone) to the room.
+    r.host_need_bytes = kv_host_need_bytes(r.kv_device, in.layer_kv_bytes);
+    r.host_fits       = r.host_need_bytes <= in.host_room;
+    r.fits            = r.host_fits;
     return r;
+}
+
+std::vector<size_t> kv_layer_bytes_at_n_ctx(const std::vector<size_t> &  layer_kv_bytes,
+                                            const std::vector<uint8_t> & swa_layer_mask,
+                                            uint32_t                     n_ctx,
+                                            uint32_t                     n_ctx_to) {
+    std::vector<size_t> out = layer_kv_bytes;
+    if (n_ctx == 0) {
+        return out;
+    }
+    for (size_t l = 0; l < out.size(); ++l) {
+        if (l < swa_layer_mask.size() && swa_layer_mask[l] != 0) {
+            continue;
+        }
+        // bytes * n_ctx_to / n_ctx, rounded up, without forming the product: the remainder is below n_ctx, so its
+        // product with n_ctx_to fits 64 bits. Saturating for a larger context.
+        const size_t q   = out[l] / n_ctx;
+        const size_t rem = out[l] % n_ctx;
+        const size_t lo  = (rem * n_ctx_to + n_ctx - 1) / n_ctx;
+        if (n_ctx_to != 0 && q > (SIZE_MAX - lo) / n_ctx_to) {
+            out[l] = SIZE_MAX;
+            continue;
+        }
+        out[l] = q * n_ctx_to + lo;
+    }
+    return out;
+}
+
+// The largest k in [1, k_max] with fits(k * 256), or 0: fits is monotone (true up to some k, false after it).
+template <typename fits_fn> static uint32_t kv_largest_fitting_steps(uint32_t n_ctx, fits_fn fits) {
+    if (n_ctx <= 256) {
+        return 0;
+    }
+    uint32_t lo = 0;                  // fits, or 0 for none
+    uint32_t hi = (n_ctx - 1) / 256;  // the largest step below n_ctx
+    if (fits(hi * 256)) {
+        return hi * 256;
+    }
+    // invariant: lo fits (or is 0), hi does not
+    while (hi - lo > 1) {
+        const uint32_t mid = lo + (hi - lo) / 2;
+        if (fits(mid * 256)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo * 256;
+}
+
+uint32_t kv_largest_fitting_n_ctx(const kv_residency_input & in, uint32_t n_ctx) {
+    return kv_largest_fitting_steps(n_ctx, [&](uint32_t n_ctx_to) {
+        kv_residency_input at = in;
+        at.layer_kv_bytes     = kv_layer_bytes_at_n_ctx(in.layer_kv_bytes, in.swa_layer_mask, n_ctx, n_ctx_to);
+        return plan_runtime_kv_residency(at).fits;
+    });
+}
+
+uint32_t kv_largest_fitting_n_ctx(const kv_demotion_input & in, uint32_t n_ctx) {
+    size_t device_kv = 0;
+    for (size_t l = 0; l < in.kv_device.size() && l < in.layer_kv_bytes.size(); ++l) {
+        if (in.kv_device[l] >= 0) {
+            device_kv += in.layer_kv_bytes[l];
+        }
+    }
+    const size_t non_kv = in.vram_bytes > device_kv ? in.vram_bytes - device_kv : 0;
+    return kv_largest_fitting_steps(n_ctx, [&](uint32_t n_ctx_to) {
+        kv_demotion_input at = in;
+        at.layer_kv_bytes    = kv_layer_bytes_at_n_ctx(in.layer_kv_bytes, in.swa_layer_mask, n_ctx, n_ctx_to);
+        at.vram_bytes        = non_kv;
+        for (size_t l = 0; l < at.kv_device.size() && l < at.layer_kv_bytes.size(); ++l) {
+            if (at.kv_device[l] >= 0) {
+                at.vram_bytes += at.layer_kv_bytes[l];
+            }
+        }
+        return plan_runtime_kv_demotion(at).fits;
+    });
 }
 
 size_t kv_layers_allocatable(kv_zone_model zone, const std::vector<size_t> & layer_bytes) {
