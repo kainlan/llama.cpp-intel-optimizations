@@ -8267,6 +8267,37 @@ set_tests_properties(cpu-row-workers PROPERTIES
     TIMEOUT 120
 )
 
+# Test: the decisions of a mapped window's read on a file-mapping read pool (file-mapping-read-plan.hpp): the
+# window's spans, the rows' pieces, the refusal lines and the copy queue's flush bookkeeping. Header-only and
+# SYCL-free, so it needs neither SYCL_LINK_ONLY_TEST_OPTIONS nor ggml-base. The source contract
+# tests/test-sycl-file-mapping-window-source.py pins that the window entry point and the recycle point use it.
+add_executable(test-file-mapping-read-plan
+    tests/test-file-mapping-read-plan.cpp
+)
+target_include_directories(test-file-mapping-read-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME file-mapping-read-plan COMMAND test-file-mapping-read-plan)
+set_tests_properties(file-mapping-read-plan PROPERTIES
+    LABELS "sycl;hostonly"
+    TIMEOUT 60
+)
+
+# Test: the file-mapping read pool (file-mapping-read-pool.hpp), the threads that read a mapped window into its stage.
+# The header names only the standard library, so this compiles the same file-mapping-read-pool.cpp and
+# cpu-row-workers.cpp libggml-sycl gets from this directory's file(GLOB), with no -fsycl, no device and no
+# libggml-sycl link.
+add_executable(test-file-mapping-read-pool
+    tests/test-file-mapping-read-pool.cpp
+    file-mapping-read-pool.cpp
+    cpu-row-workers.cpp
+)
+target_include_directories(test-file-mapping-read-pool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test-file-mapping-read-pool PRIVATE Threads::Threads)
+add_test(NAME file-mapping-read-pool COMMAND test-file-mapping-read-pool)
+set_tests_properties(file-mapping-read-pool PROPERTIES
+    LABELS "sycl;hostonly"
+    TIMEOUT 120
+)
+
 # Test: per-context memo of declined graph signatures (llama.cpp-qhfp). Host-only, same arrangement as
 # test-graph-safe-memcpy-width above: graph-prestage-decline-memo.hpp is pure C++.
 add_executable(test-graph-prestage-decline-memo
