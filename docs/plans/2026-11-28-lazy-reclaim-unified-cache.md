@@ -1108,7 +1108,7 @@ read at `9f4b7c0e3` (`cat | grep -n` for gs). Every instance names its site, and
 | T21-a | llama.cpp-nskj | gs `ggml_sycl_ensure_moe_ptr_table` 74558, request 74653 (own-alloc branch) | gptoss-b50, 69 x 256 B | RUNTIME |
 | T21-b | llama.cpp-6v2m | common.hpp `ggml_backend_sycl_context::graph_input_stage` 7446, request 7472 | gptoss-b70, inkling-b70, qwen-b70 | RUNTIME; see below |
 | T21-c | llama.cpp-c5lx | mmvq.cpp `mxfp4_moe_tg_reuse_get_or_alloc_q8` 2004 (request 2024) and `..._device_scratch` 2050 (request 2067) | gptoss-b50, gptoss-b70 | RUNTIME |
-| T21-d | llama.cpp-75zh | uc `moe_preallocate_inference_buffers` 30172, request 30209 | every MoE arm | RUNTIME |
+| T21-d, done | llama.cpp-75zh | uc `moe_preallocate_inference_buffers` 30172, request 30209 | every MoE arm | RUNTIME; see "### Task 21d" |
 | T21-f | llama.cpp-dyrs | expert-prefetch.cpp `ExpertPredictor::predict_pregate` 860, request 931 | inkling-b50, 512 B | RUNTIME |
 | T21-g | llama.cpp-ichb | gs `ggml_sycl_mmvq_soa_pre_allocate_buffers` 123975, request 124050 (`prefer_vram_zone = WEIGHT` at 124058) | mistral-b50, 7.3 MB | WEIGHT; see below |
 
@@ -2294,6 +2294,430 @@ pool grows past the published term and the compute buffer leaves the zone; if th
 name first, 21e-2b has nothing to fix at that width.
 
 **Not checked (21e-2b):** all of it; no text was compiled or run.
+
+---
+
+### Task 21d: The MoE inference buffers take the RUNTIME zone's planned MoE CONTROL room (llama.cpp-75zh)
+
+**Status:** done. On master since the gated merge `38107e28cd` (2026-12-03); llama.cpp-75zh is closed. As built, on
+`task/lr-t21d`, range `e78a48557b..caa1a9908d`:
+- `3076948b6f` RED and `ad7e88fbad` GREEN (21d-1), `e4febb62ab` RED and `23a3ad607b` GREEN (21d-2), `f9f9daaabc`
+  (docs): the section's four patches and its doc texts, the regenerated inventory aside. The implementer's report,
+  `$P/t21d-impl-report.md`, lists what the compiler and the moved base changed. The plan file was not in the doc
+  commit (the commit list's item 5 names it): the lead folds this section.
+- `ec4d03aa2e`, `abbaf62c38`, `9039145a5c`: the spec review's three Minor (rv-t21d-spec-a1, PASS, c-h953), the
+  reviewer's diffs verbatim. The last one changes code: with no published plan at all (a hand-built MUL_MAT_ID
+  graph) the missing-term WARN is not printed.
+- `c9a5b03b44`, `5b19530d08`, `edd3341acc`, `caa1a9908d`: the quality review's four Minor (rv-t21d-qual-a1, PASS,
+  c-yvgw), the reviewer's diff verbatim. The WARN now reads `[MOE-PREALLOC] device %d: no planned MoE CONTROL term
+  for the MoE inference buffers (layout valid=%d tables=%zu bytes=%zu, published valid=%d bytes=%zu); the MoE ops
+  allocate their own at first use`: A4 below scores its prefix, which is unchanged.
+- The lead's arms (c-f7lb, c-zljg, c-mcd9), base census at master's source tree `628a08c977`, tip census at
+  `f9f9daaabc`, each arm once: `ext_alloc_arena` Mistral B70 equal, GPT-OSS B50 76 to 72 (the block line reads
+  `tables=VRAM (72 x 256 B) ids=VRAM (8.0 KB) compact=VRAM (16.0 KB)`), Inkling B50 4 to 0, Qwen B70 6 to 2,
+  Inkling B70 21 to 26 (A2's exception); `zone_plan_refusal=0` on every arm; A6 printed `(72 x 256 B)` then
+  `(48 x 1024 B)` with two last-release lines and nothing held; both correctness gates passed. The commits after
+  `f9f9daaabc` change a WARN's text and its no-plan condition, comments, the contract, the host test and docs; the
+  merge gate built the merged tree and repeated the GPT-OSS B50 arm and the last-release device case on it.
+
+Follow-ups: `llama.cpp-3ekg` (the attention weight-stage series has no planned RUNTIME term), `llama.cpp-o2ob` (a
+GLOBAL cache over several devices drops only its own device's block), and a note on `llama.cpp-nskj` (c-cjgs: the
+per-table width has a second source; `moe_get_expert_ptr_table` is dead).
+
+History: drafted at `396a1945e9` (`task/lr-t21e-2`, master `ea3fa8ce41` merged in) by draft-t21d-a1, and reviewed
+at `58766ee38c` (the same source tree plus documentation) by rv-t21d-plan-a1, whose findings are folded in here.
+Nothing was built then and nothing had run on a device. Four patches (two steps, each a RED then a GREEN) are in
+`$S/agent-scratch/rv-t21d-plan-a1/stack/patches/` (the drafter's four with the review's code findings applied), each
+checked with `git apply --check` on the state before it; the host-only contracts they touch were run at the base, at
+each RED and at GREEN (return codes under "Commands"). Trees after each patch on `58766ee38c`: 0001 `83a847b95b`, 0002
+`1f327a2308`, 0003 `4639b3e211`, 0004 `652040055e`. The code hunks also apply in order to the tips of `task/lr-w8xp`,
+`task/lr-4j97` and `task/lr-xwdh` (`26fb4c1a3b`, `76505720bf`, `18f5f9e0e3`; the inventory CSV does not apply there:
+it is regenerated in each GREEN commit anyway). The report beside this section is `task-21d-75zh-report.md`; the
+review is `$S/agent-scratch/rv-t21d-plan-a1/review.txt`.
+
+**Track:** sizing. **Depends on:** nothing unmerged: the term is already computed, published and summed into the
+RUNTIME zone (see "The term already exists"). It does not need 21e-2a (`llama.cpp-n1r4`): it adds no term, so
+`zone_runtime_terms` and `llama.cpp-v5fe`'s term list do not change. **Must merge before:** T22a (`llama.cpp-k62o`,
+it inherits the fallbacks named under "What a miss does") and T21-a (`llama.cpp-nskj`, re-scoped below: it needs
+21d-1's table count).
+
+**Split.** 21d-1 (the block is sized from the plan) and 21d-2 (the block is a refused-by-name RUNTIME request and goes
+at the last release). 21d-1 ships alone if need be: it only changes how many tables the block holds and stays a raw
+request. 21d-2 needs 21d-1 (zoned with today's split-sized count, the Inkling B70 block, 147712 B rounded, is 49152 B
+over the term and would take the dequant f16's room). They are meant to go in one gated merge. T21-a's dense slot
+step is a third behaviour and is not drafted as a patch here (report, "Proposed tickets").
+
+**File scope** (lines at `396a1945e9`; `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc` = `.../unified-cache.cpp`,
+`uch` = `.../unified-cache.hpp`):
+- 21d-1:
+  - `gs` 6526-6528: a new `static bool ggml_sycl_moe_buffer_params_from_plan(int, ggml_sycl::moe_buffer_params &)`
+    before `moe_hybrid_init_once` (6531).
+  - `gs` 7692-7720: the Phase 4 block of `moe_hybrid_init_once` takes its params from that helper.
+  - `moe-control-plan.hpp` 376-379 (before the namespace's close) and `moe-control-plan.cpp` 937-940: a new
+    `moe_inference_buffer_bytes moe_inference_buffer_bytes_for(size_t n_tables, int n_expert, int n_expert_used,
+    int max_batch)`, the four sizes the block asks for (a stub that returns `{}` in the RED, the body in the GREEN).
+  - `uc` 31262-31270: `moe_preallocate_inference_buffers` takes its four sizes from that function (nine lines for
+    nine, so no uc line moves); the missing flag's request and `compact_missing_bytes` (31358, 31361) use them.
+  - `ggml/src/ggml-sycl/tests/test-moe-control-plan.cpp`: `tlsf-allocator.hpp`, `<cstdint>` and `<iterator>`
+    included (12-20), a new case `case_inference_buffers_fill_the_control_term` before `main` (609) and its row
+    `inference-buffers-fill-the-term` at the end of the case table (after 640).
+  - `tests/test-sycl-moe-control-tables-source.py` (new), registered in `tests/CMakeLists.txt` after
+    `test-sycl-mxfp4-moe-tg-reuse-lifetime-source` (5463-5472).
+  - `tests/test-sycl-lifecycle-source-contract.py` 779-791: the census of global-plan readers lists the new read.
+  - `docs/backend/sycl-static-storage-inventory.csv` (regenerated: lines move, no row is added).
+- 21d-2:
+  - `uc` 31283-31289: the request in `allocate_moe_handle` (the lambda in `moe_preallocate_inference_buffers`, 31246).
+  - `uc` 31452-31464: `moe_free_inference_buffers` takes the handles out under its lock and drops them after it.
+  - `uc` 31392 and 31412: the comments of `moe_get_expert_ptr_table` and `moe_get_ids_staging` ("No lock needed —
+    read-only after initialization.", false once the free runs) become `// No lock: written before the device's
+    first graph reads it, and freed only when no model is live.`
+  - `uc` 34277-34283: `unified_cache::release_for_no_live_model` (34242) calls it after the oneDNN pair and the DNNL
+    graph scratch, before `process_deferred_frees_public(reclaim_scope::ALL_READY)`.
+  - `uch` 10773-10779 and 10800-10801: the two declarations' comments.
+  - `scripts/sycl-alloc-zone-contract/debt.json` 12: the `B-TIER` entry of the lambda goes (`--write-debt`).
+  - `tests/test-sycl-moe-control-tables-source.py` (two more checks), `tests/test-sycl-last-release-source.py`
+    28-31 (docstring), 261-274 (`MEMBER_ORDER`), 858 (two witnesses).
+  - `tests/test-sycl-ubatch-ring-replan-source.py` 939-952: the witness
+    `test_reserve_pp_moe_onednn_scratch_spill_flag_has_a_mutation_witness` counts the 8-space-indented
+    `req.intent.constraints.forbid_vram_zone_spill = true;` line in the whole of uc and wants exactly one; the
+    block's request adds a second line of the same indentation (measured: `expected exactly one occurrence, found 2`
+    in the GREEN sweep). The witness now counts and deletes it inside the reservation
+    (`_RESERVE_PP_MOE_START` .. `_RELEASE_RING_START`) only; 33 passed at the base and at GREEN.
+  - `docs/backend/sycl-static-storage-inventory.csv` (regenerated).
+- Docs (the doc commit after 21d-2, texts in the report's fold list and the review's finding 1):
+  `docs/backend/sycl-memory-design.md` 5033-5038, `docs/backend/sycl-raw-exit-census.md` 53, 67-68, 166, 169 (160
+  and 163 at `396a1945e9`), `docs/design/sycl-kv-region-segregation.md` after 3497 (the interim, see "Gotchas"), the
+  plan's T21 table rows (1107, 1110).
+- Read only: `uc` 21831 (`unified_select_tier`), 22591-22606 (the RUNTIME hold), 22687-22725 (the zone branch and the
+  refusal), 7816 (`unified_cache_zone_refusal`), 3030-3115 (the control term's storage), 4251-4300 (the RUNTIME
+  requirement and `planner_published_terms`), 38985-39042 and 39120-39136 (the layout and its publish),
+  31377-31450 (the getters); `gs` 3099 (`ggml_sycl_global_plan_owner`), 4170-4300 (the owner switch),
+  74838 and 75644-75760 (the table index and `ggml_sycl_ensure_moe_ptr_table`), 76760-76790 and 79955-79975 (the
+  ids consumers), 132760-132790 (the init's call); `mmvq.cpp` 17280-17345 (the compact consumers);
+  `moe-control-plan.hpp` 146-176, `moe-control-plan.cpp` 503-535.
+
+**Description.**
+- **The term already exists.** `populate_host_zone_sizing` (uc 38985-39042) builds
+  `plan.base_context_control_layout = moe_build_context_control_layout(moe_build_ptr_table_plan(descs, n_experts),
+  n_expert_used, MOE_GPU_UBATCH_MAX)`: one table per expert MATRIX tensor of the model (`.ffn_*_exps.weight`,
+  `.scale`/`.bias` ignored), each `align256(n_expert x 8)`, the ids `n_used x 512 x 4`, the compact list
+  `n_used x 512 x 8` and the missing flag, each offset and the total 256-aligned. uc 39127-39136 publishes
+  `moe_control_requirement_from_layout(layout, n_experts > 0)` for every device of the plan; the RUNTIME requirement's
+  base is `moe_checked_runtime_zone_requirement(pp_pipeline, ring_runtime_part, control)` and the requirement,
+  `planner_published_terms` and `load_published_terms` carry it. The zone has held these bytes since `llama.cpp-dimc`;
+  nothing uses them. The block meanwhile leaves the zones (`prefer_vram_zone = COUNT`: four `[EXT-ALLOC] ... arena=1`
+  lines per MoE arm) sized from the first graph split the device computes.
+- **21d-1, the size.** `moe_hybrid_init_once` (gs 6531) runs once per owner and device at the first graph compute
+  (gs 132760-132790). It counts the MUL_MAT_ID nodes of THAT split whose src0 has data, so the block holds one table
+  per node of the first split: GPT-OSS B50 (22 full-attention layers' KV on the host, `splits=89`) gets 3 tables of
+  72 tensors, Inkling (a looped architecture: 96 nodes over 48 expert tensors on the B70, 88 on the B50) gets 96 or
+  88. The new helper reads the global plan's `base_context_control_layout` and the device's published requirement
+  and fills `n_experts`, `n_expert_used`, `max_batch` (`n_ubatch`, 512), `n_moe_layers` (`table_count`) and
+  `n_moe_tensors = 1`. A layout that is not valid, has no tables, or whose total is not the device's published
+  requirement gives no block, with a WARN that names both figures. The block's four requests then round, at the
+  zone's 256-byte grain, to exactly the term (table below).
+- **21d-2, the zone.** Each request of the lambda gets `must_device = true`, `prefer_vram_zone = RUNTIME` and
+  `forbid_vram_zone_spill = true`. `must_device` keeps `on_device` truthful: without it `unified_select_tier` (uc
+  21831) may pick `HOST_PINNED` when the request exceeds `available()`, and the ids consumers wrap the pointer as
+  device memory without reading `ids_on_device` (gs 76766-76770: `from_chunk_ptr(prealloc_ids, ..., true)`). The
+  RUNTIME hold (uc 22591-22606) holds back spill-capable requests only, so this one is never held. A miss calls
+  `unified_cache_zone_refusal` (uc 22718-22721): `zone_plan_refusal` counts it and, under the trace, a
+  `[ZONE-PLAN-BUG] dev=.. zone=RUNTIME cohort=moe_...` line names it.
+- **21d-2, the lifetime.** Nothing calls `moe_free_inference_buffers` at the base: the block lives for the process.
+  Zoned, it would hold the arena at every last release (`E [VRAM-ARENA] last release on device %d (%s): no model is
+  live but the arena is held ...; it stays`) and the next load's rebuild would be refused (`REBUILD_HELD`). The
+  cache's last release drops it once: after `submit_barrier_all().wait()` (no device work that read it is
+  outstanding), after the ring and the pair, before the `ALL_READY` drain (which frees what the drop queues). No model
+  is live there, so no graph reads it; the weights' extras that hold table slices went with the model
+  (`pimpl.reset()` runs before the release hook). The free moves the handles out under `g_moe_buffers_mutex` and
+  drops them after it, as the oneDNN pair's release does. A later model's first graph allocates its own block (the
+  owner switch's `install_fresh` clears `g_moe_hybrid_init_success`, gs 4271).
+- **What a miss does** (not a re-route, and no new fallback): a refused table block makes
+  `moe_preallocate_inference_buffers` return false (gs: the existing WARN "MoE buffer pre-allocation failed ...
+  falling back to runtime allocation"), and every tensor's table takes `ggml_sycl_ensure_moe_ptr_table`'s own-alloc
+  branch (gs 75738-75760: a `row73_own_alloc` report line, then a STAGING `must_device` request with no zone). A
+  refused ids, compact or missing buffer is an ERROR line and stays unset; its consumers take their own STAGING or
+  CONTROL `must_device` requests with no zone (gs ~76775 and ~79970, mmvq.cpp 17298-17305 and 17330-17337). These
+  are today's raw exits, unchanged; T22a (`llama.cpp-k62o`) inherits them and decides whether they refuse.
+
+**What each vehicle pays.** No zone changes size: the term is already in the RUNTIME base on every device of an MoE
+plan, so the WEIGHT zone's room is what it is today, and no device expert can move to the host on any vehicle (the
+change takes bytes the zone already holds, and frees the raw bytes the block took outside the arena). The lead's arms
+therefore carry no timing set.
+
+| Vehicle, card | Block today (raw, outside the zones; 21d frees it all) | Term = block after 21d-1 (in RUNTIME) |
+|---|---|---|
+| GPT-OSS 20B, B50 | 3 x 32 x 8 + 4 x 512 x 4 + 4 x 512 x 8 + 4 = 25348 | 72 x 256 + 8192 + 16384 + 256 = 43264 |
+| GPT-OSS 20B, B70 | 72 x 32 x 8 + 8192 + 16384 + 4 = 43012 | 43264 |
+| Inkling, B50 | 88 x 128 x 8 + 8 x 512 x 4 + 8 x 512 x 8 + 4 = 139268 | 48 x 1024 + 16384 + 32768 + 256 = 98560 |
+| Inkling, B70 | 96 x 128 x 8 + 16384 + 32768 + 4 = 147460 | 98560 |
+| Qwen3.8, B70 | 144 x 512 x 8 + 10 x 512 x 4 + 10 x 512 x 8 + 4 = 651268 | 144 x 4096 + 20480 + 40960 + 256 = 651520 |
+| Qwen3.8, B50 | 81 x 512 x 8 + 20480 + 40960 + 4 = 393220 | 651520 |
+| Mistral 7B, both | none (no MUL_MAT_ID: `moe_hybrid_init_once` returns at `n_moe_layers == 0`) | 0 (dense: valid, 0) |
+
+Every "today" figure is the census's (`census-396a1945e9/*.score.txt`, `census-9f4b7c0e3`, `census-fdc64e955`), and the
+formula reproduces each. The term column is `moe_build_context_control_layout`'s arithmetic on the GGUF headers
+(GPT-OSS: 24 blocks x 3 expert matrices, 32 experts, top-4; Inkling: 24 gate_up + 24 down, 128 experts, top-8;
+Qwen: 48 x 3, 512 experts, top-10). The block after 21d-1 asks `72 x 256` (one allocation) + 8192 + 16384 + 4,
+which the zone rounds to 18432 + 8192 + 16384 + 256 = 43264: the term, exactly, on every vehicle (the tables'
+`n_expert x 8` is a multiple of 256 on all three).
+
+**Rules as they apply.** Allocation only through the unified-cache API: the request stays `unified_alloc` with the
+CONTROL role, and its call form is the one `tests/test-sycl-owner-allocation-migration.py` 342 and 359 pin.
+Pre-allocate up front: the block is sized from the plan, at the size the plan put in the zone, and taken once.
+Room only for the requested context: the term is at the GPU micro-batch ceiling, as the planner already sizes it;
+nothing here widens it. No forced eviction, reap or zone reset: the release drops this block's own handles and names
+any holder that remains. A refusal is by name and never a re-route: the zone refuses through
+`unified_cache_zone_refusal`, and the fallbacks that follow are today's, named, and handed to T22a. No host wait is
+added: the release's drop is behind the barrier the member already waits for. Placement decides the executor: not
+touched.
+
+**Acceptance criteria.**
+1. `tests/test-sycl-moe-control-tables-source.py` passes (18 tests) and each of its fifteen witnesses fails its check.
+2. `test-moe-control-plan` passes with its new case `inference-buffers-fill-the-term` (26 cases; host-only, run by
+   the implementer after the build go).
+3. `tests/test-sycl-last-release-source.py` passes with `moe_free_inference_buffers(dev_id);` in `MEMBER_ORDER`.
+4. The alloc-zone contract passes with 812 debt entries (one `B-TIER` fewer) and its `--witnesses` pass.
+5. Every other contract in "Commands" returns what it returns at the base (rc 0).
+6. Device (lead): the arms below score as written, A6 included; both correctness gates pass.
+
+**RED, 21d-1** (`patches/0001-21d-1-red-moe-control-tables-contract.patch`; Python only, nothing to compile).
+New contract `tests/test-sycl-moe-control-tables-source.py`, registered as `test-sycl-moe-control-tables-source`
+(label `sycl;python;source-assert;mutation`). Its check `check_sized_from_plan` asks for the helper (reads
+`ggml_sycl_global_plan_owner()`, the layout and the device's published requirement, refuses with a WARN and `return
+false;` unless the requirement is the layout's total, then fills the five fields from the layout), for one call of it
+in `moe_hybrid_init_once` with the preallocation inside its `if`, for none of the graph's own counts
+(`moe_params.n_moe_layers = n_moe_layers;` and the rest) in the init, and for one preallocation call in gs. Six
+witnesses: the table count back from the graph split; the count not from the layout; the requirement not compared;
+the refusal logged at INFO; a refusal that still allocates; the preallocation outside the planned branch.
+```
+$ python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-moe-control-tables-source.py -k test_block_is_sized
+E         Left contains one more item: 'the MoE inference buffers are not sized from the plan: no ggml_sycl_moe_buffer_params_from_plan'
+rc=1
+```
+At this RED the whole file is `6 failed, 1 passed` (five witnesses fail their anchor, the helper being absent; the
+table-count witness passes because the check already fails). The same patch lists the helper's plan read in the
+lifecycle contract's census of global-plan readers (`tests/test-sycl-lifecycle-source-contract.py` 779-791,
+`"const auto plan = ggml_sycl_global_plan_owner();": 1`, with a comment that says why): without it the GREEN fails
+that contract with `lifecycle source contract failed: exact internal wrapper census` (measured), and at this RED it
+fails the same way because the listed site is absent. Every other contract is unchanged (rc 0).
+
+The same patch adds the host test the ticket's RED asks for (the plan's term covers the four buffers for a given
+params set). `moe-control-plan.hpp` gains `struct moe_inference_buffer_bytes` and `moe_inference_buffer_bytes_for(
+n_tables, n_expert, n_expert_used, max_batch)`, the four sizes `moe_preallocate_inference_buffers` asks for, and
+`moe-control-plan.cpp` a stub of it that returns `{}`. `test-moe-control-plan.cpp` gains
+`case_inference_buffers_fill_the_control_term` (`inference-buffers-fill-the-term`): for GPT-OSS 20B (24 blocks x
+gate/up/down, 32 experts, top-4), Inkling (24 x gate_up/down, 128, top-8), Qwen3.8 Flash Next (48 x gate/up/down,
+512, top-10) and a 60-expert inventory, it builds the layout with the real `moe_build_ptr_table_plan` and
+`moe_build_context_control_layout` at `MOE_GPU_UBATCH_MAX`, asks the new function for the four sizes from the
+layout's own fields, and checks that each is asked for, that their sum rounded by `tlsf_allocator::round_request` is
+at most the layout's total (on the three vehicles equal to it and to the table's term: 43264, 98560, 651520), and
+that a `tlsf_allocator` of exactly the term plus the Inkling B70 dequant f16 (4718592) places the four and that
+tenant in every order of claims. Expected at this RED (not compiled; the implementer builds it after the build go):
+`FAIL: inference-buffers-fill-the-term: gpt-oss-20b: every buffer is asked for`, rc 1.
+
+**GREEN, 21d-1** (`patches/0002-21d-1-green-size-from-plan.patch`): the helper and the Phase 4 block, the body of
+`moe_inference_buffer_bytes_for`, `moe_preallocate_inference_buffers` taking its four sizes from it (uc 31262-31270,
+the arithmetic it did inline), the CSV regenerated. Not compiled: build `ggml-sycl`, `llama-completion`, `llama-cli`,
+`llama-bench` (arm A6), `test-zone-sizing`, `test-moe-control-plan` and `test-sycl-runtime-alloc` (the target built
+from `tests/test-unified-runtime-alloc.cpp`, `ggml/src/ggml-sycl/CMakeLists.txt` 3986-3987; no target is named
+`test-unified-runtime-alloc`). `./build/bin/test-moe-control-plan` (host-only: no `setvars.sh`, no device) prints
+`moe control plan: PASS (26 cases)`. The new contract: `7 passed`.
+
+**RED, 21d-2** (`patches/0003-21d-2-red-zoned-request-and-last-release.patch`; Python only).
+- The new contract gains `check_request_zoned` (one `alloc_request`, one `unified_alloc`, the role CONTROL, then the
+  three constraints, then the existing request tail; no `vram_zone_id::COUNT`, no `spill_to_kv_zone_before_raw`)
+  and `check_released_at_last_release` (the member calls `moe_free_inference_buffers(dev_id);` once, after
+  `submit_barrier_all().wait();` and the pair's `PAIR_HELD` return, before the `ALL_READY` drain; nothing else calls
+  it in any backend source, every `.cpp`, `.hpp` and `.h` under `ggml/src/ggml-sycl` but its tests; the free takes
+  the handles out in a block of its own under `g_moe_buffers_mutex`). Nine witnesses: no `must_device`;
+  `prefer_vram_zone = COUNT`; no `forbid_vram_zone_spill`; the member keeps the block; the drop after the drain; the
+  drop before the barrier; a second free site in gs; a free site planted in another source; the drop under the lock.
+- `tests/test-sycl-last-release-source.py`: `MOE_BUFFERS_FREE` joins `MEMBER_ORDER` between the pair and the drain,
+  the docstring says what the member drops, and two witnesses (the member keeps the buffers; drops them after the
+  drain).
+- `tests/test-sycl-ubatch-ring-replan-source.py`: the ring's spill-flag witness is scoped to the reservation's body
+  (it passes at this RED and at the base; without it the GREEN fails it).
+```
+$ python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-moe-control-tables-source.py
+E         Left contains one more item: "the block's request is not a device request in the RUNTIME zone that a miss refuses by name"
+E         Left contains 3 more items, first extra item: 'the last release does not drop the MoE inference buffers once, behind its barrier and the pair, before its drain'
+9 failed, 9 passed; rc=1
+$ python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-last-release-source.py
+E         Left contains one more item: "the member's steps are out of order"
+3 failed, 85 passed; rc=1
+```
+
+**GREEN, 21d-2** (`patches/0004-21d-2-green-zoned-block-freed-at-last-release.patch`): the three constraints, the
+free outside its lock, the member's call, the two comments in uch and the getters' two in uc, `debt.json` from
+`--write-debt` (one line removed), the CSV regenerated. Not compiled: build the same targets as 21d-1
+(`test-sycl-runtime-alloc --case last_release_empties_the_arena` drives the member on a hand-built cache; the lead
+runs it: it is a device test with the `cache` label, run alone).
+
+**Commands** (from the tree's root, one process at a time,
+`PATH=/home/kainlan/miniconda3/bin:$PATH nice -n 19`):
+```
+python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-moe-control-tables-source.py     # 18 passed
+python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-last-release-source.py           # 88 passed (86 at base)
+python3 -B scripts/check-sycl-alloc-zone-contract.py --root .                                # rc 0, "debt 812 entries"
+python3 -B scripts/check-sycl-alloc-zone-contract.py --root . --witnesses                    # rc 0
+GGML_SYCL_WITNESS_CHECKS=1 python3 -B tests/test-sycl-lifecycle-source-contract.py           # rc 0
+python3 -B scripts/audit-sycl-static-storage.py --check                                      # rc 0, 654
+python3 -B scripts/audit-sycl-static-storage.py --check-classification                       # rc 0
+python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-discarded-plan-terms-source.py   # rc 0
+python3 -B tests/test-sycl-owner-allocation-migration.py                                     # rc 0, 74/74
+python3 -B tests/test-sycl-model-reclaim-release-source.py                                   # rc 0, PASS
+python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-ubatch-ring-replan-source.py     # 33 passed
+python3 -B scripts/check-sycl-counter-dump.py --no-mutations                                 # rc 0 (reads row73)
+python3 -B tests/test-sycl-moe-control-plan-contract.py                                      # PASS (20 checks)
+python3 -B tests/test-sycl-link-depends-coverage.py                                          # 5 passed
+./build/bin/test-moe-control-plan                                                            # after the build go
+# the whole sweep: $S/agent-scratch/lead-t6c/run-contracts.sh <tree> <out>; equal to the base's but for the new file
+```
+`test-sycl-owner-allocation-migration.py` and `test-sycl-model-reclaim-release-source.py` are scripts: pytest collects
+nothing from them (rc 5). `check-sycl-counter-dump.py` without `--no-mutations` runs its mutations for more than three
+minutes (the review's run was stopped at 200 s): it is the lead's sweep's, not the implementer's.
+Before the GREEN `debt.json` edit the alloc-zone contract fails with exactly:
+`FAIL stale debt entry B-TIER unified-cache.cpp::lambda in moe_preallocate_inference_buffers::declaration:req:057a6bbf#0
+no longer violates; delete it from debt.json` (measured). `--write-debt` then writes 812 entries; the diff is that one
+line.
+
+**Static-storage inventory step.** No static is added or removed (`g_moe_buffers` and `g_moe_buffers_mutex` stay,
+uc 31237-31238). Each GREEN regenerates the CSV (`python3 -B scripts/audit-sycl-static-storage.py`, about 3 minutes)
+because rows carry line numbers and lexical-candidate line lists; `--check` fails before
+(`ERROR: docs/backend/sycl-static-storage-inventory.csv is stale; regenerate without --check`, measured at 21d-1)
+and passes after, 654 explicit static non-local, 1735 rows.
+
+**Gotchas.**
+- The census request site moves: the four `moe_*` cohorts were `unified-cache.cpp:31283` at the base (31249 at
+  `718c294ed7`). Score them by cohort, never by line.
+- Two live MoE models share one block (pre-existing): the second model's init finds `bufs.initialized` and returns
+  ("Already done") with the first model's size; a larger second model's tables fall back to own-alloc, as today.
+  21d does not change it; after the last release the next model gets its own size, which today it never does.
+- The block is a process global keyed by device (`g_moe_buffers`, uc 31237), and the member frees the block of its
+  queue's device (`dev_id`, uc 34246). The cache mode is GLOBAL when one GPU is visible and PER_DEVICE when more are
+  (uc 20352): every single-card arm runs one GLOBAL cache for one device and frees that device's block, and a
+  two-card run has a cache per device, each freeing its own. A GLOBAL cache over several devices (an explicit mode
+  only, not a vehicle here) frees its queue's device's block alone; the others stay and hold the arena they were
+  carved from. A hand-built second cache for the same device (`test-sycl-runtime-alloc`'s last-release arms) would
+  free the real cache's block; no MoE graph runs in that process, so there is none.
+- A device whose published term is not the layout's (a secondary card the plan does not list, `test-backend-ops`
+  MUL_MAT_ID with no plan) gets no block and the WARN; its tables take the own-alloc branch, as they do today when
+  the preallocation fails. With no plan at all nothing is printed (as built after the spec review: only a published
+  plan warns, and the WARN names the whole block): the init's success flag is set only once an expert group
+  registers (gs 132776-132782), so `test-backend-ops` runs the init again on each MUL_MAT_ID graph. The
+  helper sizes for the plan the global owner holds at the device's first graph: with two MoE models live it is the
+  latest load's (and the block is shared, above). `n_expert_used` now comes from the plan (the model's hparam); the
+  base took the split's ids width (4 when none), the same figure on every vehicle. `max_batch` is 512 as before: a
+  `-ub` above 512 finds the ids staging too small and takes the consumers' own request, as today.
+- The Inkling B70 RUNTIME base is the dequant f16 (4718592) plus the term (98560), so once both claim, the zone's
+  planned margin for them is 0 (the B70 census remainder 4817152 - 4718592 = 98560 is the term). The zone's TLSF
+  finds an exact fit: after a class miss it walks the request's own class for the smallest block that holds it and
+  stops at an exact one (`tlsf-allocator.hpp` 716-741), at a 256-byte grain with no per-block header. So the four
+  requests and the dequant f16 fit a free room of exactly their size in any order of claims while that room is one
+  block (`test-moe-control-plan`'s new case places every order). The block claims at the device's first graph (gs
+  132775, before the graph runs), after the context's planned claims (compute, state, MMID pool) and before the
+  graph-time ones (the dequant f16 among them); what could refuse it is a hole another tenant left between them,
+  and the inkling-b70 arm scores that (A1). Where the requirement is below the 512 MiB floor (uc 4531-4537; the zone
+  is the larger of the two, `zone-sizing.hpp` 991-998) the term sits in the floor's room beside unplanned tenants,
+  and a spill-capable one that used it spills instead (A2 holds every other group and the hold spills to the base).
+- Until T21-a lands, the GPT-OSS B50 block holds 72 tables of which the first split's 3 are used; the other 69
+  tensors keep their own-alloc tables (69 x 256 B, `row73_own_alloc`). That is T21-a's row, unchanged here.
+- Rulings: the block 21d zones is not the one the lead's rulings describe (`docs/design/sycl-kv-region-segregation.md`
+  3427-3497; appendix rows 73 and 134, `scripts/sycl-alloc-zone-contract/appendix-rows.json` 77 and 138). There the
+  tables are `moe_ptr_table`'s and row 134's block is k x stride per (model, device), drawn in the load (§Z15, §M26a
+  I-1); the ids are row 75's (beni); the compact list and its flag are a per-(context, device) REGION slot (moua;
+  §M26 I-3, §M27 (2), (2a)); the three land as one set and until then the block's non-table parts stay unconverted
+  (§M28 (3)); the load-stage publish stays zero (§M17a, doc 3495-3497). The code already departs: since
+  `llama.cpp-dimc` it publishes the layout's whole total (uc 39127-39136; `moe_control_requirement_from_layout` has
+  no gate, `moe-control-plan.cpp` 503-518). Pending the lead's ruling (review finding 1), this section takes option
+  1: 21d is the interim. Until the §M28 (3) set lands, the whole block (tables, ids, compact list and flag, one per
+  device) is the RUNTIME zone's planned CONTROL term, zoned and dropped at the last release; the set then shrinks it
+  to k x stride and moves the rest out. The doc commit records it after the design doc's line 3497 (the review's
+  text) and on `llama.cpp-0ywi`, `llama.cpp-beni` and `llama.cpp-moua`. `appendix-rows.json` is generated, never
+  hand-edited, and its row 134 states the end state, which this does not change.
+- `docs/backend/sycl-memory-design.md` 5033-5038 says the block is "kept for the process" because "readers hold
+  non-owning views into three of them". Those views (the extras' compact and missing handles, mmvq.cpp 17294 and
+  17326; the context's ids cache entries, gs 76768) belong to the model's extras and to the contexts, all gone when
+  no model is live (the member returns at `live_model_mask() != 0`, uc 34248). The one holder that can outlive its
+  model is `s_host_extras` (gs 6622-6629): an extra made for a host-resident expert tensor that has none. With the
+  default `GGML_SYCL_WEIGHTS_EVICTABLE` (auto, true: gs 13782-13806) every host weight gets its extra at load
+  (`src/llama-model-loader.cpp` 1811-1812), so no default arm takes that branch; with `GGML_SYCL_WEIGHTS_EVICTABLE=0`
+  one that took a table slice would hold the block and the release would print the held-arena ERROR (A3's line).
+  The proposed ticket "static host extras live and die with their model" covers it.
+
+**Commits** (path-scoped; the trailer line is the implementer's own `Co-Authored-By` and nothing else):
+1. `test(sycl): the MoE inference buffers are sized from the plan's MoE CONTROL layout (llama.cpp-75zh)` -
+   `tests/test-sycl-moe-control-tables-source.py tests/CMakeLists.txt tests/test-sycl-lifecycle-source-contract.py
+   ggml/src/ggml-sycl/moe-control-plan.hpp ggml/src/ggml-sycl/moe-control-plan.cpp
+   ggml/src/ggml-sycl/tests/test-moe-control-plan.cpp` (red: the new contract, the lifecycle contract and
+   `test-moe-control-plan`)
+2. `fix(sycl): size the MoE inference buffers from the plan's MoE CONTROL layout, not the first graph split
+   (llama.cpp-75zh)` - `ggml/src/ggml-sycl/ggml-sycl.cpp ggml/src/ggml-sycl/moe-control-plan.cpp
+   ggml/src/ggml-sycl/unified-cache.cpp docs/backend/sycl-static-storage-inventory.csv`
+3. `test(sycl): the MoE inference buffers are a RUNTIME request refused by name and go at the last release
+   (llama.cpp-75zh)` - `tests/test-sycl-moe-control-tables-source.py tests/test-sycl-last-release-source.py
+   tests/test-sycl-ubatch-ring-replan-source.py` (red: the new contract and the last-release contract)
+4. `fix(sycl): the MoE inference buffers take the RUNTIME zone's planned CONTROL room and go at the last release
+   (llama.cpp-75zh)` - `ggml/src/ggml-sycl/unified-cache.cpp ggml/src/ggml-sycl/unified-cache.hpp
+   scripts/sycl-alloc-zone-contract/debt.json docs/backend/sycl-static-storage-inventory.csv`
+5. `docs: the MoE inference buffers are the RUNTIME zone's CONTROL term and go at the last release (llama.cpp-75zh)` -
+   `docs/backend/sycl-memory-design.md docs/backend/sycl-raw-exit-census.md docs/design/sycl-kv-region-segregation.md
+   docs/plans/2026-11-28-lazy-reclaim-unified-cache.md` (texts: the report's fold list and the review's finding 1).
+
+**The lead's device arms** (after 21d-2's GREEN is built in its worktree `<W>`; each model-loading arm once; no
+`-ngl`; Inkling at its standing `-c 8192`, `GGML_SYCL_MOE_MULTI_GPU=0`; GPT-OSS through `llama-cli` with the embedded
+template, `reasoning_effort=medium` and `-v`; the census prompt is the long real-text prompt):
+```
+ARMS="gptoss-b50 inkling-b50 inkling-b70 mistral-b70 qwen-b70" bash $S/lazy-reclaim/census.sh <W>
+# optional, same command form: ARMS="gptoss-b70"
+# A6, a second model in the same process (B70; llama-bench loads its models one after the other), once:
+bash $S/lib/run-one.sh <W> <sha> $S/lazy-reclaim/census-<sha>/two-models-b70.log 0 900 \
+  env GGML_SYCL_EXT_ALLOC_TRACE=1 GGML_SYCL_COUNTER_DUMP=1 GGML_SYCL_MOE_MULTI_GPU=0 <W>/build/bin/llama-bench -v \
+  -m /models/gpt-oss-20b-mxfp4.gguf -m /models/Inkling-2-Mini-UD-Q8_K_XL.gguf -p 32 -n 8 -r 1
+```
+Scored from `$S/lazy-reclaim/census-<sha>/<arm>.score.txt` and `<arm>.log`, against `census-396a1945e9` while no
+source commit has landed between `396a1945e9` and the branch's base; otherwise against the same arms run at that base
+in the same session. qwen-b70 has no score at a current tree (its last is `census-9f4b7c0e3`): run it at the base too.
+- A1 (every arm): `VALID=1`, `KERNEL_RESET_LINES=0`, `counter zone_plan_refusal=0`, and no `[ZONE-PLAN-BUG]` line
+  with `cohort=moe_`. Positive control for the line's visibility: `census-9f4b7c0e3/mistral-b50.log` carries
+  `[ZONE-PLAN-BUG] dev=0 zone=RUNTIME cohort=mul-mat-dequant-f16-src0 site=common.hpp:6494 bytes=117440512 ...`.
+- A2 (MoE arms): no `-- ext-alloc groups` row with cohort `moe_compact_missing`, `moe_compact_ptrs`,
+  `moe_expert_ptr_tables` or `moe_ids_staging`; `counter ext_alloc_arena` lower by 4 than the base arm (gptoss-b50
+  76 -> 72, inkling-b50 4 -> 0, qwen-b70 its base's less 4), every other group's count and bytes and the
+  `-- hold spills` section (`hold_spill_raw_warn_lines`, `unified_alloc_failed_lines`) as at the base.
+  The inkling-b70 arm is the exception, as measured on 2026-12-03 (`census-628a08c977` against
+  `census-f9f9daaabc`) and accepted by the lead: `ext_alloc_arena` 21 -> 26. The four MoE rows go, and the
+  `fattn_weight_stage` row goes from 4 requests (7864320 B) to 13 (7931396 B): nine small requests of that series
+  (512 B to 32768 B, 67076 B) sat at the base in the room of the MoE control term, which the requirement counted
+  and nothing claimed, and spill to the arena once the block claims it (the zero planned margin of the bullet
+  above; `zone_plan_refusal=0`, no refusal, no host fallback). That series has no planned term: `llama.cpp-3ekg`.
+  Negative control (the rows exist at the base): `census-396a1945e9/gptoss-b50.score.txt`
+  `1 unified_alloc:device moe_expert_ptr_tables unified-cache.cpp:31283 7 6 5 : 1 768`.
+- A3 (every arm): `cat <arm>.log | grep -ac 'no model is live but the arena is held'` = 0. Positive control (the
+  ERROR reaches a log): `$S/fmcp/cg69/runs/gptoss-b50.out`, `E [VRAM-ARENA] last release on device 0 (model-release):
+  no model is live but the arena is held: live_zone=0.0 MB chunk_leases=1 cache_scratch_in_arena=0; it stays`.
+  gptoss-b50 also keeps its release line (`-v` shows INFO): `I [VRAM-ARENA] last release on device 0
+  (model-release): no model is live; the arena and the scratch sized for the last model are released, ...` (present
+  once in `census-396a1945e9/gptoss-b50.log`).
+- A4 (gptoss-b50, `-v`): one `I [MOE-PREALLOC] device 0: tables=VRAM (72 x 256 B) ids=VRAM (8.0 KB) compact=VRAM
+  (16.0 KB)` (base: `(3 x 256 B)`), no `[MOE-PREALLOC] device 0: no planned MoE CONTROL term` WARN on any arm, and
+  `row73_own_alloc` still 69 (T21-a's row; it goes to 0 with T21-a).
+- A5 (mistral-b70): its score file equal to the base's (one group, `common.hpp:7582`, 6 allocations, 9756 B), no
+  `MOE-PREALLOC` line.
+- A6 (`two-models-b70.log`): `CMD_RC=0`; two `I [MOE-PREALLOC] device 0: tables=VRAM` lines, the first `(72 x 256
+  B)` and the second `(48 x 1024 B)`; two `I [VRAM-ARENA] last release on device 0 (model-release): no model is
+  live; the arena and the scratch sized for the last model are released` lines; `grep -ac 'no model is live but the
+  arena is held'` = 0; no `row73_own_alloc` line with `prealloc_table_bytes=256`; no `[ZONE-PLAN-BUG]` line with
+  `cohort=moe_`. Negative control, read from the code (run it at the base only if a measured one is wanted): at the
+  base the second model's preallocation finds the first one's block (`bufs.initialized`, uc 31258-31260) and prints
+  no second `tables=` line, and Inkling's 48 tensors take the own-alloc branch (`row73_own_alloc ...
+  prealloc_table_bytes=256`). It is the one arm that loads a model after the drop.
+- Correctness gates (each once): the Mistral completion gate on the B70 and the GPT-OSS B50 chat gate, verbatim from
+  CLAUDE.md, through `bash $S/lib/run-one.sh <W> <sha> <out> <card> <timeout> <cmd...>` (B70 = 0, B50 = 1; 900 s).
+- No timing arm: no zone changes size (see "What each vehicle pays"). A refused block would put every table on the
+  own-alloc branch, one request per tensor at its first ensure, not a per-token cost; A1's refusal count is the
+  arms' guard on that.
 
 ---
 
