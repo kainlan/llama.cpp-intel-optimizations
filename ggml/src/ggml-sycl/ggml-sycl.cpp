@@ -59237,7 +59237,8 @@ static ggml_sycl::alloc_intent ggml_sycl_host_buft_intent(ggml_sycl_host_buft_ki
 }
 
 // The zone a host buft's allocation of `kind` lands in: select_zone, the function the allocation itself reaches, over
-// the intent the buft's alloc_buffer builds. Every host buft's get_max_size asks it.
+// the intent the buft's alloc_buffer builds. Every pinned host buft's get_max_size asks it (SYCL_KV_Host's is the chunk
+// cap alone).
 static ggml_sycl::host_zone_id ggml_sycl_host_buft_zone(ggml_sycl_host_buft_kind kind) {
     const ggml_sycl::alloc_intent intent = ggml_sycl_host_buft_intent(kind);
     return ggml_sycl::select_zone(intent.role, intent.category, intent.lifetime, intent.constraints.persistent_owner,
@@ -59297,6 +59298,9 @@ struct sycl_host_buf_ctx {
     // Device whose queues DMA into and out of this pinned USM allocation, and
     // the CPU buffer iface this buffer was built from. Both exist so the
     // host-access accessors below can order against the GPU before delegating.
+    // A SYCL_KV_Host buffer keeps its buft's device too, but its memory is the
+    // HOST_CPU tier, which no device copies into or out of, so the accessors'
+    // queue wait is only overhead there (a follow-up task tracks dropping it).
     int                   device = -1;
     ggml_backend_buffer_i cpu_iface{};
     // Set when the buffer was built over a claimed tenant slot (inside a claim scope); free_buffer
@@ -59729,11 +59733,12 @@ static const char * ggml_backend_sycl_kv_host_buffer_type_name(ggml_backend_buff
 }
 
 // SYCL_KV_Host's intent (Inkling Task 31a, llama.cpp-ip6l). The buffer holds the KV of the layers the runtime-context
-// transaction demoted to the host, and the indexer cache. supports_op declines every op with a SYCL_KV_Host operand,
-// so the CPU backend writes and reads it and no device kernel does: it is CPU memory, the HOST_CPU tier (one mlocked
-// anonymous mapping, charged to the host ledger by the owner entry), not pinned USM. Pinning bought nothing, and the
-// pinned pool's budget is a snapshot taken when the cache was built, which 28-33 GB of demoted KV does not fit. Role
-// KV, lifetime CONTEXT and cohort kv_host_buffer as before. The owner is the buffer's serial, written by the request.
+// transaction demoted to the host, and the indexer cache. supports_op declines every op with a SYCL_KV_Host operand
+// (with GGML_SYCL_ATTN_HOST_DISPATCH the backend's funnel runs those FA reads and SET_ROWS writes on the host instead),
+// so the CPU writes and reads it and no device kernel does: it is CPU memory, the HOST_CPU tier (one mlocked anonymous
+// mapping, charged to the host ledger by the owner entry), not pinned USM. Pinning bought nothing, and the pinned
+// pool's budget is a snapshot taken when the cache was built, which 28-33 GB of demoted KV does not fit. Role KV,
+// lifetime CONTEXT and cohort kv_host_buffer as before. The owner is the buffer's serial, written by the request.
 static ggml_sycl::alloc_intent ggml_sycl_kv_host_buft_intent() {
     ggml_sycl::alloc_intent intent{};
     intent.role                      = ggml_sycl::alloc_role::KV;
@@ -59790,8 +59795,14 @@ static ggml_backend_buffer_t ggml_backend_sycl_kv_host_buffer_type_alloc_buffer(
                        size / (1024.0 * 1024.0), device);
         return nullptr;
     }
-    return ggml_backend_sycl_host_buffer_wrap(buft, view.ptr, size, std::move(handle), device, nullptr, owner_id,
-                                              ggml_sycl::alloc_lifetime::CONTEXT, 0);
+    ggml_backend_buffer_t buffer = ggml_backend_sycl_host_buffer_wrap(
+        buft, view.ptr, size, std::move(handle), device, nullptr, owner_id, ggml_sycl::alloc_lifetime::CONTEXT, 0);
+    if (buffer != nullptr) {
+        // one line per buffer, so a run can tell where its demoted KV went and which serial owns it
+        GGML_LOG_INFO("[SYCL] KV host buffer: %.1f MB on HOST_CPU (device %d, owner buffer/%llu)\n",
+                      size / (1024.0 * 1024.0), device, (unsigned long long) owner_id);
+    }
+    return buffer;
 }
 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
@@ -136278,9 +136289,10 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
     // FLASH_ATTN_EXT and the checkpoint/rollback CPY/SET_ROWS family write a
     // dst that lives elsewhere while READING the demoted layer's KV as a SRC
     // -- supports_buft is only ever consulted for where an op's own result
-    // lives, never for its operands. Decline explicitly here so a pinned
-    // USM-host KV operand is never read by a SYCL-dispatched kernel (the
-    // forbidden zero-copy) regardless of which tensor in the op carries the
+    // lives, never for its operands. Decline explicitly here so a host-tier
+    // KV operand (HOST_CPU memory since Inkling Task 31a, which no device can
+    // map) is never read by a SYCL-dispatched kernel (the forbidden
+    // zero-copy) regardless of which tensor in the op carries the
     // host residency; ggml_backend_sched then routes the whole op to the CPU
     // backend, which accepts any is_host buffer. Keyed strictly on the
     // dedicated buft identity (Task 6) -- never on is_host or the generic

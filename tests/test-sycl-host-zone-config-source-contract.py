@@ -393,6 +393,13 @@ def witness_b_kv_zone_max_size(t):
     return t
 
 
+def witness_b_kv_shared_alloc(t):
+    # SYCL_KV_Host's alloc_buffer back on the pinned bufts' shared path with SYCL_Host's intent, past the owner entry.
+    t["kv_alloc_buffer_fn"] = t["kv_alloc_buffer_fn"].replace(
+        KV_OWNER_ALLOC, "ggml_sycl_host_buft_alloc(buft, size, ggml_sycl_host_buft_intent(ggml_sycl_host_buft_kind::HOST))")
+    return t
+
+
 # SYCL_HostCompute's iface names its own get_max_size, which asks ggml_sycl_host_compute_is_tp(), the predicate its
 # alloc_buffer asks, and outside TP mode delegates to the device buft's get_max_size.
 def check_b_host_compute(t):
@@ -828,6 +835,8 @@ checks = [
      check_b_kv_own_iface, witness_b_kv_pinned),
     ("B: SYCL_KV_Host's get_max_size is the host chunk cap alone, never a zone's largest block (Inkling Task 31a)",
      check_b_kv_own_iface, witness_b_kv_zone_max_size),
+    ("B: SYCL_KV_Host's alloc_buffer goes through the owner entry, never the pinned bufts' shared path (Inkling Task 31a)",
+     check_b_kv_own_iface, witness_b_kv_shared_alloc),
     ("B: SYCL_HostCompute's own get_max_size asks the TP predicate and delegates to the device buft outside TP",
      check_b_host_compute, witness_b_host_compute),
     ("B: select_zone has no category clause for WEIGHT and sends UNOWNED to WEIGHT",

@@ -375,17 +375,21 @@ void role_bytes_with_a_device_cache() {
 }
 
 // SYCL_KV_Host's intent (Inkling Task 31a, llama.cpp-ip6l). The buffer holds the KV of the layers the runtime-context
-// transaction demoted to the host, and supports_op declines every op with a SYCL_KV_Host operand, so only the CPU reads
-// or writes it. Memory only the CPU touches is the HOST_CPU tier, not pinned USM: no device reads it, and the pinned
-// pool's budget is a load-time snapshot that 28-33 GB of demoted KV does not fit. The intent is the backend's own
-// builder's, read through its testing export. A pure function of the intent (device 0 names no cache here), so it
+// transaction demoted to the host, and supports_op declines every op with a SYCL_KV_Host operand (with
+// GGML_SYCL_ATTN_HOST_DISPATCH the backend's funnel runs those FA reads and SET_ROWS writes on the host instead), so only
+// the CPU reads or writes it. Memory only the CPU touches is the HOST_CPU tier, not pinned USM: no device reads it, and
+// the pinned pool's budget is a load-time snapshot that 28-33 GB of demoted KV does not fit. The intent is the backend's
+// own builder's, read through its testing export. A pure function of the intent (device 0 names no cache here), so it
 // allocates nothing.
 void kv_host_intent_selects_host_cpu() {
     const alloc_intent intent = kv_host_buft_intent_for_testing();
     check(intent.constraints.must_host_cpu, "the SYCL_KV_Host intent does not carry must_host_cpu");
     check(!intent.constraints.must_host_pinned, "the SYCL_KV_Host intent carries must_host_pinned");
     check(intent.role == alloc_role::KV, "the SYCL_KV_Host intent lost role KV");
+    check(intent.category == runtime_category::KV_CACHE, "the SYCL_KV_Host intent lost category KV_CACHE");
     check(intent.lifetime == alloc_lifetime::CONTEXT, "the SYCL_KV_Host intent lost lifetime CONTEXT");
+    check(intent.cohort_id != nullptr && std::strcmp(intent.cohort_id, "kv_host_buffer") == 0,
+          "the SYCL_KV_Host intent lost cohort kv_host_buffer");
 
     alloc_request req{};
     req.device = 0;

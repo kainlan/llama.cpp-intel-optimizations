@@ -9208,6 +9208,16 @@ if (BUILD_TESTING AND NOT GGML_BACKEND_DL)
             RUN_SERIAL TRUE
             SKIP_RETURN_CODE 77
             TIMEOUT 30)
+        # The same binary's SYCL_KV_Host arms alone (Inkling Task 31a): the backend's own intent and request, served
+        # by the owner entry on the HOST_CPU tier. They read the registry and the ledger, never the shutdown census,
+        # so no device is opened (strace: no /dev/dri open) and the run is hostonly. The selector is pinned anyway, so
+        # an arm that ever reached a device would stay off the iGPU.
+        add_test(NAME test-sycl-host-cpu-tier-kv-host-buft COMMAND test-sycl-host-cpu-tier --kv-host-buft)
+        set_tests_properties(test-sycl-host-cpu-tier-kv-host-buft PROPERTIES
+            LABELS "sycl;allocator;owner;host;hostonly"
+            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0,1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+            SKIP_RETURN_CODE 77
+            TIMEOUT 30)
     endif()
 
     # The host WEIGHT zone is exact bytes plus named terms. Arm 1 sizes a synthetic Q2_K-shaped inventory through the
