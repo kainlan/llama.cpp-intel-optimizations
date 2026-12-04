@@ -29989,347 +29989,1396 @@ same body. (Done since: `llama.cpp-xwdh` is on master at `628a08c977`.)
 
 ---
 
-### Task 14c-2: A window's mapped reads on a read pool, its copies gated on the reads: the design (llama.cpp-9n0k)
+### Task 14c-2: A window's mapped reads on a read pool, its copies gated on the reads (llama.cpp-9n0k)
 
-> **Status (2026-12-03):** Task 14c-1 (`llama.cpp-xscd`) is merged, with `task/lr-wave1` (its section names the commit).
-> The stage this design mints must carry the role and device the built body asserts: STAGING or EXPERT_STAGING, of
-> the destination's device (not any host-pinned owner). `llama.cpp-ezjx` (a zone-slice stage copied while a graph
-> records) must be decided first if this design's copies can run while a graph records.
+**Status:** steps drafted by draft-t14c2-a1 (2026-12-03) against master `58766ee38c`, from the reviewed design of
+2026-12-02/03 (rulings c-yiph and c-3vqy on `llama.cpp-9n0k`) and the lead's two entry measurements, M-b (c-dai6) and
+M-a (c-21e6), both in. Every line cite below is at `58766ee38c` unless it says otherwise; the design's cites were at
+`e069e698de` and are gone. Not compiled: no backend target, no device test. Compiled and run on the host with
+`g++ -std=c++17`: the two host tests of steps 1 and 2 (their RED and GREEN), and the pool's test under ThreadSanitizer.
+Run on the host: the five core contracts and every contract the steps touch, at the base, at each RED and at each
+GREEN (section "Measured by the drafter"). The patches are checked on the state before each one; the last tree equals
+the drafter's edited tree byte for byte.
 
-**Status:** a design, drafted by draft-t14c-a1 (2026-12-02) against `e069e698de` and revised on 2026-12-03 to carry
-the lead's rulings on the plan review `rv-t14c-plan-a1` (tracker comment c-eao9): the flush is closed under the copy
-ring's mutex (D1), one read per window (D2), a read pool of its own with three readers to start (D3), the graph-entry
-wait admitted as the recycle point, no poison for an unrun job, terminate on a throw with every check before
-queueing, the copy ring answering the gate lookup, and Task 16b landing on worker (i) first. It stays a design this
-round: its entry conditions are the lead's measurements M-a and M-b (below), and a drafter writes RED/GREEN once they
-are in. Nothing in it was compiled or run. gs lines are at `e069e698de`. After the qt6x merge every gs line from 87451
-on moves by -341 (gs 117372 is 117031), and every gs line before 86064 does not move. Of the gs lines cited here,
-93532-93540, 93785-93790, 108598-108613, 108995-109003, 117339-117374, 132564-132565 and 138309-138314 move; the rest
-do not.
-`plan N` is a line of the plan with Task 14a's fold applied; the folds of Tasks 8a and 13a, which land before this
-section, move it (the report's fold list gives both forms): re-find each anchor by its quoted text.
+**Plan review:** rv-t14c2-plan-a1 (2026-12-03), NOT PASS; every finding is applied in this text (review:
+`agent-scratch/rv-t14c2-plan-a1/review.txt` in the same scratchpad). The task split below is the review's proposal,
+and step 5a takes the review's recommended option of a lead decision (the review's F1).
 
-**Track:** B  **Depends on:** Task 14c-1 (`llama.cpp-xscd`): it reuses the stage function, the body's checks and the
-hold, and takes one stage per window from it. **Entry conditions:** the lead's measurements M-a and M-b. **Must merge
-before:** Task 16b's default-on (`llama.cpp-a9gt`), not Task 16b itself, which may land on worker (i) through Task
-14c-1 behind an opt-in (point "Task 16b on worker (i) first").
+**As built, Task 14c-2a (`llama.cpp-aujz`):** done. On master since the gated merge `ae583c5e0a` (2026-12-03), range
+`44ca7a64f1..a903fd18bc` of `task/lr-t14c2a`:
+- Step 1: `13030a0c7e` RED, `7ad7c61e5d` GREEN. Step 2: `f0491be6f6` RED, `7520846e00` GREEN.
+- The specification review's fixes: `46542cf82c` (a window of exactly INT_MAX rows is accepted and one row more is
+  refused), `5787459cf6` (a start that cannot make a thread throws and leaves the pool stopped) and `d3ca7ef1b8`
+  (that start stops the row workers it made through a guard object, armed before the row workers' start because
+  `CpuRowWorkers::start` keeps a partly made set; a catch-all there fails the alloc-zone contract's G-CATCH rule).
+- The code-quality review's four Minor (rv-aujz-qual-a1, PASS, c-qkle): `cbb88fc5f3`, `9d98a554bc`, `0477264ad6`,
+  `a903fd18bc`, the reviewer's diffs verbatim.
+- Not proved by the pool's host test, and said so in it: a start that fails after a row worker was made. Its
+  submit-versus-stop case caught a submit that checks and pushes under two locks in 5 of 5 runs in the review and in
+  5 of 10 under a merge gate's load.
+- The implementer's report: `lazy-reclaim-plan/t14c2a-impl-report.md` in the lead's scratchpad.
+- Follow-ups: `llama.cpp-b43c` (the row workers and the CPU expert pool keep a partly made set when a thread cannot
+  be made); a job must not stop or start its own pool (c-db8h on `llama.cpp-k9c4`).
 
-**What it adds.** A copy of one window's mapped items through one stage the caller minted (Task 14c-1), whose read of
-the mapping into that stage runs as N jobs of a read pool, each job reading one range of the stage, and whose
-stage-to-device copies each wait the N jobs' host-signalled Level Zero events. Neither the submitting thread nor a
-SYCL `host_task` reads the mapping, and nothing waits on the host. This is Task 12's worker (ii) (spike 441-442;
-plan 20308-20310), with enough readers to keep up with the link (D3).
+**The other four tasks:** 14c-2b `llama.cpp-k9c4`, 14c-2c `llama.cpp-mdy3`, 14c-2d `llama.cpp-uq0g`, 14c-2e
+`llama.cpp-h5jo`. Step 3 below changes before it is built: `llama.cpp-dsab` gives the CPU expert pool and the
+pinned pool one start and one stop (`ggml_sycl_host_pools_start`, `ggml_sycl_host_pools_stop`), the read pool joins
+them with its stop first, and step 3's patches do not apply after it (the replacements are
+`agent-scratch/rv-dsab-plan-a1/finding-9-14c2b-green-gs.patch` and `finding-9-14c2b-red-window-source.patch` in the
+lead's scratchpad). Task 14c-2b starts after `llama.cpp-dsab` is on master.
 
-**Why it needs more than an entry point in mo.**
-- A job-signal entry comes only from the ring of the cache whose `queue_` is the stream: `get_cpu_job_signal_ring`
-  creates the ring on `queue_` (uc 20667-20684), and `unified_cache_cpu_job_signal_acquire` returns false for any
-  other stream (uc 20694-20713; uch 8454-8457). Task 16b's copy runs on `cache.get_bcs_queue()` (msp 566), an in-order
-  queue of its own (uc 8039-8041), or on the DMA queue when no BCS queue could be made, or on `queue_` itself when
-  neither could (uc 14529-14543).
-- An entry becomes FREE again only when "the host has waited an event of a flush on the ring's stream whose serial is
-  at least the one that made the device wait on it" (cpu-job-signal.hpp 28-34; uch 8467-8470). A BCS copy that waited
-  on an entry of the `queue_` ring could have that entry's native event reset by the compute stream's recycle
-  (`pending_cpu_scatter_wait_prev_events`, gs 36987-37010) before the BCS copy ran its wait, and then park.
-- Nothing in the stream phase waits a BCS event on the host (msp 4-6), so `queue_`-ring entries taken for BCS copies
-  would never be recycled by the scatter boundary's mark: the 1024-entry ring (uc 20182-20186) would fill and the CPU
-  expert jobs would fall back to host-task joins for the rest of the process.
-- Only `CpuExpertPool` jobs carry a device signal (`submit_batch`'s `device_signal`, cpu-expert-pool.hpp 112-123), and
-  the pools are statics of gs (`g_cpu_expert_pools`, gs 2763) that mo cannot name.
+`PA` = `/home/kainlan/.claude/tmp/claude-1000/-Apps-llama-cpp/d1d40610-bc78-403a-9635-1c9e14b13800/scratchpad/`
+`agent-scratch/draft-t14c2-a1/patches` and `PS` = the same scratchpad's `agent-scratch/rv-t14c2-plan-a1/stack/patches`
+(each one path; split here for the column limit). `PS` holds the plan review's replacements for three of `PA`'s
+patches and the three patches of step 5a; "Patches" says which to take from where. Abbreviations: gs
+`ggml-sycl.cpp`, uc `unified-cache.cpp`, uch `unified-cache.hpp`, mo `mem-ops.cpp`, moh `mem-ops.hpp`, msp
+`moe-stream-plan.cpp`, cjs `cpu-job-signal.hpp`, cep `cpu-expert-pool.cpp`, crw `cpu-row-workers.hpp`/`.cpp`, fmb
+`tests/test-sycl-file-mapped-bounce.cpp` (all under `ggml/src/ggml-sycl/`), frp `file-mapping-read-plan.hpp`, frl
+`file-mapping-read-pool.hpp`/`.cpp`, fwc `tests/test-sycl-file-mapping-window-source.py`.
 
-**The read pool (D3, the lead's ruling).** The read gets a pool of its own, not a worker of the CPU expert pool:
-- `g_file_mapping_read_pools[GGML_SYCL_MAX_DEVICES]`, a namespace-scope static of gs beside `g_cpu_expert_pools` (gs
-  2763), initialised where those are, under the same `pools.init` decision (gs 7576-7581), with
-  `k_file_mapping_read_workers` workers, and shut down with them in `ggml_sycl_shutdown_global_runtime_pinned_owners`
-  (gs 6364-6372). FIFO, as the CPU expert pool's queue is (cpu-expert-pool.cpp 102-121). mo reaches it through an
-  accessor of gs, `ggml_sycl_file_mapping_read_pool(device)`, declared in a header mo already includes.
-- `k_file_mapping_read_workers = 3` is a named constant, the start the spike gives: one reader moves a 4 MiB chunk in
-  `submit_us` = 412.2 µs (B50) and 405.0 µs (B70), about 10 GB/s (`gbps` 9.94 and 10.11), against a chunk's link time
-  of 158 and 161 µs at 26.50 and 26.02 GB/s (spike 457-462). `ceil(412.2 / 158.3)` = `ceil(405.0 / 161.2)` = 3. The
-  task's own device case (M-c) confirms the constant or changes it.
-- A window's read is split into N ranges of its stage, one job and one ring entry each, so N entries per window.
-- Why its own pool (the lead's reasons): the owner's question is why bytes go back through the host at all, and the
-  efficiency goal is 80% of the hardware's peak, so a design that frees the dispatch thread and leaves the copy bound
-  at 40% of the link is not the design. And a cold read at the head of the CPU expert FIFO (2322.2 and 2600.4 µs a
-  chunk, spike 467-468) stalls decode's CPU experts, against the intent of "no host waits".
-- Facts for the drafter:
-  - `CpuExpertPool::init` also starts a row-worker set (cpu-expert-pool.cpp 96) that spins after each job
-    (`GGML_SYCL_CPU_ROW_SPIN_US`, cpu-expert-pool.hpp 47-53). A read job's kernel is empty, so the set is never
-    used. The drafter reads `CpuRowWorkers` and either gives `init` a form without it or makes a reader class that
-    keeps the queue, the workers and the `device_signal` and drops the row workers.
-  - `submit_batch` does not look at `active_` (cpu-expert-pool.cpp 296-345), so a caller's `is_active()` check and its
-    submit leave a window in which another thread's backend free (gs 108613) can finish `stop_workers`, after which a
-    pushed job has no worker until the pool is destroyed. The existing CPU expert callers check and then submit the
-    same way (gs 93532-93540, 93789). The read pool closes the window for its own jobs: it queues a window's N jobs in
-    one hold of its queue's mutex, or none when `shutting_down_` is set, which `stop_workers` sets under that mutex
-    (cpu-expert-pool.cpp 405-410). A worker drains the queue before it returns (cpu-expert-pool.cpp 108-110), so a job
-    queued before the flag runs.
-  - N readers speed a warm read (the page cache). A cold read is bounded by the file's storage, which the spike
-    measured only per chunk on one reader (5.6 and 6.4 times the warm submit).
-  - The pool owns threads and a queue, no memory, as the CPU expert pool does (cpu-expert-pool.hpp 43).
-  - Not the lazy tables' IO pool (lazy-io-pool.hpp 3-11, 491-508): that engine reads a file descriptor with O_DIRECT
-    into its own block ring for waiters, carries no device signal, and cancels its queued reads at module shutdown
-    (gs 138309).
+**Track:** B  **Depends on:** Task 14c-1 (`llama.cpp-xscd`, merged): the caller-minted stage
+(`mem_copy_file_mapping_stage_alloc`), the copy queue (`file_mapping_copy_queue`, mo 1352-1356), the owner hold
+(`mem_copy_owners_hold`) and the staged body's contract. **Must merge before:** Task 16b's default-on
+(`llama.cpp-a9gt`), not Task 16b itself (the lead's ruling 8, c-yiph). **Merges beside:** `task/lr-4j97` (tip
+`76505720bf` when read) and `task/lr-xwdh` (tip `18f5f9e0e3`): see "Re-anchor after 4j97 and xwdh".
 
-**The second ring.** One more `cpu_job_signal_ring` per cache, on the copy queue:
-- a member beside `cpu_job_signal_ring_` and `cpu_job_signal_ring_tried_` (uch 6972-6973), with a mutex of its own
-  (`copy_job_signal_mutex_`) and the open mark (`copy_job_signal_mark_`), made lazily under that mutex by a
-  `get_copy_job_signal_ring()` shaped like `get_cpu_job_signal_ring()` (uc 20667-20684), with
-  `cpu_job_signal_ring::create(get_bcs_queue(), &why)`. `create` registers the ring (uc 20218), so
-  `cpu_job_signal_gates_outstanding` (uc 20620-20640, the retained-handle reaper's gates) and
-  `cpu_job_signal_signal_all` cover it with no further change. When `get_bcs_queue()` is `queue_` (neither a BCS nor
-  a DMA queue could be made, uc 14529-14543) no copy ring is made, so one stream never has two rings, and the entry
-  point refuses;
-- the mutex is a leaf: nothing under it waits, and the graph entry holds it only for the swap (below);
-- ended where the first ring is: `cpu_job_signal_ring_end(..., /*sycl_gone=*/true)` at uc 9033 and 9095, and
-  `/*sycl_gone=*/false)` after `drain_all_queues_noexcept()` at uc 9124, which waits the BCS queue first;
-- the acquire, `unified_cache_copy_job_signal_acquire(sycl::queue & copy_queue, cpu_job_signal * job,
-  cpu_job_signal_ref * ref)`, beside the first (uch 8454-8457): it finds the cache whose BCS (or fallback DMA) queue
-  is `copy_queue`, and returns false, leaving both halves empty, when there is none, the ring cannot be made, or the
-  ring is full. The first acquire's `moe_join_queue_cache_of` (defined at uc 20076-20080, called at 20694) matches
-  `queue_` only, so the lookup is new;
-- the gate lookup (the lead's ruling): `unified_cache_cpu_job_gates(stream)` (uch 8480-8482, uc 20755-20765) also
-  answers for a cache's copy queue, with the copy ring's gates. The graph entry's wait sleeps on them first (the
-  recycle point). The other waits on the copy queue stay as they are: one that already goes through
-  `ggml_sycl_cpu_job_gates_sleep` (gs 35029-35044, the backend's synchronize and `ggml_sycl_trace_queue_wait`) then
-  sleeps on these gates too, with no change to it and no wait added, as its comment says of the compute stream's.
+**What it adds.** A copy of one window's file-mapped items through one stage the caller minted. A read pool of its own
+(one thread per device, reading through a row-worker set) reads every item's range of its mapping into the stage at
+the item's offset; each item's stage-to-device copy runs on the cache's copy queue behind the item's deps and one
+host-signalled Level Zero event, an entry of a second job-signal ring made on that copy queue. The submitting thread
+neither reads the mapping nor waits. The graph entry's existing wait on the copy queue is the ring's recycle point.
+Every check that can refuse runs before anything is queued, and a refusal is a named, counted return that leaves the
+caller free to copy the same items through Task 14c-1's body (worker (i)). This is Task 12's worker (ii) (spike
+441-442) for Task 16b's `stage_window`.
 
-**Closing the flush (D1, the lead's ruling).**
-- The hazard a shared mark has: `compute_impl` can run without L2 ("compute_impl_unlocked drops L2 first", gs
-  132564-132565), so two contexts on one device can overlap. With one mark per cache, thread A's graph entry waits
-  the BCS queue and then recycles the mark. That can reset an entry thread B wrapped after A's wait began but has not
-  yet submitted a copy behind. B's copy then waits on a reset event and parks, and the xe job timeout does not end
-  such a command (cpu-job-signal.hpp 20-22). The CPU expert ring avoids this because its boundary waits its flush's
-  own events (`slot.prev_scatter.scatter_events`, gs 36988), not a queue-wide wait.
-- The design: the copies' side and the boundary's side take `copy_job_signal_mutex_`.
-  - A window's N wraps (`cpu_job_signal_wrap(ref, copy_job_signal_mark_, &device_wait)`, uch 8465), its N gate
-    pushes (`cpu_job_signal_gate_push`, uch 8475) and the `mem_copy_direct_submit` of every copy of the window are
-    one critical section under it.
-  - At graph entry, under it, the open mark is swapped out: `closed = std::exchange(copy_job_signal_mark_, {})`. The
-    mutex is released, the thread sleeps on `closed`'s gates up to `closed.gate_serial` (`cpu_job_signal_gates`, uch
-    8478-8479, `wait_upto`, as gs 36999-37002 does), runs the existing `get_bcs_queue().wait_and_throw()` (gs 117372;
-    `get_bcs_queue()` names the copy queue whether it is the BCS or the DMA queue), and on a clean return recycles
-    `closed` (`cpu_job_signal_recycle`, uc 20729-20736).
-  - A throw from the wait is caught (gs 117373-117374) and skips the recycle. `closed` is then kept, under the same
-    mutex, as the one pending mark, and the next clean wait recycles the newer of it and its own: serials grow with
-    each flush (cpu-job-signal.hpp 135-137), a recycle frees every entry the device waited on in flushes up to its
-    serial (uch 8467-8470), and the pending mark's copies were submitted before that later wait as well.
-- The invariant, in one sentence: every entry of a closed flush was wrapped, and the copy that waits on it submitted,
-  under the mutex before the swap, so before the wait began, and the in-order copy queue's wait completes after every
-  command submitted before it.
+#### The three decisions the measurements forced
 
-**One read per window (D2, the lead's ruling).** The entry point takes a window, not a copy:
+**1. Ring entries per graph: one entry per window.** The design took N entries per window, one per reader job. The
+ring holds at most `cpu_job_signal_ring::max_events = 1024` entries (uc 20592; it grows in blocks of
+`block_events = 64`, uc 20588, from `acquire`), and its gate list at most `cpu_job_gate_list::max_gates = 1024`
+(cjs 380; `static_assert(max_gates >= max_events)`, uc 20947). M-b counts 474 to 522 windows per 512-token graph
+(the first, short graph 114). With N = 3 a graph needs up to 3 × 522 = 1566 entries, 542 past the ring: the ring
+holds 341 windows, so 181 of 522 (35%) would be refused `RING_FULL` and go back to worker (i), the cost this task
+removes.
+- What is built instead: a window is **one** read-pool job, read by N threads together (`CpuRowWorkers::run`,
+  crw .hpp 72-75, the pool's thread included), so it has one signal, one ring entry and one gate whatever N is. The
+  entry is signalled once, after the last byte of the window's read: the `run` call returns only after every claimed
+  chunk has finished (crw .hpp 14-17), and the job's own thread signals after it returns. The design's "N
+  jobs, each a range" becomes "N readers of one job": the lead's leaning (one completion per window shared by N
+  readers) with no shared counter to get wrong.
+- Entries per graph = windows per graph ≤ 522. Headroom: 1024 − 522 = 502 entries, 1.96 times the largest graph.
+- Recycle: the graph entry's wait on the copy queue (gs 117346-117363, inside `if (!g_ggml_sycl_graph_recording)`),
+  which exists today, closes the open flush under the copy ring's mutex, sleeps on the closed flush's gates, waits the
+  queue (the existing `wait_and_throw()`), and recycles the closed flush. With one context per device the flush that a
+  graph entry closes holds the previous graph's windows (≤ 522), and the entry recycles them before this graph stages
+  its own, so the ring holds at most one graph's entries, ≤ 522 (502 entries free), at every instant, the one before
+  a graph entry included. Two graphs' windows are live together only after a throw at the wait or with two contexts
+  on one device (both below).
+- No recycle inside the graph: that would be a host wait the stream phase does not have today (msp 4-6: nothing in
+  the stream phase waits a BCS event on the host). No ring sized from the plan's windows: the ring's size is a
+  compile-time constant shared with the CPU expert ring's code, and 1024 already fits a graph twice minus 20.
+- **D1's invariant is kept**: a window's wrap, the queueing of its read, its gate push and the submission of all its
+  copies are one critical section under `copy_job_signal_mutex_` (`unified_cache::flush_copy_window`); the graph entry
+  closes the open flush under the same mutex before its wait begins; the in-order copy queue's wait completes after
+  every command submitted before it.
+- **A throw at the wait** (caught at gs 117363-117364 today) keeps the closed flush as the one pending mark
+  (`copy_job_signal_flushes_settle`, frp 171-181); the next wait that returns recycles the later of the two. Between
+  them the ring holds up to two graphs' windows, 1044 > 1024: the last 20 windows of that second graph are refused
+  `RING_FULL`, by name and counted, and copied by worker (i).
+- **Two contexts on one device** (unsupported: canon 690-696, 1449; `compute_impl_unlocked` drops L2 first, gs 132553):
+  both graph entries close the same cache's one open flush. A flush closed by context A may hold windows of B; A's wait
+  covers them because B submitted their copies under the mutex before A closed. So D1 holds across contexts. The bound
+  is the windows staged between two graph entries of either context; with both in their stream phase that can pass
+  1024, and the windows past it are refused `RING_FULL` and copied by worker (i). Nothing parks.
+- **The gate list stays short.** Every retained-handle publication copies every outstanding gate of every live ring
+  (`cpu_job_signal_gates_outstanding`, through `append_outstanding`, cjs 427-433), and each item of a window is one
+  publication. A list that kept a graph's ended reads until the graph entry would make the k-th window's 68 items
+  each copy k gates: 522 windows of 68 items is 9,282,204 `shared_future` copies per graph on the submitting thread,
+  268.5 ms per graph in a host model of the copies, against a graph of 2.2-3.0 s. So the window drops the gates at the
+  list's front whose read has ended before it pushes its own (`drop_ended_front`, step 5a). The reads run in push
+  order on one thread, so the list holds only the reads still queued or running: 35,496 copies and 10.7 ms per graph
+  in the same model.
+
+**2. What the readers do between windows.** The read pool's thread takes one job at a time from a FIFO and blocks on
+its condition variable when the queue is empty (`file_mapping_read_pool::worker`, frl .cpp 75-98). Its N − 1 row
+workers are a `CpuRowWorkers` set started with `FILE_MAPPING_READ_SPIN_US = 2000` (frp 29): after a window's last
+chunk each polls for 2000 us, every poll a `_mm_pause()` then `std::this_thread::yield()` (crw .cpp 134-163), and then
+blocks on a condition variable until the next `run` wakes it. The design's "2000 us spin" was the row workers' default
+(crw .hpp 41), not the CPU expert pool's thread, which blocks with a 2 s `wait_for` (cep 107) and never spins.
+- Arithmetic. A window is 62.7 MB at M-b's median. One reader moves about 10 GB/s warm (spike: a 4 MiB chunk in
+  412.2 us on the B50, 405.0 us on the B70), so three readers take about 62.7 / 30 = 2.1 ms, the window's own device
+  time (`copy_us` median 2094). A reader is idle between two windows for the gap less the read. M-b's in-layer gap
+  has median 2004 us, so at the median the next window arrives while the last one is still being read: the pool's
+  queue is not empty and nobody sleeps. A row worker blocks only when the gap exceeds the read plus its 2000 us poll,
+  about 4.1 ms: M-b counts 944 of 4136 gaps over 4000 us (23%) and 793 over 10000 us (19%, the layer changes, median
+  21516 us). So the readers pay a wake at about one window in four or five, mostly the first window of a layer, not at
+  "about half" (55% of gaps exceed 2000 us, but the spin starts when the read ends, not when the window is staged).
+- The pool's own thread blocks whenever its queue empties, which happens when a gap exceeds the read (about half the
+  windows at M-b's median). Its wake is one futex wake from `submit`'s `notify_one` (frl .cpp 62) on the dispatch
+  thread, plus the scheduler's latency of the pool's thread. That latency is unmeasured on this host: M-c reports it.
+- Cost to the host's other threads under the permanent load (about 60 runnable): at most two pollers per device, each
+  at most 2000 us after a read, and every poll yields its core, so a runnable thread of another pool or process runs
+  before the poller polls again (the reason crw gives for its pause-and-yield loop, crw .hpp 9-12). A blocked reader
+  costs nothing.
+- **M-c must report, per arm (worker (i), 3 readers, 4 readers) and per spacing (back to back, 2004 us, 10881 us: M-b's
+  in-layer median and p90):** the submitting thread's time per window, the read's time per window (`stats.run_ns`),
+  the time from `submit` to the read's start (`stats.start_lag_ns`, the pool thread's wake included), the time from
+  the call to the last copy's completion, and GB/s. The rule it settles: the reader count stays 3 unless 4 lowers the
+  read below the window's copy time where 3 does not; if the start lag at 2004 us spacing averages more than 10% of the
+  read (about 200 us), the pool's thread gets the same bounded poll as its row workers (one loop in `worker()`, the
+  shape of `CpuRowWorkers::wait_for_run`), in a task of its own.
+
+**3. Recording: keep the refusal; `llama.cpp-ezjx` need not be decided first.** M-a found `stage_window` called at
+least 4096 times on Qwen3.8/B70, none while any thread recorded, and never reached on Inkling/B70 (no stream ring).
+- The entry point refuses while `ggml_sycl_graph_recording_active()` (common.hpp 583-584, process-wide: true on any
+  thread while one records) with `RECORDING`, before it takes a ring entry or queues anything. Reason: the copy ring's
+  only recycle point, the graph entry's wait on the copy queue, is skipped on a recording thread (gs 117336-117346:
+  "Level Zero forbids host-blocking calls (queue.wait) on queues sharing the same context as a recording queue"), and
+  a copy recorded into a graph would wait on a host-signalled event that a replay does not re-arm.
+- The copies of this entry point go only to a cache's copy queue (`get_bcs_queue()`, never `queue_`:
+  `unified_cache_copy_job_signal_cache_of` answers only when `get_bcs_queue() == q && get_queue() != q`), and a
+  recording thread records into its compute queue (`g_recording_queue_ptr`, common.hpp 411-413). Since the entry
+  refuses while any thread records, none of its copies is ever recorded: `ezjx`'s case ("a zone-slice stage copied
+  while a graph records", a recorded copy keeps its pointer for every replay) cannot arise from this entry point.
+- `ezjx` does apply to Task 16b's fallback: a window refused with `RECORDING` that Task 16b then copies through Task
+  14c-1's body with the same stage is exactly ezjx's case. So ezjx stays where its ticket puts it, before Task 16b
+  gets a production caller, and M-a supports its option (b) for the one vehicle measured.
+
+#### The lead's rulings, as built (c-yiph, c-3vqy)
+1. D1, close the flush: built as above (`flush_copy_window`, `close_copy_job_signal_flush`,
+   `settle_copy_job_signal_flush`, `copy_job_signal_flush_scope`).
+2. D2, one read per window: built. The window's bytes go into the window's stage at the items' offsets; every copy of
+   the window waits on the window's one event.
+3. D3, a read pool of its own: built as a class of its own, `ggml_sycl::file_mapping_read_pool` (frl), not a
+   `CpuExpertPool` form: the open point "an init without the row workers, or a reader class" is answered the other
+   way round, because the row workers are what make one job N readers. Owned beside `g_cpu_expert_pools`, started
+   where they are initialised and stopped where they are shut down, FIFO, `FILE_MAPPING_READ_THREADS = 3` readers (a
+   named constant in frp). "One job and one ring entry per range" is replaced by decision 1.
+4. The recycle point is the graph entry's wait on the copy queue; the task adds a gate sleep before it and a recycle
+   after it, and no wait. Skipped while recording; the entry refuses while recording.
+5. An unrun job, no poison: the guarantee is stronger than the design's. A job is queued only while the pool runs, and
+   `stop()` joins the pool's thread with no timeout after it has run every queued job (frl .cpp 29-48), so no queued job
+   is ever dropped; a job is destroyed unrun only when `submit` refused it, and then no copy waits on it.
+6. Terminate on a throw in a job: kept. The job's body resolves two handles kinds that take only the handle's own lock
+   (a host owned allocation is a DIRECT handle: `from_owned_alloc`, mem-handle.cpp 983-1013, and `resolve`'s fast path,
+   1248-1262) and memcpys; a throw would unwind the job's frame (signalling its entry) through two rethrowing handlers
+   and end the process on the pool's thread.
+7. The copy ring answers the gate lookup for its queue: **not built; the code disagrees.** `unified_cache_cpu_job_gates`
+   (uc 21161) has three callers, all through `ggml_sycl_cpu_job_gates_sleep` (gs 35349) with the compute stream: gs
+   108989 (`*stream`), 116972 and 116983 (`*q`, the backend's compute queue). None passes a copy queue, so an answer
+   for the copy queue would have no caller. The graph entry's recycle point sleeps on the closed flush's gates directly
+   (`close_copy_job_signal_flush`).
+8. Task 16b on worker (i) first: unchanged (see "What it leaves for Task 16b").
+9. M-a and M-b: in (below).
+
+#### Concurrency
+
+**New locks.** The canon's lock ranks (docs/design/sycl-canonical-memory-architecture.md 1612-1621: L4 at 1617, L5 at
+1618) list neither the CPU expert ring's `unified_cache::cpu_job_signal_mutex_` nor anything else of the job-signal
+code; the doc fold (step 8) adds the new locks to the L5 row and an L5 paragraph each, in the shape of the lazy IO
+engine's (canon 2055-2068):
+- `unified_cache::copy_job_signal_mutex_` (uch, beside `cpu_job_signal_mutex_`). Protects the copy ring's pointer and
+  its once flag, and the flushes (`copy_job_signal_flushes_`). Taken by: `get_copy_job_signal_ring` (once, the ring's
+  creation: driver calls and the ring registry's mutex under it, one time), `flush_copy_window` (a window),
+  `close_copy_job_signal_flush` and `settle_copy_job_signal_flush` (the graph entry), and `shutdown_resources` (three
+  ends). Taken under: whatever the window's caller holds (Task 16b: the graph compute's L2/L3), the same at the graph
+  entry. Taken under it, all leaves: the ring's own `mutex_` (a `std::timed_mutex`, wrap), the gate list's `mutex_`
+  (push), the read pool's queue `mutex_` (submit), the handles' spin locks and, for an arena destination, the arena
+  authority's `mutex` (`mem_copy_direct_submit` resolves the destination and the stage: mem-handle.cpp 539-541), and
+  the SYCL runtime's submit of the copies (with `mem_copy_direct_submit`'s opt-in census and profiler locks). A weight
+  destination, whose resolve can take the cache's L4 `rw_mutex_`, is refused by an assert before the lock (step 6).
+  It sits at L5. **Nothing under it waits**: a wrap makes an event wrapper (no wait), a push and a submit append, and a
+  SYCL submit of a copy with deps does not block. The ring's growth, a driver call, happens in
+  `acquire_copy_job_signal`, outside it. The gate sleep and the queue wait run after it is let go. The job half of a
+  refused read signals when the function's box dies, after the lock is let go.
+- `file_mapping_read_pool::mutex_` (frl). Protects the queue and the `running_`/`stopping_` flags. A true leaf: a
+  submit pushes under it, the pool's thread pops under it, `stop()` sets `stopping_` under it; no job runs and no
+  promise is set under it. L5.
+- `file_mapping_read_pool::stop_mutex_` (frl). Serialises `start()` and `stop()`. Held across the join of the pool's
+  thread and `readers_.stop()`: the joined thread never takes it, and a job takes no listed lock (the handle's own spin
+  lock and the ring's `mutex_` only), so the join cannot wait on its holder. L5, taken only by those two.
+- `CpuRowWorkers`' own `sleep_mutex_` is existing code, unchanged.
+
+**New threads.** Per device that runs host experts: one pool thread and `FILE_MAPPING_READ_THREADS − 1 = 2` row
+workers. Started by `moe_hybrid_init_once` (gs 7579-7581) where `g_cpu_expert_pools[device].init(0)` runs, only on a
+device whose host holder plan has host experts (`pools.init`). Stopped by
+`ggml_sycl_shutdown_global_runtime_pinned_owners` (gs 6365-6372), reached from every `ggml_backend_sycl_free` (gs
+108603) and the module shutdown (gs 138302); and by
+the array's static destruction (a stopped pool's `stop()` does nothing). They hold: the queue's jobs, each a
+`std::function` holding `mem_handle` copies of the stage and of every item's mapping, plus the spans; nothing else.
+On `stop()` with a job queued: the flag is set under the queue mutex, so no later job is queued; the thread runs every
+queued job, then returns; `stop()` joins it (no timeout) and stops the row workers. A backend free therefore runs the
+reads already queued (bounded by their bytes) before it returns, and later windows are refused `POOL_INACTIVE`.
+Nothing starts the pool again while the model lives: `moe_hybrid_init_once` runs its body only while
+`g_moe_hybrid_init_success[device]` is false (gs 132772-132785), and only `install_fresh` clears that flag (gs 4262,
+4271), on an owner change. Every `ggml_backend_sycl_free` stops every device's pools (gs 108603), so a context made
+after another context's free, with the model kept, runs with the read pool down, every window refused
+`POOL_INACTIVE`, and with the CPU expert pool down, its jobs run inline on the dispatch thread (gs 101548-101555).
+llama-bench does that between two instances of one model (llama-bench.cpp 2423-2437: the model is kept while the
+model parameters are equal, the context is freed per instance), so `-p 512 -n 128`'s second test runs without
+either pool. The CPU expert half is on master today and is `llama.cpp-dsab` (P1), whose fix shape (the last backend
+free releases) does not cover this sequence: each free there is the last. Its fix must also start the pools again for
+a context made after a free; this task's pool follows it, since its start sits beside `cpu_pool.init`. It must land
+before Task 16b measures anything.
+
+**Events a device command waits on.** One per window: the copy ring's entry, wrapped into the open flush; every copy
+of the window waits on it (`deps.push_back(read_done)`). Who signals it, and who frees it, on every path:
+
+Path -> who signals the entry -> who recycles it:
+- **The read runs.** Signals: the read job, `signal.signal()` after `readers.run` returns (the last byte read).
+  Recycles: the next graph entry's flush scope, after its copy-queue wait returns.
+- **Refused before the acquire** (`RECORDING`, `POOL_INACTIVE` checked early, `NO_RING`), and **`RING_FULL`**: no entry
+  was taken; nothing to free.
+- **`WRAP_FAILED`** (an ended ring, a failed event wrap). Signals: the job half, in the box's destructor when the
+  function returns. Recycles: the next recycle on that ring; the entry was never wrapped (serial 0), and any recycle
+  frees it once signalled (cjs 157-170).
+- **`POOL_INACTIVE` inside the critical section** (the pool began stopping after the early check). Signals: the job
+  half, when the refused job and the function's box are gone at the return; no copy was submitted. Recycles: the next
+  graph entry (the entry is in the open flush).
+- **A copy's submit throws** (after the read was queued). Signals: the read job, which runs. Recycles: the next graph
+  entry; the throw leaves the read queued and the submitted copies' owners held (`mem_copy_owners_hold`).
+- **Backend free** (`stop()`). Signals: the queued reads, which run before `stop()` returns. Recycles: the next graph
+  entry.
+- **The graph entry's wait throws.** Signals: the read, already or later. Recycles: the next wait that returns,
+  through the pending mark.
+- **Cache teardown** (`shutdown_resources`). Signals: the reads, which hold their owners. Recycles: none; the ring ends
+  (`cpu_job_signal_ring_end`, at the three sites beside the CPU expert ring's) and the flushes are reset.
+- **Abort, watchdog, fatal exit.** Signals: `cpu_job_signal_signal_all()` (every registered ring; `create` registers
+  this one). Recycles: none; the process ends.
+- **A throw after the wrap, before the read is queued** (`std::bad_alloc` from `submit`, which builds the job and
+  its future before it takes its lock). Signals: the job half, when the function's box dies as the throw unwinds; no
+  copy was submitted. Recycles: the next graph entry (the entry is in the open flush).
+- **A throw after the read is queued, before the copies** (the gate push's allocation). Signals: the read, which
+  runs. Recycles: the first recycle after the read ran; no copy waits on it, and its gate was never listed.
+- **A read that faults** (`SIGBUS` on a mapped page whose file shrank or whose disk failed). The backend installs no
+  handler, so the process dies with the window's copies parked on the entry, and the driver reaps them (cjs 373-375:
+  eight SIGKILLs reaped in 30-47 ms on the B50, the first with one per-context engine reset). Worker (i) takes the
+  same fault on the submitting thread before it queues a copy, so this is the one failure worker (ii) makes worse, by
+  a reap. Accepted.
+- **A read that never returns** (a hung page fault: `/models` is mergerfs). Signals: never, while it hangs. The
+  window's copies wait on the device; the next graph entry's gate sleep blocks, and so does a backend free's `stop()`,
+  both with no timeout. Worker (i) hangs the dispatch thread on the same page at once; worker (ii) moves the hang to
+  the pool's thread and then to the next graph entry.
+- **A throw inside the job** (ruling 6). Signals: the job's local half, as the frame unwinds. Then the throw ends the
+  process on the pool's thread, and the reads queued behind it never run; nothing outlives the process.
+- **A fork after the pool started.** The child has no pool thread and no row workers (only the forking thread is
+  copied); it must not use the backend, as for the CPU expert pool's threads today.
+
+While the process lives and its reads return, no device command parks: a copy waits only on an entry whose read was
+queued in the same critical section as the copy's submission, and a queued read always runs (the pool drains before
+stopping and has no other exit). A read cannot be queued without its entry wrapped first, and an entry wrapped with no
+read queued has its job half signalled when the function's box dies, at its return or as a throw unwinds it. The two
+exceptions are rows above: a read that faults ends the process with copies parked, which the driver reaps, and a read
+that never returns holds its copies, the next graph entry and a backend free for as long as it hangs.
+
+#### The owner's rules, as they apply
+- Allocation: none added. The pool owns threads and a queue, no memory; the stage is the caller's (Task 14c-1's
+  `mem_copy_file_mapping_stage_alloc`), the destinations and mappings are the caller's handles. The ring's events are
+  driver objects of the cache (cjs 23-25).
+- Ownership: the read job holds `mem_handle` copies of the stage and of every item's source until it returns; each
+  copy's `dst`, source and stage are published as retained handles until its event
+  (`retain_handles_until_event_or_keep`), under the publish ticket held for the whole call. Raw pointers are resolved
+  on the thread that uses them and not stored.
+- No host wait added: the submitting thread waits nothing; the graph entry's wait on the copy queue exists (gs 117362),
+  and the gate sleep before it waits the futures of reads that the same wait would otherwise wait in the driver.
+- A refusal is by name and counted (`mem_copy_window_refusal_count`), with a WARN line at the first refusal of a reason
+  and each power of two; the fallback is the caller's.
+- Placement decides the executor: the copies land in the destination the caller's placement chose; no route changes.
+- No context change: nothing here sizes or shrinks a context.
+
+#### What a default run pays
+Nothing here is opt-in, and Task 16b's caller comes later, so every run carries this code from the merge on:
+- **Threads.** Three per device that runs host experts (the pool's thread and two row workers), started only in the
+  `pools.init` branch (gs 7578-7582); none on a device whose experts are all on the card. Until a window is offered
+  they run no job: the pool's thread blocks on its condition variable, and the row workers poll for their 2000 us
+  once after they start, then block in `wait_for_run` (crw .cpp 134-163) until a `run` wakes them.
+- **Driver objects.** None. The copy ring is made by the first `acquire_copy_job_signal`, which only the window entry
+  point calls, so no event pool or event exists until a window is offered.
+- **The graph entry.** On a thread that does not record, inside the existing `if (cache)` and `try`: the scope's
+  constructor takes `copy_job_signal_mutex_` once to close an empty flush, finds no ring's gate list, and reads
+  `std::uncaught_exceptions()`; its destructor takes the mutex once more to settle and recycles a null mark. Two
+  uncontended mutex pairs, well under a microsecond, against a graph of 9 ms or more (Mistral's B70 decode is about
+  108 tokens/s).
+- **Memory.** The pool objects in a static array (a queue, two flags, a `CpuRowWorkers` with no threads); no device
+  or pinned bytes.
+- **A backend free.** `stop()` on each device's pool: a join of three threads where they were started, nothing where
+  they were not (and see "New threads" for what does not start them again).
+No timing arm is asked for: the graph entry's cost is about three orders of magnitude below the B70's ~10% decode
+noise (0.9 ms of a 9 ms graph) and below a B50 move of a few percent. Two correctness gates check a default run's
+tokens ("The lead's device arms").
+
+#### Steps
+
+The split, each step one behaviour, RED then GREEN. Steps 1 and 2 are host-only and ship alone (nothing includes their
+files yet). Step 3 needs 2; step 4 needs 1; step 5 needs 4; step 5a needs 5; step 6 needs 3, 4, 5 and 5a; step 7
+(device cases) needs 6; step 8 (docs) follows 6 and 7. Steps 1-6 may merge one at a time: until step 6 no code calls
+into the new path.
+
+- Step 1, the read plan's decisions (spans, rows, refusal names and lines, the flush bookkeeping): `01-read-plan-red`,
+  `01-read-plan-green`.
+- Step 2, the read pool (a FIFO thread over N readers, queueing only while it runs, drained and joined on stop):
+  `02-read-pool-red`, `02-read-pool-green`.
+- Step 3, one pool per device, started and stopped with the CPU expert pool: `03-pool-lifetime-red`, `-green`,
+  `-inventory`.
+- Step 4, the copy queue's job-signal ring (made, acquired by name, ended): `04-copy-ring-red`, `-green`, `-inventory`.
+- Step 5, the copy flush (a window's critical section, closed and recycled at the graph entry):
+  `05-flush-recycle-red`, `-green`, `-inventory`.
+- Step 5a, the window drops its ended reads' gates before it pushes its own: `05a-gate-drop-red`, `-green`,
+  `-inventory`, from `PS`.
+- Step 6, the window entry point: `06-window-entry-red`, `06-window-entry-green`.
+- Step 7, device cases, mutants and M-c: code blocks below, not a patch.
+- Step 8, docs (the canon's L5 row and paragraphs, the mmap design's §5.3, §5.4 and §7): text in the report's fold list.
+
+Every C++ hunk was formatted with `clang-format-19 --style=file --lines=A:B` on its changed ranges only and passes
+`clang-format-19 --style=file --dry-run -Werror --lines=A:B`. No line exceeds 120 columns. Never `-i` on a file.
+Build after the lead's go only, named targets: `./scripts/sycl-build.sh <targets>`. `source
+/opt/intel/oneapi/setvars.sh --force` before every ctest. The implementer runs no GPU test.
+
+**Task split (the plan review's proposal).** Five tasks, each with its own RED and GREEN commits, docs and device arm:
+- **Task 14c-2a**, steps 1 and 2: the read plan and the read pool. Host only; ships alone. Docs made false: none.
+  Device arm: none (the two host ctests).
+- **Task 14c-2b**, steps 3 and 4: one read pool per device and the copy ring (gs, uc, uch; fwc is created at step 3,
+  so the two are sequential). Docs made false: the canon's L5 row and paragraphs for the pool's two mutexes and
+  `copy_job_signal_mutex_` (the report's fold items 12 and 13), and for the job-signal locks that predate this task
+  (`cpu_job_signal_mutex_`, the ring's `mutex_`, the gate list's and the registry's: the drafter's proposed ticket 4,
+  folded here). Device arm: the Mistral and GPT-OSS B50 gates (a default run starts the pools where it has host
+  experts).
+- **Task 14c-2c**, steps 5 and 5a: the copy flush, its recycle point at the graph entry, and the short gate list.
+  Docs made false: the canon's L5 paragraph names the graph entry. Device arm: the two gates (every graph entry runs
+  the scope).
+- **Task 14c-2d**, step 6: the window entry point. Docs made false: the mmap design's §5.3 and §5.4 (fold items 14
+  and 15) and the plan's own passages (fold items 2-11). Device arm: none; nothing calls it yet (build and contracts).
+- **Task 14c-2e**, step 7, after xwdh: the device cases, mutants and M-c, the lead's fmb arms, and the mmap design's
+  §7 fmb row (fold item 16). Fold item 1, the plan's Task 14c-2 section, is replaced by this text when the plan takes
+  it.
+
+#### Task 14c-2a: the read plan and the read pool (steps 1 and 2)
+
+##### Step 1: the read plan's decisions (host test)
+
+**Scope:** new `frp` (`ggml/src/ggml-sycl/file-mapping-read-plan.hpp`), new
+`ggml/src/ggml-sycl/tests/test-file-mapping-read-plan.cpp`, `ggml/src/ggml-sycl/CMakeLists.txt` after the
+`cpu-row-workers` test's properties (8250-8253): the `test-file-mapping-read-plan` executable, ctest
+`file-mapping-read-plan`, LABELS `sycl;hostonly`, TIMEOUT 60.
+
+**RED** (`git apply "$PA/01-read-plan-red.patch"`). It carries frp with every declaration of the GREEN (the three
+constants, `file_mapping_read_span`, `file_mapping_read_spans_valid`, `file_mapping_read_extent`,
+`file_mapping_read_rows`, `file_mapping_read_visit`, `mem_copy_window_refusal` with `COUNT`,
+`mem_copy_window_refusal_name`, `mem_copy_window_refusal_line_due`, `copy_job_signal_flushes`,
+`cpu_job_signal_mark_later`, `copy_job_signal_flushes_close`, `copy_job_signal_flushes_settle`) with bodies that decide
+nothing (return false, 0, "unknown", or the first argument), the whole test, and the CMake block. It compiles; it
+fails at run time. Command and expected output (the target builds without a device):
+```bash
+./scripts/sycl-build.sh test-file-mapping-read-plan
+ctest --test-dir build -R '^file-mapping-read-plan$' --output-on-failure; echo "rc=$?"
+```
+Expected: rc 8 from ctest (the test exits 1); the output starts `FAIL: ascending disjoint spans inside the stage are
+refused` and ends `test-file-mapping-read-plan: 46 failure(s)`.
+
+**GREEN** (`git apply "$PA/01-read-plan-green.patch"`): the bodies. Same command: `test-file-mapping-read-plan: OK`,
+rc 0. The test covers: valid and invalid spans (empty, zero size, overlap, descending, past the stage, overflow;
+and, added by the spec review's fix, a window of exactly `INT_MAX` rows accepted and one byte more refused, the row
+clause being `(end - 1) / ROW_BYTES < INT_MAX`); rows (one byte, one page, a page and a byte, 68 × 921600 bytes =
+15300 rows, and `INT_MAX` pages); `visit` covers every byte of every item exactly once for chunk sizes 1, 3
+and 64 rows (and a one-page item at 1) and skips the gaps; the refusal names and the
+line rule (1, 2, 4, ... print; 3, 5, 6 do not; 0 does not); the flushes (later of two marks, close, settle after a
+wait, after a throw, and after a throw followed by an empty flush) on a fake ring held by a `shared_ptr` with a no-op
+deleter.
+
+**Gotchas.** frp includes cjs, which names only the standard library; keep it so (the host test compiles it with
+plain g++). `<algorithm>` is for `std::min`/`std::max` in `visit` and `_later`.
+
+**Commits** (paths: frp, the test, `ggml/src/ggml-sycl/CMakeLists.txt`):
+- `sycl: a host test of a mapped window's read plan, against decisions that decide nothing (llama.cpp-9n0k)`
+- `sycl: a mapped window's read plan: its spans, rows, refusal lines and the copy flush's bookkeeping (llama.cpp-9n0k)`
+
+**Docs made false:** none.
+
+##### Step 2: the read pool (host test)
+
+**Scope:** new frl (`file-mapping-read-pool.hpp`, `.cpp`), new `tests/test-file-mapping-read-pool.cpp`, the CMake block
+after step 1's: `test-file-mapping-read-pool` from the test, `file-mapping-read-pool.cpp` and `cpu-row-workers.cpp`,
+linked with `Threads::Threads`, ctest `file-mapping-read-pool`, LABELS `sycl;hostonly`, TIMEOUT 120. libggml-sycl
+picks up `file-mapping-read-pool.cpp` through the directory's `file(GLOB "*.cpp")`.
+
+**RED** (`02-read-pool-red`, from `PS`): the whole header (the class, `job_fn`, `stats`, `start`, `stop`,
+`is_active`, `n_threads`, `submit`, `stats_now`, the members), the test, the CMake block, and a `.cpp` whose `start`
+and `stop` do nothing and whose `submit` returns false (refusing every job). Command:
+```bash
+./scripts/sycl-build.sh test-file-mapping-read-pool
+ctest --test-dir build -R '^file-mapping-read-pool$' --output-on-failure; echo "rc=$?"
+```
+Expected: rc 8; first line `FAIL: a pool started with 3 readers does not run 3`, last line `test-file-mapping-read-pool:
+10 failure(s)`.
+
+**GREEN** (`02-read-pool-green`, from `PA`): the `.cpp`. `test-file-mapping-read-pool: OK`, rc 0. The cases: a job
+runs on the pool's thread, not the submitter's, its rows read exactly once by slots below 3; one job is read by a row
+worker as well as by the pool's thread (the pool's thread holds its first chunk until a row worker has read a row, at
+most 5 s, so a pool whose row workers never join a run fails here instead of passing on one thread); a pool never
+started refuses a job and destroys it before `submit` returns (a sentinel's destructor); three jobs run in submission
+order behind a blocker; `stop()` runs the five jobs queued before it and refuses one submitted after `is_active()`
+reads false; 200 rounds of a submitter racing `stop()` (every accepted job runs, no refused one runs); a stopped pool
+starts again and the totals count 4 jobs; a second `stop()` does nothing. The GREEN with its row workers started for
+one slot fails `no row worker read a row of the job: the pool's thread read them all` (the plan review's negative
+control).
+
+**Gotchas.**
+- `submit` builds the job and its future before it takes the mutex, and returns false without touching `*done`.
+- `stop()` sets `active_` false under the queue mutex before it notifies; the test's `case_stop_drains` relies on it.
+- `stop()` has no join timeout on purpose (the CPU expert pool's `stop_workers` detaches after 5 s, cep 415-428, and a
+  detached worker can touch the pool after it is gone): a read is bounded by its window's bytes.
+- `body must not throw` (crw 74): the window's read catches and rethrows on the pool's thread, not inside `run`'s body.
+
+**Commits** (frl both files, the test, CMake):
+- `sycl: a host test of the file-mapping read pool, against a pool that runs nothing (llama.cpp-9n0k)`
+- `sycl: the file-mapping read pool: one FIFO thread reading through a row-worker set, drained and joined on stop
+  (llama.cpp-9n0k)` (one line in the commit; wrapped here)
+
+**Docs made false:** none (no env var reads it; `GGML_SYCL_CPU_THREADS` and `GGML_SYCL_CPU_ROW_SPIN_US`,
+sycl-env-vars.md 202 and 204, size and tune the CPU expert pool's row workers, not these).
+
+#### Task 14c-2b: one read pool per device and the copy ring (steps 3 and 4)
+
+##### Step 3: one read pool per device, with the CPU expert pool's lifetime
+
+**Scope (gs at the base):** includes after `cpu-expert-pool.hpp` (2741);
+`g_file_mapping_read_pools[GGML_SYCL_MAX_DEVICES]` after `g_cpu_expert_pools` (2763); the accessor
+`ggml_sycl_file_mapping_read_pool(int device)` before `ggml_sycl_shutdown_global_runtime_pinned_owners` (6365);
+`g_file_mapping_read_pools[d].stop();` after `g_cpu_expert_pools[d].shutdown();` (6369-6370);
+`.start(FILE_MAPPING_READ_THREADS, FILE_MAPPING_READ_SPIN_US)` after `cpu_pool.init(0 ...)` (7581) in
+`moe_hybrid_init_once`. frl: the accessor's declaration after the namespace. RED: new fwc with group P, its
+registration in `tests/CMakeLists.txt` after `test-sycl-raw-gate-source` (5360-5362).
+
+**RED** (`03-pool-lifetime-red`, from `PS`): fwc with the file's docstring, helpers and group P only (six claims,
+eight witnesses), registered through `llama_test_pytest`, LABEL `sycl;python;source-assert;mutation`, TIMEOUT 120.
+`PS`'s witness `test_witness_pool_started_outside_the_plan_decision` moves the start in front of `if (pools.init) {`,
+as its name says; `PA`'s deleted the start, so it tested only that a start exists, not where:
+```bash
+python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-file-mapping-window-source.py; echo "rc=$?"
+```
+Expected at RED: rc 1, `8 failed, 6 passed`. The four claims that read gs fail (no pool there) and so do their four
+witnesses, with their anchor missing (the RED form of a witness, as in Task 21e-2a). The two claims that read the
+pool's `.cpp` (`pool_queues_only_while_it_runs`, `pool_stop_joins`) and their four witnesses pass: step 2 built it.
+
+**GREEN** (`03-pool-lifetime-green` code, then `03-pool-lifetime-inventory`): the gs edits and the frl declaration.
+Same command: `14 passed`, rc 0. Then the inventory (step "inventory" below).
+
+**Gotchas.**
+- The start sits inside the `pools.init` branch, right after the CPU expert pool's `init`: a device with no host
+  experts starts no read pool, and its windows are refused `POOL_INACTIVE` (there are none: no host expert, no
+  window).
+- The stop sits after the CPU expert pool's shutdown, inside the same `try` (gs 6366-6376): `stop()` throws nothing
+  that `std::thread::join` would not; the existing handler stays.
+- The accessor is a plain function of the global namespace (as frl declares it), outside every `static`, so mo can
+  call it from step 6 on through frl.
+
+**Inventory** (steps 3, 4 and 5; this step adds one static, `g_file_mapping_read_pools`):
+```bash
+python3 scripts/audit-sycl-static-storage.py; echo "rc=$?"          # regenerates the CSV
+python3 scripts/audit-sycl-static-storage.py --check; echo "rc=$?"  # rc 0
+```
+The patch `03-pool-lifetime-inventory` is that regeneration at this step's sources (1.3 MB: every row after gs 2741
+moves). On any other base, regenerate instead of applying it. mo is not in the audit's `FILES` (scripts/audit-sycl-
+static-storage.py 46-58), so step 6's new static is not inventoried: `llama.cpp-tghn` (P2; also `llama.cpp-cpgt`).
+
+**Commits:** RED (fwc, `tests/CMakeLists.txt`): `sycl: a source contract for the mapped-window path: the read pools'
+lifetime (llama.cpp-9n0k)`. GREEN (gs, frl, `docs/backend/sycl-static-storage-inventory.csv`): `sycl: one
+file-mapping read pool per device, started and stopped with the CPU expert pool (llama.cpp-9n0k)`.
+
+**Docs made false:** canon gains the pool's two mutexes (step 8 text).
+
+##### Step 4: the copy queue's job-signal ring
+
+**Scope (at the base):** uch: include frp (sorted before `file-mapping.hpp`, 11-15); declarations of
+`get_copy_job_signal_ring` and `acquire_copy_job_signal` after `existing_cpu_job_signal_ring` (5030-5031); members
+`copy_job_signal_mutex_`, `copy_job_signal_ring_`, `copy_job_signal_ring_tried_`, `copy_job_signal_flushes_` after the
+CPU expert ring's (7095-7097); `unified_cache_copy_job_signal_cache_of` after `unified_cache_cpu_job_gates` (8643-8644).
+uc: the ring's end, under the new mutex, with the flushes reset, after each of the three CPU expert ring ends in
+`shutdown_resources` (9066-9068 and 9128-9130 with `sycl_gone=true`, 9157-9159 with `false` after the drain); the ring
+class takes a `name` and a `fallback` (`create`, 20594; the constructor, 20857) and its six lines name them instead of
+"CPU expert job" (20656-20660, 20666-20671, 20677-20680, 20730-20735, 20826-20830, 20866-20870), dropping their ticket
+ids; `get_cpu_job_signal_ring` and `cpu_job_signal_ring_create_for_testing` pass their names (21078, 21334); after
+`existing_cpu_job_signal_ring` (21094-21096): `get_copy_job_signal_ring`, `acquire_copy_job_signal`,
+`unified_cache_copy_job_signal_cache_of`. `tests/test-sycl-retained-record-gates-source.py`: `CREATE_SIG` (164-165)
+and the G6 mutant "a ring is constructed outside create" (383-386) follow `create`'s new signature.
+
+**RED** (`04-copy-ring-red`): fwc gains group R (five claims, five witnesses). Expected: rc 1, `10 failed, 14 passed`.
+
+**GREEN** (`04-copy-ring-green`, `04-copy-ring-inventory`). Expected: `24 passed`, rc 0; and the retained-record
+contract as its registration runs it (tests/CMakeLists.txt 1248-1252):
+```bash
+python3 tests/test-sycl-retained-record-gates-source.py --self-test; echo "rc=$?"
+```
+Expected: `SELF-TEST PASS: 21 mutants caught, unmodified tree passes`, then `PASS: ...`, rc 0.
+- `get_copy_job_signal_ring()`: under `copy_job_signal_mutex_`, once. When `get_bcs_queue() == queue_` (neither a
+  BCS nor a DMA queue could be made) no ring is made, so one stream never has two rings. Otherwise
+  `cpu_job_signal_ring::create(copy_queue, "mapped-read job", "refused by name to their callers", &why)`; INFO on
+  success, WARN with the reason on a failure (once per cache).
+- `acquire_copy_job_signal(job, ref)`: `NO_RING` when there is no ring, `RING_FULL` when `ring->acquire` fails (the
+  cap, a block being made on another thread, or a driver failure to grow: uc 20640-20690), else `NONE` with both halves
+  set. It holds no cache lock while the ring grows: `acquire` makes a block with the ring's own `mutex_` released.
+- `unified_cache_copy_job_signal_cache_of(q)`: the device's existing cache (device 0 in GLOBAL mode, as
+  `moe_join_queue_cache_of` at uc 20482), and only if `get_bcs_queue() == q && get_queue() != q`.
+
+**Gotchas.**
+- The ring's lines change text: no test, script or doc quotes them (`git grep` over tests, scripts, docs, .claude:
+  none), so nothing else moves. The `[MOE-DEVSIG]` tag stays.
+- `create` registers the ring (`cpu_job_signal_registry_add`, uc 20624), so `cpu_job_signal_signal_all` and
+  `cpu_job_signal_gates_outstanding` cover the copy ring with no change.
+- The retained-record contract's pin G6 matches `create` by its signature and plants a ring beside the test helper's
+  call: with the code alone it fails `FAIL [pin G6]: no definition matching 'static\s+std::shared_ptr<...` (the
+  drafter's first version did, `logs/states2/04-copy-ring-green/test-sycl-retained-record-gates-source.log`). The
+  GREEN moves both to the new signature; the pin's meaning (the ring is made only in `create`, which registers it)
+  does not change.
+- `copy_job_signal_flushes_` is a member of this step (the ends reset it) though step 5 is its first reader.
+- `GGML_SYCL_MOE_CPU_JOB_DEVICE_SIGNAL=0` (sycl-env-vars.md 72) turns off the CPU expert ring's use, not this ring:
+  the copy ring has no host-task fallback; its refusals send the window to worker (i).
+
+**Commits:** RED (fwc): `sycl: the mapped-window contract pins the copy queue's job-signal ring (llama.cpp-9n0k)`.
+GREEN (uc, uch, `tests/test-sycl-retained-record-gates-source.py`, CSV): `sycl: a job-signal ring on each cache's
+copy queue, acquired by name and ended with the CPU expert ring (llama.cpp-9n0k)`.
+
+**Docs made false:** canon gains `copy_job_signal_mutex_` (step 8).
+
+#### Task 14c-2c: the copy flush, its recycle point and the short gate list (steps 5 and 5a)
+
+##### Step 5: the copy flush and its recycle point
+
+**Scope (at the base):** uch: `#include <exception>` after `<deque>` (47); after `acquire_copy_job_signal`'s
+declaration, `flush_copy_window`, `close_copy_job_signal_flush` and `settle_copy_job_signal_flush` (5042 in the step-4
+tree); after `unified_cache_copy_job_signal_cache_of`, `struct copy_job_signal_flush_scope` (8666 in the step-4 tree).
+uc: the three definitions after `unified_cache_copy_job_signal_cache_of` (21166 in the step-4 tree). gs: in
+`ggml_backend_sycl_graph_compute_impl`'s BCS `try` (117349-117363 at the base), `copy_job_signal_flush_scope
+copy_flush(*cache);` as the try's first statement; the try still ends with `cache->get_bcs_queue().wait_and_throw();`.
+
+**RED** (`05-flush-recycle-red`, from `PS`): fwc gains group F (four claims, five witnesses). Expected: rc 1,
+`9 failed, 24 passed`. `PS`'s witness `test_witness_gate_pushed_after_the_copies` moves the gate push behind
+`submit_copies(read_done);`, as its name says; `PA`'s deleted the push, so it tested only that a push exists.
+
+**GREEN** (`05-flush-recycle-green`, `05-flush-recycle-inventory`). Expected: `33 passed`, rc 0. The graph entry, whole:
 ```cpp
-struct mem_copy_file_mapping_item {
-    mem_handle               dst;
-    size_t                   dst_offset;
-    mem_handle               src;  // a FILE_MAPPED owner
-    size_t                   src_offset;
-    size_t                   size;
-    size_t                   stage_offset;  // from the caller's running sum, each start rounded up to 256 bytes
-    std::vector<sycl::event> deps;          // the item's own deps (region gate, ready event, reuse gate)
+                if (cache) {
+                    try {
+                        // The copy queue's recycle point, first in the try that ends with the wait: the windows whose
+                        // copies were submitted before the wait are complete once it returns, and the scope frees
+                        // their ring entries; a throw from the wait unwinds the scope, which keeps them.
+                        ggml_sycl::copy_job_signal_flush_scope        copy_flush(*cache);
+                        char                                          bcs_queue_drain_timeline_metadata[64];
+                        ...
+                        cache->get_bcs_queue().wait_and_throw();
+                    } catch (...) {
+                    }
+```
+The scope's constructor closes the open flush under the mutex, sleeps on its gates up to its gate serial with no lock
+held, and records `std::uncaught_exceptions()`. Its destructor settles: a scope that ends with no exception in flight
+beyond those it recorded ran past the wait and recycles; one that the wait's throw unwinds keeps the flush pending
+(`settle_copy_job_signal_flush(closed_, std::uncaught_exceptions() <= n_at_construction_)`). The tree uses the same
+idiom for the same question (`ggml_sycl_load_ledger_clear_guard`, gs 12444-12448 at the base).
+`settle_copy_job_signal_flush` is `noexcept` (a destructor calls it).
+
+**Gotchas.**
+- `tests/test-sycl-timeline-wait-graph-source.py` pins this wait's shape (85-93): the 900 characters before
+  `cache->get_bcs_queue().wait_and_throw();` and a `catch (...)` within the 120 after it. A statement after the wait
+  (the drafter's first version had `copy_flush.waited = true;`) pushes the `catch (...)` past 120 characters and
+  failed it (`logs/states2/05-flush-recycle-green/test-sycl-timeline-wait-graph-source.log`). Hence the scope
+  reads the unwinding itself and the try ends with the wait.
+- The scope must be the try's first statement, inside the try. Outside it, the scope would end after the catch, with
+  nothing in flight, and recycle after a throw: fwc's witness `test_witness_scope_outside_the_try`.
+- The new `catch` is the existing one; no `catch (...)` is added, so the lifecycle contract's rule for new
+  `catch (...)` handlers does not apply here (it does in step 6).
+- The scope's constructor can throw `std::bad_alloc` and nothing else: `wait_upto` copies the gates up to its serial
+  into a vector (`snapshot`, cjs 442-455, called at 402) before it waits them, and `wait()` on a `shared_future` does
+  not rethrow. The throw lands in the existing `catch (...)`, that graph entry skips its queue wait, and the closed
+  mark is lost (the scope was never built, so nothing settles it). Nothing leaks: a recycle frees every SIGNALLED
+  entry with no live slot half and a serial at or below its mark (cjs 157-175), so the next graph entry's recycle,
+  whose mark is later, frees the lost mark's entries, and its `clear_upto` drops their gates.
+
+**Commits:** RED (fwc): `sycl: the mapped-window contract pins the copy flush and its recycle point (llama.cpp-9n0k)`.
+GREEN (uc, uch, gs, CSV): `sycl: the graph entry's copy-queue wait closes the copy flush and recycles it after it
+returns (llama.cpp-9n0k)`.
+
+**Docs made false:** canon's L5 paragraph for `copy_job_signal_mutex_` names the graph entry (step 8).
+
+##### Step 5a: the window drops its ended reads' gates before it pushes its own
+
+**Why:** decision 1, "The gate list stays short". **A lead decision** (the plan review's F1); this text takes option 1,
+the review's recommendation: (1) `drop_ended_front`, a zero-timeout status query of the gates at the list's front,
+which pin J4 of `tests/test-sycl-moe-cpu-job-device-signal-source.py` forbids today, so J4 exempts that one body,
+pinned whole, with a mutant that makes it wait (built here); (2) a count of ended reads kept by the copy ring, and a
+`clear_upto` on it before each push: no future queried and J4 unchanged, but a counter whose order against the push
+must be argued and pinned; (3) neither now, and a ticket that must land before Task 16b's caller.
+
+**Scope (in the step-5 tree):** cjs: `cpu_job_gate_list::drop_ended_front()` after `clear()` (417 at the base); the
+list's doc (cjs 351-363) names it as a fourth way a gate leaves, and narrows "nothing calls get(), wait_for() or
+wait_until()" to the zero-timeout `wait_for` it uses. uc: in `flush_copy_window`, after the `POOL_INACTIVE` return
+and before the gate push, `gates->drop_ended_front()` on the open flush's gate list (`cpu_job_signal_gates`, uc 21154
+at the base). `tests/test-sycl-cpu-job-signal-book.cpp`: `test_gate_drop_ended_front` after `test_gate_cap`, called
+from `main`. fwc: the needle `gates->drop_ended_front();` in group F's in-order claim, between the `POOL_INACTIVE`
+refusal and the gate push, and the witness `test_witness_ended_reads_stay_listed`.
+`tests/test-sycl-moe-cpu-job-device-signal-source.py`: J4's docstring; a `DROP_ENDED_FRONT` constant holding the
+body; the gate list's poll scan run on the list's flattened text with that body taken out; and the self-test mutant
+"the gate list's drop waits for a gate" (`wait_for(std::chrono::milliseconds(1))`).
+
+**RED** (`05a-gate-drop-red`, from `PS`): the member returning 0 under its first comment line, the book case, the fwc
+needle and witness.
+```bash
+./scripts/sycl-build.sh test-sycl-cpu-job-signal-book
+ctest --test-dir build -R '^test-sycl-cpu-job-signal-book$' --output-on-failure; echo "rc=$?"
+python3 -B -m pytest -q -p no:cacheprovider tests/test-sycl-file-mapping-window-source.py; echo "rc=$?"
+```
+Expected: ctest rc 8, the book's output starting `FAIL: the two ended gates in front are dropped = 0, want 2` and
+ending `test-sycl-cpu-job-signal-book: 5 failure(s)`; fwc rc 1, `2 failed, 32 passed` (the in-order claim and the
+new witness).
+
+**GREEN** (`05a-gate-drop-green`, then `05a-gate-drop-inventory`, both from `PS`): the body, the doc, the uc call and
+the J4 amendment. The same commands: `test-sycl-cpu-job-signal-book: PASS`, rc 0; fwc `34 passed`, rc 0. Then:
+```bash
+python3 tests/test-sycl-moe-cpu-job-device-signal-source.py --self-test; echo "rc=$?"
+python3 tests/test-sycl-retained-record-gates-source.py --self-test; echo "rc=$?"
+python3 scripts/audit-sycl-static-storage.py --check; echo "rc=$?"
+```
+Expected: `SELF-TEST PASS: 128 mutants caught, unmodified tree passes`, rc 0; `SELF-TEST PASS: 21 mutants caught,
+unmodified tree passes`, rc 0; rc 0 (rc 1, stale, with the code alone: the uc rows after the call move by 6, and the
+inventory patch carries them).
+
+**Gotchas.**
+- The drop takes the gate list's `mutex_`, a leaf, under `copy_job_signal_mutex_`, as the push does, and waits
+  nothing: `wait_for(std::chrono::seconds(0))` on a promise's future returns its status at once.
+- It drops only from the front and stops at the first gate whose read has not ended. The reads run in push order on
+  the pool's one thread, so the front holds the oldest; a gate behind a running read stays until a later window's
+  drop or the graph entry's `clear_upto`.
+- A dropped gate's read has ended, so a wait on it would have returned at once: no sleep that mattered is lost. The
+  serials keep growing, so `wait_upto` and `clear_upto` by serial mean what they did.
+- With the code alone the device-signal contract fails pin J4 ("the gate list polls ... where it may only sleep on a
+  gate"): the amendment belongs to the GREEN, not to a later commit.
+
+**Commits:** RED (cjs, the book test, fwc): `sycl: the copy ring's gate list keeps a graph's ended reads: a host case
+and a pin (llama.cpp-9n0k)`. GREEN (cjs, uc, the device-signal contract, CSV): `sycl: the copy ring drops its ended
+reads' gates before each push, so a window's publications copy one or two (llama.cpp-9n0k)`.
+
+**Docs made false:** none outside the code; cjs's own doc changes in the GREEN.
+
+#### Task 14c-2d: the window entry point (step 6)
+
+##### Step 6: the window entry point
+
+**Scope (at the base):** moh: include frp (2-6); after `mem_copy_from_file_mapping_staged_async`'s declaration
+(108-110): `class file_mapping_read_pool;` (inside `namespace ggml_sycl`), `struct mem_copy_file_mapping_item`,
+`mem_copy_from_file_mapping_window_async`, `mem_copy_window_refusal_count`. mo: include frl (after `common.hpp`, 3-4);
+after `mem_copy_from_file_mapping_async` (1455-1457): `g_window_refusals[COUNT]`, `mem_copy_window_refusal_count`,
+`mem_copy_window_refuse`, the entry point. `tests/test-sycl-window-path-submit-census-source.py`: a
+`SET_ASIDE_BY_RECEIVER` row after the `lazy_io_submit` one (785-787).
+
+**RED** (`06-window-entry-red`): fwc gains group W (six claims, six witnesses): the full contract. Expected: rc 1,
+`12 failed, 34 passed` (the six claims and their six witnesses; `33 passed` on `PA`'s chain, which has no step 5a).
+
+**GREEN** (`06-window-entry-green`). Expected: `46 passed`, rc 0. The entry point, in order (mo 1484-1619 in the GREEN
+tree):
+1. `begin_retained_handle_publish()`, held to the return.
+2. The caller's contract, asserted (a broken one aborts, as the staged body's does): `copied` non-null and items
+   non-empty; the stage HOST_PINNED, of the first item's destination device, role STAGING or EXPERT_STAGING; per item
+   the three `require_resolved_range` checks, a non-zero size, a device destination on that device, a FILE_MAPPED
+   source, and a destination that is not a `WEIGHT` handle (gotcha below); `file_mapping_read_spans_valid(spans, n,
+   SIZE_MAX)` for order and the row count.
+3. `copy_queue = file_mapping_copy_queue(dst_device, queue)`.
+4. The refusals, by name, in this order, each through `mem_copy_window_refuse` (counted, WARN when due), each before
+   anything is queued: `RECORDING` (process-wide), `POOL_INACTIVE` (`!pool.is_active()`), `NO_RING` (no cache whose
+   copy queue is `copy_queue`), then the acquire's `NO_RING` or `RING_FULL`.
+5. The read job: `[signal_box, stage, sources, spans](CpuRowWorkers & readers)`. Inside a `try`: moves the job half
+   out of the box into a local, resolves the stage and every source on the pool's thread, runs
+   `readers.run(file_mapping_read_rows(extent), ...)` whose body visits the pieces of each chunk's rows and memcpys
+   them, then `signal.signal()`. `catch (const ggml_sycl_fallback_error &) { throw; } catch (...) { throw; }`: the
+   handlers exist so the frame unwinds (the local half signals) before the throw ends the process on the pool's thread.
+6. `cache->flush_copy_window(ref, queue_read, submit_copies)`: wrap (else `WRAP_FAILED`), `pool.submit(read, &gate)`
+   (else `POOL_INACTIVE`), the gate push, then per item `deps = it.deps + read_done`, `holds[i].owners = { dst, src,
+   stage }`, `events[i] = mem_copy_direct_submit(dst, dst_offset, stage, stage_offset, size, copy_queue, deps, ...,
+   "role=memcpy;path=file_mapping_window", ...)`.
+7. After the lock: `unified_cache_file_mapped_device_copy_note` per item on this thread (inside the caller's
+   materialization scope), `retain_handles_until_event_or_keep` per item, `g_stage_retained += n`, `*copied = events`.
+
+**Gotchas.**
+- The two `catch` handlers both rethrow; the first names `ggml_sycl_fallback_error`, as the lifecycle contract
+  requires of a new `catch (...)` (the contract passes at GREEN with `GGML_SYCL_WITNESS_CHECKS=1`).
+- `std::function` needs a copyable callable and the job half is move-only: the half travels in a `shared_ptr` box; a
+  job destroyed unrun signals through the box's destructor. The function's own `signal_box` keeps a reference until it
+  returns, so a refused job's half signals at the return, not inside `submit`.
+- `spans_valid` is asserted with `SIZE_MAX` because each range was checked against the stage by
+  `require_resolved_range` just before; the call checks the order and the row count.
+- Only one note per item, on the submitting thread: the read pool's threads have no materialization scope (its depth
+  is thread-local, `t_file_mapped_materialization_depth`, uc 19638).
+- No destination may be a `WEIGHT` handle. The copies are submitted under `copy_job_signal_mutex_`, and
+  `mem_copy_direct_submit` resolves its destination there: a weight handle whose generation moved resolves through
+  `resolve_slow` and `acquire_entry_lease` (mem-handle.cpp 1330-1362), which takes the cache's `rw_mutex_`, an L4 lock,
+  under an L5 one. The window's real destinations are arena handles (a zone-managed device owner wraps as one,
+  `from_owned_alloc` 990-999: the stream ring's slots, msp 544 and moe-stream-ring.cpp 162-214, and fmb's RUNTIME
+  buffer) whose resolve takes the arena authority's mutex, a leaf (`resolve_allocation`, mem-handle.cpp 539-541).
+- `mem_copy_direct_submit` is the staged body's submit (Task 14c-1); the profiler row's metadata is its own.
+- The prompt-path submit census (`tests/test-sycl-window-path-submit-census-source.py`) counts every `.submit(` in mo
+  as a device launch, the read pool's `pool.submit(` in `queue_read` among them: without a row it fails
+  `submit:mem-ops.cpp:mem_copy_from_file_mapping_window_async/queue_read: 1 raw launch(es) in the tree ..., 0 listed`
+  (the drafter's full sweep found it). The GREEN adds the row the census asks for, which a reviewer checks by reading
+  the receiver's declaration (its step e):
+  ```python
+      "submit:mem-ops.cpp:mem_copy_from_file_mapping_window_async/queue_read:pool": (
+          1, "the `file_mapping_read_pool & pool` parameter (mem-ops.cpp:1486), a class of file-mapping-read-pool.hpp: "
+             "queues a mapped window's read on the pool's CPU thread, no device command; the window's copies are "
+             "mem_copy_direct_submit's, profiled through ggml_sycl_memcpy_profile_submit (mem-ops.cpp:105)"),
+  ```
+  Then `python3 tests/test-sycl-window-path-submit-census-source.py`: `49 passed`, rc 0; `--print` lists
+  `mem-ops.cpp:mem_copy_from_file_mapping_window_async/queue_read .submit( on pool, a SET_ASIDE_BY_RECEIVER row`.
+
+**Commits:** RED (fwc): `sycl: the mapped-window contract pins the window entry point (llama.cpp-9n0k)`. GREEN (mo,
+moh, the census contract): `sycl: mem_copy_from_file_mapping_window_async: a window's reads on the read pool, its
+copies gated on them (llama.cpp-9n0k)`. No inventory change (mo is outside the audit's files).
+
+**Docs made false:** docs/design/sycl-mmap-host-tier.md §5.3 "Gates" (the chokepoint list, 4240-4249) and §5.4 (the
+two bullets at 4295-4308): step 8.
+
+#### Task 14c-2e: device cases, mutants and M-c, after xwdh (step 7), and the docs (step 8)
+
+##### Step 7: device cases, mutants and M-c (not a patch: written for the tree after xwdh merges)
+
+The family's device test, fmb, gains three cases and two mutants. They are written below as code, not compiled; xwdh
+(which adds `copy_range`, `expect_readback`, the `refused` and `publication-throws` cases and mutants 38 and 39) lands
+first, so the values here are 40 and 41 and `COUNT` becomes 42. The build that settles them is the private fixtures'
+(`./scripts/sycl-build.sh test-sycl-file-mapped-bounce`); the lead runs them. This step's cases test code step 6 added,
+so they pass when written: the mutants are what shows each case can fail.
+
+`scratch-test-mutant.hpp` (after xwdh's 38 and 39):
+```cpp
+    // A mapped window's read on its read pool.
+    COPY_WITHOUT_READ_EVENT   = 40,  // a window's copies do not wait on the read's event
+    WINDOW_REFUSAL_UNCOUNTED  = 41,  // a refused window is not counted (and so prints no line)
+    COUNT                     = 42,
+```
+`tests/scratch-return-test-common.hpp`, `mutant_names()`: `{ "copy-without-read-event",
+scratch_test_mutant::COPY_WITHOUT_READ_EVENT }` and `{ "window-refusal-uncounted",
+scratch_test_mutant::WINDOW_REFUSAL_UNCOUNTED }`. mo, in `submit_copies` and in `mem_copy_window_refuse`, each mutant a
+block beside the statement it undoes, the one form `sycl_gate.resolve_mutants` drops whole:
+```cpp
+            std::vector<sycl::event> deps = it.deps;
+            deps.push_back(read_done);
+#if defined(GGML_SYCL_SCRATCH_MUTANTS)
+            // The copy as if the read were already done: it copies the stage's unread bytes.
+            if (scratch_test_mutant_on(scratch_test_mutant::COPY_WITHOUT_READ_EVENT)) {
+                deps.pop_back();
+            }
+#endif
+```
+```cpp
+static mem_copy_window_refusal mem_copy_window_refuse(...) {
+#if defined(GGML_SYCL_SCRATCH_MUTANTS)
+    // A refusal nobody counts: the caller's fallback reads as a window that was never offered.
+    if (scratch_test_mutant_on(scratch_test_mutant::WINDOW_REFUSAL_UNCOUNTED)) {
+        return why;
+    }
+#endif
+    ...
+```
+Not a planted local (`bool planted_no_read_wait` set in the block and an `if (!planted_no_read_wait)` around the push):
+`resolve_mutants` drops only the `#if` block, so the local and the `if` would stay in the text fwc reads, and W6
+(`claim_copies_wait_on_the_read`, needle `std::vector<sycl::event> deps = it.deps; deps.push_back(read_done);`) would
+fail on the step-7 tree.
+
+fwc then reads every source through `sycl_gate.resolve_mutants`, as the mapped-bounce contract does after xwdh, so the
+planted blocks are dropped before its claims read the text. At fwc's head and its reads:
+```python
+import re
+import sys
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent))
+from sycl_gate import resolve_mutants  # noqa: E402
+
+...
+GS = resolve_mutants(_read("ggml-sycl.cpp"))
+UC = resolve_mutants(_read("unified-cache.cpp"))
+UH = resolve_mutants(_read("unified-cache.hpp"))
+MO = resolve_mutants(_read("mem-ops.cpp"))
+POOL = resolve_mutants(_read("file-mapping-read-pool.cpp"))
+```
+
+The fmb cases. Helpers from xwdh: `bounce_fixture`, `bounce_open`, `copy_range`, `expect_readback`, `k_dst_fill`,
+`graph_retained_handle_count`, and the log capture `run_outside` reads (`host_ledger_test_harness`). The design asked
+for a private-testing hook that makes the read sleep first and a thread id the read records; neither is needed. The
+entry point takes its pool by reference, so a case owns one and queues a job that holds the pool's only queue thread
+before the window. While that job holds, no read can have run, so the stage still holds the case's fill (the
+submitting thread did not read the mapping) and no copy can complete (the copies wait on the read).
+`bounce_fixture` gains a page count, for M-c's fixture:
+```cpp
+struct bounce_fixture {
+    bounce_fixture() = default;
+    explicit bounce_fixture(uint64_t pages) : file{ pages } {}
+    ...  // the members as xwdh has them; `file{ 16 }` stays the default
 };
 
-enum class mem_copy_window_refusal { NONE, RECORDING, POOL_INACTIVE, NO_RING, RING_FULL, WRAP_FAILED };
+// The filled buffer reads back the file's bytes in each item's range and the fill in every other byte. One FAIL line,
+// at the first byte that differs.
+void expect_window_readback(checks & c, bounce_fixture & f, const std::vector<mem_copy_file_mapping_item> & items) {
+    std::vector<uint8_t> out(f.file.size, 0);
+    mem_copy(mem_handle::from_direct(out.data(), GGML_LAYOUT_AOS, false, mem_handle::HOST_DEVICE, f.file.size), f.dst,
+             f.file.size, f.cache->get_queue());
+    for (size_t i = 0; i < f.file.size; ++i) {
+        unsigned char want = static_cast<unsigned char>(k_dst_fill);
+        for (const mem_copy_file_mapping_item & it : items) {
+            if (i >= it.dst_offset && i < it.dst_offset + it.size) {
+                want = file_mapped_test::pattern(it.src_offset + (i - it.dst_offset));
+            }
+        }
+        if (out[i] != want) {
+            c.fail("the device buffer reads byte " + std::to_string(i) + " back as " + std::to_string(out[i]) +
+                   ", expected " + std::to_string(want));
+            return;
+        }
+    }
+}
 
-// One window's items through one stage the caller minted for the window. On a refusal nothing is queued, read,
-// retained or noted, *copied is untouched, and the caller falls back to worker (i): Task 14c-1's body per item, with
-// the same stage and offsets.
-mem_copy_window_refusal mem_copy_from_file_mapping_window_async(const std::vector<mem_copy_file_mapping_item> & items,
-                                                                const mem_handle & stage, CpuExpertPool & pool,
-                                                                sycl::queue & queue, std::vector<sycl::event> * copied,
-                                                                const char * file     = __builtin_FILE(),
-                                                                int          line     = __builtin_LINE(),
-                                                                const char * function = __builtin_FUNCTION());
+// Three items of one window through one stage on the cache's copy queue, read by a pool the case owns, behind a job
+// that holds the pool's thread.
+int run_window(checks & c) {
+    bounce_fixture f;
+    if (!bounce_open(c, f)) {
+        return c.status();
+    }
+    sycl::queue & q    = f.cache->get_bcs_queue();  // the copy queue: get_queue() would be refused NO_RING
+    const size_t  page = f.file.size / 16;
+    mem_fill(f.dst, k_dst_fill, f.file.size, f.cache->get_queue());
+    f.cache->get_queue().wait();
+    // Ascending, disjoint stage ranges at offsets that are multiples of 256; a range that starts inside a page.
+    const size_t src_off[3] = { 5, 4 * page + 3, 9 * page };
+    const size_t dst_off[3] = { 0, 2 * page, 8 * page + 7 };
+    const size_t bytes[3]   = { page - 5, 3 * page + 11, 6 * page };
+    const size_t stg_off[3] = { 0, page, 5 * page };
+    mem_handle   stage;
+    if (!mem_copy_file_mapping_stage_alloc(f.dst.device(), 11 * page, q, &stage)) {
+        c.void_case("mem_copy_file_mapping_stage_alloc found no pinned stage of 11 pages");
+        return c.status();
+    }
+    std::memset(stage.resolve().ptr, 0xa5, 11 * page);
+    std::vector<mem_copy_file_mapping_item> items(3);
+    for (int i = 0; i < 3; ++i) {
+        items[i].dst          = f.dst;
+        items[i].dst_offset   = dst_off[i];
+        items[i].src          = f.mapping;
+        items[i].src_offset   = src_off[i];
+        items[i].size         = bytes[i];
+        items[i].stage_offset = stg_off[i];
+    }
+    file_mapping_read_pool pool;
+    pool.start(FILE_MAPPING_READ_THREADS, FILE_MAPPING_READ_SPIN_US);
+    std::atomic<bool>        release{ false };
+    std::shared_future<void> blocker;
+    const bool               held = pool.submit(
+        [&](CpuRowWorkers &) {
+            while (!release.load()) {
+                std::this_thread::yield();
+            }
+        },
+        &blocker);
+    c.expect(held, "the case's pool refused the job that holds it");
+    const uint64_t                counted_before = unified_cache_file_mapped_device_copies_outside_materialization();
+    std::vector<sycl::event>      copied;
+    const mem_copy_window_refusal r = mem_copy_from_file_mapping_window_async(items, stage, pool, q, &copied);
+    c.expect(r == mem_copy_window_refusal::NONE,
+             std::string("the window was refused: ") + mem_copy_window_refusal_name(r));
+    bool early = false;
+    for (int poll = 0; poll < 200 && !early; ++poll) {  // about one second
+        for (const sycl::event & e : copied) {
+            early = early || e.get_info<sycl::info::event::command_execution_status>() ==
+                                 sycl::info::event_command_status::complete;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    c.expect(!early, "a copy of the window completed while its read was held");
+    const unsigned char * s = static_cast<const unsigned char *>(stage.resolve().ptr);
+    c.expect(s[stg_off[1]] == 0xa5, "the stage held file bytes while the pool was held: the submitter read it");
+    release.store(true);
+    for (sycl::event & e : copied) {
+        e.wait_and_throw();
+    }
+    pool.stop();  // the totals are final once the thread is joined
+    c.expect(copied.size() == 3, "the window returned " + std::to_string(copied.size()) + " events, expected 3");
+    c.expect(unified_cache_file_mapped_device_copies_outside_materialization() - counted_before == 3,
+             "the window, outside a materialization, did not note one copy per item");
+    c.expect(pool.stats_now().jobs == 2, "the pool ran " + std::to_string(pool.stats_now().jobs) +
+                                             " jobs, expected the holding job and the window's one read");
+    {
+        // The graph entry's recycle point, as it runs there: the scope first, the wait last.
+        copy_job_signal_flush_scope scope(*f.cache);
+        q.wait_and_throw();
+    }
+    expect_window_readback(c, f, items);
+    fprintf(stderr, "[FILE-MAPPED-BOUNCE] window items=%zu early=%d jobs=%llu\n", copied.size(), early ? 1 : 0,
+            static_cast<unsigned long long>(pool.stats_now().jobs));
+    return c.status();
+}
+
+// One window refused twice, by name: by a pool never started, and on a queue that is no cache's copy queue. Each
+// refusal is counted once, prints a line (the first of its reason), and leaves *copied, the parked handles and the
+// stage as they were.
+int run_window_refusals(checks & c) {
+    bounce_fixture f;
+    if (!bounce_open(c, f)) {
+        return c.status();
+    }
+    const size_t page = f.file.size / 16;
+    mem_handle   stage;
+    if (!mem_copy_file_mapping_stage_alloc(f.dst.device(), 4 * page, f.cache->get_bcs_queue(), &stage)) {
+        c.void_case("mem_copy_file_mapping_stage_alloc found no pinned stage of 4 pages");
+        return c.status();
+    }
+    std::memset(stage.resolve().ptr, 0xa5, 4 * page);
+    std::vector<mem_copy_file_mapping_item> items(1);
+    items[0].dst          = f.dst;
+    items[0].src          = f.mapping;
+    items[0].src_offset   = page + 3;
+    items[0].size         = 2 * page;
+    items[0].stage_offset = page;
+    file_mapping_read_pool never_started;
+    file_mapping_read_pool started;
+    started.start(FILE_MAPPING_READ_THREADS, FILE_MAPPING_READ_SPIN_US);
+    struct arm {
+        const char *             name;
+        file_mapping_read_pool & pool;
+        sycl::queue &            queue;
+        mem_copy_window_refusal  want;
+    };
+    const arm arms[2] = {
+        { "pool-inactive", never_started, f.cache->get_bcs_queue(), mem_copy_window_refusal::POOL_INACTIVE },
+        { "no-ring", started, f.cache->get_queue(), mem_copy_window_refusal::NO_RING },
+    };
+    const char * needle = "[MEM-OPS] a mapped window";
+    for (const arm & a : arms) {
+        const uint64_t                count_before    = mem_copy_window_refusal_count(a.want);
+        const size_t                  retained_before = graph_retained_handle_count();
+        const size_t                  lines_before    = host_ledger_test_harness::log_count_with(needle);
+        std::vector<sycl::event>      copied(7);
+        const mem_copy_window_refusal r     = mem_copy_from_file_mapping_window_async(items, stage, a.pool, a.queue,
+                                                                                      &copied);
+        const uint64_t                rose  = mem_copy_window_refusal_count(a.want) - count_before;
+        const size_t                  lines = host_ledger_test_harness::log_count_with(needle) - lines_before;
+        const std::string             arm_name(a.name);
+        c.expect(r == a.want, "the " + arm_name + " window returned " + mem_copy_window_refusal_name(r));
+        c.expect(rose == 1, "the " + arm_name + " count rose by " + std::to_string(rose) + ", expected 1");
+        c.expect(lines == 1, "the " + arm_name + " refusal printed " + std::to_string(lines) + " line(s), expected 1");
+        c.expect(copied.size() == 7, "the " + arm_name + " refusal changed *copied");
+        c.expect(graph_retained_handle_count() == retained_before, "the " + arm_name + " refusal parked a handle");
+    }
+    started.stop();
+    const unsigned char * s = static_cast<const unsigned char *>(stage.resolve().ptr);
+    c.expect(s[page] == 0xa5 && s[3 * page - 1] == 0xa5, "a refused window wrote its stage");
+    fprintf(stderr, "[FILE-MAPPED-BOUNCE] window-refusals pool_inactive=%llu no_ring=%llu\n",
+            static_cast<unsigned long long>(mem_copy_window_refusal_count(mem_copy_window_refusal::POOL_INACTIVE)),
+            static_cast<unsigned long long>(mem_copy_window_refusal_count(mem_copy_window_refusal::NO_RING)));
+    return c.status();
+}
+
+// xwdh's bounce_open (fmb 71-117 at e9af983027), split in two so that a case can size its own device buffer. Every
+// case but "window-throughput" still calls bounce_open, whose VOID lines do not change.
+// The device buffer bounce_open allocates: `bytes` in device 0's RUNTIME zone, with no spill out of it. An empty handle
+// when the zone refuses it.
+mem_handle runtime_buffer(unified_cache * cache, size_t bytes) {
+    alloc_request req{};
+    req.queue                                     = &cache->get_queue();
+    req.device                                    = 0;
+    req.size                                      = bytes;
+    req.intent.role                               = alloc_role::STAGING;
+    req.intent.category                           = runtime_category::STAGING;
+    req.intent.constraints.must_device            = true;
+    req.intent.constraints.prefer_vram_zone       = vram_zone_id::RUNTIME;
+    req.intent.constraints.forbid_vram_zone_spill = true;
+    mem_handle         h    = unified_allocate(req);
+    const resolved_ptr view = h.valid() ? h.resolve() : resolved_ptr{};
+    if (!view || !view.on_device) {
+        return mem_handle();
+    }
+    return h;
+}
+
+// The mapping alone. False, with the case VOID, when any of it is missing.
+bool bounce_open_mapping(checks & c, bounce_fixture & f) {
+    ...  // xwdh's bounce_open from its entry_ok check to `f.mapped = view.ptr;`, unchanged
+    return true;
+}
+
+// The mapping and a device buffer of its size. False, with the case VOID, when any of them is missing.
+bool bounce_open(checks & c, bounce_fixture & f) {
+    if (!bounce_open_mapping(c, f)) {
+        return false;
+    }
+    f.dst = runtime_buffer(f.cache, f.file.size);
+    if (!f.dst.valid()) {
+        c.void_case("the RUNTIME zone refused the device buffer");
+        return false;
+    }
+    f.dst_ptr = f.dst.resolve().ptr;
+    return true;
+}
+
+// M-c: windows of M-b's items (921600 bytes), 16 per arm and spacing, through two stages in turn. The window is M-b's
+// median, 68 items (62.7 MB), when device 0's RUNTIME zone grants a buffer that size and the pinned pool two stages of
+// it; else 34 items, else 16, and every line names the count (items=). Arm i copies item by item through the staged
+// body (the read on this thread); arms ii-3 and ii-4 through a pool of their own. Only a refusal or a wrong read-back
+// fails: the figures are the measurement. VOID only when not even 16 items fit.
+int run_window_throughput(checks & c) {
+    constexpr size_t k_item_bytes = 921600, k_windows = 16, k_most = 68;
+    bounce_fixture   f(k_most * k_item_bytes / static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+    if (!bounce_open_mapping(c, f)) {
+        return c.status();
+    }
+    if (f.file.size != k_most * k_item_bytes) {
+        c.void_case("the page size does not divide 921600: the fixture is not whole items of 921600 bytes");
+        return c.status();
+    }
+    sycl::queue & q       = f.cache->get_bcs_queue();
+    size_t        k_items = 0;
+    mem_handle    dst;
+    mem_handle    stages[2];
+    for (const size_t n : { k_most, k_most / 2, size_t{ 16 } }) {
+        dst = runtime_buffer(f.cache, n * k_item_bytes);
+        if (dst.valid() && mem_copy_file_mapping_stage_alloc(dst.device(), n * k_item_bytes, q, &stages[0]) &&
+            mem_copy_file_mapping_stage_alloc(dst.device(), n * k_item_bytes, q, &stages[1])) {
+            k_items = n;
+            break;
+        }
+        dst       = mem_handle();  // this size goes back before the next is asked for
+        stages[0] = mem_handle();
+        stages[1] = mem_handle();
+    }
+    if (k_items == 0) {
+        c.void_case("neither the RUNTIME zone nor the pinned pool holds a window of 16 items of 921600 bytes");
+        return c.status();
+    }
+    const size_t                            bytes = k_items * k_item_bytes;
+    std::vector<mem_copy_file_mapping_item> items(k_items);
+    for (size_t i = 0; i < k_items; ++i) {
+        items[i].dst          = dst;
+        items[i].dst_offset   = i * k_item_bytes;
+        items[i].src          = f.mapping;
+        items[i].src_offset   = i * k_item_bytes;
+        items[i].size         = k_item_bytes;
+        items[i].stage_offset = i * k_item_bytes;  // a multiple of 256
+    }
+    // The items cover the window, so every byte reads back as the file's. One FAIL line, at the first that differs.
+    std::vector<uint8_t> out(bytes, 0);
+    const auto           expect_window_bytes = [&](const char * arm) {
+        mem_copy(mem_handle::from_direct(out.data(), GGML_LAYOUT_AOS, false, mem_handle::HOST_DEVICE, bytes), dst,
+                 bytes, f.cache->get_queue());
+        for (size_t i = 0; i < bytes; ++i) {
+            if (out[i] != file_mapped_test::pattern(i)) {
+                c.fail(std::string("arm ") + arm + ": the device buffer reads byte " + std::to_string(i) +
+                       " back wrong");
+                return;
+            }
+        }
+    };
+    using clk     = std::chrono::steady_clock;
+    const auto us = [](clk::time_point a, clk::time_point b) {
+        return std::chrono::duration<double, std::micro>(b - a).count();
+    };
+    const char * arm_names[3] = { "i", "ii-3", "ii-4" };
+    const int    readers[3]   = { 0, 3, 4 };
+    const int    gaps_us[3]   = { 0, 2004, 10881 };  // back to back, M-b's in-layer median and p90
+    for (int a = 0; a < 3; ++a) {
+        file_mapping_read_pool pool;
+        if (readers[a] > 0) {
+            pool.start(readers[a], FILE_MAPPING_READ_SPIN_US);
+        }
+        for (int gap_us : gaps_us) {
+            mem_fill(dst, k_dst_fill, bytes, f.cache->get_queue());
+            f.cache->get_queue().wait();
+            const file_mapping_read_pool::stats before = pool.stats_now();
+            std::vector<double>                 submit_us;
+            std::vector<sycl::event>            last[2];
+            const clk::time_point               t0 = clk::now();
+            for (size_t w = 0; w < k_windows; ++w) {
+                std::this_thread::sleep_until(t0 + std::chrono::microseconds(static_cast<int64_t>(w) * gap_us));
+                for (sycl::event & e : last[w % 2]) {
+                    e.wait_and_throw();  // the stage this window reuses is free again
+                }
+                const clk::time_point    s0 = clk::now();
+                std::vector<sycl::event> copied;
+                if (readers[a] == 0) {
+                    for (const mem_copy_file_mapping_item & it : items) {
+                        copied.push_back(mem_copy_from_file_mapping_staged_async(
+                            it.dst, it.dst_offset, it.src, it.src_offset, it.size, stages[w % 2], it.stage_offset, q,
+                            {}));
+                    }
+                } else {
+                    const mem_copy_window_refusal r =
+                        mem_copy_from_file_mapping_window_async(items, stages[w % 2], pool, q, &copied);
+                    if (r != mem_copy_window_refusal::NONE) {
+                        c.fail(std::string("a window of arm ") + arm_names[a] +
+                               " was refused: " + mem_copy_window_refusal_name(r));
+                        return c.status();
+                    }
+                }
+                submit_us.push_back(us(s0, clk::now()));
+                last[w % 2] = std::move(copied);
+            }
+            for (std::vector<sycl::event> & window : last) {
+                for (sycl::event & e : window) {
+                    e.wait_and_throw();
+                }
+            }
+            const double total_us = us(t0, clk::now());
+            {
+                copy_job_signal_flush_scope scope(*f.cache);
+                q.wait_and_throw();
+            }
+            const file_mapping_read_pool::stats after = pool.stats_now();
+            const double jobs = static_cast<double>(after.jobs - before.jobs);
+            std::sort(submit_us.begin(), submit_us.end());
+            const double read_us = jobs > 0 ? (after.run_ns - before.run_ns) / 1e3 / jobs : submit_us[k_windows / 2];
+            const double lag_us  = jobs > 0 ? (after.start_lag_ns - before.start_lag_ns) / 1e3 / jobs : 0.0;
+            expect_window_bytes(arm_names[a]);
+            fprintf(stderr,
+                    "[FILE-MAPPED-BOUNCE] window-throughput arm=%s gap_us=%d windows=%zu items=%zu bytes=%zu "
+                    "submit_us_median=%.0f read_us_mean=%.0f start_lag_us_mean=%.0f total_us=%.0f gbps=%.2f\n",
+                    arm_names[a], gap_us, k_windows, k_items, bytes, submit_us[k_windows / 2], read_us, lag_us,
+                    total_us, k_windows * bytes / (total_us * 1e3));
+        }
+        pool.stop();
+    }
+    return c.status();
+}
 ```
-- The window's bytes go into the window's stage at the items' disjoint offsets (Task 14c-1's per-window stage, with
-  the costs its Gotchas name). The window's total is split into N near-equal byte ranges over the items in order; a
-  job reads the pieces of the items its range covers.
-- Every copy of the window waits its own deps plus the N jobs' device events. Waiting only the jobs whose ranges
-  overlap the copy's bytes is an optimisation the device case can measure; all N is the simple correct form.
-- Ring entries per graph become N times the windows with mapped items per graph, not one per copy.
-- `CpuExpertPool &` stays in the signature so a caller passes the read pool explicitly; Task 16b's arm in msp gets it
-  from `ggml_sycl_file_mapping_read_pool(device)`.
+`run_case` gains the three names, and `main`'s `all` gains `"window", "window-refusals", "window-throughput"`. Arm i's
+`read_us_mean` is its median submit time (its read runs inside the submit), and its `start_lag` is 0. `total_us` runs
+from the first window's start to the last copy's completion, so at 2004 and 10881 us spacing it measures the spacing
+more than the copies; the back-to-back arm is the throughput figure.
 
-**Every check before queueing (the lead's ruling).** On the submitting thread, in this order, before anything is
-queued:
-1. The publish ticket (`begin_retained_handle_publish`, mh 920), held to the return.
-2. Every item's three resolves and ranges and the one assert of Task 14c-1's body (a non-zero size, a device
-   destination, a FILE_MAPPED source, a HOST_PINNED stage of the destination's device whose role is STAGING or
-   EXPERT_STAGING), and the stage's range for the window's whole extent.
-   These are the caller's contract: a broken one aborts, as in Task 14c-1.
-3. The runtime refusals, each by name (the returned enum), each counted: an active recording (a copy cannot wait an
-   event outside the graph, the reason `moe_cpu_job_device_signal_may` gives at gs 35590-35596, and the recycle point
-   is skipped while recording), an inactive pool (`pool.is_active()`, cpu-expert-pool.hpp 125), and an acquire of the
-   N entries that fails (no copy ring, or a full ring). A partial acquire drops the halves it took: a slot half
-   dropped unused tells the ring no device command waits on it (cpu-job-signal.hpp 523-524), and a job half signals in
-   its destructor. How a refusal prints (a count per reason, a line once per reason per process) is the drafter's: a
-   line per window would flood a prompt (`llama.cpp-4j97`'s class).
-4. Under `copy_job_signal_mutex_`, the N wraps (`cpu_job_signal_wrap`, uch 8459-8465). Each can still fail (an ended
-   ring, a failed `make_event`), and a failure refuses (`WRAP_FAILED`) with nothing queued: the wrapped entries are then
-   SIGNALLED by their dropped job halves, and the next recycle frees them. A wrap only makes an event wrapper and names
-   the flush; the device waits on nothing until a copy is submitted.
-5. Still under the mutex, the N jobs are queued in one hold of the read pool's queue mutex, or none when the pool is
-   shutting down (`POOL_INACTIVE`; the read-pool facts above): the last check, and the only one that queues. Each job is
-   `submit_batch({}, read, {}, nullptr, std::move(job))`, the shape of gs 93785-93790, whose prologue captures
-   `mem_handle` copies of the stage and of its items' sources plus offsets and sizes, resolves them on the worker and
-   reads with `memcpy`, and nothing else.
+What M-c can show: how 3 and 4 readers scale on warm memory, the pool thread's wake at the three spacings, the
+submitting thread's time under (i) and (ii), and that the pipelined copies keep up with the link. What it cannot:
+cold reads from `/models` (mergerfs over disks), the real gap pattern, contention with the CPU expert pool's decode
+jobs, or the B70; it runs on the B50 under the registration's selector.
 
-Then, still under the mutex: the N gate pushes with the jobs' futures (`cpu_job_signal_gate_push`, uch 8472-8475)
-and the window's copies, each held with its owners in a `mem_copy_owners_hold` and published until its event as Task
-14c-1's body does. After the mutex is released, the items are noted on this thread, inside the caller's
-materialization scope (the scope is thread-local, uc 19244-19257; Task 16b's gotcha at plan 23046-23051 asks exactly
-this). A throw from a copy's submit is Task 14c-1's throw: the holds keep the owners, the queued jobs run and signal,
-and the caller handles it as it handles Task 14c-1's throw, without a fallback for that window. The worker signals
-after the prologue and the empty kernel, before the promise (cpu-expert-pool.cpp 376-387), and the reaper sleeps on
-the ring's gates before it trusts a copy's event (gs 37397-37403).
+CMake (fmb's registration after xwdh): `TIMEOUT 120` becomes `TIMEOUT 300` (the throughput case writes and maps a
+62.7 MB fixture, then copies it 144 times and reads it back nine times), and the two mutants join xwdh's:
+```cmake
+        copy-without-read-event window
+            "FAIL \\[window\\] a copy of the window completed while its read was held"
+        window-refusal-uncounted window-refusals
+            "FAIL \\[window-refusals\\] the pool-inactive count rose by 0, expected 1"
+```
+fmb's includes gain `"../file-mapping-read-pool.hpp"`, `<algorithm>`, `<chrono>`, `<cstring>` and `<unistd.h>`.
 
-**A throw in a job: terminate stays (the lead's ruling).** A job's body is a resolve of handles it holds and a
-`memcpy`: the memcpy does not throw, and resolving a live owner does not. If one did throw, the job signals while it
-unwinds (cpu-expert-pool.cpp 319-324) and the worker's handlers rethrow, which ends the process (cpu-expert-pool.hpp
-78-97). A by-name refusal is impossible once a copy is queued, because the device already waits on the job's event;
-so every check that can refuse runs before queueing (above). SIGBUS on a reader ends the process as it does on the
-calling thread under Task 14c-1.
+**Gotchas.**
+- Each case runs in a child of its own (`gated_main`), so a refusal count starts at 0 and the first refusal of each
+  reason prints: "window-refusals" expects one line per arm.
+- The window's queue must be `f.cache->get_bcs_queue()`. A cache with neither a BCS nor a DMA queue has no copy ring:
+  "window" then fails `the window was refused: no-ring`, which is a finding about the card, not the code.
+- `bounce_open` allocates a device RUNTIME buffer the size of the file, and one VOID case makes the whole
+  registration exit 77, which reads as skipped (not a pass) and hides every other case's result; a smaller window
+  after a VOID would also need an edit and a second device run. So the throughput case opens the mapping alone
+  (`bounce_open_mapping`) and takes the largest window of 68, 34 and 16 items whose buffer the RUNTIME zone grants and
+  whose two stages the pinned pool grants. It is VOID only when not even 16 items fit, and every line names the count
+  it measured: M-b's 68 is the one to keep.
+- The mutants change mo only under `GGML_SYCL_SCRATCH_MUTANTS`, which only the private fixtures' build defines.
+- No case reaches `RECORDING`, `RING_FULL` or `WRAP_FAILED`: fwc pins their order and count.
 
-**The recycle point (the lead's ruling: admitted).** The graph entry already waits the BCS queue on the host, outside
-a recording (`cache->get_bcs_queue().wait_and_throw()`, gs 117372, inside `if (!g_ggml_sycl_graph_recording)` at gs
-117356): its reason is that graph nodes may read VRAM the BCS queue is still writing (gs 117339-117346). The design
-adds no wait of its own: a gate sleep before that wait and the recycle after it, on the same thread, the class of the
-CPU expert ring's boundary (`pending_cpu_scatter_wait_prev_events`, gs 36987-37010, reached from
-`ggml_sycl_cpu_tg_flush_pending`, gs 38270-38285). While a graph records, the wait is skipped (gs 117348-117356:
-Level Zero forbids a host wait on a queue sharing the recording queue's context), so there is no recycle point, and
-the entry point refuses while a recording is active. On a replay no `stage_window` host code runs, so no copy is made
-there.
-- What waits: the dispatch thread, at graph entry, on the BCS queue. Its bound is every command on that queue
-  submitted before it: the previous graph's gated copies, at most the stream ring's outstanding windows (two regions'
-  slots, each copy behind its region gate, msp 551), each now also behind its window's reads.
-- Why it is normally complete already: every copy whose bytes a kernel read was waited on the device by that kernel
-  (Task 16b stores each copy's event in the stage table, msp 586, and the executor depends on it), and the previous
-  graph's end waited the compute stream (gs 108995-109003). A copy no consumer read can still be in flight.
+Commit (fmb, `scratch-test-mutant.hpp`,
+`tests/scratch-return-test-common.hpp`, mo, fwc, `ggml/src/ggml-sycl/CMakeLists.txt`): `sycl: device cases for a
+mapped window: gated copies, refusals by name, readers' throughput (llama.cpp-9n0k)`. Docs made false:
+docs/design/sycl-mmap-host-tier.md §7's fmb row (6049 at the base).
 
-**An unrun job: the guarantee, with no poison (the lead's ruling).**
-- The guarantee: a read job whose copy is queued either runs before the copy, or is dropped unrun only when no reader
-  of the copy's destination follows, so its copy, which then copies the stage's unread bytes, is never read.
-- What makes it true:
-  - A window's jobs are queued in one hold of the read pool's queue mutex, or none once `shutting_down_` is set
-    under that mutex (the read-pool facts above), so no job is queued after the workers were told to stop; a refused
-    queue is a by-name refusal with nothing submitted.
-  - A shutdown drains the queue: a worker returns only when the pool is shutting down and its queue is empty
-    (cpu-expert-pool.cpp 108-110), and a worker that `stop_workers` detached after 5 s keeps draining it
-    (cpu-expert-pool.cpp 412-428). The read pool is shut down only inside
-    `ggml_sycl_shutdown_global_runtime_pinned_owners` (gs 6364-6372), which `ggml_backend_sycl_free` (gs 108613, for
-    any backend, a temporary one during a load included, gs 108598-108602) and the module shutdown (gs 138314)
-    reach. After a backend free's shutdown the pool is inactive and the entry point refuses (worker (i)), and every
-    job queued before it still ran.
-  - A job is dropped unrun only when it is still queued at the pool's destruction, which is static destruction at
-    the process's exit ("a job still queued when the pool is destroyed breaks its promise", cpu-expert-pool.cpp
-    423-424); its box signals from the destructor (cpu-expert-pool.cpp 319-324). No graph runs then.
-  - `cpu_job_signal_signal_all()` signals every entry only on paths that end the process: the watchdog (common.cpp
-    778, then `_Exit`), `ggml_sycl_fatal_exit` (common.cpp 906, then `_Exit`) and the ggml abort callback (uc 20562,
-    for GGML_ABORT and GGML_ASSERT).
-- The pins for the task's contract: the read pool array is a namespace-scope static of gs that nothing reassigns or
-  reconstructs; its `shutdown()` is called only from `ggml_sycl_shutdown_global_runtime_pinned_owners`; its queue
-  call reads `shutting_down_` under the queue mutex it pushes under; the worker loop's exit condition reads "shutting
-  down and the queue empty"; and `cpu_job_signal_signal_all()` is called only from the three process-ending sites
-  above. The lead's form, "no reader after the shutdown call", is not what the code gives: the shutdown runs on every
-  backend free (gs 108613) while another context may still run graphs, so the pin is on the drain and on the refusal
-  after it, not on the absence of later readers.
+##### Step 8: docs
+The canon's L5 paragraphs, the mmap design's §5.3, §5.4 and §7, and the plan's own passages: old and new text in the
+report's fold list (`task-14c2-9n0k-report.md`, "Fold list").
 
-**Task 16b on worker (i) first (the lead's ruling).**
-- Task 16b may land on worker (i), through Task 14c-1, behind an opt-in. Making it the default needs M-b to show
-  (i)'s submit time per window under the window's compute time, or this task.
-- The code has no opt-in for the bounce: Task 16b's section names none (plan 22914-23093 cites only
-  `GGML_SYCL_MOE_EXEC_TRACE` and `GGML_SYCL_WITNESS_CHECKS`), and BASE has no bounce. `GGML_SYCL_MOE_EXEC=cpu`
-  (sycl-env-vars.md 424) keeps the whole prefill ring off, not the bounce alone. So Task 16b's re-anchor adds the
-  opt-in (off by default), unless the lead names an existing switch.
-- Task 16b's text already calls Task 14a's function per item (its acceptance pin, plan 22944-22947, and its GREEN,
-  plan 23032): worker (i). With Task 14c-1 it can mint one stage per window.
-- Task 12's rule in the plan is window-time based: "If (i)'s submit µs per window exceeds the window's compute time,
-  T16b must use (ii)" (plan 20312-20313). The spike's own rule is link-time based and says (ii) (spike 446-461): the
-  submitting thread's `submit_us` per 4 MiB chunk is 412.2 µs on the B50 and 405.0 µs on the B70, against a chunk's
-  link time of 158 and 161 µs. Per expert, warm: about 314 µs (B50) and 308 µs (B70) for an Inkling expert, about
-  89 µs (B70) for a Qwen3.8 expert; cold, 5.6 and 6.4 times that (spike 464-468). Single runs under the host load.
-- Task 16b's own gotcha: "If T12 says that exceeds the window's compute, use worker (ii). Do not ship (i) and hope."
-  (plan 23082-23084). The ruling keeps that: (i) ships behind its opt-in, not as the default.
-- Under this design a refusal (a recording, an inactive pool, a full ring) sends Task 16b back to worker (i) for that
-  window, or to skipping its items (`n.exhausted`).
+#### Measured by the drafter (host only)
 
-**Measurements (the lead's; entry conditions of this task, as the review words them).** Each lead-only, once, one run
-each, under `GPU.lock` with the host-backing sample:
-- **M-a.** Whether the stream phase runs while recording. This needs a WARN-level probe counter at `stage_window`'s
-  entry reading `ggml_sycl_graph_recording_active()` (a scratch-branch build). One Qwen3.8 B70 prompt run and one
-  Inkling run, `level_zero:0`, a long real-text prompt. If it does run while recording, this worker cannot serve it.
-- **M-a, taken** (the lead, 2026-12-03, each arm once; tracker comment c-21e6 on `llama.cpp-9n0k`). The probe
-  counts every `stage_window` call and every call during which `ggml_sycl_graph_recording_active()` or
-  `ggml_sycl_graph_recording_this_thread()` is true (a scratch commit on `396a1945e9`'s tree, on no branch).
-  - Qwen3.8 on the B70, the deep prompt (4065 tokens), `-n 16`, host experts pinned and the stream ring on:
-    at least 4096 calls (M-b counted 4146 windows on the same vehicle), none while a graph recorded, in
-    prompt processing or in decode. Positive control: the probe string is in the library and printed 25
-    lines.
-  - Inkling on the B70, the same prompt, `-c 8192`: no call at all. The model fits the card, every expert is
-    on the device and there is no stream ring, so this arm measures nothing: "not reached", not "does not
-    record".
-  - What it decides: the pool-thread worker can serve `stage_window` on the one vehicle where the stream
-    phase exists today. The design keeps its refusal for a recording: it costs nothing and covers what was
-    not measured (host experts on the B50, the opt-in block graphlets, which record around MoE ops).
-- **M-b.** The window time, the pool's wake, and windows/bounced per graph, all in one run:
-  `GGML_SYCL_MOE_EXEC_TRACE=2` and `GGML_SYCL_CPU_EXPERT_TRACE=1`, Qwen3.8 on the B70 with host experts and the stream
-  ring, one prompt run. Trace timing is for orientation, not a baseline.
-  - The lead's note: M-b needs a Qwen3.8 load whose routed host experts are pinned for the window ring. On this host
-    today they stay mapped because host memory is short (the load prints `[PLACEMENT] routed host experts stay mapped
-    ...`), and before Task 16b the ring copies only from pinned memory (sycl-env-vars.md 64), so M-b waits for that
-    to change.
-  - A fact beside it: the window lines' `bounced` count is Task 16b's (file map row 608 of the folded plan), and only
-    a mapped expert bounces, so a load whose host experts are all pinned reports `bounced` 0. The windows per graph
-    (every window line) bound this design's entries per graph either way (N per window); the bounced windows per
-    graph need Task 16b's arm on a load with mapped claimed experts, which Task 16b on worker (i) behind its opt-in
-    provides.
-- **M-b, taken** (the lead, 2026-12-03, once; tracker comment c-dai6 on `llama.cpp-9n0k`). Qwen3.8 on the B70
-  at `396a1945e9`, the deep prompt (4065 tokens), `-n 16`, `-v`, `GGML_SYCL_MOE_EXEC_TRACE=2`, a full build
-  running beside it. The routed host experts were pinned for the window ring that day (52510.3 MB), so every
-  staged expert came from pinned memory and `bounced` is 0 by construction.
-  - The code wins over this section: `GGML_SYCL_CPU_EXPERT_TRACE` does not exist in the tree. The pool's wake is
-    read from the window gaps against the pool's spin (`spin 2000 us` in its start line).
-  - Per graph (a 512-token ubatch): 474 to 522 windows, 28182 to 31308 items of 921600 bytes, 24.8 to 27.5 GB
-    copied, 2.2 to 3.0 s.
-  - Per window: 68 items and 62.7 MB at the median; `submit_us` median 1371, p90 1571, p99 3103; `copy_us`
-    median 2094, p90 2661; `readers_wait_us` 0 on every window; `start_lag_us` median 584, p90 12850.
-  - Gap from one window's staging to the next in a layer: median 2004 us, p90 10881. At a layer change: median
-    21516. 2258 of 4136 gaps are longer than the 2000 us spin.
-  - What it decides: worker (i) is not the default. At the spike's 89 us per mapped Qwen expert a 68-item
-    window costs its submitting thread about 6.1 ms, three times the window's 2.1 ms on the device, so Task
-    12's rule says worker (ii). Three readers (D3) are the floor: they bring the read to the window's own time,
-    and M-c should try 3 and 4. A read pool that spins 2000 us is asleep at about half of the windows: the
-    design says what the readers do between windows, and M-c reports the wake's cost. With one read per window
-    (D2) a graph takes about 500 window entries of the copy ring per reader job: check the recycle point
-    against 522 windows a graph.
-  - Not measured: the bounced count and a mapped read's real time on this load, Inkling, the B50.
-- **M-c.** The bounce throughput with N readers belongs to this task's own device case once drafted, not before.
+On the host only, niced, one process at a time, each run after a hold-file check, with `TMPDIR` in the drafter's
+scratch. `SC` = `PA`'s parent directory; the logs are in `$SC/logs/`.
+- **The base** (`base.rc`, `states2/00-base`): the five core contracts (alloc-zone, its `--witnesses`, the lifecycle
+  contract with `GGML_SYCL_WITNESS_CHECKS=1`, static-storage `--check`, mapped-bounce `--self-test`) and the 20
+  contracts the steps touch, the registration audit among them: rc 0 each.
+- **The host tests** (`g++ -std=c++17 -O2 -Wall -Wextra`; the pool's with `-pthread` and `cpu-row-workers.cpp`): read
+  plan RED rc 1 `46 failure(s)`, GREEN rc 0 `OK`; pool RED rc 1 `9 failure(s)`, GREEN rc 0 `OK`, then five repeats
+  and a ThreadSanitizer build, `OK` each.
+- **The chain**, applied patch by patch in a worktree of the base, each after `git apply --check`, the tree after each
+  compared with the list of tree ids (`run-states2.sh` on the first build of the patches, `run-states3.sh` on this
+  set before the census row; every tree matched):
+  - 01 and 02: RED rc 1, GREEN rc 0 (above), the core contracts rc 0 at each state.
+  - fwc: 03 RED `8 failed, 6 passed`, GREEN `14 passed`; 04 RED `10 failed, 14 passed`, GREEN `24 passed`; 05 RED
+    `9 failed, 24 passed`, GREEN `33 passed`; 06 RED `12 failed, 33 passed`, GREEN `45 passed`.
+  - Each GREEN with its inventory: the core contracts rc 0 and the contracts that read what it changed: for gs the
+    CPU expert pool's two, exit order, fallback exception safety and fatal exit; for uc the device-signal, input-wait,
+    async-drain, exit-order and fatal-exit ones and the retained-record contract with `--self-test` (`21 mutants
+    caught`); for the graph entry the timeline-wait, unrecordable-fallback and concat contracts; for mo the eight
+    that read it and the registration audit. rc 0 each.
+  - 06 GREEN: both host tests rebuilt from the tree, rc 0.
+  - Every patch reversed at the end: no diff, no untracked file.
+- **The first build of the chain failed two contracts**, both now fixed in this set (report, section 5, items 17 and
+  18): at 04 GREEN the retained-record contract's pin G6 (`create`'s signature) and at 05 GREEN the timeline-wait
+  contract (a statement between the BCS wait and its `catch (...)`).
+- **Merges** (`merge-check-final.sh` on the final set, private indexes): every non-inventory patch applies to master
+  merged with `task/lr-4j97` and with `task/lr-xwdh`, plain except `06-window-entry-green`, which applies with
+  `--3way` and no conflict.
+- **Formatting**: every changed C++ range passes `clang-format-19 --style=file --dry-run -Werror --lines=A:B`.
+- **The full sweep** of every pure-Python contract (`run-contracts.sh`, 343 files, `rc-final.txt`) on 06 GREEN without
+  the census row, against the sweep of `396a1945e9` (342 files): the same six non-zero as there (device-link-routing
+  77, lifecycle-g1-aba 2, lifecycle-mutations 2, module-dependencies 1, private-carrier-linkage 2, repeat-clean-exit
+  2), fwc rc 0, and one new failure, the prompt-path submit census (rc 1, step 6's gotcha). With the row added (this
+  set): the census `49 passed`, rc 0, and the registration audit rc 0; the new last patch checked with `--cached
+  --check` and applied on 06 RED in a private index, its tree equal to the edited tree (`rebuild-final.sh`). The
+  sweep itself ran once, as the brief allows.
 
-**File scope when drafted (at `e069e698de`):**
-- uch: the copy ring's member, mutex, open mark and pending mark beside `cpu_job_signal_ring_` (6972-6973); the
-  copy acquire beside the job-signal declarations (8454-8485); the gate lookup's comment (8480-8482).
-- uc: `get_copy_job_signal_ring` beside `get_cpu_job_signal_ring` (20667-20684); the copy acquire beside 20694-20713;
-  the gate lookup's answer for the copy queue; the ring's end at 9033, 9095 and 9124.
-- gs: the read pool beside `g_cpu_expert_pools` (2763), its init (7576-7581), its shutdown (6364-6372) and its
-  accessor; the swap, gate sleep and recycle around the BCS wait (117356-117375).
-- cpu-expert-pool: an `init` without the row-worker set and a queue call that takes a window's jobs all or none, or a
-  reader class with both (the drafter's choice, above).
-- mo, moh: the item type, the refusal enum and the window entry point after Task 14c-1's body.
-- A source contract of its own (the checks before queueing, the critical section, the swap before the wait, the
-  unrun-job pins above), and a device case in fmb that proves the reads ran on the pool's threads (each job records
-  its thread id in a fixture-owned word that the case compares with the submitting thread's) and that the copies
-  waited for them (a prologue that sleeps first, made by a private-testing hook, while the case's `dst` must read
-  back the file's bytes), with M-c's throughput line.
-- Not this task: msp (Task 16b's (ii) arm).
+#### Measured by the plan review (host only)
+rv-t14c2-plan-a1, 2026-12-03, on the host only, niced, one process at a time, each run after a hold-file check. The
+chain `PA` + `PS` in the order of "Patches", applied state by state in a detached worktree of `58766ee38c`, each tree
+compared with the ids in `PS`'s parent directory (every one matched):
+- fwc: 03 RED `8 failed, 6 passed`, with its GREEN and inventory `14 passed`; 04 RED `10 failed, 14 passed`, then
+  `24 passed`; 05 RED `9 failed, 24 passed`, then `33 passed`; 05a RED `2 failed, 32 passed`, then `34 passed`; 06 RED
+  `12 failed, 34 passed`, GREEN `46 passed`.
+- The host tests (`g++ -std=c++17 -O2 -Wall -Wextra`, the pool's with `-pthread` and `cpu-row-workers.cpp`): pool
+  RED rc 1 `10 failure(s)`, GREEN rc 0 `OK`; a negative control, the GREEN with its row workers started for one slot,
+  rc 1 with `no row worker read a row of the job: the pool's thread read them all`; book RED rc 1 `5 failure(s)`,
+  GREEN rc 0 `PASS`.
+- At 05a GREEN: the device-signal contract's `--self-test` rc 1 on the code alone (pin J4), rc 0 with the amendment
+  (128 mutants); static-storage `--check` rc 1 before `05a-gate-drop-inventory`, rc 0 after; the retained-record
+  contract's `--self-test` rc 0 (21 mutants); alloc-zone, input-wait and hostpath rc 0. At the last state: the census
+  `49 passed`, timeline-wait `3 passed`, exit-order `21 passed`, fatal-exit `42 passed`, mixed-direct `3 passed`,
+  async-drain, mapped-bounce `--self-test` and the lifecycle contract with `GGML_SYCL_WITNESS_CHECKS=1`: rc 0 each.
+- Every non-inventory patch of `PA` and `PS` applies plain on `e9af983027` (`task/lr-wave3`), save
+  `06-window-entry-green`'s first mo hunk, with `--3way`.
+- The cost of an unpruned gate list in a host model of the copies (the plan review's `probe/gate-cost.cpp`, beside
+  its `review.txt`): 522 windows of 68 items, 9,282,204 `shared_future` copies and 268.5 ms per graph; pruned, 35,496
+  and 10.7 ms; at M-c's 16 windows, 0.5 ms.
+- Not run: no backend build, no device test, and the pool's test under ThreadSanitizer only as the drafter ran it,
+  without the new case.
 
-**Open points, collected:**
-1. M-a and M-b: the lead's measurements, entry conditions of this task.
-2. M-c: this task's own device case confirms `k_file_mapping_read_workers` or changes it.
-3. The read pool's row workers: an `init` form without them, or a reader class (the drafter's choice after reading
-   `CpuRowWorkers`).
-4. How a refusal prints: a count per reason and a line once per reason per process, or another form that does not
-   flood a prompt (the drafter's).
-5. Task 16b's opt-in for worker (i): its re-anchor adds it, unless the lead names an existing switch (none found).
+#### The lead's device arms
+Each once, after the lead's go and a build of the named targets, under `GPU.lock`, with GPU host backing sampled
+before and about 5 s after (`source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib`, abort above ~100 GiB):
+```bash
+source /opt/intel/oneapi/setvars.sh --force
+./scripts/sycl-build.sh test-sycl-pinned-meminfo-control test-sycl-file-mapped-bounce \
+  test-file-mapping-read-plan test-file-mapping-read-pool llama-completion llama-cli
+ctest --test-dir build -R '^(file-mapping-read-plan|file-mapping-read-pool)$' --output-on-failure  # host, no GPU
+ctest --test-dir build -R '^test-sycl-pinned-meminfo-control$' -V      # the control, first, by name
+ctest --test-dir build -R '^test-sycl-file-mapped-bounce$' -V          # every case unmutated, B50 (registration)
+ctest --test-dir build -R '^test-sycl-file-mapped-bounce-mutant-copy-without-read-event$' -V
+ctest --test-dir build -R '^test-sycl-file-mapped-bounce-mutant-window-refusal-uncounted$' -V
+# A default run with the task in it: the two correctness gates of CLAUDE.md, each once, under timeout.
+ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 300 ./build/bin/llama-completion -m /models/mistral-7b-v0.1.Q4_0.gguf \
+  -p '1, 2, 3, 4, 5,' -n 15 --seed 42 --temp 0 > mistral-gate.log 2>&1; echo "rc=$?"
+ONEAPI_DEVICE_SELECTOR=level_zero:1 timeout 900 ./build/bin/llama-cli -m /models/gpt-oss-20b-mxfp4.gguf \
+  -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"medium"}' \
+  --reasoning-format none --reasoning-budget 0 -p 'Count from 1 to 5. Answer with only: 1, 2, 3, 4, 5' \
+  -n 48 --seed 42 --temp 0 > gptoss-gate.log 2>&1; echo "rc=$?"
+```
+The fmb registration pins `ONEAPI_DEVICE_SELECTOR=level_zero:1` and `GGML_SYCL_PINNED_CHUNK_MB=64`; do not add a
+selector to its ctest lines (the two gates carry the B50's).
+Scoring, each needle with its controls:
+- the base run passes (rc 0) and its log carries `[FILE-MAPPED-BOUNCE] window items=3 early=0 jobs=2` (positive: the
+  line exists; negative: no `FAIL [window` line);
+- M-c: exactly 9 `window-throughput` lines (3 arms × 3 spacings; positive: count 9; negative: `grep -c '\[MEM-OPS\] a
+  mapped window'` reads 0 in the `window-throughput` child's output, i.e. no window was refused while measuring), all
+  nine with the same `items=`: 68 is M-b's window; 34 or 16 means the B50's RUNTIME zone or pinned pool held no more,
+  a fact reported with the figures, not a failure;
+- each mutant registration passes only by its `PASS_REGULAR_EXPRESSION` (a mutant that is not killed fails; a VOID or
+  skip fails too, since mutant registrations carry no `SKIP_RETURN_CODE`);
+- the Mistral gate's text starts `1, 2, 3, 4, 5, 6, 7, 8, 9, 10` and stops at 10, and `grep -cx '1, 2, 3, 4, 5'
+  gptoss-gate.log` reads 1 (the answer line alone: the echoed prompt ends with the same digits). They check a default
+  run's tokens with the graph entry's scope in place, and with the read pools wherever the placement gives a device
+  host experts.
+The device cases load no model; the two gates do, with no `-ngl` (the cache places every weight). A production M-c
+needs Task 16b: today a load with mapped host experts runs them on the CPU and bounces nothing. The vehicle that gives
+mapped host experts is Qwen3.8 on the B70 with `GGML_SYCL_HOST_RESERVE_MB=32768` (`$S/lazy-reclaim/l0b-step2.sh`),
+whose log proves it with the line
+(`$S/lazy-reclaim/l0b-step2-fb46a3c4e/QM0.err` line 258): `[PLACEMENT] routed host experts stay mapped, so prompts run
+them on the CPU: the pinned plan's 57344.0 MB of host memory exceeds the 32768.0 MB budget, ...; 51811.5 MB of experts
+go back to the mapping, and 119.5 MB of window-ring room stays held.` After Task 16b, that vehicle with Task 16b's
+opt-in is M-c's production arm.
+
+#### What it leaves for Task 16b (`llama.cpp-a9gt`)
+- **The call**, once per window with mapped items, in `stage_window` (msp 492-599 at the base):
+  ```cpp
+  ggml_sycl::file_mapping_read_pool * pool = ggml_sycl_file_mapping_read_pool(device);
+  std::vector<sycl::event>            copied;
+  const ggml_sycl::mem_copy_window_refusal why =
+      pool ? ggml_sycl::mem_copy_from_file_mapping_window_async(items, stage, *pool, cache.get_bcs_queue(), &copied) :
+             ggml_sycl::mem_copy_window_refusal::POOL_INACTIVE;
+  ```
+  with `items` in ascending stage order (each `stage_offset` from the window's running sum, rounded up to 256), and one
+  stage per window from `mem_copy_file_mapping_stage_alloc` (Task 14c-1), held until every event in `copied` completes
+  (the stage table keeps them, msp 586).
+- **The opt-in**: Task 16b's own switch, off by default (ruling B, c-3vqy), catalogued in sycl-env-vars.md. With this
+  task merged, Task 16b's default may be worker (ii); worker (i) stays the fallback.
+- **The fallback**: on any refusal, the same items through Task 14c-1's body with the same stage, one call per item
+  (worker (i)), counted by Task 16b; or the items skipped (`n.exhausted`) when the stage itself was refused. Before
+  that fallback runs while a graph records, `llama.cpp-ezjx` must be decided (decision 3).
+- **The counters it reads**: `mem_copy_window_refusal_count(reason)` for each reason; the pool's `stats_now()` (jobs,
+  start lag, read time) for its trace line; its own fallback count. The outside-materialization counter
+  (`unified_cache_file_mapped_device_copies_outside_materialization`) stays still only if `stage_window` opens the
+  materialization scope around the call: the note runs on the submitting thread.
+
+#### Re-anchor after 4j97 and xwdh merge
+- Both are merged in `task/lr-wave3` (tip `e9af983027` at the plan review: master `58766ee38c` with `task/lr-4j97`,
+  `task/lr-xwdh` and `task/lr-w8xp`, their conflict in mo resolved there). Re-anchor on that tree, not on the branch
+  tips. Every non-inventory patch of `PA` and `PS` applies there plain (checked with a private index), save
+  `06-window-entry-green`'s first mo hunk: both branches add an include beside `common.hpp` (4j97
+  `stage-trace-sampling.hpp`, xwdh `scratch-test-mutant.hpp`). `git apply --3way` resolves it cleanly; the include
+  list stays sorted: `common.hpp`, `file-mapping-read-pool.hpp`, `ggml-impl.h`, `scratch-test-mutant.hpp`,
+  `stage-trace-sampling.hpp`, `sycl-kernel-profiler.hpp`.
+- This section's cites move on that tree by: gs 0; uc +5 at 9066, 9128 and 9157, +13 at 19638 and from 20482 to
+  21334; uch 0 at 11, 47 and 5030, +2 at 7095, +13 at 8643; mo 0 at 3, +2 at 105, +33 at 957 and 1011, +44 at 1352,
+  +45 at 1380, +51 at 1455; moh +3 at 108.
+- The refusal line's class is 4j97's (a count per reason and a logarithmic line), with its own rule
+  (`mem_copy_window_refusal_line_due`): nothing to change after 4j97.
+- After xwdh: step 7's mutant values are 40 and 41 and fwc reads every source through `resolve_mutants`.
+- The inventory patches are line moves: regenerate on the merged sources instead of applying them.
+
+#### Measurements (the lead's)
+- **M-a, taken** (the lead, 2026-12-03, each arm once; tracker comment c-21e6; folded into the plan by `8013afd238`,
+  kept here as written there). The probe counts every `stage_window` call and every call during which
+  `ggml_sycl_graph_recording_active()` or `ggml_sycl_graph_recording_this_thread()` is true (a scratch commit on
+  `396a1945e9`'s tree, on no branch).
+  - Qwen3.8 on the B70, the deep prompt (4065 tokens), `-n 16`, host experts pinned and the stream ring on: at least
+    4096 calls (M-b counted 4146 windows on the same vehicle), none while a graph recorded, in prompt processing or in
+    decode. Positive control: the probe string is in the library and printed 25 lines.
+  - Inkling on the B70, the same prompt, `-c 8192`: no call at all. The model fits the card, every expert is on the
+    device and there is no stream ring, so this arm measures nothing: "not reached", not "does not record".
+  - What it decides: the pool-thread worker can serve `stage_window` on the one vehicle where the stream phase exists
+    today. The design keeps its refusal for a recording: it costs nothing and covers what was not measured (host
+    experts on the B50, the opt-in block graphlets, which record around MoE ops).
+- **M-b** (c-dai6), as recorded in the design: Qwen3.8 on the B70 at `396a1945e9`, the deep prompt (4065 tokens),
+  `-n 16`, `-v`, `GGML_SYCL_MOE_EXEC_TRACE=2`, a build running beside it; host experts pinned for the window ring that
+  day (52510.3 MB), so `bounced` is 0 by construction.
+  - `GGML_SYCL_CPU_EXPERT_TRACE` does not exist in the tree; the pool's wake is read from the window gaps.
+  - Per graph: 474 to 522 windows, 28182 to 31308 items of 921600 bytes, 24.8 to 27.5 GB, 2.2 to 3.0 s.
+  - Per window: 68 items and 62.7 MB at the median; `submit_us` median 1371, p90 1571, p99 3103; `copy_us` median
+    2094, p90 2661; `readers_wait_us` 0; `start_lag_us` median 584, p90 12850.
+  - In-layer gap: median 2004 us, p90 10881; at a layer change median 21516; 2258 of 4136 gaps over 2000 us, 944
+    over 4000 us, 793 over 10000 us.
+  - It decided: worker (i) is not the default (89 us per mapped Qwen expert warm × 68 ≈ 6.1 ms against a 2.1 ms window);
+    three readers are the floor; one read per window gives about 500 entries per graph.
+  - Not measured: the bounced count and a mapped read's real time, Inkling, the B50.
+- **M-c**: step 7's `window-throughput` case (fixture-driven), then Task 16b's production arm.
+
+#### Patches
+Fifteen patches in `PA` (2.2 MB, 2.1 MB of it the three inventory regenerations), one per state, and six in `PS`, the
+plan review's: three replace `PA`'s REDs of steps 2, 3 and 5, and three are step 5a. Each is `git diff --binary`
+between two tree ids built in a private index, and each was checked with `git apply --check` on the state before it
+and applied in a worktree of the base, where the tree after it matched. Apply them in this order on `58766ee38c`
+(`git apply --check "$D/<name>.patch" && git apply "$D/<name>.patch"`, `D` the directory named). The tree after each
+(`git add -A` into a private index, then `git write-tree`), first ten characters:
+- `00-base` `3bd7dbe38e`
+- `01-read-plan-red` `e262c32f99`, `01-read-plan-green` `b6dff9b49f` (`PA`)
+- `02-read-pool-red` `8bf5e08d09` (`PS`), `02-read-pool-green` `ce9d56cf04` (`PA`)
+- `03-pool-lifetime-red` `2370d205ea` (`PS`), `03-pool-lifetime-green` `b7baa1871b`, `03-pool-lifetime-inventory`
+  `dca57eb918` (`PA`)
+- `04-copy-ring-red` `0354dd44ea`, `04-copy-ring-green` `cc3615852f`, `04-copy-ring-inventory` `e4e348d3ca` (`PA`)
+- `05-flush-recycle-red` `105b306d7a` (`PS`), `05-flush-recycle-green` `61c427925f`, `05-flush-recycle-inventory`
+  `748ea73e5e` (`PA`)
+- `05a-gate-drop-red` `6c651c93cf`, `05a-gate-drop-green` `776ee2269c`, `05a-gate-drop-inventory` `31d5e90483` (`PS`)
+- `06-window-entry-red` `d28d1d82d7`, `06-window-entry-green` `a8056ec0c9` (`PA`)
+
+The full ids are in `trees.txt` in `PS`'s parent directory; `PA`'s own `trees.txt` lists the drafter's chain, whose
+trees differ from these from `02-read-pool-red` on. A step's GREEN commit carries its `-green` and `-inventory`
+patches together. Each `-inventory` patch is the CSV the audit writes at that step's sources: on any base but this
+one, run the audit (step 3, "Inventory") instead of applying it. Step 7 is code in this section, not a patch.
 
 ---
 
