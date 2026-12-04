@@ -2723,6 +2723,9 @@ inline void host_zone_commit_terms_round(host_zone_commit_terms & terms) {
     terms.rounding         = committed - terms.zones() - terms.runtime;
 }
 
+// The pinned KV zone's floor: the least the configure step commits for it, whatever the plan records.
+constexpr size_t host_zone_kv_min_bytes = 64ull * 1024ull * 1024ull;
+
 // The pinned KV zone's size for `plan`, which the load's zone sizing records as host_zone_kv_bytes
 // (populate_host_zone_sizing()): its 64 MiB floor, whatever host-tier KV `plan` has. Host-tier KV is on HOST_CPU
 // (SYCL_KV_Host), never in the pinned KV zone, so a zone sized to it would be pinned memory nothing uses, and the
@@ -2730,7 +2733,7 @@ inline void host_zone_commit_terms_round(host_zone_commit_terms & terms) {
 // debug overrides put KV in this zone, and the tier layout that honours them grows the zone itself.
 inline size_t placement_plan_host_zone_kv_size(const placement_plan & plan) {
     (void) plan;
-    return 64ull * 1024ull * 1024ull;
+    return host_zone_kv_min_bytes;
 }
 
 // The host bytes configuring `plan`'s zones commits on a fresh pinned pool of `chunk_bytes` chunks, with
@@ -2740,7 +2743,6 @@ inline size_t placement_plan_host_zone_kv_size(const placement_plan & plan) {
 inline host_zone_commit_terms placement_plan_host_zone_commit_terms(const placement_plan & plan,
                                                                     size_t                 onednn_live_bytes,
                                                                     size_t                 chunk_bytes) {
-    constexpr size_t       k_min_kv_zone_bytes      = 64ull * 1024ull * 1024ull;
     constexpr size_t       k_scratch_headroom_bytes = 32ull * 1024ull * 1024ull;
     host_zone_commit_terms terms;
     terms.onednn_live = onednn_live_bytes;
@@ -2769,7 +2771,7 @@ inline host_zone_commit_terms placement_plan_host_zone_commit_terms(const placem
         terms.weight       = plan.host_zone_weight_bytes -
                        std::min(plan.host_zone_weight_bytes, plan.host_zone_loader_bytes) + terms.loader_zone;
     }
-    terms.kv      = std::max(plan.host_zone_kv_bytes, k_min_kv_zone_bytes);
+    terms.kv      = std::max(plan.host_zone_kv_bytes, host_zone_kv_min_bytes);
     terms.staging = plan.host_zone_staging_bytes;
     terms.scratch =
         std::max(plan.host_zone_scratch_bytes,

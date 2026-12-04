@@ -1720,6 +1720,74 @@ def test_mutation_host_room_refusal_names_device_minus_one_is_witnessed() -> Non
                       "the host-room refusal's device unguarded")
 
 
+POPULATE_HOST_ZONE_SIZING_SIGNATURE = "static void populate_host_zone_sizing("
+MULTI_DEVICE_PLAN_SIGNATURE = (
+    "placement_plan compute_multi_device_plan(const std::vector<device_budget> &         device_budgets,")
+
+
+def host_kv_zone_sizing_violations(cache_cpp: str) -> list[str]:
+    """Host-tier KV is on HOST_CPU (Inkling Task 31b), so the pinned KV zone sits at its floor.
+
+    populate_host_zone_sizing() records the KV zone through placement_plan_host_zone_kv_size(plan), and no
+    host_zone_ term there reads kv_host_bytes. compute_multi_device_plan() records in kv_host_bytes only the KV of the
+    layers it put on the host: its one plain assignment is the reset to 0, so the whole model's KV is never written
+    there to size the zone.
+    """
+    violations: list[str] = []
+    sizing = function_or_none(cache_cpp, POPULATE_HOST_ZONE_SIZING_SIGNATURE)
+    if sizing is None:
+        violations.append("populate_host_zone_sizing() not found")
+    else:
+        code = strip_comments(sizing)
+        if not re.search(r"plan\.host_zone_kv_bytes\s*=\s*placement_plan_host_zone_kv_size\(\s*plan\s*\)\s*;", code):
+            violations.append("populate_host_zone_sizing() does not size the KV zone with "
+                              "placement_plan_host_zone_kv_size(plan)")
+        for m in re.finditer(r"plan\.host_zone_\w+\s*=(?!=)[^;]*;", code):
+            if "kv_host_bytes" in m.group(0):
+                violations.append("a host zone term in populate_host_zone_sizing() reads kv_host_bytes: " +
+                                  " ".join(m.group(0).split()))
+    multi = function_or_none(cache_cpp, MULTI_DEVICE_PLAN_SIGNATURE)
+    if multi is None:
+        violations.append("compute_multi_device_plan() not found")
+    else:
+        for m in re.finditer(r"plan\.kv_host_bytes\s*=(?!=)\s*([^;]*);", strip_comments(multi)):
+            if m.group(1).strip() != "0":
+                violations.append("compute_multi_device_plan() assigns kv_host_bytes more than its host layers' KV: " +
+                                  " ".join(m.group(0).split()))
+    return violations
+
+
+def test_host_kv_zone_sizing() -> None:
+    assert host_kv_zone_sizing_violations(UNIFIED_CACHE_CPP.read_text()) == []
+
+
+def test_mutation_kv_zone_sized_to_host_tier_kv_is_witnessed() -> None:
+    cpp = UNIFIED_CACHE_CPP.read_text()
+    mutated = cpp.replace("plan.host_zone_kv_bytes      = placement_plan_host_zone_kv_size(plan);",
+                          "plan.host_zone_kv_bytes      = std::max<size_t>(k_min_zone_bytes, plan.kv_host_bytes);", 1)
+    _assert_witnessed(cpp, mutated, host_kv_zone_sizing_violations, "reads kv_host_bytes",
+                      "the KV zone sized to the host-tier KV")
+    _assert_witnessed(cpp, mutated, host_kv_zone_sizing_violations, "does not size the KV zone",
+                      "the KV zone sized without the helper")
+
+
+def test_mutation_multi_device_plan_records_the_whole_kv_is_witnessed() -> None:
+    cpp = UNIFIED_CACHE_CPP.read_text()
+    body = function(cpp, MULTI_DEVICE_PLAN_SIGNATURE)
+    anchor = "    plan.per_device_non_kv_mmid_vram = plan.per_device_vram;\n"
+    assert body.count(anchor) == 1, "the multi-device plan's anchor moved"
+    block = ("    if (plan.kv_host_bytes == 0 && kv_info.valid()) {\n"
+             "        size_t total_kv = 0;\n"
+             "        for (uint32_t il = 0; il < kv_info.n_layer; ++il) {\n"
+             "            total_kv += kv_info.kv_bytes_for_layer(il);\n"
+             "        }\n"
+             "        plan.kv_host_bytes = total_kv;\n"
+             "    }\n\n")
+    mutated = cpp.replace(body, body.replace(anchor, block + anchor, 1), 1)
+    _assert_witnessed(cpp, mutated, host_kv_zone_sizing_violations, "more than its host layers' KV",
+                      "the multi-device plan's whole-KV block restored")
+
+
 def test_mutation_mmid_refusal_quotes_c_is_witnessed() -> None:
     cpp = GGML_SYCL_CPP.read_text()
     mutated = cpp.replace("        if (plan_over_budget) {\n            const uint32_t fits",

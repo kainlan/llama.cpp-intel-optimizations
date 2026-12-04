@@ -43080,25 +43080,6 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
         }
     }
 
-    // The multi-device plan places all KV on-device (kv_host_bytes = 0) because it
-    // assumes all GPUs are available. At runtime ONEAPI_DEVICE_SELECTOR may restrict
-    // execution to a single device, causing KV to spill to host. Size the KV zone
-    // conservatively: the full KV footprint across all layers, so the host zone is
-    // always large enough regardless of runtime GPU availability.
-    if (plan.kv_host_bytes == 0 && kv_info.valid()) {
-        // llama.cpp-3aos: a real sum over every layer's own KV bytes, not
-        // "n_full_attn_layers x one representative full layer + n_swa_layers
-        // x one representative SWA layer" -- that uniform-per-class product
-        // is wrong the moment a model's layers of the same class don't all
-        // share one width (Gemma 4 E4B), or some layers hold no KV at all
-        // (SHARED, charged 0 by kv_bytes_for_layer()).
-        size_t total_kv = 0;
-        for (uint32_t il = 0; il < kv_info.n_layer; ++il) {
-            total_kv += kv_info.kv_bytes_for_layer(il);
-        }
-        plan.kv_host_bytes = total_kv;
-    }
-
     plan.per_device_non_kv_mmid_vram = plan.per_device_vram;
     for (uint32_t layer = 0; layer < plan.kv_layer_count(); ++layer) {
         const int owner = plan.get_kv_device(static_cast<int>(layer));

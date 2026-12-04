@@ -19007,8 +19007,7 @@ static void ggml_sycl_plan_dry_run_record(uint32_t                              
     line("HOST", "expected_host", out.expected_host);
     line("HOST", "host_budget", out.host_budget);
     // The plan's own host-KV field, printed as recorded: the KV of the layers the plan put on the host, which the
-    // charged figure above includes. A multi-device plan that put none there records the whole model's KV in it, to
-    // size the KV zone for a run restricted to fewer devices, and the charged figure does not include that.
+    // charged figure above includes.
     line("HOST", "kv_host_bytes", plan.kv_host_bytes);
     for (int b = 0; b < GGML_SYCL_PLAN_DRY_RUN_BACKING_COUNT; ++b) {
         GGML_LOG_INFO("[PLAN-DRY-RUN] plan=%u device=%d RESIDENCY backing=%s count=%" PRIu64 " bytes=%" PRIu64
