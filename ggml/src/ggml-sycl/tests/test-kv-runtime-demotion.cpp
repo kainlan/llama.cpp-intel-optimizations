@@ -3292,8 +3292,9 @@ static int case_t31b_host_room_refit() {
 
 // Inkling Task 31b: the budget path's demotion (plan_runtime_kv_demotion) counts every host-tier layer of its input
 // against the host room, the ones already on the host tier as well as the ones it demotes, and plan_device_kv_fit
-// counts the host tier but not another device's layers. Mutants: a host need of the demoted layers alone (fits at 4 GiB);
-// another device's layers counted as host-tier (the device fit refuses at its exact room).
+// counts the host tier but not another device's layers. Mutants:
+// a host need of the demoted layers alone (fits at 4 GiB); another device's layers counted as host-tier (the device fit
+// refuses at its exact room).
 static int case_t31b_host_room_budget_path() {
     const size_t   gib   = 1024ull * 1024ull * 1024ull;
     const size_t   slack = kv_host_alloc_slack_per_layer;
