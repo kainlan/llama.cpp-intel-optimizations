@@ -1027,6 +1027,29 @@ arm_result leg_k() {
     return r;
 }
 
+// The load's sizing of the pinned KV zone (Inkling Task 31b): its 64 MiB floor whatever host-tier KV the plan has.
+// Host-tier KV is on HOST_CPU (SYCL_KV_Host) since Task 31a, so a zone sized to it is pinned memory nothing uses, and
+// the transaction's host room would take it off twice: once as pinned growth, once as the KV's own need.
+// Engagement: the plan carries host-tier KV well past the floor. Mutant: the zone sized to the host KV again (256 MiB).
+arm_result leg_z() {
+    arm_result     r;
+    placement_plan plan = replan_fixture_plan();
+    for (int layer = 0; layer < 4; ++layer) {
+        plan.kv_device[layer] = -1;  // every layer's KV on the host tier
+    }
+    plan.kv_per_layer = 64 * MiB;
+    plan.refresh_kv_byte_totals();
+    if (plan.kv_host_bytes != 256 * MiB) {
+        void_arm(r, "the plan does not carry 256 MiB of host-tier KV: " + num(plan.kv_host_bytes));
+        return r;
+    }
+    const size_t zone = placement_plan_host_zone_kv_size(plan);
+    expect(r, zone == 64 * MiB,
+           "the load sized the pinned KV zone to " + num(zone) + " for " + num(plan.kv_host_bytes) +
+               " of host-tier KV, want its 64 MiB floor");
+    return r;
+}
+
 // The runtime MMID re-plan re-records the terms its host pool grows (th32 §4.2). The re-plan runs on a recorded plan
 // with one executing expert and no workspace yet, at the context's micro-batch: its demand's host pool goes into the
 // WEIGHT zone, whose term the pool is (host_weight_zone_terms::mmid_host_pool; the growth tail of
@@ -1241,6 +1264,7 @@ int main(int argc, char ** argv) {
         { "plan terms: the commit terms are what configuring the zones commits",                  leg_t },
         { "zone check: growth past the plan logs one [HOST-PLAN-BUG] naming both numbers",        leg_c },
         { "re-plan, KV: the KV refresh carries host KV on HOST_CPU, not in the pinned KV zone",   leg_k },
+        { "load, KV zone: the load sizes the pinned KV zone at its floor, whatever the host KV",  leg_z },
         { "re-plan, MMID: the runtime MMID re-plan re-records its host pool growth",              leg_m },
         { "sample: host_ledger_sample aborts with a witnessed lock held, the replan token aside", leg_w },
     };

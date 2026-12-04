@@ -3293,8 +3293,8 @@ static int case_t31b_host_room_refit() {
 // Inkling Task 31b: the budget path's demotion (plan_runtime_kv_demotion) counts every host-tier layer of its input
 // against the host room, the ones already on the host tier as well as the ones it demotes, and plan_device_kv_fit
 // counts the host tier but not another device's layers. Mutants:
-// a host need of the demoted layers alone (fits at 4 GiB); another device's layers counted as host-tier (the device fit
-// refuses at its exact room).
+// a host need of the demoted layers alone (fits at 4 GiB plus four slacks); another device's layers counted as
+// host-tier (the device fit refuses at its exact room); a largest-context search that quotes a context when none fits.
 static int case_t31b_host_room_budget_path() {
     const size_t   gib   = 1024ull * 1024ull * 1024ull;
     const size_t   slack = kv_host_alloc_slack_per_layer;
@@ -3315,9 +3315,10 @@ static int case_t31b_host_room_budget_path() {
     CHECK_EQ(unplanned.demoted_layers.size(), 4, "t31b budget: four layers demote");
     CHECK_EQ(unplanned.host_need_bytes, 5 * gib + 5 * slack, "t31b budget: the already-host layer is in the need");
 
-    in.host_room                    = 4 * gib;
+    in.host_room                    = 4 * gib + 4 * slack;
     const kv_demotion_result short_ = plan_runtime_kv_demotion(in);
-    CHECK(!short_.fits && !short_.host_fits, "t31b budget: 4 GiB of room does not hold 5 GiB of host-tier KV");
+    CHECK(!short_.fits && !short_.host_fits,
+          "t31b budget: room for the four demoted layers does not hold the already-host one too");
     CHECK_EQ(short_.vram_bytes_after, 5 * gib, "t31b budget: the VRAM side still fits; the host room refuses");
     const uint32_t fits = kv_largest_fitting_n_ctx(in, n_ctx);
     CHECK(fits >= 256 && fits % 256 == 0 && fits < n_ctx, "t31b budget: a context of 256 or more fits");
@@ -3351,7 +3352,13 @@ static int case_t31b_host_room_budget_path() {
     // kv_layer_bytes_at_n_ctx: a full-attention layer scales with the context, rounded up; an SWA layer is held.
     const std::vector<size_t> scaled = kv_layer_bytes_at_n_ctx({ 2 * gib, 3, 7 }, { 0, 0, 1 }, 1048576, 524288);
     CHECK(scaled == std::vector<size_t>({ gib, 2, 7 }), "t31b: full-attention scales (rounded up), SWA is held");
-    case_figure("about -c %u fits 4 GiB of host room", fits);
+
+    // No context fits a room below one layer's slack, and a context of 256 has no smaller step: both answer 0.
+    in.host_room = slack - 1;
+    CHECK_EQ(kv_largest_fitting_n_ctx(in, n_ctx), 0u, "t31b budget: no context of 256 or more fits: 0");
+    in.host_room = SIZE_MAX;
+    CHECK_EQ(kv_largest_fitting_n_ctx(in, 256), 0u, "t31b budget: n_ctx 256 has no smaller step: 0");
+    case_figure("about -c %u fits 4 GiB plus four slacks of host room", fits);
     return 0;
 }
 

@@ -2723,6 +2723,13 @@ inline void host_zone_commit_terms_round(host_zone_commit_terms & terms) {
     terms.rounding         = committed - terms.zones() - terms.runtime;
 }
 
+// The pinned KV zone's size for `plan`, which the load's zone sizing records as host_zone_kv_bytes
+// (populate_host_zone_sizing()).
+inline size_t placement_plan_host_zone_kv_size(const placement_plan & plan) {
+    constexpr size_t k_min_kv_zone_bytes = 64ull * 1024ull * 1024ull;
+    return std::max<size_t>(k_min_kv_zone_bytes, plan.kv_host_bytes);
+}
+
 // The host bytes configuring `plan`'s zones commits on a fresh pinned pool of `chunk_bytes` chunks, with
 // `onednn_live_bytes` of oneDNN scratch already reserved (the SCRATCH zone's floor), and those two inputs. All zero but
 // the inputs when the plan has no entries, as the configure step then configures nothing. Inline, as is the re-record
