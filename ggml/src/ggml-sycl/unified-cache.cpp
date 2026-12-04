@@ -31308,15 +31308,15 @@ bool moe_preallocate_inference_buffers(int device_id, const moe_buffer_params & 
         return true;  // Already done.
     }
 
-    const int    n_tables          = params.n_moe_layers * std::max(params.n_moe_tensors, 1);
-    const size_t table_bytes       = static_cast<size_t>(params.n_experts) * sizeof(void *);
-    const size_t total_table_bytes = static_cast<size_t>(n_tables) * table_bytes;
-
-    // IDs staging: n_expert_used * max_batch * sizeof(int32_t)
-    const size_t ids_bytes =
-        static_cast<size_t>(params.n_expert_used) * static_cast<size_t>(params.max_batch) * sizeof(int32_t);
-    const size_t compact_bytes =
-        static_cast<size_t>(params.n_expert_used) * static_cast<size_t>(params.max_batch) * sizeof(void *);
+    const int                        n_tables    = params.n_moe_layers * std::max(params.n_moe_tensors, 1);
+    const size_t                     table_bytes = static_cast<size_t>(params.n_experts) * sizeof(void *);
+    // The four sizes come from the function test-moe-control-plan holds against the plan's MoE CONTROL term.
+    const moe_inference_buffer_bytes sizes       = moe_inference_buffer_bytes_for(
+        static_cast<size_t>(std::max(n_tables, 0)), params.n_experts, params.n_expert_used, params.max_batch);
+    const size_t total_table_bytes = sizes.tables;
+    const size_t ids_bytes         = sizes.ids;
+    const size_t compact_bytes     = sizes.compact;
+    const size_t flag_bytes        = sizes.missing;
 
     GGML_LOG_INFO(
         "[MOE-PREALLOC] device %d: n_tables=%d table_bytes=%zu "
@@ -31330,12 +31330,17 @@ bool moe_preallocate_inference_buffers(int device_id, const moe_buffer_params & 
             return false;
         }
         alloc_request req{};
-        req.queue            = &cache->get_bcs_queue();
-        req.device           = device_id;
-        req.size             = bytes;
-        req.intent.role      = alloc_role::CONTROL;
-        req.intent.category  = runtime_category::CONTROL;
-        req.intent.cohort_id = tag;
+        req.queue                                     = &cache->get_bcs_queue();
+        req.device                                    = device_id;
+        req.size                                      = bytes;
+        req.intent.role                               = alloc_role::CONTROL;
+        req.intent.category                           = runtime_category::CONTROL;
+        req.intent.cohort_id                          = tag;
+        // The plan's MoE CONTROL term put these bytes in the RUNTIME zone, and the consumers read them as device
+        // memory: a miss is refused by name, never placed on the host or outside the zones.
+        req.intent.constraints.must_device            = true;
+        req.intent.constraints.prefer_vram_zone       = vram_zone_id::RUNTIME;
+        req.intent.constraints.forbid_vram_zone_spill = true;
 
         alloc_handle moe_owner{};
         if (!unified_alloc(req, &moe_owner) || !moe_owner.ptr) {
@@ -31404,10 +31409,10 @@ bool moe_preallocate_inference_buffers(int device_id, const moe_buffer_params & 
         }
 
         bool missing_on_device = false;
-        if (!allocate_moe_handle(sizeof(int), "moe_compact_missing", bufs.compact_missing_handle, missing_on_device)) {
+        if (!allocate_moe_handle(flag_bytes, "moe_compact_missing", bufs.compact_missing_handle, missing_on_device)) {
             GGML_LOG_ERROR("[MOE-PREALLOC] failed to allocate compact missing flag\n");
         } else {
-            bufs.compact_missing_bytes     = sizeof(int);
+            bufs.compact_missing_bytes     = flag_bytes;
             bufs.compact_missing_on_device = missing_on_device;
         }
     }
@@ -31437,7 +31442,7 @@ void * moe_get_expert_ptr_table(int device_id, int table_index) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return nullptr;
     }
-    // No lock needed — read-only after initialization.
+    // No lock: written before the device's first graph reads it, and freed only when no model is live.
     const moe_inference_buffers & bufs = g_moe_buffers[device_id];
     if (!bufs.initialized || !bufs.expert_ptr_tables_handle || !bufs.expert_ptr_tables_handle->valid()) {
         return nullptr;
@@ -31457,7 +31462,7 @@ void * moe_get_ids_staging(int device_id, size_t needed_bytes) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return nullptr;
     }
-    // No lock needed — read-only after initialization.
+    // No lock: written before the device's first graph reads it, and freed only when no model is live.
     const moe_inference_buffers & bufs = g_moe_buffers[device_id];
     if (!bufs.initialized || !bufs.ids_staging_handle || !bufs.ids_staging_handle->valid()) {
         return nullptr;
@@ -31503,13 +31508,14 @@ void moe_free_inference_buffers(int device_id) {
         return;
     }
 
-    std::lock_guard<std::mutex> lock(g_moe_buffers_mutex);
-    moe_inference_buffers &     bufs = g_moe_buffers[device_id];
-    if (!bufs.initialized) {
-        return;
+    // The handles are taken out under the lock and dropped after it, so the cache's free path never runs under it
+    // (the oneDNN pair's release frees the same way).
+    moe_inference_buffers released;
+    {
+        std::lock_guard<std::mutex> lock(g_moe_buffers_mutex);
+        released                 = std::move(g_moe_buffers[device_id]);
+        g_moe_buffers[device_id] = {};
     }
-
-    bufs = {};  // Reset to zero state.
 }
 
 // === VRAM Arena Implementation ===
@@ -34353,6 +34359,10 @@ unified_cache_last_release unified_cache::release_for_no_live_model(const char *
         // The pooled Graph scratch is sized for the last model's attention shape. Its blocks lie outside the arena.
         onednn_graph_scratch_reclaim_pool("last release");
 #endif
+        // The MoE inference buffers (the tables, the ids staging, the compact list and its flag) are the RUNTIME
+        // zone's planned CONTROL term, sized for the last model. Nothing reads them once no model is live and the
+        // barrier above is done, and kept they would hold the arena; the next model's first graph allocates its own.
+        moe_free_inference_buffers(dev_id);
         // The frees queued behind device events, the releases' own and any the model left, run in the existing drain,
         // after the releases and before the teardown; behind the barrier waited above, every listed room goes too.
         process_deferred_frees_public(reclaim_scope::ALL_READY);

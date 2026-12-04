@@ -3434,11 +3434,11 @@ L0, and a failed revalidation under L0 is a bug, not a race.
       (`unified-cache.cpp:22176`, the lambda; `:22203`, the tables). Row 73
       (`ggml_sycl_ensure_moe_ptr_table`, `ggml-sycl.cpp:56499`) slices its table part
       (`:56538-56540`), the ids staging is read at `:57592` and `:60689`, and the compact
-      pointers and the missing flag at `mmvq.cpp:16602` and `:16636`. At master those are raw
-      device allocations outside the arena, never freed (§M20.3, .4). 7.14 cited the
-      `moe_transient_ptr_table` cohort (`ggml-sycl.cpp:7645`) as the tables' home; that cohort
-      is the host-pinned source of the H2D copy, whose destination is row 73's table, the
-      row-134 slice. One owner per byte (rulings §M26 I-3):
+      pointers and the missing flag at `mmvq.cpp:16602` and `:16636`. Until Task 21d (the
+      interim below) those were raw device allocations outside the arena, never freed
+      (§M20.3, .4). 7.14 cited the `moe_transient_ptr_table` cohort (`ggml-sycl.cpp:7645`) as
+      the tables' home; that cohort is the host-pinned source of the H2D copy, whose
+      destination is row 73's table, the row-134 slice. One owner per byte (rulings §M26 I-3):
       - **the tables are `moe_ptr_table`'s alone (rulings §Z15),** and row 134's MODEL block is
         k × stride only, one per (model, device), drawn inside the load before `finalize_end`
         (rulings §M26a I-1). 23mk's design converts row 134, and this design cites it.
@@ -3495,6 +3495,19 @@ L0, and a failed revalidation under L0 is a bug, not a race.
         and 49408 B. The load-stage publish at `unified-cache.cpp:27428`, gated by
         `GGML_SYCL_MOE_CONTROL_CONSUMER` to a valid zero, stays a zero in every commit and is
         not a charge.
+      - **interim, until the landing set (lead ruling 2026-12-03, Task 21d, llama.cpp-75zh):**
+        the code publishes the whole `base_context_control_layout` total as the MoE CONTROL
+        requirement since llama.cpp-dimc (`moe_control_requirement_from_layout` has no
+        consumer gate), and the RUNTIME zone holds it. Until the §M28 (3) set lands, row 134's
+        block (the tables, the ids, the compact list and its flag, one per device) is that
+        term's tenant: `moe_preallocate_inference_buffers` sizes it from the layout and asks
+        for it as `must_device` RUNTIME requests with `forbid_vram_zone_spill`, and
+        `release_for_no_live_model` drops it. This amends §M17a (the publish is not zero) and
+        §M28 (3)'s transition clause (the non-table parts are planned RUNTIME bytes in the
+        interim, not unconverted master bytes). The end state stands: the set shrinks the
+        block to k × stride per (model, device), moves the ids to row 75 and the list and flag
+        to the `moe_control` slot, and lowers the published term to the tables' bytes in the
+        same change.
 
       **The end states, in exact bytes (rulings §M20.1).** The display flips with the table
       count, so H3 and H7ap pre-register bytes, never one-decimal MiB. On the B50 merge-gate

@@ -9,7 +9,6 @@
     {"code": "B-TIER", "key": "ggml-sycl.cpp::ggml_sycl_pool_leg::alloc::declaration:req:45b169f0#0"},
     {"code": "B-TIER", "key": "ggml-sycl.cpp::ggml_sycl_tp_alloc_tmp::declaration:req:79e6d088#0"},
     {"code": "B-TIER", "key": "unified-cache.cpp::lambda in materialize_moe_mmid_workspaces_impl::declaration:request:a3b74aca#0"},
-    {"code": "B-TIER", "key": "unified-cache.cpp::lambda in moe_preallocate_inference_buffers::declaration:req:057a6bbf#0"},
     {"code": "B-TIER", "key": "unified-cache.cpp::unified_cache_allocate::declaration:req:9d5e67de#0"},
     {"code": "C-COHORT", "key": "ggml-sycl.cpp::ggml_backend_sycl_buffer_type_alloc_buffer::declaration:tp_req:dbd7b739#0"},
     {"code": "C-COHORT", "key": "ggml-sycl.cpp::test_moe_storage_handle_first_route_and_negatives::declaration:host_req:0f1ce973#0"},

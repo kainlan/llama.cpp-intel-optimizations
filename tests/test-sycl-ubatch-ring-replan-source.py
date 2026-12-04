@@ -941,8 +941,14 @@ def test_reserve_pp_moe_onednn_scratch_spill_flag_has_a_mutation_witness():
     the forbid_vram_zone_spill assignment being removed."""
     raw = CACHE_CPP
     line = "        req.intent.constraints.forbid_vram_zone_spill = true;\n"
-    assert raw.count(line) == 1, f"expected exactly one occurrence, found {raw.count(line)}"
-    mutated_raw = raw.replace(line, "", 1)
+    # Counted and deleted inside the reservation only: other requests in the file forbid the spill on a line of the
+    # same indentation (the MoE inference buffers' request does).
+    start = raw.find(_RESERVE_PP_MOE_START)
+    end = raw.find(_RELEASE_RING_START, start)
+    assert start != -1 and end != -1, "witness anchors: the reservation's bounds"
+    region = raw[start:end]
+    assert region.count(line) == 1, f"expected exactly one occurrence, found {region.count(line)}"
+    mutated_raw = raw[:start] + region.replace(line, "", 1) + raw[end:]
     assert mutated_raw != raw
 
     mutated_body_norm = _body_of(mutated_raw, _RESERVE_PP_MOE_START, _RELEASE_RING_START)

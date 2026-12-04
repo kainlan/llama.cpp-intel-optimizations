@@ -5484,6 +5484,19 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
+# Source gate for the MoE inference buffers (expert pointer tables, ids staging, compact pointer list, missing flag) as
+# the RUNTIME zone's planned MoE CONTROL term: the block is sized from the plan's control layout, never from the graph
+# split the first compute sees, and a device with no published term for it gets none; each buffer is a device request
+# in the RUNTIME zone that a miss refuses by name; the cache's last release drops the block, its only free site.
+# Host-only, reads the sources as text. Same registration shape as test-sycl-last-release-source above.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-moe-control-tables-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-control-tables-source.py
+        LABEL "sycl;python;source-assert;mutation"
+        TIMEOUT 120)
+endif()
+
 # Source gate for the SCRATCH zone's MoE batched MMVQ scratch bound: nothing waits for an op's scratch release before
 # the next op allocates, so the zone is sized for every expert op's buffers at once. The planner sizes the bound at the
 # context's micro-batch and publishes it, the ensure sizes the zone from it, a rebuild live allocations block keeps the
