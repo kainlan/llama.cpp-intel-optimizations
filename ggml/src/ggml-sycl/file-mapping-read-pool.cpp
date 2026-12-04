@@ -7,9 +7,10 @@ namespace ggml_sycl {
 
 namespace {
 
-// Stops a row-worker set when a start() that made it throws before the pool runs. A pool left stopped never stops its
-// row workers (stop() returns at once), and a later start() would keep them, so none may stay running. Armed before
-// CpuRowWorkers::start because that start keeps the workers it made when a later one cannot be made.
+// Stops a row-worker set when a start() that made it throws before the pool runs. A pool left stopped does not stop its
+// row workers before it is destroyed (stop() returns at once), and a later start() keeps them at the size the failed
+// start left: a set that could not make one of its workers reads n_threads() 1 while those it made take slots from 1.
+// Armed before CpuRowWorkers::start, because that start keeps the workers it made when a later one cannot be made.
 struct row_workers_stop_guard {
     CpuRowWorkers & readers;
     bool            armed = true;
@@ -38,9 +39,9 @@ void file_mapping_read_pool::start(int n_threads, int spin_us) {
     // The threads before the flag. A thread that cannot be made throws out of here with the pool still stopped, so
     // submit() refuses the jobs no thread would run and stop() finds no thread to join. Until the flag is set the new
     // thread waits on a queue submit() keeps empty.
-    const int              readers = std::max(n_threads, 1);
+    const int              n_readers = std::max(n_threads, 1);
     row_workers_stop_guard stop_readers{ readers_ };
-    readers_.start(readers, spin_us);
+    readers_.start(n_readers, spin_us);
     thread_ = std::thread(&file_mapping_read_pool::worker, this);
     {
         std::lock_guard<std::mutex> lock(mutex_);
