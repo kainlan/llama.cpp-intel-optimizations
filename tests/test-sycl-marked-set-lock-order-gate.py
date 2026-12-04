@@ -199,7 +199,11 @@ FOOTPRINT_EXEMPT_LOG_READS = 9
 #   ggml_sycl_configure_host_zones_for_plan: the plan's pre-size, its commit check and its log (3 reads).
 #   ggml_sycl_log_host_mem: the host memory phase line (2 reads).
 #   stage_trace_sample: the staging trace (1 read).
-#   host_ledger_pinned_share: the host ledger's pinned share (1 read; the th32 ledger's lock-free reader).
+#   host_ledger_pinned_share: the host ledger's pinned share (1 read). Not lock-free: each cache lookup takes the cache
+#     map's lock shared and allocated() takes the pool's mutex_. Its two callers, host_ledger_sample() and
+#     host_ledger_room() (Inkling Task 31b), each run with no witnessed lock held but the replan token, which the lock
+#     witness enforces, and neither is called under g_runtime_alloc_mutex: the sample runs before the load takes any
+#     lock, the room before the runtime-context transaction takes its inventory lock.
 COMMITTED_CALLERS = {
     "ggml_sycl_configure_host_zones_for_plan": 3,
     "ggml_sycl_log_host_mem": 2,

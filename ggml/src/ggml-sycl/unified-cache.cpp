@@ -1310,10 +1310,13 @@ thread_local bool g_allocating_cache_backing = false;
 // starts at 0, at which host_ledger_try_charge refuses every charge until the first store. Phase (a)'s owner entry
 // passes warn_only, so its charge there logs a would-refuse WARN and is made.
 //
-// The committed bytes, the stored budget, its sample's MemAvailable, MemTotal, pinned share and headroom, its override
-// and headroom-exhausted flags, and the two yieldable counters publish no other data: each is read for its own value alone,
+// The committed bytes, the stored budget, its sample's MemAvailable, MemTotal and headroom, its override and
+// headroom-exhausted flags, and the two yieldable counters publish no other data: each is read for its own value alone,
 // so the acquire, release and acq_rel orders on them order nothing else. The orders are kept as documentation of
-// intent, not relaxed. The yielder slots below are different: their handshake orders the callback.
+// intent, not relaxed. One pairing is relied on: the sample's pinned share is stored before the budget, whose release
+// store pairs with host_ledger_room()'s acquire load of the budget, so a room that reads a stored budget reads that
+// budget's share or a later one, never an earlier store's. The yielder slots below are different: their handshake
+// orders the callback.
 static std::atomic<size_t> g_host_ledger_committed{ 0 };
 static std::atomic<size_t> g_host_ledger_budget{ 0 };
 // The MemAvailable of the sample the stored budget was computed from, stored by the same writer beside it, so a load's
@@ -1417,6 +1420,12 @@ size_t host_ledger_yieldable_bytes() {
 }
 
 size_t host_ledger_room() {
+    // The pinned share below takes the cache map's lock and each pool's mutex, as host_ledger_sample() does, so the
+    // room is read under the same rule: no witnessed lock held but the replan token.
+    GGML_SYCL_WITNESS(kv_lock_witness::held_count_besides(KV_LOCK_L0_REPLAN) == 0,
+                      "[HOST-LEDGER] host_ledger_room ran with a witnessed lock held (th32 4.2)");
+    GGML_SYCL_WITNESS(witnessed_mutex_held_any() == nullptr,
+                      "[HOST-LEDGER] host_ledger_room ran holding a lazy table's witnessed lock (th32 3.3)");
     const size_t budget    = g_host_ledger_budget.load(std::memory_order_acquire);
     const size_t committed = g_host_ledger_committed.load(std::memory_order_acquire);
     const size_t at_sample = g_host_ledger_pinned_at_sample.load(std::memory_order_acquire);

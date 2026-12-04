@@ -2868,10 +2868,10 @@ std::string placement_lazy_refusal_text(const placement_plan & plan);
 // Re-records `plan`'s host figures after a re-plan moved one of its zone terms past the record (th32 §4.2): the commit
 // terms, from the inputs the record took, and their total, host_planned_bytes. Each writer that moves a term after the
 // record re-records what it moved: the runtime MMID re-plan when its host pool grows host_zone_weight_bytes. (The KV
-// refresh moves no zone term: host-tier KV is on HOST_CPU, Inkling Task 31b.) Any other write after the record records nothing, so configuring that
-// plan names the bytes it does not count (§10's zone check). A plan never recorded holds no chunk, so its terms stay
-// empty. Nothing is logged: the would-refuse line is the planner pass's own, and the runtime transaction re-plans on
-// every probe.
+// refresh moves no zone term: host-tier KV is on HOST_CPU, Inkling Task 31b.) Any other write after the record records
+// nothing, so configuring that plan names the bytes it does not count (§10's zone check). A plan never recorded holds
+// no chunk, so its terms stay empty. Nothing is logged: the would-refuse line is the planner pass's own, and the
+// runtime transaction re-plans on every probe.
 inline void placement_plan_rerecord_host_zone_terms(placement_plan & plan) {
     plan.host_zone_terms =
         placement_plan_host_zone_commit_terms(plan, plan.host_zone_terms.onednn_live, plan.host_zone_terms.chunk);
@@ -9473,11 +9473,11 @@ size_t host_ledger_compute_budget(const host_budget_sample & sample,
                                   size_t                     committed,
                                   host_budget_result *       result = nullptr);
 
-// Computes against the live committed bytes and stores the result, and beside it the sample's MemAvailable, MemTotal
-// and the headroom the budget left, whether that budget is the refusal host-headroom-exhausted (design 5efe §4.5), and
-// whether GGML_SYCL_HOST_RESERVE_MB's override set it. The one writer of the stored budget besides the test setter,
-// which clears the refusal flag and leaves the sample's figures and the override flag as they were; it counts its
-// stores, the setter does not.
+// Computes against the live committed bytes and stores the result, and beside it the sample's MemAvailable, MemTotal,
+// pinned share (host_ledger_room() takes off the pinned growth since it) and the headroom the budget left, whether that
+// budget is the refusal host-headroom-exhausted (design 5efe §4.5), and whether GGML_SYCL_HOST_RESERVE_MB's override set
+// it. The one writer of the stored budget besides the test setter, which clears the refusal flag and leaves the
+// sample's figures and the override flag as they were; it counts its stores, the setter does not.
 size_t host_ledger_store_budget(const host_budget_sample & sample);
 
 size_t host_ledger_budget();           // one atomic load of the stored budget
@@ -9490,7 +9490,8 @@ size_t host_ledger_yieldable_bytes();  // one atomic load of the yieldable bytes
 // pools charge no ledger bytes and the budget took off only the share its sample read, so a zone committed later
 // (the plan's host zones, a pinned KV zone) would otherwise count as room; a share below the sample's raises nothing.
 // It charges, reserves and stores nothing. It reads the pinned share, which takes the cache lock and each pool's mutex
-// as host_ledger_sample() does, so call it with no lock held (the transaction reads it before its inventory lock). The
+// as host_ledger_sample() does, so call it with no lock held but the replan token: the lock witness aborts it when
+// another is held (the transaction reads it before its inventory lock). The
 // yieldable bytes are not room, since such a charge never yields. The runtime-context transaction plans the demoted KV
 // (SYCL_KV_Host, a may_yield = false HOST_CPU charge) against it before any KV buffer is allocated (Inkling Task 31b).
 size_t host_ledger_room();
