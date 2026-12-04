@@ -9844,10 +9844,10 @@ if not [l for l in compiled.splitlines() if "failpoint" in l.lower()]:
 
     # The five witnessed locks (th32 §3.3, §11 T5; canonical §12.5): a FULL reap called under each of the IO pool
     # registry's leaf mutex, g_tensor_inventory_mutex, g_lifecycle_plan_mutex and the IO engine's queue lock refuses
-    # naming it, and the control reports a table's strand lock not wired; host_ledger_sample and a yield round abort
-    # through GGML_SYCL_WITNESS under each of the four and return with none held. Every case runs in a child of the
-    # binary; the queue lock's children initialise backend 0 and ensure a block ring so an IO engine exists, so the
-    # binary runs on the B50, carries the OOM-family labels and runs alone. Lead-run.
+    # naming it, and the control reports a table's strand lock not wired; host_ledger_sample, a yield round and
+    # host_ledger_room abort through GGML_SYCL_WITNESS under each of the four and return with none held. Every case
+    # runs in a child of the binary; the queue lock's children initialise backend 0 and ensure a block ring so an IO
+    # engine exists, so the binary runs on the B50, carries the OOM-family labels and runs alone. Lead-run.
     string(CONCAT _lazy_lock_witness_env
         "ONEAPI_DEVICE_SELECTOR=level_zero:1;"
         "LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")

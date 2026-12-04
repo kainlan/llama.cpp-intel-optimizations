@@ -1,9 +1,10 @@
 //
-// The five witnessed locks (th32 §3.3, §11 T5; canonical contract §12.5): the IO pool's reap, a yield round and
-// host_ledger_sample() each run with none of them held. The reap's positive control takes each lock in turn and calls
-// a FULL reap under it, which must refuse naming that lock; a table's strand lock is not in this tree, and the control
-// says so. A yield round and host_ledger_sample() each abort under every lock, through GGML_SYCL_WITNESS, and return
-// with none held, which is the negative control that a witness which always fires is not mistaken for one that works.
+// The five witnessed locks (th32 §3.3, §11 T5; canonical contract §12.5): the IO pool's reap, a yield round,
+// host_ledger_sample() and host_ledger_room() each run with none of them held. The reap's positive control takes each
+// lock in turn and calls a FULL reap under it, which must refuse naming that lock; a table's strand lock is not in this
+// tree, and the control says so. A yield round, host_ledger_sample() and host_ledger_room() (Inkling Task 31b: it reads
+// the pinned share as the sample does) each abort under every lock, through GGML_SYCL_WITNESS, and return with none
+// held, which is the negative control that a witness which always fires is not mistaken for one that works.
 //
 // MIT license
 // Copyright (C) 2024-2026 Intel Corporation
@@ -71,7 +72,7 @@ const lock_entry k_locks[] = {
     { LAZY_LOCK_STRAND,    "a table's strand lock"    },
 };
 
-// The two entries that must run with no witnessed lock held (§3.3, §4.2), each with the text its witness aborts with.
+// The entries that must run with no witnessed lock held (§3.3, §4.2), each with the text its witness aborts with.
 struct ledger_entry {
     const char * what;   // the child's argument
     const char * label;  // the arm's wording
@@ -84,6 +85,8 @@ const ledger_entry k_sample = {
 };
 const ledger_entry k_yield = { "yield", "a yield round",
                                "[HOST-LEDGER] a yield round ran holding a lazy table's witnessed lock (th32 3.3)" };
+const ledger_entry k_room  = { "room", "host_ledger_room",
+                               "[HOST-LEDGER] host_ledger_room ran holding a lazy table's witnessed lock (th32 3.3)" };
 
 const char * k_arm_reap[] = {
     "a FULL reap under the IO pool registry's leaf mutex refuses naming it",
@@ -94,6 +97,7 @@ const char * k_arm_reap[] = {
 };
 const char * k_arm_sample = "host_ledger_sample aborts under each witnessed lock and returns with none held";
 const char * k_arm_yield  = "a yield round aborts under each witnessed lock and returns with none held";
+const char * k_arm_room   = "host_ledger_room aborts under each witnessed lock and returns with none held";
 
 // --- small readings ---
 
@@ -171,8 +175,14 @@ void call_yield(void *) {
     (void) host_ledger_test_yield_round(1, 0);
 }
 
+void call_room(void *) {
+    (void) host_ledger_room();
+}
+
 int ledger_child(const char * what, const char * lock_arg) {
-    const lazy_hold_fn fn = std::strcmp(what, k_sample.what) == 0 ? call_sample : call_yield;
+    const lazy_hold_fn fn = std::strcmp(what, k_sample.what) == 0 ? call_sample :
+                            std::strcmp(what, k_room.what) == 0   ? call_room :
+                                                                    call_yield;
     if (std::strcmp(lock_arg, "none") == 0) {
         fn(nullptr);
         child_exit("LEDGER-CHILD", "returned holding none", 0);
@@ -228,7 +238,7 @@ template <int L> arm_result arm_reap_under() {
     return reap_under(L);
 }
 
-// --- the ledger's two entries ---
+// --- the ledger's entries ---
 
 // One entry under every lock (§3.3, §4.2): with no lock held the child returns, and under each of the four witnessed
 // locks of this tree it aborts through GGML_SYCL_WITNESS with the entry's message, before it returns.
@@ -279,6 +289,10 @@ arm_result arm_yield() {
     return ledger_arm(k_yield);
 }
 
+arm_result arm_room() {
+    return ledger_arm(k_room);
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -304,6 +318,7 @@ int main(int argc, char ** argv) {
         { k_arm_reap[LAZY_LOCK_STRAND],    arm_reap_under<LAZY_LOCK_STRAND>    },
         { k_arm_sample,                    arm_sample                          },
         { k_arm_yield,                     arm_yield                           },
+        { k_arm_room,                      arm_room                            },
     };
     return run_arms(arms, "lazy lock witness arms");
 }
