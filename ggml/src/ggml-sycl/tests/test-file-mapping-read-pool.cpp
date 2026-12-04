@@ -202,24 +202,32 @@ static void case_stop_drains() {
     expect(all, "a job queued before stop() has no finished future after it");
 }
 
+// stop() lands among the submitter's calls, not before its first: each round waits for one accepted job (or a
+// refusal, which the check then scores) and then for a stagger that grows with the round. Without the wait, making
+// the submitter's thread outlasts the whole stagger, and most rounds stop a pool that no submit has reached yet.
 static void case_submit_races_stop() {
     bool exact = true;
     for (int round = 0; round < 200; ++round) {
         file_mapping_read_pool pool;
         pool.start(2, 0);
-        std::atomic<int> ran{ 0 };
-        int              accepted = 0;
-        std::thread      submitter([&] {
+        std::atomic<int>  ran{ 0 };
+        std::atomic<int>  accepted{ 0 };
+        std::atomic<bool> refused{ false };
+        std::thread       submitter([&] {
             std::shared_future<void> d;
             while (pool.submit([&](CpuRowWorkers &) { ran.fetch_add(1); }, &d)) {
-                ++accepted;
+                accepted.fetch_add(1);
             }
+            refused.store(true);
         });
+        while (accepted.load() == 0 && !refused.load()) {
+            std::this_thread::yield();
+        }
         for (volatile int spin = 0; spin < round * 50; ++spin) {
         }
         pool.stop();
         submitter.join();
-        exact = exact && ran.load() == accepted;
+        exact = exact && ran.load() == accepted.load();
     }
     expect(exact, "a job accepted while stop() raced it did not run, or a refused one ran");
 }
