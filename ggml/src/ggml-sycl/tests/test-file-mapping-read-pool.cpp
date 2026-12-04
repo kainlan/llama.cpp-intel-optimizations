@@ -38,23 +38,25 @@ static void expect(bool cond, const char * what) {
     }
 }
 
-// Bounded, so a broken pool fails the test instead of hanging it.
+// Bounded, so a broken pool fails the test instead of hanging it. A case that gives up here returns with its job still
+// queued or running, and the pool's destructor runs that job to the end (stop() drains the queue), so such a case
+// declares its pool after the locals its jobs capture.
 static bool ready(const std::shared_future<void> & f) {
     return f.valid() && f.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
 }
 
 static void case_job_runs_on_pool_threads() {
-    file_mapping_read_pool pool;
-    pool.start(3, 0);
-    expect(pool.is_active() && pool.n_threads() == 3, "a pool started with 3 readers does not run 3");
     constexpr int                 n_rows = 1000;
     std::vector<std::atomic<int>> seen(n_rows);
     std::thread::id               job_thread;
     std::mutex                    ids_mutex;
     std::set<std::thread::id>     ids;
     std::set<int>                 slots;
-    std::shared_future<void>      done;
-    const bool                    queued = pool.submit(
+    file_mapping_read_pool        pool;
+    pool.start(3, 0);
+    expect(pool.is_active() && pool.n_threads() == 3, "a pool started with 3 readers does not run 3");
+    std::shared_future<void> done;
+    const bool               queued = pool.submit(
         [&](CpuRowWorkers & readers) {
             job_thread = std::this_thread::get_id();
             readers.run(n_rows, [&](int first, int end, int slot) {
@@ -87,10 +89,10 @@ static void case_job_runs_on_pool_threads() {
 // until a row worker has run one, for at most 5 s, so a pool whose row workers never join a job's run fails here
 // instead of passing because one thread happened to read every row.
 static void case_one_job_reads_on_several_readers() {
+    std::atomic<bool>      worker_ran{ false };
+    std::atomic<bool>      held{ false };
     file_mapping_read_pool pool;
     pool.start(3, 0);
-    std::atomic<bool>        worker_ran{ false };
-    std::atomic<bool>        held{ false };
     std::shared_future<void> done;
     const bool               queued = pool.submit(
         [&](CpuRowWorkers & readers) {
@@ -139,11 +141,11 @@ static void case_refused_when_not_running() {
 }
 
 static void case_fifo() {
+    std::atomic<bool>      release{ false };
+    std::mutex             order_mutex;
+    std::vector<int>       order;
     file_mapping_read_pool pool;
     pool.start(1, 0);
-    std::atomic<bool>        release{ false };
-    std::mutex               order_mutex;
-    std::vector<int>         order;
     std::shared_future<void> done[3];
     bool                     queued = true;
     for (int i = 0; i < 3; ++i) {
