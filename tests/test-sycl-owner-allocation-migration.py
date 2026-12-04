@@ -197,6 +197,11 @@ NAMED_OWNER_FIRST_SITES = (
      "the NVFP4 resident decode route's per-node Q8_1 input slice (must_device, SCRATCH zone, spill forbidden), held "
      "in the node's retention until the kernel's event, which drains the stream first on any exit that did not "
      "publish it; a refused allocation declines the node to the admitted route, handed over via from_owned_alloc"),
+    ("ggml_backend_sycl_kv_host_buffer_type_alloc_buffer",
+     "llama.cpp-ip6l (Inkling Task 31a): SYCL_KV_Host's buffer, one HOST_CPU mapping (must_host_cpu, role KV, "
+     "category KV_CACHE, cohort kv_host_buffer) owned by the buffer's serial and charged to the host ledger, never "
+     "the pinned pool; the buffer holds the mem_handle until its free_buffer; refuses on failure, handed over via "
+     "from_owned_alloc"),
 )
 
 

@@ -59917,14 +59917,15 @@ static ggml_backend_buffer_t ggml_backend_sycl_kv_host_buffer_type_alloc_buffer(
         return nullptr;
     }
     const uint64_t               owner_id = ggml_sycl::host_zone_owner_next_id();
-    ggml_sycl::allocation_result got =
+    ggml_sycl::allocation_result allocation =
         ggml_sycl::unified_allocate_owner(ggml_sycl_kv_host_buft_request(device, size, owner_id));
-    if (!got) {
+    if (!allocation) {
         GGML_LOG_ERROR("[SYCL] SYCL_KV_Host alloc of %.1f MB on the HOST_CPU tier failed (device %d, error %d)\n",
-                       size / (1024.0 * 1024.0), device, (int) got.error);
+                       size / (1024.0 * 1024.0), device, (int) allocation.error);
         return nullptr;
     }
-    ggml_sycl::mem_handle handle       = ggml_sycl::mem_handle::from_owned_alloc(std::move(got.owner), GGML_LAYOUT_AOS);
+    ggml_sycl::mem_handle handle =
+        ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
     const ggml_sycl::resolved_ptr view = handle.resolve();
     if (!view || view.extent < size) {
         // the allocation did not resolve for the CPU; dropping the handle releases it
