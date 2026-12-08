@@ -22,6 +22,7 @@ int g_ggml_sycl_enable_esimd               = 1;
 int g_ggml_sycl_mmid_esimd                 = 1;
 int g_ggml_sycl_xmx_gather_types           = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
 int g_ggml_sycl_xmx_gather_shapes          = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
+int g_ggml_sycl_xmx_emulated_hw            = 0;  // upstream GGML_SYCL_XMX_EMULATED_HW, no emulation build
 int g_ggml_sycl_dynamic_precision          = GGML_SYCL_DYNAMIC_PRECISION_DEFAULT;
 int g_ggml_sycl_dynamic_required_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
 

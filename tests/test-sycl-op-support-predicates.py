@@ -230,7 +230,7 @@ def _sycl_admits_forward_rope(instance: Dict[str, object]) -> bool:
 
 def _assert_rope_inventory_contract(inventory: str) -> None:
     blocks = _rope_inventory_blocks(inventory)
-    assert len(blocks) == 8, f"ROPE inventory has {len(blocks)} top-level statements, expected 8"
+    assert len(blocks) == 6, f"ROPE inventory has {len(blocks)} top-level statements, expected 6"
 
     nest = blocks[0]
     headers = _ROPE_LOOP_HEADER.findall(nest)
@@ -255,8 +255,11 @@ def _assert_rope_inventory_contract(inventory: str) -> None:
 
     # Per top-level statement: (forward instances, admitted, backward instances). In order: the single-inplace
     # nest; the BF16 block (declined by type, its in-place v=0 rows too); the offset block over F32/F16/BF16
-    # (declined by the n_offs guard); the truncate block (its in-place v=1 rows declined); four real-model rows.
-    expected = [(60, 20, 0), (15, 0, 10), (27, 0, 24), (40, 20, 20), (1, 1, 0), (1, 1, 0), (1, 1, 0), (1, 1, 0)]
+    # (declined by the n_offs guard); the truncate block (its in-place v=1 rows declined); upstream aa16847's
+    # partial-rotation block (n_dims 64/96 < ne0 128, F32/F16 x 4 modes x ff x v 0/1/2, all out-of-place forward:
+    # supports_op reads neither n_dims nor the source view, so all 96 are admitted); and the real-model rows, which
+    # aa16847 put in an F32/F16 loop (4 rows each, all admitted).
+    expected = [(60, 20, 0), (15, 0, 10), (27, 0, 24), (40, 20, 20), (96, 96, 0), (8, 8, 0)]
     actual = []
     for block in blocks:
         rows = _expand_rope_statements(block, {})
@@ -265,12 +268,14 @@ def _assert_rope_inventory_contract(inventory: str) -> None:
     assert actual == expected, actual
     forward_total = sum(f for f, _, _ in actual)
     admitted_total = sum(a for _, a, _ in actual)
-    assert (forward_total, admitted_total, forward_total - admitted_total) == (146, 44, 102)
+    assert (forward_total, admitted_total, forward_total - admitted_total) == (246, 144, 102)
 
     # The same inventory read row by row: every row of the single-inplace window is classified, and the in-place
     # rows the predicate decides are the nest's view rows.
     start = inventory.index("// single inplace test per type/mode/ff")
-    end = inventory.index("for (int v :", start)
+    # the window ends with the inventory's last statement (upstream aa16847's partial block opens a `for (int v :`
+    # loop of its own, so the CONCAT loop's header no longer bounds it)
+    end = inventory.index(blocks[-1], start) + len(blocks[-1])
     block = inventory[start:end]
 
     def loop_values(declaration: str) -> List[str]:
@@ -290,6 +295,7 @@ def _assert_rope_inventory_contract(inventory: str) -> None:
     skipped_bf16_non_inplace = 0
     parsed_truncate_views = []
     skipped_truncate_non_inplace = 0
+    skipped_partial = 0
     for row in discovered_rows:
         # original inplace rows: (..., ff, <v>, true, true)
         match = re.search(r"ff,\s*([-+]?\d+)\s*,\s*true\s*,\s*true\s*$", row)
@@ -333,10 +339,15 @@ def _assert_rope_inventory_contract(inventory: str) -> None:
         if re.search(r",\s*fw\s*,\s*false\s*,\s*0\s*,(?:[^,]*,){3}\s*truncate\s*$", row):
             skipped_truncate_non_inplace += 1
             continue
+        # Upstream partial-rotation rows (aa16847): (type, ne, n_dims, mode, ..., ff, v, true), forward and
+        # out-of-place, outside this inplace contract.
+        if re.search(r",\s*n_dims\s*,\s*mode\s*,.*,\s*ff\s*,\s*v\s*,\s*true\s*$", row, re.DOTALL):
+            skipped_partial += 1
+            continue
         raise AssertionError(f"unparsed inplace ROPE inventory row: {row!r}")
     assert (len(parsed_views) + len(parsed_offset_views) + skipped_non_inplace + skipped_real_model +
             len(parsed_bf16_views) + skipped_bf16_non_inplace + len(parsed_truncate_views) +
-            skipped_truncate_non_inplace == len(discovered_rows))
+            skipped_truncate_non_inplace + skipped_partial == len(discovered_rows))
 
     assert types == ["GGML_TYPE_F32", "GGML_TYPE_F16"]
     assert modes == [
@@ -361,6 +372,7 @@ def _assert_rope_inventory_contract(inventory: str) -> None:
     # refuses like the nest's view rows when that view is not contiguous.
     assert parsed_truncate_views == [1]
     assert skipped_truncate_non_inplace == 1
+    assert skipped_partial == 1
 
     multiplicity = len(types) * len(modes) * len(factors)
     decisions = [view == 0 for view in parsed_views for _ in range(multiplicity)]
@@ -563,8 +575,7 @@ def test_norm_family_predicates_match_complete_kernel_contracts() -> None:
         """,
         ("L2_NORM", "GROUP_NORM"): """
             op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
-            ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
-            (op->src[0]->ne[0] % WARP_SIZE) == 0
+            ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op)
         """,
         ("GROUP_NORM", "RMS_NORM_BACK"): """
             op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[3] == 1 &&

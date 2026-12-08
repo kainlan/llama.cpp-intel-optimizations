@@ -275,16 +275,85 @@ def claim_every_scheduler_allocation_goes_through_the_helpers(ctx: str, kv: str,
     return "bool sched_alloc_graph(ggml_cgraph * gf);" in h and "bool sched_reserve_graph(ggml_cgraph * gf);" in h
 
 
+_MTMD_SCOPE_DECL = re.compile(r"\bmtmd_sycl_compute_scope\s+sycl_scope\s*\(")
+_MTMD_SCHED_CALL = re.compile(r"\bggml_backend_sched_(?:alloc_graph|reserve)\s*\(")
+# The scheduler calls the projector makes, each of which must sit inside a live scope. Upstream aa16847 moved the
+# encode's reserve-then-alloc into `mtmd_backends::alloc_graph`, which holds one scope over both; the warmup reserves
+# and the audio log-mel reserve/alloc keep their own scoped blocks. A missing site makes the claim fail, so the
+# structural check below cannot pass vacuously.
+_MTMD_SCOPED_SITES = (
+    ("ggml_cgraph * mtmd_backends::alloc_graph(", "mtmd_sycl_compute_scope sycl_scope(backend);"),
+    ("void mtmd_subcontext::reserve_step(", "mtmd_sycl_compute_scope sycl_scope(backends.backend);"),
+    ("mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(", "mtmd_sycl_compute_scope sycl_scope(backends.backend);"),
+    ("void mtmd_audio_log_mel_reserve(", "mtmd_sycl_compute_scope sycl_scope(ggml_backend_sched_get_backend(config.sched, 0));"),
+    ("bool mtmd_audio_log_mel(", "mtmd_sycl_compute_scope sycl_scope(ggml_backend_sched_get_backend(sched, 0));"),
+)
+
+
+def _blank_literals(src: str) -> str:
+    """Comment-stripped text with string and char literals emptied, so a brace inside one cannot move the depth."""
+
+    def repl(m: re.Match) -> str:
+        tok = m.group(0)
+        if tok[0] in "\"'":
+            return tok[0] * 2
+        return "\n" * tok.count("\n")
+
+    return _LEXEME_RE.sub(repl, src)
+
+
+def _mtmd_calls_all_scoped(mtmd: str) -> bool:
+    """Every scheduler reserve/alloc call is preceded by a named mtmd_sycl_compute_scope declared in the same block or
+    an enclosing one, within the same top-level function: the RAII scope is alive at the call."""
+    t = _blank_literals(mtmd)
+    depth = [0] * (len(t) + 1)
+    d = 0
+    for i, ch in enumerate(t):
+        if ch == "}":
+            d -= 1
+        depth[i] = d
+        if ch == "{":
+            d += 1
+    decls = [m.start() for m in _MTMD_SCOPE_DECL.finditer(t)]
+    calls = [m.start() for m in _MTMD_SCHED_CALL.finditer(t)]
+    if not calls:
+        return False
+    for c in calls:
+        ok = False
+        for p in decls:
+            if p >= c:
+                break
+            # the declaration's block must enclose the call: no position between them closes it
+            if min(depth[p : c + 1]) >= depth[p] and depth[p] >= 1:
+                ok = True
+        if not ok:
+            return False
+    return True
+
+
 def claim_mtmd_opens_the_exported_scope(mtmd: str) -> bool:
     """The projector's scheduler calls (tools/mtmd/mtmd-subcontext.cpp since the 19bc41dbb merge split clip.cpp) each
     run inside mtmd_sycl_compute_scope, which opens the backend's exported compute scope."""
     c = norm(mtmd)
-    return (
-        '"ggml_backend_sycl_compute_alloc_scope"' in c
-        and "{ mtmd_sycl_compute_scope sycl_scope(backends.backend); ggml_backend_sched_reserve(backends.sched.get(), gf); }" in c
-        and "{ mtmd_sycl_compute_scope sycl_scope(backends.backend); alloc_ok = ggml_backend_sched_alloc_graph(backends.sched.get(), gf); }" in c
-        and "{ mtmd_sycl_compute_scope sycl_scope(ggml_backend_sched_get_backend(sched, 0)); alloc_ok = ggml_backend_sched_alloc_graph(sched, gf); }" in c
-    )
+    if '"ggml_backend_sycl_compute_alloc_scope"' not in c:
+        return False
+    b = norm(_blank_literals(mtmd))
+    for opener, decl in _MTMD_SCOPED_SITES:
+        i = b.find(norm(opener))
+        if i == -1 or b.find("{", i) == -1:
+            return False
+        j = b.find("{", i)
+        depth = 0
+        end = -1
+        for k in range(j, len(b)):
+            depth += (b[k] == "{") - (b[k] == "}")
+            if depth == 0:
+                end = k
+                break
+        body = b[j : end + 1] if end != -1 else ""
+        if norm(decl) not in body or not _MTMD_SCHED_CALL.search(body):
+            return False
+    return _mtmd_calls_all_scoped(mtmd)
 
 
 def claim_fit_picks_the_kv_room_at_the_call_site(sycl_cpp: str) -> bool:
@@ -627,30 +696,50 @@ def test_mutant_k_shift_back_to_a_bare_call_fails_the_claim():
 
 
 def test_mutant_mtmd_alloc_outside_the_scope_fails_the_claim():
+    # the encode's alloc_graph keeps its scope declaration, but in an inner block that closes before the reserve and
+    # the alloc: the site pin still sees the declaration, only the structural check can catch it
     mutated = _once(
         MTMD,
-        "        mtmd_sycl_compute_scope sycl_scope(backends.backend);\n        alloc_ok = ggml_backend_sched_alloc_graph(backends.sched.get(), gf);",
-        "        alloc_ok = ggml_backend_sched_alloc_graph(backends.sched.get(), gf);",
+        "    mtmd_sycl_compute_scope sycl_scope(backend);\n\n    ggml_cgraph * gf = build();",
+        "    { mtmd_sycl_compute_scope sycl_scope(backend); }\n\n    ggml_cgraph * gf = build();",
     )
     assert not claim_mtmd_opens_the_exported_scope(mutated)
+    # and the declaration dropped outright
+    dropped = _once(MTMD, "    mtmd_sycl_compute_scope sycl_scope(backend);\n\n    ggml_cgraph * gf = build();", "    ggml_cgraph * gf = build();")
+    assert not claim_mtmd_opens_the_exported_scope(dropped)
 
 
 def test_mutant_mtmd_reserve_outside_the_scope_fails_the_claim():
+    # the warmup step's reserve moved past the end of its scoped block
     mutated = _once(
         MTMD,
-        "        mtmd_sycl_compute_scope sycl_scope(backends.backend);\n        ggml_backend_sched_reserve(backends.sched.get(), gf);",
-        "        ggml_backend_sched_reserve(backends.sched.get(), gf);",
+        "        ggml_backend_sched_reserve(backends.sched.get(), gf);\n    }\n    backends.last_graph_sig = 0;\n}\n\nvoid mtmd_subcontext::warmup_steps",
+        "    }\n    ggml_backend_sched_reserve(backends.sched.get(), gf);\n    backends.last_graph_sig = 0;\n}\n\nvoid mtmd_subcontext::warmup_steps",
     )
     assert not claim_mtmd_opens_the_exported_scope(mutated)
 
 
 def test_mutant_mtmd_sched_alloc_outside_the_scope_fails_the_claim():
+    # the audio log-mel alloc moved past the end of its scoped block
     mutated = _once(
         MTMD,
-        "            mtmd_sycl_compute_scope sycl_scope(ggml_backend_sched_get_backend(sched, 0));\n            alloc_ok = ggml_backend_sched_alloc_graph(sched, gf);",
-        "            alloc_ok = ggml_backend_sched_alloc_graph(sched, gf);",
+        "        alloc_ok = ggml_backend_sched_alloc_graph(sched, g.gf);\n    }",
+        "    }\n    alloc_ok = ggml_backend_sched_alloc_graph(sched, g.gf);",
     )
     assert not claim_mtmd_opens_the_exported_scope(mutated)
+
+
+def test_mutant_mtmd_new_bare_call_fails_the_claim():
+    # a new projector path that reserves with no scope at all
+    mutated = MTMD + "\nstatic void mtmd_bare_reserve(ggml_backend_sched_t s, ggml_cgraph * gf) {\n    ggml_backend_sched_reserve(s, gf);\n}\n"
+    assert not claim_mtmd_opens_the_exported_scope(mutated)
+    # a scope that is an unnamed temporary dies at the end of its statement
+    temp = _once(
+        MTMD,
+        "    mtmd_sycl_compute_scope sycl_scope(backend);\n\n    ggml_cgraph * gf = build();",
+        "    mtmd_sycl_compute_scope{backend};\n\n    ggml_cgraph * gf = build();",
+    )
+    assert not claim_mtmd_opens_the_exported_scope(temp)
 
 
 def test_mutant_fit_always_uses_the_live_kv_room_fails_the_claim():

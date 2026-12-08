@@ -352,8 +352,16 @@ def site_ok(code: str) -> bool:
     sync = c.find(z("dev_layer sync: corrected"))
     call = c.find(z("llama_load_late_check("))
     maps = c.find(z("ml.init_mappings(prefetch_mappings,"))
-    prec = c.find(z("prec_policy.load(ml, *this);"))
+    # upstream aa16847 folded the router's F32 accumulation and the per-tensor policy into one
+    # `load_prec_policy(ml)` step at the place `prec_policy.load(ml, *this);` stood: the anchor is the call, and the
+    # definition must still be the one that loads the per-tensor policy
+    prec = c.find(z("load_prec_policy(ml);"))
     if min(sync, call, maps, prec) == -1 or not (sync < call < prec < maps):
+        return False
+    if c.count(z("load_prec_policy(ml);")) != 1:
+        return False
+    defn = block_after(c, "void llama_model_base::load_prec_policy(llama_model_loader & ml)")
+    if z("prec_policy.load(ml, *this);") not in defn:
         return False
     if c.count(z("llama_load_late_check(")) != 1:
         return False
@@ -834,6 +842,14 @@ def test_site_mutants():
     assert not site_ok(code + z("llama_load_late_check(*this, 0, sycl_model_loading_guard.txn, {});"))
     moved = code.replace(z("ml.init_mappings(prefetch_mappings,"), z("llama_load_late_check(") + z("ml.init_mappings(prefetch_mappings,"), 1)
     assert not site_ok(moved)
+    # the policy step moved ahead of the late check, or its definition no longer loads the per-tensor policy
+    early = code.replace(z("load_prec_policy(ml);"), "", 1).replace(
+        z("llama_load_late_check(*this,"), z("load_prec_policy(ml);") + z("llama_load_late_check(*this,"), 1
+    )
+    assert not site_ok(early)
+    defn = block_after(code, "void llama_model_base::load_prec_policy(llama_model_loader & ml)")
+    assert defn
+    assert not site_ok(code.replace(defn, defn.replace(z("prec_policy.load(ml, *this);"), "", 1), 1))
 
 
 def test_the_unsupported_warn_is_pinned_in_its_block():

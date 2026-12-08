@@ -2,35 +2,40 @@
 """Source pins: a skipped MTP block's NVFP4 scale tensors are skipped with the block's weights.
 
 An NVFP4 GGUF carries a ".scale" and an ".input_scale" tensor next to each quantized weight, and the MTP block's are in
-the file too. When the loader skips that block's weights, their pointers stay null, and the generic sidecar pass in
-llama_model::load_tensors only asks for the sidecar of a weight that was loaded. Nothing then counts the skipped
-block's sidecars, and ml.done_getting_tensors() throws "wrong number of tensors; expected N, got N-22". The skip is
-checked in glm4, bailingmoe2, exaone4, exaone-moe and dots3note, which skip the MTP block whatever ml.load_mtp says, and
-in qwen35moe, which skips it when ml.load_mtp is false.
+the file too. When the loader skips that block's weights (TENSOR_SKIP), their sidecars must be counted and ignored
+exactly as the weights are, or ml.done_getting_tensors() throws "wrong number of tensors; expected N, got N-22", and they
+must never be loaded or allocated. The skip happens in glm4, bailingmoe2, exaone4, exaone-moe and dots3note, which skip
+the MTP block whatever ml.load_mtp says, and in the architectures that take their flags from the trunk/MTP helper, which
+adds TENSOR_SKIP when ml.load_mtp is false.
 
-The rule the fix pins:
-- the pass asks, for every layer in the MTP range [hparams.n_layer(), n_layer_all), for the sidecars of each weight kind
-  whose pointer is null, with TENSOR_NOT_REQUIRED | TENSOR_SKIP, so a sidecar that is in the file is counted once and
-  ignored, exactly as its weight was, and one that is not in the file counts nothing;
-- both asks also carry TENSOR_SKIP_IF_VIRTUAL: a virtual load (no file) ignores TENSOR_SKIP and would build an orphan
-  tensor for each ask, while that flag makes it return nullptr with nothing counted;
-- it never reads ml.load_mtp: the architectures that skip the block whatever the caller asked would otherwise keep
-  the hole, so the null weight, not the flag, says the loader skipped it;
-- a sidecar of a loaded weight (non-null pointer) is asked for by the existing sites, without TENSOR_SKIP, and the
-  two sets of asks are disjoint, so no sidecar is created twice (a second create_tensor of a present tensor would count
-  it twice and fail with "too many tensors created");
-- every weight kind that has a ".scale" or an ".input_scale" site in the existing pass has its skipped counterpart,
-  with the same dims (create_tensor checks the dims before the skip path returns), so a sidecar site added later
-  cannot leave a hole, and every skipped kind has both sites, except a kind listed as having a ".scale" site only
-  (ffn_gate_up_exps); every site in the pass is one the check can read, so a site of another shape cannot hide;
-- all of it sits after load_arch_tensors(ml) and before ml.done_getting_tensors().
+History: the fork's fix was a second pass in llama_model::load_tensors (a `skip_scales` helper over the MTP range).
+Upstream aa16847 replaced every per-layer sidecar pass with one generic step inside llama_model_base::create_tensor:
+each matmul weight ask also asks for its ".scale" and ".input_scale", and a weight asked with TENSOR_SKIP has its
+sidecars asked with TENSOR_SKIP too. The guarantee now lives there, and this gate pins it:
+
+- every weight goes through that step: the base create_tensor is the only caller of ml.create_tensor in src/;
+- a null weight that was not skipped asks nothing, a skipped one goes on to ask its sidecars (the null pointer is not
+  enough, the skip flag says the loader skipped it), and nothing in the step reads ml.load_mtp;
+- the sidecar flags are TENSOR_NOT_REQUIRED plus the weight's own TENSOR_SKIP (and TENSOR_DUPLICATED), so a sidecar in
+  the file is counted once and ignored, and one not in the file counts nothing;
+- both suffixes are asked, each once per weight ask, through the one ml.create_tensor call with those flags;
+- a sidecar reaches w_scales only beside a loaded weight;
+- the load's tensor pass (load_arch_tensors .. done_getting_tensors) asks for no sidecar by name, so no sidecar is
+  created twice ("too many tensors created");
+- the MTP helper still adds TENSOR_SKIP when ml.load_mtp is false.
+
+Not pinned, a known residual: a virtual load (a user-supplied gguf, no file) ignores TENSOR_SKIP. The skipped weight
+itself carries TENSOR_SKIP_IF_VIRTUAL at its sites, but the sidecar flags do not, so a virtual load whose metadata
+lists an MTP sidecar's tensor info would build that sidecar. No caller in the tree builds such metadata
+(test-llama-archs adds no tensor infos), and an absent tensor info makes the step `continue`.
 """
 
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LLAMA_MODEL_CPP = (ROOT / "src/llama-model.cpp").read_text()
+SRC = ROOT / "src"
+LLAMA_MODEL_CPP = (SRC / "llama-model.cpp").read_text()
 
 # One left-to-right pass, so a `/*` inside a `//` comment cannot open a block comment.
 _LEXEME_RE = re.compile(
@@ -63,42 +68,27 @@ def squash(text: str) -> str:
 
 CODE = squash(strip_comments(LLAMA_MODEL_CPP))
 
+_CREATE = (
+    "ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, "
+    "const std::initializer_list<int64_t> & ne, int flags) {"
+)
+_WEIGHT_CALL = "ggml_tensor * t = ml.create_tensor("
+_NOT_WEIGHT = (
+    'if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) '
+    "{ return t; }"
+)
+_NOT_MATMUL = "if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) { return t; }"
+_SKIP_GUARD = "if (t == nullptr && !(flags & llama_model_loader::TENSOR_SKIP)) { return t; }"
+_SKIP_FLAGS = "const int scale_flags = TENSOR_NOT_REQUIRED | (flags & (TENSOR_SKIP | TENSOR_DUPLICATED));"
+_SUFFIX_SCALE = '{ "scale", &w_scales.scale },'
+_SUFFIX_INPUT = '{ "input_scale", &w_scales.input_scale },'
+_SIDECAR_CALL_RE = re.compile(r"ggml_tensor \* s = ml\.create_tensor\([^;]*\btn_s, [^;]*, scale_flags\);")
+_MAP_GUARD = "if (t != nullptr && s != nullptr) {"
+_MAP_STORE = "(*map)[t] = s;"
+_MTP_SKIP = "if (!ml.load_mtp) { mtp |= TENSOR_SKIP; }"
 _PASS_START = "load_arch_tensors(ml);"
 _PASS_END = "ml.done_getting_tensors();"
-_SKIP_HELPER = "const auto skip_scales = [&](int il, llm_tensor tensor, const ggml_tensor * weight, int64_t n) {"
-_SKIP_LOOP = "for (int i = hparams.n_layer(); i < n_layer_all; ++i) {"
-_SKIP_GUARD = "if (weight == nullptr) {"
-_SKIP_FLAGS = "TENSOR_NOT_REQUIRED | TENSOR_SKIP | TENSOR_SKIP_IF_VIRTUAL"
-_SKIP_FLAGS_DEF = f"const int skip = {_SKIP_FLAGS};"
-_SKIP_SCALE = 'create_tensor(tn(tensor, "scale", il), {n}, skip);'
-_SKIP_INPUT_SCALE = 'create_tensor(tn(tensor, "input_scale", il), {n}, skip);'
-
-
-def _site_re(suffix: str) -> re.Pattern:
-    # `if (!layer.wq_s && layer.wq) { layer.wq_s = create_tensor(tn(LLM_TENSOR_ATTN_Q, "scale", i), {1}, ...); }`,
-    # optionally followed inside the block by one `if (...) { throw ...; }` (ffn_up_exps refuses a .scale beside
-    # ffn_gate_up_exps.weight)
-    return re.compile(
-        r"if \(!layer\.[\w.]+ && layer\.([\w.]+)\) \{ layer\.[\w.]+ = create_tensor\(tn\((LLM_TENSOR_\w+), "
-        rf'"{suffix}", i\), \{{([^}}]*)\}}, TENSOR_NOT_REQUIRED\);(?: if \([^{{}}]*\) \{{ throw [^;]*; \}})? \}}'
-    )
-
-
-_SITE_RES = {"scale": _site_re("scale"), "input_scale": _site_re("input_scale")}
-# every sidecar ask of the loop over all layers, whatever its shape
-_ASK_RES = {suffix: re.compile(rf'create_tensor\(tn\(LLM_TENSOR_\w+, "{suffix}", i\)') for suffix in _SITE_RES}
-# Kinds with a ".scale" site and no ".input_scale" site: the pass maps ffn_gate_up_exps.scale onto ffn_up_exps_s and
-# asks for no input scale of the fused tensor. Their skip asks for both, and one that is not in the file counts nothing.
-_SCALE_ONLY = {"LLM_TENSOR_FFN_GATE_UP_EXPS"}
-_CALL_RE = re.compile(r"skip_scales\(i, (LLM_TENSOR_\w+), layer\.([\w.]+), ([^)]*)\);")
-
-
-def sidecar_pass(code: str) -> str:
-    assert code.count(_PASS_START) == 1, f"not exactly one {_PASS_START!r}"
-    start = code.find(_PASS_START)
-    end = code.find(_PASS_END, start)
-    assert end != -1, "the pass does not end at ml.done_getting_tensors()"
-    return code[start:end]
+_NAMED_SIDECAR_RE = re.compile(r'create_tensor\(tn\(LLM_TENSOR_\w+, "(?:input_)?scale"')
 
 
 def matching_brace(code: str, open_idx: int) -> int:
@@ -113,250 +103,133 @@ def matching_brace(code: str, open_idx: int) -> int:
     raise AssertionError("unbalanced braces")
 
 
-def skip_loop_body(body: str):
-    """The text of the loop over the MTP range, or None."""
-    at = body.find(_SKIP_LOOP)
-    if at == -1:
+def create_body(code: str):
+    at = code.find(_CREATE)
+    if at == -1 or code.count(_CREATE) != 1:
         return None
-    open_idx = at + len(_SKIP_LOOP) - 1
-    return body[open_idx : matching_brace(body, open_idx) + 1]
+    open_idx = at + len(_CREATE) - 1
+    return code[open_idx : matching_brace(code, open_idx) + 1]
 
 
-def skip_helper_body(body: str):
-    """The text of the helper that asks for one weight kind's sidecars, or None."""
-    at = body.find(_SKIP_HELPER)
-    if at == -1:
-        return None
-    open_idx = at + len(_SKIP_HELPER) - 1
-    return body[open_idx : matching_brace(body, open_idx) + 1]
-
-
-def skip_flags_violations(code: str) -> list:
-    body = sidecar_pass(code)
-    helper = skip_helper_body(body)
-    if helper is None:
-        return ["the skipped-sidecar helper is not found in the generic pass"]
+def sidecar_step_violations(code: str) -> list:
+    body = create_body(code)
+    if body is None:
+        return ["llama_model_base::create_tensor(ml, ...) is not found exactly once"]
     violations = []
-    if not helper.startswith("{ " + _SKIP_GUARD):
-        violations.append("the helper must ask only when the weight pointer is null")
-    if helper.count(_SKIP_FLAGS_DEF) != 1:
-        violations.append(f"the helper must define its flags once as `{_SKIP_FLAGS}` (the last keeps a virtual load clean)")
-    if helper.count(_SKIP_SCALE) != 1:
-        violations.append('the helper must ask for the ".scale" sidecar once, with the skip flags')
-    if helper.count(_SKIP_INPUT_SCALE) != 1:
-        violations.append('the helper must ask for the ".input_scale" sidecar once, with the skip flags')
-    skips = len(re.findall(r"\bTENSOR_SKIP\b", body))
-    if skips != 1:
-        violations.append(f"TENSOR_SKIP must appear once in the pass (the helper's flags), not {skips}")
-    virtual = len(re.findall(r"\bTENSOR_SKIP_IF_VIRTUAL\b", body))
-    if virtual != 1:
-        violations.append(f"TENSOR_SKIP_IF_VIRTUAL must appear once in the pass (the helper's flags), not {virtual}")
+    order = [_WEIGHT_CALL, _NOT_WEIGHT, _NOT_MATMUL, _SKIP_GUARD, _SKIP_FLAGS]
+    pos = [body.find(t) for t in order]
+    if -1 in pos:
+        missing = [t for t, p in zip(order, pos) if p == -1]
+        violations.append(f"the sidecar step lost {missing!r}")
+    elif pos != sorted(pos):
+        violations.append("the weight ask, its two early returns, the skip guard and the sidecar flags are out of order")
+    loop_at = body.find("for (")
+    if loop_at == -1:
+        violations.append("the per-suffix loop is not found")
+        loop_at = len(body)
+    # the only returns before the sidecar loop are the three pinned ones
+    if body[:loop_at].count("return") != 3:
+        violations.append(f"{body[:loop_at].count('return')} returns before the sidecar loop, expected 3")
+    if body.count(_SUFFIX_SCALE) != 1 or body.count(_SUFFIX_INPUT) != 1:
+        violations.append('the step must ask for ".scale" and ".input_scale" once each')
+    if len(_SIDECAR_CALL_RE.findall(body)) != 1 or body.count("ml.create_tensor(") != 2:
+        violations.append("the sidecar must be created through one ml.create_tensor call with scale_flags")
+    if len(re.findall(r"\bTENSOR_SKIP\b", body)) != 2:
+        violations.append("TENSOR_SKIP must appear twice: in the skip guard and in the sidecar flags")
+    if "load_mtp" in body:
+        violations.append("the step must not read ml.load_mtp: some architectures skip the MTP block unconditionally")
+    m = body.find(_MAP_GUARD)
+    if m == -1 or body.find(_MAP_STORE, m) == -1 or body.count(_MAP_STORE) != 1:
+        violations.append("a sidecar must reach w_scales only beside a loaded weight")
     return violations
 
 
-def skip_range_violations(code: str) -> list:
-    body = sidecar_pass(code)
-    loop = skip_loop_body(body)
-    if loop is None:
-        return ["the loop over the MTP range [hparams.n_layer(), n_layer_all) is not found in the generic pass"]
+def single_path_violations(src_texts: dict) -> list:
+    """Every weight goes through the base create_tensor: it is the only caller of the loader's create_tensor."""
     violations = []
-    helper_at = body.find(_SKIP_HELPER)
-    if helper_at == -1 or helper_at > body.find(_SKIP_LOOP):
-        violations.append("the helper must be defined before the loop that calls it")
-    outside = body.replace(loop, "", 1)
-    if "skip_scales(" in outside.replace(_SKIP_HELPER, "", 1):
-        violations.append("the helper must be called only from the loop over the MTP range")
-    if "ml.load_mtp" in loop:
-        violations.append("the rule must not read ml.load_mtp: some architectures skip the MTP block unconditionally")
+    for rel, text in src_texts.items():
+        code = squash(strip_comments(text))
+        n = len(re.findall(r"\bml\s*(?:\.|->)\s*create_tensor\(", code))
+        want = 2 if rel == "llama-model.cpp" else 0
+        if n != want:
+            violations.append(f"src/{rel} calls the loader's create_tensor {n} times, expected {want}")
+    body = create_body(squash(strip_comments(src_texts.get("llama-model.cpp", ""))))
+    if body is None or body.count("ml.create_tensor(") != 2:
+        violations.append("the two loader calls must both sit in the base create_tensor")
     return violations
 
 
-def site_pairs(body: str, suffix: str) -> set:
-    """(tensor, weight, dims) of every `suffix` sidecar site of the loop over all layers."""
-    return {(m.group(2), m.group(1), m.group(3)) for m in _SITE_RES[suffix].finditer(body)}
-
-
-def skip_pairs_violations(code: str) -> list:
-    body = sidecar_pass(code)
-    loop = skip_loop_body(body)
-    if loop is None:
-        return ["the loop over the MTP range is not found in the generic pass"]
-    # the helper takes the bare dims figure; the existing sites write `{1}` and `{n_expert}`
-    have = {(m.group(1), m.group(2), m.group(3)) for m in _CALL_RE.finditer(loop)}
-    rest = body.replace(loop, "", 1)
-    violations = []
-    for suffix in _SITE_RES:
-        wanted = site_pairs(rest, suffix)
-        asks = len(_ASK_RES[suffix].findall(rest))
-        if asks != len(list(_SITE_RES[suffix].finditer(rest))):
-            violations.append(f"{asks} .{suffix} asks in the generic pass, {len(wanted)} in a shape the check reads")
-        if not wanted:
-            violations.append(f"no .{suffix} site is found in the generic pass")
-            continue
-        exempt = _SCALE_ONLY if suffix == "input_scale" else set()
-        for tensor, weight, dims in sorted(wanted - have):
-            violations.append(f".{suffix} of {tensor} (layer.{weight}, dims {{{dims}}}) has a site, no skipped counterpart")
-        for tensor, weight, dims in sorted(have - wanted):
-            if tensor not in exempt:
-                violations.append(f"{tensor} (layer.{weight}, dims {{{dims}}}) is skipped but has no .{suffix} site")
-        for tensor in sorted(exempt & {t for t, _, _ in wanted}):
-            violations.append(f"{tensor} has an .input_scale site now: drop it from the .scale-only kinds")
-    return violations
-
-
-def skip_order_violations(code: str) -> list:
+def pass_violations(code: str) -> list:
     start = code.find(_PASS_START)
     end = code.find(_PASS_END, start)
-    helper = code.find(_SKIP_HELPER, start)
-    loop = code.find(_SKIP_LOOP, start)
-    if start == -1 or end == -1:
-        return ["the generic pass anchors are not found"]
-    if helper == -1 or loop == -1:
-        return ["the skipped-sidecar helper or its loop is not found"]
+    if code.count(_PASS_START) != 1 or start == -1 or end == -1:
+        return ["the load's tensor pass anchors are not found"]
     violations = []
-    if not start < helper < end or not start < loop < end:
-        violations.append("the skipped-sidecar asks must sit after load_arch_tensors(ml) and before done_getting_tensors()")
-    all_layers = code.find("for (int i = 0; i < n_layer_all; ++i) {", start)
-    if all_layers == -1 or not all_layers < helper:
-        violations.append("the skipped-sidecar asks must follow the loop that asks for a loaded weight's sidecars")
+    if _NAMED_SIDECAR_RE.search(code[start:end]) or "skip_scales" in code[start:end]:
+        violations.append("the tensor pass asks for a sidecar by name: the generic step already asks for it")
+    if code.count(_MTP_SKIP) != 1:
+        violations.append("the MTP flags helper must add TENSOR_SKIP when ml.load_mtp is false")
     return violations
 
 
-def test_skipped_sidecars_are_asked_with_not_required_skip():
-    assert skip_flags_violations(CODE) == []
+def _src_texts() -> dict:
+    out = {}
+    for p in sorted(SRC.rglob("*.cpp")):
+        out[str(p.relative_to(SRC))] = p.read_text(errors="replace")
+    return out
 
 
-def test_skip_flags_check_has_mutation_witnesses():
-    assert CODE.count(_SKIP_SCALE) == 1 and CODE.count(_SKIP_INPUT_SCALE) == 1, "each ask must appear exactly once"
-    assert CODE.count(_SKIP_FLAGS_DEF) == 1, "the helper's flags must be defined exactly once"
+def test_the_generic_sidecar_step_skips_with_its_weight():
+    assert sidecar_step_violations(CODE) == []
+
+
+def test_sidecar_step_check_has_mutation_witnesses():
     for needle, repl in (
-        (_SKIP_FLAGS_DEF, _SKIP_FLAGS_DEF.replace(" | TENSOR_SKIP_IF_VIRTUAL", "")),
-        (_SKIP_FLAGS_DEF, _SKIP_FLAGS_DEF.replace(" | TENSOR_SKIP |", " |")),
-        (_SKIP_FLAGS_DEF, _SKIP_FLAGS_DEF.replace("TENSOR_NOT_REQUIRED | ", "")),
-        (_SKIP_SCALE, _SKIP_SCALE.replace(", skip)", ", TENSOR_NOT_REQUIRED | TENSOR_SKIP)")),
-        (_SKIP_INPUT_SCALE, _SKIP_INPUT_SCALE.replace(", skip)", ", TENSOR_NOT_REQUIRED)")),
-        (_SKIP_GUARD, "if (weight != nullptr) {"),
-        (_SKIP_GUARD, "if (true) {"),
+        # the skip no longer reaches the sidecar: it is loaded and allocated beside a skipped weight
+        (_SKIP_FLAGS, _SKIP_FLAGS.replace("TENSOR_SKIP | ", "")),
+        (_SKIP_FLAGS, _SKIP_FLAGS.replace("TENSOR_NOT_REQUIRED | ", "")),
+        # a skipped weight returns before its sidecars are asked: the count hole
+        (_SKIP_GUARD, "if (t == nullptr) { return t; }"),
+        (_SKIP_GUARD, "if (t == nullptr && !ml.load_mtp) { return t; }"),
+        (_SUFFIX_INPUT, ""),
+        (_SUFFIX_SCALE, ""),
+        (_MAP_GUARD, "if (s != nullptr) {"),
+        (", scale_flags);", ", TENSOR_NOT_REQUIRED);"),
     ):
+        assert CODE.count(needle) >= 1, needle
         mutated = CODE.replace(needle, repl, 1)
         assert mutated != CODE
-        assert skip_flags_violations(mutated) != [], f"the check must catch {needle!r} becoming {repl!r}"
-    # a loaded weight's sidecar skipped too: one existing site gains the skip flags
-    site = 'create_tensor(tn(LLM_TENSOR_ATTN_Q, "scale", i), {1}, TENSOR_NOT_REQUIRED);'
-    assert CODE.count(site) == 1
-    for extra in ("TENSOR_NOT_REQUIRED | TENSOR_SKIP", _SKIP_FLAGS):
-        mutated = CODE.replace(site, site.replace("TENSOR_NOT_REQUIRED", extra), 1)
-        assert mutated != CODE
-        assert skip_flags_violations(mutated) != [], "the check must catch a loaded weight's sidecar being skipped"
-
-
-def test_skipped_sidecars_cover_exactly_the_mtp_range():
-    assert skip_range_violations(CODE) == []
-
-
-def test_skip_range_check_has_mutation_witnesses():
-    assert CODE.count(_SKIP_LOOP) == 1, "the loop must appear exactly once"
-    for repl in (
-        "for (int i = 0; i < n_layer_all; ++i) {",
-        "for (int i = hparams.n_layer(); i < n_layer_all && !ml.load_mtp; ++i) {",
-    ):
-        mutated = CODE.replace(_SKIP_LOOP, repl, 1)
-        assert mutated != CODE
-        assert skip_range_violations(mutated) != [], f"the check must catch the loop becoming {repl!r}"
-    mutated = CODE.replace(_SKIP_LOOP, _SKIP_LOOP + " if (!ml.load_mtp) { continue; }", 1)
-    assert mutated != CODE
-    assert skip_range_violations(mutated) != [], "the check must catch the loop reading ml.load_mtp"
-
-
-def test_every_sidecar_site_has_a_skipped_counterpart():
-    assert skip_pairs_violations(CODE) == []
-
-
-def test_skip_pairs_check_has_mutation_witnesses():
-    calls = _CALL_RE.findall(CODE)
-    assert len(calls) >= 21, f"expected a call per weight kind, found {len(calls)}"
-    first = _CALL_RE.search(CODE).group(0)
-    assert CODE.count(first) == 1
-    removed = CODE.replace(first, "", 1)
-    assert removed != CODE
-    assert skip_pairs_violations(removed) != [], "the check must catch a weight kind losing its skipped counterpart"
-    exps = next(m.group(0) for m in _CALL_RE.finditer(CODE) if m.group(3).strip() == "n_expert")
-    assert CODE.count(exps) == 1
-    wrong_dims = CODE.replace(exps, exps.replace("n_expert", "1"), 1)
-    assert wrong_dims != CODE
-    assert skip_pairs_violations(wrong_dims) != [], "the check must catch a skipped counterpart with other dims"
-    # a new sidecar site with no counterpart
-    site = 'create_tensor(tn(LLM_TENSOR_ATTN_Q, "scale", i), {1}, TENSOR_NOT_REQUIRED); }'
-    assert CODE.count(site) == 1
-    extra = (
-        "if (!layer.wx_s && layer.wx) { layer.wx_s = create_tensor(tn(LLM_TENSOR_ATTN_Q, "
-        '"scale", i), {1}, TENSOR_NOT_REQUIRED); } '
-    )
-    added = CODE.replace(site, site + " " + extra, 1)
-    assert added != CODE
-    assert skip_pairs_violations(added) != [], "the check must catch a sidecar site added without a counterpart"
-    # the same three mutations on the ".input_scale" sites, which the ".scale" sites alone would not catch
-    in_site = 'create_tensor(tn(LLM_TENSOR_ATTN_Q, "input_scale", i), {1}, TENSOR_NOT_REQUIRED); }'
-    assert CODE.count(in_site) == 1
-    in_start = CODE.rfind("if (", 0, CODE.find(in_site))
-    in_text = CODE[in_start : CODE.find(in_site) + len(in_site)]
-    assert in_text.startswith("if (!layer.wq_in_s && layer.wq) {"), in_text
-    no_in = CODE.replace(in_text, "", 1)
-    assert no_in != CODE
-    assert skip_pairs_violations(no_in) != [], "the check must catch a missing .input_scale site"
-    in_added = CODE.replace(in_site, in_site + " " + extra.replace('"scale"', '"input_scale"'), 1)
-    assert in_added != CODE
-    assert skip_pairs_violations(in_added) != [], "the check must catch an .input_scale site without a counterpart"
-    in_exps = 'create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "input_scale", i), {n_expert}, TENSOR_NOT_REQUIRED);'
-    assert CODE.count(in_exps) == 1
-    in_dims = CODE.replace(in_exps, in_exps.replace("{n_expert}", "{1}"), 1)
-    assert in_dims != CODE
-    assert skip_pairs_violations(in_dims) != [], "the check must catch an .input_scale site with other dims"
-    # a skipped kind with neither site
-    last = list(_CALL_RE.finditer(CODE))[-1].group(0)
-    assert CODE.count(last) == 1
-    orphan = CODE.replace(last, last + " skip_scales(i, LLM_TENSOR_FFN_GATE_INP, layer.ffn_gate_inp, 1);", 1)
-    assert skip_pairs_violations(orphan) != [], "the check must catch a skipped kind with no sidecar site"
-    # a site of a new kind added in a shape the check cannot read, with no counterpart: only the ask count sees it
-    unread_site = extra.replace("LLM_TENSOR_ATTN_Q", "LLM_TENSOR_ATTN_Q_B").replace(
-        "TENSOR_NOT_REQUIRED)", "TENSOR_NOT_REQUIRED | 0)"
-    )
-    unread = CODE.replace(site, site + " " + unread_site, 1)
-    assert unread != CODE
-    assert skip_pairs_violations(unread) != [], "the check must catch a .scale site it cannot read"
-    # the nested refusal is read, so ffn_up_exps.scale counts as a site of its kind
-    up_site = 'create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "scale", i), {n_expert}, TENSOR_NOT_REQUIRED); if ('
-    assert CODE.count(up_site) == 1
-    assert ("LLM_TENSOR_FFN_UP_EXPS", "ffn_up_exps", "n_expert") in site_pairs(sidecar_pass(CODE), "scale")
-    # a .scale-only kind that gains an .input_scale site is reported, so the exemption cannot outlive its reason
-    gu_in = (
-        "if (!layer.ffn_gate_up_in_s && layer.ffn_gate_up_exps) { layer.ffn_gate_up_in_s = create_tensor(tn("
-        'LLM_TENSOR_FFN_GATE_UP_EXPS, "input_scale", i), {n_expert}, TENSOR_NOT_REQUIRED); } '
-    )
-    gained = CODE.replace(in_site, in_site + " " + gu_in, 1)
-    assert any("drop it from the .scale-only kinds" in v for v in skip_pairs_violations(gained))
-
-
-def test_skipped_sidecars_sit_between_the_arch_loader_and_the_tensor_count():
-    assert skip_order_violations(CODE) == []
-
-
-def test_skip_order_check_has_mutation_witnesses():
-    assert CODE.count(_PASS_END) == 1, "the pass must end at one ml.done_getting_tensors()"
-    # the count check moves in front of the skipped asks
-    early = CODE.replace(_PASS_END, "", 1)
-    at = early.find(_SKIP_HELPER)
-    early = early[:at] + _PASS_END + " " + early[at:]
-    assert early != CODE
-    assert skip_order_violations(early) != [], "the check must catch the tensor count before the skipped asks"
-    # the helper and its loop move in front of the loop for loaded weights
-    helper_at = CODE.find(_SKIP_HELPER)
-    all_layers = CODE.find("for (int i = 0; i < n_layer_all; ++i) {", CODE.find(_PASS_START))
-    assert all_layers != -1 and all_layers < helper_at
-    moved = CODE[:all_layers] + CODE[helper_at : CODE.find(_PASS_END, helper_at)] + CODE[all_layers:helper_at]
-    moved += CODE[CODE.find(_PASS_END, helper_at) :]
+        assert sidecar_step_violations(mutated) != [], f"the check must catch {needle!r} becoming {repl!r}"
+    # an extra early return in front of the sidecar loop (a skipped weight bailing out)
+    mutated = CODE.replace(_SKIP_FLAGS, "if (flags & llama_model_loader::TENSOR_SKIP) { return t; } " + _SKIP_FLAGS, 1)
+    assert sidecar_step_violations(mutated) != []
+    # the skip guard moved ahead of the op check
+    moved = CODE.replace(_SKIP_GUARD + " ", "", 1).replace(_NOT_MATMUL, _SKIP_GUARD + " " + _NOT_MATMUL, 1)
     assert moved != CODE
-    assert skip_order_violations(moved) != [], "the check must catch the skipped asks before the loaded weights' loop"
+    assert sidecar_step_violations(moved) != []
+
+
+def test_every_weight_goes_through_the_generic_step():
+    assert single_path_violations(_src_texts()) == []
+
+
+def test_single_path_check_has_mutation_witnesses():
+    texts = _src_texts()
+    arch = dict(texts)
+    arch["models/glm4.cpp"] = texts["models/glm4.cpp"] + "\nstatic void x(llama_model_loader & ml) { ml.create_tensor(a, b, c); }\n"
+    assert single_path_violations(arch) != [], "a model that bypasses the base create_tensor must be caught"
+
+
+def test_the_tensor_pass_asks_for_no_sidecar_by_name_and_the_mtp_flag_skips():
+    assert pass_violations(CODE) == []
+
+
+def test_pass_check_has_mutation_witnesses():
+    at = CODE.find(_PASS_END)
+    dup = CODE[:at] + 'layer.wq_s = create_tensor(tn(LLM_TENSOR_ATTN_Q, "scale", i), {1}, TENSOR_NOT_REQUIRED); ' + CODE[at:]
+    assert pass_violations(dup) != [], "a second, named sidecar ask must be caught"
+    assert CODE.count(_MTP_SKIP) == 1
+    assert pass_violations(CODE.replace(_MTP_SKIP, "", 1)) != []
 
 
 if __name__ == "__main__":

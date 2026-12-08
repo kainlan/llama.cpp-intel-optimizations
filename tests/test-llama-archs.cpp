@@ -20,6 +20,7 @@
 #include <memory>
 #include <random>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -198,6 +199,7 @@ static void usage(char ** argv) {
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
     LOG("  -v, --verbose [N]        Show backend INFO logs; -v N sets the log verbosity level N instead\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
+    LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --nan-trace              CPU backend only: name the first graph tensors that go non-finite (needs -a <exact name>)\n");
     LOG("  -h, --help               Show this help message\n\n");
@@ -229,7 +231,7 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -251,7 +253,7 @@ static llama_model_ptr get_model(
     model_params.load_mode       = LLAMA_LOAD_MODE_NONE;
     model_params.use_extra_bufts = false;
 
-    tensor_data_params tensor_params = { seed, stdev };
+    tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
         llama_model_init_from_user(gguf_ctx, set_tensor_data, &tensor_params, model_params) :
         llama_model_load_from_file_ptr(file, model_params));
@@ -468,6 +470,7 @@ static bool moe_implemented(const llm_arch arch) {
     }
     switch (arch) {
         case LLM_ARCH_LLAMA:
+        case LLM_ARCH_GEMMA4:
         case LLM_ARCH_REFACT:
         case LLM_ARCH_MINICPM:
         case LLM_ARCH_GRANITE:
@@ -510,7 +513,7 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_PLM) {
         return false; // TODO tensor shapes
     }
-    if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_VLLM_DECISION2) {
+    if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_CLEF_OMNI || arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // TODO decision head tensors
     }
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
@@ -519,7 +522,7 @@ static bool arch_supported(const llm_arch arch) {
     // FIXME: these hit scheduler/view-backed-output issues with WebGPU on CI.
 #ifdef GGML_USE_WEBGPU
     if (arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA || arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_QWEN4EXP ||
-            arch == LLM_ARCH_HY_V4) {
+            arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
         return false;
     }
 #endif // GGML_USE_WEBGPU
@@ -932,7 +935,9 @@ static int test_backends(const std::string &           arch_filter,
                                 nmse_diagnosis(logits_cpu, logits_dev, tokens.size()).c_str());
                         } else {
                             snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
-                            if (nmse_val > nmse_gate) {
+                            // hrm_text repeats its stacks, which accumulates rounding error
+                            const double nmse_max = arch == LLM_ARCH_HRM_TEXT ? 5e-4 : nmse_gate;
+                            if (nmse_val > nmse_max) {
                                 test_ok = false;
                                 status_nmse = "\033[1;31mFAIL\033[0m";
                             }
@@ -1397,8 +1402,11 @@ static int test_kv_shift(const std::string &           arch_filter,
             }
             const char * config_name = moe ? "MoE" : "Dense";
 
-            // the attention scale depends on the absolute position, so the hidden states of the prefix do too
-            const double thold = arch == LLM_ARCH_MISTRAL_LARGE4 ? 1e-4 : 1e-6;
+            // the hidden states of the prefix depend on the absolute position:
+            // hunyuan/maincoder apply q/k norm weights after RoPE
+            // mistral-large4 SSMax is made constant via pos_invariant, so it uses the strict threshold
+            const bool pos_dependent = arch == LLM_ARCH_HUNYUAN_MOE || arch == LLM_ARCH_HUNYUAN_DENSE || arch == LLM_ARCH_MAINCODER;
+            const double thold = pos_dependent ? 1e-4 : 1e-6;
 
             // at least 4 layers, so that "every 4th layer" patterns (NoPE, full attention) are covered
             // exaone4 is SWA only with 64 layers, smallthinker always ropes with 4
@@ -1413,7 +1421,7 @@ static int test_kv_shift(const std::string &           arch_filter,
 
             llama_model_ptr model;
             try {
-                model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+                model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, true);
             } catch (const std::exception & err) {
                 LOG(template_row.c_str(), llama_arch_name(arch), config_name, "", "", "", "", "\033[1;31mERROR\033[0m (model load)");
                 n_tests++;
@@ -1513,6 +1521,31 @@ static int test_kv_shift(const std::string &           arch_filter,
 
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
     return n_failed == 0 ? 0 : 1;
+}
+
+static bool add_rpc_devices(const std::string & endpoints) {
+    ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+    if (rpc_reg == nullptr) {
+        LOG_ERR("%s: RPC backend not available\n", __func__);
+        return false;
+    }
+    typedef ggml_backend_reg_t (*add_server_t)(const char * endpoint);
+    auto add_server = (add_server_t) ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_add_server");
+    if (add_server == nullptr) {
+        LOG_ERR("%s: RPC backend has no ggml_backend_rpc_add_server\n", __func__);
+        return false;
+    }
+    std::stringstream ss(endpoints);
+    std::string endpoint;
+    while (std::getline(ss, endpoint, ',')) {
+        ggml_backend_reg_t reg = add_server(endpoint.c_str());
+        if (reg == nullptr) {
+            LOG_ERR("%s: failed to connect to RPC server %s\n", __func__, endpoint.c_str());
+            return false;
+        }
+        ggml_backend_register(reg);
+    }
+    return true;
 }
 
 int main(int argc, char ** argv) {
@@ -1628,6 +1661,16 @@ int main(int argc, char ** argv) {
                     return 1;
                 }
                 target_backend = ggml_backend_dev_name(dev);
+            } else {
+                usage(argv);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--rpc") == 0) {
+            if (i + 1 < argc) {
+                // must precede -b so that the RPC devices can be selected by name
+                if (!add_rpc_devices(argv[++i])) {
+                    return 1;
+                }
             } else {
                 usage(argv);
                 return 1;

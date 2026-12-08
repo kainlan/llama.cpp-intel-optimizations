@@ -2427,8 +2427,10 @@ DTOR_SIG = "ggml_backend_sycl_context::~ggml_backend_sycl_context()"
 END_PROMPT = ("sycl_ctx->graph_phase_is_decode.store(cached_is_decode, std::memory_order_relaxed); "
               "if (cached_is_decode && sycl_ctx->moe_stream) { sycl_ctx->moe_stream->end_prompt(); "
               "ggml_sycl_moe_stream_release_payload(*sycl_ctx); }")
+# The scale epilogue (tests/test-sycl-mul-mat-scale-epilogue-source.py) runs before the layer's barrier, so the
+# barrier is behind it too.
 DISPATCH = ("ggml_sycl_mul_mat_id_with_direct_reentry(ctx, dst); ggml_sycl_moe_down_shadow_compare(ctx, dst); "
-            "ggml_sycl_moe_stream_layer_done(ctx, dst); break;")
+            "ggml_sycl_mul_mat_scale_epilogue(ctx, dst); ggml_sycl_moe_stream_layer_done(ctx, dst); break;")
 LAYER_DONE_SIG = "static void ggml_sycl_moe_stream_layer_done(ggml_backend_sycl_context & ctx, const ggml_tensor * dst)"
 
 

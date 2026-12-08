@@ -11,18 +11,23 @@ CALL = "ggml_flash_attn_ext_has_rel_bias(op)"
 # file -> the text that opens its FLASH_ATTN_EXT support decision; the call must appear within WINDOW chars after it
 SITES = {
     "ggml/src/ggml-cann/ggml-cann.cpp": "case GGML_OP_FLASH_ATTN_EXT:\n            {\n                // K/V row lists",
-    "ggml/src/ggml-cuda/ggml-cuda.cu": "case GGML_OP_FLASH_ATTN_EXT:\n            return",
+    "ggml/src/ggml-cuda/ggml-cuda.cu": "case GGML_OP_FLASH_ATTN_EXT:\n            // Q is read as F32",
     "ggml/src/ggml-et/ggml-et.cpp": "case GGML_OP_FLASH_ATTN_EXT:\n            if (",
-    "ggml/src/ggml-metal/ggml-metal-device.m": "case GGML_OP_FLASH_ATTN_EXT:\n            // a rel bias",
+    "ggml/src/ggml-metal/ggml-metal-device.m": "case GGML_OP_FLASH_ATTN_EXT:\n            // bias and a rel bias",
     "ggml/src/ggml-opencl/ggml-opencl.cpp": "case GGML_OP_FLASH_ATTN_EXT: {\n            // K/V row lists",
     "ggml/src/ggml-openvino/ggml-openvino.cpp": "case GGML_OP_FLASH_ATTN_EXT: {\n        if (",
-    "ggml/src/ggml-vulkan/ggml-vulkan.cpp": "case GGML_OP_FLASH_ATTN_EXT:\n            {\n                // K/V row lists",
+    "ggml/src/ggml-vulkan/ggml-vulkan.cpp": (
+        "case GGML_OP_FLASH_ATTN_EXT:\n            {\n"
+        "                if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op))"
+    ),
     "ggml/src/ggml-webgpu/ggml-webgpu.cpp": "// conservative support checks for whether the more resource-intensive",
     "ggml/src/ggml-zdnn/ggml-zdnn.cpp": "case GGML_OP_FLASH_ATTN_EXT:\n            return",
     "ggml/src/ggml-hexagon/ggml-hexagon.cpp": "static bool ggml_backend_hexagon_device_supports_op(",
-    "ggml/src/ggml-cpu/spacemit/ime.cpp": "// K/V row lists and a rel bias are handled by the generic CPU path",
+    "ggml/src/ggml-cpu/spacemit/ime.cpp": "// K/V row lists, bias and a rel bias are handled by the generic CPU path",
 }
 WINDOW = 700
+# (upstream aa16847 re-shaped four of these openers: CUDA gained a BF16-Q comment, Metal, Vulkan and the IME
+# override a bias clause; each decline itself is unchanged)
 # Every site's function returns bool except these, whose decline must return the form given. None of these backends
 # is compiled here, so a bare `return false;` in a function that returns an aggregate would pass every build we run.
 RETURN_FORMS = {

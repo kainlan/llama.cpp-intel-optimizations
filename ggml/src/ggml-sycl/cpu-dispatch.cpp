@@ -4579,6 +4579,73 @@ static inline void simd_fused_gate_up_silu_q4_0_q8_0(int                        
 // MUL_MAT  (oneDNN on host, async host_task when enabled)
 // ---------------------------------------------------------------------------
 
+#if GGML_SYCL_DNNL
+// A host copy of the scale_a of a scaled MUL_MAT (upstream ggml_mul_mat_ext, ggml_get_src_scale) in `out`, empty for a
+// node without one. It is a weight, so it is read once, on the submitting thread: from the host copy the CPU dispatch
+// registry holds for the weight, else from host memory the scale resolves to. False when neither exists: cpu_mul_mat
+// then declines before it stages anything, and the node takes the device route, whose
+// ggml_sycl_mul_mat_scale_epilogue (ggml-sycl.cpp) applies the scale there. scale_b is not read; why is stated there.
+static bool cpu_mul_mat_host_scale(const ggml_tensor * dst, int device, std::vector<float> * out) {
+    out->clear();
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    if (scale == nullptr) {
+        return true;
+    }
+    if (scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale)) {
+        return false;
+    }
+    const void * host = cpu_dispatch_lookup_host_ptr(scale->name);
+    if (host == nullptr) {
+        const ggml_sycl::resolved_ptr resolved = ggml_sycl_resolve(scale, device);
+        if (resolved.ptr != nullptr && !resolved.on_device && is_host_accessible_usm(resolved.ptr, device)) {
+            host = resolved.ptr;
+        }
+    }
+    if (host == nullptr) {
+        return false;
+    }
+    const float * values = static_cast<const float *>(host);
+    out->assign(values, values + ggml_nelements(scale));
+    return true;
+}
+
+// Multiplies cpu_mul_mat's host output by scale_a with ggml's modulo broadcast, as ggml_compute_forward_mul_mat_scale
+// (ggml-cpu.c) does: output element n of row m of batch (i12, i13) sits at dst_data + i12 * nb2 + i13 * nb3 (bytes),
+// then m * ldc + n floats. Runs inside run_mul_mat after every GEMM of the node, before its output is flushed to the
+// device. A no-op for an empty scale_a.
+static void cpu_mul_mat_apply_scale(const ggml_tensor *        dst,
+                                    const std::vector<float> & scale_a,
+                                    void *                     dst_data,
+                                    int64_t                    ldc,
+                                    int64_t                    M,
+                                    int64_t                    N,
+                                    int64_t                    ne12,
+                                    int64_t                    ne13,
+                                    int64_t                    nb2,
+                                    int64_t                    nb3) {
+    if (scale_a.empty()) {
+        return;
+    }
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    const int64_t       sne0  = scale->ne[0];
+    const int64_t       sne1  = scale->ne[1];
+    const int64_t       sne2  = scale->ne[2];
+    const int64_t       sne3  = scale->ne[3];
+    for (int64_t i13 = 0; i13 < ne13; i13++) {
+        for (int64_t i12 = 0; i12 < ne12; i12++) {
+            float *       dst_batch = reinterpret_cast<float *>(static_cast<char *>(dst_data) + i12 * nb2 + i13 * nb3);
+            const float * scale_batch = scale_a.data() + (i12 % sne2) * sne0 * sne1 + (i13 % sne3) * sne0 * sne1 * sne2;
+            for (int64_t m = 0; m < M; m++) {
+                const float * scale_row = scale_batch + (m % sne1) * sne0;
+                for (int64_t n = 0; n < N; n++) {
+                    dst_batch[m * ldc + n] *= scale_row[n % sne0];
+                }
+            }
+        }
+    }
+}
+#endif  // GGML_SYCL_DNNL
+
 static bool cpu_mul_mat(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 #if !GGML_SYCL_DNNL
     GGML_UNUSED(ctx);
@@ -4637,6 +4704,12 @@ static bool cpu_mul_mat(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 
     const int     device = ctx.device;
     sycl::queue * gpu_q  = ctx.stream();
+
+    // Taken before any staging, so a node whose scale has no host copy declines with nothing staged.
+    std::vector<float> scale_a;
+    if (!cpu_mul_mat_host_scale(dst, device, &scale_a)) {
+        return false;
+    }
 
     staging_begin_op();
 
@@ -5091,6 +5164,7 @@ static bool cpu_mul_mat(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                 }
             }
         }
+        cpu_mul_mat_apply_scale(dst, scale_a, dst_data, ldc, M, N, ne12, ne13, nb2, nb3);
     };
 
     if (batched_mode_active()) {

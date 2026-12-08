@@ -52,8 +52,12 @@ THE CONTRACT.  With comments blanked:
      submits nothing, and the flag must be set before the record, which can throw, or the
      catch would move the host leg the submitted task resets.  So is the join of a mixed
      batch's host leg (ggml_sycl_moe_direct_host_join), on the stream it is handed:
-     unified_cache_note_host_task(queue, joined).  The test programs under ggml-sycl/tests are not backend
-     code and are not censused.
+     unified_cache_note_host_task(queue, joined).  So is the scale epilogue's host task
+     (ggml_sycl_mul_mat_scale_epilogue, which scales a scaled MUL_MAT or MUL_MAT_ID dst that
+     is in host memory, on the node's stream): `done = ggml_sycl_profile_submit(*stream, ...)`,
+     then unified_cache_note_host_task(*stream, done).  A later CPU expert job's inputs can
+     wait on that host task, and a join posted before it would hold the host-task thread it
+     needs.  The test programs under ggml-sycl/tests are not backend code and are not censused.
   L. (unified-cache.cpp) the latch: a host task or a join on a queue that is not a
      cache's queue_, or on a second cache, refuses the join queue for the process, as
      does a host task submitted while its queue records (a graph node, which no join
@@ -309,6 +313,8 @@ def classify_host_task(name: str, heads: list[str]) -> str | None:
             return "q1-direct"
         if any(re.search(r"\bggml_sycl_moe_direct_host_join\s*\(", h) for h in heads):
             return "q1-direct-host-join"
+        if any(re.search(r"\bggml_sycl_mul_mat_scale_epilogue\s*\(", h) for h in heads):
+            return "scale-epilogue"
     if name == "cpu-dispatch.cpp":
         if any(re.search(r"cpu_submit_async\s*\(\s*gpu_q\b", h) for h in heads):
             return "cpu-submit-async"
@@ -323,6 +329,8 @@ def classify_host_task(name: str, heads: list[str]) -> str | None:
 Q1_DIRECT_SUBMIT = "exact_queue->submit("
 # The host leg's join of a mixed batch, in its helper: submitted on `queue`, the node's stream.
 Q1_HOST_JOIN_SUBMIT = "queue.submit("
+# The scale epilogue of a scaled MUL_MAT or MUL_MAT_ID whose dst is in host memory: on the node's stream, profiled.
+SCALE_EPILOGUE_SUBMIT = "ggml_sycl_profile_submit("
 
 
 def check_q1_direct_recorded(code: str, host_task_pos: int) -> None:
@@ -334,6 +342,11 @@ def check_q1_direct_recorded(code: str, host_task_pos: int) -> None:
 def check_q1_host_join_recorded(code: str, host_task_pos: int) -> None:
     """The direct route's host-leg join at `host_task_pos` is recorded right after its submit returns."""
     check_recorded_after_submit(code, host_task_pos, Q1_HOST_JOIN_SUBMIT, "queue", "Q1/NVFP4 direct host-leg join")
+
+
+def check_scale_epilogue_recorded(code: str, host_task_pos: int) -> None:
+    """The scale epilogue's host task at `host_task_pos` is recorded right after its submit returns."""
+    check_recorded_after_submit(code, host_task_pos, SCALE_EPILOGUE_SUBMIT, "*stream", "scale epilogue host task")
 
 
 def check_recorded_after_submit(code: str, host_task_pos: int, submit: str, queue: str, what: str,
@@ -382,6 +395,8 @@ def check_census(sources: dict) -> None:
                 check_q1_direct_recorded(code, m.start())
             if kind == "q1-direct-host-join":
                 check_q1_host_join_recorded(code, m.start())
+            if kind == "scale-epilogue":
+                check_scale_epilogue_recorded(code, m.start())
             if kind is None:
                 fail("G", f"host_task at {name}:{line_of(code, m.start())} is not recorded for the join queue's guard; "
                      "submit it through cpu_submit_async or record its event with unified_cache_note_host_task")
@@ -666,6 +681,14 @@ def self_test(s: dict) -> int:
         ("G", "backend", "Q1/NVFP4 host-leg join records another event",
          sub(r"ggml_sycl::unified_cache_note_host_task\(queue, joined\);",
              "ggml_sycl::unified_cache_note_host_task(queue, sycl::event{});")),
+        ("G", "backend", "scale epilogue host task not recorded",
+         sub(r"ggml_sycl::unified_cache_note_host_task\(\*stream, done\);", ";")),
+        ("G", "backend", "scale epilogue host task records another event",
+         sub(r"ggml_sycl::unified_cache_note_host_task\(\*stream, done\);",
+             "ggml_sycl::unified_cache_note_host_task(*stream, sycl::event{});")),
+        ("G", "backend", "scale epilogue host task recorded on another queue",
+         sub(r"ggml_sycl::unified_cache_note_host_task\(\*stream, done\);",
+             "ggml_sycl::unified_cache_note_host_task(*ctx.stream(), done);")),
         ("L", "cache_cpp", "latch accepts any queue",
          sub(r"cache && cache->get_queue\(\) == q \? cache : nullptr", "cache")),
         ("L", "cache_cpp", "refusal not sticky",

@@ -2731,6 +2731,12 @@ bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
         return false;
     }
 
+    // Upstream's compact bias (ggml_flash_attn_ext_set_bias: src[6] bias, src[7] optional bias rows, no src[8]) has no
+    // route here; the rel bias below is told apart from it by src[8].
+    if (ggml_flash_attn_ext_has_bias(dst)) {
+        return false;
+    }
+
     // Inkling's rel bias: only on the routes that add it. DPAS declines it through
     // ggml_sycl_fattn_has_rows_rel_or_paged_sources.
     if (ggml_flash_attn_ext_has_rel_bias(dst) && !ggml_sycl_fattn_rel_routes_ready(dst)) {
@@ -3902,9 +3908,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
                            nullptr;
     // Inkling's rel bias (src[6..8], ggml_flash_attn_ext_set_rel_bias). Each operand resolves like the mask: a staged
     // graph input first, then device USM as is, then a staged copy. The table is an activation, already device USM.
-    const ggml_tensor * rel_table  = dst->src[6];
-    const ggml_tensor * rel_q_pos  = dst->src[7];
-    const ggml_tensor * rel_kv_pos = dst->src[8];
+    const bool          has_rel    = ggml_flash_attn_ext_has_rel_bias(dst);
+    const ggml_tensor * rel_table  = has_rel ? dst->src[6] : nullptr;
+    const ggml_tensor * rel_q_pos  = has_rel ? dst->src[7] : nullptr;
+    const ggml_tensor * rel_kv_pos = has_rel ? dst->src[8] : nullptr;
     if (rel_table) {
         auto rel_src = [&](const ggml_tensor * t, ggml_backend_sycl_context::fattn_operand_stage::slot & slot,
                            const char * role) -> const char * {

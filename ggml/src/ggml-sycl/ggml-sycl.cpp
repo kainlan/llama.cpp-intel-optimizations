@@ -41264,6 +41264,11 @@ static void ggml_check_sycl() try {
 #else
         GGML_LOG_INFO("  GGML_SYCL_F16: no\n");
 #endif
+#if defined(GGML_SYCL_XMX_EMULATION)
+        GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATION: yes (dpas and joint_matrix in software, slow)\n");
+#else
+        GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATION: no\n");
+#endif
         /* NOT REMOVE, keep it for next optimize for XMX.
 #if defined(SYCL_USE_XMX)
         fprintf(stderr, "%s: SYCL_USE_XMX: yes\n", __func__);
@@ -70480,6 +70485,40 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
                               ggml_tensor *               dst,
                               const layout_mode *         forced_layout);
 
+// Multiplies a scaled MUL_MAT's or MUL_MAT_ID's output by its scale_a (upstream ggml_mul_mat_ext /
+// ggml_mul_mat_id_ext); a node without one returns at once. Defined after the MoE ids staging it reads ids through.
+// Each dispatch that computes a whole node calls it once, after the node's matmul: compute_forward_impl's MUL_MAT and
+// MUL_MAT_ID cases and the weight-owner and activation routes. Never ggml_sycl_mul_mat itself, which
+// ggml_sycl_mul_mat_id calls per expert on row views.
+static void ggml_sycl_mul_mat_scale_epilogue(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+
+// Whether `node` is a matmul whose output the scale epilogue multiplies. A fusion that computes a matmul inside other
+// work, or marks it done for a later dispatch to skip, refuses such a node: the epilogue runs only where a node's own
+// dispatch runs. scale_b alone needs no epilogue (it cancels), so only scale_a counts.
+static bool ggml_sycl_mul_mat_has_scale(const ggml_tensor * node) {
+    return node != nullptr && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+           ggml_get_src_scale(node, 0) != nullptr;
+}
+
+// A MoE gate/up/GLU/down pair path computes the pair's matmuls in its own kernels and marks those nodes done, so a
+// pair with a scaled matmul is not fused (ggml_sycl_mul_mat_has_scale).
+static bool moe_gate_up_pair_has_scale(const moe_gate_up_pair & pair) {
+    return ggml_sycl_mul_mat_has_scale(pair.gate_dst) || ggml_sycl_mul_mat_has_scale(pair.up_dst) ||
+           ggml_sycl_mul_mat_has_scale(pair.down_dst);
+}
+
+// Whether the scale epilogue of `dst`, run on `device`, finds its scale_a: memory that resolves on `device`, or a host
+// buffer, as the epilogue's own lookup asks; true for a node without one. The epilogue aborts on any other scale, and
+// it runs after the matmul, too late to decline. So a route that moves `dst`'s matmul to another device asks this
+// first, and declines before it stages anything.
+static bool ggml_sycl_mul_mat_scale_reachable(const ggml_tensor * dst, int device) {
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    if (scale == nullptr || ggml_sycl_resolve(scale, device).ptr != nullptr) {
+        return true;
+    }
+    return scale->buffer != nullptr && ggml_backend_buffer_is_host(scale->buffer);
+}
+
 static ggml_sycl::mem_handle ggml_sycl_take_owned_alloc_handle(ggml_sycl::alloc_handle & handle,
                                                                ggml_layout_mode          layout = GGML_LAYOUT_AOS) {
     if (!handle.ptr) {
@@ -72453,6 +72492,9 @@ static bool ggml_sycl_try_route_mul_mat_weight_owner(ggml_backend_sycl_context &
                       weight->name ? weight->name : "?", weight_owner);
         return false;
     }
+    if (!ggml_sycl_mul_mat_scale_reachable(dst, weight_owner)) {
+        return false;
+    }
 
     const int target = weight_owner;
     if (handled) {
@@ -72662,6 +72704,7 @@ static bool ggml_sycl_try_route_mul_mat_weight_owner(ggml_backend_sycl_context &
     {
         scoped_context_device route_ctx(ctx, target, target_queue);
         ggml_sycl_mul_mat(ctx, weight, src1, dst, nullptr);
+        ggml_sycl_mul_mat_scale_epilogue(ctx, dst);
         target_queue->wait_and_throw();
     }
 
@@ -72698,6 +72741,9 @@ static bool ggml_sycl_try_route_mul_mat_activation(ggml_backend_sycl_context & c
     }
     auto src1_current = ggml_sycl_resolve(src1, ctx.device);
     if (src1_current && src1_current.on_device) {
+        return false;
+    }
+    if (!ggml_sycl_mul_mat_scale_reachable(dst, src1_owner)) {
         return false;
     }
 
@@ -72798,6 +72844,7 @@ static bool ggml_sycl_try_route_mul_mat_activation(ggml_backend_sycl_context & c
     {
         scoped_context_device route_ctx(ctx, target);
         ggml_sycl_mul_mat(ctx, dst->src[0], dst->src[1], dst, nullptr);
+        ggml_sycl_mul_mat_scale_epilogue(ctx, dst);
         ctx.stream(target, 0)->wait();
     }
 
@@ -77159,6 +77206,406 @@ test_moe_ids_device_receipt test_stage_moe_ids_device(const ggml_tensor * ids, i
     return receipt;
 }
 }  // namespace ggml_sycl
+
+// How ggml_sycl_mul_mat_scale_epilogue picks the scale of a dst element. A fixed underlying type, so the mode can name
+// a kernel.
+enum ggml_sycl_scale_epilogue_mode : int {
+    GGML_SYCL_SCALE_EPILOGUE_MODE_ID,         // MUL_MAT_ID: by the expert of the element's row
+    GGML_SYCL_SCALE_EPILOGUE_MODE_SCALAR,     // MUL_MAT: one value
+    GGML_SYCL_SCALE_EPILOGUE_MODE_CHANNEL,    // MUL_MAT: one value per output channel (dst ne0), nothing else
+    GGML_SYCL_SCALE_EPILOGUE_MODE_BROADCAST,  // MUL_MAT: ggml's modulo broadcast in every dimension
+};
+
+// The extents and strides the scale epilogue indexes with, in elements. ggml_sycl_scale_epilogue_element narrows each
+// to its index type as it reads it.
+struct ggml_sycl_scale_epilogue_shape {
+    int64_t ne0, ne1, ne2, ne3;      // dst
+    int64_t s1, s2, s3;              // dst strides, in floats
+    int64_t sne0, sne1, sne2, sne3;  // scale_a
+    int64_t ids_s0, ids_s1;          // MUL_MAT_ID: ids strides, in int32 elements
+    int64_t n_as;                    // MUL_MAT_ID: experts
+    bool    per_ch_exp;              // MUL_MAT_ID: scale_a is [ne0, n_as], per channel and expert
+    bool    per_expert;              // MUL_MAT_ID: scale_a holds one value per expert
+};
+
+// Scales dst element (i0, i1, i2, i3) as ggml-cpu does (ggml_compute_forward_mul_mat_scale and
+// ggml_compute_forward_mul_mat_id_scale, ggml-cpu.c). The device kernel and the host task both call it, so the two arms
+// cannot differ. idx_t is int32_t when every offset the node forms fits (ggml_sycl_mul_mat_scale_epilogue checks), else
+// int64_t: the GPU emulates 64-bit integer arithmetic.
+template <ggml_sycl_scale_epilogue_mode mode, typename idx_t>
+static inline void ggml_sycl_scale_epilogue_element(float *                                dst_d,
+                                                    const float *                          scale_d,
+                                                    const int32_t *                        ids_d,
+                                                    const ggml_sycl_scale_epilogue_shape & sh,
+                                                    idx_t                                  i0,
+                                                    idx_t                                  i1,
+                                                    idx_t                                  i2,
+                                                    idx_t                                  i3) {
+    const idx_t s1 = static_cast<idx_t>(sh.s1);
+    const idx_t s2 = static_cast<idx_t>(sh.s2);
+    const idx_t s3 = static_cast<idx_t>(sh.s3);
+    float &     v  = dst_d[i0 + i1 * s1 + i2 * s2 + i3 * s3];
+    if constexpr (mode == GGML_SYCL_SCALE_EPILOGUE_MODE_ID) {
+        const idx_t   ne0        = static_cast<idx_t>(sh.ne0);
+        const idx_t   ids_s0     = static_cast<idx_t>(sh.ids_s0);
+        const idx_t   ids_s1     = static_cast<idx_t>(sh.ids_s1);
+        const idx_t   n_as       = static_cast<idx_t>(sh.n_as);
+        const bool    per_ch_exp = sh.per_ch_exp;
+        const bool    per_expert = sh.per_expert;
+        // An id outside [0, n_as) skips its row before any scale is read: -1 means the route zeroed it (ggml.h).
+        const int32_t expert     = ids_d[i1 * ids_s0 + i2 * ids_s1];
+        if (expert < 0 || expert >= n_as) {
+            return;
+        }
+        v *= scale_d[per_ch_exp ? i0 + expert * ne0 : (per_expert ? expert : 0)];
+    } else if constexpr (mode == GGML_SYCL_SCALE_EPILOGUE_MODE_SCALAR) {
+        v *= scale_d[0];
+    } else if constexpr (mode == GGML_SYCL_SCALE_EPILOGUE_MODE_CHANNEL) {
+        v *= scale_d[i0];
+    } else {
+        const idx_t sne0 = static_cast<idx_t>(sh.sne0);
+        const idx_t sne1 = static_cast<idx_t>(sh.sne1);
+        const idx_t sne2 = static_cast<idx_t>(sh.sne2);
+        const idx_t sne3 = static_cast<idx_t>(sh.sne3);
+        v *= scale_d[i0 % sne0 + (i1 % sne1) * sne0 + (i2 % sne2) * sne0 * sne1 + (i3 % sne3) * sne0 * sne1 * sne2];
+    }
+}
+
+// Calls f with `mode` as a compile-time constant (a std::integral_constant), so each mode is a kernel of its own.
+template <typename F> static void ggml_sycl_scale_epilogue_with_mode(ggml_sycl_scale_epilogue_mode mode, F && f) {
+    switch (mode) {
+        case GGML_SYCL_SCALE_EPILOGUE_MODE_ID:
+            f(std::integral_constant<ggml_sycl_scale_epilogue_mode, GGML_SYCL_SCALE_EPILOGUE_MODE_ID>{});
+            break;
+        case GGML_SYCL_SCALE_EPILOGUE_MODE_SCALAR:
+            f(std::integral_constant<ggml_sycl_scale_epilogue_mode, GGML_SYCL_SCALE_EPILOGUE_MODE_SCALAR>{});
+            break;
+        case GGML_SYCL_SCALE_EPILOGUE_MODE_CHANNEL:
+            f(std::integral_constant<ggml_sycl_scale_epilogue_mode, GGML_SYCL_SCALE_EPILOGUE_MODE_CHANNEL>{});
+            break;
+        case GGML_SYCL_SCALE_EPILOGUE_MODE_BROADCAST:
+            f(std::integral_constant<ggml_sycl_scale_epilogue_mode, GGML_SYCL_SCALE_EPILOGUE_MODE_BROADCAST>{});
+            break;
+    }
+}
+
+template <int mode, typename idx_t> class ggml_sycl_mul_mat_scale_epilogue_kernel;
+
+// The scale_a epilogue of a scaled MUL_MAT or MUL_MAT_ID (upstream ggml_mul_mat_ext and ggml_mul_mat_id_ext, ggml.h):
+// result = mul_mat(a, b / scale_b) * scale_a * scale_b. Every SYCL route of the node computes the unscaled product
+// mul_mat(a, b) into dst, exactly as for a node without scales, and this multiplies dst by scale_a once per node, after
+// the node's whole matmul. Its callers are compute_forward_impl's MUL_MAT and MUL_MAT_ID cases and the dense
+// weight-owner and activation routes, never ggml_sycl_mul_mat or ggml_sycl_mul_mat_id: the latter calls the former per
+// expert on row views, and the direct-reentry wrapper can run the latter twice. cpu_mul_mat (cpu-dispatch.cpp) applies
+// the same scale to its host output itself.
+//
+// scale_b is not read. It cancels in exact arithmetic and only shapes how a backend quantizes b: the CPU reference
+// (ggml_compute_forward_mul_mat_scale and ggml_compute_forward_mul_mat_id_scale, ggml-cpu.c) quantizes b as given and
+// multiplies by scale_a alone, and SYCL quantizes src1 per block (q8_1) or converts it to f16 exactly as for an
+// unscaled node, each conversion with its own range.
+//
+// Range: the unscaled product is 1/scale_a times the result, about 1e4 times for Inkling's NVFP4 experts (scale_a
+// 3.9e-5 to 1.7e-4). Every admitted route builds it in f32, as the composed form before upstream's change did on the
+// same routes (ggml_mul_mat_id, then a MUL by the gathered scales): MMVQ, MMQ and the dequant kernels accumulate in
+// f32, and oneDNN's f16 arm writes an f32 dst. The routes that hold the product in f16 refuse a scaled node: the XMX
+// sorted MoE path (try_xmx_sorted_moe) and, in a build without oneDNN, the oneMath dpct::gemm arm
+// (ggml_sycl_mul_mat_scales_supported).
+//
+// Indexing mirrors ggml-cpu. MUL_MAT: scale_a broadcasts over dst by ggml's modulo rule (a scalar, or one value per
+// output channel). MUL_MAT_ID: scale_a is [n_out, n_as] (per channel and expert), n_as values (per expert) or one value,
+// picked by each row's expert id. An id outside [0, n_as) skips its row before any scale is read: -1 means the route
+// zeroed that row (ggml.h). ggml_sycl_scale_epilogue_element holds the arithmetic.
+//
+// Launch: the kernel is a [ne2*ne3, ne1, ne0] grid, so each work-item takes its row from its work-group's ids and
+// divides nothing but the ne2*ne3 row index, and only when ne3 > 1. It runs in 32-bit indices when every offset fits.
+// A scalar and a per-channel MUL_MAT scale get kernels without the modulo broadcast. The first flat form, with four
+// 64-bit divides per element, cost 0.42 ms per Inkling MUL_MAT_ID at pp2048 on the B70, 2.3 times the MUL it replaced.
+//
+// Order: the MoE CPU-expert route leaves the scatter of its host experts' rows into dst pending for the next consumer,
+// and so does the secondary-device route (GGML_SYCL_MOE_MULTI_GPU). Both are published here first, so no row lands
+// after the scaling; a scaled MoE node gives up the overlap of that scatter with the next op.
+//
+// Placement: a device dst is scaled by a kernel on ctx.stream() that reads device memory only; a scale or ids that is
+// not device-resident is copied to the device through a pinned stage first. A host dst is scaled on the host, by a
+// host task on the same in-order stream, so it runs after the matmul with no host wait. While a command graph records,
+// neither a staging copy nor a host task may be captured: the op throws ggml_sycl_graph_unrecordable_error and the
+// recorder runs the node another way (graph-unrecordable-error.hpp).
+static void ggml_sycl_mul_mat_scale_epilogue(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    if (scale == nullptr) {
+        return;
+    }
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale));
+    const int64_t n = ggml_nelements(dst);
+    if (n == 0) {
+        return;
+    }
+    const bool          is_id     = dst->op == GGML_OP_MUL_MAT_ID;
+    const ggml_tensor * ids       = is_id ? dst->src[2] : nullptr;
+    const int           device    = ctx.device;
+    const queue_ptr     stream    = ctx.stream();
+    const bool          recording = ggml_sycl_graph_recording_this_thread();
+
+    if (is_id) {
+        const auto pending_into_dst = [dst](const pending_cpu_scatter & slot) {
+            return slot.active && (slot.dst_tensor == nullptr || slot.dst_tensor == dst);
+        };
+        if (pending_into_dst(g_pending_scatter) || pending_into_dst(g_pending_scatter_sibling)) {
+            // The scatter goes on this in-order stream, ahead of the scaling below.
+            flush_pending_cpu_scatter();
+        }
+        // On another device's queue, so its events are waited, as every reader of a secondary scatter does.
+        wait_pending_secondary_scatter_events(flush_pending_secondary_scatter());
+    }
+
+    // Staging copies, all made on `stream`: their blocks are held until the epilogue's event.
+    std::vector<ggml_sycl::mem_handle> held;
+    std::vector<sycl::event>           deps;
+
+    const auto pinned_stage = [&](const ggml_tensor * t, size_t bytes) {
+        if (recording) {
+            throw ggml_sycl_graph_unrecordable_error(std::string(ggml_op_name(dst->op)) + ": the scale epilogue of " +
+                                                     dst->name + " stages " + t->name +
+                                                     " through host memory, so it is not graph-recordable");
+        }
+        ggml_sycl::mem_handle stage;
+        if (!ggml_sycl::alloc_pinned_stage_handle_terminal(bytes, *stream, device, "mul-mat-scale-stage",
+                                                           /*require_host_usm_base=*/false, &stage)) {
+            GGML_ABORT("ggml_sycl_mul_mat_scale_epilogue: no pinned stage for %s (%zu bytes)", t->name, bytes);
+        }
+        return stage;
+    };
+    // A device copy of host memory `src`, the `bytes` of `t`. The host bytes are read here, on the submitting thread,
+    // unordered with any write to them still queued earlier in the graph. That is right for the one tensor this reads,
+    // scale_a, while it is a static weight or is written by a synchronous set_tensor. A scale written by the graph
+    // itself (upstream's MoE cache gathers its scales in llama-moe-cache.cpp, get_scales) would need this copy as a
+    // host task on `stream` instead.
+    //
+    // The device block lives until this epilogue's event, inside the token, so it draws the token-scoped SCRATCH zone
+    // and may not spill to another zone.
+    const auto to_device = [&](const ggml_tensor * t, const void * src, size_t bytes) {
+        ggml_sycl::mem_handle stage     = pinned_stage(t, bytes);
+        void *                stage_ptr = stage.resolve(device).ptr;
+        GGML_ASSERT(stage_ptr != nullptr);
+        std::memcpy(stage_ptr, src, bytes);
+        ggml_sycl::alloc_request req{};
+        req.queue                                     = stream;
+        req.device                                    = device;
+        req.size                                      = bytes;
+        req.intent.role                               = ggml_sycl::alloc_role::STAGING;
+        req.intent.category                           = ggml_sycl::runtime_category::STAGING;
+        req.intent.cohort_id                          = "mul-mat-scale-block";
+        req.intent.constraints.must_device            = true;
+        req.intent.constraints.prefer_vram_zone       = ggml_sycl::vram_zone_id::SCRATCH;
+        req.intent.constraints.forbid_vram_zone_spill = true;
+
+        ggml_sycl::allocation_result allocation = ggml_sycl::unified_allocate_owner(req);
+        if (!allocation) {
+            GGML_ABORT("ggml_sycl_mul_mat_scale_epilogue: no device block for %s (%zu bytes)", t->name, bytes);
+        }
+        ggml_sycl::mem_handle block =
+            ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
+        void * block_ptr = block.resolve(device).ptr;
+        GGML_ASSERT(block_ptr != nullptr);
+        (void) ggml_sycl::mem_copy_async(block, stage, bytes, *stream);
+        held.push_back(std::move(stage));
+        held.push_back(std::move(block));
+        return block_ptr;
+    };
+    // A host copy of device memory `src`, the `bytes` of `t`.
+    const auto to_host = [&](const ggml_tensor * t, void * src, size_t bytes) {
+        ggml_sycl::mem_handle stage     = pinned_stage(t, bytes);
+        void *                stage_ptr = stage.resolve(device).ptr;
+        GGML_ASSERT(stage_ptr != nullptr);
+        const ggml_sycl::mem_handle source =
+            ggml_sycl::mem_handle::from_direct(src, GGML_LAYOUT_AOS, /*on_device=*/true, device, bytes);
+        (void) ggml_sycl::mem_copy_async(stage, source, bytes, *stream);
+        held.push_back(std::move(stage));
+        return stage_ptr;
+    };
+    // Where `t`'s bytes are, and whether that is device memory; a weight's cache retention joins `held`.
+    const auto locate = [&](const ggml_tensor * t, bool * on_device) -> void * {
+        const ggml_sycl::resolved_ptr r = ggml_sycl_resolve(t, device);
+        if (r.ptr != nullptr) {
+            if (r.retention) {
+                held.push_back(*r.retention);
+            }
+            *on_device = r.on_device;
+            return r.ptr;
+        }
+        if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+            GGML_ABORT("ggml_sycl_mul_mat_scale_epilogue: %s of %s resolves to no memory on device %d", t->name,
+                       dst->name, device);
+        }
+        *on_device = false;
+        return const_cast<void *>(ggml_sycl_host_data(t));
+    };
+
+    size_t         stream_identity = 0;
+    const size_t * same_queue      = ggml_sycl_chain_same_queue_identity(*stream, &stream_identity);
+    ggml_sycl_chain_tensor_ready_event_if_needed(*stream, dst, device, same_queue);
+    ggml_sycl_chain_tensor_ready_event_if_needed(*stream, scale, device, same_queue);
+
+    float * dst_ptr = static_cast<float *>(ggml_sycl_resolve_tensor_ptr(dst, device));
+    GGML_ASSERT(dst_ptr != nullptr);
+    const bool dst_on_device = ggml_sycl_get_alloc_type(dst_ptr) == sycl::usm::alloc::device;
+
+    bool   scale_on_device = false;
+    void * scale_src       = locate(scale, &scale_on_device);
+    if (scale_on_device != dst_on_device) {
+        scale_src = dst_on_device ? to_device(scale, scale_src, ggml_nbytes(scale)) :
+                                    to_host(scale, scale_src, ggml_nbytes(scale));
+    }
+    const float * scale_ptr = static_cast<const float *>(scale_src);
+
+    const int32_t * ids_ptr = nullptr;
+    int64_t         ids_s0  = 0;  // ids strides, in int32 elements
+    int64_t         ids_s1  = 0;
+    if (is_id && dst_on_device) {
+        sycl::event           ids_ready;
+        int64_t               ids_nb0 = 0;
+        int64_t               ids_nb1 = 0;
+        ggml_sycl::mem_handle ids_handle;
+        ids_ptr = ggml_sycl_get_moe_ids_device_ptr_exact(ctx, ids, &ids_ready, &ids_nb0, &ids_nb1,
+                                                         /*allow_async=*/true, &ids_handle);
+        if (ids_ptr == nullptr) {
+            GGML_ABORT("%s: no device copy of %s for %s", __func__, ids->name, dst->name);
+        }
+        if (ids_handle.valid()) {
+            held.push_back(std::move(ids_handle));
+        }
+        if (ids_ready != sycl::event{}) {
+            deps.push_back(ids_ready);
+        }
+        ggml_sycl_chain_tensor_ready_event_if_needed(*stream, ids, device, same_queue);
+        ids_s0 = ids_nb0 / static_cast<int64_t>(sizeof(int32_t));
+        ids_s1 = ids_nb1 / static_cast<int64_t>(sizeof(int32_t));
+    } else if (is_id) {
+        bool   ids_on_device = false;
+        void * ids_src       = locate(ids, &ids_on_device);
+        ggml_sycl_chain_tensor_ready_event_if_needed(*stream, ids, device, same_queue);
+        ids_ptr = static_cast<const int32_t *>(ids_on_device ? to_host(ids, ids_src, ggml_nbytes(ids)) : ids_src);
+        ids_s0  = ids->nb[0] / static_cast<int64_t>(sizeof(int32_t));
+        ids_s1  = ids->nb[1] / static_cast<int64_t>(sizeof(int32_t));
+    }
+
+    const int64_t                  ne0  = dst->ne[0];
+    const int64_t                  n_as = dst->src[0]->ne[2];
+    ggml_sycl_scale_epilogue_shape sh{};
+    sh.ne0        = ne0;
+    sh.ne1        = dst->ne[1];
+    sh.ne2        = dst->ne[2];
+    sh.ne3        = dst->ne[3];
+    sh.s1         = dst->nb[1] / static_cast<int64_t>(sizeof(float));
+    sh.s2         = dst->nb[2] / static_cast<int64_t>(sizeof(float));
+    sh.s3         = dst->nb[3] / static_cast<int64_t>(sizeof(float));
+    sh.sne0       = scale->ne[0];
+    sh.sne1       = scale->ne[1];
+    sh.sne2       = scale->ne[2];
+    sh.sne3       = scale->ne[3];
+    sh.ids_s0     = ids_s0;
+    sh.ids_s1     = ids_s1;
+    sh.n_as       = n_as;
+    sh.per_ch_exp = scale->ne[0] == ne0 && scale->ne[1] == n_as;
+    sh.per_expert = ggml_nelements(scale) == n_as;
+
+    // MUL_MAT's two common broadcasts get kernels without the modulo arithmetic: one value, or one per output channel.
+    const int64_t                 n_scale = ggml_nelements(scale);
+    ggml_sycl_scale_epilogue_mode mode    = GGML_SYCL_SCALE_EPILOGUE_MODE_BROADCAST;
+    if (is_id) {
+        mode = GGML_SYCL_SCALE_EPILOGUE_MODE_ID;
+    } else if (n_scale == 1) {
+        mode = GGML_SYCL_SCALE_EPILOGUE_MODE_SCALAR;
+    } else if (scale->ne[0] == ne0 && n_scale == ne0) {
+        mode = GGML_SYCL_SCALE_EPILOGUE_MODE_CHANNEL;
+    }
+
+    ggml_sycl_profile_label label{};
+    label.name       = is_id ? "mulmat_id.scale_epilogue" : "mulmat.scale_epilogue";
+    label.category   = "mulmat";
+    label.queue_kind = "compute";
+    label.device     = device;
+    label.bytes      = static_cast<size_t>(n) * 2 * sizeof(float);
+    sycl::event done;
+    if (dst_on_device) {
+        // 32-bit indices when every offset the kernel forms fits: dst's last element, the last scale value, the last
+        // id, and the row count. Else 64-bit, which the GPU emulates (a 64-bit divide costs far more than the multiply).
+        const int64_t dst_last = (sh.ne0 - 1) + (sh.ne1 - 1) * sh.s1 + (sh.ne2 - 1) * sh.s2 + (sh.ne3 - 1) * sh.s3;
+        const int64_t ids_last = is_id ? (sh.ne1 - 1) * sh.ids_s0 + (sh.ne2 - 1) * sh.ids_s1 : 0;
+        const bool    index_32 =
+            dst_last <= INT32_MAX && n_scale <= INT32_MAX && ids_last <= INT32_MAX && sh.ne2 * sh.ne3 <= INT32_MAX;
+        // A [ne2*ne3, ne1, ne0] grid: a work-group covers part of one row, so it shares that row's (i1, i2, i3).
+        const int64_t        wg      = std::min<int64_t>(256, (ne0 + 31) / 32 * 32);
+        const int64_t        groups0 = (ne0 + wg - 1) / wg;
+        const sycl::range<3> local(1, 1, wg);
+        const sycl::range<3> global(sh.ne2 * sh.ne3, sh.ne1, groups0 * wg);
+
+        done = ggml_sycl_profile_submit(*stream, label, [&](sycl::queue & q) {
+            return q.submit([&](sycl::handler & cgh) {
+                cgh.depends_on(deps);
+                const auto scale_rows = [&](auto mode_tag, auto index_tag) {
+                    constexpr ggml_sycl_scale_epilogue_mode m = decltype(mode_tag)::value;
+                    using idx_t                               = decltype(index_tag);
+                    cgh.parallel_for<ggml_sycl_mul_mat_scale_epilogue_kernel<m, idx_t>>(
+                        sycl::nd_range<3>(global, local), [=](sycl::nd_item<3> item) {
+                            const idx_t i0 = static_cast<idx_t>(item.get_global_id(2));
+                            if (i0 >= static_cast<idx_t>(sh.ne0)) {
+                                return;
+                            }
+                            // Dims 0 and 1 have a local range of 1, so these are the work-group's ids, uniform over
+                            // it: the row split and the row's ids read are the same for every work-item.
+                            const idx_t i1  = static_cast<idx_t>(item.get_group(1));
+                            const idx_t i23 = static_cast<idx_t>(item.get_group(0));
+                            const idx_t ne2 = static_cast<idx_t>(sh.ne2);
+                            const idx_t i2  = sh.ne3 == 1 ? i23 : i23 % ne2;
+                            const idx_t i3  = sh.ne3 == 1 ? 0 : i23 / ne2;
+                            ggml_sycl_scale_epilogue_element<m>(dst_ptr, scale_ptr, ids_ptr, sh, i0, i1, i2, i3);
+                        });
+                };
+                ggml_sycl_scale_epilogue_with_mode(mode, [&](auto mode_tag) {
+                    if (index_32) {
+                        scale_rows(mode_tag, int32_t{});
+                    } else {
+                        scale_rows(mode_tag, int64_t{});
+                    }
+                });
+            });
+        });
+    } else {
+        if (recording) {
+            throw ggml_sycl_graph_unrecordable_error(std::string(ggml_op_name(dst->op)) + ": the scale epilogue of " +
+                                                     dst->name + " runs on the host, so it is not graph-recordable");
+        }
+        done = ggml_sycl_profile_submit(*stream, label, [&](sycl::queue & q) {
+            return q.submit([&](sycl::handler & cgh) {
+                cgh.depends_on(deps);
+                cgh.host_task([=]() {
+                    ggml_sycl_scale_epilogue_with_mode(mode, [&](auto mode_tag) {
+                        constexpr ggml_sycl_scale_epilogue_mode m = decltype(mode_tag)::value;
+                        for (int64_t i3 = 0; i3 < sh.ne3; ++i3) {
+                            for (int64_t i2 = 0; i2 < sh.ne2; ++i2) {
+                                for (int64_t i1 = 0; i1 < sh.ne1; ++i1) {
+                                    for (int64_t i0 = 0; i0 < sh.ne0; ++i0) {
+                                        ggml_sycl_scale_epilogue_element<m>(dst_ptr, scale_ptr, ids_ptr, sh, i0, i1, i2,
+                                                                            i3);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        });
+        ggml_sycl::unified_cache_note_host_task(*stream, done);
+    }
+    if (!held.empty()) {
+        ggml_sycl::retain_handles_until_event(std::move(held), done);
+    }
+    if (!recording) {
+        ggml_sycl_set_tensor_ready_event(dst, ctx.device, done, stream);
+    }
+}
 
 static bool ggml_sycl_release_moe_tensor_layout(const ggml_tensor * src0, int device, layout_mode layout);
 
@@ -86692,6 +87139,11 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     if (ggml_sycl::moe_batch_names_staged_ring(batch)) {
         return reject_xmx("staged-ring");
     }
+    // This path holds the unscaled product in f16 (sorted_output), which a scaled node's ~1/scale_a magnitude can
+    // overflow before ggml_sycl_mul_mat_scale_epilogue brings it back; the f32 routes compute it instead.
+    if (ggml_sycl_mul_mat_has_scale(dst)) {
+        return reject_xmx("scaled-f16-output");
+    }
 
     const ggml_sycl_xmx_moe_policy xmx_policy = ggml_sycl_get_xmx_moe_policy();
     if (xmx_policy == ggml_sycl_xmx_moe_policy::disabled) {
@@ -95530,12 +95982,14 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const bool bias_topology_ok =
                 pp_bias_fusion_enabled || (!pair.gate_bias && !pair.up_bias && !pair.down_bias);
             // Admission is deliberately anchored at the first (gate) node. The
-            // complete gate/up/GLU/down chain must be ordered.
+            // complete gate/up/GLU/down chain must be ordered. The fused pair has
+            // no scale epilogue (ggml_sycl_mul_mat_scale_epilogue), so a scaled
+            // member sends each node down its own route.
             const bool topology_ok =
-                src0 == pair.gate_weight && dst == pair.gate_dst && pair.up_dst && pair.glu_dst && pair.down_dst &&
-                pair.src1 == src1 && pair.ids == ids && pair.gate_index >= 0 && pair.up_index > pair.gate_index &&
-                pair.glu_index > pair.up_index && pair.down_index > pair.glu_index && bias_topology_ok &&
-                pair.down_dst->src[1] == pair.glu_dst && pair.down_dst->src[2] == ids &&
+                !moe_gate_up_pair_has_scale(pair) && src0 == pair.gate_weight && dst == pair.gate_dst && pair.up_dst &&
+                pair.glu_dst && pair.down_dst && pair.src1 == src1 && pair.ids == ids && pair.gate_index >= 0 &&
+                pair.up_index > pair.gate_index && pair.glu_index > pair.up_index && pair.down_index > pair.glu_index &&
+                bias_topology_ok && pair.down_dst->src[1] == pair.glu_dst && pair.down_dst->src[2] == ids &&
                 (pair.glu_op == GGML_GLU_OP_SWIGLU || pair.glu_op == GGML_GLU_OP_SWIGLU_OAI) &&
                 !ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, pair.up_dst, ctx.device) &&
                 !ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, pair.down_dst, ctx.device);
@@ -96967,10 +97421,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         auto decode_pair_it = g_moe_gate_up_pairs.find(blk_layer_id);
         if (decode_pair_it != g_moe_gate_up_pairs.end()) {
             const moe_gate_up_pair & pair = decode_pair_it->second;
+            // The fused pair has no scale epilogue (ggml_sycl_mul_mat_scale_epilogue).
             const bool               decode_pair_topology_ok =
-                src0 == pair.gate_weight && dst == pair.gate_dst && pair.up_weight && pair.up_dst && pair.glu_dst &&
-                pair.down_dst && pair.down_weight && pair.src1 == src1 && pair.ids == ids && pair.gate_index >= 0 &&
-                pair.up_index > pair.gate_index && pair.glu_index > pair.up_index && pair.down_index > pair.glu_index &&
+                !moe_gate_up_pair_has_scale(pair) && src0 == pair.gate_weight && dst == pair.gate_dst &&
+                pair.up_weight && pair.up_dst && pair.glu_dst && pair.down_dst && pair.down_weight &&
+                pair.src1 == src1 && pair.ids == ids && pair.gate_index >= 0 && pair.up_index > pair.gate_index &&
+                pair.glu_index > pair.up_index && pair.down_index > pair.glu_index &&
                 pair.up_weight->type == GGML_TYPE_MXFP4 && pair.up_weight->ne[0] == pair.gate_weight->ne[0] &&
                 pair.up_weight->ne[1] == pair.gate_weight->ne[1] && pair.up_weight->ne[2] == pair.gate_weight->ne[2] &&
                 pair.glu_dst->ne[2] == src1->ne[2] &&
@@ -108235,6 +108691,7 @@ static bool ggml_sycl_compute_forward_impl(ggml_backend_sycl_context & ctx, stru
             }
             /* ggml_sycl_mul_mat_id is dependent on ggml_sycl_mul_mat */
             ggml_sycl_mul_mat(ctx, dst->src[0], dst->src[1], dst);
+            ggml_sycl_mul_mat_scale_epilogue(ctx, dst);
             break;
         case GGML_OP_MUL_MAT_ID:
             if (dst->src[0]->ne[3] != dst->src[1]->ne[3]) {
@@ -108244,6 +108701,7 @@ static bool ggml_sycl_compute_forward_impl(ggml_backend_sycl_context & ctx, stru
             }
             ggml_sycl_mul_mat_id_with_direct_reentry(ctx, dst);
             ggml_sycl_moe_down_shadow_compare(ctx, dst);
+            ggml_sycl_mul_mat_scale_epilogue(ctx, dst);
             ggml_sycl_moe_stream_layer_done(ctx, dst);
             break;
         case GGML_OP_OUT_PROD:
@@ -109413,6 +109871,10 @@ static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,
     if (mulmat->type != GGML_TYPE_F32) {
         return false;
     }
+    // The fused GEMM has no scale epilogue (ggml_sycl_mul_mat_scale_epilogue).
+    if (ggml_sycl_mul_mat_has_scale(mulmat)) {
+        return false;
+    }
     // Check GEMM weight type (support common quantized types)
     ggml_type w_type = mulmat->src[0]->type;
     if (w_type != GGML_TYPE_Q4_0 && w_type != GGML_TYPE_Q4_1 && w_type != GGML_TYPE_Q8_0 && w_type != GGML_TYPE_Q4_K &&
@@ -109699,6 +110161,10 @@ static bool can_fuse_all_projections(const ggml_tensor * rms_norm,
         // MUL_MAT output must be F32
 
         if (mulmat->type != GGML_TYPE_F32) {
+            return false;
+        }
+        // The fused projection has no scale epilogue (ggml_sycl_mul_mat_scale_epilogue).
+        if (ggml_sycl_mul_mat_has_scale(mulmat)) {
             return false;
         }
         // Check GEMM weight type
@@ -110490,6 +110956,10 @@ static bool ggml_sycl_try_fuse_tg_router_f32_add_argsort(ggml_backend_sycl_conte
     if (!mul || !add || !sort || mul->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD || sort->op != GGML_OP_ARGSORT) {
         return reject("pattern");
     }
+    // the fused router kernel has no scale epilogue (ggml_sycl_mul_mat_scale_epilogue)
+    if (ggml_sycl_mul_mat_has_scale(mul)) {
+        return reject("scaled-mul-mat");
+    }
     // the fused kernel runs the look-ahead nodes too, so each must be one the graph computes
     if (!ggml_sycl_graph_node_is_computed(add) || !ggml_sycl_graph_node_is_computed(sort)) {
         return reject("uncomputed");
@@ -110673,6 +111143,10 @@ static bool ggml_sycl_try_fuse_tg_mul_mat_add(ggml_backend_sycl_context & ctx,
         return false;
     }
     if (add->src[0] != mul && add->src[1] != mul) {
+        return false;
+    }
+    // the fused kernel has no scale epilogue (ggml_sycl_mul_mat_scale_epilogue)
+    if (ggml_sycl_mul_mat_has_scale(mul)) {
         return false;
     }
     ggml_tensor * addend = add->src[0] == mul ? add->src[1] : add->src[0];
@@ -110891,6 +111365,10 @@ static std::pair<int, ggml_tensor *> find_paired_mulmat(const ggml_cgraph * cgra
 static bool can_fuse_ffn(const ggml_tensor * gate_mulmat, const ggml_tensor * up_mulmat) {
     static int can_fuse_debug = 0;
     bool       debug_this     = (can_fuse_debug++ < 5);
+    // The fused gate+up+GLU kernel has no scale epilogue (ggml_sycl_mul_mat_scale_epilogue).
+    if (ggml_sycl_mul_mat_has_scale(gate_mulmat) || ggml_sycl_mul_mat_has_scale(up_mulmat)) {
+        return false;
+    }
     // Check weight types - only Q4_0 supported for now
     if (gate_mulmat->src[0]->type != GGML_TYPE_Q4_0 || up_mulmat->src[0]->type != GGML_TYPE_Q4_0) {
         if (debug_this) {
@@ -120373,6 +120851,10 @@ static bool moe_graph_pair_can_fuse_segment(const moe_gate_up_pair & pair) {
     const int current_index = std::min(pair.gate_index, pair.up_index);
     const int partner_index = std::max(pair.gate_index, pair.up_index);
     if (partner_index <= current_index || pair.glu_index <= partner_index || pair.down_index <= pair.glu_index) {
+        return false;
+    }
+    // the segment's fused kernels have no scale epilogue (ggml_sycl_mul_mat_scale_epilogue)
+    if (moe_gate_up_pair_has_scale(pair)) {
         return false;
     }
     if (pair.gate_weight->type != GGML_TYPE_MXFP4 || pair.up_weight->type != GGML_TYPE_MXFP4 ||
@@ -132528,6 +133010,16 @@ static bool graph_has_only_persistent_ops(ggml_cgraph * cgraph) {
             }
             return false;
         }
+        if (ggml_sycl_mul_mat_has_scale(node)) {
+            static bool logged_scaled_matmul_once = false;
+            if (!logged_scaled_matmul_once) {
+                GGML_LOG_INFO(
+                    "[PERSISTENT-TG] Graph contains scaled MUL_MAT nodes (ggml_mul_mat_ext); persistent TG has no "
+                    "scale epilogue, falling back to normal dispatch\n");
+                logged_scaled_matmul_once = true;
+            }
+            return false;
+        }
     }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -136008,6 +136500,7 @@ static void ggml_backend_sycl_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ events,
         /* .mmap_support          = */ info.host_unified_known && !info.host_unified_memory,
+        /* .fast_async_host_input = */ false,
     };
 }
 
@@ -136352,6 +136845,41 @@ static bool ggml_sycl_norm_rows_supported(const ggml_tensor * t) {
     return t->nb[0] == ts && t->nb[1] % ts == 0 && t->nb[2] % ts == 0 && t->nb[3] % ts == 0;
 }
 
+// The scales of a MUL_MAT or MUL_MAT_ID that ggml_sycl_mul_mat_scale_epilogue computes: true for a node without one.
+// scale_a is read in place as packed F32 (contiguous), into an F32 dst with packed rows. scale_b is not read (the
+// epilogue's comment says why), but it must be the F32 the CPU reference takes. A split or tensor-parallel weight runs
+// as per-device row slices of dst, which the epilogue does not index, so a scaled node on one is declined, as upstream
+// declines it. A build without oneDNN declines every scale: its dense f16 arm (the oneMath dpct::gemm) writes the
+// unscaled product in f16, which overflows for scales like Inkling's (~1e-4, so the product is ~1e4 times the result).
+static bool ggml_sycl_mul_mat_scales_supported(const ggml_tensor * op) {
+    const ggml_tensor * scale_a = ggml_get_src_scale(op, 0);
+    const ggml_tensor * scale_b = ggml_get_src_scale(op, 1);
+    if (scale_b != nullptr && scale_b->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (scale_a == nullptr) {
+        return true;
+    }
+#if !GGML_SYCL_DNNL
+    return false;
+#endif
+    if (scale_a->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale_a)) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F32 || op->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1) {
+        return false;
+    }
+    const ggml_backend_buffer_t weight_buffer = op->src[0]->buffer;
+    if (weight_buffer != nullptr &&
+        (ggml_backend_buffer_is_sycl_split(weight_buffer) || ggml_backend_buffer_is_sycl_tp(weight_buffer))) {
+        return false;
+    }
+    return !(scale_a->buffer && ggml_backend_buffer_is_sycl_split(scale_a->buffer));
+}
+
 // Upstream ggml widened these ops past what the SYCL kernels compute; a node that uses the wider form runs
 // elsewhere. supports_op and the capability query ask it before the shared impl. It stays out of the impl's prologue
 // and per-op cases, and ahead of the MUL_MAT type helper, because those are pinned by source contracts
@@ -136360,12 +136888,25 @@ static bool ggml_sycl_norm_rows_supported(const ggml_tensor * t) {
 //           rope.cpp passes the node's truncate flag (upstream 1fa7f1c48) to the YaRN correction dims itself.
 //   MUL_MAT [TAG_GGML_PREC] every route converts src1 below f32 (q8_1 for MMVQ/MMQ, f16 for the oneDNN and
 //           dequant routes), so a node whose src1 precision forbids that is declined (upstream 494d0f47b).
+//   MUL_MAT, MUL_MAT_ID  quantization scales (ggml_mul_mat_ext / ggml_mul_mat_id_ext, upstream 309dc3403a,
+//           a386950136) are computed where ggml_sycl_mul_mat_scales_supported admits them: every route computes the
+//           unscaled product, and ggml_sycl_mul_mat_scale_epilogue (or cpu_mul_mat's host epilogue) multiplies it by
+//           scale_a once the node's matmul is done. A fusion that folds a matmul into other work refuses a scaled one
+//           (ggml_sycl_mul_mat_has_scale), so the epilogue is never skipped.
+//   MUL_MAT_ID  the routes read src1 as F32 rows; ggml_mul_mat_id takes a BF16 src1 since upstream 09c1410642.
+//   FLASH_ATTN_EXT  upstream's additive bias (ggml_flash_attn_ext_set_bias) has no kernel. The fork's rel bias is a
+//           different form (ggml_flash_attn_ext_has_rel_bias) that ggml_flash_attn_ext_has_bias does not count.
 static bool ggml_sycl_op_core_semantics_supported(const ggml_tensor * op) {
     switch (op->op) {
         case GGML_OP_ROPE:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_MUL_MAT:
-            return ggml_prec_get_src(op, 1) != GGML_PREC_BF16 && ggml_prec_get_src(op, 1) != GGML_PREC_F32;
+            return ggml_prec_get_src(op, 1) != GGML_PREC_BF16 && ggml_prec_get_src(op, 1) != GGML_PREC_F32 &&
+                   ggml_sycl_mul_mat_scales_supported(op);
+        case GGML_OP_MUL_MAT_ID:
+            return op->src[1]->type == GGML_TYPE_F32 && ggml_sycl_mul_mat_scales_supported(op);
+        case GGML_OP_FLASH_ATTN_EXT:
+            return !ggml_flash_attn_ext_has_bias(op);
         default:
             return true;
     }
@@ -136988,15 +137529,14 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
         case GGML_OP_L2_NORM:
             // l2_norm_f32 indexes BOTH tensors as `x[row*ncols + col]`
             // (norm.cpp:832, 860) -- no stride ever reaches it -- so src0 and dst
-            // must be fully contiguous, not merely contiguous-rows.
-            // l2_norm_f32_sycl additionally asserts ncols % WARP_SIZE
-            // (norm.cpp:1254), which was ungated.  CUDA gates L2_NORM on
+            // must be fully contiguous, not merely contiguous-rows. Any row width
+            // is computed: l2_norm_f32 bounds both column loops by ncols.
+            // CUDA gates L2_NORM on
             // ggml_is_contiguous_rows (ggml-cuda.cu:4854-4857) because its kernel
             // does take strides; needing full contiguity is a real SYCL
             // capability gap, recorded on llama.cpp-oin0.
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
-                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
-                   (op->src[0]->ne[0] % WARP_SIZE) == 0;
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op);
         case GGML_OP_GROUP_NORM:
             // group_norm_f32 walks a flat range `x[j]` / `dst[j]` over
             // ne0*ne1*ne2 (norm.cpp:117-118, 148-150, 180-181) with no strides at
@@ -137110,8 +137650,10 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_GATED_LINEAR_ATTN:
-        case GGML_OP_GATED_DELTA_NET:
             return true;
+        case GGML_OP_GATED_DELTA_NET:
+            // a replay of pending tokens (src[6..8], ggml_gated_delta_net_ext) has a single state slot (op param 0)
+            return op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1;
         // The executors assert these same predicates, so nothing admitted here can abort there.
         case GGML_OP_DSV4_HC_PRE:
             return ggml_sycl_dsv4_hc_pre_supported(op);
@@ -137155,10 +137697,9 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
         case GGML_OP_SOLVE_TRI:
             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
         case GGML_OP_ROLL:
-            // ggml_roll only requires nb[0] == type size, so upstream b10630
-            // feeds permuted views; the kernel indexes src0 as packed rows and
-            // computes wrong answers on them (ERR 1.78 on the permuted case).
-            return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+            // ggml_roll only requires nb[0] == type size, so permuted views reach it; the kernel indexes src0 and dst
+            // through nb[1..3] (upstream cddaa915a4), so a permuted source is computed, not declined.
+            return op->type == GGML_TYPE_F32;
 
         case GGML_OP_ARANGE:
             return op->type == GGML_TYPE_F32;

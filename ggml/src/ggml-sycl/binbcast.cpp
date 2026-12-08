@@ -1,5 +1,6 @@
 #include "binbcast.hpp"
 
+#include "convert.hpp"
 #include "dnnl-ops.hpp"
 #include "ggml.h"
 #include "graph-input-staged.hpp"
@@ -480,7 +481,9 @@ static void k_bin_bcast(const src0_t *           src0,
 
     for (int i0 = i0s; i0 < ne0; i0 += item_ct1.get_local_range(2) * item_ct1.get_group_range(2)) {
         const int i10 = (int) fast_div_modulo((uint32_t) i0, ne10_fd).y();
-        dst_row[i0]   = (dst_t) bin_op(src0 ? (float) src0_row[i0] : 0.0f, (float) src1_row[i10]);
+        const float a = src0 ? ggml_sycl_cast<float>(src0_row[i0]) : 0.0f;
+        const float b = ggml_sycl_cast<float>(src1_row[i10]);
+        dst_row[i0]   = ggml_sycl_cast<dst_t>(bin_op(a, b));
     }
 }
 
@@ -530,7 +533,9 @@ static void k_bin_bcast_unravel(const src0_t *           src0,
     dst_t *        dst_row  = dst + i_dst;
 
     const int i10 = (int) fast_div_modulo((uint32_t) i0, ne10_fd).y();
-    dst_row[i0]   = (dst_t) bin_op(src0 ? (float) src0_row[i0] : 0.0f, (float) src1_row[i10]);
+    const float a = src0 ? ggml_sycl_cast<float>(src0_row[i0]) : 0.0f;
+    const float b = ggml_sycl_cast<float>(src1_row[i10]);
+    dst_row[i0]   = ggml_sycl_cast<dst_t>(bin_op(a, b));
 }
 
 template <float (*bin_op)(const float, const float)> struct bin_bcast_sycl {
@@ -759,6 +764,7 @@ bool ggml_sycl_bin_bcast_types_supported(ggml_type src0, ggml_type src1, ggml_ty
         { GGML_TYPE_F16,  GGML_TYPE_F32,  GGML_TYPE_F16  },
         { GGML_TYPE_I32,  GGML_TYPE_I32,  GGML_TYPE_I32  },
         { GGML_TYPE_I16,  GGML_TYPE_I16,  GGML_TYPE_I16  },
+        { GGML_TYPE_F8_E4M3, GGML_TYPE_F32, GGML_TYPE_F8_E4M3 },
 #ifdef GGML_SYCL_HAS_BF16
         { GGML_TYPE_BF16, GGML_TYPE_BF16, GGML_TYPE_BF16 },
         { GGML_TYPE_BF16, GGML_TYPE_F32,  GGML_TYPE_BF16 },
@@ -1051,6 +1057,11 @@ inline void ggml_sycl_op_bin_bcast(ggml_backend_sycl_context & ctx,
         kernel_event = op()((const int16_t *) src0_d, (const int16_t *) src1_d, (int16_t *) dst_d, ne00, ne01, ne02,
                             ne03, ne10, ne11, ne12, ne13, ne0, ne1, ne2, ne3, nb00, nb01, nb02, nb03, nb10, nb11, nb12,
                             nb13, nb0, nb1, nb2, nb3, ggml_is_contiguous(src0), ggml_is_contiguous(src1),
+                            ggml_is_contiguous(dst), main_stream, file, line, function);
+    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F8_E4M3) {
+        kernel_event = op()((const ggml_fp8_e4m3_t *) src0_d, (const float *) src1_d, (ggml_fp8_e4m3_t *) dst_d, ne00,
+                            ne01, ne02, ne03, ne10, ne11, ne12, ne13, ne0, ne1, ne2, ne3, nb00, nb01, nb02, nb03, nb10,
+                            nb11, nb12, nb13, nb0, nb1, nb2, nb3, ggml_is_contiguous(src0), ggml_is_contiguous(src1),
                             ggml_is_contiguous(dst), main_stream, file, line, function);
 #ifdef GGML_SYCL_HAS_BF16
     } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) {

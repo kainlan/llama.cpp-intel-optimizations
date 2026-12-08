@@ -1394,8 +1394,9 @@ static void l2_norm_f32_sycl(const float * x,
                              const float   eps,
                              queue_ptr     stream,
                              int           device) {
-    GGML_ASSERT(ncols % WARP_SIZE == 0);
-    // printf("%s ncols=%d, nrows=%d, WARP_SIZE=%d\n", __func__, ncols, nrows, WARP_SIZE);
+    // Any ncols: both column loops of l2_norm_f32 are bounded by ncols and every lane of the sub-group takes part in the
+    // reduction, contributing 0 when it owns no column. Inkling's rel clip normalizes rows of n_rel values (upstream
+    // ggml_l2_norm in llama_model_inkling2::graph::clip), which is not a multiple of WARP_SIZE.
     if (ncols < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
         stream->submit([&](sycl::handler & cgh) {

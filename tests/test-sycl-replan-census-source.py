@@ -336,7 +336,10 @@ def gate23(files, bad):
 # its job's std::shared_future only.
 # MAIN 5 -> 6: test_loan_queue_gate::close, a private expert-loan test's gate that holds the stream shut until the
 # case opens it; captures the gate's shared state only.
-HOST_TASK_CENSUS = {CPUD: 10, MAIN: 6, DPCT: 2}
+# MAIN 6 -> 7: ggml_sycl_mul_mat_scale_epilogue, the scale_a epilogue of a scaled matmul whose dst is host memory;
+# captures by value the dst, scale and ids pointers and the shape scalars only (the staging blocks it reads are
+# retained until its event by retain_handles_until_event, not captured).
+HOST_TASK_CENSUS = {CPUD: 10, MAIN: 7, DPCT: 2}
 FORBIDDEN_CAPTURE = ("managed_handle", "tp_handles", "data_handle", "find_tensor_storage_handle")
 
 

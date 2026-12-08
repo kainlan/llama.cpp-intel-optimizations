@@ -33,6 +33,9 @@ EXPECTED_BY_FILE = {
     "tests/test-fp8.cpp": 1,
     "tests/test-gguf.cpp": 1,
     "tests/test-llama-archs.cpp": 1,
+    # upstream's mtmd projector test: a has-GPU scan and a backend-list walk,
+    # both null-checked by the fork (aa16847 sync)
+    "tests/test-mtmd-model.cpp": 2,
     "tests/test-opt.cpp": 1,
     "tests/test-planner-canary-cpy-visibility.cpp": 2,
     "tests/test-sycl-lifecycle-gpu-sequential.cpp": 1,
@@ -132,14 +135,15 @@ expected_classes = Counter({
     # above) is a 27th null-checked-consumer; the lazy-storage adapter's
     # `dev ? ... : nullptr` registry walk is the 28th, and the five
     # device-enumerating tests added by the upstream sync (backend-ops, sched,
-    # tensor, fp8, sleep) make it 33.
-    "null-checked-consumer": 33,
+    # tensor, fp8, sleep) make it 33; the two walks in upstream's
+    # test-mtmd-model.cpp (aa16847 sync) make it 35.
+    "null-checked-consumer": 35,
     "comparison-only": 9,
 })
 if classified != expected_classes:
     fail(f"classification drifted: {dict(classified)}")
-if sum(classified.values()) != 42:
-    fail(f"expected 42 classified calls, found {sum(classified.values())}")
+if sum(classified.values()) != 44:
+    fail(f"expected 44 classified calls, found {sum(classified.values())}")
 if Counter({path: count for path, count in COMPARISON_ONLY.items()}) != Counter(
     relative
     for relative, text, match, line in calls
@@ -149,5 +153,5 @@ if Counter({path: count for path, count in COMPARISON_ONLY.items()}) != Counter(
 
 print(
     "backend count/get census: PASS "
-    "(42/42 classified: 33 null-checked, 9 comparison-only; unsafe 0)"
+    "(44/44 classified: 35 null-checked, 9 comparison-only; unsafe 0)"
 )

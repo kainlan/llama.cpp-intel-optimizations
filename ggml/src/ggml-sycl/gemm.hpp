@@ -433,18 +433,42 @@ class DnnlGemmWrapper {
         const char * gemm_label_name =
             std::max(batches_a, batches_b) > 1 ? "mulmat.onednn_gemm.batched" : "mulmat.onednn_gemm.unbatched";
 
-        // Build memory descriptors
-        dnnl::memory::dims a_dims    = { batches_a, m, k };
-        dnnl::memory::dims a_strides = { stra2, stra1, stra0 };
-        const auto         a_in_md   = dnnl::memory::desc(a_dims, at, a_strides);
+        // Build memory descriptors. Equal batches, or one side 1, broadcast in three dimensions. Any other ratio (each
+        // a multiple of the smaller) broadcasts as a size-1 dimension of a fourth (upstream 9bb00f98c), so a caller
+        // need not run one GEMM per group from a shifted base pointer: oneDNN f16 matmul is wrong for a base that is
+        // only 2-byte aligned.
+        dnnl::memory::desc a_in_md, b_in_md, c_md;
+        if (batches_a == batches_b || batches_a == 1 || batches_b == 1) {
+            dnnl::memory::dims a_dims    = { batches_a, m, k };
+            dnnl::memory::dims a_strides = { stra2, stra1, stra0 };
+            a_in_md                      = dnnl::memory::desc(a_dims, at, a_strides);
 
-        dnnl::memory::dims b_dims    = { batches_b, k, n };
-        dnnl::memory::dims b_strides = { strb2, strb0, strb1 };
-        const auto         b_in_md   = dnnl::memory::desc(b_dims, bt, b_strides);
+            dnnl::memory::dims b_dims    = { batches_b, k, n };
+            dnnl::memory::dims b_strides = { strb2, strb0, strb1 };
+            b_in_md                      = dnnl::memory::desc(b_dims, bt, b_strides);
 
-        dnnl::memory::dims c_dims    = { std::max(batches_a, batches_b), m, n };
-        dnnl::memory::dims c_strides = { static_cast<dnnl_dim_t>(ldc) * n, 1, ldc };
-        const auto         c_md      = dnnl::memory::desc(c_dims, ct, c_strides);
+            dnnl::memory::dims c_dims    = { std::max(batches_a, batches_b), m, n };
+            dnnl::memory::dims c_strides = { static_cast<dnnl_dim_t>(ldc) * n, 1, ldc };
+            c_md                         = dnnl::memory::desc(c_dims, ct, c_strides);
+        } else {
+            const dnnl_dim_t outer = std::min(batches_a, batches_b);
+            const dnnl_dim_t ra    = batches_a / outer;
+            const dnnl_dim_t rb    = batches_b / outer;
+            GGML_ASSERT(ra * outer == batches_a && rb * outer == batches_b);
+
+            dnnl::memory::dims a_dims    = { outer, ra, m, k };
+            dnnl::memory::dims a_strides = { stra2 * ra, stra2, stra1, stra0 };
+            a_in_md                      = dnnl::memory::desc(a_dims, at, a_strides);
+
+            dnnl::memory::dims b_dims    = { outer, rb, k, n };
+            dnnl::memory::dims b_strides = { strb2 * rb, strb2, strb0, strb1 };
+            b_in_md                      = dnnl::memory::desc(b_dims, bt, b_strides);
+
+            const dnnl_dim_t   c_plane   = static_cast<dnnl_dim_t>(ldc) * n;
+            dnnl::memory::dims c_dims    = { outer, std::max(ra, rb), m, n };
+            dnnl::memory::dims c_strides = { c_plane * std::max(ra, rb), c_plane, 1, ldc };
+            c_md                         = dnnl::memory::desc(c_dims, ct, c_strides);
+        }
 
         dnnl::primitive_attr attr;
         ggml_sycl_dnnl_attr_set_reproducible(attr);

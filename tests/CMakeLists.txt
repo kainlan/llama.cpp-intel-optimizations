@@ -425,9 +425,15 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-generate-fp8-models PROPERTIES FIXTURES_SETUP fp8-models)
     llama_test(test-fp8 NAME test-fp8-requantize LABEL "main behavior backend model"
         ARGS --models "${FP8_MODEL_DIR}")
+    set(FP8_KV_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8-kv")
+    file(MAKE_DIRECTORY "${FP8_KV_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-fp8-kv-models LABEL "main behavior backend model"
+        ARGS -a "^(llama|gemma3)$" -s 1 -o "${FP8_KV_MODEL_DIR}")
+    set_tests_properties(test-generate-fp8-kv-models PROPERTIES FIXTURES_SETUP fp8-kv-models)
     llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend model"
-        ARGS --models "${FP8_MODEL_DIR}" --kv)
-    set_tests_properties(test-fp8-requantize test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-models)
+        ARGS --models "${FP8_KV_MODEL_DIR}" --kv)
+    set_tests_properties(test-fp8-requantize PROPERTIES FIXTURES_REQUIRED fp8-models)
+    set_tests_properties(test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-kv-models)
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
@@ -1760,6 +1766,9 @@ llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 # only that header, not llama-bench itself.
 llama_build_and_test(test-llama-bench-parse.cpp)
 target_include_directories(test-llama-bench-parse PRIVATE ${PROJECT_SOURCE_DIR}/tools/llama-bench)
+# Builds a tiny llama model with llama_model_init_from_user (devices = { nullptr }) and quantizes it: CPU only, but it
+# initialises the backend registry and runs the model loader, so it carries `model` like the loaders above.
+llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend model"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -4558,6 +4567,10 @@ llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
 
+# Builds tiny vision/audio models in memory and runs them through a llama_context on every device it enumerates:
+# a model loader, so `model`.
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend model"  LINK mtmd)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -5998,6 +6011,18 @@ if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-moe-stream-enqueue-source
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-stream-enqueue-source.py
+        LABEL "sycl;python;source-assert"
+        TIMEOUT 120)
+endif()
+
+# The SYCL backend computes upstream's scaled matmuls (ggml_mul_mat_ext, ggml_mul_mat_id_ext) instead of declining
+# them: admission, the device scale epilogue (its index arithmetic too) and its four call sites, the cross-device
+# routes' pre-check, cpu_mul_mat's host epilogue, and the fusion matchers that refuse a scaled node. A mutant per
+# claim. Text only: no device, no model.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-mul-mat-scale-epilogue-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-mul-mat-scale-epilogue-source.py
         LABEL "sycl;python;source-assert"
         TIMEOUT 120)
 endif()

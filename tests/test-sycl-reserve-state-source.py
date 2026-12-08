@@ -370,8 +370,10 @@ _GP_INIT = (
     "moe_cache.get(), layer_inp_dev, supports_embd_row() ? @CP@.ctx_other->get_layer_inp_dev() : nullptr, "
     "@CP@.embeddings_nextn_dev ? h_nextn_dev : nullptr, "
     "supports_state_row() ? @CP@.ctx_state_src->get_h_nextn_dev() : nullptr, "
-    "sampling.samplers, @NO@, graph_get_cb(@SC@), res, };"
+    "&model.w_scales, sampling.samplers, @NO@, graph_get_cb(@SC@), res, };"
 )
+# (upstream aa16847 added the model's weight-scale map, `&model.w_scales`, ahead of the samplers; it reads no
+# cparams, so the state-cparams claim above is unchanged)
 
 # The precision policy the fork's graphs apply reaches the graph through that model: the graph context binds it
 # from the model the params carry (before the merge the initialiser passed &model.prec_policy itself).

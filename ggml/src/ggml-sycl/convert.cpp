@@ -550,7 +550,7 @@ static void convert_unary_nc(const void * __restrict__ vx,
 
 #pragma unroll
     for (int64_t i00 = global_id; i00 < ne00; i00 += work_group_size * item_ct1.get_group_range(2)) {
-        y[iy + i00] = static_cast<dst_t>(x[ix + i00]);
+        y[iy + i00] = ggml_sycl_cast<dst_t>(x[ix + i00]);
     }
 }
 
@@ -3020,6 +3020,8 @@ to_fp16_sycl_t ggml_get_to_fp16_sycl_for_layout(ggml_type type, layout_mode layo
         case GGML_TYPE_BF16:
             return convert_unary_sycl<sycl::ext::oneapi::bfloat16>;
 #endif
+        case GGML_TYPE_F8_E4M3:
+            return convert_unary_sycl<ggml_fp8_e4m3_t>;
         default:
             return nullptr;
     }
@@ -3110,6 +3112,8 @@ to_fp32_sycl_t ggml_get_to_fp32_sycl(ggml_type type, ggml_tensor * dst, bool ful
         case GGML_TYPE_BF16:
             return convert_unary_sycl<sycl::ext::oneapi::bfloat16>;
 #endif
+        case GGML_TYPE_F8_E4M3:
+            return convert_unary_sycl<ggml_fp8_e4m3_t>;
         default:
             return nullptr;
     }

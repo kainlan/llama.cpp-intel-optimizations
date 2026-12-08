@@ -1537,6 +1537,11 @@ if (GGML_SYCL_SUPPORT_XMX)
     add_compile_definitions(GGML_SYCL_SUPPORT_XMX)
 endif()
 
+if (GGML_SYCL_XMX_EMULATION)
+    # xmx-compat.hpp: dpas and joint_matrix in software, so kernels run on devices without their XMX shape
+    add_compile_definitions(GGML_SYCL_XMX_EMULATION)
+endif()
+
 if (GGML_SYCL_TARGET STREQUAL "INTEL")
     # AOT (Battlemage) + JIT fallback, or JIT-only, per the GGML_SYCL_BMG_AOT
     # decision computed above (GGML_SYCL_INTEL_TARGETS). AOT avoids runtime JIT

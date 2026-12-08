@@ -911,6 +911,15 @@ static bool get_rows_build_stream_segments(const ggml_tensor *   src0,
     return true;
 }
 
+// A launch's global range must fit in int (SYCL ids are int by default), so a launcher splits it along ne10 into
+// launches of at most this many rows (upstream 6dfe9daa38). A position-bias table gathers ne10 = n_ctx * n_batch
+// rows, which passes INT_MAX work-items at a 16k context. A launch that fits is one launch, as before.
+static int64_t get_rows_rows_per_launch(int64_t ne1112, int64_t block_num_x, int64_t block_size) {
+    const int64_t per_row = ne1112 * block_num_x * block_size;
+    GGML_ASSERT(per_row <= std::numeric_limits<int>::max());
+    return std::numeric_limits<int>::max() / per_row;
+}
+
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void k_get_rows(const void *                            src0,
                        const int32_t *                         src1,
@@ -926,11 +935,12 @@ static void k_get_rows(const void *                            src0,
                        size_t                                  s10,
                        size_t                                  s11,
                        size_t                                  s12,
+                       int64_t                                 i10_0,
                        const sycl::nd_item<3> &                item_ct1 /*, size_t s13*/) {
-    const int i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
-    const int i10 = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
+    const int     i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
+    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int     i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
+    const int     i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
 
     if (i00 >= ne00) {
         return;
@@ -975,11 +985,12 @@ static void k_get_rows_reorder(const void *             src0,
                                size_t                   s12,
                                int64_t                  row_offset,
                                int64_t                  d_offset,
+                               int64_t                  i10_0,
                                const sycl::nd_item<3> & item_ct1) {
-    const int i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
-    const int i10 = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
+    const int     i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
+    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int     i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
+    const int     i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
 
     if (i00 >= ne00) {
         return;
@@ -1034,13 +1045,14 @@ static void k_get_rows_q6_k_aos(const void *             src0,
                                 size_t                   s10,
                                 size_t                   s11,
                                 size_t                   s12,
+                                int64_t                  i10_0,
                                 const sycl::nd_item<3> & item_ct1) {
     // Each thread processes 4 values (Q6_K block structure)
     // Thread layout: tid = ip * 32 + il, where ip in {0,1}, il in {0..31}
-    const int tid = item_ct1.get_local_id(2);
-    const int i10 = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
+    const int     tid = item_ct1.get_local_id(2);
+    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int     i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
+    const int     i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
 
     // Block index within row (each block has QK_K=256 elements)
     const int     block_in_row   = item_ct1.get_group(2);
@@ -1093,7 +1105,6 @@ static void get_rows_q6_k_aos_sycl(ggml_backend_sycl_context & ctx,
     const sycl::range<3> block_dims(1, 1, 64);
     // One work-group per Q6_K block in each row
     const int64_t        blocks_per_row = ne00 / QK_K;
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, blocks_per_row);
 
     const size_t s1 = nb1 / ggml_element_size(dst);
     const size_t s2 = nb2 / ggml_element_size(dst);
@@ -1103,10 +1114,14 @@ static void get_rows_q6_k_aos_sycl(ggml_backend_sycl_context & ctx,
     const size_t s11 = nb11 / ggml_element_size(src1);
     const size_t s12 = nb12 / ggml_element_size(src1);
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-        k_get_rows_q6_k_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03, s10, s11,
-                                   s12, item_ct1);
-    });
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, blocks_per_row, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), blocks_per_row);
+        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+            k_get_rows_q6_k_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03, s10,
+                                       s11, s12, i10_0, item_ct1);
+        });
+    }
 
     GGML_UNUSED(dst);
     GGML_UNUSED(ctx);
@@ -1131,11 +1146,12 @@ static void k_get_rows_q4_k_aos(const void *             src0,
                                 size_t                   s10,
                                 size_t                   s11,
                                 size_t                   s12,
+                                int64_t                  i10_0,
                                 const sycl::nd_item<3> & item_ct1) {
-    const int i00 = item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
-    const int i10 = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
+    const int     i00 = item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
+    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int     i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
+    const int     i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
 
     if (i00 >= ne00) {
         return;
@@ -1166,7 +1182,6 @@ static void get_rows_q4_k_aos_sycl(ggml_backend_sycl_context & ctx,
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int            block_num_x = (ne00 + SYCL_GET_ROWS_BLOCK_SIZE - 1) / SYCL_GET_ROWS_BLOCK_SIZE;
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, block_num_x);
 
     const size_t s1 = nb1 / ggml_element_size(dst);
     const size_t s2 = nb2 / ggml_element_size(dst);
@@ -1176,10 +1191,14 @@ static void get_rows_q4_k_aos_sycl(ggml_backend_sycl_context & ctx,
     const size_t s11 = nb11 / ggml_element_size(src1);
     const size_t s12 = nb12 / ggml_element_size(src1);
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-        k_get_rows_q4_k_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02, nb03, s10, s11, s12,
-                                   item_ct1);
-    });
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
+        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+            k_get_rows_q4_k_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02, nb03, s10, s11,
+                                       s12, i10_0, item_ct1);
+        });
+    }
 
     GGML_UNUSED(ctx);
 }
@@ -1204,13 +1223,14 @@ static void k_get_rows_q6_k_soa(const void *             src0,
                                 size_t                   s12,
                                 int64_t                  row_offset,
                                 int64_t                  total_nrows,
+                                int64_t                  i10_0,
                                 const sycl::nd_item<3> & item_ct1) {
     // Each thread processes 4 values (Q6_K block structure)
     // Thread layout: tid = ip * 32 + il, where ip in {0,1}, il in {0..31}
-    const int tid = item_ct1.get_local_id(2);
-    const int i10 = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
+    const int     tid = item_ct1.get_local_id(2);
+    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int     i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
+    const int     i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
 
     // Block index within row (each block has QK_K=256 elements)
     const int     block_in_row   = item_ct1.get_group(2);
@@ -1277,7 +1297,6 @@ static void get_rows_q6_k_soa_sycl(ggml_backend_sycl_context & ctx,
     const sycl::range<3> block_dims(1, 1, 64);
     // One work-group per Q6_K block in each row
     const int64_t        blocks_per_row = ne00 / QK_K;
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, blocks_per_row);
 
     const size_t s1 = nb1 / ggml_element_size(dst);
     const size_t s2 = nb2 / ggml_element_size(dst);
@@ -1287,11 +1306,16 @@ static void get_rows_q6_k_soa_sycl(ggml_backend_sycl_context & ctx,
     const size_t s11 = nb11 / ggml_element_size(src1);
     const size_t s12 = nb12 / ggml_element_size(src1);
 
-    sycl::event evt =
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_q6_k_soa<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03, s10,
-                                       s11, s12, row_offset, total_nrows, item_ct1);
-        });
+    sycl::event   evt;
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, blocks_per_row, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), blocks_per_row);
+        evt = stream->parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                k_get_rows_q6_k_soa<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
+                                           s10, s11, s12, row_offset, total_nrows, i10_0, item_ct1);
+            });
+    }
     if (ggml_sycl_wait_after_get_rows_q6_k_soa()) {
         evt.wait_and_throw();
     }
@@ -1324,6 +1348,7 @@ static void k_get_rows_q6_k_coalesced(const void *             src0,
                                       int64_t                  row_offset,
                                       int64_t                  d_offset,
                                       int64_t                  row_quants_bytes,
+                                      int64_t                  i10_0,
                                       const sycl::nd_item<3> & item_ct1) {
     // Thread layout: same as Q6_K SoA (64 threads: 2 phases x 32 threads)
     const int tid = item_ct1.get_local_id(2);
@@ -1331,9 +1356,9 @@ static void k_get_rows_q6_k_coalesced(const void *             src0,
     const int il  = tid % 32;
     const int is  = 8 * ip + il / 16;
 
-    const int i10 = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
+    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int     i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
+    const int     i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
 
     // Block index within row (each block has QK_K=256 elements)
     const int     block_in_row   = item_ct1.get_group(2);
@@ -1461,7 +1486,6 @@ static void get_rows_q6_k_coalesced_sycl(ggml_backend_sycl_context & ctx,
     // Q6_K uses 64 threads (2 phases x 32 threads) per block
     const sycl::range<3> block_dims(1, 1, 64);
     const int64_t        blocks_per_row = ne00 / QK_K;
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, blocks_per_row);
 
     const size_t s1 = nb1 / ggml_element_size(dst);
     const size_t s2 = nb2 / ggml_element_size(dst);
@@ -1471,10 +1495,14 @@ static void get_rows_q6_k_coalesced_sycl(ggml_backend_sycl_context & ctx,
     const size_t s11 = nb11 / ggml_element_size(src1);
     const size_t s12 = nb12 / ggml_element_size(src1);
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-        k_get_rows_q6_k_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03, s10,
-                                         s11, s12, row_offset, d_offset, row_quants_bytes, item_ct1);
-    });
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, blocks_per_row, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), blocks_per_row);
+        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+            k_get_rows_q6_k_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
+                                             s10, s11, s12, row_offset, d_offset, row_quants_bytes, i10_0, item_ct1);
+        });
+    }
 
     GGML_UNUSED(dst);
     GGML_UNUSED(ctx);
@@ -1671,16 +1699,17 @@ static void k_get_rows_q4_0_coalesced(const void *             src0,
                                       size_t                   s12,
                                       int64_t                  row_offset,
                                       int64_t                  d_offset,
+                                      int64_t                  i10_0,
                                       const sycl::nd_item<3> & item_ct1) {
     constexpr int TILE_BLOCKS       = MMVQ_COALESCED_TILE_BLOCKS;
     constexpr int BYTES_PER_BLOCK   = QK4_0 / 2;        // 16 bytes of quants per block
     constexpr int WORD_PLANE_STRIDE = TILE_BLOCKS * 4;  // bytes between word planes
 
     // Each thread dequantizes 2 values (like k_get_rows)
-    const int i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
-    const int i10 = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
+    const int     i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
+    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int     i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
+    const int     i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
 
     if (i00 >= ne00) {
         return;
@@ -1748,7 +1777,6 @@ static void get_rows_q4_0_coalesced_sycl(ggml_backend_sycl_context & ctx,
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int            block_num_x = (ne00 + 2 * SYCL_GET_ROWS_BLOCK_SIZE - 1) / (2 * SYCL_GET_ROWS_BLOCK_SIZE);
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, block_num_x);
 
     const size_t s1 = nb1 / ggml_element_size(dst);
     const size_t s2 = nb2 / ggml_element_size(dst);
@@ -1760,10 +1788,14 @@ static void get_rows_q4_0_coalesced_sycl(ggml_backend_sycl_context & ctx,
 
     GGML_ASSERT(ne00 % 2 == 0);
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-        k_get_rows_q4_0_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03, s10,
-                                         s11, s12, row_offset, d_offset, item_ct1);
-    });
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
+        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+            k_get_rows_q4_0_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
+                                             s10, s11, s12, row_offset, d_offset, i10_0, item_ct1);
+        });
+    }
 
     // DEBUG: avoid queue waits during graph recording
 
@@ -1794,9 +1826,10 @@ static void k_get_rows_q8_0_aos(const void *             src0,
                                 size_t                   s10,
                                 size_t                   s11,
                                 size_t                   s12,
+                                int64_t                  i10_0,
                                 const sycl::nd_item<3> & item_ct1) {
     const int64_t i00 = item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
-    const int64_t i10 = item_ct1.get_group(1);
+    const int64_t i10 = i10_0 + item_ct1.get_group(1);
     const int64_t i11 = item_ct1.get_group(0) / ne12;
     const int64_t i12 = item_ct1.get_group(0) % ne12;
 
@@ -1833,7 +1866,6 @@ static void get_rows_q8_0_aos_sycl(ggml_backend_sycl_context & ctx,
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int            block_num_x = (ne00 + SYCL_GET_ROWS_BLOCK_SIZE - 1) / SYCL_GET_ROWS_BLOCK_SIZE;
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, block_num_x);
 
     const size_t s1 = nb1 / ggml_element_size(dst);
     const size_t s2 = nb2 / ggml_element_size(dst);
@@ -1845,10 +1877,14 @@ static void get_rows_q8_0_aos_sycl(ggml_backend_sycl_context & ctx,
 
     GGML_ASSERT(ne00 % QK8_0 == 0);
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-        k_get_rows_q8_0_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne10, ne11, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
-                                   s10, s11, s12, item_ct1);
-    });
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
+        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+            k_get_rows_q8_0_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne10, ne11, ne01, ne12, s1, s2, s3, nb01, nb02,
+                                       nb03, s10, s11, s12, i10_0, item_ct1);
+        });
+    }
 
     GGML_UNUSED(ctx);
 }
@@ -1898,9 +1934,10 @@ static void k_get_rows_q8_0_aos_pair(const void *             src0,
                                      size_t                   s10,
                                      size_t                   s11,
                                      size_t                   s12,
+                                     int64_t                  i10_0,
                                      const sycl::nd_item<3> & item_ct1) {
     const int64_t i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
-    const int64_t i10 = item_ct1.get_group(1);
+    const int64_t i10 = i10_0 + item_ct1.get_group(1);
     const int64_t i11 = item_ct1.get_group(0) / ne12;
     const int64_t i12 = item_ct1.get_group(0) % ne12;
 
@@ -1945,7 +1982,6 @@ static void get_rows_q8_0_aos_pair_sycl(ggml_backend_sycl_context & ctx,
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int            block_num_x = (ne00 + 2 * SYCL_GET_ROWS_BLOCK_SIZE - 1) / (2 * SYCL_GET_ROWS_BLOCK_SIZE);
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, block_num_x);
 
     const size_t s1 = nb1 / ggml_element_size(dst);
     const size_t s2 = nb2 / ggml_element_size(dst);
@@ -1955,10 +1991,14 @@ static void get_rows_q8_0_aos_pair_sycl(ggml_backend_sycl_context & ctx,
     const size_t s11 = nb11 / ggml_element_size(src1);
     const size_t s12 = nb12 / ggml_element_size(src1);
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-        k_get_rows_q8_0_aos_pair(src0_dd, src1_dd, dst_dd, ne00, ne10, ne11, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
-                                 s10, s11, s12, item_ct1);
-    });
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
+        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+            k_get_rows_q8_0_aos_pair(src0_dd, src1_dd, dst_dd, ne00, ne10, ne11, ne01, ne12, s1, s2, s3, nb01, nb02,
+                                     nb03, s10, s11, s12, i10_0, item_ct1);
+        });
+    }
 
     GGML_UNUSED(ctx);
 }
@@ -1995,14 +2035,15 @@ static void k_get_rows_q8_0_coalesced(const void *             src0,
                                       size_t                   s12,
                                       int64_t                  row_offset,
                                       int64_t                  d_offset,
+                                      int64_t                  i10_0,
                                       const sycl::nd_item<3> & item_ct1) {
     constexpr int TILE_BLOCKS       = MMVQ_COALESCED_TILE_BLOCKS;
     constexpr int WORD_PLANE_STRIDE = TILE_BLOCKS * 4;
 
-    const int i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
-    const int i10 = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
+    const int     i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
+    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int     i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
+    const int     i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
 
     if (i00 >= ne00) {
         return;
@@ -2060,7 +2101,6 @@ static void get_rows_q8_0_coalesced_sycl(ggml_backend_sycl_context & ctx,
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int            block_num_x = (ne00 + 2 * SYCL_GET_ROWS_BLOCK_SIZE - 1) / (2 * SYCL_GET_ROWS_BLOCK_SIZE);
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, block_num_x);
 
     const size_t s1 = nb1 / ggml_element_size(dst);
     const size_t s2 = nb2 / ggml_element_size(dst);
@@ -2072,10 +2112,14 @@ static void get_rows_q8_0_coalesced_sycl(ggml_backend_sycl_context & ctx,
 
     GGML_ASSERT(ne00 % 2 == 0);
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-        k_get_rows_q8_0_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03, s10,
-                                         s11, s12, row_offset, d_offset, item_ct1);
-    });
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
+        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+            k_get_rows_q8_0_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
+                                             s10, s11, s12, row_offset, d_offset, i10_0, item_ct1);
+        });
+    }
 
     GGML_UNUSED(dst);
     GGML_UNUSED(ctx);
@@ -2097,7 +2141,6 @@ static void get_rows_sycl_reorder(ggml_backend_sycl_context & ctx,
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int            block_num_x = (ne00 + 2 * SYCL_GET_ROWS_BLOCK_SIZE - 1) / (2 * SYCL_GET_ROWS_BLOCK_SIZE);
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, block_num_x);
 
     // strides in elements
     const size_t s1 = nb1 / ggml_element_size(dst);
@@ -2110,10 +2153,15 @@ static void get_rows_sycl_reorder(ggml_backend_sycl_context & ctx,
 
     GGML_ASSERT(ne00 % 2 == 0);
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-        k_get_rows_reorder<qk, qr, dq_reorder, float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01,
-                                                      nb02, nb03, s10, s11, s12, row_offset, d_offset, item_ct1);
-    });
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
+        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+            k_get_rows_reorder<qk, qr, dq_reorder, float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01,
+                                                          nb02, nb03, s10, s11, s12, row_offset, d_offset, i10_0,
+                                                          item_ct1);
+        });
+    }
 
     GGML_UNUSED(dst);
     GGML_UNUSED(ctx);
@@ -2134,11 +2182,12 @@ static void k_get_rows_float(const src0_t *                          src0,
                              size_t                                  s10,
                              size_t                                  s11,
                              size_t                                  s12,
+                             int64_t                                 i10_0,
                              const sycl::nd_item<3> &                item_ct1 /*, size_t s13*/) {
-    const int i00 = item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
-    const int i10 = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
+    const int     i00 = item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
+    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
+    const int     i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) / ne12;
+    const int     i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) + item_ct1.get_local_id(0)) % ne12;
 
     if (i00 >= ne00) {
         return;
@@ -2165,7 +2214,6 @@ static void get_rows_sycl(ggml_backend_sycl_context & ctx,
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int            block_num_x = (ne00 + 2 * SYCL_GET_ROWS_BLOCK_SIZE - 1) / (2 * SYCL_GET_ROWS_BLOCK_SIZE);
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, block_num_x);
 
     // strides in elements
     //const size_t s0 = nb0 / ggml_element_size(dst);
@@ -2180,10 +2228,14 @@ static void get_rows_sycl(ggml_backend_sycl_context & ctx,
 
     GGML_ASSERT(ne00 % 2 == 0);
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-        k_get_rows<qk, qr, dq>(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02, nb03, s10, s11, s12,
-                               item_ct1);
-    });
+    const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
+    for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+        const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
+        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+            k_get_rows<qk, qr, dq>(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02, nb03, s10, s11, s12,
+                                   i10_0, item_ct1);
+        });
+    }
 
     GGML_UNUSED(dst);
     GGML_UNUSED(ctx);
@@ -2202,7 +2254,6 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx,
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int            block_num_x = (ne00 + SYCL_GET_ROWS_BLOCK_SIZE - 1) / SYCL_GET_ROWS_BLOCK_SIZE;
-    const sycl::range<3> block_nums(ne11 * ne12, ne10, block_num_x);
 
     // strides in elements
     //const size_t s0 = nb0 / ggml_element_size(dst);
@@ -2218,10 +2269,15 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx,
     {
         dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
 
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_float(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02, nb03, s10, s11, s12,
-                             item_ct1);
-        });
+        const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
+        for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
+            const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
+            stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                                 [=](sycl::nd_item<3> item_ct1) {
+                                     k_get_rows_float(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02,
+                                                      nb03, s10, s11, s12, i10_0, item_ct1);
+                                 });
+        }
     }
 
     GGML_UNUSED(dst);

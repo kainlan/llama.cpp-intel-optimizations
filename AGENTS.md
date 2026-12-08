@@ -30,11 +30,12 @@ Duplicated numbers rot silently, because two documents cannot disagree loudly.
 | Hard-won rules (safety, workflow, architecture) | `CLAUDE.md` → *Hard-Won Rules* |
 | Live debugging state, bisects, regression hunts | the codescout task tracker (`task_list`, `task_show`) — **not a document** |
 
-## Upstream policy carried forward (19bc41dbb merge)
+## Upstream policy carried forward (19bc41dbb and aa16847d7c merges)
 
-Upstream's own `AGENTS.md` (revamped upstream in bf79dbbcd) says it applies to
-ggml-org/llama.cpp and not to forks, so this fork does not carry its text. The
-policy facts below matter only when work is prepared for upstream:
+Upstream's own `AGENTS.md` (revamped upstream in bf79dbbcd, extended by
+aa16847d7c) says it applies to ggml-org/llama.cpp and that forks are exempt, so
+this fork does not carry its text. The policy facts below matter only when work
+is prepared for upstream:
 
 - Do not write PR descriptions, commit messages or reviewer responses for an
   upstream submission, and never `git push` or `gh pr create` to upstream on
@@ -48,6 +49,14 @@ policy facts below matter only when work is prepared for upstream:
   `skills/add-new-model/SKILL.md`, `skills/code-review/SKILL.md`,
   `skills/slice-model/SKILL.md`) — check there before hand-deriving a
   workflow they already cover.
+- Before an upstream PR: check for duplicate work in its issues and open PRs,
+  run upstream's `skills/code-review/SKILL.md` on the full diff, keep one
+  logical change per PR, and do not open one-off PRs for tiny edits. A
+  contributor with no merged upstream PR may have only one open PR at a time.
+- Upstream's code style for a submission: ASCII only in code and comments (no
+  em dash, arrows or other Unicode symbols), short comments without a fixed
+  wrap column, and public text ends with a `_Written with <assistant name>_`
+  footer and fills the PR template's AI usage disclosure truthfully.
 
 ## Intel Arc GPU Memory Architecture (Critical for Multi-GPU)
 
