@@ -41,7 +41,10 @@ cannot see:
    placement_lazy_table_fields and a refusal through placement_lazy_refusal_text, so no line builds the consumer's
    device name or the refusal text itself;
 9. the working-set line takes its headroom and MemAvailable_pre from the planner input, the sample the plan's budget
-   and its would-refuse line come from (design 5efe §4.5), never a constant or a live reading.
+   and its would-refuse line come from (design 5efe §4.5), never a constant or a live reading;
+10. the budget's two limits the context-refusal WARN reads (llama.cpp-fqis), its share term and
+   GGML_SYCL_HOST_RESERVE_MB's cap, are planner inputs from the budget's own sample: the load copies the ledger's
+   stored values, the dry run its own budget's `share` and `cap`.
 
 Plain file I/O, comment-stripped text.
 """
@@ -757,6 +760,81 @@ def test_the_refusal_source_check_sees_each_dropped_piece():
         assert args != (record, load, closure), f"mutant '{name}' changed nothing"
         gaps = refusal_source_gaps(*args)
         assert any(expected in g for g in gaps), f"the refusal source check misses {name}: {gaps}"
+
+
+# The two limits the context-refusal WARN compares with the plan and the KV (llama.cpp-fqis), the share term and
+# GGML_SYCL_HOST_RESERVE_MB's cap, are the budget's own sample's, as the refusal's figures are: the load copies the
+# ledger's stored values into its planner input, the dry run its own budget's terms.
+LIMIT_FIELDS = (
+    ("host_budget_share", "host_ledger_budget_share", "share"),
+    ("host_budget_cap", "host_ledger_budget_cap", "cap"),
+)
+
+
+def budget_limit_gaps(load: str, closure: str) -> list:
+    """Where the planner input's budget limits come from; empty when each is the budget's own sample's."""
+    gaps = []
+    for field, accessor, term in LIMIT_FIELDS:
+        if not re.search(rf"g_placement_kv_info\s*\.\s*{field}\s*=\s*(?:ggml_sycl::)?{accessor}\s*\(\s*\)", load):
+            gaps.append(f"the load does not copy {accessor}() into its planner input's {field}")
+        if not re.search(rf"\bkv\s*\.\s*{field}\s*=\s*budget\s*\.\s*{term}\s*;", closure):
+            gaps.append(f"the dry run does not set its planner input's {field} from its own budget's {term}")
+        if calls(closure, accessor):
+            gaps.append(f"the dry run calls {accessor}: the stored sample's, not its own")
+    return gaps
+
+
+def test_the_budget_limits_are_the_budgets_own_sample():
+    cpp = sycl_cpp()
+    gaps = budget_limit_gaps(body(cpp, "compute_and_store_plan_for_inventory"), dry_run_closure(cpp))
+    assert not gaps, "; ".join(gaps)
+
+
+def test_the_budget_limit_check_sees_each_dropped_assignment():
+    load = (
+        "g_placement_kv_info.host_budget_share = ggml_sycl::host_ledger_budget_share();\n"
+        "g_placement_kv_info.host_budget_cap = ggml_sycl::host_ledger_budget_cap();\n"
+    )
+    closure = "kv.host_budget_share = budget.share;\nkv.host_budget_cap = budget.cap;\n"
+    assert budget_limit_gaps(load, closure) == [], budget_limit_gaps(load, closure)
+    # Each mutant names the gap it must produce, so a mutant caught by another check for another reason fails.
+    mutants = {
+        "the load copies no share term": (
+            (load.replace("g_placement_kv_info.host_budget_share = ggml_sycl::host_ledger_budget_share();\n", ""),
+             closure),
+            "the load does not copy host_ledger_budget_share() into its planner input's host_budget_share",
+        ),
+        "the load copies no cap": (
+            (load.replace("g_placement_kv_info.host_budget_cap = ggml_sycl::host_ledger_budget_cap();\n", ""),
+             closure),
+            "the load does not copy host_ledger_budget_cap() into its planner input's host_budget_cap",
+        ),
+        "the load's cap is the share term": (
+            (load.replace("= ggml_sycl::host_ledger_budget_cap()", "= ggml_sycl::host_ledger_budget_share()"),
+             closure),
+            "the load does not copy host_ledger_budget_cap() into its planner input's host_budget_cap",
+        ),
+        "the dry run sets no share term": (
+            (load, closure.replace("kv.host_budget_share = budget.share;\n", "")),
+            "the dry run does not set its planner input's host_budget_share from its own budget's share",
+        ),
+        "the dry run sets no cap": (
+            (load, closure.replace("kv.host_budget_cap = budget.cap;\n", "")),
+            "the dry run does not set its planner input's host_budget_cap from its own budget's cap",
+        ),
+        "the dry run's share term is its cap": (
+            (load, closure.replace("= budget.share;", "= budget.cap;")),
+            "the dry run does not set its planner input's host_budget_share from its own budget's share",
+        ),
+        "the dry run reads the stored cap": (
+            (load, closure.replace("= budget.cap;", "= ggml_sycl::host_ledger_budget_cap();")),
+            "the dry run calls host_ledger_budget_cap",
+        ),
+    }
+    for name, (args, expected) in mutants.items():
+        assert args != (load, closure), f"mutant '{name}' changed nothing"
+        gaps = budget_limit_gaps(*args)
+        assert any(expected in g for g in gaps), f"the budget limit check misses {name}: {gaps}"
 
 
 # The working-set line's room (design 5efe §4.5) is computed against the planner input's headroom and MemAvailable_pre,

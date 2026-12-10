@@ -39704,24 +39704,29 @@ static void placement_plan_warn_context_host_kv_shortfall(const placement_plan &
         }
     } else if (cap < need && kv_info.host_budget_overridden) {
         std::snprintf(opens, sizeof(opens),
-                      "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is the budget and below the "
-                      "plan plus the KV. It opens with a cap of at least %.1f MB once the computed budget, which "
-                      "MemAvailable at load sets, holds that much too",
+                      "No MemAvailable alone opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is the budget and "
+                      "below the plan plus the KV. It opens with a cap of at least %.1f MB once the computed budget, "
+                      "which MemAvailable at load sets, holds that much too",
                       cap / mb, need / mb);
-    } else if (cap < need && (mem_pre != 0 || exhausted)) {
+    } else if (cap < need && mem_pre != 0) {
         // The cap is not the budget, so the computed one is: the MemAvailable that opens it is the two branches' below.
         const size_t mem_opens = host_ledger_sat_add(exhausted ? kv_info.host_headroom : mem_pre, shortfall);
+        char         basis[64];
+        if (exhausted) {
+            std::snprintf(basis, sizeof(basis), "the %.1f MB host headroom", kv_info.host_headroom / mb);
+        } else {
+            std::snprintf(basis, sizeof(basis), "this load's MemAvailable");
+        }
         std::snprintf(opens, sizeof(opens),
-                      "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is below the plan plus the "
-                      "KV. It opens with a cap of at least %.1f MB and MemAvailable at load of at least %.1f MB, "
-                      "against this load's %.1f MB: %s plus the shortfall",
-                      cap / mb, need / mb, mem_opens / mb, mem_pre / mb,
-                      exhausted ? "the host headroom" : "this load's MemAvailable");
+                      "No MemAvailable alone opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is below the plan "
+                      "plus the KV. It opens with a cap of at least %.1f MB and MemAvailable at load of at least %.1f "
+                      "MB, against this load's %.1f MB: %s plus the shortfall",
+                      cap / mb, need / mb, mem_opens / mb, mem_pre / mb, basis);
     } else if (cap < need) {
         std::snprintf(opens, sizeof(opens),
-                      "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is below the plan plus the "
-                      "KV. It opens with a cap of at least %.1f MB, and no MemAvailable sample was read, so the "
-                      "MemAvailable it needs as well is unknown",
+                      "No MemAvailable alone opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is below the plan "
+                      "plus the KV. It opens with a cap of at least %.1f MB, and no MemAvailable sample was read, so "
+                      "the MemAvailable it needs as well is unknown",
                       cap / mb, need / mb);
     } else if (mem_pre == 0) {
         std::snprintf(opens, sizeof(opens),

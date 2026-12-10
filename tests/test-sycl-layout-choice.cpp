@@ -2655,9 +2655,11 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
         char cap_text[128];
         std::snprintf(cap_text, sizeof(cap_text), "No MemAvailable opens it: the budget's share cap, %.1f MB,",
                       share / mb);
+        // No override was accepted, so the line names no GGML_SYCL_HOST_RESERVE_MB cap beside the share term.
         const bool says_cap = lines_seen.size() == 1 && lines_seen[0].find(shortfall_text) != std::string::npos &&
                               lines_seen[0].find(cap_text) != std::string::npos &&
-                              lines_seen[0].find("MemAvailable at load") == std::string::npos;
+                              lines_seen[0].find("MemAvailable at load") == std::string::npos &&
+                              lines_seen[0].find("GGML_SYCL_HOST_RESERVE_MB") == std::string::npos;
         if (!says_cap) {
             printf(
                 "FAIL: a share cap of %zu below the plan and the KV (%zu) names the cap (%s) and no MemAvailable: "
@@ -2716,8 +2718,8 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
     const auto above                      = plan_and_lines(above_kv, small_budget).second;
     char       cap_named[128];
     char       cap_opens[160];
-    std::snprintf(cap_named, sizeof(cap_named), "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB,",
-                  cap / mb);
+    std::snprintf(cap_named, sizeof(cap_named),
+                  "No MemAvailable alone opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB,", cap / mb);
     std::snprintf(
         cap_opens, sizeof(cap_opens),
         " a cap of at least %.1f MB and MemAvailable at load of at least %.1f MB, against this load's %.1f MB",
@@ -2730,6 +2732,45 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
         ok = false;
     }
 
+    // The same cap at a sample at or below the headroom: the computed budget is what was committed, so the
+    // MemAvailable beside the cap is the headroom plus the shortfall, as it is with no cap.
+    ggml_sycl::placement_kv_info drained_kv = kv_info(n_ctx_train, true);
+    drained_kv.host_mem_available_pre       = exhausted_mem;
+    drained_kv.host_headroom_exhausted      = true;
+    drained_kv.host_headroom                = exhausted_headroom;
+    drained_kv.host_budget_cap              = cap;
+    const auto drained                      = plan_and_lines(drained_kv, small_budget).second;
+    char       drained_opens[192];
+    std::snprintf(drained_opens, sizeof(drained_opens),
+                  "MemAvailable at load of at least %.1f MB, against this load's %.1f MB: the %.1f MB host headroom "
+                  "plus the shortfall",
+                  (exhausted_headroom + need - small_budget) / mb, exhausted_mem / mb, exhausted_headroom / mb);
+    if (!has(drained, cap_named) || !has(drained, drained_opens)) {
+        printf(
+            "FAIL: a cap above the budget at an exhausted headroom is named (%s) beside the MemAvailable (%s): "
+            "%zu line(s); first: %s",
+            cap_named, drained_opens, drained.size(), first_line(drained));
+        ok = false;
+    }
+
+    // The same cap with no MemAvailable read (a sample whose zero reading on a known MemTotal is the exhausted
+    // headroom): the line names the cap and says the MemAvailable it needs as well is unknown.
+    ggml_sycl::placement_kv_info unread_kv = kv_info(n_ctx_train, true);
+    unread_kv.host_mem_available_pre       = 0;
+    unread_kv.host_headroom_exhausted      = true;
+    unread_kv.host_headroom                = exhausted_headroom;
+    unread_kv.host_budget_cap              = cap;
+    const auto unread                      = plan_and_lines(unread_kv, small_budget).second;
+    if (!has(unread, cap_named) ||
+        !has(unread, "no MemAvailable sample was read, so the MemAvailable it needs as well is unknown") ||
+        has(unread, "MemAvailable at load of at least")) {
+        printf(
+            "FAIL: a cap above the budget with no MemAvailable read is named (%s) beside an unknown MemAvailable: "
+            "%zu line(s); first: %s",
+            cap_named, unread.size(), first_line(unread));
+        ok = false;
+    }
+
     // The cap is the budget, and the computed budget behind it is below the plan and the KV as well: the line names
     // the cap and does not say a larger cap alone opens the context.
     ggml_sycl::placement_kv_info binds_kv = kv_info(n_ctx_train, true);
@@ -2739,7 +2780,7 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
     const auto binds                      = plan_and_lines(binds_kv, small_budget).second;
     char       binds_named[160];
     std::snprintf(binds_named, sizeof(binds_named),
-                  "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is the budget",
+                  "No MemAvailable alone opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is the budget",
                   small_budget / mb);
     if (!has(binds, binds_named) || !has(binds, "once the computed budget, which MemAvailable at load sets, holds")) {
         printf(
@@ -2764,13 +2805,15 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
         ok = false;
     }
 
-    // A budget above this load's MemAvailable, where what was committed exceeds the headroom: 39 GiB committed, a
-    // 29 GiB headroom and 15 GiB of MemAvailable give a 25 GiB budget. The context opens at this load's MemAvailable
-    // plus the shortfall, which is below the plan and the KV themselves.
+    // A budget above this load's MemAvailable: on a 48 GiB host the headroom is a quarter, 12 GiB, so 22 GiB
+    // committed and 15 GiB of MemAvailable give a 25 GiB budget. The context opens at this load's MemAvailable plus
+    // the shortfall, which is below the plan and the KV themselves.
     constexpr size_t             committed_budget = size_t(25) << 30;
     constexpr size_t             committed_mem    = size_t(15) << 30;
     ggml_sycl::placement_kv_info committed_kv     = kv_info(n_ctx_train, true);
     committed_kv.host_mem_available_pre           = committed_mem;
+    committed_kv.host_mem_total                   = size_t(48) << 30;
+    committed_kv.host_headroom                    = size_t(12) << 30;
 
     const auto   committed = plan_and_lines(committed_kv, committed_budget);
     const auto & c_plan    = committed.first;
