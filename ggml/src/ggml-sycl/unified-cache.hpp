@@ -1297,6 +1297,15 @@ struct placement_plan {
     // puts on the device, minus those the real pack put there (net). A load fact, for the log and the planner tests;
     // the runtime never promotes the experts back (fkpg).
     size_t                                     kv_context_room_displaced_bytes = 0;
+    // llama.cpp-fqis: the host room the context the model opens with takes for its host-tier KV, at that context
+    // (kv_info.n_ctx_context; the planning n_ctx when it is unknown). It is every slot the plan left on the host tier,
+    // plus the device slots whose KV at that context the KV room this plan holds (kv_vram_bytes plus
+    // kv_context_reserve_bytes) cannot take, demoted in the runtime's order (plan_device_kv_fit), each at
+    // kv_host_need_bytes() with its page-rounding bound. SYCL_KV_Host allocates that KV on HOST_CPU when the context is
+    // created, so no host zone holds it and host_planned_bytes leaves it out; the pin of the routed host experts keeps
+    // it beside that plan within the host budget (placement_plan_size_host_side). A load fact the runtime context
+    // transaction does not re-derive. 0 for a multi-device plan, whose builder does not estimate it.
+    size_t                                     kv_context_host_bytes           = 0;
     // The explicit micro-batch's PP MoE oneDNN scratch ring decision (single-device plans; see the struct).
     placement_explicit_ubatch                  explicit_ubatch;
     // Device room the load plan held in the WEIGHT zone, after the KV room and before the routed experts, for the

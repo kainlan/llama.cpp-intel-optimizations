@@ -39595,13 +39595,43 @@ static void populate_host_zone_sizing(placement_plan &                          
     plan.host_zone_scratch_bytes = std::max<size_t>(k_min_zone_bytes, host_scratch_total);
 }
 
+// The host room the context the model opens with takes for its host-tier KV (llama.cpp-fqis), the plan's
+// kv_context_host_bytes. Every KV slot is taken at that context (kv_info.n_ctx_context; the planning n_ctx when it is
+// unknown): a slot the plan left on the host tier stays there, and `device_id`'s slots are fitted into the KV room
+// this plan holds on it, its KV at the planning n_ctx plus the context room, by the runtime's own fit
+// (plan_device_kv_fit: full-attention layers latest first, then SWA layers). Each host-tier slot takes its bytes and
+// its page-rounding bound (kv_host_need_bytes()), the figure the runtime's host-room test reads. The runtime fits
+// the same slots against the device's live headroom, usually larger than this room since it also holds VRAM the plan
+// left free, so the context's host tier usually comes out no larger than this.
+static size_t placement_plan_kv_context_host_bytes(const placement_plan &    plan,
+                                                   const placement_kv_info & kv_info,
+                                                   int                       device_id) {
+    const uint32_t      n_ctx   = kv_info.n_ctx_context != 0 ? kv_info.n_ctx_context : kv_info.n_ctx;
+    const size_t        n_slots = plan.kv_layer_count();
+    kv_device_fit_input fit;
+    fit.device     = device_id;
+    fit.capacity   = host_ledger_sat_add(plan.kv_vram_bytes, plan.kv_context_reserve_bytes);
+    fit.demote_swa = true;  // never shrink the context: the runtime places all of its KV
+    fit.kv_device.resize(n_slots);
+    fit.layer_kv_bytes.resize(n_slots);
+    fit.swa_layer_mask.resize(n_slots);
+    for (size_t slot = 0; slot < n_slots; ++slot) {
+        fit.kv_device[slot]      = plan.get_kv_device(static_cast<int>(slot));
+        fit.layer_kv_bytes[slot] = kv_info.kv_bytes_for_layer_at(static_cast<uint32_t>(slot), n_ctx);
+        fit.swa_layer_mask[slot] = kv_info.is_swa_layer(static_cast<int>(slot)) ? 1 : 0;
+    }
+    return plan_device_kv_fit(fit).host_need_bytes;
+}
+
 // The host side of a finished placement: the device entries' staging source, the host zones, the ledger. Both builders
 // end with it. `host_experts_pinned` says this plan marked the routed experts PINNED for the window ring. That answer
-// is kept when the plan holds ring room, its host bytes fit the budget and no lazy table refuses; otherwise the host
-// experts go back to the mapping, all of them. With no ring room the move comes first and the zones and the ledger
-// are sized once; after a failed fit or a lazy refusal they are sized again for the plan that results, and the
-// stay-mapped WARN says which lines above it describe the plan that is not kept. The fit is the ledger's own figure,
-// so a plan that keeps the pin never also logs the would-refuse line.
+// is kept when the plan holds ring room, its host bytes and the host-tier KV of the context the model opens with
+// (kv_context_host_bytes, llama.cpp-fqis) fit the budget together and no lazy table refuses; otherwise the host
+// experts go back to the mapping, all of them. That KV is allocated on HOST_CPU when the context is created, against
+// the room this plan leaves, so a pin that takes that room makes the context fail to open. With no ring room the move
+// comes first and the zones and the ledger are sized once; after a failed fit or a lazy refusal they are sized again
+// for the plan that results, and the stay-mapped WARN says which lines above it describe the plan that is not kept.
+// The fit is the ledger's own figure, so a plan that keeps the pin never also logs the would-refuse line.
 static void placement_plan_size_host_side(placement_plan &                           plan,
                                           const std::vector<placement_tensor_info> & tensor_inventory,
                                           int                                        n_experts,
@@ -39630,26 +39660,36 @@ static void placement_plan_size_host_side(placement_plan &                      
     if (!host_experts_pinned) {
         return;
     }
-    const bool over_budget = plan.host_planned_bytes > plan.host_budget;
+    const size_t kv_host     = plan.kv_context_host_bytes;
+    const bool   over_budget = host_ledger_sat_add(plan.host_planned_bytes, kv_host) > plan.host_budget;
     if (!over_budget && plan.lazy_refusal.empty()) {
         GGML_LOG_INFO(
-            "[PLACEMENT] routed host experts pinned for the window ring: %.1f MB, host plan %.1f MB of "
-            "%.1f MB\n",
-            plan.weight_host_bytes / mb, plan.host_planned_bytes / mb, plan.host_budget / mb);
+            "[PLACEMENT] routed host experts pinned for the window ring: %.1f MB, host plan %.1f MB and %.1f MB of "
+            "the context's host-tier KV of %.1f MB\n",
+            plan.weight_host_bytes / mb, plan.host_planned_bytes / mb, kv_host / mb, plan.host_budget / mb);
         return;
     }
     const size_t      pinned_planned = plan.host_planned_bytes;
+    // The refusal's text is "none" for a plan no lazy table refused, so whether one did is read from the plan.
+    const bool        lazy_refused   = !plan.lazy_refusal.empty();
     const std::string lazy_refusal   = placement_lazy_refusal_text(plan);
     const size_t      moved =
         placement_move_host_expert_backing(plan, placement_host_backing::PINNED, placement_host_backing::FILE_MAPPED);
     std::string why;
     if (over_budget) {
-        char text[160];
-        std::snprintf(text, sizeof(text), "the pinned plan's %.1f MB of host memory exceeds the %.1f MB budget",
-                      pinned_planned / mb, plan.host_budget / mb);
+        char text[224];
+        if (kv_host > 0) {
+            std::snprintf(text, sizeof(text),
+                          "the pinned plan's %.1f MB of host memory and the context's %.1f MB of host-tier KV exceed "
+                          "the %.1f MB budget",
+                          pinned_planned / mb, kv_host / mb, plan.host_budget / mb);
+        } else {
+            std::snprintf(text, sizeof(text), "the pinned plan's %.1f MB of host memory exceeds the %.1f MB budget",
+                          pinned_planned / mb, plan.host_budget / mb);
+        }
         why = text;
     }
-    if (!lazy_refusal.empty()) {
+    if (lazy_refused) {
         why +=
             (over_budget ? ", and a lazy table refuses it: " : "a lazy table refuses the pinned plan: ") + lazy_refusal;
     }
@@ -41027,6 +41067,8 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         !account_moe_mmid_workspaces(plan, { device_budget{ device_id, vram_budget, vram_budget } })) {
         reject_moe_mmid_workspaces(plan);
     }
+    // The context's host-tier KV, which the host side holds beside the pinned plan (llama.cpp-fqis).
+    plan.kv_context_host_bytes = placement_plan_kv_context_host_bytes(plan, kv_info, device_id);
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   host_experts_pinned);
     publish_moe_mmid_device_pool_term(plan);

@@ -2234,6 +2234,183 @@ static bool run_moe_stream_ring_pins_host_experts_test() {
     return ok;
 }
 
+// llama.cpp-fqis: Qwen4-35B-A3B Q8_0 on the B50 alone, at its default context. The load's host plan pinned 26.6 GiB of
+// routed host experts and left 12,806.9 MB of its 49,938,321,408-byte host budget; the context then asked 25,660.0 MB
+// of host room for its KV and was refused. That KV is ten full-attention layers of 2,560 MiB at n_ctx 1,048,576, each
+// with its 6 MiB page-rounding bound (kv_host_alloc_slack_per_layer), all on the host tier, because the KV room held
+// none of it on the device (q8_0 experts have no measured CPU rate). The B70's run planned the same KV beside 11.32 GB
+// of pinned host experts within its 49,414,336,512-byte budget, and opened. The synthetic model has that shape: 40
+// layers of 256 Q8_0 routed experts, gate and up 2048 x 512 and down 512 x 2048; attention with 2,560 bytes of K/V a
+// cell on every fourth layer and no KV of its own on the others; one dense weight a layer. The device budgets are set
+// in triplets, near the real runs' host experts: 8,545 of the 10,240 triplets for the B50, 3,636 for the B70.
+namespace kv_host_case {
+constexpr int      n_layer         = 40;
+constexpr int      n_exps          = 256;
+constexpr int64_t  n_embd          = 2048;
+constexpr int64_t  n_ff_exp        = 512;
+constexpr uint32_t kv_width        = 640;  // K and V elements a cell of an attention layer: 2 x 640 x 2 = 2560 bytes
+constexpr uint32_t n_ctx_train     = 1048576;
+constexpr size_t   n_triplets      = static_cast<size_t>(n_layer) * n_exps;
+constexpr size_t   dense_bytes     = size_t(64) << 20;
+constexpr size_t   weight_slot     = 6 * static_cast<size_t>(n_embd) * n_ff_exp * 2;  // six f16 experts
+constexpr uint64_t q8_0_bit        = uint64_t(1) << GGML_TYPE_Q8_0;
+// The dense weights and the KV the planner charges at its n_ctx of 512: ten attention layers of 512 x 2560 bytes.
+constexpr size_t   base            = n_layer * dense_bytes + 10 * size_t(512) * 2560;
+// The runtime's figure for the context's host-tier KV: 25,660.0 MB = 10 x (2,560 MiB + 6 MiB).
+constexpr size_t   kv_host         = 26906460160;
+constexpr size_t   b50_host_budget = 49938321408;
+constexpr size_t   b70_host_budget = 49414336512;
+constexpr size_t   b50_host_trip   = 8545;
+constexpr size_t   b70_host_trip   = 3636;
+static_assert(kv_host == 10 * ((size_t(2560) << 20) + (size_t(6) << 20)), "ten layers of 2560 MiB, 6 MiB bound each");
+
+static bool has_attention(int layer) {
+    return layer % 4 == 3;
+}
+
+static std::vector<ggml_sycl::placement_tensor_info> inventory() {
+    std::vector<ggml_sycl::placement_tensor_info> inv;
+    for (int l = 0; l < n_layer; ++l) {
+        const std::string blk   = "blk." + std::to_string(l) + ".";
+        const char *      dense = has_attention(l) ? "attn_q.weight" : "ssm_out.weight";
+        inv.push_back(ggml_sycl::placement_tensor_info(blk + dense, dense_bytes));
+        inv.push_back(
+            ring_room_case::expert_tensor(blk + "ffn_gate_exps.weight", GGML_TYPE_Q8_0, n_embd, n_ff_exp, n_exps));
+        inv.push_back(
+            ring_room_case::expert_tensor(blk + "ffn_up_exps.weight", GGML_TYPE_Q8_0, n_embd, n_ff_exp, n_exps));
+        inv.push_back(
+            ring_room_case::expert_tensor(blk + "ffn_down_exps.weight", GGML_TYPE_Q8_0, n_ff_exp, n_embd, n_exps));
+    }
+    return inv;
+}
+
+// The load's KV shape: the planner's n_ctx of 512, opening `n_ctx_context`, which `is_default` says is the model's
+// training context (the caller named no n_ctx).
+static ggml_sycl::placement_kv_info kv_info(uint32_t n_ctx_context, bool is_default) {
+    ggml_sycl::placement_kv_info kv{};
+    kv.n_layer                  = n_layer;
+    kv.n_embd_k_gqa             = kv_width;
+    kv.n_embd_v_gqa             = kv_width;
+    kv.n_ctx                    = 512;
+    kv.n_ubatch                 = 512;
+    kv.n_ctx_context            = n_ctx_context;
+    kv.n_ctx_context_is_default = is_default;
+    // A routed model: with no expert used the room weighs as a dense model's and is held whatever its price. Here it
+    // is weighed, and at the default context the unmeasured q8_0 experts leave it unpriced, so it is refused.
+    kv.n_expert_used            = 8;
+    for (int l = 0; l < n_layer; ++l) {
+        kv.layer_kind.push_back(has_attention(l) ? GGML_SYCL_KV_LAYER_FULL : GGML_SYCL_KV_LAYER_SHARED);
+        kv.layer_k_width.push_back(has_attention(l) ? kv_width : 0);
+        kv.layer_v_width.push_back(has_attention(l) ? kv_width : 0);
+    }
+    kv.moe_stream_staged_types = q8_0_bit;
+    return kv;
+}
+
+static ggml_sycl::placement_plan plan_for(size_t   vram_budget,
+                                          size_t   host_budget,
+                                          uint32_t n_ctx_context,
+                                          bool     is_default) {
+    return ring_room_case::plan_mapping_of(inventory(), n_exps, kv_info(n_ctx_context, is_default), vram_budget,
+                                           host_budget);
+}
+}  // namespace kv_host_case
+
+// The context's host-tier KV reaches the load's host plan (llama.cpp-fqis): a pin of the routed host experts that fits
+// the host budget alone and not beside that KV goes back to the mapping, so the context opens; the B70's pin, which
+// fits beside it, stays. The control opens the context the planner charges: no host-tier KV, and the same pin stays.
+static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
+    using namespace kv_host_case;
+    using ring_room_case::count_backings;
+    bool                ok = true;
+    env_var_scope_guard pin_env("GGML_SYCL_MOE_PIN_HOST_EXPERTS");
+    unsetenv("GGML_SYCL_MOE_PIN_HOST_EXPERTS");
+    ggml_sycl::unified_cache_set_planned_pp_moe_onednn_scratch(0, weight_slot, 0, 0, 1);
+
+    // What one triplet charges the device, read from a plan that holds every triplet there.
+    const size_t roomy  = size_t(64) << 30;
+    const size_t charge = ring_room_case::triplet_charge(plan_for(roomy, roomy, 512, false));
+    const size_t b50    = base + (n_triplets - b50_host_trip) * charge;
+    const size_t b70    = base + (n_triplets - b70_host_trip) * charge;
+
+    // The control: the context the planner charges, so no KV beyond the device's; the experts stay pinned.
+    size_t                    ctl_lines = 0;
+    ggml_sycl::placement_plan ctl;
+    {
+        ring_room_case::log_line_counter lines(ring_room_case::stay_mapped_line);
+        ctl       = plan_for(b50, b50_host_budget, 512, false);
+        ctl_lines = lines.count;
+    }
+    const auto cc = count_backings(ctl);
+    if (charge == 0 || ctl.kv_context_host_bytes != 0 || cc.host == 0 || cc.host_pinned != cc.host || ctl_lines != 0 ||
+        ctl.host_planned_bytes > b50_host_budget ||
+        ggml_sycl::host_ledger_sat_add(ctl.host_planned_bytes, kv_host) <= b50_host_budget) {
+        printf(
+            "FAIL: the B50 control (n_ctx_context 512) keeps every host expert pinned in a plan that fits the budget "
+            "alone and not beside the default context's KV: charge %zu, host KV %zu (want 0), host %zu, pinned %zu, "
+            "stay-mapped lines %zu (want 0), planned %zu, planned + %zu of %zu\n",
+            charge, ctl.kv_context_host_bytes, cc.host, cc.host_pinned, ctl_lines, ctl.host_planned_bytes, kv_host,
+            b50_host_budget);
+        ok = false;
+    }
+
+    // The B50 at its default context: the pinned plan and the KV exceed the budget, so the experts go back.
+    std::vector<std::string>  b50_lines;
+    ggml_sycl::placement_plan b50_plan;
+    {
+        ring_room_case::log_line_counter lines(ring_room_case::stay_mapped_line);
+        b50_plan  = plan_for(b50, b50_host_budget, n_ctx_train, true);
+        b50_lines = lines.lines;
+    }
+    const auto bc       = count_backings(b50_plan);
+    // The line names the KV, and no lazy table: the plan has none, so none refused it.
+    const bool names_kv = b50_lines.size() == 1 &&
+                          b50_lines[0].find("25660.0 MB of host-tier KV") != std::string::npos &&
+                          b50_lines[0].find("lazy table refuses") == std::string::npos;
+    if (b50_plan.kv_context_host_bytes != kv_host || bc.host != cc.host || bc.host_pinned != 0 ||
+        b50_plan.weight_host_bytes != 0 || b50_plan.host_mapped_bytes != bc.host_src ||
+        b50_plan.moe_stream_ring_reserve_bytes == 0 || !names_kv ||
+        ggml_sycl::host_ledger_sat_add(b50_plan.host_planned_bytes, b50_plan.kv_context_host_bytes) > b50_host_budget) {
+        printf(
+            "FAIL: the B50 default context's host-tier KV keeps the routed experts mapped: host KV %zu (want %zu), "
+            "host %zu (want %zu), pinned %zu, weight %zu, mapped %zu (want %zu), ring room %zu, %zu stay-mapped "
+            "line(s) naming the KV and no lazy refusal: %s, planned %zu + host KV of %zu\n",
+            b50_plan.kv_context_host_bytes, kv_host, bc.host, cc.host, bc.host_pinned, b50_plan.weight_host_bytes,
+            b50_plan.host_mapped_bytes, bc.host_src, b50_plan.moe_stream_ring_reserve_bytes, b50_lines.size(),
+            names_kv ? "yes" : "no", b50_plan.host_planned_bytes, b50_host_budget);
+        ok = false;
+    }
+
+    // The B70 at its default context: the same KV fits beside the pinned plan, which stays.
+    size_t                    b70_lines = 0;
+    ggml_sycl::placement_plan b70_plan;
+    {
+        ring_room_case::log_line_counter lines(ring_room_case::stay_mapped_line);
+        b70_plan  = plan_for(b70, b70_host_budget, n_ctx_train, true);
+        b70_lines = lines.count;
+    }
+    const auto sc = count_backings(b70_plan);
+    if (b70_plan.kv_context_host_bytes != kv_host || sc.host == 0 || sc.host_pinned != sc.host || b70_lines != 0 ||
+        ggml_sycl::host_ledger_sat_add(b70_plan.host_planned_bytes, b70_plan.kv_context_host_bytes) > b70_host_budget) {
+        printf(
+            "FAIL: the B70 default context's host-tier KV fits beside the pinned plan: host KV %zu (want %zu), host "
+            "%zu, pinned %zu, stay-mapped lines %zu (want 0), planned %zu + host KV of %zu\n",
+            b70_plan.kv_context_host_bytes, kv_host, sc.host, sc.host_pinned, b70_lines, b70_plan.host_planned_bytes,
+            b70_host_budget);
+        ok = false;
+    }
+
+    ggml_sycl::unified_cache_set_planned_pp_moe_onednn_scratch(0, 0, 0, 0, 0);
+    if (ok) {
+        printf(
+            "PASS: the context's host-tier KV reaches the load's host plan: B50 pinned plan %zu + KV %zu > %zu, "
+            "experts mapped (%zu host expert entries), plan kept %zu; B70 pinned plan %zu + KV %zu <= %zu\n",
+            ctl.host_planned_bytes, kv_host, b50_host_budget, bc.host, b50_plan.host_planned_bytes,
+            b70_plan.host_planned_bytes, kv_host, b70_host_budget);
+    }
+    return ok;
+}
+
 // Inkling Task 29g (llama.cpp-zocr): a mapping load of a fused NVFP4 model whose experts do not all fit holds the
 // window ring's room, sized by the WOQ unit over the fused gate_up's slot (Inkling Tasks 29d (llama.cpp-3o4f) and 29e
 // (llama.cpp-bkc8)), and so keeps its host experts pinned: no "stay mapped" line. The control arm clears the kv
@@ -6424,6 +6601,7 @@ int main() {
         mock_ok = run_expert_charge_is_staged_bytes_test() && mock_ok;
         mock_ok = run_multi_device_expert_charge_is_staged_bytes_test() && mock_ok;
         mock_ok = run_moe_stream_ring_pins_host_experts_test() && mock_ok;
+        mock_ok = run_kv_context_host_bytes_keep_experts_mapped_test() && mock_ok;
         mock_ok = run_moe_stream_ring_room_fused_nvfp4_test() && mock_ok;
         mock_ok = run_moe_stream_ring_room_converges_test() && mock_ok;
         mock_ok = run_moe_stream_ring_room_cap_refuses_test() && mock_ok;
