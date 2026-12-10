@@ -39670,15 +39670,16 @@ static size_t placement_plan_kv_context_host_bytes(const placement_plan &    pla
 // refused. One WARN names the shortfall and what opens the context. Two limits hold the budget down at any
 // MemAvailable: its share term (host_budget_result::share, MemTotal x pct less the pinned share) and
 // GGML_SYCL_HOST_RESERVE_MB's cap (host_budget_result::cap), whether or not the cap is the budget at this load. The
-// WARN names each that is below the plan and the KV, since no MemAvailable alone opens the context past it. A cap
-// below them alone opens it with a cap of at least the plan and the KV: beside the MemAvailable below when the cap is
-// not the budget, which is then the computed one, and beside a computed budget of that much when the cap is the
-// budget, since this load's computed budget is not known here. Otherwise the context opens past this load's
-// MemAvailable by the shortfall, or, when the sample was the refusal host-headroom-exhausted, past the headroom by the
-// shortfall: that budget is what was committed (neither the share nor the cap is), and MemAvailable past the headroom
-// adds to it. With MemTotal unknown the headroom is min(8 GiB, MemAvailable / 4), which grows with MemAvailable below
-// 32 GiB, so there these figures understate the MemAvailable that opens it; Linux always reports MemTotal. The load is
-// not refused here and nothing in the plan changes.
+// WARN names each that is below the plan and the KV, since no MemAvailable alone opens the context past it. When only
+// the cap is below them, the context needs a cap of at least the plan and the KV, and the WARN names what else it
+// needs: when the cap is not the budget, the MemAvailable at load below if a MemAvailable was read, or that this
+// MemAvailable is unknown if none was; when the cap is the budget, a computed budget of that much too, since this
+// load's computed budget is not known here. Otherwise the context opens past this load's MemAvailable by the shortfall,
+// or, when the sample was the refusal host-headroom-exhausted, past the headroom by the shortfall: that budget is what
+// was committed (neither the share nor the cap is), and MemAvailable past the headroom adds to it. With MemTotal
+// unknown the headroom is min(8 GiB, MemAvailable / 4), which grows with MemAvailable below 32 GiB, so there these
+// figures understate the MemAvailable that opens it; Linux always reports MemTotal. The load is not refused here and
+// nothing in the plan changes.
 static void placement_plan_warn_context_host_kv_shortfall(const placement_plan &    plan,
                                                           const placement_kv_info & kv_info) {
     const size_t kv_host = plan.kv_context_host_bytes;
