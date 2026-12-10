@@ -14,8 +14,9 @@
 
 #include "ggml.h"
 
-// The first three classes are decided without copying. INPUT has its own stable staging, and a KV-host source is
-// staged as before. Which classes ggml_sycl_prestage_needs_device_copy counts is ggml_sycl_prestage_reports_bytes.
+// The first three classes are decided without copying. INPUT has its own stable staging, and a KV-host source is not
+// staged at all (ggml_sycl_prestage_class_stages). Which classes ggml_sycl_prestage_needs_device_copy counts is
+// ggml_sycl_prestage_reports_bytes.
 enum class ggml_sycl_prestage_class {
     CONTROL,
     WEIGHT,
@@ -97,7 +98,7 @@ static inline bool ggml_sycl_prestage_root_is_op_output(const ggml_tensor * tens
 // (GGML_SYCL_HOST_COMPUTE=1) every intermediate is a host op output; staging them as inputs would copy each one before
 // its producer has run, and a consumer that looks staging up by name while recording would bake that stale copy.
 //
-// The rule sits after KV_HOST so that KV state never becomes per-call staging, whatever the root of a KV write is.
+// The rule sits after KV_HOST so that KV state never becomes staging of any kind, whatever the root of a KV write is.
 static inline ggml_sycl_prestage_class ggml_sycl_prestage_class_of(const ggml_sycl_prestage_facts & facts) {
     if (facts.is_control) {
         return ggml_sycl_prestage_class::CONTROL;
@@ -118,6 +119,19 @@ static inline ggml_sycl_prestage_class ggml_sycl_prestage_class_of(const ggml_sy
         return ggml_sycl_prestage_class::INPUT;
     }
     return ggml_sycl_prestage_class::COPY;
+}
+
+// Whether the pre-stage gives a source of this class a device copy, once it has passed the CONTROL, WEIGHT and DEVICE
+// branches that run before this question. INPUT and COPY sources are what SYCL kernels read from a staged copy.
+//
+// KV_HOST is not staged. Host-tier KV is CPU work (placement decides the executor, ruling 2026-08-16): supports_op
+// declines every SYCL reader of the KV-host buft, and the host-dispatched FLASH_ATTN_EXT and SET_ROWS read the host
+// bytes in place. By default the only SYCL nodes that name it are the VIEW and PERMUTE nodes that slice a demoted
+// layer's cache for the CPU attention, and they read nothing (with GGML_SYCL_ATTN_HOST_DISPATCH, the host-dispatched
+// nodes name it too and read it in place). Staging those sources copied each demoted layer's whole K and V cache into
+// the staging cache on every graph: 20 GiB per token for Qwen4-35B-A3B at its default context of 1,048,576.
+static inline bool ggml_sycl_prestage_class_stages(ggml_sycl_prestage_class c) {
+    return c == ggml_sycl_prestage_class::INPUT || c == ggml_sycl_prestage_class::COPY;
 }
 
 // Whether ggml_sycl_prestage_needs_device_copy reports the tensor's bytes: a COPY source, or a host op output another
