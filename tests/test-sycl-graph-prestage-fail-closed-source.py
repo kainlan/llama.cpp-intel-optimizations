@@ -353,6 +353,11 @@ def evaluate(backend, common, memo_hdr, class_hdr=None):
     zero_at = re.search(r"ggml_nbytes\(tensor\)\s*==\s*0", stage_tensor)
     results["a zero-byte tensor is a no-op, not a staging failure"] = \
         zero_at is not None and 0 <= zero_at.start() < act_at
+    # Host-tier KV has no SYCL reader: the walk asks the class rule whether a source is staged, and returns before its
+    # first stage action when it is not. Without it, every demoted layer's whole K and V cache was copied per token.
+    stages_at = stage_tensor.find("if (!ggml_sycl_prestage_class_stages(source_class)) {")
+    results["the walk asks ggml_sycl_prestage_class_stages before it stages a source"] = \
+        0 <= stages_at < act_at
 
     # --- (b) fail closed ----------------------------------------------------------------------
     # Both ends of the pass report it: the walk's own end and a replay of the decode prologue memo's list.
@@ -969,7 +974,10 @@ if args.self_test:
         ("failure swallowed", "a staging failure is reported to the caller",
          (mutate_in_func(backend, pre_sig, "return all_staged", "return true"), common, mem_)),
         ("failure swallowed at the end of the walk", "a staging failure is reported to the caller",
-         (mutate_re(backend, pre_sig, r"(skipped_control\);\s*)return all_staged;", r"\1return true;"), common, mem_)),
+         (mutate_re(backend, pre_sig, r"(skipped_kv_host\);\s*)return all_staged;", r"\1return true;"), common, mem_)),
+        ("host-tier KV staged again", "the walk asks ggml_sycl_prestage_class_stages before it stages a source",
+         (mutate_in_func(backend, pre_sig, "if (!ggml_sycl_prestage_class_stages(source_class)) {", "if (false) {"),
+          common, mem_)),
         ("decline is silent", "the decline names itself at WARN",
          (mutate_in_func(backend, dec_sig, "GGML_LOG_WARN", "GGML_SYCL_DEBUG"), common, mem_)),
         ("decline not remembered", "a declined graph is remembered on the context, so the pass is not repeated per token",

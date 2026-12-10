@@ -216,6 +216,34 @@ static void test_kv_host_stays_kv_host() {
     check_class(f, ggml_sycl_prestage_class::INPUT, "flagged-input-ahead-of-kv-host");
 }
 
+static void test_only_input_and_copy_are_staged() {
+    // Host-tier KV is CPU work: no SYCL kernel reads it, so the pre-stage gives it no device copy. Staging it copied
+    // each demoted layer's whole cache on every token.
+    struct row {
+        ggml_sycl_prestage_class c;
+        bool                     stages;
+    };
+
+    const row rows[] = {
+        { ggml_sycl_prestage_class::CONTROL, false },
+        { ggml_sycl_prestage_class::WEIGHT,  false },
+        { ggml_sycl_prestage_class::DEVICE,  false },
+        { ggml_sycl_prestage_class::INPUT,   true  },
+        { ggml_sycl_prestage_class::KV_HOST, false },
+        { ggml_sycl_prestage_class::COPY,    true  },
+    };
+    for (const row & r : rows) {
+        check(ggml_sycl_prestage_class_stages(r.c) == r.stages,
+              std::string("only-input-and-copy-are-staged: ") + class_name(r.c));
+    }
+    // A demoted layer's KV-host leaf, and a KV write viewing it, reach KV_HOST, so the walk skips both.
+    ggml_sycl_prestage_facts f{};
+    f.is_kv_host = true;
+    check(!ggml_sycl_prestage_class_stages(ggml_sycl_prestage_class_of(f)), "a KV-host leaf is staged");
+    f.root_is_op_output = true;
+    check(!ggml_sycl_prestage_class_stages(ggml_sycl_prestage_class_of(f)), "a KV-host op output is staged");
+}
+
 static void test_weight_stays_weight() {
     ggml_sycl_prestage_facts f = host_activation();
     f.is_weight                = true;
@@ -261,6 +289,7 @@ int main() {
         { "leaf-without-flag-stays-copy",   test_leaf_without_flag_stays_copy   },
         { "flagged-input-is-input",         test_flagged_input_is_input         },
         { "kv-host-stays-kv-host",          test_kv_host_stays_kv_host          },
+        { "only-input-and-copy-are-staged", test_only_input_and_copy_are_staged },
         { "weight-stays-weight",            test_weight_stays_weight            },
         { "device-stays-device",            test_device_stays_device            },
         { "control-comes-first",            test_control_comes_first            },

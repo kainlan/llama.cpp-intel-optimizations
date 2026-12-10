@@ -123081,8 +123081,8 @@ static uint64_t moe_segment_handle_identity(const ggml_sycl::mem_handle & handle
 // free_buffer and context). Any other buffer (plain CPU memory, another backend's) has no owner identity here and
 // falls back to size and usage, so two such buffers of equal size, or one freed and reallocated at the same size,
 // share an identity and the key tells them apart by tensor names and offsets alone. A recorded segment does not
-// bake a pointer into that memory: graph_prestage_leaf_tensors stages every non-device tensor into a device copy
-// before a recording, and the kernels read the copy.
+// bake a pointer into that memory: the pre-stage gives every INPUT and COPY source a device copy that the kernels
+// read, and no SYCL kernel reads KV_Host memory (ggml_sycl_prestage_class_stages).
 static uint64_t moe_segment_buffer_identity(ggml_backend_buffer_t buffer) {
     if (ggml_backend_buffer_has_sycl_context(buffer)) {
         const auto * bctx = static_cast<const ggml_backend_sycl_buffer_context *>(buffer->context);
@@ -126234,6 +126234,7 @@ static bool graph_prestage_leaf_tensors(ggml_backend_sycl_context *             
     int       skipped_weight_count = 0;
     int       skipped_host_planned = 0;
     int       skipped_control      = 0;
+    int       skipped_kv_host      = 0;
     bool      all_staged           = true;
 
     // Check if tiered mode is enabled - if so, weight tensors in HOST need promotion to VRAM
@@ -126463,6 +126464,13 @@ static bool graph_prestage_leaf_tensors(ggml_backend_sycl_context *             
             return;
         }
 
+        // Host-tier KV has no SYCL reader, so it gets no device copy (ggml_sycl_prestage_class_stages).
+        if (!ggml_sycl_prestage_class_stages(source_class)) {
+            skipped_kv_host++;
+            mark_staged(tensor);
+            return;
+        }
+
         // Non-device memory - needs staging. A named INPUT takes the INPUT arm.
         // Pre-existing exception to "an INPUT failure is terminal": an INPUT with an EMPTY name does not take that arm
         // and goes to the cache paths, which key on its current data address.
@@ -126510,9 +126518,9 @@ static bool graph_prestage_leaf_tensors(ggml_backend_sycl_context *             
 
     GGML_SYCL_DEBUG(
         "[GRAPH-PRESTAGE] Complete: %d staged, %d cache hits, %d already device, %d weights skipped "
-        "(host-planned=%d), %d control skipped\n",
+        "(host-planned=%d), %d control skipped, %d KV-host skipped\n",
         staged_count, cache_hit_count, already_device_count, skipped_weight_count, skipped_host_planned,
-        skipped_control);
+        skipped_control, skipped_kv_host);
     return all_staged;
 }
 
