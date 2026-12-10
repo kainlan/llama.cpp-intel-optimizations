@@ -1186,7 +1186,7 @@ copied into a cache allocation at load.
 | weight | executor | materialized layout | `host_backing` | tier of the executed bytes |
 |---|---|---|---|---|
 | device-planned dense or expert | GPU | per-device (SOA, XMX, WOQ...) | `FILE_MAPPED` (its staging source) | `DEVICE_VRAM`, staged once from the mapping (§5.3); the mapped pages are dropped after staging (§4.6) |
-| host MoE expert, AOS | CPU (`CpuExpertPool`) | AOS = file | `FILE_MAPPED`; `PINNED`, copied from the mapping by the preload, when the plan holds window-ring room, the host plan fits and no lazy table refuses | **`FILE_MAPPED`, served in place**; when `PINNED`, the pinned copy, which the window ring streams to the device for prompts |
+| host MoE expert, AOS | CPU (`CpuExpertPool`) | AOS = file | `FILE_MAPPED`; `PINNED`, copied from the mapping by the preload, when the plan holds window-ring room, the host plan and the opening context's host-tier KV fit the host budget together and no lazy table refuses | **`FILE_MAPPED`, served in place**; when `PINNED`, the pinned copy, which the window ring streams to the device for prompts |
 | host MoE expert, AOS, under `-lm none` (a load that maps no file) with evictable weights | CPU (`CpuExpertPool`) | AOS = file | `PINNED` | **`SYCL_Host`, served in place** from the loader's buffer with that buffer's owner (lifetime `MODEL`, owned by the model), ring-streamable; only a single-device plan made for the device whose pool holds the buffer (`loader_device`), every other plan copies it into a pinned block ("The loader's `SYCL_Host` buffer" below) |
 | host MoE expert needing a CPU reorder (`register_host_aos_expert`'s SOA/XMX branch) | CPU | reordered | `FILE_MAPPED` source | copied: into `HOST_CPU` once th32 T1 lands, pinned until then |
 | planner-host dense, `GGML_SYCL_HOST_WEIGHT_LAYOUT=cpu` (default) | ggml-cpu | `CPU_REPACK` | `CPU_OWNED` | copied by ggml-cpu, outside the cache (ticket below) |
@@ -1198,11 +1198,66 @@ The GPU never reads a host weight in place, but the prompt phase's window ring
 copies host experts to the device, and it copies only from pinned memory. So in
 mmap mode the pinned pool holds staging windows, KV, scratch, compute buffers,
 the reordered experts until th32 T1 lands, and the routed host experts when the
-single-device plan holds window-ring room, its host plan fits the budget and
-no lazy table refuses it (`GGML_SYCL_MOE_PIN_HOST_EXPERTS=0` keeps them
-mapped). That pin is measured at 47.6 GiB of pinned memory on the Qwen3.8
-exps-IQ4_NL pack. Otherwise `PINNED` host backing survives only when
-`load_maps_files` is false.
+single-device plan holds window-ring room, its host plan fits the budget
+beside the host-tier KV of the context the model opens with, and no lazy table
+refuses it (`GGML_SYCL_MOE_PIN_HOST_EXPERTS=0` keeps them mapped). That pin is
+measured at 47.6 GiB of pinned memory on the Qwen3.8 exps-IQ4_NL pack.
+Otherwise `PINNED` host backing survives only when `load_maps_files` is false.
+
+The context's host-tier KV (`placement_plan::kv_context_host_bytes`,
+llama.cpp-fqis) is not in `host_planned_bytes`: `SYCL_KV_Host` allocates it on
+`HOST_CPU` when the context is created, against the room the load left. The
+planner estimates it at the context the model opens with,
+`kv_info.n_ctx_context` (the caller's n_ctx, or the training context when the
+caller named none), or at the planning n_ctx when the load carries no context
+(`n_ctx_context` 0). The estimate takes the slots the plan put on the host
+tier, plus the device slots whose KV at that context does not fit the device
+room the plan leaves them: `kv_vram_bytes`, `kv_context_reserve_bytes` and the
+VRAM left free, the dense WOQ copies included, since the runtime releases those
+for KV first. It demotes them in the runtime's order (`plan_device_kv_fit`),
+and each demoted slot takes its bytes and a 6 MiB page-rounding bound
+(`kv_host_need_bytes`). A slot the plan placed no KV for is counted on the host
+tier all the same: a host layer's dense tensors are on a CPU buffer type, which
+the late inventory leaves out, so only its experts reach the plan, and the
+runtime still creates that slot's KV. A slot with no K/V of its own (kind
+`SHARED`, width 0) counts 0. The host plan leaves that room: the routed-expert
+pin is kept only beside it, and the lazy STORAGE caches' yieldable share and a
+spread plan's swap headroom are sized without it.
+
+Qwen4-35B-A3B Q8_0 at its default 1,048,576-token context shows why. Its ten
+attention layers hold 25,600.0 MB of KV, all on the host tier because the KV
+room is refused for unmeasured q8_0 experts, and with their bounds they need
+25,660.0 MB of host room. On the B50 alone the pinned plan is
+36,509,320,192 B, and with that room it exceeds the 49,938,321,408 B budget, so
+the experts stay mapped and the plan leaves the context its room (the runtime
+refused that context while the pin took it). On the B70 the pinned plan is
+19,329,450,496 B, and with the room it fits the 49,414,336,512 B budget, so the
+pin stays. The multi-device builder pins no routed host expert and leaves the
+estimate at 0.
+
+The pin decides only whether the experts take that room. When MemAvailable at
+load is below the budget's headroom (what MemAvailable holds past the budget,
+29 GiB on this host with nothing else charged) plus the plan kept plus the KV's
+room, the context is refused whatever the pin does. The load says so in one
+WARN, `[PLACEMENT] creating the context at n_ctx=N will be refused unless host
+memory frees up`, naming the shortfall and what opens the context: a
+MemAvailable at load past this load's by the shortfall, or past the headroom by
+the shortfall when this load's sample was at or below the headroom (the refusal
+host-headroom-exhausted, whose budget is what was already committed). Two
+limits hold the budget down at any MemAvailable: the share term (MemTotal times
+the host-budget percentage, less the pinned share) and
+`GGML_SYCL_HOST_RESERVE_MB`'s cap, which counts whether or not it is the budget
+at this load. When either is below the plan and the KV, no MemAvailable alone
+opens the context, and the WARN names each that is. When only the cap is below
+them, the context opens with a cap of at least the plan and the KV and, when
+the cap is not the budget, at the MemAvailable figure above; when the cap is the
+budget, the WARN says the computed budget, which MemAvailable at load sets, must
+reach that much too. Its figures are MB of 2^20 bytes. On the B50 with Qwen4
+v1.2 at its default context, after the lazy-share fix, it printed a 17,544.9 MB
+budget against a 4,104.0 MB plan, which leaves 13,440.9 MB of room for the
+KV's 25,660.0 MB: a shortfall of 12,219.1 MB, so the context opens at a
+MemAvailable of at least 59,460 MB against that load's 47,240.9 MB. Creating
+that context was then refused, as the WARN predicted.
 
 **The loader's `SYCL_Host` buffer** (llama.cpp-cg69). On a load that maps no
 file, with evictable weights, the loader binds `SYCL_Host` for every weight the

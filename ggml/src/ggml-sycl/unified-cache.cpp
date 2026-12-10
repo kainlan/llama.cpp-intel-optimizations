@@ -1336,6 +1336,11 @@ static std::atomic<bool>   g_host_ledger_budget_overridden{ false };
 static std::atomic<size_t> g_host_ledger_mem_total{ 0 };
 static std::atomic<size_t> g_host_ledger_headroom{ 0 };
 static std::atomic<bool>   g_host_ledger_headroom_exhausted{ false };
+// The sample's two limits no MemAvailable raises its budget past (host_budget_result::share, ::cap): the share term
+// and GGML_SYCL_HOST_RESERVE_MB's cap, stored by the same writer from the same sample, so the context-refusal WARN of
+// a load's plan names each that the plan and the KV exceed.
+static std::atomic<size_t> g_host_ledger_budget_share{ k_host_budget_uncapped };
+static std::atomic<size_t> g_host_ledger_budget_cap{ k_host_budget_uncapped };
 static std::atomic<size_t> g_host_ledger_yieldable_bytes{ 0 };
 // The yieldable chunks behind those bytes: a yield makes at most one round per chunk counted at its first shortfall.
 static std::atomic<size_t> g_host_ledger_yieldable_chunks{ 0 };
@@ -1413,6 +1418,14 @@ size_t host_ledger_mem_total() {
 
 size_t host_ledger_headroom() {
     return g_host_ledger_headroom.load(std::memory_order_acquire);
+}
+
+size_t host_ledger_budget_share() {
+    return g_host_ledger_budget_share.load(std::memory_order_acquire);
+}
+
+size_t host_ledger_budget_cap() {
+    return g_host_ledger_budget_cap.load(std::memory_order_acquire);
 }
 
 size_t host_ledger_yieldable_bytes() {
@@ -1535,6 +1548,8 @@ size_t host_ledger_store_budget(const host_budget_sample & sample) {
     g_host_ledger_headroom_exhausted.store(b.status == host_budget_status::HEADROOM_EXHAUSTED,
                                            std::memory_order_release);
     g_host_ledger_budget_overridden.store(b.override_binds, std::memory_order_release);
+    g_host_ledger_budget_share.store(b.share, std::memory_order_release);
+    g_host_ledger_budget_cap.store(b.cap, std::memory_order_release);
     g_host_ledger_pinned_at_sample.store(sample.pinned_bytes, std::memory_order_release);
     g_host_ledger_budget.store(budget, std::memory_order_release);
 #if defined(GGML_SYCL_PRIVATE_TESTING)
@@ -1758,8 +1773,11 @@ GGML_BACKEND_API bool ggml_sycl_test_host_ledger_hook(int32_t point, ggml_sycl_t
 GGML_BACKEND_API void ggml_sycl_test_host_ledger_store_budget(uint64_t budget) {
     // A seeded budget is no headroom refusal (design 5efe §4.5): the flag is cleared before the budget is stored, so
     // a refusal against it appends no reason, which the flag alone decides. The sample's figures stay: MemAvailable is
-    // the load's P3 sample and the headroom the plan's working-set input, and a seed does not resample either.
+    // the load's P3 sample and the headroom the plan's working-set input, and a seed does not resample either. Nor is
+    // a seeded budget a share term or GGML_SYCL_HOST_RESERVE_MB's cap: neither limit stands over it.
     ggml_sycl::g_host_ledger_headroom_exhausted.store(false, std::memory_order_release);
+    ggml_sycl::g_host_ledger_budget_share.store(ggml_sycl::k_host_budget_uncapped, std::memory_order_release);
+    ggml_sycl::g_host_ledger_budget_cap.store(ggml_sycl::k_host_budget_uncapped, std::memory_order_release);
     ggml_sycl::g_host_ledger_budget.store(static_cast<size_t>(budget), std::memory_order_release);
 }
 
@@ -38236,8 +38254,9 @@ static host_plan_room_rule host_plan_room_rule_for(size_t budget) {
 // load, the table and both spans once per load and table, and takes the HOST test at its position. A declined
 // storage_only table has no HOST test to fall back on, so it refuses. After the pass the block ring is sized over the
 // STORAGE tables and charged unless the live ring holds it; the floors and the ring must fit both the budget
-// and P3, or the plan refuses as lazy-table-cache-below-floor. What both leave above that is the STORAGE caches'
-// yieldable share (§6.4), split in proportion to table_bytes x rows_per_token. A storage_only table's cache stops at
+// and P3, or the plan refuses as lazy-table-cache-below-floor. What both leave above that, less the host-tier KV of the
+// context the model opens with (kv_context_host_bytes), is the STORAGE caches' yieldable share (§6.4), split in
+// proportion to table_bytes x rows_per_token. A storage_only table's cache stops at
 // min(2 GiB, its HOST body), its floor aside, and the room that leaves unused is not handed to another table. The live
 // ring is read through the pin by lazy_ring_coverage_read, which counts each read (§10): one per table for
 // eligibility, one for the need and one for the charge. A cold expert class refuses as cold-set-not-implemented. A
@@ -38375,7 +38394,10 @@ static void placement_plan_decide_lazy_residency(placement_plan &          plan,
     }
 
     if (plan.lazy_refusal.empty() && any_storage) {
-        const size_t avail  = std::min(fit_room, p3_room) - needed;
+        // The share leaves the host-tier KV of the context the model opens with its room (llama.cpp-fqis): that KV is
+        // allocated beside this plan when the context is created, and a cache that took its room would make the context
+        // fail to open, or the pin's check withdraw the pin. The floors and the refusal above do not count it.
+        const size_t avail  = host_ledger_sat_sub(std::min(fit_room, p3_room) - needed, plan.kv_context_host_bytes);
         long double  weight = 0;
         for (size_t i = 0; i < plan.lazy_tables.size(); ++i) {
             if (plan.lazy_tables[i].residency == lazy_residency::STORAGE) {
@@ -38455,10 +38477,11 @@ static void placement_plan_decide_lazy_residency(placement_plan &          plan,
 // room is planned for as many triplets as the device holds slots. Each is sized at the largest device triplet's bound,
 // its members' device charge, at least the copy a loan or an evict mints at the cache entry's size, plus one TLSF grain
 // per member, as tlsf_bound counts a block. The room is the zone's swap_headroom term, written into the zone as its
-// terms' total(), and is held only within the rooms the host plan keeps after its lazy tables (host_plan_room_rule),
-// so it displaces nothing at load: a plan that cannot afford every triplet holds the most it can, none included, and
-// its line says what capped it. A plan whose routed host experts stay mapped holds none, since no swap can be issued
-// there. record_host_ledger_plan calls it once the lazy tables are decided and before its ledger line, so that line,
+// terms' total(), and is held only within the rooms the host plan keeps after its lazy tables (host_plan_room_rule)
+// and the host-tier KV of the context the model opens with (kv_context_host_bytes, llama.cpp-fqis), so it displaces
+// nothing at load: a plan that cannot afford every triplet holds the most it can, none included, and its line says
+// what capped it. A plan whose routed host experts stay mapped holds none, since no swap can be issued there.
+// record_host_ledger_plan calls it once the lazy tables are decided and before its ledger line, so that line,
 // its would-refuse check and every reader of the finished plan count the room. It re-records the ledger it grows, and
 // its own line prints the WEIGHT zone total and host_planned_bytes as they stand after it. The figures it sets are
 // the room planned at load, not a reservation: any role-WEIGHT host allocation takes from it, a prompt-phase loan's
@@ -38502,9 +38525,12 @@ static void placement_plan_hold_moe_swap_host_headroom(placement_plan & plan, co
     }
 
     // Holds `n` triplets and says whether the plan keeps both rooms with them. The commit terms round the zones up to
-    // whole chunks, so a count is tested on the re-recorded figure itself, which only grows with the count.
+    // whole chunks, so a count is tested on the re-recorded figure itself, which only grows with the count. The budget
+    // tested is the plan's less the host-tier KV of the context the model opens with (llama.cpp-fqis), which is
+    // allocated beside the plan when the context is created: headroom held in that room would fail the pin's KV check,
+    // which withdraws the pin the headroom overfilled.
     const host_plan_room_rule rule    = host_plan_room_rule_for(plan.host_budget);
-    const size_t              budget  = plan.host_budget;
+    const size_t              budget  = host_ledger_sat_sub(plan.host_budget, plan.kv_context_host_bytes);
     const size_t              mem_pre = kv_info.host_mem_available_pre;
     const auto                hold    = [&](size_t n) {
         plan.moe_swap_host_headroom_triplets = n;
@@ -38544,7 +38570,10 @@ static void placement_plan_hold_moe_swap_host_headroom(placement_plan & plan, co
     hold(held);
 
     // fit_room and p3_room at the held count, so a cap by the budget's reserve reads apart from one by P3's margin.
-    const std::string rooms = " (host_budget=" + std::to_string(budget) + " reserve=" + std::to_string(rule.reserve) +
+    // fit_room is what the budget leaves past the context's host-tier KV, the plan and the reserve.
+    const std::string rooms = " (host_budget=" + std::to_string(plan.host_budget) +
+                              " kv_context_host=" + std::to_string(plan.kv_context_host_bytes) +
+                              " reserve=" + std::to_string(rule.reserve) +
                               " mem_available_pre=" + std::to_string(mem_pre) +
                               " fit_room=" + std::to_string(rule.fit_room(budget, plan.host_planned_bytes)) +
                               " p3_room=" + std::to_string(rule.p3_room(mem_pre, plan.host_planned_bytes)) + ")";
@@ -39595,13 +39624,146 @@ static void populate_host_zone_sizing(placement_plan &                          
     plan.host_zone_scratch_bytes = std::max<size_t>(k_min_zone_bytes, host_scratch_total);
 }
 
+// The context the load's host plan counts the host-tier KV of (llama.cpp-fqis): the one the model opens with
+// (kv_info.n_ctx_context), or the planning n_ctx when no context was requested.
+static uint32_t placement_kv_context_n_ctx(const placement_kv_info & kv_info) {
+    return kv_info.n_ctx_context != 0 ? kv_info.n_ctx_context : kv_info.n_ctx;
+}
+
+// The host room the context the model opens with takes for its host-tier KV (llama.cpp-fqis), the plan's
+// kv_context_host_bytes. Every slot of the plan is taken at that context (placement_kv_context_n_ctx), as the runtime
+// counts them (kv_demand_for_layer over kv_layer_count()). A slot the plan placed no KV for is on the host tier: a
+// host layer's dense tensors are on a CPU buffer type, which the late inventory leaves out, so only its experts reach
+// the plan, and the runtime still creates that slot's KV. A slot with no K/V of its own is 0 through the kv info's
+// per-layer truth (kind SHARED, width 0). A slot the plan left on the host tier stays there, and `device_id`'s slots
+// are fitted by the runtime's own fit (plan_device_kv_fit: full-attention layers latest first, then SWA layers) into
+// the device room this plan leaves them: their KV at the planning n_ctx, the context room held for it, and
+// `vram_left`, the VRAM the plan leaves free with its dense WOQ copies in it, which the runtime context transaction
+// releases for KV before it demotes a layer. Each host-tier slot takes its bytes and its page-rounding bound
+// (kv_host_need_bytes()), the figure the runtime's host-room test reads. The runtime fits the same slots against the
+// device's headroom when the context is created, so the two agree as far as that headroom is the room this plan
+// leaves.
+static size_t placement_plan_kv_context_host_bytes(const placement_plan &    plan,
+                                                   const placement_kv_info & kv_info,
+                                                   int                       device_id,
+                                                   size_t                    vram_left) {
+    const uint32_t      n_ctx   = placement_kv_context_n_ctx(kv_info);
+    const size_t        n_slots = plan.kv_layer_count();
+    kv_device_fit_input fit;
+    fit.device     = device_id;
+    fit.capacity =
+        host_ledger_sat_add(host_ledger_sat_add(plan.kv_vram_bytes, plan.kv_context_reserve_bytes), vram_left);
+    fit.demote_swa = true;  // never shrink the context: the runtime places all of its KV
+    fit.kv_device.resize(n_slots);
+    fit.layer_kv_bytes.resize(n_slots);
+    fit.swa_layer_mask.resize(n_slots);
+    for (size_t slot = 0; slot < n_slots; ++slot) {
+        fit.kv_device[slot]      = plan.get_kv_device(static_cast<int>(slot));
+        fit.layer_kv_bytes[slot] = kv_info.kv_bytes_for_layer_at(static_cast<uint32_t>(slot), n_ctx);
+        fit.swa_layer_mask[slot] = kv_info.is_swa_layer(static_cast<int>(slot)) ? 1 : 0;
+    }
+    return plan_device_kv_fit(fit).host_need_bytes;
+}
+
+// Predicts the context refusal the host plan leaves (llama.cpp-fqis): when the plan kept and the host-tier KV of the
+// context the model opens with exceed the host budget, creating that context finds too little host room and is
+// refused. One WARN names the shortfall and what opens the context. Two limits hold the budget down at any
+// MemAvailable: its share term (host_budget_result::share, MemTotal x pct less the pinned share) and
+// GGML_SYCL_HOST_RESERVE_MB's cap (host_budget_result::cap), whether or not the cap is the budget at this load. The
+// WARN names each that is below the plan and the KV, since no MemAvailable alone opens the context past it. When only
+// the cap is below them, the context needs a cap of at least the plan and the KV, and the WARN names what else it
+// needs: when the cap is not the budget, the MemAvailable at load below if a MemAvailable was read, or that this
+// MemAvailable is unknown if none was; when the cap is the budget, a computed budget of that much too, since this
+// load's computed budget is not known here. Otherwise the context opens past this load's MemAvailable by the shortfall,
+// or, when the sample was the refusal host-headroom-exhausted, past the headroom by the shortfall: that budget is what
+// was committed (neither the share nor the cap is), and MemAvailable past the headroom adds to it. With MemTotal
+// unknown the headroom is min(8 GiB, MemAvailable / 4), which grows with MemAvailable below 32 GiB, so there these
+// figures understate the MemAvailable that opens it; Linux always reports MemTotal. The load is not refused here and
+// nothing in the plan changes.
+static void placement_plan_warn_context_host_kv_shortfall(const placement_plan &    plan,
+                                                          const placement_kv_info & kv_info) {
+    const size_t kv_host = plan.kv_context_host_bytes;
+    const size_t need    = host_ledger_sat_add(plan.host_planned_bytes, kv_host);
+    if (kv_host == 0 || need <= plan.host_budget) {
+        return;
+    }
+    const double mb        = 1024.0 * 1024.0;
+    const size_t mem_pre   = kv_info.host_mem_available_pre;
+    const size_t shortfall = need - plan.host_budget;
+    const size_t share     = kv_info.host_budget_share;
+    const size_t cap       = kv_info.host_budget_cap;
+    const bool   exhausted = kv_info.host_headroom_exhausted;
+    char         opens[384];
+    if (share < need) {
+        const int n = std::snprintf(opens, sizeof(opens),
+                                    "No MemAvailable opens it: the budget's share cap, %.1f MB, MemTotal times the "
+                                    "host-budget percentage less the pinned share, is below the plan plus the KV",
+                                    share / mb);
+        if (cap < need && n > 0 && static_cast<size_t>(n) < sizeof(opens)) {
+            std::snprintf(opens + n, sizeof(opens) - n, ", and so is GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB",
+                          cap / mb);
+        }
+    } else if (cap < need && kv_info.host_budget_overridden) {
+        std::snprintf(opens, sizeof(opens),
+                      "No MemAvailable alone opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is the budget and "
+                      "below the plan plus the KV. It opens with a cap of at least %.1f MB once the computed budget, "
+                      "which MemAvailable at load sets, holds that much too",
+                      cap / mb, need / mb);
+    } else if (cap < need && mem_pre != 0) {
+        // The cap is not the budget, so the computed one is: the MemAvailable that opens it is the two branches' below.
+        const size_t mem_opens = host_ledger_sat_add(exhausted ? kv_info.host_headroom : mem_pre, shortfall);
+        char         basis[64];
+        if (exhausted) {
+            std::snprintf(basis, sizeof(basis), "the %.1f MB host headroom", kv_info.host_headroom / mb);
+        } else {
+            std::snprintf(basis, sizeof(basis), "this load's MemAvailable");
+        }
+        std::snprintf(opens, sizeof(opens),
+                      "No MemAvailable alone opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is below the plan "
+                      "plus the KV. It opens with a cap of at least %.1f MB and MemAvailable at load of at least %.1f "
+                      "MB, against this load's %.1f MB: %s plus the shortfall",
+                      cap / mb, need / mb, mem_opens / mb, mem_pre / mb, basis);
+    } else if (cap < need) {
+        std::snprintf(opens, sizeof(opens),
+                      "No MemAvailable alone opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is below the plan "
+                      "plus the KV. It opens with a cap of at least %.1f MB, and no MemAvailable sample was read, so "
+                      "the MemAvailable it needs as well is unknown",
+                      cap / mb, need / mb);
+    } else if (mem_pre == 0) {
+        std::snprintf(opens, sizeof(opens),
+                      "No MemAvailable sample was read, so the MemAvailable that opens the context is unknown: the "
+                      "budget must hold %.1f MB, the plan plus the KV",
+                      need / mb);
+    } else if (exhausted) {
+        std::snprintf(opens, sizeof(opens),
+                      "It opens when MemAvailable at load is at least %.1f MB, against this load's %.1f MB, which left "
+                      "the budget nothing past the %.1f MB host headroom: that headroom plus the shortfall",
+                      host_ledger_sat_add(kv_info.host_headroom, shortfall) / mb, mem_pre / mb,
+                      kv_info.host_headroom / mb);
+    } else {
+        std::snprintf(opens, sizeof(opens),
+                      "It opens when MemAvailable at load is at least %.1f MB, against this load's %.1f MB: this "
+                      "load's MemAvailable plus the shortfall",
+                      host_ledger_sat_add(mem_pre, shortfall) / mb, mem_pre / mb);
+    }
+    GGML_LOG_WARN(
+        "[PLACEMENT] creating the context at n_ctx=%u will be refused unless host memory frees up: the host plan's "
+        "%.1f MB and that context's %.1f MB of host-tier KV exceed the %.1f MB host budget by %.1f MB. %s\n",
+        placement_kv_context_n_ctx(kv_info), plan.host_planned_bytes / mb, kv_host / mb, plan.host_budget / mb,
+        shortfall / mb, opens);
+}
+
 // The host side of a finished placement: the device entries' staging source, the host zones, the ledger. Both builders
 // end with it. `host_experts_pinned` says this plan marked the routed experts PINNED for the window ring. That answer
-// is kept when the plan holds ring room, its host bytes fit the budget and no lazy table refuses; otherwise the host
-// experts go back to the mapping, all of them. With no ring room the move comes first and the zones and the ledger
-// are sized once; after a failed fit or a lazy refusal they are sized again for the plan that results, and the
-// stay-mapped WARN says which lines above it describe the plan that is not kept. The fit is the ledger's own figure,
-// so a plan that keeps the pin never also logs the would-refuse line.
+// is kept when the plan holds ring room, its host bytes and the host-tier KV of the context the model opens with
+// (kv_context_host_bytes, llama.cpp-fqis) fit the budget together and no lazy table refuses; otherwise the host
+// experts go back to the mapping, all of them. That KV is allocated on HOST_CPU when the context is created, against
+// the room this plan leaves, so a pin that takes that room makes the context fail to open. With no ring room the move
+// comes first and the zones and the ledger are sized once; after a failed fit or a lazy refusal they are sized again
+// for the plan that results, and the stay-mapped WARN says which lines above it describe the plan that is not kept.
+// The fit is the ledger's own figure, so a plan that keeps the pin never also logs the would-refuse line. A plan kept
+// that still leaves the context too little host room, the experts mapped or never pinned, says so in one WARN
+// (placement_plan_warn_context_host_kv_shortfall).
 static void placement_plan_size_host_side(placement_plan &                           plan,
                                           const std::vector<placement_tensor_info> & tensor_inventory,
                                           int                                        n_experts,
@@ -39628,28 +39790,39 @@ static void placement_plan_size_host_side(placement_plan &                      
     populate_host_zone_sizing(plan, tensor_inventory, n_experts, kv_info, envelope);
     record_host_ledger_plan(plan, kv_info, host_budget, coverage_pin);
     if (!host_experts_pinned) {
+        placement_plan_warn_context_host_kv_shortfall(plan, kv_info);
         return;
     }
-    const bool over_budget = plan.host_planned_bytes > plan.host_budget;
+    const size_t kv_host     = plan.kv_context_host_bytes;
+    const bool   over_budget = host_ledger_sat_add(plan.host_planned_bytes, kv_host) > plan.host_budget;
     if (!over_budget && plan.lazy_refusal.empty()) {
         GGML_LOG_INFO(
-            "[PLACEMENT] routed host experts pinned for the window ring: %.1f MB, host plan %.1f MB of "
-            "%.1f MB\n",
-            plan.weight_host_bytes / mb, plan.host_planned_bytes / mb, plan.host_budget / mb);
+            "[PLACEMENT] routed host experts pinned for the window ring: %.1f MB, host plan %.1f MB plus %.1f MB of "
+            "the context's host-tier KV, of a %.1f MB budget\n",
+            plan.weight_host_bytes / mb, plan.host_planned_bytes / mb, kv_host / mb, plan.host_budget / mb);
         return;
     }
     const size_t      pinned_planned = plan.host_planned_bytes;
+    // The refusal's text is "none" for a plan no lazy table refused, so whether one did is read from the plan.
+    const bool        lazy_refused   = !plan.lazy_refusal.empty();
     const std::string lazy_refusal   = placement_lazy_refusal_text(plan);
     const size_t      moved =
         placement_move_host_expert_backing(plan, placement_host_backing::PINNED, placement_host_backing::FILE_MAPPED);
     std::string why;
     if (over_budget) {
-        char text[160];
-        std::snprintf(text, sizeof(text), "the pinned plan's %.1f MB of host memory exceeds the %.1f MB budget",
-                      pinned_planned / mb, plan.host_budget / mb);
+        char text[224];
+        if (kv_host > 0) {
+            std::snprintf(text, sizeof(text),
+                          "the pinned plan's %.1f MB of host memory and the context's %.1f MB of host-tier KV exceed "
+                          "the %.1f MB budget",
+                          pinned_planned / mb, kv_host / mb, plan.host_budget / mb);
+        } else {
+            std::snprintf(text, sizeof(text), "the pinned plan's %.1f MB of host memory exceeds the %.1f MB budget",
+                          pinned_planned / mb, plan.host_budget / mb);
+        }
         why = text;
     }
-    if (!lazy_refusal.empty()) {
+    if (lazy_refused) {
         why +=
             (over_budget ? ", and a lazy table refuses it: " : "a lazy table refuses the pinned plan: ") + lazy_refusal;
     }
@@ -39663,6 +39836,7 @@ static void placement_plan_size_host_side(placement_plan &                      
         why.c_str(), moved / mb, plan.moe_stream_ring_reserve_bytes / mb, described);
     populate_host_zone_sizing(plan, tensor_inventory, n_experts, kv_info, envelope);
     record_host_ledger_plan(plan, kv_info, host_budget, coverage_pin);
+    placement_plan_warn_context_host_kv_shortfall(plan, kv_info);
 }
 
 // Maps the int32 flash_attn_type encoding on ggml_sycl_placement_envelope
@@ -41027,6 +41201,11 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         !account_moe_mmid_workspaces(plan, { device_budget{ device_id, vram_budget, vram_budget } })) {
         reject_moe_mmid_workspaces(plan);
     }
+    // The context's host-tier KV, which the host side holds beside the pinned plan (llama.cpp-fqis). `remaining` is the
+    // VRAM the plan leaves free with the dense WOQ copies in it, since add_dense_woq_alternates takes it by value; the
+    // MMID device pool was charged to vram_bytes after it, so it comes off here.
+    plan.kv_context_host_bytes = placement_plan_kv_context_host_bytes(
+        plan, kv_info, device_id, host_ledger_sat_sub(remaining, plan.moe_mmid_device_pool_bytes));
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   host_experts_pinned);
     publish_moe_mmid_device_pool_term(plan);

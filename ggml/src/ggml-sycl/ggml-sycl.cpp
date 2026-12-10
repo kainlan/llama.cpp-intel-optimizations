@@ -17683,6 +17683,10 @@ static bool compute_and_store_plan_for_inventory(ggml_backend_sycl_context * ctx
     g_placement_kv_info.host_headroom_exhausted = ggml_sycl::host_ledger_headroom_exhausted();
     g_placement_kv_info.host_mem_total          = ggml_sycl::host_ledger_mem_total();
     g_placement_kv_info.host_headroom           = ggml_sycl::host_ledger_headroom();
+    // That sample's share term and GGML_SYCL_HOST_RESERVE_MB's cap, whether or not the cap is the budget, which the
+    // context-refusal WARN compares with the plan and the KV (llama.cpp-fqis).
+    g_placement_kv_info.host_budget_share       = ggml_sycl::host_ledger_budget_share();
+    g_placement_kv_info.host_budget_cap         = ggml_sycl::host_ledger_budget_cap();
     // The load a STORAGE decline line names (§3.3): this thread's staged transaction, 0 for a direct planner entry.
     g_placement_kv_info.lazy_load_txn           = g_sycl_plan_load_effect_txn;
     const auto & info                          = ggml_sycl_info();
@@ -19144,14 +19148,17 @@ static std::vector<ggml_sycl::placement_plan> ggml_sycl_plan_dry_run_plans(
     ggml_sycl_inventory_fill_kv_info(kv, inventory);
     // The dry run plans the load's early inventory, every weight of the file, as the early pass does.
     kv.load_inventory_unbound  = true;
-    // P3's reading, the budget's source and its headroom refusal are the dry run's own sample's, the one its budget
-    // came from, never the ledger's stored values. The source is the override only when the override is the budget
-    // (design 5efe §4.5: it composes); an accepted override above the formula leaves the computed budget.
+    // P3's reading, the budget's source, its headroom refusal, its share term and the override's cap are the dry run's
+    // own sample's, the one its budget came from, never the ledger's stored values. The source is the override only
+    // when the override is the budget (design 5efe §4.5: it composes); an accepted override above the formula leaves
+    // the computed budget, and its cap is still a limit.
     kv.host_mem_available_pre  = sample.available_bytes;
     kv.host_budget_overridden  = budget.override_binds;
     kv.host_headroom_exhausted = budget.status == ggml_sycl::host_budget_status::HEADROOM_EXHAUSTED;
     kv.host_mem_total          = sample.total_bytes;
     kv.host_headroom           = budget.headroom;
+    kv.host_budget_share       = budget.share;
+    kv.host_budget_cap         = budget.cap;
     kv.lazy_load_txn           = 0;  // no load is open: a decline line names load=0, never the last load's transaction
     lazy_infos                = kv.lazy_tables;
     if (kv.n_ubatch_context != 0) {
