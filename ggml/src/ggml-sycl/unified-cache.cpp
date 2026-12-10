@@ -1336,9 +1336,11 @@ static std::atomic<bool>   g_host_ledger_budget_overridden{ false };
 static std::atomic<size_t> g_host_ledger_mem_total{ 0 };
 static std::atomic<size_t> g_host_ledger_headroom{ 0 };
 static std::atomic<bool>   g_host_ledger_headroom_exhausted{ false };
-// The sample's share term (host_budget_result::share), the most its budget reaches at any MemAvailable, stored by the
-// same writer from the same sample, so the context-refusal WARN of a load's plan says when no MemAvailable opens it.
+// The sample's two limits no MemAvailable raises its budget past (host_budget_result::share, ::cap): the share term
+// and GGML_SYCL_HOST_RESERVE_MB's cap, stored by the same writer from the same sample, so the context-refusal WARN of
+// a load's plan names each that the plan and the KV exceed.
 static std::atomic<size_t> g_host_ledger_budget_share{ k_host_budget_uncapped };
+static std::atomic<size_t> g_host_ledger_budget_cap{ k_host_budget_uncapped };
 static std::atomic<size_t> g_host_ledger_yieldable_bytes{ 0 };
 // The yieldable chunks behind those bytes: a yield makes at most one round per chunk counted at its first shortfall.
 static std::atomic<size_t> g_host_ledger_yieldable_chunks{ 0 };
@@ -1420,6 +1422,10 @@ size_t host_ledger_headroom() {
 
 size_t host_ledger_budget_share() {
     return g_host_ledger_budget_share.load(std::memory_order_acquire);
+}
+
+size_t host_ledger_budget_cap() {
+    return g_host_ledger_budget_cap.load(std::memory_order_acquire);
 }
 
 size_t host_ledger_yieldable_bytes() {
@@ -1543,6 +1549,7 @@ size_t host_ledger_store_budget(const host_budget_sample & sample) {
                                            std::memory_order_release);
     g_host_ledger_budget_overridden.store(b.override_binds, std::memory_order_release);
     g_host_ledger_budget_share.store(b.share, std::memory_order_release);
+    g_host_ledger_budget_cap.store(b.cap, std::memory_order_release);
     g_host_ledger_pinned_at_sample.store(sample.pinned_bytes, std::memory_order_release);
     g_host_ledger_budget.store(budget, std::memory_order_release);
 #if defined(GGML_SYCL_PRIVATE_TESTING)
@@ -1767,9 +1774,10 @@ GGML_BACKEND_API void ggml_sycl_test_host_ledger_store_budget(uint64_t budget) {
     // A seeded budget is no headroom refusal (design 5efe §4.5): the flag is cleared before the budget is stored, so
     // a refusal against it appends no reason, which the flag alone decides. The sample's figures stay: MemAvailable is
     // the load's P3 sample and the headroom the plan's working-set input, and a seed does not resample either. Nor is
-    // a seeded budget a share term: no share cap stands over it.
+    // a seeded budget a share term or GGML_SYCL_HOST_RESERVE_MB's cap: neither limit stands over it.
     ggml_sycl::g_host_ledger_headroom_exhausted.store(false, std::memory_order_release);
     ggml_sycl::g_host_ledger_budget_share.store(ggml_sycl::k_host_budget_uncapped, std::memory_order_release);
+    ggml_sycl::g_host_ledger_budget_cap.store(ggml_sycl::k_host_budget_uncapped, std::memory_order_release);
     ggml_sycl::g_host_ledger_budget.store(static_cast<size_t>(budget), std::memory_order_release);
 }
 
@@ -39659,13 +39667,18 @@ static size_t placement_plan_kv_context_host_bytes(const placement_plan &    pla
 
 // Predicts the context refusal the host plan leaves (llama.cpp-fqis): when the plan kept and the host-tier KV of the
 // context the model opens with exceed the host budget, creating that context finds too little host room and is
-// refused. One WARN names the shortfall and what opens the context. The budget moves with MemAvailable at load up to
-// its share term (host_budget_result::share, MemTotal x pct less the pinned share): when that term is below the plan
-// and the KV, no MemAvailable opens the context, and none raises GGML_SYCL_HOST_RESERVE_MB's cap when the cap is the
-// budget. Otherwise the context opens past this load's MemAvailable by the shortfall, or, when the sample was the
-// refusal host-headroom-exhausted, past the headroom by the shortfall: that budget is what was committed (neither the
-// share nor the cap is), and MemAvailable past the headroom adds to it. The load is not refused here and nothing in
-// the plan changes.
+// refused. One WARN names the shortfall and what opens the context. Two limits hold the budget down at any
+// MemAvailable: its share term (host_budget_result::share, MemTotal x pct less the pinned share) and
+// GGML_SYCL_HOST_RESERVE_MB's cap (host_budget_result::cap), whether or not the cap is the budget at this load. The
+// WARN names each that is below the plan and the KV, since no MemAvailable alone opens the context past it. A cap
+// below them alone opens it with a cap of at least the plan and the KV: beside the MemAvailable below when the cap is
+// not the budget, which is then the computed one, and beside a computed budget of that much when the cap is the
+// budget, since this load's computed budget is not known here. Otherwise the context opens past this load's
+// MemAvailable by the shortfall, or, when the sample was the refusal host-headroom-exhausted, past the headroom by the
+// shortfall: that budget is what was committed (neither the share nor the cap is), and MemAvailable past the headroom
+// adds to it. With MemTotal unknown the headroom is min(8 GiB, MemAvailable / 4), which grows with MemAvailable below
+// 32 GiB, so there these figures understate the MemAvailable that opens it; Linux always reports MemTotal. The load is
+// not refused here and nothing in the plan changes.
 static void placement_plan_warn_context_host_kv_shortfall(const placement_plan &    plan,
                                                           const placement_kv_info & kv_info) {
     const size_t kv_host = plan.kv_context_host_bytes;
@@ -39676,23 +39689,46 @@ static void placement_plan_warn_context_host_kv_shortfall(const placement_plan &
     const double mb        = 1024.0 * 1024.0;
     const size_t mem_pre   = kv_info.host_mem_available_pre;
     const size_t shortfall = need - plan.host_budget;
-    char         opens[256];
-    if (kv_info.host_budget_share < need) {
+    const size_t share     = kv_info.host_budget_share;
+    const size_t cap       = kv_info.host_budget_cap;
+    const bool   exhausted = kv_info.host_headroom_exhausted;
+    char         opens[384];
+    if (share < need) {
+        const int n = std::snprintf(opens, sizeof(opens),
+                                    "No MemAvailable opens it: the budget's share cap, %.1f MB, MemTotal times the "
+                                    "host-budget percentage less the pinned share, is below the plan plus the KV",
+                                    share / mb);
+        if (cap < need && n > 0 && static_cast<size_t>(n) < sizeof(opens)) {
+            std::snprintf(opens + n, sizeof(opens) - n, ", and so is GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB",
+                          cap / mb);
+        }
+    } else if (cap < need && kv_info.host_budget_overridden) {
         std::snprintf(opens, sizeof(opens),
-                      "No MemAvailable opens it: the budget's share cap, %.1f MB, MemTotal times the host-budget "
-                      "percentage less the pinned share, is below the plan plus the KV",
-                      kv_info.host_budget_share / mb);
-    } else if (kv_info.host_budget_overridden) {
+                      "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is the budget and below the "
+                      "plan plus the KV. It opens with a cap of at least %.1f MB once the computed budget, which "
+                      "MemAvailable at load sets, holds that much too",
+                      cap / mb, need / mb);
+    } else if (cap < need && (mem_pre != 0 || exhausted)) {
+        // The cap is not the budget, so the computed one is: the MemAvailable that opens it is the two branches' below.
+        const size_t mem_opens = host_ledger_sat_add(exhausted ? kv_info.host_headroom : mem_pre, shortfall);
         std::snprintf(opens, sizeof(opens),
-                      "The budget is GGML_SYCL_HOST_RESERVE_MB's cap, which MemAvailable does not raise: the context "
-                      "opens with a cap of at least %.1f MB, the plan plus the KV",
-                      need / mb);
+                      "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is below the plan plus the "
+                      "KV. It opens with a cap of at least %.1f MB and MemAvailable at load of at least %.1f MB, "
+                      "against this load's %.1f MB: %s plus the shortfall",
+                      cap / mb, need / mb, mem_opens / mb, mem_pre / mb,
+                      exhausted ? "the host headroom" : "this load's MemAvailable");
+    } else if (cap < need) {
+        std::snprintf(opens, sizeof(opens),
+                      "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is below the plan plus the "
+                      "KV. It opens with a cap of at least %.1f MB, and no MemAvailable sample was read, so the "
+                      "MemAvailable it needs as well is unknown",
+                      cap / mb, need / mb);
     } else if (mem_pre == 0) {
         std::snprintf(opens, sizeof(opens),
                       "No MemAvailable sample was read, so the MemAvailable that opens the context is unknown: the "
                       "budget must hold %.1f MB, the plan plus the KV",
                       need / mb);
-    } else if (kv_info.host_headroom_exhausted) {
+    } else if (exhausted) {
         std::snprintf(opens, sizeof(opens),
                       "It opens when MemAvailable at load is at least %.1f MB, against this load's %.1f MB, which left "
                       "the budget nothing past the %.1f MB host headroom: that headroom plus the shortfall",

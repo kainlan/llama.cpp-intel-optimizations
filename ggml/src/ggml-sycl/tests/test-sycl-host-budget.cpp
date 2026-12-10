@@ -189,6 +189,14 @@ void arm_override() {
         fail(arm,
              "an override below the formula gives " + fmt_gib(lo.budget) + ", want the override's " + fmt_gib(below));
     }
+    // The cap is reported whether or not it is the budget (llama.cpp-fqis): one above the formula at this sample is
+    // still the most the budget reaches at any MemAvailable. No override leaves it uncapped.
+    const host_budget_result none = budget_of(total, avail);
+    if (hi.cap != above || lo.cap != below || none.cap != k_host_budget_uncapped) {
+        fail(arm, "the cap reported is " + fmt_gib(hi.cap) + " and " + fmt_gib(lo.cap) + ", want the overrides' " +
+                      fmt_gib(above) + " and " + fmt_gib(below) + ", and " + std::to_string(none.cap) +
+                      " with no override, want uncapped");
+    }
     const size_t floor_avail = gib(28.9);  // at or below this host's 29 GiB headroom
     for (size_t ov : { above, gib(0.25) }) {
         const host_budget_result r = budget_of(total, floor_avail, true, ov);

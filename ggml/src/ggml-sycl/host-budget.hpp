@@ -75,6 +75,9 @@ struct host_budget_result {
     // The share term, MemTotal x pct less the pinned share: the most the formula reaches at any MemAvailable. Uncapped
     // when MemTotal is unknown, where that term moves with MemAvailable, and when nothing was read.
     size_t             share          = k_host_budget_uncapped;
+    // The override's cap, whether or not it is the budget at this sample: with the share term, the second limit no
+    // MemAvailable raises the budget past. Uncapped when no override was accepted.
+    size_t             cap            = k_host_budget_uncapped;
 };
 
 // Saturating size arithmetic: the one pair this header and the host ledger (unified-cache.cpp) both use.
@@ -121,6 +124,9 @@ inline host_budget_result host_budget_compute(const host_budget_inputs & in) {
         if (in.total_bytes > 0) {
             r.share = share_term;
         }
+    }
+    if (in.override_set) {
+        r.cap = in.override_bytes;
     }
     r.budget = r.computed;
 #if defined(HOST_BUDGET_MUTANT_OVERRIDE_REPLACES)

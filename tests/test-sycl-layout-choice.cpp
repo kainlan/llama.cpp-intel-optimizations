@@ -2693,6 +2693,99 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
         ok = false;
     }
 
+    // One plan of the B50 at its default context with `kv` against `host_budget`, and the shortfall lines it prints.
+    const auto plan_and_lines = [&](const ggml_sycl::placement_kv_info & kv, size_t host_budget) {
+        ring_room_case::log_line_counter lines(ring_room_case::kv_shortfall_line);
+        ggml_sycl::placement_plan        p = ring_room_case::plan_mapping_of(inventory(), n_exps, kv, b50, host_budget);
+        return std::make_pair(p, lines.lines);
+    };
+    const auto first_line = [](const std::vector<std::string> & lines) {
+        return lines.empty() ? "none\n" : lines[0].c_str();
+    };
+    const auto has = [](const std::vector<std::string> & lines, const char * text) {
+        return lines.size() == 1 && lines[0].find(text) != std::string::npos;
+    };
+
+    // GGML_SYCL_HOST_RESERVE_MB's cap limits the budget at any MemAvailable, whether or not it is the budget at this
+    // load. A 20,000 MB cap above the 16 GiB budget and below the plan and the KV: the line names the cap, and the
+    // MemAvailable it gives opens the context only beside a cap raised to the plan and the KV.
+    const size_t                 cap      = size_t(20000) << 20;
+    ggml_sycl::placement_kv_info above_kv = kv_info(n_ctx_train, true);
+    above_kv.host_mem_available_pre       = small_mem;
+    above_kv.host_budget_cap              = cap;
+    const auto above                      = plan_and_lines(above_kv, small_budget).second;
+    char       cap_named[128];
+    char       cap_opens[160];
+    std::snprintf(cap_named, sizeof(cap_named), "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB,",
+                  cap / mb);
+    std::snprintf(
+        cap_opens, sizeof(cap_opens),
+        " a cap of at least %.1f MB and MemAvailable at load of at least %.1f MB, against this load's %.1f MB",
+        need / mb, (small_mem + need - small_budget) / mb, small_mem / mb);
+    if (!has(above, cap_named) || !has(above, cap_opens) || has(above, "It opens when MemAvailable")) {
+        printf(
+            "FAIL: a cap above the budget and below the plan and the KV is named (%s) beside the MemAvailable (%s): "
+            "%zu line(s); first: %s",
+            cap_named, cap_opens, above.size(), first_line(above));
+        ok = false;
+    }
+
+    // The cap is the budget, and the computed budget behind it is below the plan and the KV as well: the line names
+    // the cap and does not say a larger cap alone opens the context.
+    ggml_sycl::placement_kv_info binds_kv = kv_info(n_ctx_train, true);
+    binds_kv.host_mem_available_pre       = small_mem;
+    binds_kv.host_budget_cap              = small_budget;
+    binds_kv.host_budget_overridden       = true;
+    const auto binds                      = plan_and_lines(binds_kv, small_budget).second;
+    char       binds_named[160];
+    std::snprintf(binds_named, sizeof(binds_named),
+                  "No MemAvailable opens it: GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB, is the budget",
+                  small_budget / mb);
+    if (!has(binds, binds_named) || !has(binds, "once the computed budget, which MemAvailable at load sets, holds")) {
+        printf(
+            "FAIL: a cap that is the budget is named (%s) with the computed budget it needs too: %zu line(s); "
+            "first: %s",
+            binds_named, binds.size(), first_line(binds));
+        ok = false;
+    }
+
+    // The share term below the plan and the KV as well as the cap: the line names both.
+    ggml_sycl::placement_kv_info both_kv = kv_info(n_ctx_train, true);
+    both_kv.host_mem_available_pre       = small_mem;
+    both_kv.host_budget_share            = small_budget;
+    both_kv.host_budget_cap              = cap;
+    const auto both                      = plan_and_lines(both_kv, small_budget).second;
+    char       both_named[96];
+    std::snprintf(both_named, sizeof(both_named), ", and so is GGML_SYCL_HOST_RESERVE_MB's cap, %.1f MB", cap / mb);
+    if (!has(both, "No MemAvailable opens it: the budget's share cap, ") || !has(both, both_named)) {
+        printf(
+            "FAIL: a share term and a cap both below the plan and the KV are both named (%s): %zu line(s); first: %s",
+            both_named, both.size(), first_line(both));
+        ok = false;
+    }
+
+    // A budget above this load's MemAvailable, where what was committed exceeds the headroom: 39 GiB committed, a
+    // 29 GiB headroom and 15 GiB of MemAvailable give a 25 GiB budget. The context opens at this load's MemAvailable
+    // plus the shortfall, which is below the plan and the KV themselves.
+    constexpr size_t             committed_budget = size_t(25) << 30;
+    constexpr size_t             committed_mem    = size_t(15) << 30;
+    ggml_sycl::placement_kv_info committed_kv     = kv_info(n_ctx_train, true);
+    committed_kv.host_mem_available_pre           = committed_mem;
+
+    const auto   committed = plan_and_lines(committed_kv, committed_budget);
+    const auto & c_plan    = committed.first;
+    const size_t c_need    = ggml_sycl::host_ledger_sat_add(c_plan.host_planned_bytes, c_plan.kv_context_host_bytes);
+    char         committed_text[128];
+    std::snprintf(committed_text, sizeof(committed_text), " at least %.1f MB, against this load's %.1f MB",
+                  (committed_mem + c_need - committed_budget) / mb, committed_mem / mb);
+    if (c_need <= committed_budget || !has(committed.second, committed_text)) {
+        printf(
+            "FAIL: a budget above this load's MemAvailable opens the context at it plus the shortfall (%s), plan + "
+            "KV %zu of %zu: %zu line(s); first: %s",
+            committed_text, c_need, committed_budget, committed.second.size(), first_line(committed.second));
+        ok = false;
+    }
+
     ggml_sycl::unified_cache_set_planned_pp_moe_onednn_scratch(0, 0, 0, 0, 0);
     if (ok) {
         printf(
@@ -2700,6 +2793,57 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
             "experts mapped (%zu host expert entries), plan kept %zu; B70 pinned plan %zu + KV %zu <= %zu\n",
             ctl.host_planned_bytes, kv_host, b50_host_budget, bc.host, b50_plan.host_planned_bytes,
             b70_plan.host_planned_bytes, kv_host, b70_host_budget);
+    }
+    return ok;
+}
+
+// The ledger stores the two limits of its budget's sample that no MemAvailable raises it past (llama.cpp-fqis): the
+// share term and GGML_SYCL_HOST_RESERVE_MB's cap, which a load's context-refusal WARN reads. A seeded budget has
+// neither. An all-zero sample, a failed detection, puts back the figures nothing stored has, and the seed the budget.
+static bool run_host_ledger_budget_limits_test() {
+    constexpr size_t gib      = size_t(1) << 30;
+    constexpr size_t uncapped = ggml_sycl::k_host_budget_uncapped;
+    const size_t     saved    = ggml_sycl::host_ledger_budget();
+    bool             ok       = true;
+
+    // 100 GiB at 90% less 10 GiB pinned: an 80 GiB share term, and no override, so no cap.
+    ggml_sycl::host_budget_sample sample;
+    sample.total_bytes     = 100 * gib;
+    sample.available_bytes = 256 * gib;
+    sample.budget_pct      = 90;
+    sample.pinned_bytes    = 10 * gib;
+    const size_t plain     = ggml_sycl::host_ledger_store_budget(sample);
+    const size_t plain_sh  = ggml_sycl::host_ledger_budget_share();
+    const size_t plain_cap = ggml_sycl::host_ledger_budget_cap();
+
+    // A 50 GiB override with 20 GiB pinned: a 70 GiB share term, and the cap is the budget.
+    sample.reserve.status = ggml_sycl::detail::host_reserve_parse_status::OVERRIDE;
+    sample.reserve.mb     = 50 * 1024;
+    sample.reserve.bytes  = 50 * gib;
+    sample.pinned_bytes   = 20 * gib;
+    const size_t capped   = ggml_sycl::host_ledger_store_budget(sample);
+    const size_t cap_sh   = ggml_sycl::host_ledger_budget_share();
+    const size_t cap_cap  = ggml_sycl::host_ledger_budget_cap();
+
+    ggml_sycl_test_host_ledger_store_budget(saved);
+    const size_t seeded_sh  = ggml_sycl::host_ledger_budget_share();
+    const size_t seeded_cap = ggml_sycl::host_ledger_budget_cap();
+
+    if (plain != 80 * gib || plain_sh != 80 * gib || plain_cap != uncapped || capped != 50 * gib ||
+        cap_sh != 70 * gib || cap_cap != 50 * gib || seeded_sh != uncapped || seeded_cap != uncapped) {
+        printf(
+            "FAIL: the ledger stores its budget's share term and cap: budget %zu, share %zu, cap %zu (want %zu, %zu, "
+            "uncapped %zu); with a %zu override, budget %zu, share %zu, cap %zu (want %zu, %zu, %zu); seeded "
+            "share %zu, cap %zu (want uncapped)\n",
+            plain, plain_sh, plain_cap, 80 * gib, 80 * gib, uncapped, 50 * gib, capped, cap_sh, cap_cap, 50 * gib,
+            70 * gib, 50 * gib, seeded_sh, seeded_cap);
+        ok = false;
+    }
+
+    (void) ggml_sycl::host_ledger_store_budget(ggml_sycl::host_budget_sample{});
+    ggml_sycl_test_host_ledger_store_budget(saved);
+    if (ok) {
+        printf("PASS: the ledger stores its budget's share term and cap, and a seeded budget has neither\n");
     }
     return ok;
 }
@@ -7092,6 +7236,8 @@ int main() {
     mock_ok = run_multi_device_mmid_owner_exposure_test() && mock_ok;
     // Its own device info with a direct peer path, for the same reason.
     mock_ok = run_multi_device_moe_spread_keeps_layer_first_test() && mock_ok;
+    // The ledger's own stores, no device involved.
+    mock_ok = run_host_ledger_budget_limits_test() && mock_ok;
     if (!mock_ok) {
         return 1;
     }

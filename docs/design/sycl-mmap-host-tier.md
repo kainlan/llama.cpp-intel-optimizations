@@ -1243,11 +1243,16 @@ WARN, `[PLACEMENT] creating the context at n_ctx=N will be refused unless host
 memory frees up`, naming the shortfall and what opens the context: a
 MemAvailable at load past this load's by the shortfall, or past the headroom by
 the shortfall when this load's sample was at or below the headroom (the refusal
-host-headroom-exhausted, whose budget is what was already committed). No
-MemAvailable opens it when the budget's share term (MemTotal times the
-host-budget percentage, less the pinned share) is below the plan and the KV,
-and none raises `GGML_SYCL_HOST_RESERVE_MB`'s cap when that cap is the budget;
-the WARN names that limit instead. Its figures are MB of 2^20 bytes. On the B50
+host-headroom-exhausted, whose budget is what was already committed). Two
+limits hold the budget down at any MemAvailable: the share term (MemTotal times
+the host-budget percentage, less the pinned share) and
+`GGML_SYCL_HOST_RESERVE_MB`'s cap, which counts whether or not it is the budget
+at this load. When either is below the plan and the KV, no MemAvailable alone
+opens the context, and the WARN names each that is. A cap below it alone opens
+the context with a cap of at least the plan and the KV and, when the cap is not
+the budget, the MemAvailable figure above; when the cap is the budget, the WARN
+says the computed budget, which MemAvailable at load sets, must reach that much
+too. Its figures are MB of 2^20 bytes. On the B50
 with Qwen4 v1.2 at its default context, after the lazy-share fix, it printed a
 17,544.9 MB budget against a 4,104.0 MB plan, which leaves 13,440.9 MB of room
 for the KV's 25,660.0 MB: a shortfall of 12,219.1 MB, so the context opens at a

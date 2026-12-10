@@ -879,9 +879,11 @@ struct placement_kv_info {
     bool                                   host_headroom_exhausted = false;
     size_t                                 host_mem_total          = 0;
     size_t                                 host_headroom           = 0;
-    // The share term of that sample (host_budget_result::share): the most the budget reaches at any MemAvailable,
-    // which the context-refusal WARN compares with the host plan and the context's host-tier KV (llama.cpp-fqis).
+    // The two limits of that sample that no MemAvailable raises the budget past (host_budget_result::share, ::cap):
+    // the share term and GGML_SYCL_HOST_RESERVE_MB's cap, whether or not the cap is the budget. The context-refusal
+    // WARN compares each with the host plan and the context's host-tier KV (llama.cpp-fqis).
     size_t                                 host_budget_share       = k_host_budget_uncapped;
+    size_t                                 host_budget_cap         = k_host_budget_uncapped;
     // A cold expert class is selected (§4.3 step 4): the cold set is not implemented, so a plan that carries lazy
     // tables refuses it rather than plan a set it cannot hold.
     bool                                   cold_expert_class      = false;
@@ -9532,9 +9534,11 @@ bool   host_ledger_headroom_exhausted();
 size_t host_ledger_mem_total();
 size_t host_ledger_headroom();
 
-// One atomic load: the stored budget's share term (host_budget_result::share), the most it reaches at any MemAvailable
-// (k_host_budget_uncapped: none stored, MemTotal unknown, or a seeded budget).
+// One atomic load each, of the stored budget's two limits no MemAvailable raises it past (host_budget_result::share,
+// ::cap): the share term (k_host_budget_uncapped: none stored, MemTotal unknown, or a seeded budget) and
+// GGML_SYCL_HOST_RESERVE_MB's cap (k_host_budget_uncapped: none stored, no override, or a seeded budget).
 size_t host_ledger_budget_share();
+size_t host_ledger_budget_cap();
 
 // A cache's yieldable chunk appears (add) or goes (sub). One call is one chunk: a yield makes at most one round per
 // chunk counted at its first shortfall.
