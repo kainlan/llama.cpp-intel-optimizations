@@ -1507,6 +1507,153 @@ static bool run_kv_context_room_is_cost_based_test() {
     return ok;
 }
 
+// The host-tier KV of the context the model opens with (llama.cpp-fqis, kv_context_host_bytes): the runtime's own fit of
+// that context's KV into the device room the plan leaves it, which is the KV at the planning n_ctx, the context room
+// held for it and the VRAM the plan leaves free. The fit demotes full-attention layers latest first, then SWA layers,
+// and each demoted layer takes its bytes and the 6 MiB page-rounding bound. In the kv_order_case figures a FULL layer is
+// 256 KiB at n_ctx 512 and 2 MiB at 4096, and case (f)'s SWA layer 768 KiB at 4096 (its 1536-cell window).
+static bool run_kv_context_host_bytes_device_room_test() {
+    using namespace kv_cost_case;
+    const size_t slack     = ggml_sycl::kv_host_alloc_slack_per_layer;
+    bool         ok        = true;
+    const auto expect_host = [&](const char * what, const ggml_sycl::placement_plan & plan, bool fixture, size_t want) {
+        if (!fixture || plan.kv_context_host_bytes != want) {
+            printf(
+                "FAIL: %s: the context's host-tier KV is %zu bytes (want %zu); fixture %s: held room %zu, %zu device "
+                "triplets, kv %d/%d\n",
+                what, plan.kv_context_host_bytes, want, fixture ? "as planned" : "NOT as planned",
+                plan.kv_context_reserve_bytes, device_triplets(plan), plan.get_kv_device(0), plan.get_kv_device(1));
+            ok = false;
+        } else {
+            printf("PASS: %s\n", what);
+        }
+    };
+
+    // The room held whole: the context's 4 MiB fits the 512 KiB at n_ctx 512 and the 3.5 MiB room, so none of it goes
+    // to the host. Against the KV at n_ctx 512 alone both layers would.
+    const size_t exact = 2 * dense_bytes + 2 * kv_at_512 + 2 * kv_extra_layer + 2 * triplet_bytes;
+    const auto   held  = ggml_sycl::compute_placement_plan(inventory(), exact, 0, kv_info(4096), nullptr, n_experts,
+                                                           ggml_sycl::host_ledger_budget());
+    expect_host("a held KV context room keeps the context's KV on the device", held,
+                held.kv_context_reserve_bytes == 2 * kv_extra_layer && device_triplets(held) == 2, 0);
+
+    // A room cut short, 1.75 MiB of 3.5 MiB: layer 1, the latest, goes to the host, and layer 0's 2 MiB fits the
+    // 512 KiB at n_ctx 512 and the 1.75 MiB held.
+    const size_t tight    = 2 * dense_bytes + 2 * kv_at_512 + kv_extra_layer;
+    const auto short_room = ggml_sycl::compute_placement_plan(inventory(), tight, 0, kv_info(4096), nullptr, n_experts,
+                                                              ggml_sycl::host_ledger_budget());
+    expect_host("a KV context room cut short demotes the latest layer alone", short_room,
+                short_room.kv_context_reserve_bytes == kv_extra_layer && device_triplets(short_room) == 0,
+                kv_at_4096 + slack);
+
+    // No context requested: the context is taken at the planning n_ctx. A budget with room for layer 0's KV and not
+    // layer 1's leaves layer 1's 256 KiB on the host tier, where it stays.
+    const size_t one_kv  = 2 * dense_bytes + kv_at_512;
+    const auto   no_hint = ggml_sycl::compute_placement_plan(inventory(), one_kv, 0, kv_info(0), nullptr, n_experts,
+                                                             ggml_sycl::host_ledger_budget());
+    expect_host("with no context requested the planning n_ctx's host-tier KV is the context's", no_hint,
+                no_hint.get_kv_device(0) == 0 && no_hint.get_kv_device(1) == -1, kv_at_512 + slack);
+
+    // A room refused by cost with VRAM left over: (b)'s 1% fill refuses both rooms, and the budget holds all eight
+    // triplets and 3.5 MiB more. The context's 4 MiB fits the 512 KiB at n_ctx 512 and that 3.5 MiB, so none goes to the
+    // host; counted against the KV and the room alone (512 KiB), both layers would.
+    const size_t left_over = 2 * dense_bytes + 2 * kv_at_512 + 8 * triplet_bytes + 2 * full_room;
+    const auto   refused   = ggml_sycl::compute_placement_plan(inventory(), left_over, 0, moe(4096, 1.0, 1), nullptr,
+                                                               n_experts, ggml_sycl::host_ledger_budget());
+    expect_host("a refused KV context room leaves the context the VRAM the plan leaves free", refused,
+                refused.kv_context_reserve_bytes == 0 && device_triplets(refused) == 8, 0);
+
+    // SWA layers are demoted after the full-attention ones: (f)'s plan refuses both rooms and its five triplets fill
+    // the budget. The context's 2 MiB + 768 KiB does not fit the 512 KiB at n_ctx 512, so layer 1 (FULL) goes first
+    // and then layer 0 (SWA), which a fit that keeps SWA layers would leave on the device.
+    ggml_sycl::placement_kv_info capped_kv = swa_then_full(4096, 100.0, n_experts);
+    capped_kv.host_attn_gbps               = 80.0;
+    const size_t mixed_budget              = 2 * dense_bytes + 2 * kv_at_512 + swa_room + full_room + 2 * triplet_bytes;
+    const auto   capped = ggml_sycl::compute_placement_plan(inventory(), mixed_budget, 0, capped_kv, nullptr, n_experts,
+                                                            ggml_sycl::host_ledger_budget());
+    expect_host("the context's SWA layer is demoted after its full-attention layer", capped,
+                capped.kv_context_reserve_bytes == 0 && device_triplets(capped) == 5,
+                kv_at_4096 + 1536 * cell_bytes + 2 * slack);
+    return ok;
+}
+
+// A lazy STORAGE table's cache leaves the context's host-tier KV its room (llama.cpp-fqis). The cache takes the
+// yieldable share of what the budget and P3 leave above the tables' floors, less that KV, so the plan and the KV keep
+// the budget's reserve together. (b)'s plan: a 1% fill refuses both rooms, so the context at n_ctx 4096 has both
+// layers on the host, 2 x (2 MiB + 6 MiB). The table is 128 GiB at 4 KiB a row, which no budget here holds whole, so
+// it is STORAGE. The control asks for no context and has no host-tier KV, so its cache takes that room too.
+static bool run_kv_context_host_bytes_lazy_storage_share_test() {
+    using namespace kv_cost_case;
+    constexpr size_t gib      = size_t(1) << 30;
+    constexpr size_t host     = 16 * gib;
+    constexpr size_t mem_pre  = 256 * gib;
+    constexpr size_t reserve  = 2 * gib;  // host_reserve's floor, above 1% of the budget
+    constexpr size_t row_size = 4096;
+    const size_t     kv_host  = 2 * (kv_at_4096 + ggml_sycl::kv_host_alloc_slack_per_layer);
+
+    // A ring-less pin: the table is STORAGE-eligible and the block ring is charged at its mapped need.
+    const ggml_sycl::lazy_test_coverage_pin pin = ggml_sycl::ggml_sycl_test_make_coverage_pin(0);
+    ggml_sycl::placement_lazy_table_info    table;
+    table.name           = "blk.0.context_lazy_table";
+    table.type           = GGML_TYPE_F32;
+    table.ne[0]          = static_cast<int64_t>(row_size / sizeof(float));
+    table.ne[1]          = static_cast<int64_t>(128 * gib / row_size);
+    table.ne[2]          = 1;
+    table.ne[3]          = 1;
+    table.row_size       = row_size;
+    table.rows_per_token = 1;
+    table.consumer_layer = 0;
+    table.table_bytes    = 128 * gib;
+
+    const auto plan_of = [&](uint32_t n_ctx_context) {
+        ggml_sycl::placement_kv_info kv = moe(n_ctx_context, 1.0, 1);
+        kv.host_mem_available_pre       = mem_pre;
+        kv.lazy_tables.push_back(table);
+        return ggml_sycl::compute_placement_plan(inventory(), budget, 0, kv, nullptr, n_experts, host, pin.pin());
+    };
+    const auto context = plan_of(4096);
+    const auto none    = plan_of(0);
+
+    const auto storage = [](const ggml_sycl::placement_plan & p) {
+        return p.lazy_tables.size() == 1 && p.lazy_refusal.empty() &&
+               p.lazy_tables[0].residency == ggml_sycl::lazy_residency::STORAGE &&
+               p.lazy_tables[0].cache_slots > p.lazy_tables[0].cache_floor_slots;
+    };
+    if (!storage(context) || !storage(none) || context.kv_context_host_bytes != kv_host ||
+        none.kv_context_host_bytes != 0) {
+        printf(
+            "FAIL: lazy share and host-tier KV: vacuous fixture: refusals '%s'/'%s', host-tier KV %zu/%zu (want one "
+            "STORAGE table above its floor in each plan, and %zu/0)\n",
+            context.lazy_refusal.c_str(), none.lazy_refusal.c_str(), context.kv_context_host_bytes,
+            none.kv_context_host_bytes, kv_host);
+        return false;
+    }
+    bool ok = true;
+    // The positive control: with no host-tier KV the cache fills the room that KV would need.
+    if (none.host_planned_bytes + kv_host + reserve <= host) {
+        printf(
+            "FAIL: lazy share and host-tier KV: the control's cache leaves %zu bytes of the budget's room, the KV's "
+            "%zu fit in it, so the case shows nothing\n",
+            host - reserve - none.host_planned_bytes, kv_host);
+        ok = false;
+    }
+    if (context.host_planned_bytes + context.kv_context_host_bytes + reserve > host) {
+        printf(
+            "FAIL: lazy share and host-tier KV: the cache takes the context's room: host plan %zu + host-tier KV %zu "
+            "+ reserve %zu > budget %zu (cache %zu slots, %zu with no context)\n",
+            context.host_planned_bytes, context.kv_context_host_bytes, reserve, host,
+            context.lazy_tables[0].cache_slots, none.lazy_tables[0].cache_slots);
+        ok = false;
+    }
+    if (ok) {
+        printf(
+            "PASS: a lazy STORAGE table's cache leaves the context's host-tier KV its room: host plan %zu + KV %zu "
+            "keeps the reserve of the %zu budget (%zu with no context)\n",
+            context.host_planned_bytes, context.kv_context_host_bytes, host, none.host_planned_bytes);
+    }
+    return ok;
+}
+
 // Saves an environment variable for a scope and restores it, or unsets it, when the scope ends, so a case that sets
 // GGML_SYCL_VRAM_BUDGET_PCT or GGML_SYCL_MOE_PIN_HOST_EXPERTS cannot leak it into any other test in this binary, nor
 // clobber a value the shell exported (main() later does its own unconditional setenv(..., 0) for
@@ -1724,6 +1871,10 @@ static ggml_sycl::placement_plan plan_mapping(size_t   budget,
 // The planner's line when its routed host experts go back to the mapping. With its tag: a spread plan's swap headroom
 // line says "the routed host experts stay mapped" too, as the reason it holds none, and is not this line.
 constexpr const char * stay_mapped_line = "[PLACEMENT] routed host experts stay mapped";
+
+// The planner's line when the plan it keeps and the host-tier KV of the context the model opens with exceed the host
+// budget, so creating that context will be refused (llama.cpp-fqis).
+constexpr const char * kv_shortfall_line = "[PLACEMENT] creating the context at n_ctx=";
 
 // Counts the log lines that carry `needle` while it lives, and keeps them, so a case can read the figures they print.
 // It passes every line on to the callback it replaced, which it puts back when the scope ends.
@@ -2333,6 +2484,9 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
     const size_t b50    = base + (n_triplets - b50_host_trip) * charge;
     const size_t b70    = base + (n_triplets - b70_host_trip) * charge;
 
+    // No plan below leaves its context short of host room but the last, so only that one prints the shortfall line.
+    ring_room_case::log_line_counter shortfall_lines(ring_room_case::kv_shortfall_line);
+
     // The control: the context the planner charges, so no KV beyond the device's; the experts stay pinned.
     size_t                    ctl_lines = 0;
     ggml_sycl::placement_plan ctl;
@@ -2397,6 +2551,49 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
             "%zu, pinned %zu, stay-mapped lines %zu (want 0), planned %zu + host KV of %zu\n",
             b70_plan.kv_context_host_bytes, kv_host, sc.host, sc.host_pinned, b70_lines, b70_plan.host_planned_bytes,
             b70_host_budget);
+        ok = false;
+    }
+    if (shortfall_lines.count != 0) {
+        printf("FAIL: a plan that leaves its context the host room says it does not: %zu shortfall lines, first: %s",
+               shortfall_lines.count, shortfall_lines.lines[0].c_str());
+        ok = false;
+    }
+
+    // A host budget the mapped plan and the KV still exceed, as in the B50 run at MemAvailable 49.8 GB: the experts go
+    // back as above and the context is still refused. The load says so, with the shortfall and the MemAvailable that
+    // opens the context: the 29 GiB the budget leaves to the host, plus the plan, plus the KV.
+    constexpr size_t          small_budget = size_t(16) << 30;
+    constexpr size_t          small_mem    = small_budget + (size_t(29) << 30);
+    const double              mb           = 1024.0 * 1024.0;
+    std::vector<std::string>  small_lines;
+    ggml_sycl::placement_plan small_plan;
+    {
+        ring_room_case::log_line_counter lines(ring_room_case::kv_shortfall_line);
+        ggml_sycl::placement_kv_info     kv = kv_info(n_ctx_train, true);
+        kv.host_mem_available_pre           = small_mem;
+        small_plan  = ring_room_case::plan_mapping_of(inventory(), n_exps, kv, b50, small_budget);
+        small_lines = lines.lines;
+    }
+    const size_t need = ggml_sycl::host_ledger_sat_add(small_plan.host_planned_bytes, small_plan.kv_context_host_bytes);
+    char         shortfall_text[96];
+    char         opens_text[128];
+    std::snprintf(shortfall_text, sizeof(shortfall_text), " the %.1f MB host budget by %.1f MB.", small_budget / mb,
+                  ggml_sycl::host_ledger_sat_sub(need, small_budget) / mb);
+    std::snprintf(opens_text, sizeof(opens_text), " at least %.1f MB, against this load's %.1f MB",
+                  (small_mem - small_budget + need) / mb, small_mem / mb);
+    const auto sm         = count_backings(small_plan);
+    const bool says_short = small_lines.size() == 1 && small_lines[0].find("n_ctx=1048576 ") != std::string::npos &&
+                            small_lines[0].find(shortfall_text) != std::string::npos &&
+                            small_lines[0].find(opens_text) != std::string::npos;
+    if (small_plan.kv_context_host_bytes != kv_host || sm.host == 0 || sm.host_pinned != 0 || need <= small_budget ||
+        !says_short) {
+        printf(
+            "FAIL: a context the mapped plan still leaves short of host room is predicted: host KV %zu (want %zu), "
+            "host %zu, pinned %zu (want 0), plan + KV %zu of %zu, %zu shortfall line(s) naming n_ctx=1048576,%s and"
+            "%s: %s; first: %s",
+            small_plan.kv_context_host_bytes, kv_host, sm.host, sm.host_pinned, need, small_budget, small_lines.size(),
+            shortfall_text, opens_text, says_short ? "yes" : "no",
+            small_lines.empty() ? "none\n" : small_lines[0].c_str());
         ok = false;
     }
 
@@ -3250,6 +3447,90 @@ static bool run_moe_spread_swap_headroom_lazy_storage_test() {
         printf(
             "PASS: a spread plan with a lazy STORAGE table holds only the swap headroom that fits the WEIGHT zone's "
             "rounding slack and takes none of the table's room\n");
+    }
+    return ok;
+}
+
+// The spread swap headroom leaves the context's host-tier KV its room (llama.cpp-fqis): it is held within the budget
+// less that KV, so the KV check after it cannot withdraw a pin the headroom itself overfilled. Block 20 also carries
+// an attention weight, whose one layer of KV, 512 bytes a cell, is on the device at n_ctx 512; no other layer has KV,
+// and the kv info carries no per-layer widths. The context of 16 Mi cells needs 8 GiB, which the device cannot hold,
+// and its room is refused (unpriced untyped experts at the training context), so all of it is the host's: 8 GiB and its
+// 6 MiB bound. The host budget holds the plan without headroom, its reserve and that KV. With no context the plan holds
+// all 24 triplets in that room; with the context it holds only those that fit the WEIGHT zone's rounding slack, which
+// grow no host figure, and the cap line names the KV.
+static bool run_moe_spread_swap_headroom_context_host_kv_test() {
+    using namespace spread_case;
+    using ring_room_case::log_line_counter;
+    constexpr size_t   big_role      = 32ull * 1024ull * 1024ull;
+    constexpr size_t   big_slots     = 24;
+    constexpr size_t   attn_bytes    = 64 * 1024;
+    constexpr size_t   cell          = 512;  // 128 K and 128 V f16 elements a cell
+    constexpr size_t   kv_at_512     = 512 * cell;
+    constexpr size_t   big_budget    = big_slots * 3 * big_role + big_role + attn_bytes + kv_at_512;
+    constexpr size_t   bound         = 3 * (big_role + 256);  // each member's charge plus one TLSF grain
+    constexpr size_t   mem_pre       = 256 * gib;
+    constexpr size_t   reserve       = 2 * gib;               // host_reserve's floor, above 1% of the budget
+    constexpr uint32_t n_ctx_context = 16u << 20;
+    const size_t       kv_host       = size_t(n_ctx_context) * cell + ggml_sycl::kv_host_alloc_slack_per_layer;
+    const rank_scope   ranks(first);
+    bool               ok = true;
+
+    std::vector<std::pair<std::string, size_t>> inv = inventory(first, big_role);
+    inv.push_back({ "blk." + std::to_string(first) + ".attn_q.weight", attn_bytes });
+    const auto plan = [&](uint32_t ctx, size_t host_budget) {
+        ggml_sycl::placement_kv_info kv = kv_info(true, mem_pre);
+        kv.n_layer                      = first + n_blocks;
+        kv.n_embd_k_gqa                 = 128;
+        kv.n_embd_v_gqa                 = 128;
+        kv.n_ctx                        = 512;
+        kv.n_ctx_context                = ctx;
+        kv.n_ctx_context_is_default     = ctx != 0;
+        kv.n_expert_used                = 1;
+        return ggml_sycl::compute_placement_plan(inv, big_budget, 0, kv, nullptr, n_exps, host_budget);
+    };
+    const size_t bare_planned = with_headroom(plan(0, 64 * gib), 0, bound).host_planned_bytes;
+    const size_t host         = bare_planned + reserve + kv_host;
+
+    const auto       none = plan(0, host);
+    log_line_counter cap_line("): one more would take the host budget's reserve (host_budget=");
+    const auto       context = plan(n_ctx_context, host);
+    const size_t     held    = context.moe_swap_host_headroom_triplets;
+    if (block_slots(context, first) != even_split(big_slots) || context.kv_context_reserve_bytes != 0 ||
+        context.kv_context_host_bytes != kv_host || none.kv_context_host_bytes != 0 ||
+        none.moe_swap_host_headroom_triplets != big_slots) {
+        printf(
+            "FAIL: swap headroom and host-tier KV: vacuous fixture: blocks %s (want %s), held room %zu (want 0), "
+            "host-tier KV %zu (want %zu) and %zu with no context (want 0), %zu triplets held with no context (want "
+            "%zu)\n",
+            text(block_slots(context, first)).c_str(), text(even_split(big_slots)).c_str(),
+            context.kv_context_reserve_bytes, context.kv_context_host_bytes, kv_host, none.kv_context_host_bytes,
+            none.moe_swap_host_headroom_triplets, big_slots);
+        return false;
+    }
+    if (held >= big_slots || context.host_planned_bytes != with_headroom(context, 0, bound).host_planned_bytes ||
+        context.host_planned_bytes + context.kv_context_host_bytes + reserve > host) {
+        printf(
+            "FAIL: swap headroom and host-tier KV: held %zu of 24 triplets, host plan %zu (%zu without headroom) + "
+            "host-tier KV %zu + reserve %zu against budget %zu\n",
+            held, context.host_planned_bytes, with_headroom(context, 0, bound).host_planned_bytes,
+            context.kv_context_host_bytes, reserve, host);
+        ok = false;
+    }
+    if (cap_line.count != 1 || printed_field(cap_line.lines[0], " kv_context_host=") != kv_host ||
+        printed_field(cap_line.lines[0], " fit_room=") != host - kv_host - reserve - context.host_planned_bytes) {
+        printf(
+            "FAIL: swap headroom and host-tier KV: %zu cap lines (want 1) printing kv_context_host=%zu and the "
+            "fit_room=%zu the KV leaves; first: %s",
+            cap_line.count, kv_host, host - kv_host - reserve - context.host_planned_bytes,
+            cap_line.lines.empty() ? "none\n" : cap_line.lines[0].c_str());
+        ok = false;
+    }
+    if (ok) {
+        printf(
+            "PASS: a spread plan holds its swap headroom within the budget less the context's host-tier KV: %zu "
+            "triplets with the KV, 24 without\n",
+            held);
     }
     return ok;
 }
@@ -6597,6 +6878,8 @@ int main() {
         mock_ok = run_explicit_ubatch_cost_is_net_test() && mock_ok;
         mock_ok = run_kv_context_room_follows_the_requested_context_test() && mock_ok;
         mock_ok = run_kv_context_room_is_cost_based_test() && mock_ok;
+        mock_ok = run_kv_context_host_bytes_device_room_test() && mock_ok;
+        mock_ok = run_kv_context_host_bytes_lazy_storage_share_test() && mock_ok;
         mock_ok = run_moe_stream_ring_room_before_experts_test() && mock_ok;
         mock_ok = run_expert_charge_is_staged_bytes_test() && mock_ok;
         mock_ok = run_multi_device_expert_charge_is_staged_bytes_test() && mock_ok;
@@ -6609,6 +6892,7 @@ int main() {
         mock_ok = run_moe_spread_fits_whole_test() && mock_ok;
         mock_ok = run_moe_spread_swap_headroom_test() && mock_ok;
         mock_ok = run_moe_spread_swap_headroom_lazy_storage_test() && mock_ok;
+        mock_ok = run_moe_spread_swap_headroom_context_host_kv_test() && mock_ok;
         mock_ok = run_moe_spread_stay_mapped_holds_no_headroom_test() && mock_ok;
         mock_ok = run_dense_weights_before_kv_test() && mock_ok;
         mock_ok = run_kv_slot_lives_with_its_layer_test() && mock_ok;

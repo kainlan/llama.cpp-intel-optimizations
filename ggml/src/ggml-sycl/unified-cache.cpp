@@ -38236,8 +38236,9 @@ static host_plan_room_rule host_plan_room_rule_for(size_t budget) {
 // load, the table and both spans once per load and table, and takes the HOST test at its position. A declined
 // storage_only table has no HOST test to fall back on, so it refuses. After the pass the block ring is sized over the
 // STORAGE tables and charged unless the live ring holds it; the floors and the ring must fit both the budget
-// and P3, or the plan refuses as lazy-table-cache-below-floor. What both leave above that is the STORAGE caches'
-// yieldable share (§6.4), split in proportion to table_bytes x rows_per_token. A storage_only table's cache stops at
+// and P3, or the plan refuses as lazy-table-cache-below-floor. What both leave above that, less the host-tier KV of the
+// context the model opens with (kv_context_host_bytes), is the STORAGE caches' yieldable share (§6.4), split in
+// proportion to table_bytes x rows_per_token. A storage_only table's cache stops at
 // min(2 GiB, its HOST body), its floor aside, and the room that leaves unused is not handed to another table. The live
 // ring is read through the pin by lazy_ring_coverage_read, which counts each read (§10): one per table for
 // eligibility, one for the need and one for the charge. A cold expert class refuses as cold-set-not-implemented. A
@@ -38375,7 +38376,10 @@ static void placement_plan_decide_lazy_residency(placement_plan &          plan,
     }
 
     if (plan.lazy_refusal.empty() && any_storage) {
-        const size_t avail  = std::min(fit_room, p3_room) - needed;
+        // The share leaves the host-tier KV of the context the model opens with its room (llama.cpp-fqis): that KV is
+        // allocated beside this plan when the context is created, and a cache that took its room would make the context
+        // fail to open, or the pin's check withdraw the pin. The floors and the refusal above do not count it.
+        const size_t avail  = host_ledger_sat_sub(std::min(fit_room, p3_room) - needed, plan.kv_context_host_bytes);
         long double  weight = 0;
         for (size_t i = 0; i < plan.lazy_tables.size(); ++i) {
             if (plan.lazy_tables[i].residency == lazy_residency::STORAGE) {
@@ -38455,10 +38459,10 @@ static void placement_plan_decide_lazy_residency(placement_plan &          plan,
 // room is planned for as many triplets as the device holds slots. Each is sized at the largest device triplet's bound,
 // its members' device charge, at least the copy a loan or an evict mints at the cache entry's size, plus one TLSF grain
 // per member, as tlsf_bound counts a block. The room is the zone's swap_headroom term, written into the zone as its
-// terms' total(), and is held only within the rooms the host plan keeps after its lazy tables (host_plan_room_rule),
-// so it displaces nothing at load: a plan that cannot afford every triplet holds the most it can, none included, and
-// its line says what capped it. A plan whose routed host experts stay mapped holds none, since no swap can be issued
-// there. record_host_ledger_plan calls it once the lazy tables are decided and before its ledger line, so that line,
+// terms' total(), and is held only within the rooms the host plan keeps after its lazy tables (host_plan_room_rule)
+// and the host-tier KV of the context the model opens with (kv_context_host_bytes, llama.cpp-fqis), so it displaces
+// nothing at load: a plan that cannot afford every triplet holds the most it can, none included, and its line says
+// what capped it. A plan whose routed host experts stay mapped holds none, since no swap can be issued there. record_host_ledger_plan calls it once the lazy tables are decided and before its ledger line, so that line,
 // its would-refuse check and every reader of the finished plan count the room. It re-records the ledger it grows, and
 // its own line prints the WEIGHT zone total and host_planned_bytes as they stand after it. The figures it sets are
 // the room planned at load, not a reservation: any role-WEIGHT host allocation takes from it, a prompt-phase loan's
@@ -38502,9 +38506,12 @@ static void placement_plan_hold_moe_swap_host_headroom(placement_plan & plan, co
     }
 
     // Holds `n` triplets and says whether the plan keeps both rooms with them. The commit terms round the zones up to
-    // whole chunks, so a count is tested on the re-recorded figure itself, which only grows with the count.
+    // whole chunks, so a count is tested on the re-recorded figure itself, which only grows with the count. The budget
+    // tested is the plan's less the host-tier KV of the context the model opens with (llama.cpp-fqis), which is
+    // allocated beside the plan when the context is created: headroom held in that room would fail the pin's KV check,
+    // which withdraws the pin the headroom overfilled.
     const host_plan_room_rule rule    = host_plan_room_rule_for(plan.host_budget);
-    const size_t              budget  = plan.host_budget;
+    const size_t              budget  = host_ledger_sat_sub(plan.host_budget, plan.kv_context_host_bytes);
     const size_t              mem_pre = kv_info.host_mem_available_pre;
     const auto                hold    = [&](size_t n) {
         plan.moe_swap_host_headroom_triplets = n;
@@ -38544,7 +38551,10 @@ static void placement_plan_hold_moe_swap_host_headroom(placement_plan & plan, co
     hold(held);
 
     // fit_room and p3_room at the held count, so a cap by the budget's reserve reads apart from one by P3's margin.
-    const std::string rooms = " (host_budget=" + std::to_string(budget) + " reserve=" + std::to_string(rule.reserve) +
+    // fit_room is what the budget leaves past the context's host-tier KV, the plan and the reserve.
+    const std::string rooms = " (host_budget=" + std::to_string(plan.host_budget) +
+                              " kv_context_host=" + std::to_string(plan.kv_context_host_bytes) +
+                              " reserve=" + std::to_string(rule.reserve) +
                               " mem_available_pre=" + std::to_string(mem_pre) +
                               " fit_room=" + std::to_string(rule.fit_room(budget, plan.host_planned_bytes)) +
                               " p3_room=" + std::to_string(rule.p3_room(mem_pre, plan.host_planned_bytes)) + ")";
@@ -39595,32 +39605,85 @@ static void populate_host_zone_sizing(placement_plan &                          
     plan.host_zone_scratch_bytes = std::max<size_t>(k_min_zone_bytes, host_scratch_total);
 }
 
+// The context the load's host plan counts the host-tier KV of (llama.cpp-fqis): the one the model opens with
+// (kv_info.n_ctx_context), or the planning n_ctx when no context was requested.
+static uint32_t placement_kv_context_n_ctx(const placement_kv_info & kv_info) {
+    return kv_info.n_ctx_context != 0 ? kv_info.n_ctx_context : kv_info.n_ctx;
+}
+
 // The host room the context the model opens with takes for its host-tier KV (llama.cpp-fqis), the plan's
-// kv_context_host_bytes. Every KV slot is taken at that context (kv_info.n_ctx_context; the planning n_ctx when it is
-// unknown): a slot the plan left on the host tier stays there, and `device_id`'s slots are fitted into the KV room
-// this plan holds on it, its KV at the planning n_ctx plus the context room, by the runtime's own fit
-// (plan_device_kv_fit: full-attention layers latest first, then SWA layers). Each host-tier slot takes its bytes and
-// its page-rounding bound (kv_host_need_bytes()), the figure the runtime's host-room test reads. The runtime fits
-// the same slots against the device's live headroom, usually larger than this room since it also holds VRAM the plan
-// left free, so the context's host tier usually comes out no larger than this.
+// kv_context_host_bytes. Every slot the plan placed KV for is taken at that context (placement_kv_context_n_ctx); a
+// slot it placed none for has none, whatever width the kv info gives every layer. A slot the plan left on the host
+// tier stays there, and `device_id`'s slots are fitted by the runtime's own fit (plan_device_kv_fit: full-attention
+// layers latest first, then SWA layers) into the device room this plan leaves them: their KV at the planning n_ctx,
+// the context room held for it, and `vram_left`, the VRAM the plan leaves free with its dense WOQ copies in it, which
+// the runtime context transaction releases for KV before it demotes a layer. Each host-tier slot takes its bytes and
+// its page-rounding bound (kv_host_need_bytes()), the figure the runtime's host-room test reads. The runtime fits the
+// same slots against the device's headroom when the context is created, so the two agree as far as that headroom is
+// the room this plan leaves.
 static size_t placement_plan_kv_context_host_bytes(const placement_plan &    plan,
                                                    const placement_kv_info & kv_info,
-                                                   int                       device_id) {
-    const uint32_t      n_ctx   = kv_info.n_ctx_context != 0 ? kv_info.n_ctx_context : kv_info.n_ctx;
+                                                   int                       device_id,
+                                                   size_t                    vram_left) {
+    const uint32_t      n_ctx   = placement_kv_context_n_ctx(kv_info);
     const size_t        n_slots = plan.kv_layer_count();
     kv_device_fit_input fit;
     fit.device     = device_id;
-    fit.capacity   = host_ledger_sat_add(plan.kv_vram_bytes, plan.kv_context_reserve_bytes);
+    fit.capacity =
+        host_ledger_sat_add(host_ledger_sat_add(plan.kv_vram_bytes, plan.kv_context_reserve_bytes), vram_left);
     fit.demote_swa = true;  // never shrink the context: the runtime places all of its KV
     fit.kv_device.resize(n_slots);
     fit.layer_kv_bytes.resize(n_slots);
     fit.swa_layer_mask.resize(n_slots);
     for (size_t slot = 0; slot < n_slots; ++slot) {
+        const bool placed        = plan.kv_device.count(static_cast<int>(slot)) != 0;
         fit.kv_device[slot]      = plan.get_kv_device(static_cast<int>(slot));
-        fit.layer_kv_bytes[slot] = kv_info.kv_bytes_for_layer_at(static_cast<uint32_t>(slot), n_ctx);
+        fit.layer_kv_bytes[slot] = placed ? kv_info.kv_bytes_for_layer_at(static_cast<uint32_t>(slot), n_ctx) : 0;
         fit.swa_layer_mask[slot] = kv_info.is_swa_layer(static_cast<int>(slot)) ? 1 : 0;
     }
     return plan_device_kv_fit(fit).host_need_bytes;
+}
+
+// Predicts the context refusal the host plan leaves (llama.cpp-fqis): when the plan kept and the host-tier KV of the
+// context the model opens with exceed the host budget, creating that context finds too little host room and is
+// refused. One WARN names the shortfall and what opens the context. The budget moves with MemAvailable at load: past
+// this load's sample by the shortfall, unless the sample was the refusal host-headroom-exhausted, where it opens at
+// the headroom plus the plan and the KV. GGML_SYCL_HOST_RESERVE_MB's cap does not move with it. The load is not
+// refused here and nothing in the plan changes.
+static void placement_plan_warn_context_host_kv_shortfall(const placement_plan &    plan,
+                                                          const placement_kv_info & kv_info) {
+    const size_t kv_host = plan.kv_context_host_bytes;
+    const size_t need    = host_ledger_sat_add(plan.host_planned_bytes, kv_host);
+    if (kv_host == 0 || need <= plan.host_budget) {
+        return;
+    }
+    const double mb      = 1024.0 * 1024.0;
+    const size_t mem_pre = kv_info.host_mem_available_pre;
+    char         opens[224];
+    if (kv_info.host_budget_overridden) {
+        std::snprintf(opens, sizeof(opens),
+                      "The budget is GGML_SYCL_HOST_RESERVE_MB's cap, which MemAvailable does not raise: the context "
+                      "opens with a cap of at least %.1f MB, the plan plus the KV",
+                      need / mb);
+    } else if (mem_pre == 0) {
+        std::snprintf(opens, sizeof(opens),
+                      "No MemAvailable sample was read, so the MemAvailable that opens the context is unknown: the "
+                      "budget must hold %.1f MB, the plan plus the KV",
+                      need / mb);
+    } else {
+        const size_t headroom =
+            kv_info.host_headroom_exhausted ? kv_info.host_headroom : host_ledger_sat_sub(mem_pre, plan.host_budget);
+        std::snprintf(
+            opens, sizeof(opens),
+            "It opens when MemAvailable at load is at least %.1f MB, against this load's %.1f MB: the %.1f MB "
+            "of MemAvailable the budget leaves to the host, plus the plan, plus the KV",
+            host_ledger_sat_add(headroom, need) / mb, mem_pre / mb, headroom / mb);
+    }
+    GGML_LOG_WARN(
+        "[PLACEMENT] creating the context at n_ctx=%u will be refused unless host memory frees up: the host plan's "
+        "%.1f MB and that context's %.1f MB of host-tier KV exceed the %.1f MB host budget by %.1f MB. %s\n",
+        placement_kv_context_n_ctx(kv_info), plan.host_planned_bytes / mb, kv_host / mb, plan.host_budget / mb,
+        (need - plan.host_budget) / mb, opens);
 }
 
 // The host side of a finished placement: the device entries' staging source, the host zones, the ledger. Both builders
@@ -39631,7 +39694,9 @@ static size_t placement_plan_kv_context_host_bytes(const placement_plan &    pla
 // the room this plan leaves, so a pin that takes that room makes the context fail to open. With no ring room the move
 // comes first and the zones and the ledger are sized once; after a failed fit or a lazy refusal they are sized again
 // for the plan that results, and the stay-mapped WARN says which lines above it describe the plan that is not kept.
-// The fit is the ledger's own figure, so a plan that keeps the pin never also logs the would-refuse line.
+// The fit is the ledger's own figure, so a plan that keeps the pin never also logs the would-refuse line. A plan kept
+// that still leaves the context too little host room, the experts mapped or never pinned, says so in one WARN
+// (placement_plan_warn_context_host_kv_shortfall).
 static void placement_plan_size_host_side(placement_plan &                           plan,
                                           const std::vector<placement_tensor_info> & tensor_inventory,
                                           int                                        n_experts,
@@ -39658,14 +39723,15 @@ static void placement_plan_size_host_side(placement_plan &                      
     populate_host_zone_sizing(plan, tensor_inventory, n_experts, kv_info, envelope);
     record_host_ledger_plan(plan, kv_info, host_budget, coverage_pin);
     if (!host_experts_pinned) {
+        placement_plan_warn_context_host_kv_shortfall(plan, kv_info);
         return;
     }
     const size_t kv_host     = plan.kv_context_host_bytes;
     const bool   over_budget = host_ledger_sat_add(plan.host_planned_bytes, kv_host) > plan.host_budget;
     if (!over_budget && plan.lazy_refusal.empty()) {
         GGML_LOG_INFO(
-            "[PLACEMENT] routed host experts pinned for the window ring: %.1f MB, host plan %.1f MB and %.1f MB of "
-            "the context's host-tier KV of %.1f MB\n",
+            "[PLACEMENT] routed host experts pinned for the window ring: %.1f MB, host plan %.1f MB plus %.1f MB of "
+            "the context's host-tier KV, of a %.1f MB budget\n",
             plan.weight_host_bytes / mb, plan.host_planned_bytes / mb, kv_host / mb, plan.host_budget / mb);
         return;
     }
@@ -39703,6 +39769,7 @@ static void placement_plan_size_host_side(placement_plan &                      
         why.c_str(), moved / mb, plan.moe_stream_ring_reserve_bytes / mb, described);
     populate_host_zone_sizing(plan, tensor_inventory, n_experts, kv_info, envelope);
     record_host_ledger_plan(plan, kv_info, host_budget, coverage_pin);
+    placement_plan_warn_context_host_kv_shortfall(plan, kv_info);
 }
 
 // Maps the int32 flash_attn_type encoding on ggml_sycl_placement_envelope
@@ -41067,8 +41134,11 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         !account_moe_mmid_workspaces(plan, { device_budget{ device_id, vram_budget, vram_budget } })) {
         reject_moe_mmid_workspaces(plan);
     }
-    // The context's host-tier KV, which the host side holds beside the pinned plan (llama.cpp-fqis).
-    plan.kv_context_host_bytes = placement_plan_kv_context_host_bytes(plan, kv_info, device_id);
+    // The context's host-tier KV, which the host side holds beside the pinned plan (llama.cpp-fqis). `remaining` is the
+    // VRAM the plan leaves free with the dense WOQ copies in it, since add_dense_woq_alternates takes it by value; the
+    // MMID device pool was charged to vram_bytes after it, so it comes off here.
+    plan.kv_context_host_bytes = placement_plan_kv_context_host_bytes(
+        plan, kv_info, device_id, host_ledger_sat_sub(remaining, plan.moe_mmid_device_pool_bytes));
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   host_experts_pinned);
     publish_moe_mmid_device_pool_term(plan);

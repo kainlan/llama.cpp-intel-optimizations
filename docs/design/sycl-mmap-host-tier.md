@@ -1207,20 +1207,40 @@ Otherwise `PINNED` host backing survives only when `load_maps_files` is false.
 The context's host-tier KV (`placement_plan::kv_context_host_bytes`,
 llama.cpp-fqis) is not in `host_planned_bytes`: `SYCL_KV_Host` allocates it on
 `HOST_CPU` when the context is created, against the room the load left. The
-planner estimates it at `kv_info.n_ctx_context` (the caller's n_ctx, or the
-training context when the caller named none): the slots the plan put on the
-host tier, plus the device slots whose KV at that context the plan's KV room
-(`kv_vram_bytes` plus `kv_context_reserve_bytes`) cannot hold, demoted in the
-runtime's order (`plan_device_kv_fit`), each with its page-rounding bound
-(`kv_host_need_bytes`). Qwen4-35B-A3B Q8_0 at its default 1,048,576-token
-context shows why. Its ten attention layers' 25,660.0 MB all land on the host
-tier, because the KV room is refused for unmeasured q8_0 experts. On the B50
-alone the pinned plan is 36,509,320,192 B, and with the KV that exceeds the
-49,938,321,408 B budget, so the experts stay mapped and the plan leaves the
-context its room (the runtime refused that context while the pin took it). On
-the B70 the pinned plan is 19,329,450,496 B, and with the KV it fits the
-49,414,336,512 B budget, so the pin stays. The multi-device builder pins no
-routed host expert and leaves the estimate at 0.
+planner estimates it at the context the model opens with,
+`kv_info.n_ctx_context` (the caller's n_ctx, or the training context when the
+caller named none), or at the planning n_ctx when the load carries no context
+(`n_ctx_context` 0). The estimate takes the slots the plan put on the host
+tier, plus the device slots whose KV at that context does not fit the device
+room the plan leaves them: `kv_vram_bytes`, `kv_context_reserve_bytes` and the
+VRAM left free, the dense WOQ copies included, since the runtime releases those
+for KV first. It demotes them in the runtime's order (`plan_device_kv_fit`),
+and each demoted slot takes its bytes and a 6 MiB page-rounding bound
+(`kv_host_need_bytes`). A slot the plan placed no KV for has none. The host
+plan leaves that room: the routed-expert pin is kept only beside it, and the
+lazy STORAGE caches' yieldable share and a spread plan's swap headroom are
+sized without it.
+
+Qwen4-35B-A3B Q8_0 at its default 1,048,576-token context shows why. Its ten
+attention layers hold 25,600.0 MB of KV, all on the host tier because the KV
+room is refused for unmeasured q8_0 experts, and with their bounds they need
+25,660.0 MB of host room. On the B50 alone the pinned plan is
+36,509,320,192 B, and with that room it exceeds the 49,938,321,408 B budget, so
+the experts stay mapped and the plan leaves the context its room (the runtime
+refused that context while the pin took it). On the B70 the pinned plan is
+19,329,450,496 B, and with the room it fits the 49,414,336,512 B budget, so the
+pin stays. The multi-device builder pins no routed host expert and leaves the
+estimate at 0.
+
+The pin decides only whether the experts take that room. When MemAvailable at
+load is below about the budget's headroom (what MemAvailable holds past the
+budget, 29 GiB on this host with nothing else charged) plus the plan kept plus
+the KV's room, the context is refused whatever the pin does. The load says so
+in one WARN, `[PLACEMENT] creating the context at n_ctx=N will be refused
+unless host memory frees up`, naming the shortfall and the MemAvailable that
+opens the context. On the B50 at MemAvailable 49.8 GB (an 18.6 GB budget) the
+experts go back to the mapping and the context still finds 11,635 MB of room
+for 25,660 MB; it opens from about 64.5 GB.
 
 **The loader's `SYCL_Host` buffer** (llama.cpp-cg69). On a load that maps no
 file, with evictable weights, the loader binds `SYCL_Host` for every weight the
