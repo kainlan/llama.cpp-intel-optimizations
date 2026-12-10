@@ -879,6 +879,9 @@ struct placement_kv_info {
     bool                                   host_headroom_exhausted = false;
     size_t                                 host_mem_total          = 0;
     size_t                                 host_headroom           = 0;
+    // The share term of that sample (host_budget_result::share): the most the budget reaches at any MemAvailable,
+    // which the context-refusal WARN compares with the host plan and the context's host-tier KV (llama.cpp-fqis).
+    size_t                                 host_budget_share       = k_host_budget_uncapped;
     // A cold expert class is selected (§4.3 step 4): the cold set is not implemented, so a plan that carries lazy
     // tables refuses it rather than plan a set it cannot hold.
     bool                                   cold_expert_class      = false;
@@ -1299,14 +1302,16 @@ struct placement_plan {
     size_t                                     kv_context_room_displaced_bytes = 0;
     // llama.cpp-fqis: the host room the context the model opens with takes for its host-tier KV, at that context
     // (kv_info.n_ctx_context; the planning n_ctx when it is unknown). It is every slot the plan left on the host tier,
-    // plus the device slots whose KV at that context the device room this plan leaves them (kv_vram_bytes,
-    // kv_context_reserve_bytes and the VRAM left free, dense WOQ copies included) cannot take, demoted in the runtime's
-    // order (plan_device_kv_fit), each at kv_host_need_bytes() with its page-rounding bound. SYCL_KV_Host allocates that
-    // KV on HOST_CPU when the context is created, so no host zone holds it and host_planned_bytes leaves it out. The
-    // host plan leaves it its room: the pin of the routed host experts is kept only beside it within the host budget,
-    // and the lazy STORAGE caches and a spread plan's swap headroom are sized without its room
-    // (placement_plan_size_host_side, record_host_ledger_plan). A load fact the runtime context transaction does not
-    // re-derive. 0 for a multi-device plan, whose builder does not estimate it.
+    // a slot it placed no KV for included (a host layer whose dense weights the late inventory leaves out; the runtime
+    // creates that slot's KV on the host), plus the device slots whose KV at that context the device room this plan
+    // leaves them (kv_vram_bytes, kv_context_reserve_bytes and the VRAM left free, dense WOQ copies included) cannot
+    // take, demoted in the runtime's order (plan_device_kv_fit), each at kv_host_need_bytes() with its page-rounding
+    // bound. A slot with no K/V of its own counts 0. SYCL_KV_Host allocates that KV on HOST_CPU when the context is
+    // created, so no host zone holds it and host_planned_bytes leaves it out. The host plan leaves it its room: the
+    // pin of the routed host experts is kept only beside it within the host budget, and the lazy STORAGE caches and a
+    // spread plan's swap headroom are sized without its room (placement_plan_size_host_side, record_host_ledger_plan).
+    // A load fact the runtime context transaction does not re-derive. 0 for a multi-device plan, whose builder does
+    // not estimate it.
     size_t                                     kv_context_host_bytes           = 0;
     // The explicit micro-batch's PP MoE oneDNN scratch ring decision (single-device plans; see the struct).
     placement_explicit_ubatch                  explicit_ubatch;
@@ -9526,6 +9531,10 @@ bool host_ledger_budget_overridden();
 bool   host_ledger_headroom_exhausted();
 size_t host_ledger_mem_total();
 size_t host_ledger_headroom();
+
+// One atomic load: the stored budget's share term (host_budget_result::share), the most it reaches at any MemAvailable
+// (k_host_budget_uncapped: none stored, MemTotal unknown, or a seeded budget).
+size_t host_ledger_budget_share();
 
 // A cache's yieldable chunk appears (add) or goes (sub). One call is one chunk: a yield makes at most one round per
 // chunk counted at its first shortfall.

@@ -1216,10 +1216,13 @@ room the plan leaves them: `kv_vram_bytes`, `kv_context_reserve_bytes` and the
 VRAM left free, the dense WOQ copies included, since the runtime releases those
 for KV first. It demotes them in the runtime's order (`plan_device_kv_fit`),
 and each demoted slot takes its bytes and a 6 MiB page-rounding bound
-(`kv_host_need_bytes`). A slot the plan placed no KV for has none. The host
-plan leaves that room: the routed-expert pin is kept only beside it, and the
-lazy STORAGE caches' yieldable share and a spread plan's swap headroom are
-sized without it.
+(`kv_host_need_bytes`). A slot the plan placed no KV for is counted on the host
+tier all the same: a host layer's dense tensors are on a CPU buffer type, which
+the late inventory leaves out, so only its experts reach the plan, and the
+runtime still creates that slot's KV. A slot with no K/V of its own (kind
+`SHARED`, width 0) counts 0. The host plan leaves that room: the routed-expert
+pin is kept only beside it, and the lazy STORAGE caches' yieldable share and a
+spread plan's swap headroom are sized without it.
 
 Qwen4-35B-A3B Q8_0 at its default 1,048,576-token context shows why. Its ten
 attention layers hold 25,600.0 MB of KV, all on the host tier because the KV
@@ -1233,14 +1236,23 @@ pin stays. The multi-device builder pins no routed host expert and leaves the
 estimate at 0.
 
 The pin decides only whether the experts take that room. When MemAvailable at
-load is below about the budget's headroom (what MemAvailable holds past the
-budget, 29 GiB on this host with nothing else charged) plus the plan kept plus
-the KV's room, the context is refused whatever the pin does. The load says so
-in one WARN, `[PLACEMENT] creating the context at n_ctx=N will be refused
-unless host memory frees up`, naming the shortfall and the MemAvailable that
-opens the context. On the B50 at MemAvailable 49.8 GB (an 18.6 GB budget) the
-experts go back to the mapping and the context still finds 11,635 MB of room
-for 25,660 MB; it opens from about 64.5 GB.
+load is below the budget's headroom (what MemAvailable holds past the budget,
+29 GiB on this host with nothing else charged) plus the plan kept plus the KV's
+room, the context is refused whatever the pin does. The load says so in one
+WARN, `[PLACEMENT] creating the context at n_ctx=N will be refused unless host
+memory frees up`, naming the shortfall and what opens the context: a
+MemAvailable at load past this load's by the shortfall, or past the headroom by
+the shortfall when this load's sample was at or below the headroom (the refusal
+host-headroom-exhausted, whose budget is what was already committed). No
+MemAvailable opens it when the budget's share term (MemTotal times the
+host-budget percentage, less the pinned share) is below the plan and the KV,
+and none raises `GGML_SYCL_HOST_RESERVE_MB`'s cap when that cap is the budget;
+the WARN names that limit instead. Its figures are MB of 2^20 bytes. On the B50
+with Qwen4 v1.2 at its default context, after the lazy-share fix, it printed a
+17,544.9 MB budget against a 4,104.0 MB plan, which leaves 13,440.9 MB of room
+for the KV's 25,660.0 MB: a shortfall of 12,219.1 MB, so the context opens at a
+MemAvailable of at least 59,460 MB against that load's 47,240.9 MB. Creating
+that context was then refused, as the WARN predicted.
 
 **The loader's `SYCL_Host` buffer** (llama.cpp-cg69). On a load that maps no
 file, with evictable weights, the loader binds `SYCL_Host` for every weight the

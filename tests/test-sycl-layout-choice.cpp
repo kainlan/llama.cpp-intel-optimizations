@@ -1507,11 +1507,11 @@ static bool run_kv_context_room_is_cost_based_test() {
     return ok;
 }
 
-// The host-tier KV of the context the model opens with (llama.cpp-fqis, kv_context_host_bytes): the runtime's own fit of
-// that context's KV into the device room the plan leaves it, which is the KV at the planning n_ctx, the context room
+// The host-tier KV of the context the model opens with (llama.cpp-fqis, kv_context_host_bytes): the runtime's own fit
+// of that context's KV into the device room the plan leaves it, which is the KV at the planning n_ctx, the context room
 // held for it and the VRAM the plan leaves free. The fit demotes full-attention layers latest first, then SWA layers,
-// and each demoted layer takes its bytes and the 6 MiB page-rounding bound. In the kv_order_case figures a FULL layer is
-// 256 KiB at n_ctx 512 and 2 MiB at 4096, and case (f)'s SWA layer 768 KiB at 4096 (its 1536-cell window).
+// and each demoted layer takes its bytes and the 6 MiB page-rounding bound. In the kv_order_case figures a FULL layer
+// is 256 KiB at n_ctx 512 and 2 MiB at 4096, and case (f)'s SWA layer 768 KiB at 4096 (its 1536-cell window).
 static bool run_kv_context_host_bytes_device_room_test() {
     using namespace kv_cost_case;
     const size_t slack     = ggml_sycl::kv_host_alloc_slack_per_layer;
@@ -1555,8 +1555,8 @@ static bool run_kv_context_host_bytes_device_room_test() {
                 no_hint.get_kv_device(0) == 0 && no_hint.get_kv_device(1) == -1, kv_at_512 + slack);
 
     // A room refused by cost with VRAM left over: (b)'s 1% fill refuses both rooms, and the budget holds all eight
-    // triplets and 3.5 MiB more. The context's 4 MiB fits the 512 KiB at n_ctx 512 and that 3.5 MiB, so none goes to the
-    // host; counted against the KV and the room alone (512 KiB), both layers would.
+    // triplets and 3.5 MiB more. The context's 4 MiB fits the 512 KiB at n_ctx 512 and that 3.5 MiB, so none goes to
+    // the host; counted against the KV and the room alone (512 KiB), both layers would.
     const size_t left_over = 2 * dense_bytes + 2 * kv_at_512 + 8 * triplet_bytes + 2 * full_room;
     const auto   refused   = ggml_sycl::compute_placement_plan(inventory(), left_over, 0, moe(4096, 1.0, 1), nullptr,
                                                                n_experts, ggml_sycl::host_ledger_budget());
@@ -1574,6 +1574,27 @@ static bool run_kv_context_host_bytes_device_room_test() {
     expect_host("the context's SWA layer is demoted after its full-attention layer", capped,
                 capped.kv_context_reserve_bytes == 0 && device_triplets(capped) == 5,
                 kv_at_4096 + 1536 * cell_bytes + 2 * slack);
+
+    // A layer whose dense weights the inventory leaves out: a host layer's dense tensors are on a CPU buffer type,
+    // which the late inventory drops, so only its experts reach the plan and it places no KV for that slot. The
+    // runtime still creates that slot's KV, on the host tier. Layer 0 has its experts alone; layer 1's KV, its whole
+    // room and every triplet fill the budget, so layer 1's context stays on the device and layer 0's is the host's.
+    std::vector<std::pair<std::string, size_t>> experts_only;
+    for (const auto & item : inventory()) {
+        if (item.first != "blk.0.attn_q.weight") {
+            experts_only.push_back(item);
+        }
+    }
+    const size_t one_dense = dense_bytes + kv_at_512 + kv_extra_layer + 8 * triplet_bytes;
+    const auto   no_dense  = ggml_sycl::compute_placement_plan(experts_only, one_dense, 0, kv_info(4096), nullptr,
+                                                               n_experts, ggml_sycl::host_ledger_budget());
+    expect_host(
+        "a layer the plan placed no KV for, its dense weights not in the inventory, has its context KV on "
+        "the host",
+        no_dense,
+        no_dense.kv_device.count(0) == 0 && no_dense.get_kv_device(1) == 0 &&
+            no_dense.kv_context_reserve_bytes == kv_extra_layer && device_triplets(no_dense) == 8,
+        kv_at_4096 + slack);
     return ok;
 }
 
@@ -2559,9 +2580,10 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
         ok = false;
     }
 
-    // A host budget the mapped plan and the KV still exceed, as in the B50 run at MemAvailable 49.8 GB: the experts go
-    // back as above and the context is still refused. The load says so, with the shortfall and the MemAvailable that
-    // opens the context: the 29 GiB the budget leaves to the host, plus the plan, plus the KV.
+    // A host budget the mapped plan and the KV still exceed, as in the B50 run at MemAvailable 47,240.9 MB: the experts
+    // go back as above and the context is still refused. The load says so, with the shortfall and the MemAvailable that
+    // opens the context: this load's plus the shortfall, which is the 29 GiB the budget leaves to the host, plus the
+    // plan, plus the KV.
     constexpr size_t          small_budget = size_t(16) << 30;
     constexpr size_t          small_mem    = small_budget + (size_t(29) << 30);
     const double              mb           = 1024.0 * 1024.0;
@@ -2594,6 +2616,80 @@ static bool run_kv_context_host_bytes_keep_experts_mapped_test() {
             small_plan.kv_context_host_bytes, kv_host, sm.host, sm.host_pinned, need, small_budget, small_lines.size(),
             shortfall_text, opens_text, says_short ? "yes" : "no",
             small_lines.empty() ? "none\n" : small_lines[0].c_str());
+        ok = false;
+    }
+
+    // The share term caps the budget at any MemAvailable (host_budget_result::share): MemTotal x pct less the pinned
+    // share. 100 GiB at 90% less 10 GiB pinned is 80 GiB, below the 256 GiB sample's term, so it is the budget; with
+    // 60 GiB pinned the sample's term is the budget, and the share stays the cap past it.
+    constexpr size_t              gib = size_t(1) << 30;
+    ggml_sycl::host_budget_inputs share_in;
+    share_in.total_bytes                    = 100 * gib;
+    share_in.available_bytes                = 256 * gib;
+    share_in.budget_pct                     = 90;
+    share_in.pinned_bytes                   = 10 * gib;
+    const ggml_sycl::host_budget_result shb = ggml_sycl::host_budget_compute(share_in);
+    share_in.available_bytes                = 40 * gib;
+    share_in.pinned_bytes                   = 60 * gib;
+    const ggml_sycl::host_budget_result smb = ggml_sycl::host_budget_compute(share_in);
+    if (shb.share != 80 * gib || shb.budget != shb.share || smb.share != 30 * gib || smb.budget >= smb.share) {
+        printf(
+            "FAIL: the host budget reports its share term: %zu (want %zu, the budget %zu) and %zu (want %zu, above "
+            "the budget %zu)\n",
+            shb.share, 80 * gib, shb.budget, smb.share, 30 * gib, smb.budget);
+        ok = false;
+    }
+
+    // A share cap below the plan and the KV: no MemAvailable opens the context, so the line names the cap and no
+    // MemAvailable. Both when the cap is the budget and when it is above the budget but below the plan and the KV.
+    for (const size_t share : { small_budget, need - 1 }) {
+        std::vector<std::string> lines_seen;
+        {
+            ring_room_case::log_line_counter lines(ring_room_case::kv_shortfall_line);
+            ggml_sycl::placement_kv_info     kv = kv_info(n_ctx_train, true);
+            kv.host_mem_available_pre           = small_mem;
+            kv.host_budget_share                = share;
+            (void) ring_room_case::plan_mapping_of(inventory(), n_exps, kv, b50, small_budget);
+            lines_seen = lines.lines;
+        }
+        char cap_text[128];
+        std::snprintf(cap_text, sizeof(cap_text), "No MemAvailable opens it: the budget's share cap, %.1f MB,",
+                      share / mb);
+        const bool says_cap = lines_seen.size() == 1 && lines_seen[0].find(shortfall_text) != std::string::npos &&
+                              lines_seen[0].find(cap_text) != std::string::npos &&
+                              lines_seen[0].find("MemAvailable at load") == std::string::npos;
+        if (!says_cap) {
+            printf(
+                "FAIL: a share cap of %zu below the plan and the KV (%zu) names the cap (%s) and no MemAvailable: "
+                "%zu line(s); first: %s",
+                share, need, cap_text, lines_seen.size(), lines_seen.empty() ? "none\n" : lines_seen[0].c_str());
+            ok = false;
+        }
+    }
+
+    // A sample at or below the headroom: the budget is what was committed and grants nothing past it, so the context
+    // opens when MemAvailable exceeds the headroom by the shortfall, the headroom plus the plan and the KV less what
+    // was committed.
+    constexpr size_t         exhausted_headroom = size_t(29) << 30;
+    constexpr size_t         exhausted_mem      = size_t(20) << 30;
+    std::vector<std::string> exhausted_lines;
+    {
+        ring_room_case::log_line_counter lines(ring_room_case::kv_shortfall_line);
+        ggml_sycl::placement_kv_info     kv = kv_info(n_ctx_train, true);
+        kv.host_mem_available_pre           = exhausted_mem;
+        kv.host_headroom_exhausted          = true;
+        kv.host_headroom                    = exhausted_headroom;
+        (void) ring_room_case::plan_mapping_of(inventory(), n_exps, kv, b50, small_budget);
+        exhausted_lines = lines.lines;
+    }
+    char exhausted_text[128];
+    std::snprintf(exhausted_text, sizeof(exhausted_text), " at least %.1f MB, against this load's %.1f MB",
+                  (exhausted_headroom + need - small_budget) / mb, exhausted_mem / mb);
+    if (exhausted_lines.size() != 1 || exhausted_lines[0].find(exhausted_text) == std::string::npos) {
+        printf(
+            "FAIL: an exhausted headroom opens the context at the headroom plus the shortfall (%s): %zu line(s); "
+            "first: %s",
+            exhausted_text, exhausted_lines.size(), exhausted_lines.empty() ? "none\n" : exhausted_lines[0].c_str());
         ok = false;
     }
 
@@ -3453,8 +3549,8 @@ static bool run_moe_spread_swap_headroom_lazy_storage_test() {
 
 // The spread swap headroom leaves the context's host-tier KV its room (llama.cpp-fqis): it is held within the budget
 // less that KV, so the KV check after it cannot withdraw a pin the headroom itself overfilled. Block 20 also carries
-// an attention weight, whose one layer of KV, 512 bytes a cell, is on the device at n_ctx 512; no other layer has KV,
-// and the kv info carries no per-layer widths. The context of 16 Mi cells needs 8 GiB, which the device cannot hold,
+// an attention weight, whose one layer of KV, 512 bytes a cell, is on the device at n_ctx 512; the kv info's per-layer
+// truth gives every other slot no K/V of its own. The context of 16 Mi cells needs 8 GiB, which the device cannot hold,
 // and its room is refused (unpriced untyped experts at the training context), so all of it is the host's: 8 GiB and its
 // 6 MiB bound. The host budget holds the plan without headroom, its reserve and that KV. With no context the plan holds
 // all 24 triplets in that room; with the context it holds only those that fit the WEIGHT zone's rounding slack, which
@@ -3487,6 +3583,12 @@ static bool run_moe_spread_swap_headroom_context_host_kv_test() {
         kv.n_ctx_context                = ctx;
         kv.n_ctx_context_is_default     = ctx != 0;
         kv.n_expert_used                = 1;
+        for (int slot = 0; slot < first + n_blocks; ++slot) {
+            const bool attends = slot == first;
+            kv.layer_kind.push_back(attends ? GGML_SYCL_KV_LAYER_FULL : GGML_SYCL_KV_LAYER_SHARED);
+            kv.layer_k_width.push_back(attends ? 128 : 0);
+            kv.layer_v_width.push_back(attends ? 128 : 0);
+        }
         return ggml_sycl::compute_placement_plan(inv, big_budget, 0, kv, nullptr, n_exps, host_budget);
     };
     const size_t bare_planned = with_headroom(plan(0, 64 * gib), 0, bound).host_planned_bytes;
@@ -5094,6 +5196,80 @@ static bool run_single_device_moe_mmid_pool_charge_test() {
         printf(
             "PASS: MoE MMID workspace pool is charged only for a reachable route and an expert type it admits, and a "
             "rejected pool stays out of the runtime re-plan\n");
+    }
+    return ok;
+}
+
+// The context's host-tier KV leaves the MMID device pool its VRAM (llama.cpp-fqis): the pool is charged to the plan
+// after the planner's running remainder was last cut, so the estimate takes it off the VRAM the plan leaves free. One
+// NVFP4 layer with the route open carries a pool, and its one FULL layer's room is refused by a 1% fill, so the
+// context's KV past the 256 KiB at n_ctx 512 has that free VRAM alone. A context that fills it exactly stays on the
+// device; one that also takes the pool's bytes goes to the host, which a fit that counted the pool as free would miss.
+static bool run_kv_context_host_bytes_mmid_pool_test() {
+    constexpr size_t mib    = 1024u * 1024u;
+    constexpr size_t cell   = 512;  // 128 K and 128 V f16 elements a cell
+    constexpr size_t budget = 1024u * mib;
+    const size_t     slack  = ggml_sycl::kv_host_alloc_slack_per_layer;
+
+    const auto & info = ggml_sycl_info();
+    if (info.device_count <= 0) {
+        printf("PASS: the MMID pool's context host-tier KV test skipped with no device\n");
+        return true;
+    }
+    ggml_sycl::test_moe_mmid_route_reachable_override_guard mmid_guard(/*reachable=*/true);
+
+    std::vector<ggml_sycl::placement_tensor_info> inventory = moe_pp_inventory(GGML_TYPE_NVFP4);
+    inventory.push_back({ "blk.0.attn_q.weight", 64 * 1024 });
+    const auto plan_at = [&](uint32_t n_ctx_context) {
+        ggml_sycl::placement_kv_info kv{};
+        kv.n_layer        = 1;
+        kv.n_embd_k_gqa   = 128;
+        kv.n_embd_v_gqa   = 128;
+        kv.n_ctx          = 512;
+        kv.n_ubatch       = 512;
+        kv.n_ctx_context  = n_ctx_context;
+        kv.n_expert_used  = 4;
+        kv.ctx_fill_pct   = 1.0;
+        kv.host_attn_gbps = 30.0;
+        kv.host_split_us  = 0.0;
+        kv.layer_kind     = { GGML_SYCL_KV_LAYER_FULL };
+        kv.layer_k_width  = { 128 };
+        kv.layer_v_width  = { 128 };
+        return ggml_sycl::compute_placement_plan(inventory, budget, 0, kv, nullptr, moe_pp_n_experts,
+                                                 ggml_sycl::host_ledger_budget());
+    };
+
+    const auto   probe     = plan_at(4096);
+    const size_t pool      = probe.moe_mmid_device_pool_bytes;
+    const size_t free_vram = budget > probe.vram_bytes ? budget - probe.vram_bytes : 0;
+    if (pool < cell || free_vram == 0 || probe.kv_context_reserve_bytes != 0 || probe.get_kv_device(0) != 0) {
+        printf(
+            "FAIL: the MMID pool's context host-tier KV: vacuous fixture: pool %zu, free VRAM %zu, held room %zu "
+            "(want 0), kv device %d (want 0)\n",
+            pool, free_vram, probe.kv_context_reserve_bytes, probe.get_kv_device(0));
+        return false;
+    }
+    bool ok = true;
+    for (const bool over : { false, true }) {
+        const uint32_t n_ctx = static_cast<uint32_t>(512 + (over ? free_vram + pool : free_vram) / cell);
+        const auto     plan  = plan_at(n_ctx);
+        const size_t   want  = over ? n_ctx * cell + slack : 0;
+        if (plan.vram_bytes != probe.vram_bytes || plan.moe_mmid_device_pool_bytes != pool ||
+            plan.kv_context_reserve_bytes != 0 || plan.kv_context_host_bytes != want) {
+            printf(
+                "FAIL: the MMID pool's context host-tier KV at n_ctx %u (%s): host-tier KV %zu (want %zu); vram %zu "
+                "(probe %zu), pool %zu (probe %zu), held room %zu\n",
+                n_ctx, over ? "the free VRAM and the pool" : "the free VRAM", plan.kv_context_host_bytes, want,
+                plan.vram_bytes, probe.vram_bytes, plan.moe_mmid_device_pool_bytes, pool,
+                plan.kv_context_reserve_bytes);
+            ok = false;
+        }
+    }
+    if (ok) {
+        printf(
+            "PASS: the context's host-tier KV leaves the MMID device pool (%zu bytes) its VRAM: a context that fills "
+            "the %zu free bytes stays on the device and one that takes the pool's goes to the host\n",
+            pool, free_vram);
     }
     return ok;
 }
@@ -6906,6 +7082,7 @@ int main() {
         mock_ok = run_multi_device_moe_i8_executor_support_test() && mock_ok;
         mock_ok = run_single_device_moe_pp_layout_test() && mock_ok;
         mock_ok = run_single_device_moe_mmid_pool_charge_test() && mock_ok;
+        mock_ok = run_kv_context_host_bytes_mmid_pool_test() && mock_ok;
         mock_ok = run_host_zone_no_growth_bound_test() && mock_ok;
         mock_ok = run_moe_decode_down_phase_split_policy_test() && mock_ok;
         mock_ok = run_multi_device_no_p2p_cohesive_moe_layer_test() && mock_ok;
