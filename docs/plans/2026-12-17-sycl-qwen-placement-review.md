@@ -1,7 +1,9 @@
 # Qwen4 and Qwen3.8 Flash Next on Intel Arc: what to optimize next
 
 Planning review `llama.cpp-iqu9`, against `master` at `124ef342fa`, driver package 26.44.40734.11.
-No new GPU results, policy changes or permission to enable experiments. Short IDs below are `llama.cpp-` issues.
+No policy changes or permission to enable experiments. Short IDs below are `llama.cpp-` issues.
+The [first placement diagnostic](../backend/data/qwen-placement-1ab0542510.md) found no Qwen4 prompt
+streaming despite budgeted ring space. It is not a speed comparison; the matched matrix remains open.
 
 ## Recommendation
 
@@ -55,8 +57,10 @@ make either the critical path. No new quant, context cap, peer access, iGPU or t
 Lead only, one GPU arm at a time. Before running, follow `CLAUDE.md` and the
 [measurement protocol](../backend/sycl-perf-baselines.md): verify device mapping, driver, `uptime`, competing
 processes and kernel health, source oneAPI, take global `GPU.lock` via `scripts/sycl-lock.sh`, check backing
-via `scripts/sycl-host-backing.sh` below 30 GiB after locking and respect the guard's stricter refusal. Monitor
-throughout, stop above about 100 GiB, sample again after 5 s and release. No builders for host timing. Use
+via `scripts/sycl-host-backing.sh` below 30 GiB after locking and respect the guard's stricter refusal.
+Before device access run `bash scripts/sycl-gpu-preflight.sh "level_zero:${CARD:?}"` under the lock; stop
+on failure. A recent journal window and a VALID guard stamp do not exclude earlier resets on this boot.
+Monitor throughout, stop above about 100 GiB, sample again after 5 s and release. No builders for host timing. Use
 `scripts/bench-guard.sh`; require VALID, rc 0, no reset, correct tokens and actual path engagement. Stop on a
 fault, unexpected refusal or SUSPECT. No loops or repeated GPU loads of a test. This survey is directional;
 release requires interleaved paired evidence. Where older ABBA or width instructions require repeated loads,
@@ -71,6 +75,8 @@ Q38=/models/Qwen3.8-Flash-Next-GGUF/exps-IQ4_NL/Qwen3.8-Flash-Next-exps-IQ4_NL-0
 Q4=/models/Qwen4-35B-A3B-Unbound-GGUF-v1.2/Q8_0/Qwen4-35B-A3B-Unbound-Q8_0-00001-of-00002.gguf
 D=docs/backend/data/lazy-reclaim
 arm() {
+    bash scripts/sycl-gpu-preflight.sh "level_zero:${CARD:?}" || return $?
+    if [[ $CARD == 0 ]]; then local -x GGML_SYCL_OP_TIMEOUT_MS=180000; fi
     ONEAPI_DEVICE_SELECTOR="level_zero:${CARD:?}" bash scripts/bench-guard.sh --log "${LOG:?}" --budget 1800 -- \
         bash -c 'exec "$@" >"$0"' "$LOG.out" ./build/bin/llama-completion \
         -m "${MODEL:?}" -f "${PROMPT:?}" -n "${N:?}" --seed 42 --temp 0 -no-cnv --no-display-prompt "$@"
@@ -199,7 +205,7 @@ Respect the [canonical contract](../design/sycl-canonical-memory-architecture.md
 selects execution, loaded layout selects the kernel. Only cost-approved prompt staging, via pinned staging for
 mapped sources. Named residency changes are not per-token weight streaming. Reclaim only ready, unleased
 entries for a shortfall. The [mapped parity result](../backend/sycl-mapped-expert-drop-spike.md) covers the
-measured IQ4_NL layout, not arbitrary Q8_0 or transformed weights. Keep the [lazy reclaim dependencies](2026-11-28-lazy-reclaim-unified-cache.md)
+measured IQ4_NL layout, not arbitrary Q8_0 or transformed weights. Keep the [lazy reclaim dependencies](./2026-11-28-lazy-reclaim-unified-cache.md)
 for `c797`, `twwn`, `jrwt` and `qclr`. Park QSA compaction (`ffmf`) until deep-fill memory merits a format change.
 
 Implementer demonstrates RED then GREEN. Independent tester checks actual route, text, state and failure paths,

@@ -1,0 +1,95 @@
+# Qwen placement on Arc, 2026-12-17: diagnostic only
+
+**No performance verdict.** The B70 Qwen4 plan made room for a prompt ring but the executor streamed
+nothing. Diagnose that mismatch before tuning the ring kernel. The PLE cache had no evictions; enlarging it
+is not the first experiment. Keep the full contexts and existing defaults. The [matched survey](../../plans/2026-12-17-sycl-qwen-placement-review.md)
+(`llama.cpp-rq4e`) remains open. [Selected log lines](qwen-placement-1ab0542510.txt) include both planner passes.
+
+## What ran and why it cannot be scored
+
+`master` `1ab0542510`, build 23093, IntelLLVM 2026.2.1, driver 26.44.40734.11, Linux 7.1.2,
+Core Ultra 7 270K Plus. The B50 Mistral counting and GPT-OSS templated counting controls returned the expected
+sequences (guard VALID, exit 0). These are observations, not a clean-boot qualification. The only new Qwen
+load was **Qwen4 v1.2 Q8_0**, B70 (`level_zero:0`, `0000:04:00.0`), via `scripts/bench-guard.sh` with an
+1800 s budget and a sampling wrapper. Inner arguments, for identification, not an unattended recipe:
+
+```text
+./build/bin/llama-completion -m /models/Qwen4-35B-A3B-Unbound-GGUF-v1.2/Q8_0/Qwen4-35B-A3B-Unbound-Q8_0-00001-of-00002.gguf -f docs/backend/data/lazy-reclaim/deep-prompt.txt -n 64 -no-cnv --seed 42 --temp 0
+```
+
+4,065 prompt tokens, 63 eval steps, cap reached, no EOS observed. Auto micro-batch 512, batch 2,048.
+Prompt echo was on; stdout SHA-256 `969743025fb8040fa64227aaf125f5f149fc63d048da1f6e68fec456c4854f50`
+includes the prompt and a truncated response, not a verified reference. [Fixture](lazy-reclaim/deep-prompt.txt)
+SHA-256 `2a541a51c4e4884e5975f690583bb5f66e23d8f6de7da4620c0f881097eaaa44`.
+Shard sizes 38,232,743,872 and 21,760,487,616 bytes; model hashes and independent pre-run free VRAM not recorded.
+
+- The one-hour journal check was clear, but **the full-boot preflight returned 4** after launch. Earlier xe
+  engine resets include B50 on Dec 17 at 08:45:51 and B70 on Dec 10 at 04:59:47 (local). No new match during
+  these runs. No further GPU loads. A VALID guard header does not supersede the boot check.
+- An unrelated Cargo build started during the run. 349 of 357 samples saw builders. The inner process exited
+  0; the outer script exited 2 after an in-place harness edit during execution disrupted shell parsing.
+  The lock was released; the scheduled post-check was lost. A separate later backing check read 7.5 GiB.
+  Keep launched scripts immutable. Do not use this run for timing, text parity or acceptance.
+- After a clean boot, run `scripts/sycl-gpu-preflight.sh` **before** any device access in addition to the
+  [protocol](../sycl-perf-baselines.md), global lock, backing and guard checks. Use a quiet host. No Qwen4
+  B50 or Qwen3.8 arm was attempted. Qwen3.8 B50 still needs `hfoy`.
+
+## What the counters establish
+
+**Prompt experts (`bajw`).** The final plan budgeted 72.2 MiB (68 slots, two regions) at the cost of
+23 device triplets: 6,604 planned vs 6,627 without that room. Not the preliminary 7,470. The pinned pool
+reported 11.32 GiB of WEIGHT in use at load end. Layers 25 through 38 first reported `ring-unavailable`
+at touch probability 0.06. The end summary was **126 CPU, 0 ring, 0 forced layer-microbatches; 0 windows**.
+This only covers consulted layers. It does not say that all prompt work ran on the CPU, or that all 126
+choices failed for the same reason.
+
+`ggml/src/ggml-sycl/unified-cache.cpp:40499` budgets space. Actual staging needs a graph-local claim
+(`ggml-sycl.cpp:40767,43730,117481`), usable geometry and an in-order queue (`moe-stream-plan.cpp:451`),
+and a successful reservation when selected (`moe-stream-plan.cpp:136`). A different Qwen pack's short
+reserve (`cjbz`) is not proof of this cause. Use `GGML_SYCL_MOE_EXEC_TRACE=1` in a separate diagnostic to
+get the refusal rule (`moe-stream-plan.cpp:832`), full-width decisions and slots actually obtained. Do not
+force a ring or subtract the 72.2 MiB twice. A changed KV path may also change graph splits and ring eligibility.
+
+**KV (`073y`, `m23v`).** Q8_0 lacked a measured CPU rate. The planner declined the extra 25,587.5 MiB
+without costing it; runtime placed 10 layers, 25,600 MiB, on host with CPU attention at 1,048,576 context.
+That is 25 GiB, not the 64 MiB early host-plan KV field. At 4,128 positions the logical payload is about
+101 MiB (`4128 * 25600 B`), not a measurement of resident pages. Sample maxima were 29.15 GiB anonymous
+RSS, 35.01 GiB file RSS, 27.00 GiB VmLck, 27.95 GiB system GPU host backing and 29.68 GiB largest observed
+[xe client resident VRAM](https://docs.kernel.org/gpu/xe/xe-drm-usage-stats.html). These overlap or peak at
+different times. Do not add them or call VmLck GPU backing.
+
+**PLE (`7d45`).** `src/llama-model.cpp:1075` sets `storage_only` for this family;
+`unified-cache.cpp:38349` skips the HOST test. This is the [A12 policy](../../plans/2026-11-14-fmcp-a12-the-qwen-ple-table-is-read-from-storage.md),
+not evidence that RAM was too small or that storage won a cost comparison. The final host plan showed
+95,038,856,704 B left before runtime KV placement. The 21,760,487,424 B table stayed on STORAGE, with a
+2 GiB cache. Whole-process counts: 8,823 hits, 57,257 misses and submissions, **zero evictions**. The
+66,080 lookups include 32 more than `16 * (4065 + 63)`; don't assign them all to generation. Misses can
+include in-flight duplicates. `lazy-gather.cpp` waits on the ticket before returning; there was no exposed
+wait breakdown. A submission is not a physical disk read.
+
+All eight shards of these two packs resolved through mergerfs to XFS on `/mnt/models-ugreen`, USB SSD `sdb`,
+not NVMe. Device-wide sectors read since launch amounted to 46.50 GiB; 46.08 GiB had already been read by
+the sample just after load-end. The process's last sampled `read_bytes` was 207,413,248 B. Neither counter
+isolates PLE. Measure `ple_busy`, hits and submissions by phase with `GGML_SYCL_MOE_IDS_COPY_TRACE=1` before
+considering a placement change. The [Qwen3.8 report](https://raw.githubusercontent.com/QwenLM/Qwen3.8-Flash-Next/refs/heads/main/tech_report.pdf)
+places the embedding at layer two to allow prefetch during layer one; [Qwen4's model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+also specifies layer two. Overlap would require preserving row order, ownership and failure before consumption,
+not simply removing the wait.
+
+**Allocation (`fvtb`).** 408 identical PP warnings reported **one observed delta** of +80 MiB from the
+3,135.6 MiB baseline, not 408 allocations. SCRATCH high water 80.06 MiB, zero zone misses; dequant-f16-src1
+capacity 32 MiB vs planned 8 MiB, zero op growths. Attribute the delta before changing a reservation.
+
+## What can be reused for Qwen3.8
+
+Historical, not new measurements: [QS](lazy-reclaim/baseline-9f4b7c0e3/QS.err) held all 12 attention layers,
+streamed 24,648 MiB in 579 windows and recorded 5,310 evictions and 5,310 admits of expert triplets. Its
+PLE cache had 240 hits, 7,408 misses and zero evictions. [QM0](lazy-reclaim/baseline-d1c44d68e/QM0.err)
+under a forced host limit logged 342 CPU decisions, no windows and 8,572 PLE hits, 56,996 misses, no evictions.
+Different inputs, flags and builds: these demonstrate distinct routes, not the benefit of one over another.
+
+For automatic tiering, compare **load + prompt + transition + decode to the same output horizon** and report
+warm service separately. [Fiddler](https://arxiv.org/html/2402.07033) motivates comparing CPU execution with
+moving selected experts, not adopting its rates. Charge transfers and displaced triplets once; count layers
+still waiting on CPU work. Require unchanged text, default context, actual backing and auto width across
+layer-first, spread and spread+swap. Until then neither the optimal tier nor a speedup has been shown.
