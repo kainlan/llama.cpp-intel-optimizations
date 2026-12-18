@@ -48,6 +48,7 @@ each claim with mutants that must turn it red (its positive controls):
     f16 arm's batched dequant launches took (batched_dequant=);
   - the prose that named the retired staging (moe_stream_phase::stage, reuse_after_readers, stage()) is gone.
 """
+import importlib.machinery
 import importlib.util
 import re
 from pathlib import Path
@@ -60,6 +61,8 @@ def _load_batched_types():
     """The batched-types source contract as a module, for the pins it owns (its file name is not an identifier)."""
     path = Path(__file__).resolve().parent / "test-sycl-moe-pp-batched-types-source.py"
     spec = importlib.util.spec_from_file_location("sycl_moe_pp_batched_types_source", path)
+    if spec is None or not isinstance(spec.loader, importlib.machinery.SourceFileLoader):
+        raise ImportError(f"cannot load source contract: {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -582,7 +585,9 @@ def test_window_begin_feeds_misses_and_note():
 
 def test_window_begin_feeds_misses_and_note_mutants():
     c = claim_window_begin_feeds_misses_and_note
-    note = WB_NOTE_RE.search(norm(PLAN_CPP)).group(0)
+    match = WB_NOTE_RE.search(norm(PLAN_CPP))
+    assert match is not None, "window_begin must feed note_window before mutation"
+    note = match.group(0)
     # The exposed window's hide dropped: misses= would count copies the trace already reports as exposed.
     assert not c(mutate(PLAN_CPP, "*misses = exposed ? 0 : missing;", "*misses = missing;"))
     # The misses never reported.
