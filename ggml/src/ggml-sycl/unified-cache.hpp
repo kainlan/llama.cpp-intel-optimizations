@@ -661,6 +661,14 @@ inline size_t kv_layer_bytes_for_kind(uint8_t  kind,
         [](int32_t, int64_t n_elements) { return static_cast<size_t>(n_elements) * sizeof(ggml_fp16_t); });
 }
 
+// The inventory supplies kind and both widths together, one entry per slot (including shared and host-only
+// slots). Only that complete shape bounds KV. Zero means a legacy or incomplete shape: keep the uniform fallback.
+inline size_t kv_shape_slot_count(const std::vector<uint8_t> &  kind,
+                                  const std::vector<uint32_t> & k_width,
+                                  const std::vector<uint32_t> & v_width) {
+    return kind.size() == k_width.size() && kind.size() == v_width.size() ? kind.size() : 0;
+}
+
 // The KV cache slots that the weight layers [first_layer, last_layer] execute, ascending. `layer_phys` maps a slot to
 // the weight layer (`blk.N`) that executes it (placement_kv_info::layer_phys). An empty map is the identity, so the
 // slots are the layer ids themselves.
@@ -977,6 +985,9 @@ struct placement_kv_info {
             return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,
                                            n_ubatch, n_seq_max, kv_unified, swa_full) +
                    kv_idx_bytes_for_layer_at(slot, ctx);
+        }
+        if (kv_shape_slot_count(layer_kind, layer_k_width, layer_v_width) != 0) {
+            return 0;  // A weight outside the slot table has no KV, even under the identity map.
         }
         return is_swa_layer(static_cast<int>(slot)) ? kv_bytes_per_swa_layer(ctx) : kv_bytes_per_layer(ctx);
     }
@@ -1687,6 +1698,9 @@ struct placement_plan {
                                            planner_swa_full) +
                    kv_idx_size_for_layer(slot);
         }
+        if (kv_shape_slot_count(layer_kind, layer_k_width, layer_v_width) != 0) {
+            return 0;
+        }
         // Fallback: legacy uniform-per-class split (no per-layer truth populated).
         if (kv_per_swa_layer > 0 && slot < swa_layer_mask.size() && swa_layer_mask[slot]) {
             return kv_per_swa_layer;
@@ -1714,8 +1728,12 @@ struct placement_plan {
     // count the indexer twice.
     size_t kv_demand_for_layer(uint32_t slot) const { return kv_size_for_layer(slot); }
 
-    // The number of KV cache slots (a looped model has more slots than weight layers).
+    // The early inventory can include weights past the last slot, and the late one can omit host layers.
+    // Neither placement map defines the slot count when the model supplied it (llama.cpp-e2cg).
     size_t kv_layer_count() const {
+        if (const size_t slots = kv_shape_slot_count(layer_kind, layer_k_width, layer_v_width)) {
+            return slots;
+        }
         size_t n = swa_layer_mask.size();
         for (const auto & [layer_id, _] : kv_device) {
             if (layer_id >= 0) {
