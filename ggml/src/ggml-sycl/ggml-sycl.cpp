@@ -69639,7 +69639,7 @@ static ggml_sycl_mul_mat_f32_small_gemv_env ggml_sycl_mul_mat_f32_small_gemv_env
 struct f32_small_gemv_kernel;
 struct f16_dot4_kernel;
 
-enum class f16_dot4_mode { off, decode, scalar, batched };
+enum class f16_dot4_mode { off, decode, scalar, batched, capture };
 
 static f16_dot4_mode ggml_sycl_f16_dot4_mode() {
     static const auto mode = [] {
@@ -69653,6 +69653,9 @@ static f16_dot4_mode ggml_sycl_f16_dot4_mode() {
         }
         if (value && std::strcmp(value, "batched") == 0) {
             return f16_dot4_mode::batched;
+        }
+        if (value && std::strcmp(value, "capture") == 0) {
+            return f16_dot4_mode::capture;
         }
         return f16_dot4_mode::off;
     }();
@@ -69838,12 +69841,15 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
     };
 
 #if GGML_SYCL_DEQUANT_F16_ARM
-    if (dot4 && ggml_sycl_f16_dot4_mode() == f16_dot4_mode::batched) {
-        // The graph walk already sizes the legacy activation buffer for all planes. Never grow it for this
-        // diagnostic, borrow it off the in-order main stream, or bake its address into a command graph.
-        size_t bytes = 0;
-        if (!stream->is_in_order() || ggml_sycl_graph_recording_active() ||
-            stream->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording ||
+    const auto mode = dot4 ? ggml_sycl_f16_dot4_mode() : f16_dot4_mode::off;
+    if (mode == f16_dot4_mode::batched || mode == f16_dot4_mode::capture) {
+        // The graph walk sizes the activation buffer for all planes. Only the recording thread can
+        // pin that backing in its graph sink. Decline a foreign or partially entered recording.
+        const bool recording = ggml_sycl_graph_recording_this_thread();
+        const bool capturing = stream->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
+        size_t     bytes     = 0;
+        if (!stream->is_in_order() || recording != capturing ||
+            (recording ? mode != f16_dot4_mode::capture : ggml_sycl_graph_recording_active()) ||
             tokens > INT_MAX || reinterpret_cast<uintptr_t>(src0_r.ptr) % 4 != 0 ||
             !ggml_sycl::zone_dequant_f16_region_bytes(ggml_nelements(src1), &bytes) ||
             ctx.dequant_f16_src1_scratch.capacity(ctx.device) < bytes) {
@@ -69860,7 +69866,7 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
             return DnnlGemmWrapper::gemm(ctx, 1, static_cast<int>(tokens), 4, src0_r.ptr, f16, 1, 4, 4, act, f16, 1, 4,
                                                   4 * tokens, c, f32, stream, src0->ne[2], src1->ne[2], 1, {}, "f16_dot4",
                                                   query_only, GGML_SYCL_DNNL_FPMATH_BUILD,
-                                                  GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE);
+                                                  GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE, recording);
         };
         if (!convert || !gemm(true)) {
             return false;
@@ -124602,11 +124608,33 @@ static bool graph_prestage_or_decline(ggml_backend_sycl_context * ctx,
                                       bool                        through_prologue_memo);
 static void graph_refresh_input_tensors(ggml_backend_sycl_context * ctx, const ggml_cgraph * cgraph);
 
+// Unlike the whole-graph key and keyed decode slots, block graphlets and legacy segments
+// do not validate the three dot bindings. Never let either cache capture a matching node,
+// including a cold one that would take the per-channel fallback during recording.
+static bool ggml_sycl_unkeyed_dot4(const ggml_tensor * node) {
+    return ggml_sycl_f16_dot4_mode() != f16_dot4_mode::off && node->src[0] && node->src[1] &&
+           ggml_sycl_f16_dot4_shape(node->src[0], node->src[1], node);
+}
+
+static bool ggml_sycl_has_unkeyed_dot4(const ggml_cgraph * cgraph) {
+    if (ggml_sycl_f16_dot4_mode() != f16_dot4_mode::off) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const auto * node = cgraph->nodes[i];
+            if (node && node->op == GGML_OP_MUL_MAT && ggml_sycl_unkeyed_dot4(node)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool moe_block_graphlet_node_recordable(const ggml_tensor * node) {
     if (!node || ggml_sycl_is_noop(node)) {
         return true;
     }
     switch (node->op) {
+        case GGML_OP_MUL_MAT:
+            return !ggml_sycl_unkeyed_dot4(node);
         case GGML_OP_GET_ROWS:
             // GET_ROWS currently performs host-visible waits in the SYCL path;
             // recording it inside a command graph fails on Level Zero.
@@ -135521,6 +135549,11 @@ normal_dispatch:
         }
 
         if (use_segmented) {
+            if (!moe_segment_keyed && ggml_sycl_has_unkeyed_dot4(cgraph)) {
+                compute_impl_unlocked();
+                record_completion(false);
+                return GGML_STATUS_SUCCESS;
+            }
             bool block_graphlet_executed = false;
             if (cached_is_decode && descriptor_moe_graph_candidates > 0 &&
                 !sycl_ctx->moe_fa_post_prompt_record_pending) {

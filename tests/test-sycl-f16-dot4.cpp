@@ -201,9 +201,8 @@ int main(int argc, char ** argv) {
     const char *      value  = std::getenv("GGML_SYCL_F16_DOT4");
     const std::string mode   = value ? value : "";
     const bool        legacy = mode.empty() || mode == "0";
-    // A recorded batched diagnostic falls through to legacy, and legacy alone does not key rebound buffers.
-    // Require direct submission for both rather than timing a replay of a different route or allocation.
-    const char *      direct = std::getenv("GGML_SYCL_DISABLE_GRAPH");
+    // The legacy baseline does not key rebound buffers. A warmed strided capture must actually replay.
+    const char * direct = std::getenv("GGML_SYCL_DISABLE_GRAPH");
     if ((legacy || mode == "batched") && (!direct || std::strcmp(direct, "1") != 0)) {
         std::fprintf(stderr, "legacy and batched comparisons require GGML_SYCL_DISABLE_GRAPH=1\n");
         return 1;
@@ -218,7 +217,9 @@ int main(int argc, char ** argv) {
                      "use --write-reference FILE with dot4 unset, then --check-reference FILE with dot4 enabled\n");
         return 1;
     }
-    if (!reference.output || !reference.input || (!legacy && mode != "1" && mode != "scalar" && mode != "batched")) {
+    const bool capture = mode == "capture";
+    if (!reference.output || !reference.input || (capture && !reference.input.is_open()) ||
+        (!legacy && mode != "1" && mode != "scalar" && mode != "batched" && !capture)) {
         std::fprintf(stderr, "invalid reference file or GGML_SYCL_F16_DOT4 mode\n");
         return 1;
     }
@@ -238,7 +239,12 @@ int main(int argc, char ** argv) {
     const auto loop    = submissions(csv, "mulmat.onednn_gemm.unbatched,");
     std::printf("mode=%s decode=%zu prefill=%zu batched=%zu loop=%zu\n", mode.c_str(), decode, prefill, batched, loop);
     ok = ok && loop && (decode != 0) == (mode == "1" || mode == "scalar") && (prefill != 0) == (mode == "scalar") &&
-         (batched != 0) == (mode == "batched");
+         (batched != 0) == (mode == "batched" || capture);
+    if (capture) {
+        // A fallback during recording would issue thousands of legacy calls, even with correct output.
+        ok = ok && !ggml_sycl::test_backend_graphs_disabled(backend) && ggml_sycl::test_backend_supports_graphs(backend) &&
+             loop == 85 && batched == 23;
+    }
     if (ggml_sycl::test_backend_graphs_disabled(backend)) {
         // Five passes on two decode widths with two bindings each, three PP widths and one F32 control.
         const size_t expected_loop =

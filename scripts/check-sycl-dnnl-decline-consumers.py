@@ -174,9 +174,13 @@ MAIN_PINS = (
     ("&& ggml_sycl_mul_mat_bf16_onednn(ctx, src0, static_cast<const uint16_t *>(weight.ptr), src1_ddf, dst_ddf, n_vecs, "
      "ldx, ldy, act_bytes)) { return; }", 1),
     ("GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE", 3),
+    # Block graphlet keys carry MoE dispatch identities, not the dot's three bindings.
+    ('case GGML_OP_MUL_MAT: return !ggml_sycl_unkeyed_dot4(node); case GGML_OP_GET_ROWS:', 1),
+    ('if (!moe_segment_keyed && ggml_sycl_has_unkeyed_dot4(cgraph)) { compute_impl_unlocked(); '
+     'record_completion(false); return GGML_STATUS_SUCCESS; }', 1),
     # Dot4: preflight before conversion, and only publish the final event if the batched primitive ran. A
     # declined execute has written scratch alone; return false to the per-channel orchestrator fallback.
-    ('"f16_dot4", query_only, GGML_SYCL_DNNL_FPMATH_BUILD, GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE); }; '
+    ('"f16_dot4", query_only, GGML_SYCL_DNNL_FPMATH_BUILD, GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE, recording); }; '
      'if (!convert || !gemm(true)) { return false; } mark_submitted(); convert(b, act, ggml_nelements(src1), stream); '
      'const auto event = gemm(false); if (!event) { return false; } return finish(*event);', 1),
     # the BF16 grouped prompt arm of MUL_MAT_ID (Inkling 2 Mini Task 24): one gemm per active expert from one lambda,
@@ -212,13 +216,17 @@ MAIN_PINS = (
 # gemm()'s memo of a failed primitive creation: opt-in (the default throws, as every other caller expects), read before
 # the cache is asked, written and declined on a failed creation, and forgotten with the cache. text -> how many.
 GEMM_MEMO_PINS = (
-    ("ggml_sycl_dnnl_create_failure on_create_failure = GGML_SYCL_DNNL_CREATE_FAILURE_THROW) {", 1),
+    ("ggml_sycl_dnnl_create_failure on_create_failure = GGML_SYCL_DNNL_CREATE_FAILURE_THROW, bool cached_only = false) {", 1),
     ("const bool decline_on_create_failure = on_create_failure == GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE; "
      "if (decline_on_create_failure && cache.creation_failed(key, eng)) { return std::nullopt; } "
-     "const DnnlCachedPrimitive * cached = cache.get_or_create(key, eng, a_in_md, b_in_md, c_md, attr); "
+     "const auto warm = cached_only ? cache.recordable(key, eng) : std::nullopt; "
+     "if (cached_only && !warm) { return std::nullopt; } "
+     "const DnnlCachedPrimitive * cached = warm ? &*warm : cache.get_or_create(key, eng, a_in_md, b_in_md, c_md, attr); "
      "if (!cached && decline_on_create_failure) { if (cache.note_creation_failed(key, eng)) {", 1),
     ("op_context ? op_context : \"?\"); } return std::nullopt; } if (!cached) {", 1),
     ("cache_.clear(); failed_.clear();", 1),
+    ("if (it == cache_.end() || !(it->second.engine == eng) || it->second.scratchpad_size != 0) { "
+     "return std::nullopt; } return it->second;", 1),
 )
 OUTPROD_PIN = 'throw ggml_sycl_fallback_error("dnnl_gemm declined in out_prod'
 OUTPROD_GUARD = "if (!DnnlGemmWrapper::gemm("
@@ -800,8 +808,11 @@ def gemm_mutants(files, edit):
                    "            return std::nullopt;\n        }\n")
     memo_return = "            return std::nullopt;\n        }\n\n        if (!cached) {"
     for label, old, new in (
-            ("gemm()'s default declines on a failed creation", "GGML_SYCL_DNNL_CREATE_FAILURE_THROW) {",
-             "GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE) {"),
+            ("gemm()'s default declines on a failed creation", "on_create_failure = GGML_SYCL_DNNL_CREATE_FAILURE_THROW,",
+             "on_create_failure = GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE,"),
+            ("capture accepts a foreign engine", "!(it->second.engine == eng)", "false"),
+            ("capture grows the scratchpad", "it->second.scratchpad_size != 0", "false"),
+            ("cold capture compiles a primitive", "if (cached_only && !warm) {", "if (false && !warm) {"),
             ("gemm() declines for the callers that throw", "on_create_failure == GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE;",
              "on_create_failure != GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE;"),
             ("gemm() retries a remembered failed creation", memo_lookup, ""),

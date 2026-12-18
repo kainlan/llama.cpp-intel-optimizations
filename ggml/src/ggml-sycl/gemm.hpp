@@ -225,6 +225,17 @@ class DnnlPrimitiveCache {
         }
     }
 
+    // Recording must neither JIT nor allocate scratch. Take a value copy under the lock: another
+    // engine can replace the entry immediately after lookup, even between preflight and execution.
+    std::optional<DnnlCachedPrimitive> recordable(const DnnlPrimitiveKey & key, const dnnl::engine & eng) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto                  it = cache_.find(key);
+        if (it == cache_.end() || !(it->second.engine == eng) || it->second.scratchpad_size != 0) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
     // Check if a primitive exists for the given key
     bool has(const DnnlPrimitiveKey & key) const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -398,7 +409,8 @@ class DnnlGemmWrapper {
         const char *                     op_context        = nullptr,
         bool                             query_only        = false,
         ggml_sycl_dnnl_fpmath            fpmath            = GGML_SYCL_DNNL_FPMATH_BUILD,
-        ggml_sycl_dnnl_create_failure    on_create_failure = GGML_SYCL_DNNL_CREATE_FAILURE_THROW) {
+        ggml_sycl_dnnl_create_failure    on_create_failure = GGML_SYCL_DNNL_CREATE_FAILURE_THROW,
+        bool                             cached_only       = false) {
         std::lock_guard<std::mutex> lock(exec_mutex(q));
 
         auto stream = ctx.stream_dnnl(q);
@@ -489,7 +501,11 @@ class DnnlGemmWrapper {
         if (decline_on_create_failure && cache.creation_failed(key, eng)) {
             return std::nullopt;
         }
-        const DnnlCachedPrimitive * cached = cache.get_or_create(key, eng, a_in_md, b_in_md, c_md, attr);
+        const auto warm = cached_only ? cache.recordable(key, eng) : std::nullopt;
+        if (cached_only && !warm) {
+            return std::nullopt;
+        }
+        const DnnlCachedPrimitive * cached = warm ? &*warm : cache.get_or_create(key, eng, a_in_md, b_in_md, c_md, attr);
         if (!cached && decline_on_create_failure) {
             if (cache.note_creation_failed(key, eng)) {
                 GGML_LOG_WARN(
