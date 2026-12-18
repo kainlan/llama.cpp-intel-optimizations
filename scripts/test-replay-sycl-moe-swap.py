@@ -78,6 +78,26 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(rows['3']['no_swap']['host_jobs'], 3)
         self.assertEqual(rows['3']['no_swap']['movement']['transactions'], 0)
 
+    def test_price_includes_startup_pending_and_host_room(self):
+        self.capture([[1, 1], [1, 1]], [[1, 1]] * 3)
+        rows = self.run_cli('--horizons', '1', '3', '--pinned-triplet-bytes', '24', '--host-room-bytes', '47',
+                            '--cost-us', '2', '3', '7', '11')['horizons']
+        first = rows['1']['freeze']['scenario']
+        self.assertEqual(first['movement_us'], 4)
+        self.assertEqual(first['remap_us'], 7)
+        self.assertEqual(first['peak_pinned_bytes'], 48)
+        self.assertFalse(first['fits_host_room'])
+        final = rows['3']['freeze']['scenario']
+        self.assertEqual(final['movement_us'], 10)
+        self.assertEqual(final['remap_us'], 14)
+        self.assertEqual(final['net_us'], -2)
+        self.assertEqual(final['break_even_us_per_job'], 12)
+        self.assertIsNone(rows['3']['no_swap']['scenario']['break_even_us_per_job'])
+        self.assertTrue(rows['3']['no_swap']['scenario']['fits_host_room'])
+        self.run_cli('--cost-us', '2', 'nan', '0', '0', error='finite')
+        self.run_cli('--pinned-triplet-bytes', '19', error='payload')
+        self.run_cli('--host-room-bytes', '100', error='pinned')
+
     def test_prefix_invariance_and_periodic_budget(self):
         prefix = [[1, 1]] * 4
         self.capture([[0, 0]], prefix + [[1, 1]] * 3)

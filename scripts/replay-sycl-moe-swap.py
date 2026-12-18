@@ -14,9 +14,11 @@ the new experts can first hit at t+2. A horizon includes its trailing boundary,
 not a hypothetical drain. PP is not a decode step. Host jobs count layer-steps
 with at least one miss, not actual kernel submissions.
 
-Assume every triplet is swappable, enough transient room and successful moves.
-Route data cannot measure DMA completion, remap cost, lost host room or wall
-time. Compare untraced matched runs including startup before accepting any win.
+Assume every triplet is swappable and all moves succeed. Optional scenario prices
+are exposed completion time per triplet per direction, remap per transaction
+and savings per eliminated layer-job. Do not substitute copy submit time or
+count overlapped work twice. Insufficient room invalidates the scenario rather
+than modeling retries. Compare untraced matched runs before accepting any win.
 """
 
 from __future__ import annotations
@@ -111,6 +113,26 @@ class Movement:
         }
 
 
+def scenario(movement, saved, args):
+    # The high-water batch, not cumulative payload, consumes transient pinned room.
+    result = {}
+    if args.pinned_triplet_bytes is not None:
+        peak = movement.peak * args.pinned_triplet_bytes
+        result['peak_pinned_bytes'] = peak
+        if args.host_room_bytes is not None:
+            result['fits_host_room'] = peak <= args.host_room_bytes
+    if args.cost_us is not None:
+        evict, admit, remap, job = args.cost_us
+        transfer = evict * movement.evicted + admit * movement.admitted
+        mapping = remap * movement.transactions
+        cost = transfer + mapping
+        net = job * saved - cost
+        prefix.require(math.isfinite(net) and math.isfinite(cost), 'scenario price overflow')
+        result.update(movement_us=transfer, remap_us=mapping, net_us=net,
+                      break_even_us_per_job=cost / saved if saved > 0 else None)
+    return result
+
+
 def simulate(policy, slots, prompt, decode, horizons, args):
     resident = [set(range(n)) for n in slots]
     usage = [counts.copy() for counts in prompt]
@@ -167,6 +189,7 @@ def simulate(policy, slots, prompt, decode, horizons, args):
                 'host_jobs': jobs, 'host_jobs_per_step': jobs / step,
                 'jobs_eliminated': eliminated, 'jobs_created': created, 'net_jobs_saved': eliminated - created,
                 'startup': startup, 'movement': movement.snapshot(args.triplet_bytes),
+                'scenario': scenario(movement, eliminated - created, args),
             }
 
 
@@ -187,6 +210,8 @@ def replay(args):
         'prompt_gate': args.prompt_gate, 'startup_cap': args.startup_cap, 'period': args.period, 'cap': args.cap,
         'missing_horizons': sorted(requested - horizons.keys()), 'horizons': horizons,
         'basis': 'simulated unranked spread; all moves succeed; startup = first two decode boundaries',
+        'pinned_triplet_bytes': args.pinned_triplet_bytes, 'host_room_bytes': args.host_room_bytes,
+        'scenario_cost_us': dict(zip(('evict', 'admit', 'remap', 'job'), args.cost_us or [])),
         'measured_migration_ms': None, 'measured_wall_ms': None,
         'decision': 'hold: no measured completion, remap, host-room cost or matched cumulative wall',
     }
@@ -201,9 +226,19 @@ def main():
     parser.add_argument('--period', type=int, default=16, help='capped policy decode period')
     parser.add_argument('--cap', type=int, default=16, help='global pairs per capped periodic boundary')
     parser.add_argument('--startup-cap', type=int, help='global pairs at capped startup (default: same as freeze)')
+    parser.add_argument('--pinned-triplet-bytes', type=int, help='actual host charge including alignment')
+    parser.add_argument('--host-room-bytes', type=int, help='transient room available at every boundary')
+    parser.add_argument('--cost-us', type=float, nargs=4, metavar=('EVICT', 'ADMIT', 'REMAP', 'JOB'),
+                        help='hypothetical non-overlapping costs, not measurements')
     parser.add_argument('--horizons', type=int, nargs='+', default=[32, 128, 512],
                         help='decode steps; actual final step always included')
     args = parser.parse_args()
+    if args.cost_us and any(not math.isfinite(v) or v < 0 for v in args.cost_us):
+        parser.error('--cost-us values must be finite and nonnegative')
+    if args.pinned_triplet_bytes is not None and args.pinned_triplet_bytes < args.triplet_bytes:
+        parser.error('--pinned-triplet-bytes cannot be smaller than the payload')
+    if args.host_room_bytes is not None and (args.pinned_triplet_bytes is None or args.host_room_bytes < 0):
+        parser.error('--host-room-bytes must be nonnegative and requires --pinned-triplet-bytes')
     if not math.isfinite(args.prompt_gate) or args.prompt_gate < 0:
         parser.error('--prompt-gate must be finite and nonnegative')
     if args.triplet_bytes <= 0 or args.period <= 0 or min(args.horizons) <= 0:
