@@ -117,8 +117,32 @@ Qwen4's 10 attention layers run on the CPU today because their 1M-token KV canno
   is that ticket generalized to a model whose KV starts on the host. It is built after 6uon's design note, not beside
   it.
 
-Part B is worth building only if the device executor pays for itself. That is unmeasured for Qwen4: task B0 measures
-it before any design.
+B0 (`u38q`) was inconclusive: [different placement, ring dispatch and generated tokens](../backend/data/qwen-tp42-b70.md)
+prevent scoring the two arms. No automatic layer migration follows from that result.
+
+#### Device loan boundary (`6uon`, model only)
+
+The [host preflight](../../ggml/src/ggml-sycl/tests/kv-loan-preflight.hpp) exercises the reservation
+contract in [test-kv-runtime-demotion](../../ggml/src/ggml-sycl/tests/test-kv-runtime-demotion.cpp).
+The unified cache retains the entire physical extent. A loan changes its contents, not its charge.
+Never return a partially used linear tensor's suffix to the allocator: a padded kernel, restore or
+sequence edit can address it even when the token count is small.
+
+1. At a quiescent boundary check the context and generation. For independently addressable chunks,
+   reserve the union of occupied cells **after edits**, padded reads, indexer re-pool and the complete
+   next write set at fixed offsets. Account K, V and indexer pitches separately, including tail padding.
+   Reject geometry that cannot accommodate a full refill. With contiguous KV, stay static.
+2. Fit whole gate/up/down triplets into the remaining holes, charging each rounded extent. A failed fit
+   leaves that expert on its existing tier. No loan may depend on a future allocation to give KV back.
+3. Before overwriting any borrowed bytes require a durable source for the displaced expert, completed
+   last-use events, a reserved staging and rollback path and successful copies. Only then publish the
+   new generation with its executor assignments, pointer tables and graph invalidations. On failure,
+   retain the old generation and contents. Teardown waits for all consumers and returns the extent once.
+
+The test models disjointness and rejects stale, busy, incomplete or over-budget transitions. It cannot
+prove copy completion, recovery after a partial device write or isolation of live raw tensor pointers.
+There is no production switch or credited memory saving. The default Qwen3.8 context still reserves
+7665 MiB for 12 device layers, and the host guarantee in section 4 is unchanged.
 
 ### Part C: trim the QSA indexer row (small, separate)
 
@@ -133,7 +157,7 @@ The owner selected **1**. Refuse at open if necessary. A ledger charge does not 
 physical pages. A page fault is not a recoverable allocation error: option 2 would require fallible whole-batch
 admission before writes and rollback across KV, indexer and recurrent state.
 
-1. **Guaranteed (today's promise, lazily paid).** The ledger charges the full reservation at open. The
+1. **Guaranteed (today's promise, eagerly backed).** The ledger charges the full reservation at open. The
    llama.cpp-fqis refusal under host-memory pressure stays. To keep the guarantee that filling cannot fail for
    lack of host memory while avoiding the 25.6 GB eager lock would require a separate physical guarantee.
 2. **Opens on what it needs now, grows as it fills.** The ledger charges committed bytes plus a growth margin. The
