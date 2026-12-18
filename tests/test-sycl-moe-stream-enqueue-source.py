@@ -1080,6 +1080,21 @@ def test_graph_claim_coverage_is_diagnostic_only():
                    "op.log->trace >= 1", "ubatch=%", "ubatch_seq_", "new_ubatch", "index_.layers.size()")
 
 
+def test_late_ring_claim_is_opt_in_and_gated_before_reserve():
+    prepare = body(norm(SYCL), "static bool ggml_sycl_moe_stream_prepare(")
+    assert ordered(prepare, 'std::getenv("GGML_SYCL_MOE_EXEC_LATE_CLAIM")', 'std::strcmp(value, "1") == 0',
+                   "if (late_claim) { call.op.late_plan = call.plan; }")
+    phase = norm(PHASE)
+    assert ordered(body(phase, PREPARE_SIG), INDEX_CALL, "late_claim_ = moe_stream_late_prepare(",
+                   "moe_stream_ring_geometry_same(geo, geo_)")
+    assert ordered(body(phase, BEGIN_LAYER_SIG), "st.decision = weigh(cur->second, op);",
+                   "late_claim_ && st.decision.choice == moe_exec_choice::RING", "!(*ccs_ == ccs)",
+                   "op.n_tokens != n_tokens_", "late_plan_.lock().get() != &plan",
+                   "!moe_stream_late_claim(cur->second, op)", "st.decision.choice = moe_exec_choice::CPU;",
+                   RING_STANDS)
+    assert "return late ? nullptr : op.request_loan;" in norm(PLAN_HPP)
+
+
 def test_claimed_weight_stages_for_the_executor():
     assert claim_claimed_weight_stages_for_the_executor(SYCL, PLAN_HPP, PHASE), first_missing(
         "ggml/src/ggml-sycl/ggml-sycl.cpp: whole file (the library claims body is searched in it; the index "
@@ -1543,7 +1558,7 @@ LOAN_CALL = ("moe_stream_loan_on_short_reserve(loan_latch_, device_, bytes_short
              "loan_refusals_, sizer)")
 LOAN_REFUSED_WARN = "== moe_stream_loan_step::REFUSED) { warn_loan_refused(bytes_short); }"
 LOAN_LATCH_CLEAR = "loan_latch_ = moe_stream_loan_latch();"
-LOAN_HOOKS_STORED = ("request_loan_ = op.request_loan;", "loan_refusals_ = op.loan_refusals;")
+LOAN_HOOKS_STORED = ("request_loan_ = moe_stream_reserve_loan(op, late_claim_);", "loan_refusals_ = op.loan_refusals;")
 LOAN_HELPER_SIG = "static inline moe_stream_loan_step moe_stream_loan_on_short_reserve("
 # The helper's steps, in order: nothing to ask, a refusal since the last ask latches, else size the loan from the plan
 # it leaves and ask with what converged, or latch when nothing converges. A null sizer asks with the

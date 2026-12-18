@@ -379,7 +379,7 @@ def check_gemm(text):
     for name, site, result, rtype, want in GEMM_CONSUMERS:
         decl, body = member_body(text, name)
         where = "%s: DnnlGemmWrapper::%s" % (GEMM, name)
-        if body is None:
+        if body is None or decl is None:
             errs.append("%s not found" % where)
             continue
         if not decl.startswith("[[nodiscard]]") or not re.search(r"static\s+%s\s*$" % re.escape(rtype), decl):
@@ -450,7 +450,7 @@ def check_gemm(text):
             errs.append("%s: woq_gemm_batch_mxfp4's 2-D fallback must ask for the scratchpad once before its batch loop" % GEMM)
     for name, rtype in GEMM_FORWARDERS:
         decl, body = member_body(text, name)
-        if body is None:
+        if body is None or decl is None:
             errs.append("%s: DnnlGemmWrapper::%s not found" % (GEMM, name))
         elif not decl.startswith("[[nodiscard]]") or not re.search(r"static\s+%s\s*$" % re.escape(rtype), decl):
             errs.append("%s: DnnlGemmWrapper::%s must be `[[nodiscard]] static %s`" % (GEMM, name, rtype))
@@ -603,6 +603,7 @@ def gemm_mutants(files, edit):
     # decisions: each consumer's, with a wrong result, a wrong site, a negation, and a lost note
     for name, site, result, rtype, want in GEMM_CONSUMERS:
         decl, body = member_body(strip_comments(gt), name)
+        assert body is not None, "mutant anchor: %s's body" % name
         first = GEMM_DECISION.search(body)
         assert first is not None, "mutant anchor: %s's decision" % name
         text = first.group(0)
@@ -723,7 +724,11 @@ def gemm_mutants(files, edit):
         out.append((label, edit_pin(m, pin, new)))
     q4_note = "        ggml_sycl_dnnl_note_engaged(GGML_SYCL_SCRATCHPAD_SITE_DNNL_WOQ_Q4_0);\n"
     q4_late = "        // Every later `return false` is behind us: \"engaged\" means the primitive is about to be submitted.\n" + q4_note
-    q4_decl = GEMM_DECISION.search(member_body(strip_comments(gt), "woq_gemm_q4_0_impl")[1]).group(0)
+    q4_body = member_body(strip_comments(gt), "woq_gemm_q4_0_impl")[1]
+    assert q4_body is not None, 'mutant anchor: missing woq_gemm_q4_0_impl'
+    q4_match = GEMM_DECISION.search(q4_body)
+    assert q4_match is not None, 'mutant anchor: missing Q4_0 decision'
+    q4_decl = q4_match.group(0)
     assert gt.count(q4_late) == 1 and gt.count(q4_decl) >= 1, "mutant anchor: woq_gemm_q4_0_impl's note and decision"
     out.append(("woq_gemm_q4_0_impl notes before its packed staging (the old place)",
                 dict(files, **{g: gt.replace(q4_late, "", 1).replace(q4_decl, q4_decl + "\n" + q4_note, 1)})))
@@ -944,7 +949,7 @@ def load(root):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or '').split("\n")[0])
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
     a = ap.parse_args()
     files = load(a.root)
