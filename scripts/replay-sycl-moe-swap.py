@@ -64,7 +64,7 @@ def read_capture(path):
             last = []
             for layer, counts in enumerate(prompt):
                 # Output gather can trim only earlier PP rows of the final layer.
-                ids = read_ids(stream, t < n_prompt - 1 and layer == layers - 1)
+                ids = read_ids(stream, prefix.can_crop_route(s, t, layer))
                 missing += not ids
                 counts.update(ids)
                 last.append(ids)

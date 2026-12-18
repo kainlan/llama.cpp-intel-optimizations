@@ -15,11 +15,12 @@ struct prompt_routes {
     int32_t              experts;
     std::vector<int32_t> ids;
 
-    prompt_routes(size_t tokens, size_t layers, size_t used, int32_t experts) :
+    prompt_routes(size_t tokens, size_t layers, size_t used, int32_t experts, size_t logical_batch = 0) :
         tokens(tokens),
         layers(layers),
         used(used),
-        experts(experts) {
+        experts(experts),
+        logical_batch(logical_batch ? logical_batch : tokens) {
         if (!tokens || layers < 2 || !used || experts <= 0 || used > size_t(experts) ||
             tokens > ids.max_size() / layers / used) {
             throw std::invalid_argument("invalid prompt route dimensions");
@@ -32,7 +33,9 @@ struct prompt_routes {
             return false;
         }
         if (layer == 0) {
-            if ((next != 0 && next != layers && next != layers - 1) || count > tokens - end) {
+            const bool cropped = next == layers - 1 && end % logical_batch != 0;
+            if ((next != 0 && next != layers && !cropped) || count > tokens - end ||
+                count > logical_batch - end % logical_batch) {
                 return false;
             }
         } else if (layer != next || (count != batch && !(layer == layers - 1 && count == 1))) {
@@ -57,9 +60,11 @@ struct prompt_routes {
         return true;
     }
 
-    bool complete() const { return end == tokens && next == layers; }
+    bool complete_through(size_t position) const { return end == position && next == layers; }
+    bool complete() const { return complete_through(tokens); }
 
   private:
+    size_t logical_batch;
     size_t end   = 0;
     size_t batch = 0;
     size_t next  = 0;

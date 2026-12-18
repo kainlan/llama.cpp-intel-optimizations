@@ -97,6 +97,18 @@ def test_prompt_route_history(tmp_path):
     compare(ref, arm, 2)
 
 
+def test_requested_batch_tail_cannot_be_cropped(tmp_path):
+    ref = capture(tmp_path / 'ref', layers=True)
+    arm = capture(tmp_path / 'arm', replay=True, layers=True)
+    for directory in (ref, arm):
+        path = directory / 'manifest.json'
+        doc = json.loads(path.read_text())
+        doc['settings'].update(batch=1, ubatch=1)
+        path.write_text(json.dumps(doc))
+        (directory / 'prompt-routes.bin').write_bytes(struct.pack('<8i', 1, 2, -1, -1, 0, 3, 1, 3))
+    compare(ref, arm, 2)
+
+
 def test_tie_and_eog(tmp_path):
     report = compare(capture(tmp_path / 'ref'), capture(tmp_path / 'arm', replay=True), 0)
     assert report['first_flip'] is None and report['first_logit_delta'] is None

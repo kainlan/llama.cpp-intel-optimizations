@@ -37,5 +37,19 @@ int main() {
     CHECK(cropped.add(0, 1, data, 2));
     CHECK(cropped.add(1, 1, data, 2));
     CHECK(cropped.complete() && cropped.ids[2] == -1);
+
+    // Five tokens in two logical batches, each split into smaller micro-batches. A later
+    // requested row must not hide a missing final-layer callback at the first boundary.
+    prompt_routes missing(5, 2, 2, 8, 3);
+    CHECK(missing.add(0, 2, data, 2));
+    CHECK(missing.add(0, 1, data, 2));
+    CHECK(!missing.complete_through(3));
+    CHECK(!missing.add(0, 2, data, 2));
+    CHECK(missing.add(1, 1, data, 2));
+    CHECK(missing.complete_through(3));
+    CHECK(!missing.complete_through(4));
+    CHECK(missing.add(0, 2, data, 2));
+    CHECK(missing.add(1, 1, data, 2));
+    CHECK(missing.complete());
     return 0;
 }

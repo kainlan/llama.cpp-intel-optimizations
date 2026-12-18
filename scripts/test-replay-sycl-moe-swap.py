@@ -164,6 +164,10 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(freeze['host_jobs'], int(step))
             self.assertEqual(freeze['jobs_eliminated'], 0)
 
+    def test_missing_requested_intermediate_row(self):
+        self.capture([[1, -1]] * 4 + [[1, 2]], [[1, 0]])
+        self.run_cli(error='invalid or duplicate expert IDs')
+
     def test_uneven_slots_and_short_trace(self):
         self.capture([[0, 0]], [[1, 1]])
         report = self.run_cli(slots=3)

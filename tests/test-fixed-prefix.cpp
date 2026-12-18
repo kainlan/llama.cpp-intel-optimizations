@@ -189,7 +189,7 @@ static void capture(common_params & params, const fs::path & out, const json & r
                 prompt.size() + params.n_predict - 1 <= llama_n_ctx_seq(ctx),
             "empty prompt, invalid shape or insufficient context");
     if (trace_layers) {
-        trace.routes.emplace(prompt.size(), trace.layers.size(), trace.used, trace.experts);
+        trace.routes.emplace(prompt.size(), trace.layers.size(), trace.used, trace.experts, batch_size);
     }
     llama_tokens eog_ids;
     for (llama_token id = 0; id < n_vocab; ++id) {
@@ -229,7 +229,11 @@ static void capture(common_params & params, const fs::path & out, const json & r
     elapsed_us.reserve(steps);
     const auto prefill = clock::now();
     for (size_t pos = 0; pos < prompt.size(); pos += batch_size) {
-        decode(prompt.data() + pos, std::min<size_t>(batch_size, prompt.size() - pos));
+        const size_t count = std::min<size_t>(batch_size, prompt.size() - pos);
+        decode(prompt.data() + pos, count);
+        if (trace.routes) {
+            require(!trace.invalid && trace.routes->complete_through(pos + count), "missing logical batch routes");
+        }
     }
     for (size_t i = 0; i < steps; ++i) {
         if (i > 0) {

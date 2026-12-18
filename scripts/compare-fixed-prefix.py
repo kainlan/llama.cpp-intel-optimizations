@@ -86,6 +86,12 @@ def delta(a, b):
     return {'max_abs': peak, 'rms': math.sqrt(total / len(a))}
 
 
+def can_crop_route(settings, pos, layer):
+    # common_batch_get_one requests the last token of each logical decode, not just the last prompt token.
+    return (layer == settings['layers'] - 1 and pos + 1 < len(settings['prompt']) and
+            (pos + 1) % settings['batch'] != 0)
+
+
 def compare_prompt_routes(ref, arm, settings):
     paths = [directory / 'prompt-routes.bin' for directory in (ref, arm)]
     if not any(path.exists() for path in paths):
@@ -101,7 +107,7 @@ def compare_prompt_routes(ref, arm, settings):
             for layer in range(layers):
                 pair = [list(read(stream, used, 'i')) for stream in (a, b)]
                 for ids in pair:
-                    if layer == layers - 1 and pos < tokens - 1 and ids == [-1] * used:
+                    if can_crop_route(settings, pos, layer) and ids == [-1] * used:
                         continue  # cropped layer, no prediction requested here
                     check_ids(ids, settings['experts'], 'prompt expert')
                     require(len(set(ids)) == used, 'duplicate prompt expert')
