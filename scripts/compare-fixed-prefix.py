@@ -85,6 +85,32 @@ def delta(a, b):
     return {'max_abs': peak, 'rms': math.sqrt(total / len(a))}
 
 
+def compare_prompt_routes(ref, arm, settings):
+    paths = [directory / 'prompt-routes.bin' for directory in (ref, arm)]
+    if not any(path.exists() for path in paths):
+        return None, None  # legacy layers or plain capture
+    layers, used = settings['layers'], settings['used']
+    tokens = len(settings['prompt'])
+    require(layers and all(path.stat().st_size == 4 * tokens * layers * used for path in paths),
+            'missing or malformed prompt routes')
+    first = None
+    last = []
+    with paths[0].open('rb') as a, paths[1].open('rb') as b:
+        for pos in range(tokens):
+            for layer in range(layers):
+                pair = [list(read(stream, used, 'i')) for stream in (a, b)]
+                for ids in pair:
+                    if layer == layers - 1 and pos < tokens - 1 and ids == [-1] * used:
+                        continue  # cropped layer, no prediction requested here
+                    check_ids(ids, settings['experts'], 'prompt expert')
+                    require(len(set(ids)) == used, 'duplicate prompt expert')
+                if first is None and pair[0] != pair[1]:
+                    first = dict(position=pos, layer=layer, reference=pair[0], candidate=pair[1])
+                if pos == tokens - 1:
+                    last.append(pair)
+    return first, last
+
+
 def compare(ref, arm):
     left = manifest(ref, False)
     right = manifest(arm, True)
@@ -93,6 +119,8 @@ def compare(ref, arm):
     s = left['settings']
     report = {'first_flip': None, 'first_logit_delta': None, 'first_layer_delta': None, 'first_route_delta': None,
               'layers_observed': bool(s['layers']), 'eog': left['eog'], 'steps': []}
+    report['first_prompt_route_delta'], last = compare_prompt_routes(ref, arm, s)
+    report['prompt_routes_observed'] = last is not None
     with (ref / 'rows.bin').open('rb') as a, (arm / 'rows.bin').open('rb') as b:
         for i, target in enumerate(left['targets']):
             x, y = read(a, s['vocab']), read(b, s['vocab'])
@@ -111,6 +139,8 @@ def compare(ref, arm):
                     if report['first_layer_delta'] is None:
                         report['first_layer_delta'] = {'step': i, 'layer': layer}
                 rx, ry = [list(read(stream, s['used'], 'i')) for stream in (a, b)]
+                if i == 0 and last is not None:
+                    require(last[layer] == [rx, ry], 'prompt routes disagree with first prediction')
                 for ids in (rx, ry):
                     check_ids(ids, s['experts'], 'expert')
                     require(len(set(ids)) == len(ids), 'duplicate expert')

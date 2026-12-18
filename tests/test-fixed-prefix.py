@@ -39,6 +39,27 @@ def compare(ref, arm, rc):
     return json.loads(run.stdout)
 
 
+def test_prompt_route_history(tmp_path):
+    ref = capture(tmp_path / 'ref', layers=True)
+    arm = capture(tmp_path / 'arm', replay=True, layers=True)
+    rows = [1, 2, -1, -1, 0, 3, 1, 3]
+    a, b = (p / 'prompt-routes.bin' for p in (ref, arm))
+    a.write_bytes(struct.pack('<8i', *rows))
+    compare(ref, arm, 2)
+    b.write_bytes(a.read_bytes())
+    assert compare(ref, arm, 0)['first_prompt_route_delta'] is None
+    b.write_bytes(struct.pack('<8i', 2, 1, *rows[2:]))
+    first = compare(ref, arm, 1)['first_prompt_route_delta']
+    assert first == {'position': 0, 'layer': 0, 'reference': [1, 2], 'candidate': [2, 1]}
+    for index, value in ((0, -1), (0, 2), (0, 4), (2, 1), (4, 2)):
+        bad = rows.copy()
+        bad[index] = value
+        b.write_bytes(struct.pack('<8i', *bad))
+        compare(ref, arm, 2)
+    b.write_bytes(a.read_bytes()[:-1])
+    compare(ref, arm, 2)
+
+
 def test_tie_and_eog(tmp_path):
     report = compare(capture(tmp_path / 'ref'), capture(tmp_path / 'arm', replay=True), 0)
     assert report['first_flip'] is None and report['first_logit_delta'] is None

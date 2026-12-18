@@ -1,16 +1,19 @@
 // Manual, single-load diagnostic. No model-loading CTest. See docs/backend/fixed-prefix.md.
 #include "arg.h"
 #include "common.h"
+#include "fixed-prefix-routes.hpp"
 #include "ggml-backend.h"
 #include "llama.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -39,11 +42,13 @@ struct layer_trace {
         std::vector<int32_t> ids;
     };
 
-    std::vector<layer> layers;
-    int                width   = 0;
-    int                experts = 0;
-    int                used    = 0;
-    bool               invalid = false;
+    std::vector<layer>           layers;
+    std::optional<prompt_routes> routes;
+    std::vector<int32_t>         staging;
+    int                          width   = 0;
+    int                          experts = 0;
+    int                          used    = 0;
+    bool                         invalid = false;
 
     void init(const llama_model * model) {
         width   = llama_model_n_embd_out(model);
@@ -93,7 +98,24 @@ struct layer_trace {
                 return true;
             }
             dst.ids.resize(trace.used);
-            ggml_backend_tensor_get(t, dst.ids.data(), (t->ne[1] - 1) * t->nb[1], trace.used * sizeof(int32_t));
+            if (trace.routes) {
+                // Read the strided view once, not one synchronizing transfer per token.
+                if (t->nb[1] % sizeof(int32_t) || t->nb[1] > size_t(trace.experts) * sizeof(int32_t) ||
+                    size_t(t->ne[1]) > trace.routes->tokens) {
+                    trace.invalid = true;
+                    return true;
+                }
+                const size_t stride = t->nb[1] / sizeof(int32_t);
+                const size_t last   = (t->ne[1] - 1) * stride;
+                trace.staging.resize(last + trace.used);
+                ggml_backend_tensor_get(t, trace.staging.data(), 0, trace.staging.size() * sizeof(int32_t));
+                if (!trace.routes->add(index, t->ne[1], trace.staging.data(), stride)) {
+                    trace.invalid = true;
+                }
+                std::copy_n(trace.staging.data() + last, trace.used, dst.ids.data());
+            } else {
+                ggml_backend_tensor_get(t, dst.ids.data(), (t->ne[1] - 1) * t->nb[1], trace.used * sizeof(int32_t));
+            }
         } else {
             const size_t bytes = trace.width * sizeof(float);
             if (t->type != GGML_TYPE_F32 || t->ne[0] * t->ne[1] != trace.width || t->ne[2] < 1 || t->ne[3] != 1 ||
@@ -149,6 +171,8 @@ static void capture(common_params & params, const fs::path & out, const json & r
         params.cb_eval           = layer_trace::observe;
         params.cb_eval_user_data = &trace;
     }
+    using clock                      = std::chrono::steady_clock;
+    const auto start                 = clock::now();
     params.sampling.backend_sampling = false;
     auto   init                      = common_init_from_params(params);
     auto * ctx                       = init->context();
@@ -164,6 +188,9 @@ static void capture(common_params & params, const fs::path & out, const json & r
     require(n_vocab >= 2 && batch_size > 0 && !prompt.empty() &&
                 prompt.size() + params.n_predict - 1 <= llama_n_ctx_seq(ctx),
             "empty prompt, invalid shape or insufficient context");
+    if (trace_layers) {
+        trace.routes.emplace(prompt.size(), trace.layers.size(), trace.used, trace.experts);
+    }
     llama_tokens eog_ids;
     for (llama_token id = 0; id < n_vocab; ++id) {
         if (llama_vocab_is_eog(vocab, id)) {
@@ -198,6 +225,9 @@ static void capture(common_params & params, const fs::path & out, const json & r
         auto batch = common_batch_get_one(ctx, tokens, count);
         require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
     };
+    std::vector<int64_t> elapsed_us;
+    elapsed_us.reserve(steps);
+    const auto prefill = clock::now();
     for (size_t pos = 0; pos < prompt.size(); pos += batch_size) {
         decode(prompt.data() + pos, std::min<size_t>(batch_size, prompt.size() - pos));
     }
@@ -206,6 +236,17 @@ static void capture(common_params & params, const fs::path & out, const json & r
             decode(&targets[i - 1], 1);  // never feed the candidate's prediction
         }
         const float * logits = llama_get_logits_ith(ctx, -1);
+        elapsed_us.push_back(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - prefill).count());
+        if (trace.routes) {
+            require(!trace.invalid && trace.routes->complete(), "incomplete prompt routes");
+            std::ofstream routes;
+            routes.exceptions(std::ios::badbit | std::ios::failbit);
+            routes.open(out / "prompt-routes.bin", std::ios::binary);
+            routes.write(reinterpret_cast<const char *>(trace.routes->ids.data()),
+                         trace.routes->ids.size() * sizeof(int32_t));
+            routes.close();
+            trace.routes.reset();
+        }
         require(logits && std::all_of(logits, logits + n_vocab, [](float x) { return std::isfinite(x); }),
                 "missing or nonfinite logits");
         greedy.push_back(std::max_element(logits, logits + n_vocab) - logits);
@@ -221,6 +262,8 @@ static void capture(common_params & params, const fs::path & out, const json & r
     rows.close();
     const json manifest = {
         { "version", 1 },
+        { "startup_us", std::chrono::duration_cast<std::chrono::microseconds>(prefill - start).count() },
+        { "elapsed_us", elapsed_us },
         { "settings", settings },
         { "replay", replay },
         { "targets", targets },

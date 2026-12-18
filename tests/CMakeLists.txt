@@ -483,8 +483,9 @@ set_tests_properties(test-llama-context PROPERTIES
 
 llama_build(test-fusion.cpp)
 
-# Single-load manual probe only. Register only the offline comparator fixtures with CTest.
+# The model probe is manual. Only route packing and offline comparisons run under CTest.
 llama_build(test-fixed-prefix.cpp)
+llama_build_and_test(test-fixed-prefix-routes.cpp LABEL "host")
 
 # Gates the results table of test-llama-archs against the log output it shares a stream with
 # (llama.cpp-to9m). Registered unconditionally and outside the block above: it drives the

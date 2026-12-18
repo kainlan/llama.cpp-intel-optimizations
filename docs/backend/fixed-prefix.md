@@ -23,6 +23,16 @@ repeat a GPU load of a test, or run B50 Qwen3.8. Pick **one** mode for both arms
 - `layers`: qwen4exp MoE only. The scheduler splits and synchronizes graphs at callbacks;
   this can change fusion, replay and routing execution. Compare only like instrumentation.
   Use for localization, not proof of the uninstrumented path. Missing evidence is an error.
+  In addition to the prediction rows, `prompt-routes.bin` stores little-endian int32 expert IDs in
+  [input position, layer, rank] order. Every row has `used` entries. The final layer may have no
+  requested output on earlier prompt positions: its entire row is then -1, **not** a route. The
+  comparator reports the first differing prompt route and checks the last position against step 0.
+  Both inputs must have this file or neither (legacy captures). Don't count the last position twice.
+
+The manifest records `startup_us` from initialization to the start of prefill and cumulative
+`elapsed_us` from prefill through each prediction's logits becoming available, using a steady host
+clock. This includes earlier capture I/O and validation, not just model work. The first element
+is time to first logits excluding startup. Report diagnostics separately from untraced benchmarks.
 
 In Bash, initialize `Q38`, `Q4` and `D` as in the linked contract. Create one fresh
 `RUN=$(codescout scratch new measure --owner lead --name fixed-prefix)` per diagnostic pair.
@@ -99,13 +109,13 @@ weaken acceptance for near ties. Read `first_flip` and that step's two ranked ID
 margins and full-vocab max/RMS delta. Step 0 predicts the first continuation; `position` is
 the zero-based **last input** position. `first_layer_delta` and `first_route_delta` are the
 first differing observed step/layer (zero-based), not a causal attribution. Each step reports
-its earliest differing residual and ranked route. The trace samples only the final token of
-prefill and each decode position, not earlier prompt tokens, and records selected expert IDs,
-not host/device execution or expert weights. Null with `layers_observed=false` means unavailable.
+its earliest differing residual and ranked route. Residuals cover only the final token of
+prefill and each decode position. Prompt route IDs cover earlier positions too, not host/device
+execution or expert weights. Null with `layers_observed=false` means unavailable.
 
 `manifest.json` v1 contains the settings, exact prompt, EOG set, target and greedy IDs.
 `rows.bin` is little-endian, one row per prediction: `vocab` float32 logits followed for
 each traced layer by `width` float32 `l_last` residuals and `used` int32 `ffn_moe_topk` IDs.
-Budget `4 * cap * (vocab + layers * (width + used))` bytes per arm. Treat captures as prompt
+Budget `4 * (cap * (vocab + layers * (width + used)) + prompt_length * layers * used)` bytes per arm. Treat captures as prompt
 and model data. Paths are checked, not shard hashes: verify these and all unrecorded flags
 separately. No third-party math package is needed. Offline gate: `python3 -m pytest -q tests/test-fixed-prefix.py`.
