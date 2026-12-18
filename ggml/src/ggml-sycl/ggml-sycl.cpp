@@ -34352,6 +34352,7 @@ static void moe_layer_group_profile_record(const moe_layer_decode_plan &      pl
 }
 
 static thread_local std::unordered_map<int, moe_gate_up_pair> g_moe_gate_up_pairs;
+static thread_local bool                                      g_moe_stream_split_traced = false;
 
 // The one op that may reuse the activation row dst's MUL_MAT_ID copied to
 // host, from the current graph's gate/up scan; see moe_shared_act_sibling_of().
@@ -40818,6 +40819,7 @@ static ggml_sycl::mem_handle ggml_sycl_moe_stream_host_lease(void *             
 
 // Defined after ggml_sycl_moe_pp_onednn_batched_claims_staged_tensor's declaration, which answers it.
 static bool ggml_sycl_moe_stream_library_claims(void * graph_ctx, int layer, ggml_sycl::expert_tensor_role role);
+static void ggml_sycl_moe_stream_trace_split(const ggml_sycl_moe_stream_call & call);
 
 // The layer the stream phase keys `src0` under: its name's layer id when the decision log can hold it, else -1. The
 // phase's begin_layer (through ggml_sycl_moe_stream_prepare) and the staged ring route's find() both take it from here.
@@ -40874,6 +40876,9 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
     call.op.loan_refusals  = ggml_sycl_expert_loan_refusals;
     call.op.decline_layer  = ggml_sycl_moe_exec_decline_layer();
     ggml_sycl_moe_stream_set_window(call.op, ctx.device);
+    if (call.op.log->trace >= 1) {
+        ggml_sycl_moe_stream_trace_split(call);
+    }
     return true;
 }
 
@@ -93271,6 +93276,69 @@ static bool ggml_sycl_moe_pp_direct_reentry_first(int device, moe_pp_batched_ref
     return (seen[device].fetch_or(bit, std::memory_order_relaxed) & bit) == 0;
 }
 
+// Once per graph scan, before the first prompt consultation. The ring index is built once per micro-batch,
+// not once per split. These are the answers this split would give, never replacements for that index. Count
+// tensors by (layer, role), not by expert. Keep no graph or plan references beyond this call.
+static void ggml_sycl_moe_stream_trace_split(const ggml_sycl_moe_stream_call & call) {
+    if (g_moe_stream_split_traced) {
+        return;
+    }
+    g_moe_stream_split_traced = true;
+    struct host_role {
+        int matrices = 0;
+        int mapped   = 0;
+    };
+    std::map<std::pair<int, ggml_sycl::expert_tensor_role>, host_role> host;
+    for (const auto & e : call.plan->entries) {
+        if (!e.on_device && e.expert_id >= 0 && e.layer_id >= 0) {
+            auto & r = host[{ e.layer_id, e.expert_role }];
+            ++r.matrices;
+            r.mapped += !ggml_sycl::placement_plan::host_backing_sizes_weight_zone(e.host_backing);
+        }
+    }
+    size_t registered = 0;
+    int    first      = -1;
+    int    last       = -1;
+    for (const auto & kv : g_moe_gate_up_pairs) {
+        const auto & p = kv.second;
+        registered += (p.gate_weight != nullptr) + (p.up_weight != nullptr) + (p.down_weight != nullptr);
+        first = first < 0 ? kv.first : std::min(first, kv.first);
+        last  = std::max(last, kv.first);
+    }
+    const auto graph = static_cast<unsigned long long>(call.op.graph_seq);
+    size_t     visible = 0;
+    size_t     accepted = 0;
+    for (const auto & kv : host) {
+        const int           layer = kv.first.first;
+        const auto          role  = kv.first.second;
+        const ggml_tensor * w     = ggml_sycl_moe_stream_layer_weight(layer, role);
+        const char *        why   = "missing";
+        if (w != nullptr) {
+            ++visible;
+            if (!ggml_sycl::detail::moe_expert_role_is_streamable(role)) {
+                why = "role";
+            } else if (ggml_sycl_moe_pp_onednn_batched_claims_staged_tensor(*call.plan, w, call.device)) {
+                ++accepted;
+                why = "accepted";
+            } else {
+                why = ggml_sycl_moe_pp_batched_claims_staged_type(w->type) ? "layout-or-plan" : "type-or-route";
+            }
+        }
+        // Include missing roles of a partially registered layer, but not every absent layer on every split.
+        if (g_moe_gate_up_pairs.count(layer) != 0) {
+            GGML_LOG_INFO("[MOE-EXEC-TRACE] split-role dev=%d graph_seq=%llu T=%u layer=%d role=%s host=%d "
+                          "mapped=%d staged=%s\n",
+                          call.device, graph, call.op.n_tokens, layer, ggml_sycl::expert_tensor_role_name(role),
+                          kv.second.matrices, kv.second.mapped, why);
+        }
+    }
+    GGML_LOG_INFO("[MOE-EXEC-TRACE] split dev=%d graph_seq=%llu T=%u entry=%d registered=%zu layers=%d..%d "
+                  "host=%zu host_layers=%d..%d visible=%zu accepted=%zu planned_bytes=%zu\n",
+                  call.device, graph, call.op.n_tokens, call.layer, registered, first, last, host.size(),
+                  host.empty() ? -1 : host.begin()->first.first, host.empty() ? -1 : host.rbegin()->first.first,
+                  visible, accepted, call.plan->moe_stream_ring_reserve_bytes);
+}
+
 // The claim ggml_sycl_mul_mat_id asks, from the device's own cache plan. During a node's second pass on the direct
 // route it answers false for that node's weight, at every site of the pass that asks it.
 static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_tensor * weight, int device) {
@@ -117524,6 +117592,7 @@ static void moe_layer_scan_graph_topology(ggml_backend_sycl_context & sycl_ctx,
                                           bool                        reset_precomputed,
                                           bool                        capture_persistent_descriptors) {
     g_moe_gate_up_pairs.clear();
+    g_moe_stream_split_traced = false;
     if (reset_precomputed) {
         ggml_sycl_moe_precomputed_skip_new_graph();
     }

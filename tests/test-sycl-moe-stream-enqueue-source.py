@@ -1059,6 +1059,23 @@ def claim_claimed_weight_stages_for_the_executor(sycl: str, hpp: str, phase: str
             and INDEX_CALL in body(p, PREPARE_SIG) and p.count("library_claims(") == 0)
 
 
+def test_graph_claim_coverage_is_diagnostic_only():
+    """The graph snapshot can be entirely resident even while prepare indexes later host layers."""
+    source = norm(SYCL)
+    prepare = body(source, "static bool ggml_sycl_moe_stream_prepare(")
+    assert ordered(prepare, LIBRARY_CLAIMS_FILL, "if (call.op.log->trace >= 1)",
+                   "ggml_sycl_moe_stream_trace_split(call);", "return true;")
+    trace = body(source, "static void ggml_sycl_moe_stream_trace_split(const ggml_sycl_moe_stream_call & call) {")
+    assert ordered(trace, "call.plan->entries", "ggml_sycl_moe_stream_layer_weight(",
+                   "ggml_sycl_moe_pp_onednn_batched_claims_staged_tensor(")
+    for field in ("graph_seq=", "T=", "registered=", "visible=", "host=", "mapped=", "type", "layout"):
+        assert field in trace
+    assert not any(token in trace for token in (".wait(", "reserve(", "begin_layer(", "host_lease(", "call.op ="))
+    scan = body(source, "static void moe_layer_scan_graph_topology(")
+    assert ordered(scan, "g_moe_gate_up_pairs.clear();", "g_moe_stream_split_traced = false;", "g_moe_gate_up_pairs[layer]")
+    assert ordered(trace, "if (g_moe_stream_split_traced)", "return;", "g_moe_stream_split_traced = true;")
+
+
 def test_claimed_weight_stages_for_the_executor():
     assert claim_claimed_weight_stages_for_the_executor(SYCL, PLAN_HPP, PHASE), first_missing(
         "ggml/src/ggml-sycl/ggml-sycl.cpp: whole file (the library claims body is searched in it; the index "

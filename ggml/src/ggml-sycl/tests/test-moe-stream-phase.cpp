@@ -663,9 +663,54 @@ void test_phase_holds_g_plan_not_the_region(const placement_plan & plan) {
     }
 }
 
+// A graph-local registry changes independently of the index. Reproduce the diagnostic's two views with
+// the real index builder and boundary predicate; a fresh view must never repair the live index in place.
+void test_graph_split_claims() {
+    placement_plan plan;
+    for (int layer : { 0, 25, 38 }) {
+        for (int e = 0; e < kExperts; ++e) {
+            for (int r = 0; r < 3; ++r) {
+                plan.entries.push_back(
+                    entry(layer, e, kRoles[r], kNames[r], layer != 0 && e == 0, 0, src_bytes(), dst_bytes()));
+            }
+        }
+    }
+    plan.build_index();
+
+    struct split {
+        int                layer;
+        expert_tensor_role missing;
+    } graph = { 0, expert_tensor_role::UNKNOWN };
+
+    const auto claims = [](void * ctx, int layer, expert_tensor_role role) {
+        const auto & s = *static_cast<const split *>(ctx);
+        return layer == s.layer && role != s.missing;
+    };
+    moe_stream_plan_index live;
+    const auto            first = ggml_sycl::moe_stream_plan_ring_geometry(plan, 0, &graph, claims, kWideWindow, &live);
+    CHECK(first.n_slots == 0 && live.layers.size() == 2 && !live.layers.count(0));
+    CHECK(live.layers.at(25).items.size() == 3 && live.layers.at(25).n_streamable == 0);
+
+    graph = { 25, expert_tensor_role::DOWN };
+    CHECK(!ggml_sycl::moe_stream_ubatch_starts(true, graph.layer, 0, 2, 1));
+    const auto partial = ggml_sycl::moe_stream_plan_index_build(plan, 0, &graph, claims, kWideWindow);
+    CHECK(partial.layers.at(25).n_streamable == 2 && !ggml_sycl::moe_stream_layer_claimed(partial.layers.at(25)));
+
+    graph = { 38, expert_tensor_role::UNKNOWN };
+    CHECK(!ggml_sycl::moe_stream_ubatch_starts(true, graph.layer, 25, 3, 2));
+    const auto later = ggml_sycl::moe_stream_plan_index_build(plan, 0, &graph, claims, kWideWindow);
+    CHECK(ggml_sycl::moe_stream_layer_claimed(later.layers.at(38)));
+    CHECK(!ggml_sycl::moe_stream_layer_claimed(live.layers.at(38)));
+    CHECK(ggml_sycl::moe_stream_ubatch_starts(true, graph.layer, 38, 4, 3));
+    const auto next = ggml_sycl::moe_stream_plan_ring_geometry(plan, 0, &graph, claims, kWideWindow, &live);
+    CHECK(ggml_sycl::moe_stream_executor_claims(live.layers.at(38), next));
+    CHECK(!ggml_sycl::moe_stream_executor_claims(live.layers.at(25), next));
+}
+
 }  // namespace
 
 int main() {
+    test_graph_split_claims();
     // ---- the stage table's key: (layer << 32) | (expert << 8) | role ----
     const uint64_t k = ggml_sycl::moe_stream_table_key(1, 5, expert_tensor_role::UP);
     CHECK(k == ((1ull << 32) | (5ull << 8) | static_cast<uint64_t>(static_cast<uint8_t>(expert_tensor_role::UP))));
