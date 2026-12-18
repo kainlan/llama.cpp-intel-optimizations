@@ -1,0 +1,278 @@
+// Manual, single-load diagnostic. No model-loading CTest. See docs/backend/fixed-prefix.md.
+#include "arg.h"
+#include "common.h"
+#include "ggml-backend.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using json   = nlohmann::json;
+namespace fs = std::filesystem;
+
+static void require(bool ok, const char * message) {
+    if (!ok) {
+        throw std::runtime_error(message);
+    }
+}
+
+static int metadata_count(const llama_model * model, const char * key) {
+    char      value[32];
+    const int n = llama_model_meta_val_str(model, key, value, sizeof(value));
+    require(n > 0 && size_t(n) < sizeof(value), "missing qwen4exp expert metadata");
+    return std::stoi(value);
+}
+
+// A callback splits and synchronizes the graph. Keep this off the ordinary logits path.
+// Save just the prediction position (last row of the last micro-batch), not the PP history.
+struct layer_trace {
+    struct layer {
+        std::vector<float>   residual;
+        std::vector<int32_t> ids;
+    };
+
+    std::vector<layer> layers;
+    int                width   = 0;
+    int                experts = 0;
+    int                used    = 0;
+    bool               invalid = false;
+
+    void init(const llama_model * model) {
+        width   = llama_model_n_embd_out(model);
+        experts = metadata_count(model, "qwen4exp.expert_count");
+        used    = metadata_count(model, "qwen4exp.expert_used_count");
+        require(width > 0 && used > 0 && used <= experts, "invalid trace shape");
+        layers.resize(llama_model_n_layer(model));
+        require(!layers.empty(), "missing model layers");
+        for (auto & l : layers) {
+            l.residual.reserve(width);
+            l.ids.reserve(used);
+        }
+    }
+
+    static bool observe(ggml_tensor * t, bool ask, void * user) {
+        auto & trace = *static_cast<layer_trace *>(user);
+        // PP micro-batches with no requested output have empty last-layer tensors.
+        if (trace.layers.empty() || ggml_is_empty(t)) {
+            return false;
+        }
+        int        index = -1;
+        char       extra;
+        const bool route = std::sscanf(t->name, "ffn_moe_topk-%d%c", &index, &extra) == 1;
+        if (!route && std::sscanf(t->name, "l_last-%d%c", &index, &extra) != 1) {
+            return false;
+        }
+        if (ask) {
+            return true;
+        }
+        if (index < 0 || size_t(index) >= trace.layers.size() || !ggml_backend_tensor_has_storage(t)) {
+            trace.invalid = true;
+            return true;
+        }
+        if (route && index == 0) {
+            // Never fill a missing callback from an earlier prompt micro-batch.
+            for (auto & l : trace.layers) {
+                l.residual.clear();
+                l.ids.clear();
+            }
+        }
+        auto & dst = trace.layers[index];
+        if (route) {
+            // Top-k is a strided view of the full argsort. Only the IDs within a row are packed.
+            if (t->type != GGML_TYPE_I32 || t->ne[0] != trace.used || t->ne[1] < 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
+                t->nb[0] != sizeof(int32_t)) {
+                trace.invalid = true;
+                return true;
+            }
+            dst.ids.resize(trace.used);
+            ggml_backend_tensor_get(t, dst.ids.data(), (t->ne[1] - 1) * t->nb[1], trace.used * sizeof(int32_t));
+        } else {
+            const size_t bytes = trace.width * sizeof(float);
+            if (t->type != GGML_TYPE_F32 || t->ne[0] * t->ne[1] != trace.width || t->ne[2] < 1 || t->ne[3] != 1 ||
+                !ggml_is_contiguous(t)) {
+                trace.invalid = true;
+                return true;
+            }
+            dst.residual.resize(trace.width);
+            ggml_backend_tensor_get(t, dst.residual.data(), ggml_nbytes(t) - bytes, bytes);
+        }
+        return true;
+    }
+
+    void write(std::ostream & rows) {
+        require(!invalid, "unexpected layer tensor");
+        for (auto & l : layers) {
+            require(!l.residual.empty() && !l.ids.empty(), "missing layer or route callback");
+            require(std::all_of(l.residual.begin(), l.residual.end(), [](float x) { return std::isfinite(x); }),
+                    "nonfinite layer output");
+            for (auto it = l.ids.begin(); it != l.ids.end(); ++it) {
+                require(*it >= 0 && *it < experts && std::find(l.ids.begin(), it, *it) == it, "invalid expert IDs");
+            }
+            rows.write(reinterpret_cast<const char *>(l.residual.data()), width * sizeof(float));
+            rows.write(reinterpret_cast<const char *>(l.ids.data()), used * sizeof(int32_t));
+            l.residual.clear();
+            l.ids.clear();
+        }
+    }
+};
+
+static llama_tokens replay_ids(const json & ref, const json & settings, const llama_vocab * vocab) {
+    require(ref.at("version") == 1 && ref.at("replay") == false && ref.at("settings") == settings,
+            "reference version, mode, prompt or settings mismatch");
+    const auto & ids = ref.at("targets");
+    require(ids.is_array() && !ids.empty() && ids.size() <= settings.at("cap").get<size_t>() && ids == ref.at("greedy"),
+            "invalid reference history");
+    llama_tokens result;
+    for (const auto & id : ids) {
+        require(id.is_number_unsigned() && id.get<uint64_t>() < uint64_t(llama_vocab_n_tokens(vocab)),
+                "invalid reference token ID");
+        result.push_back(id.get<llama_token>());
+        const bool last = result.size() == ids.size();
+        require(llama_vocab_is_eog(vocab, result.back()) == (last && ref.at("eog").get<bool>()),
+                "invalid reference EOG");
+    }
+    require(ref.at("eog").get<bool>() || result.size() == settings.at("cap").get<size_t>(), "short reference");
+    return result;
+}
+
+static void capture(common_params & params, const fs::path & out, const json & ref, bool trace_layers) {
+    layer_trace trace;
+    if (trace_layers) {
+        params.cb_eval           = layer_trace::observe;
+        params.cb_eval_user_data = &trace;
+    }
+    params.sampling.backend_sampling = false;
+    auto   init                      = common_init_from_params(params);
+    auto * ctx                       = init->context();
+    auto * model                     = init->model();
+    require(ctx && model, "failed to initialize model/context");
+    if (trace_layers) {
+        trace.init(model);  // ignore warmup
+    }
+    const auto *       vocab      = llama_model_get_vocab(model);
+    const int          n_vocab    = llama_vocab_n_tokens(vocab);
+    const llama_tokens prompt     = common_tokenize(ctx, params.prompt, true, true);
+    const int          batch_size = llama_n_batch(ctx);
+    require(n_vocab >= 2 && batch_size > 0 && !prompt.empty() &&
+                prompt.size() + params.n_predict - 1 <= llama_n_ctx_seq(ctx),
+            "empty prompt, invalid shape or insufficient context");
+    llama_tokens eog_ids;
+    for (llama_token id = 0; id < n_vocab; ++id) {
+        if (llama_vocab_is_eog(vocab, id)) {
+            eog_ids.push_back(id);
+        }
+    }
+    const json settings = {
+        { "model",         params.model.path          },
+        { "vocab",         n_vocab                    },
+        { "prompt",        prompt                     },
+        { "cap",           params.n_predict           },
+        { "eog_ids",       eog_ids                    },
+        { "ctx",           llama_n_ctx_seq(ctx)       },
+        { "batch",         batch_size                 },
+        { "ubatch",        llama_n_ubatch(ctx)        },
+        { "threads",       llama_n_threads(ctx)       },
+        { "threads_batch", llama_n_threads_batch(ctx) },
+        { "warmup",        params.warmup              },
+        { "layers",        trace.layers.size()        },
+        { "width",         trace.width                },
+        { "experts",       trace.experts              },
+        { "used",          trace.used                 },
+    };
+    const bool    replay  = !ref.is_null();
+    llama_tokens  targets = replay ? replay_ids(ref, settings, vocab) : llama_tokens{};
+    const size_t  steps   = replay ? targets.size() : size_t(params.n_predict);
+    llama_tokens  greedy;
+    std::ofstream rows;
+    rows.exceptions(std::ios::badbit | std::ios::failbit);
+    rows.open(out / "rows.bin", std::ios::binary);
+    auto decode = [&](const llama_token * tokens, int count) {
+        auto batch = common_batch_get_one(ctx, tokens, count);
+        require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+    };
+    for (size_t pos = 0; pos < prompt.size(); pos += batch_size) {
+        decode(prompt.data() + pos, std::min<size_t>(batch_size, prompt.size() - pos));
+    }
+    for (size_t i = 0; i < steps; ++i) {
+        if (i > 0) {
+            decode(&targets[i - 1], 1);  // never feed the candidate's prediction
+        }
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        require(logits && std::all_of(logits, logits + n_vocab, [](float x) { return std::isfinite(x); }),
+                "missing or nonfinite logits");
+        greedy.push_back(std::max_element(logits, logits + n_vocab) - logits);
+        rows.write(reinterpret_cast<const char *>(logits), n_vocab * sizeof(float));
+        trace.write(rows);
+        if (!replay) {
+            targets.push_back(greedy.back());
+            if (llama_vocab_is_eog(vocab, targets.back())) {
+                break;
+            }
+        }
+    }
+    rows.close();
+    const json manifest = {
+        { "version", 1 },
+        { "settings", settings },
+        { "replay", replay },
+        { "targets", targets },
+        { "greedy", greedy },
+        { "eog", llama_vocab_is_eog(vocab, targets.back()) }
+    };
+    std::ofstream file;
+    file.exceptions(std::ios::badbit | std::ios::failbit);
+    file.open(out / "manifest.json");
+    file << manifest << '\n';
+    file.close();
+    std::fprintf(stderr, "fixed-prefix: %zu input tokens, %zu predictions\n", prompt.size(), targets.size());
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 5 || (std::string(argv[3]) != "plain" && std::string(argv[3]) != "layers")) {
+        std::fprintf(stderr, "usage: %s OUT_DIR REF_DIR_OR_- plain|layers -m MODEL -f PROMPT -n CAP --temp 0 -no-cnv\n",
+                     argv[0]);
+        return 2;
+    }
+    int  status      = 1;
+    bool initialized = false;
+    try {
+        const int one = 1;
+        require(sizeof(float) == 4 && *reinterpret_cast<const unsigned char *>(&one) == 1,
+                "requires little-endian FP32");
+        const fs::path out    = argv[1];
+        const fs::path input  = argv[2];
+        const bool     layers = std::string(argv[3]) == "layers";
+        json           ref;
+        if (input != "-") {
+            ref = json::parse(std::ifstream(input / "manifest.json"));
+            require(ref.is_object(), "invalid reference");
+        }
+        common_init();
+        common_params params;
+        argv[3] = argv[0];
+        require(common_params_parse(argc - 3, argv + 3, params, LLAMA_EXAMPLE_COMPLETION), "invalid parameters");
+        require(params.n_predict > 0 && !params.prompt.empty() && params.sampling.temp == 0 &&
+                    params.conversation_mode == COMMON_CONVERSATION_MODE_DISABLED,
+                "specify a prompt, positive cap, --temp 0 and -no-cnv");
+        require(fs::create_directory(out), "output directory already exists");
+        llama_backend_init();
+        initialized = true;
+        llama_numa_init(params.numa);
+        capture(params, out, ref, layers);
+        status = 0;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "fixed-prefix: %s\n", e.what());
+    }
+    if (initialized) {
+        llama_backend_free();
+    }
+    return status;
+}

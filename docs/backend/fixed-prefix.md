@@ -1,0 +1,93 @@
+# Fixed-prefix Qwen diagnosis (9ob1)
+
+Use `test-fixed-prefix` for a **new, authorized diagnostic**, not a benchmark or a rerun of
+[the placement survey](data/qwen38-matched-1ab0542510.md). The probe loads one model once.
+It tokenizes the raw prompt like non-conversation completion, takes the lowest-ID raw FP32
+argmax (no sampler, penalties, grammar or text round trip), and records through EOG or cap.
+A replay validates the prompt IDs and effective settings, then feeds exactly the reference
+IDs one at a time, even after a different prediction or early candidate EOG. It never feeds
+terminal EOG. A later step is conditional on the reference history, not free generation.
+This cannot recover the original run's logits, prove ordinary completion parity or qualify speed.
+
+## Lead only: one arm per invocation
+
+Build `./scripts/sycl-build.sh test-fixed-prefix` per the repository build protocol. Use a clean
+shell, source `/opt/intel/oneapi/setvars.sh --force`, and follow the full
+[measurement contract](../plans/2026-12-17-sycl-qwen-placement-review.md#measurement-contract).
+Check `uptime`, competing processes, driver/PCI mapping, kernel and disk space first. Save the
+revision, binary and fixture hashes, all-shard identity, environment and placement logs. Match
+threads, cache state, warmup, batch, context and tracing. Stop on any discrepancy. Never loop,
+repeat a GPU load of a test, or run B50 Qwen3.8. Pick **one** mode for both arms:
+
+- `plain`: full-vocabulary logits without an eval callback. No layer or route evidence.
+- `layers`: qwen4exp MoE only. The scheduler splits and synchronizes graphs at callbacks;
+  this can change fusion, replay and routing execution. Compare only like instrumentation.
+  Use for localization, not proof of the uninstrumented path. Missing evidence is an error.
+
+In Bash, initialize `Q38`, `Q4` and `D` as in the linked contract. Create one fresh
+`RUN=$(codescout scratch new measure --owner lead --name fixed-prefix)` per diagnostic pair.
+Choose the reference or replay assignment below independently. Retain the reference between
+arms; inspect it, require valid logs/exit, and obtain authorization for the distinct replay
+before invoking it. Use no other overrides.
+
+```bash
+# 9ob1: B70 default vs spread only; expected 4065 input, ctx 262144, batch 2048 / auto 512.
+MODEL=$Q38 CARD=0 N=640 MODE=layers
+unset GGML_SYCL_MOE_SPREAD_PLACEMENT GGML_SYCL_MOE_SWAP
+OUT=$RUN/default REF=-
+# For the distinct spread arm instead:
+# export GGML_SYCL_MOE_SPREAD_PLACEMENT=1
+# OUT=$RUN/spread REF=$RUN/default
+```
+
+Run the following **once** for the chosen arm. Monitor backing throughout in another terminal
+(`watch -n 1 -x bash -c 'source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib'`); stop above ~100 GiB. Require backing below 30 GiB under lock before device access,
+respect stricter guard refusals, and escalate if not settled within ten minutes. On interruption
+ensure the child has exited before releasing the lock. Stop on fault, reset, refusal or SUSPECT.
+
+```bash
+(
+  source scripts/sycl-lock.sh && source scripts/sycl-host-backing.sh || exit 1
+  lock=/Apps/llama.cpp/GPU.lock holder="prefix-$BASHPID-$(date +%s)"
+  sycl_lock_take "$lock" "$holder" 1 || exit 1
+  trap 'sycl_lock_release "$lock" "$holder" || exit 1' EXIT
+  kb=$(sycl_gpu_host_backing_kb) || exit 1
+  echo "pre: $kb KiB"; (( kb < 30*1024*1024 )) || exit 1
+  export ONEAPI_DEVICE_SELECTOR="level_zero:${CARD:?}"
+  bash scripts/sycl-gpu-preflight.sh "$ONEAPI_DEVICE_SELECTOR" || exit 1
+  [[ $CARD != 0 ]] || export GGML_SYCL_OP_TIMEOUT_MS=180000
+  rc=0
+  bash scripts/bench-guard.sh --log "${OUT:?}.log" --budget 1800 -- \
+    ./build/bin/test-fixed-prefix "$OUT" "${REF:?}" "${MODE:?}" -m "${MODEL:?}" \
+    -f "${D:?}/deep-prompt.txt" -n "${N:?}" --seed 42 --temp 0 -no-cnv --no-display-prompt || rc=$?
+  sleep 5; sycl_gpu_host_backing_gib || exit 1
+  bash scripts/sycl-gpu-preflight.sh "$ONEAPI_DEVICE_SELECTOR" || exit 1
+  sycl_lock_holder_is "$lock" "$holder" || exit 1
+  exit "$rc"
+)
+```
+
+Require inner and outer rc 0, guard VALID and clean pre/post checks; verify actual width,
+placement/slot counts, ring decisions and no unrequested swap. Archive the successful
+captures before scratch cleanup. Compare **offline** after the replay:
+
+```bash
+python3 scripts/compare-fixed-prefix.py "$REF" "$OUT" > "$OUT.compare.json"
+```
+
+Exit 0: numerically equal observed values (signed zeros compare equal). 1: observed drift,
+not necessarily a greedy flip. 2: invalid or unmatched evidence. Do not score divergence or
+weaken acceptance for near ties. Read `first_flip` and that step's two ranked IDs, logits,
+margins and full-vocab max/RMS delta. Step 0 predicts the first continuation; `position` is
+the zero-based **last input** position. `first_layer_delta` and `first_route_delta` are the
+first differing observed step/layer (zero-based), not a causal attribution. Each step reports
+its earliest differing residual and ranked route. The trace samples only the final token of
+prefill and each decode position, not earlier prompt tokens, and records selected expert IDs,
+not host/device execution or expert weights. Null with `layers_observed=false` means unavailable.
+
+`manifest.json` v1 contains the settings, exact prompt, EOG set, target and greedy IDs.
+`rows.bin` is little-endian, one row per prediction: `vocab` float32 logits followed for
+each traced layer by `width` float32 `l_last` residuals and `used` int32 `ffn_moe_topk` IDs.
+Budget `4 * cap * (vocab + layers * (width + used))` bytes per arm. Treat captures as prompt
+and model data. Paths are checked, not shard hashes: verify these and all unrecorded flags
+separately. No third-party math package is needed. Offline gate: `python3 -m pytest -q tests/test-fixed-prefix.py`.

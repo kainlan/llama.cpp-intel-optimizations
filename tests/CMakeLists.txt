@@ -483,6 +483,9 @@ set_tests_properties(test-llama-context PROPERTIES
 
 llama_build(test-fusion.cpp)
 
+# Single-load manual probe only. Register only the offline comparator fixtures with CTest.
+llama_build(test-fixed-prefix.cpp)
+
 # Gates the results table of test-llama-archs against the log output it shares a stream with
 # (llama.cpp-to9m). Registered unconditionally and outside the block above: it drives the
 # emitter in test-archs-table.h directly, so it loads no model, touches no device, and
@@ -2911,6 +2914,14 @@ if (NOT WIN32)
     llama_test_pytest(
         ${LLAMA_PYTHON3}
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-logit-oracle.py
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABEL "sycl;python;script-gate"
+        TIMEOUT 120
+    )
+    llama_test_pytest(
+        ${LLAMA_PYTHON3}
+        NAME test-fixed-prefix-offline
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-fixed-prefix.py
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
         LABEL "sycl;python;script-gate"
         TIMEOUT 120

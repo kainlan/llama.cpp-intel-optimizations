@@ -1,0 +1,137 @@
+"""Offline fixture gate: no model, llama binary, device discovery or third-party math."""
+
+import json
+import math
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'compare-fixed-prefix.py'
+
+
+def capture(path, *, replay=False, flip=False, layers=False):
+    path.mkdir()
+    settings = {'model': 'tiny', 'vocab': 4, 'prompt': [3, 2], 'eog_ids': [3], 'cap': 4, 'ctx': 16, 'batch': 4,
+                'ubatch': 2, 'threads': 1, 'threads_batch': 1, 'warmup': True,
+                'layers': 2 if layers else 0, 'width': 2 if layers else 0,
+                'experts': 4 if layers else 0, 'used': 2 if layers else 0}
+    targets = [0, 1, 3]
+    manifest = {'version': 1, 'settings': settings, 'replay': replay, 'eog': True,
+                'targets': targets, 'greedy': [0, 2, 3] if flip else targets}
+    (path / 'manifest.json').write_text(json.dumps(manifest))
+    rows = [(1, 1, 0, -1), (0, 5, 5.00001 if flip else 4.99999, 1), (0, 1, 2, 3)]
+    with (path / 'rows.bin').open('wb') as out:
+        for i, row in enumerate(rows):
+            out.write(struct.pack('<4f', *row))
+            if layers:
+                out.write(struct.pack('<2f2i', 1, 2, 0, 3))
+                out.write(struct.pack('<2f2i', 1, 3 if flip and i == 0 else 2, 1, 0 if flip and i == 1 else 3))
+    return path
+
+
+def compare(ref, arm, rc):
+    run = subprocess.run([sys.executable, str(SCRIPT), str(ref), str(arm)], capture_output=True, text=True, check=False)
+    assert run.returncode == rc, run.stderr + run.stdout
+    if rc == 2:
+        assert not run.stdout and 'error:' in run.stderr and 'Traceback' not in run.stderr
+        return {}
+    return json.loads(run.stdout)
+
+
+def test_tie_and_eog(tmp_path):
+    report = compare(capture(tmp_path / 'ref'), capture(tmp_path / 'arm', replay=True), 0)
+    assert report['first_flip'] is None and report['first_logit_delta'] is None
+    assert report['steps'][0]['reference'] == {'ids': [0, 1], 'logits': [1, 1], 'margin': 0}
+    assert report['steps'][-1]['target'] == 3
+    assert report['steps'][-1]['position'] == 3
+    assert not report['layers_observed']
+
+
+def test_near_tie_flip_and_teacher_forcing(tmp_path):
+    ref = capture(tmp_path / 'ref', layers=True)
+    arm = capture(tmp_path / 'arm', replay=True, flip=True, layers=True)
+    report = compare(ref, arm, 1)
+    assert report['first_flip'] == report['first_logit_delta'] == 1
+    assert report['first_layer_delta'] == {'step': 0, 'layer': 1}
+    assert report['first_route_delta'] == {'step': 1, 'layer': 1}
+    assert report['steps'][0]['layer_delta']['max_abs'] == 1
+    flip = report['steps'][1]
+    assert flip['target'] == 1 and flip['candidate']['ids'] == [2, 1]
+    assert 0 < flip['reference']['margin'] < 2e-5
+    assert 0 < flip['candidate']['margin'] < 2e-5
+    assert math.isclose(flip['logit_delta']['rms'], 1e-5, rel_tol=0.01)
+    assert flip['route_delta'] == {'layer': 1, 'reference': [1, 3], 'candidate': [1, 0]}
+    assert len(report['steps']) == 3  # candidate did not feed its own prediction
+
+
+def test_nonwinning_logit_drift_is_not_a_match(tmp_path):
+    ref = capture(tmp_path / 'ref')
+    arm = capture(tmp_path / 'arm', replay=True)
+    with (arm / 'rows.bin').open('r+b') as data:
+        data.seek(12)
+        data.write(struct.pack('<f', -9))
+    report = compare(ref, arm, 1)
+    assert report['first_flip'] is None and report['first_logit_delta'] == 0
+    assert report['steps'][0]['logit_delta']['max_abs'] == 8
+
+
+def test_eog_and_context_feasibility(tmp_path):
+    ref = capture(tmp_path / 'ref')
+    arm = capture(tmp_path / 'arm', replay=True)
+    for settings in ({'cap': 16}, {'eog_ids': [0, 3]}, {'eog_ids': [2]}, {'eog_ids': [3, 4]},
+                     {'eog_ids': [3, 3]}, {'ubatch': 5}):
+        for path in (ref, arm):
+            manifest = path / 'manifest.json'
+            doc = json.loads(manifest.read_text())
+            doc['settings'].update({'cap': 4, 'eog_ids': [3]}, **settings)
+            manifest.write_text(json.dumps(doc))
+        compare(ref, arm, 2)
+
+
+def test_candidate_eog_does_not_end_teacher_forcing(tmp_path):
+    ref = capture(tmp_path / 'ref')
+    arm = capture(tmp_path / 'arm', replay=True, flip=True)
+    for path in (ref, arm):
+        manifest = path / 'manifest.json'
+        doc = json.loads(manifest.read_text())
+        doc['settings']['eog_ids'] = [2, 3]
+        manifest.write_text(json.dumps(doc))
+    assert len(compare(ref, arm, 1)['steps']) == 3
+
+
+def test_refuse_invalid_or_unmatched_evidence(tmp_path):
+    ref = capture(tmp_path / 'ref', layers=True)
+    for bad in ('truncated', 'trailing', 'nan', 'inf', 'bad_expert', 'duplicate_expert',
+                'prompt', 'shape', 'greedy', 'wrong_argmax', 'negative', 'oversize',
+                'fractional', 'boolean', 'history', 'short', 'unfinished', 'bad_json'):
+        arm = capture(tmp_path / bad, replay=True, layers=True)
+        corrupt(arm, bad)
+        compare(ref, arm, 2)
+
+
+def corrupt(arm, bad):
+    rows = arm / 'rows.bin'
+    manifest = arm / 'manifest.json'
+    doc = json.loads(manifest.read_text())
+    if bad == 'truncated':
+        rows.write_bytes(rows.read_bytes()[:-1])
+    elif bad == 'trailing':
+        rows.write_bytes(rows.read_bytes() + b'x')
+    elif bad in ('nan', 'inf'):
+        rows.write_bytes(struct.pack('<f', float(bad)) + rows.read_bytes()[4:])
+    elif bad in ('bad_expert', 'duplicate_expert'):
+        rows.write_bytes(rows.read_bytes()[:-4] + struct.pack('<i', 4 if bad == 'bad_expert' else 1))
+    elif bad == 'prompt':
+        doc['settings']['prompt'][0] = 1
+    elif bad == 'shape':
+        doc['settings']['ubatch'] = 1
+    elif bad in ('wrong_argmax', 'greedy'):
+        doc['greedy'][0] = 1 if bad == 'wrong_argmax' else 4
+    elif bad in ('negative', 'oversize', 'fractional', 'boolean', 'history'):
+        doc['targets'][0] = {'negative': -1, 'oversize': 4, 'fractional': 1.1, 'boolean': False, 'history': 1}[bad]
+    elif bad == 'short':
+        doc['targets'].pop()
+    elif bad == 'unfinished':
+        doc['eog'] = False
+    manifest.write_text('{' if bad == 'bad_json' else json.dumps(doc))

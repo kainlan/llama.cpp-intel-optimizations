@@ -1,0 +1,140 @@
+"""Compare test-fixed-prefix captures. Exit 0 exact, 1 observed drift, 2 invalid.
+
+No tolerance, acceptance threshold or implicit truncation to the shorter arm.
+Step 0 predicts the first continuation token from the whole prompt. Position is
+that of the last input token, not the predicted token. See docs/backend/fixed-prefix.md.
+"""
+
+import argparse
+import array
+import json
+import math
+import sys
+from pathlib import Path
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def check_ids(ids, size, name):
+    require(type(ids) is list and ids and all(type(i) is int and 0 <= i < size for i in ids),
+            f'invalid {name} IDs')
+
+
+def manifest(path, replay):
+    doc = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+    require(type(doc['version']) is int and doc['version'] == 1 and doc['replay'] is replay,
+            f'{path}: wrong format or arm')
+    s = doc['settings']
+    require(isinstance(s['model'], str) and s['model'] and type(s['warmup']) is bool, 'invalid settings')
+    for key in ('vocab', 'cap', 'batch', 'ubatch', 'ctx', 'threads', 'threads_batch',
+                'layers', 'width', 'experts', 'used'):
+        require(type(s[key]) is int and 0 <= s[key] <= 2**31 - 1, f'invalid {key}')
+    require(s['vocab'] >= 2 and 0 < s['ubatch'] <= s['batch'] and min(s['threads'], s['threads_batch']) > 0,
+            'invalid shape')
+    if s['layers']:
+        require(s['width'] > 0 and 0 < s['used'] <= s['experts'], 'invalid trace shape')
+    else:
+        require(s['width'] == s['used'] == s['experts'] == 0, 'unexpected trace shape')
+    check_ids(s['prompt'], s['vocab'], 'prompt')
+    for key in ('targets', 'greedy'):
+        check_ids(doc[key], s['vocab'], key)
+    steps = len(doc['targets'])
+    require(steps == len(doc['greedy']) and steps <= s['cap'] and len(s['prompt']) + s['cap'] - 1 <= s['ctx'],
+            'invalid capture length')
+    require(type(doc['eog']) is bool and (doc['eog'] or steps == s['cap']), 'unfinished capture')
+    eog = s['eog_ids']
+    if eog != []:
+        check_ids(eog, s['vocab'], 'EOG')
+    require(sorted(set(eog)) == eog and not set(eog).intersection(doc['targets'][:-1]) and
+            (doc['targets'][-1] in eog) == doc['eog'], 'invalid EOG history')
+    if not replay:
+        require(doc['targets'] == doc['greedy'], 'reference is not greedy')
+    row_size = 4 * (s['vocab'] + s['layers'] * (s['width'] + s['used']))
+    require((path / 'rows.bin').stat().st_size == steps * row_size, f'{path}: truncated or trailing data')
+    return doc
+
+
+def read(stream, count, code='f'):
+    values = array.array(code)
+    require(values.itemsize == 4, 'expected 32-bit float and int')
+    values.fromfile(stream, count)
+    if sys.byteorder != 'little':
+        values.byteswap()
+    if code == 'f':
+        require(all(map(math.isfinite, values)), f'{stream.name}: nonfinite value')
+    return values
+
+
+def top_two(row, greedy):
+    # max returns the lowest ID in a tie, like std::max_element in the probe.
+    first = max(range(len(row)), key=row.__getitem__)
+    require(first == greedy, 'stored greedy ID does not match logits')
+    second = max((i for i in range(len(row)) if i != first), key=row.__getitem__)
+    return {'ids': [first, second], 'logits': [row[first], row[second]], 'margin': row[first] - row[second]}
+
+
+def delta(a, b):
+    peak = total = 0.0
+    for x, y in zip(a, b):
+        diff = abs(x - y)
+        peak = max(peak, diff)
+        total += diff * diff
+    return {'max_abs': peak, 'rms': math.sqrt(total / len(a))}
+
+
+def compare(ref, arm):
+    left = manifest(ref, False)
+    right = manifest(arm, True)
+    for key in ('settings', 'targets', 'eog'):
+        require(left[key] == right[key], f'different {key}: not a matched replay')
+    s = left['settings']
+    report = {'first_flip': None, 'first_logit_delta': None, 'first_layer_delta': None, 'first_route_delta': None,
+              'layers_observed': bool(s['layers']), 'eog': left['eog'], 'steps': []}
+    with (ref / 'rows.bin').open('rb') as a, (arm / 'rows.bin').open('rb') as b:
+        for i, target in enumerate(left['targets']):
+            x, y = read(a, s['vocab']), read(b, s['vocab'])
+            predicted = right['greedy'][i]
+            step = {'step': i, 'position': len(s['prompt']) - 1 + i, 'target': target,
+                    'reference': top_two(x, target), 'candidate': top_two(y, predicted),
+                    'logit_delta': delta(x, y), 'layer_delta': None, 'route_delta': None}
+            if predicted != target and report['first_flip'] is None:
+                report['first_flip'] = i
+            if step['logit_delta']['max_abs'] and report['first_logit_delta'] is None:
+                report['first_logit_delta'] = i
+            for layer in range(s['layers']):
+                x, y = read(a, s['width']), read(b, s['width'])
+                if step['layer_delta'] is None and x != y:
+                    step['layer_delta'] = dict(layer=layer, **delta(x, y))
+                    if report['first_layer_delta'] is None:
+                        report['first_layer_delta'] = {'step': i, 'layer': layer}
+                rx, ry = [list(read(stream, s['used'], 'i')) for stream in (a, b)]
+                for ids in (rx, ry):
+                    check_ids(ids, s['experts'], 'expert')
+                    require(len(set(ids)) == len(ids), 'duplicate expert')
+                if step['route_delta'] is None and rx != ry:
+                    step['route_delta'] = {'layer': layer, 'reference': rx, 'candidate': ry}
+                    if report['first_route_delta'] is None:
+                        report['first_route_delta'] = {'step': i, 'layer': layer}
+            report['steps'].append(step)
+        require(not a.read(1) and not b.read(1), 'trailing data')
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('reference', type=Path)
+    parser.add_argument('candidate', type=Path)
+    args = parser.parse_args()
+    try:
+        report = compare(args.reference, args.candidate)
+    except (ValueError, KeyError, TypeError, EOFError, OSError, OverflowError) as error:
+        parser.error(str(error))
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return int(any(value is not None for name, value in report.items() if name.startswith('first_')))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
