@@ -43,11 +43,21 @@ def overlap(left, right):
 
 def job_chain(jobs, waits):
     compute, gaps, chain, first, gates, before, after = [], [], [], [], [], [], []
-    missing = 0
+    starts, gate_starts, published = [], [], []
+    missing = incomplete = 0
     for j in jobs:
         a, b = j['compute_start'], j['compute_end']
+        ready, signal = j['inputs_ready'], j['signal']
+        if None in (j['submit'], ready, a, b, signal):
+            incomplete += 1
         if a is not None and b is not None:
             compute.append((a, b))
+        if ready is not None and a is not None:
+            starts.append((ready, a))
+            if j['kind'] in ('gate', 'gate_up'):
+                gate_starts.append((ready, a))
+        if b is not None and signal is not None:
+            published.append((b, signal))
     compute = union(compute)
     if waits is not None:
         waits = union(waits)
@@ -81,7 +91,8 @@ def job_chain(jobs, waits):
         return length(spans + first) - length(first)
 
     return {
-        'jobs': len(jobs), 'gaps': gaps, 'missing_pairs': missing,
+        'jobs': len(jobs), 'gaps': gaps, 'missing_pairs': missing, 'incomplete_jobs': incomplete,
+        'pool_start_us': length(starts), 'gate_start_us': length(gate_starts), 'publish_us': length(published),
         'compute_us': length(compute), 'chain_us': length(chain), 'first_gate_us': length(first),
         'residual_us': residual(chain), 'residual_gate_us': residual(gates),
         'residual_before_submit_us': residual(before), 'residual_after_submit_us': residual(after),

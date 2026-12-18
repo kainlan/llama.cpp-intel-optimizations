@@ -82,9 +82,21 @@ class DecodeEdges(unittest.TestCase):
         self.assertEqual(row['gaps'][-1]['b8_us'], 40)
         self.assertEqual(row['gaps'][-1]['compute_us'], 0)
 
+    def test_ready_to_compute_is_not_input_wait(self):
+        lines = [s.replace('compute_start=110us', 'compute_start=119us')
+                 .replace('compute_start=190us', 'compute_start=194us')
+                 .replace('signal=150us', 'signal=154us') for s in TRACE]
+        row, = self.analyze(lines)
+        self.assertEqual(row['pool_start_us'], 13)
+        self.assertEqual(row['gate_start_us'], 13)
+        self.assertEqual(row['publish_us'], 4)
+        self.assertEqual(row['residual_gate_us'], 36)
+        self.assertEqual(row['incomplete_jobs'], 0)
+
     def test_missing_signal_does_not_bridge(self):
         row, = self.analyze([s.replace('signal=150us', 'signal=-') for s in TRACE])
         self.assertEqual((row['missing_pairs'], row['residual_us']), (1, 10))
+        self.assertEqual(row['incomplete_jobs'], 1)
 
     def test_incomplete_or_ambiguous_logs_rejected(self):
         for lines in (TRACE[:-1], TRACE + [JOBS[0]], TRACE[2:], TRACE + [CENSUS[0]], TRACE + [TRACE[6]],
