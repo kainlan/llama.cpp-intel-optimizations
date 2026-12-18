@@ -56,8 +56,27 @@ class DecodeEdges(unittest.TestCase):
         self.assertEqual((row['chain_us'], row['first_gate_us'], row['residual_us']), (120, 90, 30))
         self.assertEqual(row['residual_before_submit_us'], 0)
 
+    def test_batched_reads_and_distinct_source(self):
+        read = '[MOE-SYNC] thread=8 backend=SYCL0 site=host_input split=3 input=a source_split=1 consumer=x'
+        edge, = self.analyze([read, read.replace('input=a', 'input=b')] +
+                             [s.replace('site=copy_src', 'site=host_read') for s in TRACE])[0]['edges']
+        self.assertEqual([r['input'] for r in edge['host_inputs']], ['a', 'b'])
+        self.assertEqual((edge['producer_split'], edge['host_inputs'][0]['source_split']), (2, '1'))
+
+    def test_submit_and_compute_phases_in_residual(self):
+        row, = self.analyze(TRACE[:-1] + [job(3, 2, 'gate_up', 170, 190, 200, 200)])
+        self.assertEqual(row['residual_before_submit_us'], 20)
+        self.assertEqual(row['residual_after_submit_us'], 30)
+        self.assertEqual(row['gaps'][-1]['b8_us'], 40)
+        self.assertEqual(row['gaps'][-1]['compute_us'], 0)
+
+    def test_missing_signal_does_not_bridge(self):
+        row, = self.analyze([s.replace('signal=150us', 'signal=-') for s in TRACE])
+        self.assertEqual((row['missing_pairs'], row['residual_us']), (1, 10))
+
     def test_incomplete_or_ambiguous_logs_rejected(self):
-        for lines in (TRACE[:-1], TRACE + [JOBS[0]], TRACE[2:], TRACE + [CENSUS[0]],
+        for lines in (TRACE[:-1], TRACE + [JOBS[0]], TRACE[2:], TRACE + [CENSUS[0]], TRACE + [TRACE[6]],
+                      [x.replace('submit=30us', 'submit=199us') for x in TRACE],
                       [x.replace('driver_ns=1150000', 'driver_ns=1200000') for x in TRACE]):
             with self.subTest(lines=lines), self.assertRaises(ValueError):
                 self.analyze(lines)

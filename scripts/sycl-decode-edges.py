@@ -42,12 +42,19 @@ def overlap(left, right):
 
 
 def job_chain(jobs, waits):
-    compute, gaps, chain, first, gates, before = [], [], [], [], [], []
+    compute, gaps, chain, first, gates, before, after = [], [], [], [], [], [], []
     missing = 0
     for j in jobs:
         a, b = j['compute_start'], j['compute_end']
         if a is not None and b is not None:
             compute.append((a, b))
+    compute = union(compute)
+    if waits is not None:
+        waits = union(waits)
+
+    def covered(a, b, spans):
+        return sum(max(0, min(b, end) - max(a, start)) for start, end in spans)
+
     for prev, cur in pairwise(jobs):
         a, b, submit = prev['signal'], cur['inputs_ready'], cur['submit']
         if a is None or b is None or submit is None:
@@ -63,8 +70,11 @@ def job_chain(jobs, waits):
         elif gate:
             gates.append((a, b))
         before.append((a, min(b, submit)))
+        after.append((max(a, submit), b))
         gaps.append({'layer': cur['layer'], 'kind': cur['kind'], 'prev_layer': prev['layer'],
                      'prev_kind': prev['kind'], 'first_gate': ple, 'gap_us': b - a,
+                     'signal_us': a, 'ready_us': b, 'compute_us': covered(a, b, compute),
+                     'b8_us': None if waits is None else covered(a, b, waits),
                      'submit_lag_us': submit - a, 'ready_after_submit_us': b - max(a, submit)})
     # Remove the first gate's *time*, not just its row: other jobs can overlap it.
     def residual(spans):
@@ -74,7 +84,7 @@ def job_chain(jobs, waits):
         'jobs': len(jobs), 'gaps': gaps, 'missing_pairs': missing,
         'compute_us': length(compute), 'chain_us': length(chain), 'first_gate_us': length(first),
         'residual_us': residual(chain), 'residual_gate_us': residual(gates),
-        'residual_before_submit_us': residual(before),
+        'residual_before_submit_us': residual(before), 'residual_after_submit_us': residual(after),
         'residual_compute_us': overlap(chain, compute) - overlap(first, compute),
         'residual_b8_us': None if waits is None else overlap(chain, waits) - overlap(first, waits),
         'compute_b8_us': None if waits is None else overlap(compute, waits),
@@ -101,16 +111,24 @@ def analyze(lines, skip=4):
                 raise ValueError('duplicate census; use a single run and submitter')
             closed[token] = int(f['B8'].split('/')[0])
         elif tag == 'CPU-EXPERT-POOL-TRACE':
+            if token in expected:
+                raise ValueError(f'duplicate pool summary for census {token}')
             expected[token] = int(f['stamped'])
         elif tag == 'CPU-EXPERT-POOL-JOB':
             i = int(f['job'])
             if i in jobs[token]:
                 raise ValueError(f'duplicate job {token}/{i}')
             j: dict[str, Any] = {'kind': f['kind'], 'layer': int(f['layer'])}
-            for k in ('submit', 'inputs_ready', 'compute_start', 'compute_end', 'signal'):
+            fields_us = ('submit', 'inputs_ready', 'compute_start', 'compute_end', 'signal')
+            for k in fields_us:
                 j[k] = None if f[k] == '-' else int(f[k].removesuffix('us'))
+            stamps = [j[k] for k in fields_us if j[k] is not None]
+            if stamps != sorted(stamps):
+                raise ValueError(f'invalid job timestamps {token}/{i}')
             jobs[token][i] = j
         elif tag == 'MOE-JOB-CLOCK':
+            if token in clocks:
+                raise ValueError(f'duplicate job clock for census {token}')
             clocks[token] = f['thread'], int(f['t0_ns'])
         else:
             key = f['thread'], f['backend']
@@ -150,7 +168,7 @@ def analyze(lines, skip=4):
             edges = [e for e in waits[token] if e['thread'] == thread]
             if len(edges) != closed[token]:
                 raise ValueError(f'incomplete B8 census {token}: {len(edges)} of {closed[token]}')
-            spans = [((int(e['begin_ns'])-base)/1000, (int(e['end_ns'])-base)/1000) for e in edges]
+            spans = [((int(e['begin_ns']) - base) / 1000, (int(e['end_ns']) - base) / 1000) for e in edges]
         ordered = [jobs[token][i] for i in range(expected[token])]
         result.append(dict(token=token, edges=edges, **job_chain(ordered, spans)))
     if not result:
@@ -164,6 +182,8 @@ def main():
     parser.add_argument('--skip', type=int, default=4, help='discard first N readback censuses (default 4)')
     parser.add_argument('--details', help='write one JSON line per closed census, with individual waits and gaps')
     args = parser.parse_args()
+    if args.skip < 0:
+        parser.error('--skip must be nonnegative')
     try:
         rows = analyze(args.log, args.skip)
     except (KeyError, ValueError) as err:

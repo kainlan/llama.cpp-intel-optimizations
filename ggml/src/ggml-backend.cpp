@@ -2024,9 +2024,39 @@ static long long ggml_backend_trace_ns() {
     return (long long) duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-static void ggml_backend_trace_edge(ggml_backend_t backend, const char * site, ggml_backend_sched_t sched,
-                                    const ggml_backend_sched_split * split, const ggml_tensor * input,
-                                    const ggml_tensor * copy, long long begin, long long end) {
+// Keep tensor labels single-field, including automatically generated names such as "node 3".
+static const char * ggml_backend_trace_name(const ggml_tensor * tensor, char (&name)[GGML_MAX_NAME]) {
+    if (!tensor || !tensor->name[0]) {
+        return "-";
+    }
+    size_t i = 0;
+    for (; i + 1 < sizeof(name) && tensor->name[i]; ++i) {
+        const char c = tensor->name[i];
+        name[i]      = c <= ' ' || c == '=' ? '_' : c;
+    }
+    name[i] = 0;
+    return name;
+}
+
+static void ggml_backend_trace_edge(ggml_backend_t                   backend,
+                                    const char *                     site,
+                                    ggml_backend_sched_t             sched,
+                                    const ggml_backend_sched_split * split,
+                                    const ggml_tensor *              input,
+                                    const ggml_tensor *              copy,
+                                    long long                        begin,
+                                    long long                        end) {
+    // A copy's source may be older than the last graph on this queue. Leaves have no producer split.
+    const int split_id     = split ? (int) (split - sched->splits) : -1;
+    int       source_split = -1;
+    for (int i = split_id - 1; copy && i >= 0; --i) {
+        const auto & graph = sched->splits[i].graph;
+        if (graph.n_nodes &&
+            std::find(graph.nodes, graph.nodes + graph.n_nodes, input) != graph.nodes + graph.n_nodes) {
+            source_split = i;
+            break;
+        }
+    }
     // The scheduler rewrites src[] to point at the copy. Find its first computed reader, not just node zero.
     const ggml_tensor * consumer = nullptr;
     for (int i = 0; split && !consumer && i < split->graph.n_nodes; ++i) {
@@ -2046,12 +2076,15 @@ static void ggml_backend_trace_edge(ggml_backend_t backend, const char * site, g
             alias = "same_addr";
         }
     }
-    GGML_LOG_WARN("[MOE-SYNC] thread=%zu backend=%s site=%s split=%d slot=%d begin_ns=%lld end_ns=%lld "
-                  "input=%s consumer=%s op=%s alias=%s view=%d user=%d\n",
-                  std::hash<std::thread::id>{}(std::this_thread::get_id()), ggml_backend_name(backend), site,
-                  split ? (int) (split - sched->splits) : -1, sched ? sched->cur_copy : -1, begin, end,
-                  input ? input->name : "-", consumer ? consumer->name : "-", consumer ? ggml_op_name(consumer->op) : "-",
-                  alias, input && input->view_src, input && (input->flags & GGML_TENSOR_FLAG_INPUT));
+    char src[GGML_MAX_NAME];
+    char dst[GGML_MAX_NAME];
+    GGML_LOG_WARN(
+        "[MOE-SYNC] thread=%zu backend=%s site=%s split=%d slot=%d begin_ns=%lld end_ns=%lld "
+        "input=%s source_split=%d consumer=%s op=%s alias=%s view=%d user=%d\n",
+        std::hash<std::thread::id>{}(std::this_thread::get_id()), ggml_backend_name(backend), site, split_id,
+        sched ? sched->cur_copy : -1, begin, end, ggml_backend_trace_name(input, src), source_split,
+        ggml_backend_trace_name(consumer, dst), consumer ? ggml_op_name(consumer->op) : "-", alias,
+        input && input->view_src, input && (input->flags & GGML_TENSOR_FLAG_INPUT));
 }
 
 static void ggml_backend_sync_at(ggml_backend_t backend, const char * site, ggml_backend_sched_t sched,
@@ -3197,9 +3230,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (ggml_backend_trace_edges() && !sched->callback_eval && split->graph.n_nodes > 0) {
             const long long end = ggml_backend_trace_ns();
             const ggml_tensor * tail = split->graph.nodes[split->graph.n_nodes - 1];
+            char name[GGML_MAX_NAME];
             GGML_LOG_WARN("[MOE-SPLIT] thread=%zu backend=%s split=%d tail=%s submit_end_ns=%lld\n",
                           std::hash<std::thread::id>{}(std::this_thread::get_id()), ggml_backend_name(split_backend),
-                          split_id, tail->name, end);
+                          split_id, ggml_backend_trace_name(tail, name), end);
         }
 
         // record the event of this split
