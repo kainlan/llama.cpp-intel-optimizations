@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake guard and computing-task exports only. No oneAPI or device needed."""
+"""Offline guard and computing-task fixtures. No oneAPI or device needed."""
 
 import subprocess
 import sys
@@ -13,10 +13,33 @@ vtune-smoke context pci=0000:04:00.0
 vtune-smoke mapped bytes=67108864
 vtune-smoke verified h2d=1 kernels=2 d2h=1
 """
-HEADER = "Computing Task,Computing Task:Count,Computing Task:Total Time\n"
-KERNEL = "'mock'::VtuneSmokeIncrement,2,0.001\n"
-COPIES = "Memcpy H2D,1,0.003\nMemcpy D2H,1,0.003\n"
-REPORT = HEADER + KERNEL + COPIES
+DRIVER_WARNING = (
+    "vtune: Warning: Cannot locate debugging information for file "
+    "`/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1'."
+)
+# xpu-offload hotspots grouped by computing-task. Both copies have the same name.
+TASKS = (
+    "Computing Task\tComputing Task:Total Time\tComputing Task:Average Time\t"
+    "Computing Task:Average Time:Average Time\tComputing Task:Average Time:Median Time\t"
+    "Computing Task:Average Time:Min Time\tComputing Task:Average Time:Max Time\t"
+    "Computing Task:Instance Count\tComputing Task:SIMD Width\tComputing Task:SVM Usage Type\t"
+    "Computing Task:Spill Memory Size\tComputing Task:General Register File Size\t"
+    "Transfer Size\tTransfer Size:Host-to-Device\tTransfer Size:Device-to-Host\t"
+    "Work Size:Global\tWork Size:Local\n"
+)
+H2D = (
+    "zeCommandListAppendMemoryCopy\t0.002626\t0.002626\t0.002626\t0.002626\t0.002626\t0.002626\t"
+    "1\t\t\t0\t0\t67108864\t67108864\t0\t\t\n"
+)
+D2H = (
+    "zeCommandListAppendMemoryCopy\t0.002466\t0.002466\t0.002466\t0.002466\t0.002466\t0.002466\t"
+    "1\t\t\t0\t0\t67108864\t0\t67108864\t\t\n"
+)
+INCREMENT = (
+    "VtuneSmokeIncrement\t0.001339\t0.000669\t0.000669\t0.000669\t0.000655\t0.000684\t"
+    "2\t32\t\t0\t128\t0\t0\t0\t16777216\t1024\n"
+)
+EXPORT = TASKS + H2D + D2H + INCREMENT
 
 
 class GateTest(unittest.TestCase):
@@ -24,7 +47,7 @@ class GateTest(unittest.TestCase):
         self,
         expected,
         log=LOG,
-        report=REPORT,
+        report=EXPORT,
         collect_rc=0,
         report_rc=0,
         diagnostics="",
@@ -54,9 +77,62 @@ class GateTest(unittest.TestCase):
         )
         self.assertIn(expected, result.stdout + result.stderr)
 
-    def test_exact_coverage(self):
-        self.check("PASS")
-        self.check("PASS", report=REPORT.replace(",", "\t"))
+    def test_xpu_offload(self):
+        self.check(
+            "PASS",
+            log=LOG
+            + "vtune: Executing actions 21 % Resolving module symbols  \r"
+            + DRIVER_WARNING
+            + "\r",
+            diagnostics="vtune: Using result path `/dir/r'\n\rvtune: Executing actions 100 % done   \r",
+        )
+        self.check("PASS", report=TASKS + INCREMENT + D2H + H2D)
+        self.check("PASS", report=EXPORT.replace("\t", ","))
+
+    def test_exact_driver_diagnostic(self):
+        for diagnostic in (
+            DRIVER_WARNING.replace("libze_intel_gpu.so.1", "smoke"),
+            DRIVER_WARNING + " More details",
+            DRIVER_WARNING + "\rvtune: Warning: incomplete collection",
+            "vtune: Error: collection failed\n" + DRIVER_WARNING,
+            "vtune: Warning: trace data lost",
+            "VTUNE: WARNING [123]: incomplete trace",
+            "vtune: Fatal: could not save events",
+            "vtune: Trace data incomplete",
+            "Samples missed: 3",
+            "vtune: Executing actions 50 % Generating a report: dropped samples",
+            "Application terminated by signal 9",
+            "# bench-guard: SUSPECT",
+            "vtune: Unknown diagnostic",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.check(
+                    "diagnostic",
+                    log=LOG + DRIVER_WARNING + "\n",
+                    diagnostics=diagnostic,
+                )
+
+    def test_transfer_coverage(self):
+        for bad in (
+            EXPORT.replace(
+                "Transfer Size:Host-to-Device", "Transfer Size:Device-to-Host"
+            ),
+            EXPORT.replace("Transfer Size:Device-to-Host", "Transfer Size:Unknown"),
+            EXPORT.replace("Transfer Size\t", "Computing Task:Count\t"),
+            EXPORT.replace("67108864", "4096", 1),
+            EXPORT.replace("67108864", "4096"),
+            EXPORT.replace("67108864\t67108864\t0", "67108864\t67108864\t1"),
+            EXPORT.replace("67108864\t0\t67108864", "67108864\t0\t"),
+            EXPORT.replace("67108864\t0\t67108864", "67108864\t0\t67108863"),
+            EXPORT.replace("128\t0\t0\t0", "128\t1\t1\t0"),
+            EXPORT.replace("\t2\t32", "\t1\t32"),
+            EXPORT.replace("zeCommandListAppendMemoryCopy", "Memcpy H2D", 1),
+            EXPORT.replace("VtuneSmokeIncrement", "not VtuneSmokeIncrement"),
+            TASKS + H2D + H2D + INCREMENT,
+            TASKS + D2H + D2H + INCREMENT,
+        ):
+            with self.subTest(report=bad):
+                self.check("coverage", report=bad)
 
     def test_pin(self):
         error = "E: Application mmap overlaps an existing Pin mapping\n"
@@ -92,22 +168,23 @@ class GateTest(unittest.TestCase):
     def test_coverage(self):
         for bad in (
             "",
-            HEADER,
-            HEADER + KERNEL,
-            HEADER + COPIES,
-            REPORT.replace("H2D", "D2H"),
-            REPORT.replace("Count", "Count,Computing Task Count").replace(
-                ",0.", ",0,0."
+            TASKS,
+            TASKS + INCREMENT,
+            TASKS + H2D + D2H,
+            # The old mock-only schema cannot prove transferred bytes.
+            (
+                "Computing Task,Computing Task:Count,Computing Task:Total Time\n"
+                "'mock'::VtuneSmokeIncrement,2,0.001\nMemcpy H2D,1,0.003\nMemcpy D2H,1,0.003\n"
             ),
-            REPORT.replace("Count", "Count,Dropped Samples").replace(",0.", ",1,0."),
-            REPORT.replace("Increment", "IncrementOther"),
-            REPORT.replace("Count", "Time"),
-            REPORT.replace(",2,", ",1,"),
-            REPORT.replace(",2,", ",2.5,"),
-            REPORT + KERNEL,
-            REPORT.replace("0.001", "nan"),
-            REPORT.replace("0.003", "0"),
-            REPORT + "truncated\n",
+            EXPORT.replace("Computing Task:SIMD Width", "Computing Task Count"),
+            EXPORT.replace("Computing Task:SIMD Width", "Dropped Samples"),
+            EXPORT.replace("Increment", "IncrementOther"),
+            EXPORT.replace("Instance Count", "Time"),
+            EXPORT.replace("\t2\t32", "\t2.5\t32"),
+            EXPORT + INCREMENT,
+            EXPORT.replace("0.001339", "nan"),
+            EXPORT.replace("0.002626", "0"),
+            EXPORT + "truncated\n",
         ):
             with self.subTest(report=bad):
                 self.check("coverage", report=bad)
