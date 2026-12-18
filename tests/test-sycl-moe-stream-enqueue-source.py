@@ -101,9 +101,21 @@ mutant that must make it fail.
 Pytest-style (module-level test_* functions): registered with llama_test_pytest.
 """
 
-import re
-from sycl_gate import ROOT, body, first_missing, first_present, mutate, norm, ordered, read, strip_comments
+from __future__ import annotations
 
+import re
+
+from sycl_gate import (
+    ROOT,
+    body,
+    first_missing,
+    first_present,
+    mutate,
+    norm,
+    ordered,
+    read,
+    strip_comments,
+)
 
 _PRIVATE_IF_RE = re.compile(
     r"\s*#\s*if(?:\s+defined\s*\(\s*GGML_SYCL_PRIVATE_TESTING\s*\)|def\s+GGML_SYCL_PRIVATE_TESTING)\s*$")
@@ -159,7 +171,7 @@ SYCL_TREE = {
 }
 
 
-def call_args(text: str, name: str) -> list:
+def call_args(text: str, name: str) -> list[str]:
     """The argument text of every call `name(...)` (name ends with "("), parentheses balanced, string literals
     skipped. A definition or declaration matches too; callers pick the shape they expect."""
     out = []
@@ -1961,7 +1973,7 @@ LOAN_WARN_FMT = ("[MOE-EXEC] device %d: stream ring %.1f MiB short and its exper
 LOAN_WARN_EMIT = "log_->sink(log_->sink_ctx, line);"
 
 
-def claim_refused_loan_warns_once(phase: str, tree: dict) -> bool:
+def claim_refused_loan_warns_once(phase: str, tree: dict[str, str]) -> bool:
     """The one WARN per prompt for a loan the short ring did not get (llama.cpp-3460): the helper answers REFUSED once
     per prompt, the branch calls warn_loan_refused for it, and the line goes out through the decision log's sink. A
     loan the boundary refused is gated as lead ruling c-kcyf gates the phase's lines (an explicit ring or a trace),
@@ -2068,7 +2080,7 @@ WARN_CALL = ("if (st.decision.reason == moe_exec_reason::RING_UNAVAILABLE) { "
              "warn_ring_unavailable(op, cur->second); }")
 
 
-def claim_ring_unavailable_diagnostic(phase: str, hpp: str, tree: dict) -> bool:
+def claim_ring_unavailable_diagnostic(phase: str, hpp: str, tree: dict[str, str]) -> bool:
     """Lead ruling c-kcyf: a ring-unavailable answer is explained in the log. The fixed format exists once in the
     backend, carries the rule the helper names and the ring's inputs, and goes out through the decision log's WARN sink;
     the helper names each rule right after testing its condition, in a fixed order: a layer only the plan's backing
@@ -2559,7 +2571,7 @@ STAGE_REPORT = ("const stage_counts n = stage_window(window, moe_stream_window_i
 GONE_TRACES = ("[MOE-EXEC-TRACE] stage layer", "[MOE-EXEC-TRACE] stage layouts")
 
 
-def claim_trace_line(phase: str, tree: dict) -> bool:
+def claim_trace_line(phase: str, tree: dict[str, str]) -> bool:
     """The plan's window trace line (Task 2b of llama.cpp-a2xb) exists once in the backend and goes out through the
     decision log's trace sink, under the trace guard, right after every window stage, with its fields in the format's
     order. It shares the "[MOE-EXEC-TRACE]" prefix with the decision log's note() line ("[MOE-EXEC-TRACE] dev %d layer

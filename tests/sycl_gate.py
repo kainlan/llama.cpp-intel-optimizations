@@ -39,6 +39,8 @@ absent), the CMake reader (cmake_strip, cmake_args, registration, arms_of,
 if_stack_at), the registering function's contract (function_problems), rejects (a
 positive control's check) and tree_tests (the three tree tests each such pin binds).
 """
+from __future__ import annotations
+
 import contextlib
 import linecache
 import os
@@ -48,25 +50,34 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from collections.abc import Callable, Collection, Iterable, Iterator
 from pathlib import Path
+from types import FrameType
 
-_RESULTS = []
+_RESULTS: list[tuple[str, str | None]] = []
 
 
 @contextlib.contextmanager
-def gate(name: str):
+def gate(name: str) -> Iterator[None]:
     try:
         yield
     except Exception as error:  # noqa: BLE001 -- any failure, including a missing anchor, fails this check
-        frame = traceback.extract_tb(error.__traceback__)[-1]
-        location = "line %d: %s" % (frame.lineno, (frame.line or "").strip())
+        tb = error.__traceback__
+        location, operands = "line ?", ""
+        if tb is not None:
+            summary = traceback.extract_tb(tb)[-1]
+            while tb.tb_next is not None:
+                tb = tb.tb_next
+            start = summary.lineno if summary.lineno is not None else tb.tb_lineno
+            location = f"line {start}: {(summary.line or '').strip()}"
+            operands = _operands(tb.tb_frame, summary, start)
         detail = str(error) or type(error).__name__
-        _RESULTS.append((name, "%s -- %s: %s%s" % (location, type(error).__name__, detail, _operands(error))))
+        _RESULTS.append((name, f"{location} -- {type(error).__name__}: {detail}{operands}"))
     else:
         _RESULTS.append((name, None))
 
 
-def _operands(error: BaseException) -> str:
+def _operands(frame: FrameType, summary: traceback.FrameSummary, start: int) -> str:
     """A bare `assert token in text` says nothing about WHICH token failed inside a loop, so list the
     short str/int/bool names the failing statement mentions.
 
@@ -76,14 +87,9 @@ def _operands(error: BaseException) -> str:
     module scope would report whatever a stale module-level variable of the same name last held, blaming the
     wrong needle. Those names are left out rather than guessed.
     """
-    tb = error.__traceback__
-    while tb.tb_next is not None:
-        tb = tb.tb_next
-    summary = traceback.extract_tb(error.__traceback__)[-1]
     lines = [linecache.getline(summary.filename, number)
-             for number in range(summary.lineno, (getattr(summary, "end_lineno", None) or summary.lineno) + 1)]
+             for number in range(start, (getattr(summary, "end_lineno", None) or start) + 1)]
     statement = "".join(lines) or summary.line or ""
-    frame = tb.tb_frame
     scope = dict(frame.f_globals)
     scope.update(frame.f_locals)
     bound_here = set()
@@ -109,7 +115,7 @@ def _operands(error: BaseException) -> str:
     return "  [%s]" % ", ".join(shown) if shown else ""
 
 
-def failures() -> list:
+def failures() -> list[tuple[str, str]]:
     return [(name, why) for name, why in _RESULTS if why is not None]
 
 
@@ -134,7 +140,7 @@ def finish(pass_message: str = "", min_checks: int = 1) -> None:
         print(pass_message)
 
 
-def run_without_source(script: str):
+def run_without_source(script: str) -> tuple[int, str]:
     """Run a copy of the gate `script` in a tree that lacks the sources it pins: (exit status, stdout + stderr).
 
     The copy sits in tmp/tests/ with this module beside it, so `../ggml/...` does not exist for it. A gate that pins a
@@ -199,7 +205,7 @@ _LEXEME_RE = re.compile(
 
 def strip_comments(src: str) -> str:
     """`src` with comments blanked (their line breaks kept) and string and character literals left whole."""
-    def repl(m: re.Match) -> str:
+    def repl(m: re.Match[str]) -> str:
         tok = m.group(0)
         if tok[0] in "\"'":
             return tok
@@ -389,7 +395,7 @@ def resolve_mutants(raw: str) -> str:
 # pin passes its own file list, function name, guarding block, CMake path and clause table.
 
 
-def tree_texts(files) -> dict:
+def tree_texts(files: Iterable[str]) -> dict[str, str]:
     """Each file's raw text; a missing file is absent from the dict, so the clauses name it."""
     out = {}
     for rel in files:
@@ -399,7 +405,7 @@ def tree_texts(files) -> dict:
     return out
 
 
-def missing(texts: dict, *rels: str) -> list:
+def missing(texts: dict[str, str], *rels: str) -> list[str]:
     return [f"{rel} not found" for rel in rels if rel not in texts]
 
 
@@ -429,12 +435,13 @@ def cmake_strip(text: str) -> str:
     return "".join(out)
 
 
-def cmake_args(text: str, open_at: int) -> list:
+def cmake_args(text: str, open_at: int) -> list[str] | None:
     """The arguments of the command whose `(` is at `open_at`: quoted ones as written between the quotes (escapes
     kept), unquoted ones as tokens. None when the command is not closed. The function re-expands its arguments as
     ${ARGN}, which splits a quoted argument at each unescaped `;`, so a quoted one is split there too: a semicolon in
     an expected text adds a list element and shifts every later triple, as CMake reads it."""
-    args, i, n = [], open_at + 1, len(text)
+    args: list[str] = []
+    i, n = open_at + 1, len(text)
     while i < n:
         c = text[i]
         if c.isspace():
@@ -456,7 +463,7 @@ def cmake_args(text: str, open_at: int) -> list:
     return None
 
 
-def registration(cmake: str, func: str, stem: str):
+def registration(cmake: str, func: str, stem: str) -> tuple[int, dict[str, list[str]]] | None:
     """(offset, {"TIMEOUT": [...], "ENV": [...], "MUTANTS": [...]}) of the `func(<stem> ...)` call, or None."""
     m = re.search(r"^[ \t]*" + func + r"\s*\(\s*" + re.escape(stem) + r"\s", cmake, re.M)
     if not m:
@@ -464,7 +471,8 @@ def registration(cmake: str, func: str, stem: str):
     args = cmake_args(cmake, cmake.index("(", m.start()))
     if args is None:
         return None
-    parsed, key = {"TIMEOUT": [], "ENV": [], "MUTANTS": []}, None
+    parsed: dict[str, list[str]] = {"TIMEOUT": [], "ENV": [], "MUTANTS": []}
+    key = None
     for a in args[1:]:
         if a in parsed:
             key = a
@@ -473,7 +481,7 @@ def registration(cmake: str, func: str, stem: str):
     return m.start(), parsed
 
 
-def arms_of(parsed: dict):
+def arms_of(parsed: dict[str, list[str]]) -> dict[str, tuple[str, str]] | None:
     """The MUTANTS triples as {names: (cases, expected text)}, or None when the list is not whole triples."""
     flat = parsed["MUTANTS"]
     if len(flat) % 3:
@@ -481,7 +489,7 @@ def arms_of(parsed: dict):
     return {flat[i]: (flat[i + 1], flat[i + 2]) for i in range(0, len(flat), 3)}
 
 
-def if_stack_at(cmake: str, offset: int) -> list:
+def if_stack_at(cmake: str, offset: int) -> list[str]:
     """The `if (...)` lines open at `offset`, outermost first."""
     stack = []
     for m in re.finditer(r"^[ \t]*(if|endif)\s*\((.*)$", cmake[:offset], re.M):
@@ -492,7 +500,7 @@ def if_stack_at(cmake: str, offset: int) -> list:
     return stack
 
 
-def function_problems(cmake: str, func: str, block: str, cmake_rel: str) -> list:
+def function_problems(cmake: str, func: str, block: str, cmake_rel: str) -> list[str]:
     """The contract of `func`, the function that registers the SCRATCH return's device REDs (§M82 case (2), §M88 (2)),
     in the comment-stripped text of `cmake_rel`: defined inside `block`, linked against the private fixtures and never
     libllama, pinned to one device and 64 MiB chunks, and every arm scored by its expected text."""
@@ -528,13 +536,14 @@ def function_problems(cmake: str, func: str, block: str, cmake_rel: str) -> list
     return fails
 
 
-def rejects(clauses: dict, clause: str, texts: dict, reason: str) -> None:
+def rejects(clauses: dict[str, Callable[[dict[str, str]], list[str]]], clause: str,
+            texts: dict[str, str], reason: str) -> None:
     """A positive control: `clauses[clause]` must reject the planted `texts` with a message containing `reason`."""
     fails = clauses[clause](texts)
     assert any(reason in f for f in fails), f"{clause} did not reject the control with {reason!r}: {fails}"
 
 
-def tree_tests(files, clauses: dict, script: str):
+def tree_tests(files: Collection[str], clauses: dict[str, Callable[[dict[str, str]], list[str]]], script: str):
     """The three tests each such pin runs on its own tree, as (test_sources_exist, test_clause_holds_on_the_tree,
     test_missing_sources_fail_and_say_so). The pin binds them under those names at module level, where pytest collects
     them; `script` is the pin's own path, which the last test copies into a tree without the sources."""
