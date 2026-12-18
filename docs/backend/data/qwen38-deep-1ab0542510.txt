@@ -1,0 +1,94 @@
+deepD # bench-guard: VALID pci=0000:04:00.0 card=/sys/class/drm/card0 pre_throttle=0 post_throttle=0 pre_shmem_raw=538600kB pre_tmpfs=100712kB pre_shmem_eff=437888kB post_shmem_raw=579968kB post_tmpfs=111236kB post_shmem_eff=468732kB pre_remainder=1435488kB pre_backing=1873376kB post_remainder=1442008kB post_backing=1910740kB
+2026-12-17T23:05:39-05:00
+key=drm/0000:04:00.0/vram0 vram=41746432 cap=34242297856 backingKiB=1972876
+ONEAPI_DEVICE_SELECTOR=level_zero:0
+GGML_SYCL_OP_TIMEOUT_MS=180000
+postKiB=2036160 guard_rc=0
+2026-12-17T23:09:28-05:00
+stdout 1567 bytes sha256=5f14ea970515447f20f362a0142a93b2a55611301a9fa5d5437c9f600f386ed6
+samples 423 builder samples 0
+peak (GiB) bk=60.617 ssd=68.837 vram=29.893 anon=12.964 file=68.805 locked=2.002 swap=0.000 io=0.001
+pp approximate interval 176.882-196.995 s sdb 421.9 MiB VM 0.11 other incl VM 0.61 cores
+tg approximate interval 196.995-220.691 s sdb 29.7 MiB VM 0.06 other incl VM 0.49 cores
+0.03.356.667 W [SYCL-PLAN] MoE window ring room on device 0: held 119.5 MB in the WEIGHT zone before the routed experts for the prompt phase's window ring (136 slots x 0.88 MB, 68 per region, sized in 2 round(s)); it cost 118.7 MB of device-resident routed experts: 12289.7 MB (4661 triplet(s)) on the device, against 12408.4 MB (4706) without the room. An expert loan funds a reserve this room cannot.
+0.03.372.668 W [PLACEMENT] KV context room on device 0: held all 12 full-attention layer(s), no SWA layer with a room; held 7665.0 MB of 7665.0 MB for n_ctx_context=262144 over planner n_ctx=512 (n_ctx_context is the model's default, training context: the caller named no n_ctx), before the routed experts; deciding layer 47 held: host attention 11934.8 us/token (11184.8 fill at 50% and host-attn 30 GB/s + 3 split(s) x 250 us) vs displaced experts 594.6 us/token (cpu-expert 22 GB/s, iq4_nl via qwen38-gsq-rco-mix 2026-10-18 (c-plz8)); it cost 7662.3 MB of device-resident routed experts: 12289.7 MB (4661 triplet(s)) on the device, against 19952.1 MB (7567) with the room added back. n_ctx_context is the requested n_ctx.
+0.03.376.006 W [PLACEMENT] lazy per_layer_token_embd.weight residency=STORAGE table=54400261120 resident=2147483648 locked=yes cache_slots=11707042 floor_slots=16384 consumer_device=0 yieldable=1721761792 consumer_layer=1 rows_per_token=16 file=2 off=192 storage_only=1 index=157286400 cache_cap=2147483648
+0.03.376.276 W [HOST-PLAN] lazy device=0 budget=179449745408 source=computed planned=62279124736 weights=55060992000 named_terms=82403584 kv=67108864 zones=60129543936 caches_carving=1 envelope=0 lazy_resident=2147483648 ring=2097152 reserve=2147483648 leftover=115023137024 mem_available_pre=210588258304 p3_post_load=142940424448 yieldable=1721761792 tables=1 host=0 storage=1 refusal=none
+2.50.620.105 W [HOSTMEM] phase=load-end | process: rss_anon=1.40 rss_file=68.64 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 56.00 GB zones(used/cap GB): dev0{pool=56.00 GB chunks=28 WEIGHT=51.28/51.36 KV=0.00/0.06 STAGING=0.63/1.28 SCRATCH=0.00/1.10} | ledger: sycl_host_buffers=0.00 host_expert_copy_cumulative=51.28 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=135.18 Shmem=0.55 AnonPages=49.95 Cached=132.64 Slab=1.85 kernel_other(driver BOs)=57.96 GB
+3.17.161.413 W [HOSTMEM] phase=pp-to-tg-before-refresh | process: rss_anon=12.31 rss_file=68.80 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 58.00 GB zones(used/cap GB): dev0{pool=58.00 GB chunks=29 WEIGHT=51.28/51.36 KV=0.00/0.06 STAGING=0.00/1.28 SCRATCH=0.18/3.10} | ledger: sycl_host_buffers=0.08 host_expert_copy_cumulative=51.28 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=122.24 Shmem=0.55 AnonPages=60.85 Cached=119.67 Slab=1.85 kernel_other(driver BOs)=59.97 GB
+2.56.112.685 W [SYCL-PLAN] auto n_ubatch=512 for n_ctx=262144 n_batch=2048 (tried 512; cached); pass -ub N to override
+3.40.857.263 W [MOE-EXEC] summary: 304 layer-ubatches ring, 38 cpu, 0 forced, 212189 MiB streamed, 4041 windows, 304 exposed, 0 misses
+3.41.139.283 W [LAZY-STORAGE] per_layer_token_embd.weight hits=9597 misses=60419 evictions=0 submitted=60419
+3.40.858.523 W [MOE-ROUTE-COUNTS] process tokens=311 blocks counted=39 not counted=9 (all resident, not counted) of 48; decode routed pairs=120540 hit rate=0.3% (device 370, host 120170) model hit rate=19.0% (blocks not counted taken as all device); top-97 coverage=84.8% over the counted blocks (each given the model's mean 97.1 slots); prompt-ranked top-97 coverage=62.1%; prompt routed pairs=1911490
+3.17.064.109 W [SYCL-ZERO-ALLOC-CHECK] graph_compute: runtime allocation detected during pp phase: +100.1 MB (total 9541.6 MB, baseline 9441.5 MB). Expected zero new allocations during steady-state inference.
+3.40.741.288 I common_perf_print:        load time =  174384.02 ms
+3.40.741.288 I common_perf_print: prompt eval time =   20040.68 ms /  4065 tokens (    4.93 ms per token,   202.84 tokens per second)
+3.40.741.289 I common_perf_print:        eval time =   23563.20 ms /   309 runs   (   76.26 ms per token,    13.11 tokens per second)
+3.40.741.289 I common_perf_print:       total time =   43705.99 ms /  4374 tokens
+PROFILE sec=223.700 SSD_KiB=72180516 rc=0
+
+deepS # bench-guard: VALID pci=0000:04:00.0 card=/sys/class/drm/card0 pre_throttle=0 post_throttle=0 pre_shmem_raw=569408kB pre_tmpfs=100724kB pre_shmem_eff=468684kB post_shmem_raw=578984kB post_tmpfs=111248kB post_shmem_eff=467736kB pre_remainder=1510048kB pre_backing=1978732kB post_remainder=1458232kB post_backing=1925968kB
+2026-12-17T23:09:50-05:00
+key=drm/0000:04:00.0/vram0 vram=41746432 cap=34242297856 backingKiB=2078432
+ONEAPI_DEVICE_SELECTOR=level_zero:0
+GGML_SYCL_OP_TIMEOUT_MS=180000
+GGML_SYCL_MOE_SPREAD_PLACEMENT=1
+postKiB=2048752 guard_rc=0
+2026-12-17T23:13:41-05:00
+stdout 1544 bytes sha256=d1717e394145b979a2108a5458c5e2f2cee38d95135c270e6c5a254dbceccb2a
+samples 426 builder samples 0
+peak (GiB) bk=72.606 ssd=68.826 vram=29.798 anon=12.614 file=63.260 locked=2.002 swap=0.000 io=0.001
+pp approximate interval 180.011-199.579 s sdb 421.9 MiB VM 0.11 other incl VM 0.61 cores
+tg approximate interval 199.579-223.237 s sdb 29.1 MiB VM 0.05 other incl VM 0.48 cores
+0.03.336.312 W [SYCL-PLAN] MoE window ring room on device 0: held 119.5 MB in the WEIGHT zone before the routed experts for the prompt phase's window ring (136 slots x 0.88 MB, 68 per region, sized in 2 round(s)); it cost 118.7 MB of device-resident routed experts: 12345.1 MB (4682 triplet(s)) on the device, against 12463.8 MB (4727) without the room. An expert loan funds a reserve this room cannot.
+0.03.360.500 W [PLACEMENT] KV context room on device 0: held all 12 full-attention layer(s), no SWA layer with a room; held 7665.0 MB of 7665.0 MB for n_ctx_context=262144 over planner n_ctx=512 (n_ctx_context is the model's default, training context: the caller named no n_ctx), before the routed experts; deciding layer 47 held: host attention 11934.8 us/token (11184.8 fill at 50% and host-attn 30 GB/s + 3 split(s) x 250 us) vs displaced experts 594.6 us/token (cpu-expert 22 GB/s, iq4_nl via qwen38-gsq-rco-mix 2026-10-18 (c-plz8)); it cost 7662.3 MB of device-resident routed experts: 12345.1 MB (4682 triplet(s)) on the device, against 20007.4 MB (7588) with the room added back. n_ctx_context is the requested n_ctx.
+0.03.352.146 W [PLACEMENT-MOE] expert order: mode=spread hotness=spread(rank,layer,expert) blocks=48 ranked_blocks=0 device_slots=4682 per_block_min=97 (22 blocks) per_block_max=98 (26 blocks)
+0.03.364.055 W [PLACEMENT] lazy per_layer_token_embd.weight residency=STORAGE table=54400261120 resident=2147483648 locked=yes cache_slots=11707042 floor_slots=16384 consumer_device=0 yieldable=1721761792 consumer_layer=1 rows_per_token=16 file=2 off=192 storage_only=1 index=157286400 cache_cap=2147483648
+0.03.364.327 W [HOST-PLAN] lazy device=0 budget=177791254528 source=computed planned=62279124736 weights=55002931200 named_terms=82387456 kv=67108864 zones=60129543936 caches_carving=1 envelope=0 lazy_resident=2147483648 ring=2097152 reserve=2147483648 leftover=113364646144 mem_available_pre=208929767424 p3_post_load=141281933568 yieldable=1721761792 tables=1 host=0 storage=1 refusal=none
+2.53.112.373 W [HOSTMEM] phase=load-end | process: rss_anon=1.40 rss_file=63.26 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 68.00 GB zones(used/cap GB): dev0{pool=68.00 GB chunks=34 WEIGHT=51.23/63.36 KV=0.00/0.06 STAGING=0.63/1.28 SCRATCH=0.00/1.10} | ledger: sycl_host_buffers=0.00 host_expert_copy_cumulative=51.23 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=124.65 Shmem=4.63 AnonPages=48.50 Cached=125.95 Slab=1.84 kernel_other(driver BOs)=65.88 GB
+3.19.418.382 W [HOSTMEM] phase=pp-to-tg-before-refresh | process: rss_anon=12.31 rss_file=58.19 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 70.00 GB zones(used/cap GB): dev0{pool=70.00 GB chunks=35 WEIGHT=51.24/63.36 KV=0.00/0.06 STAGING=0.00/1.28 SCRATCH=0.18/3.10} | ledger: sycl_host_buffers=0.08 host_expert_copy_cumulative=51.23 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=111.96 Shmem=0.62 AnonPages=59.07 Cached=103.15 Slab=1.84 kernel_other(driver BOs)=71.99 GB
+2.58.471.022 W [SYCL-PLAN] auto n_ubatch=512 for n_ctx=262144 n_batch=2048 (tried 512; cached); pass -ub N to override
+3.43.402.966 W [MOE-EXEC] summary: 376 layer-ubatches ring, 47 cpu, 0 forced, 220313 MiB streamed, 5178 windows, 376 exposed, 0 misses
+0.03.369.188 W [PLACEMENT-MOE] spread swap headroom: triplets=4682 bytes=12951985152 (12352.0 MB) in the host WEIGHT zone for 4682 device expert slots at 2766336 bytes a triplet, pinned when the load configures the host zones; weight_zone_total=68037303808 host_planned_bytes=75164027008
+3.43.688.145 W [LAZY-STORAGE] per_layer_token_embd.weight hits=9603 misses=60333 evictions=0 submitted=60333
+3.43.404.251 W [MOE-ROUTE-COUNTS] process tokens=306 blocks counted=48 not counted=0 (all resident, not counted) of 48; decode routed pairs=145950 hit rate=20.7% (device 30276, host 115674) model hit rate=20.7% (blocks not counted taken as all device); top-98 coverage=82.8% over the counted blocks (each given the model's mean 97.5 slots); prompt-ranked top-98 coverage=61.5%; prompt routed pairs=1911490
+3.19.323.468 W [SYCL-ZERO-ALLOC-CHECK] graph_compute: runtime allocation detected during pp phase: +100.1 MB (total 9486.5 MB, baseline 9386.4 MB). Expected zero new allocations during steady-state inference.
+3.43.352.230 I common_perf_print:        load time =  177530.73 ms
+3.43.352.231 I common_perf_print: prompt eval time =   19216.76 ms /  4065 tokens (    4.73 ms per token,   211.53 tokens per second)
+3.43.352.231 I common_perf_print:        eval time =   23904.95 ms /   304 runs   (   78.63 ms per token,    12.72 tokens per second)
+3.43.352.232 I common_perf_print:       total time =   43233.49 ms /  4369 tokens
+PROFILE sec=225.859 SSD_KiB=72169348 rc=0
+
+deepX # bench-guard: VALID pci=0000:04:00.0 card=/sys/class/drm/card0 pre_throttle=0 post_throttle=0 pre_shmem_raw=568284kB pre_tmpfs=100736kB pre_shmem_eff=467548kB post_shmem_raw=583040kB post_tmpfs=111268kB post_shmem_eff=471772kB pre_remainder=1516784kB pre_backing=1984332kB post_remainder=1473340kB post_backing=1945112kB
+2026-12-17T23:14:07-05:00
+key=drm/0000:04:00.0/vram0 vram=41746432 cap=34242297856 backingKiB=2076160
+GGML_SYCL_MOE_SWAP=1
+ONEAPI_DEVICE_SELECTOR=level_zero:0
+GGML_SYCL_OP_TIMEOUT_MS=180000
+GGML_SYCL_MOE_SPREAD_PLACEMENT=1
+postKiB=2061416 guard_rc=0
+2026-12-17T23:17:59-05:00
+stdout 1537 bytes sha256=00b7003a6ba4eab0d9b70486da95050317eed7a1cb6afbaf1a84dcf071696e9f
+samples 429 builder samples 0
+peak (GiB) bk=72.567 ssd=68.826 vram=29.798 anon=12.662 file=62.181 locked=2.002 swap=0.000 io=0.042
+pp approximate interval 178.178-197.221 s sdb 421.9 MiB VM 0.11 other incl VM 0.63 cores
+tg approximate interval 197.221-223.984 s sdb 29.6 MiB VM 0.06 other incl VM 0.45 cores
+0.03.219.269 W [SYCL-PLAN] MoE window ring room on device 0: held 119.5 MB in the WEIGHT zone before the routed experts for the prompt phase's window ring (136 slots x 0.88 MB, 68 per region, sized in 2 round(s)); it cost 118.7 MB of device-resident routed experts: 12345.1 MB (4682 triplet(s)) on the device, against 12463.8 MB (4727) without the room. An expert loan funds a reserve this room cannot.
+0.03.235.635 W [PLACEMENT] KV context room on device 0: held all 12 full-attention layer(s), no SWA layer with a room; held 7665.0 MB of 7665.0 MB for n_ctx_context=262144 over planner n_ctx=512 (n_ctx_context is the model's default, training context: the caller named no n_ctx), before the routed experts; deciding layer 47 held: host attention 11934.8 us/token (11184.8 fill at 50% and host-attn 30 GB/s + 3 split(s) x 250 us) vs displaced experts 594.6 us/token (cpu-expert 22 GB/s, iq4_nl via qwen38-gsq-rco-mix 2026-10-18 (c-plz8)); it cost 7662.3 MB of device-resident routed experts: 12345.1 MB (4682 triplet(s)) on the device, against 20007.4 MB (7588) with the room added back. n_ctx_context is the requested n_ctx.
+0.03.228.252 W [PLACEMENT-MOE] expert order: mode=spread hotness=spread(rank,layer,expert) blocks=48 ranked_blocks=0 device_slots=4682 per_block_min=97 (22 blocks) per_block_max=98 (26 blocks)
+0.03.238.878 W [PLACEMENT] lazy per_layer_token_embd.weight residency=STORAGE table=54400261120 resident=2147483648 locked=yes cache_slots=11707042 floor_slots=16384 consumer_device=0 yieldable=1721761792 consumer_layer=1 rows_per_token=16 file=2 off=192 storage_only=1 index=157286400 cache_cap=2147483648
+0.03.239.146 W [HOST-PLAN] lazy device=0 budget=179921240064 source=computed planned=62279124736 weights=55002931200 named_terms=82387456 kv=67108864 zones=60129543936 caches_carving=1 envelope=0 lazy_resident=2147483648 ring=2097152 reserve=2147483648 leftover=115494631680 mem_available_pre=211059752960 p3_post_load=143411919104 yieldable=1721761792 tables=1 host=0 storage=1 refusal=none
+2.51.596.263 W [HOSTMEM] phase=load-end | process: rss_anon=1.40 rss_file=62.21 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 68.00 GB zones(used/cap GB): dev0{pool=68.00 GB chunks=34 WEIGHT=51.23/63.36 KV=0.00/0.06 STAGING=0.63/1.28 SCRATCH=0.00/1.10} | ledger: sycl_host_buffers=0.00 host_expert_copy_cumulative=51.23 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=125.03 Shmem=0.55 AnonPages=48.13 Cached=123.52 Slab=1.77 kernel_other(driver BOs)=69.96 GB
+3.17.331.988 W [HOSTMEM] phase=pp-to-tg-before-refresh | process: rss_anon=12.31 rss_file=54.47 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 70.00 GB zones(used/cap GB): dev0{pool=70.00 GB chunks=35 WEIGHT=51.24/63.36 KV=0.00/0.06 STAGING=0.00/1.28 SCRATCH=0.18/3.10} | ledger: sycl_host_buffers=0.08 host_expert_copy_cumulative=51.23 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=112.04 Shmem=0.56 AnonPages=58.95 Cached=110.36 Slab=1.76 kernel_other(driver BOs)=72.09 GB
+2.57.095.373 W [SYCL-PLAN] auto n_ubatch=512 for n_ctx=262144 n_batch=2048 (tried 512; cached); pass -ub N to override
+3.44.042.992 W [MOE-EXEC] summary: 376 layer-ubatches ring, 47 cpu, 0 forced, 220313 MiB streamed, 5178 windows, 376 exposed, 0 misses
+3.44.043.025 W [MOE-SWAP] device 0: accepted transactions 154 (evict 77, admit 77) over 305 decode graphs; open slots 0; deferred for host room 0 (last room 12430.5 MiB); held for device room 0; no admissible host expert at 0 boundaries (0 file-mapped triplets passed over); off: none; settled from the plan after a throw: 0 batches (0 moves moved); unsettled at report: 0 moves; transaction cost over 154: copy submit 801953 us, id remap 26379 us, meta lookup 34381 us, total 1868112 us, plan chunks cloned 9914, lent-view table walks 0; refused: none; busy: none; dropped pending: none
+0.03.243.892 W [PLACEMENT-MOE] spread swap headroom: triplets=4682 bytes=12951985152 (12352.0 MB) in the host WEIGHT zone for 4682 device expert slots at 2766336 bytes a triplet, pinned when the load configures the host zones; weight_zone_total=68037303808 host_planned_bytes=75164027008
+3.44.352.953 W [LAZY-STORAGE] per_layer_token_embd.weight hits=9584 misses=60368 evictions=0 submitted=60368
+3.44.044.738 W [MOE-ROUTE-COUNTS] process tokens=307 blocks counted=48 not counted=0 (all resident, not counted) of 48; decode routed pairs=146430 hit rate=73.6% (device 107742, host 38688) model hit rate=73.6% (blocks not counted taken as all device); top-97 coverage=82.4% over the counted blocks (each given the model's mean 96.9 slots); prompt-ranked top-97 coverage=61.0%; prompt routed pairs=1911490
+3.17.236.731 W [SYCL-ZERO-ALLOC-CHECK] graph_compute: runtime allocation detected during pp phase: +100.1 MB (total 9486.5 MB, baseline 9386.4 MB). Expected zero new allocations during steady-state inference.
+3.43.979.488 I common_perf_print:        load time =  175560.54 ms
+3.43.979.488 I common_perf_print: prompt eval time =   19176.93 ms /  4065 tokens (    4.72 ms per token,   211.97 tokens per second)
+3.43.979.489 I common_perf_print:        eval time =   26504.69 ms /   305 runs   (   86.90 ms per token,    11.51 tokens per second)
+3.43.979.489 I common_perf_print:       total time =   45907.48 ms /  4370 tokens
+PROFILE sec=226.846 SSD_KiB=72169700 rc=0
