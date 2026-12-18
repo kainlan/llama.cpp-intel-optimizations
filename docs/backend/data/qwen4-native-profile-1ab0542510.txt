@@ -1,0 +1,88 @@
+Guard and workload (inner and outer rc follow guard excerpt, then stdout SHA256)
+q4 # bench-guard: VALID pci=0000:04:00.0 card=/sys/class/drm/card0 pre_throttle=0 post_throttle=0 pre_shmem_raw=870336kB 0 0 ba44894744d3f6fdb0550982103a2c1226b094e5f5454fa8dec91e018666a565
+['2026-12-18T03:47:31-05:00', 'backing=3648716 vram=41746432', 'post=2527508 guard=0', '2026-12-18T03:49:51-05:00']
+samples 253 builder samples 0 peaks GiB [('bk', 20.702), ('disk', 34.923), ('vram', 29.728), ('rss', 64.574)]
+0.01.484.563 W [SYCL-PLAN] MoE window ring room on device 0: held 72.2 MB in the WEIGHT zone before the routed experts for the prompt phase's window ring (68 slots x 1.06 MB, 34 per region, sized in 2 round(s)); it cost 73.3 MB of device-resident routed experts: 21050.2 MB (6604 triplet(s)) on the device, against 21123.6 MB (6627) without the room. An expert loan funds a reserve this room cannot.
+1.31.213.786 W [SYCL-PLAN] KV overflow re-placed to host tier: 10 layer(s) demoted, 0 SWA (25600.0 MB host KV, layers 3..39) on device 0 for n_ctx=1048576; the device has 85.9 MB free for KV; host room 25660.0 MB of 141761.2 MB. Their KV lives in host memory and their attention runs on the CPU. Largest all-VRAM context is about -c 3328.
+1.54.672.291 W [SYCL-PLAN] auto n_ubatch=512 for n_ctx=1048576 n_batch=2048 (tried 512; cached); pass -ub N to override
+1.55.420.658 W [MOE-EXEC] device 0: stream ring unavailable: executor does not claim (host_matrices_per_layer_max=0 window_slots=0 matrix_bytes_max=0 resident_expert_bytes=22072786944 n_slots=0 bytes=0)
+2.09.645.312 W [MOE-EXEC] summary: 0 layer-ubatches ring, 70 cpu, 0 forced, 0 MiB streamed, 0 windows, 0 exposed, 0 misses
+2.11.668.728 W [LAZY-STORAGE] per_layer_token_embd.weight hits=3800 misses=24984 evictions=0 submitted=24984
+2.09.617.225 I common_perf_print:        load time =  116108.59 ms
+2.09.617.226 I common_perf_print: prompt eval time =    9812.25 ms /  1766 tokens (    5.56 ms per token,   179.98 tokens per second)
+2.09.617.226 I common_perf_print:        eval time =    2904.29 ms /    31 runs   (   93.69 ms per token,    10.67 tokens per second)
+2.09.617.226 I common_perf_print:       total time =   12727.02 ms /  1797 tokens
+Decision census (includes warm-up)
+1 cpu (p=0.06 t_cpu=767 us t_ring=1254 us ring-unavailable)
+13 cpu (p=0.06 t_cpu=1816 us t_ring=3034 us ring-unavailable)
+3 cpu (p=1.00 t_cpu=13586 us t_ring=9158 us ring-unavailable)
+39 cpu (p=1.00 t_cpu=64925 us t_ring=41945 us ring-unavailable)
+1 cpu (p=1.00 t_cpu=6379 us t_ring=8581 us ring-unavailable)
+13 cpu (p=1.00 t_cpu=29441 us t_ring=39106 us ring-unavailable)
+PP executor records 312 experts 53739 batched 0
+1.54.670.563 I sched_reserve: graph: nodes = 5399, splits = 101, input objects = 6, input tensors = 18
+1.55.290.449 W [SYCL-GRAPH] replay futility: fragmented-split detected on device 0 (a node/src/leaf name contains '#', the ggml_backend_sched cross-backend split-copy marker) -- disabling command-graph record/replay for this context. Whole-graph workloads (ngl=99, a single split) never carry such tensors.
+Host/device timing by submission bucket: units ms except where noted
+perf exec-to-log-origin bound ms 566.248
+perf parsed 6929 of 6929
+load elapsed ms 116891.202 events 14296 ok 11916 failed 1449 host_only 931 union_ms 49.388
+kernel name/count/summed ms [('moe.pp.dequant.q8_0', 1029, 22.201), ('mulmat.onednn_gemm.unbatched', 8271, 9.89), ('moe.pp.gemm.execute', 78, 5.273), ('mulmat.mmvq.q8_0_coalesced', 299, 4.859), ('mulmat.mmvq.q8_0_soa', 523, 3.82), ('sycl.memcpy.mem_ops', 569, 0.961), ('sycl.binbcast.add', 383, 0.557)]
+query_failed [('sycl.memcpy.mem_ops', 1449)] memcpy recorded MiB 128.45
+all 981 [('__intel_avx_rep_memcpy', 230), ('__intel_avx_rep_memset', 214), ('ggml_sycl_reorder_weight_cpu', 205), ('LevelZero', 140), ('kmp_flag_wait', 95), ('pthread_mutex_unlock@@GLIBC_2.2.5', 7)]
+main 796 [('__intel_avx_rep_memcpy', 230), ('__intel_avx_rep_memset', 214), ('ggml_sycl_reorder_weight_cpu', 205), ('LevelZero', 69), ('pthread_mutex_unlock@@GLIBC_2.2.5', 7), ('std::unordered_map<ggml_sycl::expert_placement_key, unsigned long, gg', 5)]
+PP elapsed ms 9813.13 events 109122 ok 107080 failed 0 host_only 2042 union_ms 1999.673
+kernel name/count/summed ms [('moe.pp.dequant.q8_0', 53739, 1301.094), ('moe.pp.gemm.execute', 3552, 316.721), ('sycl.memcpy.mem_ops', 10797, 152.623), ('mulmat.onednn_gemm.unbatched', 34789, 129.768), ('norm.rms_norm_mul', 606, 24.351), ('sycl.binbcast.mul', 610, 23.091), ('sycl.binbcast.add', 1502, 19.872)]
+query_failed [] memcpy recorded MiB 3849.39
+all 4303 [('ggml_vec_dot_q8_0_q8_0', 1696), ('kmp_flag_wait', 1260), ('ggml_compute_forward_flash_attn_ext_f16_one_chunk', 288), ('ggml_vec_dot_f16_f32', 210), ('cpu_expert_mul_mat_batched_run', 200), ('LevelZero', 115)]
+main 356 [('ggml_vec_dot_f16_f32', 68), ('LevelZero', 57), ('ggml_compute_forward_flash_attn_ext_f16_one_chunk', 47), ('__libm_expf_l9', 35), ('kmp_flag_wait', 12), ('__intel_avx_rep_memset', 11)]
+startup elapsed ms 1025.392 events 23397 ok 11758 failed 9777 host_only 1862 union_ms 28.422
+kernel name/count/summed ms [('mulmat.onednn_gemm.unbatched', 8232, 10.207), ('mulmat.mmvq.id_soa_q8_0', 312, 6.983), ('mulmat.mmvq.q8_0_coalesced', 151, 3.335), ('sycl.memcpy.mem_ops', 1408, 2.641), ('mulmat.mmvq.q8_0_soa', 264, 2.515), ('sycl.binbcast.add', 344, 0.493), ('norm.rms_norm_mul', 153, 0.437)]
+query_failed [('mulmat.onednn_gemm.unbatched', 8232), ('sycl.binbcast.add', 385), ('sycl.binbcast.mul', 268)] memcpy recorded MiB 82.39
+all 152 [('kmp_flag_wait', 95), ('__sched_yield', 8), ('sched_yield@plt', 7), ('ggml_vec_dot_q8_0_q8_0', 6), ('ggml_sycl::CpuRowWorkers::wait_for_run', 6), ('[unknown]', 6)]
+main 23 [('[unknown]', 3), ('__memset_avx2_unaligned_erms', 2), ('pthread_mutex_lock@@GLIBC_2.2.5', 1), ('LevelZero', 1), ('ggml_sycl::mem_handle::~mem_handle', 1), ('_int_malloc', 1)]
+later elapsed ms 1887.488 events 13697 ok 13637 failed 40 host_only 20 union_ms 68.171
+kernel name/count/summed ms [('mulmat.mmvq.id_soa_q8_0', 2106, 46.831), ('sycl.memcpy.mem_ops', 8936, 16.599), ('sycl.top_k.bitonic', 270, 2.149), ('sycl.binbcast.mul', 1080, 1.531), ('moe.host_scatter', 1215, 0.946), ('mulmat.bf16_native', 10, 0.066), ('norm.rms_norm_mul', 10, 0.027)]
+query_failed [('mulmat.bf16_native', 10), ('norm.rms_norm', 10), ('sycl.binbcast.mul', 10)] memcpy recorded MiB 144.94
+all 633 [('kmp_flag_wait', 289), ('ggml_vec_dot_q8_0_q8_0', 107), ('LevelZero', 75), ('__sched_yield', 36), ('ggml_sycl::CpuRowWorkers::wait_for_run', 34), ('[unknown]', 22)]
+main 65 [('LevelZero', 39), ('ggml_vec_dot_f16_f32', 3), ('pthread_mutex_unlock@@GLIBC_2.2.5', 3), ('pthread_cond_destroy@@GLIBC_2.3.2', 2), ('pthread_mutex_lock@@GLIBC_2.2.5', 2), ('__intel_avx_rep_memset', 2)]
+B7 count 10 us n=27 mean=2957.33 median=2534.00 p95=5469.00 max=6341.00
+B8 count 197 us n=27 mean=24823.44 median=24832.00 p95=24978.00 max=24984.00
+B9 count 0 us n=27 mean=0.00 median=0.00 p95=0.00 max=0.00
+total count 207 us n=27 mean=27780.78 median=27290.00 p95=30447.00 max=31118.00
+reaper count 413 us n=27 mean=38566.19 median=38218.00 p95=40473.00 max=42049.00
+gate_sleep_us n=27 mean=18.22 median=17.00 p95=21.00 max=26.00
+drain_gate_sleep_us n=27 mean=2823.26 median=2449.00 p95=5014.00 max=6018.00
+reaper_driver_us n=27 mean=34684.41 median=34587.00 p95=36951.00 max=37784.00
+staged waits us n=27 mean=2033.26 median=2027.00 p95=2164.00 max=2202.00
+Decode (us except counts, bytes and n_remain ms); omit first four census records for averages
+n_remain interval ms n=31 mean=93.96 median=66.02 p95=286.92 max=611.13 first [611.13, 286.92, 63.74, 63.6] after 4 n=27 mean=69.91 median=66.02 p95=120.63 max=121.61 tail8 n=8 mean=79.55 median=65.43 p95=121.61 max=121.61
+jobs n=27 mean=45.00 median=45.00 p95=45.00 max=45.00
+compute n=27 mean=6130.93 median=5443.00 p95=8117.00 max=10129.00
+pre_compute n=27 mean=491.26 median=488.00 p95=609.00 max=641.00
+chain_gap n=27 mean=12000.89 median=11839.00 p95=14372.00 max=15141.00
+prologue n=27 mean=86.48 median=84.00 p95=102.00 max=106.00
+enqueue n=27 mean=774.78 median=724.00 p95=1081.00 max=1093.00
+ple_busy n=27 mean=0.00 median=0.00 p95=0.00 max=0.00
+ple_reads n=27 mean=0.00 median=0.00 p95=0.00 max=0.00
+layers n=27 mean=15.00 median=15.00 p95=15.00 max=15.00
+compute_union n=27 mean=6130.81 median=5442.00 p95=8114.00 max=10129.00
+gap_union n=27 mean=12000.85 median=11845.00 p95=14373.00 max=15143.00
+inputwait_union n=27 mean=7977.26 median=7275.00 p95=11070.00 max=11968.00
+bytes n=27 mean=381645255.11 median=381026304.00 p95=387710976.00 max=391053312.00
+gap_to up n=405 mean=11.57 median=6.00 p95=42.00 max=328.00 total us 4684
+gap_to down n=405 mean=53.23 median=21.00 p95=237.00 max=3377.00 total us 21557
+gap_to gate n=378 mean=787.78 median=291.00 p95=2208.00 max=4345.00 total us 297782
+status Counter({'ok': 144718, 'query_failed': 11308, 'host_span_only': 4855})
+n_remain deltas ms
+611.128 286.921 63.742 63.601 64.286 67.415 64.174 62.275 63.767 66.288 66.498 63.802 64.485 64.355 64.436 67.484 68.178 69.193 68.260 67.931 65.075 66.023 67.139 66.667 63.977 120.626 121.613 72.300 64.188 63.564 63.489
+later sample (census 12)
+2.08.293.566 W [CPU-EXPERT-POOL-TRACE-TYPES] token=12 q8_0:jobs=45,rows=347136,bytes=377683968,compute=5222us,gbps=72.33,thr=19.0/20,ovl=0
+2.08.293.515 W [MOE-HOSTPATH-WAITS] token=12 readbacks=0 async=45 B1=0/0us B2=0/0us B3=0/0us B4=0/0us B4b=0/0us B5=0/0us B6=0/0us B7=10/2867us drain_gate_waits=45 drain_gate_sleep_us=2786 drain_driver_us=62 B8=197/24910us B9=0/0us queue_gate_waits=0 queue_gate_sleep_us=0 queue_driver_us=0 total=207/27776us gate_waits=0 gate_sleep_us=17 driver_us=24889 reaper=413/38106us reaper_gate_waits=1393 reaper_gate_sleep_us=2667 reaper_driver_us=35439 ready_queries=0 ready_skipped=120 ready_queries_other=none ready_query_us=0 staged_copies=d2h:61,h2d:102 staged_waits=h2d_final:100/662us,d2h:61/1201us staged_sites=ggml-sycl.cpp:52614:d2h=50/397us,ggml-sycl.cpp:52316:h2d_final=68/476us,common.hpp:7582:h2d_final=32/186us,ggml-sycl.cpp:109552:d2h=11/804us devsig=45 joinq=0
+2.08.293.527 W [MOE-TOKEN-START] token=12 t0=job gc_enter=16500us replay_begin=16576us replay_end=17382us gc_return=17409us prologue=76us p_boundary=4us p_checks=22us p_sig=3us p_prealloc=7us p_key=6us p_prestage=33us p_inputs=0us enqueue=806us ple_begin=- ple_end=- ple_busy=0us ple_calls=0 ple_rows=0 ple_hits=0 ple_misses=0 ple_reads=0 logits_ret=18256us logits_staged=1 logits_calls=1 events=3 events_dropped=0
+PP dequant by metadata (valid events only)
+phase=expert_dequant_f16 fp16 bytes 112698851328 device us n=53739 mean=24.21 median=24.06 p95=27.29 max=60.83 host submit us n=53739 mean=17.87 median=16.00 p95=23.00 max=1075.00
+stdout (stripped, partial, not a correctness reference)
+Do not add anything that is not already in the document.
+Do not use bullet points, headings, or lists.
+Write complete sentences.
+If
