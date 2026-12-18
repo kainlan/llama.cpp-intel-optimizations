@@ -75,6 +75,15 @@ The cap eliminates only 14 of 14160 host jobs despite 19072 extra hits. Current 
 2992 at the expense of 7263 transfers each way. No migration completion, remap time, physical
 peak or end-to-end benefit can be inferred from route replay. Keep swap off.
 
+The driver now accepts `GGML_SYCL_MOE_SWAP_POLICY=current`, `freeze` or `capped` **only with**
+`GGML_SYCL_MOE_SWAP=1`. Feeding these same counts and slot assignments to the C++ host driver
+fixture reproduced all three rows at all three horizons, including startup and final moves,
+with no pending admits. That test supplied one graph per decode step and successful fake
+transactions with ample host room. Live periods count decode graphs, not tokens; splits,
+room refusals, in-flight loans and placement eligibility can all change the outcome.
+`freeze` and `capped` use cumulative prompt-route counters, re-armed by a prompt boundary,
+not per-request state. Their startup pass does not retry room-trimmed pairs.
+
 Sensitivity only: add `--pinned-triplet-bytes 2766336 --host-room-bytes 12952010752
 --cost-us 116.17 116.17 394.08 0`. Assume both directions expose the full payload at
 23.8 GB/s, and each remap costs the earlier [Shift](qwen38-native-profile-1ab0542510.txt)

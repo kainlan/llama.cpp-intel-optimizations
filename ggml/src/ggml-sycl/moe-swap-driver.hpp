@@ -42,8 +42,8 @@
 //   - With loans outstanding nothing is sent: the loan's ring owns the room, and the policy is held in flight.
 //   - The batch is trimmed to the host room, hottest first: an evict takes pinned host room for its three copies,
 //     which it may not grow (the host zone was sized by the plan). What does not fit is deferred and counted apart
-//     from refusals. A prompt batch trimmed after part of it fits keeps the prompt boundary for the rest; one with
-//     room for no pair spends it, and the decode rule follows.
+//     from refusals. Only the current policy retries a partially fitting prompt batch. A prompt with room for
+//     no pair spends its boundary on every profile.
 //   - Off, with nothing read and nothing sent, on a plan that spans cards or holds the card only through experts.
 //
 // Cost: a boundary that reaches no boundary of the policy and has nothing pending reads, per block, the view's
@@ -64,6 +64,17 @@ namespace ggml_sycl {
 
 // The switch's one spelling, for the accessor and its settings-table row.
 constexpr const char MOE_SWAP_ENV[] = "GGML_SYCL_MOE_SWAP";
+
+inline moe_swap_profile moe_swap_parse_profile(const char * value) {
+    const std::string name = value ? value : "current";
+    if (name == "current") {
+        return moe_swap_profile::CURRENT;
+    }
+    if (name == "freeze") {
+        return moe_swap_profile::FREEZE;
+    }
+    return name == "capped" ? moe_swap_profile::CAPPED : moe_swap_profile::INVALID;
+}
 
 // Settled boundaries in a row with one BUSY reason after which a pending admit is dropped. A settled boundary has no
 // deferred free pending and nothing lent, so the two waits that hand an admit its room back by themselves are over
@@ -637,7 +648,7 @@ moe_swap_driver_status moe_swap_driver_step(moe_swap_driver_state &      d,
     pc.n_tokens     = c.n_tokens;
     pc.in_flight    = !d.pending.empty() || c.loans_outstanding;
     pc.after_prompt = c.after_prompt;
-    pc.prompt_gate  = c.prompt_gate;
+    pc.prompt_gate  = d.params.profile == moe_swap_profile::CURRENT ? c.prompt_gate : 1.0;
 
     bool                  prompt = false;
     const moe_swap_status peek   = moe_swap_peek(d.policy, d.params, pc, &prompt);
@@ -816,7 +827,9 @@ moe_swap_driver_status moe_swap_driver_step(moe_swap_driver_state &      d,
         // not kept, so the next decode boundary follows the decode rule instead of reading every counter again.
         return MOE_SWAP_DRIVER_IDLE;
     }
-    if (prompt && keep < n) {
+    // Only the original cost-gated arm retries a partial prompt pass. Restarting a diagnostic
+    // pass would replenish its global startup budget and turn freeze into periodic migration.
+    if (prompt && keep < n && d.params.profile == moe_swap_profile::CURRENT) {
         moe_swap_prompt_boundary_defer(d.policy);  // part fits: the next boundary takes the rest
     }
 

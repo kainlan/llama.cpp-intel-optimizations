@@ -201,7 +201,7 @@ UNSETTLED_RESERVE = re.compile(r"\bd\.unsettled\.reserve\(\s*d\.unsettled\.size\
 BUSY_RESERVE = re.compile(r"\bst\.busy\.reserve\(\s*st\.busy\.size\(\)\s*\+\s*\w")
 
 
-def _reserve_past_size(name: str) -> re.Pattern:
+def _reserve_past_size(name: str) -> re.Pattern[str]:
     return re.compile(r"\b" + re.escape(name) + r"\.reserve\(\s*" + re.escape(name) + r"\.size\(\)\s*\+\s*\w")
 
 
@@ -426,7 +426,7 @@ def strip_comments(src: str) -> str:
     stripped text is the same offset in the source: a mutant finds its body in the stripped text, where an apostrophe in
     a comment cannot open a character literal, and edits the source there."""
 
-    def repl(m: re.Match) -> str:
+    def repl(m: re.Match[str]) -> str:
         tok = m.group(0)
         if tok[0] in "\"'":
             return tok
@@ -446,12 +446,12 @@ def norm(text: str) -> str:
     return t.replace("( ", "(").replace(" )", ")")
 
 
-@functools.lru_cache(maxsize=None)
-def _word_re(pattern: str) -> re.Pattern:
+@functools.cache
+def _word_re(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
-def word_matches(pattern: str, text: str) -> list:
+def word_matches(pattern: str, text: str) -> list[re.Match[str]]:
     """The matches of `\\b` + `pattern` in `text`, for a pattern that starts with a word character. The regex engine
     finds a leading literal far faster than a leading word boundary, so the boundary is checked on the match."""
     return [m for m in _word_re(pattern).finditer(text)
@@ -658,6 +658,14 @@ def check(raw: dict[str, str]) -> None:
     if (len(getenvs) != 1 or not accessor or "getenv(ggml_sycl::MOE_SWAP_ENV)" not in norm(accessor)
             or not re.search(r"\bstatic\s+const\s+bool\b", accessor)):
         fail("D6", "the switch is not read once, by getenv in the accessor's static initializer")
+    selector = norm(body(sycl, "static ggml_sycl::moe_swap_profile ggml_sycl_moe_swap_profile("))
+    if ('static const auto profile = ggml_sycl::moe_swap_parse_profile(std::getenv("GGML_SYCL_MOE_SWAP_POLICY"));'
+            not in selector or not ordered(norm(accessor), "std::atoi(env) == 0", "return false;",
+                                           "ggml_sycl_moe_swap_profile() == ggml_sycl::moe_swap_profile::INVALID",
+                                           "return false;", "return true;") or not ordered(
+                core_n, "const auto params = ggml_sycl::moe_swap_profile_params(ggml_sycl_moe_swap_profile());",
+                "std::make_unique<ggml_sycl::moe_swap_driver_state>(table->n_blocks(), table->n_experts(), params)")):
+        fail("D6", "policy must be read once, honor the master switch, reject typos and reach the new driver")
     rows = TABLE_ROW.findall(sycl)
     loop_at = sycl.find(PARSE_LOOP)
     over = ROW_OVERWRITE.search(sycl)
@@ -1080,6 +1088,12 @@ def self_test(raw: dict[str, str]) -> int:
                 [("sycl", "", "ggml_sycl::MOE_SWAP_ENV)", "\"GGML_SYCL_MOE_SWAP\")")])
     expect_fail("env-read-at-every-boundary", "D6",
                 [("sycl", ACCESSOR_SIG, "static const bool", "const bool")])
+    expect_fail("policy-ignores-selector", "D6",
+                [("sycl", CORE_SIG, "table->n_experts(), params)", "table->n_experts())")])
+    expect_fail("policy-accepts-invalid", "D6",
+                [("sycl", ACCESSOR_SIG, "moe_swap_profile::INVALID", "moe_swap_profile::CURRENT")])
+    expect_fail("policy-enables-when-off", "D6",
+                [("sycl", ACCESSOR_SIG, "std::atoi(env) == 0", "false")])
     expect_fail("env-row-not-overwritten", "D6",
                 [("sycl", "", "g_ggml_sycl_moe_swap = ggml_sycl_moe_swap_enabled() ? 1 : 0;", "")])
     expect_fail("summary-at-info", "D7",

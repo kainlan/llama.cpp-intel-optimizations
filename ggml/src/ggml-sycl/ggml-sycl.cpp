@@ -24519,11 +24519,24 @@ static void ggml_sycl_run_expert_refill_at_boundary(ggml_backend_t backend) {
 // routing settles.
 // ---------------------------------------------------------------------------------------------------------------------
 
+// The policy selector never turns on movement. A typo must not silently run the uncapped arm.
+static ggml_sycl::moe_swap_profile ggml_sycl_moe_swap_profile() {
+    static const auto profile = ggml_sycl::moe_swap_parse_profile(std::getenv("GGML_SYCL_MOE_SWAP_POLICY"));
+    return profile;
+}
+
 // The switch, read once. Off by default until the device step has verified the driver.
 static bool ggml_sycl_moe_swap_enabled() {
     static const bool enabled = [] {
         const char * env = std::getenv(ggml_sycl::MOE_SWAP_ENV);
-        return env != nullptr && std::atoi(env) != 0;
+        if (env == nullptr || std::atoi(env) == 0) {
+            return false;
+        }
+        if (ggml_sycl_moe_swap_profile() == ggml_sycl::moe_swap_profile::INVALID) {
+            GGML_LOG_WARN("[MOE-SWAP] disabled: expected GGML_SYCL_MOE_SWAP_POLICY=current, freeze or capped\n");
+            return false;
+        }
+        return true;
     }();
     return enabled;
 }
@@ -24641,6 +24654,13 @@ static void ggml_sycl_moe_swap_report_at_free(int device) {
 static void ggml_sycl_moe_swap_price_gate(ggml_sycl_moe_swap_instance &              inst,
                                           const ggml_sycl::lifecycle_plan_snapshot & snap,
                                           int                                        device) {
+    const auto profile = inst.driver->params.profile;
+    if (profile != ggml_sycl::moe_swap_profile::CURRENT) {
+        inst.prompt_gate = 1.0;
+        std::snprintf(inst.k_text, sizeof(inst.k_text), "1 (prompt only, %s)",
+                      profile == ggml_sycl::moe_swap_profile::FREEZE ? "freeze" : "capped 96 then 16/16 graphs");
+        return;
+    }
     ggml_sycl::kv_room_expert_types types;
     const size_t                    nb = inst.view.eligible.size();
     for (const ggml_sycl::placement_entry & e : snap.plan->entries) {
@@ -24788,7 +24808,8 @@ static void ggml_sycl_run_expert_swap_claimed(int                               
     }
     const std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> snap = ggml_sycl_global_plan_snapshot();
     if (!inst.driver || inst.counts.owner_before(table) || table.owner_before(inst.counts)) {
-        auto fresh = std::make_unique<ggml_sycl::moe_swap_driver_state>(table->n_blocks(), table->n_experts());
+        const auto params = ggml_sycl::moe_swap_profile_params(ggml_sycl_moe_swap_profile());
+        auto fresh = std::make_unique<ggml_sycl::moe_swap_driver_state>(table->n_blocks(), table->n_experts(), params);
         if (inst.driver) {
             // The table is replaced each time the MoE init runs: until it succeeds, and when a model becomes the
             // device's owner again, so the model may be the one still loaded. Under the load the instance last saw,

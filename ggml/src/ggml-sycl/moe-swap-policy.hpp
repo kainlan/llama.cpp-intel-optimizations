@@ -25,7 +25,7 @@
 //     the next boundary, so nothing is lost.
 //   - A prompt pass seeds usage and proposes nothing: its counts are absorbed with no decay, it does not count toward
 //     the period, so the first decode boundary after a prompt starts from the prompt's routing.
-//   - The prompt boundary. A prompt pass leaves a prompt boundary pending. The next decode call that carries a gate
+//   - The default prompt boundary. A prompt pass leaves a boundary pending. The next decode call that carries a gate
 //     K > 0 (`prompt_gate`, which the driver sets to 2 x the CPU's expert rate / the host-to-device rate) takes it at
 //     once, whatever the period says: it absorbs, proposes every pair whose host expert's usage is at least the
 //     resident expert's plus G = max(margin, K), with no min_usage and no max_swaps, and does not decay. A pair that
@@ -35,6 +35,9 @@
 //     pending for the next one. A decode call with K <= 0 or NaN (an unprobed device) spends it: the decode rule
 //     follows. A driver that could move only part of the batch calls moe_swap_prompt_boundary_defer, and the next
 //     decode call takes the prompt boundary again for the rest.
+//   - The diagnostic FREEZE and CAPPED arms instead rank only cumulative prompt hits at that boundary, with a
+//     one-hit margin. CAPPED keeps at most 96 pairs globally and later uses the ordinary decayed usage rule at
+//     16 pairs per 16 decode graphs; FREEZE takes no periodic boundary. Neither retries a trimmed prompt pass.
 //   - A host expert the caller marks not admissible (its `admissible` flag zero: a file-mapped copy, say) is no
 //     candidate under either rule. Its usage is still followed and decayed.
 //
@@ -77,7 +80,11 @@
 
 namespace ggml_sycl {
 
-// The five numbers of the rule. The defaults are the simulated ones. The contract: period >= 1, decay in [0, 1],
+// CURRENT is the original cost-gated rule. The two diagnostic profiles take a single prompt-only
+// ranking pass using the route table's cumulative prompt counts, not the first decode's hits.
+enum class moe_swap_profile { CURRENT, FREEZE, CAPPED, INVALID };
+
+// The five numbers of the decode rule. The defaults are the simulated ones. The contract: decay in [0, 1],
 // max_swaps >= 0, min_usage and margin finite and margin >= 0. moe_swap_step refuses (MOE_SWAP_STATUS_REJECTED, no
 // state touched) a NaN or out-of-range decay, a NaN or negative margin and a NaN min_usage. A period below 1 and a
 // max_swaps at or below 0 are not errors: the first never reaches a boundary, the second never proposes.
@@ -87,7 +94,21 @@ struct moe_swap_params {
     int    max_swaps = 96;   // proposals per boundary over the whole model
     double min_usage = 2.0;  // a host expert below this is not a candidate
     double margin    = 1.5;  // a host expert must exceed the resident expert it replaces by at least this much
+
+    moe_swap_profile profile = moe_swap_profile::CURRENT;
 };
+
+inline moe_swap_params moe_swap_profile_params(moe_swap_profile profile) {
+    moe_swap_params p;
+    p.profile = profile;
+    if (profile == moe_swap_profile::FREEZE) {
+        p.period = 0;
+    } else if (profile == moe_swap_profile::CAPPED) {
+        p.period    = 16;
+        p.max_swaps = 16;
+    }
+    return p;
+}
 
 // One proposed swap: evict `evict_expert` from `block` and admit `admit_expert` into it.
 struct moe_swap_proposal {
@@ -216,17 +237,21 @@ inline void moe_swap_collect_block(moe_swap_state & s,
                                    const uint8_t *  admissible,
                                    double           usage_floor,
                                    double           margin,
-                                   size_t           cap) {
-    const size_t   ne = static_cast<size_t>(s.n_experts);
-    const double * u  = s.usage.data() + static_cast<size_t>(block) * ne;
+                                   size_t           cap,
+                                   bool             prompt_only = false) {
+    const size_t ne    = static_cast<size_t>(s.n_experts);
+    const size_t base  = static_cast<size_t>(block) * ne;
+    auto         usage = [&](size_t e) {
+        return prompt_only ? double(s.last_prompt[base + e]) : s.usage[base + e];
+    };
 
     s.cands.clear();
     size_t n_res = 0;
     for (size_t e = 0; e < ne; ++e) {
         if (resident[e] != 0) {
             ++n_res;
-        } else if (u[e] >= usage_floor && (admissible == nullptr || admissible[e] != 0)) {
-            s.cands.push_back({ u[e], static_cast<int>(e) });
+        } else if (usage(e) >= usage_floor && (admissible == nullptr || admissible[e] != 0)) {
+            s.cands.push_back({ usage(e), static_cast<int>(e) });
         }
     }
     if (n_res == 0 || s.cands.empty()) {
@@ -242,7 +267,7 @@ inline void moe_swap_collect_block(moe_swap_state & s,
     s.victs.clear();
     for (size_t e = 0; e < ne; ++e) {
         if (resident[e] != 0) {
-            s.victs.push_back({ u[e], static_cast<int>(e) });
+            s.victs.push_back({ usage(e), static_cast<int>(e) });
         }
     }
     std::partial_sort(s.victs.begin(), s.victs.begin() + static_cast<std::ptrdiff_t>(k), s.victs.end(),
@@ -291,7 +316,8 @@ inline moe_swap_status moe_swap_decide(const moe_swap_state &  s,
                                        const moe_swap_call &   c,
                                        bool *                  prompt) {
     *prompt = false;
-    if (!(p.decay >= 0.0 && p.decay <= 1.0) || !(p.margin >= 0.0) || p.min_usage != p.min_usage) {
+    if (p.profile == moe_swap_profile::INVALID || !(p.decay >= 0.0 && p.decay <= 1.0) || !(p.margin >= 0.0) ||
+        p.min_usage != p.min_usage) {
         return MOE_SWAP_STATUS_REJECTED;
     }
     if (s.n_blocks == 0 || s.n_experts == 0 || c.n_blocks != s.n_blocks || c.n_experts != s.n_experts ||
@@ -370,14 +396,19 @@ inline moe_swap_status moe_swap_step(moe_swap_state &                 s,
 
     s.pool.clear();
     if (prompt) {
-        const double gate = std::max(p.margin, c.prompt_gate);
+        const bool   prompt_only = p.profile != moe_swap_profile::CURRENT;
+        const double gate        = prompt_only ? 1.0 : std::max(p.margin, c.prompt_gate);
         for (int b = 0; b < s.n_blocks; ++b) {
             if (c.blocks[b].eligible && c.blocks[b].resident != nullptr) {
                 moe_swap_detail::moe_swap_collect_block(s, b, c.blocks[b].resident, c.blocks[b].admissible, gate, gate,
-                                                        static_cast<size_t>(s.n_experts));
+                                                        static_cast<size_t>(s.n_experts), prompt_only);
             }
         }
         std::sort(s.pool.begin(), s.pool.end(), moe_swap_detail::moe_swap_proposal_before);
+        // Apply the startup cap globally after ranking across blocks, before the driver's room check.
+        if (p.profile == moe_swap_profile::CAPPED && s.pool.size() > 96) {
+            s.pool.resize(96);
+        }
         out.assign(s.pool.begin(), s.pool.end());
         return st;
     }

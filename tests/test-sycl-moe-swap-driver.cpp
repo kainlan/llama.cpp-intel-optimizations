@@ -1393,7 +1393,65 @@ static void test_the_zone_free_census_line_names_the_largest_sizes() {
           "allocations of the refused member's 2048 bytes; largest: none");
 }
 
+// The diagnostic arms rank by prompt counts alone, including single hits. In-flight admits
+// still run even with periodic proposals disabled. A new prompt re-arms the prompt pass.
+static void test_freeze_and_capped() {
+    using ggml_sycl::moe_swap_parse_profile;
+    using ggml_sycl::moe_swap_profile;
+    using ggml_sycl::moe_swap_profile_params;
+    CHECK(moe_swap_parse_profile(nullptr) == moe_swap_profile::CURRENT);
+    CHECK(moe_swap_parse_profile("current") == moe_swap_profile::CURRENT);
+    CHECK(moe_swap_parse_profile("freeze") == moe_swap_profile::FREEZE);
+    CHECK(moe_swap_parse_profile("capped") == moe_swap_profile::CAPPED);
+    CHECK(moe_swap_parse_profile("") == moe_swap_profile::INVALID);
+    CHECK(moe_swap_parse_profile("capped!") == moe_swap_profile::INVALID);
+    rig invalid(1, 8, 2, moe_swap_profile_params(moe_swap_profile::INVALID));
+    CHECK(invalid.boundary(0, true) == MOE_SWAP_DRIVER_OFF && invalid.calls.empty());
+    CHECK(moe_swap_profile_params(moe_swap_profile::CURRENT).period == 4);
+    rig frozen(1, 8, 2, moe_swap_profile_params(moe_swap_profile::FREEZE));
+    frozen.prompt[3] = 1;
+    frozen.boundary(0, true);
+    frozen.decode[4] = 50;
+    CHECK(frozen.boundary(1, false, 100.0, true) == MOE_SWAP_DRIVER_HELD);
+    CHECK(frozen.boundary() == MOE_SWAP_DRIVER_SENT);
+    CHECK(frozen.d.pending.size() == 1 && frozen.d.pending.front().admit_expert == 3);
+    CHECK(frozen.boundary() == MOE_SWAP_DRIVER_SENT);
+    CHECK(frozen.count_of(MOE_SWAP_MOVE_ADMIT, 0, 3) == 1);
+    const int reads = frozen.counts_reads;
+    CHECK(frozen.boundary(64) == MOE_SWAP_DRIVER_IDLE);
+    CHECK(frozen.counts_reads == reads && frozen.calls.size() == 2);
+    frozen.prompt[5] = 10;
+    frozen.boundary(0, true);
+    CHECK(frozen.boundary() == MOE_SWAP_DRIVER_SENT);
+    CHECK(frozen.d.pending.size() == 1 && frozen.d.pending.front().admit_expert == 5);
+
+    const auto capped = moe_swap_profile_params(moe_swap_profile::CAPPED);
+    rig        r(2, 128, 64, capped);
+    for (int b = 0; b < 2; ++b) {
+        for (int e = 64; e < 128; ++e) {
+            r.prompt[r.index(b, e)] = 2 + b;
+        }
+    }
+    r.boundary(0, true);
+    CHECK(r.boundary() == MOE_SWAP_DRIVER_SENT);
+    CHECK(r.d.pending.size() == 96 && r.d.pending.front().block == 1 && r.d.pending.back().block == 0);
+    CHECK(r.boundary() == MOE_SWAP_DRIVER_SENT && r.d.pending.empty());
+    CHECK(r.boundary(13) == MOE_SWAP_DRIVER_IDLE);
+    CHECK(r.boundary() == MOE_SWAP_DRIVER_SENT && r.d.pending.size() == 16);
+    CHECK(r.d.stats.prompt_proposals == 96 && r.d.stats.prompt_boundaries == 1);
+
+    // A partial room grant must not replenish the 96-pair budget on the next boundary.
+    rig small(1, 8, 2, capped);
+    small.prompt[3] = small.prompt[4] = 5;
+    small.room                        = 3;
+    small.boundary(0, true);
+    CHECK(small.boundary() == MOE_SWAP_DRIVER_SENT && small.d.pending.size() == 1);
+    CHECK(small.boundary() == MOE_SWAP_DRIVER_SENT && small.d.pending.empty());
+    CHECK(small.boundary() == MOE_SWAP_DRIVER_IDLE && small.d.stats.deferred_room == 1);
+}
+
 int main() {
+    test_freeze_and_capped();
     test_a_period_boundary_sends_its_evicts_alone();
     test_pending_admits_go_first_and_hold_the_policy_in_flight();
     test_a_refused_evict_makes_no_pending_admit_and_latches_its_block();
