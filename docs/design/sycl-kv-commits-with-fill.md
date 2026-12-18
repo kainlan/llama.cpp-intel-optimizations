@@ -1,8 +1,8 @@
 # KV that commits as the context fills (scope, 2026-12-11)
 
-Status: **A0 safe stop (2026-12-18).** CPU-only preflight, no runtime change. Keep eager locking and the full
-ledger reservation. The owner asked for this scope on 2026-12-11 after the Qwen4 KV-size analysis; the decision
-in section 4 (`do5v`) is still the owner's.
+Status: **Full guarantee retained (2026-12-18, `do5v`).** The owner chose option 1 in section 4.
+Keep eager physical backing and the full ledger reservation. Do not admit a smaller prompt on the
+assumption that the rest of its context can be funded later. A1 and A2 remain proposals, not defaults.
 
 ## 1. The problem, measured
 
@@ -129,7 +129,7 @@ only for the re-pool window that sequence edits need (`mem_idx_stale` in `llama-
 
 ## 4. The owner's decision: what does a KV reservation promise?
 
-These are proposed promises, not consequences of on-fault locking. A ledger charge does not guarantee future
+The owner selected **1**. Refuse at open if necessary. A ledger charge does not guarantee future
 physical pages. A page fault is not a recoverable allocation error: option 2 would require fallible whole-batch
 admission before writes and rollback across KV, indexer and recurrent state.
 
@@ -141,10 +141,10 @@ admission before writes and rollback across KV, indexer and recurrent state.
    memory runs out at depth, `llama_decode` returns 1 ("no KV slot"), the upstream answer for a full cache, at the
    depth the host allowed. Risk: a run can die at depth that the guaranteed policy would have refused up front.
 
-Maintainer's recommendation: 2, with the WARN at open printing the depth the host can hold right now ("host room for
-about N tokens now; the context grows into memory as it fills"). It is the policy closest to "never refuse init" and
-to the 2026-11-28 "a request that fits gets its room". Task A3 implements whichever is chosen; A1 and A2 are the same
-under both.
+The dense two-owner test (`lzsf`) excludes a concurrent reader and preserves contents and metadata
+when prefault fails on the second mapping. Its access lock does not cover the raw pointers in live
+graphs, and a successful clear touches every page. Neither this test nor the device loan preflight
+establishes equivalent physical backing. Do not unlock, discard or lend guaranteed pages on their strength.
 
 ## 5. Acceptance (both cards, default context, no `-c`)
 
