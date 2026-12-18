@@ -226,6 +226,13 @@ static void test_slot_domain() {
     legacy.layer_kind = { GGML_SYCL_KV_LAYER_FULL };  // incomplete truth must not truncate the fallback
     check_eq("incomplete arrays", legacy.kv_layer_count(), 5);
     check_eq("incomplete uniform fallback", legacy.kv_demand_for_layer(4), MiB);
+    legacy.layer_k_width = { 512 };
+    check_eq("missing V does not truncate slots", legacy.kv_layer_count(), 5);
+    check_eq("missing V preserves fallback", legacy.kv_demand_for_layer(4), MiB);
+    legacy.layer_k_width.clear();
+    legacy.layer_v_width = { 512 };
+    check_eq("missing K does not truncate slots", legacy.kv_layer_count(), 5);
+    check_eq("missing K preserves fallback", legacy.kv_demand_for_layer(4), MiB);
 }
 
 int main() {
