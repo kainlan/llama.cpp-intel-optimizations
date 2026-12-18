@@ -29,6 +29,18 @@ class DecodeEdges(unittest.TestCase):
     def analyze(self, lines):
         return runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))['analyze'](lines, skip=0)
 
+    def test_edge_totals_use_source_not_last_submission(self):
+        script = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))
+        lines = [line.replace('consumer=conv-1', 'consumer=conv-1 source_split=0 op=SET_ROWS') for line in TRACE]
+        row, = self.analyze(lines)
+        # A second census has no waits; it must still count towards the denominator.
+        group, = script['edge_totals']([row, {'edges': []}])
+        self.assertEqual(group['source_split'], '0')
+        self.assertEqual(group['consumer'], 'conv-1')
+        self.assertEqual((group['op'], group['calls'], group['driver_us']), ('SET_ROWS', .5, 20))
+        self.assertEqual(group['gate_us'], 5)
+        self.assertEqual(script['edge_totals']([{'edges': []}]), [])
+
     def test_b8_join_and_residual(self):
         row, = self.analyze(TRACE)
         edge, = row['edges']

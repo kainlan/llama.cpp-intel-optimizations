@@ -176,11 +176,27 @@ def analyze(lines, skip=4):
     return result
 
 
+def edge_totals(rows):
+    """Rank fence costs per closed census. Never substitute the last submission for an unknown source."""
+    fields = ('backend', 'site', 'fence', 'source_split', 'split', 'input', 'consumer', 'op', 'alias', 'view', 'user')
+    groups = defaultdict(list)
+    for row in rows:
+        for edge in row['edges']:
+            groups[tuple(edge.get(k, '?') for k in fields)].append(edge)
+    totals = []
+    for key, edges in groups.items():
+        totals.append(dict(zip(fields, key), calls=len(edges) / len(rows),
+                           driver_us=sum(e['driver_us'] for e in edges) / len(rows),
+                           gate_us=sum(e['gate_us'] for e in edges) / len(rows)))
+    return sorted(totals, key=lambda g: g['driver_us'] + g['gate_us'], reverse=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('log', type=argparse.FileType('r'))
     parser.add_argument('--skip', type=int, default=4, help='discard first N readback censuses (default 4)')
     parser.add_argument('--details', help='write one JSON line per closed census, with individual waits and gaps')
+    parser.add_argument('--rank-edges', action='store_true', help='show per-census fence costs by input and consumer')
     args = parser.parse_args()
     if args.skip < 0:
         parser.error('--skip must be nonnegative')
@@ -211,6 +227,9 @@ def main():
         driver = sum(e['driver_us'] for e in group) / len(rows)
         print(f'{site} {fence} calls/census={len(group)/len(rows):.2f} gate_us/census={gate:.2f} '
               f'driver_us/census={driver:.2f}')
+    if args.rank_edges:
+        for group in edge_totals(rows):
+            print('edge', ' '.join(f'{k}={v:.3f}' if isinstance(v, float) else f'{k}={v}' for k, v in group.items()))
 
 
 if __name__ == '__main__':
