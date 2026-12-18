@@ -75,6 +75,17 @@ The cap eliminates only 14 of 14160 host jobs despite 19072 extra hits. Current 
 2992 at the expense of 7263 transfers each way. No migration completion, remap time, physical
 peak or end-to-end benefit can be inferred from route replay. Keep swap off.
 
+Sensitivity only: add `--pinned-triplet-bytes 2766336 --host-room-bytes 12952010752
+--cost-us 116.17 116.17 394.08 0`. Assume both directions expose the full payload at
+23.8 GB/s, and each remap costs the earlier [Shift](qwen38-native-profile-1ab0542510.txt)
+18916 us / 48 transactions. These are not measured completion times on this prefix.
+Charge trailing evictions but no future admissions. At 32 / 128 / 295 steps, break-even
+microseconds saved per net eliminated host layer-job are 18889 / 2125 / 771 (freeze),
+undefined / undefined / 7442 (cap), 17766 / 1323 / 583 (current). The cap removes no
+net jobs through 128. The peak transient pinned claims are 10110958080 / 265568256 /
+10052865024 bytes respectively. A smaller budget may invalidate these scenarios; the
+simulator does not predict partial admissions or retries.
+
 ## Isolated numerical and conversion tests
 
 B70, integrated SYCL library SHA-256 `51e34041dba8e64d7fb93b768f03955bcdc1d12867c8f3e7752d0ff3b29afe94`.
@@ -98,3 +109,92 @@ No staging, GEMM or prompt wall time is included. Keep grouping enabled.
 B70 Mistral counted through 10 and B50 GPT-OSS gave exactly one answer line with the embedded
 template, medium effort and zero budget. Both guards VALID, all exits zero, DOT4 `batched`,
 late claim and SOA enabled. Controls do not establish Qwen parity.
+
+## Qwen4 B70, 1766 + 128, one untraced observation per arm
+
+`test-fixed-prefix DIR REF plain` (`-` for the initial reference), same Q8_0 shard and
+`-f scripts/sycl-moe-exec-prompts/code-2k.txt -n 128 --seed 42 --temp 0 -no-cnv --no-display-prompt`.
+Default 1048576 context, ubatch 512. No spread or swap. Guard VALID, both exits 0 for each
+process. Timings are host observations to logits, including capture I/O between predictions;
+startup precedes the prompt and includes warmup, not a separately measured cold disk load.
+
+| Only switch | Startup s | First logits s | Through 32 / 128 s, excluding startup | Later median / p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| reference | 118.528 | 8.316 | 10.635 / 16.217 | 58.071 / 59.577 |
+| `F16_DOT4=batched` | 122.828 | 8.337 | 10.629 / 16.243 | 58.579 / 59.982 |
+| `MOE_PP_Q8_0_SOA_BATCHED=1` | 123.862 | 7.799 | 10.114 / 15.682 | 57.891 / 60.382 |
+| `F16_DOT4=capture` (subsequent build) | 126.272 | 8.547 | 10.027 / 13.437 | 35.402 / 37.689 |
+
+Switches have the `GGML_SYCL_` prefix. All four `rows.bin` files (128 x 248320 floats)
+hash to `7c63ba94f80744b3905b90f065caac117389527b7d4b8068a09f4818a0b01fdf`.
+SOA's one prompt observation is insufficient to separate drift. Direct batching alone did
+not improve decode. Capture's 22.67 ms smaller later median is consistent with eliminating
+the per-channel fan-out, but the startup-inclusive observation was 139.709 vs 134.745 s.
+These are not interleaved release gates. No 512-step observation or default change.
+
+`MOE_EXEC_LATE_CLAIM=1` alone streamed 42 layer-batches, 699 windows and 22079 MiB,
+28 CPU, no misses. **Excluded:** logits differed from row 0. At step 98 (position 1863)
+12771 over 884 (20.91437 vs 20.86098) reversed to 884 over 12771 (20.85840 vs
+20.82972). This was the only argmax disagreement. Streaming coverage is not parity.
+
+The capture build's SYCL library SHA-256 is
+`321bdcee6ae66400a1891f3e6ac249e3b4d2977dee88901e81f359b7bf1f8269`.
+B70 `test-sycl-f16-dot4 --check-reference` with `F16_DOT4=capture`, `GRAPH_MIN_NODES=1`,
+queue and raw kernel profiling: exact direct-legacy output at every pass, three replays
+on each of four decode bindings, 23 strided submissions (19 timed, four missing timestamps)
+and 85 explicit-precision controls. Fifth pass on fresh 8192 / 10240 bindings: 49.8 / 54.6 us.
+No in-op growth or scratch misses. This fixture establishes the route, not model throughput.
+
+## Where the time and arena bytes went after capture
+
+B70, same capture build. One `llama-completion` per model, same code-2k and Shift inputs as the
+[first diagnostics](qwen-tp42-b70.md), `-n 32 --seed 42 --temp 0 -no-cnv --no-display-prompt -v`,
+`F16_DOT4=capture ZERO_ALLOC_TRACE=1 MOE_IDS_COPY_TRACE=3`. Only Shift uses spread and swap.
+Both guards VALID, both exits zero. `scripts/sycl-decode-edges.py LOG --rank-edges` after four
+warmup censuses: 27 complete samples per model, no missing job pairs. Means below are host
+intervals; wait end bounds completion, not a device timestamp. Overlapping costs are not additive.
+
+- Qwen4: 197 B8 calls per census. 30 `copy_src` event waits average 6.272 ms total. All feed
+  CPU `SET_ROWS` views. Six inputs from splits 0, 10, 20, 30, 40 and 50 to indexer layers
+  3, 7, 11, 15, 19 and 23 account for 5.710 ms. All have distinct source/destination buffers;
+  that says nothing about producer completion. Preserve the fences. The 45 pool jobs begin at
+  layer 25, so there is **no** layer 0 to 1 host-job interval to score. Their 10.088 ms gap
+  union overlaps B8 by 0.368 ms. At call 1024 the keyed segment cache reported 942 replays.
+- Shift: 144 jobs, 12.920 ms compute union. Ready to compute-start covered 1.118 ms
+  (0.405 ms for gates); compute-end to signal covered 0.035 ms. These are separate from
+  waiting for inputs. First gate gap 0.607 ms. Of 20.720 ms residual,
+  19.442 ms is before gates, 20.564 ms is after job submission, none intersects B8. Six B8
+  scheduler calls cost 0.013 ms. Removing scheduler fences cannot explain this chain. The
+  driver reported 3818 evictions and admissions each, 16 transactions, 354484 us copy submit,
+  13029 us remap and 800635 us total. The submit counter is **not** DMA completion.
+
+Allocation snapshots identify the published oneDNN pair by arena allocation ID, offset and
+extent. Q4: 153 observations of +80.0 MiB = 8 to 32 MiB activation replacement plus 48 and
+8 MiB at offsets 25243918848 and 25294250496. The next 51 (+80.1) include a 69760-byte
+scratchpad. Shift: four +100.1 observations = 10 to 40 MiB plus 60 and 10 MiB at offsets
+26595106048 and 26658020608 plus the same scratchpad charge. In both cases the 128-byte
+residual is exactly the difference between the registered extent and `tlsf_allocator::round_request`
+(69888 bytes at 256-byte grain). Neither activation slot grew inside an op. The batched path
+actually uses the full 32 / 40 MiB; do not apply the legacy one-plane estimate to that route.
+These are repeated baseline comparisons, not leaks per observation. The zero-allocation
+warnings remain active.
+
+The final B70 Qwen3.8 default-placement probe used `lazy-reclaim/attrib-prompt.txt`, 349 tokens,
+`-n 2`, `F16_DOT4=capture ZERO_ALLOC_TRACE=1`, no swap. Guard VALID, exits zero. The +87.3 MiB
+observation matches the host fixture exactly: 28590080 bytes for 349 x 10240 x 4 halves minus
+10485760 replaced bytes, plus 73400320 bytes for the pair and 69888 for the scratchpad =
+91574528 bytes. Published offsets 26537346816 and 26600261376; no KV or SCRATCH delta.
+
+## Final binding and control checks
+
+Review identified block graphlets without DOT4 binding identities. `e503ef3154` excludes
+those nodes at record and match, and bypasses legacy unkeyed segments containing DOT4.
+The host fixture tests the actual recordability predicates on mixed MoE/dot graphs with
+replacement tensors. It does not run a mixed graph on a GPU. The B70 whole-graph rebind
+fixture still matched every direct result, with 23 strided and 85 control calls. The oneDNN
+source gate rejected all 237 mutants, including foreign engine, scratch growth and cold capture.
+
+Final library `90d620ef75f680ec0d2ba8b1dd219319388c8cd476798c11318425f0c8f41bc0`,
+`GGML_SYCL_F16_DOT4=capture` alone: Mistral B70 counted through 10; GPT-OSS B50 returned
+one exact answer line using the embedded template, medium effort and zero budget. Both guards
+VALID, exits zero. The long Qwen timings above predate this additional restriction.
