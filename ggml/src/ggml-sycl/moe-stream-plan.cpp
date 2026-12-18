@@ -21,6 +21,7 @@
 
 // The window timing's mark, an empty kernel (moe_stream_phase::mark_window_start and mark_window_end).
 class moe_stream_timing_mark;
+class moe_stream_consumer_mark;
 
 namespace ggml_sycl {
 
@@ -247,6 +248,16 @@ uint32_t moe_stream_phase::window_begin(const moe_stream_window_request & req,
         try {
             window_timing_.begun(moe_stream_window_timing_key(ubatch_seq_, wid), req.layer, req.role, req.phase,
                                  exposed, submit_us);
+            // The executor next resolves its staged experts, then submits its window_ready barrier on this
+            // in-order queue. Sample its incoming frontier, never waiting on a producer or its timing marks.
+            // A captured event cannot measure individual executions of a replay.
+            if (window_timing_.enabled && staged != 0 && !g_ggml_sycl_graph_recording &&
+                ccs_->has_property<sycl::property::queue::in_order>()) {
+                auto * r = window_timing_.find(moe_stream_window_timing_key(ubatch_seq_, wid));
+                if (r && r->n_copies != 0 && !r->consumer_mark) {
+                    r->consumer_mark = ggml_sycl_submit_marker<moe_stream_consumer_mark>(*ccs_);
+                }
+            }
         } catch (const ggml_sycl_fallback_error &) {
             throw;
         } catch (const std::exception & e) {
@@ -263,6 +274,13 @@ void moe_stream_phase::window_done(int layer, expert_tensor_role role, size_t ph
         return;
     }
     region_reads_.window_done(moe_stream_window_id(layer, role, phase), readers_done);
+    // A decline between window_begin and the readers leaves no consumer, even if a marker was submitted.
+    if (window_timing_.enabled) {
+        const uint64_t key = moe_stream_window_timing_key(ubatch_seq_, moe_stream_window_id(layer, role, phase));
+        if (auto * r = window_timing_.find(key)) {
+            r->readers_submitted = true;
+        }
+    }
 }
 
 // As window_done: a layer other than the current one has no window this micro-batch.
@@ -346,14 +364,13 @@ void moe_stream_phase::mark_window_end(uint64_t key, const sycl::event & last_co
     }
 }
 
-// A timing mark, the timing queue built for it, or the records' growth threw. The marks are a diagnostic that nothing
-// the copies or the readers wait on depends on, so the prompt goes on, with one warning through the decision log's
+// A timing mark, the timing queue built for it, or the records' growth threw. No mark supplies a dependency to the
+// copies or readers, so the prompt goes on, with one warning through the decision log's
 // WARN sink, as the phase's other lines go. That warning comes at most once per backend context: window timing then
 // stays off for every later prompt in that context, because this phase lives in the backend context and the
 // per-prompt reset does not clear window_marks_failed_, and begin_layer does not turn it back on. Windows begun before
-// the failure still print at the next flush. The window being begun when the timing failed, and any window it
-// prefetched, print nothing: begun() records nothing once the timing is off, and a window whose record could not grow
-// has none.
+// the failure still print at the next flush (including a window whose consumer mark failed after begun()).
+// Unbegun prefetches and windows whose record could not grow print nothing.
 void moe_stream_phase::drop_window_timing(const std::exception & e) {
     window_marks_failed_   = true;
     window_timing_.enabled = false;
@@ -521,12 +538,20 @@ moe_stream_phase::stage_counts moe_stream_phase::stage_window(const std::vector<
     std::optional<sycl::event> reuse_gate;
     const uint64_t             timing_key = moe_stream_window_timing_key(ubatch_seq_, window_id);
 
+    using clock = std::chrono::steady_clock;
+    clock::duration resolve_time{};
+    clock::duration enqueue_time{};
+    const auto      sample = [this]() {
+        return window_timing_.enabled ? clock::now() : clock::time_point();
+    };
+
     const int               device     = device_;
     std::vector<uint64_t> & other_keys = region_keys_[1 - cur_region_];
     for (const moe_stream_item & item : items) {
         if (!moe_stream_item_aos_fits(item, geo_.slot_bytes)) {
             continue;  // a shape one slot does not hold
         }
+        const auto     resolve_begin = sample();
         size_t         host_bytes = 0;
         mem_handle     host       = op.host_lease != nullptr ?
                                         op.host_lease(op.graph_ctx, item.layer, item.expert_id, item.role, &host_bytes) :
@@ -547,7 +572,10 @@ moe_stream_phase::stage_counts moe_stream_phase::stage_window(const std::vector<
         try {
             // The lease admits a host entry still being filled (require_ready=false), so the copy waits on the device
             // for that entry's ready event as well as for the region's gate.
-            const resolved_ptr       hr   = host.resolve(device);
+            const resolved_ptr hr = host.resolve(device);
+            if (window_timing_.enabled) {
+                resolve_time += clock::now() - resolve_begin;
+            }
             std::vector<sycl::event> deps = { ring_->current_region_gate() };
             if (hr.has_ready_event) {
                 deps.push_back(hr.ready_event);
@@ -563,10 +591,14 @@ moe_stream_phase::stage_counts moe_stream_phase::stage_window(const std::vector<
             if (reuse_gate) {
                 deps.push_back(*reuse_gate);
             }
+            const auto enqueue_begin = sample();
             copied = mem_copy_async(aos, host, item.src_bytes, cache.get_bcs_queue(), deps);
             // Read in place: the copy is this submission's last use of the lease and of the slot, and the table's hold
             // on the slot is not this submission's ownership.
             retain_handles_until_event({ aos, host }, copied);
+            if (window_timing_.enabled) {
+                enqueue_time += clock::now() - enqueue_begin;
+            }
         } catch (const ggml_sycl_fallback_error &) {
             throw;
         } catch (const std::exception & e) {
@@ -591,6 +623,8 @@ moe_stream_phase::stage_counts moe_stream_phase::stage_window(const std::vector<
     // Trace level 2: the window's end mark, behind its last copy.
     if (window_timing_.enabled && n.staged != 0) {
         mark_window_end(timing_key, region_last_);
+        using us = std::chrono::duration<double, std::micro>;
+        window_timing_.produced(timing_key, us(resolve_time).count(), us(enqueue_time).count());
     }
     // A copy went in, so the region's last fill is now this window, with no read gate until its window_done.
     if (n.staged != 0) {

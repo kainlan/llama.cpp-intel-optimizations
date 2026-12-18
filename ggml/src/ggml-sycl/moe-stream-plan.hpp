@@ -901,8 +901,8 @@ static inline uint64_t moe_stream_window_timing_key(uint64_t ubatch_seq, uint32_
 // test-moe-stream-phase drives it without a SYCL object.
 //
 // The device times come from marks, never from the copies: the copy queue has no profiling (unified_cache's
-// constructor), and no copy event is read for its times or asked for its status. A mark is an empty kernel on the
-// phase's timing queue (moe_stream_phase::timing_queue), submitted by stage_window: the free mark and the start mark
+// constructor), and no copy event is read for its times or asked for its status. The producer marks are empty kernels
+// on the phase's timing queue (moe_stream_phase::timing_queue), submitted by stage_window: free and start
 // just before the window's first copy, the end mark behind its last copy. The free mark waits on everything the first
 // copy waits on except its read gate (the region's gate, the host entry's ready event and the copy queued before it
 // on the in-order copy queue); the start mark on the same plus the read gate. Each figure and where it comes from:
@@ -928,6 +928,14 @@ static inline uint64_t moe_stream_window_timing_key(uint64_t ubatch_seq, uint32_
 //                    gate, or the start mark or the gate has no device times
 //   launches         the dequant kernels, or a windowed NVFP4 op's WOQ repack call (Inkling Task 29f2
 //                    (llama.cpp-8rmg)), and the GEMM groups the executor submitted for the window
+//
+// The companion stage line follows the staged key, including prefetch or restaging, not the window_begin call.
+// resolve_us covers successful host leases through slot acquisition and host.resolve; enqueue_us covers
+// mem_copy_async (including its own endpoint checks) and retaining both handles, excluding the marker submits.
+// consumer_ns is the in-order compute frontier before resolving the staged experts; copy_end_ns is the independent
+// end mark behind the window's last copy. Their positive difference (exposure_us) bounds potential delay, not
+// measured idle time: it includes end-marker latency and may overlap host work before the actual dependency.
+// Missing timestamps print 0 and give exposure -1. Never subtract a host time from a device time.
 template <typename event_t> struct moe_stream_window_timeline {
     struct record {
         uint64_t               key          = 0;
@@ -937,6 +945,8 @@ template <typename event_t> struct moe_stream_window_timeline {
         size_t                 phase        = 0;
         bool                   exposed      = false;
         double                 submit_us    = 0.0;
+        double                 resolve_us   = 0.0;
+        double                 enqueue_us   = 0.0;
         size_t                 bytes        = 0;
         uint32_t               launches     = 0;
         uint32_t               n_copies     = 0;
@@ -946,6 +956,8 @@ template <typename event_t> struct moe_stream_window_timeline {
         event_t                start_mark{};
         event_t                end_mark{};
         std::optional<event_t> reuse_gate;  // the read gate the window's copies waited on
+        std::optional<event_t> consumer_mark;
+        bool                   readers_submitted = false;
     };
 
     bool                   enabled = false;  // trace level 2
@@ -1013,6 +1025,17 @@ template <typename event_t> struct moe_stream_window_timeline {
         r.end_mark   = end_mark;
     }
 
+    // A stage with copies already has a record. Do not allocate another one on the enqueue path.
+    void produced(uint64_t key, double resolve_us, double enqueue_us) {
+        if (!enabled) {
+            return;
+        }
+        if (record * r = find(key)) {
+            r->resolve_us += resolve_us;
+            r->enqueue_us += enqueue_us;
+        }
+    }
+
     // window_begin() ran for the window under `key`.
     void begun(uint64_t key, int layer, expert_tensor_role role, size_t phase, bool exposed, double submit_us) {
         if (!enabled) {
@@ -1038,8 +1061,8 @@ template <typename event_t> struct moe_stream_window_timeline {
         }
     }
 
-    // One line per begun window to `sink`, then the records go. `end_of(ev, &end_ns)` answers an event's device
-    // command_end, false when it has none; it is asked only of the marks and the read gate. Returns the lines printed.
+    // One window line per begun window plus a stage line if it copied anything. Return the number of windows.
+    // end_of(ev, &end_ns) answers a mark's or read gate's device command_end, false when it has none.
     template <typename end_fn, typename sink_fn> size_t flush(int device, end_fn end_of, sink_fn sink) {
         size_t printed = 0;
         for (const record & r : records) {
@@ -1052,7 +1075,8 @@ template <typename event_t> struct moe_stream_window_timeline {
             uint64_t   start_end       = 0;
             const bool start_timed     = r.n_copies != 0 && r.start_marked && end_of(r.start_mark, &start_end);
             uint64_t   stop_end        = 0;
-            if (start_timed && r.end_marked && end_of(r.end_mark, &stop_end) && stop_end >= start_end) {
+            const bool stop_timed      = r.n_copies != 0 && r.end_marked && end_of(r.end_mark, &stop_end);
+            if (start_timed && stop_timed && stop_end >= start_end) {
                 copy_us = static_cast<double>(stop_end - start_end) / 1e3;
             }
             uint64_t   gate_end   = 0;
@@ -1066,13 +1090,30 @@ template <typename event_t> struct moe_stream_window_timeline {
             if (gate_timed) {
                 start_lag_us = start_end > gate_end ? static_cast<double>(start_end - gate_end) / 1e3 : 0.0;
             }
-            char line[288];
+            char line[384];
             std::snprintf(line, sizeof(line),
                           "[MOE-EXEC-TRACE] window device %d layer %d role %s phase %zu bytes=%zu exposed=%d "
                           "submit_us=%.0f copy_us=%.0f readers_wait_us=%.0f start_lag_us=%.0f launches=%u",
                           device, r.layer, expert_tensor_role_name(r.role), r.phase, r.bytes, r.exposed ? 1 : 0,
                           r.submit_us, copy_us, readers_wait_us, start_lag_us, r.launches);
             sink(line);
+            if (r.n_copies != 0) {
+                uint64_t   consumer_ns = 0;
+                const bool consumer_timed =
+                    r.readers_submitted && r.consumer_mark && end_of(*r.consumer_mark, &consumer_ns);
+                double exposure_us = -1.0;
+                if (stop_timed && consumer_timed) {
+                    exposure_us = stop_end > consumer_ns ? static_cast<double>(stop_end - consumer_ns) / 1e3 : 0.0;
+                }
+                std::snprintf(line, sizeof(line),
+                              "[MOE-EXEC-TRACE] stage device %d ubatch=%u layer %d role %s phase %zu copies=%u "
+                              "resolve_us=%.2f enqueue_us=%.2f copy_end_ns=%llu consumer_ns=%llu exposure_us=%.2f",
+                              device, static_cast<unsigned>(r.key >> 32), r.layer, expert_tensor_role_name(r.role),
+                              r.phase, r.n_copies, r.resolve_us, r.enqueue_us,
+                              static_cast<unsigned long long>(stop_timed ? stop_end : 0),
+                              static_cast<unsigned long long>(consumer_timed ? consumer_ns : 0), exposure_us);
+                sink(line);
+            }
             ++printed;
         }
         clear();
@@ -1206,7 +1247,7 @@ class moe_stream_phase {
     // The executor submitted `n` dequant kernels and GEMM groups for the window (layer, role, phase), for the window's
     // timing line (moe_stream_window_timeline). Records nothing below GGML_SYCL_MOE_EXEC_TRACE=2.
     void     window_launched(int layer, expert_tensor_role role, size_t phase, uint32_t n);
-    // At the synchronize boundary, after the queue wait: one WARN line per window since the last flush, under
+    // At the synchronize boundary, after the queue wait: WARN window and stage lines since the last flush, under
     // GGML_SYCL_MOE_EXEC_TRACE=2 (moe_stream_window_timeline), then the records go. Reading the marks' device times
     // there never waits on the compute path. Prints nothing below trace level 2.
     void     flush_window_timing();
