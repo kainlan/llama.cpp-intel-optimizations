@@ -104,8 +104,16 @@ def check_collection(log, rc):
         raise ValueError("missing or invalid guard stamp")
     domain, bus, device, function = (int(part, 16) for part in guard.groups())
     target = f"{domain}:{bus}:{device}.{function}"
-    if f" -collect xpu-offload -knob target-gpu={target} " not in stamp:
-        raise ValueError("wrong collector or target")
+    # The guard prints argv joined by spaces. Admit only the documented invocation
+    # or the observed backing watchdog wrapper, never a command substring.
+    command = stamp.partition(" cmd: ")[2]
+    if not re.fullmatch(
+        r"(?:python3 (?:\S+/)?watch\.py \S+ env LC_ALL=C )?"
+        rf"vtune -collect xpu-offload -knob target-gpu={re.escape(target)} "
+        r"-result-dir \S+ -- (?:\S+/)?smoke",
+        command,
+    ):
+        raise ValueError("wrong collector, target or smoke command")
     markers = [line for line in body.splitlines() if line.startswith("vtune-smoke ")]
     if len(markers) != 3 or markers[1:] != [
         f"vtune-smoke mapped bytes={TRANSFER_BYTES}",
@@ -148,10 +156,11 @@ def check_tasks(path):
             )
             if expected.pop(key, None) is None:
                 raise ValueError(f"coverage: unexpected task, count or bytes: {key}")
-            try:
-                duration = float(row["Computing Task:Total Time"])
-            except ValueError:
-                duration = math.nan
+            # float() alone accepts Python literals such as 1_0 and padded fields.
+            value = row["Computing Task:Total Time"]
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value):
+                raise ValueError(f"coverage: invalid duration at row {rows.line_num}")
+            duration = float(value)
             if not math.isfinite(duration) or duration <= 0:
                 raise ValueError(f"coverage: invalid duration at row {rows.line_num}")
     if expected:

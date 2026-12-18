@@ -89,6 +89,22 @@ class GateTest(unittest.TestCase):
         self.check("PASS", report=TASKS + INCREMENT + D2H + H2D)
         self.check("PASS", report=EXPORT.replace("\t", ","))
 
+    def test_guard_command(self):
+        wrapped = LOG.replace(
+            "cmd: vtune", "cmd: python3 /tmpdir/watch.py /logs/run env LC_ALL=C vtune"
+        ).replace("-- smoke", "-- /build/smoke")
+        self.check("PASS", log=wrapped)
+        for bad in (
+            LOG.replace("cmd: vtune", "cmd: echo vtune"),
+            LOG.replace("-- smoke", "-- /usr/bin/true"),
+            LOG.replace("-- smoke", "-- smoke extra"),
+            wrapped.replace("watch.py", "other.py"),
+            wrapped.replace("LC_ALL=C vtune", "LC_ALL=C echo vtune"),
+            wrapped.replace("/build/smoke", "/build/not-smoke"),
+        ):
+            with self.subTest(log=bad):
+                self.check("collector", log=bad)
+
     def test_exact_driver_diagnostic(self):
         for diagnostic in (
             DRIVER_WARNING.replace("libze_intel_gpu.so.1", "smoke"),
@@ -183,6 +199,9 @@ class GateTest(unittest.TestCase):
             EXPORT.replace("\t2\t32", "\t2.5\t32"),
             EXPORT + INCREMENT,
             EXPORT.replace("0.001339", "nan"),
+            EXPORT.replace("0.001339", "1_0"),
+            EXPORT.replace("0.001339", " 1 "),
+            EXPORT.replace("0.001339", "1e999"),
             EXPORT.replace("0.002626", "0"),
             EXPORT + "truncated\n",
         ):
