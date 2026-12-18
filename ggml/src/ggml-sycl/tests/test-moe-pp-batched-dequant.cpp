@@ -94,13 +94,14 @@
 #include "ggml.h"
 #include "mem-ops.hpp"
 #include "moe-planned-model-fixture.hpp"  // the planned model's shape, experts, inventory and lifecycle
-#include "moe-pp-pack.hpp"  // moe_pp_gemm_row_align, moe_pp_phase_uniform_layout
+#include "moe-pp-pack.hpp"                // moe_pp_gemm_row_align, moe_pp_phase_uniform_layout
 #include "unified-cache.hpp"
 
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -126,8 +127,8 @@ constexpr uint32_t k_n_ubatch = 512;
 constexpr uint32_t k_n_ctx    = 512;
 constexpr double   k_nmse_tol = 5e-4;
 
-constexpr const char * k_tensor_names[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
-                                             "blk.0.ffn_down_exps.weight" };
+constexpr const char * k_tensor_names[3]       = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                                                   "blk.0.ffn_down_exps.weight" };
 // The fused model's two tensors: the fused gate_up weight the case runs, and the down weight.
 constexpr const char * k_fused_tensor_names[2] = { "blk.0.ffn_gate_up_exps.weight", "blk.0.ffn_down_exps.weight" };
 
@@ -398,8 +399,8 @@ struct case_data {
     int                  ne11;  // 1: the activation broadcasts to every used expert (gate/up); k_used: one row each
     std::vector<float>   input;
     std::vector<int32_t> ids;
-    int                  n_used          = k_used;  // experts each token uses: the ids' rows
-    size_t               min_gemm_groups = 0;       // the fewest GEMM row groups the executor trace may name, 0: any
+    int                  n_used          = k_used;     // experts each token uses: the ids' rows
+    size_t               min_gemm_groups = 0;          // the fewest GEMM row groups the executor trace may name, 0: any
     int                  n_experts       = k_experts;  // the fixture's shape, at which run_backend builds the op
     int                  n_in            = k_in;
     int                  n_out           = k_out;
@@ -723,6 +724,15 @@ bool run_case(moe_planned_fixture::planned_model & life,
          g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=") != active)) {
         why += " q8-soa-batched-dequant";
     }
+    if (c.type == GGML_TYPE_IQ4_NL) {
+        const char * env      = std::getenv("GGML_SYCL_MOE_PP_IQ4_NL_BATCHED");
+        const size_t expected = env && std::strcmp(env, "0") == 0 ? 0 : active;
+        const size_t actual   = g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=");
+        std::fprintf(stderr, "IQ4_NL_ROUTE active=%zu batched_dequant=%zu expected=%zu\n", active, actual, expected);
+        if (g_log.count_since(from, { success, " layout=aos " }) != 1 || actual != expected) {
+            why += " iq4-nl-dequant-route";
+        }
+    }
     if (batched == 0) {
         // Unreachable while the static_assert above holds, but a cap reached would otherwise read as a skip.
         why += batch_all >= size_t(k_route_log_cap) ? " route-log-cap" : " executor-did-not-run";
@@ -915,10 +925,108 @@ constexpr ggml_type k_dequant_parity_types[] = {
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
 };
 
-bool run_dequant_parity_checks(const std::string & types_filter) {
+// --iq4-nl-bench times only conversion of already resident AOS expert pointers, not staging or GEMM. Both
+// paths use the same scratch, irrespective of the executor switch. Validate each against the CPU decoder:
+// the two SYCL paths share their block decoder, so matching each other alone would not catch a common error.
+template <class Alloc, class Upload, class Download>
+void bench_iq4_nl(sycl::queue & q,
+                  int           device,
+                  Alloc         alloc_dev,
+                  Upload        copy_h2d,
+                  Download      copy_d2h,
+                  size_t        k,
+                  size_t        rows,
+                  size_t        experts) {
+    // Match the ring's 256-byte alignment for the Qwen shapes; stress odd half offsets for the small tail case.
+    constexpr size_t cap     = GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS;
+    const size_t     guard   = experts > cap ? 13 : 128;
+    const size_t     elems   = k * rows;
+    const size_t     pitch   = ggml_row_size(GGML_TYPE_IQ4_NL, k) * rows + 256;
+    const size_t     scratch = experts * elems * sizeof(ggml_fp16_t);
+    const size_t     bytes   = scratch + 2 * guard * sizeof(ggml_fp16_t);
+    auto             src_h   = alloc_dev(experts * pitch);
+    auto             dst_h   = alloc_dev(bytes);
+    auto *           src     = static_cast<uint8_t *>(src_h.resolve(device).ptr);
+    auto *           dst     = static_cast<sycl::half *>(dst_h.resolve(device).ptr) + guard;
+
+    // Reverse the pointer table, leave gaps and offset the first block within each slot. Vary both scale
+    // and nibbles by expert, including across the 128-pointer boundary. All products are exact in f16.
+    const auto * traits = ggml_get_type_traits(GGML_TYPE_IQ4_NL);
+    require(traits && traits->to_float, "missing IQ4_NL CPU decoder");
+    std::vector<uint8_t>      host(experts * pitch, 0xCC);
+    std::vector<const void *> ptrs(experts);
+    std::vector<float>        decoded(elems);
+    std::vector<ggml_fp16_t>  expected(bytes / sizeof(ggml_fp16_t), 0xA5A5);
+    for (size_t e = 0; e < experts; ++e) {
+        const size_t off = (experts - 1 - e) * pitch + 256;
+        ptrs[e]          = src + off;
+        for (size_t b = 0; b < elems / QK4_NL; ++b) {
+            uint8_t *         block = host.data() + off + b * sizeof(block_iq4_nl);
+            const ggml_fp16_t scale = ggml_fp32_to_fp16(float(1 + (b + e) % 15) / 32.0f);
+            std::memcpy(block, &scale, sizeof(scale));
+            for (size_t j = 0; j < QK4_NL / 2; ++j) {
+                block[sizeof(scale) + j] = uint8_t(e * 37 + b * 53 + j * 17);
+            }
+        }
+        traits->to_float(host.data() + off, decoded.data(), elems);
+        ggml_fp32_to_fp16_row(decoded.data(), expected.data() + guard + e * elems, elems);
+    }
+    copy_h2d(src_h, host.data(), host.size()).wait_and_throw();
+    std::vector<ggml_fp16_t> got(expected.size());
+
+    auto run = [&](bool batch, int reps) {
+        size_t launches = 0;
+        ggml_sycl::mem_fill_async(dst_h, 0xA5, bytes, q).wait_and_throw();
+        const auto start = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < reps; ++rep) {
+            for (size_t e = 0; e < experts; e += batch ? cap : 1) {
+                auto *                     out = dst + e * elems;
+                std::optional<sycl::event> ev;
+                if (batch) {
+                    ev = ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_IQ4_NL, GGML_LAYOUT_AOS, ptrs.data() + e,
+                                                         std::min(cap, experts - e), out, elems, k, rows, {});
+                } else {
+                    ev = ggml_sycl_dequant_single_to_fp16(q, GGML_TYPE_IQ4_NL, GGML_LAYOUT_AOS, ptrs[e], out, elems, k,
+                                                          rows);
+                }
+                if (!ev) {
+                    q.wait_and_throw();
+                    throw std::runtime_error("IQ4_NL benchmark dequant refused");
+                }
+                ++launches;
+            }
+        }
+        q.wait_and_throw();
+        const double wall_us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        copy_d2h(got.data(), dst_h, bytes);
+        const auto mismatch = std::mismatch(got.begin(), got.end(), expected.begin());
+        if (mismatch.first != got.end()) {
+            std::fprintf(stderr, "FAIL: IQ4_NL %s mismatch at half %zu (including guards)\n",
+                         batch ? "batch" : "single", size_t(mismatch.first - got.begin()));
+            return false;
+        }
+        if (reps > 1) {
+            std::fprintf(stderr,
+                         "IQ4_NL_BENCH path=%s k=%zu rows=%zu experts=%zu reps=%d launches=%zu wall_us=%.1f "
+                         "us_per_group=%.2f scratch_bytes=%zu guarded_bytes=%zu src_pitch_bytes=%zu "
+                         "src_offset_bytes=256 dst_offset_halves=%zu parity=PASS\n",
+                         batch ? "batch" : "single", k, rows, experts, reps, launches, wall_us, wall_us / reps, scratch,
+                         bytes, pitch, guard);
+        }
+        return true;
+    };
+    require(q.is_in_order(), "IQ4_NL benchmark reuses its scratch on an in-order queue");
+    require(run(true, 1) && run(false, 1), "IQ4_NL warmup failed");
+    for (bool batch : { true, false, false, true }) {
+        require(run(batch, 5), "IQ4_NL conversion parity failed");
+    }
+}
+
+bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench = false) {
     try {
-        std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> sycl_backend(
-            ggml_backend_sycl_init(0), &ggml_backend_free);
+        std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> sycl_backend(ggml_backend_sycl_init(0),
+                                                                                 &ggml_backend_free);
         require(sycl_backend != nullptr, "SYCL backend init failed for dequant parity check");
         ggml_sycl::unified_cache * cache = ggml_sycl::get_unified_cache_for_device(0);
         require(cache != nullptr, "SYCL unified cache unavailable for device 0");
@@ -933,7 +1041,7 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             req.intent.role                    = ggml_sycl::alloc_role::COMPUTE;
             req.intent.category                = ggml_sycl::runtime_category::COMPUTE;
             req.intent.constraints.must_device = true;
-            ggml_sycl::mem_handle h            = ggml_sycl::unified_allocate(req);
+            ggml_sycl::mem_handle         h    = ggml_sycl::unified_allocate(req);
             const ggml_sycl::resolved_ptr r    = h.resolve(device);
             require(h.valid() && r.on_device && r.ptr != nullptr, "device compute allocation failed in dequant parity");
             return h;
@@ -951,11 +1059,20 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             ggml_sycl::mem_copy_async(dst_h, src_dev, bytes, q).wait_and_throw();
         };
 
+        if (iq4_bench) {
+            // Qwen3.8 gate/up and down at a 68-expert window, then a non-256 multiple and a second launch.
+            bench_iq4_nl(q, device, alloc_dev, copy_h2d, copy_d2h, 2560, 640, 68);
+            bench_iq4_nl(q, device, alloc_dev, copy_h2d, copy_d2h, 640, 2560, 68);
+            bench_iq4_nl(q, device, alloc_dev, copy_h2d, copy_d2h, 96, 3, GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS + 1);
+            return true;
+        }
+
         constexpr int64_t n_experts    = static_cast<int64_t>(GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS);
         constexpr int64_t ne00         = 512;
         constexpr int64_t ne01         = 16;
         constexpr int64_t weight_elems = ne00 * ne01;
-        constexpr size_t  fp16_bytes   = static_cast<size_t>(n_experts) * static_cast<size_t>(weight_elems) * sizeof(sycl::half);
+        constexpr size_t  fp16_bytes =
+            static_cast<size_t>(n_experts) * static_cast<size_t>(weight_elems) * sizeof(sycl::half);
 
         std::mt19937                          rng(2601);
         std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
@@ -1021,9 +1138,9 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
 
             fill_s_ev.wait_and_throw();
             for (int64_t e = 0; e < n_experts; ++e) {
-                const std::optional<sycl::event> single_ev = ggml_sycl_dequant_single_to_fp16(
-                    q, type, GGML_LAYOUT_AOS, host_ptrs[static_cast<size_t>(e)], single_dst + e * weight_elems,
-                    weight_elems, ne00, ne01);
+                const std::optional<sycl::event> single_ev =
+                    ggml_sycl_dequant_single_to_fp16(q, type, GGML_LAYOUT_AOS, host_ptrs[static_cast<size_t>(e)],
+                                                     single_dst + e * weight_elems, weight_elems, ne00, ne01);
                 require(single_ev.has_value(),
                         std::string("ggml_sycl_dequant_single_to_fp16 returned nullopt for ") + ggml_type_name(type));
                 sycl::event(*single_ev).wait_and_throw();
@@ -1150,19 +1267,20 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             check_soa(96, 160);
             check_soa(32, 9);  // one complete group and a one-block tail
 
-            constexpr int64_t  n_mix          = 2;
-            const size_t       q8_expert_size = ggml_row_size(GGML_TYPE_Q8_0, ne00) * static_cast<size_t>(ne01);
-            const size_t       mix_fp16_bytes = static_cast<size_t>(n_mix) * static_cast<size_t>(weight_elems) * sizeof(sycl::half);
+            constexpr int64_t n_mix          = 2;
+            const size_t      q8_expert_size = ggml_row_size(GGML_TYPE_Q8_0, ne00) * static_cast<size_t>(ne01);
+            const size_t      mix_fp16_bytes =
+                static_cast<size_t>(n_mix) * static_cast<size_t>(weight_elems) * sizeof(sycl::half);
             std::vector<float> mix_f32(static_cast<size_t>(n_mix) * static_cast<size_t>(weight_elems));
             for (float & v : mix_f32) {
                 v = dist(rng);
             }
             std::vector<uint8_t> mix_aos_host(static_cast<size_t>(n_mix) * q8_expert_size);
-            const size_t         mix_written = ggml_quantize_chunk(GGML_TYPE_Q8_0, mix_f32.data(), mix_aos_host.data(), 0,
-                                                                   n_mix * ne01, ne00, nullptr);
+            const size_t mix_written = ggml_quantize_chunk(GGML_TYPE_Q8_0, mix_f32.data(), mix_aos_host.data(), 0,
+                                                           n_mix * ne01, ne00, nullptr);
             require(mix_written == mix_aos_host.size(), "Q8_0 mixed-layout quantize wrote wrong size");
 
-            ggml_sycl::mem_handle mix_aos_dev_h = alloc_dev(mix_aos_host.size());
+            ggml_sycl::mem_handle mix_aos_dev_h  = alloc_dev(mix_aos_host.size());
             ggml_sycl::mem_handle exp1_soa_dev_h = alloc_dev(q8_expert_size);
             ggml_sycl::mem_handle fallback_dst_h = alloc_dev(mix_fp16_bytes);
             ggml_sycl::mem_handle ref_dst_h      = alloc_dev(mix_fp16_bytes);
@@ -1186,8 +1304,8 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
             const layout_mode mix_layouts[2] = { GGML_LAYOUT_AOS, GGML_LAYOUT_SOA };
             for (int64_t e = 0; e < n_mix; ++e) {
                 const std::optional<sycl::event> ev = ggml_sycl_dequant_single_to_fp16(
-                    q, GGML_TYPE_Q8_0, mix_layouts[e], mix_ptrs[static_cast<size_t>(e)], fallback_dst + e * weight_elems,
-                    weight_elems, ne00, ne01);
+                    q, GGML_TYPE_Q8_0, mix_layouts[e], mix_ptrs[static_cast<size_t>(e)],
+                    fallback_dst + e * weight_elems, weight_elems, ne00, ne01);
                 require(ev.has_value(), "ggml_sycl_dequant_single_to_fp16 failed in mixed-layout fallback");
                 sycl::event(*ev).wait_and_throw();
 
@@ -1244,7 +1362,8 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "FAIL: --arm takes woq or f16, not %s\n", arm);
         return 1;
     }
-    g_nvfp4_woq = std::strcmp(arm, "woq") == 0;
+    g_nvfp4_woq          = std::strcmp(arm, "woq") == 0;
+    const bool iq4_bench = argc == 2 && std::strcmp(argv[1], "--iq4-nl-bench") == 0;
     if (nargs == 3 && std::strcmp(argv[1], "--group-cap") == 0) {
         group_cap = std::atoi(argv[2]);
         if (group_cap < 1) {
@@ -1271,28 +1390,29 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "FAIL: --types takes this test's type names, separated by commas, not %s\n", argv[2]);
             return 1;
         }
-    } else if (nargs != 1) {
+    } else if (nargs != 1 && !iq4_bench) {
         std::fprintf(stderr,
-                     "usage: %s [--group-cap N | --skew ROWS | --wide-phase EXPERTS | --types NAME[,NAME...]] "
-                     "[--arm woq|f16]\n",
+                     "usage: %s --iq4-nl-bench | [--group-cap N | --skew ROWS | --wide-phase EXPERTS | "
+                     "--types NAME[,NAME...]] [--arm woq|f16]\n",
                      argv[0]);
         return 1;
     }
     // The flag states the arm and the environment decides it, so they must agree: a run that followed the environment
     // would pass on whichever arm it happened to give.
-    if (env_runs_nvfp4_woq() != g_nvfp4_woq) {
-        std::fprintf(stderr,
-                     "FAIL: --arm %s, but GGML_SYCL_MOE_PP_WOQ and GGML_SYCL_MOE_PP_WOQ_NVFP4 turn NVFP4's WOQ "
-                     "arm %s\n",
-                     arm, g_nvfp4_woq ? "off" : "on");
-        return 1;
+    if (!iq4_bench) {
+        if (env_runs_nvfp4_woq() != g_nvfp4_woq) {
+            std::fprintf(stderr,
+                         "FAIL: --arm %s, but GGML_SYCL_MOE_PP_WOQ and GGML_SYCL_MOE_PP_WOQ_NVFP4 turn NVFP4's WOQ "
+                         "arm %s\n",
+                         arm, g_nvfp4_woq ? "off" : "on");
+            return 1;
+        }
+        // Read once by the backend, so set these before anything touches it.
+        setenv("GGML_SYCL_MOE_PP_ONEDNN_F16_BATCHED_TRACE", "1", 1);
+        setenv("GGML_SYCL_MOE_ROUTE_LOG", "1", 1);
+        setenv("GGML_SYCL_MOE_EXEC_TRACE", "1", 1);
+        ggml_log_set(log_callback, nullptr);
     }
-    // Read once by the backend, so they are set before anything touches it. The executor trace names each dispatch's
-    // arm.
-    setenv("GGML_SYCL_MOE_PP_ONEDNN_F16_BATCHED_TRACE", "1", 1);
-    setenv("GGML_SYCL_MOE_ROUTE_LOG", "1", 1);
-    setenv("GGML_SYCL_MOE_EXEC_TRACE", "1", 1);
-    ggml_log_set(log_callback, nullptr);
     try {
         bool have_gpu = false;
         for (const auto & device : sycl::device::get_devices()) {
@@ -1301,6 +1421,9 @@ int main(int argc, char ** argv) {
         if (!have_gpu || ggml_backend_sycl_get_device_count() < 1) {
             std::fprintf(stderr, "SKIP: no usable SYCL GPU\n");
             return LLAMA_TEST_EXIT_SKIP;
+        }
+        if (iq4_bench) {
+            return run_dequant_parity_checks({}, true) ? 0 : 1;
         }
         if (!ggml_backend_sycl_weights_evictable()) {
             std::fprintf(stderr,

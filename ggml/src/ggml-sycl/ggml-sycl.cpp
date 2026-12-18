@@ -90755,6 +90755,16 @@ static bool ggml_sycl_moe_pp_woq_enabled() {
     return enabled;
 }
 
+// Diagnostic only: keep IQ4_NL's planned f16 phases, scratch, gates and GEMMs, but allow one conversion
+// launch per expert. Neither converter's capability changes, so a direct comparison can still run both.
+static bool ggml_sycl_moe_pp_iq4_nl_batched() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_SYCL_MOE_PP_IQ4_NL_BATCHED");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
 // NVFP4's own WOQ switch (moe_pp_batched_woq_arm_runs): GGML_SYCL_MOE_PP_WOQ_NVFP4, read once, default on, and the
 // oneDNN version, since an oneDNN older than 3.13 computes woq_gemm_batch_nvfp4's transposed sub-byte weights wrong.
 // Off, NVFP4's prompt experts run the f16 arm in the same planned slot. Only ggml_sycl_moe_stream_nvfp4_woq asks it
@@ -103586,7 +103596,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // submitted), which the per-expert dequant takes from there.
             auto dequant_phase_batched = [&](size_t phase_begin, size_t phase_end, sycl::half * phase_weights,
                                              uint32_t & phase_launches) -> size_t {
-                if (pp_mxfp4_labels) {
+                if (pp_mxfp4_labels || (src0->type == GGML_TYPE_IQ4_NL && !ggml_sycl_moe_pp_iq4_nl_batched())) {
                     return phase_begin;
                 }
                 layout_mode phase_layout = GGML_LAYOUT_AOS;
