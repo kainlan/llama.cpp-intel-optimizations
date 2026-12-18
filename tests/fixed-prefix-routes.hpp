@@ -61,6 +61,7 @@ struct prompt_routes {
     }
 
     bool complete_through(size_t position) const { return end == position && next == layers; }
+
     bool complete() const { return complete_through(tokens); }
 
   private:

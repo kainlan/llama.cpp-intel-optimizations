@@ -101,6 +101,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -246,22 +247,30 @@ struct log_capture {
         return n;
     }
 
-    // The smallest count that follows `field` (such as "groups=") in the chunks from `from` on that contain `needle`,
-    // or SIZE_MAX when none of them carries the field.
+    // Match whole unsigned fields only: e.g. gemm_groups= must not stand in for groups=.
+    // Any matching dispatch with a missing, ambiguous or malformed count invalidates the observation.
     size_t min_field_since(size_t from, const char * needle, const char * field) {
         std::lock_guard<std::mutex> lock(mu);
+        const std::string           key   = std::string(" ") + field;
         size_t                      least = SIZE_MAX;
         for (size_t i = from; i < chunks.size(); ++i) {
-            const size_t at = chunks[i].find(needle) != std::string::npos ? chunks[i].find(field) : std::string::npos;
-            if (at == std::string::npos) {
+            const auto & line = chunks[i];
+            const size_t tag  = line.find(needle);
+            if (tag == std::string::npos) {
                 continue;
             }
-            const char * digits = chunks[i].c_str() + at + std::strlen(field);
-            char *       end    = nullptr;
-            const auto   value  = std::strtoull(digits, &end, 10);
-            if (end != digits) {
-                least = std::min(least, static_cast<size_t>(value));
+            const size_t at = line.find(key, tag);
+            if (at == std::string::npos || line.find(key, at + 1) != std::string::npos) {
+                return SIZE_MAX;
             }
+            const char * end = line.data() + line.size();
+            size_t       value;
+            const auto   parsed = std::from_chars(line.data() + at + key.size(), end, value);
+            if (parsed.ec != std::errc{} || value == SIZE_MAX ||
+                (parsed.ptr != end && *parsed.ptr != ' ' && *parsed.ptr != '\n')) {
+                return SIZE_MAX;
+            }
+            least = std::min(least, value);
         }
         return least;
     }
@@ -729,7 +738,10 @@ bool run_case(moe_planned_fixture::planned_model & life,
         const size_t expected = env && std::strcmp(env, "0") == 0 ? 0 : active;
         const size_t actual   = g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=");
         std::fprintf(stderr, "IQ4_NL_ROUTE active=%zu batched_dequant=%zu expected=%zu\n", active, actual, expected);
-        if (g_log.count_since(from, { success, " layout=aos " }) != 1 || actual != expected) {
+        const char * trace = "[MOE-EXEC-TRACE] executor device";
+        if (batched != 1 || g_log.count_since(from, { success, " layout=aos " }) != 1 ||
+            g_log.count_since(from, { trace }) != 1 || g_log.min_field_since(from, trace, "experts=") != active ||
+            actual != expected) {
             why += " iq4-nl-dequant-route";
         }
     }
@@ -964,8 +976,12 @@ void bench_iq4_nl(sycl::queue & q,
             uint8_t *         block = host.data() + off + b * sizeof(block_iq4_nl);
             const ggml_fp16_t scale = ggml_fp32_to_fp16(float(1 + (b + e) % 15) / 32.0f);
             std::memcpy(block, &scale, sizeof(scale));
+            // A byte ramp and a 15-scale cycle repeated every 3840 blocks. Encode the full
+            // expert/block index in each group of four bytes so a wrapped row cannot match.
+            const uint32_t index = uint32_t(e * (elems / QK4_NL) + b);
             for (size_t j = 0; j < QK4_NL / 2; ++j) {
-                block[sizeof(scale) + j] = uint8_t(e * 37 + b * 53 + j * 17);
+                const uint32_t word      = index * 0x9e3779b1u + uint32_t(j / 4) * 0x85ebca77u;
+                block[sizeof(scale) + j] = uint8_t(word >> (8 * (j % 4)));
             }
         }
         traits->to_float(host.data() + off, decoded.data(), elems);
@@ -999,6 +1015,9 @@ void bench_iq4_nl(sycl::queue & q,
         q.wait_and_throw();
         const double wall_us =
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        // Invert every reference byte outside the timer: even a one-byte short readback
+        // must not reuse a matching guard or output from the previous arm.
+        std::transform(expected.begin(), expected.end(), got.begin(), [](ggml_fp16_t v) { return ggml_fp16_t(~v); });
         copy_d2h(got.data(), dst_h, bytes);
         const auto mismatch = std::mismatch(got.begin(), got.end(), expected.begin());
         if (mismatch.first != got.end()) {
@@ -1146,8 +1165,8 @@ bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench 
                 sycl::event(*single_ev).wait_and_throw();
             }
 
-            std::vector<uint16_t> batched_bits(static_cast<size_t>(n_experts) * static_cast<size_t>(weight_elems));
-            std::vector<uint16_t> single_bits(static_cast<size_t>(n_experts) * static_cast<size_t>(weight_elems));
+            std::vector<uint16_t> batched_bits(fp16_bytes / sizeof(uint16_t), 0x7E00);
+            std::vector<uint16_t> single_bits(batched_bits.size(), 0x7E01);
             copy_d2h(batched_bits.data(), batched_dst_h, fp16_bytes);
             copy_d2h(single_bits.data(), single_dst_h, fp16_bytes);
 
