@@ -6208,6 +6208,113 @@ static std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> offloa
 }
 
 // Standalone zero-alloc check — runs even when offload stats are disabled.
+// GGML_SYCL_ZERO_ALLOC_TRACE=1: compare live owners at the phase baseline and the first two reportable
+// observations. A repeated byte total alone cannot distinguish a retained allocation from turnover.
+static const char * vram_zone_name(vram_zone_id zone);
+
+struct zero_alloc_snapshot {
+    struct row {
+        vram_zone_id    zone;
+        size_t          bytes;
+        int             device;
+        alloc_role      role;
+        alloc_lifetime  lifetime;
+        alloc_owner_ref owner;
+        std::string     cohort;
+    };
+
+    std::map<uint64_t, row>                                      live;
+    std::array<size_t, static_cast<size_t>(vram_zone_id::COUNT)> used{};
+};
+
+static constexpr vram_zone_id zero_alloc_zones[] = { vram_zone_id::KV, vram_zone_id::ONEDNN, vram_zone_id::RUNTIME,
+                                                     vram_zone_id::SCRATCH };
+
+// Diagnostics only: copy metadata, never a handle, lease, queue or pointer. The cache lookup (L4) ends before
+// the registry read (L5). Do not ascribe unregistered blocks, TLSF rounding or concurrent releases to a cohort.
+static std::shared_ptr<const zero_alloc_snapshot> zero_alloc_capture(int device, size_t expected) noexcept {
+    try {
+        const auto * cache = get_existing_unified_cache_for_device(device);
+        if (!cache || !cache->arena_active()) {
+            return {};
+        }
+        auto   result = std::make_shared<zero_alloc_snapshot>();
+        size_t total  = 0;
+        for (auto zone : zero_alloc_zones) {
+            const size_t used                       = cache->zone_used(zone);
+            result->used[static_cast<size_t>(zone)] = used;
+            total += used;
+        }
+        if (total != expected) {
+            return {};
+        }
+        const bool global = unified_cache_mode_is_global();
+        {
+            std::lock_guard<std::mutex> lock(g_runtime_alloc_mutex);
+            for (const auto & item : g_runtime_alloc_registry) {
+                const auto & rec = item.second;
+                const auto & h   = rec.handle;
+                if (!rec.from_arena || rec.state != runtime_alloc_state::LIVE || (!global && h.device != device) ||
+                    h.vram_zone == vram_zone_id::WEIGHT || h.vram_zone >= vram_zone_id::COUNT) {
+                    continue;
+                }
+                result->live.emplace(
+                    h.alloc_id, zero_alloc_snapshot::row{ h.vram_zone, h.arena_extent, h.device, h.role, h.lifetime,
+                                                          h.owner, rec.cohort_id });
+            }
+        }
+        for (auto zone : zero_alloc_zones) {
+            if (result->used[static_cast<size_t>(zone)] != cache->zone_used(zone)) {
+                return {};
+            }
+        }
+        return result;
+    } catch (...) {
+        return {};  // A failed diagnostic must not bypass the check, including mode 2's abort.
+    }
+}
+
+static void zero_alloc_report(int                         device,
+                              const char *                phase,
+                              unsigned                    sample,
+                              size_t                      delta,
+                              const zero_alloc_snapshot * before,
+                              const zero_alloc_snapshot * after) {
+    GGML_LOG_WARN("[SYCL-ZERO-ALLOC-TRACE] device=%d phase=%s sample=%u delta=%zu snapshots=%s\n", device, phase,
+                  sample, delta, before && after ? "ok" : "unavailable");
+    if (!before || !after) {
+        return;
+    }
+    // Allocation IDs are never recycled, even when an address is reused in the same cohort.
+    std::array<long long, static_cast<size_t>(vram_zone_id::COUNT)> registered{};
+    auto changes = [&](const zero_alloc_snapshot & from, const zero_alloc_snapshot & to, int sign) {
+        for (const auto & item : to.live) {
+            if (from.live.count(item.first)) {
+                continue;
+            }
+            const auto & r = item.second;
+            registered[static_cast<size_t>(r.zone)] += sign * static_cast<long long>(r.bytes);
+            GGML_LOG_WARN(
+                "[SYCL-ZERO-ALLOC-TRACE] device=%d phase=%s sample=%u zone=%s %s id=%llu bytes=%zu "
+                "cohort=%s request_device=%d role=%d lifetime=%d owner=%d:%llu\n",
+                device, phase, sample, vram_zone_name(r.zone), sign > 0 ? "added" : "removed",
+                static_cast<unsigned long long>(item.first), r.bytes, r.cohort.empty() ? "(none)" : r.cohort.c_str(),
+                r.device, int(r.role), int(r.lifetime), int(r.owner.kind), static_cast<unsigned long long>(r.owner.id));
+        }
+    };
+    changes(*after, *before, -1);
+    changes(*before, *after, 1);
+    for (auto zone : zero_alloc_zones) {
+        const size_t    i = static_cast<size_t>(zone);
+        const long long d = static_cast<long long>(after->used[i]) - static_cast<long long>(before->used[i]);
+        GGML_LOG_WARN(
+            "[SYCL-ZERO-ALLOC-TRACE] device=%d phase=%s sample=%u zone=%s delta=%lld registered=%lld "
+            "residual=%lld baseline=%zu current=%zu\n",
+            device, phase, sample, vram_zone_name(zone), d, registered[i], d - registered[i], before->used[i],
+            after->used[i]);
+    }
+}
+
 // GGML_SYCL_ZERO_ALLOC_CHECK: 0=off, 1=warn (default), 2=abort
 //
 // llama.cpp-dcx6: the baseline used to be captured ONCE, on the very first
@@ -6304,31 +6411,61 @@ void zero_alloc_check(const char * tag, int device) {
     // "runtime_bytes" and "baseline" are only ever meaningfully compared
     // within one device -- this fixes both the false-warn and the
     // masked-growth direction at once.
-    static std::mutex                                 s_tracker_mutex;
-    static std::map<int, zero_alloc_baseline_tracker> s_trackers;
-    size_t                                            delta    = 0;
-    size_t                                            baseline = 0;
-    bool                                              warn     = false;
-    {
-        std::lock_guard<std::mutex>   lock(s_tracker_mutex);
-        zero_alloc_baseline_tracker & tracker = s_trackers[device];
-        warn                                  = tracker.observe(phase, runtime_bytes, delta);
-        baseline                              = tracker.baseline;
-    }
-    if (!warn) {
-        return;
-    }
+    static const bool trace = []() {
+        const char * env = std::getenv("GGML_SYCL_ZERO_ALLOC_TRACE");
+        return env && std::atoi(env) != 0;
+    }();
 
-    if (zero_alloc_mode < 2 && delta < 1024 * 1024) {
-        return;
+    struct device_state {
+        zero_alloc_baseline_tracker                tracker;
+        std::shared_ptr<const zero_alloc_snapshot> snapshot;
+        unsigned                                   samples = 0;
+    };
+
+    static std::mutex                          s_tracker_mutex;
+    static std::map<int, device_state>         s_trackers;
+    std::shared_ptr<const zero_alloc_snapshot> before, after;
+    unsigned                                   sample   = 0;
+    size_t                                     delta    = 0;
+    size_t                                     baseline = 0;
+    bool                                       reset    = false;
+    {
+        std::lock_guard<std::mutex> lock(s_tracker_mutex);
+        auto &                      state   = s_trackers[device];
+        auto &                      tracker = state.tracker;
+        reset                               = trace && (!tracker.have_baseline || phase != tracker.last_phase);
+        const bool warn                     = tracker.observe(phase, runtime_bytes, delta);
+        baseline                            = tracker.baseline;
+        if (reset) {
+            state.snapshot = zero_alloc_capture(device, runtime_bytes);
+            state.samples  = 0;
+            before         = state.snapshot;
+        } else {
+            if (!warn || (zero_alloc_mode < 2 && delta < 1024 * 1024)) {
+                return;
+            }
+            if (trace && state.samples < 2) {
+                sample = ++state.samples;
+                before = state.snapshot;
+                after  = zero_alloc_capture(device, runtime_bytes);
+            }
+        }
     }
     const char * phase_name = offload_phase_name(phase);
+    if (reset) {
+        GGML_LOG_WARN("[SYCL-ZERO-ALLOC-TRACE] device=%d phase=%s baseline=%zu snapshot=%s\n", device, phase_name,
+                      baseline, before ? "ok" : "unavailable");
+        return;
+    }
     GGML_LOG_WARN(
         "[SYCL-ZERO-ALLOC-CHECK] %s: runtime allocation detected during %s phase: +%.1f MB "
         "(total %.1f MB, baseline %.1f MB). "
         "Expected zero new allocations during steady-state inference.\n",
         tag ? tag : "graph", phase_name, delta / (1024.0 * 1024.0), runtime_bytes / (1024.0 * 1024.0),
         baseline / (1024.0 * 1024.0));
+    if (sample) {
+        zero_alloc_report(device, phase_name, sample, delta, before.get(), after.get());
+    }
     if (zero_alloc_mode >= 2) {
         GGML_ASSERT(false && "ZERO_ALLOC_CHECK: runtime allocation during inference");
     }
@@ -7362,7 +7499,6 @@ static bool ext_alloc_trace_enabled() {
 // MEM_HANDLE lock class: they guard only a table's own bytes, and nothing that
 // allocates, logs or takes another lock runs under either.
 // ---------------------------------------------------------------------------
-static const char * vram_zone_name(vram_zone_id zone);
 
 namespace {
 
