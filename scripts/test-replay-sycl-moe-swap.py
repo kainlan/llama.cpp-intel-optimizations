@@ -107,6 +107,14 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(rows['current']['startup']['admitted'], 0)
         self.assertEqual(rows['freeze']['startup']['admitted'], 2)  # never uses first decode
 
+    def test_step_zero_is_not_a_second_prompt_observation(self):
+        # PP ties. Even with decode 1 the gain is only 1, below the current gate.
+        self.capture([[0], [2]], [[2]] * 3)
+        rows = self.run_cli(slots=1)['horizons']['3']
+        for policy in ('freeze', 'capped', 'current'):
+            self.assertEqual(rows[policy]['movement']['evicted'], 0, policy)
+            self.assertEqual(rows[policy]['hits'], 0, policy)
+
     def test_current_gate_disabled_and_default_96_pair_cap(self):
         # No PP boundary at K=0. Only 96 of the 97 layers can move after step 4.
         row = [1] * 97
