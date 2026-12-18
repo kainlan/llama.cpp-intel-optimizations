@@ -114,7 +114,7 @@ moe_exec_decision moe_stream_phase::begin_layer(int                    layer,
     // The window timing, and the timing queue its marks go on, are trace level 2's, until a mark, the timing queue or
     // the records' growth fails (drop_window_timing()).
     window_timing_.enabled = op.log != nullptr && op.log->trace >= 2 && !window_marks_failed_;
-    request_loan_          = op.request_loan;
+    request_loan_          = moe_stream_reserve_loan(op, late_claim_);
     loan_refusals_         = op.loan_refusals;
 
     // The layer is weighed at its own first op, never a layer ahead: the executor stages its own windows.
@@ -124,6 +124,14 @@ moe_exec_decision moe_stream_phase::begin_layer(int                    layer,
         if (!st.decided) {
             st.decision = weigh(cur->second, op);
             st.decided  = true;
+            // The plan-only index sizes the windows but cannot authorize a single copy. Require the same
+            // publication and compute queue, and this graph's whole layer, before even attempting reserve.
+            if (late_claim_ && st.decision.choice == moe_exec_choice::RING &&
+                (device != device_ || !ccs_ || !(*ccs_ == ccs) || op.n_tokens != n_tokens_ ||
+                 late_plan_.lock().get() != &plan || !moe_stream_late_claim(cur->second, op))) {
+                st.decision.choice = moe_exec_choice::CPU;
+                st.decision.reason = moe_exec_reason::RING_UNAVAILABLE;
+            }
             // GGML_SYCL_MOE_EXEC_DECLINE_LAYER forces this layer off the executor (llama.cpp-ny6i): a CPU decision is
             // never staged, so the ring is neither reserved nor claimed for it and the layer runs the hybrid path.
             if (moe_stream_layer_declined(layer, op.decline_layer)) {
@@ -437,6 +445,8 @@ void moe_stream_phase::end_prompt() {
     prompt_ended_             = true;
     teardown(ring_ ? compute_barrier() : sycl::event());
     layers_.clear();
+    late_plan_.reset();
+    late_claim_       = false;
     index_            = moe_stream_plan_index();
     ubatch_live_      = false;
     cur_layer_        = -1;
@@ -456,13 +466,15 @@ bool moe_stream_phase::take_prompt_ended() {
     return ended;
 }
 
-// One scan of the plan per micro-batch (c-7soh), at its first op, which carries the library executor's claim
+// Normally one scan of the plan per micro-batch (c-7soh), at its first op, which carries the library executor's claim
 // (llama.cpp-3460) that decides each matrix's staging and so the ring's geometry (W2). A new geometry, device or
 // compute queue gives the old ring back first (ruling D, c-fjx1), after a barrier on the old queue. The tuning-cache
 // record is read once per prompt.
 void moe_stream_phase::prepare(const placement_plan & plan, int device, sycl::queue & ccs, const moe_stream_op & op) {
-    const moe_stream_ring_geometry geo =
+    moe_stream_ring_geometry geo =
         moe_stream_plan_ring_geometry(plan, device, op.graph_ctx, op.library_claims, op.window, &index_);
+    late_claim_ = moe_stream_late_prepare(plan, device, op, index_, geo);
+    late_plan_  = op.late_plan;
     const bool same_queue = ccs_.has_value() && *ccs_ == ccs;
     const bool same_geo   = moe_stream_ring_geometry_same(geo, geo_);
     if (prepared_ && (device != device_ || !same_queue || !same_geo)) {
@@ -519,7 +531,7 @@ moe_exec_decision moe_stream_phase::weigh(const moe_stream_layer_info & li, cons
 
 moe_exec_decision moe_stream_phase::decision_of(int layer) const {
     const auto it = layers_.find(layer);
-    if (it != layers_.end() && it->second.decided) {
+    if ((!late_claim_ || layer == cur_layer_) && it != layers_.end() && it->second.decided) {
         return it->second.decision;
     }
     moe_exec_decision d;

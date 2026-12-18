@@ -812,7 +812,53 @@ struct moe_stream_op {
     // The executor's phase the ring is sized to: the device's planned f16 weight slot and the group cap, handed as is
     // to moe_stream_plan_ring_geometry. Unset (0 slot bytes), there is no window and no ring.
     moe_stream_window_hints window;
+    // Opt-in only. The caller owns this immutable publication; never retain its graph or tensors.
+    std::weak_ptr<const placement_plan> late_plan;
 };
+
+// A device-first split saw no streamable weights. Size against the plan alone, but do not reserve here.
+// This is an upper bound, not an executor claim. Reject a partial budget without changing either output.
+static inline bool moe_stream_late_prepare(const placement_plan &     plan,
+                                          int                        device,
+                                          const moe_stream_op &      op,
+                                          moe_stream_plan_index &    index,
+                                          moe_stream_ring_geometry & geo) {
+    if (op.late_plan.lock().get() != &plan || device < 0 || plan.device_id != device || plan.multi_device ||
+        !plan.moe_stream_ring_reserve_bytes || index.host_matrices_per_layer_max != 0 || index.layers.empty() ||
+        op.policy == moe_exec_policy::CPU || op.n_tokens <= 1 || !op.library_claims) {
+        return false;
+    }
+    moe_stream_plan_index candidate;
+    const auto all = [](void *, int, expert_tensor_role) { return true; };
+    const auto sized = moe_stream_plan_ring_geometry(plan, device, nullptr, all, op.window, &candidate);
+    if (sized.n_slots == 0 || sized.bytes > plan.moe_stream_ring_reserve_bytes) {
+        return false;
+    }
+    index = std::move(candidate);
+    geo   = sized;
+    return true;
+}
+
+// Ask the live graph once per role, at this layer's first op. No partial grant survives a missing weight.
+static inline bool moe_stream_late_claim(const moe_stream_layer_info & li, const moe_stream_op & op) {
+    if (!op.graph_ctx || !op.library_claims || !moe_stream_layer_claimed(li)) {
+        return false;
+    }
+    bool checked[detail::MOE_STREAM_ROLE_SLOTS] = {};
+    for (const auto & item : li.items) {
+        const int slot = detail::moe_stream_role_slot(item.role);
+        if (!checked[slot] && !op.library_claims(op.graph_ctx, item.layer, item.role)) {
+            return false;
+        }
+        checked[slot] = true;
+    }
+    return true;
+}
+
+// A short speculative reserve must release every acquired slot, never ask for a loan or keep a partial ring.
+static inline moe_stream_request_loan_fn moe_stream_reserve_loan(const moe_stream_op & op, bool late) {
+    return late ? nullptr : op.request_loan;
+}
 
 // Why the resolver refused a staged ring slot (llama.cpp-o9uw). The enumerators name the causes; the staged branch's
 // lambda in ggml_sycl_build_moe_resolved_batch fixes the order they are asked in. RECIPE covers both the missing
@@ -1339,6 +1385,8 @@ class moe_stream_phase {
     bool                                            region_submitted_ = false;  // a copy went into it since
     sycl::event                                     region_last_;  // its last copy's event (see stage_window())
     moe_stream_plan_index                           index_;
+    std::weak_ptr<const placement_plan>             late_plan_;
+    bool                                            late_claim_ = false;
     std::unordered_map<int, layer_state>            layers_;
     std::optional<sycl::queue>                      ccs_;     // the compute queue the readers and the barriers run on
     moe_stream_ring_geometry                        geo_;

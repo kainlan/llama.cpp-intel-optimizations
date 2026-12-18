@@ -69,8 +69,8 @@ Since S3-4 the gate also reads gemm.hpp, common.hpp, ggml-sycl.cpp and outprod.c
     and the BF16 weight's oneDNN route, likewise held and returned, with its executor going on to the native tiled
     kernel on false, and the BF16 grouped prompt arm of MUL_MAT_ID, whose per-width query (its helper's false) declines
     the node to the BF16 direct route before anything is submitted and whose per-expert GEMM's decline abandons the node
-    before its event is read; that route and that arm are the two callers that pass
-    GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE.
+    before its event is read. Those two and the dot4 diagnostic pass GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE;
+    dot4 returns false on either decline before publishing a terminal event.
 
 Every check is also run against mutants of the same text and each must fail there, so a regex that stopped matching
 fails the gate instead of passing it. A mutant whose anchor text has moved is an assertion error, not a skip. Exit 0 on
@@ -157,25 +157,28 @@ MAIN_PINS = (
     # the polarity of every guard: a decline is the falsy result of a consumer, so each reads `if (!consumer(...))`
     ("if (!DnnlGemmWrapper::row_gemm(", 5),
     ("if (!DnnlGemmWrapper::gemm(", 3),
-    # the three consumers whose polarity r2 left unpinned (review r3 Minor-1), one head each; the second and third
-    # `return DnnlGemmWrapper::gemm(` are the BF16 route's gemm lambda and the BF16 grouped arm's expert_gemm lambda,
-    # whose uses are pinned below
-    ("return DnnlGemmWrapper::gemm(", 3),
+    # The broadcast launch and the dot4, BF16 and BF16 grouped gemm lambdas; their uses are pinned below.
+    ("return DnnlGemmWrapper::gemm(", 4),
     ("used_onednn_fp16 = DnnlGemmWrapper::row_gemm(", 1),
     # the batched F32 route: its one gemm's decline is false, and the dispatch goes on to the orchestrator's loop
     ("const std::optional<sycl::event> batched_gemm = DnnlGemmWrapper::gemm(", 1),
     ("return batched_gemm.has_value();", 1),
     ("src0_resolved, src1_resolved, dst_resolved, f32_batched_route)) { return; } else {", 1),
     # the BF16 weight's route: its gemm's decline (a scratchpad, or a primitive oneDNN cannot create) is false, and the
-    # executor goes on to the native tiled kernel; it and the BF16 grouped arm below are the two callers that ask gemm()
-    # to decline on a creation. It asks one descriptor twice: with query_only before its conversion (a decline returns
+    # executor goes on to the native tiled kernel. Like dot4 and the BF16 grouped arm, this asks gemm() to decline
+    # on a creation. It asks one descriptor twice: with query_only before its conversion (a decline returns
     # before anything is written), then to run, whose decline is the route's result
     ("const auto bf16_gemm = [&](bool query_only, const std::vector<sycl::event> & deps) { return DnnlGemmWrapper::gemm(", 1),
     ("if (!bf16_gemm(true, {})) { return false; }", 1),
     ("return bf16_gemm(false, { converted }).has_value();", 1),
     ("&& ggml_sycl_mul_mat_bf16_onednn(ctx, src0, static_cast<const uint16_t *>(weight.ptr), src1_ddf, dst_ddf, n_vecs, "
      "ldx, ldy, act_bytes)) { return; }", 1),
-    ("GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE", 2),
+    ("GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE", 3),
+    # Dot4: preflight before conversion, and only publish the final event if the batched primitive ran. A
+    # declined execute has written scratch alone; return false to the per-channel orchestrator fallback.
+    ('"f16_dot4", query_only, GGML_SYCL_DNNL_FPMATH_BUILD, GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE); }; '
+     'if (!convert || !gemm(true)) { return false; } mark_submitted(); convert(b, act, ggml_nelements(src1), stream); '
+     'const auto event = gemm(false); if (!event) { return false; } return finish(*event);', 1),
     # the BF16 grouped prompt arm of MUL_MAT_ID (Inkling 2 Mini Task 24): one gemm per active expert from one lambda,
     # asked with query_only once per GEMM width before anything is submitted (the query helper's false is a PRIMITIVE
     # decline, which leaves the node to the BF16 direct route with nothing written), then run per expert after the
@@ -670,6 +673,9 @@ def gemm_mutants(files, edit):
              "if (DnnlGemmWrapper::row_gemm(ctx, static_cast<int>(ne01),"),
             ("the batched fallback is never taken", "if (batched_declined && !ggml_sycl_mul_mat_batched_f16_fallback(",
              "if (false && batched_declined && !ggml_sycl_mul_mat_batched_f16_fallback("),
+            ("dot4 skips the scratchpad pre-query", "if (!convert || !gemm(true)) {", "if (!convert) {"),
+            ("dot4 reports a declined execute as success", "const auto event = gemm(false); if (!event) { return false; }",
+             "const auto event = gemm(false); if (!event) { return true; }"),
             ("the MoE decline flag starts true", "bool gemm_declined = false;", "bool gemm_declined = true;"),
             ("the MoE event is dereferenced before the decline check",
              "if (!group_event) { gemm_declined = true; break; } gemm_events.push_back(*group_event);",
@@ -752,8 +758,9 @@ def gemm_mutants(files, edit):
     out.append(("the BF16 executor returns on a declined route",
                 edit_pin(m, "&& ggml_sycl_mul_mat_bf16_onednn(ctx, src0,", "&& !ggml_sycl_mul_mat_bf16_onednn(ctx, src0,")))
     out.append(("the BF16 route throws on a failed creation",
-                edit_pin(m, "GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE", "GGML_SYCL_DNNL_CREATE_FAILURE_THROW")))
-    out.append(("a third caller asks gemm() to decline on a failed creation",
+                edit_pin(m, '"bf16_weight", query_only, GGML_SYCL_DNNL_FPMATH_NO_DOWNCONVERT, GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE',
+                         '"bf16_weight", query_only, GGML_SYCL_DNNL_FPMATH_NO_DOWNCONVERT, GGML_SYCL_DNNL_CREATE_FAILURE_THROW')))
+    out.append(("a fourth caller asks gemm() to decline on a failed creation",
                 edit_pin(m, "return batched_gemm.has_value();",
                          "(void) GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE; return batched_gemm.has_value();")))
     # the BF16 grouped arm (Task 24)

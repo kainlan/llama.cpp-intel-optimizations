@@ -35053,6 +35053,7 @@ struct moe_hostpath_wait_census {
     uint64_t gate_waits            = 0;
     double   gate_sleep_us         = 0.0;
     double   driver_us             = 0.0;
+    std::chrono::steady_clock::time_point b8_end;  // level 3: driver return, before clearing gates
     // The graph-boundary drain's part of B7, split the same way (llama.cpp-qwn5): the gates of each slot's last flush
     // it slept on before it waited that slot's last scatter, the time asleep on them, and the time in the event waits
     // after them.
@@ -35518,6 +35519,7 @@ static void ggml_sycl_cpu_job_gates_clear(const ggml_sycl_cpu_job_gate_sleep & s
     w.gate_sleep_us += std::chrono::duration<double, std::micro>(sleep.t_slept - sleep.t_begin).count();
     w.driver_us += std::chrono::duration<double, std::micro>(t_waited - sleep.t_slept).count();
     moe_hostpath_wait_end(MOE_WAIT_B8, sleep.t_begin);
+    w.b8_end = t_waited;
 }
 
 // After a whole-queue wait of the backend's graph code (ggml_sycl_trace_queue_wait): drops the gates the sleep
@@ -35661,7 +35663,11 @@ static void moe_hostpath_waits_readback(int layer, bool async = false) {
         if (moe_hostpath_trace_level() >= 2) {
             // Each job's stamps relative to the token's first submit, in submission order.
             const int64_t t0 = pt.job_stamps.empty() ? 0 : pt.job_stamps.front().t_submit_ns;
-            char          job_line[384];
+            if (moe_hostpath_trace_level() >= 3) {
+                GGML_LOG_WARN("[MOE-JOB-CLOCK] token=%llu thread=%zu t0_ns=%lld\n", (unsigned long long) w.token,
+                              std::hash<std::thread::id>{}(std::this_thread::get_id()), (long long) t0);
+            }
+            char job_line[384];
             for (size_t i = 0; i < pt.job_stamps.size(); ++i) {
                 ggml_sycl::cpu_expert_job_stamps_format(job_line, sizeof(job_line), i, pt.job_stamps[i], t0);
                 GGML_LOG_WARN("[CPU-EXPERT-POOL-JOB] token=%llu %s\n", (unsigned long long) w.token, job_line);
@@ -40875,6 +40881,13 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
     call.op.request_loan   = ggml_sycl_request_expert_loan;
     call.op.loan_refusals  = ggml_sycl_expert_loan_refusals;
     call.op.decline_layer  = ggml_sycl_moe_exec_decline_layer();
+    static const bool late_claim = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_EXEC_LATE_CLAIM");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (late_claim) {
+        call.op.late_plan = call.plan;
+    }
     ggml_sycl_moe_stream_set_window(call.op, ctx.device);
     if (call.op.log->trace >= 1) {
         ggml_sycl_moe_stream_trace_split(call);
@@ -69626,33 +69639,51 @@ static ggml_sycl_mul_mat_f32_small_gemv_env ggml_sycl_mul_mat_f32_small_gemv_env
 struct f32_small_gemv_kernel;
 struct f16_dot4_kernel;
 
-static bool ggml_sycl_f16_dot4_enabled() {
-    static const bool enabled = [] {
+enum class f16_dot4_mode { off, decode, scalar, batched };
+
+static f16_dot4_mode ggml_sycl_f16_dot4_mode() {
+    static const auto mode = [] {
         const char * value = std::getenv("GGML_SYCL_F16_DOT4");
-        return value && std::strcmp(value, "1") == 0;
+        if (value && std::strcmp(value, "1") == 0) {
+            return f16_dot4_mode::decode;
+        }
+        // PP is not qualified. Keep the old scalar and the strided oneDNN comparison explicit diagnostics.
+        if (value && std::strcmp(value, "scalar") == 0) {
+            return f16_dot4_mode::scalar;
+        }
+        if (value && std::strcmp(value, "batched") == 0) {
+            return f16_dot4_mode::batched;
+        }
+        return f16_dot4_mode::off;
     }();
-    return enabled;
+    return mode;
 }
 
 // The legacy F16 weight loop casts each F32 activation plane to half before its row GEMM.
 // Fuse that cast into four-term dots, but leave explicit precision and broadcast to their usual routes.
-static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
+static bool ggml_sycl_f16_dot4_shape(const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
 #if defined(GGML_SYCL_F16) && GGML_SYCL_DNNL
-    if (a->type != GGML_TYPE_F16 || a->ne[0] != 4 || a->ne[1] != 1) {
-        return false;
-    }
-    return ggml_sycl_f16_dot4_enabled() && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-           dst->op_params[0] == GGML_PREC_UNDEFINED && ggml_sycl_tensor_is_weight(a) &&
-           !ggml_sycl_tensor_is_weight(b) && a->ne[2] > 1 && a->ne[3] == 1 && b->ne[0] == 4 &&
-           b->ne[1] > 0 && b->ne[2] == a->ne[2] && b->ne[3] == 1 && dst->ne[0] == 1 &&
-           dst->ne[1] == b->ne[1] && dst->ne[2] == b->ne[2] && dst->ne[3] == 1 &&
-           ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(dst);
+    return a->type == GGML_TYPE_F16 && a->ne[0] == 4 && a->ne[1] == 1 && b->type == GGML_TYPE_F32 &&
+           dst->type == GGML_TYPE_F32 && dst->op_params[0] == GGML_PREC_UNDEFINED && ggml_sycl_tensor_is_weight(a) &&
+           !ggml_sycl_tensor_is_weight(b) && a->ne[2] > 1 && a->ne[3] == 1 && b->ne[0] == 4 && b->ne[1] > 0 &&
+           b->ne[2] == a->ne[2] && b->ne[3] == 1 && dst->ne[0] == 1 && dst->ne[1] == b->ne[1] &&
+           dst->ne[2] == b->ne[2] && dst->ne[3] == 1 && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+           ggml_is_contiguous(dst);
 #else
     GGML_UNUSED(a);
     GGML_UNUSED(b);
     GGML_UNUSED(dst);
     return false;
 #endif
+}
+
+static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
+    if (a->type != GGML_TYPE_F16) {
+        return false;
+    }
+    const auto mode = ggml_sycl_f16_dot4_mode();
+    return mode != f16_dot4_mode::off && (mode != f16_dot4_mode::decode || b->ne[1] == 1) &&
+           ggml_sycl_f16_dot4_shape(a, b, dst);
 }
 
 // Both small dot routes must retain the same weights and dependencies during direct submission and capture.
@@ -69779,8 +69810,74 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
         try_pin_weight(src1);
     }
 
+    auto mark_submitted = [&] {
+        pin_guard.submitted = true;
+        if (retention_ticket.has_value()) {
+            retention_ticket->mark_submitted(*stream);
+        }
+    };
+
+    auto finish = [&](const sycl::event & kernel_event) {
+        if (retention_ticket.has_value()) {
+            retention_ticket->commit(kernel_event);
+        }
+        if (pin_guard.pin_count > 0 && pin_guard.cache) {
+            try {
+                for (; pin_guard.unpinned_from < pin_guard.pin_count; ++pin_guard.unpinned_from) {
+                    const auto & p = pin_guard.pins[pin_guard.unpinned_from];
+                    pin_guard.cache->unpin_on_event(p.key, p.layout, kernel_event);
+                }
+            } catch (const ggml_sycl_fallback_error &) {
+                // A planned refusal is never swallowed; ~small_gemv_pin_guard() drains the stream and unpins on the way.
+                throw;
+            } catch (...) {
+                // Fall through to ~small_gemv_pin_guard(), which drains stream and unpins remaining pins.
+            }
+        }
+        return true;
+    };
+
+#if GGML_SYCL_DEQUANT_F16_ARM
+    if (dot4 && ggml_sycl_f16_dot4_mode() == f16_dot4_mode::batched) {
+        // The graph walk already sizes the legacy activation buffer for all planes. Never grow it for this
+        // diagnostic, borrow it off the in-order main stream, or bake its address into a command graph.
+        size_t bytes = 0;
+        if (!stream->is_in_order() || ggml_sycl_graph_recording_active() ||
+            stream->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording ||
+            tokens > INT_MAX || reinterpret_cast<uintptr_t>(src0_r.ptr) % 4 != 0 ||
+            !ggml_sycl::zone_dequant_f16_region_bytes(ggml_nelements(src1), &bytes) ||
+            ctx.dequant_f16_src1_scratch.capacity(ctx.device) < bytes) {
+            return false;
+        }
+        auto * act = static_cast<sycl::half *>(
+            ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src1_scratch, ctx.device, *stream, src0, bytes, true));
+        const auto convert = ggml_get_to_fp16_sycl_for_layout(GGML_TYPE_F32, GGML_LAYOUT_AOS);
+        const auto f16     = DnnlGemmWrapper::to_dt<sycl::half>();
+        const auto f32     = DnnlGemmWrapper::to_dt<float>();
+        // row_gemm(1, T, 4, ldc=1) with only the two batch counts changed from 1 to C. oneDNN may
+        // still pick a different reduction, so check the actual output bits against the per-channel loop.
+        auto       gemm    = [&](bool query_only) {
+            return DnnlGemmWrapper::gemm(ctx, 1, static_cast<int>(tokens), 4, src0_r.ptr, f16, 1, 4, 4, act, f16, 1, 4,
+                                                  4 * tokens, c, f32, stream, src0->ne[2], src1->ne[2], 1, {}, "f16_dot4",
+                                                  query_only, GGML_SYCL_DNNL_FPMATH_BUILD,
+                                                  GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE);
+        };
+        if (!convert || !gemm(true)) {
+            return false;
+        }
+        // Cover the conversion too on exceptional exits. A late decline leaves the destination untouched.
+        mark_submitted();
+        convert(b, act, ggml_nelements(src1), stream);
+        const auto event = gemm(false);
+        if (!event) {
+            return false;
+        }
+        return finish(*event);
+    }
+#endif
+
     ggml_sycl_profile_label label{};
-    label.name       = dot4 ? "mulmat.f16_dot4" : "mulmat.f32_small_gemv";
+    label.name       = dot4 ? (tokens == 1 ? "mulmat.f16_dot4" : "mulmat.f16_dot4.pp") : "mulmat.f32_small_gemv";
     label.category   = "mulmat";
     label.queue_kind = "compute";
     label.device     = ctx.device;
@@ -69850,30 +69947,10 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
                     }
                 });
         });
-        pin_guard.submitted = true;
-        if (retention_ticket.has_value()) {
-            retention_ticket->mark_submitted(*stream);
-        }
+        mark_submitted();
         return ev;
     });
-
-    if (retention_ticket.has_value()) {
-        retention_ticket->commit(kernel_event);
-    }
-    if (pin_guard.pin_count > 0 && pin_guard.cache) {
-        try {
-            for (; pin_guard.unpinned_from < pin_guard.pin_count; ++pin_guard.unpinned_from) {
-                const auto & p = pin_guard.pins[pin_guard.unpinned_from];
-                pin_guard.cache->unpin_on_event(p.key, p.layout, kernel_event);
-            }
-        } catch (const ggml_sycl_fallback_error &) {
-            // A planned refusal is never swallowed; ~small_gemv_pin_guard() drains the stream and unpins on the way.
-            throw;
-        } catch (...) {
-            // Fall through to ~small_gemv_pin_guard(), which drains stream and unpins remaining pins.
-        }
-    }
-    return true;
+    return finish(kernel_event);
 }
 
 // The facts the batched F32 route reads that are not a function of the tensors (nonfa-stage.hpp), built only for a node
@@ -93286,8 +93363,8 @@ static bool ggml_sycl_moe_pp_direct_reentry_first(int device, moe_pp_batched_ref
     return (seen[device].fetch_or(bit, std::memory_order_relaxed) & bit) == 0;
 }
 
-// Once per graph scan, before the first prompt consultation. The ring index is built once per micro-batch,
-// not once per split. These are the answers this split would give, never replacements for that index. Count
+// Once per graph scan, before the first prompt consultation. The ring index is prepared once per micro-batch.
+// These answers are diagnostic only; late admission independently validates the current layer. Count
 // tensors by (layer, role), not by expert. Keep no graph or plan references beyond this call.
 static void ggml_sycl_moe_stream_trace_split(const ggml_sycl_moe_stream_call & call) {
     if (g_moe_stream_split_traced) {
@@ -109861,6 +109938,17 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
                                                                    "asynchronous SYCL failure latched");
             }
             return;
+        }
+        // Only a successful drain bounds completion. Reuse the B8 stamps; do not query or add a device event.
+        if (moe_hostpath_waits_enabled() && moe_hostpath_trace_level() >= 3) {
+            const auto ns = [](moe_hostpath_clock::time_point t) {
+                return (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+            };
+            const auto & w = g_moe_hostpath_waits;
+            GGML_LOG_WARN("[MOE-B8] token=%llu thread=%zu backend=%s fence=%s begin_ns=%lld driver_ns=%lld end_ns=%lld\n",
+                          (unsigned long long) w.token, std::hash<std::thread::id>{}(std::this_thread::get_id()),
+                          sycl_ctx->name.c_str(), use_deferred_decode_event ? "event" : "stream", ns(gate_sleep.t_begin),
+                          ns(gate_sleep.t_slept), ns(w.b8_end));
         }
         // GGML_SYCL_MOE_EXEC_TRACE=2's per-window timing lines: read here, after the wait, so reading the windows'
         // device times never waits on the compute path. Nothing below trace level 2.
@@ -127160,13 +127248,14 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
     ggml_backend_sycl_context::sycl_exec_graph_key key;
     // Whole-graph replay bakes the dot's three addresses into the command. The structural signature alone
     // cannot distinguish two equally shaped graphs backed by different allocations (llama.cpp-lxv6).
-    // Keep the structural memo intact; keyed MoE segments already include their buffer identities.
-    if (cgraph && ggml_sycl_f16_dot4_enabled()) {
+    // A decode graph can also contain T > 1 nodes. Keep their binding checks even when the dot dispatch
+    // leaves them to legacy. Keyed MoE segments already include their buffer identities.
+    if (cgraph && ggml_sycl_f16_dot4_mode() != f16_dot4_mode::off) {
         auto mix = [&](uint64_t v) { graph_hash = (graph_hash ^ v) * 1099511628211ULL; };
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
             if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1] ||
-                !ggml_sycl_f16_dot4_admits(node->src[0], node->src[1], node)) {
+                !ggml_sycl_f16_dot4_shape(node->src[0], node->src[1], node)) {
                 continue;
             }
             for (const ggml_tensor * t : { node->src[0], node->src[1], cgraph->nodes[i] }) {

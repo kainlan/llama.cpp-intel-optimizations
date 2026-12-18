@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Attribute a single submitter's decode census (GGML_SYCL_MOE_IDS_COPY_TRACE=3).
+
+    python3 scripts/sycl-decode-edges.py run.err --skip 4 --details edges.jsonl
+
+Level 2 logs support job analysis only. Times are host steady-clock microseconds;
+job lines round to us. A split tail is the latest submitted graph on the waited
+backend, not necessarily the tensor producer. A successful wait's end_ns is an
+upper bound on completion, NOT a device timestamp or a removable stall. Reaper,
+compute, waits and job gaps overlap; never add them. An absent host job does not
+prove a device-only layer was idle. The last, still-open census is not scored.
+"""
+import argparse
+import json
+import re
+import statistics
+from collections import defaultdict
+from itertools import pairwise
+from typing import Any
+
+TAGS = re.compile(r'\[(MOE-(?:SPLIT|SYNC|B8|JOB-CLOCK|HOSTPATH-WAITS)|CPU-EXPERT-POOL-(?:TRACE|JOB))\] (.*)')
+
+
+def union(spans):
+    result: list[tuple[float, float]] = []
+    for a, b in sorted(spans):
+        if a >= b:
+            continue
+        if result and a <= result[-1][1]:
+            result[-1] = result[-1][0], max(result[-1][1], b)
+        else:
+            result.append((a, b))
+    return result
+
+
+def length(spans):
+    return sum(b - a for a, b in union(spans))
+
+
+def overlap(left, right):
+    return length(left) + length(right) - length(left + right)
+
+
+def job_chain(jobs, waits):
+    compute, gaps, chain, first, gates, before = [], [], [], [], [], []
+    missing = 0
+    for j in jobs:
+        a, b = j['compute_start'], j['compute_end']
+        if a is not None and b is not None:
+            compute.append((a, b))
+    for prev, cur in pairwise(jobs):
+        a, b, submit = prev['signal'], cur['inputs_ready'], cur['submit']
+        if a is None or b is None or submit is None:
+            missing += 1
+            continue
+        if a >= b:
+            continue
+        gate = cur['kind'] in ('gate', 'gate_up')
+        ple = gate and prev['kind'] == 'down' and prev['layer'] == 0 and cur['layer'] == 1
+        chain.append((a, b))
+        if ple:
+            first.append((a, b))
+        elif gate:
+            gates.append((a, b))
+        before.append((a, min(b, submit)))
+        gaps.append({'layer': cur['layer'], 'kind': cur['kind'], 'prev_layer': prev['layer'],
+                     'prev_kind': prev['kind'], 'first_gate': ple, 'gap_us': b - a,
+                     'submit_lag_us': submit - a, 'ready_after_submit_us': b - max(a, submit)})
+    # Remove the first gate's *time*, not just its row: other jobs can overlap it.
+    def residual(spans):
+        return length(spans + first) - length(first)
+
+    return {
+        'jobs': len(jobs), 'gaps': gaps, 'missing_pairs': missing,
+        'compute_us': length(compute), 'chain_us': length(chain), 'first_gate_us': length(first),
+        'residual_us': residual(chain), 'residual_gate_us': residual(gates),
+        'residual_before_submit_us': residual(before),
+        'residual_compute_us': overlap(chain, compute) - overlap(first, compute),
+        'residual_b8_us': None if waits is None else overlap(chain, waits) - overlap(first, waits),
+        'compute_b8_us': None if waits is None else overlap(compute, waits),
+    }
+
+
+def analyze(lines, skip=4):
+    """Join by host interval containment, not textual adjacency or relative device clocks."""
+    closed, expected, clocks = {}, {}, {}
+    jobs: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
+    waits: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    host_inputs: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
+    last: dict[tuple[str, str], dict[str, str]] = {}
+    pending: dict[tuple[str, str], dict[str, Any]] = {}
+    for line in lines:
+        match = TAGS.search(line)
+        if not match:
+            continue
+        tag, fields = match.groups()
+        f = dict(re.findall(r'(\w+)=([^\s]*)', fields))
+        token = int(f.get('token', -1))
+        if tag == 'MOE-HOSTPATH-WAITS':
+            if token in closed:
+                raise ValueError('duplicate census; use a single run and submitter')
+            closed[token] = int(f['B8'].split('/')[0])
+        elif tag == 'CPU-EXPERT-POOL-TRACE':
+            expected[token] = int(f['stamped'])
+        elif tag == 'CPU-EXPERT-POOL-JOB':
+            i = int(f['job'])
+            if i in jobs[token]:
+                raise ValueError(f'duplicate job {token}/{i}')
+            j: dict[str, Any] = {'kind': f['kind'], 'layer': int(f['layer'])}
+            for k in ('submit', 'inputs_ready', 'compute_start', 'compute_end', 'signal'):
+                j[k] = None if f[k] == '-' else int(f[k].removesuffix('us'))
+            jobs[token][i] = j
+        elif tag == 'MOE-JOB-CLOCK':
+            clocks[token] = f['thread'], int(f['t0_ns'])
+        else:
+            key = f['thread'], f['backend']
+            if tag == 'MOE-SPLIT':
+                last[key] = f
+            elif tag == 'MOE-B8':
+                a, d, b = (int(f[k]) for k in ('begin_ns', 'driver_ns', 'end_ns'))
+                if not a <= d <= b:
+                    raise ValueError(f'invalid B8 timestamps in census {token}')
+                producer = last.pop(key, {})
+                edge: dict[str, Any] = dict(f, site='unattributed', producer_split=int(producer.get('split', -1)),
+                                            tail=producer.get('tail'), submit_end_ns=producer.get('submit_end_ns'),
+                                            gate_us=(d - a) / 1000, driver_us=(b - d) / 1000)
+                waits[token].append(edge)
+                pending[key] = edge
+            elif f['site'] == 'host_input':
+                host_inputs[key].append(f)
+            else:
+                reads = host_inputs.pop(key, []) if f['site'] == 'host_read' else []
+                wait = pending.get(key)
+                if wait and int(f['begin_ns']) <= int(wait['begin_ns']) and int(wait['end_ns']) <= int(f['end_ns']):
+                    pending.pop(key)
+                    wait.update({k: v for k, v in f.items() if k not in ('begin_ns', 'end_ns')})
+                    if reads:
+                        wait['host_inputs'] = reads
+
+    result = []
+    for token in list(closed)[skip:]:
+        if token not in expected or sorted(jobs[token]) != list(range(expected[token])):
+            raise ValueError(f'incomplete job census {token}; use trace level 2 or 3')
+        spans = None
+        edges = []
+        if clocks or waits:
+            if token not in clocks:
+                raise ValueError(f'missing job clock for census {token}')
+            thread, base = clocks[token]
+            edges = [e for e in waits[token] if e['thread'] == thread]
+            if len(edges) != closed[token]:
+                raise ValueError(f'incomplete B8 census {token}: {len(edges)} of {closed[token]}')
+            spans = [((int(e['begin_ns'])-base)/1000, (int(e['end_ns'])-base)/1000) for e in edges]
+        ordered = [jobs[token][i] for i in range(expected[token])]
+        result.append(dict(token=token, edges=edges, **job_chain(ordered, spans)))
+    if not result:
+        raise ValueError('no closed censuses after warm-up')
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('log', type=argparse.FileType('r'))
+    parser.add_argument('--skip', type=int, default=4, help='discard first N readback censuses (default 4)')
+    parser.add_argument('--details', help='write one JSON line per closed census, with individual waits and gaps')
+    args = parser.parse_args()
+    try:
+        rows = analyze(args.log, args.skip)
+    except (KeyError, ValueError) as err:
+        parser.error(f'invalid trace: {err}')
+    if args.details:
+        try:
+            with open(args.details, 'x') as out:
+                for row in rows:
+                    print(json.dumps(row), file=out)
+        except OSError as err:
+            parser.error(str(err))
+    print('Host census unions; overlapping measures, not additive or removable time.')
+    for key in rows[0]:
+        if key in ('token', 'edges', 'gaps') or rows[0][key] is None:
+            continue
+        values = sorted(row[key] for row in rows)
+        print(f'{key} n={len(values)} mean={statistics.mean(values):.2f} median={statistics.median(values):.2f} '
+              f'p95={values[int(.95*len(values))]:.2f}')
+    sites = defaultdict(list)
+    for row in rows:
+        for edge in row['edges']:
+            sites[edge['site'], edge['fence']].append(edge)
+    for (site, fence), group in sites.items():
+        gate = sum(e['gate_us'] for e in group) / len(rows)
+        driver = sum(e['driver_us'] for e in group) / len(rows)
+        print(f'{site} {fence} calls/census={len(group)/len(rows):.2f} gate_us/census={gate:.2f} '
+              f'driver_us/census={driver:.2f}')
+
+
+if __name__ == '__main__':
+    main()

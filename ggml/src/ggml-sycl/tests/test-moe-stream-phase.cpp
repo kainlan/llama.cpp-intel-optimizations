@@ -729,7 +729,10 @@ void test_phase_holds_g_plan_not_the_region(const placement_plan & plan) {
 // A graph-local registry changes independently of the index. Reproduce the diagnostic's two views with
 // the real index builder and boundary predicate; a fresh view must never repair the live index in place.
 void test_graph_split_claims() {
-    placement_plan plan;
+    auto owner = std::make_shared<placement_plan>();
+    auto & plan = *owner;
+    plan.device_id = 0;
+    plan.multi_device = false;
     for (int layer : { 0, 25, 38 }) {
         for (int e = 0; e < kExperts; ++e) {
             for (int r = 0; r < 3; ++r) {
@@ -753,6 +756,61 @@ void test_graph_split_claims() {
     const auto            first = ggml_sycl::moe_stream_plan_ring_geometry(plan, 0, &graph, claims, kWideWindow, &live);
     CHECK(first.n_slots == 0 && live.layers.size() == 2 && !live.layers.count(0));
     CHECK(live.layers.at(25).items.size() == 3 && live.layers.at(25).n_streamable == 0);
+
+    ggml_sycl::moe_stream_op op;
+    op.graph_ctx      = &graph;
+    op.library_claims = claims;
+    op.window         = kWideWindow;
+    op.n_tokens       = 512;
+    op.request_loan   = stub_request_loan;
+    auto candidate    = live;
+    auto geo          = first;
+    const auto planned = ggml_sycl::moe_stream_plan_ring_geometry(plan, 0, nullptr, claims_all, kWideWindow);
+    CHECK(planned.n_slots == 2);
+    plan.moe_stream_ring_reserve_bytes = planned.bytes;
+    CHECK(!ggml_sycl::moe_stream_late_prepare(plan, 0, op, candidate, geo));  // off
+    op.late_plan = owner;
+    plan.moe_stream_ring_reserve_bytes = 0;
+    CHECK(!ggml_sycl::moe_stream_late_prepare(plan, 0, op, candidate, geo));
+    plan.moe_stream_ring_reserve_bytes = planned.bytes - 1;
+    CHECK(!ggml_sycl::moe_stream_late_prepare(plan, 0, op, candidate, geo));  // partial room: no mutation
+    CHECK(geo.n_slots == 0 && candidate.layers.at(25).n_streamable == 0);
+    ++plan.moe_stream_ring_reserve_bytes;
+    CHECK(!ggml_sycl::moe_stream_late_prepare(plan, 1, op, candidate, geo));
+    op.policy = moe_exec_policy::CPU;
+    CHECK(!ggml_sycl::moe_stream_late_prepare(plan, 0, op, candidate, geo));
+    op.policy = moe_exec_policy::AUTO;
+    CHECK(ggml_sycl::moe_stream_late_prepare(plan, 0, op, candidate, geo));
+    CHECK(ggml_sycl::moe_stream_ring_geometry_same(geo, planned));
+    const auto valid = [&](int layer) {
+        return ggml_sycl::moe_stream_late_claim(candidate.layers.at(layer), op);
+    };
+    CHECK(!valid(25));  // geometry alone never grants a layer
+    graph = { 25, expert_tensor_role::DOWN };
+    CHECK(!valid(25));
+    graph.missing = expert_tensor_role::UNKNOWN;
+    CHECK(valid(25) && !valid(38));
+    graph = { 38, expert_tensor_role::UNKNOWN };
+    CHECK(!valid(25) && valid(38));
+    op.library_claims = nullptr;
+    CHECK(!valid(38));
+    op.library_claims = claims;
+    // No loan or partial hold after a short late reserve, and no ring forced on the cheaper CPU tail.
+    CHECK(ggml_sycl::moe_stream_reserve_loan(op, true) == nullptr);
+    CHECK(ggml_sycl::moe_stream_reserve_loan(op, false) == stub_request_loan);
+    ggml_sycl::moe_exec_layer_inputs in{};
+    in.n_expert = kExperts;
+    in.n_expert_used = 2;
+    in.host_expert_bytes = candidate.layers.at(38).host_bytes;
+    in.n_host_experts = 1;
+    in.kn_per_expert = 3 * kCols * kRows;
+    in.ring_bytes_free = geo.bytes / 2;
+    in.stage_unit_bytes_max = geo.slot_bytes;
+    const moe_exec_rates rates = { 10, 20, 1000, 100, 0, 20 };
+    in.n_tokens = 512;
+    CHECK(ggml_sycl::moe_exec_weigh(in, rates, moe_exec_policy::AUTO).choice == moe_exec_choice::RING);
+    in.n_tokens = 230;
+    CHECK(ggml_sycl::moe_exec_weigh(in, rates, moe_exec_policy::AUTO).choice == moe_exec_choice::CPU);
 
     graph = { 25, expert_tensor_role::DOWN };
     CHECK(!ggml_sycl::moe_stream_ubatch_starts(true, graph.layer, 0, 2, 1));

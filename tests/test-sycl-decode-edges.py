@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Host-only fixtures for scripts/sycl-decode-edges.py; no SYCL runtime required."""
+import runpy
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def job(i, layer, kind, submit, ready, end, signal):
+    return (f"0.05 W [CPU-EXPERT-POOL-JOB] token=4 job={i} layer={layer} kind={kind} "
+            f"submit={submit}us inputs_ready={ready}us compute_start={ready}us "
+            f"compute_end={end}us signal={signal}us")
+
+
+JOBS = [job(0, 0, 'down', 0, 5, 10, 10), job(1, 1, 'gate', 15, 110, 130, 130),
+        job(2, 1, 'down', 25, 140, 150, 150), job(3, 2, 'gate_up', 30, 190, 200, 200)]
+CENSUS = ['[MOE-HOSTPATH-WAITS] token=4 B8=1/51us driver_us=40 reaper=8/999us',
+          '[CPU-EXPERT-POOL-TRACE] token=4 jobs=4 stamped=4']
+TRACE = ['[MOE-SPLIT] thread=8 backend=SYCL0 split=2 tail=mul-1 submit_end_ns=1130000',
+         '[MOE-B8] token=4 thread=8 backend=SYCL0 fence=event begin_ns=1140000 driver_ns=1150000 end_ns=1190000',
+         '[MOE-SYNC] thread=9 backend=SYCL0 site=wrong split=3 begin_ns=1135000 end_ns=1195000',
+         '[MOE-SYNC] thread=8 backend=SYCL0 site=copy_src split=3 begin_ns=1135000 end_ns=1195000 '
+         'input=mul-1 consumer=conv-1 alias=unknown slot=0', *CENSUS,
+         '[MOE-JOB-CLOCK] token=4 thread=8 t0_ns=1000000', *JOBS]
+
+
+class DecodeEdges(unittest.TestCase):
+    def analyze(self, lines):
+        return runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))['analyze'](lines, skip=0)
+
+    def test_b8_join_and_residual(self):
+        row, = self.analyze(TRACE)
+        edge, = row['edges']
+        self.assertEqual((edge['site'], edge['producer_split'], edge['consumer']), ('copy_src', 2, 'conv-1'))
+        self.assertEqual((edge['gate_us'], edge['driver_us']), (10, 40))
+        self.assertEqual((row['chain_us'], row['first_gate_us'], row['residual_us']), (150, 100, 50))
+        self.assertEqual((row['residual_gate_us'], row['residual_before_submit_us']), (40, 0))
+        self.assertEqual((row['compute_us'], row['residual_b8_us'], row['compute_b8_us']), (45, 40, 10))
+        self.assertEqual(row['gaps'][-1]['submit_lag_us'], -120)
+
+    def test_no_inferred_edge_or_cross_thread_pairing(self):
+        edge, = self.analyze(TRACE[:3] + TRACE[4:])[0]['edges']
+        self.assertEqual(edge['site'], 'unattributed')
+
+    def test_old_level_two_and_missing_layer_zero(self):
+        row, = self.analyze(CENSUS + [x.replace('layer=0', 'layer=7') for x in JOBS])
+        self.assertIsNone(row['residual_b8_us'])
+        self.assertEqual((row['first_gate_us'], row['residual_us']), (0, 150))
+
+    def test_overlap_union_not_sum(self):
+        # Concurrent workers can have out-of-order signal and ready stamps.
+        jobs = [job(0, 0, 'down', 0, 0, 10, 10), job(1, 1, 'gate', 1, 100, 120, 120),
+                job(2, 1, 'down', 2, 10, 20, 20), job(3, 2, 'gate', 30, 130, 140, 140)]
+        row, = self.analyze(CENSUS + jobs)
+        self.assertEqual((row['chain_us'], row['first_gate_us'], row['residual_us']), (120, 90, 30))
+        self.assertEqual(row['residual_before_submit_us'], 0)
+
+    def test_incomplete_or_ambiguous_logs_rejected(self):
+        for lines in (TRACE[:-1], TRACE + [JOBS[0]], TRACE[2:], TRACE + [CENSUS[0]],
+                      [x.replace('driver_ns=1150000', 'driver_ns=1200000') for x in TRACE]):
+            with self.subTest(lines=lines), self.assertRaises(ValueError):
+                self.analyze(lines)
+
+    def test_scheduler_sites_and_existing_wait_stamps(self):
+        backend = (ROOT / 'ggml/src/ggml-backend.cpp').read_text()
+        sycl = (ROOT / 'ggml/src/ggml-sycl/ggml-sycl.cpp').read_text()
+        for site in ('user_input', 'slot_reuse', 'copy_src', 'copy_dst', 'split_reuse', 'host_read', 'eval'):
+            self.assertIn('"' + site + '"', backend)
+        for tag in ('[MOE-SYNC]', '[MOE-SPLIT]'):
+            self.assertIn(tag, backend)
+        self.assertIn('[MOE-B8]', sycl)
+        self.assertIn('[MOE-JOB-CLOCK]', sycl)
+        self.assertIn('w.b8_end = t_waited;', sycl)
+        self.assertIn('moe_hostpath_trace_level() >= 3', sycl)
+
+
+if __name__ == '__main__':
+    unittest.main()
