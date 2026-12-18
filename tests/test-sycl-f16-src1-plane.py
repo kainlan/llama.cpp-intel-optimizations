@@ -11,6 +11,7 @@ SYCL = Path(__file__).resolve().parents[1] / 'ggml/src/ggml-sycl'
 
 FIXTURE = r'''
 #include "zone-sizing.hpp"
+#include "tlsf-allocator.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -47,6 +48,17 @@ int main(int argc, char **) {
             assert(ggml_sycl::zone_dequant_f16_region_bytes(ggml_nrows(&b) * 4, &full));
             assert(size_node(&a, &b, true, false, false, demand));
             assert(demand == (enabled ? plane : full));
+            // Reconstruct the reported arena delta, including the scratchpad's TLSF grain.
+            // This checks the accounting hypothesis, not the historical identity of the owners.
+            if (!enabled && (tokens == 512 || (tokens == 349 && channels == 10240))) {
+                const size_t mib = 1024 * 1024;
+                const size_t plan = size_t(channels) * 1024;
+                const size_t pair = 7 * plan;
+                const size_t pad = ggml_sycl::tlsf_allocator::round_request(69760, 64);
+                assert(pad == 69888);
+                const size_t delta = demand - plan + pair + pad;
+                assert(delta == (tokens == 349 ? 91574528 : (channels == 8192 ? 80 : 100) * mib + pad));
+            }
             // Existing 8/10 MiB plan is never shrunk. A short plan must still cover the aligned op.
             for (size_t plan : {size_t(channels) * 1024, size_t(1)}) {
                 size_t capacity = plan;
@@ -100,6 +112,63 @@ class F16Src1Plane(unittest.TestCase):
                 self.assertIn('full=33554432 plane=4096', result.stderr)
                 self.assertIn('full=41943040 plane=4096', result.stderr)
                 self.assertIn('full=28590080 plane=2816', result.stderr)
+
+    def test_unkeyed_moe_graphlet_rejects_dot4_on_both_bindings(self):
+        # Use the backend's actual shape and recording predicates. A same-shape rebind must not
+        # be eligible either at record time or when validating a previously cached block.
+        start = self.backend.index('enum class f16_dot4_mode')
+        shape = self.backend[start:self.backend.index('static bool ggml_sycl_f16_dot4_admits', start)]
+        start = self.backend.index('static bool ggml_sycl_unkeyed_dot4')
+        guard = self.backend[start:self.backend.index('static int moe_block_graphlet_requested_size_from_env', start)]
+        source = r'''
+#include <cassert>
+#include <cstdlib>
+#include <cstring>
+#define GGML_SYCL_F16 1
+#define GGML_SYCL_DNNL 1
+enum { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID, GGML_OP_GET_ROWS, GGML_OP_FLASH_ATTN_EXT };
+enum { GGML_TYPE_F16, GGML_TYPE_F32, GGML_PREC_UNDEFINED };
+struct ggml_tensor {
+    int type, ne[4];
+    int op = GGML_OP_MUL_MAT;
+    int op_params[1] = {GGML_PREC_UNDEFINED};
+    ggml_tensor * src[2]{};
+};
+struct ggml_cgraph { int n_nodes; ggml_tensor * nodes[2]; };
+bool ggml_sycl_tensor_is_weight(const ggml_tensor * t) { return t->type == GGML_TYPE_F16; }
+bool ggml_is_contiguous(const ggml_tensor *) { return true; }
+bool ggml_sycl_is_noop(const ggml_tensor *) { return false; }
+bool ggml_sycl_flash_attn_graph_allow_enabled() { return false; }
+''' + shape + guard + r'''
+int main(int argc, char **) {
+    const bool enabled = argc == 2;
+    ggml_tensor moe{GGML_TYPE_F32, {1, 1, 1, 1}, GGML_OP_MUL_MAT_ID};
+    ggml_tensor w{GGML_TYPE_F16, {4, 1, 8192, 1}}, x{GGML_TYPE_F32, {4, 1, 8192, 1}};
+    ggml_tensor dot{GGML_TYPE_F32, {1, 1, 8192, 1}};
+    dot.src[0] = &w;
+    dot.src[1] = &x;
+    ggml_tensor w2 = w, x2 = x, dot2 = dot;
+    dot2.src[0] = &w2;
+    dot2.src[1] = &x2;
+    ggml_cgraph graph{2, {&moe, &dot}};
+    for (int i = 0; i < 2; ++i) {
+        if (i) graph.nodes[1] = &dot2;
+        assert(moe_block_graphlet_range_recordable(&graph, 0, 1));
+        assert(moe_block_graphlet_range_recordable(&graph, 0, 2) == !enabled);
+        assert(ggml_sycl_has_unkeyed_dot4(&graph) == enabled);
+    }
+    dot2.op_params[0] = 42;
+    assert(!ggml_sycl_has_unkeyed_dot4(&graph));
+    assert(moe_block_graphlet_range_recordable(&graph, 0, 2));
+}
+'''
+        binary = self.binary.with_name('graphlet')
+        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-x', 'c++', '-', '-o', binary],
+                       input=source, text=True, check=True)
+        for mode in ('0', 'capture', 'batched', 'scalar', '1'):
+            with self.subTest(mode=mode):
+                subprocess.run([binary] + (['enabled'] if mode != '0' else []),
+                               env=dict(os.environ, GGML_SYCL_F16_DOT4=mode), check=True)
 
     def test_plane_lifetime(self):
         # Guard the dispatch and queue assumptions on which this smaller reservation depends.
