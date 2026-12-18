@@ -128,6 +128,8 @@ moe_exec_decision moe_stream_phase::begin_layer(int                    layer,
             // publication and compute queue, and this graph's whole layer, before even attempting reserve.
             if (late_claim_ && st.decision.choice == moe_exec_choice::RING &&
                 (device != device_ || !ccs_ || !(*ccs_ == ccs) || op.n_tokens != n_tokens_ ||
+                 op.window.weight_slot_bytes != window_.weight_slot_bytes || op.window.group_cap != window_.group_cap ||
+                 op.window.nvfp4_woq != window_.nvfp4_woq || op.window.lent_bytes != window_.lent_bytes ||
                  late_plan_.lock().get() != &plan || !moe_stream_late_claim(cur->second, op))) {
                 st.decision.choice = moe_exec_choice::CPU;
                 st.decision.reason = moe_exec_reason::RING_UNAVAILABLE;
@@ -917,7 +919,9 @@ void moe_stream_phase::warn_ring_unavailable(const moe_stream_op & op, const moe
     std::snprintf(line, sizeof(line),
                   "[MOE-EXEC] device %d: stream ring unavailable: %s (host_matrices_per_layer_max=%u "
                   "window_slots=%u matrix_bytes_max=%zu resident_expert_bytes=%zu n_slots=%u bytes=%zu)",
-                  device_, moe_stream_ring_unavailable_rule(index_, li, geo_, in_order_, reserve_failed_),
+                  device_, late_claim_ && in_order_ && !reserve_failed_ && moe_stream_layer_claimed(li) ?
+                              "late claim refused by current split" :
+                              moe_stream_ring_unavailable_rule(index_, li, geo_, in_order_, reserve_failed_),
                   index_.host_matrices_per_layer_max, index_.window_slots, index_.matrix_bytes_max,
                   index_.resident_expert_bytes, asked.n_slots, asked.bytes);
     op.log->sink(op.log->sink_ctx, line);
