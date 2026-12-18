@@ -1,7 +1,8 @@
 # KV that commits as the context fills (scope, 2026-12-11)
 
-Status: scope only, no code. Owner asked for it on 2026-12-11 after the Qwen4 KV-size analysis. One decision in
-section 4 is the owner's; everything else is the maintainer's design.
+Status: **A0 safe stop (2026-12-18).** CPU-only preflight, no runtime change. Keep eager locking and the full
+ledger reservation. The owner asked for this scope on 2026-12-11 after the Qwen4 KV-size analysis; the decision
+in section 4 (`do5v`) is still the owner's.
 
 ## 1. The problem, measured
 
@@ -51,13 +52,44 @@ written). Pre-allocation is kept for the reservation. The open question is only 
 
 ### Part A: host-tier KV commits with fill (the main deliverable)
 
-- The HOST_CPU tier gains a commit mode for role KV: the mapping is reserved in full as today, but locked with
-  `mlock2(ptr, len, MLOCK_ONFAULT)` instead of `mlock`. Pages become resident and locked when first written, never
-  before, and stay locked (no swap) after that. No fill hook is needed for the physical commit: the first CPU write
-  to a page commits it. Weights and every other HOST_CPU consumer keep today's full lock.
-- `SYCL_KV_Host` buffers skip the zeroing clear at creation (the mapping is zero). A later `clear(true)` on such a
-  buffer releases rather than writes: `munlock` the range, `madvise(MADV_DONTNEED)`, then lock again with
-  `MLOCK_ONFAULT`. That returns the pages instead of committing all of them.
+#### A0: why unlock, discard and relock is not a transaction (`m23v`)
+
+[The Linux test](../../tests/test-sycl-host-cpu-mapping.cpp) links the actual `host-cpu-mapping.cpp` alone.
+In a disposable child it changes **only** one private mapping to on-fault locking after discarding its eager
+pages. The other owners use the unmodified eager wrapper. This probes the kernel, not the buffer interface,
+`mem_handle` lifetime or ledger. One run on Linux 7.1.2, fixed 8 MiB soft `RLIMIT_MEMLOCK`, KiB:
+
+| Observation | Candidate `smaps` Rss / Locked | Process `VmLck` |
+| --- | ---: | ---: |
+| 4 MiB + 1 byte rounded to 6 MiB, before caller touch | 6144 / 6144 | 6144 |
+| On-fault, plus a 2 MiB eager peer; read byte 0 | 0 / 0 | 8192 |
+| Write byte 0, then read at 4 MiB | 2048 / 2048 | 8192 |
+| Write at 4 MiB | 4096 / 4096 | 8192 |
+| Nonzero fill, then uncontended discard and relock | 0 / 0 | 8192 |
+| Refill, discard, admit a third 2 MiB owner, relock fails (`ENOMEM`) | 0 / 0, unlocked | 4096 |
+
+The same third request **before** discard is refused and unmapped once, leaving both owners intact. Ordinary
+`MADV_DONTNEED` while locked fails with `EINVAL`, preserving the sentinel. After `munlock` a competitor can
+take the headroom even without a limit change. By relock time `MADV_DONTNEED` has already destroyed the
+old data: even after releasing the competitor, a successful `mlock2` retry restores the lock but reads back
+zero instead of the sentinel. Both eager owners retain their bytes. This interleaving needs no concurrent
+reader. `MADV_DONTNEED_LOCKED` preserved lock charge through discard and refill on this kernel; that control
+proves neither portability nor how to handle a partial failure or an outstanding reader.
+
+**Do not activate `vt17` on that basis.** `llama_memory_bufs::emplace` clears padding at creation;
+`llama_kv_cache::clear(true)` resets cells and heads **before** issuing the `void` buffer clears. The shared
+`ggml_backend_sycl_host_buffer_clear` synchronizes queues and calls `memset`; it cannot report failed relock.
+Before discard, prove exclusive access through the last CPU reader and keep each buffer's handle live. Require
+an infallible clear or a fallible transaction that preserves old data, locks and metadata across all buffers on
+failure. Never expose an unlocked buffer, silently skip a reused range, or release another owner's claim.
+
+#### Proposed A1 and A2 (not active)
+
+- Only context KV would use `mlock2(ptr, len, MLOCK_ONFAULT)` instead of `mlock`. The full range counts
+  against the lock limit immediately. Faults can populate pages on reads as well as writes; shared zero pages
+  and huge-page granularity affect what is measured. Other HOST_CPU consumers keep today's full lock.
+- Skip the creation-time zero clear only for a known fresh, zeroed `SYCL_KV_Host` mapping. Preserve nonzero
+  clears, and reset every byte including padding on reuse. The reset mechanism remains open (A0 above).
 - The ledger learns two figures for such an allocation: reserved and committed (resident). The committed figure comes
   from the mapping (`mincore` or `/proc/self/smaps` `Locked:` over the range, read at a graph boundary, not per
   token). The WARN `KV overflow re-placed to host tier` gains "committed X MB of Y MB".
@@ -65,7 +97,7 @@ written). Pre-allocation is kept for the reservation. The open question is only 
   `[HOSTMEM]` phase lines) reads the figure section 4 picks.
 - Side effects to check: KV save/restore and `seq_rm` (llama-kv-cache state I/O reads only used cells; confirm), the
   QSA indexer cache (`src/llama-memory-hybrid-idx.cpp`) whose rows live in the same kind of buffer, `MADV_HUGEPAGE`
-  with on-fault locking (2 MB faults are fine), and `RLIMIT_MEMLOCK` (unchanged: the same bytes are locked, later).
+  with on-fault locking (2 MB faults are fine), and the full `RLIMIT_MEMLOCK` charge.
 
 Expected effect at the default context with a 4.5K prompt: about 110 MB resident instead of 25.6 GB, and the load no
 longer spends seconds in mlock. Throughput should not move (same executor, same bytes read); a first-touch page fault
@@ -97,12 +129,13 @@ only for the re-pool window that sequence edits need (`mem_idx_stale` in `llama-
 
 ## 4. The owner's decision: what does a KV reservation promise?
 
-Part A makes commit lazy. What the context promises when it opens is a policy choice:
+These are proposed promises, not consequences of on-fault locking. A ledger charge does not guarantee future
+physical pages. A page fault is not a recoverable allocation error: option 2 would require fallible whole-batch
+admission before writes and rollback across KV, indexer and recurrent state.
 
-1. **Guaranteed (today's promise, lazily paid).** The ledger charges the full reservation at open, so the context
-   opens only when the full context could fit, and filling it can never fail for lack of host memory. Gains: no
-   25.6 GB physically locked while unused (other processes and models can use it), no seconds of mlock at load. The
-   llama.cpp-fqis refusal under host-memory pressure stays.
+1. **Guaranteed (today's promise, lazily paid).** The ledger charges the full reservation at open. The
+   llama.cpp-fqis refusal under host-memory pressure stays. To keep the guarantee that filling cannot fail for
+   lack of host memory while avoiding the 25.6 GB eager lock would require a separate physical guarantee.
 2. **Opens on what it needs now, grows as it fills.** The ledger charges committed bytes plus a growth margin. The
    context opens whenever the current prompt fits, honouring "never refuse init" under host-memory pressure. If host
    memory runs out at depth, `llama_decode` returns 1 ("no KV slot"), the upstream answer for a full cache, at the
@@ -116,8 +149,10 @@ under both.
 ## 5. Acceptance (both cards, default context, no `-c`)
 
 - Qwen4 v1.2 B70 with the 4,493-token prompt: same text md5 as master on the same day (the template writes the date),
-  decode and prompt within noise of master by an interleaved ABBA, GPU host backing and the process `Locked:` figure
-  at the end of the run near 110 MB of KV rather than 25.6 GB.
+  decode and prompt within noise of master by an interleaved ABBA. Compare anonymous KV mappings' `smaps`
+  Rss and Locked against fill (about 110 MB payload plus page and padding overhead, not 25.6 GB). Attribute
+  only exact ranges, not merged VMAs. `VmLck` measures the lock charge; GPU host backing is a separate safety
+  gate, not a measure of this CPU memory.
 - The long real-text prompt arm, plus a run that fills past one 2 MB huge page per layer several times, decodes the
   same tokens as master.
 - GPT-OSS 20B B50 at default context (3,072 MB host KV today): gate passes, no regression.
