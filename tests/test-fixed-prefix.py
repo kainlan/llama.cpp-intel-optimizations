@@ -39,6 +39,43 @@ def compare(ref, arm, rc):
     return json.loads(run.stdout)
 
 
+def test_elapsed_evidence(tmp_path):
+    ref = capture(tmp_path / 'ref')
+    arm = capture(tmp_path / 'arm', replay=True, flip=True)
+    for path in (ref, arm):
+        manifest = path / 'manifest.json'
+        doc = json.loads(manifest.read_text())
+        doc.update(startup_us=900, elapsed_us=[100, 120, 150])
+        manifest.write_text(json.dumps(doc))
+    result = compare(ref, arm, 1)
+    assert result['timing_us']['reference'] == result['timing_us']['candidate'] == {
+        'startup': 900, 'first_logits': 100, 'cumulative': {}, 'later_count': 0,
+        'later_median': None, 'later_p95': None}
+    for bad in (None, True, [1, 2], [0, 1, 2], [1, 2, 2], [1, 3, 2], [True, 2, 3], [1, 2, 3.0]):
+        manifest.write_text(json.dumps(dict(doc, elapsed_us=bad)))
+        compare(ref, arm, 2)
+    doc.pop('startup_us')
+    manifest.write_text(json.dumps(doc))
+    compare(ref, arm, 2)
+
+
+def test_elapsed_horizons(tmp_path):
+    for name in ('ref', 'arm'):
+        path = capture(tmp_path / name, replay=name == 'arm')
+        manifest = path / 'manifest.json'
+        doc = json.loads(manifest.read_text())
+        doc['settings'].update(cap=512, ctx=1024)
+        doc.update(startup_us=10, elapsed_us=[100 + i * i for i in range(512)],
+                   targets=[0] * 512, greedy=[0] * 512, eog=False)
+        manifest.write_text(json.dumps(doc))
+        (path / 'rows.bin').write_bytes(struct.pack('<4f', 1, 0, 0, 0) * 512)
+    times = compare(tmp_path / 'ref', tmp_path / 'arm', 0)['timing_us']['reference']
+    assert times['cumulative'] == {str(i): 100 + (i - 1)**2 for i in (32, 128, 512)}
+    assert times['later_count'] == 507
+    assert times['later_median'] == 515
+    assert times['later_p95'] == 971
+
+
 def test_prompt_route_history(tmp_path):
     ref = capture(tmp_path / 'ref', layers=True)
     arm = capture(tmp_path / 'arm', replay=True, layers=True)

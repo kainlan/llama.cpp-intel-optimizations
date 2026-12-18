@@ -9,6 +9,7 @@ import argparse
 import array
 import json
 import math
+import statistics
 import sys
 from pathlib import Path
 
@@ -111,6 +112,23 @@ def compare_prompt_routes(ref, arm, settings):
     return first, last
 
 
+def timing(doc):
+    # Legacy captures have neither field. Always report raw arms, never a speed ratio.
+    if 'startup_us' not in doc and 'elapsed_us' not in doc:
+        return None
+    startup, elapsed = doc.get('startup_us'), doc.get('elapsed_us')
+    require(type(startup) is int and 0 <= startup < 2**63, 'invalid startup time')
+    require(type(elapsed) is list and len(elapsed) == len(doc['targets']) and
+            all(type(t) is int and 0 < t < 2**63 for t in elapsed) and
+            all(a < b for a, b in zip(elapsed, elapsed[1:])), 'invalid cumulative times')
+    # Step 0 is prefill. Exclude the first four decode intervals, not four predictions.
+    later = sorted(b - a for a, b in zip(elapsed[4:], elapsed[5:]))
+    return {'startup': startup, 'first_logits': elapsed[0],
+            'cumulative': {str(n): elapsed[n - 1] for n in (32, 128, 512) if n <= len(elapsed)},
+            'later_count': len(later), 'later_median': statistics.median(later) if later else None,
+            'later_p95': later[95 * len(later) // 100] if later else None}
+
+
 def compare(ref, arm):
     left = manifest(ref, False)
     right = manifest(arm, True)
@@ -119,6 +137,7 @@ def compare(ref, arm):
     s = left['settings']
     report = {'first_flip': None, 'first_logit_delta': None, 'first_layer_delta': None, 'first_route_delta': None,
               'layers_observed': bool(s['layers']), 'eog': left['eog'], 'steps': []}
+    report['timing_us'] = {'reference': timing(left), 'candidate': timing(right)}
     report['first_prompt_route_delta'], last = compare_prompt_routes(ref, arm, s)
     report['prompt_routes_observed'] = last is not None
     with (ref / 'rows.bin').open('rb') as a, (arm / 'rows.bin').open('rb') as b:

@@ -32,7 +32,11 @@ repeat a GPU load of a test, or run B50 Qwen3.8. Pick **one** mode for both arms
 The manifest records `startup_us` from initialization to the start of prefill and cumulative
 `elapsed_us` from prefill through each prediction's logits becoming available, using a steady host
 clock. This includes earlier capture I/O and validation, not just model work. The first element
-is time to first logits excluding startup. Report diagnostics separately from untraced benchmarks.
+is time to first logits excluding startup. The comparator reports each arm under `timing_us` (null for
+legacy captures), including cumulative times at 32/128/512 predictions when available. Excluding
+prefill and the first four decode intervals, it reports count, median and p95 (sorted index
+`floor(0.95 * count)`); an empty sample has null percentiles. These are diagnostics even on
+divergent captures, not a speed comparison. Keep them separate from untraced benchmarks.
 
 In Bash, initialize `Q38`, `Q4` and `D` as in the linked contract. Create one fresh
 `RUN=$(codescout scratch new measure --owner lead --name fixed-prefix)` per diagnostic pair.
