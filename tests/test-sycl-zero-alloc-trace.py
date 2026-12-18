@@ -51,6 +51,14 @@ std::mutex g_runtime_alloc_mutex;
 std::map<int, runtime_alloc_record> g_runtime_alloc_registry;
 struct unified_cache {
     size_t bytes[5]{};
+    struct record { vram_zone_id zone; uint64_t allocation_id; size_t offset, extent; };
+    struct group { std::mutex mutex; std::map<void *, record> allocations; } arena_allocator_groups_[5];
+    size_t arena_allocator_group_index(vram_zone_id z) const { return size_t(z); }
+    std::mutex onednn_scratch_mutex_;
+    void * onednn_weights_scratch_ = nullptr;
+    void * onednn_activations_scratch_ = nullptr;
+    size_t onednn_weights_scratch_size_ = 0;
+    size_t onednn_activations_scratch_size_ = 0;
     bool arena_active() const { return true; }
     size_t zone_used(vram_zone_id z) const { return bytes[int(z)]; }
 } devices[2];
@@ -73,6 +81,48 @@ int main() {
     constexpr size_t mib = 1 << 20;
     using Z = vram_zone_id;
     auto check = [](int d) { zero_alloc_check("graph_compute", d); };
+    if (std::getenv("PAIR")) {
+        auto & c = devices[0];
+        const bool shift = std::getenv("SHIFT");
+        const size_t plan = (shift ? 10 : 8) * mib;
+        c.bytes[3] = plan;
+        g_runtime_alloc_registry[1] = {{0, 1, Z::RUNTIME, plan}, "mul-mat-dequant-f16-src1"};
+        check(0);
+        int weights, activations, unrelated;
+        auto & blocks = c.arena_allocator_groups_[2].allocations;
+        c.onednn_weights_scratch_ = &weights;
+        c.onednn_weights_scratch_size_ = 6*plan;
+        c.onednn_activations_scratch_ = &activations;
+        c.onednn_activations_scratch_size_ = plan;
+        blocks[&weights] = {Z::ONEDNN, 10, 512, 6*plan};
+        blocks[&activations] = {Z::ONEDNN, 11, 512+6*plan, plan};
+        c.bytes[2] = 7*plan;
+        c.bytes[3] = std::getenv("SHORT_PROMPT") ? 349*10240*4*2 : 4*plan;
+        g_runtime_alloc_registry[1] = {{0, 2, Z::RUNTIME, c.bytes[3]}, "mul-mat-dequant-f16-src1"};
+        if (shift) {
+            c.bytes[2] += 69760;
+            g_runtime_alloc_registry[2] = {{0, 3, Z::ONEDNN, 69760}, "onednn_scratchpad"};
+        }
+        if (std::getenv("UNRELATED")) {
+            // Same size and zone as the pair, but not its addresses (e.g. direct device fallback).
+            blocks.clear();
+            blocks[&unrelated] = {Z::ONEDNN, 12, 512, 7*plan};
+        }
+        check(0);
+        if (blocks.count(&weights)) blocks[&weights].allocation_id = 13;
+        for (int i = 1; i < 153; ++i) check(0);
+        c.bytes[2] += 65536;
+        g_runtime_alloc_registry[3] = {{0, 14, Z::ONEDNN, 65536}, "late"};
+        for (int i = 0; i < 51; ++i) check(0);
+        phase = offload_phase::TG;
+        check(0);
+        c.onednn_weights_scratch_ = c.onednn_activations_scratch_ = nullptr;
+        blocks.clear();
+        c.bytes[2] -= 7*plan;
+        c.bytes[0] += 8*plan;
+        check(0);
+        return 0;
+    }
     devices[0].bytes[3] = 8*mib;
     g_runtime_alloc_registry[1] = {{0, 1, Z::RUNTIME, 8*mib}, "held"};
     check(0);
@@ -104,6 +154,8 @@ int main() {
 
 
 class ZeroAllocTrace(unittest.TestCase):
+    binary: Path
+
     @classmethod
     def setUpClass(cls):
         header = (SYCL / 'unified-cache.hpp').read_text()
@@ -128,7 +180,8 @@ class ZeroAllocTrace(unittest.TestCase):
         env = dict(os.environ, GGML_SYCL_ZERO_ALLOC_CHECK=mode, GGML_SYCL_ZERO_ALLOC_TRACE=trace, **extra)
         result = subprocess.run([self.binary], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 42 if mode == '2' else 0)
-        self.assertEqual(result.stdout.count('[SYCL-ZERO-ALLOC-CHECK]'), {'0': 0, '1': 410, '2': 1}[mode])
+        warnings = 205 if 'PAIR' in extra else 410
+        self.assertEqual(result.stdout.count('[SYCL-ZERO-ALLOC-CHECK]'), {'0': 0, '1': warnings, '2': 1}[mode])
         return result.stdout
 
     def test_gates(self):
@@ -136,6 +189,32 @@ class ZeroAllocTrace(unittest.TestCase):
         self.assertEqual('', self.run_check(mode='0'))
         self.assertIn('delta=17', self.run_check(mode='2'))
         self.assertIn('unavailable', self.run_check(mode='2', FAIL_SAMPLE='1'))
+
+    def test_pp_pair(self):
+        for extra, plan, registered in [({}, 8388608, 0), ({'SHIFT': '1'}, 10485760, 69760)]:
+            out = self.run_check(PAIR='1', **extra)
+            self.assertIn(f'phase=pp sample=1 delta={10*plan+registered}', out)
+            self.assertIn(f'zone=ONEDNN delta={7*plan+registered} registered={registered} residual=0 ', out)
+            self.assertIn(f'zone=ONEDNN added id=10 bytes={6*plan} cohort=onednn_weights_scratch offset=512', out)
+            self.assertIn(f'zone=ONEDNN added id=11 bytes={plan} cohort=onednn_activations_scratch offset={512+6*plan}', out)
+            self.assertIn('phase=pp sample=2 zone=ONEDNN added id=13 ', out)
+            self.assertIn('phase=pp sample=3 zone=ONEDNN added id=14 bytes=65536 cohort=late', out)
+            self.assertIn('phase=tg sample=1 zone=ONEDNN removed id=13 ', out)
+            self.assertIn(f'zone=ONEDNN delta=-{7*plan} registered=0 residual=0 ', out)
+            self.assertEqual(out.count('sample\n'), 6)
+
+    def test_short_shift_hypothesis(self):
+        # Not an observation: assume the same pair, registered scratchpad and baseline as the long prompt.
+        out = self.run_check(PAIR='1', SHIFT='1', SHORT_PROMPT='1')
+        self.assertIn('phase=pp sample=1 delta=91574400', out)
+        self.assertIn('zone=RUNTIME delta=18104320 registered=18104320 residual=0', out)
+        self.assertIn('zone=ONEDNN delta=73470080 registered=69760 residual=0', out)
+        self.assertIn('+87.3 MB', out)
+
+    def test_magnitude_is_not_ownership(self):
+        out = self.run_check(PAIR='1', UNRELATED='1')
+        self.assertNotIn('cohort=onednn_', out)
+        self.assertIn('zone=ONEDNN delta=58720256 registered=0 residual=58720256 ', out)
 
     def test_shared_arena(self):
         out = self.run_check(SHARED_ARENA='1')

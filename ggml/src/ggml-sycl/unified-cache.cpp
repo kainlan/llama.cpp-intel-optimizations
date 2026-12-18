@@ -6208,8 +6208,8 @@ static std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> offloa
 }
 
 // Standalone zero-alloc check — runs even when offload stats are disabled.
-// GGML_SYCL_ZERO_ALLOC_TRACE=1: compare live owners at the phase baseline and the first two reportable
-// observations. A repeated byte total alone cannot distinguish a retained allocation from turnover.
+// GGML_SYCL_ZERO_ALLOC_TRACE=1: compare the phase baseline to the first two reportable observations
+// (equal totals can hide turnover), then sample changes to the reportable delta, not every graph.
 static const char * vram_zone_name(vram_zone_id zone);
 
 struct zero_alloc_snapshot {
@@ -6225,16 +6225,46 @@ struct zero_alloc_snapshot {
 
     std::map<uint64_t, row>                                      live;
     std::array<size_t, static_cast<size_t>(vram_zone_id::COUNT)> used{};
+
+    struct scratch_block {
+        uint64_t id;
+        size_t   offset;
+        size_t   bytes;
+    };
+
+    std::array<scratch_block, 2> pair{};
+
+    // reserve_onednn_scratch publishes zone_alloc blocks without registry rows. Match each current address
+    // to the allocator's own ID, in reserve's lock order. No address escapes, and no other L5 lock is held.
+    // A direct-device fallback has no ONEDNN record. A retired predecessor still awaiting its event is no
+    // longer published: its charge (like Graph scratch and TLSF rounding) stays in the residual.
+    void capture_pair(unified_cache & cache) {
+        constexpr auto zone  = vram_zone_id::ONEDNN;
+        auto &         group = cache.arena_allocator_groups_[cache.arena_allocator_group_index(zone)];
+
+        std::lock_guard<std::mutex> scratch_lock(cache.onednn_scratch_mutex_);
+        std::lock_guard<std::mutex> group_lock(group.mutex);
+
+        auto capture = [&](scratch_block & block, void * ptr, size_t size) {
+            const auto it = group.allocations.find(ptr);
+            if (it != group.allocations.end() && it->second.zone == zone && it->second.extent == size &&
+                !live.count(it->second.allocation_id)) {
+                block = { it->second.allocation_id, it->second.offset, size };
+            }
+        };
+        capture(pair[0], cache.onednn_weights_scratch_, cache.onednn_weights_scratch_size_);
+        capture(pair[1], cache.onednn_activations_scratch_, cache.onednn_activations_scratch_size_);
+    }
 };
 
 static constexpr vram_zone_id zero_alloc_zones[] = { vram_zone_id::KV, vram_zone_id::ONEDNN, vram_zone_id::RUNTIME,
                                                      vram_zone_id::SCRATCH };
 
 // Diagnostics only: copy metadata, never a handle, lease, queue or pointer. The cache lookup (L4) ends before
-// the registry read (L5). Do not ascribe unregistered blocks, TLSF rounding or concurrent releases to a cohort.
+// the registry read (L5), which in turn ends before the pair lookup. Reject visible churn across those reads.
 static std::shared_ptr<const zero_alloc_snapshot> zero_alloc_capture(int device, size_t expected) noexcept {
     try {
-        const auto * cache = get_existing_unified_cache_for_device(device);
+        auto * cache = get_existing_unified_cache_for_device(device);
         if (!cache || !cache->arena_active()) {
             return {};
         }
@@ -6263,6 +6293,7 @@ static std::shared_ptr<const zero_alloc_snapshot> zero_alloc_capture(int device,
                                                           h.owner, rec.cohort_id });
             }
         }
+        result->capture_pair(*cache);
         for (auto zone : zero_alloc_zones) {
             if (result->used[static_cast<size_t>(zone)] != cache->zone_used(zone)) {
                 return {};
@@ -6287,7 +6318,20 @@ static void zero_alloc_report(int                         device,
     }
     // Allocation IDs are never recycled, even when an address is reused in the same cohort.
     std::array<long long, static_cast<size_t>(vram_zone_id::COUNT)> registered{};
+    long long                                                       pair_bytes = 0;
     auto changes = [&](const zero_alloc_snapshot & from, const zero_alloc_snapshot & to, int sign) {
+        for (size_t i = 0; i < to.pair.size(); ++i) {
+            const auto & block = to.pair[i];
+            if (!block.id || block.id == from.pair[i].id) {
+                continue;
+            }
+            pair_bytes += sign * static_cast<long long>(block.bytes);
+            GGML_LOG_WARN(
+                "[SYCL-ZERO-ALLOC-TRACE] device=%d phase=%s sample=%u zone=ONEDNN %s id=%llu bytes=%zu "
+                "cohort=%s offset=%zu source=published-arena-pair\n",
+                device, phase, sample, sign > 0 ? "added" : "removed", static_cast<unsigned long long>(block.id),
+                block.bytes, i == 0 ? "onednn_weights_scratch" : "onednn_activations_scratch", block.offset);
+        }
         for (const auto & item : to.live) {
             if (from.live.count(item.first)) {
                 continue;
@@ -6305,13 +6349,14 @@ static void zero_alloc_report(int                         device,
     changes(*after, *before, -1);
     changes(*before, *after, 1);
     for (auto zone : zero_alloc_zones) {
-        const size_t    i = static_cast<size_t>(zone);
-        const long long d = static_cast<long long>(after->used[i]) - static_cast<long long>(before->used[i]);
+        const size_t    i    = static_cast<size_t>(zone);
+        const long long d    = static_cast<long long>(after->used[i]) - static_cast<long long>(before->used[i]);
+        const long long pair = zone == vram_zone_id::ONEDNN ? pair_bytes : 0;
         GGML_LOG_WARN(
             "[SYCL-ZERO-ALLOC-TRACE] device=%d phase=%s sample=%u zone=%s delta=%lld registered=%lld "
-            "residual=%lld baseline=%zu current=%zu\n",
-            device, phase, sample, vram_zone_name(zone), d, registered[i], d - registered[i], before->used[i],
-            after->used[i]);
+            "residual=%lld baseline=%zu current=%zu published_pair=%lld\n",
+            device, phase, sample, vram_zone_name(zone), d, registered[i], d - registered[i] - pair, before->used[i],
+            after->used[i], pair);
     }
 }
 
@@ -6419,7 +6464,8 @@ void zero_alloc_check(const char * tag, int device) {
     struct device_state {
         zero_alloc_baseline_tracker                tracker;
         std::shared_ptr<const zero_alloc_snapshot> snapshot;
-        unsigned                                   samples = 0;
+        unsigned                                   samples    = 0;
+        size_t                                     last_delta = 0;
     };
 
     static std::mutex                          s_tracker_mutex;
@@ -6444,10 +6490,11 @@ void zero_alloc_check(const char * tag, int device) {
             if (!warn || (zero_alloc_mode < 2 && delta < 1024 * 1024)) {
                 return;
             }
-            if (trace && state.samples < 2) {
-                sample = ++state.samples;
-                before = state.snapshot;
-                after  = zero_alloc_capture(device, runtime_bytes);
+            if (trace && (state.samples < 2 || delta != state.last_delta)) {
+                state.last_delta = delta;
+                sample           = ++state.samples;
+                before           = state.snapshot;
+                after            = zero_alloc_capture(device, runtime_bytes);
             }
         }
     }

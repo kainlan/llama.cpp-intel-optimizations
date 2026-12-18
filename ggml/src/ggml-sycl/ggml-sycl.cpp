@@ -125870,7 +125870,33 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
                 (long long) ggml_nrows(src1));
             return false;
         }
-        const bool split   = ggml_sycl_mul_mat_src0_tensor_split(src0, tensor_split);
+        const bool split = ggml_sycl_mul_mat_src0_tensor_split(src0, tensor_split);
+        // ggml_sycl_op_mul_mat loops over ne12 * ne13 planes. On the unsplit legacy route each call
+        // converts ne11 * ne10 elements and consumes them before the next conversion on the same in-order
+        // stream. The slot is pinned while recording; the graph still ensures max(plan, widest op) below.
+        // Keep the full estimate for other routes, including the separate BF16 and quantized paths.
+        if (legacy_draws && !unified_draws && !split && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 &&
+            ggml_nrows(src1) > src1->ne[1]) {
+            static const bool use_plane = [] {
+                const char * value = std::getenv("GGML_SYCL_F16_SRC1_PLANE");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            static const bool trace = [] {
+                const char * value = std::getenv("GGML_SYCL_ZERO_ALLOC_TRACE");
+                return value && std::atoi(value) != 0;
+            }();
+            size_t plane = 0;
+            if (!ggml_sycl::zone_dequant_f16_region_bytes(src1->ne[1] * src1->ne[0], &plane)) {
+                return false;
+            }
+            if (trace) {
+                GGML_LOG_WARN("[SYCL-ZERO-ALLOC-TRACE] device=%d f16-src1 node=%s full=%zu plane=%zu demand=%zu\n",
+                              ctx.device, node->name, src1_bytes, plane, use_plane ? plane : src1_bytes);
+            }
+            if (use_plane) {
+                src1_bytes = plane;
+            }
+        }
         const int  d_begin = split ? 0 : ctx.device;
         const int  d_end   = split ? device_count : ctx.device + 1;
         for (int d = d_begin; d < d_end; ++d) {

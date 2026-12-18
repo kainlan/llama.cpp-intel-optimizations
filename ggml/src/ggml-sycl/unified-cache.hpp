@@ -6853,6 +6853,7 @@ class unified_cache {
     friend void * device_pool_arena_alloc(unified_cache * cache, size_t size, size_t align);
     // Reads the allocator group's own allocation record under the group mutex, which is private to this class.
     friend bool   unified_cache_zone_tag_census(int device, vram_zone_id zone, zone_tag_census & out) noexcept;
+    friend struct zero_alloc_snapshot;  // Trace the published oneDNN scratch pair to its zone records.
 
     // Evict lowest-scoring entry to make room for new_size bytes
     // Returns true if eviction succeeded, false if all entries are pinned
