@@ -5,11 +5,51 @@ nothing. Diagnose that mismatch before tuning the ring kernel. The PLE cache had
 is not the first experiment. Keep the full contexts and existing defaults. The [matched survey](../../plans/2026-12-17-sycl-qwen-placement-review.md)
 (`llama.cpp-rq4e`) remains open. [Selected log lines](qwen-placement-1ab0542510.txt) include both planner passes.
 
-## What ran and why it cannot be scored
+## After the reboot: the first ring refusal was not a failed allocation
+
+`llama.cpp-bajw`, [trace excerpts](qwen4-ring-1ab0542510.txt). The Dec 17 19:16 local boot passed the
+full-boot preflight before and after this distinct diagnostic. Same B70, build, deep fixture, cap and
+context as below; added `--no-display-prompt`, `GGML_SYCL_MOE_EXEC_TRACE=1` and
+`GGML_SYCL_OP_TIMEOUT_MS=180000`. Guard VALID, inner and outer rc 0. Free VRAM before launch was
+32,616 MiB (cgroup capacity less usage). System GPU backing before / sampled peak / after 5 s:
+2.11 / 21.69 / 3.20 GiB. A CI build began after launch (90 of 125 samples), so this is route evidence,
+not a throughput result. Output SHA-256 `2c0b23c41ad43de548f9b83e9cfbffc41b5a35774e335664dba8a8c921bfb997`
+excludes the prompt. No text-parity claim.
+
+The planner again held space for 68 slots. The runtime reported `executor does not claim` with **zero**
+streamable matrices, window slots, matrix bytes and requested slots. That decision never got as far as a
+reserve. It did not ask for 68 slots and receive fewer. The backend also recorded a fragmented graph and
+CPU attention on ten layers. The final tally was again 126 CPU decisions and no streamed windows. The
+first warning is once per prompt (`moe-stream-plan.cpp:839`), and the ordinary layer log only reports a
+change of choice. The displayed `p=0.06` fits two rows, not 512. This run did not enable the INFO sink
+(`-lv 4` or `-v`), so the refusal reason for each full-width decision remains unknown.
+
+**Why test split visibility next?** `moe_layer_scan_graph_topology` clears and repopulates the weight
+registry for each graph (`ggml-sycl.cpp:117481`). The ring index consults that registry through
+`ggml_sycl_moe_stream_layer_weight` and `ggml_sycl_moe_stream_library_claims` (`:40767,43730`). But
+`moe_stream_phase::begin_layer` prepares the index at the start of a micro-batch, not at each higher
+layer in a new graph (`moe-stream-plan.cpp:93`, `moe-stream-plan.hpp:678`). A split containing only
+device-resident layers can therefore leave later host weights invisible to that index.
+
+Host-only counterexample using the production `moe_stream_plan_ring_geometry` and `moe_exec_weigh`:
+40 layers of 256 Q8_0 triplets, first 6,604 on device, pinned host remainder, 2,048 x 512 matrices
+(down transposed), 136 MiB f16 double-buffer slot, top-8, seed rates with 23.8 GB/s H2D. Change only the
+claim callback from `layer <= 2` to `layer <= 39`. Both inputs have 22,072,786,944 resident expert bytes.
+
+| Visible layers (simulated) | Max streamable matrices per layer | Slots | Layer 26, 2 rows | Layer 26, 512 or 481 rows |
+| --- | ---: | ---: | --- | --- |
+| 0-2 | 0 | 0 | CPU, unavailable | CPU, unavailable |
+| 0-39 | 768 | 68 | CPU, cheaper | Ring, cheaper |
+
+This demonstrates a mechanism, not the live split boundaries or a speedup. `llama.cpp-k8nb` should compare
+first-split and current-split role coverage, graph sequence and per-layer decisions at full width. Preserve
+all layout, backing and lifetime checks; never reuse pointers from a previous graph.
+
+## Before the reboot: what ran and why it cannot be scored
 
 `master` `1ab0542510`, build 23093, IntelLLVM 2026.2.1, driver 26.44.40734.11, Linux 7.1.2,
 Core Ultra 7 270K Plus. The B50 Mistral counting and GPT-OSS templated counting controls returned the expected
-sequences (guard VALID, exit 0). These are observations, not a clean-boot qualification. The only new Qwen
+sequences (guard VALID, exit 0). These are observations, not a clean-boot qualification. The only pre-reboot Qwen
 load was **Qwen4 v1.2 Q8_0**, B70 (`level_zero:0`, `0000:04:00.0`), via `scripts/bench-guard.sh` with an
 1800 s budget and a sampling wrapper. Inner arguments, for identification, not an unattended recipe:
 

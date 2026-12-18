@@ -1,0 +1,24 @@
+Selection from Qwen4 v1.2 B70 after reboot, Dec 17 2026 local, build 1ab0542510. Diagnostic, not for timing.
+# bench-guard: VALID pci=0000:04:00.0 card=/sys/class/drm/card0 pre_throttle=0 post_throttle=0 pre_shmem_raw=670696kB pre_tmpfs=32880kB pre_shmem_eff=637816kB post_shmem_raw=949068kB post_tmpfs=251128kB post_shmem_eff=697940kB pre_remainder=1535256kB pre_backing=2173072kB post_remainder=2647208kB post_backing=3345148kB
+0.00.902.696 W [SYCL-PLAN] MoE window ring room on device 0: held 72.2 MB in the WEIGHT zone before the routed experts for the prompt phase's window ring (68 slots x 1.06 MB, 34 per region, sized in 2 round(s)); it cost 70.1 MB of device-resident routed experts: 23810.6 MB (7470 triplet(s)) on the device, against 23880.8 MB (7492) without the room. An expert loan funds a reserve this room cannot.
+0.01.270.543 W [SYCL-PLAN] MoE window ring room on device 0: held 72.2 MB in the WEIGHT zone before the routed experts for the prompt phase's window ring (68 slots x 1.06 MB, 34 per region, sized in 2 round(s)); it cost 73.3 MB of device-resident routed experts: 21050.2 MB (6604 triplet(s)) on the device, against 21123.6 MB (6627) without the room. An expert loan funds a reserve this room cannot.
+1.29.899.303 W [HOSTMEM] phase=load-end | process: rss_anon=0.80 rss_file=35.00 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 16.00 GB zones(used/cap GB): dev0{pool=16.00 GB chunks=8 WEIGHT=11.32/11.38 KV=0.00/0.06 STAGING=0.50/1.02 SCRATCH=0.00/0.80} | ledger: sycl_host_buffers=0.00 host_expert_copy_cumulative=11.32 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=163.35 Shmem=0.85 AnonPages=61.37 Cached=97.08 Slab=1.75 kernel_other(driver BOs)=18.54 GB
+1.29.911.301 W [MOE-EXEC] h2d probe device 0: 23.8 GB/s (tuning cache)
+1.30.147.863 W [SYCL-PLAN] KV overflow re-placed to host tier: 10 layer(s) demoted, 0 SWA (25600.0 MB host KV, layers 3..39) on device 0 for n_ctx=1048576; the device has 85.9 MB free for KV; host room 25660.0 MB of 143324.2 MB. Their KV lives in host memory and their attention runs on the CPU. Largest all-VRAM context is about -c 3328.
+1.33.979.424 W resolve_fused_ops: Flash Attention executes on CPU for 10 layer(s) (e.g. layer 39) -- the executor follows data placement, not a capability gap
+1.34.013.848 W [SYCL-PLAN] auto n_ubatch=512 for n_ctx=1048576 n_batch=2048 (tried 512; cached); pass -ub N to override
+1.34.601.016 W [SYCL-GRAPH] replay futility: fragmented-split detected on device 0 (a node/src/leaf name contains '#', the ggml_backend_sched cross-backend split-copy marker) -- disabling command-graph record/replay for this context. Whole-graph workloads (ngl=99, a single split) never carry such tensors.
+1.34.676.919 W [MOE-EXEC] device 0: stream ring unavailable: executor does not claim (host_matrices_per_layer_max=0 window_slots=0 matrix_bytes_max=0 resident_expert_bytes=22072786944 n_slots=0 bytes=0)
+1.34.676.927 W [MOE-EXEC] layer 25: cpu (p=0.06 t_cpu=767 us t_ring=1254 us ring-unavailable)
+1.34.686.270 W [MOE-EXEC] layer 26: cpu (p=0.06 t_cpu=1816 us t_ring=3034 us ring-unavailable)
+1.34.733.850 W [MOE-EXEC] layer 38: cpu (p=0.06 t_cpu=1816 us t_ring=3034 us ring-unavailable)
+1.36.742.570 W [SYCL-ZERO-ALLOC-CHECK] graph_compute: runtime allocation detected during pp phase: +80.0 MB (total 3215.6 MB, baseline 3135.6 MB). Expected zero new allocations during steady-state inference.
+2.06.179.511 W [MOE-EXEC] summary: 0 layer-ubatches ring, 126 cpu, 0 forced, 0 MiB streamed, 0 windows, 0 exposed, 0 misses
+2.06.342.115 W [LAZY-STORAGE] per_layer_token_embd.weight hits=8807 misses=57273 evictions=0 submitted=57273
+[408 identical PP deltas, only first shown]
+PROFILE ssdKiB=36881252 rc=0
+key=drm/0000:04:00.0/vram0 vram=41746432 cap=34242297856 backingKiB=2212728
+GGML_SYCL_MOE_EXEC_TRACE=1
+ONEAPI_DEVICE_SELECTOR=level_zero:0
+GGML_SYCL_OP_TIMEOUT_MS=180000
+postKiB=3356852 guard_rc=0
