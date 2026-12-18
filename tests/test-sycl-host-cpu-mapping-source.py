@@ -12,10 +12,13 @@ on behaviour; this gate pins what they cannot see from outside:
 4. the mapping is released through ONE function, which both the lock-failure unwind and the public release call, and
    that function holds the one munmap and the test counter (a second release added anywhere is a gate failure here and
    in the raw-mapping allowlist gate);
-5. mlock is called without MLOCK_ONFAULT and over the whole mapped range (resident == planned from the first moment).
+5. mlock is called without MLOCK_ONFAULT and over the whole mapped range (resident == planned from the first moment);
+6. the lzsf host-only experiments do not activate discard in the wrapper or replace the synchronized buffer fill.
 
 Plain file I/O, comment-stripped text.
 """
+
+from __future__ import annotations
 
 import re
 from pathlib import Path
@@ -33,7 +36,7 @@ _LEXEME_RE = re.compile(
 
 
 def strip_comments(src: str) -> str:
-    def repl(m: re.Match) -> str:
+    def repl(m: re.Match[str]) -> str:
         tok = m.group(0)
         if tok[0] in "\"'":
             return tok
@@ -64,9 +67,11 @@ def function_body(text: str, signature_re: str) -> str:
     return balanced(text, text.index("{", m.end()))
 
 
-def guard_regions(text: str) -> tuple:
+def guard_regions(text: str) -> tuple[str, str]:
     """(posix, other): the text of the `#if !defined(_WIN32)` arm and of everything else, at the top nesting level."""
-    posix, other, depth, in_posix = [], [], 0, False
+    posix: list[str] = []
+    other: list[str] = []
+    depth, in_posix = 0, False
     for line in text.splitlines(keepends=True):
         stripped = re.sub(r"^\s*#\s*", "#", line.strip())
         if depth == 0 and re.match(r"#if\s+!defined\s*\(\s*_WIN32\s*\)", stripped):
@@ -143,7 +148,7 @@ def test_the_capability_query_is_false_on_windows():
 # ---- 3. registration ----
 
 
-def cmake_blocks() -> dict:
+def cmake_blocks() -> dict[str, bool]:
     """target/test name -> True when registered inside `if (CMAKE_SYSTEM_NAME STREQUAL "Linux")`."""
     out, stack = {}, []
     for line in (SYCL / "CMakeLists.txt").read_text().splitlines():
@@ -200,6 +205,23 @@ def test_the_lock_covers_the_whole_mapping_and_is_not_on_fault():
     posix, _ = guard_regions(sycl_text(CPP))
     alloc_body = function_body(strip_comments(posix), r"host_cpu_status\s+unified_cache_raw_alloc_host_cpu\s*\([^)]*\)")
     assert re.search(r"\bmlock\s*\(\s*p\s*,\s*mapped\s*\)", alloc_body), "mlock is not over the whole mapped range"
+
+
+def test_no_discard_or_unlock_in_the_host_cpu_wrapper_or_shared_clear() -> None:
+    # A queue wait is not a CPU reader fence. Keep the eager clear until the actual context can
+    # exclude all readers, retain every handle and preflight failure before changing metadata.
+    backend = strip_comments(sycl_text("ggml-sycl.cpp"))
+    clear = function_body(backend, r"static\s+void\s+ggml_backend_sycl_host_buffer_clear\s*\([^)]*\)\s*(?=\{)")
+    assert not re.search(r"\b(?:return|if|switch)\b", clear), "a reused buffer may not skip clear"
+    assert re.search(
+        r"ggml_backend_sycl_host_buffer_sync\s*\(\s*ctx\s*\)\s*;\s*"
+        r"memset\s*\(\s*ctx->ptr\s*,\s*value\s*,\s*buffer->size\s*\)\s*;",
+        clear,
+    ), "host buffer clear must synchronize and fill every requested byte, including padding"
+    for code in (strip_comments(sycl_text(CPP)), clear):
+        assert not re.search(r"\bmunlock(?:all)?\s*\(|\bMADV_(?:DONTNEED(?:_LOCKED)?|FREE|REMOVE)\b", code), (
+            "HOST_CPU cannot unlock or discard on a live clear"
+        )
 
 
 def test_the_huge_page_advice_precedes_the_lock_and_is_guarded():

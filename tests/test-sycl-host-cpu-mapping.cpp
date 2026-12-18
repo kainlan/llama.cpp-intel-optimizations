@@ -4,7 +4,8 @@
 // the typed refusal under RLIMIT_MEMLOCK = 1 page (host-cpu-lock-failed, naming errno, the bytes and the limit, and
 // nothing left mapped), the success path (locked in full, advised MADV_HUGEPAGE, writable, one munmap at release) and
 // the argument and map refusals. A disposable child probes on-fault clear and rollback with mixed HOST_CPU owners
-// (llama.cpp-m23v). Only the test changes lock mode, never the production wrapper.
+// (llama.cpp-m23v). A second checks reader exclusion and refusal on a dense reset (llama.cpp-lzsf).
+// Only the test changes lock mode, never the production wrapper.
 //
 // Exits 77 where the process may lock without limit (CAP_IPC_LOCK), because then the refusal arm cannot be reached.
 // One skipped arm makes the whole binary read as a ctest "skipped" (exit 77) even though every other arm ran and
@@ -26,7 +27,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
+#include <thread>
 
 using namespace ggml_sycl;
 
@@ -194,18 +200,12 @@ static int test_success_is_locked_hugepage_advised_and_released_once() {
     std::getline(thp, thp_mode);
     if (thp_mode.find("[never]") == std::string::npos) {
         CHECK(flags.find(" hg ") != std::string::npos, "the mapping is not VM_HUGEPAGE although THP is available");
-        // the advice must precede the lock: mlock faults every page in, so advice given after it sets VM_HUGEPAGE
-        // (the flag above) but leaves small pages. The kernel's own count of huge-page-backed bytes tells the two
-        // orders apart. A base that is not 2 MiB aligned (a kernel before 6.7 does not align large anonymous maps)
-        // cannot hold the whole range in huge pages, so only the aligned case is asserted.
-        if (((uintptr_t) m.ptr) % (2 * MiB) == 0) {
-            const long huge_kb = stats.huge_kb;
-            CHECK(huge_kb >= 0, "no AnonHugePages line for the mapping");
-            CHECK((size_t) huge_kb * 1024 >= m.mapped_bytes,
-                  "the mapping is not backed by huge pages: MADV_HUGEPAGE came after the lock");
-        } else {
-            std::fprintf(stderr, "note: the mapping is not 2 MiB aligned; the huge-page backing is not asserted\n");
-        }
+        // Even an aligned mapping may get base pages under fragmentation. The source gate checks advice order;
+        // what must not vary with backing size is the eager lock of every page.
+        CHECK(stats.huge_kb >= 0, "no AnonHugePages line for the mapping");
+    }
+    if (stats.exact(m)) {
+        CHECK(stats.rss_kb == 2048 && stats.locked_kb == 2048, "the mapping is not fully resident and locked");
     }
 
     void * const base = m.ptr;
@@ -230,7 +230,6 @@ static int in_child(int (*test)()) {
     return WEXITSTATUS(status);
 }
 
-#if defined(MLOCK_ONFAULT)
 static long vm_lck_kb() {
     std::ifstream status("/proc/self/status");
     std::string   line;
@@ -248,6 +247,152 @@ static bool all_bytes(const host_cpu_mapping & m, unsigned char value) {
     return std::all_of(p, p + m.mapped_bytes, [value](unsigned char b) { return b == value; });
 }
 
+// lzsf: a host-only proof with two real owners enclosed in one lifetime and access domain. A raw pointer
+// outside this domain (including today's ggml tensor->data) would defeat it. Not a buffer implementation.
+struct clear_context {
+    std::shared_mutex gate;
+    host_cpu_mapping  k, v;
+    unsigned          head     = 7;
+    bool              prefault = false;
+
+    ~clear_context() {
+        unified_cache_raw_free_host_cpu(k.ptr, k.mapped_bytes);
+        unified_cache_raw_free_host_cpu(v.ptr, v.mapped_bytes);
+    }
+
+    bool init() {
+        return unified_cache_raw_alloc_host_cpu(1, &k) == host_cpu_status::OK &&
+               unified_cache_raw_alloc_host_cpu(4097, &v) == host_cpu_status::OK;
+    }
+
+    bool matches(unsigned char value, unsigned expected_head) const {
+        return head == expected_head && all_bytes(k, value) && all_bytes(v, value);
+    }
+
+    bool try_clear(unsigned char value) {
+        // Acquire once for the entire context, *before* the first change. Make even a sparse range
+        // dense before committing. This preserves bytes on refusal, not the original RSS; it saves no
+        // memory on success. No discard or allocation between the first write and publication.
+        std::unique_lock<std::shared_mutex> lock(gate, std::try_to_lock);
+        if (!lock || !k || !v) {
+            return false;
+        }
+#if defined(MADV_POPULATE_WRITE)
+        if (prefault && (madvise(k.ptr, k.mapped_bytes, MADV_POPULATE_WRITE) != 0 ||
+                         madvise(v.ptr, v.mapped_bytes, MADV_POPULATE_WRITE) != 0)) {
+            return false;
+        }
+#endif
+        std::memset(k.ptr, value, k.mapped_bytes);
+        std::memset(v.ptr, value, v.mapped_bytes);
+        head = 0;
+        return true;
+    }
+};
+
+static int test_fenced_clear() {
+    struct rlimit rl = {};
+    CHECK(getrlimit(RLIMIT_MEMLOCK, &rl) == 0, "getrlimit");
+    if (rl.rlim_cur < 8 * MiB) {
+        std::fprintf(stderr, "SKIP: two contexts need an 8 MiB RLIMIT_MEMLOCK\n");
+        return 77;
+    }
+    rl.rlim_cur = 8 * MiB;
+    CHECK(setrlimit(RLIMIT_MEMLOCK, &rl) == 0, "limit child memlock");
+    const auto releases = unified_cache_host_cpu_munmap_count_for_test();
+    auto       live     = std::make_shared<clear_context>();
+    auto       peer     = std::make_shared<clear_context>();
+    CHECK(live->init() && peer->init() && vm_lck_kb() == 8192, "two contexts did not lock all four owners");
+#if defined(MADV_POPULATE_WRITE)
+    live->prefault = madvise(live->k.ptr, live->k.mapped_bytes, MADV_POPULATE_WRITE) == 0;
+    CHECK(live->prefault || errno == EINVAL, "unexpected write-prefault failure");
+#    if defined(MLOCK_ONFAULT) && defined(MADV_DONTNEED_LOCKED)
+    // Before publishing either owner, start with a sparse private mapping if supported. Never
+    // unlock, and never discard a byte that a caller has used. Test the fallback even at the limit.
+    if (live->prefault && madvise(live->k.ptr, 0, MADV_DONTNEED_LOCKED) == 0) {
+        for (const auto & m : { live->k, live->v }) {
+            CHECK(mlock2(m.ptr, m.mapped_bytes, MLOCK_ONFAULT) == 0, "could not switch lock mode in place");
+            CHECK(madvise(m.ptr, m.mapped_bytes, MADV_DONTNEED_LOCKED) == 0, "initial locked discard");
+            unsigned char page = 0;
+            CHECK(mincore(m.ptr, 1, &page) == 0 && (page & 1u) == 0 && vm_lck_kb() == 8192,
+                  "first page still resident or lost charge before publication");
+        }
+        std::fprintf(stderr, "lzsf: dense fallback starting from locked on-fault mappings\n");
+    }
+#    endif
+#endif
+    CHECK(live->try_clear(0xa5) && live->matches(0xa5, 0), "nonzero clear missed padding");
+    live->head = 7;
+
+    // Synchronize both observations even in the negative control: no data race and no sleeps.
+    std::promise<void> entered;
+    std::promise<void> resume;
+    bool               before = false;
+    bool               after  = false;
+    std::thread        reader([live, &entered, &resume, &before, &after] {
+        std::shared_lock<std::shared_mutex> lock(live->gate);
+        before = live->matches(0xa5, 7);
+        entered.set_value();
+        resume.get_future().wait();
+        after = live->matches(0xa5, 7);
+    });
+    entered.get_future().wait();
+    const bool busy     = !live->try_clear(0);
+    const bool isolated = peer->try_clear(0x5a) && peer->matches(0x5a, 0);
+    resume.set_value();
+    reader.join();
+    CHECK(busy && before && after && live->matches(0xa5, 7), "reader did not exclude reset of all bytes and metadata");
+    CHECK(isolated && vm_lck_kb() == 8192, "busy context disturbed another context");
+#if defined(MADV_POPULATE_WRITE)
+    // A failed write-prefault of the *second* owner must not leave the first one zeroed. Inject a
+    // protection error, not an OOM: the latter can kill a process instead of returning an errno.
+    if (live->prefault) {
+        CHECK(mprotect(live->v.ptr, live->v.mapped_bytes, PROT_READ) == 0, "protect second owner");
+        CHECK(!live->try_clear(0) && errno == EINVAL, "late write-prefault failure not propagated");
+        CHECK(live->matches(0xa5, 7) && peer->matches(0x5a, 0) && vm_lck_kb() == 8192,
+              "failed preflight changed a live owner, metadata or lock");
+        CHECK(mprotect(live->v.ptr, live->v.mapped_bytes, PROT_READ | PROT_WRITE) == 0, "restore second owner");
+    }
+#endif
+    CHECK(live->try_clear(0) && live->matches(0, 0), "clear after last reader failed");
+    CHECK(live->try_clear(0xcc) && live->matches(0xcc, 0), "refill failed");
+    CHECK(live->try_clear(0) && live->matches(0, 0) && vm_lck_kb() == 8192, "reuse lost a lock or left stale bytes");
+
+    // The worker must own the lifetime independently of the caller. Hold an actual writer through
+    // caller teardown, with both a competing reset and a new reader refused until its last access.
+    std::promise<void> writing;
+    std::promise<void> finish;
+    bool               retained = false;
+    std::thread        writer([live, &writing, &finish, &retained] {
+        std::unique_lock<std::shared_mutex> lock(live->gate);
+        std::memset(live->k.ptr, 0x33, live->k.mapped_bytes);
+        writing.set_value();
+        finish.get_future().wait();
+        std::memset(live->v.ptr, 0x33, live->v.mapped_bytes);
+        retained = live->matches(0x33, 0) && vm_lck_kb() == 8192;
+    });
+    writing.get_future().wait();
+    const bool excluded = !live->try_clear(0) && !std::shared_lock<std::shared_mutex>(live->gate, std::try_to_lock);
+    live.reset();
+    finish.set_value();
+    writer.join();
+    CHECK(excluded && retained, "writer lost its mapping or exposed partial state");
+    CHECK(peer->matches(0x5a, 0) && vm_lck_kb() == 4096, "context release disturbed its peer");
+
+    // Missing final owner: even if the first owner is writable, reject before changing one byte or the head.
+    auto partial = std::make_shared<clear_context>();
+    CHECK(unified_cache_raw_alloc_host_cpu(1, &partial->k) == host_cpu_status::OK, "partial context refused");
+    std::memset(partial->k.ptr, 0xa5, partial->k.mapped_bytes);
+    CHECK(!partial->try_clear(0) && partial->head == 7 && all_bytes(partial->k, 0xa5) && vm_lck_kb() == 6144,
+          "failed preflight touched a preceding owner or metadata");
+    partial.reset();
+    peer.reset();
+    CHECK(vm_lck_kb() == 0 && unified_cache_host_cpu_munmap_count_for_test() == releases + 5, "wrong owner releases");
+    std::fprintf(stderr, "lzsf: dense reset fenced; reader, writer and incomplete batch refused; peer intact\n");
+    return 0;
+}
+
+#if defined(MLOCK_ONFAULT)
 static bool discard(const host_cpu_mapping & m) {
     return munlock(m.ptr, m.mapped_bytes) == 0 && madvise(m.ptr, m.mapped_bytes, MADV_DONTNEED) == 0;
 }
@@ -369,6 +514,28 @@ static int test_mixed_owner_clear() {
         p[4 * MiB] = 5;
         CHECK(smaps_at(kv.ptr).locked_kb > 0 && vm_lck_kb() == 8192 && p[4 * MiB] == 5, "locked discard broke refill");
         std::fprintf(stderr, "A0 MADV_DONTNEED_LOCKED retained full lock charge across discard and refill\n");
+
+        // Negative control (lzsf), still in the disposable A0 mapping. Locked discard is not transactional:
+        // let a prefix succeed, then force a bad alignment on the next call. Even with the entire lock
+        // charge intact, the old bytes of the first range are gone. No retry can recover them.
+        p[0] = 6;
+        CHECK(madvise(kv.ptr, 2 * MiB, MADV_DONTNEED_LOCKED) == 0, "locked prefix discard");
+        auto * const tail = static_cast<unsigned char *>(kv.ptr) + 2 * MiB;
+        CHECK(madvise(tail + 1, 4 * MiB - 1, MADV_DONTNEED_LOCKED) == -1 && errno == EINVAL,
+              "misaligned second discard was not refused");
+        CHECK(p[0] == 0 && p[4 * MiB] == 5 && vm_lck_kb() == 8192 && all_bytes(peer, 0x5a),
+              "expected a partial reset under full lock charge with the peer intact");
+#        if defined(MADV_POPULATE_WRITE)
+        // Force a *recoverable* write-prefault refusal after discard. A real store fault under memory
+        // pressure need not be recoverable at all; a memset after an error is not a rollback protocol.
+        CHECK(madvise(tail, 2 * MiB, MADV_POPULATE_WRITE) == 0, "no working write prefault control");
+        CHECK(mprotect(kv.ptr, 2 * MiB, PROT_READ) == 0, "protect discarded prefix");
+        CHECK(madvise(kv.ptr, 2 * MiB, MADV_POPULATE_WRITE) == -1 && errno == EINVAL,
+              "write prefault unexpectedly succeeded on read-only prefix");
+        CHECK(mprotect(kv.ptr, 2 * MiB, PROT_READ | PROT_WRITE) == 0, "restore prefix protection");
+        CHECK(vm_lck_kb() == 8192 && p[0] == 0 && p[4 * MiB] == 5, "prefault refusal changed data or lock");
+        std::fprintf(stderr, "lzsf: locked prefix lost; tail discard and write prefault refused; VmLck=8192 KiB\n");
+#        endif
     } else {
         CHECK(errno == EINVAL && p[4 * MiB] == 4 && vm_lck_kb() == 8192, "unexpected locked discard refusal");
         std::fprintf(stderr, "note: kernel lacks MADV_DONTNEED_LOCKED\n");
@@ -404,6 +571,7 @@ int main() {
     run(in_child(test_lock_refusal_under_a_one_page_limit));
     run(test_success_is_locked_hugepage_advised_and_released_once());
     run(in_child(test_mixed_owner_clear));
+    run(in_child(test_fenced_clear));
     if (rc != 0) {
         return 1;
     }
