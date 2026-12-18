@@ -647,6 +647,11 @@ bool env_runs_nvfp4_woq() {
     return on("GGML_SYCL_MOE_PP_WOQ") && on("GGML_SYCL_MOE_PP_WOQ_NVFP4");
 }
 
+bool env_batches_q8_soa() {
+    const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED");
+    return value && std::strcmp(value, "1") == 0;
+}
+
 // Runs one case and prints its CASE line. Returns true when it passed. Every count is of the lines that appeared
 // while this case ran, except the [PP-MOE] total and the oneDNN version warning, which are over the run so far.
 // `first_of_type` is true for the type's first case, the only one in which its [PP-MOE] line may appear. `group_cap`
@@ -711,6 +716,12 @@ bool run_case(moe_planned_fixture::planned_model & life,
     }
     if ((want_woq ? exec_woq : exec_f16) != 1 || (want_woq ? exec_f16 : exec_woq) != 0) {
         why += want_woq && old_onednn != 0 ? " arm-onednn-older-than-3.13" : " arm";
+    }
+    // The per-expert fallback has identical output. Require the trace to show that the opt-in actually ran.
+    if (c.type == GGML_TYPE_Q8_0 && env_batches_q8_soa() &&
+        (g_log.count_since(from, { success, " layout=soa " }) != 1 ||
+         g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=") != active)) {
+        why += " q8-soa-batched-dequant";
     }
     if (batched == 0) {
         // Unreachable while the static_assert above holds, but a cap reached would otherwise read as a skip.
@@ -1047,8 +1058,97 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
                     "moe_pp_phase_uniform_layout failed on uniform AOS phase");
             require(!ggml_sycl::moe_pp_phase_uniform_layout(mixed_phase, 0, mixed_phase.size(), &detected),
                     "moe_pp_phase_uniform_layout accepted mixed AOS/SOA phase");
-            require(!ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q8_0, GGML_LAYOUT_SOA),
-                    "ggml_sycl_dequant_batch_supports_layout unexpectedly claimed Q8_0 SOA");
+            const std::vector<layout_mode> soa_phase = { GGML_LAYOUT_AOS, GGML_LAYOUT_SOA, GGML_LAYOUT_SOA };
+            require(ggml_sycl::moe_pp_phase_uniform_layout(soa_phase, 1, 3, &detected) && detected == GGML_LAYOUT_SOA,
+                    "moe_pp_phase_uniform_layout failed on a uniform SOA subrange");
+            require(ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q8_0, GGML_LAYOUT_SOA) == env_batches_q8_soa(),
+                    "Q8_0 SOA batched dequant did not honor the opt-in");
+            require(!ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q8_0, GGML_LAYOUT_COALESCED) &&
+                        !ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q8_0, GGML_LAYOUT_XMX_TILED) &&
+                        !ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q6_K, GGML_LAYOUT_SOA),
+                    "batched dequant claimed an unsupported layout");
+
+            // Independent SOA fixture: one signed byte per element, then a half per block in the same row order.
+            // Reverse the pointer table and leave gaps between experts so no two are adjacent at the dense stride.
+            auto check_soa = [&](int64_t k, int64_t rows) {
+                constexpr size_t cap   = GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS;
+                constexpr size_t slots = cap + 1;
+                constexpr size_t guard = 13;  // halves, not bytes
+                const size_t     elems = size_t(k * rows);
+                const size_t     pitch = ggml_row_size(GGML_TYPE_Q8_0, k) * rows + 6;
+                const size_t     bytes = (slots * elems + 2 * guard) * sizeof(sycl::half);
+                auto             src_h = alloc_dev(slots * pitch);
+                auto             dst_h = alloc_dev(bytes);
+                auto             ref_h = alloc_dev(bytes);
+                auto *           src   = static_cast<uint8_t *>(src_h.resolve(device).ptr);
+                auto *           dst   = static_cast<sycl::half *>(dst_h.resolve(device).ptr) + guard;
+                auto *           ref   = static_cast<sycl::half *>(ref_h.resolve(device).ptr) + guard;
+
+                std::vector<uint8_t>      host(slots * pitch, 0xCC);
+                std::vector<const void *> ptrs(slots);
+                for (size_t e = 0; e < slots; ++e) {
+                    const size_t off = (slots - 1 - e) * pitch + 2;
+                    ptrs[e]          = src + off;
+                    for (size_t i = 0; i < elems; ++i) {
+                        host[off + i] = uint8_t(i * 53 + e * 31);
+                    }
+                    for (size_t b = 0; b < elems / QK8_0; ++b) {
+                        const ggml_fp16_t scale = ggml_fp32_to_fp16(float(int((b + e) % 51) - 25) / 32.0f);
+                        std::memcpy(host.data() + off + elems + b * sizeof(scale), &scale, sizeof(scale));
+                    }
+                }
+                copy_h2d(src_h, host.data(), host.size()).wait_and_throw();
+                auto rejected = [&](size_t count, sycl::half * out, int64_t len, int64_t width, int64_t height) {
+                    return !ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, ptrs.data(), count, out,
+                                                            len, width, height, {});
+                };
+                require(rejected(slots, dst, elems, k, rows) && rejected(0, dst, elems, k, rows) &&
+                            rejected(1, nullptr, elems, k, rows) && rejected(1, dst, elems + 1, k, rows) &&
+                            rejected(1, dst, elems, 16, elems / 16) && rejected(1, dst, 0, k, 0) &&
+                            rejected(1, dst, elems, INT64_MAX - 31, 2) &&
+                            rejected(1, dst, INT64_MAX - 31, INT64_MAX - 31, 1),
+                        "Q8_0 SOA accepted an invalid batch or shape");
+                const void * last = ptrs[cap - 1];
+                ptrs[cap - 1]     = nullptr;
+                require(rejected(cap, dst, elems, k, rows), "Q8_0 SOA accepted a null source");
+                ptrs[cap - 1] = last;
+                if (!env_batches_q8_soa()) {
+                    require(rejected(1, dst, elems, k, rows), "Q8_0 SOA launched without opt-in");
+                    return;
+                }
+                ggml_sycl::mem_fill_async(ref_h, 0x5A, bytes, q).wait_and_throw();
+                for (size_t e = 0; e < slots; ++e) {
+                    auto ev = ggml_sycl_dequant_single_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, ptrs[e],
+                                                               ref + e * elems, elems, k, rows);
+                    require(ev.has_value(), "Q8_0 SOA single dequant refused");
+                }
+                q.wait_and_throw();
+                std::vector<uint16_t> expected(bytes / sizeof(sycl::half));
+                std::vector<uint16_t> got(expected.size());
+                copy_d2h(expected.data(), ref_h, bytes);
+                for (size_t count : { size_t(1), cap - 1, cap, slots }) {
+                    const auto fill = ggml_sycl::mem_fill_async(dst_h, 0xA5, bytes, q);
+                    for (size_t first = 0; first < count; first += cap) {
+                        auto ev = ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA,
+                                                                  ptrs.data() + first, std::min(cap, count - first),
+                                                                  dst + first * elems, elems, k, rows, { fill });
+                        require(ev.has_value(), "Q8_0 SOA batch refused");
+                        ev->wait_and_throw();
+                    }
+                    copy_d2h(got.data(), dst_h, bytes);
+                    size_t mismatches = 0;
+                    for (size_t i = 0; i < got.size(); ++i) {
+                        const bool written = i >= guard && i < guard + count * elems;
+                        mismatches += got[i] != (written ? expected[i] : 0xA5A5);
+                    }
+                    std::fprintf(stderr, "DEQUANT_PARITY Q8_0 SOA experts=%zu ne00=%lld ne01=%lld mismatches=%zu\n",
+                                 count, (long long) k, (long long) rows, mismatches);
+                    require(mismatches == 0, "Q8_0 SOA mismatch or guard overwritten");
+                }
+            };
+            check_soa(160, 96);
+            check_soa(96, 160);
+            check_soa(32, 9);  // one complete group and a one-block tail
 
             constexpr int64_t  n_mix          = 2;
             const size_t       q8_expert_size = ggml_row_size(GGML_TYPE_Q8_0, ne00) * static_cast<size_t>(ne01);
@@ -1077,11 +1177,8 @@ bool run_dequant_parity_checks(const std::string & types_filter) {
 
             auto * fallback_dst = static_cast<sycl::half *>(fallback_dst_h.resolve(device).ptr);
             auto * ref_dst      = static_cast<sycl::half *>(ref_dst_h.resolve(device).ptr);
-            const std::optional<sycl::event> unsupported_soa =
-                ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, mix_ptrs.data(),
-                                                static_cast<size_t>(n_mix), fallback_dst, weight_elems, ne00, ne01, {});
-            require(!unsupported_soa.has_value(),
-                    "ggml_sycl_dequant_batch_to_fp16 must return nullopt for Q8_0 SOA");
+            // The batch API takes one layout. A mixed phase must fail the executor's uniformity check above
+            // and use this per-expert fallback, never pass mixed pointers as if both were SOA.
 
             ggml_sycl::mem_fill_async(fallback_dst_h, 0xA5, mix_fp16_bytes, q).wait_and_throw();
             ggml_sycl::mem_fill_async(ref_dst_h, 0x5A, mix_fp16_bytes, q).wait_and_throw();

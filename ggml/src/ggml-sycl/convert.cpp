@@ -3524,6 +3524,13 @@ static std::optional<sycl::event> dequant_aos_dispatch(sycl::queue &            
 }  // namespace
 
 bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout) {
+    if (type == GGML_TYPE_Q8_0 && layout == GGML_LAYOUT_SOA) {
+        static const bool enabled = [] {
+            const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        return enabled;
+    }
     if (layout != GGML_LAYOUT_AOS) {
         return false;
     }
@@ -3576,6 +3583,28 @@ std::optional<sycl::event> ggml_sycl_dequant_batch_to_fp16(sycl::queue &        
             return std::nullopt;
         }
         table.ptr[e] = srcs[e];
+    }
+    if (layout == GGML_LAYOUT_SOA) {
+        if (type != GGML_TYPE_Q8_0 || dst_base == nullptr || ne00 <= 0 || ne01 <= 0 || ne00 % QK8_0 != 0 ||
+            ne00 > std::numeric_limits<int64_t>::max() / ne01 || ne00 * ne01 != weight_elems ||
+            weight_elems > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(n_experts * sizeof(sycl::half))) {
+            return std::nullopt;
+        }
+
+        // One lane per element, eight contiguous Q8_0 blocks per group. Like reorder_q8_0_aos_to_soa_sycl,
+        // both planes are row-major; the half scales start after this expert's quants, not the whole batch's.
+        constexpr int wg_size = 8 * QK8_0;
+        const int64_t groups  = (weight_elems + wg_size - 1) / wg_size;
+        return launch_dequant_block_grid<wg_size>(
+            stream, table, n_experts, dst_base, weight_elems, groups, deps,
+            [weight_elems](const void * vx, sycl::half * y, int64_t group, const sycl::nd_item<3> & item) {
+                const int64_t i = group * wg_size + static_cast<int64_t>(item.get_local_id(2));
+                if (i < weight_elems) {
+                    const auto * qs = static_cast<const int8_t *>(vx);
+                    const auto * d  = reinterpret_cast<const sycl::half *>(qs + weight_elems);
+                    y[i]            = sycl::half(static_cast<float>(d[i / QK8_0]) * static_cast<float>(qs[i]));
+                }
+            });
     }
     return dequant_aos_dispatch(stream, type, table, n_experts, dst_base, weight_elems, ne00, ne01, deps);
 }

@@ -424,6 +424,7 @@ void reorder_q4_0_coalesced_to_soa_sycl(
     dpct::queue_ptr stream);
 
 // True if ggml_sycl_dequant_batch_to_fp16 supports (type, layout).
+// Q8_0 SOA is experimental: GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=1 enables it.
 bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout);
 
 // Most experts one ggml_sycl_dequant_batch_to_fp16 launch takes. Their source
@@ -434,7 +435,10 @@ bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout)
 constexpr size_t GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS = 128;
 
 // Dequantizes n_experts identically-shaped experts from srcs[e] into
-// dst_base + e * weight_elems in a single SYCL kernel launch. srcs is a host
+// dst_base + e * weight_elems (in halves) in a single SYCL kernel launch.
+// Each source must be a complete expert in the same materialized layout:
+// Q8_0 SOA has its own signed-byte plane followed by its own half scales,
+// never a row slice or a shared scale plane across experts. srcs is a host
 // array of 1 to GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS device pointers; the launch
 // copies it into its kernel arguments, so the array need not outlive the call
 // and the device reads no pointer table. Returns an engaged event on success,
