@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
 import json
@@ -72,7 +71,8 @@ def write_inputs(tmp: pathlib.Path, kernel_total_ns: int) -> tuple[pathlib.Path,
     kernel_path = tmp / "kernels.csv"
     kernel_path.write_text(
         "name,category,metadata,device,queue_kind,count,total_ns,mean_ns,min_ns,p50_ns,p95_ns,max_ns,bytes,failed_timestamps,graph_recorded\n"
-        f"a.kernel,test,,0,compute,1,{kernel_total_ns},{kernel_total_ns},{kernel_total_ns},{kernel_total_ns},{kernel_total_ns},{kernel_total_ns},0,0,0\n",
+        + "".join(f"{name},test,,0,compute,1," + f"{kernel_total_ns // 2}," * 6 + "0,0,0\n"
+                  for name in ("a.kernel", "b.kernel")),
         encoding="utf-8",
     )
     return timeline_path, kernel_path
@@ -104,6 +104,91 @@ def test_ledger_reports_ok_when_timeline_matches_kernel_profile() -> None:
         assert "ledger.timeline_kernel_ratio_pct_x1000 100000" in result.stdout
 
 
+def test_counts_and_failures_cannot_hide_in_matching_time(tmp_path: pathlib.Path) -> None:
+    timeline, kernels = write_inputs(tmp_path, 200000)
+    original = kernels.read_text()
+    for mutation in (
+        original.replace("compute,1,", "compute,2,", 1),
+        original.replace("b.kernel", "a.kernel"),
+        original.replace("0,0,0\n", "0,1,0\n", 1),
+    ):
+        kernels.write_text(mutation)
+        result = run_parser(timeline, kernels)
+        assert result.returncode == 0, result.stdout
+        assert "ledger.coverage_status coverage_mismatch" in result.stdout
+        assert "ledger.timeline_device_events 2" in result.stdout
+    assert "ledger.kernel_failed_timestamps 1" in result.stdout
+    assert "ledger.kernel_device_samples 2" in result.stdout
+
+
+def test_host_spans_do_not_count_as_gpu_events(tmp_path: pathlib.Path) -> None:
+    timeline, kernels = write_inputs(tmp_path, 200000)
+    data = json.loads(timeline.read_text())
+    data["traceEvents"].append({"name": "cpu", "cat": "sycl.event", "ph": "X", "ts": 0, "dur": 600,
+                                "args": {"metadata": "timestamp_status=host_span_only;queue_kind=host"}})
+    timeline.write_text(json.dumps(data))
+    with kernels.open("a") as f:
+        f.write("cpu,test,,0,host,2,600000,300000,0,0,0,600000,0,0,0\n")
+    result = run_parser(timeline, kernels)
+    assert result.returncode == 0, result.stdout
+    assert "ledger.kernel_host_samples 2" in result.stdout
+    assert "ledger.kernel_profile_total_ms_x1000 200" in result.stdout
+    assert "ledger.timeline_gpu_event_ms_x1000 200" in result.stdout
+    assert "ledger.coverage_status ok" in result.stdout
+
+
+def test_excess_or_absent_timeline_coverage_is_not_ok(tmp_path: pathlib.Path) -> None:
+    timeline, kernels = write_inputs(tmp_path, 100000)
+    assert "ledger.coverage_status coverage_mismatch" in run_parser(timeline, kernels).stdout
+    timeline.write_text('{"traceEvents": []}')
+    kernels.write_text(kernels.read_text().splitlines()[0] + "\n")
+    assert "ledger.coverage_status coverage_mismatch" in run_parser(timeline, kernels).stdout
+
+
+def test_invalid_counters_and_timestamp_ranges_fail_closed(tmp_path: pathlib.Path) -> None:
+    timeline, kernels = write_inputs(tmp_path, 200000)
+    original = kernels.read_text()
+    for value in ("-1", "", "1.5", "0"):
+        kernels.write_text(original.replace("compute,1,", f"compute,{value},", 1))
+        assert run_parser(timeline, kernels).returncode == 2
+    kernels.write_text(original)
+    timeline.write_text(timeline.read_text().replace("device_end_ns=500000", "device_end_ns=1"))
+    assert run_parser(timeline, kernels).returncode == 2
+
+
+def test_sub_microsecond_durations_and_duplicate_event_ids(tmp_path: pathlib.Path) -> None:
+    timeline, kernels = write_inputs(tmp_path, 200)
+    data = timeline.read_text().replace("device_end_ns=100000", "device_end_ns=100")
+    data = data.replace("device_end_ns=500000", "device_end_ns=400100")
+    timeline.write_text(data)
+    assert "ledger.coverage_status ok" in run_parser(timeline, kernels).stdout
+    timeline.write_text(data.replace("device_end_ns=400100", "device_end_ns=400200"))
+    assert "ledger.coverage_status coverage_mismatch" in run_parser(timeline, kernels).stdout
+    timeline.write_text(data.replace("event_id=2", "event_id=1"))
+    assert run_parser(timeline, kernels).returncode == 2
+
+
+def test_json_failures_and_device_identity(tmp_path: pathlib.Path) -> None:
+    timeline, _ = write_inputs(tmp_path, 200000)
+    kernels = tmp_path / "kernels.json"
+    rows: list[dict[str, object]] = [
+        {"name": name, "device": 0, "queue_kind": "compute", "count": 1, "total_ns": 100000, "failed_timestamps": 0}
+        for name in ("a.kernel", "b.kernel")
+    ]
+    kernels.write_text(json.dumps({"kernels": rows}))
+    assert "ledger.coverage_status ok" in run_parser(timeline, kernels).stdout
+    rows[1]["device"] = 1
+    kernels.write_text(json.dumps({"kernels": rows}))
+    result = run_parser(timeline, kernels)
+    assert "ledger.timeline_missing_samples 1" in result.stdout
+    assert "ledger.timeline_extra_samples 1" in result.stdout
+    assert "ledger.coverage_status coverage_mismatch" in result.stdout
+    for malformed in (False, -1, 0.5, None):
+        rows[1]["failed_timestamps"] = malformed
+        kernels.write_text(json.dumps({"kernels": rows}))
+        assert run_parser(timeline, kernels).returncode == 2
+
+
 def test_ledger_reports_malformed_input_without_traceback() -> None:
     with tempfile.TemporaryDirectory() as tmp_raw:
         tmp = pathlib.Path(tmp_raw)
@@ -131,8 +216,4 @@ def test_ledger_reports_malformed_kernel_profile_without_traceback() -> None:
 
 
 if __name__ == "__main__":
-    import sys
-
-    import pytest
-
-    sys.exit(pytest.main([__file__, "-q"]))
+    sys.exit(subprocess.call([sys.executable, "-m", "pytest", __file__, "-q"]))

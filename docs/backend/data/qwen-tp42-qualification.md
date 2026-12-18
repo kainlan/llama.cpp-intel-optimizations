@@ -145,6 +145,12 @@ on each of four decode bindings, 23 strided submissions (19 timed, four missing 
 and 85 explicit-precision controls. Fifth pass on fresh 8192 / 10240 bindings: 49.8 / 54.6 us.
 No in-op growth or scratch misses. This fixture establishes the route, not model throughput.
 
+Recounting the archived CSVs with `parse-sycl-profile-ledger.py`'s `kernel_samples`:
+`dotcapture.profile.csv` has 192 successful device timings (831980 ns), 4 failures and 28 host
+markers; `dotbatch.profile.csv` has 208 successful device timings (1264319 ns), no failures
+and 40 host markers. The four capture failures are all on the strided primitive. Do not
+compare these sums as complete GPU time or infer wall speedup from them.
+
 ## Where the time and arena bytes went after capture
 
 B70, same capture build. One `llama-completion` per model, same code-2k and Shift inputs as the
