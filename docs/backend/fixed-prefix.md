@@ -1,4 +1,4 @@
-# Fixed-prefix Qwen diagnosis (9ob1)
+# Fixed-prefix Qwen diagnosis (9ob1, yky5)
 
 Use `test-fixed-prefix` for a **new, authorized diagnostic**, not a benchmark or a rerun of
 [the placement survey](data/qwen38-matched-1ab0542510.md). The probe loads one model once.
@@ -39,6 +39,24 @@ OUT=$RUN/default REF=-
 # export GGML_SYCL_MOE_SPREAD_PLACEMENT=1
 # OUT=$RUN/spread REF=$RUN/default
 ```
+
+For **yky5** use the following pair **instead**. This is a same-mode cross-card test, not a
+comparison against either historical stdout hash (B70 was traced and contended). Use the
+same `deep-prompt.txt`, binary, shard set and flags on both cards. Select `plain` to avoid
+callback-induced graph changes when checking cross-card logits, or choose `layers` for
+both up front if localization is the objective. Do not switch modes between cards or rerun.
+
+```bash
+# Qwen4 v1.2 Q8_0: expected 4065 input, ctx 1048576, batch 2048 / auto 512.
+MODEL=$Q4 N=64 MODE=plain
+unset GGML_SYCL_MOE_SPREAD_PLACEMENT GGML_SYCL_MOE_SWAP GGML_SYCL_OP_TIMEOUT_MS
+CARD=0 OUT=$RUN/b70 REF=-
+# For the distinct B50 replay instead:
+# CARD=1 OUT=$RUN/b50 REF=$RUN/b70
+```
+
+Compare prefill shape and host/KV demotions in the logs; record any differences. Even an
+exact match qualifies only this fixed-history probe. Neither earlier timing becomes valid.
 
 Run the following **once** for the chosen arm. Monitor backing throughout in another terminal
 (`watch -n 1 -x bash -c 'source scripts/sycl-host-backing.sh; sycl_gpu_host_backing_gib'`); stop above ~100 GiB. Require backing below 30 GiB under lock before device access,
