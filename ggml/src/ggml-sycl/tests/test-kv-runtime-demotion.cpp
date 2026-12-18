@@ -1,6 +1,7 @@
 #include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
 #include "../kv-runtime-demotion.hpp"
 #include "../tlsf-allocator.hpp"
+#include "kv-loan-preflight.hpp"
 #include "kv-region-test-model.hpp"
 
 #include <algorithm>
@@ -3099,8 +3100,8 @@ static int case_qwen3next_kv_owner_shape() {
         in.kv_device.assign(n_layers, 0);
         in.swa_layer_mask.assign(n_layers, 0);
         for (int il = 0; il < n_layers; ++il) {
-            const bool    owns    = !owners_only || il % 4 == 3;
-            const uint8_t kind    = owns ? ggml_sycl::KV_CELLS_FULL : ggml_sycl::KV_CELLS_SHARED;
+            const bool    owns = !owners_only || il % 4 == 3;
+            const uint8_t kind = owns ? ggml_sycl::KV_CELLS_FULL : ggml_sycl::KV_CELLS_SHARED;
             in.layer_kv_bytes[il] = kv_layer_cells(kind, n_ctx, n_ubatch, 1, true, false, 0) * (width + width) * f16;
         }
         return plan_device_kv_fit(in);
@@ -3412,6 +3413,123 @@ static int case_t31b_host_room_refusal_device() {
     CHECK_EQ(loaded.refused_device, -1, "t31b device: no device fitted, none is named");
     CHECK_EQ(loaded.host_need_bytes, 2 * gib + 2 * slack, "t31b device: the load's host-tier layers are the need");
     case_figure("device %d refused", over.refused_device);
+    return 0;
+}
+
+// 6uon: design preflight, not permission to split a live handle. Use the real shared-zone allocator for two
+// non-overlapping full reservations. Each proposed chunk packs K, V and the indexer with separate 512 B padding.
+static int case_kv_loan_preflight() {
+    using namespace kv_loan_test;
+    const shape    layer{ 8, 2, 513, 256, 128 };  // 2 cells: 1536 + 512 + 512 = 2560 bytes
+    const size_t   chunk = 2560;
+    const size_t   full  = 4 * chunk;
+    tlsf_allocator zone(2 * full);
+    reservation    first(zone, 17, full, layer);
+    reservation    second(zone, 18, full, layer);
+    const size_t   a = first.base();
+    const size_t   b = second.base();
+    CHECK(a == 0 && b == full && zone.available() == 0, "full reservations are disjoint even at zero free room");
+
+    request next;
+    next.context = 17;
+    next.occupied.push_back({ 0, 1 });
+    next.writes.push_back({ 1, 1 });
+    next.experts.assign(3, { 1024, 768, 768 });
+    next.independent_chunks = true;
+    next.quiescent = next.copies_complete = true;
+    CHECK(!first.apply(next), "disabled by default");
+    next.enabled            = true;
+    next.independent_chunks = false;
+    CHECK(!first.apply(next), "never split a live contiguous handle");
+    next.independent_chunks = true;
+    CHECK(first.apply(next), "independent chunks at a completed boundary");
+    CHECK_EQ(first.kv_bytes(), chunk, "occupied and incoming cells share one padded chunk");
+    CHECK_EQ(first.loans(), 3, "three complete triplets fit");
+    CHECK_EQ(first.loan_offset(0), a + chunk, "first handback boundary");
+    CHECK_EQ(first.generation(), 1, "published once");
+    CHECK(!first.apply(next), "old replay generation refused");
+
+    reservation refused(zone, 19, full, layer);
+    request     blocked = next;
+    blocked.context     = 19;
+    CHECK(!refused.apply(blocked), "no outer room: cannot double-book the first context's idle KV");
+    CHECK(!second.apply(next), "a sibling cannot publish for this reservation");
+    request peer = next;
+    peer.context = 18;
+    CHECK(second.apply(peer), "same logical slots in another context");
+    CHECK_EQ(second.loan_offset(0), b + chunk, "sibling address space");
+
+    next.generation = 1;
+    next.occupied.assign(1, { 0, 2 });
+    next.writes.assign(1, { 2, 1 });
+    next.writes.push_back({ 7, 1 });  // first boundary and a sparse prompt jump in the same batch
+    next.quiescent = false;
+    CHECK(!first.apply(next), "a busy lease prevents handback, without waiting");
+    next.quiescent       = true;
+    next.copies_complete = false;
+    CHECK(!first.apply(next), "incomplete copy leaves old generation intact");
+    next.copies_complete = true;
+    next.writes.push_back({ 7, SIZE_MAX });
+    CHECK(!first.apply(next), "invalid restore tail rejects the whole batch");
+    CHECK_EQ(first.generation(), 1, "no partial publish");
+    CHECK_EQ(first.loans(), 3, "pressure refusal preserves all loans");
+    next.writes.pop_back();
+    CHECK(first.apply(next), "cross loan boundary after last use");
+    CHECK_EQ(first.kv_bytes(), 3 * chunk, "sparse jump does not consume the hole");
+    CHECK_EQ(first.loans(), 1, "return two entire triplets");
+    CHECK_EQ(first.loan_offset(0), a + 2 * chunk, "only the untouched hole can hold an expert");
+
+    next.generation = 2;
+    next.occupied.assign(1, { 7, 1 });  // sequence edit
+    next.writes.clear();
+    next.experts[1].gate = 0;
+    CHECK(!first.apply(next), "no incomplete expert even after one successful carve");
+    CHECK_EQ(first.generation(), 2, "failed refill rolled back");
+    next.experts = peer.experts;
+    CHECK(first.apply(next) && first.loans() == 3, "refill after sequence edit");
+    next.generation = 3;
+    next.occupied.clear();
+    next.writes.push_back({ 0, 8 });
+    next.backing_limit = full - 1;
+    CHECK(!first.apply(next), "one byte short: refuse the complete restore before writes");
+    CHECK(first.generation() == 3 && first.kv_bytes() == chunk && first.loans() == 3, "pressure rollback");
+    next.backing_limit = full;
+    CHECK(first.apply(next) && first.kv_bytes() == full && first.loans() == 0, "full restore gets priority");
+    next.generation = 4;
+    next.writes.clear();
+    CHECK(first.apply(next) && first.kv_bytes() == 0 && first.loans() == 3, "refill after clear");
+    next.generation = 5;
+    next.quiescent  = false;
+    CHECK(!first.close(next) && zone.available() == 0, "busy teardown retains its full reservation");
+    next.quiescent = true;
+    CHECK(first.close(next) && !first.apply(next), "teardown retires stale requests");
+    CHECK_EQ(zone.block_size_at(b), full, "context teardown preserves sibling reservation");
+    CHECK_EQ(second.generation(), 1, "sibling generation unchanged");
+    CHECK_EQ(second.loan_offset(0), b + chunk, "sibling loans unchanged");
+    peer.generation = 1;
+    CHECK(second.close(peer) && zone.used() == 0 && zone.check_invariants(), "both reservations returned");
+
+    // A partial last chunk still requires a full grant. A fresh owner reusing A's offset rejects A's old request.
+    reservation short_tail(zone, 20, full - 512, { 7, 2, 513, 256, 128 });
+    CHECK_EQ(short_tail.base(), a, "reuse vacant extent");
+    CHECK(!short_tail.apply(next), "stale owner after reuse");
+    next.context    = 20;
+    next.generation = 0;
+    CHECK(!short_tail.apply(next) && short_tail.close(next), "no loan if the padded tail cannot be restored");
+
+    // With whole-layer granularity even a single live slot keeps all bytes. No executor change in this model.
+    reservation whole(zone, 21, full, { 8, 8, 768, 256, 256 });
+    next.context = 21;
+    next.occupied.push_back({ 3, 1 });
+    CHECK(whole.apply(next) && whole.kv_bytes() == full && whole.loans() == 0, "whole-layer handback control");
+    next.occupied.clear();
+    next.generation    = 1;
+    next.backing_limit = 1024;
+    next.experts.assign(2, { 257, 1, 1 });
+    CHECK(whole.apply(next) && whole.loans() == 1, "charge each triplet member's allocator padding");
+    next.generation = 2;
+    CHECK(whole.close(next) && zone.used() == 0 && zone.check_invariants(), "no leaked control reservations");
+    case_figure("%zu B reserved per context; %zu -> %zu -> %zu B KV", full, chunk, 3 * chunk, full);
     return 0;
 }
 
@@ -4421,6 +4539,9 @@ int main() {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_budget_path", case_t31b_host_room_budget_path)) {
+        return rc;
+    }
+    if (int rc = run_case("kv_loan_preflight", case_kv_loan_preflight)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {
