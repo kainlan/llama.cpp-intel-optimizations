@@ -99,6 +99,14 @@ moe_exec_decision moe_stream_phase::begin_layer(int                    layer,
         begin_ubatch(op.n_tokens);
         prepare(plan, device, ccs, op);
     }
+    if (op.log && op.log->trace >= 1 && op.log->sink) {
+        char index_line[256];
+        std::snprintf(index_line, sizeof(index_line),
+                      "[MOE-EXEC-TRACE] index dev=%d graph_seq=%llu ubatch=%llu layer=%d prepare=%d layers=%zu\n",
+                      device, static_cast<unsigned long long>(op.graph_seq), static_cast<unsigned long long>(ubatch_seq_),
+                      layer, int(new_ubatch), index_.layers.size());
+        op.log->sink(op.log->sink_ctx, index_line);
+    }
     cur_layer_     = layer;
     cur_graph_seq_ = op.graph_seq;
     log_           = op.log;

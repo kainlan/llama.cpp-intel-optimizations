@@ -1074,6 +1074,10 @@ def test_graph_claim_coverage_is_diagnostic_only():
     scan = body(source, "static void moe_layer_scan_graph_topology(")
     assert ordered(scan, "g_moe_gate_up_pairs.clear();", "g_moe_stream_split_traced = false;", "g_moe_gate_up_pairs[layer]")
     assert ordered(trace, "if (g_moe_stream_split_traced)", "return;", "g_moe_stream_split_traced = true;")
+    assert ordered(trace, 'why = "missing";', "++visible;", "++accepted;", 'why = "accepted";')
+    phase = body(norm(PHASE), "moe_exec_decision moe_stream_phase::begin_layer(")
+    assert ordered(phase, "begin_ubatch(op.n_tokens);", "prepare(plan, device, ccs, op);",
+                   "op.log->trace >= 1", "ubatch=%", "ubatch_seq_", "new_ubatch", "index_.layers.size()")
 
 
 def test_claimed_weight_stages_for_the_executor():
