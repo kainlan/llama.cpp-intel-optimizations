@@ -41,7 +41,7 @@ and `GGML_SYCL_DEVICE_LINK_POOL` (`docs/backend/SYCL.md`, notes 2 and 3).
 |----------|---------|--------|
 | `GGML_SYCL_UNIFIED_SOA=0` | ON | Disable SOA memory layout (AOS fallback, ~4x slower TG) |
 | `GGML_SYCL_TG_FAST=0` | ON | Disable the batch=1 MMVQ fast-path (slower TG). Also the **only** thing that lets `GGML_SYCL_FORCE_DMMV` or a kernel choice from `GGML_SYCL_LAYOUT_OVERRIDE` bind at batch=1 — see below. |
-| `GGML_SYCL_F16_DOT4=1` | OFF | Experimental single-launch F16 weight [4,1,C,1] by F32 [4,T,C,1] dots on dense local AOS tensors. Requires F16 and oneDNN, default precision, no TP or split. Keeps the half activation cast and F32 accumulation; not a change to PLE storage or state. |
+| `GGML_SYCL_F16_DOT4=1` | OFF | Experimental single-launch F16 weight [4,1,C,1] by F32 [4,T,C,1] dots on dense local AOS tensors. Requires F16 and oneDNN, default precision, no TP or split. Keeps the half activation cast and F32 accumulation; not a change to PLE storage or state. [Failed Qwen4 fixed-prefix parity](data/qwen-tp42-b70.md); diagnostic use only. |
 | `GGML_SYCL_DISABLE_GRAPH=1` | OFF | Disable SYCL graph replay (minimal TG impact ~3%, mainly helps PP) |
 | `GGML_SYCL_ONEDNN_PP=0` | ON | Disable oneDNN for prompt processing. Read through `ggml_sycl_onednn_pp_enabled()` (`ggml-sycl.cpp`) by three questions. The per-op one is `ggml_sycl_onednn_pp_candidate`, which covers every arm that asks it: the unified dense dispatcher and, since llama.cpp-je3b, the MXFP4 per-expert direct dispatch's SOA/AOS oneDNN arms in `ggml_sycl_mul_mat`. It does **not** cover the MoE `MUL_MAT_ID` oneDNN executors (MXFP4, and since llama.cpp-348c every expert type the batched executor's f16 arm takes), which are admitted by their own route policy: `GGML_SYCL_MOE_PP_ONEDNN_F16_BATCHED` (below) and `GGML_SYCL_MOE_PP_ONEDNN_F16`. So `=0` alone does not turn off all oneDNN PP on a MoE model. The other is `ggml_sycl_dense_woq_alternate_eligible_impl`: with `=0`, the planner and S1-PRELOAD also stop charging and staging dense oneDNN WOQ second copies. The third is the BF16 weight's oneDNN route (`ggml_sycl_mul_mat_bf16_onednn_takes`, through `ggml_sycl_onednn_pp_type_admitted(GGML_TYPE_BF16)`): by default a dense BF16 `MUL_MAT` of more than 8 columns runs as a bf16 copy of its activations, rounded to nearest even in the planned dense src1 buffer, and one oneDNN bf16 x bf16 -> f32 GEMM, about 30x the native tiled kernel at 512 columns on both cards (`docs/backend/data/inkling2/t22-probe-b70-4a0b8b6d2.txt`, `t22-probe-b50-4a0b8b6d2.txt`). With `=0` the native tiled kernel computes those ops, and the zone adapter stops marking the copy, so the dense src1 buffer is planned without it. Decode (8 columns or fewer) runs the native skinny kernel either way. |
 | `GGML_SYCL_ONEDNN_PP_MMQ_TYPES=0` | ON | Keep Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K weights on MMQ at prompt-processing batch (llama.cpp-h9c8). By default a dense 2-D weight of one of those types, other than the LM head and an expert stack, takes the oneDNN f16 dequant arm at PP batch: the dequant to f16 plus the oneDNN f16 GEMM runs those shapes far faster than the MMQ kernel (Mistral 7B Q4_K_M pp512 was 362 t/s on the B70 against 3308 for Q4_0). The router's helper `ggml_sycl_dense_f16_arm_serves_pp` (`ggml-sycl.cpp`) also requires the oneDNN PP candidate (so `GGML_SYCL_ONEDNN_PP=0` and `GGML_SYCL_ONEDNN_PP_MIN_BATCH` apply), the node's default accumulator precision (an op `ggml_prec_set_acc` asked for F32 keeps MMQ) and a converter for the layout the weight is loaded in. The zone planner reserves the dense f16 dequant buffers for exactly those weights (`mmq_dequant_f16_plan_claims` in `unified-types.hpp`), and the planner and the router's helper both admit through one function, `ggml_sycl_onednn_pp_mmq_types_admitted`, so `=0` also stops that reservation. `GGML_SYCL_ONEDNN_PP_TRACE=1` prints a line per weight the arm converts (see Debugging). Read once. |
@@ -540,7 +540,7 @@ the catalog gives each one's condition.
 ### MoE executor log lines (`[MOE-EXEC*]` and `[MOE-STREAM-RING]` catalog)
 
 Every format literal that ggml/src/ggml-sycl prints with the prefix `[MOE-EXEC]`, `[MOE-EXEC-TRACE]` or
-`[MOE-STREAM-RING]`, listed once (42 distinct literals; the loan-refused literal prints at two sites). The two
+`[MOE-STREAM-RING]`, listed once (46 distinct literals; the loan-refused literal prints at two sites). The two
 staged-route refusal lines are assembled from a literal prefix and one piece per cause, so they are shown with
 `<cause>` placeholders and are not in the count. The loan and refill tests in `ggml-sycl.cpp` also build the text they
 expect; those are not prints. The count is the distinct code spans in this section that start with a prefix, contain
@@ -754,12 +754,28 @@ ring-unavailable line)
   (Inkling Task 29f2, llama.cpp-8rmg), and the GEMM groups the executor submitted for the window. `-1` means
   unmeasured: no device times on a mark or on the gate, no copies of the window's own, or no read gate (a region's
   first fill). A prefetched window that never began prints nothing.
+- WARN `[MOE-EXEC-TRACE] stage device %d ubatch=%u layer %d role %s phase %zu copies=%u resolve_us=%.2f
+  enqueue_us=%.2f copy_end_ns=%llu consumer_ns=%llu ready_ns=%llu exposure_us=%.2f`: at level 2, one per
+  window with copies. Resolve and enqueue are host costs charged to the staged window, even for prefetch.
+  Device marks bracket the first consumer barrier. Exposure is the nonnegative interval from `consumer_ns`
+  to the earlier of `copy_end_ns` and `ready_ns`, not proof the consumer stalled. Missing required marks or
+  reversed pairs give -1. Do not add these times to `submit_us`.
 - WARN `[MOE-EXEC-TRACE] window timing marks failed on device %d: %s; no more window timing lines in this context`:
   `GGML_SYCL_MOE_EXEC_TRACE=2`, at most once per backend context, when a timing mark or the timing queue built for it
   throws, or the timing records cannot grow. Window timing then stays off for every later prompt in that context, and
   the prompt goes on, because nothing the copies or the readers wait on depends on the marks. Windows begun before the
   failure still print at the next synchronize. The window being begun when the timing failed, and any window it
   prefetched, print nothing.
+
+**Split coverage** (`GGML_SYCL_MOE_EXEC_TRACE>=1`)
+
+- INFO `[MOE-EXEC-TRACE] split-role dev=%d graph_seq=%llu T=%u layer=%d role=%s host=%d mapped=%d staged=%s`:
+  graph-local per-role evidence, including the staging decision or refusal.
+- INFO `[MOE-EXEC-TRACE] split dev=%d graph_seq=%llu T=%u entry=%d registered=%zu layers=%d..%d host=%zu
+  host_layers=%d..%d visible=%zu accepted=%zu planned_bytes=%zu`: graph coverage against the host inventory.
+  Accepted roles alone do not imply the executor acquired a ring.
+- WARN `[MOE-EXEC-TRACE] index dev=%d graph_seq=%llu ubatch=%llu layer=%d prepare=%d layers=%zu`:
+  join by device and graph sequence to the actual micro-batch and whether this layer triggered preparation.
 
 **Trace** (`GGML_SYCL_MOE_EXEC_TRACE>=1`, all INFO, in the order a layer-ubatch prints them)
 
