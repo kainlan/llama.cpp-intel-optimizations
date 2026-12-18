@@ -2,8 +2,30 @@
 
 **No performance verdict.** The B70 Qwen4 plan made room for a prompt ring but the executor streamed
 nothing. Diagnose that mismatch before tuning the ring kernel. The PLE cache had no evictions; enlarging it
-is not the first experiment. Keep the full contexts and existing defaults. The [matched survey](../../plans/2026-12-17-sycl-qwen-placement-review.md)
-(`llama.cpp-rq4e`) remains open. [Selected log lines](qwen-placement-1ab0542510.txt) include both planner passes.
+is not the first experiment. Keep the full contexts and existing defaults. See the [survey plan](../../plans/2026-12-17-sycl-qwen-placement-review.md)
+(`llama.cpp-rq4e`) and [Qwen3.8 matched results](qwen38-matched-1ab0542510.md).
+[Selected B70 log lines](qwen-placement-1ab0542510.txt) include both planner passes.
+
+## B50 control after reboot: the ring also stayed idle
+
+[Selected records and response](qwen4-b50-1ab0542510.txt), same build and deep fixture as B70 below.
+`MODEL=$Q4 PROMPT=$D/deep-prompt.txt N=64 CARD=1 arm` under the single-arm protocol, no tracing,
+`level_zero:1` (`0000:09:00.0`, device 0 within this process). Context 1,048,576, batch 2,048,
+auto micro-batch 512. Full-boot preflight passed before and after, guard VALID, rc 0, no builders
+in 246 samples. Backing before / peak / 5 s after: 2.02 / 36.48 / 2.04 GiB. For sampler definitions
+see [Qwen3.8](qwen38-matched-1ab0542510.md#reproduction-and-limits).
+
+- The plan held 72.2 MiB for 68 slots and placed 1,695 expert triplets on device. Load-end pinned pool
+  32 GiB, WEIGHT used 26.60 GiB. The executor recorded 297 CPU decisions and zero windows. The first
+  `ring-unavailable` was layer 6, `p=0.06`. This untraced run does not establish the refusal reason
+  (`k8nb`). As on B70, 408 PP allocation warnings are baseline comparisons, not 408 allocations
+  (`fvtb`, first and last +80 MiB).
+- Ten attention layers ran on CPU with 25 GiB host KV. Peak process VmLck 27.00 GiB. The 20.27 GiB
+  embedding table used STORAGE with a 2 GiB cache, 57,256 misses, 8,824 hits and no evictions.
+- Load 91.71 s, 4,065 input tokens at 131.78 t/s, 63 eval steps at 86.32 ms/step (11.58 t/s),
+  no EOS observed. The capped output begins `[Request interrupted by thinking]` followed by a partial
+  summary. Its prompt-free SHA-256 differs from the traced B70 output below. That run also saw builders.
+  No matched cross-card accuracy or speed claim (`yky5`). No repeat of the B70 model load.
 
 ## After the reboot: the first ring refusal was not a failed allocation
 

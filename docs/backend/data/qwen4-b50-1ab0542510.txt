@@ -1,0 +1,39 @@
+b50 # bench-guard: VALID pci=0000:09:00.0 card=/sys/class/drm/card2 pre_throttle=0 post_throttle=0 pre_shmem_raw=572608kB pre_tmpfs=100752kB pre_shmem_eff=471856kB post_shmem_raw=589532kB post_tmpfs=111284kB post_shmem_eff=478248kB pre_remainder=1532116kB pre_backing=2003972kB post_remainder=2935416kB post_backing=3413664kB
+2026-12-17T23:18:25-05:00
+key=drm/0000:09:00.0/vram0 vram=41746432 cap=17095983104 backingKiB=2113108
+ONEAPI_DEVICE_SELECTOR=level_zero:1
+postKiB=2142540 guard_rc=0
+2026-12-17T23:20:45-05:00
+stdout 315 bytes sha256=fcc2b7514f60e7575be65683c398996b03f24697fc476ba3e194fb8cce1dba48
+samples 246 builder samples 0
+peak (GiB) bk=36.477 ssd=35.173 vram=14.242 anon=29.174 file=35.137 locked=27.002 swap=0.000 io=0.026
+pp approximate interval 92.179-122.818 s sdb 421.7 MiB VM 0.08 other incl VM 0.69 cores
+tg approximate interval 122.818-128.582 s sdb 5.6 MiB VM 0.06 other incl VM 0.44 cores
+0.00.870.232 W [SYCL-PLAN] MoE window ring room on device 0: held 72.2 MB in the WEIGHT zone before the routed experts for the prompt phase's window ring (68 slots x 1.06 MB, 34 per region, sized in 2 round(s)); it cost 70.1 MB of device-resident routed experts: 5402.8 MB (1695 triplet(s)) on the device, against 5472.9 MB (1717) without the room. An expert loan funds a reserve this room cannot.
+0.00.874.927 W [PLACEMENT] KV context room on device 0: refused for every layer without weighing: the routed experts include q8_0, with no measured CPU rate, so none of the 25587.5 MB for n_ctx_context=1048576 over planner n_ctx=512 (n_ctx_context is the model's default, training context: the caller named no n_ctx) is held, the routed experts keep it, and the runtime re-places the overflow at context creation; GGML_SYCL_PLAN_CPU_EXPERT_GBPS=<GB/s> prices every type, and a context the caller names prices these at 40 GB/s. n_ctx_context is the requested n_ctx.
+1.26.764.995 W [SYCL-PLAN] KV overflow re-placed to host tier: 10 layer(s) demoted, 0 SWA (25600.0 MB host KV, layers 3..39) on device 0 for n_ctx=1048576; the device has 85.3 MB free for KV; host room 25660.0 MB of 135605.2 MB. Their KV lives in host memory and their attention runs on the CPU. Largest all-VRAM context is about -c 3328.
+0.00.876.316 W [PLACEMENT] lazy per_layer_token_embd.weight residency=STORAGE table=21760487424 resident=2147483648 locked=yes cache_slots=14371659 floor_slots=16384 consumer_device=0 yieldable=1686110208 consumer_layer=1 rows_per_token=16 file=1 off=192 storage_only=1 index=192937984 cache_cap=2147483648
+0.00.876.427 W [HOST-PLAN] lazy device=0 budget=178701643776 source=computed planned=36509320192 weights=28560261120 named_terms=73671424 kv=67108864 zones=34359739392 caches_carving=1 envelope=0 lazy_resident=2147483648 ring=2097152 reserve=2147483648 leftover=140044839936 mem_available_pre=209840156672 p3_post_load=167962127360 yieldable=1686110208 tables=1 host=0 storage=1 refusal=none
+1.26.540.007 W [HOSTMEM] phase=load-end | process: rss_anon=0.85 rss_file=35.01 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 32.00 GB zones(used/cap GB): dev0{pool=32.00 GB chunks=16 WEIGHT=26.60/26.67 KV=0.00/0.06 STAGING=0.50/1.02 SCRATCH=0.00/0.80} | ledger: sycl_host_buffers=0.00 host_expert_copy_cumulative=26.60 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=160.81 Shmem=0.56 AnonPages=48.40 Cached=127.75 Slab=1.80 kernel_other(driver BOs)=33.99 GB
+2.02.964.390 W [HOSTMEM] phase=pp-to-tg-before-refresh | process: rss_anon=28.96 rss_file=35.14 rss_shmem=0.00 GB | pinned pool (not in RssAnon): 34.00 GB zones(used/cap GB): dev0{pool=34.00 GB chunks=17 WEIGHT=26.60/26.67 KV=0.00/0.06 STAGING=0.00/1.02 SCRATCH=1.34/2.80} | ledger: sycl_host_buffers=26.28 host_expert_copy_cumulative=26.60 host_dense_copy_cumulative=0.00 cpu_dispatch_scratch=0.00 GB | system: MemAvailable=130.76 Shmem=0.56 AnonPages=76.51 Cached=127.25 Slab=1.80 kernel_other(driver BOs)=35.87 GB
+1.30.114.650 W [SYCL-PLAN] auto n_ubatch=512 for n_ctx=1048576 n_batch=2048 (tried 512; MoE GPU routing ceiling); pass -ub N to override
+2.08.395.508 W [MOE-EXEC] summary: 0 layer-ubatches ring, 297 cpu, 0 forced, 0 MiB streamed, 0 windows, 0 exposed, 0 misses
+2.08.537.654 W [LAZY-STORAGE] per_layer_token_embd.weight hits=8824 misses=57256 evictions=0 submitted=57256
+2.02.907.202 W [SYCL-ZERO-ALLOC-CHECK] graph_compute: runtime allocation detected during pp phase: +80.0 MB (total 3215.6 MB, baseline 3135.6 MB). Expected zero new allocations during steady-state inference.
+2.08.364.419 I common_perf_print:        load time =   91705.54 ms
+2.08.364.420 I common_perf_print: prompt eval time =   30846.63 ms /  4065 tokens (    7.59 ms per token,   131.78 tokens per second)
+2.08.364.420 I common_perf_print:        eval time =    5438.14 ms /    63 runs   (   86.32 ms per token,    11.58 tokens per second)
+2.08.364.421 I common_perf_print:       total time =   36305.35 ms /  4128 tokens
+PROFILE sec=129.637 SSD_KiB=36881572 rc=0
+
+First and last layer decisions logged as ring-unavailable:
+1.30.516.268 W [MOE-EXEC] layer 6: cpu (p=0.06 t_cpu=999 us t_ring=1560 us ring-unavailable)
+1.30.630.640 W [MOE-EXEC] layer 38: cpu (p=0.06 t_cpu=1816 us t_ring=2805 us ring-unavailable)
+
+stdout (trailing newlines normalized here only):
+
+
+[Request interrupted by thinking]
+
+- One allocator, one token: every backend allocation flows through the unified cache and is owned by a ref-counted mem_handle; a raw pointer is only a transient view resolved for one immediate use, never stored.
+- The planner decides placement once at load (dense weights fill
