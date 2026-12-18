@@ -248,16 +248,6 @@ uint32_t moe_stream_phase::window_begin(const moe_stream_window_request & req,
         try {
             window_timing_.begun(moe_stream_window_timing_key(ubatch_seq_, wid), req.layer, req.role, req.phase,
                                  exposed, submit_us);
-            // The executor next resolves its staged experts, then submits its window_ready barrier on this
-            // in-order queue. Sample its incoming frontier, never waiting on a producer or its timing marks.
-            // A captured event cannot measure individual executions of a replay.
-            if (window_timing_.enabled && staged != 0 && !g_ggml_sycl_graph_recording &&
-                ccs_->has_property<sycl::property::queue::in_order>()) {
-                auto * r = window_timing_.find(moe_stream_window_timing_key(ubatch_seq_, wid));
-                if (r && r->n_copies != 0 && !r->consumer_mark) {
-                    r->consumer_mark = ggml_sycl_submit_marker<moe_stream_consumer_mark>(*ccs_);
-                }
-            }
         } catch (const ggml_sycl_fallback_error &) {
             throw;
         } catch (const std::exception & e) {
@@ -265,6 +255,32 @@ uint32_t moe_stream_phase::window_begin(const moe_stream_window_request & req,
         }
     }
     return staged;
+}
+
+// Bracket only the existing dependency on staged weights on its actual stream. Neither mark waits on a producer
+// mark (which might follow prefetch work), and captured commands do not measure individual replays.
+void moe_stream_phase::mark_window_consumer(int                layer,
+                                            expert_tensor_role role,
+                                            size_t             phase,
+                                            sycl::queue &      stream,
+                                            bool               after) {
+    if (!window_timing_.enabled || layer != cur_layer_ || g_ggml_sycl_graph_recording) {
+        return;
+    }
+    try {
+        const uint64_t key = moe_stream_window_timing_key(ubatch_seq_, moe_stream_window_id(layer, role, phase));
+        auto *         r   = window_timing_.find(key);
+        if (r && r->n_copies != 0 && stream.has_property<sycl::property::queue::in_order>()) {
+            auto & mark = after ? r->consumer_ready : r->consumer_mark;
+            if (!mark) {
+                mark = ggml_sycl_submit_marker<moe_stream_consumer_mark>(stream);
+            }
+        }
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;
+    } catch (const std::exception & e) {
+        drop_window_timing(e);
+    }
 }
 
 // The window's readers ran on the compute queue (c-las5) before `readers_done`, so it is the read gate of the region

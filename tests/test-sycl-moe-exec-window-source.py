@@ -382,7 +382,10 @@ WINDOWS_COUNT = "++pp_windows;"
 WINDOW_READY = "std::vector<sycl::event> window_ready;"
 DEFERRED_LOOP = ("for (size_t i = phase.begin; i < phase.end; ++i) { if (active_experts[i].deferred && "
                  "!resolve_deferred_expert(active_experts[i], window_ready)) { return false; } }")
-WINDOW_BARRIER = "if (!window_ready.empty()) { stream->ext_oneapi_submit_barrier(window_ready); } }"
+WINDOW_BARRIER = ("if (!window_ready.empty()) { "
+                  "ctx.moe_stream->mark_window_consumer(pp_stream_layer, pp_stream_role, p, *stream, false); "
+                  "stream->ext_oneapi_submit_barrier(window_ready); "
+                  "ctx.moe_stream->mark_window_consumer(pp_stream_layer, pp_stream_role, p, *stream, true); } }")
 DEQUANT = "dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);"
 READERS_DONE = ("if (pp_stream_windowed) { "
                 "const sycl::event readers_done = stream->ext_oneapi_submit_barrier(); "

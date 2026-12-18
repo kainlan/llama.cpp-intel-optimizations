@@ -31,12 +31,12 @@ in-memory copy of the normalized source, never a file:
     queued before it, the start mark on the same plus the gate. Every mark is an empty kernel
     (ggml_sycl_submit_marker). Producer marks use timing_queue(), an in-order profiling queue built lazily from
     the compute queue's context and device, and dropped when prepare() takes another compute queue. The consumer
-    mark uses the in-order compute queue without dependencies and counts only when the readers were submitted;
+    marks bracket the staging barrier on the in-order compute queue and count only for submitted readers;
   - a failure of a mark, the timing queue or the records' growth is caught where it happens (the mark helpers and
     window_begin's record), never by stage_window's copy abort: drop_window_timing turns the timing off for every later
     prompt in the backend context with one WARN, which the catalog names, and begin_layer does not turn it back on;
   - the timeline reads device times only from the marks and the read gate: flush asks end_of() of exactly the start
-    mark, the end mark, the gate, the free mark and the consumer mark; no copy event is retained in a record.
+    mark, the end mark, the gate, the free mark and the two consumer marks; no copy event is retained in a record.
     The reader asks for command_start and command_end only;
   - copy_us is the end mark's end after the start mark's end; readers_wait_us is the gate's end after the free mark's
     end (clamped at 0), the wait FOR the gate; start_lag_us is the start mark's end after the gate's end, a separate
@@ -427,12 +427,7 @@ COPY_ABORT = 'catch (const std::exception & e) { GGML_ABORT("[MOE-EXEC] stream e
 FAILED_MEMBER = "bool window_marks_failed_ = false;"
 BEGUN_CALL = ("window_timing_.begun(moe_stream_window_timing_key(ubatch_seq_, wid), req.layer, req.role, req.phase, "
               "exposed, submit_us);")
-CONSUMER = ("if (window_timing_.enabled && staged != 0 && !g_ggml_sycl_graph_recording && "
-            "ccs_->has_property<sycl::property::queue::in_order>()) { "
-            "auto * r = window_timing_.find(moe_stream_window_timing_key(ubatch_seq_, wid)); "
-            "if (r && r->n_copies != 0 && !r->consumer_mark) { "
-            "r->consumer_mark = ggml_sycl_submit_marker<moe_stream_consumer_mark>(*ccs_); } }")
-BEGUN_GUARDED = "try { " + BEGUN_CALL + " " + CONSUMER + " } " + MARK_HANDLERS
+BEGUN_GUARDED = "try { " + BEGUN_CALL + " } " + MARK_HANDLERS
 WINDOW_BEGIN_SIG = "uint32_t moe_stream_phase::window_begin("
 
 
@@ -454,7 +449,8 @@ def claim_mark_failure(plan_cpp: str, plan_hpp: str, doc: str) -> bool:
     stage = body(n, STAGE_SIG)
     return (body(n, START_SIG) == "{ " + START_SKIP + " try " + START_BODY + " " + MARK_HANDLERS + " }"
             and body(n, END_SIG) == "{ try " + END_BODY + " " + MARK_HANDLERS + " }"
-            and n.count(MARK_CATCH) == 3 and n.count("drop_window_timing(") == 4
+            and n.count(MARK_CATCH) == 4 and n.count("drop_window_timing(") == 5
+            and body(n, "void moe_stream_phase::mark_window_consumer(").endswith(MARK_HANDLERS + " }")
             and body(n, WINDOW_BEGIN_SIG).count(BEGUN_GUARDED) == 1 and n.count("window_timing_.begun(") == 1
             and norm(plan_hpp).count(START_DECL) == 1 and n.count(DEPS_COPY) == 1
             and body(n, DROP_SIG) == DROP_BODY and n.count("window_marks_failed_ = true;") == 1
@@ -474,7 +470,7 @@ def test_mark_failure_mutants():
     assert not claim_mark_failure(mutate(PLAN_CPP, "try " + END_BODY + " " + MARK_HANDLERS, END_BODY), PLAN_HPP,
                                   ENV_DOC)
     # a planned refusal swallowed into the timing path instead of reaching the backend's fallback
-    assert not claim_mark_failure(mutate(PLAN_CPP, MARK_HANDLERS, MARK_CATCH, count=3), PLAN_HPP, ENV_DOC)
+    assert not claim_mark_failure(mutate(PLAN_CPP, MARK_HANDLERS, MARK_CATCH, count=4), PLAN_HPP, ENV_DOC)
     # deps taken by value again, or copied before the try: either copy can throw where only the copy abort catches it
     assert not claim_mark_failure(mutate(PLAN_CPP, START_SIG, START_SIG_BY_VALUE), PLAN_HPP, ENV_DOC)
     by_value_decl = START_DECL.replace("const std::vector<sycl::event> & deps", "std::vector<sycl::event> deps")
@@ -484,11 +480,11 @@ def test_mark_failure_mutants():
     assert not claim_mark_failure(mutate(PLAN_CPP, BEGUN_GUARDED, BEGUN_CALL), PLAN_HPP, ENV_DOC)
     # the mark's handler rethrowing into the copy abort
     assert not claim_mark_failure(mutate(PLAN_CPP, "{ drop_window_timing(e); }", "{ drop_window_timing(e); throw; }",
-                                         count=3), PLAN_HPP, ENV_DOC)
+                                         count=4), PLAN_HPP, ENV_DOC)
     # the handlers narrowed to sycl::exception, so a std::bad_alloc from the records reaches the copy abort, or escapes
     # stage_window from mark_window_end
     assert not claim_mark_failure(mutate(PLAN_CPP, MARK_CATCH, MARK_CATCH.replace("std::exception", "sycl::exception"),
-                                         count=3), PLAN_HPP, ENV_DOC)
+                                         count=4), PLAN_HPP, ENV_DOC)
     # the failure path aborting like the copy's, or leaving the timeline on
     aborting = DROP_BODY.replace(DROP_SINK, 'GGML_ABORT("%s", line);')
     assert not claim_mark_failure(mutate(PLAN_CPP, DROP_BODY, aborting), PLAN_HPP, ENV_DOC)
@@ -506,13 +502,13 @@ def test_mark_failure_mutants():
 # ---- what the timeline reads --------------------------------------------------------------------------------------
 
 END_OF_RE = re.compile(r"\bend_of\(([^,()]+), &")
-READS = ["r.start_mark", "r.end_mark", "*r.reuse_gate", "r.free_mark", "*r.consumer_mark"]
+READS = ["r.start_mark", "r.end_mark", "*r.reuse_gate", "r.free_mark", "*r.consumer_mark", "*r.consumer_ready"]
 EVENT_SIG = "bool moe_stream_event_end(const sycl::event & ev, uint64_t * end_ns) {"
 FLUSH_CALL_PLAN = "window_timing_.flush(device_, moe_stream_event_end, "
 
 
 def claim_reads_marks_only(plan_hpp: str, plan_cpp: str) -> bool:
-    """The flush asks end_of() of start, end, read gate, free and consumer marks, in that order and
+    """The flush asks end_of() of start, end, read gate, free and both consumer marks, in that order and
     nothing else; the record keeps no copy event; the phase's event reader asks for command_start and command_end, never
     command_submit, and is the flush's reader."""
     timeline = body(norm(plan_hpp), TIMELINE_SIG)
@@ -731,8 +727,12 @@ def test_stage_costs_and_consumer_frontier():
     done = body(norm(PLAN_CPP), "void moe_stream_phase::window_done(")
     assert ordered(done, "region_reads_.window_done(", "if (window_timing_.enabled)", "r->readers_submitted = true;")
     assert "r.readers_submitted && r.consumer_mark && end_of(*r.consumer_mark," in norm(PLAN_HPP)
-    assert not claim_records(mutate(PLAN_CPP, CONSUMER, CONSUMER.replace("(*ccs_)", "(timing_queue())")))
-    assert not claim_records(mutate(PLAN_CPP, CONSUMER, CONSUMER.replace("(*ccs_)", "(*ccs_, { region_last_ })")))
+    marker = body(norm(PLAN_CPP), "void moe_stream_phase::mark_window_consumer(")
+    assert ordered(marker, "if (!window_timing_.enabled || layer != cur_layer_ || g_ggml_sycl_graph_recording) { return; }",
+                   "stream.has_property<sycl::property::queue::in_order>()",
+                   "auto & mark = after ? r->consumer_ready : r->consumer_mark;",
+                   "mark = ggml_sycl_submit_marker<moe_stream_consumer_mark>(stream);")
+    assert "r.readers_submitted && r.consumer_ready && end_of(*r.consumer_ready," in norm(PLAN_HPP)
 
 
 def test_records_mutants():

@@ -812,7 +812,7 @@ def test_executor_reads_staged_slots_mutants():
     # The slot taken without its copy's ready event, so the dequant may read it before the copy lands.
     assert not c(mutate(SYCL, "window_ready.push_back(staged->ready);", ""))
     # The window's ready events gathered but no barrier submitted on them.
-    assert not c(mutate(SYCL, "if (!window_ready.empty()) { stream->ext_oneapi_submit_barrier(window_ready); }", ""))
+    assert not c(mutate(SYCL, "stream->ext_oneapi_submit_barrier(window_ready);", ""))
     # An entry the route serves taken too: the consumer the ring wrote is not asked.
     assert not c(mutate(SYCL, "staged != nullptr && staged->consumer == ggml_sycl::moe_stream_consumer::EXECUTOR;",
                         "staged != nullptr;"))

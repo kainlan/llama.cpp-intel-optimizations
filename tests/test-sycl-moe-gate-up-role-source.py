@@ -678,12 +678,9 @@ def self_test(raws: dict[str, str]) -> int:
                   "                if (false) {\n"
                   "                    static thread_local std::string deferred_gemm_msg;")])
     expect_fail("bare-return-after-submission", "S6", B,
-                [("                    if (!window_ready.empty()) {\n"
-                  "                        stream->ext_oneapi_submit_barrier"
-                  "(window_ready);",
+                [("                    if (!window_ready.empty()) {\n",
                   "                    if (window_ready.size() > 4096) {\n                        return false;\n"
-                  "                    }\n                    if (!window_ready.empty()) {\n"
-                  "                        stream->ext_oneapi_submit_barrier(window_ready);")])
+                  "                    }\n                    if (!window_ready.empty()) {\n")])
     # S7, S8: the prompt count and the device test.
     expect_fail("count-twice", "S7", B,
                 [("    if (src0 == g_mmid_direct_reentry.suppressed_weight) {\n        return;\n    }\n", "")])

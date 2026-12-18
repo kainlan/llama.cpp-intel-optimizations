@@ -932,9 +932,9 @@ static inline uint64_t moe_stream_window_timing_key(uint64_t ubatch_seq, uint32_
 // The companion stage line follows the staged key, including prefetch or restaging, not the window_begin call.
 // resolve_us covers successful host leases through slot acquisition and host.resolve; enqueue_us covers
 // mem_copy_async (including its own endpoint checks) and retaining both handles, excluding the marker submits.
-// consumer_ns is the in-order compute frontier before resolving the staged experts; copy_end_ns is the independent
-// end mark behind the window's last copy. Their positive difference (exposure_us) bounds potential delay, not
-// measured idle time: it includes end-marker latency and may overlap host work before the actual dependency.
+// consumer_ns and ready_ns bracket the actual staging barrier after deferred resolution on the in-order compute
+// stream. exposure_us is the part of that interval before the independent copy end mark. This bounds potential
+// delay, not measured idle time: both queues include marker latency, but a late end mark cannot extend the bracket.
 // Missing timestamps print 0 and give exposure -1. Never subtract a host time from a device time.
 template <typename event_t> struct moe_stream_window_timeline {
     struct record {
@@ -957,6 +957,7 @@ template <typename event_t> struct moe_stream_window_timeline {
         event_t                end_mark{};
         std::optional<event_t> reuse_gate;  // the read gate the window's copies waited on
         std::optional<event_t> consumer_mark;
+        std::optional<event_t> consumer_ready;
         bool                   readers_submitted = false;
     };
 
@@ -1101,17 +1102,24 @@ template <typename event_t> struct moe_stream_window_timeline {
                 uint64_t   consumer_ns = 0;
                 const bool consumer_timed =
                     r.readers_submitted && r.consumer_mark && end_of(*r.consumer_mark, &consumer_ns);
+                uint64_t   ready_ns = 0;
+                const bool ready_timed =
+                    r.readers_submitted && r.consumer_ready && end_of(*r.consumer_ready, &ready_ns);
                 double exposure_us = -1.0;
-                if (stop_timed && consumer_timed) {
-                    exposure_us = stop_end > consumer_ns ? static_cast<double>(stop_end - consumer_ns) / 1e3 : 0.0;
+                // A missing producer start does not invalidate a measured end, but reversed marks do.
+                if (stop_timed && (!start_timed || stop_end >= start_end) && consumer_timed && ready_timed &&
+                    ready_ns >= consumer_ns) {
+                    const uint64_t end_ns = std::min(stop_end, ready_ns);
+                    exposure_us = end_ns > consumer_ns ? static_cast<double>(end_ns - consumer_ns) / 1e3 : 0.0;
                 }
-                std::snprintf(line, sizeof(line),
-                              "[MOE-EXEC-TRACE] stage device %d ubatch=%u layer %d role %s phase %zu copies=%u "
-                              "resolve_us=%.2f enqueue_us=%.2f copy_end_ns=%llu consumer_ns=%llu exposure_us=%.2f",
-                              device, static_cast<unsigned>(r.key >> 32), r.layer, expert_tensor_role_name(r.role),
-                              r.phase, r.n_copies, r.resolve_us, r.enqueue_us,
-                              static_cast<unsigned long long>(stop_timed ? stop_end : 0),
-                              static_cast<unsigned long long>(consumer_timed ? consumer_ns : 0), exposure_us);
+                std::snprintf(
+                    line, sizeof(line),
+                    "[MOE-EXEC-TRACE] stage device %d ubatch=%u layer %d role %s phase %zu copies=%u "
+                    "resolve_us=%.2f enqueue_us=%.2f copy_end_ns=%llu consumer_ns=%llu ready_ns=%llu exposure_us=%.2f",
+                    device, static_cast<unsigned>(r.key >> 32), r.layer, expert_tensor_role_name(r.role), r.phase,
+                    r.n_copies, r.resolve_us, r.enqueue_us, static_cast<unsigned long long>(stop_timed ? stop_end : 0),
+                    static_cast<unsigned long long>(consumer_timed ? consumer_ns : 0),
+                    static_cast<unsigned long long>(ready_timed ? ready_ns : 0), exposure_us);
                 sink(line);
             }
             ++printed;
@@ -1241,6 +1249,8 @@ class moe_stream_phase {
                           unified_cache &                   cache,
                           const moe_stream_op &             op,
                           uint32_t *                        misses);
+    // Trace level 2 only: sample the compute stream immediately before and after its staged-weight barrier.
+    void     mark_window_consumer(int layer, expert_tensor_role role, size_t phase, sycl::queue & stream, bool after);
     // `readers_done` follows every dequant that read the window (layer, role, phase): it becomes the read gate of the
     // region holding that window. It frees nothing: the region's next refill waits for it.
     void     window_done(int layer, expert_tensor_role role, size_t phase, sycl::event readers_done);

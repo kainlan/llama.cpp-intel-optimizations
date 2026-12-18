@@ -510,11 +510,13 @@ void test_window_timing_records_one_record_per_window_only_under_trace() {
     (*on_at).begun(k0, 4, expert_tensor_role::UP, 0, true, 12.4);
     (*on_at).launched(k0, 3);  // two dequants and one GEMM group
     (*on_at).find(k0)->consumer_mark     = 21;  // 1 ms before the copy end
+    (*on_at).find(k0)->consumer_ready    = 23;
     (*on_at).find(k0)->readers_submitted = true;
     // window_begin of phase 1: prefetched, so it copies nothing of its own.
     (*on_at).begun(k1, 4, expert_tensor_role::UP, 1, false, 3.6);
     (*on_at).launched(k1, 2);
     (*on_at).find(k1)->consumer_mark     = 28;
+    (*on_at).find(k1)->consumer_ready    = 29;
     (*on_at).find(k1)->readers_submitted = true;
     // A prefetch whose window never began (the op fell back first) is recorded but prints no line.
     const uint64_t k_fell = ggml_sycl::moe_stream_window_timing_key(7, w1 + 1);
@@ -529,11 +531,11 @@ void test_window_timing_records_one_record_per_window_only_under_trace() {
     CHECK(stages.size() > 0 &&
           stages[0] ==
               "[MOE-EXEC-TRACE] stage device 0 ubatch=7 layer 4 role up phase 0 copies=2 resolve_us=3.25 "
-              "enqueue_us=5.75 copy_end_ns=2000000 consumer_ns=1000000 exposure_us=1000.00");
+              "enqueue_us=5.75 copy_end_ns=2000000 consumer_ns=1000000 ready_ns=2000000 exposure_us=1000.00");
     CHECK(stages.size() > 1 &&
           stages[1] ==
               "[MOE-EXEC-TRACE] stage device 0 ubatch=7 layer 4 role up phase 1 copies=2 resolve_us=7.50 "
-              "enqueue_us=8.25 copy_end_ns=0 consumer_ns=3000000 exposure_us=-1.00");
+              "enqueue_us=8.25 copy_end_ns=0 consumer_ns=3000000 ready_ns=3500000 exposure_us=-1.00");
     stages.clear();
     // copy_us spans the start mark's end to the end mark's (1.0 ms). Every other dependency of the first copy was done
     // when the free mark ended (0.5 ms), so readers_wait_us is the gate's end after that (0.4 ms), and start_lag_us is
@@ -569,12 +571,14 @@ void test_window_timing_records_one_record_per_window_only_under_trace() {
     CHECK((*on_at).records.size() == 2);
     (*on_at).begun(k0_next, 4, expert_tensor_role::UP, 0, true, 1.0);
     (*on_at).find(k0_next)->consumer_mark     = 28;  // copy done before consumer; no exposure
+    (*on_at).find(k0_next)->consumer_ready    = 29;
     (*on_at).find(k0_next)->readers_submitted = true;
     (*on_at).begun(ggml_sycl::moe_stream_window_timing_key(8, w1), 4, expert_tensor_role::UP, 1, false, 1.0);
     lines.clear();
     CHECK((*on_at).flush(1, end_of, sink) == 2);
     CHECK(stages.size() == 1 &&
-          stages[0].find("copy_end_ns=1000000 consumer_ns=3000000 exposure_us=0.00") != std::string::npos);
+          stages[0].find("copy_end_ns=1000000 consumer_ns=3000000 ready_ns=3500000 exposure_us=0.00") !=
+              std::string::npos);
     stages.clear();
     // No read gate (a region's first fill since the ring was reserved): neither the wait nor the lag is measured.
     CHECK(lines.size() > 0 &&
@@ -602,7 +606,7 @@ void test_window_timing_records_one_record_per_window_only_under_trace() {
               "copy_us=200 readers_wait_us=-1 start_lag_us=20 launches=0");
 
     CHECK(stages.size() == 1 &&
-          stages[0].find("copy_end_ns=2300000 consumer_ns=0 exposure_us=-1.00") != std::string::npos);
+          stages[0].find("copy_end_ns=2300000 consumer_ns=0 ready_ns=0 exposure_us=-1.00") != std::string::npos);
 
     // A gate that was done before the copy's other dependencies held the copy back not at all: the wait clamps at 0,
     // and the lag (2.2 ms) says what did hold it. A start mark without device times leaves all three spans unmeasured,
@@ -618,7 +622,11 @@ void test_window_timing_records_one_record_per_window_only_under_trace() {
     (*on_at).ended(k_d, 22);
     (*on_at).begun(k_d, 4, expert_tensor_role::UP, 1, false, 2.0);
     (*on_at).find(k_d)->consumer_mark     = 21;
+    (*on_at).find(k_d)->consumer_ready    = 11;
     (*on_at).find(k_d)->readers_submitted = true;
+    (*on_at).find(k_c)->consumer_mark     = 28;
+    (*on_at).find(k_c)->consumer_ready    = 37;
+    (*on_at).find(k_c)->readers_submitted = true;
     stages.clear();
     lines.clear();
     CHECK((*on_at).flush(0, end_of, sink) == 2);
@@ -630,9 +638,25 @@ void test_window_timing_records_one_record_per_window_only_under_trace() {
           lines[1] ==
               "[MOE-EXEC-TRACE] window device 0 layer 4 role up phase 1 bytes=50 exposed=0 submit_us=2 "
               "copy_us=-1 readers_wait_us=-1 start_lag_us=-1 launches=0");
+    // An independent, late producer mark cannot expose more than the bracket on the compute queue.
+    CHECK(stages.size() == 2 && stages[0].find("ready_ns=3100000 exposure_us=100.00") != std::string::npos);
     // The end mark can answer even if the producer start mark was unreadable.
     CHECK(stages.size() == 2 &&
-          stages[1].find("copy_end_ns=2000000 consumer_ns=1000000 exposure_us=1000.00") != std::string::npos);
+          stages[1].find("copy_end_ns=2000000 consumer_ns=1000000 ready_ns=2080000 exposure_us=1000.00") !=
+              std::string::npos);
+    // Neither a reversed producer clock nor a reversed consumer bracket proves zero exposure.
+    for (bool reversed_producer : { false, true }) {
+        (*on_at).marked(k0, 20, reversed_producer ? 28 : 21, gate_t());
+        (*on_at).copied(k0, 1, 500);
+        (*on_at).ended(k0, 22);
+        (*on_at).begun(k0, 4, expert_tensor_role::UP, 0, false, 1.0);
+        (*on_at).find(k0)->consumer_mark     = 21;
+        (*on_at).find(k0)->consumer_ready    = reversed_producer ? 28 : 20;
+        (*on_at).find(k0)->readers_submitted = true;
+        stages.clear();
+        CHECK((*on_at).flush(0, end_of, sink) == 1);
+        CHECK(stages.size() == 1 && stages[0].find("exposure_us=-1.00") != std::string::npos);
+    }
     CHECK(copy_queries == 0);
 }
 

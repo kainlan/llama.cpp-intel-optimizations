@@ -103898,7 +103898,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         }
                     }
                     if (!window_ready.empty()) {
+                        ctx.moe_stream->mark_window_consumer(pp_stream_layer, pp_stream_role, p, *stream, false);
                         stream->ext_oneapi_submit_barrier(window_ready);
+                        ctx.moe_stream->mark_window_consumer(pp_stream_layer, pp_stream_role, p, *stream, true);
                     }
                 }
                 if (!pp_woq_arm) {
