@@ -5108,6 +5108,20 @@ set_tests_properties(test-sycl-dnnl-decline-fallthrough PROPERTIES
     TIMEOUT 180
 )
 
+if (GGML_SYCL_F16 AND GGML_SYCL_DNNL)
+    add_executable(test-sycl-f16-dot4 ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-f16-dot4.cpp)
+    target_compile_options(test-sycl-f16-dot4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_options(test-sycl-f16-dot4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_libraries(test-sycl-f16-dot4 PRIVATE ggml-base ggml ggml-sycl)
+    add_test(NAME test-sycl-f16-dot4 COMMAND test-sycl-f16-dot4)
+    set_tests_properties(test-sycl-f16-dot4 PROPERTIES
+        LABELS "sycl;device;mem-handle;gpu-serial"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_F16_DOT4=1;GGML_SYCL_GRAPH_MIN_NODES=1;GGML_SYCL_KERNEL_PROFILE=1;GGML_SYCL_QUEUE_PROFILING=1"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180)
+endif()
+
 # The batched F32 MUL_MAT route: a batched F32 x F32 MUL_MAT on dense activations is one oneDNN matmul. Each case
 # computes one MUL_MAT graph on the SYCL backend and counts the "dnnl_gemm" site through the PRIVATE_TESTING seam (one
 # submission for a taken case, one per plane after an injected decline and for a declined node), and compares the

@@ -93,7 +93,11 @@ import collections
 import functools
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, NoReturn
+
+Sources = dict[str, Any]  # File contents by key, plus the nested "sources" path map.
 
 ROOT = Path(__file__).resolve().parent.parent
 SYCL = ROOT / "ggml" / "src" / "ggml-sycl"
@@ -123,7 +127,7 @@ class ContractError(Exception):
     pass
 
 
-def fail(pin: str, msg: str) -> None:
+def fail(pin: str, msg: str) -> NoReturn:
     raise ContractError(f"FAIL [pin {pin}]: {msg} {TAG}")
 
 
@@ -133,7 +137,7 @@ _TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])
 @functools.lru_cache(maxsize=512)
 def blank_comments(src: str) -> str:
     """Blank // and /* */ comments, keeping string literals and offsets."""
-    def rep(m: re.Match) -> str:
+    def rep(m: re.Match[str]) -> str:
         s = m.group(0)
         if s.startswith("//"):
             return " " * len(s)
@@ -247,7 +251,7 @@ GLU_SIG = r"\bbool\s+mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa\s*" + ARGS + r
 DOWN_SIG = r"\bbool\s+mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4\s*" + ARGS + r"\s*\{"
 
 
-def sources_of(s: dict) -> dict:
+def sources_of(s: Sources) -> dict[str, str]:
     """Every backend source by its path under ggml-sycl, with the keyed sources' (possibly mutated) text."""
     out = dict(s["sources"])
     for key, path in FILES:
@@ -255,7 +259,7 @@ def sources_of(s: dict) -> dict:
     return out
 
 
-def check_knob(s: dict) -> None:
+def check_knob(s: Sources) -> None:
     code = blank_comments(s["common_cpp"])
     body, _ = body_of(code, KNOB_SIG, "K")
     if not re.search(r"static\s+const\s+bool\s+enabled\s*=\s*\[\s*\]\s*\{", body):
@@ -269,7 +273,7 @@ def check_knob(s: dict) -> None:
         fail("K", f"{KNOB} is read at {reads} sites; the one read is ggml_sycl_chain_same_queue_skip_enabled's")
 
 
-def check_identity(s: dict) -> None:
+def check_identity(s: Sources) -> None:
     code = blank_comments(s["handle_hpp"])
     body, _ = body_of(code, IDENTITY_SIG, "I")
     f = flat(body)
@@ -279,7 +283,7 @@ def check_identity(s: dict) -> None:
         fail("I", "ready_queue_identity is not std::hash<sycl::queue> of the queue")
 
 
-def check_resolved(s: dict) -> None:
+def check_resolved(s: Sources) -> None:
     code = blank_comments(s["handle_hpp"])
     body, _ = body_of(code, RESOLVED_SIG, "R")
     has = re.search(r"\bbool\s+has_ready_queue\s*=\s*false\s*;", body)
@@ -291,7 +295,7 @@ def check_resolved(s: dict) -> None:
         fail("R", "the producer fields are not after every field a positional initialiser names")
 
 
-def check_handle(s: dict) -> None:
+def check_handle(s: Sources) -> None:
     code = blank_comments(s["handle_cpp"])
     body, _ = body_of(code, SET1_SIG, "H")
     f = flat(body)
@@ -311,7 +315,7 @@ def check_handle(s: dict) -> None:
         fail("H", "clear_ready_event() does not forget the producer with the event")
 
 
-def check_skip(s: dict) -> None:
+def check_skip(s: Sources) -> None:
     code = blank_comments(s["common"])
     body, _ = body_of(code, FROM_QUEUE_SIG, "S")
     if not re.fullmatch(r" ?return same_queue && resolved\.has_ready_queue && resolved\.ready_queue == \*same_queue; ?",
@@ -328,7 +332,7 @@ def check_skip(s: dict) -> None:
                   "and queried through the shared helper under the PER_OP_CHAIN site")
 
 
-def check_gate(s: dict) -> None:
+def check_gate(s: Sources) -> None:
     code = blank_comments(s["common"])
     body, _ = body_of(code, SAME_ID_SIG, "G")
     if not re.fullmatch(r" ?if \(ggml_sycl_chain_same_queue_skip_enabled\(\) && !ggml_sycl_graph_recording_active\(\) "
@@ -344,7 +348,7 @@ def check_gate(s: dict) -> None:
         fail("G", "the per-op source chain does not pass that identity to each source")
 
 
-def check_single(s: dict) -> None:
+def check_single(s: Sources) -> None:
     code = blank_comments(s["common"])
     m = re.search(SINGLE_SIG, code)
     if not m or not re.search(r"const size_t \* same_queue = nullptr, ggml_sycl_ready_query_site site = " + SITE +
@@ -369,11 +373,11 @@ HELPER_CALLS = (
     # ggml_sycl_dequant_f16_from_loaded_layout, the plane a CHUNK_LEASE handle owns: a MUL_MAT weight read.
     ("ggml-sycl.cpp", SITE + "MUL_MAT_WEIGHT"),
     # ggml_sycl_mul_mat_f32_batched: src0, src1 and dst, each resolved by the dispatch, before its one gemm().
-    # ggml_sycl_mul_mat_f32_small_gemv: src0, src1 and dst, each resolved by the dispatch, before its one parallel_for.
+    # ggml_sycl_mul_mat_small_dot: both F32 GEMV and F16 dot4 chain all three operands before submission.
 ) + (("ggml-sycl.cpp", SITE + "MUL_MAT_F32_BATCHED"),) * 3 + (("ggml-sycl.cpp", SITE + "MUL_MAT_F32_SMALL_GEMV"),) * 3
 
 
-def check_helper_calls(s: dict) -> None:
+def check_helper_calls(s: Sources) -> None:
     seen = []
     for name, text in sorted(sources_of(s).items()):
         if "ggml_sycl_chain_ready_event_if_needed" not in text:
@@ -412,7 +416,7 @@ QUERY_CALLS = (
 )
 
 
-def check_query_calls(s: dict) -> None:
+def check_query_calls(s: Sources) -> None:
     seen = []
     for name, text in sorted(sources_of(s).items()):
         if "ggml_sycl_should_add_dependency" not in text:
@@ -430,7 +434,7 @@ def check_query_calls(s: dict) -> None:
                   f"extra {sorted(extra)}")
 
 
-def check_query(s: dict) -> None:
+def check_query(s: Sources) -> None:
     code = blank_comments(s["common"])
     m = re.search(QUERY_SIG, code)
     if not m or not re.search(r"ggml_sycl_ready_query_site site = " + SITE + r"OTHER\)", flat(m.group(0))):
@@ -485,7 +489,7 @@ def assignments(body: str, var: str) -> list[str]:
                                                             body)]
 
 
-def check_producers(s: dict) -> None:
+def check_producers(s: Sources) -> None:
     for key, what, call in PRODUCERS:
         if flat(call) not in flat(blank_comments(s[key])):
             fail("P", f"{what} does not record the queue its ready event was submitted on")
@@ -497,7 +501,7 @@ def check_producers(s: dict) -> None:
         fail("P", "ggml_sycl_set_tensor_ready_event does not hand the producer to the handle")
 
 
-def check_origins(s: dict) -> None:
+def check_origins(s: Sources) -> None:
     # binbcast: the recorded event is the kernel's or a marker's, both submitted on main_stream.
     code = blank_comments(s["binbcast"])
     body, _ = body_of(code, BIN_OP_SIG, "P")
@@ -544,9 +548,9 @@ def check_origins(s: dict) -> None:
     # The down weighted sum: one submission on the queue the fusion passes, *ctx.stream().
     backend = blank_comments(s["backend"])
     body, _ = body_of(backend, DOWN_FUSE_SIG, "P")
-    m = re.search(r"sycl::event\s+evt\s*=\s*ggml_sycl_moe_down_weighted_sum_sycl\s*\(", body)
-    args = call_args(body, m.end() - 1) if m else None
-    if not args or args[0] != "*ctx.stream()" or len(assignments(body, "evt")) != 1:
+    down = re.search(r"sycl::event\s+evt\s*=\s*ggml_sycl_moe_down_weighted_sum_sycl\s*\(", body)
+    down_args = call_args(body, down.end() - 1) if down else None
+    if not down_args or down_args[0] != "*ctx.stream()" or len(assignments(body, "evt")) != 1:
         fail("P", "the down weighted sum's recorded event is not its submission on *ctx.stream()")
     body, _ = body_of(backend, DOWN_SUM_SIG, "P")
     f = flat(body)
@@ -564,7 +568,7 @@ def check_origins(s: dict) -> None:
             fail("P", f"the decode pair's {what} completion event is not the event of its own dispatch ({done})")
 
 
-def check_names(s: dict) -> None:
+def check_names(s: Sources) -> None:
     code = blank_comments(s["common"])
     body, _ = body_of(code, SITE_ENUM_SIG, "T")
     sites = re.findall(r"\b(" + SITE + r"\w+)", body)
@@ -577,7 +581,7 @@ def check_names(s: dict) -> None:
         fail("T", "a site has no name of its own on the trace line")
 
 
-def check_trace(s: dict) -> None:
+def check_trace(s: Sources) -> None:
     code = blank_comments(s["backend"])
     body, _ = body_of(code, CENSUS_SIG, "T")
     for field in ("ready_queries", "ready_skipped"):
@@ -643,8 +647,8 @@ def check_doc(doc: str) -> None:
             fail("C", f"the {KNOB} row does not state {what} ({needle!r})")
 
 
-def read_sources(root: Path) -> dict:
-    out = {}
+def read_sources(root: Path) -> Sources:
+    out: Sources = {}
     for key, path in FILES + (("doc", DOC),):
         p = root / path.relative_to(ROOT)
         out[key] = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
@@ -659,7 +663,7 @@ def read_sources(root: Path) -> dict:
     return out
 
 
-def check(s: dict) -> None:
+def check(s: Sources) -> None:
     check_knob(s)
     check_identity(s)
     check_resolved(s)
@@ -676,11 +680,11 @@ def check(s: dict) -> None:
     check_doc(s["doc"])
 
 
-def self_test(s: dict) -> int:
-    def sub(pattern: str, repl: str, flags: int = 0):
+def self_test(s: Sources) -> int:
+    def sub(pattern: str, repl: str, flags: int = 0) -> Callable[[str], str]:
         return lambda text: re.sub(pattern, repl, text, count=1, flags=flags)
 
-    def within(sig_text: str, pattern: str, repl: str):
+    def within(sig_text: str, pattern: str, repl: str) -> Callable[[str], str]:
         # Applies `pattern` once inside the definition that starts with `sig_text`, wherever it is in the file.
         def mutate(text: str) -> str:
             at = text.find(sig_text)
@@ -689,13 +693,13 @@ def self_test(s: dict) -> int:
             return text[:at] + re.sub(pattern, repl, text[at:], count=1)
         return mutate
 
-    def drop_queue(call: str):
+    def drop_queue(call: str) -> Callable[[str], str]:
         # Drops the call's last argument, the producer queue, however the source wraps the call.
         head, last = call[:-2].rsplit(", ", 1)
         pat = r"\s*".join(map(re.escape, head.split())) + r",\s*" + re.escape(last) + r"\s*\);"
         return lambda text: re.sub(pat, lambda _m: head + ");", text, count=1)
 
-    def drop_identity(site: str, sig_text: str = ""):
+    def drop_identity(site: str, sig_text: str = "") -> Callable[[str], str]:
         # Replaces the identity argument of the shared helper's call for `site` with nullptr, inside the definition
         # that starts with `sig_text` when one is given (two backend calls share MUL_MAT_WEIGHT).
         pat = r"ggml_sycl_chain_same_queue_identity\([^()]*\),(\s*)" + SITE + site + r"\)"
@@ -703,7 +707,7 @@ def self_test(s: dict) -> int:
             return within(sig_text, pat, r"nullptr,\1" + SITE + site + ")")
         return lambda text: re.sub(pat, r"nullptr,\1" + SITE + site + ")", text, count=1)
 
-    def retag(site: str, new: str):
+    def retag(site: str, new: str) -> Callable[[str], str]:
         return sub(SITE + site + r"\)", SITE + new + ")")
 
     OTHER_STREAM = "ctx.stream(ctx.device, 1)"
@@ -785,7 +789,7 @@ def self_test(s: dict) -> int:
                 r"\1" + SITE + "MUL_MAT_WEIGHT)")),
         ("E", "backend", "small-m F32 GEMV route drops an identity", drop_identity("MUL_MAT_F32_SMALL_GEMV")),
         ("E", "backend", "small-m F32 GEMV route identity of another device's stream",
-         within("static bool ggml_sycl_mul_mat_f32_small_gemv(",
+         within("static bool ggml_sycl_mul_mat_small_dot(",
                 r"ggml_sycl_chain_same_queue_identity\(\*stream,(\s*&\w+\),\s*)" + SITE + r"MUL_MAT_F32_SMALL_GEMV\)",
                 r"ggml_sycl_chain_same_queue_identity(*ctx.stream(ctx.device, 1),\1" + SITE + "MUL_MAT_F32_SMALL_GEMV)")),
         ("E", "add_id", "an added helper call with no site",
