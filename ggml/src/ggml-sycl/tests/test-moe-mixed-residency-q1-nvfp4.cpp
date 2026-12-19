@@ -168,7 +168,7 @@ ggml_status run_backend(ggml_backend_t               backend,
     ggml_build_forward_expand(graph, dst);
     if (move_pair) {
         // Nothing, including input upload or a diagnostic readback, drains the queue between the swap and decode.
-        const auto why = ggml_sycl::test_iq4_move_pair(c.ids[2], c.ids[0]);
+        const auto why = ggml_sycl::test_iq4_move(c.ids[2], c.ids[0]);
         require(why.empty(), why);
     }
     const ggml_status status = ggml_backend_graph_compute(backend, graph);
@@ -328,6 +328,11 @@ int run_iq4_migration(ggml_backend_t cpu, std::mt19937 & rng) {
     require(ggml_backend_sycl_plan_host_holders(sched.get(), graph) &&
                 ggml_backend_sycl_commit_host_holders(life.backend), "IQ4 host pool plan refused");
 
+    // The fixture loads host experts in a bulk buffer. An admit needs a whole pinned zone slice,
+    // so seed its source with a named eviction before taking the static readings.
+    const auto seed = ggml_sycl::test_iq4_move(ids[0]);
+    require(seed.empty(), "IQ4 seed eviction: " + seed);
+
     std::array<case_data, 3> c;
     std::vector<float> before[3], first[3], repeat[3];
     for (int role = 0; role < 3; ++role) {
@@ -390,9 +395,10 @@ int run_iq4_migration(ggml_backend_t cpu, std::mt19937 & rng) {
         }
         const auto a = compare(before[role].data(), first[role].data(), rows(type, role));
         const auto b = compare(before[role].data(), repeat[role].data(), rows(type, role));
-        std::fprintf(stderr, "IQ4_MIGRATION tensor=%s ids=1,2,7,4 layout=aos payload=exact arithmetic=%zu "
+        std::fprintf(stderr, "IQ4_MIGRATION tensor=%s ids=%d,%d,%d,%d layout=aos payload=exact arithmetic=%zu "
                              "max_abs=%.9g first_residual=%zu repeat_residual=%zu finite=%d\n",
-                     k_tensor_names[role], a.arithmetic, a.max_abs, a.residual, b.residual, int(a.finite && b.finite));
+                     k_tensor_names[role], ids[0], ids[1], ids[2], ids[3], a.arithmetic, a.max_abs, a.residual,
+                     b.residual, int(a.finite && b.finite));
         ok &= a.finite && b.finite && !a.residual && !b.residual;
     }
     return ok ? 0 : 1;

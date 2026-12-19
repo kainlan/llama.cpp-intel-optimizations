@@ -26463,20 +26463,22 @@ std::string test_txn_plan_cost(const lifecycle_plan_snapshot &          publishe
 
 }  // namespace
 
-std::string test_iq4_move_pair(int evict, int admit) {
+std::string test_iq4_move(int evict, int admit) {
     const auto                     before = ggml_sycl_global_plan_snapshot();
     ggml_sycl_expert_move_request  request;
     ggml_sycl_expert_move_result   result;
     request.evict.push_back({ 0, evict });
-    request.admit.push_back({ 0, admit });
+    if (admit >= 0) {
+        request.admit.push_back({ 0, admit });
+    }
     const auto code = ggml_sycl_expert_move_transaction_run(0, request, nullptr, &result);
-    if (code != ggml_sycl_txn_result::ACCEPTED || result.n_evicted != 1 || result.n_admitted != 1) {
-        return "IQ4_NL swap incomplete: " + test_admit_answer(code, result);
+    if (code != ggml_sycl_txn_result::ACCEPTED || result.n_evicted != 1 || result.n_admitted != request.admit.size()) {
+        return "IQ4_NL move incomplete: " + test_admit_answer(code, result);
     }
     const auto now = ggml_sycl_global_plan_snapshot();
     if (!now || now == before || lifecycle_find_placement_plan(now->model_id, now->load_txn_id) != now ||
         cache_placement_coherence(get_unified_cache_for_device(0)).coherence != placement_cache_coherence::MATCH) {
-        return "IQ4_NL swap did not publish a new coherent plan";
+        return "IQ4_NL move did not publish a new coherent plan";
     }
     return {};
 }

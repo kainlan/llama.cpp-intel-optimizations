@@ -10,7 +10,7 @@
 
 namespace moe_iq4_migration {
 
-constexpr int32_t ids[] = { 1, 2, 7, 4 };
+constexpr int32_t ids[] = { 3, 2, 7, 4 };
 
 struct differences {
     size_t arithmetic = 0;  // old host vs card

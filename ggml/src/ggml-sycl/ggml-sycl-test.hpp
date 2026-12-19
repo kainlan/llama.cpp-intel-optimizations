@@ -651,9 +651,9 @@ ggml_sycl_plan_dry_run_plan test_plan_dry_run_record(uint32_t index, const place
 // and resets the count. A case that passes while this is not zero has not passed.
 int test_expert_loan_take_teardown_failures();
 
-// Mixed-residency fixture: move one pair through the registered model, then (only after decode) check the
+// Mixed-residency fixture: evict first, then swap a pair through the registered model. After decode check the
 // hybrid record's lease, device table and logical bytes against the original IQ4_NL expert.
-std::string test_iq4_move_pair(int evict, int admit);
+std::string test_iq4_move(int evict, int admit = -1);
 std::string test_iq4_consumed_weight(const ggml_tensor * tensor, int expert, bool host, const uint8_t * expected);
 
 // The expert loan transaction (llama.cpp-mwmr) on synthetic MoE tensors staged on logical device 0. Each returns an
