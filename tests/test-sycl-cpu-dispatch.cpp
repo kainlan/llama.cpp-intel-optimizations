@@ -634,6 +634,8 @@ static bool test_q8_row_groups() {
     fill_random(bias.data(), count * n, 23);
     std::vector<block_q8_0> q(2 * n * k / QK8_0);
     quantize_row_q8_0_ref(weights.data(), q.data(), 2 * n * k);
+    q[0].qs[0] = -128;
+    q[1].d     = 0;
 
     std::vector<cpu_expert_task> tasks(count);
     std::vector<float>           reference(count * n, -1.0f), actual(count * n, -1.0f);
@@ -657,9 +659,14 @@ static bool test_q8_row_groups() {
     workers.start(4);
     ggml_sycl_cpu_expert_mul_mat_batched(tasks.data(), count, workers);
     const auto trace = ggml_sycl_cpu_expert_batched_last_phase_times();
-    const bool ok    = memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)) == 0 &&
-                    reference[0] != -1.0f && trace.rows == 14 * n - 1 && trace.q8_grouped_tasks == 11;
-    printf("test_q8_row_groups ... %s (rows=%d grouped=%d)\n", ok ? "OK" : "FAIL", trace.rows, trace.q8_grouped_tasks);
+    const char * env   = std::getenv("GGML_SYCL_CPU_Q8_DOT4");
+    const bool   four =
+        env && strcmp(env, "1") == 0 && ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(), "ggml_cpu_q8_dot4");
+    const bool ok = memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)) == 0 &&
+                    reference[0] != -1.0f && trace.rows == 14 * n - 1 && trace.q8_grouped_tasks == 11 &&
+                    trace.q8_four_tasks == (four ? 8 : 0);
+    printf("test_q8_row_groups ... %s (rows=%d grouped=%d four=%d)\n", ok ? "OK" : "FAIL", trace.rows,
+           trace.q8_grouped_tasks, trace.q8_four_tasks);
     return ok;
 }
 

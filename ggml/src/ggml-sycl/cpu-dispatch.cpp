@@ -23,13 +23,14 @@
 //
 
 #include "cpu-dispatch.hpp"
-#include "cpu-traits-support.hpp"
 
 #include "a7l5w-probe.hpp"
 #include "common.hpp"
 #include "cpu-row-workers.hpp"
+#include "cpu-traits-support.hpp"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-cpu/q8-dot4.h"
 #include "ggml.h"
 #include "mem-ops.hpp"
 #include "tensor-types.hpp"
@@ -1183,6 +1184,24 @@ static double cpu_expert_trace_us(cpu_expert_trace_clock::time_point a, cpu_expe
     return std::chrono::duration<double, std::micro>(b - a).count();
 }
 
+// Ask the linked CPU implementation, never infer its ISA or reduction order
+// from this SYCL translation unit. Module builds use portable traits instead.
+static ggml_cpu_q8_dot4_fn * cpu_expert_q8_dot4() {
+#ifndef GGML_BACKEND_DL
+    static const auto fn = []() -> ggml_cpu_q8_dot4_fn * {
+        const char * env = std::getenv("GGML_SYCL_CPU_Q8_DOT4");
+        if (env && std::strcmp(env, "1") == 0) {
+            return reinterpret_cast<ggml_cpu_q8_dot4_fn *>(
+                ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(), "ggml_cpu_q8_dot4"));
+        }
+        return nullptr;
+    }();
+    return fn;
+#else
+    return nullptr;
+#endif
+}
+
 // row_workers, when set, runs the flattened row loop (Phase 2) instead of the TBB arena (llama.cpp-w4e9).
 static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
                                            int                        n_tasks,
@@ -1418,6 +1437,7 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
         size_t                       row_stride;
         int                          prefix_rows;
         int                          group_size = 1;
+        ggml_cpu_q8_dot4_fn *        dot4       = nullptr;
     };
 
     std::vector<task_meta> meta(n_tasks);
@@ -1438,7 +1458,9 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
         if (group_q8 && t.type == GGML_TYPE_Q8_0 && leader >= 0 && leader + meta[leader].group_size == i &&
             meta[leader].group_size < 8 && tasks[leader].type == t.type && tasks[leader].weight_host == t.weight_host &&
             tasks[leader].K == t.K && tasks[leader].N == t.N) {
-            ++meta[leader].group_size;
+            if (++meta[leader].group_size == 4) {
+                meta[leader].dot4 = cpu_expert_q8_dot4();
+            }
             continue;
         }
         leader = i;
@@ -1467,8 +1489,6 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
         trace_t2                           = cpu_expert_trace_clock::now();
         g_cpu_expert_batched_last.setup_us = cpu_expert_trace_us(trace_t1, trace_t2);
         // Count logical rows, not the compressed scheduling intervals.
-        // The rows' weight type (GGML_TYPE_COUNT when they mix types) and bytes,
-        // over the tasks counted in total_rows: those given a row stride above.
         bool first                         = true;
         for (int i = 0; i < n_tasks; i++) {
             if (meta[i].row_stride == 0) {
@@ -1477,6 +1497,9 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
             g_cpu_expert_batched_last.rows += tasks[i].N;
             if (meta[i].group_size > 1) {
                 g_cpu_expert_batched_last.q8_grouped_tasks += meta[i].group_size;
+                if (meta[i].dot4) {
+                    g_cpu_expert_batched_last.q8_four_tasks += meta[i].group_size / 4 * 4;
+                }
             }
             g_cpu_expert_batched_last.bytes += static_cast<uint64_t>(tasks[i].N) * meta[i].row_stride;
             if (first) {
@@ -1732,8 +1755,29 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
 #        endif
             }
 #    endif
-            // Remainder, or the whole tile for Q8_0. Only Q8_0 can have followers.
-            for (int j = cur_task; j < cur_task + m.group_size; ++j) {
+            // Only Q8_0 can have followers. Finish full groups of four with
+            // the CPU procedure if present; use the ordinary dot for the tail.
+            int j = cur_task;
+            if (m.dot4) {
+                const void * weights = (const char *) t.weight_host + (size_t) local_r * m.row_stride;
+                for (; j + 4 <= cur_task + m.group_size; j += 4) {
+                    const void * acts[4];
+                    float *      out[4];
+                    for (int a = 0; a < 4; ++a) {
+                        acts[a] = q8_ptrs[j + a];
+                        out[a]  = tasks_ptr[j + a].output_host + local_r;
+                    }
+                    m.dot4(t.K, chunk, weights, acts, out);
+                    for (int a = 0; a < 4; ++a) {
+                        if (const float * bias = tasks_ptr[j + a].bias) {
+                            for (int r = 0; r < chunk; ++r) {
+                                out[a][r] += bias[local_r + r];
+                            }
+                        }
+                    }
+                }
+            }
+            for (; j < cur_task + m.group_size; ++j) {
                 const auto & task = tasks_ptr[j];
                 for (int r = local_r + i; r < local_r + chunk; ++r) {
                     const void * row = (const char *) task.weight_host + (size_t) r * m.row_stride;

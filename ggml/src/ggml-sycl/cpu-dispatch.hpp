@@ -226,8 +226,10 @@ struct cpu_expert_batched_phase_times {
     double fanout_us  = 0.0;  // parallel loop entry to the first row range starting on any thread
     double compute_us = 0.0;  // first row range start to the parallel loop's return
     int    rows       = 0;
-    int       threads          = 0;    // distinct threads that ran a row range
-    int       q8_grouped_tasks = 0;    // tasks sharing a row interval with at least one other task
+    int    threads    = 0;    // distinct threads that ran a row range
+
+    int       q8_grouped_tasks = 0;  // tasks sharing a row interval with at least one other task
+    int       q8_four_tasks    = 0;  // subset scheduled for the CPU four-activation procedure
     // Weight type of every row above, or GGML_TYPE_COUNT when the call's rows mix
     // types or there are none, and their weight bytes (llama.cpp-y9i6): with
     // compute_us they give the in-model rate of one quant type's kernel.

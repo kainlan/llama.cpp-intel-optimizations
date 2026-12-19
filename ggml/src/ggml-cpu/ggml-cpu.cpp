@@ -1,10 +1,12 @@
-#include "ggml-backend.h"
-#include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+
+#include "amx/amx.h"
+#include "ggml-backend-impl.h"
+#include "ggml-backend.h"
+#include "ggml-impl.h"
+#include "q8-dot4.h"
 #include "repack.h"
 #include "traits.h"
-#include "ggml-impl.h"
-#include "amx/amx.h"
 
 #include <cctype>
 #include <string>
@@ -750,6 +752,11 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
 }
 
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+#if defined(__AVX2__) && defined(__AVXVNNIINT8__)
+    if (strcmp(name, "ggml_cpu_q8_dot4") == 0) {
+        return (void *) ggml_cpu_q8_dot4;
+    }
+#endif
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
         return (void *)fct;

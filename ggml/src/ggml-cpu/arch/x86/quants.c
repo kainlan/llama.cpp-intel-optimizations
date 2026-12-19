@@ -1,18 +1,19 @@
 #define GGML_COMMON_IMPL_C
+#include "../../quants.h"
+
+#include "../../ggml-cpu-impl.h"
+#include "../../q8-dot4.h"
 #include "ggml-common.h"
-#include "ggml-quants.h"
-#include "ggml-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-impl.h"
+#include "ggml-quants.h"
 #include "simd-mappings.h"
 
-#include "../../quants.h"
-#include "../../ggml-cpu-impl.h"
-
-#include <math.h>
-#include <string.h>
 #include <assert.h>
-#include <stdlib.h> // for qsort
-#include <stdio.h>  // for GGML_ASSERT
+#include <math.h>
+#include <stdio.h>   // for GGML_ASSERT
+#include <stdlib.h>  // for qsort
+#include <string.h>
 
 #define GROUP_MAX_EPS 1e-15f
 #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
@@ -1488,6 +1489,33 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     ggml_vec_dot_q5_1_q8_1_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
+
+#if defined(__AVX2__) && defined(__AVXVNNIINT8__)
+// Share the weight load, not the accumulation: preserve the per-block FMA
+// sequence and final horizontal reduction of ggml_vec_dot_q8_0_q8_0 below.
+void ggml_cpu_q8_dot4(int k, int rows, const void * weights, const void * const acts[4], float * const out[4]) {
+    assert(k % QK8_0 == 0);
+    const int          nb   = k / QK8_0;
+    const block_q8_0 * x    = weights;
+    const block_q8_0 * y[4] = { acts[0], acts[1], acts[2], acts[3] };
+
+    for (int r = 0; r < rows; ++r, x += nb) {
+        __m256 acc[4] = { 0 };
+        for (int b = 0; b < nb; ++b) {
+            const __m256i qx = _mm256_loadu_si256((const __m256i *) x[b].qs);
+            const float   dx = GGML_CPU_FP16_TO_FP32(x[b].d);
+            for (int a = 0; a < 4; ++a) {
+                const __m256i qy = _mm256_loadu_si256((const __m256i *) y[a][b].qs);
+                const __m256  d  = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(y[a][b].d));
+                acc[a]           = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc[a]);
+            }
+        }
+        for (int a = 0; a < 4; ++a) {
+            out[a][r] = hsum_float_8(acc[a]);
+        }
+    }
+}
+#endif
 
 void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
