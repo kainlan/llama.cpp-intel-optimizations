@@ -59,6 +59,7 @@ from __future__ import annotations
 import re
 import sys
 from pathlib import Path
+from typing import Any, NoReturn
 
 ROOT = Path(__file__).resolve().parent.parent
 SYCL = ROOT / "ggml" / "src" / "ggml-sycl"
@@ -81,7 +82,7 @@ class ContractError(Exception):
     pass
 
 
-def fail(pin: str, msg: str) -> None:
+def fail(pin: str, msg: str) -> NoReturn:
     raise ContractError(f"FAIL [pin {pin}]: {msg} {TAG}")
 
 
@@ -141,7 +142,7 @@ def bodies_of(code: str, signature: str, pin: str) -> list[tuple[str, int]]:
     return [body_at(code, m, signature, pin) for m in re.finditer(signature, code)]
 
 
-def body_at(code: str, m: re.Match, signature: str, pin: str) -> tuple[str, int]:
+def body_at(code: str, m: re.Match[str], signature: str, pin: str) -> tuple[str, int]:
     i = code.index("{", m.end() - 1)
     depth = 0
     flat = strip_strings(code)
@@ -212,6 +213,12 @@ def check_submit(pool: str) -> None:
     for m in stamps:
         if not guarded(code, off + m.start(), TRACE_GUARD):
             fail("S", "submit_batch stamps t_submit_ns outside `if (trace)`")
+    pickup = re.search(r"stamps->t_pickup_ns\s*=\s*pool_trace_ns\(t_start\)\s*;", body)
+    prologue = re.search(r"\bprologue\s*\(\s*\)\s*;", body)
+    if not pickup or not prologue or pickup.end() > prologue.start():
+        fail("S", "pickup must use worker start before the prologue")
+    if not guarded(code, off + pickup.start(), STAMPS_GUARD):
+        fail("S", "worker pickup stamp is not guarded")
 
 
 def check_inputs(pool: str, backend: str) -> None:
@@ -339,8 +346,8 @@ def check_doc(doc: str) -> None:
         fail("C", "the GGML_SYCL_MOE_IDS_COPY_TRACE row does not say which sums are additive and which overlap")
 
 
-def read_sources(root: Path = ROOT) -> dict[str, str | None]:
-    out: dict[str, str | None] = {}
+def read_sources(root: Path = ROOT) -> dict[str, Any]:
+    out: dict[str, Any] = {}
     for key, path in (("pool", POOL), ("dispatch", DISPATCH), ("backend", BACKEND), ("doc", DOC), ("stamps", STAMPS)):
         p = root / path.relative_to(ROOT)
         out[key] = p.read_text(encoding="utf-8") if p.exists() else None
@@ -349,11 +356,11 @@ def read_sources(root: Path = ROOT) -> dict[str, str | None]:
     for p in sorted(sycl.glob("*.[ch]pp")):
         if p.name not in ("cpu-expert-pool.cpp", "cpu-dispatch.cpp", "ggml-sycl.cpp", "cpu-expert-pool-stamps.hpp"):
             others[p.name] = p.read_text(encoding="utf-8", errors="replace")
-    out["others"] = others  # type: ignore[assignment]
+    out["others"] = others
     return out
 
 
-def check(s: dict) -> None:
+def check(s: dict[str, Any]) -> None:
     for key, path in (("pool", POOL), ("dispatch", DISPATCH), ("backend", BACKEND), ("doc", DOC), ("stamps", STAMPS)):
         if s[key] is None:
             fail("0", f"{path.relative_to(ROOT)} is missing")
@@ -373,7 +380,7 @@ def check(s: dict) -> None:
 # --self-test ---------------------------------------------------------------------------------------
 
 
-def self_test(s: dict) -> int:
+def self_test(s: dict[str, Any]) -> int:
     def sub(pattern: str, repl: str, flags: int = 0):
         return lambda text: re.sub(pattern, repl, text, count=1, flags=flags)
 
@@ -383,6 +390,10 @@ def self_test(s: dict) -> int:
          sub(r"if \(trace\) \{\n(\s*)stamps(\s*)= std::make_shared",
              r"{\n\1stamps\2= std::make_shared")),
         ("S", "pool", "t_submit not stamped", sub(r"stamps->t_submit_ns(\s*)=", r"stamps->t_queued_ns\1=")),
+        ("S", "pool", "pickup includes queue delay", sub(r"t_pickup_ns = pool_trace_ns\(t_start\)",
+                                                         "t_pickup_ns = pool_trace_ns(t_submit)")),
+        ("S", "pool", "pickup after wait", sub(r"stamps->t_pickup_ns =", "prologue(); stamps->t_pickup_ns =")),
+        ("S", "pool", "unguarded pickup", sub(r"if \(stamps\) \{\s*stamps->t_pickup_ns", "{ stamps->t_pickup_ns")),
         ("R", "backend", "inputs-ready stamp dropped",
          sub(r"ggml_sycl::cpu_expert_pool_trace_stamp_inputs_ready\(\);", ";")),
         ("R", "backend", "inputs-ready stamp unguarded",
@@ -498,7 +509,7 @@ def main(argv: list[str]) -> int:
         print(e)
         return 1
     print("PASS: every CPU expert pool job stamp is taken inside a trace guard, the trace line carries the "
-          f"per-token sums, and GGML_SYCL_MOE_IDS_COPY_TRACE=2 is the only per-job printer {TAG}")
+          f"per-token sums, and GGML_SYCL_MOE_IDS_COPY_TRACE levels 2 and 3 print per-job stamps {TAG}")
     return 0
 
 
