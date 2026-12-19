@@ -112,6 +112,20 @@ Owner: planning in `ggml/src/ggml-sycl/{ggml-sycl.cpp:16321,19853,19977,unified-
 
 Reuse the hold-fit calculation before committing placement. If necessary reserve enough external space or move complete dense layers through the existing planner, then re-evaluate. Do not hardcode a model, replace the driver safety floor, synthesize a new budget authority or allocate raw buffers. GREEN: automatic 4K Q8 yields the correct answer without an override on a free B70; no regression in Q4 residency, no silent CPU fallback, no steady-state growth. If genuinely infeasible, refuse early with measured terms, not after materialization. Record host weight bytes and any sustained transfer/CPU cost separately.
 
+#### Capacity result (59ea76697b, 2026-12-19)
+
+The **4096-context Q8 failure is fixed on B70** without a headroom override. Use the chat command above with `GGML_SYCL_VRAM_ARENA_EXTERNAL_HEADROOM_MB` unset and no batch flags. This supersedes the Q8 workaround above, not the historical measurements.
+
+At `-b 512 -ub 64 -t 16`, the original placement still failed with result 19: plan 2568.9 MiB, measured compute 51.0 MiB already credited, 10.8 MiB shared room and 2053.8 MiB free. The 2558.1 MiB spill could not leave 256 MiB for the driver. The load now excludes from shared weight/KV capacity the portion of the merged dense hold not covered outside the arena after persistent raw allocations and the driver floor. This is not an allocation. It persists through KV refits; actual largest extent and free memory still gate the transaction. No change to MoE packing, the 2565.1 MiB FP16 head or the all-logit contract.
+
+| B70, 4096 ctx | Shared room held (MiB) | Device / host weights (MiB) | Selected ub | Peak backing (GiB) | Final recipient |
+|---|---:|---:|---:|---:|---|
+| Q8 pinned 64, 16 threads | 776.9 | 25285.9 / 2942.7 | 64 | 20.6 | 42 |
+| Q8 auto, 4 threads | 803.5 | 24795.5 / 3433.1 | 512 | 18.2 | 42 |
+| Q4 auto, 4 threads | 0 | 14947.1 / 0 | 2048 | 15.8 | 42 |
+
+In auto Q8 the early inventory left six blocks on CPU; the late inventory moved one more (490.4 MiB). Four additional full-attention layers ran on CPU after the explicit 16 MiB KV demotion. The 1024 trial was refused, not the selected 512. These are hybrid costs, not full offload. The scratch counters reported zero op growth; load and context allocations are not steady-state growth. All three guards VALID, throttle 0/0. B50 Mistral continued through 10 (post-throttle 1, correctness only); GPT-OSS returned exactly 1 through 5. The host sizing test passed, as did 779 source checks; the four expert-rate failures also reproduce on clean 2d4f92529c (n8fd).
+
 ### 3. in8o — isolate decode matvec time (bounded; after py0y)
 
 Owner: `ggml/src/ggml-sycl/mmvq.cpp:5398,23424` and profiler tests. RED: a profiler test exercises Q4_K AOS, sees the dispatch counter, but has no event for the actual submit. Mirror the existing Q8 AOS wrapper at :5278 on the existing event; collect K, N, bytes and layout only with profiling enabled. No extra waits, copies, lookups in the disabled path or graph capture changes. GREEN: match counts and bytes against dispatch by shape, exclude PP's last-row tail, zero failed compute timestamps, pass shape and replay checks. Separate CPU layers from device totals.
@@ -142,6 +156,17 @@ FFN: 642.62 of 841.32 ms (76.4%). The down projection has fewer rows and a longe
 Owner: measurement first (mechanical), then **only if coverage is incomplete** a bounded instrumentation change in `ggml/src/ggml-sycl/ggml-sycl.cpp:63963` and `gemm.hpp:446`. Coordinate edits to the same translation unit with en6e; use independent worktrees. RED: existing GEMM metadata groups O and down by output size 6656, and does not give separate weight/activation conversion time. GREEN: tag the existing events with M/K/N, type, loaded layout and placement; reconcile each conversion or cache hit with the GEMM that consumed it. For WOQ expect no standalone full-weight conversion. Account for CPU-owned dense layers and graph boundaries on hybrid runs. Keep synchronized diagnostic timings distinct from device events.
 
 Start on hybrid Q8: compare the time spent on the seven host blocks and the transfer boundary with four versus sixteen threads using a host profiler. Control for CPU affinity and placement; A/B separately from any device changes. On fully resident Q4, compare the resident-layout default against an already supported alternate, witnessing a real route change; a flag that leaves dispatch unchanged is not an A/B. Only pursue conversion overlap if conversion consumes >=15% of measured PP wall time on the critical path. Otherwise target the largest measured GEMM shapes or the CPU boundary. Budget any extra storage through unified-cache handles, charge the simultaneous peak and disallow a replicated FP16 model. Reject if a faster local path evicts more weights or hurts TG.
+
+#### Hybrid PP512 CPU samples (59ea76697b, 2026-12-19)
+
+B70, no override, default graphs. One model load, `-p 512 -n 0 -b 512 -ub 512 -t 4,16 -C 0xffff --cpu-strict 1 -fa on -r 1 --progress -o json -v`, normal warmup per arm. Both contexts report nine scheduler splits and the same seven host blocks (24795.5 / 3433.1 MiB device / host weights); unlike 4K chat there was no extra KV demotion. Wrapped in `perf record -k mono -e cpu-clock:u -F 199 -- taskset -c 0-15`. Slice `perf script --ns` at monotonic receipt of each timed prompt progress line for its JSON sample duration, excluding warmup. Receipt of samples_ns was within 0.4 ms of each estimated end.
+
+| Threads | Seconds | t/s | User samples | CPU tinyBLAS Q8 | libiomp5 | Level Zero driver |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 8.816 | 58.08 | 6182 | 4555 | 1309 | 132 |
+| 16 | 3.977 | 128.75 | 10353 | 7265 | 2627 | 130 |
+
+The CPU Q8 matmul accounts for 74% / 70% of sampled user execution across threads, **not** of wall time. OpenMP samples were almost entirely waits. Driver samples do not isolate transfer latency. Guard VALID, throttle 0/0, peak backing 20.4 GiB. Host load 6.47 with a concurrent build, fixed test order, no per-core sample IDs: a diagnostic, not a baseline or a reason to change the default thread count.
 
 ### 5. b47o and fiy6 — qualify or stop
 
