@@ -1,0 +1,68 @@
+---
+name: Linux smoke
+
+'on':
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/linux-smoke.yml'
+      - 'scripts/linux-smoke.sh'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'src/**'
+      - 'include/**'
+      - 'ggml/**'
+      - 'common/**'
+      - 'tests/**'
+  workflow_dispatch:
+    inputs:
+      build_cpu:
+        description: Build the CPU libraries and run native tests too
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-smoke-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install pytest
+      - run: scripts/linux-smoke.sh
+
+  cpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_cpu
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure CPU debug build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DGGML_SYCL=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_OPENSSL=OFF
+      - name: Build libraries and test executables
+        run: |
+          cmake --build build --parallel 4 --target \
+            test-gguf test-sampling test-grammar-parser \
+            ggml-private-test-registry
+      - name: Run model-free tests
+        run: |
+          ctest --test-dir build --no-tests=error --output-on-failure -j1 \
+            -R '^(test-gguf|test-sampling|test-grammar-parser)$'

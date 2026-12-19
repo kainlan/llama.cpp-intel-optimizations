@@ -11,6 +11,30 @@ apart from the corrections that are marked as such. In the moved text, "this fil
 Line numbers quoted in the moved text were right on the date given beside them and have drifted
 since. Find the code by the quoted text, not by the number.
 
+## Linux smoke checks (fork only)
+
+Run `scripts/linux-smoke.sh` at the repository root with Bash, g++, Python 3 and pytest.
+It checks host compilation and load planning without oneAPI, a GPU, models or a build directory.
+It does not replace the SYCL correctness gates.
+
+To check outgoing branch tips in a fresh clone, add this to an executable `pre-push` hook
+(`git rev-parse --git-path hooks/pre-push`):
+
+```sh
+exec scripts/linux-smoke.sh --pre-push
+```
+
+This consumes Git's ref updates on stdin. If another hook already uses them, replay the same
+input to both checks instead of replacing it. The check compares whitespace against the remote
+tip when available (otherwise just the tip commit), then tests an archive of each pushed branch.
+It skips tags and deletions and does not touch uncommitted edits.
+
+The fork's **Linux smoke** workflow runs on relevant PRs to `master` or manually, not on push.
+Select **Run workflow** with `build_cpu` for a CPU debug build and the sampling, grammar parser
+and GGUF tests. Inherited workflows are disabled in the fork's GitHub settings, not removed from
+Git. After upstream merges, check `gh workflow list -R kainlan/llama.cpp-intel-optimizations`
+for newly added workflows that GitHub may have enabled.
+
 ## 1. Build detail
 
 Old location: `CLAUDE.md`, "Build Commands (Intel SYCL)".
