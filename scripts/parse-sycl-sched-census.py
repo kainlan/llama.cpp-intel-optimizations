@@ -438,6 +438,8 @@ def transfer_ledger(lines, manifest, placement):
     require_trace(type(settings['layers']) is int and settings['layers'] == 0 and isinstance(elapsed, list) and
                   isinstance(settings['prompt'], list) and elapsed and all(type(n) is int and n > 0 for n in
                   [t0, settings['ctx'], settings['batch'], settings['ubatch'], *elapsed]), 'bad plain manifest')
+    require_trace(all(isinstance(manifest[k], list) and len(manifest[k]) == len(elapsed)
+                      for k in ('targets', 'greedy')), 'truncated logits clock')
     boundaries = [t0 * 1000] + [(t0 + n) * 1000 for n in elapsed]
     require_trace(all(a < b for a, b in zip(boundaries, boundaries[1:])), 'invalid logits clock')
     rows = trace_rows(lines)
@@ -492,15 +494,23 @@ def transfer_ledger(lines, manifest, placement):
         require_trace(r['id'] not in ready, 'duplicate completion')
         ready[r['id']] = r['ns']
     seen = set()
+    outside_waits = []
     for tag, dest in [('Q4R-INPUT', 'edges'), ('Q4R-IDS', 'requests'), ('MOE-SYNC', 'waits'), ('Q4R-WAIT', 'waits')]:
         for r in rows[tag]:
             a, b = r['begin_ns'], r['end_ns']
             if not boundaries[0] <= a < boundaries[-1]:
                 continue  # also excludes host_input's zero begin (not a wait)
+            require_trace(a <= b <= boundaries[-1] + 2000, f'invalid {tag} interval')
+            if tag == 'Q4R-WAIT':
+                require_trace(r['kind'] in ('h2d_deps', 'h2d_chunk', 'h2d_final', 'd2h', 'h2h_deps', 'cross', 'sync')
+                              and r['site'], 'invalid wait kind or site')
             s = enclosing(r, a, b)
             if not s and dest == 'waits':
-                continue  # worker waits and non-scheduler waits are not submit-thread exposure
-            require_trace(s and b >= a, f'unmatched {tag}')
+                if r['thread'] == thread:
+                    # Final logits drains and allocator waits can fall between graphs.
+                    outside_waits.append(r)
+                continue
+            require_trace(s, f'unmatched {tag}')
             if dest == 'edges':
                 require_trace(by_key[r['generation'], r['split']] is s and b <= s['compute_ns'] and
                               r['producer'] < s['split'] and r['view'] in (0, 1), 'bad input provenance')
@@ -524,7 +534,7 @@ def transfer_ledger(lines, manifest, placement):
 
     fingerprint = [[settings['ctx'], batch, ubatch, prompt, len(elapsed)]]
     id_bytes = 0
-    waits = []
+    waits = [(w['begin_ns'], w['end_ns']) for w in outside_waits]
     for graph in graphs:
         roles = set()
         fills = set()
@@ -551,6 +561,12 @@ def transfer_ledger(lines, manifest, placement):
             for e in edges:
                 require_trace(e['mode'] in ('alias', 'prefetch', 'user', 'sync', 'host_input', 'async', 'callback') and
                               (e['mode'] != 'alias' or not e['physical']), 'unexpected input copy')
+                if e['mode'] == 'host_input':
+                    require_trace(e['owner'] == 'CPU' and s['backend'] == 'SYCL0' and
+                                  e['physical'] == {'H2D': e['bytes']}, 'missing host input transfer')
+                if e['mode'] in ('sync', 'user') and e['owner'] != s['backend']:
+                    direction = 'D2H' if s['backend'] == 'CPU' else 'H2D'
+                    require_trace(e['physical'][direction] == e['bytes'], 'incomplete cross-backend input')
             for r in sorted(s['requests'], key=lambda r: r['begin_ns']):
                 layer = r['layer']
                 role = re.fullmatch(rf'blk\.{layer}\.ffn_(gate|up|down)_exps(?:\.weight)?', r['consumer'])
@@ -567,14 +583,15 @@ def transfer_ledger(lines, manifest, placement):
                     id_bytes += r['bytes']
                     if r['mode'] == 'refresh':
                         fills.add(key)
-                fingerprint.append([s['split'], r['consumer'], r['owner'], r['mode'], r['bytes']])
+                fingerprint.append([s['split'], r['tensor'], r['consumer'], r['owner'], r['mode'], r['bytes']])
         require_trace(len(roles) == 120 or (not graph['output'] and len(roles) == 117 and
                       all(layer < 39 for layer, _ in roles)), 'incomplete layer coverage')
+    require_trace(any('kind' in w for s in splits for w in s['waits']), 'missing copy wait evidence')
     key = hashlib.sha256(json.dumps(fingerprint).encode()).hexdigest()
     require_trace(placement in ('baseline', key), 'changed placement')
     return dict(placement=key, ctx=settings['ctx'], graphs=graphs, cpu_splits=sum(s['backend'] == 'CPU' for s in splits),
                 id_requests=len(seen), id_copy_bytes=id_bytes, host_wait_union_ns=wait_union(waits),
-                device_ns=None, outside_submitter_bytes=unassigned)
+                device_ns=None, outside_submitter_bytes=unassigned, outside_split_waits=outside_waits)
 
 
 def main(argv=None) -> int:

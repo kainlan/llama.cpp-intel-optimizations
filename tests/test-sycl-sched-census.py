@@ -353,7 +353,7 @@ def check_golden() -> None:
 
 def check_transfers(tmp: Path) -> None:
     manifest = tmp / 'manifest.json'
-    manifest.write_text(json.dumps({'prefill_steady_us': 100, 'elapsed_us': [200],
+    manifest.write_text(json.dumps({'prefill_steady_us': 100, 'elapsed_us': [200], 'targets': [5], 'greedy': [5],
                                     'settings': {'ctx': 1048576, 'batch': 2048, 'ubatch': 512,
                                                  'prompt': [3, 4], 'layers': 0}}))
     log = [
@@ -388,6 +388,22 @@ def check_transfers(tmp: Path) -> None:
     check(report['cpu_splits'] == 1 and report['graphs'][0]['phase'] == 'prompt', 'missing CPU island')
     key = report['placement']
     check(run(log, key).returncode == 0, 'same placement refused')
+    tail = '[MOE-SYNC] thread=1 backend=SYCL0 site=sched split=-1 slot=0 begin_ns=291000 end_ns=299000'
+    check(json.loads(run(log + [tail], key).stdout)['host_wait_union_ns'] == 8040, 'lost final scheduler sync')
+    check(run([line for line in log if 'Q4R-WAIT' not in line]).returncode == 2, 'no wait evidence')
+    original = manifest.read_text()
+    manifest.write_text(json.dumps(dict(json.loads(original), targets=[5, 6], greedy=[5, 6])))
+    check(run(log).returncode == 2, 'accepted truncated clock')
+    manifest.write_text(original)
+    host = log.copy()
+    host[1] = host[1].replace('mode=alias', 'mode=host_input').replace('end_ns=112000', 'end_ns=112500')
+    check(run(host).returncode == 2, 'host input without transfer')
+    host[-2] = host[-2].replace('sites=1', 'sites=2').replace('calls=40', 'calls=41').replace('2528', '2784')
+    host += ['[Q4R-LEG] thread=1 ns=112200 dir=H2D bytes=256 site=y.cpp:22 path=sycl.memcpy.mem_ops',
+             '[SYCL-MEMCPY-SITE-CENSUS] rank=2 calls=1 bytes=256 dir=H2D path=sycl.memcpy.mem_ops site=y.cpp:22 fn=set']
+    check(run(host).returncode == 0, 'real transfer of a view not counted')
+    for old, new in [('ns=112200', 'ns=114200'), ('dir=H2D', 'dir=D2H')]:
+        check(run([line.replace(old, new) for line in host]).returncode == 2, f'accepted {new}')
     # Last projection is a one-token cropped output. An asynchronous job can
     # consume it after graph submission; this is not time blocked by the submitter.
     chain = log[:-2] + [log[-2].replace('calls=40', 'calls=41').replace('2528', '2560'),
@@ -402,11 +418,14 @@ def check_transfers(tmp: Path) -> None:
     check(run(chain + [chain[-1]]).returncode == 2, 'duplicate worker completion')
     for old, new in [('backend=CPU', 'backend=SYCL0'), ('id=2 ', 'id=1 '), ('mode=refresh', 'mode=reuse'),
                      ('bytes=256 view=1', 'bytes=128 view=1'), ('mode=alias', 'mode=bogus'),
-                     ('kind=d2h', 'kind=d2h kind=d2h'), ('mem_ops_device_calls=40', 'mem_ops_device_calls=41'),
+                     ('kind=d2h', 'kind=bogus'), ('kind=d2h', 'kind=d2h kind=d2h'),
+                     ('mem_ops_device_calls=40', 'mem_ops_device_calls=41'),
                      ('overflow_calls=0', 'overflow_calls=1'), ('end_ns=110000', 'end_ns=114000'),
                      ('ns=120020 ', 'ns=120140 '), ('dir=D2H', 'dir=H2D'), ('mode=alias', 'mode=sync')]:
         bad = '\n'.join(log).replace(old, new, 1).splitlines()
         check(run(bad, key).returncode == 2, f'accepted {old} -> {new}')
+    check(run([line.replace('tensor=ids-0 ', 'tensor=ids-1 ') for line in log], key).returncode == 2,
+          'ID tensor placement changed')
     for i in (0, 1, 5, 6, -1):
         check(run(log[:i] + log[i+1:] if i >= 0 else log[:-1], key).returncode == 2, f'accepted missing row {i}')
 
