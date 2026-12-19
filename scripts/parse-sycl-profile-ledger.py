@@ -199,19 +199,20 @@ def soa_window(gate: Gate, events: list[dict[str, Any]], following: Gate | None)
                 or len(names) < 4 or names[1] != DEQUANT or names[-2] != GEMM):
             return row
         scatter = group[-1][1][0]
-        dequant_end = 0
+        # Every GEMM reads both the activation and its dequantized weights.
+        inputs_ready = group[0][1][1]
         for event, interval in group:
             if event["name"] != SCATTER and interval[1] > scatter:
                 return row
             if event["name"] == GEMM:
                 if (event.get("metadata") not in ("variant=cached", "variant=fallback_create")
-                        or interval[1] < dequant_end):
+                        or interval[1] < inputs_ready):
                     return row
                 continue
             if event["name"] == DEQUANT:
                 if event.get("metadata") != SOA_BATCH:
                     return row
-                dequant_end = max(dequant_end, interval[1])
+                inputs_ready = max(inputs_ready, interval[1])
                 dequants.append(interval)
             service.append(interval)
     if roles != [f"ffn_moe_{role}-{layer}" for role in ("gate", "up", "down")]:
@@ -271,9 +272,11 @@ def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any],
     end = begin + unsigned(elapsed[0], "elapsed_us[0]")
     # Aggregate rows span the entire file, including warmup and decode. Reconcile before filtering.
     expected: Counter[tuple[str, str]] = Counter()
+    missing: Counter[tuple[str, str]] = Counter()
     for row in profile.get("kernels", []):
         key = sample_key(row.get("name"), row.get("device"))
-        expected[key] += unsigned(row.get("count"), "count") + unsigned(row.get("failed_timestamps"), "failed")
+        expected[key] += unsigned(row.get("count"), "count")
+        missing[key] += unsigned(row.get("failed_timestamps"), "failed")
     ids: set[int] = set()
     devices: set[str] = set()
     labels: dict[str, Counter[str]] = {}
@@ -286,7 +289,10 @@ def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any],
             raise ValueError(f"duplicate raw event {eid}")
         ids.add(eid)
         name, device = sample_key(event.get("name"), event.get("device"))
-        expected[name, device] -= 1
+        if event.get("timestamp_status") in ("ok", "submit_unavailable", "host_span_only"):
+            expected[name, device] -= 1
+        else:
+            missing[name, device] -= 1
         start = unsigned(event.get("host_submit_begin_us"), "host_submit_begin_us")
         stop = unsigned(event.get("host_submit_end_us"), "host_submit_end_us")
         if stop < start:
@@ -327,7 +333,7 @@ def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any],
             raise ValueError(f"inconsistent duration for {eid}")
         kernels.append((left, right))
         stats["device_ns"] += right - left
-    if any(expected.values()):
+    if any(expected.values()) or any(missing.values()):
         raise ValueError("raw event counts disagree with kernel aggregates")
     if len(devices) != 1 or (ids_log is None and not kernels):
         raise ValueError("expected prompt events on one device; check the manifest/profile pairing")

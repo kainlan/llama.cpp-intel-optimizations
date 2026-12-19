@@ -266,7 +266,9 @@ def ids_refresh(layer: int, begin: int, end: int, mode: str = "refresh") -> str:
 def run_soa(tmp_path: pathlib.Path, events: list[dict[str, Any]], next_gate: str | None = None) -> dict[str, Any]:
     manifest, profile = tmp_path / "manifest.json", tmp_path / "profile.json"
     manifest.write_text(json.dumps({"prefill_steady_us": 100, "elapsed_us": [150]}))
-    rows = [{"name": e["name"], "device": e["device"], "count": 1, "failed_timestamps": 0} for e in events]
+    rows = [{"name": e["name"], "device": e["device"],
+             "count": int(e["timestamp_status"] in ("ok", "submit_unavailable")),
+             "failed_timestamps": int(e["timestamp_status"] not in ("ok", "submit_unavailable"))} for e in events]
     # Flush order is not submission order; gate stamps retain sub-microsecond precision.
     profile.write_text(json.dumps({"kernels": rows, "raw_events": events[::-1]}))
     ids = tmp_path / "ids.log"
@@ -289,6 +291,17 @@ def test_resident_soa_accounts_through_next_gate_without_charging_barriers(tmp_p
     assert window["gemm_completions"] == 3 and window["gemm_service_ns"] is None
     assert window["dequant_union_ns"] == 9000
     assert window["device_union_ns"] == 15000 and window["unattributed_ns"] == 85250
+
+
+def test_resident_soa_rejects_contradictory_completion_counts(tmp_path: pathlib.Path) -> None:
+    run_soa(tmp_path, soa_events())
+    profile = tmp_path / "profile.json"
+    capture = json.loads(profile.read_text())
+    capture["kernels"][2].update(count=0, failed_timestamps=1)
+    profile.write_text(json.dumps(capture))
+    result = run_parser(tmp_path / "manifest.json", profile, "--fixed-prefix", "--resident-soa",
+                        "--ids-log", str(tmp_path / "ids.log"))
+    assert result.returncode == 2 and "kernel aggregates" in result.stdout
 
 
 def test_resident_soa_unions_overlapping_device_events_and_multiple_batches(tmp_path: pathlib.Path) -> None:
@@ -330,6 +343,7 @@ def test_resident_soa_incomplete_windows_are_not_fast_samples(tmp_path: pathlib.
         assert report["coverage_status"] == "unknown" and report["complete_windows"] == 0
 
     for index, patch in (
+        (0, {"device_start_ns": 9006800, "device_end_ns": 9007800}),
         (1, {"timestamp_status": "query_failed"}), (2, {"timestamp_status": "unsupported"}),
         (2, {"device_clock": "unsupported"}), (2, {"device_start_ns": 9000100, "device_end_ns": 9000200}),
         (1, {"host_submit_begin_us": 0, "host_submit_end_us": 0}),
