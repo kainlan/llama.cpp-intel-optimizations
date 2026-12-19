@@ -1458,6 +1458,13 @@ bool zone_hold_spill_bound_fits(size_t free_before, size_t headroom_target, size
     return bound <= free_before && free_before - bound >= headroom_target;
 }
 
+size_t zone_dense_hold_room(size_t plan, size_t external_headroom) {
+    // Invert the fit at load: without a request or ring the bound is the plan alone. The driver's floor
+    // is not available for spills. Subtract rather than adding the floor to a possibly saturated plan.
+    const size_t outside = external_headroom > k_zone_driver_headroom ? external_headroom - k_zone_driver_headroom : 0;
+    return zone_hold_spill_raw_demand(plan, outside);
+}
+
 size_t zone_hold_fit_request(const zone_hold_fit_inputs & in, uint32_t n_ubatch) {
     if (!in.rungs || in.n_rungs == 0) {
         return 0;

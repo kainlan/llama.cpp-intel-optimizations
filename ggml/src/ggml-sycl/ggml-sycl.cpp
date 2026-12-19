@@ -14827,7 +14827,7 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
             non_kv            = used > kv ? used - kv : 0;
         }
         const size_t capacity = ggml_sycl::unified_cache_kv_weight_capacity(device, budget, load_plan.multi_device);
-        headroom.push_back(capacity > non_kv ? capacity - non_kv : 0);
+        headroom.push_back(load_plan.kv_capacity_after_dense_hold(capacity > non_kv ? capacity - non_kv : 0));
     }
 
     ggml_sycl::placement_kv_info kv_info = staged->kv_info;
@@ -19475,7 +19475,7 @@ static size_t ggml_sycl_kv_capacity_live(const ggml_sycl::placement_plan & plan,
     if (device == ring_device) {
         capacity += ggml_sycl::unified_cache_get_pp_moe_onednn_kv_zone_bytes_held(device);
     }
-    return capacity;
+    return plan.kv_capacity_after_dense_hold(capacity);
 }
 
 // Largest all-VRAM n_ctx against ggml_sycl_kv_capacity_live(), including
@@ -19790,7 +19790,7 @@ static bool ggml_sycl_try_demote_runtime_kv(ggml_sycl::placement_plan &         
 // llama.cpp-kpjw: the driver headroom the arena expects the card to keep OUTSIDE it (and that the graph-entry check
 // reports against). One constant for that figure: the graph-entry check and the hold-spill fit must not name two
 // different numbers.
-static constexpr size_t kSyclArenaMinExternalHeadroomBytes = 256ull * 1024ull * 1024ull;
+static constexpr size_t kSyclArenaMinExternalHeadroomBytes = ggml_sycl::k_zone_driver_headroom;
 
 // llama.cpp-kpjw (kpjw-g7, P4: one fact, one source): the planned dense scratch is held out of the RUNTIME zone's
 // spill-capable requests (the compute buffers), so a request the hold keeps out spills OUTSIDE the arena exactly as

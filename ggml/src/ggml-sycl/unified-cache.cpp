@@ -41026,6 +41026,32 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             // zone, not an idealized budget, or S1 can mark experts device-
             // planned that zone_alloc(WEIGHT) can never materialize.
             remaining       = unified_cache_kv_weight_capacity(device_id, vram_budget, /*multi_device=*/false);
+
+            // The RUNTIME charge holds the dense buffers themselves. A compute request they displace
+            // needs different room: first the shared zone, then outside the arena. Leave the part the
+            // resolved external headroom cannot cover before packing whole layers. Read the same merged
+            // owner plan as the runtime fit; a load has no compute request record yet. The MoE ring has
+            // its own admission and loans, and the diagnostic pinned-KV order is left alone.
+            // A dry run has no load transaction and did not publish its own dense inputs. It must not
+            // displace weights on the strength of an unrelated model's hold alone.
+            if (kv_info.lazy_load_txn != 0 && n_experts == 0 && !planner_kv_pin_device_enabled() &&
+                cache->authority_resolved()) {
+                size_t dense = 0;
+                if (unified_cache_planned_dense_scratch_bytes_at(device_id, plan.context_n_ubatch, &dense) && dense) {
+                    // No rung is live for this load; even another owner's compute is persistent here.
+                    const size_t outside = zone_hold_free_before(
+                        cache->external_headroom(), unified_cache_raw_device_held_bytes(device_id, nullptr));
+                    plan.dense_hold_room_bytes = zone_dense_hold_room(dense, outside);
+                    if (plan.dense_hold_room_bytes != 0) {
+                        remaining = plan.kv_capacity_after_dense_hold(remaining);
+                        GGML_LOG_INFO(
+                            "[PLACEMENT] device %d dense hold: %.1f MiB at ub=%u, keeping %.1f MiB "
+                            "free in shared zone before weights and KV (external %.1f MiB)\n",
+                            device_id, dense / 1048576.0, plan.context_n_ubatch, plan.dense_hold_room_bytes / 1048576.0,
+                            outside / 1048576.0);
+                    }
+                }
+            }
             GGML_LOG_INFO(
                 "[PLACEMENT] Zone reservation: scratch=%.1f MB + oneDNN=%.1f MB + "
                 "runtime=%.1f MB (arena=%.1f MB, weight zone=%.1f MB)\n",

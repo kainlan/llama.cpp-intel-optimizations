@@ -2793,6 +2793,64 @@ int main() {
               "un-netted the same bound reads as 0 raw demand and F3 checks nothing");
     }
 
+    // Glimmer Q8_0, B70, -c 4096 -ub 64 (en6e). The load planned all three buffers in RUNTIME, but packed
+    // weights into the shared zone without keeping the room that the hold-spill check will need there.
+    {
+        constexpr size_t MiB  = 1024 * 1024;
+        size_t           plan = 0;
+        CHECK(ggml_sycl::zone_dense_scratch_total_bytes(22464, 6656ull * 202048 * 2, 39936, 64, &plan),
+              "Q8_1 activations together with the all-logits f16 head and widest f16 input");
+        ggml_sycl::zone_hold_fit_inputs in;
+        in.plan_of = [](void * p, uint32_t) {
+            return *static_cast<size_t *>(p);
+        };
+        in.plan_ctx                       = &plan;
+        in.compute_room_n_ubatch          = 64;
+        in.compute_room_measured_n_ubatch = 64;
+        in.compute_room_bytes             = 51 * MiB;
+        in.free_before                    = 2053 * MiB + 819 * 1024;
+        in.headroom_target                = ggml_sycl::k_zone_driver_headroom;
+        in.kv_room                        = 10 * MiB + 819 * 1024;
+        CHECK(!ggml_sycl::zone_hold_fit(in, 64), "the original placement is refused even with compute credited");
+
+        const size_t reserve = ggml_sycl::zone_dense_hold_room(plan, in.free_before);
+        CHECK(reserve == plan - (in.free_before - 256 * MiB), "keep only the spill not covered outside the arena");
+        in.kv_room = reserve;
+        CHECK(ggml_sycl::zone_hold_fit(in, 64), "the load's room makes the same rung fit at the driver margin");
+        --in.free_before;
+        CHECK(!ggml_sycl::zone_hold_fit(in, 64), "one byte less free no longer fits");
+        ++in.free_before;
+        ggml_sycl::zone_hold_rung_request own = { 64, in.compute_room_bytes };
+        in.rungs                              = &own;
+        in.n_rungs                            = 1;
+        CHECK(ggml_sycl::zone_hold_fit_demand(in, 64) == plan - reserve,
+              "a measured compute term is not credited twice");
+        ++own.bytes;
+        CHECK(!ggml_sycl::zone_hold_fit(in, 64), "a larger request still spills whole");
+        CHECK(ggml_sycl::zone_dense_hold_room(plan, plan + in.headroom_target) == 0,
+              "a large external reserve or small plan does not move weights");
+        CHECK(ggml_sycl::zone_dense_hold_room(plan, plan + in.headroom_target - 1) == 1,
+              "one byte under the no-reserve boundary");
+        CHECK(ggml_sycl::zone_dense_hold_room(0, in.free_before) == 0, "no scratch needs no room");
+        CHECK(ggml_sycl::zone_dense_hold_room(SIZE_MAX, in.headroom_target) == SIZE_MAX,
+              "an oversized plan cannot wrap to a small reservation");
+
+        // The second owner has the wider activation, not the larger head. Use the merged inputs, not
+        // the sum of two holds, and keep a different owner's live raw bytes out of the free ledger.
+        ggml_sycl::zone_dequant_f16_inputs models[2];
+        models[0].weight_bytes         = 6656ull * 202048 * 2;
+        models[0].src1_bytes_per_token = 39936;
+        models[1].weight_bytes         = 253 * MiB;
+        models[1].src1_bytes_per_token = 39936 + 4096;
+        size_t w = 0, row = 0, merged = 0;
+        ggml_sycl::zone_dequant_f16_planned_at_merged(models, 2, {}, 64, &w, &row);
+        CHECK(ggml_sycl::zone_dense_scratch_total_bytes(22464, w, row, 64, &merged) && merged == plan + 64 * 4096,
+              "the second owner's wider row is counted once");
+        CHECK(ggml_sycl::zone_dense_hold_room(merged, ggml_sycl::zone_hold_free_before(in.free_before, MiB)) ==
+                  reserve + 64 * 4096 + MiB,
+              "a live owner's persistent bytes do not cover the hold");
+    }
+
     // ---- Case 24 (kpjw-g7 unification, P4: one fact, one source): ONE fit function answers the transaction-time
     // bound (F3), the ladder's realized check and the pinned -ub check, over the same inputs: the plan at the rung,
     // the rung's recorded worst-case request, the KV room net of what is pending, and the card's free memory with
