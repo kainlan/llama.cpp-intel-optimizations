@@ -98,8 +98,11 @@ Owner: tests only, `tests/test-backend-ops.cpp:6628,14744`. Before timing candid
 
 ```bash
 P='type_a=(q4_K|q8_0),type_b=f32,(m=(19968|4096|256),n=(1|512),k=6656|m=6656,n=(1|512),k=(19968|4096)|m=202048,n=1,k=6656),'
-guard "$B/bin/test-backend-ops" test -b SYCL0 -o MUL_MAT -p "$P"
+# Run one card at a time. The 202048-row case initializes >5 GB of floats.
+GGML_TEST_GLIMMER_MATMUL=1 GGML_TEST_SEED=42 guard "$B/bin/test-backend-ops" test -b SYCL0 -o MUL_MAT -p "$P" -j 1
 ```
+
+Result (6881ea7bdf plus these fixtures, 2026-12-19): the original suite had no 6656 or 19968 matrix cases. Both B70 and B50 passed **22/22**, seed 42, guard VALID, exact tuple sets checked, no skips. The standalone op harness has no model inventory and reported two Q8_1 scratch growths against a zero plan. This is not a model residency or steady-state allocation check.
 
 Keep plain-buffer correctness separate from a proof that the model's resident layout is exercised. Freeze the per-quant reference logits on a fixed token vector before changing dispatch; include prefill, last-row gather and incremental positions 2047/2048/2049 in the model gate. Compare against the **same** quant, not Q4 versus Q8. No new math on the strength of one arithmetic answer.
 
