@@ -156,6 +156,7 @@ FILES = [
     "mmvq.cpp",  # a staged ring slot is served by the plain MMVQ_COMPAT kernel
     # the window itself: the ring's plan and copies, the copy helper it calls (mem_copy_async), and the executor's
     # scratch admission
+    "moe-pp-q8-dot.hpp",  # ggml-sycl.cpp calls pp_q8_dot for deferred window experts (staged_dot or Q8 hybrid)
     "moe-stream-plan.cpp",
     "moe-stream-ring.cpp",
     "moe-scratch-admission.cpp",
@@ -679,6 +680,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:mmvq.cpp:reorder_mul_mat_vec_mxfp4_q8_1_sycl": (1, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:reorder_mul_mat_vec_mxfp4_q8_1_xmx_tiled_id_sycl": (1, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:variable_tile_mul_mat_vec_q6_k_q8_1_sycl": (1, kernel(VECTOR)),
+    "submit:moe-pp-q8-dot.hpp:pp_q8_dot_submit": (
+        1, "pp_q8_dot wraps the helper's returned event through ggml_sycl_profile_submit as moe.pp.staged_dot.q8_0"),
     "submit:moe-sort.hpp:moe_compute_expert_offsets_gpu": (1, MOE_XMX),
     "submit:moe-sort.hpp:moe_compute_expert_offsets_gpu_simple": (1, MOE_XMX),
     "submit:moe-sort.hpp:moe_compute_tile_mapping": (1, MOE_XMX),
