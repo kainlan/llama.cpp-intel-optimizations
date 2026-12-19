@@ -25,9 +25,16 @@ repeat a GPU load of a test, or run B50 Qwen3.8. Pick **one** mode for both arms
   Use for localization, not proof of the uninstrumented path. Missing evidence is an error.
   In addition to the prediction rows, `prompt-routes.bin` stores little-endian int32 expert IDs in
   [input position, layer, rank] order. Every row has `used` entries. The final layer may have no
-  requested output on earlier prompt positions: its entire row is then -1, **not** a route. The
-  comparator reports the first differing prompt route and checks the last position against step 0.
+  requested output on earlier prompt positions: its entire row is then -1, **not** a route.
+  Each logical batch's final position requires a route, even before the end of the prompt.
+  The comparator reports the first differing prompt route and checks the last position against step 0.
   Both inputs must have this file or neither (legacy captures). Don't count the last position twice.
+- `prefill`: like `layers`, plus `prefill.bin`, little-endian FP32 in [layer, position, width]
+  order for the first micro-batch. Excludes the final layer because it can be cropped away.
+  Requires `prefill_rows = min(ubatch, prompt length)` and a complete prompt-route history.
+  `first_prefill_delta` reports the earliest differing layer, then the first position there.
+  Use this when a shorter CPU tail would otherwise replace the streamed batch's residuals.
+  Check the executor trace for actual staging; the callback can change split visibility.
 
 The manifest records `startup_us` from initialization to the start of prefill and cumulative
 `elapsed_us` from prefill through each prediction's logits becoming available, using a steady host
