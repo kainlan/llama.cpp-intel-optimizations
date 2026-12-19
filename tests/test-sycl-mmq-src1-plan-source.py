@@ -111,8 +111,8 @@ def function_body(source, signature_regex):
     return None
 
 
-def balanced_block(source, open_at):
-    """The brace-balanced block whose '{' is at `open_at` (None when it never closes)."""
+def balanced_block(source: str, open_at: int) -> str:
+    """The brace-balanced block whose '{' is at `open_at` (empty when it never closes)."""
     depth = 0
     for i in range(open_at, len(source)):
         if source[i] == "{":
@@ -121,7 +121,7 @@ def balanced_block(source, open_at):
             depth -= 1
             if depth == 0:
                 return source[open_at:i + 1]
-    return None
+    return ""
 
 
 def join_literals(source):
@@ -167,8 +167,10 @@ def evaluate(backend, common, cache, zone):
     results["anchor: shared runtime-scratch ensure exists"] = runtime_ensure is not None
     results["anchor: planned-scratch pin helper exists"] = pin is not None
     results["anchor: Q8 acquire lambda exists"] = q8_lambda is not None
-    if None in (ensure_body, graph_entry, req_fn, adapter, dq_struct, dq_ensure, dq_acquire, dq_walk, op_sycl,
-                q8_walk, acquire, runtime_ensure, q8_lambda, pin):
+    if (ensure_body is None or graph_entry is None or req_fn is None or adapter is None or
+            dq_struct is None or dq_ensure is None or dq_acquire is None or dq_walk is None or
+            op_sycl is None or q8_walk is None or acquire is None or runtime_ensure is None or
+            q8_lambda is None or pin is None):
         return results
 
     # --- the buffer is a RUNTIME-zone, spill-forbidden, planned allocation ---
@@ -400,7 +402,7 @@ def evaluate(backend, common, cache, zone):
     scratch_route_wrapper = function_body(backend, r"static bool ggml_sycl_mul_mat_scratch_route\([^)]*\)\s*\{")
     scratch_route_decided = function_body(
         backend, r"static bool ggml_sycl_mul_mat_scratch_route_decided\([^)]*\)\s*\{")
-    scratch_route = None if None in (scratch_route_wrapper, scratch_route_decided) else \
+    scratch_route = None if scratch_route_wrapper is None or scratch_route_decided is None else \
         scratch_route_wrapper + scratch_route_decided
     f16_route = function_body(backend, r"static bool ggml_sycl_mul_mat_f16_dequant_route\([^)]*\)\s*\{")
     nonfa_check = function_body(backend, r"static bool ggml_sycl_check_nonfa_attn_scratch\([^)]*\)\s*\{")
