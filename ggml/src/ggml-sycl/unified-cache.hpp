@@ -5087,10 +5087,11 @@ class unified_cache {
     // so on the in-order queue_ the word only advances. False, leaving *out unarmed and *why naming the reason, when
     // queue_ is not in order, the word cannot be made (tried once) or was let go at teardown, or the submit throws;
     // the word's creation and the first throw in the process are logged once the lock is released. Never waits.
-    // Reached through unified_cache_cpu_job_input_marker_arm().
+    // Reached through unified_cache_cpu_job_input_marker_arm(). Only the submitter may take the optional event.
     bool arm_cpu_job_input_marker(const std::vector<sycl::event> & after,
                                   cpu_job_input_marker *           out,
-                                  cpu_job_input_marker_refusal *   why);
+                                  cpu_job_input_marker_refusal *   why,
+                                  std::optional<sycl::event> *     submitted = nullptr);
 
     // Ensure a weight is cached, loading from src_ptr if needed
     // Returns device pointer, or nullptr if cache is full and eviction failed
@@ -8711,11 +8712,12 @@ std::shared_ptr<cpu_job_gate_list> unified_cache_cpu_job_gates(sycl::queue & str
 // Arms a CPU expert job's input marker on `stream` after `after` (llama.cpp-42zj), through the cache whose queue_ is
 // `stream`; see unified_cache::arm_cpu_job_input_marker(). False, with *out unarmed and *why naming the reason, when
 // `stream` is not a cache's queue_ or that cache refuses; the caller then waits `after` itself. Never waits. Creates
-// no cache.
+// no cache. On success only, `submitted` can receive the actual marker event for a dependent trace mark.
 bool unified_cache_cpu_job_input_marker_arm(sycl::queue &                    stream,
                                             const std::vector<sycl::event> & after,
                                             cpu_job_input_marker *           out,
-                                            cpu_job_input_marker_refusal *   why);
+                                            cpu_job_input_marker_refusal *   why,
+                                            std::optional<sycl::event> *     submitted = nullptr);
 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
 // A ring on `q`'s context outside any cache, for the device test; null when the ring cannot be made.

@@ -35710,7 +35710,14 @@ static void moe_hostpath_waits_readback(int layer, bool async = false) {
             char job_line[384];
             for (size_t i = 0; i < pt.job_stamps.size(); ++i) {
                 ggml_sycl::cpu_expert_job_stamps_format(job_line, sizeof(job_line), i, pt.job_stamps[i], t0);
-                GGML_LOG_WARN("[CPU-EXPERT-POOL-JOB] token=%llu %s\n", (unsigned long long) w.token, job_line);
+                // Only the completed census knows the token and sorted index. A new gate arms BEFORE layer wrap.
+                char gate_stamp[64] = {};
+                if (moe_hostpath_trace_level() >= 4 && pt.job_stamps[i].kind == ggml_sycl::CPU_EXPERT_JOB_KIND_GATE) {
+                    std::snprintf(gate_stamp, sizeof(gate_stamp), " host_submit_ns=%lld",
+                                  (long long) pt.job_stamps[i].t_submit_ns);
+                }
+                GGML_LOG_WARN("[CPU-EXPERT-POOL-JOB] token=%llu %s%s\n", (unsigned long long) w.token, job_line,
+                              gate_stamp);
             }
         }
         // The same jobs split by the quant type of their weight rows (llama.cpp-y9i6).
@@ -35944,14 +35951,139 @@ static void moe_cpu_job_wait_inputs_native(const std::vector<sycl::event> & even
     }
 }
 
+namespace ggml_sycl {
+
+// Trace level 4, async gates only. Every dependency points OUT of the real path. This in-order observer sees
+// cumulative upper bounds, not the duration of a particular producer, DMA, or the worker's observation of the word.
+// An unfinished observer is not drained by B8: poll the queue once, never query an in-flight profiling event.
+struct moe_gate_probe {
+    struct sample {
+        const char * act;
+        size_t       runs;
+        bool         ready;
+        uint32_t     serial;
+        int          layer;
+        int64_t      host_submit_ns;
+        sycl::event  producer, activation, ids, inputs, marker;
+    };
+
+    sycl::queue         observer;
+    std::vector<sample> pending;
+
+    moe_gate_probe(sycl::queue & stream, int device) :
+        observer(ggml_sycl_make_queue(stream.get_context(), stream.get_device(), device, default_queue_properties())) {}
+
+    sycl::event mark(const std::vector<sycl::event> & deps) {
+        return ggml_sycl_submit_marker<class moe_gate_observer_mark>(observer, deps);
+    }
+
+    // A missing tail is not a producer with zero latency. Do not guess which kernel produced either tensor.
+    static std::optional<sample> begin(ggml_backend_sycl_context & ctx,
+                                       sycl::queue &               stream,
+                                       const ggml_tensor *         src0) {
+        if (cpu_expert_job_kind_from_name(src0->name) != CPU_EXPERT_JOB_KIND_GATE ||
+            !moe_cpu_job_input_marker_in_play() ||
+            !ggml_sycl_queue_profiling_warn_unless_readable("GGML_SYCL_MOE_IDS_COPY_TRACE")) {
+            return {};
+        }
+        try {
+            if (!moe_cpu_job_input_marker_may(stream) || !stream.has_property<sycl::property::queue::in_order>()) {
+                return {};
+            }
+            if (!ctx.gate_probe) {
+                ctx.gate_probe = std::make_shared<moe_gate_probe>(stream, ctx.device);
+            }
+            auto &     probe = *ctx.gate_probe;
+            const auto tail  = stream.ext_oneapi_get_last_event();
+            if (!tail || probe.pending.size() >= 1024) {
+                GGML_LOG_WARN("[MOE-GATE-DROP] %s\n", tail ? "observer backlog" : "no stream tail");
+                return {};
+            }
+            sample s{};
+            s.producer = probe.mark({ *tail });
+            return s;
+        } catch (const ggml_sycl_fallback_error &) {
+            throw;
+        } catch (const std::exception & e) {
+            GGML_LOG_WARN("[MOE-GATE-DROP] producer: %s\n", e.what());
+            return {};
+        }
+    }
+
+    // After the real arm; `events` still holds the activation run(s), IDs, and optional lease barrier in that order.
+    void finish(sample & s, const std::vector<sycl::event> & events, const sycl::event & armed, uint32_t serial) {
+        if (events.size() < 2u + s.ready) {
+            GGML_LOG_WARN("[MOE-GATE-DROP] missing activation or IDs\n");
+            return;
+        }
+        try {
+            s.serial     = serial;  // zero is a valid serial after wrap
+            s.runs       = events.size() - 1 - s.ready;
+            s.activation = mark(std::vector<sycl::event>(events.begin(), events.begin() + s.runs));
+            s.ids        = mark({ events[s.runs] });
+            s.inputs     = s.ready ? mark({ events.back() }) : s.ids;
+            s.marker     = mark({ armed });
+        } catch (const ggml_sycl_fallback_error &) {
+            throw;
+        } catch (const std::exception & e) {
+            s.runs = 0;
+            GGML_LOG_WARN("[MOE-GATE-DROP] inputs: %s\n", e.what());
+        }
+    }
+
+    // Commit only after dispatch accepted and submit_batch returned. Copy only immutable fields, never worker stamps.
+    void bind(sample & s, const cpu_expert_job_stamps & stamps) {
+        s.layer          = stamps.layer;
+        s.host_submit_ns = stamps.t_submit_ns;
+        try {
+            pending.push_back(std::move(s));
+        } catch (const std::bad_alloc &) {
+            GGML_LOG_WARN("[MOE-GATE-DROP] trace allocation failed\n");
+        }
+    }
+
+    void flush(int device) {
+        if (pending.empty() || !ggml_sycl_queue_profiling_enabled()) {
+            return;
+        }
+        try {
+            if (!observer.ext_oneapi_empty()) {
+                return;
+            }
+            for (const auto & s : pending) {
+                using namespace sycl::info::event_profiling;
+                GGML_LOG_WARN(
+                    "[MOE-GATE-PROBE] device=%d layer=%d host_submit_ns=%lld serial=%u act=%s runs=%zu "
+                    "ready=%d submit_ns=%llu producer_ns=%llu act_ns=%llu ids_ns=%llu inputs_ns=%llu marker_ns=%llu\n",
+                    device, s.layer, (long long) s.host_submit_ns, s.serial, s.act, s.runs, int(s.ready),
+                    (unsigned long long) s.producer.get_profiling_info<command_submit>(),
+                    (unsigned long long) s.producer.get_profiling_info<command_end>(),
+                    (unsigned long long) s.activation.get_profiling_info<command_end>(),
+                    (unsigned long long) s.ids.get_profiling_info<command_end>(),
+                    (unsigned long long) s.inputs.get_profiling_info<command_end>(),
+                    (unsigned long long) s.marker.get_profiling_info<command_end>());
+            }
+        } catch (const ggml_sycl_fallback_error &) {
+            throw;
+        } catch (const std::exception & e) {
+            GGML_LOG_WARN("[MOE-GATE-DROP] read: %s\n", e.what());
+        }
+        pending.clear();
+    }
+};
+
+}  // namespace ggml_sycl
+
 // Runs on the submitting thread, right after the job's last input on `stream`. While the input marker is not in play
 // it only hands the job's input events to the worker, which waits them natively. Otherwise it arms the job's input
 // marker there (cpu_job_input_marker), so the worker waits its inputs with host loads. When the marker is not armed,
 // this thread waits the inputs itself before the job exists, counted as B2, and the worker waits nothing; the first
 // job refused for each reason is logged.
-static std::function<void()> moe_cpu_job_prologue(sycl::queue &       stream,
-                                                  moe_cpu_job_inputs  inputs,
-                                                  const ggml_tensor * src0) {
+static std::function<void()> moe_cpu_job_prologue(sycl::queue &                       stream,
+                                                  moe_cpu_job_inputs                  inputs,
+                                                  const ggml_tensor *                 src0,
+                                                  ggml_sycl::moe_gate_probe *         probe  = nullptr,
+                                                  ggml_sycl::moe_gate_probe::sample * sample = nullptr) {
     const bool                      in_play = moe_cpu_job_input_marker_in_play();
     std::vector<sycl::event>        native;  // waited by the worker, only while the marker is not in play
     ggml_sycl::cpu_job_input_marker marker;
@@ -35959,8 +36091,10 @@ static std::function<void()> moe_cpu_job_prologue(sycl::queue &       stream,
         native = std::move(inputs.events);
     } else if (!inputs.events.empty()) {
         ggml_sycl::cpu_job_input_marker_refusal why = ggml_sycl::CPU_JOB_INPUT_MARKER_REFUSAL_GRAPH_RECORDING;
+        std::optional<sycl::event>              armed;
         if (!moe_cpu_job_input_marker_may(stream) ||
-            !ggml_sycl::unified_cache_cpu_job_input_marker_arm(stream, inputs.events, &marker, &why)) {
+            !ggml_sycl::unified_cache_cpu_job_input_marker_arm(stream, inputs.events, &marker, &why,
+                                                               sample ? &armed : nullptr)) {
             if (!g_moe_cpu_job_input_marker_refusal_logged[why].exchange(true, std::memory_order_acq_rel)) {
                 GGML_LOG_WARN(
                     "[MOE-INPUT-MARKER] CPU expert job %s: its input marker was not armed (%s); the submitting thread "
@@ -35973,6 +36107,8 @@ static std::function<void()> moe_cpu_job_prologue(sycl::queue &       stream,
             // runs before the op's device half is submitted (see there).
             moe_hostpath_wait_timer wait_timer(MOE_WAIT_B2);
             sycl::event::wait(inputs.events);
+        } else if (sample && armed) {
+            probe->finish(*sample, inputs.events, *armed, marker.serial);
         }
     }
     return [in_play, native = std::move(native), marker = std::move(marker), zero_out = inputs.zero_out,
@@ -62039,6 +62175,14 @@ ggml_backend_sycl_context::~ggml_backend_sycl_context() {
                 // the backend unusable; continue cleanup as far as possible.
             }
         }
+    }
+    // Discard any undelivered bounds before backend teardown. Even if a drain failed, the runtime may finish
+    // the observer's empty kernels independently: they capture no storage or backend state, only event dependencies.
+    if (gate_probe) {
+        if (!gate_probe->pending.empty()) {
+            GGML_LOG_WARN("[MOE-GATE-DROP] backend free: %zu pending samples\n", gate_probe->pending.size());
+        }
+        gate_probe.reset();
     }
     // The queues are drained, so the stream ring's last use is complete before its bytes are handed back.
     moe_stream.reset();
@@ -94524,6 +94668,10 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     float * const act_rows  = pool_base.act + first * static_cast<size_t>(K);
     float * const out_rows  = pool_base.out + first * static_cast<size_t>(N);
 
+    std::optional<ggml_sycl::moe_gate_probe::sample> gate;
+    if (moe_hostpath_trace_level() >= 4) {
+        gate = ggml_sycl::moe_gate_probe::begin(ctx, *stream, src0);
+    }
     // The activations the job reads: the shared staging row (gate/up), a copy of it in the pool when the staging
     // cannot be had, or one pool row per slot (down). The job's prologue waits for the copies.
     moe_cpu_job_inputs    job_inputs;
@@ -94595,7 +94743,12 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     // submitted: the stream runs dry until this thread wakes and submits the table copy and the kernel, and this
     // thread no longer runs ahead of the device. The CPU job, submitted after the kernel, still runs alongside it.
     // With the knob off the prologue submits and waits nothing, and the worker waits the inputs natively.
-    std::function<void()> job_prologue = moe_cpu_job_prologue(*stream, std::move(job_inputs), src0);
+    if (gate) {
+        gate->act   = !shares_row ? "gather" : reuse ? "reuse" : staging ? "staging" : "pool";
+        gate->ready = record->has_ready;
+    }
+    std::function<void()> job_prologue =
+        moe_cpu_job_prologue(*stream, std::move(job_inputs), src0, ctx.gate_probe.get(), gate ? &*gate : nullptr);
 
     // A split record's device half: the table, into the planned scratch, and the device kernel over every slot.
     if (!record->all_host) {
@@ -94704,6 +94857,9 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     moe_cpu_job_device_signal_acquire(*stream, &job_signal, &job_signal_ref);
     std::future<void> job = cpu_pool.submit_batch({}, std::move(job_prologue), std::move(resolve),
                                                   moe_cpu_job_trace_request(job_trace, src0), std::move(job_signal));
+    if (gate && gate->runs && job_trace.stamps) {
+        ctx.gate_probe->bind(*gate, *job_trace.stamps);
+    }
     if (stats) {
         if (seq_layer >= 0 && seq_layer <= g_moe_cputg_last_seq_layer) {
             stats->tick_token();
@@ -110047,6 +110203,9 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
             } else {
                 stream->wait_and_throw();
             }
+            if (sycl_ctx->gate_probe) {
+                sycl_ctx->gate_probe->observer.throw_asynchronous();
+            }
         } catch (const std::exception & e) {
             drain_error = e.what();
         } catch (...) {
@@ -110121,6 +110280,9 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
                           (unsigned long long) w.token, std::hash<std::thread::id>{}(std::this_thread::get_id()),
                           sycl_ctx->name.c_str(), use_deferred_decode_event ? "event" : "stream", ns(gate_sleep.t_begin),
                           ns(gate_sleep.t_slept), ns(w.b8_end));
+        }
+        if (sycl_ctx->gate_probe) {
+            sycl_ctx->gate_probe->flush(sycl_ctx->device);
         }
         // GGML_SYCL_MOE_EXEC_TRACE=2's per-window timing lines: read here, after the wait, so reading the windows'
         // device times never waits on the compute path. Nothing below trace level 2.

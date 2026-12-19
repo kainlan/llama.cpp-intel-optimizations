@@ -29,6 +29,26 @@ class DecodeEdges(unittest.TestCase):
     def analyze(self, lines):
         return runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))['analyze'](lines, skip=0)
 
+    def test_gate_bounds_join_by_exact_submit_across_wrap(self):
+        # Device epoch deliberately unrelated to steady_clock. Marker serial zero is valid at wrap.
+        mark = ('[MOE-GATE-PROBE] device=0 layer=1 host_submit_ns=1015001 serial=0 act=reuse runs=1 '
+                'ready=1 submit_ns=51 producer_ns=91 act_ns=94 ids_ns=102 inputs_ns=111 marker_ns=125')
+        lines = [line + (' host_submit_ns=1015001' if 'job=1 ' in line else '') for line in TRACE]
+        # The next token's mark may precede the census, and its jobs may never print.
+        next_mark = mark.replace('1015001', '2115001')
+        row, = self.analyze([next_mark, *lines, mark])
+        gate = row['jobs_detail'][1]['gate_probe']
+        self.assertEqual((gate['serial'], gate['act'], gate['ready']), (0, 'reuse', 1))
+        self.assertEqual(gate['bounds_ns'], dict(producer=40, act=3, ids=8, inputs=9, marker=14))
+        self.assertNotIn('gate_probe', row['jobs_detail'][3])  # fused gate_up is not a gate
+        for bad in ([], [mark, mark], [next_mark], [mark.replace('layer=1', 'layer=2')],
+                    [mark.replace('ids_ns=102', 'ids_ns=92')], [mark.replace('submit_ns=51', 'submit_ns=0')],
+                    [mark.replace('serial=0', 'serial=4294967296')], [mark.replace('ready=1', 'ready=0')]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.analyze([*lines, *bad])
+        with self.assertRaises(ValueError):
+            self.analyze([mark, *[s.replace('1015001', '1016001') for s in lines]])
+
     def test_edge_totals_use_source_not_last_submission(self):
         script = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))
         lines = [line.replace('consumer=conv-1', 'consumer=conv-1 source_split=0 op=SET_ROWS') for line in TRACE]

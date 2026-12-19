@@ -234,8 +234,8 @@ bool check_resolver_arms() {
 }  // namespace
 
 int main() {
-    // the list: the five diagnostics that read event profiling info, each once
-    CHECK(ggml_sycl_queue_profiling_diagnostic_count == 5, "the list holds %zu diagnostics, expected 5",
+    // the list: the six diagnostics that read event profiling info, each once
+    CHECK(ggml_sycl_queue_profiling_diagnostic_count == 6, "the list holds %zu diagnostics, expected 6",
           ggml_sycl_queue_profiling_diagnostic_count);
     for (size_t i = 0; i < ggml_sycl_queue_profiling_diagnostic_count; ++i) {
         for (size_t j = i + 1; j < ggml_sycl_queue_profiling_diagnostic_count; ++j) {
@@ -296,6 +296,11 @@ int main() {
     }
     for (const char * off : { "0", "1", "", "junk", "-3" }) {
         CHECK(requested_with("GGML_SYCL_MOE_EXEC_TRACE", off).empty(), "MOE_EXEC_TRACE=%s is off", off);
+    }
+
+    for (const char * level : { "", "1", "2", "3", "4", "5", "-4", "junk" }) {
+        CHECK(!requested_with("GGML_SYCL_MOE_IDS_COPY_TRACE", level).empty() == (std::atoi(level) >= 4),
+              "MOE_IDS_COPY_TRACE=%s requests profiling only from level 4", level);
     }
 
     // a variable that is not a profiling diagnostic requests nothing

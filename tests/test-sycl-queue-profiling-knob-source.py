@@ -108,7 +108,7 @@ _MASK_RE = re.compile(
 _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"", re.S)
 
 
-def _blank(m: re.Match) -> str:
+def _blank(m: re.Match[str]) -> str:
     text = m.group(0)
     return " " * len(text) if "\n" not in text else re.sub(r"[^\n]", " ", text)
 
@@ -121,7 +121,7 @@ def mask(text: str) -> str:
 def mask_comments(text: str) -> str:
     """Same length, same offsets: comments become spaces, string literals stay (a getenv name is one)."""
 
-    def keep_strings(m: re.Match) -> str:
+    def keep_strings(m: re.Match[str]) -> str:
         return m.group(0) if m.group(0).startswith('"') else _blank(m)
 
     return _COMMENT_RE.sub(keep_strings, text)
@@ -250,16 +250,18 @@ def check_list(src: dict[str, str]) -> list[str]:
     for n in names:
         if n == MOE_TRACE:
             want = r"moe_exec_config_parse\s*\(\s*getenv_fn\s*\)\s*\.trace\s*>=\s*2"
+        elif n == 'GGML_SYCL_MOE_IDS_COPY_TRACE':
+            want = r"value\s*&&\s*std::atoi\(value\)\s*>=\s*4"
         elif n in HELPER_FOR:
             want = r"%s\s*\(\s*value\b" % HELPER_FOR[n]
         else:
             bad.append(f"{LIST} entry {n} has no row in this test's HELPER_FOR table: add its parse here on purpose")
             continue
-        m = re.search(r"strcmp\s*\(\s*name\s*,\s*\"%s\"\s*\)\s*==\s*0[^{]*\)\s*\{\s*return\s+([^;]*);" % n, text)
-        if m is None:
+        branch = re.search(rf'strcmp\s*\(\s*name\s*,\s*"{n}"' r'\s*\)\s*==\s*0[^{]*\)\s*\{\s*return\s+([^;]*);', text)
+        if branch is None:
             bad.append(f"{COMMON_CPP}: {DIAG_REQUESTED} has no branch for {n}: it would count as requested only by the "
                        "fallback rule")
-        elif not re.search(want, m.group(1)):
+        elif not re.search(want, branch.group(1)):
             bad.append(f"{COMMON_CPP}: {DIAG_REQUESTED} parses {n} with something other than the diagnostic's own "
                        "parse")
     fallback = (r"return\s+value\s*!=\s*nullptr\s*&&\s*value\[0\]\s*!=\s*'\\0'\s*&&\s*(?:std::)?strcmp\s*\("
@@ -535,6 +537,23 @@ def test_unmutated_tree_passes_every_pin():
         assert not problems, f"pin {name}:\n  " + "\n  ".join(problems)
 
 
+def test_gate_probe_is_external_and_nonblocking() -> None:
+    code = mask_comments(SOURCES[GGML_SYCL])
+    assert 'GGML_SYCL_MOE_IDS_COPY_TRACE' in (header_list(SOURCES) or [])
+    probe = code[code.index('struct moe_gate_probe {'):code.index('static std::function<void()> moe_cpu_job_prologue')]
+    assert 'ggml_sycl_make_queue(' in probe and 'default_queue_properties()' in probe
+    assert 'ext_oneapi_get_last_event()' in probe and 'ggml_sycl_submit_marker<' in probe
+    assert not re.search(r'\b(wait|wait_and_throw|host_task|get_info)\s*[<(]', probe)
+    assert probe.index('ext_oneapi_empty()') < probe.index('get_profiling_info<')
+    assert 'g_moe_hostpath_waits' not in probe
+    assert 'host_submit_ns' in probe and 'CPU_EXPERT_JOB_KIND_GATE' in probe
+    assert re.search(r's\.marker\s*= mark\(\{ armed \}\)', probe) and 's.producer = probe.mark({ *tail })' in probe
+    assert probe.count('.get_profiling_info<') == 6
+    assert 'gate_probe->bind(*gate, *job_trace.stamps)' in code
+    assert re.search(r'if \(moe_hostpath_trace_level\(\) >= 4\)\s*\{\s*gate = ggml_sycl::moe_gate_probe::begin', code)
+    assert 'gate_probe.reset();' in code
+
+
 def test_predicate_mutants():
     # no predicate header at all
     gone = {k: v for k, v in SOURCES.items() if k != PREDICATE_HEADER}
@@ -580,8 +599,8 @@ def test_list_mutants():
     mutant = mutate(SOURCES, MMVQ, 'warn_unless_readable("GGML_SYCL_MXFP4_TG_PROFILE")', "warn_unless_readable(kName)")
     assert flags(check_list(mutant), "exactly one string literal")
     # a diagnostic added to the list without a parse in the resolver and without a row in this table
-    added = mutate(SOURCES, PREDICATE_HEADER, '"GGML_SYCL_MOE_EXEC_TRACE",\n',
-                   '"GGML_SYCL_MOE_EXEC_TRACE",\n    "GGML_SYCL_NEW_PROFILE",\n')
+    added = mutate(SOURCES, PREDICATE_HEADER, '"GGML_SYCL_MOE_IDS_COPY_TRACE",\n',
+                   '"GGML_SYCL_MOE_IDS_COPY_TRACE",\n    "GGML_SYCL_NEW_PROFILE",\n')
     assert flags(check_list(added), "GGML_SYCL_NEW_PROFILE has no row")
     # the list is gone
     assert flags(check_list(mutate(SOURCES, PREDICATE_HEADER, "ggml_sycl_queue_profiling_diagnostics[] = {",
@@ -727,6 +746,7 @@ def test_gate_mutants():
     for rel, sig in DIAGNOSTIC_GATES:
         masked = mask(src[rel])
         body = body_of(masked, sig)
+        assert body is not None
         region = src[rel][body[0]:body[1]]
         neutered = re.sub(r"\b(?:%s|%s)\b" % (PREDICATE, READABLE), "ggml_sycl_unrelated_call", region)
         assert neutered != region

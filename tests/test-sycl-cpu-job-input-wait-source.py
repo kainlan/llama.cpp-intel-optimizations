@@ -1171,9 +1171,11 @@ def mutants() -> list:
                   r"\n\s*if \(!g_cpu_job_input_marker_submit_threw_logged")
     out_tail = r"\n\s*cpu_job_input_marker_report_made\(made\.get\(\)\);\n\s*return true;"
     tick = r"(ggml_sycl::cpu_job_input_marker_wait\(marker\);)\n(\s*)ggml_sycl_watchdog_heartbeat\(\);"
-    arm_call = r"!ggml_sycl::unified_cache_cpu_job_input_marker_arm\(stream, inputs\.events, &marker, &why\)"
+    arm_call = (r"!ggml_sycl::unified_cache_cpu_job_input_marker_arm\(stream, inputs\.events, &marker, &why,"
+                r"\s*sample \? &armed : nullptr\)")
     fallback = r"\n\s*sycl::event::wait\(inputs\.events\);"
-    site1 = r"\n    std::function<void\(\)> job_prologue = moe_cpu_job_prologue\(\*stream, std::move\(job_inputs\), src0\);"
+    site1 = (r"\n    std::function<void\(\)> job_prologue =\s*moe_cpu_job_prologue\(\*stream, std::move\(job_inputs\),"
+             r" src0, ctx\.gate_probe\.get\(\), gate \? &\*gate : nullptr\);")
     in_play_ret = (r"(static bool moe_cpu_job_input_marker_in_play\(\) \{\n\s*)"
                    r"return moe_cpu_job_device_signal_enabled\(\);")
     knob_off = r"\n    if (!in_play) {\n        native = std::move(inputs.events);\n    }"
@@ -1216,7 +1218,7 @@ def mutants() -> list:
         ("W4", "backend", "the prologue does not take the stream",
          sub(r"moe_cpu_job_prologue\(sycl::queue\s*&\s*stream,\s*", r"moe_cpu_job_prologue(")),
         ("W4", "backend", "the prologue skips the recording test",
-         sub(r"!moe_cpu_job_input_marker_may\(stream\) \|\|\s*", "")),
+         sub(r"!moe_cpu_job_input_marker_may\(stream\) \|\|\s*(?=!ggml_sycl::unified_cache_cpu_job_input_marker_arm)", "")),
         ("W4", "backend", "a refused arm is not waited", sub(fallback, "")),
         # The waits line counts the refused arm's wait as B2, and a refusal is logged once per reason.
         ("W4", "backend", "a refused arm's wait is not counted", sub(r"\n\s*moe_hostpath_wait_timer wait_timer\(MOE_WAIT_B2\);", "")),

@@ -94,6 +94,7 @@ struct SdpaCacheDeleter {
 };
 
 class moe_stream_phase;  // moe-stream-plan.hpp: the prompt's layer-ahead expert stream (llama.cpp-xod7)
+struct moe_gate_probe;   // ggml-sycl.cpp: trace-only observer, never passed to pool workers
 
 // Defined in moe-stream-plan.cpp, where the type is complete.
 struct moe_stream_phase_deleter {
@@ -6787,6 +6788,7 @@ struct ggml_backend_sycl_context {
     // MUL_MAT_ID of a published plan, emptied at the first decode graph, reset in the destructor once the queues have
     // drained.
     std::unique_ptr<ggml_sycl::moe_stream_phase, ggml_sycl::moe_stream_phase_deleter> moe_stream;
+    std::shared_ptr<ggml_sycl::moe_gate_probe>                                        gate_probe;
 
     // One weight whose persistent payload a pointer-table upload gave staged ring slot pointers (llama.cpp-o9uw): the
     // extra, only to reach that payload, and per expert slot whether it took one. No device pointer is kept.

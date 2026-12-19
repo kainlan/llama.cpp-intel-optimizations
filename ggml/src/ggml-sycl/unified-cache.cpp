@@ -21429,14 +21429,20 @@ std::shared_ptr<cpu_job_gate_list> unified_cache_cpu_job_gates(sycl::queue & str
 static void cpu_job_input_marker_submit(sycl::queue &                    q,
                                         uint32_t *                       word,
                                         uint32_t                         serial,
-                                        const std::vector<sycl::event> & after) {
-    q.submit([&](sycl::handler & cgh) {
+                                        const std::vector<sycl::event> & after,
+                                        std::optional<sycl::event> *     submitted = nullptr) {
+    sycl::event event = q.submit([&](sycl::handler & cgh) {
         cgh.depends_on(after);
         cgh.single_task([word, serial]() {
             sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
             *word = serial;
         });
     });
+    // Once submitted this serial must be consumed, even while tracing. Nothing here can throw.
+    static_assert(std::is_nothrow_move_constructible<sycl::event>::value);
+    if (submitted) {
+        submitted->emplace(std::move(event));
+    }
 }
 
 // A job still waiting on the word stops, and the cache's allocation is released here, on the tearing-down thread. The
@@ -21477,7 +21483,8 @@ static std::atomic<bool> g_cpu_job_input_marker_submit_threw_logged{ false };
 
 bool unified_cache::arm_cpu_job_input_marker(const std::vector<sycl::event> & after,
                                              cpu_job_input_marker *           out,
-                                             cpu_job_input_marker_refusal *   why) {
+                                             cpu_job_input_marker_refusal *   why,
+                                             std::optional<sycl::event> *     submitted) {
     std::unique_lock<std::mutex> lock(cpu_job_input_marker_mutex_);
     // The word this arm makes, if it makes one, reported once the mutex is released.
     std::shared_ptr<cpu_job_input_marker_word> made;
@@ -21528,7 +21535,7 @@ bool unified_cache::arm_cpu_job_input_marker(const std::vector<sycl::event> & af
     }
     const uint32_t serial = cpu_job_input_marker_serial_ + 1;
     try {
-        cpu_job_input_marker_submit(queue_, cpu_job_input_marker_word_->ptr, serial, after);
+        cpu_job_input_marker_submit(queue_, cpu_job_input_marker_word_->ptr, serial, after, submitted);
     } catch (const sycl::exception & e) {
         // Logged with the mutex released, so an arm on another thread does not wait on the log's lock, and once per
         // process: a stream that throws once throws on every job.
@@ -21554,13 +21561,14 @@ bool unified_cache::arm_cpu_job_input_marker(const std::vector<sycl::event> & af
 bool unified_cache_cpu_job_input_marker_arm(sycl::queue &                    stream,
                                             const std::vector<sycl::event> & after,
                                             cpu_job_input_marker *           out,
-                                            cpu_job_input_marker_refusal *   why) {
+                                            cpu_job_input_marker_refusal *   why,
+                                            std::optional<sycl::event> *     submitted) {
     unified_cache * cache = moe_join_queue_cache_of(stream);
     if (!cache) {
         *why = CPU_JOB_INPUT_MARKER_REFUSAL_NOT_CACHE_STREAM;
         return false;
     }
-    return cache->arm_cpu_job_input_marker(after, out, why);
+    return cache->arm_cpu_job_input_marker(after, out, why, submitted);
 }
 
 #if defined(GGML_SYCL_PRIVATE_TESTING)

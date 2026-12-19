@@ -35,7 +35,7 @@
 // profiling info is added here, in the resolver's dispatch (common.cpp), and in the parse helpers below.
 inline constexpr const char * ggml_sycl_queue_profiling_diagnostics[] = {
     "GGML_SYCL_KERNEL_PROFILE",    "GGML_SYCL_MXFP4_TG_PROFILE", "GGML_SYCL_MXFP4_PP_PROFILE",
-    "GGML_SYCL_ATTN_SYNC_PROFILE", "GGML_SYCL_MOE_EXEC_TRACE",
+    "GGML_SYCL_ATTN_SYNC_PROFILE", "GGML_SYCL_MOE_EXEC_TRACE",   "GGML_SYCL_MOE_IDS_COPY_TRACE",
 };
 
 inline constexpr size_t ggml_sycl_queue_profiling_diagnostic_count =

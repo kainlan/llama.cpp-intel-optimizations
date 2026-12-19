@@ -3,7 +3,8 @@
 
     python3 scripts/sycl-decode-edges.py run.err --skip 4 --details edges.jsonl
 
-Level 2 logs support job analysis only. Times are host steady-clock microseconds;
+Level 2 logs support job analysis only. Level 4 adds gate observer bounds in a
+separate device clock domain. Other times are host steady-clock microseconds;
 job lines round to us. A split tail is the latest submitted graph on the waited
 backend, not necessarily the tensor producer. A successful wait's end_ns is an
 upper bound on completion, NOT a device timestamp or a removable stall. Reaper,
@@ -18,7 +19,7 @@ from collections import defaultdict
 from itertools import pairwise
 from typing import Any
 
-TAGS = re.compile(r'\[(MOE-(?:SPLIT|SYNC|B8|JOB-CLOCK|HOSTPATH-WAITS)|CPU-EXPERT-POOL-(?:TRACE|JOB))\] (.*)')
+TAGS = re.compile(r'\[(MOE-(?:SPLIT|SYNC|B8|JOB-CLOCK|HOSTPATH-WAITS|GATE-PROBE)|CPU-EXPERT-POOL-(?:TRACE|JOB))\] (.*)')
 
 
 def union(spans):
@@ -165,9 +166,25 @@ def gate_controls(rows):
     return samples
 
 
+def gate_probe(fields):
+    """In-order device observer milestones, not copy durations or worker observation times."""
+    result: dict[str, Any] = {k: int(fields[k]) for k in ('layer', 'device', 'serial', 'runs', 'ready')}
+    result['act'] = fields['act']
+    stages = ('submit', 'producer', 'act', 'ids', 'inputs', 'marker')
+    times = [int(fields[k + '_ns']) for k in stages]
+    if (not 0 <= result['serial'] < 2**32 or result['device'] < 0 or result['runs'] < 1
+            or result['act'] not in ('reuse', 'staging', 'pool', 'gather') or result['ready'] not in (0, 1)
+            or (not result['ready'] and times[3] != times[4]) or times[0] <= 0 or times != sorted(times)):
+        raise ValueError('invalid gate probe metadata or device timestamps')
+    result['bounds_ns'] = {k: b - a for k, (a, b) in zip(stages[1:], pairwise(times))}
+    return result
+
+
 def analyze(lines, skip=4):
     """Join by host interval containment, not textual adjacency or relative device clocks."""
     closed, expected, clocks = {}, {}, {}
+    probes: dict[int, dict[str, str]] = {}
+    linked: set[int] = set()
     pickup_present = None
     jobs: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
     waits: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -181,7 +198,12 @@ def analyze(lines, skip=4):
         tag, fields = match.groups()
         f = dict(re.findall(r'(\w+)=([^\s]*)', fields))
         token = int(f.get('token', -1))
-        if tag == 'MOE-HOSTPATH-WAITS':
+        if tag == 'MOE-GATE-PROBE':
+            stamp = int(f['host_submit_ns'])
+            if stamp <= 0 or stamp in probes:
+                raise ValueError(f'invalid or duplicate gate probe {stamp}')
+            probes[stamp] = f
+        elif tag == 'MOE-HOSTPATH-WAITS':
             if token in closed:
                 raise ValueError('duplicate census; use a single run and submitter')
             closed[token] = int(f['B8'].split('/')[0])
@@ -211,6 +233,12 @@ def analyze(lines, skip=4):
             stamps = [j[k] for k in fields_us if j[k] is not None]
             if stamps != sorted(stamps):
                 raise ValueError(f'invalid job timestamps {token}/{i}')
+            if 'host_submit_ns' in f:
+                stamp = int(f['host_submit_ns'])
+                if stamp <= 0 or stamp in linked or j['kind'] != 'gate':
+                    raise ValueError(f'invalid or duplicate gate job stamp {stamp}')
+                linked.add(stamp)
+                j['host_submit_ns'] = stamp
             jobs[token][i] = j
         elif tag == 'MOE-JOB-CLOCK':
             if token in clocks:
@@ -256,6 +284,17 @@ def analyze(lines, skip=4):
                 raise ValueError(f'incomplete B8 census {token}: {len(edges)} of {closed[token]}')
             spans = [((int(e['begin_ns']) - base) / 1000, (int(e['end_ns']) - base) / 1000) for e in edges]
         ordered = [jobs[token][i] for i in range(expected[token])]
+        if probes or linked:
+            for i, job in enumerate(ordered):
+                if job['kind'] != 'gate':
+                    continue
+                stamp = job.get('host_submit_ns', 0)
+                if stamp not in probes or token not in clocks or job['submit'] is None:
+                    raise ValueError(f'missing gate probe or host clock {token}/{i}')
+                probe = gate_probe(probes[stamp])
+                if probe['layer'] != job['layer'] or abs(stamp - clocks[token][1] - 1000 * job['submit']) > 500:
+                    raise ValueError(f'mismatched gate probe {token}/{i}')
+                job['gate_probe'] = probe
         result.append(dict(token=token, edges=edges, jobs_detail=ordered, **job_chain(ordered, spans)))
     if not result:
         raise ValueError('no closed censuses after warm-up')
@@ -322,6 +361,13 @@ def main():
         print(f'submit tails n={len(tails)}/{len(rows)} total_us={sum(t[1] for t in tails)}')
         for token, total, by_kind in tails:
             print(f'submit tail token={token} union_us={total}', *(f'{k}_us={v}' for k, v in sorted(by_kind.items())))
+    probes = [job['gate_probe'] for row in rows for job in row['jobs_detail'] if 'gate_probe' in job]
+    if probes:
+        print('Device observer gaps (ns), not host wait components or kernel durations.')
+        for key in probes[0]['bounds_ns']:
+            values = sorted(p['bounds_ns'][key] for p in probes)
+            print(f'gate {key} n={len(values)} median_ns={statistics.median(values):.1f} '
+                  f'p95_ns={values[int(.95*len(values))]}')
     if args.gate_controls:
         groups = defaultdict(list)
         for _, previous, current, gap in gate_controls(rows):

@@ -3415,6 +3415,9 @@ static bool ggml_sycl_queue_profiling_diagnostic_requested(const char * name,
     if (std::strcmp(name, "GGML_SYCL_ATTN_SYNC_PROFILE") == 0) {
         return ggml_sycl_profile_env_set(value);
     }
+    if (std::strcmp(name, "GGML_SYCL_MOE_IDS_COPY_TRACE") == 0) {
+        return value && std::atoi(value) >= 4;  // levels 1-3 are host-only (moe_hostpath_trace_level)
+    }
     if (std::strcmp(name, "GGML_SYCL_MOE_EXEC_TRACE") == 0) {
         // Only level 2 times the ring windows from device events (moe_stream_phase); level 1 prints host lines.
         return ggml_sycl::moe_exec_config_parse(getenv_fn).trace >= 2;
