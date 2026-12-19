@@ -93,6 +93,39 @@ class DecodeEdges(unittest.TestCase):
         self.assertEqual(row['residual_gate_us'], 36)
         self.assertEqual(row['incomplete_jobs'], 0)
 
+    def test_pickup_splits_the_exposed_post_submit_gap(self):
+        lines = TRACE[:-4] + [f'{j} pickup={t}us' for j, t in zip(JOBS, [3, 50, 120, 180], strict=True)]
+        row, = self.analyze(lines)
+        # Gap 130..140 was picked up before the previous signal. The gate 150..190
+        # spent 30 us queued, then 10 us waiting on inputs. Exclude the PLE gap.
+        self.assertEqual(row['residual_queue_us'], 30)
+        self.assertEqual(row['residual_input_us'], 20)
+        self.assertEqual(row['residual_gate_input_us'], 10)
+        self.assertEqual(row['gaps'][-1]['pickup_us'], 180)
+        legacy, = self.analyze(TRACE)
+        self.assertIsNone(legacy['residual_input_us'])
+        for bad in ('pickup=191us', 'pickup=29us', 'pickup=-', ''):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.analyze(lines[:-1] + [lines[-1].replace('pickup=180us', bad)])
+
+    def test_zero_row_control_requires_complete_triplets_and_adjacent_layers(self):
+        script = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))
+        lines = [CENSUS[0], CENSUS[1].replace('4 stamped=4', '9 stamped=9')]
+        for i in range(9):
+            t = 10 * i
+            rows = 0 if 3 <= i < 6 else 100
+            lines.append(job(i, 2 + i // 3, ('gate', 'up', 'down')[i % 3], t, t + 2, t + 4, t + 5)
+                         + f' rows={rows}')
+        row, = self.analyze(lines)
+        self.assertEqual(script['gate_controls']([row]), [(3, False, True, 7), (4, True, False, 7)])
+        for old, new in [('rows=0', 'rows=1'), ('kind=up', 'kind=other'), (' rows=0', '')]:
+            altered = lines.copy()
+            altered[6] = altered[6].replace(old, new)
+            self.assertEqual(script['gate_controls'](self.analyze(altered)), [])
+        altered = [s.replace('layer=3', 'layer=9') for s in lines]
+        self.assertEqual(script['gate_controls'](self.analyze(altered)), [])
+        self.assertEqual(script['gate_controls'](self.analyze(TRACE)), [])
+
     def test_missing_signal_does_not_bridge(self):
         row, = self.analyze([s.replace('signal=150us', 'signal=-') for s in TRACE])
         self.assertEqual((row['missing_pairs'], row['residual_us']), (1, 10))

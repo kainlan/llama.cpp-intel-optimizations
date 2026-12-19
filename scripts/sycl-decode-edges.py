@@ -44,6 +44,8 @@ def overlap(left, right):
 def job_chain(jobs, waits):
     compute, gaps, chain, first, gates, before, after = [], [], [], [], [], [], []
     starts, gate_starts, published = [], [], []
+    queued, inputs, gate_inputs = [], [], []
+    has_pickup = bool(jobs) and all(j.get('pickup') is not None for j in jobs)
     missing = incomplete = 0
     for j in jobs:
         a, b = j['compute_start'], j['compute_end']
@@ -81,9 +83,17 @@ def job_chain(jobs, waits):
             gates.append((a, b))
         before.append((a, min(b, submit)))
         after.append((max(a, submit), b))
+        # Only count the part exposed after the preceding signal. Pickup is a host
+        # stamp before the prologue; pickup to ready includes marker observation.
+        pickup = cur.get('pickup')
+        if pickup is not None:
+            queued.append((max(a, submit), pickup))
+            inputs.append((max(a, pickup), b))
+            if gate:
+                gate_inputs.append((max(a, pickup), b))
         gaps.append({'layer': cur['layer'], 'kind': cur['kind'], 'prev_layer': prev['layer'],
                      'prev_kind': prev['kind'], 'first_gate': ple, 'gap_us': b - a,
-                     'signal_us': a, 'ready_us': b, 'compute_us': covered(a, b, compute),
+                     'signal_us': a, 'pickup_us': pickup, 'ready_us': b, 'compute_us': covered(a, b, compute),
                      'b8_us': None if waits is None else covered(a, b, waits),
                      'submit_lag_us': submit - a, 'ready_after_submit_us': b - max(a, submit)})
     # Remove the first gate's *time*, not just its row: other jobs can overlap it.
@@ -96,15 +106,44 @@ def job_chain(jobs, waits):
         'compute_us': length(compute), 'chain_us': length(chain), 'first_gate_us': length(first),
         'residual_us': residual(chain), 'residual_gate_us': residual(gates),
         'residual_before_submit_us': residual(before), 'residual_after_submit_us': residual(after),
+        'residual_queue_us': residual(queued) if has_pickup else None,
+        'residual_input_us': residual(inputs) if has_pickup else None,
+        'residual_gate_input_us': residual(gate_inputs) if has_pickup else None,
         'residual_compute_us': overlap(chain, compute) - overlap(first, compute),
         'residual_b8_us': None if waits is None else overlap(chain, waits) - overlap(first, waits),
         'compute_b8_us': None if waits is None else overlap(compute, waits),
     }
 
 
+def gate_controls(rows):
+    """Adjacent down-to-gate gaps, including overlap (zero). No job is not a zero-row job."""
+    samples = []
+    for row in rows:
+        by_layer = defaultdict(list)
+        for j in row['jobs_detail']:
+            by_layer[j['layer']].append(j)
+        zero = {}
+        for layer, group in by_layer.items():
+            if [j['kind'] for j in group] != ['gate', 'up', 'down']:
+                continue
+            counts = [j.get('rows') for j in group]
+            if None not in counts and len({n == 0 for n in counts}) == 1:
+                zero[layer] = counts[0] == 0
+        for prev, cur in pairwise(row['jobs_detail']):
+            layer = cur['layer']
+            if (layer < 2 or prev['layer'] != layer - 1 or layer not in zero or layer - 1 not in zero or
+                    prev['kind'] != 'down' or cur['kind'] != 'gate'):
+                continue
+            if prev['signal'] is not None and cur['inputs_ready'] is not None:
+                gap = max(0, cur['inputs_ready'] - prev['signal'])
+                samples.append((layer, zero[layer - 1], zero[layer], gap))
+    return samples
+
+
 def analyze(lines, skip=4):
     """Join by host interval containment, not textual adjacency or relative device clocks."""
     closed, expected, clocks = {}, {}, {}
+    pickup_present = None
     jobs: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
     waits: dict[int, list[dict[str, Any]]] = defaultdict(list)
     host_inputs: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
@@ -130,9 +169,20 @@ def analyze(lines, skip=4):
             if i in jobs[token]:
                 raise ValueError(f'duplicate job {token}/{i}')
             j: dict[str, Any] = {'kind': f['kind'], 'layer': int(f['layer'])}
-            fields_us = ('submit', 'inputs_ready', 'compute_start', 'compute_end', 'signal')
+            if 'rows' in f:
+                j['rows'] = int(f['rows'])
+                if j['rows'] < 0:
+                    raise ValueError(f'invalid job rows {token}/{i}')
+            if pickup_present is None:
+                pickup_present = 'pickup' in f
+            if pickup_present != ('pickup' in f) or f.get('pickup') == '-':
+                raise ValueError(f'incomplete pickup trace {token}/{i}')
+            fields_us = ('submit', 'pickup', 'inputs_ready', 'compute_start', 'compute_end', 'signal')
             for k in fields_us:
-                j[k] = None if f[k] == '-' else int(f[k].removesuffix('us'))
+                if k == 'pickup' and not pickup_present:
+                    j[k] = None
+                else:
+                    j[k] = None if f[k] == '-' else int(f[k].removesuffix('us'))
             stamps = [j[k] for k in fields_us if j[k] is not None]
             if stamps != sorted(stamps):
                 raise ValueError(f'invalid job timestamps {token}/{i}')
@@ -181,7 +231,7 @@ def analyze(lines, skip=4):
                 raise ValueError(f'incomplete B8 census {token}: {len(edges)} of {closed[token]}')
             spans = [((int(e['begin_ns']) - base) / 1000, (int(e['end_ns']) - base) / 1000) for e in edges]
         ordered = [jobs[token][i] for i in range(expected[token])]
-        result.append(dict(token=token, edges=edges, **job_chain(ordered, spans)))
+        result.append(dict(token=token, edges=edges, jobs_detail=ordered, **job_chain(ordered, spans)))
     if not result:
         raise ValueError('no closed censuses after warm-up')
     return result
@@ -208,6 +258,7 @@ def main():
     parser.add_argument('--skip', type=int, default=4, help='discard first N readback censuses (default 4)')
     parser.add_argument('--details', help='write one JSON line per closed census, with individual waits and gaps')
     parser.add_argument('--rank-edges', action='store_true', help='show per-census fence costs by input and consumer')
+    parser.add_argument('--gate-controls', action='store_true', help='group adjacent gate gaps by zero-row triplets')
     args = parser.parse_args()
     if args.skip < 0:
         parser.error('--skip must be nonnegative')
@@ -224,7 +275,7 @@ def main():
             parser.error(str(err))
     print('Host census unions; overlapping measures, not additive or removable time.')
     for key in rows[0]:
-        if key in ('token', 'edges', 'gaps') or rows[0][key] is None:
+        if key in ('token', 'edges', 'gaps', 'jobs_detail') or any(row[key] is None for row in rows):
             continue
         values = sorted(row[key] for row in rows)
         print(f'{key} n={len(values)} mean={statistics.mean(values):.2f} median={statistics.median(values):.2f} '
@@ -238,6 +289,15 @@ def main():
         driver = sum(e['driver_us'] for e in group) / len(rows)
         print(f'{site} {fence} calls/census={len(group)/len(rows):.2f} gate_us/census={gate:.2f} '
               f'driver_us/census={driver:.2f}')
+    if args.gate_controls:
+        groups = defaultdict(list)
+        for _, previous, current, gap in gate_controls(rows):
+            groups[previous, current].append(gap)
+        if not groups:
+            print('gate controls unavailable: no complete adjacent triplets')
+        for (previous, current), gaps in sorted(groups.items()):
+            print(f'gate prev_zero={previous} current_zero={current} n={len(gaps)} '
+                  f'mean_us={statistics.mean(gaps):.2f} median_us={statistics.median(gaps):.2f}')
     if args.rank_edges:
         for group in edge_totals(rows):
             print('edge', ' '.join(f'{k}={v:.3f}' if isinstance(v, float) else f'{k}={v}' for k, v in group.items()))

@@ -227,10 +227,13 @@ static void test_format() {
     ggml_sycl::cpu_expert_job_stamps_format(buf, sizeof(buf), 0, w, 1000 * 1000);
     expect_true("waited join prints join=waited", std::strstr(buf, "join=waited") != nullptr);
 
-    // The signal stamp comes last, so the earlier fields keep their places.
+    // Append pickup without moving the original fields or inventing a time for old jobs.
+    expect_true("missing pickup omitted", std::strstr(buf, "pickup=") == nullptr);
     cpu_expert_job_stamps g = with_signal(job(1000, 1100, 1150, 1400, -1, -1, false), 1420);
+    g.t_pickup_ns           = 1040 * 1000;
     ggml_sycl::cpu_expert_job_stamps_format(buf, sizeof(buf), 1, g, 1000 * 1000);
-    expect_true("signalled job prints signal=", std::strstr(buf, "join_exit=- join=none signal=420us") != nullptr);
+    expect_true("signalled job prints pickup relative to census start",
+                std::strstr(buf, "join_exit=- join=none signal=420us pickup=40us") != nullptr);
 }
 
 int main() {
