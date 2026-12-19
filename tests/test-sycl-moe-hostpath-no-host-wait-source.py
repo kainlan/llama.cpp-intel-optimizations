@@ -43,9 +43,9 @@ predates this ticket and names the ticket that removes it.  The other is the inp
 fallback, which llama.cpp-42zj puts on the submitting thread on purpose: the pool worker must make no
 driver wait, and a job whose marker is not armed has no other thread to wait on.  That fallback's census
 timer, whose `wait_timer(` reads as a wait_* helper and which counts the wait as B2, is excused by its own
-text in moe_cpu_job_prologue (SCOPED_ALLOWED), so a real wait_* call there takes no excuse from it.  An
-entry of either list that matches nothing fails the gate, so the lists cannot outlive the code they
-excuse:
+text in moe_cpu_job_prologue (SCOPED_ALLOWED), so a real wait_* call there takes no excuse from it.
+The event-chained route's observer argument also uses a shared_ptr accessor, not a future join. An entry
+of either list that matches nothing fails the gate, so the lists cannot outlive the code they excuse:
 
   N1. no `.get()`, `.wait(`, `::wait(`, `wait_and_throw`, `wait_for`, `wait_until` or `*_sync(` call, no
       call of a `wait_*(` helper (a census timer's `wait_timer(` declaration reads as one), and no
@@ -352,6 +352,11 @@ KNOWN_WAITS = {
 # is) and excused by its own text in that function only: the scan masks it there before FORBIDDEN runs,
 # so no other match in the function takes the excuse.  None fails N2, a second match fails N1.
 SCOPED_ALLOWED = {
+    (ROUTE, "the gate observer pointer"): (
+        re.compile(r"\bstd::move\(job_inputs\),\s*src0,\s*"
+                   r"ctx\.gate_probe\.get\(\),\s*gate\s*\?\s*&\*gate\s*:\s*nullptr\s*\)\s*;"),
+        "the shared_ptr accessor in the event-chained route's observer arguments, not a future join",
+    ),
     ("moe_cpu_job_prologue", "the refused arm's census timer"): (
         re.compile(r"\bmoe_hostpath_wait_timer\s+\w+\s*\(\s*MOE_WAIT_B2\s*\)\s*;"),
         "the census timer `moe_hostpath_wait_timer wait_timer(MOE_WAIT_B2)` around the refused marker's "
@@ -601,8 +606,8 @@ def scanned_code(
                 continue
             via[key] = caller
             chain = [key]
-            while via.get(chain[-1]) is not None:
-                chain.append(via[chain[-1]])
+            while (parent := via.get(chain[-1])) is not None:
+                chain.append(parent)
             label = f"{key} (reached via {' <- '.join(chain[1:])})"
             for offset, body in bodies:
                 out.append((label, offset, body))
@@ -706,6 +711,8 @@ def check_n2(scan: Scan) -> None:
                 f"FAIL [N2]: KNOWN_WAITS entry `{fn}` / {what} matches nothing in the scanned code; drop it ({TAG})"
             )
     for (fn, what), n in scan.scoped_seen.items():
+        if fn == ROUTE and not scan.defs.get(ROUTE):
+            continue  # N7 reports a missing route, not a stale observer argument.
         if n == 0:
             raise ContractError(
                 f"FAIL [N2]: SCOPED_ALLOWED `{fn}` / {what} matches nothing in its scanned function; drop it ({TAG})"
@@ -1188,6 +1195,8 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
     sub("N1", "second allowlisted secondary flush", graphs_off,
         graphs_off + "            wait_pending_secondary_scatter_events(flush_pending_secondary_scatter());\n")
     slot_open = "static void flush_pending_cpu_scatter_slot(pending_cpu_scatter & slot) {\n"
+    sub("N1", "a future replacing the observer pointer", "src0, ctx.gate_probe.get(), gate ?",
+        "src0, job.get(), gate ?")
     sub("N1", "future.get in the slot flush", slot_open, slot_open + "    slot.future.get();\n")
     sub("N1", "previous-scatter wait in the slot flush", slot_open,
         slot_open + "    sycl::event::wait(slot.prev_scatter.scatter_events);\n")
@@ -1204,9 +1213,11 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
         "                                             std::shared_future<void>                          job,\n"
         "                                             std::shared_ptr<ggml_sycl::cpu_expert_job_stamps> stamps) {\n"
     )
-    pro_def = ("static std::function<void()> moe_cpu_job_prologue(sycl::queue &       stream,\n"
-               "                                                  moe_cpu_job_inputs  inputs,\n"
-               "                                                  const ggml_tensor * src0) {\n")
+    pro_def = ("static std::function<void()> moe_cpu_job_prologue(sycl::queue &                       stream,\n"
+               "                                                  moe_cpu_job_inputs                  inputs,\n"
+               "                                                  const ggml_tensor *                 src0,\n"
+               "                                                  ggml_sycl::moe_gate_probe *         probe  = nullptr,\n"
+               "                                                  ggml_sycl::moe_gate_probe::sample * sample = nullptr) {\n")
     pro_closure = ("    return [in_play, native = std::move(native), marker = std::move(marker), "
                    "zero_out = inputs.zero_out,\n            zero_bytes = inputs.zero_bytes]() {\n"
                    "        if (in_play) {\n            moe_cpu_job_wait_inputs(marker, zero_out, zero_bytes);\n"
@@ -1307,8 +1318,8 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
     sub("N2", "prologue definition renamed away", "static std::function<void()> moe_cpu_job_prologue(",
         "static std::function<void()> moe_cpu_job_prologue_v2(")
     # Every caller: the hybrid block and the event-chained route (llama.cpp-7pvo) each build one.
-    sub("N2", "CPU dispatch stops building its jobs' prologue", "moe_cpu_job_prologue(*stream, std::move(job_inputs), src0)",
-        "moe_cpu_job_prologue_unused(*stream, std::move(job_inputs), src0)", count=-1)
+    sub("N2", "CPU dispatch stops building its jobs' prologue", "moe_cpu_job_prologue(*stream, std::move(job_inputs),",
+        "moe_cpu_job_prologue_unused(*stream, std::move(job_inputs),", count=-1)
     # A lambda called on the submitting thread to build the handed-off closure runs there: only its result
     # is handed off.
     sub("N1", "join builds its host_task closure by calling a lambda", join_task,
@@ -1470,7 +1481,7 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("--self-test", action="store_true", help="require every in-memory mutant to fail first")
     ap.add_argument("--source", type=Path, default=BACKEND, help="ggml-sycl.cpp to check (default: this tree)")
     args = ap.parse_args()

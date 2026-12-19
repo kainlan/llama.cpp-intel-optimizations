@@ -180,6 +180,7 @@ import functools
 import re
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent.parent
 SYCL = ROOT / "ggml" / "src" / "ggml-sycl"
@@ -199,7 +200,7 @@ class ContractError(Exception):
     pass
 
 
-def fail(pin: str, msg: str) -> None:
+def fail(pin: str, msg: str) -> NoReturn:
     raise ContractError(f"FAIL [pin {pin}]: {msg} {TAG}")
 
 
@@ -210,7 +211,7 @@ _BLANK_TOKEN = re.compile(r'//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)|(
 _NOT_NEWLINE = re.compile(r"[^\n]")
 
 
-def _blank_token(m: re.Match) -> str:
+def _blank_token(m: re.Match[str]) -> str:
     t = m.group(0)
     if t[0] != "/":
         return t
@@ -233,7 +234,7 @@ def strip_strings(src: str) -> str:
 _WORD_CHAR = re.compile(r"\w")
 
 
-def word_matches(pattern: str, text: str) -> list[re.Match]:
+def word_matches(pattern: str, text: str) -> list[re.Match[str]]:
     """re.finditer(r"\\b" + pattern, text) for a pattern that starts with a word.  Without the leading \\b the
     regex engine skips ahead to the pattern's literal start, about ten times faster over the backend's 6 MB; the
     boundary is checked on each match instead."""
@@ -416,7 +417,7 @@ def check_worker(pool: str, signal_hpp: str) -> None:
         fail("C", "the job half's move assignment does not signal the entry it drops")
 
 
-def check_recycle(backend: str, sources: dict) -> None:
+def check_recycle(backend: str, sources: dict[str, str]) -> None:
     code = blank_comments(backend)
     sites = [m.start() for m in word_matches(r"cpu_job_signal_recycle\s*\(", code)]
     if len(sites) != 1:
@@ -540,7 +541,7 @@ def check_signal_all(cache_cpp: str, common_cpp: str, pool: str) -> None:
         fail("G", "stop_workers signals a job's device event while a detached worker may still write its outputs")
 
 
-def check_knob(backend: str, sources: dict, doc: str) -> None:
+def check_knob(backend: str, sources: dict[str, str], doc: str) -> None:
     code = blank_comments(backend)
     body, _ = body_of(code, KNOB_SIG, "H")
     if not re.search(r"static const bool enabled = \[\] \{ const char \* env = std::getenv\(\"" + KNOB +
@@ -645,7 +646,7 @@ def no_gate_polls(text: str, where: str) -> None:
             fail("J4", f"{where} {what} where it may only sleep on a gate")
 
 
-def check_gates(s: dict) -> None:
+def check_gates(s: dict[str, str]) -> None:
     code = blank_comments(s["backend"])
     # J1: the flush pushes the native member's future as its gate.
     body, _ = body_of(code, FLUSH_SIG, "J1")
@@ -684,7 +685,9 @@ def check_gates(s: dict) -> None:
     # after its catch clauses, so a throw from the injection or from either wait cannot skip it.
     if not re.search(r"try \{ ggml_sycl_test_inject_device_lost\(\"sync\"\); if \(use_deferred_decode_event\) \{ "
                      r"sycl_ctx->last_graph_event->wait_and_throw\(\); \} "
-                     r"else \{ stream->wait_and_throw\(\); \} \}(?: catch \([^()]*\) \{[^{}]*\})+ "
+                     r"else \{ stream->wait_and_throw\(\); \} "
+                     r"if \(sycl_ctx->gate_probe\) \{ sycl_ctx->gate_probe->observer\.throw_asynchronous\(\); \} "
+                     r"\}(?: catch \([^()]*\) \{[^{}]*\})+ "
                      r"ggml_sycl_cpu_job_gates_clear\(gate_sleep\);", sf):
         fail("J2", "the statement after the synchronize's drain does not clear the gates it slept on")
     gs, _ = body_of(code, GATES_SLEEP_SIG, "J2")
@@ -849,7 +852,7 @@ def check_gates(s: dict) -> None:
                   "and reaper_driver_us= split")
 
 
-def check_queue_waits(s: dict) -> None:
+def check_queue_waits(s: dict[str, str]) -> None:
     code = blank_comments(s["backend"])
     qb, _ = body_of(code, QUEUE_WAIT_SIG, "B9")
     qf = flat(qb)
@@ -897,7 +900,7 @@ def check_queue_waits(s: dict) -> None:
         fail("B9", f"the catalog's {KNOB}=0 row does not say that the graph code's queue waits sleep on the gates")
 
 
-def read_sources(root: Path) -> dict:
+def read_sources(root: Path) -> tuple[dict[str, str], dict[str, str]]:
     s = {}
     for key, path in (("backend", BACKEND), ("pool", POOL), ("signal_hpp", SIGNAL_HPP), ("cache_cpp", CACHE_CPP),
                       ("common_cpp", COMMON_CPP), ("doc", DOC), ("mem_cpp", MEM_CPP),
@@ -908,12 +911,11 @@ def read_sources(root: Path) -> dict:
     for p in sorted((root / SYCL.relative_to(ROOT)).glob("*.[ch]pp")):
         if p.name != "ggml-sycl.cpp":
             others[p.name] = p.read_text(encoding="utf-8", errors="replace")
-    s["others"] = others
-    return s
+    return s, others
 
 
-def check(s: dict) -> None:
-    others = dict(s["others"])
+def check(s: dict[str, str], siblings: dict[str, str]) -> None:
+    others = siblings.copy()
     others.update({"unified-cache.cpp": s["cache_cpp"], "cpu-expert-pool.cpp": s["pool"], "common.cpp": s["common_cpp"],
                    "cpu-job-signal.hpp": s["signal_hpp"]})
     check_flush(s["backend"])
@@ -923,14 +925,13 @@ def check(s: dict) -> None:
     check_recycle(s["backend"], recyclers)
     check_ring(s["cache_cpp"])
     check_signal_all(s["cache_cpp"], s["common_cpp"], s["pool"])
-    getenvs = {k: v for k, v in others.items()}
-    check_knob(s["backend"], getenvs, s["doc"])
+    check_knob(s["backend"], others, s["doc"])
     check_no_host_wait(s["backend"], s["cache_cpp"])
     check_gates(s)
     check_queue_waits(s)
 
 
-def self_test(s: dict) -> int:
+def self_test(s: dict[str, str], siblings: dict[str, str]) -> int:
     def sub(pattern: str, repl: str, flags: int = 0):
         return lambda text: re.sub(pattern, repl, text, count=1, flags=flags)
 
@@ -1070,6 +1071,8 @@ def self_test(s: dict) -> int:
         ("J1", "backend", "a host-task-joined member pushes a gate",
          sub(r"(\n(\s*)joins\.push_back\(moe_cpu_job_join_on_queue\()",
              r"\n\2ggml_sycl::cpu_job_signal_gate_push(signal_mark, group[k]->future.share());\1")),
+        ("J2", "backend", "the synchronize drains the observer instead of propagating errors",
+         sub(r"sycl_ctx->gate_probe->observer\.throw_asynchronous\(\);", "sycl_ctx->gate_probe->observer.wait();")),
         ("J2", "backend", "the synchronize does not sleep",
          sub(r"ggml_sycl_cpu_job_gates_sleep\(\*stream\);", "ggml_sycl_cpu_job_gate_sleep{};")),
         ("J2", "backend", "the synchronize sleeps after its drain",
@@ -1309,7 +1312,7 @@ def self_test(s: dict) -> int:
             print(f"  self-test: mutant '{name}' did not apply")
             continue
         try:
-            check(m)
+            check(m, siblings)
         except ContractError as e:
             if f"[pin {pin}]" in str(e):
                 caught += 1
@@ -1321,7 +1324,7 @@ def self_test(s: dict) -> int:
         failures.append(f"mutant '{name}' passed")
         print(f"  self-test: mutant '{name}' PASSED (not caught)")
     try:
-        check(s)
+        check(s, siblings)
         print("  self-test: unmodified tree passes")
     except ContractError as e:
         failures.append(f"unmodified tree fails: {e}")
@@ -1337,13 +1340,13 @@ def main(argv: list[str]) -> int:
     root = ROOT
     if "--root" in argv:
         root = Path(argv[argv.index("--root") + 1]).resolve()
-    s = read_sources(root)
+    s, siblings = read_sources(root)
     if "--self-test" in argv:
-        rc = self_test(s)
+        rc = self_test(s, siblings)
         if rc != 0:
             return rc
     try:
-        check(s)
+        check(s, siblings)
     except ContractError as e:
         print(e)
         return 1
