@@ -1060,6 +1060,34 @@ Guard VALID, exits zero, first logits 4.798 s, through 128 predictions
 execution counts as `ehq9`. Diagnostic patch removed; local evidence:
 `.codescout/measurements/tp42-s376/`.
 
+### Single-slot handoff (`yjsh`, not retained)
+
+Keep the slot claimed and all three owners live. Order up and down after
+the preceding projection's done event on the same in-order queue, then
+publish the new done event. Compare layers 4/5, 8/9, 12/13, 16/17 and
+20/21, reversing the assignment between pairs and between micro-batches.
+All 40 experimental reuses engaged. Compare from just after gate ID refresh
+to the same point in the next layer, not just to the end of down.
+
+| Disjoint intervals, 20 layers per arm | Control ms | Handoff ms |
+| --- | ---: | ---: |
+| After gate refresh to down return | 215.280 | 107.697 |
+| Down return to next gate entry | 17.786 | 17.628 |
+| Next gate entry through ID refresh | 120.222 | 225.985 |
+| Total | 353.288 | 351.310 |
+
+The first interval won 20/20 pairs; the last lost 20/20. Total won only
+10/20 (median handoff minus control +69 us). Applying the same labels to
+`s376` with no handoff gives 353.378 / 354.542 ms. These are different
+layers, not identical inputs. The wait moved; don't ship the extra state.
+Separately, in layers 0–22, lookup-only prestaging took 106.175 ms and
+the subsequent interval through host row-map construction only 4.619 ms.
+
+Mixed diagnostic: first logits 4.731 s, through 128 predictions 9.711 s;
+not a speed arm. Guard VALID, exits zero, peak backing 27.72 GiB. Exact
+logits, IDs, host KV placement and execution counts as `ehq9`. Local patch,
+logs and paired analysis: `.codescout/measurements/tp42-yjsh/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
