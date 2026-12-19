@@ -1035,6 +1035,31 @@ zero, peak backing 27.15 GiB. All 128 IDs and 31784960 logits matched exactly;
 ten host KV layers, 52 ring / 18 CPU, 5268 MiB, 216 windows and zero misses.
 Local patch, logs and interval checks: `.codescout/measurements/tp42-ehq9/`.
 
+### Resident projection phases (`s376`)
+
+Same settings, replace the node probes with successive timestamps inside
+MUL_MAT_ID. All 468 prompt calls were disjoint; each set of intervals summed
+to its call wall. For the 276 projections in layers 0–22, 1440.240 ms total:
+
+| Host interval | Gate / up / down, ms |
+| --- | ---: |
+| ID admission through refresh | 390.099 / 0.145 / 0.112 |
+| Three-role batch resolution | 147.107 / 0 / 0 |
+| Pointer table ready to host row map built | 45.632 / 43.265 / 41.895 |
+| Scratch setup including slot claim | 1.025 / 215.569 / 229.100 |
+| GEMM submission loop | 55.953 / 11.006 / 45.158 |
+
+These are selected intervals. The row-map interval includes routing and
+prestage. Scratch setup includes the single-slot reuse wait, not just
+allocation. Gate follows ID admission; up and down can encounter an
+unfinished predecessor. Moving a wait can shift time to the next ID read
+without saving any wall. Do not add the `ehq9` or `j9g8` timings to these.
+
+Guard VALID, exits zero, first logits 4.798 s, through 128 predictions
+10.009 s, peak backing 27.28 GiB. Exact logits, IDs, host KV placement and
+execution counts as `ehq9`. Diagnostic patch removed; local evidence:
+`.codescout/measurements/tp42-s376/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
