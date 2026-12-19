@@ -88,6 +88,23 @@ def test_evidence_must_match_and_belong_to_capture(tmp_path):
     compare(ref, arm, 2, *strict)
 
 
+def test_ambiguous_capture_evidence(tmp_path):
+    ref = capture(tmp_path / 'ref')
+    arm = capture(tmp_path / 'arm', replay=True)
+    record_evidence(ref)
+    record_evidence(arm)
+    strict = ('--qualify', 'plain')
+    sidecar = arm / 'evidence.json'
+    original = sidecar.read_text()
+    for bad in ('{"prompt":"' + 'c' * 64 + '",' + original[1:], '[' * 20000 + ']' * 20000):
+        sidecar.write_text(bad)
+        compare(ref, arm, 2, *strict)
+    manifest = arm / 'manifest.json'
+    manifest.write_text('{"replay":false,' + manifest.read_text()[1:])
+    record_evidence(arm)
+    compare(ref, arm, 2, *strict)
+
+
 def test_route_gate_requires_ordered_observations(tmp_path):
     ref = capture(tmp_path / 'ref', layers=True)
     arm = capture(tmp_path / 'arm', replay=True, layers=True)
@@ -162,6 +179,15 @@ def test_prefill_residual_history(tmp_path):
     for path in (ref, arm):
         record_evidence(path)
     assert compare(ref, arm, 0, '--qualify', 'prefill')['exact_files']['prefill.bin']
+    manifest = arm / 'manifest.json'
+    original_manifest = manifest.read_text()
+    malformed = json.loads(original_manifest)
+    malformed['settings']['prefill_rows'] = 2.0
+    manifest.write_text(json.dumps(malformed))
+    record_evidence(arm)
+    compare(ref, arm, 2, '--qualify', 'prefill')
+    manifest.write_text(original_manifest)
+    record_evidence(arm)
     b.write_bytes(struct.pack('<8f', -0.0, *range(1, 8)))
     assert not compare(ref, arm, 1, '--qualify', 'prefill')['exact_files']['prefill.bin']
     b.write_bytes(struct.pack('<8f', 0, 1, 2, 9, 0, 5, 6, 7))

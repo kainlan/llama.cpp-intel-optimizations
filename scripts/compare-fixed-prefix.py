@@ -26,8 +26,14 @@ def check_ids(ids, size, name):
             f'invalid {name} IDs')
 
 
+def unique_fields(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'duplicate JSON field')
+    return result
+
+
 def manifest(path, replay):
-    doc = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+    doc = json.loads((path / 'manifest.json').read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
     require(type(doc['version']) is int and doc['version'] == 1 and doc['replay'] is replay,
             f'{path}: wrong format or arm')
     s = doc['settings']
@@ -42,6 +48,10 @@ def manifest(path, replay):
     else:
         require(s['width'] == s['used'] == s['experts'] == 0, 'unexpected trace shape')
     check_ids(s['prompt'], s['vocab'], 'prompt')
+    if 'prefill_rows' in s:
+        rows = s['prefill_rows']
+        require(type(rows) is int and rows == min(len(s['prompt']), s['ubatch']) and s['layers'] >= 2,
+                'invalid prefill shape')
     for key in ('targets', 'greedy'):
         check_ids(doc[key], s['vocab'], key)
     steps = len(doc['targets'])
@@ -137,8 +147,6 @@ def compare_prefill(ref, arm, settings):
         require(not any(path.exists() for path in paths), 'unexpected prefill data')
         return None
     rows, layers, width = settings['prefill_rows'], settings['layers'], settings['width']
-    require(type(rows) is int and rows == min(len(settings['prompt']), settings['ubatch']) and layers >= 2,
-            'invalid prefill shape')
     require(all(path.stat().st_size == 4 * rows * width * (layers - 1) for path in paths),
             'truncated or trailing prefill data')
     # The final layer can be cropped to zero rows. Compare in graph order before the tail,
@@ -175,7 +183,7 @@ def timing(doc):
 def evidence(path, settings, mode):
     observed = 'prefill' if 'prefill_rows' in settings else 'layers' if settings['layers'] else 'plain'
     require(mode == observed, f'{path}: expected {mode} capture, got {observed}')
-    doc = json.loads((path / 'evidence.json').read_text(encoding='utf-8'))
+    doc = json.loads((path / 'evidence.json').read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
     fields = {'build', 'prompt', 'placement', 'instrumentation', 'manifest'}
     require(type(doc) is dict and doc.keys() == fields | {'shards'}, f'{path}: invalid evidence fields')
     require(type(doc['shards']) is list and doc['shards'], f'{path}: expected ordered shard digests')
@@ -264,7 +272,7 @@ def main():
     args = parser.parse_args()
     try:
         report = compare(args.reference, args.candidate, args.qualify)
-    except (ValueError, KeyError, TypeError, EOFError, OSError, OverflowError) as error:
+    except (ValueError, KeyError, TypeError, EOFError, OSError, OverflowError, RecursionError) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, allow_nan=False))
     drift = any(value is not None for name, value in report.items() if name.startswith('first_'))
