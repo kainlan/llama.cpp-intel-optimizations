@@ -209,8 +209,46 @@ This localizes the change to the host-expert path, not the incoming router. Thos
 are not numerically equivalent: `cpu_expert_mul_mat_batched_run` quantizes activation rows
 using the Q8_0 dot trait, while `try_pp_onednn_f16_batched` packs activations and dequantizes
 weights to half. The split does not rule out a staging bug or prove which rounding operation
-caused a particular difference. Keep late claim off by default; require a common-arithmetic
-control before attributing any residual to the copies.
+caused a particular difference. The common-arithmetic control below tests the copy hypothesis.
+
+### Late claim: exchanged layer-25 triplets (fayu)
+
+**Changing which experts took the ring did not change a single byte of first-batch
+residuals.** Changing the host experts from CPU dot products to the GPU F16 executor did.
+This distinguishes the two paths for this workload, not every possible placement or race.
+
+B70, `dddc9fd004` with an isolated test patch (not a runtime option). In
+`build_moe_triplet_groups`, immediately after the unranked layer-first sort and before
+placement or materialization, exchange the 52 equal-charge triplets at ranks 0–51 and
+204–255 of layer 25. Do not renumber experts, change weights or alter the router. Replay
+`oa1k`'s 1766 + 2 reference manifest in `prefill` mode with trace and late claim enabled.
+The final plan still had 6604 device triplets and 68 ring slots. Guard VALID, both exits 0,
+peak sampled backing 21.44 GiB, 42 ring / 28 CPU, 699 windows, 22047 MiB, zero misses.
+
+For each complete 512-row batch, compare the layer-25 route IDs against the deferred IDs
+logged after dispatch in `try_pp_onednn_f16_batched`. Gate, up and down each reported the
+exact active subset of 0–51, `arm=f16`, five windows and zero misses. Old counts below
+apply the original 204–255 cut to **this replay's** routes, not to a second trace.
+
+| Batch | Active IDs | Old / new staged IDs | Rows touching old / new IDs |
+| --- | ---: | ---: | ---: |
+| 0 | 147 | 33 / 27 | 431 / 493 |
+| 1 | 152 | 33 / 33 | 431 / 500 |
+| 2 | 164 | 40 / 36 | 418 / 504 |
+
+`prefill.bin` covers batch 0 only: 39 layers × 512 rows × 8192 floats, 624 MiB. Its
+SHA-256 matched the archived ring capture, not the CPU-split reference:
+`bc6f59da70a16b4360ff60f5d625f504c6bece4873e054a4e418f4340912feaa`.
+That includes all 431 rows previously different from the CPU split. No new synchronization
+was added. `resolve_deferred_expert` takes the slot lease and ready event, the phase waits
+on the device before dequant, `window_done` gates reuse behind those readers, and
+`retain_expert_leases_until(done)` covers the dispatch through scatter.
+
+The 230-row tail still selected CPU at layer 25, now with different placement. Whole-prompt
+route and prediction files **did not** match the old ring capture, despite both greedy IDs
+matching (198, 5236). Do not score this run or enable late claim. The outstanding parity
+requirement is unchanged: match the CPU-split reference through 1766 + 128 without losing
+actual staging. Testing only the transfers, or matching only greedy tokens, cannot do that.
 
 ### Capture and profiler controls
 
