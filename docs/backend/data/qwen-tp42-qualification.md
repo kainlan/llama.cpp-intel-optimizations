@@ -824,6 +824,43 @@ zero misses. The traced gather was 88 ms shorter but first logits came later;
 these single observations do **not** establish an end-to-end speedup. Local
 logs, patches and checks: `.codescout/measurements/tp42-7qa5/`.
 
+### Interleave F16 queries on the host (`20uy`)
+
+`d4ab4daebb`, `GGML_CPU_FA_F16_ROWS=1`, off by default. For a single stream of
+at least 64 queries with D=256, F16 Q/K/V and a shared mask, process up to four
+queries of a head per K/V traversal. Each query sees columns in the same order
+as `one_chunk`, including the online maximum updates. Smaller work chunks help
+distribute causal rows. No change to KV placement or decode. The general path
+still handles sinks, bias, softcap, row indirection and reference mode.
+
+CPU-only synthetic graph, permuted F16 inputs, 16 query / 2 KV heads, 16 threads,
+causal mask with holes, finite penalties and a fully masked row. One warm reference,
+then reference / normal / normal / reference twice per shape; all outputs matched
+byte for byte. Production CPU library SHA-256
+`8d8601bd7cf0d8e2e3aa6dca6ff5e48eba45122067c64006caa001ee57db0c81`.
+
+| Query rows / KV columns | Reference median ms | Opt-in median ms |
+| --- | ---: | ---: |
+| 512 / 512 | 12.183 | 4.806 |
+| 512 / 1024 | 33.893 | 16.186 |
+| 512 / 1536 | 59.184 | 23.806 |
+| 230 / 1792 | 43.703 | 17.624 |
+| Sum of unrounded medians | 148.962 | 62.421 |
+
+The separate disabled control summed to 181.533 / 180.741 ms. Compare within a
+process only. A 17-query control took the fallback. `test-flash-attn-rel-bias`
+passed including the 131-query grouped-head tail and fallback cases; a debugger
+stop at the specialized dot call confirmed engagement in that host test.
+
+Same plain B70 generation as `7qa5` plus the opt-in: 157.484 s startup, **6.916 s**
+to first logits, 8.488 / 12.147 s through 32 / 128 predictions, peak backing
+29.38 GiB. All 128 IDs and 31784960 logits matched the archived reference.
+Same ten host KV layers, 52 ring / 18 CPU, 5268 MiB, 216 windows and zero misses.
+Same-build Mistral B70 counted through 10 and GPT-OSS B50 returned the exact line.
+All guards VALID and exits zero. This model run did not trace kernel selection;
+the 34 ms difference from `7qa5` production is not evidence of a model speedup.
+Keep opt-in. Local evidence: `.codescout/measurements/tp42-20uy/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
