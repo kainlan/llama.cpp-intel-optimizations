@@ -88,7 +88,11 @@
 #include "async-failure.hpp"
 #include "common.hpp"
 #include "convert.hpp"
+#include "cpu-dispatch.hpp"
+#include "cpu-row-workers.hpp"
+#include "gemm.hpp"
 #include "ggml-alloc.h"
+#include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
@@ -110,6 +114,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -1044,6 +1049,31 @@ void bench_iq4_nl(sycl::queue & q,
     }
 }
 
+// Match the production ring source. A runtime chunk allocated before host zones exist is
+// pinned too, but does not have the owner metadata needed to bypass the host bounce.
+ggml_sycl::mem_handle q8_window_source(ggml_sycl::unified_cache & cache, int device, size_t bytes) {
+    constexpr size_t mib = 1024 * 1024;
+    if (!cache.host_zones_configured()) {
+        cache.configure_host_zones(2 * bytes, 2 * mib, 4 * mib, 2 * mib);
+    }
+    require(cache.host_zones_configured(), "missing host zones");
+    ggml_sycl::alloc_request req{};
+    req.queue                               = &cache.get_queue();
+    req.device                              = device;
+    req.size                                = bytes;
+    req.intent.role                         = ggml_sycl::alloc_role::WEIGHT;
+    req.intent.category                     = ggml_sycl::runtime_category::OTHER;
+    req.intent.constraints.must_host_pinned = true;
+    req.intent.constraints.use_pinned_pool  = true;
+    auto                      host          = ggml_sycl::unified_allocate(req);
+    ggml_sycl::alloc_metadata owner{};
+    require(host.valid() && host.owner_metadata(&owner) && owner.tier == ggml_sycl::alloc_tier::HOST_PINNED &&
+                owner.host_zone == ggml_sycl::host_zone_id::WEIGHT && owner.device == device &&
+                owner.role == ggml_sycl::alloc_role::WEIGHT,
+            "expected zone-managed WEIGHT owner");
+    return host;
+}
+
 // Model-free Qwen4 gate/up pipeline. Keep two regions but rotate three different sources, so reading a
 // previous fill cannot pass. The output of every submission has its own rows, checked after the drain.
 // Only producer marks change between prefetch and observed. Both keep the same consumer marks and barriers.
@@ -1068,15 +1098,8 @@ void bench_q8_windows(ggml_sycl::unified_cache & cache, int device, Alloc alloc_
     ggml_cpu_init();
     const auto * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
     require(traits && traits->from_float && traits->vec_dot, "missing CPU Q8 traits");
-    ggml_sycl::alloc_request req{};
-    req.queue                               = &q;
-    req.device                              = device;
-    req.size                                = 3 * slots * bytes;
-    req.intent.role                         = ggml_sycl::alloc_role::EXPERT_STAGING;
-    req.intent.category                     = ggml_sycl::runtime_category::HOST_COMPUTE;
-    req.intent.constraints.must_host_pinned = true;
-    auto       host                         = ggml_sycl::unified_allocate(req);
-    const auto source                       = host.resolve();
+    auto       host   = q8_window_source(cache, device, 3 * slots * bytes);
+    const auto source = host.resolve();
     require(source.ptr && !source.on_device, "pinned staging source unavailable");
     auto *                        weights = static_cast<uint8_t *>(source.ptr);
     std::vector<float>            x(rows * k), w(k), expected(3 * slots * values), actual(windows * slots * values);
@@ -1150,8 +1173,9 @@ void bench_q8_windows(ggml_sycl::unified_cache & cache, int device, Alloc alloc_
             }
         };
         ggml_sycl::mem_fill_async(output, 0xff, actual.size() * sizeof(float), q).wait_and_throw();
-        const auto begin     = clock::now();
-        auto       submitted = begin;
+        const auto staged_before = ggml_sycl::mem_copy_staged_wait_census_this_thread().staged_h2d;
+        const auto begin         = clock::now();
+        auto       submitted     = begin;
         try {
             stage(0);
             for (size_t i = 0; i < windows; ++i) {
@@ -1198,6 +1222,8 @@ void bench_q8_windows(ggml_sycl::unified_cache & cache, int device, Alloc alloc_
             throw;
         }
         const auto done = clock::now();
+        require(ggml_sycl::mem_copy_staged_wait_census_this_thread().staged_h2d == staged_before,
+                "window replay took a host bounce");
         require(!ggml_sycl_async_failure_since(failures), "asynchronous window failure");
         download(actual.data(), output, actual.size() * sizeof(float));
         for (size_t i = 0; i < actual.size(); ++i) {
@@ -1248,10 +1274,15 @@ void bench_q8_windows(ggml_sycl::unified_cache & cache, int device, Alloc alloc_
     }
 }
 
+#if GGML_SYCL_DNNL
+#    include "moe-pp-mixed-replay.hpp"
+#endif
+
 bool run_dequant_parity_checks(const std::string & types_filter,
-                               bool                iq4_bench  = false,
-                               bool                q8_dot     = false,
-                               bool                q8_windows = false) {
+                               bool                iq4_bench    = false,
+                               bool                q8_dot       = false,
+                               bool                q8_windows   = false,
+                               const char *        mixed_routes = nullptr) {
     try {
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> sycl_backend(ggml_backend_sycl_init(0),
                                                                                  &ggml_backend_free);
@@ -1287,6 +1318,15 @@ bool run_dequant_parity_checks(const std::string & types_filter,
             ggml_sycl::mem_copy_async(dst_h, src_dev, bytes, q).wait_and_throw();
         };
 
+        if (mixed_routes) {
+#if GGML_SYCL_DNNL
+            bench_q8_mixed(*static_cast<ggml_backend_sycl_context *>(sycl_backend->context), *cache, mixed_routes,
+                           alloc_dev, copy_h2d, copy_d2h);
+            return true;
+#else
+            throw std::runtime_error("--q8-mixed requires oneDNN");
+#endif
+        }
         if (q8_windows) {
             bench_q8_windows(*cache, device, alloc_dev, copy_h2d, copy_d2h);
             return true;
@@ -1679,6 +1719,8 @@ int main(int argc, char ** argv) {
     const bool iq4_bench = argc == 2 && std::strcmp(argv[1], "--iq4-nl-bench") == 0;
     const bool q8_dot    = argc == 2 && std::strcmp(argv[1], "--q8-dot") == 0;
     const bool q8_windows = argc == 2 && std::strcmp(argv[1], "--q8-windows") == 0;
+    const char * mixed_routes = argc == 3 && std::strcmp(argv[1], "--q8-mixed") == 0 ? argv[2] : nullptr;
+    const bool   diagnostic   = iq4_bench || q8_dot || q8_windows || mixed_routes;
     if (nargs == 3 && std::strcmp(argv[1], "--group-cap") == 0) {
         group_cap = std::atoi(argv[2]);
         if (group_cap < 1) {
@@ -1705,9 +1747,10 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "FAIL: --types takes this test's type names, separated by commas, not %s\n", argv[2]);
             return 1;
         }
-    } else if (nargs != 1 && !iq4_bench && !q8_dot && !q8_windows) {
+    } else if (nargs != 1 && !diagnostic) {
         std::fprintf(stderr,
-                     "usage: %s --iq4-nl-bench | --q8-dot | --q8-windows | [--group-cap N | --skew ROWS | --wide-phase "
+                     "usage: %s --iq4-nl-bench | --q8-dot | --q8-windows | --q8-mixed PROMPT_ROUTES | "
+                     "[--group-cap N | --skew ROWS | --wide-phase "
                      "EXPERTS | "
                      "--types NAME[,NAME...]] [--arm woq|f16]\n",
                      argv[0]);
@@ -1715,7 +1758,7 @@ int main(int argc, char ** argv) {
     }
     // The flag states the arm and the environment decides it, so they must agree: a run that followed the environment
     // would pass on whichever arm it happened to give.
-    if (!iq4_bench && !q8_dot && !q8_windows) {
+    if (!diagnostic) {
         if (env_runs_nvfp4_woq() != g_nvfp4_woq) {
             std::fprintf(stderr,
                          "FAIL: --arm %s, but GGML_SYCL_MOE_PP_WOQ and GGML_SYCL_MOE_PP_WOQ_NVFP4 turn NVFP4's WOQ "
@@ -1738,8 +1781,8 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "SKIP: no usable SYCL GPU\n");
             return LLAMA_TEST_EXIT_SKIP;
         }
-        if (iq4_bench || q8_dot || q8_windows) {
-            return run_dequant_parity_checks({}, iq4_bench, q8_dot, q8_windows) ? 0 : 1;
+        if (diagnostic) {
+            return run_dequant_parity_checks({}, iq4_bench, q8_dot, q8_windows, mixed_routes) ? 0 : 1;
         }
         if (!ggml_backend_sycl_weights_evictable()) {
             std::fprintf(stderr,

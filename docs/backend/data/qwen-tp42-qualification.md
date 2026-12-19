@@ -429,6 +429,10 @@ labels, not proof of idleness. Neither switch qualifies for promotion.
 
 ### Two-region scheduling control (`1ivi`)
 
+**Superseded by `d412` below.** These timings used a pinned runtime chunk before
+host zones existed. That is not a production ring source. Neither the apparent
+order benefit nor the negligible observer cost carried over to direct copies.
+
 `test-moe-pp-batched-dequant --q8-windows` uses generated Q8_0 gate weights, not
 model files. Each pass submits 32 windows of 32 copies (1,114,112 bytes each) and
 32 dots per window, K=2048, N=512, 24 mapped rows. Three source sets rotate through
@@ -453,9 +457,50 @@ consumer mark or profiling read. Issuing the next copy **after submitting** the
 current readers instead of before them reduced mean unprofiled wall versus early by
 35.0% on B70 and 45.1% on B50. No host wait was added between windows.
 
-This isolates submission order, not the driver mechanism or copy service time.
-The fixture does not replay resident GEMMs, routing, scatter or per-expert lease
-lookup. It is not evidence for changing the default model path.
+This measures submission order with the old allocation, not the production ring.
+
+### Direct-copy controls and mixed replay (`d412`)
+
+On B70 both fixtures now require a pinned WEIGHT-zone owner and **zero** increase in
+`staged_h2d` inside each timed pass. The old pinned allocation preceded zone setup;
+`mem-ops.cpp::host_endpoint_owner_in_scope` rejects an owner without a host zone.
+The uncorrected mixed run also had multi-second submission times. Exclude it.
+
+`--q8-windows`, unprofiled, early 68.697 / 68.508 ms, late 68.886 / 68.638 ms,
+serial 115.370 / 113.293 ms. With compute profiling, early with consumer marks
+alone took 68.354 / 68.368 ms; adding the observer queue's producer marks raised
+that to 112.898 / 112.942 ms. The sum of inter-window dot gaps went from
+0.299 / 0.302 to 43.276 / 43.359 ms. Do not attribute `xx5d`'s marked gaps to
+unobserved execution. BCS was never profiled. This does not invalidate `o8wr`'s
+untraced observations, but it removes the fixture evidence for a causal order win.
+
+`test-moe-pp-batched-dequant --q8-mixed PROMPT_ROUTES` uses the archived `fayu`
+probe's `prompt-routes.bin` (SHA-256 `89c153b80d986b2c9269de10a4a5a74ff2313d430bc00f3bd2787283ce81493a`),
+not the plain model replay. Three full 512-token batches, layers 25–38, layer 25
+resident IDs 0–203. The capture gives 6927 staged experts and 161966 staged rows
+per projection. Synthetic weights and exactly representable activations allow an
+exact check of every routed result against the CPU batched kernel, including
+resident SOA dequant and grouped FP16 GEMMs. Per layer-batch, run CPU, early,
+late, late, early, CPU. Warm each mixed shape and the first all-host layer first.
+
+| Unprofiled wall ms, sums of layer-batches | CPU split | Early | Late |
+| --- | ---: | ---: | ---: |
+| 39 all-host | 1199.106 / 1277.463 | 1564.527 / 1563.979 | 1563.472 / 1564.525 |
+| 3 mixed | 30.690 / 34.573 | 52.957 / 53.027 | 53.119 / 53.066 |
+| Total | 1229.796 / 1312.036 | 1617.484 / 1617.006 | 1616.591 / 1617.591 |
+
+Each arm checked 528,482,304 floats, 699 windows including 27 without copies,
+96 resident GEMM calls and 20,781 copies (zero copies in the CPU arm). Early
+submission took 111.315 / 107.908 ms and late 107.330 / 105.369 ms, included in
+wall. In a separate compute-profiled run without producer marks, staged dots
+occupied 1473.2–1473.5 ms per arm. The 630 inter-window dot gaps within layer-batches
+totalled 61.3–61.5 ms, including intervening resident work. All four direct controls
+passed guards and exited zero, peak sampled backing below 10 GiB.
+
+This is a compute and copy comparison, not model wall. CPU split runs host rows on
+`CpuRowWorkers` with host inputs and outputs; the resident GPU work is common.
+The replay excludes activation transport, gather/scatter, placement and graph work.
+Each layer-batch drains before verification. No default change.
 
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
