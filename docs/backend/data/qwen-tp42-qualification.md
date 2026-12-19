@@ -268,6 +268,56 @@ Guard VALID and both process exits zero; layer 25 gate reported 33 staged expert
 already differed (max 0.167195, RMS 0.034668), with greedy changes at 91, 98 and 99.
 No speed claim. The fixture checks a small sample, not the packed outputs on the prompt.
 
+**Paired readback.** A separate B70 `prefill` replay of `oa1k`'s 1766 + 2 manifest
+(SYCL library `003e5d2968aa15f3a17bc4b141da1486d1a9d0de0893017482484fa1346df3f1`)
+checked the first full batch before ring reuse. For every deferred expert, read the AOS slot
+and packed output, quantize the original FP32 activation at the requested token and rank,
+and compare each column against the CPU dot. These synchronous reads are diagnostic only.
+Guard VALID, exits zero, peak sampled backing 22.10 GiB, 42 ring / 28 CPU, 699 windows,
+zero misses. Both full-vocabulary logit rows matched the **rejected** plain dot run.
+
+| Layer | Staged IDs per projection | Routed rows | Gate / up / down values checked | Mismatches |
+| --- | ---: | ---: | ---: | ---: |
+| 25 | 33 | 713 | 365056 / 365056 / 1460224 | 0 |
+| 26 | 182 | 4096 | 2097152 / 2097152 / 8388608 | 0 |
+
+The direct dots matched on those inputs, not necessarily on every layer. Against the
+exchange capture, residuals through layer 24 and layer-25 ranked IDs still matched.
+At layer 25, **19 of 81 resident-only rows now changed** (max 1.460314e-6), besides all
+431 rows touching staged experts. The original ring and CPU split agreed on all 81.
+The first dot version split oneDNN batches wherever a staged slot interrupted them.
+Reconstructing layer 25 from the captured IDs with `moe_pp_pack_gemm_groups` and 34-expert
+phases gives 32 resident GEMM submissions instead of 10 in batch 0. Of 114 active resident
+experts, 111 changed padded row count or batch size. This identifies a second variable,
+not proof of a particular oneDNN kernel's rounding behavior.
+
+### Preserve the resident batches (fayu)
+
+**B70 numerical pass, no prompt speed win.** Keep resident experts in their original
+ID order before sorting by row count, pack them alone as in the CPU split, then append
+one unpadded output range per staged expert. The scatter table covers both parts, but
+only the resident groups go to oneDNN. For the three full 512-token batches, replaying
+the captured layer-25 IDs through the host packer reproduced the split's padded row count
+and batch size for all 114 / 119 / 124 active resident experts. The first gate reported
+114 resident experts in seven row groups plus 33 staged. The paired readbacks were removed.
+
+`GGML_SYCL_MOE_EXEC_LATE_CLAIM=1 GGML_SYCL_MOE_PP_Q8_0_STAGED_DOT=1`, otherwise the
+same plain 1766 + 128 replay. SYCL library SHA-256
+`6f4b6ba7debcc4210de9e121bb55c8ffc3137d767157f0cee2e5780c97931d52`. Guard VALID,
+exits and comparator zero, peak sampled backing 22.11 GiB, context 1048576, 6604 device
+triplets, 42 ring / 28 CPU, 699 windows, 22060 MiB, zero misses. All 31,784,960 floats
+matched the reference byte for byte (`rows.bin` SHA-256 `7c63ba94` above). Plain mode
+does not capture intermediate layers. This does not establish parity on other placements,
+CPU dot implementations, devices or prompts.
+
+First logits took 10.329 s versus the reference's 8.316 s; through 128 predictions,
+18.766 s versus 16.217 s, excluding startup. These are separate observations, not an
+interleaved benchmark. Keep both switches off by default. The direct dot recomputes
+activation quantization for each output tile and submits one kernel per staged expert.
+With neither switch set on the same library, Mistral B70 counted through 10 and GPT-OSS
+B50 gave one exact `1, 2, 3, 4, 5` answer line (embedded template, medium effort, zero
+budget). Both controls had VALID guards and zero exits.
+
 ### Capture and profiler controls
 
 The capture build's SYCL library SHA-256 is
