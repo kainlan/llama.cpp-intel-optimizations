@@ -784,6 +784,81 @@ static inline moe_stream_loan_step moe_stream_loan_on_short_reserve(moe_stream_l
     return moe_stream_loan_step::REQUEST;
 }
 
+// Only the packed hybrid uses this bound; the ordinary stream policy is unchanged.
+static inline bool moe_stream_q8_batch(uint32_t tokens) {
+    return tokens >= 128 && tokens <= 512;
+}
+
+static inline size_t moe_stream_q8_gpu_target(size_t rows) {
+    return (rows * 67 + 99) / 100;
+}
+
+struct moe_stream_q8_split {
+    size_t touched     = 0;
+    size_t gpu_experts = 0;
+    size_t gpu_rows    = 0;
+};
+
+// Count only the already captured ids. The stream decision never retains a pointer to the snapshot.
+static inline moe_stream_q8_split moe_stream_q8_tail_split(const std::vector<int32_t> & ids, uint32_t tokens) {
+    if (!moe_stream_q8_batch(tokens) || tokens == 512 || ids.size() != tokens * 8) {
+        return {};
+    }
+    uint32_t            counts[256] = {};
+    uint32_t            last[256]   = {};
+    moe_stream_q8_split split;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const auto     id    = static_cast<uint32_t>(ids[i]);
+        const uint32_t token = 1 + i / 8;
+        if (id >= 256 || last[id] == token) {
+            return {};
+        }
+        last[id] = token;
+        split.touched += counts[id]++ == 0;
+    }
+    std::sort(counts, counts + 256, [](uint32_t a, uint32_t b) { return a > b; });
+    while (split.gpu_rows < moe_stream_q8_gpu_target(ids.size())) {
+        split.gpu_rows += counts[split.gpu_experts++];
+    }
+    return split;
+}
+
+// Full-ring pricing charges every touched matrix to PCIe. A packed tail transfers only the
+// prefix weights. Charge both input directions at the probed link rate, outside the overlap.
+static inline moe_exec_decision moe_stream_q8_tail_weigh(const moe_exec_layer_inputs & in,
+                                                         const moe_exec_rates &        rates,
+                                                         const moe_stream_q8_split &   split) {
+    auto d = moe_exec_weigh(in, rates, moe_exec_policy::AUTO);
+    if (d.reason != moe_exec_reason::CHEAPER) {
+        return d;
+    }
+    const size_t rows = size_t(in.n_tokens) * in.n_expert_used;
+    if (!split.gpu_experts || split.gpu_experts >= split.touched || split.touched > size_t(in.n_expert) ||
+        !split.gpu_rows || split.gpu_rows >= rows) {
+        d.choice = moe_exec_choice::CPU;
+        d.reason = moe_exec_reason::DECLINED;
+        return d;
+    }
+    const double bytes = double(in.host_expert_bytes) / in.n_expert;
+    const double ops   = moe_exec_layer_gflop(in) * 1e6 / rows;
+    const auto   cpu   = [&](size_t experts, size_t n) {
+        return std::max(bytes * experts / (rates.cpu_gbps * 1e3), ops * n / rates.cpu_gflops) + rates.cpu_fixed_us;
+    };
+    // Use the conservative per-row seed, not the much higher FP16 GEMM rate, for direct dots.
+    const double link = rates.h2d_gbps * 1e3;
+    const double gpu  = bytes * split.gpu_experts / link + rates.dev_fixed_us +
+                       ops * split.gpu_rows / std::min(rates.dev_gflops, MOE_EXEC_DEV_GFLOPS_PER_ROW_SEED);
+    const size_t suffix = rows - split.gpu_rows;
+    // Gate and up each download one input per token; down downloads one per route.
+    const size_t floats = 2 * 2048 * in.n_tokens + 512 * rows + (2 * 512 + 2048) * suffix;
+    d.p_touch           = double(split.touched) / in.n_expert;
+    d.regime            = moe_exec_regime::ROUTED_ONLY;
+    d.t_cpu_us          = cpu(split.touched, rows);
+    d.t_ring_us         = std::max(cpu(split.touched - split.gpu_experts, suffix), gpu) + floats * sizeof(float) / link;
+    d.choice            = d.t_ring_us < d.t_cpu_us ? moe_exec_choice::RING : moe_exec_choice::CPU;
+    return d;
+}
+
 // What begin_layer and window_begin need beyond their plan, cache and queue: the op's shape for the cost model, the
 // backend's one policy and decision log (ggml_sycl_moe_exec_config(), ggml_sycl_moe_exec_log()), and two answers only
 // the graph has, from the backend's MUL_MAT_ID scan: the host AOS lease of one of a layer's experts (keyed from that
@@ -815,13 +890,15 @@ struct moe_stream_op {
     // Opt-in only. The caller owns this immutable publication; never retain its graph or tensors.
     std::weak_ptr<const placement_plan> late_plan;
     bool q8_hybrid = false;  // automatic policy only; never override an explicit CPU or ring decision
+    moe_stream_q8_split q8_tail;
 };
 
 // A partially resident layer needs its existing device GEMM grouping and CPU island.
 // Require all three roles to be streamable, not just a host entry for each expert.
 static inline bool moe_stream_q8_hybrid_layer(const moe_stream_layer_info & li, const moe_stream_op & op) {
-    return op.q8_hybrid && op.policy == moe_exec_policy::AUTO && op.n_tokens == 512 && op.n_expert == 256 &&
-           op.n_expert_used == 8 && li.n_host_experts == op.n_expert && li.n_streamable == 3 * op.n_expert &&
+    return op.q8_hybrid && op.policy == moe_exec_policy::AUTO && moe_stream_q8_batch(op.n_tokens) &&
+           op.n_expert == 256 && op.n_expert_used == 8 && li.n_host_experts == op.n_expert &&
+           li.n_streamable == 3 * op.n_expert &&
            li.role_items[detail::moe_stream_role_slot(expert_tensor_role::GATE)] == op.n_expert &&
            li.role_items[detail::moe_stream_role_slot(expert_tensor_role::UP)] == op.n_expert &&
            li.role_items[detail::moe_stream_role_slot(expert_tensor_role::DOWN)] == op.n_expert &&

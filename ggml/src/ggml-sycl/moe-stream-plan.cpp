@@ -572,8 +572,13 @@ moe_exec_decision moe_stream_phase::weigh(const moe_stream_layer_info & li, cons
     const double         probed_h2d_gbps = ggml_sycl_h2d_probed_gbps(device_);
     const moe_exec_rates r =
         moe_stream_rates_assemble(li.host_mix, record_valid_ ? &record_ : nullptr, probed_h2d_gbps, moe_stream_getenv);
-    if (op.q8_hybrid && op.policy == moe_exec_policy::AUTO && !moe_stream_q8_hybrid_layer(li, op)) {
-        return moe_exec_weigh(in, r, moe_exec_policy::CPU);
+    if (op.q8_hybrid && op.policy == moe_exec_policy::AUTO) {
+        if (!moe_stream_q8_hybrid_layer(li, op)) {
+            return moe_exec_weigh(in, r, moe_exec_policy::CPU);
+        }
+        if (op.n_tokens < 512) {
+            return moe_stream_q8_tail_weigh(in, r, op.q8_tail);
+        }
     }
     return moe_exec_weigh(in, r, op.policy);
 }

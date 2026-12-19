@@ -204,6 +204,10 @@ ADMIT_BRANCH = "if (ne12 != 1)"
 BEGIN_CALL = "moe_stream->begin_layer("
 BEGIN_ARGS = "stream_call.layer, *stream_call.plan, ctx.device, *ctx.stream(), stream_call.op"
 BEGIN_GUARD = "if (ids->ne[1] > 1 && ggml_sycl_moe_stream_prepare(ctx, src0, ids, stream_call)) {"
+TAIL_SPLIT = ("if (stream_call.op.q8_hybrid && stream_call.op.n_tokens < 512) { "
+              "stream_call.op.q8_tail = ggml_sycl::moe_stream_q8_tail_split(prompt_ids_snapshot, "
+              "stream_call.op.n_tokens); }")
+BEGIN_PREFIX = BEGIN_GUARD + " " + TAIL_SPLIT
 GRAPH_SINK = 'throw ggml_sycl_fallback_error("MUL_MAT_ID retained prompt batch cannot enter graph sink");'
 SNAPSHOT = "prompt_ids_snapshot = prompt_ids_entry.host_ids;"
 HYBRID_WITH_PLAN = "const bool moe_hybrid_with_plan ="
@@ -247,7 +251,7 @@ def claim_begin_layer_once_in_prompt_branch(sycl: str) -> bool:
     if call_at < 0:
         return False
     args = call_args(branch[call_at:], BEGIN_CALL)
-    return (ordered(branch[:call_at], "ctx.moe_graphs_disabled_once = true;", GRAPH_SINK, SNAPSHOT, BEGIN_GUARD)
+    return (ordered(branch[:call_at], "ctx.moe_graphs_disabled_once = true;", GRAPH_SINK, SNAPSHOT, BEGIN_PREFIX)
             and bool(args) and args[0] == BEGIN_ARGS and ordered(b, BEGIN_CALL, HYBRID_WITH_PLAN))
 
 
@@ -256,7 +260,7 @@ def test_begin_layer_once_in_prompt_branch():
         "ggml/src/ggml-sycl/ggml-sycl.cpp: body of ggml_sycl_mul_mat_id (the admission branch holds the "
         "begin_layer call)",
         body(norm(SYCL), MMID_SIG),
-        BEGIN_CALL, ADMIT_BRANCH + " {", "ctx.moe_graphs_disabled_once = true;", GRAPH_SINK, SNAPSHOT, BEGIN_GUARD,
+        BEGIN_CALL, ADMIT_BRANCH + " {", "ctx.moe_graphs_disabled_once = true;", GRAPH_SINK, SNAPSHOT, BEGIN_PREFIX,
         HYBRID_WITH_PLAN,
         signature=MMID_SIG)
 
@@ -270,11 +274,12 @@ def test_begin_layer_mutants():
     assert not claim_begin_layer_once_in_prompt_branch(mutate(SYCL, stmt, stmt + " " + stmt))
     # the guard dropped
     assert not claim_begin_layer_once_in_prompt_branch(mutate(SYCL, BEGIN_GUARD, "{"))
+    assert not claim_begin_layer_once_in_prompt_branch(mutate(SYCL, TAIL_SPLIT, ""))
     # consulted before the graph-sink refusal: a recorded graph could capture the ring copies
-    moved = mutate(SYCL, GRAPH_SINK, stmt + " " + GRAPH_SINK).replace(BEGIN_GUARD + " " + stmt, BEGIN_GUARD, 1)
+    moved = mutate(SYCL, GRAPH_SINK, stmt + " " + GRAPH_SINK).replace(BEGIN_PREFIX + " " + stmt, BEGIN_PREFIX, 1)
     assert not claim_begin_layer_once_in_prompt_branch(moved)
     # consulted after moe_hybrid_with_plan is computed
-    late = mutate(SYCL, BEGIN_GUARD + " " + stmt, BEGIN_GUARD)
+    late = mutate(SYCL, BEGIN_PREFIX + " " + stmt, BEGIN_PREFIX)
     late = late.replace(HYBRID_WITH_PLAN, stmt + " " + HYBRID_WITH_PLAN, 1)
     assert not claim_begin_layer_once_in_prompt_branch(late)
     # the cache or the ids passed again, which begin_layer does not read

@@ -854,7 +854,11 @@ static void test_hybrid_layer() {
     CHECK(!eligible());
     op.policy   = moe_exec_policy::AUTO;
     op.n_tokens = 230;
-    CHECK(!eligible());
+    CHECK(eligible());
+    for (uint32_t tokens : { 1u, 127u, 128u, 511u, 513u }) {
+        op.n_tokens = tokens;
+        CHECK(eligible() == (tokens == 128 || tokens == 511));
+    }
     op.n_tokens = 512;
     --li.n_host_experts;
     CHECK(!eligible());
@@ -881,7 +885,56 @@ static void test_hybrid_layer() {
     CHECK(!req.matches_prediction({ 7, 12 }));
 }
 
+static void test_hybrid_tail() {
+    // 128 tokens: four experts on every token, four more alternating across 16 groups.
+    std::vector<int32_t> ids;
+    for (int t = 0; t < 128; ++t) {
+        for (int rank = 0; rank < 8; ++rank) {
+            ids.push_back(rank < 4 ? rank : rank + 4 * (t % 16));
+        }
+    }
+    const auto split = ggml_sycl::moe_stream_q8_tail_split(ids, 128);
+    CHECK(split.touched == 68);
+    CHECK(split.gpu_experts == 26);
+    CHECK(split.gpu_rows == 688);
+    CHECK(!ggml_sycl::moe_stream_q8_tail_split(ids, 129).gpu_rows);
+    auto bad = ids;
+    bad[3]   = 256;
+    CHECK(!ggml_sycl::moe_stream_q8_tail_split(bad, 128).gpu_rows);
+    bad[3] = -1;
+    CHECK(!ggml_sycl::moe_stream_q8_tail_split(bad, 128).gpu_rows);
+    bad[3] = bad[2];
+    CHECK(!ggml_sycl::moe_stream_q8_tail_split(bad, 128).gpu_rows);
+
+    ggml_sycl::moe_exec_layer_inputs in{};
+    in.n_tokens = 128;
+    in.n_expert = in.n_host_experts = 256;
+    in.n_expert_used                = 8;
+    in.kn_per_expert                = 3 * 2048 * 512;
+    in.stage_unit_bytes_max         = 2048 * 512 / 32 * 34;
+    in.host_expert_bytes            = 3 * 256 * in.stage_unit_bytes_max;
+    in.ring_bytes_free              = in.stage_unit_bytes_max;
+    moe_exec_rates rates            = ggml_sycl::moe_exec_rates_seed({
+        { GGML_TYPE_Q8_0, in.host_expert_bytes }
+    });
+    rates.h2d_gbps                  = 24;
+    auto weigh                      = [&]() {
+        return ggml_sycl::moe_stream_q8_tail_weigh(in, rates, split);
+    };
+    CHECK(weigh().choice == moe_exec_choice::RING);
+    CHECK(weigh().regime == moe_exec_regime::ROUTED_ONLY);
+    CHECK(weigh().p_touch == 68.0 / 256);
+    CHECK(ggml_sycl::moe_stream_q8_tail_weigh(in, rates, {}).choice == moe_exec_choice::CPU);
+    rates.h2d_gbps = 1;
+    CHECK(weigh().choice == moe_exec_choice::CPU);
+    rates.h2d_gbps     = 24;
+    in.ring_bytes_free = in.stage_unit_bytes_max - 1;
+    CHECK(weigh().choice == moe_exec_choice::CPU);
+    CHECK(weigh().reason == ggml_sycl::moe_exec_reason::RING_UNAVAILABLE);
+}
+
 int main() {
+    test_hybrid_tail();
     test_hybrid_layer();
     test_graph_split_claims();
     // ---- the stage table's key: (layer << 32) | (expert << 8) | role ----

@@ -589,11 +589,11 @@ local archive `.codescout/measurements/tp42-6ev2/`. No model execution.
 
 ### Concurrent Q8 prompt execution (`8hrs`)
 
-`GGML_SYCL_MOE_PP_Q8_0_HYBRID=1` runs the `6ev2` candidate in the model. It
-requires single-device AUTO, 512 tokens, top 8 of 256, and Q8_0 projections
+At `03f80b2294`, `GGML_SYCL_MOE_PP_Q8_0_HYBRID=1` ran the `6ev2` candidate
+with single-device AUTO, 512 tokens, top 8 of 256, and Q8_0 projections
 2048 × 512 or 512 × 2048. Only all-host gate/up/down layers chosen for the ring
 qualify. The mixed layer keeps its resident groups and CPU island. The final
-230-token batch and decode do not take this path.
+230-token batch and decode did not take this path in `8hrs`.
 
 Sort by routed rows, breaking ties by expert ID. Send whole experts through the
 first 67% of rows to the device. Queue one full input copy for the CPU workers
@@ -634,6 +634,36 @@ inner and outer exits zero. Local evidence: `.codescout/measurements/tp42-8hrs/`
 and prediction 128 0.359 s earlier (2.1%) than the default in these runs. Startup
 and later intervals varied too. These are single observations, not a throughput
 baseline or evidence that a particular prefetch order or split is optimal.
+
+### Price the packed prompt tail (`ceu4`)
+
+The same opt-in now considers 128–511 tokens using the existing host ID snapshot.
+The 512-token decision is unchanged on B70. Estimate CPU time from touched
+weights and routed work. Compare it with the slower of CPU suffix and device
+prefix, plus the input downloads and packed result uploads. Charge prefix
+weights at the probed link rate and cap direct-dot compute at the per-row seed.
+This is an admission estimate, not a measurement of concurrent device time.
+Missing, malformed or duplicate routes within a token cannot authorize a split.
+
+In the `fayu` capture, the final 230 tokens touched 117–171 experts per all-host
+layer (26–38). The smallest whole-expert prefix covering 67% took 20–40 experts,
+362 of 1927 touched expert triplets overall. It covered 16138 of 23920 routes.
+Layer 26's gate, up and down each reported 37 GPU experts, 1241 GPU rows, 599 CPU
+rows in the actual replay. Across the prompt: 52 ring / 18 CPU layer-batches,
+5268 MiB, 216 windows, 52 exposed, zero misses. The extra 1150 MiB agrees with
+362 × 3 × 1.0625 MiB to the precision of the summaries.
+
+Same B70 plain replay as `8hrs`, hybrid alone, 10 host KV layers. Startup 100.323 s,
+first logits **7.804 s**, cumulative 32 / 128 **10.237 / 15.976 s**, later median
+59.730 ms. All 31,784,960 logits byte-identical to the reference. Peak sampled
+backing 24.44 GiB. Compared with checked prefetch above, first logits arrived
+0.485 s earlier, but the observations were not interleaved and do not isolate
+the tail's effect. Keep opt-in.
+
+SYCL library `18094e868b51b54f506bb70bbea6849740d05ecf35fd662d422f463589cb090c`
+also passed B70 Mistral through 10 and B50 GPT-OSS (embedded template, medium
+effort, zero budget, one exact answer line). All three guards VALID, inner and
+outer exits zero. Local evidence: `.codescout/measurements/tp42-ceu4/`.
 
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 

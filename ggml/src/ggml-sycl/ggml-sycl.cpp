@@ -41069,7 +41069,8 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
     }();
     call.op.q8_hybrid = hybrid && call.op.policy == ggml_sycl::moe_exec_policy::AUTO && !call.plan->multi_device &&
                         src0->type == GGML_TYPE_Q8_0 && call.op.n_expert == 256 && call.op.n_expert_used == 8 &&
-                        call.op.n_tokens == 512 &&
+                        ggml_sycl::moe_stream_q8_batch(call.op.n_tokens) &&
+                        ggml_sycl::pp_q8_dot_supported(ggml_sycl_info().devices[ctx.device].xmx_caps, 2048 / QK8_0) &&
                         ((src0->ne[0] == 2048 && src0->ne[1] == 512) || (src0->ne[0] == 512 && src0->ne[1] == 2048));
     if (late_claim || call.op.q8_hybrid) {
         call.op.late_plan = call.plan;
@@ -95928,6 +95929,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         // this op where the ring can be given back. The resolved-batch builds below read the stage table through the
         // STAGED_RING route (llama.cpp-o9uw).
         if (ids->ne[1] > 1 && ggml_sycl_moe_stream_prepare(ctx, src0, ids, stream_call)) {
+            if (stream_call.op.q8_hybrid && stream_call.op.n_tokens < 512) {
+                stream_call.op.q8_tail =
+                    ggml_sycl::moe_stream_q8_tail_split(prompt_ids_snapshot, stream_call.op.n_tokens);
+            }
             ctx.moe_stream->begin_layer(stream_call.layer, *stream_call.plan, ctx.device, *ctx.stream(),
                                         stream_call.op);
             ggml_sycl_moe_stream_release_payload(ctx);
@@ -103297,7 +103302,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                       });
             const size_t resident_count   = resident_end - active_experts.begin();
             const bool   hybrid_candidate = staged_dot && stream_call.op.q8_hybrid && !resident_count &&
-                                          !pp_split_host_rows && row_maps_total == 4096;
+                                          !pp_split_host_rows && row_maps_total == size_t(stream_call.op.n_tokens) * 8;
             if (hybrid_candidate) {
                 // One full matrix per copy: send the most reused experts to the ring first.
                 std::stable_sort(active_experts.begin(), active_experts.end(), [](const auto & a, const auto & b) {
@@ -103663,7 +103668,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             auto &                          hybrid_pool    = g_cpu_expert_pools[ctx.device];
             auto                            prepare_hybrid = [&]() -> size_t {
                 if (!hybrid_pool.is_active() || !hybrid_dst.valid() || !stream->is_in_order() ||
-                    moe_cpu_job_stream_recording(*stream) || ne12 != 512 || src1->ne[3] != 1 ||
+                    moe_cpu_job_stream_recording(*stream) || ne12 != stream_call.op.n_tokens || src1->ne[3] != 1 ||
                     (ne11 != 1 && ne11 != 8) || nb12 != size_t(ne11) * nb11 ||
                     !ggml_sycl_ensure_tensor_storage_handle(src1, ctx.device, &hybrid_src, "Q8 hybrid", "src1") ||
                     hybrid_src.owner != ctx.device) {
@@ -103679,7 +103684,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     return 0;
                 }
                 size_t first = 0;
-                while (first < active_count && pack.slot_base_row[first] * 100 < row_maps_total * 67) {
+                while (first < active_count &&
+                       pack.slot_base_row[first] < ggml_sycl::moe_stream_q8_gpu_target(row_maps_total)) {
                     ++first;
                 }
                 if (!first || first == active_count) {
@@ -104770,11 +104776,13 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 const auto joined = moe_cpu_job_join_on_queue(*stream, std::move(hybrid_job), {});
                 ggml_sycl::mem_copy_async(hybrid_dst, pack.slot_base_row[hybrid_first] * nb1, hybrid_y, 0,
                                           pp_split_host_rows * nb1, *stream, { joined });
-                static std::atomic<unsigned> reports{ 0 };
-                if (reports.fetch_add(1, std::memory_order_relaxed) < 3 || ggml_sycl_moe_exec_config().trace) {
-                    GGML_LOG_WARN("[MOE-Q8-HYBRID] tensor=%s gpu_experts=%zu gpu_rows=%zu cpu_rows=%zu misses=%u\n",
-                                  src0->name, active_count, row_maps_total - pp_split_host_rows, pp_split_host_rows,
-                                  pp_window_misses);
+                static std::atomic<unsigned> reports[2]{};
+                if (reports[ne12 < 512].fetch_add(1, std::memory_order_relaxed) < 3 ||
+                    ggml_sycl_moe_exec_config().trace) {
+                    GGML_LOG_WARN(
+                        "[MOE-Q8-HYBRID] tensor=%s gpu_experts=%zu gpu_rows=%zu cpu_rows=%zu misses=%u tokens=%u\n",
+                        src0->name, active_count, row_maps_total - pp_split_host_rows, pp_split_host_rows,
+                        pp_window_misses, stream_call.op.n_tokens);
                 }
             }
             for (size_t i = 0; i < active_experts.size(); ++i) {
