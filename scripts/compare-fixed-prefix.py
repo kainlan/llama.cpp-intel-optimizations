@@ -7,7 +7,9 @@ that of the last input token, not the predicted token. See docs/backend/fixed-pr
 
 import argparse
 import array
+import hashlib
 import json
+import re
 import math
 import statistics
 import sys
@@ -24,8 +26,14 @@ def check_ids(ids, size, name):
             f'invalid {name} IDs')
 
 
+def unique_fields(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'duplicate JSON field')
+    return result
+
+
 def manifest(path, replay):
-    doc = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+    doc = json.loads((path / 'manifest.json').read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
     require(type(doc['version']) is int and doc['version'] == 1 and doc['replay'] is replay,
             f'{path}: wrong format or arm')
     s = doc['settings']
@@ -40,6 +48,10 @@ def manifest(path, replay):
     else:
         require(s['width'] == s['used'] == s['experts'] == 0, 'unexpected trace shape')
     check_ids(s['prompt'], s['vocab'], 'prompt')
+    if 'prefill_rows' in s:
+        rows = s['prefill_rows']
+        require(type(rows) is int and rows == min(len(s['prompt']), s['ubatch']) and s['layers'] >= 2,
+                'invalid prefill shape')
     for key in ('targets', 'greedy'):
         check_ids(doc[key], s['vocab'], key)
     steps = len(doc['targets'])
@@ -135,8 +147,6 @@ def compare_prefill(ref, arm, settings):
         require(not any(path.exists() for path in paths), 'unexpected prefill data')
         return None
     rows, layers, width = settings['prefill_rows'], settings['layers'], settings['width']
-    require(type(rows) is int and rows == min(len(settings['prompt']), settings['ubatch']) and layers >= 2,
-            'invalid prefill shape')
     require(all(path.stat().st_size == 4 * rows * width * (layers - 1) for path in paths),
             'truncated or trailing prefill data')
     # The final layer can be cropped to zero rows. Compare in graph order before the tail,
@@ -170,12 +180,42 @@ def timing(doc):
             'later_p95': later[95 * len(later) // 100] if later else None}
 
 
-def compare(ref, arm):
+def evidence(path, settings, mode):
+    observed = 'prefill' if 'prefill_rows' in settings else 'layers' if settings['layers'] else 'plain'
+    require(mode == observed, f'{path}: expected {mode} capture, got {observed}')
+    doc = json.loads((path / 'evidence.json').read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
+    fields = {'build', 'prompt', 'placement', 'instrumentation', 'manifest'}
+    require(type(doc) is dict and doc.keys() == fields | {'shards'}, f'{path}: invalid evidence fields')
+    require(type(doc['shards']) is list and doc['shards'], f'{path}: expected ordered shard digests')
+    for digest in [doc[key] for key in fields] + doc['shards']:
+        require(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest), f'{path}: invalid SHA-256')
+    require(doc.pop('manifest') == hashlib.sha256((path / 'manifest.json').read_bytes()).hexdigest(),
+            f'{path}: evidence does not belong to capture')
+    return doc
+
+
+def same_bytes(left, right):
+    # Do not use metadata-based comparisons: equal-sized files can also have the same mtime.
+    with left.open('rb') as a, right.open('rb') as b:
+        while True:
+            chunk = a.read(1024 * 1024)
+            if chunk != b.read(1024 * 1024):
+                return False
+            if not chunk:
+                return True
+
+
+def compare(ref, arm, qualify=None):
     left = manifest(ref, False)
     right = manifest(arm, True)
     for key in ('settings', 'targets', 'eog'):
         require(left[key] == right[key], f'different {key}: not a matched replay')
     s = left['settings']
+    if qualify:
+        reference = evidence(ref, s, qualify)
+        candidate = evidence(arm, right['settings'], qualify)
+        for key in reference:
+            require(reference[key] == candidate[key], f'different {key}: not a matched replay')
     report = {'first_flip': None, 'first_logit_delta': None, 'first_layer_delta': None, 'first_route_delta': None,
               'layers_observed': bool(s['layers']), 'eog': left['eog'], 'steps': []}
     report['timing_us'] = {'reference': timing(left), 'candidate': timing(right)}
@@ -183,6 +223,14 @@ def compare(ref, arm):
     report['first_prompt_route_delta'], last = compare_prompt_routes(ref, arm, s, report)
     report['prompt_routes_observed'] = last is not None
     require(last is not None or 'prefill_rows' not in s, 'missing prefill route history')
+    if qualify:
+        require(qualify == 'plain' or last is not None, 'qualification requires prompt routes')
+        files = ['rows.bin']
+        if last is not None:
+            files.append('prompt-routes.bin')
+        if qualify == 'prefill':
+            files.append('prefill.bin')
+        report['exact_files'] = {name: same_bytes(ref / name, arm / name) for name in files}
     with (ref / 'rows.bin').open('rb') as a, (arm / 'rows.bin').open('rb') as b:
         for i, target in enumerate(left['targets']):
             x, y = read(a, s['vocab']), read(b, s['vocab'])
@@ -219,13 +267,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('reference', type=Path)
     parser.add_argument('candidate', type=Path)
+    parser.add_argument('--qualify', choices=('plain', 'layers', 'prefill'),
+                        help='require matched evidence.json and byte-identical files for this capture mode')
     args = parser.parse_args()
     try:
-        report = compare(args.reference, args.candidate)
-    except (ValueError, KeyError, TypeError, EOFError, OSError, OverflowError) as error:
+        report = compare(args.reference, args.candidate, args.qualify)
+    except (ValueError, KeyError, TypeError, EOFError, OSError, OverflowError, RecursionError) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, allow_nan=False))
-    return int(any(value is not None for name, value in report.items() if name.startswith('first_')))
+    drift = any(value is not None for name, value in report.items() if name.startswith('first_'))
+    return int(drift or not all(report.get('exact_files', {}).values()))
 
 
 if __name__ == '__main__':

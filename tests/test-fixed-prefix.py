@@ -1,5 +1,6 @@
 """Offline fixture gate: no model, llama binary, device discovery or third-party math."""
 
+import hashlib
 import json
 import math
 import struct
@@ -30,13 +31,95 @@ def capture(path, *, replay=False, flip=False, layers=False):
     return path
 
 
-def compare(ref, arm, rc):
-    run = subprocess.run([sys.executable, str(SCRIPT), str(ref), str(arm)], capture_output=True, text=True, check=False)
+def compare(ref, arm, rc, *options):
+    run = subprocess.run([sys.executable, str(SCRIPT), str(ref), str(arm), *options],
+                         capture_output=True, text=True, check=False)
     assert run.returncode == rc, run.stderr + run.stdout
     if rc == 2:
         assert not run.stdout and 'error:' in run.stderr and 'Traceback' not in run.stderr
         return {}
     return json.loads(run.stdout)
+
+
+def record_evidence(directory, **changes):
+    evidence = {key: hashlib.sha256(key.encode()).hexdigest()
+                for key in ('build', 'prompt', 'placement', 'instrumentation')}
+    evidence['shards'] = ['a' * 64, 'b' * 64]
+    evidence['manifest'] = hashlib.sha256((directory / 'manifest.json').read_bytes()).hexdigest()
+    evidence.update(changes)
+    (directory / 'evidence.json').write_text(json.dumps(evidence))
+
+
+def test_byte_gate_not_just_numeric_equality(tmp_path):
+    ref = capture(tmp_path / 'ref')
+    arm = capture(tmp_path / 'arm', replay=True)
+    for path in (ref, arm):
+        record_evidence(path)
+    strict = ('--qualify', 'plain')
+    assert compare(ref, arm, 0, *strict)['exact_files'] == {'rows.bin': True}
+    with (arm / 'rows.bin').open('r+b') as data:
+        data.seek(8)
+        data.write(struct.pack('<f', -0.0))
+    assert compare(ref, arm, 0)['first_logit_delta'] is None  # legacy numeric mode
+    report = compare(ref, arm, 1, *strict)
+    assert report['exact_files'] == {'rows.bin': False} and not report['prompt_routes_observed']
+    compare(ref, arm, 2, '--qualify', 'layers')
+
+
+def test_evidence_must_match_and_belong_to_capture(tmp_path):
+    ref = capture(tmp_path / 'ref')
+    arm = capture(tmp_path / 'arm', replay=True)
+    strict = ('--qualify', 'plain')
+    compare(ref, arm, 2, *strict)
+    record_evidence(ref)
+    for key in ('build', 'prompt', 'placement', 'instrumentation', 'manifest'):
+        record_evidence(arm, **{key: 'c' * 64})
+        compare(ref, arm, 2, *strict)
+    for shards in ([], ['b' * 64, 'a' * 64], ['a' * 64], [None]):
+        record_evidence(arm, shards=shards)
+        compare(ref, arm, 2, *strict)
+    for path in (ref, arm):
+        record_evidence(path, placement='unknown')
+    compare(ref, arm, 2, *strict)
+    for path in (ref, arm):
+        record_evidence(path)
+    compare(ref, arm, 0, *strict)
+    (arm / 'evidence.json').write_bytes((ref / 'evidence.json').read_bytes())
+    compare(ref, arm, 2, *strict)
+
+
+def test_ambiguous_capture_evidence(tmp_path):
+    ref = capture(tmp_path / 'ref')
+    arm = capture(tmp_path / 'arm', replay=True)
+    record_evidence(ref)
+    record_evidence(arm)
+    strict = ('--qualify', 'plain')
+    sidecar = arm / 'evidence.json'
+    original = sidecar.read_text()
+    for bad in ('{"prompt":"' + 'c' * 64 + '",' + original[1:], '[' * 20000 + ']' * 20000):
+        sidecar.write_text(bad)
+        compare(ref, arm, 2, *strict)
+    manifest = arm / 'manifest.json'
+    manifest.write_text('{"replay":false,' + manifest.read_text()[1:])
+    record_evidence(arm)
+    compare(ref, arm, 2, *strict)
+
+
+def test_route_gate_requires_ordered_observations(tmp_path):
+    ref = capture(tmp_path / 'ref', layers=True)
+    arm = capture(tmp_path / 'arm', replay=True, layers=True)
+    for path in (ref, arm):
+        record_evidence(path)
+    strict = ('--qualify', 'layers')
+    assert not compare(ref, arm, 0)['prompt_routes_observed']
+    compare(ref, arm, 2, *strict)
+    for path in (ref, arm):
+        (path / 'prompt-routes.bin').write_bytes(struct.pack('<8i', 1, 2, -1, -1, 0, 3, 1, 3))
+    compare(ref, arm, 2, '--qualify', 'plain')
+    compare(ref, arm, 2, '--qualify', 'prefill')
+    assert compare(ref, arm, 0, *strict)['exact_files']['prompt-routes.bin']
+    (arm / 'prompt-routes.bin').write_bytes(struct.pack('<8i', 2, 1, -1, -1, 0, 3, 1, 3))
+    assert not compare(ref, arm, 1, *strict)['exact_files']['prompt-routes.bin']
 
 
 def test_elapsed_evidence(tmp_path):
@@ -93,6 +176,20 @@ def test_prefill_residual_history(tmp_path):
     compare(ref, arm, 2)
     b.write_bytes(a.read_bytes())
     assert compare(ref, arm, 0)['first_prefill_delta'] is None
+    for path in (ref, arm):
+        record_evidence(path)
+    assert compare(ref, arm, 0, '--qualify', 'prefill')['exact_files']['prefill.bin']
+    manifest = arm / 'manifest.json'
+    original_manifest = manifest.read_text()
+    malformed = json.loads(original_manifest)
+    malformed['settings']['prefill_rows'] = 2.0
+    manifest.write_text(json.dumps(malformed))
+    record_evidence(arm)
+    compare(ref, arm, 2, '--qualify', 'prefill')
+    manifest.write_text(original_manifest)
+    record_evidence(arm)
+    b.write_bytes(struct.pack('<8f', -0.0, *range(1, 8)))
+    assert not compare(ref, arm, 1, '--qualify', 'prefill')['exact_files']['prefill.bin']
     b.write_bytes(struct.pack('<8f', 0, 1, 2, 9, 0, 5, 6, 7))
     report = compare(ref, arm, 1)
     first = report['first_prefill_delta']
