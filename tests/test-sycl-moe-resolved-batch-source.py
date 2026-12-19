@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Formatting-insensitive source isolation checks and semantic mutation witnesses."""
-from pathlib import Path
+from __future__ import annotations
+
 import re
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / "ggml/src/ggml-sycl/moe-resolved-batch.hpp"
