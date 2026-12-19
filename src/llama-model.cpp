@@ -4503,7 +4503,12 @@ ggml_backend_dev_t llama_model::dev_layer(int il) const {
 }
 
 bool llama_model::dev_layer_is_sycl(int il) const {
+#if defined(GGML_USE_SYCL) || defined(GGML_BACKEND_DL)
     return llama_model_dev_is_sycl(dev_layer(il));
+#else
+    GGML_UNUSED(il);
+    return false;
+#endif
 }
 
 ggml_backend_dev_t llama_model::dev_output() const {
