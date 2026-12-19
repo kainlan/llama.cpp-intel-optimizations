@@ -1,0 +1,128 @@
+# Muse Glimmer 1.5 30B: Intel SYCL profile and optimization plan
+
+## Goal and scope
+
+Improve **text** prefill and single-stream decode on Arc Pro B70, with B50 as the capacity control. Keep the existing chat template, logits and memory ownership. This is an experiment plan, not a dispatch change. No projector, video, drafter, speculative decoding, iGPU, or cross-card copies. Do not extrapolate short-context results to the 1,048,576-token training limit.
+
+The integration build is `14b4f5be49` (fork `98d7d182b4`, ggml-org `f863e43135`). This merge carries the fork's SYCL implementation, not a wholesale replacement with upstream SYCL. Sparse quantization IDs required wider placement masks and new BF16 op forms need explicit admission checks. Remaining upstream SYCL port review: `llama.cpp-avr3`.
+
+## Inputs and architecture
+
+[Unsloth GGUFs](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf), in `/models/` with prefix `Muse-Glimmer-1.5-30B-`:
+
+| Suffix | Bytes | SHA-256 |
+|---|---:|---|
+| UD-Q4_K_XL.gguf | 15,686,273,120 | `638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa` |
+| Q8_0.gguf | 29,612,982,336 | `3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f` |
+
+UD-Q4_K_XL is 672,473,024 bytes smaller than the published NVFP4 and has existing Q4_K matvec and oneDNN prompt routes. Prefer that headroom before KV, compute and driver reservations, particularly on the B50. This is **not** a measured win over NVFP4. File size alone cannot establish residency.
+
+GGUF inspection: 418 Q4_K or 418 Q8_0 tensors plus 313 F32 tensors in each file. Dense, not MoE. In `src/models/muse-glimmer.cpp:74-157` the 52 blocks alternate three 2,048-token sliding layers with one global layer (39/13), 32 query heads, 2 KV heads, D=128. The sigmoid attention gate precedes O; preserve the last-token gather, post-norm, output scale and softcap. The 156 SwiGLU matrices alone account for ~11,122 / 21,009 MiB. That byte count motivates testing FFN bandwidth, not a runtime attribution.
+
+In the route trace, M is tokens, K is input width, N is output rows. In `test_mul_mat` use **m=N, n=M, k=K**. Per layer: gate and up (K,N)=(6656,19968), down=(19968,6656), query and attention gate=(6656,4096), key and value=(6656,256), output projection=(4096,6656).
+
+## Findings (2026-12-19)
+
+**Use Q4 on B70 for interactive text. Resolve Q8 placement before changing math.** Both B70 chat arms produced a final `to=user` payload of `42` for 17 + 25. With `--reasoning-format none`, the output also contained the self channel and delimiters: not a bare-number pass. The verbose Q8 run selects the Muse Spark parser (the embedded template includes commentary; see `common/chat.cpp:1499`, `common/parsers/muse-spark.cpp:46-61`). Check the final recipient, not a substring in the analysis or echoed prompt. This is a smoke test, not perplexity, long-context, multimodal or logit equivalence. On this build the B50 Mistral continuation stopped at 10 and GPT-OSS returned the exact line 1 through 5.
+
+### Short-context throughput
+
+Core Ultra 7 270K Plus (24 cores), oneAPI 2026.2, Level Zero driver 1.18.40734+11, SYCL F16 on, one process per configuration, normal warmup, FA on. PP512 and TG128 are **separate** benchmark cases sharing a load, not decode after a 512-token prompt. Requested batch/ubatch 512/512; resolved ubatch 512 and 128. Numbers in tokens/s, memory in MiB. Host means both CPU-owned and SYCL-managed host weights.
+
+| Card / model | Threads | External reserve | Device / host weights | GPU blocks | PP512 | TG128 |
+|---|---:|---:|---:|---:|---:|---:|
+| B70 Q4 | 4 | 2048 (default) | 14947 / 0 | 52 | 960.66 | 16.84 |
+| B70 Q8 (provisional) | 4 | 3072 | 24796 / 3433 | 45 | 76.52 | 8.24 |
+| B70 Q8 | 16 | 3072 | 24796 / 3433 | 45 | 130.87 | 9.67 |
+| B50 Q4 (capacity control) | 4 | 3072 | 11052 / 3895 | 37 | 70.67 | 4.56 |
+
+All four guard logs stamped VALID. B70 Q4 ended with post_throttle=1 (pre=0); don't use it as a ceiling. The Q8 four-thread benchmark produced both JSON samples and model-release logs, but I edited the running scratch wrapper and it failed parsing after the benchmark; its recorded wrapper status is 2, not a verified process exit. Treat that row as diagnostic only. The separate Q8 trace completed successfully. With identical observed placement, the 16-thread run was substantially faster than the provisional four-thread result. That makes CPU thread count a useful control, not a proven optimum. The cards and quants did not run under identical placement, so these rows do not isolate arithmetic precision.
+
+B70 (04:00.0) started at ~31948 free; B50 (09:00.0) ~15923. Arena budgets were 29888, 28864 and 12800 respectively. One-minute host load at benchmark start was 4.25 / 6.76 / 5.52 / 5.75 in table order. Peak sampled host backing was 16.2 / 17.9 / 17.0 / 17.4 GiB, respectively. The 3072 control is deliberately conservative on B50, not an estimate of best possible fit. Don't trust “offloaded 53/53” for residency: Q8 initially moved 2942.7 MiB (six blocks) to CPU, then another 490.4 MiB to the SYCL host tier. B50 Q4 moved 3635.7 + 259.7 MiB. The bulk preload alone took 19.46 s on B70 Q4 and about 64 s on B70 Q8, outside PP/TG. No claim that file I/O, layout conversion or DMA alone caused that gap.
+
+### Q8 capacity cliff
+
+The default B70 4096-context chat **failed** after loading: result 19, no fit at micro-batches 512, 256, 128 or 64. Available outside the arena: 2053.8; projected spill: 2300.0 down to 2264.6, before 256 driver headroom. With `GGML_SYCL_VRAM_ARENA_EXTERNAL_HEADROOM_MB=3072` and explicit `-b 512 -ub 512` it answered correctly at 4096, with **eight** host blocks. This changed both reserve and batch policy; it is a working configuration, not an isolated proof or a proposed default.
+
+The Q8 benchmark reserved 2565.1 for FP16 weight dequant, exactly 6656 × 202048 × 2 bytes rounded to one decimal MiB. Q4 reserved 253.5 (largest FFN matrix). The trace shows the Q8 output head taking one-token MMVQ, not a batched FP16 conversion. The reservation is intentional: `unified-cache.cpp:37681` says the load cannot rule out all-logit use. This is the first sizing question to investigate, **not** permission to delete that term.
+
+### Attribution on B70
+
+- **Prefill:** Q4 completed 411 oneDNN AOS matmuls at M=512 (last layer gathers after Q/K/V), 240.8 ms in labelled GEMM events. Q8 completed 315 SOA and 45 coalesced GPU matmuls, 215.0 ms in GEMM events. All 360 Q8 witnesses say FP16 dequant, not native WOQ. In the no-warmup diagnostic the PP walls were 718 and 10062 ms respectively. Similar GPU GEMM totals do not explain that gap; isolate CPU work, boundaries, first-use costs and conversion before optimizing GEMM. Do not assign the residual to the CPU by subtraction.
+- **Q8 decode:** 11553 GPU matvec events in all (45 × 8 × 32 + 33 head calls including the prompt tail). Gate/up: 2880 calls, 755.1 ms, 261/263 us p50/p95, 539 GB/s of quantized weights. Down: 1440 calls, 424.7 ms, 294/298 us, 479 GB/s. Together **36.87 ms/token** or 517 GB/s, versus ~124.5 ms/token diagnostic wall. The down projection is slower per equal-byte matrix. Q, gate, K/V and FFN use SOA; O uses coalesced. The 1440 partitioned decode attention events total only 12.4 ms. Not a case for attention-first tuning at short context.
+- **Q4 decode:** the 44 sampled M=1 dispatches selected AOS MMVQ. The CSV has 13350 MMVQ entries but no Q4_K AOS device row: the submit at `mmvq.cpp:5398` is not wrapped. The 1664 partitioned attention events total 16.2 ms. In a separate synchronized PP256/TG8 diagnostic, discard the first 417 matmuls (prompt including six single-row tail operations). Of 3336 TG matmuls, the 1248 FFN calls took **319.3 of 430.7 ms** in compute brackets (74%, not a share of normal wall time). Median gate/up/down: 236/235/272 us. PP's 153 full-row FFN calls took 305.1 of 403.9 ms across 411 full-row matmuls, including cold starts. Queue waits perturb execution; no separate conversion split was emitted for this route.
+- **Limits:** graph-off diagnostics do not represent normal replay. The normal benches reported replay eligibility after 52/45/37 ESIMD attention nodes on B70 Q4/B70 Q8/B50 Q4; this is not replay coverage for an entire split graph. The Q4/Q8 CSVs have 909/633 failed memcpy and 104/90 failed fill timestamps. Don't use their copy totals for a bandwidth conclusion.
+
+## Protocol and decision rules
+
+Use one isolated worktree per independent experiment, e.g. `codescout scratch new worktree --task llama.cpp-in8o --owner decode --branch glimmer/decode`. Use `codescout scratch new build` and `codescout scratch new logs` for B and L; remove via `codescout scratch remove <path>` after committing results. For shared builds take BUILD.lock using `scripts/sycl-lock.sh`; an isolated build needs no shared build lock. Build with `./scripts/sycl-build.sh -B "$B" llama-cli llama-completion llama-bench test-backend-ops`. Before running: source oneAPI; verify GGML_SYCL and linkage. All GPU work by the lead only, serialized under /Apps/llama.cpp/GPU.lock via sycl_lock_take/release. Follow CLAUDE.md: no repeated model loads for the same test, host backing below 30 GiB after lock, monitor and abort above 100 GiB, sample five seconds after exit. Check competing load, driver, free VRAM and kernel faults. Never bypass a guard refusal. No layer-count override.
+
+For each distinct arm set `ONEAPI_DEVICE_SELECTOR=level_zero:0` (B70) or `level_zero:1` (B50), **export** it; F is the full model path and A a unique arm name. Use the guarded Mistral and GPT-OSS checks in CLAUDE.md:117-130 before accepting timings. These are separate workloads, not multiple samples of a benchmark.
+
+```bash
+source /opt/intel/oneapi/setvars.sh --force
+guard() { bash scripts/bench-guard.sh --max-wait 30 --budget 480 --log "$L/$A.guard" -- "$@"; }
+# Choose one workload per invocation; use a new A for each.
+# Q4 B70: unset GGML_SYCL_VRAM_ARENA_EXTERNAL_HEADROOM_MB
+# Q8 B70 or Q4 B50: export GGML_SYCL_VRAM_ARENA_EXTERNAL_HEADROOM_MB=3072
+# Q8 adjusted CLI: insert -b 512 -ub 512 -v after -c 4096.
+# Q8 thread control: add -t 16 to the throughput command only.
+guard "$B/bin/llama-cli" -m "$F" -c 4096 -st --simple-io --no-display-prompt \
+  --chat-template-kwargs '{"reasoning_effort":"low"}' --reasoning-format none \
+  -p 'What is 17 plus 25? Reply with just the decimal number.' -n 128 --seed 42 --temp 0
+guard "$B/bin/llama-bench" -m "$F" -p 512 -n 128 -b 512 -ub 512 -fa on -r 1 -o json -v
+# Diagnostic only, in a fresh shell/subshell:
+(
+  export GGML_SYCL_QUEUE_PROFILING=1 GGML_SYCL_KERNEL_PROFILE=1
+  export GGML_SYCL_KERNEL_PROFILE_FORMAT=csv GGML_SYCL_KERNEL_PROFILE_OUTPUT="$L/$A"
+  export GGML_SYCL_MUL_MAT_ROUTE_TRACE=1 GGML_SYCL_MUL_MAT_ROUTE_TRACE_LIMIT=455
+  export GGML_SYCL_DISABLE_GRAPH=1
+  guard "$B/bin/llama-bench" -m "$F" -p 512 -n 32 -b 512 -ub 512 -fa on -r 1 --no-warmup -o json -v
+)
+# Separate synchronized diagnostic (Q4 B70 only):
+(
+  export GGML_SYCL_DISABLE_GRAPH=1 GGML_SYCL_MMVQ_STAGE_TIMING=1 GGML_SYCL_PP_SPLIT_TIMING=1
+  guard "$B/bin/llama-bench" -m "$F" -p 256 -n 8 -b 256 -ub 256 -fa on -r 1 --no-warmup -o json -v
+)
+```
+
+Require exit 0, VALID, correct device, expected output and nonempty measurements. Compare to the same quant, placement, batch, context, driver and power state. Graph-off queue events attribute work; they are not wall time or proof of graph-on behavior. Do not add overlapping spans, count failed timestamps as zero, or infer complete coverage from named kernels. The trace samples the first 455 matmul decisions, not the entire decode. CLI rates include different prompt lengths and are not bench results. No across-process variance estimate: these are single observations, **not** a new performance baseline. Validate any proposed win independently before promotion under the repository's safety and baseline policies.
+
+## Experiments, in dependency order
+
+All IDs below have prefix `llama.cpp-`. None of these optimizations has been enabled. Start from the integration branch, not a dirty master. Each experiment should leave a small, reviewable commit with its RED evidence, GREEN check and a stop/continue decision. Rebase evidence if the selected route or host placement changes.
+
+### 1. py0y — correctness fixtures (mechanical; after yinf)
+
+Owner: tests only, `tests/test-backend-ops.cpp:6628,14744`. Before timing candidates, add the five distinct (K,N) pairs above × both weight types × token counts 1 and 512, F32 activation, plain non-transposed batch one. Include the output head (6656,202048) at one token for each type. RED: the existing tiny filtered tests do not prove these dimensions. GREEN: exactly 22 distinct matching passing cases per GPU, no skips, against the CPU reference at the existing NMSE bound (5e-4); check individual tuples, not just suite exit. Run by hand, serialized and monitored, with each selector:
+
+```bash
+P='type_a=(q4_K|q8_0),type_b=f32,(m=(19968|4096|256),n=(1|512),k=6656|m=6656,n=(1|512),k=(19968|4096)|m=202048,n=1,k=6656),'
+guard "$B/bin/test-backend-ops" test -b SYCL0 -o MUL_MAT -p "$P"
+```
+
+Keep plain-buffer correctness separate from a proof that the model's resident layout is exercised. Freeze the per-quant reference logits on a fixed token vector before changing dispatch; include prefill, last-row gather and incremental positions 2047/2048/2049 in the model gate. Compare against the **same** quant, not Q4 versus Q8. No new math on the strength of one arithmetic answer.
+
+### 2. en6e — make placement and runtime agreement the first capacity gate (hardest; after py0y)
+
+Owner: planning in `ggml/src/ggml-sycl/{ggml-sycl.cpp:16321,19853,19977,unified-cache.cpp:2262,37681,zone-sizing.cpp:209}` and `tests/test-zone-sizing.cpp:2691` under that backend. RED: feed the measured Q8 load, KV slack, compute credit, dense scratch and free space into a host-side regression: admission followed by refusal on every rung. At the smallest rung 2264.6 + 256 - 2053.8 = **466.8 MiB missing**. Vary free space one byte across the driver margin, test a second live owner, and ensure no double credit of compute. Coordinate with fkpg before changing the unconditional head reservation. Require an enforceable output-count bound across contexts and graph reuse; include all-logits, tied heads and unknown output counts as conservative controls. If no bound can be guaranteed, keep the full term.
+
+Reuse the hold-fit calculation before committing placement. If necessary reserve enough external space or move complete dense layers through the existing planner, then re-evaluate. Do not hardcode a model, replace the driver safety floor, synthesize a new budget authority or allocate raw buffers. GREEN: automatic 4K Q8 yields the correct answer without an override on a free B70; no regression in Q4 residency, no silent CPU fallback, no steady-state growth. If genuinely infeasible, refuse early with measured terms, not after materialization. Record host weight bytes and any sustained transfer/CPU cost separately.
+
+### 3. in8o — isolate decode matvec time (bounded; after py0y)
+
+Owner: `ggml/src/ggml-sycl/mmvq.cpp:5398,23424` and profiler tests. RED: a profiler test exercises Q4_K AOS, sees the dispatch counter, but has no event for the actual submit. Mirror the existing Q8 AOS wrapper at :5278 on the existing event; collect K, N, bytes and layout only with profiling enabled. No extra waits, copies, lookups in the disabled path or graph capture changes. GREEN: match counts and bytes against dispatch by shape, exclude PP's last-row tail, zero failed compute timestamps, pass shape and replay checks. Separate CPU layers from device totals.
+
+Report median/p95 and effective weight GB/s = sum of actual quantized bytes / sum of device nanoseconds, not the mean of per-row rates. Prioritize the down projection: it reads the same weight bytes as up but runs slower on both diagnostic paths. Compare the two large FFN shapes with the projections and single-token output head. If FFN dominates, try a diagnostic-only workgroup packing change on the same layout versus the existing AOS path. Check occupancy, row tails and fused-add indexing. SOA is a **different load**, not a reinterpretation of AOS bytes; test it only if both PP and TG support the resident layout. Do not start by tuning column splits: `mmvq-launch-geometry.hpp:125` returns one chunk for rows >= CU, and even K/V has 256 rows on a 256-CU B70. Drop a candidate unless the weighted time falls at least 10% and the end-to-end gate below confirms it.
+
+### 4. f5ru — separate conversion, GEMM and host execution (after py0y)
+
+Owner: measurement first (mechanical), then **only if coverage is incomplete** a bounded instrumentation change in `ggml/src/ggml-sycl/ggml-sycl.cpp:63963` and `gemm.hpp:446`. Coordinate edits to the same translation unit with en6e; use independent worktrees. RED: existing GEMM metadata groups O and down by output size 6656, and does not give separate weight/activation conversion time. GREEN: tag the existing events with M/K/N, type, loaded layout and placement; reconcile each conversion or cache hit with the GEMM that consumed it. For WOQ expect no standalone full-weight conversion. Account for CPU-owned dense layers and graph boundaries on hybrid runs. Keep synchronized diagnostic timings distinct from device events.
+
+Start on hybrid Q8: compare the time spent on the seven host blocks and the transfer boundary with four versus sixteen threads using a host profiler. Control for CPU affinity and placement; A/B separately from any device changes. On fully resident Q4, compare the resident-layout default against an already supported alternate, witnessing a real route change; a flag that leaves dispatch unchanged is not an A/B. Only pursue conversion overlap if conversion consumes >=15% of measured PP wall time on the critical path. Otherwise target the largest measured GEMM shapes or the CPU boundary. Budget any extra storage through unified-cache handles, charge the simultaneous peak and disallow a replicated FP16 model. Reject if a faster local path evicts more weights or hurts TG.
+
+### 5. b47o and fiy6 — qualify or stop
+
+**b47o** (bounded; after en6e, in8o, f5ru): the dispatch owner may integrate only a measured winner in the selector, layout policy and matching support predicate. Key by capability, type, shape and residency, never model name. Cover unsupported layouts, misalignment, tail rows, last-token output and fallback. Preserve all existing non-Glimmer paths. Run both selectors, compare graph on/off for correctness, verify the actual kernel and planner summary, and use the default graph policy for throughput. Require a reproducible >=10% B70 gain on the targeted phase outside the observed spread, no repeatable loss in the other phase or B50 control and no change to reference greedy answers. A change claiming a purely mechanical speedup should be logit-identical; qualify any arithmetic change separately against a CPU reference with predeclared tolerances. Recheck Mistral and GPT-OSS against [the fork guardrails](../backend/sycl-perf-baselines.md); stop on regression, new allocation growth, unexpected fallback or driver fault. No default change on inconclusive evidence.
+
+**fiy6** (mechanical; after b47o): record exact revisions, selectors, flags, backing, free VRAM, driver, placement per tier, answers, event coverage and paired results. Use interleaved control/candidate comparisons under comparable load. The performance document requires at least five independent processes with mean, SD and range for a published baseline. The local single-load safety rule takes priority: collect independent eligible observations over time, never script repeated model loads to fill the table. Leave baselines untouched until evidence is sufficient.
