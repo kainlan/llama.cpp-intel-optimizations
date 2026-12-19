@@ -129,6 +129,29 @@ def test_ggml_sycl_cpp_passes_src0_type_name_at_the_row_gemm_q8_0_call_sites() -
     assert type_name_calls == 2
 
 
+def test_dense_f16_conversion_events_share_the_gemm_shape() -> None:
+    cpp = GGML_SYCL.read_text(encoding="utf-8")
+    convert = (GEMM.parent / "convert.cpp").read_text(encoding="utf-8")
+    profile = slice_between(cpp, "struct dense_f16_profile", "// llama.cpp-h9c8: the f16 copy")
+    for tag in ('";M="', '";K="', '";N="', '";layout="', '";placement="'):
+        assert tag in profile
+    assert "ggml_sycl_kernel_profile_enabled()" in profile
+    assert "g_ggml_sycl_graph_recording" in profile
+    assert "ggml_sycl_kernel_profile_record_event" in profile
+    assert '"mulmat.f16.weight"' in profile and '"mulmat.f16.activation"' in profile
+    assert "ext_oneapi_get_last_event" not in profile
+    assert ".wait" not in profile and "barrier" not in profile
+    assert cpp.count("profile.context(") == 2
+    assert re.search(r'fp16_cache_hit\s*\?\s*"cache"\s*:\s*pp_pipeline_hit\s*\?\s*"prefetch"', cpp)
+    sink = (GEMM.parent / "dense-f16-profile.hpp").read_text(encoding="utf-8")
+    assert "sink && sink->queue == queue" in sink and "active = previous" in sink
+    for name in ("dequantize_row_q4_K_sycl(", "convert_unary_nc_sycl(",
+                 "dequantize_row_q8_0_coalesced_rowmajor(", "dequantize_row_q8_0_soa_to_fp16_rowmajor("):
+        body = slice_between(convert, name, "\n}")
+        assert "dense_f16_record_conversion(" in body
+        assert "wait(" not in body and "ext_oneapi_get_last_event" not in body
+
+
 if __name__ == "__main__":
     import sys
 

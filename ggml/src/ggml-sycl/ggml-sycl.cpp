@@ -94,6 +94,7 @@
 #ifdef GGML_SYCL_Q1_NVFP4_ROUTE_TESTING
 #    include "tests/q1-nvfp4-production-route-test-seam.hpp"
 #endif
+#include "dense-f16-profile.hpp"
 #include "ggml-sycl/a7l5w-probe.hpp"
 #include "ggml-sycl/add-id.hpp"
 #include "ggml-sycl/alloc-registry.hpp"
@@ -63930,6 +63931,63 @@ static void * ggml_sycl_dequant_f16_scratch(ggml_backend_sycl_context::dequant_f
 }
 
 #if GGML_SYCL_DNNL
+// Match the conversion events to the consuming row_gemm. The legacy arm converts activations first,
+// the unified arm weights first. Do not time a cache hit, a prefetch on another queue or a WOQ
+// operation as a conversion. M is the token count here, not oneDNN's transposed m.
+struct dense_f16_profile {
+    std::optional<ggml_sycl::dense_f16_events> events;
+    std::string                                metadata;
+
+    dense_f16_profile(ggml_type type, const sycl::queue * queue) {
+        if ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0) && ggml_sycl_kernel_profile_enabled() &&
+            !g_ggml_sycl_graph_recording) {
+            events.emplace(queue);
+        }
+    }
+
+    const char * context(const char * type,
+                         int          device,
+                         int64_t      m,
+                         int64_t      k,
+                         int64_t      n,
+                         const void * unified_source = nullptr,
+                         layout_mode  layout         = GGML_LAYOUT_AOS,
+                         const char * hit            = nullptr) {
+        if (!events) {
+            return unified_source ? nullptr : type;
+        }
+        const auto & e         = *events;
+        const auto * source    = hit ? unified_source : e.source;
+        const char * placement = source ? ggml_sycl_error_alloc_name(ggml_sycl_get_alloc_type(source)) : "unknown";
+        metadata               = std::string(type) + ";M=" + std::to_string(m) + ";K=" + std::to_string(k) +
+                   ";N=" + std::to_string(n) + ";layout=" + ggml_sycl_layout_mode_name(hit ? layout : e.layout) +
+                   ";placement=" + placement + ";weight=" +
+                   (hit      ? hit :
+                    e.weight ? "converted" :
+                               "unobserved");
+        auto record = [&](const std::optional<sycl::event> & event, const char * name, size_t bytes) {
+            if (event) {
+                ggml_sycl_kernel_profile_record_event({ name, "mulmat", "compute", metadata.c_str(), device, bytes },
+                                                      *event);
+            }
+        };
+        auto weight = [&]() {
+            if (!hit) {
+                record(e.weight, "mulmat.f16.weight", n * k * sizeof(sycl::half));
+            }
+        };
+        if (unified_source) {
+            weight();
+        }
+        record(e.activation, "mulmat.f16.activation", m * k * sizeof(sycl::half));
+        if (!unified_source) {
+            weight();
+        }
+        events.reset();
+        return metadata.c_str();
+    }
+};
+
 // llama.cpp-h9c8: the f16 copy of a weight of an MMQ type the f16 dequant arm serves
 // (dense_pp_route_prefers_f16_dequant_arm), converted from the layout the weight is loaded in. The loaded layout is
 // the answer: the resolver says what the bytes are, and this function never asks a policy. An AOS weight is converted
@@ -64084,6 +64142,7 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
         sycl::half * src0_pp_scratch = nullptr;
         sycl::half * src1_pp_scratch = nullptr;
 #if GGML_SYCL_DNNL
+        dense_f16_profile       profile(src0->type, stream);
         onednn_pp_scratch_guard legacy_pp_scratch_guard;
         // Admission, type enablement AND plan: an op the planner keeps out of the ONEDNN zone (the LM head), or whose
         // type the scratch is not enabled for (a K-quant), takes the planned RUNTIME dequant buffers below, which the
@@ -64508,10 +64567,10 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                                               (src0_dq_scratch ? src0_dq_scratch : src0_as_f16.get());
             // A declined scratchpad submitted nothing, and a DNNL build compiles no other arm here (the dpct::gemm arm
             // below exists only without GGML_SYCL_DNNL): the op fails by name, never by abort (llama.cpp-23mk S3-4).
-            if (!DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, src0_ptr,
-                                           DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr,
-                                           DnnlGemmWrapper::to_dt<sycl::half>(), dst_dd_i,
-                                           DnnlGemmWrapper::to_dt<float>(), stream, ldc, ggml_type_name(src0->type))) {
+            if (!DnnlGemmWrapper::row_gemm(
+                    ctx, row_diff, src1_ncols, ne10, src0_ptr, DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr,
+                    DnnlGemmWrapper::to_dt<sycl::half>(), dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream, ldc,
+                    profile.context(ggml_type_name(src0->type), ctx.device, src1_ncols, ne10, row_diff))) {
                 throw ggml_sycl_fallback_error(
                     "dnnl_gemm declined in mul_mat's f16 dense arm: no other arm in a DNNL build");
             }
@@ -86199,6 +86258,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
                                         const sycl::half * fp16_weights_ptr = nullptr;
                                         bool               fp16_cache_hit   = false;
                                         bool               pp_pipeline_hit  = false;
+                                        dense_f16_profile  profile(src0->type, ctx.stream());
 
                                         // PP split timing: bracket the whole dequant-weights section
                                         const bool split_timing = pp_split_timing_enabled();
@@ -86347,6 +86407,12 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
                                             try {
                                                 // A declined scratchpad submitted nothing: the unified kernel below, as
                                                 // the catch does.
+                                                const char * hit = fp16_cache_hit  ? "cache" :
+                                                                   pp_pipeline_hit ? "prefetch" :
+                                                                                     nullptr;
+                                                const char * detail =
+                                                    profile.context(ggml_type_name(src0->type), ctx.device, M, K, N,
+                                                                    src0_data, requested_layout, hit);
                                                 used_onednn_fp16 =
                                                     DnnlGemmWrapper::row_gemm(
                                                         ctx,
@@ -86355,7 +86421,8 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
                                                         static_cast<int>(K),  // ne10 = K (reduction)
                                                         fp16_weights_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
                                                         activations_scratch, DnnlGemmWrapper::to_dt<sycl::half>(),
-                                                        dst_data, DnnlGemmWrapper::to_dt<float>(), ctx.stream())
+                                                        dst_data, DnnlGemmWrapper::to_dt<float>(), ctx.stream(), -1,
+                                                        detail)
                                                         .has_value();
                                                 if (used_onednn_fp16) {
                                                     unified_dispatched = true;

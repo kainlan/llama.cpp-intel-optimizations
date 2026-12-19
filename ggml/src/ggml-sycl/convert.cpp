@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 #include "convert-esimd.hpp"
+#include "dense-f16-profile.hpp"
 #include "dequantize.hpp"
 #include "dmmv-coalesced-q4-0-layout.hpp"
 #include "mem-handle.hpp"
@@ -12,6 +13,7 @@
 #include "sycl-kernel-profiler.hpp"
 
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -114,10 +116,13 @@ static void dequantize_block_sycl(const void * __restrict__ vx,
     const int64_t num_blocks = (k + 2 * SYCL_DEQUANTIZE_BLOCK_SIZE - 1) / (2 * SYCL_DEQUANTIZE_BLOCK_SIZE);
     {
         dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-        stream->parallel_for(
+        const auto event = stream->parallel_for(
             sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE),
                               sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE)),
             [=](sycl::nd_item<3> item_ct1) { dequantize_block<qk, qr, dequantize_kernel>(vx, y, k, item_ct1); });
+        if constexpr (std::is_same_v<dst_t, sycl::half> && qk == QK8_0) {
+            ggml_sycl::dense_f16_record_conversion(stream, event, vx);
+        }
     }
 }
 
@@ -258,7 +263,7 @@ static void dequantize_row_q4_K_sycl(const void * vx, dst_t * y, const int64_t k
     {
         dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
 
-        stream->submit([&](sycl::handler & cgh) {
+        const auto event = stream->submit([&](sycl::handler & cgh) {
             sycl::local_accessor<uint8_t, 1> scale_local_acc(sycl::range<1>(12), cgh);
             cgh.parallel_for(
                 sycl::nd_range<3>(sycl::range<3>(1, 1, nb) * sycl::range<3>(1, 1, 32), sycl::range<3>(1, 1, 32)),
@@ -266,6 +271,9 @@ static void dequantize_row_q4_K_sycl(const void * vx, dst_t * y, const int64_t k
                     dequantize_block_q4_K(vx, y, get_pointer(scale_local_acc), item_ct1);
                 });
         });
+        if constexpr (std::is_same_v<dst_t, sycl::half>) {
+            ggml_sycl::dense_f16_record_conversion(stream, event, vx);
+        }
     }
 }
 
@@ -289,7 +297,10 @@ static sycl::event dequantize_row_q4_K_sycl_reorder_event(const void * vx, dst_t
 
 template <typename dst_t>
 static void dequantize_row_q4_K_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
-    (void) dequantize_row_q4_K_sycl_reorder_event<dst_t>(vx, y, k, stream);
+    const auto event = dequantize_row_q4_K_sycl_reorder_event<dst_t>(vx, y, k, stream);
+    if constexpr (std::is_same_v<dst_t, sycl::half>) {
+        ggml_sycl::dense_f16_record_conversion(stream, event, vx, GGML_LAYOUT_SOA);
+    }
 }
 
 template <typename dst_t>
@@ -574,9 +585,12 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx,
     int64_t        downsized_workgroup = downsample_sycl_global_range(global_size[0], SYCL_DEQUANTIZE_BLOCK_SIZE);
     sycl::range<3> workgroup_size(1, 1, downsized_workgroup);
 
-    queue->parallel_for(
+    const auto event = queue->parallel_for(
         sycl::nd_range<3>(global_size * workgroup_size, workgroup_size),
         [=](sycl::nd_item<3> item_ct1) { convert_unary_nc<src_t>(vx, y, ne00, ne01, ne02, s01, s02, s03, item_ct1); });
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, sycl::half>) {
+        ggml_sycl::dense_f16_record_conversion(queue, event);
+    }
 }
 
 template <typename src_t, typename dst_t>
@@ -1261,11 +1275,14 @@ static void dequantize_row_q8_0_coalesced_rowmajor(const void *    src,
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
 
     const int tiles_per_row = ggml_sycl_coalesced_fixed_tile_count(blocks_per_row);
-    stream->parallel_for(
+    const auto event         = stream->parallel_for(
         sycl::nd_range<2>(sycl::range<2>(nrows, tiles_per_row * WARP_SIZE), sycl::range<2>(1, WARP_SIZE)),
         [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             dequantize_block_q8_0_coalesced_rowmajor<dst_t>(src, dst, blocks_per_row, nrows, item);
         });
+    if constexpr (std::is_same_v<dst_t, sycl::half>) {
+        ggml_sycl::dense_f16_record_conversion(stream, event, src, GGML_LAYOUT_COALESCED);
+    }
 }
 
 void dequantize_row_q8_0_soa_to_fp16_rowmajor(const void *    src,
@@ -1287,6 +1304,7 @@ void dequantize_row_q8_0_soa_to_fp16_rowmajor(const void *    src,
                 dequantize_block_q8_0_soa_rowmajor(src, dst, blocks_per_row, total_blocks, item);
             }
         });
+    ggml_sycl::dense_f16_record_conversion(stream, ev, src, GGML_LAYOUT_SOA);
     if (out_event != nullptr) {
         *out_event = ev;
     }
