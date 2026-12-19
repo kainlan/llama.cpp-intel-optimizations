@@ -1088,6 +1088,28 @@ not a speed arm. Guard VALID, exits zero, peak backing 27.72 GiB. Exact
 logits, IDs, host KV placement and execution counts as `ehq9`. Local patch,
 logs and paired analysis: `.codescout/measurements/tp42-yjsh/`.
 
+### Stable lease lookup replay (`vt8t`, host only)
+
+Replay `fayu` IDs for layers 0–22, four micro-batches, one projection per
+layer-batch. Use synthetic primary SOA weight handles from the resolved-batch
+fixture, not the live resolver. Compare the existing linear scan of copied
+leases against scanning indices of first operands and bucketing those indices
+by stable identity hash. Every bucket hit still requires stable identity
+equality. Rotate the starting arm, then reverse order for each route set.
+
+| Builder | Mean ms per 92 builds |
+| --- | ---: |
+| Original | 13.096 |
+| Linear, indices only | 10.498 |
+| Hash buckets, indices only | 8.475 |
+
+Hash beat both alternatives in 184/184 comparisons each. Checked occurrence
+order, lease identity, pointer, layouts and recipe signatures outside timing.
+Separate hash checks covered forced collisions, equal and distinct weight
+slices, aliases across expert IDs and first rejection. This does not cover
+all handle kinds or predict model wall; no production change. Local fixture,
+commands and results: `.codescout/measurements/tp42-vt8t/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
