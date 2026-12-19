@@ -116,6 +116,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1282,7 +1283,8 @@ bool run_dequant_parity_checks(const std::string & types_filter,
                                bool                iq4_bench    = false,
                                bool                q8_dot       = false,
                                bool                q8_windows   = false,
-                               const char *        mixed_routes = nullptr) {
+                               const char *        mixed_routes = nullptr,
+                               bool                split_replay = false) {
     try {
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> sycl_backend(ggml_backend_sycl_init(0),
                                                                                  &ggml_backend_free);
@@ -1321,10 +1323,11 @@ bool run_dequant_parity_checks(const std::string & types_filter,
         if (mixed_routes) {
 #if GGML_SYCL_DNNL
             bench_q8_mixed(*static_cast<ggml_backend_sycl_context *>(sycl_backend->context), *cache, mixed_routes,
-                           alloc_dev, copy_h2d, copy_d2h);
+                           split_replay, alloc_dev, copy_h2d, copy_d2h);
             return true;
 #else
-            throw std::runtime_error("--q8-mixed requires oneDNN");
+            (void) split_replay;
+            throw std::runtime_error("--q8-mixed and --q8-split require oneDNN");
 #endif
         }
         if (q8_windows) {
@@ -1719,7 +1722,8 @@ int main(int argc, char ** argv) {
     const bool iq4_bench = argc == 2 && std::strcmp(argv[1], "--iq4-nl-bench") == 0;
     const bool q8_dot    = argc == 2 && std::strcmp(argv[1], "--q8-dot") == 0;
     const bool q8_windows = argc == 2 && std::strcmp(argv[1], "--q8-windows") == 0;
-    const char * mixed_routes = argc == 3 && std::strcmp(argv[1], "--q8-mixed") == 0 ? argv[2] : nullptr;
+    const bool split_replay = argc == 3 && std::strcmp(argv[1], "--q8-split") == 0;
+    const char * mixed_routes = argc == 3 && (split_replay || std::strcmp(argv[1], "--q8-mixed") == 0) ? argv[2] : nullptr;
     const bool   diagnostic   = iq4_bench || q8_dot || q8_windows || mixed_routes;
     if (nargs == 3 && std::strcmp(argv[1], "--group-cap") == 0) {
         group_cap = std::atoi(argv[2]);
@@ -1750,6 +1754,7 @@ int main(int argc, char ** argv) {
     } else if (nargs != 1 && !diagnostic) {
         std::fprintf(stderr,
                      "usage: %s --iq4-nl-bench | --q8-dot | --q8-windows | --q8-mixed PROMPT_ROUTES | "
+                     "--q8-split PROMPT_ROUTES | "
                      "[--group-cap N | --skew ROWS | --wide-phase "
                      "EXPERTS | "
                      "--types NAME[,NAME...]] [--arm woq|f16]\n",
@@ -1782,7 +1787,7 @@ int main(int argc, char ** argv) {
             return LLAMA_TEST_EXIT_SKIP;
         }
         if (diagnostic) {
-            return run_dequant_parity_checks({}, iq4_bench, q8_dot, q8_windows, mixed_routes) ? 0 : 1;
+            return run_dequant_parity_checks({}, iq4_bench, q8_dot, q8_windows, mixed_routes, split_replay) ? 0 : 1;
         }
         if (!ggml_backend_sycl_weights_evictable()) {
             std::fprintf(stderr,

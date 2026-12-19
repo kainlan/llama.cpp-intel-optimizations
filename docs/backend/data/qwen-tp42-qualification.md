@@ -502,6 +502,91 @@ This is a compute and copy comparison, not model wall. CPU split runs host rows 
 The replay excludes activation transport, gather/scatter, placement and graph work.
 Each layer-batch drains before verification. No default change.
 
+### Q8 activation packing control (`3umq`)
+
+Same B70 mixed replay, early submission. Quantize each input block once per
+projection, then read the packed blocks through work-group local memory or directly
+in the four-lane dot. Include the pack kernel in wall. Inline 1616.554 / 1615.616 ms,
+local 2337.115 / 2336.184 ms, direct 3086.615 / 3085.450 ms. A separate profiled
+run put the dots alone at ~1473, ~2206 and ~2960 ms respectively. All arms passed
+parity. Reject both variants; the extra launch alone does not explain the loss.
+
+### Concurrent high-reuse experts (`ezg6`)
+
+`test-moe-pp-batched-dequant --q8-split PROMPT_ROUTES` uses the same capture and
+CPU oracle as `d412`, with queue profiling **off**. Resident groups stay on the
+GPU. Sort only nonresident experts by descending routed rows, breaking ties by
+expert ID. Stage whole experts up to the first prefix covering the target fraction
+of nonresident rows in each layer-batch. Run the rest on CPU row workers. For the
+serial control, join the same CPU job before submitting the GPU portion. Each
+projection drains before the next. Run the table top to bottom then in reverse
+within each layer-batch. The CPU and GPU labels refer only to nonresident work.
+
+| B70 arm | GPU rows per projection | Weight copies, all projections | Wall ms |
+| --- | ---: | ---: | ---: |
+| CPU | 0 | 0 | 1386.305 / 1423.669 |
+| Serial 67% | 109307 | 3936 | 1609.092 / 1629.961 |
+| Concurrent 67% | 109307 | 3936 | 892.677 / 890.582 |
+| Concurrent 72% | 117400 | 4599 | 947.266 / 943.406 |
+| Concurrent 77% | 125335 | 5391 | 1012.678 / 1012.902 |
+| Concurrent 82% | 133329 | 6375 | 1078.669 / 1077.746 |
+| GPU | 161966 | 20781 | 1722.221 / 1719.992 |
+
+The 67% arm reduced mean wall by 36.5% versus CPU and 44.9% versus identical
+serial placement. It used 18.9% of the full GPU weight copies. The gain came
+from the 39 all-host layer-batches (851.366 / 849.570 ms vs CPU 1353.809 /
+1390.729); **the three mixed ones regressed** (41.311 / 41.012 vs CPU 32.496 /
+32.940). The target is a measured candidate, not an optimum or a dispatch rule.
+
+Unlike `--q8-mixed`, this includes a host job launch, full input D2H and one packed
+output H2D per projection with CPU work. STAGING and WEIGHT are pinned zone owners;
+no staged copies in either direction. All arms checked 528,482,304 device outputs,
+96 resident GEMMs and the full row census. The original profiled `--q8-mixed`
+regression check also passed (699 windows, 27 empty, ~1474 ms dots). Both B70
+guards VALID, both exits zero, sampled backing below 12 GiB. Split executable
+SHA-256 `8ac326df73bee7f7abf57a7afe729bbc842b49e08ee3e1fabd2dbaf0ddd07699`.
+
+The inputs are synthetic, and sorting, task construction, resident input packing,
+lease lookup and final scatter to token/rank order are outside wall. The production
+CPU island joins after device submission and transfers runs, not this contiguous
+suffix. This is not a model throughput result. No runtime policy changed.
+
+### Charge the token/rank scatter (`6ev2`)
+
+A separate B70 probe takes `ezg6` through token-major, rank-minor device output.
+Keep layer 25's host rows on the CPU with the ordinary island plan in **every**
+arm. On the other 39 layer-batches compare `moe_island_plan_build` runs with a
+full input copy and contiguous CPU output suffix. The packed path scatters all
+rows on device; the runs path scatters only GPU rows on device and returns CPU
+rows directly to final offsets. Wall includes building the island plan where used,
+rebinding CPU rows, uploading the inverse map and draining the device scatter.
+Expert sorting, initial task construction and building the inverse map on host
+remain outside wall. All arms used the same BCS queue, not the production stream.
+
+| Nonresident assignment | Gather / return copies | Staged weights | Wall ms |
+| --- | ---: | ---: | ---: |
+| CPU runs | 2352 / 5754 | 0 | 1547.328 / 1560.933 |
+| CPU packed | 2352 / 5754 | 0 | 1605.803 / 1556.312 |
+| Concurrent 67% runs | 35018 / 95334 | 3876 | 1471.205 / 1468.148 |
+| Concurrent 67% packed | 2352 / 5754 | 3876 | 990.613 / 994.934 |
+| Concurrent 64% packed | 2352 / 5754 | 3537 | 996.875 / 978.095 |
+| Concurrent 70% packed | 2352 / 5754 | 4257 | 1002.552 / 994.729 |
+
+The all-host layers account for 117 gathers and 117 returns in the packed arms.
+The plans for the mixed layers account for the rest. At 67%, both variants put
+107766 rows per projection on the GPU. Packed transfers reduced mean wall 32.4%
+versus runs at the same placement and 36.1% versus CPU runs. The 64–70% results
+are too close to set a threshold. A production candidate needs packed output,
+not just a change to `moe-exec-cost.hpp`.
+
+The first scratch verifier used an absolute packed index modulo N for the column;
+the padded down projection did not start at a multiple of N. Discard that run.
+The corrected verifier indexes relative to the expert base and checks 528,482,304
+floats in final token/rank order per arm. Guard VALID, exits zero, no staged
+bounce, peak sampled backing below 12 GiB. Probe SHA-256
+`add1c24cc1cfa8355354b45e6b3748d00ec9e6a684a352314759fe4f5e616bca`;
+local archive `.codescout/measurements/tp42-6ev2/`. No model execution.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
