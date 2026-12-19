@@ -32926,6 +32926,11 @@ struct moe_ids_cache_entry {
     sycl::event          d2h_event;        // async D2H completion event (lazy sync)
     bool                 pending = false;  // true = D2H submitted but not yet waited
 
+    bool matches(const ggml_tensor * ids) const {
+        const size_t expected = static_cast<size_t>(ids->ne[0]) * static_cast<size_t>(ids->ne[1]);
+        return n_elements == expected && host_ids.size() == expected;
+    }
+
     // Block until the async D2H completes, then clear pending flag.
     void wait() {
         if (pending) {
@@ -76986,6 +76991,57 @@ static size_t ggml_sycl_materialize_moe_down_i8_hotset(ggml_backend_sycl_context
     return materialized;
 }
 
+// Level 5: bracket one logical request on the submitting thread. Keep trace bookkeeping and
+// non-materializing owner lookup outside the interval used to join resolved copy legs.
+static int64_t moe_ids_trace_begin(const ggml_tensor * src0) {
+    if (moe_hostpath_trace_level() < 5) {
+        return 0;
+    }
+    const auto role = moe_classify_tensor(src0->name);
+    if (role != MOE_TENSOR_GATE && role != MOE_TENSOR_UP && role != MOE_TENSOR_DOWN) {
+        return 0;
+    }
+    return ggml_sycl::cpu_expert_pool_trace_now_ns();
+}
+
+static uint64_t moe_ids_trace_end(int64_t             begin_ns,
+                                  const ggml_tensor * ids,
+                                  const ggml_tensor * src0,
+                                  const char *        mode,
+                                  int                 device,
+                                  int                 owner = -1) {
+    if (!begin_ns) {
+        return 0;
+    }
+    const int64_t                end_ns = ggml_sycl::cpu_expert_pool_trace_now_ns();
+    static std::atomic<uint64_t> next_id{ 1 };
+    const uint64_t               id = next_id.fetch_add(1, std::memory_order_relaxed);
+    if (owner < 0) {
+        owner = ggml_sycl_find_tensor_device_owner(ids, device);
+    }
+    char source[32] = "unknown";
+    if (owner >= 0) {
+        std::snprintf(source, sizeof(source), "SYCL%d", owner);
+    }
+    // Use the scheduler's single-field spelling even for generated names such as "node 3".
+    char   name[GGML_MAX_NAME];
+    size_t i = 0;
+    for (; i + 1 < sizeof(name) && ids->name[i]; ++i) {
+        const char c = ids->name[i];
+        name[i]      = c <= ' ' || c == '=' ? '_' : c;
+    }
+    name[i] = 0;
+
+    const size_t bytes = static_cast<size_t>(ids->ne[0]) * static_cast<size_t>(ids->ne[1]) * sizeof(int32_t);
+    fprintf(stderr,
+            "[Q4R-IDS] thread=%zu id=%llu layer=%d owner=%s tensor=%s consumer=%s mode=%s bytes=%zu begin_ns=%lld "
+            "end_ns=%lld\n",
+            std::hash<std::thread::id>{}(std::this_thread::get_id()), (unsigned long long) id,
+            parse_layer_id_from_name(src0->name), source, i ? name : "-", src0->name, mode, bytes, (long long) begin_ns,
+            (long long) end_ns);
+    return id;
+}
+
 // Copy expert IDs from device to host.  When async_event is non-null, the
 // memcpy is submitted on the dedicated IDs DMA queue and the completion
 // event is written to *async_event — the caller must wait before reading
@@ -77187,8 +77243,7 @@ static bool ggml_sycl_refresh_moe_ids_cache(ggml_backend_sycl_context & ctx,
         return false;
     }
 
-    const size_t expected = static_cast<size_t>(n_ids) * static_cast<size_t>(n_tokens);
-    if (entry.n_elements == expected && entry.host_ids.size() == expected) {
+    if (entry.matches(ids)) {
         entry.wait();
         return true;
     }
@@ -94808,8 +94863,10 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     }
 
     // The ids, into this op's pool entries; not waited here.
+    const int64_t     ids_begin_ns = moe_ids_trace_begin(src0);
     const sycl::event ids_d2h = ggml_sycl::mem_copy_async(
         pool.ids_handle(), first * sizeof(int32_t), ids_storage.handle, ids_storage.view_offset, ids_bytes, *stream);
+    const uint64_t ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
     job_inputs.events.push_back(ids_d2h);
     if (record->has_ready) {
         job_inputs.events.push_back(record->ready);
@@ -94873,8 +94930,14 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     const ggml_type type     = src0->type;
 
     // Runs on the pool worker after the prologue: the ids have landed and nothing else writes these entries.
-    auto resolve = [record, ids_rows, act_host, out_rows, shares_row, n_ids, K, N, type, seq_layer, predictor,
-                    stats](std::vector<cpu_expert_task> & tasks) {
+    // n_ids is bounded by 32 above; pack it beside shares_row to leave room for just the numeric trace id.
+    auto resolve = [record, ids_rows, act_host, out_rows, shares_row, n_ids = static_cast<int>(n_ids), K, N, type,
+                    seq_layer, predictor, stats, ids_trace_id](std::vector<cpu_expert_task> & tasks) {
+        // Upper bound only: the prologue joins all job inputs, not just the ids.
+        if (ids_trace_id) {
+            fprintf(stderr, "[Q4R-READY] id=%llu ns=%lld\n", (unsigned long long) ids_trace_id,
+                    (long long) ggml_sycl::cpu_expert_pool_trace_now_ns());
+        }
         if (predictor) {
             predictor->record_actual(seq_layer, std::vector<int>(ids_rows, ids_rows + n_ids));
         }
@@ -95965,9 +96028,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         // snapshot without one. (llama.cpp-e3xj)
         moe_ids_cache_entry uncached_prompt_ids_entry{};
         auto & prompt_ids_entry = ggml_sycl_get_moe_ids_d2h_cache_entry(ctx, ids, uncached_prompt_ids_entry);
+        const bool          reuse_ids        = moe_hostpath_trace_level() >= 5 && ids && prompt_ids_entry.matches(ids);
+        const int64_t       ids_begin_ns     = moe_ids_trace_begin(src0);
         if (!ggml_sycl_refresh_moe_ids_cache(ctx, ids, prompt_ids_entry)) {
             throw ggml_sycl_fallback_error("MUL_MAT_ID prompt expert ID admission failed");
         }
+        moe_ids_trace_end(ids_begin_ns, ids, src0, reuse_ids ? "reuse" : "refresh", ctx.device);
 #if GGML_SYCL_DNNL
         host_phase_mark(&mxfp4_pp_batched_profile_accum::host_admit_idswait_us,
                         &mxfp4_pp_batched_profile_accum::host_admit_idswait_calls);
@@ -97859,10 +97925,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         // Decode UP or DOWN may reuse cached IDs from GATE. Prompt IDs are
         // immutable after retained-batch admission and never enter this cache.
         // (cache cleared each graph boundary — any entry found is current)
+        const int64_t ids_begin_ns = moe_ids_trace_begin(src0);
         auto cache_it = g_moe_layer_ids_cache.find(blk_layer_id);
         if (cache_it != g_moe_layer_ids_cache.end() && cache_it->second.ids_host.size() == expected_ids) {
             ids_host       = cache_it->second.ids_host;
             ids_from_cache = true;
+            moe_ids_trace_end(ids_begin_ns, ids, src0, "reuse", ctx.device);
             GGML_SYCL_DEBUG("[MoE-1E] Reusing cached IDs for layer %d (%s), %zu elements\n", blk_layer_id,
                             src0->name ? src0->name : "?", ids_host.size());
         } else if (cache_it != g_moe_layer_ids_cache.end() && !cache_it->second.ids_host.empty()) {
@@ -97879,6 +97947,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         auto copy_start = std::chrono::high_resolution_clock::now();
         moe_hostpath_waits_readback(blk_layer_id);
         bool ids_copied = false;
+        const int64_t ids_begin_ns = moe_ids_trace_begin(src0);
         {
             moe_hostpath_wait_timer wait_timer(MOE_WAIT_B1);
             ids_copied = ggml_sycl_copy_ids_to_host(ctx, ids, ids_host);
@@ -97887,6 +97956,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             GGML_LOG_ERROR("[MoE] Failed to copy ids to host for %s\n", src0->name ? src0->name : "?");
             throw ggml_sycl_fallback_error("MUL_MAT_ID expert ID admission failed");
         }
+        moe_ids_trace_end(ids_begin_ns, ids, src0, "refresh", ctx.device);
         if (ids_copy_trace_enabled) {
             static std::atomic<int> trace_count{ 0 };
             const int               trace_idx = trace_count.fetch_add(1, std::memory_order_relaxed);
