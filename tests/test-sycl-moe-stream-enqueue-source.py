@@ -11,7 +11,7 @@ What this gate pins:
     `moe_hybrid_with_plan` is computed. The site is the admission branch rather than the later `prompt_batch` local
     because the executor fast paths return before that local is computed;
   - staging follows the layer's decision and the executor's claim (llama.cpp-3460; W2 of
-    docs/plans/2026-10-24-prefill-window-ring.md): the phase's one stage_window() call is in window_begin, which aborts
+    docs/plans/2026-10-24-prefill-window-ring.md): the one stage_window() call is in stage_or_abort, reached only from guarded window submission, which aborts
     unless executor_claims answers true for the layer, and executor_claims needs the RING choice, a layer the executor
     claims whole (moe_stream_executor_claims) and a reserved ring. begin_layer keeps a RING decision, under any policy
     but GGML_SYCL_MOE_EXEC=cpu (moe_stream_stage_now), only where that claim holds and the ring reserves. The reserve
@@ -535,13 +535,16 @@ TYPED_GUARD = "if (!moe_stream_item_aos_fits(item, geo_.slot_bytes)) { continue;
 WINDOW_ITEMS_SIG = "static inline std::vector<moe_stream_item> moe_stream_window_items("
 WINDOW_ITEMS_SKIP = "item.staging != moe_stream_staging::NONE"
 WINDOW_BEGIN_SIG = "uint32_t moe_stream_phase::window_begin("
+NEXT_SIG = "size_t moe_stream_phase::prefetch_next("
+LATE_SIG = "void moe_stream_phase::prefetch_after_readers("
+CHECKED_SIG = "moe_stream_phase::stage_counts moe_stream_phase::stage_or_abort("
 
 
 def claim_only_direct_owned_typed_items_stream(phase: str, hpp: str) -> bool:
     """llama.cpp-9y0p: the lease's retained owner is a host-pinned WEIGHT allocation of this device's host zones (the
     shape mem-ops.cpp copies directly), and the matrix fits one AOS slot; both are checked before the slot is taken and
     the copy is made. A window lists only matrices the index build did not stage NONE (W2: the ones the executor
-    claims), and window_begin builds both of its windows, this one and the prefetched one, from that helper alone."""
+    claims), and both the current and prefetched windows come from that helper alone."""
     h = norm(hpp)
     owner = body(h, OWNER_SIG)
     aos_fits = body(h, AOS_FITS_SIG)
@@ -552,7 +555,8 @@ def claim_only_direct_owned_typed_items_stream(phase: str, hpp: str) -> bool:
             and "item.src_bytes <= slot_bytes" in aos_fits
             and WINDOW_ITEMS_SKIP in body(h, WINDOW_ITEMS_SIG)
             and n.count("moe_stream_window_items(") == 2
-            and body(n, WINDOW_BEGIN_SIG).count("moe_stream_window_items(li->second, ") == 2
+            and body(n, WINDOW_BEGIN_SIG).count("moe_stream_window_items(li->second, ") == 1
+            and body(n, NEXT_SIG).count("moe_stream_window_items(li->second, ") == 1
             and ordered(body(n, STAGE_SIG), TYPED_GUARD, OWNER_CALL, "ring_->acquire_slot(", COPY_DECL))
 
 
@@ -1272,7 +1276,7 @@ RING_READY_CALL_RE = re.compile(r"(?<![:\w])ring_ready\((?:&sizer|nullptr)\)")
 
 def claim_staging_follows_the_decision(phase: str, sycl: str, hpp: str) -> bool:
     """The ring stages for the executor only, on a layer whose RING decision stands (llama.cpp-3460; W2 of
-    llama.cpp-a2xb). The phase's one stage_window() call is in window_begin, whose first statement aborts unless
+    llama.cpp-a2xb). The phase's one stage_window() call is in stage_or_abort. Both entry points abort unless
     executor_claims answers true for the layer; executor_claims needs the RING choice, the layer's claim (every host
     matrix staged for the executor, no untriplet item, a ring geometry) and a reserved ring. begin_layer rewrites a RING
     decision that moe_stream_stage_now would act on (the RING choice under any policy but CPU: AUTO when the cost model
@@ -1283,7 +1287,12 @@ def claim_staging_follows_the_decision(phase: str, sycl: str, hpp: str) -> bool:
     h = norm(hpp)
     wb = body(n, WINDOW_BEGIN_SIG)
     return (wb.startswith("{ " + WINDOW_GUARD) and len(STAGE_WINDOW_CALL_RE.findall(n)) == 1
-            and len(STAGE_WINDOW_CALL_RE.findall(wb)) == 1
+            and len(STAGE_WINDOW_CALL_RE.findall(body(n, CHECKED_SIG))) == 1
+            and n.count("stage_or_abort(") == 3 and wb.count("stage_or_abort(") == 1
+            and body(n, NEXT_SIG).count("stage_or_abort(") == 1
+            and n.count("prefetch_next(") == 3 and wb.count("prefetch_next(") == 1
+            and body(n, LATE_SIG).startswith("{ GGML_ASSERT(req.layer == cur_layer_ && executor_claims(req.layer));")
+            and body(n, LATE_SIG).count("prefetch_next(") == 1
             and body(n, EXECUTOR_CLAIMS_SIG) == EXECUTOR_CLAIMS_BODY and RING_STANDS in body(n, BEGIN_LAYER_SIG)
             and body(h, STAGE_PRED_SIG) == STAGE_PRED_BODY and body(h, CLAIMS_PRED_SIG) == CLAIMS_PRED_BODY
             and ordered(body(h, LAYER_CLAIMED_SIG), *LAYER_CLAIMED_STEPS)
@@ -1330,7 +1339,8 @@ def test_policy_gate_mutants():
     assert not c(PHASE, SYCL, mutate(PLAN_HPP, "item.staging == moe_stream_staging::NONE || item.consumer",
                                      "item.consumer"))
     assert not c(PHASE, SYCL, mutate(PLAN_HPP, "li.n_untriplet != 0 || li.items.empty()", "li.items.empty()"))
-    # A second stage_window call outside window_begin.
+    assert not c(mutate(PHASE, " && executor_claims(req.layer));", ");"), SYCL, PLAN_HPP)
+    # A second stage_window call outside stage_or_abort.
     assert not c(mutate(PHASE, "report(layer, st);", "(void) stage_window({}, 0, cache, op); report(layer, st);"),
                  SYCL, PLAN_HPP)
     # The ring reserved outside the two askers.
@@ -1346,7 +1356,8 @@ NO_LEASE_SKIP = ("if (!host.valid() || host_bytes < item.src_bytes || "
                  "!(host.owner_metadata(&owner) && moe_stream_owner_streamable(owner, device))) { continue; }")
 PREFETCHED_BRANCH = "if (wid == next_window_id_) { if (next_window_whole_ && missing != 0) { GGML_ABORT("
 WHOLE_SET = "next_window_whole_ = n.staged == static_cast<int>(nitems.size());"
-RESTAGE_UNPREFETCHED = "} else if (missing != 0) { stage_or_abort(items, req.role, req.phase); }"
+RESTAGE_UNPREFETCHED = ("} else if (missing != 0) { bytes_staged = "
+                        "stage_or_abort(items, req.layer, req.role, req.phase, cache, op).bytes; }")
 STAGED_COUNT = "staged += find(item.layer, item.expert_id, item.role) != nullptr ? 1u : 0u;"
 
 
@@ -1355,14 +1366,17 @@ def claim_window_decline_reaches_the_executor(phase: str) -> bool:
     stage_window before the free-slot check, so it is neither an abort nor an exhausted slot, and is never copied
     another way. window_begin re-stages only a window no prefetch took, aborts on a prefetched one only when that
     prefetch took the whole window, and returns the count the table holds, so the executor finds no entry for the
-    skipped expert and declines it. window_begin's three aborts are the claim guard, a window larger than its region
+    skipped expert and declines it. The three aborts are the claim guard, a window larger than its region
     and entries lost after a whole prefetch. No host test reaches window_begin (it needs a device cache), so this pin
     is the decline path's witness."""
     n = norm(phase)
     wb = body(n, WINDOW_BEGIN_SIG)
     sw = body(n, STAGE_SIG)
-    return (ordered(sw, NO_LEASE_SKIP, SLOTS_CHECK, AOS_ACQUIRE) and wb.count("GGML_ABORT(") == 3
-            and ordered(wb, PREFETCHED_BRANCH, RESTAGE_UNPREFETCHED, WHOLE_SET, STAGED_COUNT)
+    return (ordered(sw, NO_LEASE_SKIP, SLOTS_CHECK, AOS_ACQUIRE) and wb.count("GGML_ABORT(") == 2
+            and body(n, CHECKED_SIG).count("GGML_ABORT(") == 1
+            and "if (n.exhausted != 0) { GGML_ABORT(" in body(n, CHECKED_SIG)
+            and ordered(body(n, NEXT_SIG), "stage_or_abort(nitems,", WHOLE_SET)
+            and ordered(wb, PREFETCHED_BRANCH, RESTAGE_UNPREFETCHED, "prefetch_next(", STAGED_COUNT)
             and wb.endswith("return staged; }"))
 
 
@@ -1371,7 +1385,7 @@ def test_window_decline_reaches_the_executor():
         "ggml/src/ggml-sycl/moe-stream-plan.cpp: body of moe_stream_phase::window_begin (the no-lease skip is "
         "searched in stage_window)",
         body(norm(PHASE), WINDOW_BEGIN_SIG),
-        PREFETCHED_BRANCH, RESTAGE_UNPREFETCHED, WHOLE_SET, STAGED_COUNT,
+        PREFETCHED_BRANCH, RESTAGE_UNPREFETCHED, "prefetch_next(", STAGED_COUNT,
         signature=WINDOW_BEGIN_SIG)
 
 
@@ -2566,8 +2580,8 @@ REPORT_WINDOW_SIG = ("void moe_stream_phase::report_window(int layer, expert_ten
                      "const stage_counts & n) const")
 TRACE_GUARD = "if (log_ == nullptr || log_->trace < 1 || log_->trace_sink == nullptr) { return; }"
 TRACE_ARGS = "layer, expert_tensor_role_name(role), phase, n.staged, n.bytes);"
-STAGE_REPORT = ("const stage_counts n = stage_window(window, moe_stream_window_id(req.layer, role, p), cache, op); "
-                "report_window(req.layer, role, p, n);")
+STAGE_REPORT = ("const stage_counts n = stage_window(items, moe_stream_window_id(layer, role, phase), cache, op); "
+                "report_window(layer, role, phase, n);")
 GONE_TRACES = ("[MOE-EXEC-TRACE] stage layer", "[MOE-EXEC-TRACE] stage layouts")
 
 
@@ -2611,7 +2625,7 @@ def test_trace_mutants():
     m = mutate(PHASE, TRACE_ARGS, "layer, expert_tensor_role_name(role), phase, n.bytes, n.staged);")
     assert not claim_trace_line(m, {PHASE_REL: m})
     # A window staged without its line.
-    m = mutate(PHASE, " report_window(req.layer, role, p, n);", "")
+    m = mutate(PHASE, " report_window(layer, role, phase, n);", "")
     assert not claim_trace_line(m, {PHASE_REL: m})
     # The per-layout split line back.
     tree = dict(SYCL_TREE)

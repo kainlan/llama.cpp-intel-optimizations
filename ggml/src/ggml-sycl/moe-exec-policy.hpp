@@ -124,6 +124,13 @@ struct moe_exec_decision_log {
         n_misses += exposed ? 0 : misses;
     }
 
+    // A delayed prefetch belongs to the window already counted at begin. A decline before the readers
+    // issues no prefetch, so charge only bytes actually copied.
+    void note_late_prefetch(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mu);
+        bytes_streamed += bytes;
+    }
+
     // A layer stages nothing at decide time: its bytes are its windows' (note_window).
     void note(int device, int layer, const moe_exec_decision & d) {
         if (d.choice == moe_exec_choice::NOT_CONSULTED) {

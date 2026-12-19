@@ -160,7 +160,7 @@ WINDOWED_USES = (
     "if (!pp_stream_windowed && (pp_woq_nvfp4 || mxfp4_repack_batched)) {",
     "if (pp_stream_windowed) { phase_experts = moe_pp_batched_phase_experts(",
     "if (pp_stream_windowed) { phase_ids.reserve(active_count);",
-    "if (pp_stream_windowed) { ggml_sycl::moe_stream_window_request window_req;",
+    "ggml_sycl::moe_stream_window_request window_req; if (pp_stream_windowed) {",
     "if (pp_stream_windowed && pp_woq_nvfp4) {",
     "if (pp_stream_windowed) { const sycl::event readers_done =",
 )
@@ -366,7 +366,7 @@ def test_phase_experts_is_g_plan_mutants():
 
 WINDOW_MISSES_DECL = "uint32_t window_misses = 0;"
 WINDOW_REQ = (
-    "if (pp_stream_windowed) { ggml_sycl::moe_stream_window_request window_req; "
+    "ggml_sycl::moe_stream_window_request window_req; if (pp_stream_windowed) { "
     "window_req.layer = pp_stream_layer; window_req.role = pp_stream_role; window_req.phase = p; "
     "window_req.experts = phase_ids.data() + phase.begin; window_req.n = phase.end - phase.begin;"
 )
@@ -379,7 +379,7 @@ NEXT_FILL = (
     "window_req.next = phase_ids.data() + phases[0].begin; window_req.n_next = phases[0].end - phases[0].begin; }"
 )
 WINDOW_BEGIN = ("pp_staged_experts += ctx.moe_stream->window_begin(window_req, *stream_call.cache, stream_call.op, "
-                "&window_misses);")
+                "&window_misses, late_prefetch);")
 MISSES_SUM = "pp_window_misses += window_misses;"
 WINDOWS_COUNT = "++pp_windows;"
 WINDOW_READY = "std::vector<sycl::event> window_ready;"
@@ -396,11 +396,14 @@ DEQUANT = "dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begi
 READERS_DONE = ("if (pp_stream_windowed) { "
                 "const sycl::event readers_done = stream->ext_oneapi_submit_barrier(); "
                 "ctx.moe_stream->window_done(pp_stream_layer, pp_stream_role, p, readers_done); }")
+LATE_SELECT = "const bool late_prefetch = staged_dot && q8_late_enabled;"
+LATE_CALL = ("if (late_prefetch && window_req.next != nullptr) { "
+             "ctx.moe_stream->prefetch_after_readers(window_req, *stream_call.cache, stream_call.op); }")
 GEMM_TRY = "try { const sycl::event deps_in = stream->ext_oneapi_submit_barrier();"
 GEMM = "DnnlGemmWrapper::gemm_batch_strided("
 # The misses are declared per window, directly ahead of the call that writes them.
 PHASE_STEPS = (WINDOW_REQ, NEXT_FILL, WINDOW_MISSES_DECL + " " + WINDOW_BEGIN, MISSES_SUM, WINDOWS_COUNT, WINDOW_READY,
-               DEFERRED_LOOP, WINDOW_BARRIER, STAGED_DOT, DEQUANT, READERS_DONE, GEMM_TRY, GEMM)
+               DEFERRED_LOOP, WINDOW_BARRIER, STAGED_DOT, DEQUANT, READERS_DONE, LATE_CALL, GEMM_TRY, GEMM)
 
 
 def claim_phase_brackets_its_window(sycl: str) -> bool:
@@ -417,6 +420,7 @@ def claim_phase_brackets_its_window(sycl: str) -> bool:
     lam = body(n, EXEC_SIG)
     loop = body(lam, PHASE_LOOP)
     return (loop != "" and n.count("->window_begin(") == 1 and n.count("->window_done(") == 1
+            and ordered(lam, LATE_SELECT, PHASE_LOOP) and n.count("->prefetch_after_readers(") == 1
             and loop.count(WINDOW_BEGIN) == 1 and loop.count(MISSES_SUM) == 1 and loop.count(WINDOWS_COUNT) == 1
             and lam.count(WINDOW_MISSES_DECL) == 1 and ordered(loop, *PHASE_STEPS)
             and lam.count("pp_staged_experts +=") == 1 and "++pp_staged_experts" not in lam)
@@ -431,6 +435,10 @@ def test_phase_brackets_its_window():
 
 def test_phase_brackets_its_window_mutants():
     c = claim_phase_brackets_its_window
+    assert not c(mutate(SYCL, LATE_SELECT, "const bool late_prefetch = q8_late_enabled;"))
+    assert not c(mutate(SYCL, LATE_CALL, LATE_CALL + " " + LATE_CALL))
+    m = mutate(SYCL, LATE_CALL, "")
+    assert not c(m.replace(READERS_DONE, LATE_CALL + " " + READERS_DONE, 1))
     # The window_begin call removed: the deferred experts would find nothing and decline.
     assert not c(mutate(SYCL, WINDOW_BEGIN, ""))
     # Asked for the whole layer before the loop instead of per phase.
@@ -481,7 +489,7 @@ def test_phase_brackets_its_window_mutants():
     assert not c(mutate(SYCL, "window_req.next = phase_ids.data() + phases[p + 1].begin;",
                         "window_req.next = phase_ids.data() + phase.begin;"))
     # The misses not asked for.
-    assert not c(mutate(SYCL, "stream_call.op, &window_misses);", "stream_call.op, nullptr);"))
+    assert not c(mutate(SYCL, "stream_call.op, &window_misses, late_prefetch);", "stream_call.op, nullptr, late_prefetch);"))
     # The misses declared once for the whole layer instead of per window.
     m = mutate(SYCL, WINDOW_MISSES_DECL + " ", "")
     assert not c(m.replace(PHASE_LOOP, WINDOW_MISSES_DECL + " " + PHASE_LOOP, 1))

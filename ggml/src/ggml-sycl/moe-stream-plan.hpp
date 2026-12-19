@@ -955,8 +955,8 @@ static inline uint64_t moe_stream_window_timing_key(uint64_t ubatch_seq, uint32_
 //   bytes            the window's own copies' bytes: those staged for it, whichever window_begin call staged them
 //                    (a prefetched window's copies go in during the window before it)
 //   exposed          moe_stream_window_exposed: the layer's first window, which nothing staged ahead
-//   submit_us        host steady_clock time inside window_begin for this window, its own copies and the prefetch of
-//                    the next window included: the host-side submit overhead
+//   submit_us        host time inside window_begin plus any delayed prefetch for the next window; excludes
+//                    the reader submissions between them
 //   copy_us          device time of the window's copies: the start mark's command_end to the end mark's command_end.
 //                    The copy queue is in order, so the span covers every copy of the window (and any other
 //                    submitter's work interleaved on that queue), plus the timing queue's own latency at both ends.
@@ -1288,13 +1288,15 @@ class moe_stream_phase {
     // Before the executor dequantizes one phase of (layer, role), on a layer executor_claims answered true for: every
     // host matrix of the window that the ring can take is in the stage table after this returns. One not there yet is
     // copied now, with the rest of its window, into a region of its own, on the copy queue behind the region's read
-    // gate, and the window after it (req.next) is copied into the other region. Returns the window's host experts that
+    // gate. With late_prefetch the caller submits req.next after window_done instead of here. Returns the experts that
     // are staged after the call; *misses, when given, is how many of them were not staged ahead, 0 for an exposed
     // window (moe_stream_window_exposed), the count the decision log's window counters take.
     uint32_t window_begin(const moe_stream_window_request & req,
                           unified_cache &                   cache,
                           const moe_stream_op &             op,
-                          uint32_t *                        misses);
+                          uint32_t *                        misses,
+                          bool                              late_prefetch);
+    void prefetch_after_readers(const moe_stream_window_request & req, unified_cache & cache, const moe_stream_op & op);
     // Trace level 2 only: sample the compute stream immediately before and after its staged-weight barrier.
     void     mark_window_consumer(int layer, expert_tensor_role role, size_t phase, sycl::queue & stream, bool after);
     // `readers_done` follows every dequant that read the window (layer, role, phase): it becomes the read gate of the
@@ -1352,6 +1354,13 @@ class moe_stream_phase {
     size_t            ring_bytes_free() const;
     moe_exec_decision weigh(const moe_stream_layer_info & li, const moe_stream_op & op) const;
     moe_exec_decision decision_of(int layer) const;
+    size_t       prefetch_next(const moe_stream_window_request & req, unified_cache & cache, const moe_stream_op & op);
+    stage_counts stage_or_abort(const std::vector<moe_stream_item> & items,
+                                int                                  layer,
+                                expert_tensor_role                   role,
+                                size_t                               phase,
+                                unified_cache &                      cache,
+                                const moe_stream_op &                op);
     stage_counts      stage_window(const std::vector<moe_stream_item> & items,
                                    uint32_t                             window_id,
                                    unified_cache &                      cache,

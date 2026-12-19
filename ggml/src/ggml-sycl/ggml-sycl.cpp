@@ -103130,6 +103130,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_STAGED_DOT");
                 return value && std::strcmp(value, "1") == 0;
             }();
+            static const bool q8_late_enabled = [] {
+                const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_LATE_PREFETCH");
+                return value && std::strcmp(value, "1") == 0;
+            }();
             const bool staged_dot =
                 q8_dot_enabled && pp_stream_windowed && !pp_woq_arm && src0->type == GGML_TYPE_Q8_0 &&
                 src1->type == GGML_TYPE_F32 && ne00 == ne10 && ne10 > 0 && ne10 % QK8_0 == 0 &&
@@ -104234,7 +104238,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 expert.lease  = staged->aos;
                 return true;
             };
-            bool gemm_declined = false;
+            const bool late_prefetch = staged_dot && q8_late_enabled;
+            bool       gemm_declined = false;
             for (size_t p = 0; p < phases.size() && !gemm_declined; ++p) {
                 const pp_batched_phase & phase         = phases[p];
                 const size_t             phase_offset =
@@ -104265,8 +104270,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 // planned over: a role that fell from NVFP4's WOQ arm to the f16 arm (an f16 unit about 3.2 times its
                 // WOQ planes) could form smaller phases, and window_begin would abort. The window's deferred experts
                 // are read after it, and their copies ordered by one barrier before the window's dequants or repack.
+                ggml_sycl::moe_stream_window_request window_req;
                 if (pp_stream_windowed) {
-                    ggml_sycl::moe_stream_window_request window_req;
                     window_req.layer   = pp_stream_layer;
                     window_req.role    = pp_stream_role;
                     window_req.phase   = p;
@@ -104283,8 +104288,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         window_req.n_next    = phases[0].end - phases[0].begin;
                     }
                     uint32_t window_misses = 0;
-                    pp_staged_experts +=
-                        ctx.moe_stream->window_begin(window_req, *stream_call.cache, stream_call.op, &window_misses);
+                    pp_staged_experts += ctx.moe_stream->window_begin(window_req, *stream_call.cache, stream_call.op,
+                                                                      &window_misses, late_prefetch);
                     pp_window_misses += window_misses;
                     ++pp_windows;
                     std::vector<sycl::event> window_ready;
@@ -104342,6 +104347,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 if (pp_stream_windowed) {
                     const sycl::event readers_done = stream->ext_oneapi_submit_barrier();
                     ctx.moe_stream->window_done(pp_stream_layer, pp_stream_role, p, readers_done);
+                }
+                // Submit, don't wait: the other region still depends only on its own previous readers.
+                if (late_prefetch && window_req.next != nullptr) {
+                    ctx.moe_stream->prefetch_after_readers(window_req, *stream_call.cache, stream_call.op);
                 }
                 if (p == 0) {
                     // host-stall attribution cycle, phase 5/6: repack/activation-

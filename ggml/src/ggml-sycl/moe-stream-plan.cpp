@@ -186,12 +186,66 @@ bool moe_stream_phase::cpu_decided(int layer) const {
     return decision_of(layer).choice == moe_exec_choice::CPU;
 }
 
-// A window the last call prefetched is staged already; any other is staged now, whole, into a region of its own. Then
-// the next window goes into the other region, where its copies overlap this window's dequants.
+// Both submission orders use the same region, lease, reporting and capacity checks.
+moe_stream_phase::stage_counts moe_stream_phase::stage_or_abort(const std::vector<moe_stream_item> & items,
+                                                                int                                  layer,
+                                                                expert_tensor_role                   role,
+                                                                size_t                               phase,
+                                                                unified_cache &                      cache,
+                                                                const moe_stream_op &                op) {
+    const stage_counts n = stage_window(items, moe_stream_window_id(layer, role, phase), cache, op);
+    report_window(layer, role, phase, n);
+    if (n.exhausted != 0) {
+        GGML_ABORT("[MOE-EXEC] window layer %d role %s phase %zu exceeds its region: %d of %zu without a slot", layer,
+                   expert_tensor_role_name(role), phase, n.exhausted, items.size());
+    }
+    return n;
+}
+
+size_t moe_stream_phase::prefetch_next(const moe_stream_window_request & req,
+                                       unified_cache &                   cache,
+                                       const moe_stream_op &             op) {
+    if (req.next != nullptr && req.n_next != 0) {
+        const auto                         li        = index_.layers.find(req.layer);
+        const bool                         same_role = req.next_role == expert_tensor_role::UNKNOWN;
+        const expert_tensor_role           nrole     = same_role ? req.role : req.next_role;
+        const size_t                       nphase    = same_role ? req.phase + 1 : 0;
+        const std::vector<moe_stream_item> nitems    = moe_stream_window_items(li->second, nrole, req.next, req.n_next);
+        if (!nitems.empty()) {
+            const stage_counts n = stage_or_abort(nitems, req.layer, nrole, nphase, cache, op);
+            next_window_id_      = moe_stream_window_id(req.layer, nrole, nphase);
+            next_window_whole_   = n.staged == static_cast<int>(nitems.size());
+            return n.bytes;
+        }
+    }
+    return 0;
+}
+
+void moe_stream_phase::prefetch_after_readers(const moe_stream_window_request & req,
+                                              unified_cache &                   cache,
+                                              const moe_stream_op &             op) {
+    GGML_ASSERT(req.layer == cur_layer_ && executor_claims(req.layer));
+    using clock        = std::chrono::steady_clock;
+    const auto   start = window_timing_.enabled ? clock::now() : clock::time_point();
+    const size_t bytes = prefetch_next(req, cache, op);
+    if (log_ != nullptr && bytes != 0) {
+        log_->note_late_prefetch(bytes);
+    }
+    // Staging may grow or disable the timeline. Look up the submitting window only after it returns.
+    if (window_timing_.enabled) {
+        const auto wid = moe_stream_window_id(req.layer, req.role, req.phase);
+        if (auto * r = window_timing_.find(moe_stream_window_timing_key(ubatch_seq_, wid))) {
+            r->submit_us += std::chrono::duration<double, std::micro>(clock::now() - start).count();
+        }
+    }
+}
+
+// A window the last call prefetched is staged already; any other is staged now into its own region.
 uint32_t moe_stream_phase::window_begin(const moe_stream_window_request & req,
                                         unified_cache &                   cache,
                                         const moe_stream_op &             op,
-                                        uint32_t *                        misses) {
+                                        uint32_t *                        misses,
+                                        bool                              late_prefetch) {
     // The ring stages for the executor only: a layer whose RING decision stands and whose every host matrix it claims.
     if (req.layer != cur_layer_ || !executor_claims(req.layer)) {
         GGML_ABORT("[MOE-EXEC] window_begin on layer %d, which executor_claims did not answer true for", req.layer);
@@ -201,22 +255,10 @@ uint32_t moe_stream_phase::window_begin(const moe_stream_window_request & req,
     const auto t_begin = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     const auto li      = index_.layers.find(req.layer);  // executor_claims found it
 
-    // The bytes this call copies, the window's own and its prefetch's: note_window() counts them once, here.
-    size_t     bytes_staged   = 0;
-    // A window larger than its region breaks the ring's sizing: a region holds one executor window.
-    const auto stage_or_abort = [&](const std::vector<moe_stream_item> & window, expert_tensor_role role, size_t p) {
-        const stage_counts n = stage_window(window, moe_stream_window_id(req.layer, role, p), cache, op);
-        report_window(req.layer, role, p, n);
-        bytes_staged += n.bytes;
-        if (n.exhausted != 0) {
-            GGML_ABORT("[MOE-EXEC] window layer %d role %s phase %zu exceeds its region: %d of %zu without a slot",
-                       req.layer, expert_tensor_role_name(role), p, n.exhausted, window.size());
-        }
-        return n;
-    };
-    const uint32_t                     wid     = moe_stream_window_id(req.layer, req.role, req.phase);
-    const std::vector<moe_stream_item> items   = moe_stream_window_items(li->second, req.role, req.experts, req.n);
-    uint32_t                           missing = 0;
+    size_t                             bytes_staged = 0;
+    const uint32_t                     wid          = moe_stream_window_id(req.layer, req.role, req.phase);
+    const std::vector<moe_stream_item> items        = moe_stream_window_items(li->second, req.role, req.experts, req.n);
+    uint32_t                           missing      = 0;
     for (const moe_stream_item & item : items) {
         missing += find(item.layer, item.expert_id, item.role) == nullptr ? 1u : 0u;
     }
@@ -229,7 +271,7 @@ uint32_t moe_stream_phase::window_begin(const moe_stream_window_request & req,
                        expert_tensor_role_name(req.role), req.phase, missing);
         }
     } else if (missing != 0) {
-        stage_or_abort(items, req.role, req.phase);  // whole, into the region the last prefetch did not take
+        bytes_staged = stage_or_abort(items, req.layer, req.role, req.phase, cache, op).bytes;
     }
     const bool exposed = moe_stream_window_exposed(req.layer, prev_window_layer_);
     if (misses != nullptr) {
@@ -240,16 +282,8 @@ uint32_t moe_stream_phase::window_begin(const moe_stream_window_request & req,
     // The next phase of this role, or phase 0 of next_role at this role's last phase.
     next_window_id_    = UINT32_MAX;
     next_window_whole_ = false;
-    if (req.next != nullptr && req.n_next != 0) {
-        const bool                         same_role = req.next_role == expert_tensor_role::UNKNOWN;
-        const expert_tensor_role           nrole     = same_role ? req.role : req.next_role;
-        const size_t                       nphase    = same_role ? req.phase + 1 : 0;
-        const std::vector<moe_stream_item> nitems    = moe_stream_window_items(li->second, nrole, req.next, req.n_next);
-        if (!nitems.empty()) {
-            const stage_counts n = stage_or_abort(nitems, nrole, nphase);
-            next_window_id_      = moe_stream_window_id(req.layer, nrole, nphase);
-            next_window_whole_   = n.staged == static_cast<int>(nitems.size());
-        }
+    if (!late_prefetch) {
+        bytes_staged += prefetch_next(req, cache, op);
     }
     if (log_ != nullptr) {
         log_->note_window(exposed, missing, bytes_staged);

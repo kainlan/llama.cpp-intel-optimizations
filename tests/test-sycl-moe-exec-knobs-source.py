@@ -150,7 +150,7 @@ def squash(text):
 def test_streamed_bytes_come_from_the_windows():
     policy = squash(code_of("moe-exec-policy.hpp"))
     assert policy.count("void note_window(bool exposed, uint32_t misses, size_t bytes) {") == 1
-    assert "bytes_streamed += bytes;" in policy.split("void note_window(")[1].split("void note(")[0]
+    assert "bytes_streamed += bytes;" in policy.split("void note_window(")[1].split("void note_late_prefetch(")[0]
     note = policy.split("void note(")[1].split("bool take_summary(")[0]
     assert re.match(r"int device, int layer, const moe_exec_decision & d\) \{", note), "note() takes no bytes"
     assert "bytes_streamed" not in note
@@ -158,13 +158,17 @@ def test_streamed_bytes_come_from_the_windows():
     assert plan.count("log_->note_window(exposed, missing, bytes_staged);") == 1
     wb = plan.split("moe_stream_phase::window_begin(")[1].split("void moe_stream_phase::window_done(")[0]
     assert wb.count("size_t bytes_staged = 0;") == 1
-    assert wb.count("bytes_staged +=") == 1 and wb.count("bytes_staged") == 3, "one total, one accumulation, one use"
-    lam = wb.split("const auto stage_or_abort = [&]")[1].split("return n; };")[0]
-    assert lam.count("bytes_staged += n.bytes;") == 1, "accumulated in the lambda every stage goes through"
-    # The call follows the prefetch, so the prefetch's bytes are in the total, and precedes the staged count.
+    assert wb.count("bytes_staged") == 4
+    current = "bytes_staged = stage_or_abort(items, req.layer, req.role, req.phase, cache, op).bytes;"
+    early = "if (!late_prefetch) { bytes_staged += prefetch_next(req, cache, op); }"
     call = wb.index("log_->note_window(exposed, missing, bytes_staged);")
-    assert wb.count("stage_or_abort(nitems, nrole, nphase)") == 1
-    assert wb.index("stage_or_abort(nitems, nrole, nphase)") < call < wb.index("uint32_t staged = 0;")
+    assert wb.index(current) < wb.index(early) < call < wb.index("uint32_t staged = 0;")
+    assert plan.count("prefetch_next(req, cache, op)") == 2
+    assert "const size_t bytes = prefetch_next(req, cache, op); if (log_ != nullptr && bytes != 0) { " \
+           "log_->note_late_prefetch(bytes); }" in plan
+    assert "void note_late_prefetch(size_t bytes) { std::lock_guard<std::mutex> lock(mu); " \
+           "bytes_streamed += bytes; }" in policy
+    assert "next_window_whole_ = n.staged == static_cast<int>(nitems.size()); return n.bytes;" in plan
     assert plan.count("log_->note(device_, layer, st.decision);") == 1
 
 

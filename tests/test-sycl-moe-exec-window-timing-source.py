@@ -705,12 +705,16 @@ def claim_records(plan_cpp: str) -> bool:
     copy_at = stage.find(COPY_DECL)
     clock_at = wb.find(CLOCK)
     return (stage.count(COPIED) == 1 and 0 <= copy_at < stage.find(COPIED) and wb.count(BEGUN) == 1
-            and 0 <= clock_at < wb.find("stage_or_abort(items, req.role, req.phase)")
+            and 0 <= clock_at < wb.find("stage_or_abort(items, req.layer, req.role, req.phase, cache, op)")
             and wb.find("log_->note_window(") < wb.find(BEGUN) and ub.count("++ubatch_seq_;") == 1)
 
 
 def test_records():
     assert claim_records(PLAN_CPP)
+    late = body(norm(PLAN_CPP), "void moe_stream_phase::prefetch_after_readers(")
+    assert ordered(late, "window_timing_.enabled ? clock::now() : clock::time_point();",
+                   "prefetch_next(req, cache, op);", "if (window_timing_.enabled) {",
+                   "window_timing_.find(moe_stream_window_timing_key(ubatch_seq_, wid))", "r->submit_us +=")
 
 
 def test_stage_costs_and_consumer_frontier():

@@ -457,6 +457,33 @@ This isolates submission order, not the driver mechanism or copy service time.
 The fixture does not replay resident GEMMs, routing, scatter or per-expert lease
 lookup. It is not evidence for changing the default model path.
 
+### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
+
+Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
+per arm, early then late, same test executable and SYCL library SHA-256
+`6c7c8a6b2742a5d6ed977c653031520225bf6dc9b3b1f301adbb048b3fd52363`.
+Both set `GGML_SYCL_MOE_EXEC_LATE_CLAIM=1 GGML_SYCL_MOE_PP_Q8_0_STAGED_DOT=1`;
+only `GGML_SYCL_MOE_PP_Q8_0_LATE_PREFETCH` changed (0 to 1). No tracing.
+
+| Order | Startup s | First logits s | Through 32 / 128 s | Later median / p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Early | 115.888 | 9.596 | 12.502 / 18.803 | 65.509 / 71.151 |
+| Late | 105.973 | 8.726 | 11.338 / 17.473 | 63.898 / 68.438 |
+| Archived CPU-split reference (different build) | 118.528 | 8.316 | 10.635 / 16.217 | 58.071 / 59.577 |
+
+Both replays matched all 31,784,960 reference logits byte for byte (`rows.bin`
+SHA-256 `7c63ba94f80744b3905b90f065caac117389527b7d4b8068a09f4818a0b01fdf`).
+Both kept context 1048576, 10 KV layers on host, 42 ring / 28 CPU layer-batches,
+22060 MiB streamed, 699 windows, 42 exposed and zero misses. Peak sampled backing
+25.30 / 25.58 GiB. Default-path B50 Mistral counted through 10 and GPT-OSS returned
+one exact answer line. All four guards VALID, inner and outer exits zero.
+
+**Keep opt-in.** Excluding startup, late reached first logits 0.870 s earlier (9.1%)
+and prediction 128 1.329 s earlier (7.1%) than early. This single pair does not
+isolate the effect: startup and later decode moved too, outside the prompt-only
+change. Late still trailed the archived reference by 0.410 s at first logits and
+1.256 s at 128. This does not establish a speedup over the default.
+
 ### Capture and profiler controls
 
 The capture build's SYCL library SHA-256 is
