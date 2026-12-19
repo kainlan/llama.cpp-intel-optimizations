@@ -146,6 +146,33 @@ These are not interleaved release gates. No 512-step observation or default chan
 12771 over 884 (20.91437 vs 20.86098) reversed to 884 over 12771 (20.85840 vs
 20.82972). This was the only argmax disagreement. Streaming coverage is not parity.
 
+### Late claim: first streamed layer (oa1k)
+
+B70, same prompt and placement, `test-fixed-prefix` at f0680d2608 in `prefill` mode,
+`-n 2`, `GGML_SYCL_MOE_EXEC_TRACE=1` on both arms. Only the replay enabled late claim.
+Both guards VALID, exits zero, full context, 6604 planned device triplets, ten host KV
+layers, sampled backing peaks 21.26 / 21.77 GiB. The reference reported 0 ring / 70 CPU;
+the replay reproduced 42 / 28, 699 windows, 22079 MiB streamed and zero misses. Neither
+callback timing nor two matching greedy predictions qualify this route.
+
+Of the first 512 rows, every residual through layer 24 matched. Ranked IDs matched through
+layer 25. At layer 25, the first streamed layer, position 0 changed (max 0.00085449,
+RMS 0.00010909). The default unranked layer-first pack (`unified-cache.cpp`,
+`moe_spread_order_groups`) gives 6604 = 25 x 256 + 204 slots. Comparing each row's eight
+IDs with that cut, **all 431 rows touching IDs 204–255 changed, and all 81 other rows
+matched**. The first rank difference in layer order was layer 26 position 39, first set
+change layer 26 position 90. The shorter CPU tail alone first showed residual drift at
+layer 26. Initial logit delta max 0.20399, RMS 0.03236; comparison exit 1.
+
+This localizes the change to the host-expert path, not the incoming router. Those paths
+are not numerically equivalent: `cpu_expert_mul_mat_batched_run` quantizes activation rows
+using the Q8_0 dot trait, while `try_pp_onednn_f16_batched` packs activations and dequantizes
+weights to half. The split does not rule out a staging bug or prove which rounding operation
+caused a particular difference. Keep late claim off by default; require a common-arithmetic
+control before attributing any residual to the copies.
+
+### Capture and profiler controls
+
 The capture build's SYCL library SHA-256 is
 `321bdcee6ae66400a1891f3e6ac249e3b4d2977dee88901e81f359b7bf1f8269`.
 B70 `test-sycl-f16-dot4 --check-reference` with `F16_DOT4=capture`, `GRAPH_MIN_NODES=1`,
