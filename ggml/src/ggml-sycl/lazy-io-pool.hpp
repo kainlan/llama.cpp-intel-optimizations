@@ -41,11 +41,18 @@ constexpr size_t LAZY_BLOCK_RING_QD = 64;
 // The O_DIRECT block (§5.2): a read span starts and ends on one.
 constexpr size_t LAZY_IO_BLOCK_BYTES = 4096;
 
-// One row's read span (§5.2): the block-aligned O_DIRECT window that holds a row of `row_size` bytes starting anywhere
-// in a block, ceil((LAZY_IO_BLOCK_BYTES - 1 + row_size) / LAZY_IO_BLOCK_BYTES) blocks. A row of at most 4097 bytes
-// spans two blocks.
+// Smallest block-aligned O_DIRECT window covering the requested bytes (§5.2), or SIZE_MAX on overflow.
+constexpr size_t lazy_io_window_bytes(uint64_t file_offset, size_t bytes) {
+    const size_t head = static_cast<size_t>(file_offset % LAZY_IO_BLOCK_BYTES);
+    if (bytes > SIZE_MAX - head - (LAZY_IO_BLOCK_BYTES - 1)) {
+        return SIZE_MAX;
+    }
+    return (head + bytes + LAZY_IO_BLOCK_BYTES - 1) / LAZY_IO_BLOCK_BYTES * LAZY_IO_BLOCK_BYTES;
+}
+
+// Size the ring slot for the worst starting offset. A gather knows the actual offset and may read less.
 constexpr size_t lazy_block_ring_span(size_t row_size) {
-    return (row_size + 2 * (LAZY_IO_BLOCK_BYTES - 1)) / LAZY_IO_BLOCK_BYTES * LAZY_IO_BLOCK_BYTES;
+    return lazy_io_window_bytes(LAZY_IO_BLOCK_BYTES - 1, row_size);
 }
 
 // The bytes a HOST table's body requests for a table at `file_offset` of `table_bytes` (§3.3, D1): the O_DIRECT window
@@ -54,11 +61,7 @@ constexpr size_t lazy_block_ring_span(size_t row_size) {
 // materialization makes both read this one rule, here so that neither needs the lazy table's SYCL header. SIZE_MAX when
 // the window does not fit a size_t.
 constexpr size_t lazy_table_host_body_request_bytes(uint64_t file_offset, size_t table_bytes) {
-    const size_t head = static_cast<size_t>(file_offset % LAZY_IO_BLOCK_BYTES);
-    if (table_bytes > SIZE_MAX - head - (LAZY_IO_BLOCK_BYTES - 1)) {
-        return SIZE_MAX;
-    }
-    return (head + table_bytes + LAZY_IO_BLOCK_BYTES - 1) / LAZY_IO_BLOCK_BYTES * LAZY_IO_BLOCK_BYTES;
+    return lazy_io_window_bytes(file_offset, table_bytes);
 }
 
 // A STORAGE row cache's slab grows in chunks of this many bytes (§3.3, §6.3). The planner charges a cache's slab as its

@@ -1628,6 +1628,27 @@ arm_result arm_gather_rows() {
         expect(r, st->s.rows == 3 && st->s.reads >= 2,
                "rows " + num(st->s.rows) + ", reads " + num(st->s.reads) + ", want 3 and at least 2");
     }
+    // With this table offset and 170 B rows, these start at byte 0, 3924, 3926 and 3928
+    // of distinct blocks. Only the last extends past its first block. Check the engine's
+    // actual request, not just the output (reading the maximum slot always returns good bytes).
+    static std::atomic<size_t> request_bytes;
+    ggml_sycl_test_lazy_io_read_source(
+        [](void * ctx, int fd, uint8_t * dst, size_t length, uint64_t offset) {
+            request_bytes.store(length);
+            return fill_source(ctx, fd, dst, length, offset);
+        },
+        nullptr);
+    for (int32_t row : { 1952, 674, 1951, 1180 }) {
+        request_bytes.store(0);
+        if (gather(st, { row }, 5, rc)) {
+            const size_t expected = row == 1180 ? 2 * LAZY_IO_BLOCK_BYTES : LAZY_IO_BLOCK_BYTES;
+            expect(
+                r,
+                rc == 0 && st->s.reads == 1 && first_inexact(st->dst, { row }) == 1 && request_bytes.load() == expected,
+                "row " + num(row) + " read " + num(request_bytes.load()) + " B, want " + num(expected));
+        }
+    }
+    ggml_sycl_test_lazy_io_read_source(fill_source, nullptr);
     const uint64_t hits0 = st->cache.cache->counters().hits;
     if (gather(st, { 3 }, 2, rc)) {
         expect(r, rc == 0 && st->s.hits == 1 && st->s.reads == 0 && first_inexact(st->dst, { 3 }) == 1,

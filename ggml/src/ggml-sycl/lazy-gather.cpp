@@ -80,7 +80,6 @@ int lazy_gather_rows(lazy_row_cache *           cache,
     slot.data                    = dst;
     slot.bytes                   = n * src.row_size;
 
-    const size_t      span_bytes = lazy_block_ring_span(src.row_size);
     const lazy_io_key key{ lazy_io_class::PREFETCH, epoch, deadline, lazy_io_kind::TABLE_ROWS };
     int               stopped = 0;  // why submitting stopped early; the reads already counted are still waited for
     for (size_t i = 0; i < n && stopped == 0; ++i) {
@@ -112,6 +111,8 @@ int lazy_gather_rows(lazy_row_cache *           cache,
             w.bytes          = src.row_size;
             w.cache          = cache;
             w.row            = row;
+
+            const size_t span_bytes = lazy_io_window_bytes(byte, src.row_size);
             // 0 is a refusal the engine did not count: no live ring, or a span the ring cannot hold, each logged; or
             // a span past the end of the address space, refused without a log. The rows after it are not submitted.
             if (lazy_io_submit(context, src.fd, lazy_io_span{ src.file_id, start, span_bytes }, key, w) == 0) {
