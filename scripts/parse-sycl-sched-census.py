@@ -45,10 +45,12 @@ unpredicted CPU node.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -362,6 +364,219 @@ def parse_require(spec: str) -> tuple[str, str, int]:
     return m.group(1), m.group(2), int(m.group(3) or 1)
 
 
+def require_trace(condition, error):
+    if not condition:
+        raise ValueError(error)
+
+
+def trace_rows(lines):
+    """Reconcile *all* resolved legs, including warmup and copies outside scheduler splits."""
+    tags = re.compile(r'\[(Q4R-[A-Z]+|SYCL-MEMCPY-SITE-CENSUS|MOE-SYNC)\] ')
+    numbers = set('thread generation split total inputs begin_ns compute_ns end_ns ns index producer view '
+                  'bytes layer id calls sites rank overflow_calls overflow_bytes mem_ops_device_calls mem_ops_host_calls'.split())
+    rows = defaultdict(list)
+    actual, census = Counter(), Counter()
+    header = None
+    for line in lines:
+        require_trace(not re.search(r'\[SYCL-(ASYNC-FAILURE|SYNC-DIAG)\]', line), 'backend failure')
+        match = tags.search(line)
+        if not match:
+            continue
+        tag = match[1]
+        payload = line[match.end():].rstrip()
+        # __builtin_FUNCTION() can contain spaces. It is display-only, not part of the site key.
+        parts = (payload.partition(' fn=')[0] if tag == 'SYCL-MEMCPY-SITE-CENSUS' else payload).split()
+        if tag == 'SYCL-MEMCPY-SITE-CENSUS' and parts[0].endswith(':'):
+            parts.pop(0)
+            census.clear()  # each flush is cumulative
+        row = {}
+        for part in parts:
+            k, sep, v = part.partition('=')
+            require_trace(sep and v and k not in row, 'ambiguous trace field')
+            if k in numbers:
+                require_trace(v.isascii() and (v.isdecimal() or (k in ('producer', 'split') and v == '-1')),
+                              f'invalid {k}')
+                v = int(v)
+            row[k] = v
+        if tag == 'SYCL-MEMCPY-SITE-CENSUS' and 'sites' in row:
+            header = row
+            require_trace(not row['overflow_calls'] and not row['overflow_bytes'], 'site census overflow')
+            continue
+        if tag in ('Q4R-LEG', 'SYCL-MEMCPY-SITE-CENSUS'):
+            site = row['site'], row['path'], row['dir']
+            require_trace(row['dir'] in ('H2D', 'D2H', 'D2D', 'H2H') and row['bytes'], 'bad copy')
+            if tag != 'Q4R-LEG':
+                require_trace(header and site not in census and row['calls'], 'duplicate or orphan site')
+                census[site] = (row['calls'], row['bytes'])
+                continue
+            calls, size = actual.get(site, (0, 0))
+            actual[site] = calls + 1, size + row['bytes']
+        rows[tag].append(row)
+    require_trace(header and actual and actual == census and len(actual) == header['sites'] and
+                  sum(n for n, _ in actual.values()) == header['calls'] and
+                  sum(b for _, b in actual.values()) == header['bytes'], 'copy-site coverage mismatch')
+    for host, field in [(False, 'mem_ops_device_calls'), (True, 'mem_ops_host_calls')]:
+        count = sum(n for (_, path, direction), (n, _) in actual.items()
+                    if path == 'sycl.memcpy.mem_ops' and (direction == 'H2H') == host)
+        require_trace(count == header[field], 'memory path total mismatch')
+    return rows
+
+
+def wait_union(spans):
+    total = right = 0
+    for a, b in sorted(spans):
+        total += max(0, b - max(a, right))
+        right = max(right, b)
+    return total
+
+
+def transfer_ledger(lines, manifest, placement):
+    """Single-sequence Qwen4 Q8_0, plain fixed-prefix. Host clocks are not device service times."""
+    settings = manifest['settings']
+    t0 = manifest['prefill_steady_us']
+    elapsed = manifest['elapsed_us']
+    require_trace(type(settings['layers']) is int and settings['layers'] == 0 and isinstance(elapsed, list) and
+                  isinstance(settings['prompt'], list) and elapsed and all(type(n) is int and n > 0 for n in
+                  [t0, settings['ctx'], settings['batch'], settings['ubatch'], *elapsed]), 'bad plain manifest')
+    boundaries = [t0 * 1000] + [(t0 + n) * 1000 for n in elapsed]
+    require_trace(all(a < b for a, b in zip(boundaries, boundaries[1:])), 'invalid logits clock')
+    rows = trace_rows(lines)
+    splits = sorted((s for s in rows['Q4R-SPLIT'] if boundaries[0] <= s['begin_ns'] < boundaries[-1]),
+                    key=lambda s: s['begin_ns'])
+    require_trace(splits and len({s['thread'] for s in splits}) == 1, 'expected one scheduler submitter')
+    thread = splits[0]['thread']
+    starts = [s['begin_ns'] for s in splits]
+    by_key = {}
+    graphs = []
+    previous = None
+    for s in splits:
+        g, i = s['generation'], s['split']
+        require_trace(s['begin_ns'] <= s['compute_ns'] <= s['end_ns'] and
+                      (not previous or previous['end_ns'] <= s['begin_ns']), 'overlapping or reversed splits')
+        if i == 0:
+            require_trace(not previous or g > previous['generation'], 'repeated generation')
+            graphs.append({'generation': g, 'splits': []})
+        group = graphs[-1]['splits']
+        require_trace(g == graphs[-1]['generation'] and i == len(group) and i < s['total'] and
+                      (not group or group[0]['total'] == s['total']), 'broken split sequence')
+        s.update(requests=[], edges=[], legs=[], waits=[])
+        group.append(s)
+        by_key[g, i] = previous = s
+
+    # One graph per actual ubatch, then one per token after first logits. The last
+    # layer can be cropped to a single output, or absent in non-output ubatches.
+    prompt = len(settings['prompt'])
+    batch, ubatch = settings['batch'], settings['ubatch']
+    batches = []
+    for base in range(0, prompt, batch):
+        end = min(prompt, base + batch)
+        for pos in range(base, end, ubatch):
+            batches.append((0, min(ubatch, end - pos), pos + ubatch >= end))
+    batches.extend((step, 1, True) for step in range(1, len(elapsed)))
+    require_trace(prompt and len(graphs) == len(batches), 'missing graph or wrong manifest')
+    for u, (graph, (step, n, output)) in enumerate(zip(graphs, batches)):
+        group = graph['splits']
+        require_trace(len(group) == group[0]['total'] and boundaries[step] <= group[0]['begin_ns'] and
+                      group[-1]['end_ns'] < boundaries[step+1] + 1000, 'incomplete or misplaced graph')
+        graph.update(phase='decode' if step else 'prompt', ubatch=u, tokens=n, output=output,
+                     logits_upper_ns=boundaries[step+1] + 2000)
+
+    def enclosing(row, at, end):
+        idx = bisect_right(starts, at) - 1
+        if idx >= 0 and row['thread'] == thread and end <= splits[idx]['end_ns']:
+            return splits[idx]
+        return None
+
+    ready = {}
+    for r in rows['Q4R-READY']:
+        require_trace(r['id'] not in ready, 'duplicate completion')
+        ready[r['id']] = r['ns']
+    seen = set()
+    for tag, dest in [('Q4R-INPUT', 'edges'), ('Q4R-IDS', 'requests'), ('MOE-SYNC', 'waits'), ('Q4R-WAIT', 'waits')]:
+        for r in rows[tag]:
+            a, b = r['begin_ns'], r['end_ns']
+            if not boundaries[0] <= a < boundaries[-1]:
+                continue  # also excludes host_input's zero begin (not a wait)
+            s = enclosing(r, a, b)
+            if not s and dest == 'waits':
+                continue  # worker waits and non-scheduler waits are not submit-thread exposure
+            require_trace(s and b >= a, f'unmatched {tag}')
+            if dest == 'edges':
+                require_trace(by_key[r['generation'], r['split']] is s and b <= s['compute_ns'] and
+                              r['producer'] < s['split'] and r['view'] in (0, 1), 'bad input provenance')
+            elif dest == 'requests':
+                require_trace(r['id'] > 0 and r['id'] not in seen and a >= s['compute_ns'] and
+                              r['owner'] == s['backend'] == 'SYCL0', 'duplicate or misplaced ID request')
+                seen.add(r['id'])
+                r['ready_upper_ns'] = ready.pop(r['id']) if r['mode'] == 'chain' else b
+                require_trace(b <= r['ready_upper_ns'] <= boundaries[-1] + 1000, 'invalid completion')
+            s[dest].append(r)
+    require_trace(not any(boundaries[0] <= t < boundaries[-1] for t in ready.values()), 'orphan completion')
+    unassigned = Counter()
+    for leg in rows['Q4R-LEG']:
+        t = leg['ns']
+        if boundaries[0] <= t < boundaries[-1]:
+            s = enclosing(leg, t, t)
+            if s:
+                s['legs'].append(leg)
+            else:
+                unassigned[leg['dir']] += leg['bytes']
+
+    fingerprint = [[settings['ctx'], batch, ubatch, prompt, len(elapsed)]]
+    id_bytes = 0
+    waits = []
+    for graph in graphs:
+        roles = set()
+        fills = set()
+        for s in graph['splits']:
+            edges = s['edges']
+            require_trace(sorted(e['index'] for e in edges) == list(range(s['inputs'])), 'missing input')
+            fingerprint.append([s['split'], s['backend'], [(e['index'], e['owner'], e['producer'], e['consumer'],
+                                                            e['tensor'], e['mode'], e['bytes'], e['view'])
+                                                           for e in edges]])
+            waits.extend((w['begin_ns'], w['end_ns']) for w in s['waits'])
+            intervals = sorted(edges + s['requests'], key=lambda r: r['begin_ns'])
+            points = [r['begin_ns'] for r in intervals]
+            for j, r in enumerate(intervals):
+                require_trace(not j or intervals[j-1]['end_ns'] <= points[j], 'ambiguous leg owner')
+                r['physical'] = Counter()
+            for leg in s['legs']:
+                j = bisect_right(points, leg['ns']) - 1
+                if j >= 0 and leg['ns'] < intervals[j]['end_ns']:
+                    intervals[j]['physical'][leg['dir']] += leg['bytes']
+                    if 'id' in intervals[j]:
+                        leg['id'] = intervals[j]['id']
+                    else:
+                        leg['input_index'] = intervals[j]['index']
+            for e in edges:
+                require_trace(e['mode'] in ('alias', 'prefetch', 'user', 'sync', 'host_input', 'async', 'callback') and
+                              (e['mode'] != 'alias' or not e['physical']), 'unexpected input copy')
+            for r in sorted(s['requests'], key=lambda r: r['begin_ns']):
+                layer = r['layer']
+                role = re.fullmatch(rf'blk\.{layer}\.ffn_(gate|up|down)_exps(?:\.weight)?', r['consumer'])
+                require_trace(role and layer < 40 and (layer, role[1]) not in roles, 'wrong or duplicate projection')
+                roles.add((layer, role[1]))
+                key = layer, r['tensor'], r['owner'], r['bytes']
+                require_trace(r['ready_upper_ns'] <= graph['logits_upper_ns'], 'completion after consumer')
+                require_trace(r['bytes'] == 32 * graph['tokens'] or (layer == 39 and r['bytes'] == 32), 'ID size')
+                if r['mode'] == 'reuse':
+                    require_trace(key in fills and not r['physical'], 'unmatched reuse')
+                else:
+                    require_trace(r['mode'] in ('chain', 'refresh') and r['physical'] == {'D2H': r['bytes']},
+                                  'missing or excess ID transfer')
+                    id_bytes += r['bytes']
+                    if r['mode'] == 'refresh':
+                        fills.add(key)
+                fingerprint.append([s['split'], r['consumer'], r['owner'], r['mode'], r['bytes']])
+        require_trace(len(roles) == 120 or (not graph['output'] and len(roles) == 117 and
+                      all(layer < 39 for layer, _ in roles)), 'incomplete layer coverage')
+    key = hashlib.sha256(json.dumps(fingerprint).encode()).hexdigest()
+    require_trace(placement in ('baseline', key), 'changed placement')
+    return dict(placement=key, ctx=settings['ctx'], graphs=graphs, cpu_splits=sum(s['backend'] == 'CPU' for s in splits),
+                id_requests=len(seen), id_copy_bytes=id_bytes, host_wait_union_ns=wait_union(waits),
+                device_ns=None, outside_submitter_bytes=unassigned)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("log", type=Path, help="stderr of a GGML_SCHED_DEBUG=2 -lv 5 run")
@@ -373,7 +588,19 @@ def main(argv=None) -> int:
     ap.add_argument("--require", action="append", default=[],
                     help="control OP=CPU|SYCL|ANY[:MIN]: every reported dump must hold >= MIN such nodes, else VOID")
     ap.add_argument("--strict", action="store_true", help="exit 4 on a DISAGREE or an unpredicted CPU node")
+    ap.add_argument('--transfers', type=Path, help='Qwen4 plain fixed-prefix manifest; trace level 5 + memcpy site census')
+    ap.add_argument('--placement', help='baseline for first trace; then require its reported placement digest')
     args = ap.parse_args(argv)
+    if args.transfers or args.placement:
+        if not args.transfers or not args.placement or args.require or args.strict or args.prediction or args.n_tokens:
+            ap.error('use --transfers and --placement together, without assignment filters')
+        try:
+            with args.log.open() as log:
+                print(json.dumps(transfer_ledger(log, json.loads(args.transfers.read_bytes()), args.placement)))
+            return 0
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError) as exc:
+            print(f'VOID: invalid transfer evidence: {exc}', file=sys.stderr)
+            return 2
 
     dumps = parse_dumps(args.log.read_text(errors="replace").splitlines())
     if not dumps:

@@ -351,9 +351,70 @@ def check_golden() -> None:
     check(r.returncode == 0, f"golden: CLI must exit 0 with both classes, got {r.returncode}: {r.stderr.strip()}")
 
 
+def check_transfers(tmp: Path) -> None:
+    manifest = tmp / 'manifest.json'
+    manifest.write_text(json.dumps({'prefill_steady_us': 100, 'elapsed_us': [200],
+                                    'settings': {'ctx': 1048576, 'batch': 2048, 'ubatch': 512,
+                                                 'prompt': [3, 4], 'layers': 0}}))
+    log = [
+        '[Q4R-SPLIT] thread=1 generation=7 split=0 total=2 backend=CPU inputs=0 begin_ns=101000 compute_ns=102000 end_ns=110000',
+        '[Q4R-INPUT] thread=1 generation=7 split=1 index=0 producer=0 tensor=kv owner=CPU consumer=attn-0 bytes=256 view=1 mode=alias begin_ns=112000 end_ns=112000',
+        '[Q4R-SPLIT] thread=1 generation=7 split=1 total=2 backend=SYCL0 inputs=1 begin_ns=111000 compute_ns=113000 end_ns=290000',
+        '[Q4R-WAIT] thread=1 begin_ns=120030 end_ns=120060 site=x.cpp:3 kind=d2h',
+        '[Q4R-WAIT] thread=1 begin_ns=120040 end_ns=120070 site=x.cpp:3 kind=sync',
+    ]
+    for layer in range(40):
+        size = 32 if layer == 39 else 64
+        start = 120000 + 1000 * layer
+        log.append(f'[Q4R-LEG] thread=1 ns={start+20} dir=D2H bytes={size} site=x.cpp:3 path=sycl.memcpy.mem_ops')
+        for i, op in enumerate(('gate', 'up', 'down')):
+            mode = 'reuse' if i else 'refresh'
+            t = start + 100 * i
+            log.append(f'[Q4R-IDS] thread=1 id={3*layer+i+1} layer={layer} owner=SYCL0 tensor=ids-{layer} '
+                       f'consumer=blk.{layer}.ffn_{op}_exps.weight mode={mode} bytes={size} begin_ns={t} end_ns={t+80}')
+    log += ['[SYCL-MEMCPY-SITE-CENSUS] exit: sites=1 calls=40 bytes=2528 mem_ops_device_calls=40 mem_ops_host_calls=0 overflow_calls=0 overflow_bytes=0',
+            '[SYCL-MEMCPY-SITE-CENSUS] rank=1 calls=40 bytes=2528 dir=D2H path=sycl.memcpy.mem_ops site=x.cpp:3 fn=copy']
+
+    def run(rows, placement='baseline'):
+        return run_cli([str(write(tmp, 'transfer.log', rows)), '--transfers', str(manifest), '--placement', placement])
+
+    result = run(log)
+    check(result.returncode == 0, f'transfer ledger: {result.stderr}')
+    if result.returncode:
+        return
+    report = json.loads(result.stdout)
+    check(report['id_requests'] == 120 and report['id_copy_bytes'] == 2528, 'counted a hit or alias as DMA')
+    check(report['host_wait_union_ns'] == 40 and report['device_ns'] is None, 'incorrect clock accounting')
+    check(report['cpu_splits'] == 1 and report['graphs'][0]['phase'] == 'prompt', 'missing CPU island')
+    key = report['placement']
+    check(run(log, key).returncode == 0, 'same placement refused')
+    # Last projection is a one-token cropped output. An asynchronous job can
+    # consume it after graph submission; this is not time blocked by the submitter.
+    chain = log[:-2] + [log[-2].replace('calls=40', 'calls=41').replace('2528', '2560'),
+                        log[-1].replace('calls=40', 'calls=41').replace('2528', '2560')]
+    chain[-3] = chain[-3].replace('mode=reuse', 'mode=chain')
+    chain.append('[Q4R-LEG] thread=1 ns=159220 dir=D2H bytes=32 site=x.cpp:3 path=sycl.memcpy.mem_ops')
+    check(run(chain).returncode == 2, 'accepted missing worker readiness')
+    chain.append('[Q4R-READY] id=120 ns=295000')
+    delayed = run(chain)
+    check(delayed.returncode == 0 and json.loads(delayed.stdout)['host_wait_union_ns'] == 40,
+          f'worker delay charged as a wait: {delayed.stderr}')
+    check(run(chain + [chain[-1]]).returncode == 2, 'duplicate worker completion')
+    for old, new in [('backend=CPU', 'backend=SYCL0'), ('id=2 ', 'id=1 '), ('mode=refresh', 'mode=reuse'),
+                     ('bytes=256 view=1', 'bytes=128 view=1'), ('mode=alias', 'mode=bogus'),
+                     ('kind=d2h', 'kind=d2h kind=d2h'), ('mem_ops_device_calls=40', 'mem_ops_device_calls=41'),
+                     ('overflow_calls=0', 'overflow_calls=1'), ('end_ns=110000', 'end_ns=114000'),
+                     ('ns=120020 ', 'ns=120140 '), ('dir=D2H', 'dir=H2D'), ('mode=alias', 'mode=sync')]:
+        bad = '\n'.join(log).replace(old, new, 1).splitlines()
+        check(run(bad, key).returncode == 2, f'accepted {old} -> {new}')
+    for i in (0, 1, 5, 6, -1):
+        check(run(log[:i] + log[i+1:] if i >= 0 else log[:-1], key).returncode == 2, f'accepted missing row {i}')
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        check_transfers(tmp)
         for mode in PREFIX_MODES:
             check_mode(tmp, mode)
 
