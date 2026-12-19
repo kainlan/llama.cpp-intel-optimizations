@@ -52,7 +52,7 @@ _LEXEME_RE = re.compile(
 
 
 def strip_comments(src: str) -> str:
-    def repl(m: re.Match) -> str:
+    def repl(m: re.Match[str]) -> str:
         tok = m.group(0)
         if tok[0] in "\"'":
             return tok
@@ -450,7 +450,7 @@ RATE_CALL = ("const kv_room_expert_rate room_expert_rate = kv_room_expert_rate_f
              "kv_info.cpu_expert_gbps, kv_info.cpu_expert_gbps_set, kv_info.n_ctx_context_is_default);")
 RATE_SIG = ("static inline kv_room_expert_rate kv_room_expert_rate_for(const kv_room_expert_types & types, "
             "double cpu_expert_gbps, bool cpu_expert_gbps_set, bool n_ctx_context_is_default)")
-RATE_RULE = "if (types.unmeasured_mask != 0 && n_ctx_context_is_default) { rate.priced = false; return rate; }"
+RATE_RULE = "if (types.unmeasured_mask.any() && n_ctx_context_is_default) { rate.priced = false; return rate; }"
 WEIGH_SIG = "static inline kv_room_cost_terms kv_room_weigh(const kv_room_cost_inputs & in)"
 HOLD_IFF = "cost.held = !moe || (in.priced && cost.host_attn_us > cost.expert_us);"
 # The backend files that may spell the flag, and how often (comments stripped; tests/ excluded): the copy (both sides)
@@ -681,7 +681,9 @@ def test_mutant_resolver_explicit_after_default_order_fails():
     """The explicit branch first: the sentinel is padded as a literal context before the default branch is reached."""
     n = norm(RESOLVER)
     branch = _resolver_default_branch()
-    explicit = EXPLICIT_RE.search(n).group(0)
+    match = EXPLICIT_RE.search(n)
+    assert match is not None
+    explicit = match.group(0)
     swapped = n.replace(branch, "@@B@@", 1).replace(explicit, "@@E@@", 1)
     swapped = swapped.replace("@@B@@", explicit, 1).replace("@@E@@", branch, 1)
     assert not claim_resolver_resolves_the_default(swapped, CONTEXT)

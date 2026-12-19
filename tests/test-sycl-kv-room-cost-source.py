@@ -48,6 +48,8 @@ mutant that must make it fail.
 Pytest-style (module-level test_* functions): register with llama_test_pytest.
 """
 
+from __future__ import annotations
+
 import re
 from pathlib import Path
 
@@ -60,7 +62,7 @@ _LEXEME_RE = re.compile(
 
 
 def strip_comments(src: str) -> str:
-    def repl(m: re.Match) -> str:
+    def repl(m: re.Match[str]) -> str:
         tok = m.group(0)
         if tok[0] in "\"'":
             return tok
@@ -371,12 +373,12 @@ ADD_STEPS = ("const bool typed = type >= 0 && type < GGML_TYPE_COUNT;",
              "const double gbps = typed ? placement_cpu_expert_rate_measured(type).gbps : 0.0;",
              "const int bit = typed ? static_cast<int>(type) : static_cast<int>(GGML_TYPE_COUNT);", "bytes += n_bytes;",
              "if (gbps > 0.0) { measured_us += static_cast<double>(n_bytes) / (gbps * 1e3); "
-             "measured_mask |= uint64_t(1) << bit; } else { unmeasured_bytes += n_bytes; "
-             "unmeasured_mask |= uint64_t(1) << bit; }")
+             "measured_mask.set(bit); } else { unmeasured_bytes += n_bytes; "
+             "unmeasured_mask.set(bit); }")
 RATE_SIG = ("static inline kv_room_expert_rate kv_room_expert_rate_for(const kv_room_expert_types & types, "
             "double cpu_expert_gbps, bool cpu_expert_gbps_set, bool n_ctx_context_is_default)")
 RATE_OVERRIDE = "if (cpu_expert_gbps_set || types.bytes == 0) { return rate; }"
-RATE_UNMEASURED = "if (types.unmeasured_mask != 0 && n_ctx_context_is_default) { rate.priced = false; return rate; }"
+RATE_UNMEASURED = "if (types.unmeasured_mask.any() && n_ctx_context_is_default) { rate.priced = false; return rate; }"
 RATE_MEAN = ("const double read_us = types.measured_us + static_cast<double>(types.unmeasured_bytes) / "
              "(cpu_expert_gbps * 1e3); rate.gbps = static_cast<double>(types.bytes) / (read_us * 1e3); return rate;")
 
@@ -388,7 +390,8 @@ def claim_expert_rate_rule(room_cost: str) -> bool:
     its type's measured rate, or to the unmeasured pool with an untyped tensor."""
     r = norm(room_cost)
     rate = body(r, RATE_SIG)
-    return (ordered(body(r, ADD_SIG), *ADD_STEPS) and bool(rate)
+    return ("using kv_room_type_mask = std::bitset<GGML_TYPE_COUNT + 1>;" in r
+            and ordered(body(r, ADD_SIG), *ADD_STEPS) and bool(rate)
             and ordered(rate, "rate.gbps = cpu_expert_gbps;", "rate.overridden = cpu_expert_gbps_set;", RATE_OVERRIDE,
                         RATE_UNMEASURED, RATE_MEAN)
             and rate.count("rate.priced = false;") == 1 and "rate.priced = true;" not in rate)
@@ -572,17 +575,17 @@ SOURCE_SIG = ("static inline std::string kv_room_rate_source(const kv_room_exper
               "kv_room_type_name_fn type_name)")
 SOURCE_STEPS = ('if (rate.overridden) { return "override"; }',
                 'if (rate.types.bytes == 0) { return "no routed experts"; }',
-                "uint64_t left = rate.types.measured_mask;", "for (int t = 0; t < GGML_TYPE_COUNT; ++t) {",
-                "if (((left >> t) & 1) == 0) { continue; }",
+                "auto left = rate.types.measured_mask;", "for (int t = 0; t < GGML_TYPE_COUNT; ++t) {",
+                "if (!left[t]) { continue; }",
                 "const char * from = placement_cpu_expert_rate_measured(static_cast<ggml_type>(t)).source;",
-                "for (int u = t; u < GGML_TYPE_COUNT; ++u) {",
+                "kv_room_type_mask same{};", "for (int u = t; u < GGML_TYPE_COUNT; ++u) {",
                 "const char * other = placement_cpu_expert_rate_measured(static_cast<ggml_type>(u)).source;",
-                "if (((left >> u) & 1) != 0 && std::strcmp(other, from) == 0) { same |= uint64_t(1) << u; }",
+                "if (left[u] && std::strcmp(other, from) == 0) { same.set(u); }",
                 "left &= ~same;", 'source += kv_room_type_names(same, type_name) + " via " + from;',
-                "if (rate.types.unmeasured_mask != 0) {", 'source += source.empty() ? "unmeasured " : "; unmeasured ";',
+                "if (rate.types.unmeasured_mask.any()) {", 'source += source.empty() ? "unmeasured " : "; unmeasured ";',
                 "source += kv_room_type_names(rate.types.unmeasured_mask, type_name);")
-NAMES_SIG = "static inline std::string kv_room_type_names(uint64_t mask, kv_room_type_name_fn type_name)"
-NAMES_STEPS = ("for (int t = 0; t <= GGML_TYPE_COUNT; ++t) {", "if (((mask >> t) & 1) == 0) { continue; }",
+NAMES_SIG = "static inline std::string kv_room_type_names(const kv_room_type_mask & mask, kv_room_type_name_fn type_name)"
+NAMES_STEPS = ("for (int t = 0; t <= GGML_TYPE_COUNT; ++t) {", "if (!mask[t]) { continue; }",
                'names += t == GGML_TYPE_COUNT ? "untyped" : type_name(static_cast<ggml_type>(t));')
 
 
@@ -1059,6 +1062,12 @@ def test_mutant_table_check_accepts_an_empty_source_fails():
     """The check without its empty-string clause, r.source[0] == '\\0' in VALID_UNNAMED: an entry { 5.6, "" } would
     build, and the room's line would print "mxfp4 via "."""
     assert not claim_expert_rate_table(_once(ROOM_COST, VALID_UNNAMED, "r.source == nullptr"))
+
+
+def test_mutant_untyped_bit_missing_fails():
+    """Without the extra bit, an untyped expert cannot be recorded at GGML_TYPE_COUNT."""
+    assert not claim_expert_rate_rule(
+        _once(ROOM_COST, "std::bitset<GGML_TYPE_COUNT + 1>", "std::bitset<GGML_TYPE_COUNT>"))
 
 
 def test_mutant_unmeasured_rule_inverted_fails():
