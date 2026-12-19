@@ -8,13 +8,14 @@ THE GAP.  Qwen3.8 decode spends ~50 ms per token in neither the CPU expert pool
 nor the device.  The pool trace summed each job's phases, and the host timeline
 records host spans only, so nothing showed whether that time is the device chain
 ahead of a job, the hand-off from a finished job to its join host_task, or the
-next job waiting for its inputs.  Each pool job now carries six steady_clock
-stamps, and the [CPU-EXPERT-POOL-TRACE] line carries their per-token sums.
+next job waiting for its inputs. Each traced job carries steady_clock stamps.
+The summary gives per-token sums; per-job lines also show pickup before the input wait.
 
 THE CONTRACT.  With comments blanked:
   S. (cpu-expert-pool.cpp CpuExpertPool::submit_batch) the job's record is made
      with std::make_shared<cpu_expert_job_stamps> and stamped with t_submit_ns,
-     both inside `if (trace)`: no allocation and no clock read while tracing is off.
+     both inside `if (trace)`. The worker copies its existing start time to the
+     guarded pickup field before the prologue. Neither adds a clock read when off.
   R. (ggml-sycl.cpp moe_cpu_job_wait_inputs and moe_cpu_job_wait_inputs_native) each
      of the prologue's input waits calls cpu_expert_pool_trace_stamp_inputs_ready()
      after its wait for the job's inputs, cpu_job_input_marker_wait(marker) with
@@ -41,8 +42,8 @@ THE CONTRACT.  With comments blanked:
      t_compute_end over the joins that waited, the else branch of `if (j.join_found_ready)`,
      so the additive terms close on each job's span.
   P. (ggml/src/ggml-sycl) [CPU-EXPERT-POOL-JOB] is printed at exactly one site, inside
-     `if (moe_hostpath_trace_level() >= 2)`: GGML_SYCL_MOE_IDS_COPY_TRACE=2 is the only
-     per-job printer, and =1 prints no per-job line.
+     `if (moe_hostpath_trace_level() >= 2)`: levels 2 and 3 print per-job lines,
+     and level 1 does not.
   C. (docs/backend/sycl-env-vars.md) the GGML_SYCL_MOE_IDS_COPY_TRACE row names the =2
      level, the six sums, signalled= and signal_lat=, and says which are additive and
      which are overlapping diagnostics.
