@@ -210,6 +210,25 @@ intervals; wait end bounds completion, not a device timestamp. Overlapping costs
   driver reported 3818 evictions and admissions each, 16 transactions, 354484 us copy submit,
   13029 us remap and 800635 us total. The submit counter is **not** DMA completion.
 
+`--gate-controls` on the same `edges38.err` finds a small control group that counting
+jobs alone misses. A job can run the prologue and signal with **zero** CPU rows. The
+batched kernel resets its trace before the empty-task return (`cpu-dispatch.cpp:1199`);
+`cpu-expert-pool.cpp:283` records that job with zero compute duration. Require exactly
+gate, up and down per layer, all empty or all nonempty, and adjacent layers. Exclude
+the 0 to 1 transition. These are host signal-to-ready intervals, not kernel times.
+
+| Previous / current CPU rows | Gaps | Mean / median us |
+| --- | ---: | ---: |
+| Nonzero / nonzero | 1224 | 422.29 / 401 |
+| Nonzero / zero | 9 | 435.89 / 450 |
+| Zero / nonzero | 9 | 460.00 / 452 |
+
+Subtracting the ordinary median for each matching destination layer before taking the
+median gives 0 and +52 us for the two small groups. The gap does not disappear with
+zero CPU rows. This is not a device-only dispatch: IDs, activations and marker handoff
+still run. It does not justify dropping a wait. New `pickup=` timestamps separate time
+before worker entry from the input prologue. Older logs have no such split.
+
 Allocation snapshots identify the published oneDNN pair by arena allocation ID, offset and
 extent. Q4: 153 observations of +80.0 MiB = 8 to 32 MiB activation replacement plus 48 and
 8 MiB at offsets 25243918848 and 25294250496. The next 51 (+80.1) include a 69760-byte
