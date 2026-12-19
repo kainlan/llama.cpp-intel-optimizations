@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PARSER = ROOT / "scripts" / "parse-sycl-profile-ledger.py"
@@ -231,6 +232,109 @@ def test_fixed_prefix_keeps_clocks_separate(tmp_path: pathlib.Path) -> None:
     assert run_parser(manifest, profile, "--fixed-prefix").returncode == 2
     events[1]["event_id"] = 3
     assert run().returncode == 2
+
+
+def soa_events() -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+
+    def event(name, metadata, tensor, start, stop, left=0, right=0):
+        host = not left
+        events.append({
+            "name": "moe.pp." + name, "metadata": metadata, "device": 0, "event_id": len(events) + 1,
+            "node_op": "MUL_MAT_ID", "node_tensor": "ffn_moe_" + tensor, "node_step": -1,
+            "host_submit_begin_us": start, "host_submit_end_us": stop, "queue_kind": "host" if host else "compute",
+            "device_start_ns": start * 1000 if host else left, "device_end_ns": stop * 1000 if host else right,
+            "duration_ns": (stop - start) * 1000 if host else right - left,
+            "timestamp_status": "host_span_only" if host else "ok", "graph_recorded": 0,
+        })
+
+    event("ids.refresh", "", "gate-24", 110, 120)
+    for i, role in enumerate(("gate", "up", "down")):
+        tensor, t, d = role + "-24", 120 + i * 20, 9000000 + i * 10000
+        event("stage.act", "phase=activation_copy_in", tensor, t, t + 1, d, d + 1000)
+        event("dequant.q8_0", "phase=expert_dequant_f16;batched=1;layout=soa;resident=1",
+              tensor, t + 1, t + 5, d + 1000, d + 4000)
+        event("gemm.execute", "variant=cached", tensor, t + 3, t + 8, d + 7100, d + 7200)
+        event("stage.scatter", "phase=output_scatter_out", tensor, t + 9, t + 10, d + 8000, d + 9000)
+    event("ids.refresh", "", "gate-25", 190, 220)
+    # Mixed/staged layer, not evidence about the fully resident executor.
+    event("dequant.q8_0", "phase=expert_dequant_f16", "gate-25", 230, 231, 9100000, 9101000)
+    return events
+
+
+def run_soa(tmp_path: pathlib.Path, events: list[dict[str, Any]]) -> dict[str, Any]:
+    manifest, profile = tmp_path / "manifest.json", tmp_path / "profile.json"
+    manifest.write_text(json.dumps({"prefill_steady_us": 100, "elapsed_us": [150]}))
+    rows = [{"name": e["name"], "device": e["device"], "count": 1, "failed_timestamps": 0} for e in events]
+    # The raw profiler may flush host spans before pending device events.
+    profile.write_text(json.dumps({"kernels": rows, "raw_events": events[::-1]}))
+    result = run_parser(manifest, profile, "--fixed-prefix", "--resident-soa")
+    assert result.returncode == 0, result.stdout
+    return json.loads(result.stdout)
+
+
+def test_resident_soa_accounts_through_next_gate_without_charging_barriers(tmp_path: pathlib.Path) -> None:
+    events = soa_events()
+    events[2]["timestamp_status"] = "submit_unavailable"  # start and completion still available
+    report = run_soa(tmp_path, events)
+    assert report["batched_dequants"] == 3 and report["other_q8_dequants"] == 1
+    assert report["complete_windows"] == 1
+    window, = report["windows"]
+    assert window["layer"] == 24 and window["wall_us"] == 100 and window["next_refresh_us"] == 30
+    assert window["host_union_us"] == 57 and window["host_residual_us"] == 43
+    assert window["gemm_completions"] == 3 and window["gemm_service_ns"] is None
+    assert window["dequant_union_ns"] == 9000
+    assert window["device_union_ns"] == 15000 and window["unattributed_ns"] == 85000
+
+
+def test_resident_soa_unions_overlapping_device_events_and_multiple_batches(tmp_path: pathlib.Path) -> None:
+    events = soa_events()
+    # A second batched launch, overlapping a device interval and its host submission.
+    events.insert(3, {**events[2], "event_id": 20, "device_start_ns": 9003000, "device_end_ns": 9006000})
+    events[4]["metadata"] = "variant=fallback_create"
+    report = run_soa(tmp_path, events)
+    assert report["coverage_status"] == "complete" and report["covered_dequants"] == 4
+    window, = report["windows"]
+    assert window["dequant_union_ns"] == 11000 and window["device_union_ns"] == 17000
+    assert window["host_union_us"] == 57 and window["unattributed_ns"] == 83000
+
+
+def test_resident_soa_cannot_drop_an_unanchored_or_unpaired_launch(tmp_path: pathlib.Path) -> None:
+    for bad in ({"host_submit_begin_us": 0, "host_submit_end_us": 0},
+                {"host_submit_begin_us": 128, "host_submit_end_us": 129}):
+        events = soa_events()
+        events.append({**events[2], "event_id": 30, **bad})
+        report = run_soa(tmp_path, events)
+        assert report["coverage_status"] == "unknown" and report["complete_windows"] == 0
+
+
+def test_resident_soa_rejects_old_or_unqualified_captures(tmp_path: pathlib.Path) -> None:
+    for suffix in ("", ";batched=1", ";batched=1;layout=aos;resident=1"):
+        events = soa_events()
+        for event in events:
+            if event["name"] == "moe.pp.dequant.q8_0":
+                event["metadata"] = "phase=expert_dequant_f16" + suffix
+        report = run_soa(tmp_path, events)
+        assert report["coverage_status"] == "unknown" and report["complete_windows"] == 0
+
+
+def test_resident_soa_incomplete_windows_are_not_fast_samples(tmp_path: pathlib.Path) -> None:
+    for index, patch in (
+        (2, {"timestamp_status": "query_failed"}), (3, {"timestamp_status": "unsupported"}),
+        (3, {"device_clock": "unsupported"}), (3, {"device_start_ns": 9000100, "device_end_ns": 9000200}),
+        (2, {"host_submit_begin_us": 0, "host_submit_end_us": 0}), (0, {"timestamp_status": "unsupported"}),
+        (3, {"device_end_ns": None}), (4, {"device_start_ns": 0}), (6, {"graph_recorded": 1}),
+        (6, {"metadata": "phase=expert_dequant_f16"}), (7, {"node_tensor": "ffn_moe_up-25"}),
+        (3, None), (12, None), (13, None), (13, {"node_tensor": "ffn_moe_gate-26"}),
+    ):
+        events = soa_events()
+        if patch is None:
+            del events[index]
+        else:
+            events[index].update(patch)
+        report = run_soa(tmp_path, events)
+        assert report["coverage_status"] == "unknown" and report["complete_windows"] == 0
+        assert all(w["device_union_ns"] is None and w["unattributed_ns"] is None for w in report["windows"])
 
 
 def test_ledger_reports_malformed_input_without_traceback() -> None:

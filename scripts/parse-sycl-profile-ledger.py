@@ -9,8 +9,10 @@ import importlib.util
 import json
 import math
 import pathlib
+import re
 import sys
 from collections import Counter
+from itertools import groupby
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -107,7 +109,126 @@ def union_duration(intervals: list[tuple[int, int]]) -> int:
     return total
 
 
-def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+REFRESH = "moe.pp.ids.refresh"
+ACT = "moe.pp.stage.act"
+DEQUANT = "moe.pp.dequant.q8_0"
+GEMM = "moe.pp.gemm.execute"
+SCATTER = "moe.pp.stage.scatter"
+PROJECTION_EVENTS = (ACT, DEQUANT, GEMM, SCATTER, REFRESH)
+SOA_BATCH = "phase=expert_dequant_f16;batched=1;layout=soa;resident=1"
+
+
+def gate_layer(event: dict[str, Any]) -> int | None:
+    match = re.fullmatch(r"ffn_moe_gate-([0-9]+)", str(event.get("node_tensor")))
+    if (match and event.get("node_op") == "MUL_MAT_ID" and event.get("queue_kind") == "host"
+            and event.get("timestamp_status") == "host_span_only"):
+        return int(match[1])
+    return None
+
+
+def device_interval(event: dict[str, Any]) -> tuple[int, int] | None:
+    # Raw profile start/end are SYCL event stamps; submit is independently optional.
+    left, right = event.get("device_start_ns"), event.get("device_end_ns")
+    if (event.get("queue_kind") != "compute" or event.get("graph_recorded") != 0
+            or event.get("timestamp_status") not in ("ok", "submit_unavailable")
+            or event.get("device_clock", "sycl_event_profiling_ns") != "sycl_event_profiling_ns"
+            or type(left) is not int or type(right) is not int or not 0 < left < right < 2**64
+            or right - left != event.get("duration_ns")):
+        return None
+    return left, right
+
+
+def soa_window(gate: dict[str, Any], events: list[dict[str, Any]], following: dict[str, Any] | None) -> dict[str, Any]:
+    layer = gate_layer(gate)
+    start = gate["host_submit_end_us"]
+    stamps = [device_interval(e) for e in events]
+    row: dict[str, Any] = {
+        "layer": layer, "start_us": start, "status": "unknown", "wall_us": None,
+        "dequant_union_ns": None, "gemm_service_ns": None, "device_union_ns": None, "unattributed_ns": None,
+        "failed_stamps": stamps.count(None), "events": len(events),
+        "gemm_completions": sum(e["name"] == GEMM and s is not None for e, s in zip(events, stamps)),
+    }
+    if layer is None or following is None or gate_layer(following) != layer + 1:
+        return row
+    end = following["host_submit_end_us"]
+    refresh = following["host_submit_begin_us"]
+    spans = [(e["host_submit_begin_us"], e["host_submit_end_us"]) for e in events]
+    if end <= start or refresh < start or any(a < start or b > refresh for a, b in spans):
+        return row
+    host = union_duration(spans + [(refresh, end)])
+    row.update(end_us=end, wall_us=end - start, next_refresh_us=end - refresh,
+               host_union_us=host, host_residual_us=end - start - host)
+
+    # The oneDNN execute event may time only a completion barrier. Require its
+    # completion before scatter but never charge its duration as GEMM service.
+    if row["failed_stamps"] or any(e.get("node_op") != "MUL_MAT_ID" for e in events):
+        return row
+    intervals = [s for s in stamps if s is not None]
+    if max(b for _, b in intervals) - min(a for a, _ in intervals) > (end - start) * 1000:
+        return row
+    service, dequants = [], []
+    groups = groupby(zip(events, intervals), key=lambda pair: pair[0].get("node_tensor"))
+    roles = []
+    for tensor, pairs in groups:
+        roles.append(tensor)
+        group = list(pairs)
+        names = [e["name"] for e, _ in group]
+        if (names[0] != ACT or names[-1] != SCATTER or names.count(ACT) != 1 or names.count(SCATTER) != 1
+                or len(names) < 4 or names[1] != DEQUANT or names[-2] != GEMM):
+            return row
+        scatter = group[-1][1][0]
+        dequant_end = 0
+        for event, interval in group:
+            if event["name"] != SCATTER and interval[1] > scatter:
+                return row
+            if event["name"] == GEMM:
+                if (event.get("metadata") not in ("variant=cached", "variant=fallback_create")
+                        or interval[1] < dequant_end):
+                    return row
+                continue
+            if event["name"] == DEQUANT:
+                if event.get("metadata") != SOA_BATCH:
+                    return row
+                dequant_end = max(dequant_end, interval[1])
+                dequants.append(interval)
+            service.append(interval)
+    if roles != [f"ffn_moe_{role}-{layer}" for role in ("gate", "up", "down")]:
+        return row
+    known = union_duration(service)
+    # Independent duration budgets, not a clock alignment. The remainder
+    # includes uninstrumented work (including GEMMs), not necessarily idle.
+    row.update(status="complete", device_union_ns=known, dequant_union_ns=union_duration(dequants),
+               unattributed_ns=(end - start) * 1000 - known)
+    return row
+
+
+def resident_soa_ledger(events: list[dict[str, Any]], unplaced: int) -> dict[str, Any]:
+    # Raw flush order need not be submission order. node_step may be -1 with
+    # timeline off; bracket each occurrence, never group by layer alone.
+    events.sort(key=lambda e: (e["host_submit_begin_us"], e["event_id"]))
+    gates = [i for i, e in enumerate(events) if e["name"] == REFRESH]
+    batches = sum(e["name"] == DEQUANT and e.get("metadata") == SOA_BATCH for e in events)
+    other = sum(e["name"] == DEQUANT for e in events) - batches
+    # No safe way to match an unanchored completion to a particular invocation.
+    if unplaced:
+        gates = []
+    windows = []
+    covered = 0
+    for i, j in zip(gates, gates[1:] + [len(events)]):
+        group = events[i + 1:j]
+        qualified = sum(e["name"] == DEQUANT and e.get("metadata") == SOA_BATCH for e in group)
+        if qualified:
+            window = soa_window(events[i], group, events[j] if j < len(events) else None)
+            windows.append(window)
+            if window["status"] == "complete":
+                covered += qualified
+    return {"coverage_status": "complete" if covered and covered == batches else "unknown",
+            "batched_dequants": batches, "other_q8_dequants": other, "covered_dequants": covered,
+            "unplaced_projection_events": unplaced,
+            "complete_windows": sum(w["status"] == "complete" for w in windows), "windows": windows}
+
+
+def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any], resident_soa: bool = False) -> dict[str, Any]:
     # Select by host submission, then union *separately* on the host and single device clocks.
     # Never infer idle time from missing events, or label the sum of overlapping spans as wall.
     begin = unsigned(manifest.get("prefill_steady_us"), "prefill_steady_us")
@@ -125,7 +246,8 @@ def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any]) -> dict[str
     devices: set[str] = set()
     labels: dict[str, Counter[str]] = {}
     submissions, hosts, kernels = [], [], []
-    unanchored = crossed = failed = 0
+    projections = []
+    unanchored = crossed = failed = unplaced = 0
     for event in events:
         eid = unsigned(event.get("event_id"), "event_id")
         if eid in ids:
@@ -138,14 +260,20 @@ def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any]) -> dict[str
         if stop < start:
             raise ValueError(f"reversed host interval for {eid}")
         if not start:
+            unplaced += name in PROJECTION_EVENTS
             unanchored += 1
             continue
         if stop <= begin and start < begin or start >= end:
             continue
         if start < begin or stop > end:
+            unplaced += name in PROJECTION_EVENTS
             crossed += 1
             continue
         devices.add(device)
+        if resident_soa:
+            if name in PROJECTION_EVENTS:
+                projections.append({**event, "event_id": eid, "host_submit_begin_us": start, "host_submit_end_us": stop})
+            continue
         stats = labels.setdefault(name, Counter(count=0, device_ns=0, host_us=0, submit_us=0, failed=0))
         stats["count"] += 1
         status = event.get("timestamp_status")
@@ -169,8 +297,10 @@ def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any]) -> dict[str
         stats["device_ns"] += right - left
     if any(expected.values()):
         raise ValueError("raw event counts disagree with kernel aggregates")
-    if len(devices) != 1 or not kernels:
+    if len(devices) != 1 or not (resident_soa or kernels):
         raise ValueError("expected prompt events on one device; check the manifest/profile pairing")
+    if resident_soa:
+        return resident_soa_ledger(projections, unplaced)
     return {"wall_us": end - begin, "submit_union_us": union_duration(submissions),
             "host_union_us": union_duration(hosts), "device_union_ns": union_duration(kernels),
             "failed": failed, "unanchored_file_events": unanchored, "boundary_events": crossed,
@@ -184,11 +314,16 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--coverage-ratio-threshold", type=parse_ratio, default=0.90)
     parser.add_argument("--fixed-prefix", action="store_true",
                         help="use a fixed-prefix manifest instead of timeline, and raw JSON from the same run")
+    parser.add_argument("--resident-soa", action="store_true",
+                        help="with --fixed-prefix, report Q8 SOA refresh windows; GEMM service is unknown")
     args = parser.parse_args(argv)
+    if args.resident_soa and not args.fixed_prefix:
+        parser.error("--resident-soa requires --fixed-prefix")
 
     try:
         if args.fixed_prefix:
-            result = prompt_ledger(json.loads(args.timeline.read_bytes()), json.loads(args.kernel_profile.read_bytes()))
+            result = prompt_ledger(json.loads(args.timeline.read_bytes()), json.loads(args.kernel_profile.read_bytes()),
+                                   args.resident_soa)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
         events, observed, timeline_ns = timeline_samples(timeline_parser.load_trace_events(args.timeline))
