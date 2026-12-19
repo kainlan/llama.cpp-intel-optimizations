@@ -641,7 +641,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:mmvq.cpp:mul_mat_vec_q2_K_q8_1_sycl": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mul_mat_vec_q3_K_q8_1_sycl": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mul_mat_vec_q4_1_q8_1_sycl": (1, kernel(VECTOR)),
-    "submit:mmvq.cpp:mul_mat_vec_q4_K_q8_1_sycl": (1, kernel(VECTOR)),
+    "submit:mmvq.cpp:mul_mat_vec_q4_K_q8_1_sycl/submit": (
+        1, "mul_mat_vec_q4_K_q8_1_sycl passes its submit lambda to ggml_sycl_profile_submit as mulmat.mmvq.q4_k_aos"),
     "submit:mmvq.cpp:mul_mat_vec_q5_0_q8_1_sycl": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mul_mat_vec_q5_1_q8_1_sycl": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mul_mat_vec_q5_K_q8_1_sycl": (1, kernel(VECTOR)),
@@ -1133,18 +1134,24 @@ class Code:
                 return True
             other = re.search(r"\belse$", head)
             if other:
-                end = self.controlled_statement_head(lo + other.start())
-                if end is None:
+                controlled = self.controlled_statement_head(lo + other.start())
+                if controlled is None:
                     return False
+                end = controlled
                 continue
             open_ = self.paren_open.get(lo + len(head) - 1) if head.endswith(")") else None
-            word = self.callee(open_) if open_ is not None else None
+            if open_ is None:
+                return False
+            word = self.callee(open_)
             if word in ("for", "while"):
                 return True
             if word != "if":
                 return False
             keyword_lo = max(0, open_ - NAME_WINDOW)
-            end = keyword_lo + re.search(r"\bif\s*$", self.code[keyword_lo:open_]).start()
+            keyword = re.search(r"\bif\s*$", self.code[keyword_lo:open_])
+            if keyword is None:
+                return False
+            end = keyword_lo + keyword.start()
 
     def controlled_statement_head(self, else_pos: int) -> int | None:
         """For the `else` at else_pos: the end of the `if (...)` head whose statement it follows, or None when that
@@ -1319,7 +1326,7 @@ FORWARDED_TO_SUBMIT = re.compile(r"(?:->|\.)\s*submit\s*\(\s*"
                                  r"\s*\(\s*(\w+)\s*\)\s*\)")
 
 
-_WRAPPERS: dict[tuple, set[str]] = {}
+_WRAPPERS: dict[tuple[tuple[str, int], ...], set[str]] = {}
 
 
 def derive_wrappers(texts: dict[str, str]) -> set[str]:
@@ -1356,6 +1363,7 @@ def derive_wrappers_uncached(texts: dict[str, str]) -> set[str]:
                 if close is None or fb is None or fb not in code.params:
                     continue
                 kind, name = code.brace_kind(fb)
+                assert kind == "function" and name is not None
                 p_open, p_close = code.params[fb]
                 params = top_level_args(code.code[p_open + 1:p_close])
                 forwarding = {}
@@ -1741,6 +1749,8 @@ def rejected_nearest_paren_design_says_wrapped(src: str) -> bool:
     window = 400
     code = blank(src)
     m = SUBMIT.search(code)
+    if m is None:
+        return False
     head = code[max(0, m.start() - window):m.start()]
     depth, i = 0, len(head) - 1
     while i >= 0:
