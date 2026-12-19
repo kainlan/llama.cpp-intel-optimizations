@@ -108,6 +108,24 @@ class DecodeEdges(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.analyze(lines[:-1] + [lines[-1].replace('pickup=180us', bad)])
 
+    def test_zero_row_control_requires_complete_triplets_and_adjacent_layers(self):
+        script = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))
+        lines = [CENSUS[0], CENSUS[1].replace('4 stamped=4', '9 stamped=9')]
+        for i in range(9):
+            t = 10 * i
+            rows = 0 if 3 <= i < 6 else 100
+            lines.append(job(i, 2 + i // 3, ('gate', 'up', 'down')[i % 3], t, t + 2, t + 4, t + 5)
+                         + f' rows={rows}')
+        row, = self.analyze(lines)
+        self.assertEqual(script['gate_controls']([row]), [(3, False, True, 7), (4, True, False, 7)])
+        for old, new in [('rows=0', 'rows=1'), ('kind=up', 'kind=other'), (' rows=0', '')]:
+            altered = lines.copy()
+            altered[6] = altered[6].replace(old, new)
+            self.assertEqual(script['gate_controls'](self.analyze(altered)), [])
+        altered = [s.replace('layer=3', 'layer=9') for s in lines]
+        self.assertEqual(script['gate_controls'](self.analyze(altered)), [])
+        self.assertEqual(script['gate_controls'](self.analyze(TRACE)), [])
+
     def test_missing_signal_does_not_bridge(self):
         row, = self.analyze([s.replace('signal=150us', 'signal=-') for s in TRACE])
         self.assertEqual((row['missing_pairs'], row['residual_us']), (1, 10))

@@ -115,6 +115,31 @@ def job_chain(jobs, waits):
     }
 
 
+def gate_controls(rows):
+    """Adjacent down-to-gate gaps, including overlap (zero). No job is not a zero-row job."""
+    samples = []
+    for row in rows:
+        by_layer = defaultdict(list)
+        for j in row['jobs_detail']:
+            by_layer[j['layer']].append(j)
+        zero = {}
+        for layer, group in by_layer.items():
+            if [j['kind'] for j in group] != ['gate', 'up', 'down']:
+                continue
+            counts = [j.get('rows') for j in group]
+            if None not in counts and len({n == 0 for n in counts}) == 1:
+                zero[layer] = counts[0] == 0
+        for prev, cur in pairwise(row['jobs_detail']):
+            layer = cur['layer']
+            if (layer < 2 or prev['layer'] != layer - 1 or layer not in zero or layer - 1 not in zero or
+                    prev['kind'] != 'down' or cur['kind'] != 'gate'):
+                continue
+            if prev['signal'] is not None and cur['inputs_ready'] is not None:
+                gap = max(0, cur['inputs_ready'] - prev['signal'])
+                samples.append((layer, zero[layer - 1], zero[layer], gap))
+    return samples
+
+
 def analyze(lines, skip=4):
     """Join by host interval containment, not textual adjacency or relative device clocks."""
     closed, expected, clocks = {}, {}, {}
@@ -144,6 +169,10 @@ def analyze(lines, skip=4):
             if i in jobs[token]:
                 raise ValueError(f'duplicate job {token}/{i}')
             j: dict[str, Any] = {'kind': f['kind'], 'layer': int(f['layer'])}
+            if 'rows' in f:
+                j['rows'] = int(f['rows'])
+                if j['rows'] < 0:
+                    raise ValueError(f'invalid job rows {token}/{i}')
             if pickup_present is None:
                 pickup_present = 'pickup' in f
             if pickup_present != ('pickup' in f) or f.get('pickup') == '-':
@@ -202,7 +231,7 @@ def analyze(lines, skip=4):
                 raise ValueError(f'incomplete B8 census {token}: {len(edges)} of {closed[token]}')
             spans = [((int(e['begin_ns']) - base) / 1000, (int(e['end_ns']) - base) / 1000) for e in edges]
         ordered = [jobs[token][i] for i in range(expected[token])]
-        result.append(dict(token=token, edges=edges, **job_chain(ordered, spans)))
+        result.append(dict(token=token, edges=edges, jobs_detail=ordered, **job_chain(ordered, spans)))
     if not result:
         raise ValueError('no closed censuses after warm-up')
     return result
@@ -229,6 +258,7 @@ def main():
     parser.add_argument('--skip', type=int, default=4, help='discard first N readback censuses (default 4)')
     parser.add_argument('--details', help='write one JSON line per closed census, with individual waits and gaps')
     parser.add_argument('--rank-edges', action='store_true', help='show per-census fence costs by input and consumer')
+    parser.add_argument('--gate-controls', action='store_true', help='group adjacent gate gaps by zero-row triplets')
     args = parser.parse_args()
     if args.skip < 0:
         parser.error('--skip must be nonnegative')
@@ -245,7 +275,7 @@ def main():
             parser.error(str(err))
     print('Host census unions; overlapping measures, not additive or removable time.')
     for key in rows[0]:
-        if key in ('token', 'edges', 'gaps') or any(row[key] is None for row in rows):
+        if key in ('token', 'edges', 'gaps', 'jobs_detail') or any(row[key] is None for row in rows):
             continue
         values = sorted(row[key] for row in rows)
         print(f'{key} n={len(values)} mean={statistics.mean(values):.2f} median={statistics.median(values):.2f} '
@@ -259,6 +289,15 @@ def main():
         driver = sum(e['driver_us'] for e in group) / len(rows)
         print(f'{site} {fence} calls/census={len(group)/len(rows):.2f} gate_us/census={gate:.2f} '
               f'driver_us/census={driver:.2f}')
+    if args.gate_controls:
+        groups = defaultdict(list)
+        for _, previous, current, gap in gate_controls(rows):
+            groups[previous, current].append(gap)
+        if not groups:
+            print('gate controls unavailable: no complete adjacent triplets')
+        for (previous, current), gaps in sorted(groups.items()):
+            print(f'gate prev_zero={previous} current_zero={current} n={len(gaps)} '
+                  f'mean_us={statistics.mean(gaps):.2f} median_us={statistics.median(gaps):.2f}')
     if args.rank_edges:
         for group in edge_totals(rows):
             print('edge', ' '.join(f'{k}={v:.3f}' if isinstance(v, float) else f'{k}={v}' for k, v in group.items()))
