@@ -85,6 +85,7 @@
 // registration runs --arm woq; the second runs --types nvfp4 --arm f16 under GGML_SYCL_MOE_PP_WOQ_NVFP4=0, so NVFP4's
 // cases run its f16 arm as well.
 #include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
+#include "async-failure.hpp"
 #include "common.hpp"
 #include "convert.hpp"
 #include "ggml-alloc.h"
@@ -1043,7 +1044,214 @@ void bench_iq4_nl(sycl::queue & q,
     }
 }
 
-bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench = false, bool q8_dot = false) {
+// Model-free Qwen4 gate/up pipeline. Keep two regions but rotate three different sources, so reading a
+// previous fill cannot pass. The output of every submission has its own rows, checked after the drain.
+// Only producer marks change between prefetch and observed. Both keep the same consumer marks and barriers.
+template <class Alloc, class Upload, class Download>
+void bench_q8_windows(ggml_sycl::unified_cache & cache, int device, Alloc alloc_dev, Upload upload, Download download) {
+    constexpr size_t k = 2048, n = 512, rows = 24, slots = 32, windows = 32;
+    constexpr size_t values = n * rows;
+    const size_t     pitch  = ggml_row_size(GGML_TYPE_Q8_0, k);
+    const size_t     bytes  = n * pitch;
+    auto &           q      = cache.get_queue();
+    auto &           bcs    = cache.get_bcs_queue();
+    using profiling         = sycl::property::queue::enable_profiling;
+    require(q.is_in_order() && bcs.is_in_order() && q != bcs && !bcs.has_property<profiling>(),
+            "expected independent ordered compute and unprofiled BCS queues");
+    const bool timed = q.has_property<profiling>();
+    require(ggml_sycl::pp_q8_dot_supported(ggml_sycl_info().devices[device].xmx_caps, k / 32), "unsupported Q8 tile");
+    std::optional<sycl::queue> observer;
+    if (timed) {
+        observer.emplace(ggml_sycl_make_queue(q.get_context(), q.get_device(), device, default_queue_properties()));
+    }
+    const auto failures = ggml_sycl_async_failure_snapshot(device);
+    ggml_cpu_init();
+    const auto * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    require(traits && traits->from_float && traits->vec_dot, "missing CPU Q8 traits");
+    ggml_sycl::alloc_request req{};
+    req.queue                               = &q;
+    req.device                              = device;
+    req.size                                = 3 * slots * bytes;
+    req.intent.role                         = ggml_sycl::alloc_role::EXPERT_STAGING;
+    req.intent.category                     = ggml_sycl::runtime_category::HOST_COMPUTE;
+    req.intent.constraints.must_host_pinned = true;
+    auto       host                         = ggml_sycl::unified_allocate(req);
+    const auto source                       = host.resolve();
+    require(source.ptr && !source.on_device, "pinned staging source unavailable");
+    auto *                        weights = static_cast<uint8_t *>(source.ptr);
+    std::vector<float>            x(rows * k), w(k), expected(3 * slots * values), actual(windows * slots * values);
+    std::vector<uint8_t>          quant(rows * pitch);
+    std::vector<mmid_row_mapping> maps(rows);
+    std::mt19937                  rng(815);
+    std::uniform_real_distribution<float> sample(-0.3f, 0.3f);
+    for (auto & v : x) {
+        v = sample(rng);
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        maps[r] = { 0, int32_t(rows - 1 - r) };
+        traits->from_float(x.data() + maps[r].i2 * k, quant.data() + r * pitch, k);
+    }
+    for (size_t e = 0; e < 3 * slots; ++e) {
+        for (size_t j = 0; j < n; ++j) {
+            for (auto & v : w) {
+                v = sample(rng);
+            }
+            auto * weight = weights + e * bytes + j * pitch;
+            traits->from_float(w.data(), weight, k);
+            for (size_t r = 0; r < rows; ++r) {
+                traits->vec_dot(k, &expected[e * values + r * n + j], sizeof(float), weight, 0,
+                                quant.data() + r * pitch, 0, 1);
+            }
+        }
+    }
+    auto ring    = alloc_dev(2 * slots * bytes);
+    auto input   = alloc_dev(x.size() * sizeof(float));
+    auto mapping = alloc_dev(maps.size() * sizeof(maps[0]));
+    auto output  = alloc_dev(actual.size() * sizeof(float));
+    upload(input, x.data(), x.size() * sizeof(float)).wait_and_throw();
+    upload(mapping, maps.data(), maps.size() * sizeof(maps[0])).wait_and_throw();
+    const auto * src    = static_cast<const char *>(input.resolve(device).ptr);
+    const auto * ids    = static_cast<const mmid_row_mapping *>(mapping.resolve(device).ptr);
+    const auto * staged = static_cast<const uint8_t *>(ring.resolve(device).ptr);
+    auto *       dst    = static_cast<float *>(output.resolve(device).ptr);
+    // Serial adds a dependency on the immediately preceding readers. Late submits the next
+    // copy after those readers, but waits only for the previous use of its own region.
+    enum class path { serial, prefetch, observed, late, bare };
+    auto run = [&](path mode, bool warmup) {
+        using clock                     = std::chrono::steady_clock;
+        const bool               marked = timed && mode != path::bare;
+        std::vector<sycl::event> copies[2];
+        sycl::event              first[windows], last[windows], readers[windows], consumer[windows], end_mark[windows];
+        auto                     stage = [&](size_t i) {
+            auto & ready = copies[i % 2];
+            ready.clear();
+            std::vector<sycl::event> deps;
+            if (i >= 2) {
+                deps.push_back(readers[i - 2]);
+            }
+            if (mode == path::observed) {
+                std::vector<sycl::event> marks;
+                if (i) {
+                    marks.push_back(copies[(i - 1) % 2].back());
+                }
+                ggml_sycl_submit_marker<class q8_free_mark>(*observer, marks);
+                marks.insert(marks.end(), deps.begin(), deps.end());
+                ggml_sycl_submit_marker<class q8_start_mark>(*observer, marks);
+            }
+            if (mode == path::serial && i) {
+                deps.push_back(readers[i - 1]);
+            }
+            for (size_t j = 0; j < slots; ++j) {
+                ready.push_back(ggml_sycl::mem_copy_async(ring, (i % 2 * slots + j) * bytes, host,
+                                                                              (i % 3 * slots + j) * bytes, bytes, bcs, deps));
+            }
+            if (mode == path::observed) {
+                end_mark[i] = ggml_sycl_submit_marker<class q8_end_mark>(*observer, { ready.back() });
+            }
+        };
+        ggml_sycl::mem_fill_async(output, 0xff, actual.size() * sizeof(float), q).wait_and_throw();
+        const auto begin     = clock::now();
+        auto       submitted = begin;
+        try {
+            stage(0);
+            for (size_t i = 0; i < windows; ++i) {
+                const bool early = mode == path::prefetch || mode == path::observed || mode == path::bare;
+                if (early && i + 1 < windows) {
+                    stage(i + 1);
+                }
+                if (marked) {
+                    consumer[i] = ggml_sycl_submit_marker<class q8_consumer_mark>(q);
+                }
+                q.ext_oneapi_submit_barrier(copies[i % 2]);
+                if (marked) {
+                    ggml_sycl_submit_marker<class q8_ready_mark>(q);
+                }
+                for (size_t j = 0; j < slots; ++j) {
+                    auto dot = ggml_sycl::pp_q8_dot(q, staged + (i % 2 * slots + j) * bytes, src, ids,
+                                                    dst + (i * slots + j) * values, rows, k, n, 1, k * sizeof(float),
+                                                    k * sizeof(float));
+                    if (j == 0) {
+                        first[i] = dot;
+                    }
+                    if (j + 1 == slots) {
+                        last[i] = dot;
+                    }
+                }
+                readers[i] = q.ext_oneapi_submit_barrier();
+                if (!early && i + 1 < windows) {
+                    stage(i + 1);
+                }
+            }
+            submitted = clock::now();
+            q.wait_and_throw();
+            bcs.wait_and_throw();
+            if (observer) {
+                observer->wait_and_throw();
+            }
+        } catch (...) {
+            // The fixture owns both complete regions and all sources until all submitted work drains.
+            q.wait();
+            bcs.wait();
+            if (observer) {
+                observer->wait();
+            }
+            throw;
+        }
+        const auto done = clock::now();
+        require(!ggml_sycl_async_failure_since(failures), "asynchronous window failure");
+        download(actual.data(), output, actual.size() * sizeof(float));
+        for (size_t i = 0; i < actual.size(); ++i) {
+            if (!std::isfinite(actual[i]) || actual[i] != expected[i % expected.size()]) {
+                throw std::runtime_error("window parity failure at float " + std::to_string(i));
+            }
+        }
+        using namespace sycl::info::event_profiling;
+        uint64_t gap   = 0;
+        size_t   ahead = 0;
+        for (size_t i = 1; timed && i < windows; ++i) {
+            const auto start = first[i].get_profiling_info<command_start>();
+            const auto stop  = last[i - 1].get_profiling_info<command_end>();
+            require(stop && start >= stop, "invalid dot timestamps");
+            gap += start - stop;
+            if (mode == path::observed) {
+                const auto copied = end_mark[i].get_profiling_info<command_end>();
+                const auto seen   = consumer[i - 1].get_profiling_info<command_end>();
+                require(copied && seen, "missing observer timestamp");
+                ahead += copied <= seen;
+            }
+        }
+        using ms           = std::chrono::duration<double, std::milli>;
+        const char * label = mode == path::bare     ? "bare" :
+                             mode == path::serial   ? "serial" :
+                             mode == path::late     ? "late" :
+                             mode == path::observed ? "observed" :
+                                                      "prefetch";
+        std::fprintf(stderr,
+                     "Q8_WINDOWS mode=%s warmup=%d windows=%zu copies=%zu checked=%zu submit_ms=%.3f "
+                     "wall_ms=%.3f profiling=%d gap_ms=%.3f next_mark_ahead=%d parity=PASS\n",
+                     label, int(warmup), windows, windows * slots, actual.size(), ms(submitted - begin).count(),
+                     ms(done - begin).count(), int(timed), timed ? double(gap) / 1e6 : -1.0,
+                     mode == path::observed ? int(ahead) : -1);
+    };
+    if (!timed) {
+        // No producer queue, consumer marks or event timestamp queries in the wall control.
+        run(path::bare, true);
+        for (path mode : { path::serial, path::bare, path::late, path::late, path::bare, path::serial }) {
+            run(mode, false);
+        }
+        return;
+    }
+    run(path::observed, true);
+    for (path mode : { path::serial, path::bare, path::prefetch, path::observed, path::late, path::late, path::observed,
+                       path::prefetch, path::bare, path::serial }) {
+        run(mode, false);
+    }
+}
+
+bool run_dequant_parity_checks(const std::string & types_filter,
+                               bool                iq4_bench  = false,
+                               bool                q8_dot     = false,
+                               bool                q8_windows = false) {
     try {
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> sycl_backend(ggml_backend_sycl_init(0),
                                                                                  &ggml_backend_free);
@@ -1079,6 +1287,10 @@ bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench 
             ggml_sycl::mem_copy_async(dst_h, src_dev, bytes, q).wait_and_throw();
         };
 
+        if (q8_windows) {
+            bench_q8_windows(*cache, device, alloc_dev, copy_h2d, copy_d2h);
+            return true;
+        }
         if (q8_dot) {
             ggml_cpu_init();
             const auto * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
@@ -1466,6 +1678,7 @@ int main(int argc, char ** argv) {
     g_nvfp4_woq          = std::strcmp(arm, "woq") == 0;
     const bool iq4_bench = argc == 2 && std::strcmp(argv[1], "--iq4-nl-bench") == 0;
     const bool q8_dot    = argc == 2 && std::strcmp(argv[1], "--q8-dot") == 0;
+    const bool q8_windows = argc == 2 && std::strcmp(argv[1], "--q8-windows") == 0;
     if (nargs == 3 && std::strcmp(argv[1], "--group-cap") == 0) {
         group_cap = std::atoi(argv[2]);
         if (group_cap < 1) {
@@ -1492,16 +1705,17 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "FAIL: --types takes this test's type names, separated by commas, not %s\n", argv[2]);
             return 1;
         }
-    } else if (nargs != 1 && !iq4_bench && !q8_dot) {
+    } else if (nargs != 1 && !iq4_bench && !q8_dot && !q8_windows) {
         std::fprintf(stderr,
-                     "usage: %s --iq4-nl-bench | --q8-dot | [--group-cap N | --skew ROWS | --wide-phase EXPERTS | "
+                     "usage: %s --iq4-nl-bench | --q8-dot | --q8-windows | [--group-cap N | --skew ROWS | --wide-phase "
+                     "EXPERTS | "
                      "--types NAME[,NAME...]] [--arm woq|f16]\n",
                      argv[0]);
         return 1;
     }
     // The flag states the arm and the environment decides it, so they must agree: a run that followed the environment
     // would pass on whichever arm it happened to give.
-    if (!iq4_bench && !q8_dot) {
+    if (!iq4_bench && !q8_dot && !q8_windows) {
         if (env_runs_nvfp4_woq() != g_nvfp4_woq) {
             std::fprintf(stderr,
                          "FAIL: --arm %s, but GGML_SYCL_MOE_PP_WOQ and GGML_SYCL_MOE_PP_WOQ_NVFP4 turn NVFP4's WOQ "
@@ -1524,8 +1738,8 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "SKIP: no usable SYCL GPU\n");
             return LLAMA_TEST_EXIT_SKIP;
         }
-        if (iq4_bench || q8_dot) {
-            return run_dequant_parity_checks({}, iq4_bench, q8_dot) ? 0 : 1;
+        if (iq4_bench || q8_dot || q8_windows) {
+            return run_dequant_parity_checks({}, iq4_bench, q8_dot, q8_windows) ? 0 : 1;
         }
         if (!ggml_backend_sycl_weights_evictable()) {
             std::fprintf(stderr,

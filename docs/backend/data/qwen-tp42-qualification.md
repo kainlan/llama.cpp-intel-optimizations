@@ -427,6 +427,36 @@ The named device union covers only 32.1% of prompt wall. Other gaps include 2.51
 copies without node context and 1.231 s between unbatched `node_*` GEMMs. These are gaps in
 labels, not proof of idleness. Neither switch qualifies for promotion.
 
+### Two-region scheduling control (`1ivi`)
+
+`test-moe-pp-batched-dequant --q8-windows` uses generated Q8_0 gate weights, not
+model files. Each pass submits 32 windows of 32 copies (1,114,112 bytes each) and
+32 dots per window, K=2048, N=512, 24 mapped rows. Three source sets rotate through
+two device regions. Every refill waits for the previous readers of **its own** region.
+Each pass poisons the output, drains the queues and checks all 12,582,912 floats
+against the CPU traits. Timed wall excludes poison and readback. All checks passed,
+all four guards VALID, inner and outer exits zero. No BCS queue profiling.
+
+| Submission order | B70 profiled ms | B50 profiled ms | B70 unprofiled ms | B50 unprofiled ms |
+| --- | ---: | ---: | ---: | ---: |
+| Serial (also wait for current readers on device) | 181.993 / 188.549 | 217.166 / 222.900 | 180.245 / 181.337 | 209.245 / 210.427 |
+| Early, no marks | 180.103 / 186.175 | 217.363 / 215.445 | 181.356 / 177.608 | 207.667 / 204.555 |
+| Early, consumer marks | 180.378 / 183.490 | 215.026 / 218.209 | – | – |
+| Early, consumer and producer marks | 180.682 / 184.378 | 216.472 / 217.417 | – | – |
+| Late, no dependency on current readers | 132.204 / 128.464 | 140.678 / 138.468 | 117.763 / 115.404 | 114.056 / 112.066 |
+
+One warmup then table order and its reverse. `GGML_SYCL_QUEUE_PROFILING=1` adds
+consumer marks to serial and late too. On both cards the next copy end mark preceded
+the current consumer in all 31 boundaries of both observed passes. Removing both sets
+of marks did not rescue early submission. With `=0` there is no observer queue,
+consumer mark or profiling read. Issuing the next copy **after submitting** the
+current readers instead of before them reduced mean unprofiled wall versus early by
+35.0% on B70 and 45.1% on B50. No host wait was added between windows.
+
+This isolates submission order, not the driver mechanism or copy service time.
+The fixture does not replay resident GEMMs, routing, scatter or per-expert lease
+lookup. It is not evidence for changing the default model path.
+
 ### Capture and profiler controls
 
 The capture build's SYCL library SHA-256 is
