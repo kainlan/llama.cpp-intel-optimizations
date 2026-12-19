@@ -1083,6 +1083,19 @@ bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench 
             ggml_cpu_init();
             const auto * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
             require(traits && traits->from_float && traits->vec_dot, "no CPU Q8_0 reference");
+            constexpr size_t blocks = ggml_sycl::pp_q8_max_blocks;
+            auto             caps   = ggml_sycl_info().devices[device].xmx_caps;
+            require(ggml_sycl::pp_q8_dot_supported(caps, blocks), "device cannot launch staged Q8_0 tile");
+            caps.max_work_group_size = ggml_sycl::pp_q8_threads - 1;
+            require(!ggml_sycl::pp_q8_dot_supported(caps, blocks), "accepted undersized work-group");
+            caps.max_work_group_size = ggml_sycl::pp_q8_threads;
+            caps.slm_size            = blocks * ggml_sycl::pp_q8_tile_rows * sizeof(ggml_sycl::pp_q8_activation) - 1;
+            require(!ggml_sycl::pp_q8_dot_supported(caps, blocks), "accepted insufficient local memory");
+            ++caps.slm_size;
+            require(ggml_sycl::pp_q8_dot_supported(caps, blocks), "rejected exact tile capacity");
+            caps.sub_group_size_count = 1;
+            caps.sub_group_sizes[0]   = 16;
+            require(!ggml_sycl::pp_q8_dot_supported(caps, blocks), "accepted device without subgroup 32");
             std::mt19937                          rng(805);
             std::uniform_real_distribution<float> sample(-3.0f, 3.0f);
             bool                                  pass = true;
@@ -1096,7 +1109,8 @@ bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench 
                     { 0, 1 },
                     { 1, 2 }
                 };
-                std::vector<float> x(6 * stride), w(k), out(n * maps.size());
+                // Poison the unused rows too: a partial four-row tile must not write past its expert.
+                std::vector<float> x(6 * stride), w(k), out(n * (maps.size() + 3));
                 for (auto & v : x) {
                     v = sample(rng);
                 }
@@ -1119,25 +1133,30 @@ bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench 
                 copy_h2d(a, x.data(), x.size() * sizeof(float)).wait_and_throw();
                 copy_h2d(b, weights.data(), weights.size()).wait_and_throw();
                 copy_h2d(m, maps.data(), maps.size() * sizeof(maps[0])).wait_and_throw();
-                ggml_sycl::mem_fill_async(y, 0xff, out.size() * sizeof(float), q).wait_and_throw();
-                ggml_sycl::pp_q8_dot(q, b.resolve(device).ptr, static_cast<const char *>(a.resolve(device).ptr),
-                                     static_cast<const mmid_row_mapping *>(m.resolve(device).ptr),
-                                     static_cast<float *>(y.resolve(device).ptr), maps.size(), k, n, 2,
-                                     stride * sizeof(float), 2 * stride * sizeof(float))
-                    .wait_and_throw();
-                copy_d2h(out.data(), y, out.size() * sizeof(float));
-                size_t mismatches = 0;
-                for (size_t i = 0; i < maps.size(); ++i) {
-                    const auto map = maps[i];
-                    traits->from_float(x.data() + (map.i2 * 2 + map.i1 % 2) * stride, quant.data(), k);
-                    for (int j = 0; j < n; ++j) {
-                        float ref = 0;
-                        traits->vec_dot(k, &ref, sizeof(ref), weights.data() + j * pitch, 0, quant.data(), 0, 1);
-                        mismatches += !std::isfinite(ref) || ref != out[i * n + j];
+                for (size_t rows = 1; rows <= maps.size(); ++rows) {
+                    ggml_sycl::mem_fill_async(y, 0xff, out.size() * sizeof(float), q).wait_and_throw();
+                    ggml_sycl::pp_q8_dot(q, b.resolve(device).ptr, static_cast<const char *>(a.resolve(device).ptr),
+                                         static_cast<const mmid_row_mapping *>(m.resolve(device).ptr),
+                                         static_cast<float *>(y.resolve(device).ptr), rows, k, n, 2,
+                                         stride * sizeof(float), 2 * stride * sizeof(float))
+                        .wait_and_throw();
+                    copy_d2h(out.data(), y, out.size() * sizeof(float));
+                    size_t mismatches = 0;
+                    for (size_t i = 0; i < rows; ++i) {
+                        const auto map = maps[i];
+                        traits->from_float(x.data() + (map.i2 * 2 + map.i1 % 2) * stride, quant.data(), k);
+                        for (int j = 0; j < n; ++j) {
+                            float ref = 0;
+                            traits->vec_dot(k, &ref, sizeof(ref), weights.data() + j * pitch, 0, quant.data(), 0, 1);
+                            mismatches += !std::isfinite(ref) || ref != out[i * n + j];
+                        }
                     }
+                    for (size_t i = rows * n; i < out.size(); ++i) {
+                        mismatches += !std::isnan(out[i]);
+                    }
+                    std::fprintf(stderr, "Q8_DOT k=%d n=%d elements=%zu mismatches=%zu\n", k, n, rows * n, mismatches);
+                    pass &= mismatches == 0;
                 }
-                std::fprintf(stderr, "Q8_DOT k=%d n=%d elements=%zu mismatches=%zu\n", k, n, out.size(), mismatches);
-                pass &= mismatches == 0;
             }
             return pass;
         }

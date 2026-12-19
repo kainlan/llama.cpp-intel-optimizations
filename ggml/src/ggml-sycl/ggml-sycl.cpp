@@ -102885,7 +102885,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 q8_dot_enabled && pp_stream_windowed && !pp_woq_arm && src0->type == GGML_TYPE_Q8_0 &&
                 src1->type == GGML_TYPE_F32 && ne00 == ne10 && ne10 > 0 && ne10 % QK8_0 == 0 &&
                 size_t(ne10 / QK8_0) <= ggml_sycl::pp_q8_max_blocks && ne11 > 0 && nb10 == sizeof(float) &&
-                nb11 % sizeof(float) == 0 && nb12 % sizeof(float) == 0 && ne0 == ne01 && ne0 > 0;
+                nb11 % sizeof(float) == 0 && nb12 % sizeof(float) == 0 && ne0 == ne01 && ne0 > 0 &&
+                ggml_sycl::pp_q8_dot_supported(ggml_sycl_info().devices[ctx.device].xmx_caps, ne10 / QK8_0);
 
             // The host experts of a split op (moe_pp_cpu_split::EXECUTOR_AND_ISLAND), set aside by the expert loop.
             // The list lives in this lambda: a decline drops it with its leases, and the per-expert path below then
