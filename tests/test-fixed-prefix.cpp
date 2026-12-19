@@ -129,13 +129,15 @@ struct layer_trace {
             }
             dst.residual.resize(trace.width);
             if (trace.prefill_rows && trace.next_layer < trace.layers.size() - 1) {
-                if (size_t(index) != trace.next_layer || size_t(t->ne[2]) != trace.prefill_rows) {
+                auto &       buffer = trace.prefill_buffer;
+                const size_t size   = buffer.size() * sizeof(float);
+                if (size_t(index) != trace.next_layer || size_t(t->ne[2]) != trace.prefill_rows ||
+                    ggml_nbytes(t) != size) {
                     trace.invalid = true;
                     return true;
                 }
-                auto & buffer = trace.prefill_buffer;
-                ggml_backend_tensor_get(t, buffer.data(), 0, ggml_nbytes(t));
-                trace.prefill_file.write(reinterpret_cast<const char *>(buffer.data()), ggml_nbytes(t));
+                ggml_backend_tensor_get(t, buffer.data(), 0, size);
+                trace.prefill_file.write(reinterpret_cast<const char *>(buffer.data()), size);
                 trace.invalid |= !trace.prefill_file ||
                                  !std::all_of(buffer.begin(), buffer.end(), [](float x) { return std::isfinite(x); });
                 std::copy_n(buffer.end() - trace.width, trace.width, dst.residual.data());
@@ -235,7 +237,8 @@ static void capture(common_params & params, const fs::path & out, const json & r
     };
     if (mode == "prefill") {
         trace.prefill_rows = std::min<size_t>(prompt.size(), llama_n_ubatch(ctx));
-        require(trace.prefill_rows && trace.prefill_rows <= trace.prefill_buffer.max_size() / trace.width,
+        require(trace.layers.size() >= 2 && trace.prefill_rows &&
+                    trace.prefill_rows <= trace.prefill_buffer.max_size() / trace.width,
                 "invalid prefill shape");
         trace.prefill_buffer.resize(trace.prefill_rows * trace.width);
         trace.prefill_file.open(out / "prefill.bin", std::ios::binary);
