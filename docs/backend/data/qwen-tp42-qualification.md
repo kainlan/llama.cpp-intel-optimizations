@@ -650,8 +650,9 @@ layer (26–38). The smallest whole-expert prefix covering 67% took 20–40 expe
 362 of 1927 touched expert triplets overall. It covered 16138 of 23920 routes.
 Layer 26's gate, up and down each reported 37 GPU experts, 1241 GPU rows, 599 CPU
 rows in the actual replay. Across the prompt: 52 ring / 18 CPU layer-batches,
-5268 MiB, 216 windows, 52 exposed, zero misses. The extra 1150 MiB agrees with
-362 × 3 × 1.0625 MiB to the precision of the summaries.
+5268 MiB, 216 windows, 52 exposed, zero misses. The extra 1150 MiB matches
+the **live** `yfrd` trace below (361 × 3 × 1.0625 MiB), not the earlier
+callback capture. Use live IDs for admission, not a replay of cached counts.
 
 Same B70 plain replay as `8hrs`, hybrid alone, 10 host KV layers. Startup 100.323 s,
 first logits **7.804 s**, cumulative 32 / 128 **10.237 / 15.976 s**, later median
@@ -664,6 +665,60 @@ SYCL library `18094e868b51b54f506bb70bbea6849740d05ecf35fd662d422f463589cb090c`
 also passed B70 Mistral through 10 and B50 GPT-OSS (embedded template, medium
 effort, zero budget, one exact answer line). All three guards VALID, inner and
 outer exits zero. Local evidence: `.codescout/measurements/tp42-ceu4/`.
+
+### Resident batching alongside packed prompt execution (`yfrd`)
+
+Same library, settings and plain replay as `ceu4`. Both arms enabled the hybrid
+and `GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=1`. The first used `-v` and
+`GGML_SYCL_MOE_EXEC_TRACE=1`; the second used `GGML_SYCL_F16_DOT4=capture`
+instead of tracing. Each matched all 31,784,960 reference logits byte for byte.
+Both retained 10 host KV layers, 52 ring / 18 CPU layer-batches, 5268 MiB,
+216 windows and zero misses. Guards VALID, both exits zero, backing peaks
+25.10 / 26.13 GiB. Local evidence and `audit.py`: `.codescout/measurements/tp42-ceu4/`.
+
+| Arm | Startup s | First logits s | Through 32 / 128 s | Later median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Hybrid + SOA, traced | 98.690 | 7.127 | 9.668 / 15.674 | 62.107 |
+| Hybrid + SOA + capture, untraced | 102.149 | 7.073 | 8.612 / 12.177 | 37.142 |
+
+After the 78 warmup executor lines, 312 resident dispatches batched all 53739
+resident matrices in 2163 GEMM groups. The other 156 dispatches staged 4959
+matrices and batched none. On the 230-token tail, 361 GPU expert triplets
+covered 16124 routes, including 29 experts at layer 29 vs 30 in `fayu`.
+The untraced observation does not establish a graph replay count or isolate
+any individual switch. Neither observation qualifies a default change.
+
+From each down executor log line to the next layer's gate line for layers
+3, 7, …, 35, the per-micro-batch medians were 35.179 / 73.062 / 107.143 /
+65.517 ms. These 36 intervals totaled 2.588 s, vs 0.428 s for 2, 6, …, 34.
+Layer 39 is cropped and absent. These are host log intervals around the
+attention layers, not attention kernel timings.
+
+### Prompt threads on the combined path (`lcmv`)
+
+On the 24-core Core Ultra 7 270K Plus, keep `-t 4` for decode and raise only
+`-tb` from 4 to 16. Use the same B70 build, Qwen4 Q8_0 shards, input and
+untraced `yfrd` flags. The effective batch thread count is part of the replay
+contract, so this was a **fresh greedy generation**, not a replay with edited
+settings. For the same `test-fixed-prefix` diagnostic, with `OUT` a new path
+and `MODEL` the first shard, the arguments inside the guarded run were:
+
+```bash
+GGML_SYCL_MOE_PP_Q8_0_HYBRID=1 GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=1 \
+GGML_SYCL_F16_DOT4=capture test-fixed-prefix "$OUT" - plain -m "$MODEL" \
+    -f scripts/sycl-moe-exec-prompts/code-2k.txt -n 128 --seed 42 --temp 0 \
+    -no-cnv --no-display-prompt -t 4 -tb 16
+```
+
+Only `threads_batch` differed in the recorded settings. All 128 greedy IDs
+and all 31,784,960 FP32 values matched both the replay and original reference.
+Same 10 host KV layers, 52 ring / 18 CPU, 5268 MiB, zero misses. Guard VALID,
+inner and outer exits zero, peak backing 24.55 GiB. Startup 99.093 s, first
+logits **6.103 s**, cumulative 32 / 128 **7.667 / 11.319 s**, later median
+37.463 ms. First logits arrived 0.970 s earlier than with four batch threads.
+This changes CPU parallelism beyond attention, not just one kernel. Different
+capture modes, host load and one observation per setting preclude a speedup
+claim. Do not generalize the thread count to other hosts or change defaults.
 
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
