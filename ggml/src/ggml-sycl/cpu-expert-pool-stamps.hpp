@@ -84,6 +84,7 @@ struct cpu_expert_job_tag {
 // native event has no signal stamp.
 struct cpu_expert_job_stamps {
     int64_t             t_submit_ns        = 0;
+    int64_t             t_pickup_ns        = 0;  // worker starts the job, before the input wait
     int64_t             t_inputs_ready_ns  = 0;
     int64_t             t_compute_start_ns = 0;
     int64_t             t_compute_end_ns   = 0;
@@ -210,13 +211,17 @@ inline int cpu_expert_job_stamps_format(char *                        buf,
             std::snprintf(rel[i], sizeof(rel[i]), "%.0fus", static_cast<double>(stamps[i] - t0_ns) / 1000.0);
         }
     }
+    char pickup[48] = {};
+    if (j.t_pickup_ns != 0) {
+        std::snprintf(pickup, sizeof(pickup), " pickup=%.0fus", static_cast<double>(j.t_pickup_ns - t0_ns) / 1000.0);
+    }
     const bool   joined = j.t_join_entry_ns != 0 && j.t_join_exit_ns != 0;
     const char * join   = !joined ? "none" : j.join_found_ready ? "ready" : "waited";
     return std::snprintf(buf, size,
                          "job=%zu layer=%d kind=%s rows=%d bytes=%llu submit=%s inputs_ready=%s compute_start=%s "
-                         "compute_end=%s join_entry=%s join_exit=%s join=%s signal=%s",
+                         "compute_end=%s join_entry=%s join_exit=%s join=%s signal=%s%s",
                          index, j.layer, cpu_expert_job_kind_name(j.kind), j.rows, (unsigned long long) j.bytes, rel[0],
-                         rel[1], rel[2], rel[3], rel[4], rel[5], join, rel[6]);
+                         rel[1], rel[2], rel[3], rel[4], rel[5], join, rel[6], pickup);
 }
 
 }  // namespace ggml_sycl

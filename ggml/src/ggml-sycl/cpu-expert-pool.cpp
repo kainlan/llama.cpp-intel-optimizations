@@ -349,7 +349,8 @@ std::future<void> CpuExpertPool::submit_batch(std::vector<cpu_expert_task>      
                 }
                 const pool_trace_clock::time_point t_start = trace ? pool_trace_clock::now() : t_submit;
                 if (stamps) {
-                    g_pool_current_job = stamps.get();
+                    stamps->t_pickup_ns = pool_trace_ns(t_start);
+                    g_pool_current_job  = stamps.get();
                 }
                 if (prologue) {
                     prologue();

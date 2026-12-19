@@ -44,6 +44,8 @@ def overlap(left, right):
 def job_chain(jobs, waits):
     compute, gaps, chain, first, gates, before, after = [], [], [], [], [], [], []
     starts, gate_starts, published = [], [], []
+    queued, inputs, gate_inputs = [], [], []
+    has_pickup = bool(jobs) and all(j.get('pickup') is not None for j in jobs)
     missing = incomplete = 0
     for j in jobs:
         a, b = j['compute_start'], j['compute_end']
@@ -81,9 +83,17 @@ def job_chain(jobs, waits):
             gates.append((a, b))
         before.append((a, min(b, submit)))
         after.append((max(a, submit), b))
+        # Only count the part exposed after the preceding signal. Pickup is a host
+        # stamp before the prologue; pickup to ready includes marker observation.
+        pickup = cur.get('pickup')
+        if pickup is not None:
+            queued.append((max(a, submit), pickup))
+            inputs.append((max(a, pickup), b))
+            if gate:
+                gate_inputs.append((max(a, pickup), b))
         gaps.append({'layer': cur['layer'], 'kind': cur['kind'], 'prev_layer': prev['layer'],
                      'prev_kind': prev['kind'], 'first_gate': ple, 'gap_us': b - a,
-                     'signal_us': a, 'ready_us': b, 'compute_us': covered(a, b, compute),
+                     'signal_us': a, 'pickup_us': pickup, 'ready_us': b, 'compute_us': covered(a, b, compute),
                      'b8_us': None if waits is None else covered(a, b, waits),
                      'submit_lag_us': submit - a, 'ready_after_submit_us': b - max(a, submit)})
     # Remove the first gate's *time*, not just its row: other jobs can overlap it.
@@ -96,6 +106,9 @@ def job_chain(jobs, waits):
         'compute_us': length(compute), 'chain_us': length(chain), 'first_gate_us': length(first),
         'residual_us': residual(chain), 'residual_gate_us': residual(gates),
         'residual_before_submit_us': residual(before), 'residual_after_submit_us': residual(after),
+        'residual_queue_us': residual(queued) if has_pickup else None,
+        'residual_input_us': residual(inputs) if has_pickup else None,
+        'residual_gate_input_us': residual(gate_inputs) if has_pickup else None,
         'residual_compute_us': overlap(chain, compute) - overlap(first, compute),
         'residual_b8_us': None if waits is None else overlap(chain, waits) - overlap(first, waits),
         'compute_b8_us': None if waits is None else overlap(compute, waits),
@@ -105,6 +118,7 @@ def job_chain(jobs, waits):
 def analyze(lines, skip=4):
     """Join by host interval containment, not textual adjacency or relative device clocks."""
     closed, expected, clocks = {}, {}, {}
+    pickup_present = None
     jobs: dict[int, dict[int, dict[str, Any]]] = defaultdict(dict)
     waits: dict[int, list[dict[str, Any]]] = defaultdict(list)
     host_inputs: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
@@ -130,9 +144,16 @@ def analyze(lines, skip=4):
             if i in jobs[token]:
                 raise ValueError(f'duplicate job {token}/{i}')
             j: dict[str, Any] = {'kind': f['kind'], 'layer': int(f['layer'])}
-            fields_us = ('submit', 'inputs_ready', 'compute_start', 'compute_end', 'signal')
+            if pickup_present is None:
+                pickup_present = 'pickup' in f
+            if pickup_present != ('pickup' in f) or f.get('pickup') == '-':
+                raise ValueError(f'incomplete pickup trace {token}/{i}')
+            fields_us = ('submit', 'pickup', 'inputs_ready', 'compute_start', 'compute_end', 'signal')
             for k in fields_us:
-                j[k] = None if f[k] == '-' else int(f[k].removesuffix('us'))
+                if k == 'pickup' and not pickup_present:
+                    j[k] = None
+                else:
+                    j[k] = None if f[k] == '-' else int(f[k].removesuffix('us'))
             stamps = [j[k] for k in fields_us if j[k] is not None]
             if stamps != sorted(stamps):
                 raise ValueError(f'invalid job timestamps {token}/{i}')
@@ -224,7 +245,7 @@ def main():
             parser.error(str(err))
     print('Host census unions; overlapping measures, not additive or removable time.')
     for key in rows[0]:
-        if key in ('token', 'edges', 'gaps') or rows[0][key] is None:
+        if key in ('token', 'edges', 'gaps') or any(row[key] is None for row in rows):
             continue
         values = sorted(row[key] for row in rows)
         print(f'{key} n={len(values)} mean={statistics.mean(values):.2f} median={statistics.median(values):.2f} '

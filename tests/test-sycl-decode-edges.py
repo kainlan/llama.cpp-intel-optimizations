@@ -93,6 +93,21 @@ class DecodeEdges(unittest.TestCase):
         self.assertEqual(row['residual_gate_us'], 36)
         self.assertEqual(row['incomplete_jobs'], 0)
 
+    def test_pickup_splits_the_exposed_post_submit_gap(self):
+        lines = TRACE[:-4] + [f'{j} pickup={t}us' for j, t in zip(JOBS, [3, 50, 120, 180], strict=True)]
+        row, = self.analyze(lines)
+        # Gap 130..140 was picked up before the previous signal. The gate 150..190
+        # spent 30 us queued, then 10 us waiting on inputs. Exclude the PLE gap.
+        self.assertEqual(row['residual_queue_us'], 30)
+        self.assertEqual(row['residual_input_us'], 20)
+        self.assertEqual(row['residual_gate_input_us'], 10)
+        self.assertEqual(row['gaps'][-1]['pickup_us'], 180)
+        legacy, = self.analyze(TRACE)
+        self.assertIsNone(legacy['residual_input_us'])
+        for bad in ('pickup=191us', 'pickup=29us', 'pickup=-', ''):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.analyze(lines[:-1] + [lines[-1].replace('pickup=180us', bad)])
+
     def test_missing_signal_does_not_bridge(self):
         row, = self.analyze([s.replace('signal=150us', 'signal=-') for s in TRACE])
         self.assertEqual((row['missing_pairs'], row['residual_us']), (1, 10))
