@@ -144,6 +144,23 @@ prove copy completion, recovery after a partial device write or isolation of liv
 There is no production switch or credited memory saving. The default Qwen3.8 context still reserves
 7665 MiB for 12 device layers, and the host guarantee in section 4 is unchanged.
 
+**Decision for the Dec 18 plan: stay static.** The shorter-context observation (`6uon` c-i9av)
+put 2549 more triplets on the card but changed the contract. Its 19.68 to 20.71 tokens/s was
+inside the single-run noise band. It does not establish a benefit at full context. Whole-layer
+handback avoids sublayer aliases but returns no room from a partly occupied layer unless a second
+backing and an executor transition are funded. Fixed chunks need separate addressability in every
+reader, including replay. Neither alternative clears both gates. `GGML_SYCL_PLAN_CTX_FILL_PCT`
+is a load-time cost estimate, never a liveness test. Do not substitute either a fixed CPU bandwidth
+or a measured dot-only rate for the net wall cost of the displaced jobs and completed transfers.
+
+| Boundary | Ownership and failure rule for any future implementation |
+| --- | --- |
+| Admit a loan | Keep the entire context charge. Require exclusive chunk leases, durable expert source and reserved rollback capacity. Decline the loan if any are missing. |
+| Schedule handback | Plan at least the entire next batch ahead, before graph binding. A jump, sequence edit or restore must cover all touched chunks, not just the frontier. If this cannot be guaranteed without stalling a writer, do not lend. |
+| Withdraw a triplet | Use the named plan transaction. No forced reclaim, no bypass of `weight_entry_reclaimable`, no submit-thread wait. Until the last reader completes, the old epoch owns the bytes. |
+| Publish or abort | Prove completion before publishing the table, placement and graph generation together. A partial write needs byte recovery before the old generation may run; a metadata rollback alone is insufficient. |
+| Clear or destroy | Fence every reader of that context, including borrowed layouts. Return the outer extent exactly once; never release a sibling context's lease. |
+
 ### Part C: trim the QSA indexer row (small, separate)
 
 Each cell stores a raw indexer key and a pooled-key slot (2 x 128 f16). Only one pooled key per 4 cells is real.
