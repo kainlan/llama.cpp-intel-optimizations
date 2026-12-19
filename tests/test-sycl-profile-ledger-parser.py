@@ -237,18 +237,15 @@ def test_fixed_prefix_keeps_clocks_separate(tmp_path: pathlib.Path) -> None:
 def soa_events() -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
 
-    def event(name, metadata, tensor, start, stop, left=0, right=0):
-        host = not left
+    def event(name, metadata, tensor, start, stop, left, right):
         events.append({
             "name": "moe.pp." + name, "metadata": metadata, "device": 0, "event_id": len(events) + 1,
             "node_op": "MUL_MAT_ID", "node_tensor": "ffn_moe_" + tensor, "node_step": -1,
-            "host_submit_begin_us": start, "host_submit_end_us": stop, "queue_kind": "host" if host else "compute",
-            "device_start_ns": start * 1000 if host else left, "device_end_ns": stop * 1000 if host else right,
-            "duration_ns": (stop - start) * 1000 if host else right - left,
-            "timestamp_status": "host_span_only" if host else "ok", "graph_recorded": 0,
+            "host_submit_begin_us": start, "host_submit_end_us": stop, "queue_kind": "compute",
+            "device_start_ns": left, "device_end_ns": right, "duration_ns": right - left,
+            "timestamp_status": "ok", "graph_recorded": 0,
         })
 
-    event("ids.refresh", "", "gate-24", 110, 120)
     for i, role in enumerate(("gate", "up", "down")):
         tensor, t, d = role + "-24", 120 + i * 20, 9000000 + i * 10000
         event("stage.act", "phase=activation_copy_in", tensor, t, t + 1, d, d + 1000)
@@ -256,54 +253,61 @@ def soa_events() -> list[dict[str, Any]]:
               tensor, t + 1, t + 5, d + 1000, d + 4000)
         event("gemm.execute", "variant=cached", tensor, t + 3, t + 8, d + 7100, d + 7200)
         event("stage.scatter", "phase=output_scatter_out", tensor, t + 9, t + 10, d + 8000, d + 9000)
-    event("ids.refresh", "", "gate-25", 190, 220)
     # Mixed/staged layer, not evidence about the fully resident executor.
     event("dequant.q8_0", "phase=expert_dequant_f16", "gate-25", 230, 231, 9100000, 9101000)
     return events
 
 
-def run_soa(tmp_path: pathlib.Path, events: list[dict[str, Any]]) -> dict[str, Any]:
+def ids_refresh(layer: int, begin: int, end: int, mode: str = "refresh") -> str:
+    return (f"[Q4R-IDS] thread=1 id={layer} layer={layer} owner=SYCL0 tensor=ids-{layer} "
+            f"consumer=blk.{layer}.ffn_gate_exps.weight mode={mode} bytes=1024 begin_ns={begin} end_ns={end}\n")
+
+
+def run_soa(tmp_path: pathlib.Path, events: list[dict[str, Any]], next_gate: str | None = None) -> dict[str, Any]:
     manifest, profile = tmp_path / "manifest.json", tmp_path / "profile.json"
     manifest.write_text(json.dumps({"prefill_steady_us": 100, "elapsed_us": [150]}))
     rows = [{"name": e["name"], "device": e["device"], "count": 1, "failed_timestamps": 0} for e in events]
-    # The raw profiler may flush host spans before pending device events.
+    # Flush order is not submission order; gate stamps retain sub-microsecond precision.
     profile.write_text(json.dumps({"kernels": rows, "raw_events": events[::-1]}))
-    result = run_parser(manifest, profile, "--fixed-prefix", "--resident-soa")
+    ids = tmp_path / "ids.log"
+    ids.write_text(ids_refresh(24, 110000, 120000) + ids_refresh(24, 125000, 125500, "hit") +
+                   (ids_refresh(25, 190000, 220250) if next_gate is None else next_gate))
+    result = run_parser(manifest, profile, "--fixed-prefix", "--resident-soa", "--ids-log", str(ids))
     assert result.returncode == 0, result.stdout
     return json.loads(result.stdout)
 
 
 def test_resident_soa_accounts_through_next_gate_without_charging_barriers(tmp_path: pathlib.Path) -> None:
     events = soa_events()
-    events[2]["timestamp_status"] = "submit_unavailable"  # start and completion still available
+    events[1]["timestamp_status"] = "submit_unavailable"  # start and completion still available
     report = run_soa(tmp_path, events)
     assert report["batched_dequants"] == 3 and report["other_q8_dequants"] == 1
     assert report["complete_windows"] == 1
     window, = report["windows"]
-    assert window["layer"] == 24 and window["wall_us"] == 100 and window["next_refresh_us"] == 30
-    assert window["host_union_us"] == 57 and window["host_residual_us"] == 43
+    assert window["layer"] == 24 and window["wall_ns"] == 100250 and window["next_refresh_ns"] == 30250
+    assert window["host_union_ns"] == 57250 and window["host_residual_ns"] == 43000
     assert window["gemm_completions"] == 3 and window["gemm_service_ns"] is None
     assert window["dequant_union_ns"] == 9000
-    assert window["device_union_ns"] == 15000 and window["unattributed_ns"] == 85000
+    assert window["device_union_ns"] == 15000 and window["unattributed_ns"] == 85250
 
 
 def test_resident_soa_unions_overlapping_device_events_and_multiple_batches(tmp_path: pathlib.Path) -> None:
     events = soa_events()
     # A second batched launch, overlapping a device interval and its host submission.
-    events.insert(3, {**events[2], "event_id": 20, "device_start_ns": 9003000, "device_end_ns": 9006000})
-    events[4]["metadata"] = "variant=fallback_create"
+    events.insert(2, {**events[1], "event_id": 20, "device_start_ns": 9003000, "device_end_ns": 9006000})
+    events[3]["metadata"] = "variant=fallback_create"
     report = run_soa(tmp_path, events)
     assert report["coverage_status"] == "complete" and report["covered_dequants"] == 4
     window, = report["windows"]
     assert window["dequant_union_ns"] == 11000 and window["device_union_ns"] == 17000
-    assert window["host_union_us"] == 57 and window["unattributed_ns"] == 83000
+    assert window["host_union_ns"] == 57250 and window["unattributed_ns"] == 83250
 
 
 def test_resident_soa_cannot_drop_an_unanchored_or_unpaired_launch(tmp_path: pathlib.Path) -> None:
     for bad in ({"host_submit_begin_us": 0, "host_submit_end_us": 0},
                 {"host_submit_begin_us": 128, "host_submit_end_us": 129}):
         events = soa_events()
-        events.append({**events[2], "event_id": 30, **bad})
+        events.append({**events[1], "event_id": 30, **bad})
         report = run_soa(tmp_path, events)
         assert report["coverage_status"] == "unknown" and report["complete_windows"] == 0
 
@@ -319,13 +323,19 @@ def test_resident_soa_rejects_old_or_unqualified_captures(tmp_path: pathlib.Path
 
 
 def test_resident_soa_incomplete_windows_are_not_fast_samples(tmp_path: pathlib.Path) -> None:
+    for next_gate in ("", ids_refresh(25, 190000, 220000).replace("end_ns=220000", "end_ns=unknown"),
+                      ids_refresh(26, 190000, 220000), ids_refresh(25, 190000, 220000, "hit"),
+                      ids_refresh(25, 190000, 260000), ids_refresh(25, 190000, 220000).replace("SYCL0", "SYCL1")):
+        report = run_soa(tmp_path, soa_events(), next_gate)
+        assert report["coverage_status"] == "unknown" and report["complete_windows"] == 0
+
     for index, patch in (
-        (2, {"timestamp_status": "query_failed"}), (3, {"timestamp_status": "unsupported"}),
-        (3, {"device_clock": "unsupported"}), (3, {"device_start_ns": 9000100, "device_end_ns": 9000200}),
-        (2, {"host_submit_begin_us": 0, "host_submit_end_us": 0}), (0, {"timestamp_status": "unsupported"}),
-        (3, {"device_end_ns": None}), (4, {"device_start_ns": 0}), (6, {"graph_recorded": 1}),
-        (6, {"metadata": "phase=expert_dequant_f16"}), (7, {"node_tensor": "ffn_moe_up-25"}),
-        (3, None), (12, None), (13, None), (13, {"node_tensor": "ffn_moe_gate-26"}),
+        (1, {"timestamp_status": "query_failed"}), (2, {"timestamp_status": "unsupported"}),
+        (2, {"device_clock": "unsupported"}), (2, {"device_start_ns": 9000100, "device_end_ns": 9000200}),
+        (1, {"host_submit_begin_us": 0, "host_submit_end_us": 0}),
+        (2, {"device_end_ns": None}), (3, {"device_start_ns": 0}), (5, {"graph_recorded": 1}),
+        (5, {"metadata": "phase=expert_dequant_f16"}), (6, {"node_tensor": "ffn_moe_up-25"}),
+        (2, None), (11, None),
     ):
         events = soa_events()
         if patch is None:

@@ -13,7 +13,7 @@ import re
 import sys
 from collections import Counter
 from itertools import groupby
-from typing import Any
+from typing import Any, NamedTuple
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -109,21 +109,45 @@ def union_duration(intervals: list[tuple[int, int]]) -> int:
     return total
 
 
-REFRESH = "moe.pp.ids.refresh"
 ACT = "moe.pp.stage.act"
 DEQUANT = "moe.pp.dequant.q8_0"
 GEMM = "moe.pp.gemm.execute"
 SCATTER = "moe.pp.stage.scatter"
-PROJECTION_EVENTS = (ACT, DEQUANT, GEMM, SCATTER, REFRESH)
+PROJECTION_EVENTS = (ACT, DEQUANT, GEMM, SCATTER)
 SOA_BATCH = "phase=expert_dequant_f16;batched=1;layout=soa;resident=1"
 
 
-def gate_layer(event: dict[str, Any]) -> int | None:
-    match = re.fullmatch(r"ffn_moe_gate-([0-9]+)", str(event.get("node_tensor")))
-    if (match and event.get("node_op") == "MUL_MAT_ID" and event.get("queue_kind") == "host"
-            and event.get("timestamp_status") == "host_span_only"):
-        return int(match[1])
-    return None
+class Gate(NamedTuple):
+    layer: int
+    begin_ns: int
+    end_ns: int
+
+
+def gate_refreshes(path: pathlib.Path, device: str, begin_us: int, end_us: int) -> list[Gate]:
+    # A1 records steady-clock ns. Only the gate refresh is a boundary, never
+    # up/down cache hits or another device's copy.
+    gates = []
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            _, tag, payload = line.partition("[Q4R-IDS]")
+            if not tag:
+                continue
+            fields = dict(re.findall(r"(\w+)=(\S+)", payload))
+            if fields.get("mode") != "refresh" or fields.get("owner") != f"SYCL{device}":
+                continue
+            consumer = re.fullmatch(r"blk\.([0-9]+)\.ffn_gate_exps\.weight", fields.get("consumer", ""))
+            if not consumer or fields.get("layer") != consumer[1]:
+                continue
+            try:
+                begin = unsigned(fields.get("begin_ns"), "begin_ns")
+                end = unsigned(fields.get("end_ns"), "end_ns")
+            except ValueError:
+                return []  # No safe placement for a gate with an unknown host timestamp.
+            if end <= begin:
+                return []
+            if begin_us * 1000 <= begin and end <= end_us * 1000:
+                gates.append(Gate(int(consumer[1]), begin, end))
+    return sorted(gates, key=lambda g: g.begin_ns)
 
 
 def device_interval(event: dict[str, Any]) -> tuple[int, int] | None:
@@ -138,33 +162,31 @@ def device_interval(event: dict[str, Any]) -> tuple[int, int] | None:
     return left, right
 
 
-def soa_window(gate: dict[str, Any], events: list[dict[str, Any]], following: dict[str, Any] | None) -> dict[str, Any]:
-    layer = gate_layer(gate)
-    start = gate["host_submit_end_us"]
+def soa_window(gate: Gate, events: list[dict[str, Any]], following: Gate | None) -> dict[str, Any]:
+    layer, start = gate.layer, gate.end_ns
     stamps = [device_interval(e) for e in events]
     row: dict[str, Any] = {
-        "layer": layer, "start_us": start, "status": "unknown", "wall_us": None,
+        "layer": layer, "start_ns": start, "status": "unknown", "wall_ns": None,
         "dequant_union_ns": None, "gemm_service_ns": None, "device_union_ns": None, "unattributed_ns": None,
         "failed_stamps": stamps.count(None), "events": len(events),
         "gemm_completions": sum(e["name"] == GEMM and s is not None for e, s in zip(events, stamps)),
     }
-    if layer is None or following is None or gate_layer(following) != layer + 1:
+    if following is None or following.layer != layer + 1:
         return row
-    end = following["host_submit_end_us"]
-    refresh = following["host_submit_begin_us"]
-    spans = [(e["host_submit_begin_us"], e["host_submit_end_us"]) for e in events]
-    if end <= start or refresh < start or any(a < start or b > refresh for a, b in spans):
+    end, refresh = following.end_ns, following.begin_ns
+    spans = [(e["host_submit_begin_us"] * 1000, e["host_submit_end_us"] * 1000) for e in events]
+    if refresh < start or any(a < start or b > refresh for a, b in spans):
         return row
     host = union_duration(spans + [(refresh, end)])
-    row.update(end_us=end, wall_us=end - start, next_refresh_us=end - refresh,
-               host_union_us=host, host_residual_us=end - start - host)
+    row.update(end_ns=end, wall_ns=end - start, next_refresh_ns=end - refresh,
+               host_union_ns=host, host_residual_ns=end - start - host)
 
     # The oneDNN execute event may time only a completion barrier. Require its
     # completion before scatter but never charge its duration as GEMM service.
     if row["failed_stamps"] or any(e.get("node_op") != "MUL_MAT_ID" for e in events):
         return row
     intervals = [s for s in stamps if s is not None]
-    if max(b for _, b in intervals) - min(a for a, _ in intervals) > (end - start) * 1000:
+    if max(b for _, b in intervals) - min(a for a, _ in intervals) > end - start:
         return row
     service, dequants = [], []
     groups = groupby(zip(events, intervals), key=lambda pair: pair[0].get("node_tensor"))
@@ -198,15 +220,14 @@ def soa_window(gate: dict[str, Any], events: list[dict[str, Any]], following: di
     # Independent duration budgets, not a clock alignment. The remainder
     # includes uninstrumented work (including GEMMs), not necessarily idle.
     row.update(status="complete", device_union_ns=known, dequant_union_ns=union_duration(dequants),
-               unattributed_ns=(end - start) * 1000 - known)
+               unattributed_ns=end - start - known)
     return row
 
 
-def resident_soa_ledger(events: list[dict[str, Any]], unplaced: int) -> dict[str, Any]:
+def resident_soa_ledger(events: list[dict[str, Any]], gates: list[Gate], unplaced: int) -> dict[str, Any]:
     # Raw flush order need not be submission order. node_step may be -1 with
     # timeline off; bracket each occurrence, never group by layer alone.
     events.sort(key=lambda e: (e["host_submit_begin_us"], e["event_id"]))
-    gates = [i for i, e in enumerate(events) if e["name"] == REFRESH]
     batches = sum(e["name"] == DEQUANT and e.get("metadata") == SOA_BATCH for e in events)
     other = sum(e["name"] == DEQUANT for e in events) - batches
     # No safe way to match an unanchored completion to a particular invocation.
@@ -214,11 +235,21 @@ def resident_soa_ledger(events: list[dict[str, Any]], unplaced: int) -> dict[str
         gates = []
     windows = []
     covered = 0
-    for i, j in zip(gates, gates[1:] + [len(events)]):
-        group = events[i + 1:j]
+    cursor = 0
+    for i, gate in enumerate(gates):
+        following = gates[i + 1] if i + 1 < len(gates) else None
+        # Submit stamps are truncated to microseconds, so ties at a gate
+        # boundary must also pass the precise ns containment check above.
+        while cursor < len(events) and events[cursor]["host_submit_begin_us"] < gate.end_ns // 1000:
+            cursor += 1
+        first = cursor
+        while cursor < len(events) and (not following or
+                                        events[cursor]["host_submit_begin_us"] < following.end_ns // 1000):
+            cursor += 1
+        group = events[first:cursor]
         qualified = sum(e["name"] == DEQUANT and e.get("metadata") == SOA_BATCH for e in group)
         if qualified:
-            window = soa_window(events[i], group, events[j] if j < len(events) else None)
+            window = soa_window(gate, group, following)
             windows.append(window)
             if window["status"] == "complete":
                 covered += qualified
@@ -228,7 +259,8 @@ def resident_soa_ledger(events: list[dict[str, Any]], unplaced: int) -> dict[str
             "complete_windows": sum(w["status"] == "complete" for w in windows), "windows": windows}
 
 
-def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any], resident_soa: bool = False) -> dict[str, Any]:
+def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any],
+                  ids_log: pathlib.Path | None = None) -> dict[str, Any]:
     # Select by host submission, then union *separately* on the host and single device clocks.
     # Never infer idle time from missing events, or label the sum of overlapping spans as wall.
     begin = unsigned(manifest.get("prefill_steady_us"), "prefill_steady_us")
@@ -270,7 +302,7 @@ def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any], resident_so
             crossed += 1
             continue
         devices.add(device)
-        if resident_soa:
+        if ids_log is not None:
             if name in PROJECTION_EVENTS:
                 projections.append({**event, "event_id": eid, "host_submit_begin_us": start, "host_submit_end_us": stop})
             continue
@@ -297,10 +329,11 @@ def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any], resident_so
         stats["device_ns"] += right - left
     if any(expected.values()):
         raise ValueError("raw event counts disagree with kernel aggregates")
-    if len(devices) != 1 or not (resident_soa or kernels):
+    if len(devices) != 1 or (ids_log is None and not kernels):
         raise ValueError("expected prompt events on one device; check the manifest/profile pairing")
-    if resident_soa:
-        return resident_soa_ledger(projections, unplaced)
+    if ids_log is not None:
+        gates = gate_refreshes(ids_log, next(iter(devices)), begin, end)
+        return resident_soa_ledger(projections, gates, unplaced)
     return {"wall_us": end - begin, "submit_union_us": union_duration(submissions),
             "host_union_us": union_duration(hosts), "device_union_ns": union_duration(kernels),
             "failed": failed, "unanchored_file_events": unanchored, "boundary_events": crossed,
@@ -316,14 +349,15 @@ def main(argv: list[str]) -> int:
                         help="use a fixed-prefix manifest instead of timeline, and raw JSON from the same run")
     parser.add_argument("--resident-soa", action="store_true",
                         help="with --fixed-prefix, report Q8 SOA refresh windows; GEMM service is unknown")
+    parser.add_argument("--ids-log", type=pathlib.Path, help="same-run [Q4R-IDS] log for --resident-soa")
     args = parser.parse_args(argv)
-    if args.resident_soa and not args.fixed_prefix:
-        parser.error("--resident-soa requires --fixed-prefix")
+    if args.resident_soa != (args.ids_log is not None) or (args.resident_soa and not args.fixed_prefix):
+        parser.error("use --resident-soa with --fixed-prefix and --ids-log PATH")
 
     try:
         if args.fixed_prefix:
             result = prompt_ledger(json.loads(args.timeline.read_bytes()), json.loads(args.kernel_profile.read_bytes()),
-                                   args.resident_soa)
+                                   args.ids_log)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
         events, observed, timeline_ns = timeline_samples(timeline_parser.load_trace_events(args.timeline))
