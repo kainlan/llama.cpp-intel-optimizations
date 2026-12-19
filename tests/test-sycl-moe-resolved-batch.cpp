@@ -1,4 +1,4 @@
-// Host-only contract tests for the retained MoE route-batch foundation.
+// Retained MoE route-batch contracts. The allocator and execution cases require a device.
 #include "ggml-sycl/cpu-traits-support.hpp"
 #include "ggml-sycl/ggml-sycl-test.hpp"
 #include "ggml-sycl/moe-resolved-batch.hpp"
@@ -68,6 +68,8 @@ mem_handle test_make_stable_weight_lease(const ggml_sycl_cache_id & key_id,
     h.cached_                  = { ptr, sizeof(int), layout, on_device, false, sycl::event{} };
 #ifdef GGML_SYCL_RETENTION_IDENTITY_TESTING
     h.set_canonical_identity_for_test(key_id.aux_id, h.gen_, 4096, 64, 256);
+#else
+    h.size_ = sizeof(int);
 #endif
     h.leased_storage_owner_    = std::move(storage_owner);
     return h;
@@ -263,6 +265,124 @@ static bool test_identity_sharing_and_ready_event() {
     return true;
 }
 
+static bool check_lease_lookup(const std::vector<ggml_sycl::moe_batch_route> & routes,
+                               ggml_sycl::moe_batch_reject_reason expected = ggml_sycl::moe_batch_reject_reason::NONE) {
+    using namespace ggml_sycl;
+    // Interleave memo hits: the first operand index is not the unique-expert ordinal.
+    std::vector<int32_t> ids;
+    for (size_t i = 0; i < routes.size(); ++i) {
+        ids.push_back(static_cast<int32_t>(i));
+        ids.push_back(0);
+    }
+    auto resolve = [&](int32_t id) { return routes.at(id); };
+    auto control = detail::build_moe_resolved_batch_impl(ids.data(), ids.size(), 2, 0, resolve, nullptr);
+    CHECK(control.reject == expected);
+    if (control) {
+        CHECK(control.batch.operands.size() == ids.size());
+    }
+    for (bool collide : { false, true }) {
+        size_t probes = 0, calls = 0;
+        auto hash = [&](const mem_handle & lease) {
+            ++probes;
+            return collide ? size_t{0} : lease.stable_identity_hash();
+        };
+        auto counted = [&](int32_t id) { ++calls; return resolve(id); };
+        auto result = detail::build_moe_resolved_batch_impl(ids.data(), ids.size(), 2, 0, counted, hash);
+        CHECK(result.reject == expected && result.occurrence == control.occurrence);
+        CHECK(result.expert_id == control.expert_id && result.source_reason == control.source_reason);
+        CHECK(result.recipe_reason == control.recipe_reason && result.batch.expert_ids == ids);
+        CHECK(calls == (control ? routes.size() : control.occurrence / 2 + 1));
+        CHECK(probes == (control || expected == moe_batch_reject_reason::RECIPE_MISSING ? calls : calls - 1));
+        if (!control) {
+            CHECK(result.batch.operands.empty() && control.batch.operands.empty());
+            continue;
+        }
+        CHECK(result.batch.operands.size() == ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto & a = control.batch.operands[i];
+            const auto & b = result.batch.operands[i];
+            CHECK(b.occurrence == i && b.token_index == i / 2 && b.slot_index == i % 2 && b.expert_id == ids[i]);
+            CHECK(b.canonical == result.batch.operands[2 * ids[i]].canonical);
+            CHECK(a.residency() == b.residency() && a.owning_device() == b.owning_device());
+            CHECK(a.plan_found() == b.plan_found() && a.planned_device() == b.planned_device());
+            CHECK(a.requested_layout() == b.requested_layout() && a.actual_layout() == b.actual_layout());
+            CHECK(a.byte_offset() == b.byte_offset() && a.has_ready_event() == b.has_ready_event());
+            CHECK(!b.has_ready_event() || a.ready_event() == b.ready_event());
+            CHECK(a.recipe_reason() == b.recipe_reason() && a.admitted_recipe_signature() == b.admitted_recipe_signature());
+            CHECK(make_moe_admitted_recipe_ticket(b).valid());
+            CHECK(a.lease().stable_identity_equal(b.lease()) && a.lease().resolve().ptr == b.lease().resolve().ptr);
+            const auto & route = routes[ids[i]];
+            auto first = std::find_if(routes.begin(), routes.end(), [&](const moe_batch_route & prior) {
+                return prior.lease.stable_identity_equal(route.lease);
+            });
+            CHECK(first != routes.end() && b.lease().debug_info().owner_tag == first->lease.debug_info().owner_tag);
+            CHECK(b.lease().resolve().ptr == first->transient_ptr);
+            CHECK(b.byte_offset() == route.byte_offset && b.has_ready_event() == route.has_ready_event);
+            CHECK(!route.has_ready_event || b.ready_event() == route.ready_event);
+        }
+    }
+    return true;
+}
+
+static bool test_indexed_lease_contract() {
+    using namespace ggml_sycl;
+    CHECK(!detail::use_indexed_moe_leases(8, 2));
+    CHECK(!detail::use_indexed_moe_leases(16, 16));
+    alignas(64) int storage[8]{};
+    std::vector<moe_batch_route> routes;
+    auto append = [&](mem_handle lease, const char * tag) {
+        auto route = route_for(lease.resolve().ptr, 0, moe_batch_residency::PRIMARY_DEVICE,
+                               GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, 1);
+        lease.set_debug_owner(tag);
+        route.lease = std::move(lease);
+        route.byte_offset = routes.size();
+        route.has_ready_event = routes.size() % 2 != 0;
+        routes.push_back(std::move(route));
+    };
+    auto weight = weight_handle(storage, 0, GGML_LAYOUT_AOS, 1, true);
+    append(weight, "first");
+    append(weight_handle(storage, 0, GGML_LAYOUT_AOS, 2, true), "same-address");
+    append(weight.slice(0, 2), "weight-slice");
+    append(weight.slice(2, 2), "sibling");
+    append(weight.slice(0, 2), "weight-alias");
+    append(weight_handle(storage + 1, 0, GGML_LAYOUT_AOS, 1, true), "different-backing");
+    std::shared_ptr<arena_authority> authority;
+    mem_handle previous;
+    for (uint64_t generation : { 11, 12 }) {
+        authority = std::make_shared<arena_authority>();
+        authority->generation = generation;
+        authority->zone_id = static_cast<int>(vram_zone_id::RUNTIME);
+        authority->chunks = { { storage, sizeof(storage) } };
+        authority->allowed_ranges = { { 0, sizeof(storage) } };
+        CHECK(authority->register_allocation(authority->zone_id, 101, 0, sizeof(storage)));
+        auto arena = mem_handle::from_arena_zone(authority->zone_id, 0, sizeof(storage), 0, generation, 101,
+                                                 sizeof(storage), authority);
+        // Same address, allocation ID and range, but a new generation.
+        if (generation == 12) {
+            CHECK(!arena.stable_identity_equal(previous));
+        }
+        previous = arena;
+        append(arena, generation == 11 ? "old" : "new");
+        append(arena.slice(4, 8), "arena-slice");
+        append(arena.slice(2, 12).slice(2, 8), "nested");
+    }
+    CHECK(check_lease_lookup(routes));
+    auto invalid = routes;
+    invalid[5].source_reason = 17;
+    invalid[5].recipe.valid = false;
+    invalid[6].transient_ptr = nullptr;
+    CHECK(check_lease_lookup(invalid, moe_batch_reject_reason::RECIPE_MISSING));
+    invalid[5].transient_ptr = storage;
+    CHECK(check_lease_lookup(invalid, moe_batch_reject_reason::POINTER_MISMATCH));
+    invalid[5].lease = {};
+    CHECK(check_lease_lookup(invalid, moe_batch_reject_reason::MISSING_HANDLE));
+    invalid[5].lease = mem_handle::from_direct(storage, GGML_LAYOUT_AOS, true);
+    CHECK(check_lease_lookup(invalid, moe_batch_reject_reason::RAW_COMPAT_HANDLE));
+    authority->close_and_invalidate(13);
+    CHECK(check_lease_lookup(routes, moe_batch_reject_reason::STALE_HANDLE));
+    return true;
+}
+
 static bool test_executor_choice_is_residency_and_capability_driven() {
     int  value = 12;
     auto host  = route_for(&value, -1, ggml_sycl::moe_batch_residency::HOST, GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, 12);
@@ -366,6 +486,45 @@ static bool test_owned_direct_slice_route_acceptance() {
     auto accepted = ggml_sycl::build_moe_resolved_batch(ids, 1, 1, 0, [&](int32_t) { return route; });
     CHECK(accepted);
     CHECK(accepted.batch.operands[0].lease().stable_identity_equal(slice));
+
+    // A pool-backed host allocation exercises actual chunk lease acquisition
+    // and release. Keep the exact allocation alive through all borrowed views.
+    ggml_sycl::alloc_request host_req{};
+    host_req.queue                               = &q;
+    host_req.device                              = 0;
+    host_req.size                                = 512;
+    host_req.intent.role                         = ggml_sycl::alloc_role::WEIGHT;
+    host_req.intent.constraints.must_host_pinned = true;
+    host_req.intent.constraints.use_pinned_pool  = true;
+    auto host = ggml_sycl::unified_allocate(host_req);
+    const auto pinned = host.resolve();
+    CHECK(pinned.ptr && !pinned.on_device);
+    auto chunk = ggml_sycl::mem_handle::from_chunk_ptr(pinned.ptr, 0, GGML_LAYOUT_AOS, false);
+    CHECK(chunk.kind() == ggml_sycl::mem_handle_kind::CHUNK_LEASE);
+    CHECK(chunk.resolve().extent >= host_req.size);
+
+    std::vector<ggml_sycl::moe_batch_route> routes;
+    auto add = [&](ggml_sycl::mem_handle view, const char * tag) {
+        const auto r = view.resolve();
+        auto entry = route_for(r.ptr, r.on_device ? 0 : ggml_sycl::mem_handle::HOST_DEVICE,
+                               r.on_device ? ggml_sycl::moe_batch_residency::PRIMARY_DEVICE :
+                                             ggml_sycl::moe_batch_residency::HOST,
+                               GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, 1);
+        view.set_debug_owner(tag);
+        entry.lease = std::move(view);
+        routes.push_back(std::move(entry));
+    };
+    add(slice, "direct");
+    add(nested_slice, "first-direct");
+    add(owner.slice(160, 32), "shorter");
+    add(owner.slice(192, 64), "sibling");
+    add(owner.slice(160, 64), "alias-direct");
+    add(chunk, "chunk");
+    add(chunk.slice(0, 64), "shorter-chunk");
+    add(chunk.slice(64, 64), "first-chunk");
+    add(chunk.slice(0, 128).slice(64, 64), "alias-chunk");
+    CHECK(check_lease_lookup(routes));
+    std::puts("PASS: indexed lease DIRECT and CHUNK_LEASE controls");
 
     int raw = 0;
     auto ownerless = ggml_sycl::mem_handle::from_direct(&raw, GGML_LAYOUT_AOS, false);
@@ -1510,7 +1669,7 @@ static bool test_admission_entry_reuse_is_graph_keyed_for_staged_bundles() {
 int main() {
     if (!test_host_primary_secondary_mixed_and_occurrences() || !test_explicit_planned_alternate_on_submit_device() ||
         !test_canonical_bind_is_zero_based_and_exact() || !test_identity_sharing_and_ready_event() || !test_executor_choice_is_residency_and_capability_driven() ||
-        !test_owned_direct_slice_route_acceptance() || !test_fail_closed_contract() ||
+        !test_indexed_lease_contract() || !test_owned_direct_slice_route_acceptance() || !test_fail_closed_contract() ||
         !test_prompt_local_view_uses_exact_retained_handles() ||
         !test_planned_prompt_hybrid_identity_readiness_and_layout_miss() ||
         !test_retained_role_alignment_and_terminal_transaction() || !test_recipe_matrix_workspace_and_immutability() ||
