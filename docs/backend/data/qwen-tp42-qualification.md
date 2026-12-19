@@ -318,6 +318,50 @@ With neither switch set on the same library, Mistral B70 counted through 10 and 
 B50 gave one exact `1, 2, 3, 4, 5` answer line (embedded template, medium effort, zero
 budget). Both controls had VALID guards and zero exits.
 
+### Four-row staged Q8_0 dot (4gjd)
+
+**Model-free B70 isolation.** Replay the captured expert row counts, not the model:
+6927 staged triplets over 42 layer-batches, 161966 rows per projection. Reuse 68 AOS
+slots with generated weights and mapped activations. Time submission through queue
+drain. Check each orientation against the x86 CPU traits on 453 rows before timing;
+the timed loop reuses the output and does not check every routed value.
+
+| Component | Gate + up (13854 calls) | Down (6927 calls) | Total seconds |
+| --- | ---: | ---: | ---: |
+| Original dot A | 2.135663 | 0.908864 | 3.044527 |
+| Four-row B | 0.998317 | 0.526039 | 1.524356 |
+| Four-row B | 0.998775 | 0.525905 | 1.524680 |
+| Original dot A | 2.124316 | 0.910226 | 3.034542 |
+
+The paired test cut dot time by 49.8%. A separate BCS copy control moved 23152361472
+bytes in 0.923 s (0.071 s to submit), with zero staged H2D copies and a matching
+readback. A pinned allocation **before** host-zone configuration took 2.193 s; it
+is not a proxy for the ring's direct path. Neither component time can be added to
+or subtracted from model wall time: copies can overlap compute.
+
+The new tile shares a weight load across four rows and uses four subgroup lanes per
+column. Each lane accumulates two CPU lanes in block order, then reduces at distances
+4, 2 and 1. It still quantizes per column tile and launches once per staged expert.
+No new global scratch or change to resident batches, readiness, region reuse or scatter.
+`test-moe-pp-batched-dequant --q8-dot` matched 40335 CPU outputs on **each** of B70
+and B50 (1 through 5 rows, three shapes, untouched output tails). The device guard
+rejects missing subgroup 32, fewer than 256 work-items or insufficient local memory
+(9 KiB at K=2048). Both fixtures and the component tests had VALID guards and zero exits.
+
+**B70 replay: exact, no net prompt win.** `0b9b18656c`, SYCL library SHA-256
+`6cb62327ed422482512543ac7cfea805260b46dec8fa8db0cb407de5293a90ea`, same late claim,
+staged dot and plain 1766 + 128 settings. Context 1048576, 6604 device triplets, layer 25
+first gate 33 staged / 114 resident in seven resident groups. 42 ring / 28 CPU layer-batches,
+699 windows, 22060 MiB streamed, zero misses. Guard VALID, exits and comparator zero,
+peak sampled backing 21.86 GiB. All 31784960 floats matched byte for byte (`7c63ba94` above).
+
+Excluding startup, first logits took 10.810 s vs the archived reference's 8.316 s;
+through 128 predictions, 22.366 vs 16.217 s. Later decode median was also higher
+(78.111 vs 58.071 ms). These separate observations do not isolate the cause. Do not
+promote either switch. With both off on this library, Mistral B70 counted through 10
+and GPT-OSS B50 returned one exact `1, 2, 3, 4, 5` answer line (embedded template,
+medium effort, zero budget). Both controls had VALID guards and zero exits.
+
 ### Capture and profiler controls
 
 The capture build's SYCL library SHA-256 is
