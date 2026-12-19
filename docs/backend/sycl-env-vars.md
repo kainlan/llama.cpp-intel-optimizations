@@ -529,8 +529,9 @@ copy or marker runtimes and do not timestamp the worker seeing the word. Readout
 checks for an empty observer after successful synchronization; it never waits to
 fill gaps. `[MOE-GATE-DROP]` or missing evidence invalidates attribution.
 
-Use `python3 scripts/sycl-decode-edges.py run.err --skip 4 --details gates.jsonl`
-on a single submitter. Gate jobs in scored closed censuses must match exactly by
+For level 4 use `python3 scripts/sycl-decode-edges.py run.err --skip 4 --require-gate-probes --details gates.jsonl`
+on a single submitter. Omit `--require-gate-probes` on the level 3 control only: without it,
+a log missing all probe fields is indistinguishable from a control. Gate jobs in scored closed censuses must match by
 `host_submit_ns` and layer, not log order, token at arm, or the wrapping 32-bit
 marker serial. The last open census can have marks but no jobs. Inspect each
 `jobs_detail[].gate_probe.bounds_ns` separately from the host pickup-to-ready

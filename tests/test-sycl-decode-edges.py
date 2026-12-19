@@ -50,6 +50,13 @@ class DecodeEdges(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.analyze([mark, *[s.replace('1015001', '1016001') for s in lines]])
 
+    def test_required_gate_probes_cannot_silently_downgrade_to_level_three(self):
+        analyze = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))['analyze']
+        with self.assertRaisesRegex(ValueError, 'missing gate probe'):
+            analyze(TRACE, skip=0, require_gate_probes=True)
+        with self.assertRaisesRegex(ValueError, 'no scored gate'):
+            analyze([s.replace('kind=gate ', 'kind=up ') for s in TRACE], skip=0, require_gate_probes=True)
+
     def test_edge_totals_use_source_not_last_submission(self):
         script = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))
         lines = [line.replace('consumer=conv-1', 'consumer=conv-1 source_split=0 op=SET_ROWS') for line in TRACE]

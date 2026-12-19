@@ -180,7 +180,7 @@ def gate_probe(fields):
     return result
 
 
-def analyze(lines, skip=4):
+def analyze(lines, skip=4, *, require_gate_probes=False):
     """Join by host interval containment, not textual adjacency or relative device clocks."""
     closed, expected, clocks = {}, {}, {}
     probes: dict[int, dict[str, str]] = {}
@@ -286,7 +286,7 @@ def analyze(lines, skip=4):
                 raise ValueError(f'incomplete B8 census {token}: {len(edges)} of {closed[token]}')
             spans = [((int(e['begin_ns']) - base) / 1000, (int(e['end_ns']) - base) / 1000) for e in edges]
         ordered = [jobs[token][i] for i in range(expected[token])]
-        if probes or linked:
+        if require_gate_probes or probes or linked:
             for i, job in enumerate(ordered):
                 if job['kind'] != 'gate':
                     continue
@@ -300,6 +300,8 @@ def analyze(lines, skip=4):
         result.append(dict(token=token, edges=edges, jobs_detail=ordered, **job_chain(ordered, spans)))
     if not result:
         raise ValueError('no closed censuses after warm-up')
+    if require_gate_probes and not any('gate_probe' in j for r in result for j in r['jobs_detail']):
+        raise ValueError('no scored gate probes after warm-up')
     return result
 
 
@@ -325,6 +327,7 @@ def main():
     parser.add_argument('--details', help='write one JSON line per closed census, with individual waits and gaps')
     parser.add_argument('--rank-edges', action='store_true', help='show per-census fence costs by input and consumer')
     parser.add_argument('--gate-controls', action='store_true', help='group adjacent gate gaps by zero-row triplets')
+    parser.add_argument('--require-gate-probes', action='store_true', help='require level 4 evidence on scored gates')
     parser.add_argument('--submit-tail-us', type=int, help='show censuses above this pre-submit union, by destination kind')
     args = parser.parse_args()
     if args.skip < 0:
@@ -332,7 +335,7 @@ def main():
     if args.submit_tail_us is not None and args.submit_tail_us < 0:
         parser.error('--submit-tail-us must be nonnegative')
     try:
-        rows = analyze(args.log, args.skip)
+        rows = analyze(args.log, args.skip, require_gate_probes=args.require_gate_probes)
         tails = submit_tails(rows, args.submit_tail_us) if args.submit_tail_us is not None else []
     except (KeyError, ValueError) as err:
         parser.error(f'invalid trace: {err}')
