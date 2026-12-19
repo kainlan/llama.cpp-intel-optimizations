@@ -357,7 +357,7 @@ static std::vector<float> run_fa(const rel_shape & s, const host_data & h, const
             ggml_set_name(kp, "kp");
             ggml_tensor * out =
                 ggml_flash_attn_ext(cg, q, k, v, m, 1.0f / std::sqrt((float) s.D), c.max_bias, c.softcap);
-            ggml_flash_attn_ext_add_sinks(out, c.sinks ? sk : nullptr);
+            ggml_flash_attn_ext_set_sinks(out, c.sinks ? sk : nullptr);
             if (with_rel) {
                 ggml_flash_attn_ext_set_rel_bias(out, t, qp, kp);
             }
@@ -489,9 +489,62 @@ static const rel_case CASES[] = {
     { "softcap-alibi-decode n_kv 1536 n_q 1",    1536, 1,   1, true,  1535, 2.0f, 8.0f },
 };
 
+// The F16 prompt kernel must match one_chunk bit for bit, including the partial query group
+// at each head boundary. Relative bias, sinks and softcap must still take the general path.
+static void test_f16_prompt() {
+    const rel_shape          s = { 256, 131, 8, 2, 256, 1, 33 };
+    const rel_case           c = { "F16 prompt", s.n_kv, s.n_q, 1, false, 100, 0.0f, 0.0f };
+    host_data                h = make_data(s, c, false, 218);
+    std::vector<ggml_fp16_t> q(h.q.size());
+    ggml_fp32_to_fp16_row(h.q.data(), q.data(), q.size());
+    for (int i = 0; i < s.n_kv; ++i) {
+        h.mask[i] = ggml_fp32_to_fp16(-INFINITY);
+    }
+    h.mask[s.n_kv + 1] = ggml_fp32_to_fp16(-0.125f);
+
+    for (int variant = 0; variant < 4; ++variant) {
+        auto compute = [&](bool ref) {
+            ggml_backend_cpu_set_use_ref(g_cpu, ref);
+            return run(
+                [&](ggml_context * cin, ggml_context * cg) {
+                    auto input = [&](const char * name, int64_t n, int64_t heads) {
+                        auto * x = ggml_new_tensor_3d(cin, GGML_TYPE_F16, s.D, heads, n);
+                        ggml_set_name(x, name);
+                        return ggml_permute(cg, x, 0, 2, 1, 3);
+                    };
+                    auto * m = ggml_new_tensor_2d(cin, GGML_TYPE_F16, s.n_kv, s.n_q);
+                    ggml_set_name(m, "m");
+                    auto * out = ggml_flash_attn_ext(cg, input("q16", s.n_q, s.n_head), input("k", s.n_kv, s.n_head_kv),
+                                                     input("v", s.n_kv, s.n_head_kv), m, 0.0625f, 0.0f,
+                                                     variant == 3 ? 2.0f : 0.0f);
+                    if (variant == 1) {
+                        auto * table = ggml_new_tensor_3d(cin, GGML_TYPE_F32, s.n_bucket, s.n_head, s.n_q);
+                        auto * qp    = ggml_new_tensor_2d(cin, GGML_TYPE_I32, s.n_q, 1);
+                        auto * kp    = ggml_new_tensor_2d(cin, GGML_TYPE_I32, s.n_kv, 1);
+                        ggml_flash_attn_ext_set_rel_bias(out, ggml_set_name(table, "t"), ggml_set_name(qp, "qp"),
+                                                         ggml_set_name(kp, "kp"));
+                    } else if (variant == 2) {
+                        auto * sinks = ggml_new_tensor_1d(cin, GGML_TYPE_F32, s.n_head);
+                        ggml_flash_attn_ext_set_sinks(out, ggml_set_name(sinks, "s"));
+                    }
+                    return out;
+                },
+                [&](ggml_context * cin) {
+                    upload_all(cin, h);
+                    set_named(cin, "q16", q.data());
+                });
+        };
+        const auto ref = compute(true);
+        const auto got = compute(false);
+        CHECK(!ref.empty() && ref.size() == got.size() &&
+              memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0);
+    }
+}
+
 static void test_cpu_kernel() {
     g_cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(g_cpu, 4);
+    test_f16_prompt();
     for (const rel_case & c : CASES) {
         const rel_shape s = { 128, c.n_q, 24, 8, c.n_kv, c.ne3, 1025 };
         const host_data h = make_data(s, c, false, 1234);
@@ -513,6 +566,7 @@ int main() {
     setenv("GGML_NO_BACKTRACE", "1", 1);
     // the death cases fork, so they must run before any CPU compute starts threads
     test_api();
+    setenv("GGML_CPU_FA_F16_ROWS", "1", 1);
     test_cpu_kernel();
     std::printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;

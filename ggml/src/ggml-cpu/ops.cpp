@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 
 // ggml_compute_forward_dup
 
@@ -9081,6 +9082,76 @@ static inline int64_t ggml_fa_rel_bucket(int32_t q_pos, int32_t kv_pos, int64_t 
     return kv_pos >= 0 && d >= 0 && d < n_bucket - 1 ? d : n_bucket - 1;
 }
 
+static bool ggml_flash_attn_f16_rows_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_CPU_FA_F16_ROWS");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+// Interleave adjacent queries of one head without changing any row's online softmax order.
+// Unlike the tiled kernel, no KV block maximum or partial sum changes the rounding.
+static void ggml_flash_attn_f16_rows_256(ggml_tensor * dst, int64_t first, int64_t last) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const float         scale = ggml_get_op_params_f32(dst, 0);
+
+    constexpr int D = 256;
+    constexpr int B = 4;
+    while (first < last) {
+        const int64_t       head  = first / q->ne[1];
+        const int64_t       row   = first % q->ne[1];
+        const int           count = std::min<int64_t>({ B, last - first, q->ne[1] - row });
+        const int64_t       kh    = head / (q->ne[2] / k->ne[2]);
+        const int64_t       vh    = head / (q->ne[2] / v->ne[2]);
+        alignas(64) float   query[B][D];
+        alignas(64) float   acc[B][D] = {};
+        float               sum[B]    = {};
+        float               maximum[B];
+        const ggml_fp16_t * masks[B];
+        for (int b = 0; b < count; ++b) {
+            maximum[b]        = -INFINITY;
+            const char * data = (const char *) q->data + head * q->nb[2] + (row + b) * q->nb[1];
+            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) data, query[b], D);
+            masks[b] = (const ggml_fp16_t *) ((const char *) mask->data + (row + b) * mask->nb[1]);
+        }
+        for (int64_t i = 0; i < k->ne[1]; ++i) {
+            const char * key = (const char *) k->data + kh * k->nb[2] + i * k->nb[1];
+            const char * val = (const char *) v->data + vh * v->nb[2] + i * v->nb[1];
+            for (int b = 0; b < count; ++b) {
+                const float mv = GGML_CPU_FP16_TO_FP32(masks[b][i]);
+                if (mv == -INFINITY) {
+                    continue;
+                }
+                float score;
+                ggml_vec_dot_f16_f32(D, &score, 0, (const ggml_fp16_t *) key, 0, query[b], 0, 1);
+                score *= scale;
+                score += mv;
+
+                float ms = 1.0f;
+                float vs = 1.0f;
+                if (score > maximum[b]) {
+                    ms         = expf(maximum[b] - score);
+                    maximum[b] = score;
+                    ggml_vec_scale_f32(D, acc[b], ms);
+                } else {
+                    vs = expf(score - maximum[b]);
+                }
+                ggml_vec_mad_f16_f32(D, acc[b], (const ggml_fp16_t *) val, vs);
+                sum[b] = sum[b] * ms + vs;
+            }
+        }
+        for (int b = 0; b < count; ++b) {
+            ggml_vec_scale_f32(D, acc[b], sum[b] == 0.0f ? 0.0f : 1.0f / sum[b]);
+            memcpy((char *) dst->data + (row + b) * dst->nb[2] + head * dst->nb[1], acc[b], sizeof(acc[b]));
+        }
+        first += count;
+    }
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9790,8 +9861,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     GGML_ASSERT(ne0 == DV);
     GGML_ASSERT(ne2 == N);
 
-    // fork: F16 Q as well as F32 (ggml-cpu.cpp supports_op says why); an F16 Q runs in one_chunk, the tiled and
-    // split-KV paths take F32 only
+    // An F16 Q uses one_chunk or the opt-in row kernel. Tiled and split-KV take F32 Q only.
     GGML_ASSERT(q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_F16);
 
     // input tensor rows must be contiguous
@@ -9861,8 +9931,14 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         // disable for NUMA
         const bool disable_chunking = ggml_is_numa();
 
-        // 4x chunks per thread
-        int nth_scaled = nth * 4;
+        const ggml_tensor * mask     = dst->src[3];
+        const bool          use_rows = !use_ref && neq1 >= 64 && neq3 == 1 && DK == 256 && DV == 256 &&
+                              q->type == GGML_TYPE_F16 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                              mask && mask->ne[2] == 1 && !dst->src[4] && !kv_rows && !dst->src[6] && !dst->src[7] &&
+                              ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
+                              ggml_is_contiguous(dst) && ggml_flash_attn_f16_rows_enabled();
+        // Smaller chunks balance causal rows with different numbers of visible columns.
+        const int64_t nth_scaled = int64_t(nth) * (use_rows ? 32 : 4);
         int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
         int64_t nchunk     = (nr + chunk_size - 1) / chunk_size;
 
@@ -9900,6 +9976,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
+            } else if (use_rows) {
+                ggml_flash_attn_f16_rows_256(dst, ir0, ir1);
             } else {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
             }
