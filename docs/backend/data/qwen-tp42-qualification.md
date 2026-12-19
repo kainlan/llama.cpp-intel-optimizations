@@ -918,6 +918,30 @@ Do not attribute the entire difference from `20uy` to overlap. All 128 IDs and
 All guards VALID, exits zero; B50 post-throttle was set, correctness only.
 Local evidence: `.codescout/measurements/tp42-a16n/`.
 
+### Packed hybrid projection timing (`j9g8`)
+
+Same B70 settings as `a16n`, instrumented at `a40cfc83d0`. Of 3947.646 ms
+inside SYCL scheduler calls, splits 60/70/80/90 occupied 2123.102 ms. All
+156 hybrid projections started and joined within those splits. From input
+copy submission until both host submission and the queue join finished, their
+non-overlapping intervals covered 1359.854 ms. Times below are nested, not
+additive; these are host timestamps, not GPU kernel times.
+
+| Interval | Total ms |
+| --- | ---: |
+| Worker pickup | 34.948 |
+| Worker waiting for input | 37.194 |
+| CPU batch after inputs ready (gate / up / down) | 417.872 / 400.218 / 446.044 |
+| Device prefix submission | 235.508 |
+| Queue host task waiting on the job | 1060.876 |
+
+The join began before CPU completion on 152/156 jobs. Target the CPU row
+loop, not the input fence. The join time overlaps worker execution and is
+not a prediction of savings. First logits 5.091 s, through 128 predictions
+10.311 s; all IDs and logits identical, guard VALID, ten host KV layers,
+52 ring / 18 CPU, 5268 MiB, 216 windows and zero misses. Local timestamps,
+temporary patch and interval checks: `.codescout/measurements/tp42-j9g8/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
