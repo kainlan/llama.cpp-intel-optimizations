@@ -5799,7 +5799,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!sched_alloc_graph(gf)) {
+        if (!res->allocate_with_inputs(&ubatch, [&] { return sched_alloc_graph(gf); })) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;

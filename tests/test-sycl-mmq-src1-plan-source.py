@@ -1240,7 +1240,7 @@ def evaluate_context(context, header, ctx_header=None, auto_header=None):
         re.search(r"struct sycl_compute_scope_guard \{ void \(\*fn\)\(bool\); explicit sycl_compute_scope_guard\(void \(\*f\)\(bool\)\) : fn\(f\) \{ if \(fn\) \{ fn\(true\); \} \} ~sycl_compute_scope_guard\(\) \{ if \(fn\) \{ fn\(false\); \} \}", ctx_flat) is not None and \
         re.search(r"bool llama_context::sched_alloc_graph\(ggml_cgraph \* gf\) \{ sycl_compute_scope_guard \w+\(sycl_compute_scope_fn\(\)\); return ggml_backend_sched_alloc_graph\(sched\.get\(\), gf\); \}", ctx_flat) is not None and \
         re.search(r"bool llama_context::sched_reserve_graph\(ggml_cgraph \* gf\) \{ sycl_compute_scope_guard \w+\(sycl_compute_scope_fn\(\)\); return ggml_backend_sched_reserve\(sched\.get\(\), gf\); \}", ctx_flat) is not None and \
-        "if (!sched_alloc_graph(gf)) {" in ctx_flat and "if (!reserved) {" in ctx_flat and \
+        "if (!res->allocate_with_inputs(&ubatch, [&] { return sched_alloc_graph(gf); })) {" in ctx_flat and "if (!reserved) {" in ctx_flat and \
         ctx_flat.count("ggml_backend_sched_alloc_graph(") == 1 and len(re.findall(r"ggml_backend_sched_reserve\(", ctx_flat)) == 2 and \
         "const bool reserved = state.measure ? ggml_backend_sched_reserve(state.sched.get(), gf) : sched_reserve_graph(gf);" in ctx_flat and \
         "if (!sycl_compute_scope_resolved) { sycl_compute_scope_resolved = true;" in ctx_flat and \
@@ -2285,7 +2285,7 @@ if args.self_test:
         ctx_mut_h("the reserve runs outside the scope", SCOPE,
                   new_ctx=re.sub(r"(bool llama_context::sched_reserve_graph\(ggml_cgraph \* gf\) \{\s*)sycl_compute_scope_guard\s+sycl_scope\(sycl_compute_scope_fn\(\)\)\s*;\s*", r"\1", context_src, count=1)),
         ctx_mut_h("a bare graph allocation comes back", SCOPE,
-                  new_ctx=context_src.replace("if (!sched_alloc_graph(gf)) {", "if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {", 1)),
+                  new_ctx=context_src.replace("return sched_alloc_graph(gf);", "return ggml_backend_sched_alloc_graph(sched.get(), gf);", 1)),
         ctx_mut_h("a bare reserve comes back", SCOPE,
                   new_ctx=context_src.replace(": sched_reserve_graph(gf);", ": ggml_backend_sched_reserve(sched.get(), gf);", 1)),
         ctx_mut_h("the scope is resolved on every call", SCOPE, new_ctx=context_src.replace("sycl_compute_scope_resolved = true;", "(void) 0;", 1)),

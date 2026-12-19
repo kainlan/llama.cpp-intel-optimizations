@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <future>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -1664,6 +1665,7 @@ void llm_graph_result::reset() {
 
     params = {};
 
+    prepare_host_input = {};
     inputs.clear();
     fused_nodes.clear();
     hdmd_inputs.clear();
@@ -1684,6 +1686,41 @@ void llm_graph_result::reset() {
     ctx_compute.reset(ggml_init(params));
 
     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
+}
+
+bool llm_graph_result::allocate_with_inputs(const llama_ubatch * ubatch, const std::function<bool()> & allocate) {
+    if (!prepare_host_input) {
+        return allocate();
+    }
+
+    // The scheduler stays on its owning thread. The future joins even on allocation failure
+    // or unwinding, before either the ubatch or the input's scratch can disappear.
+    int64_t           prep_start = 0;
+    int64_t           prep_end   = 0;
+    const bool        trace      = debug > 2;
+    const int64_t     start      = trace ? ggml_time_us() : 0;
+    std::future<void> pending;
+    try {
+        pending = std::async(std::launch::async, [&] {
+            prep_start = trace ? ggml_time_us() : 0;
+            prepare_host_input(ubatch);
+            prep_end = trace ? ggml_time_us() : 0;
+        });
+    } catch (const std::exception &) {
+        // No worker started. set_inputs will prepare the data synchronously as usual.
+        return allocate();
+    }
+    const int64_t alloc_start = trace ? ggml_time_us() : 0;
+    const bool    allocated   = allocate();
+    const int64_t alloc_end   = trace ? ggml_time_us() : 0;
+    pending.get();
+    if (trace) {
+        const int64_t overlap = std::min(prep_end, alloc_end) - std::max(prep_start, alloc_start);
+        LLAMA_LOG_INFO("%s: tokens=%u prepare_us=%lld allocate_us=%lld overlap_us=%lld wall_us=%lld\n", __func__,
+                       ubatch->n_tokens, (long long) (prep_end - prep_start), (long long) (alloc_end - alloc_start),
+                       (long long) std::max<int64_t>(0, overlap), (long long) (ggml_time_us() - start));
+    }
+    return allocated;
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {

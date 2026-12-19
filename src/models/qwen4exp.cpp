@@ -5,6 +5,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
 #include <cstring>
 
@@ -1296,6 +1297,8 @@ public:
                         const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
     virtual ~llm_graph_input_qwen4exp_ple() = default;
 
+    void make_indices(const llama_ubatch * ubatch);
+    void prepare_storage(const llama_ubatch * ubatch) noexcept;
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1320,16 +1323,18 @@ public:
     // the predecessor tokens live in the attention KV cells (ext.tok)
     const llama_kv_cache_context * mctx;
 
+    // Consumed exactly once by set_input, including when the read failed.
+    bool prepared   = false;
+    int  read_error = 0;
+
     // scratch, reused across set_input() calls
+    std::vector<int32_t>     idx;
     std::vector<llama_token> prev;
     std::vector<uint8_t>     raw;  // the gathered rows in the table's type; unused when the table is F32
     std::vector<float>       deq;  // the gathered rows as f32
 };
 
-void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
-    // a reused graph calls set_input() again on this input, so the last ubatch's failure must not outlive this call
-    failed = false;
-
+void llm_graph_input_qwen4exp_ple::make_indices(const llama_ubatch * ubatch) {
     const auto & hparams = model.hparams;
 
     // an image arrives as an embd batch, so ubatch->token is null, but every position still needs a row, for
@@ -1351,7 +1356,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx.resize(n_heads * n_tokens);
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -1390,8 +1395,26 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             }
         }
     }
+}
 
+// Only the applied KV history, immutable model data and this input's host scratch are needed.
+// Graph allocation can run concurrently; tensor publication stays in set_input on the caller.
+void llm_graph_input_qwen4exp_ple::prepare_storage(const llama_ubatch * ubatch) noexcept {
+    try {
+        make_indices(ubatch);
+        read_error = storage->gather_f32(idx.data(), idx.size(), raw, deq);
+    } catch (const std::bad_alloc &) {
+        read_error = ENOMEM;
+    } catch (const std::exception &) {
+        read_error = EIO;
+    }
+    prepared = true;
+}
+
+void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+    failed = false;
     if (storage == nullptr) {
+        make_indices(ubatch);
         ggml_tensor * ple = model.per_layer_tok_embd;
         if (model.can_prefetch.count(ple)) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
@@ -1400,13 +1423,12 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         return;
     }
 
-    // STORAGE: the rows come from the storage tier (hits from its row cache, misses read from the file and waited for
-    // here) as f32, in the order of idx. A failure is reported through set_input_failed(), never thrown.
-    failed = true;  // until every step below has succeeded
-
-    // a table that was never opened answers ENODEV and fails the ubatch: a load that finishes has opened it, so that
-    // is reachable only on a model loaded without allocations, which is measured and not computed
-    const int rc = storage->gather_f32(idx.data(), idx.size(), raw, deq);
+    failed = true;
+    if (!prepared) {
+        prepare_storage(ubatch);
+    }
+    prepared     = false;
+    const int rc = read_error;
     if (rc != 0) {
         LLAMA_LOG_ERROR(
             "%s: reading %zu rows of the PLE table %s from storage failed: %s; "
@@ -1478,6 +1500,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         ple_inp->emb     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, storage->ne0(), n_heads * n_tokens);
         ggml_set_input(ple_inp->emb);
         emb = ple_inp->emb;
+        const char * overlap = std::getenv("LLAMA_QWEN4_PLE_OVERLAP");
+        if (n_tokens >= 128 && overlap && strcmp(overlap, "1") == 0) {
+            res->prepare_host_input = [input = ple_inp.get()](const llama_ubatch * batch) {
+                input->prepare_storage(batch);
+            };
+        }
         res->add_input(std::move(ple_inp));
     } else {
         ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);

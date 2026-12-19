@@ -671,9 +671,13 @@ def qwen4exp_ple_set_input():
     """set_input's body, and the member it gathers through, which is the one it tests to pick the resident path."""
     body = function_body(read_code(QWEN4EXP_CPP),
                          r"void\s+llm_graph_input_qwen4exp_ple::set_input\s*\((?:[^()]|\([^()]*\))*\)")
-    g = re.findall(r"(\w+)\s*->\s*gather_f32\s*\(", body)
-    assert len(g) == 1, f"set_input must read the STORAGE rows through one gather_f32 call, found {len(g)}"
-    return body, g[0]
+    prepare = function_body(read_code(QWEN4EXP_CPP),
+                            r"void\s+llm_graph_input_qwen4exp_ple::prepare_storage\s*\([^)]*\)\s*noexcept")
+    g = re.findall(r"(\w+)\s*->\s*gather_f32\s*\(", prepare)
+    assert len(g) == 1 and "gather_f32" not in body, "the shared preparation must own the only gather"
+    assert "ggml_backend" not in prepare and "ggml_tensor" not in prepare, "preparation must be host-only"
+    assert prepare.index("make_indices(ubatch)") < prepare.index("gather_f32") < prepare.index("prepared = true")
+    return body, g[0], prepare
 
 
 def test_qwen4exp_ple_input_is_f32_from_storage_and_get_rows_only_otherwise():
@@ -728,7 +732,7 @@ def test_qwen4exp_ple_input_reports_failure_and_reuses_by_its_mode():
     held, emb, ids, _ = qwen4exp_ple_inputs()
     assert re.search(r"\bllama_lazy_storage\s*\*\s*" + held + r"\b", cls), (
         f"{held}, which build_inp_ple gives the handle to, is not a llama_lazy_storage pointer member of the input")
-    _, gathered = qwen4exp_ple_set_input()
+    _, gathered, _ = qwen4exp_ple_set_input()
     m = re.search(r"\bbool\s+can_reuse\s*\((?:[^()]|\([^()]*\))*\)\s*override\s*\{", cls)
     assert m, "llm_graph_input_qwen4exp_ple does not override can_reuse()"
     reuse = reuse_answer(balanced(cls, m.end() - 1))
@@ -747,7 +751,7 @@ def test_qwen4exp_ple_input_reports_failure_and_reuses_by_its_mode():
 def test_qwen4exp_ple_set_input_clears_its_flag_and_fails_every_early_return():
     flag = qwen4exp_ple_failed_flag()
     _, emb, ids, _ = qwen4exp_ple_inputs()
-    body, handle = qwen4exp_ple_set_input()
+    body, handle, prepare = qwen4exp_ple_set_input()
     clear = r"\b" + flag + r"\s*=\s*false\s*;"
     fail = r"\b" + flag + r"\s*=\s*true\s*;"
     # a reused graph calls set_input again on the same input: the last ubatch's failure must not outlive this call
@@ -776,21 +780,26 @@ def test_qwen4exp_ple_set_input_clears_its_flag_and_fails_every_early_return():
     rest = body[past:]
     # the type dispatch and the conversion live in llama_lazy_storage::gather_f32, and nowhere else
     for gone in ("to_float", "ggml_get_type_traits", "GGML_TYPE_F32", "->gather("):
-        assert gone not in body, f"set_input still carries {gone}: the STORAGE rows are read through gather_f32 alone"
+        assert gone not in body + prepare, f"the STORAGE rows must be read through gather_f32 alone: {gone}"
     i_fail = [m.start() for m in re.finditer(fail, rest)]
     i_clear = [m.start() for m in re.finditer(clear, rest)]
     i_ret = [m.start() for m in re.finditer(r"\breturn\b", rest)]
     i_set = list(re.finditer(r"ggml_backend_tensor_set\s*\(", rest))
-    gather = re.search(r"(\w+)\s*=\s*" + handle + r"\s*->\s*gather_f32\s*\(", rest)
+    gather = re.search(r"(\w+)\s*=\s*" + handle + r"\s*->\s*gather_f32\s*\(", prepare)
     assert gather, f"the STORAGE path does not keep the result of {handle}->gather_f32"
+    assert eager.index("make_indices(ubatch)") < set_ids[0].start()
+    fallback = re.search(r"if\s*\(\s*!prepared\s*\)\s*\{\s*prepare_storage\(ubatch\);\s*\}", rest)
+    assert fallback, "missing synchronous preparation on reuse or launch failure"
+    consume = re.search(r"prepared\s*=\s*false;\s*const int (\w+)\s*=\s*" + gather.group(1) + r";", rest)
+    assert consume and fallback.end() <= consume.start(), "consume prepared state even on read failure"
     assert i_ret, "the STORAGE path has no failure return"
-    assert len(i_fail) == 1 and i_fail[0] < min(i_ret) and i_fail[0] < gather.start(), (
+    assert len(i_fail) == 1 and i_fail[0] < min(i_ret) and i_fail[0] < fallback.start(), (
         "the STORAGE path must set its failure flag before it gathers and before any return")
     assert len(i_set) == 1 and len(i_clear) == 1 and max(i_ret) < i_set[0].start() < i_clear[0], (
         "the STORAGE path clears its failure flag once, after its last return and after its input is set")
 
     # the rows gathered are the row ids the resident path would set, and they land in the vector the input is set from
-    g_args = call_args(rest, gather)
+    g_args = call_args(prepare, gather)
     assert len(g_args) == 4 and g_args[0] == vec + ".data()" and g_args[1] == vec + ".size()", (
         f"gather_f32 must read the rows of {vec}, the vector the resident path sets: {g_args}")
     set_args = call_args(rest, i_set[0])
@@ -801,14 +810,14 @@ def test_qwen4exp_ple_set_input_clears_its_flag_and_fails_every_early_return():
         f"the input must be set from the whole of {g_args[3]}, the f32 vector gather_f32 filled: {set_args}")
 
     # a failed gather reports the table, the row count and the reason, and returns before the input is set
-    rc = gather.group(1)
+    rc = consume.group(1)
     tested = None
     for m in re.finditer(r"\bif\s*\(", rest):
         got = if_block(rest, m)
         if got and re.sub(r"\s+", "", got[0]) in (rc + "!=0", rc) and re.search(r"\breturn\b", got[1]):
             tested = (m.start(), got[1])
             break
-    assert tested and gather.start() < tested[0] < i_set[0].start(), (
+    assert tested and consume.end() <= tested[0] < i_set[0].start(), (
         "the STORAGE path does not test gather_f32's result before it sets the input")
     log = re.search(r"LLAMA_LOG_ERROR\s*\(", tested[1])
     assert log, "a failed gather is not logged as an error"

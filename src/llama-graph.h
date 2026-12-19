@@ -1043,6 +1043,10 @@ public:
 
     void reset();
 
+    // Optional host-only preparation for a newly built graph. It must not touch graph tensors.
+    std::function<void(const llama_ubatch *)> prepare_host_input;
+    bool allocate_with_inputs(const llama_ubatch * ubatch, const std::function<bool()> & allocate);
+
     void set_inputs(const llama_ubatch * ubatch);
 
     // true when any input reported, after set_inputs(), that it could not produce its data
