@@ -971,6 +971,44 @@ VALID, exits zero. Concurrent compilation and differing instrumentation
 preclude attributing the model wall change to grouping. Local evidence:
 `.codescout/measurements/tp42-ra16/`.
 
+### Four-activation Q8 dot (`m329`, `akqp`)
+
+In the generated row-loop sweep, two-way dots lost to grouped single dots
+for both shapes. Four-way dots using the CPU half lookup table won 102/104
+gate/up and 101/104 down comparisons. Eight-way gave no further aggregate
+win for down. At `5af0662f33`, add `GGML_SYCL_CPU_Q8_DOT4=1` to `ra16`.
+The linked CPU implementation shares each weight block across four independent
+accumulators. An absent procedure leaves the grouped schedule intact.
+
+Same model-free dispatcher replay as `ra16`, grouping on throughout. Of 59760
+tasks per shape, 49028 used the four-way procedure when enabled. All 416
+calls matched the arena byte for byte. The 98 direct edge tiles (19936 dots)
+also matched, including guard bytes. The test with CPU registration and x86
+quants rebuilt for x86-64-v3 retained grouping and took zero four-way dots.
+
+| K × N | Mean wall per 52 calls off / on, ms | Faster paired calls |
+| --- | ---: | ---: |
+| 2048 × 512 | 193.388 / 167.723 | 89/104 |
+| 512 × 2048 | 223.223 / 199.247 | 83/104 |
+
+The **model** did not show a speedup: 123.925 s startup, first logits
+**5.268 s**, through 32 / 128 predictions **6.944 / 10.585 s**, peak backing
+24.93 GiB. One run per build. All IDs, logits, KV placement and execution
+counts matched `ra16`. B70 Mistral and B50 GPT-OSS passed on the same
+build, all guards VALID, exits zero. Keep opt-in. Local evidence:
+`.codescout/measurements/tp42-{m329,akqp}/`.
+
+### Outside the hybrid intervals (`n5hq`)
+
+Repartitioning the original `j9g8` trace, splits 0/10/20/30/40/50 alone took
+1750.698 ms of 3947.646 ms SYCL call wall. Other splits without hybrid
+jobs took 73.846 ms. Of the 2123.102 ms in hybrid splits, 1359.854 ms lay
+inside projection intervals, 345.392 ms before each first gate (293.212 ms
+in split 60 alone), 255.829 ms between successive layers, 121.928 ms between
+projections of one layer and 40.099 ms after each last down. These intervals
+are disjoint. They do not distinguish kernel execution from synchronization.
+Local accounting: `.codescout/measurements/tp42-n5hq/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
