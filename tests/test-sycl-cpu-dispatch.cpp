@@ -16,10 +16,10 @@
 
 #include "cpu-dispatch.hpp"
 #include "cpu-expert-pool.hpp"
-
-#include "ggml.h"
+#include "cpu-row-workers.hpp"
 #include "ggml-cpu.h"
 #include "ggml-quants.h"
+#include "ggml.h"
 
 #include <cassert>
 #include <cmath>
@@ -624,6 +624,45 @@ static bool test_pool_resolve_step() {
     return true;
 }
 
+// Compare the pool schedule against the ungrouped arena, including the ninth activation,
+// a skipped task, a short final chunk, and distinct per-task outputs and biases.
+static bool test_q8_row_groups() {
+    constexpr int      k = 512, n = 131, count = 15;
+    std::vector<float> weights(2 * n * k), inputs(7 * k), bias(count * n);
+    fill_random(weights.data(), 2 * n * k, 21);
+    fill_random(inputs.data(), 7 * k, 22);
+    fill_random(bias.data(), count * n, 23);
+    std::vector<block_q8_0> q(2 * n * k / QK8_0);
+    quantize_row_q8_0_ref(weights.data(), q.data(), 2 * n * k);
+
+    std::vector<cpu_expert_task> tasks(count);
+    std::vector<float>           reference(count * n, -1.0f), actual(count * n, -1.0f);
+    for (int i = 0; i < count; ++i) {
+        auto & t      = tasks[i];
+        t.type        = GGML_TYPE_Q8_0;
+        t.K           = k;
+        t.N           = i == 13 ? n - 1 : n;
+        t.act_host    = inputs.data() + i % 7 * k;
+        t.weight_host = q.data() + (i >= 10 ? n * k / QK8_0 : 0);
+        t.output_host = i == 9 ? nullptr : reference.data() + i * n;
+        t.bias        = i % 2 ? nullptr : bias.data() + i * n;
+    }
+    ggml_sycl_cpu_expert_mul_mat_batched(tasks.data(), count, 0);
+    for (int i = 0; i < count; ++i) {
+        if (tasks[i].output_host) {
+            tasks[i].output_host = actual.data() + i * n;
+        }
+    }
+    ggml_sycl::CpuRowWorkers workers;
+    workers.start(4);
+    ggml_sycl_cpu_expert_mul_mat_batched(tasks.data(), count, workers);
+    const auto trace = ggml_sycl_cpu_expert_batched_last_phase_times();
+    const bool ok    = memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)) == 0 &&
+                    reference[0] != -1.0f && trace.rows == 14 * n - 1 && trace.q8_grouped_tasks == 11;
+    printf("test_q8_row_groups ... %s (rows=%d grouped=%d)\n", ok ? "OK" : "FAIL", trace.rows, trace.q8_grouped_tasks);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     const bool trace_tests = argc > 1 && strcmp(argv[1], "--trace-tests") == 0;
     if (argc > 1 && !trace_tests) {
@@ -648,6 +687,8 @@ int main(int argc, char ** argv) {
     };
 
     if (trace_tests) {
+        setenv("GGML_SYCL_CPU_Q8_ROW_GROUPS", "1", 1);
+        run(test_q8_row_groups);
         run(test_trace_phase_type_key);
         run(test_pool_trace_per_type);
         run(test_pool_trace_overlap_both_ends);

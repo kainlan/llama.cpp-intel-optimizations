@@ -1400,15 +1400,29 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
 #endif
 
     // --- Phase 2: Row-level parallel_for ---
-    // Flatten all experts' rows into a single parallel_for for max load balance.
+    // The packed prompt suffix has adjacent activations of one expert. Let a row
+    // worker reuse a hot weight tile across up to eight tasks. Pointer equality
+    // is only a locality hint: each task still reads its own weights and bias.
+    bool group_q8 = false;
+#if GGML_SYCL_HAS_TBB
+    if (row_workers && n_tasks > 1 && tasks[0].type == GGML_TYPE_Q8_0) {
+        static const bool enabled = [] {
+            const char * env = std::getenv("GGML_SYCL_CPU_Q8_ROW_GROUPS");
+            return env && std::strcmp(env, "1") == 0;
+        }();
+        group_q8 = enabled;
+    }
+#endif
     struct task_meta {
         const ggml_type_traits_cpu * cpu_traits;
         size_t                       row_stride;
         int                          prefix_rows;
+        int                          group_size = 1;
     };
 
     std::vector<task_meta> meta(n_tasks);
     int                    total_rows = 0;
+    int                    leader     = -1;
     for (int i = 0; i < n_tasks; i++) {
         meta[i].prefix_rows = total_rows;
         const auto & t      = tasks[i];
@@ -1419,6 +1433,15 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
         }
         meta[i].cpu_traits = ggml_sycl_get_type_traits_cpu(t.type);
         meta[i].row_stride = ggml_row_size(t.type, t.K);
+        // Only the leader owns a scheduled interval. Followers have the next
+        // interval's prefix, just like skipped tasks, but retain their row stride.
+        if (group_q8 && t.type == GGML_TYPE_Q8_0 && leader >= 0 && leader + meta[leader].group_size == i &&
+            meta[leader].group_size < 8 && tasks[leader].type == t.type && tasks[leader].weight_host == t.weight_host &&
+            tasks[leader].K == t.K && tasks[leader].N == t.N) {
+            ++meta[leader].group_size;
+            continue;
+        }
+        leader = i;
         total_rows += t.N;
     }
 
@@ -1443,13 +1466,17 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
     if (trace) {
         trace_t2                           = cpu_expert_trace_clock::now();
         g_cpu_expert_batched_last.setup_us = cpu_expert_trace_us(trace_t1, trace_t2);
-        g_cpu_expert_batched_last.rows     = total_rows;
+        // Count logical rows, not the compressed scheduling intervals.
         // The rows' weight type (GGML_TYPE_COUNT when they mix types) and bytes,
         // over the tasks counted in total_rows: those given a row stride above.
         bool first                         = true;
         for (int i = 0; i < n_tasks; i++) {
             if (meta[i].row_stride == 0) {
                 continue;
+            }
+            g_cpu_expert_batched_last.rows += tasks[i].N;
+            if (meta[i].group_size > 1) {
+                g_cpu_expert_batched_last.q8_grouped_tasks += meta[i].group_size;
             }
             g_cpu_expert_batched_last.bytes += static_cast<uint64_t>(tasks[i].N) * meta[i].row_stride;
             if (first) {
@@ -1705,16 +1732,18 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
 #        endif
             }
 #    endif
-            // Remainder: single-row generic vec_dot
-            for (; i < chunk; i++) {
-                int          row_idx = local_r + i;
-                const void * row     = (const char *) t.weight_host + (size_t) row_idx * m.row_stride;
-                float        dot     = 0.0f;
-                m.cpu_traits->vec_dot(t.K, &dot, sizeof(float), row, 0, q8_ptrs[cur_task], 0, 1);
-                if (t.bias) {
-                    dot += t.bias[row_idx];
+            // Remainder, or the whole tile for Q8_0. Only Q8_0 can have followers.
+            for (int j = cur_task; j < cur_task + m.group_size; ++j) {
+                const auto & task = tasks_ptr[j];
+                for (int r = local_r + i; r < local_r + chunk; ++r) {
+                    const void * row = (const char *) task.weight_host + (size_t) r * m.row_stride;
+                    float        dot = 0.0f;
+                    m.cpu_traits->vec_dot(task.K, &dot, sizeof(float), row, 0, q8_ptrs[j], 0, 1);
+                    if (task.bias) {
+                        dot += task.bias[r];
+                    }
+                    task.output_host[r] = dot;
                 }
-                t.output_host[row_idx] = dot;
             }
 
             flat_r += chunk;
