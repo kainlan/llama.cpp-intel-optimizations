@@ -95,6 +95,7 @@
 #include "mem-ops.hpp"
 #include "moe-planned-model-fixture.hpp"  // the planned model's shape, experts, inventory and lifecycle
 #include "moe-pp-pack.hpp"                // moe_pp_gemm_row_align, moe_pp_phase_uniform_layout
+#include "moe-pp-q8-dot.hpp"
 #include "unified-cache.hpp"
 
 #include <sys/wait.h>
@@ -1042,7 +1043,7 @@ void bench_iq4_nl(sycl::queue & q,
     }
 }
 
-bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench = false) {
+bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench = false, bool q8_dot = false) {
     try {
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> sycl_backend(ggml_backend_sycl_init(0),
                                                                                  &ggml_backend_free);
@@ -1078,6 +1079,68 @@ bool run_dequant_parity_checks(const std::string & types_filter, bool iq4_bench 
             ggml_sycl::mem_copy_async(dst_h, src_dev, bytes, q).wait_and_throw();
         };
 
+        if (q8_dot) {
+            ggml_cpu_init();
+            const auto * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+            require(traits && traits->from_float && traits->vec_dot, "no CPU Q8_0 reference");
+            std::mt19937                          rng(805);
+            std::uniform_real_distribution<float> sample(-3.0f, 3.0f);
+            bool                                  pass = true;
+            for (int k : { 32, 512, 2048 }) {
+                const int                           n      = k == 32 ? 129 : (k == 512 ? 2048 : 512);
+                const size_t                        stride = k + 8;
+                const std::vector<mmid_row_mapping> maps   = {
+                    { 1, 2 },
+                    { 0, 0 },
+                    { 3, 1 },
+                    { 0, 1 },
+                    { 1, 2 }
+                };
+                std::vector<float> x(6 * stride), w(k), out(n * maps.size());
+                for (auto & v : x) {
+                    v = sample(rng);
+                }
+                std::fill_n(x.begin(), k, 0.0f);
+                for (int i = 0; i < k; ++i) {
+                    x[2 * stride + i] = i % 32 == 0 ? 127.0f : float(i % 32) - 15.5f;
+                }
+                const size_t         pitch = ggml_row_size(GGML_TYPE_Q8_0, k);
+                std::vector<uint8_t> weights(n * pitch), quant(pitch);
+                for (int i = 0; i < n; ++i) {
+                    for (auto & v : w) {
+                        v = sample(rng);
+                    }
+                    traits->from_float(w.data(), weights.data() + i * pitch, k);
+                }
+                auto a = alloc_dev(x.size() * sizeof(float));
+                auto b = alloc_dev(weights.size());
+                auto m = alloc_dev(maps.size() * sizeof(maps[0]));
+                auto y = alloc_dev(out.size() * sizeof(float));
+                copy_h2d(a, x.data(), x.size() * sizeof(float)).wait_and_throw();
+                copy_h2d(b, weights.data(), weights.size()).wait_and_throw();
+                copy_h2d(m, maps.data(), maps.size() * sizeof(maps[0])).wait_and_throw();
+                ggml_sycl::mem_fill_async(y, 0xff, out.size() * sizeof(float), q).wait_and_throw();
+                ggml_sycl::pp_q8_dot(q, b.resolve(device).ptr, static_cast<const char *>(a.resolve(device).ptr),
+                                     static_cast<const mmid_row_mapping *>(m.resolve(device).ptr),
+                                     static_cast<float *>(y.resolve(device).ptr), maps.size(), k, n, 2,
+                                     stride * sizeof(float), 2 * stride * sizeof(float))
+                    .wait_and_throw();
+                copy_d2h(out.data(), y, out.size() * sizeof(float));
+                size_t mismatches = 0;
+                for (size_t i = 0; i < maps.size(); ++i) {
+                    const auto map = maps[i];
+                    traits->from_float(x.data() + (map.i2 * 2 + map.i1 % 2) * stride, quant.data(), k);
+                    for (int j = 0; j < n; ++j) {
+                        float ref = 0;
+                        traits->vec_dot(k, &ref, sizeof(ref), weights.data() + j * pitch, 0, quant.data(), 0, 1);
+                        mismatches += !std::isfinite(ref) || ref != out[i * n + j];
+                    }
+                }
+                std::fprintf(stderr, "Q8_DOT k=%d n=%d elements=%zu mismatches=%zu\n", k, n, out.size(), mismatches);
+                pass &= mismatches == 0;
+            }
+            return pass;
+        }
         if (iq4_bench) {
             // Qwen3.8 gate/up and down at a 68-expert window, then a non-256 multiple and a second launch.
             bench_iq4_nl(q, device, alloc_dev, copy_h2d, copy_d2h, 2560, 640, 68);
@@ -1383,6 +1446,7 @@ int main(int argc, char ** argv) {
     }
     g_nvfp4_woq          = std::strcmp(arm, "woq") == 0;
     const bool iq4_bench = argc == 2 && std::strcmp(argv[1], "--iq4-nl-bench") == 0;
+    const bool q8_dot    = argc == 2 && std::strcmp(argv[1], "--q8-dot") == 0;
     if (nargs == 3 && std::strcmp(argv[1], "--group-cap") == 0) {
         group_cap = std::atoi(argv[2]);
         if (group_cap < 1) {
@@ -1409,16 +1473,16 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "FAIL: --types takes this test's type names, separated by commas, not %s\n", argv[2]);
             return 1;
         }
-    } else if (nargs != 1 && !iq4_bench) {
+    } else if (nargs != 1 && !iq4_bench && !q8_dot) {
         std::fprintf(stderr,
-                     "usage: %s --iq4-nl-bench | [--group-cap N | --skew ROWS | --wide-phase EXPERTS | "
+                     "usage: %s --iq4-nl-bench | --q8-dot | [--group-cap N | --skew ROWS | --wide-phase EXPERTS | "
                      "--types NAME[,NAME...]] [--arm woq|f16]\n",
                      argv[0]);
         return 1;
     }
     // The flag states the arm and the environment decides it, so they must agree: a run that followed the environment
     // would pass on whichever arm it happened to give.
-    if (!iq4_bench) {
+    if (!iq4_bench && !q8_dot) {
         if (env_runs_nvfp4_woq() != g_nvfp4_woq) {
             std::fprintf(stderr,
                          "FAIL: --arm %s, but GGML_SYCL_MOE_PP_WOQ and GGML_SYCL_MOE_PP_WOQ_NVFP4 turn NVFP4's WOQ "
@@ -1441,8 +1505,8 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "SKIP: no usable SYCL GPU\n");
             return LLAMA_TEST_EXIT_SKIP;
         }
-        if (iq4_bench) {
-            return run_dequant_parity_checks({}, true) ? 0 : 1;
+        if (iq4_bench || q8_dot) {
+            return run_dequant_parity_checks({}, iq4_bench, q8_dot) ? 0 : 1;
         }
         if (!ggml_backend_sycl_weights_evictable()) {
             std::fprintf(stderr,

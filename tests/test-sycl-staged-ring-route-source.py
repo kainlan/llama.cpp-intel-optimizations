@@ -123,7 +123,7 @@ SYCL_TREE = {
 }
 
 
-def call_args(text: str, name: str) -> list:
+def call_args(text: str, name: str) -> list[str]:
     """The argument text of every call `name(...)` (name ends with "("), parentheses balanced, string literals
     skipped. A definition or declaration matches too; callers pick the shape they expect."""
     out = []
@@ -260,6 +260,7 @@ EXEC_PTR_USES = (
     "repack_mxfp4_soa_to_woq_coalesced(expert.ptr,",
     "dequantize_row_mxfp4_soa_to_fp16_rowmajor(expert.ptr,",
     "const void * expert_src = expert.ptr;",
+    "ggml_sycl::pp_q8_dot(*stream, expert.ptr, src1_original,",
     "append_pp_log_entries(pp_local_entries_for_log, expert.row_begin, expert.row_end, expert.expert_id, expert.ptr,",
 )
 EXEC_SRC_USES = (
@@ -474,7 +475,7 @@ def staged_branch_signature(text: str) -> str:
 # ---- one writer, one place -------------------------------------------------------------------------------------------
 
 
-def claim_single_writer(sycl: str, tree: dict, batch_hpp: str) -> bool:
+def claim_single_writer(sycl: str, tree: dict[str, str], batch_hpp: str) -> bool:
     """STAGED_RING is assigned once in the whole backend, in the build function's lambda: after the prompt guard
     and the stage-table lookup, before the route core. moe_batch_route has no staged_ring flag."""
     writers = sum(len(re.findall(ASSIGN_RE, norm(text))) for text in tree.values())
@@ -574,7 +575,7 @@ def test_entry_is_the_fact_mutants():
 
 def executor_reads_through_plain_kernels(sycl: str) -> bool:
     """The batched executor's side of c-las5 (llama.cpp-3460): an active expert's weight pointer, a staged ring slot's
-    among them, goes only to the named repack and dequant kernels (and the route log), each place once; oneDNN is
+    among them, goes only to the named repack, dot and dequant kernels (and the route log), each place once; oneDNN is
     handed no expert pointer, only the executor's f16 and WOQ slots."""
     lam = body(norm(sycl), EXEC_SIG)
     if lam == "":
@@ -598,7 +599,7 @@ def claim_served_only_as_plain_kernel(sycl: str) -> bool:
     entry's, and only when both validators pass. Every lookup is counted, a refusal with its cause and detail, in
     the order asked (plan Task 8: the trace says why), and the slot is served only when nothing refused it. The
     capability part is one helper, which names MMVQ_COMPAT and no other kernel. An entry the executor consumes is read
-    by the executor's dequant kernels (executor_reads_through_plain_kernels), never handed to oneDNN."""
+    by plain kernels (executor_reads_through_plain_kernels), never handed to oneDNN."""
     br = staged_branch(sycl)
     at = br.find(REFUSAL_OPEN)
     lam = body(br[at:], "const moe_staged_route_refusal refusal = [&]()") if at >= 0 else ""
@@ -1856,7 +1857,7 @@ def test_validator_mutants():
 # ---- the trace -------------------------------------------------------------------------------------------------------
 
 
-def claim_trace(phase: str, tree: dict) -> bool:
+def claim_trace(phase: str, tree: dict[str, str]) -> bool:
     """The served/refused line exists once in the backend, goes through the decision log's trace sink, and end_prompt
     reports it before its early return, so a prompt's counts are never carried into the next. Under the same guard, a
     prompt that refused any also gets one line naming each refusal's cause and detail (plan Task 8), and the phase
@@ -1945,7 +1946,7 @@ def test_reported_once_on_every_exit_mutants():
                "table_.clear();"))
 
 
-def claim_refusals_warn_under_ring(phase: str, hpp: str, tree: dict) -> bool:
+def claim_refusals_warn_under_ring(phase: str, hpp: str, tree: dict[str, str]) -> bool:
     """Under an explicit ring a refused lookup leaves its experts to another route, so a prompt that refused any says
     so at WARN, once: the line is part of the report, after the trace's own lines and before the tally is cleared. The
     policy is the last op's, set where the decision log is. The format exists once in the backend."""

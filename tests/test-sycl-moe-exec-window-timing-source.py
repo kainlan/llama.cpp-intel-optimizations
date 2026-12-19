@@ -42,7 +42,7 @@ in-memory copy of the normalized source, never a file:
     end (clamped at 0), the wait FOR the gate; start_lag_us is the start mark's end after the gate's end, a separate
     field. Only a window's first copy is marked, copied() moves the queue's last copy on, and a flush keeps it: only
     teardown() and a new compute queue in prepare() forget it;
-  - the executor counts its launches: one per dequant kernel and one per GEMM group of the phase, and hands the count
+  - the executor counts each dequant, staged dot, WOQ repack and GEMM submission of the phase, and hands the count
     to window_launched after the phase's GEMM stage, on a windowed op only;
   - stage_window records each copy with its bytes, window_begin records the window with the host time it took, and
     begin_ubatch moves the micro-batch key on;
@@ -73,7 +73,7 @@ _LEXEME_RE = re.compile(
 
 
 def strip_comments(src: str) -> str:
-    def repl(m: re.Match) -> str:
+    def repl(m: re.Match[str]) -> str:
         tok = m.group(0)
         if tok[0] in "\"'":
             return tok
@@ -159,7 +159,7 @@ def sources():
             yield p
 
 
-def claim_literal(texts: dict) -> bool:
+def claim_literal(texts: dict[str, str]) -> bool:
     """The literal appears once over every backend source, and that once is the timeline's flush in the plan header."""
     total = sum(norm(t).count(LINE) for t in texts.values())
     hpp = norm(texts.get("moe-stream-plan.hpp", ""))
@@ -167,7 +167,7 @@ def claim_literal(texts: dict) -> bool:
     return total == 1 and flush.count(LINE) == 1
 
 
-def backend_texts() -> dict:
+def backend_texts() -> dict[str, str]:
     return {p.name: p.read_text(errors="replace") for p in sources()}
 
 
@@ -647,6 +647,7 @@ def test_queue_tail_kept_mutants():
 
 PHASE_LOOP = "for (size_t p = 0; p < phases.size() && !gemm_declined; ++p) {"
 DECL = "uint32_t phase_launches = 0;"
+DOT = "expert.row_end - expert.row_begin, ne10, ne0, ne11, nb11, nb12); ++phase_launches; continue;"
 DEQUANT = "dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems); ++phase_launches;"
 GEMM = "half_readers[phase.buffer].push_back(*group_event); ++phase_launches;"
 # A windowed NVFP4 phase's WOQ repack, one call (Inkling Task 29f2 (llama.cpp-8rmg)).
@@ -656,12 +657,12 @@ HANDOFF = ("} catch (const std::exception & e) { return gemm_stage_failed(e.what
 
 
 def claim_launches(sycl: str) -> bool:
-    """The phase counts each dequant kernel, its WOQ repack call (a windowed NVFP4 phase) and each GEMM group it
+    """The phase counts each staged dot or dequant, its WOQ repack call (a windowed NVFP4 phase) and each GEMM group it
     submits, and hands the count to window_launched after its GEMM stage, on a windowed op, once in the file."""
     n = norm(sycl)
     loop = body(n, PHASE_LOOP)
     return (loop.count(DECL) == 1 and loop.count(DEQUANT) == 1 and loop.count(REPACK) == 1 and loop.count(GEMM) == 1
-            and loop.count("++phase_launches;") == 3 and loop.endswith(HANDOFF)
+            and loop.count(DOT) == 1 and loop.count("++phase_launches;") == 4 and loop.endswith(HANDOFF)
             and n.count("window_launched(") == 1)
 
 
@@ -673,6 +674,7 @@ def test_launches_mutants():
     # the count hard-coded
     assert not claim_launches(mutate(SYCL, "p, phase_launches);", "p, 2u);"))
     # a launch kind not counted
+    assert not claim_launches(mutate(SYCL, DOT, DOT.replace(" ++phase_launches;", "")))
     assert not claim_launches(mutate(SYCL, DEQUANT, DEQUANT.replace(" ++phase_launches;", "")))
     assert not claim_launches(mutate(SYCL, REPACK, REPACK.replace(" ++phase_launches;", "")))
     assert not claim_launches(mutate(SYCL, GEMM, GEMM.replace(" ++phase_launches;", "")))
@@ -820,7 +822,7 @@ BULLET_SAYS = ("free mark", "start mark", "end mark")
 BULLET_NEVER = ("command_submit", "copy's `command_start`")
 
 
-def bullet_span(doc: str) -> tuple:
+def bullet_span(doc: str) -> tuple[int, int]:
     """Where the catalog's bullet for the window line starts and ends: to the next bullet or blank line."""
     at = doc.find(BULLET_START)
     if at < 0:

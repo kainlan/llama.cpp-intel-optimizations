@@ -140,6 +140,7 @@
 #include "ggml-sycl/moe-layer-ids-cache.hpp"
 #include "ggml-sycl/moe-mmvq-tables.hpp"
 #include "ggml-sycl/moe-pp-pack.hpp"
+#include "ggml-sycl/moe-pp-q8-dot.hpp"
 #include "ggml-sycl/moe-resolved-batch.hpp"
 #include "ggml-sycl/moe-ring-consumer.hpp"
 #include "ggml-sycl/mul-mat-bf16.hpp"
@@ -102876,6 +102877,15 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const bool pp_stream_windowed = pp_onednn_batched_claims_staged_layer &&
                                             ggml_sycl::detail::moe_expert_role_is_streamable(pp_stream_role) &&
                                             (!pp_woq_arm || pp_woq_nvfp4);
+            static const bool q8_dot_enabled = [] {
+                const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_STAGED_DOT");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            const bool staged_dot =
+                q8_dot_enabled && pp_stream_windowed && !pp_woq_arm && src0->type == GGML_TYPE_Q8_0 &&
+                src1->type == GGML_TYPE_F32 && ne00 == ne10 && ne10 > 0 && ne10 % QK8_0 == 0 &&
+                size_t(ne10 / QK8_0) <= ggml_sycl::pp_q8_max_blocks && ne11 > 0 && nb10 == sizeof(float) &&
+                nb11 % sizeof(float) == 0 && nb12 % sizeof(float) == 0 && ne0 == ne01 && ne0 > 0;
 
             // The host experts of a split op (moe_pp_cpu_split::EXECUTOR_AND_ISLAND), set aside by the expert loop.
             // The list lives in this lambda: a decline drops it with its leases, and the per-expert path below then
@@ -103014,22 +103024,40 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // row count and split into groups wherever the next expert has under half the group head's rows, and one
             // strided batch is issued per group, padded only to that group's head. The scratch is laid out the same
             // way: a strip per group, so a small group costs its own rows and not the busiest expert's.
-            std::sort(active_experts.begin(), active_experts.end(),
+            // Preserve the CPU split's resident order, padding and GEMM batch sizes. Splitting a batch
+            // around staged slots can select a different oneDNN reduction even for a resident-only token.
+            const auto resident_end = staged_dot ? std::stable_partition(active_experts.begin(), active_experts.end(),
+                                                                         [](const auto & e) { return !e.deferred; }) :
+                                                   active_experts.end();
+            std::sort(active_experts.begin(), resident_end,
                       [](const pp_onednn_batched_expert & a, const pp_onednn_batched_expert & b) {
                           return (a.row_end - a.row_begin) > (b.row_end - b.row_begin);
                       });
-            // Each sorted expert's row count (for the groups) and its row-map span (for the packed-row table).
+            const size_t                           resident_count = resident_end - active_experts.begin();
             std::vector<size_t>                    rows_desc;
             std::vector<std::pair<size_t, size_t>> packed_row_spans;
-            rows_desc.reserve(active_experts.size());
+            rows_desc.reserve(resident_count);
             packed_row_spans.reserve(active_experts.size());
-            for (const pp_onednn_batched_expert & expert : active_experts) {
-                rows_desc.push_back(expert.row_end - expert.row_begin);
+            for (const auto & expert : active_experts) {
+                if (rows_desc.size() < resident_count) {
+                    rows_desc.push_back(expert.row_end - expert.row_begin);
+                }
                 packed_row_spans.emplace_back(expert.row_begin, expert.row_end);
             }
-            ggml_sycl::moe_pp_packed_layout pack;
-            if (!ggml_sycl::moe_pp_pack_gemm_groups(rows_desc, &pack)) {
+            ggml_sycl::moe_pp_packed_layout pack{};
+            if (resident_count && !ggml_sycl::moe_pp_pack_gemm_groups(rows_desc, &pack)) {
                 return reject_batched(moe_pp_batched_refusal::SCRATCH_SIZE, nullptr);
+            }
+            // Direct dots need only their actual rows. Include them in the scatter table but not in GEMMs.
+            const size_t resident_groups = pack.groups.size();
+            for (size_t i = resident_count; i < active_experts.size(); ++i) {
+                const size_t rows = active_experts[i].row_end - active_experts[i].row_begin;
+                if (rows > SIZE_MAX - pack.packed_rows) {
+                    return reject_batched(moe_pp_batched_refusal::SCRATCH_SIZE, nullptr);
+                }
+                pack.groups.push_back({ i, i + 1, rows, pack.packed_rows });
+                pack.slot_base_row.push_back(pack.packed_rows);
+                pack.packed_rows += rows;
             }
             // Inkling Task 25: every routed row's row-map entry and packed scratch row, in sorted order, so the gather
             // and the scatter below each run as one launch over the node's rows.
@@ -103037,6 +103065,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             if (!ggml_sycl::moe_pp_pack_row_table(packed_row_spans, pack, &packed_rows)) {
                 return reject_batched(moe_pp_batched_refusal::SCRATCH_SIZE, "packed-row-table");
             }
+            pack.groups.resize(resident_groups);
             const std::vector<ggml_sycl::moe_pp_gemm_group> & gemm_groups = pack.groups;
             // host-stall attribution cycle, phase 4/6: active_experts
             // reserve+build+sort (llama.cpp-dboi's bimodal-routing sort)
@@ -103700,6 +103729,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // submitted), which the per-expert dequant takes from there.
             auto dequant_phase_batched = [&](size_t phase_begin, size_t phase_end, sycl::half * phase_weights,
                                              uint32_t & phase_launches) -> size_t {
+                if (staged_dot) {
+                    return phase_begin;  // the per-expert loop selects the reader for each slot
+                }
                 if (pp_mxfp4_labels || (src0->type == GGML_TYPE_IQ4_NL && !ggml_sycl_moe_pp_iq4_nl_batched())) {
                     return phase_begin;
                 }
@@ -104029,6 +104061,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     const size_t batched_end =
                         dequant_phase_batched(phase.begin, phase.end, phase_weights, phase_launches);
                     for (size_t i = batched_end; i < phase.end; ++i) {
+                        const auto & expert = active_experts[i];
+                        if (staged_dot && expert.deferred) {
+                            // Read the AOS slot before window_done. The packed output is disjoint from the
+                            // resident GEMMs below and covered by the same in-order scatter and done marker.
+                            GGML_ASSERT(expert.layout == GGML_LAYOUT_AOS);
+                            ggml_sycl::pp_q8_dot(*stream, expert.ptr, src1_original,
+                                                 dev_row_mappings.get() + expert.row_begin, out_base(i),
+                                                 expert.row_end - expert.row_begin, ne10, ne0, ne11, nb11, nb12);
+                            ++phase_launches;
+                            continue;
+                        }
                         dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);
                         ++phase_launches;
                     }
@@ -104041,8 +104084,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     repack_woq_experts(phase.begin, phase.end);
                     ++phase_launches;
                 }
-                // llama.cpp-8epx: the window's slots are read only by the dequants above, or by the WOQ repack for
-                // NVFP4, plain kernels on this in-order queue (c-las5), so a barrier behind them is the window's read
+                // The window's readers (dequant, staged Q8 dot or NVFP4 WOQ repack) are plain kernels on
+                // this in-order queue (c-las5), so a barrier behind them is the window's read
                 // gate: the ring's next refill of the region holding this window waits for it
                 // (moe_stream_phase::window_done). oneDNN and the WOQ GEMM read only the claimed slot, never the
                 // ring's.
@@ -104127,7 +104170,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             if (gemm_declined) {
                 return gemm_stage_failed("oneDNN scratchpad declined");
             }
-            stream->ext_oneapi_submit_barrier(gemm_events);
+            if (!gemm_events.empty()) {
+                stream->ext_oneapi_submit_barrier(gemm_events);
+            }
             if (pp_profile) {
                 gemm_profile_end = ggml_sycl_submit_marker<class mxfp4_pp_profile_gemm_end_marker>(*stream);
             }
@@ -104148,7 +104193,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             host_phase_mark(&mxfp4_pp_batched_profile_accum::host_submission_us,
                             &mxfp4_pp_batched_profile_accum::host_submission_calls);
 
-            const bool batched_compare = [] {
+            // The F16 comparator reads packed half activations, not the staged dot's original FP32 rows.
+            const bool batched_compare = !staged_dot && [] {
                 const char * env = std::getenv("GGML_SYCL_MOE_PP_ONEDNN_F16_BATCHED_COMPARE");
                 return env && std::atoi(env) != 0;
             }();
@@ -104479,6 +104525,13 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                               ctx.device, src0->name, active_count, pp_staged_experts, pp_woq_arm ? "woq" : "f16",
                               pp_window_misses, gemm_groups.size(), pp_batched_dequant_experts);
                 ggml_sycl_moe_exec_trace_sink(nullptr, exec_line);
+            }
+            if (staged_dot && pp_staged_experts) {
+                static std::atomic<bool> logged{ false };
+                if (!logged.exchange(true)) {
+                    GGML_LOG_WARN("[MOE-PP-Q8-DOT] tensor=%s staged=%zu active=%zu resident=%zu groups=%zu\n",
+                                  src0->name, pp_staged_experts, active_count, resident_count, resident_groups);
+                }
             }
             return true;
 #else

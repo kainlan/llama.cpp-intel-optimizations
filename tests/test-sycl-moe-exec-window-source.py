@@ -33,7 +33,7 @@ each claim with mutants that must turn it red (its positive controls):
     next phase of the role, or phase 0 of the next role in the order the graph dispatches them, GATE, UP, DOWN; none
     after DOWN), sums its return into pp_staged_experts and its misses, counted per window, into pp_window_misses; then
     reads each deferred expert's slot (resolve_deferred_expert: the entry's consumer, AOS, view and tag checks, the
-    entry's ready event onto a per-window barrier, the slot's lease held), dequantizes or repacks, submits the
+    entry's ready event onto a per-window barrier, the slot's lease held), dequantizes, dots or repacks, submits the
     readers_done barrier and hands it to window_done, all before the phase's GEMMs;
   - window_begin itself (moe-stream-plan.cpp, read here, not edited) feeds both counts from the same two facts: its
     *misses is the window's missing matrices unless the window is exposed, and note_window is fed (exposed, missing,
@@ -152,7 +152,7 @@ WINDOWED = ("const bool pp_stream_windowed = pp_onednn_batched_claims_staged_lay
             "ggml_sycl::detail::moe_expert_role_is_streamable(pp_stream_role) && (!pp_woq_arm || pp_woq_nvfp4);")
 LAYER_FLAG = "pp_onednn_batched_claims_staged_layer"
 WOQ_ASSERT = "GGML_ASSERT(!pp_woq_arm || !pp_onednn_batched_claims_staged_layer);"
-SORT = "std::sort(active_experts.begin(), active_experts.end(),"
+SORT = "std::sort(active_experts.begin(), resident_end,"
 # Each block that reads windows, as it opens: the deferral, the up-front repack a windowed op skips, the phase cap, the
 # phase ids, the window request, the phase's repack and the readers_done barrier.
 WINDOWED_USES = (
@@ -389,6 +389,9 @@ WINDOW_BARRIER = ("if (!window_ready.empty()) { "
                   "ctx.moe_stream->mark_window_consumer(pp_stream_layer, pp_stream_role, p, *stream, false); "
                   "stream->ext_oneapi_submit_barrier(window_ready); "
                   "ctx.moe_stream->mark_window_consumer(pp_stream_layer, pp_stream_role, p, *stream, true); } }")
+STAGED_DOT = ("if (staged_dot && expert.deferred) { GGML_ASSERT(expert.layout == GGML_LAYOUT_AOS); "
+              "ggml_sycl::pp_q8_dot(*stream, expert.ptr, src1_original, dev_row_mappings.get() + expert.row_begin, "
+              "out_base(i), expert.row_end - expert.row_begin, ne10, ne0, ne11, nb11, nb12);")
 DEQUANT = "dequant_expert_f16(active_experts[i], phase_weights + (i - phase.begin) * weight_elems);"
 READERS_DONE = ("if (pp_stream_windowed) { "
                 "const sycl::event readers_done = stream->ext_oneapi_submit_barrier(); "
@@ -397,7 +400,7 @@ GEMM_TRY = "try { const sycl::event deps_in = stream->ext_oneapi_submit_barrier(
 GEMM = "DnnlGemmWrapper::gemm_batch_strided("
 # The misses are declared per window, directly ahead of the call that writes them.
 PHASE_STEPS = (WINDOW_REQ, NEXT_FILL, WINDOW_MISSES_DECL + " " + WINDOW_BEGIN, MISSES_SUM, WINDOWS_COUNT, WINDOW_READY,
-               DEFERRED_LOOP, WINDOW_BARRIER, DEQUANT, READERS_DONE, GEMM_TRY, GEMM)
+               DEFERRED_LOOP, WINDOW_BARRIER, STAGED_DOT, DEQUANT, READERS_DONE, GEMM_TRY, GEMM)
 
 
 def claim_phase_brackets_its_window(sycl: str) -> bool:
@@ -442,6 +445,9 @@ def test_phase_brackets_its_window_mutants():
     # The readers_done barrier removed: window_done would be handed an event that precedes the dequants.
     assert not c(mutate(SYCL, "const sycl::event readers_done = stream->ext_oneapi_submit_barrier();",
                         "const sycl::event readers_done = sycl::event();"))
+    # A dot reading the next expert, a resident slot or the wrong row map is not a staged reader.
+    assert not c(mutate(SYCL, STAGED_DOT, STAGED_DOT.replace(" && expert.deferred", "")))
+    assert not c(mutate(SYCL, STAGED_DOT, STAGED_DOT.replace("expert.row_begin", "0")))
     # window_done before the dequants.
     m = mutate(SYCL, READERS_DONE, "")
     assert not c(m.replace(WINDOW_READY, READERS_DONE + " " + WINDOW_READY, 1))
