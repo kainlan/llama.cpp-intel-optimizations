@@ -136,6 +136,27 @@ and zero unsettled moves. These are published transactions, **not** device copy 
 timestamps. The live cap admitted 96 + 31 x 16. Freeze made no periodic moves. Neither
 policy fixes drift; do not infer a break-even horizon or host jobs saved from these runs.
 
+### IQ4_NL migration versus arithmetic (`kcal`)
+
+B70 private `test-moe-mixed-residency-q1-nvfp4 --iq4-migration`, `ae3731a181`,
+VALID, both exits zero. The first fixture's admission correctly refused a slice of a
+bulk allocation. The corrected fixture evicts expert 3 first to obtain a whole pinned
+zone slice. It then reads 3/2 and 7/4 as identical weight and activation pairs on
+opposite tiers, swaps 3 onto the device and 7 onto the host, and checks against the
+**stationary destination twin's pre-swap output**. No diagnostic read drains the
+queue between the swap and the first decode. Both named moves succeeded. The worker
+used device-written input markers; 18 device and 18 host rows, none missing.
+
+| Projection (K × M) | Unequal static CPU/card values | Max absolute difference | First / repeat residuals |
+| --- | ---: | ---: | ---: |
+| Gate (2560 × 640) | 1024 / 1280 | 3.815e-6 | 0 / 0 |
+| Up (2560 × 640) | 1020 / 1280 | 4.768e-6 | 0 / 0 |
+| Down (640 × 2560) | 3691 / 5120 | 1.907e-6 | 0 / 0 |
+
+All results finite; published placement, consumed slots and AOS payload bytes matched.
+Arithmetic can change the answer without a migration fault. This one-layer fixture
+neither identifies every cause of full-model drift nor qualifies any moving policy.
+
 ## Isolated numerical and conversion tests
 
 B70, integrated SYCL library SHA-256 `51e34041dba8e64d7fb93b768f03955bcdc1d12867c8f3e7752d0ff3b29afe94`.
@@ -518,6 +539,44 @@ into 40.216 ms down, 29.479 ms up and 16.081 ms gate. These unions do not overla
 in this trace, but may in others. Census 46 alone accounts for 24.961 ms. This is
 not worker pickup latency or time waiting for a device marker. The timestamps do
 not tell us whether the submitter was running or descheduled.
+
+### Matched Shift gate observations (`uao4`)
+
+B70, build `52f80ecb41`, same Shift input and 64-step settings as pickup. Force
+`GGML_SYCL_QUEUE_PROFILING=1` on **both** arms. Record `MOE_IDS_COPY_TRACE=3` then
+replay its targets with `=4`. Both guards VALID, both pairs of exits zero, sampled
+backing peaks 75.35 / 77.95 GiB. All 64 × 248320 logits matched byte for byte
+(SHA-256 `74ceee71ea5e43699845fc7e3b31f846d2e587df69d105a8fa30aee2b04f0298`).
+Both reported 4501 evictions and admissions each, 188 ring / 47 CPU layer-batches,
+2784 windows and zero misses. `sycl-decode-edges.py --skip 4 --details FILE` with
+`--require-gate-probes` on replay: all 59 × 144 job row counts matched. All 2832
+gates joined by exact host submit stamp and layer; one activation staging run and
+one lease dependency each. No dropped probes.
+
+| In-order observer interval | Median / p95 µs |
+| --- | ---: |
+| First observer submit to compute-tail mark | 376.823 / 4202.240 |
+| Tail to activation mark | 8.854 / 10.104 |
+| Activation to ID mark | 1.146 / 1.875 |
+| ID to lease mark | 0.937 / 1.042 |
+| Lease to input-marker mark | 0.729 / 0.833 |
+
+The largest interval comes **before** the copy marks, even excluding layer 1
+(375 µs median), including gates with zero CPU rows (374.635 µs, 65 gates outside
+layer 1). The first interval includes queue backlog and observer scheduling. These
+are gaps between completion bounds, not component runtimes. Do not subtract them
+from host times. On the host, mean exposed gate input time fell from 19.155 to
+11.842 ms but pre-submit time rose from 12.687 to 22.857 ms; residual wall gaps
+were 37.881 / 39.355 ms. Host contention and the observer perturb the comparison.
+No speed claim or evidence for removing the marker, lease or scheduler fences.
+The private fixture rebuild overlapped part of the control load, not its decode.
+
+Same SYCL library `ed88e5ad92d803616416c6332f70342e6f34af81b1b8c91738a034cd70ac655b`,
+default switches: B70 Mistral counted through 10; B50 GPT-OSS returned one exact
+`1, 2, 3, 4, 5` answer line with its embedded template, medium effort and zero budget.
+Both guards VALID, inner and outer exits zero. These are correctness controls only.
+
+### Conversion and allocation checks
 
 The rebuilt `test-moe-pp-batched-dequant --iq4-nl-bench` also passed on B70 (guard VALID,
 exits zero): all 12 parity checks including both 68-expert shapes and 129-expert tail.
