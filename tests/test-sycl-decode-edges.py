@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host-only fixtures for scripts/sycl-decode-edges.py; no SYCL runtime required."""
+import re
 import runpy
 import unittest
 from pathlib import Path
@@ -23,6 +24,20 @@ TRACE = ['[MOE-SPLIT] thread=8 backend=SYCL0 split=2 tail=mul-1 submit_end_ns=11
          '[MOE-SYNC] thread=8 backend=SYCL0 site=copy_src split=3 begin_ns=1135000 end_ns=1195000 '
          'input=mul-1 consumer=conv-1 alias=unknown slot=0', *CENSUS,
          '[MOE-JOB-CLOCK] token=4 thread=8 t0_ns=1000000', *JOBS]
+
+
+def set_rows(source=0, alias='distinct_buffers', reuse=3, driver=40):
+    def sync(site, backend, a, b):
+        return (f'[MOE-SYNC] thread=8 backend={backend} site={site} split=1 slot=0 '
+                f'begin_ns={a} end_ns={b} input=k_view source_split={source} '
+                f'consumer=cache_idx_k_l3 op=SET_ROWS alias={alias} view=1 user=0')
+
+    return ['[MOE-SPLIT] thread=8 backend=SYCL0 split=0 tail=other submit_end_ns=1100000',
+            sync('slot_reuse', 'CPU', 1135000 - reuse * 1000, 1135000),
+            TRACE[1].replace('1190000', str(1150000 + driver * 1000)), TRACE[2],
+            sync('copy_src', 'SYCL0', 1135000, 1155000 + driver * 1000),
+            sync('copy_dst', 'CPU', 1295000, 1297000),
+            '[MOE-SPLIT] thread=8 backend=CPU split=1 tail=cache_idx_k_l3 submit_end_ns=1300000', *TRACE[4:]]
 
 
 class DecodeEdges(unittest.TestCase):
@@ -68,6 +83,93 @@ class DecodeEdges(unittest.TestCase):
         self.assertEqual((group['op'], group['calls'], group['driver_us']), ('SET_ROWS', .5, 20))
         self.assertEqual(group['gate_us'], 5)
         self.assertEqual(script['edge_totals']([{'edges': []}]), [])
+
+    def readiness(self, lines):
+        analyze = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))['analyze']
+        row, = analyze(lines, skip=0, producer_readiness=True)
+        edge, = row['edges']
+        return edge['readiness']
+
+    def test_set_rows_source_bound_is_not_slot_reuse_or_device_time(self):
+        self.assertNotIn('readiness', self.analyze(set_rows())[0]['edges'][0])
+        for reuse, driver in [(3, 40), (30, 40), (3, 120)]:
+            r = self.readiness(set_rows(reuse=reuse, driver=driver))
+            self.assertEqual((r['status'], r['destination_backend']), ('bounded', 'CPU'))
+            self.assertEqual((r['source_submit_ns'], r['source_completion_upper_ns']),
+                             (1100000, 1150000 + driver * 1000))
+            self.assertEqual((r['slot_reuse_us'], r['copy_src_us'], r['copy_dst_us']), (reuse, driver + 20, 2))
+            for k in ('bytes', 'copy_us', 'last_use_ns', 'device_us'):
+                self.assertIsNone(r[k])
+
+    def test_set_rows_never_substitutes_latest_submit_or_infers_lifetime(self):
+        for alias in ('same_addr', 'same_buffer', 'unknown'):
+            r = self.readiness(set_rows(alias=alias))
+            self.assertIsNone(r['last_use_ns'])
+            self.assertIsNone(r['copy_us'])
+        lines = [s.replace('split=1 ', 'split=2 ') for s in set_rows()]
+        lines.insert(1, TRACE[0].replace('split=2', 'split=1'))
+        r = self.readiness(lines)
+        self.assertEqual(r['source_submit_ns'], 1100000)
+        self.assertIsNone(r['source_completion_upper_ns'])
+        self.assertNotEqual(r['status'], 'bounded')
+        # A leaf, a wrong backend, a missing submission and an unmatched CPU slot must not qualify.
+        for lines in (set_rows(-1), set_rows()[1:], set_rows()[:1] + set_rows()[2:],
+                      [s.replace('submit_end_ns=1100000', '') for s in set_rows()],
+                      [s.replace('submit_end_ns=1300000', '') for s in set_rows()],
+                      [set_rows()[0].replace('SYCL0', 'SYCL1'), *set_rows()[1:]],
+                      [s.replace('slot_reuse split=1 slot=0', 'slot_reuse split=1 slot=1') for s in set_rows()]):
+            with self.subTest(lines=lines):
+                r = self.readiness(lines)
+                self.assertNotEqual(r['status'], 'bounded')
+                self.assertIsNone(r['source_completion_upper_ns'])
+        self.assertIsNone(self.readiness(set_rows()[:1] + set_rows()[2:])['slot_reuse_us'])
+        for old, new in [('fence=event', 'fence=stream'), ('input=k_view', 'input=-'),
+                         ('slot=0', 'slot=-1'), ('user=0', 'user=1'), ('slot=0', ''),
+                         ('source_split=0', ''), ('consumer=cache_idx_k_l3', 'consumer=-')]:
+            with self.subTest(old=old, new=new):
+                r = self.readiness([s.replace(old, new) for s in set_rows()])
+                self.assertNotEqual(r['status'], 'bounded')
+                self.assertIsNone(r['source_completion_upper_ns'])
+
+    def test_set_rows_does_not_join_reused_slot_across_graph_wrap(self):
+        # Old slot_reuse belongs to another graph. Same labels and split IDs do not make it current.
+        stale = ['[MOE-SPLIT] thread=8 backend=SYCL0 split=0 tail=other submit_end_ns=900000',
+                 set_rows()[1].replace('1132000', '910000').replace('1135000', '920000'),
+                 '[MOE-SPLIT] thread=8 backend=CPU split=1 tail=cache_idx_k_l3 submit_end_ns=950000']
+        r = self.readiness(stale + set_rows()[:1] + set_rows()[2:])
+        self.assertEqual(r['status'], 'incomplete_destination')
+        self.assertIsNone(r['slot_reuse_us'])
+        self.assertIsNone(r['source_completion_upper_ns'])
+
+    def test_scheduler_cannot_overwrite_or_hide_a_source_fence(self):
+        analyze = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))['analyze']
+        first = set_rows()[:7]
+        second = [re.sub(r'(?<=_ns=)\d+', lambda m: str(int(m[0]) + 500000), line)
+                  for line in set_rows()[:7]]
+        tail = [s.replace('B8=1/', 'B8=2/') for s in TRACE[4:]]
+        rows = analyze(first + second + tail, skip=0, producer_readiness=True)
+        self.assertEqual(len(rows[0]['edges']), 2)
+        for bad in [first[4].replace('op=SET_ROWS', ''), first[4].replace('op=SET_ROWS', 'op=ADD'),
+                    first[4].replace('op=SET_ROWS', 'op=-'), first[4] + ' driver_us=-4000',
+                    first[4] + ' fence=event', first[4] + ' readiness=bounded']:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                altered = [s.replace('fence=event', 'fence=stream') for s in first]
+                altered[4] = bad
+                analyze(altered + second + tail, skip=0, producer_readiness=True)
+
+    def test_set_rows_rejects_unmatched_or_failed_evidence_even_after_close(self):
+        lines = set_rows()
+        for bad in (lines + ['[SYCL-ASYNC-FAILURE] device 0: graph_compute'],
+                    lines + ['[SYCL-SYNC-DIAG] failed drain on device 0'],
+                    [s.replace('SYCL0 site=copy_src', 'SYCL1 site=copy_src') for s in lines],
+                    [s.replace('begin_ns=1135000', 'begin_ns=1140001') for s in lines],
+                    [s.replace('begin_ns=1295000', 'begin_ns=1298000') for s in lines],
+                    [s.replace('submit_end_ns=1300000', 'submit_end_ns=1296000') for s in lines],
+                    [s.replace('submit_end_ns=1100000', 'submit_end_ns=1133000') for s in lines],
+                    [s.replace('source_split=0', 'source_split=2 source_split=0') for s in lines],
+                    lines[:4] + lines[5:], lines[:4] + [lines[4]] + lines[4:], TRACE):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.readiness(bad)
 
     def test_b8_join_and_residual(self):
         row, = self.analyze(TRACE)

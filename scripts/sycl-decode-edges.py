@@ -10,6 +10,12 @@ backend, not necessarily the tensor producer. A successful wait's end_ns is an
 upper bound on completion, NOT a device timestamp or a removable stall. Reaper,
 compute, waits and job gaps overlap; never add them. An absent host job does not
 prove a device-only layer was idle. The last, still-open census is not scored.
+
+--producer-readiness joins SET_ROWS source waits to the scheduler's source
+split and first computed reader. 'bounded' means only that a successful graph
+wait bounds completion from above on the host. A view or distinct buffers say
+nothing about storage lifetime. Slot reuse and destination sync are separate
+host calls; none of these intervals measures a transfer or device service.
 """
 import argparse
 import json
@@ -180,7 +186,80 @@ def gate_probe(fields):
     return result
 
 
-def analyze(lines, skip=4, *, require_gate_probes=False):
+def classify_set_rows(records):
+    """Join within one submitter's split sequence, which may wrap inside a census."""
+    submitted = {}
+    copies = defaultdict(dict)
+    operations = defaultdict(set)
+    previous_end = 0
+    for f, edge in records:
+        split = int(f['split'])
+        if 'site' in f:
+            # The copy name alone can repeat across slots, views and graph runs.
+            key = tuple(f.get(k) for k in ('split', 'slot', 'source_split', 'input', 'consumer', 'alias', 'view', 'user'))
+            # Check all three sites before filtering. An inconsistent copy_src
+            # operation must not silently remove a SET_ROWS wait from the census.
+            operations[key].add(f.get('op'))
+            if 'SET_ROWS' in operations[key] and len(operations[key]) != 1:
+                raise ValueError(f'conflicting SET_ROWS operations {key}')
+            if f.get('op') != 'SET_ROWS':
+                continue
+            group = copies[key]
+            if f['site'] in group:
+                raise ValueError(f'ambiguous SET_ROWS {key}')
+            a, b = int(f['begin_ns']), int(f['end_ns'])
+            if not 0 < a <= b or previous_end > a:
+                raise ValueError(f'invalid SET_ROWS timestamps {key}')
+            previous_end = b
+            group[f['site']] = (f['backend'], edge, (b - a) / 1000)
+            continue
+
+        # MOE-SPLIT is emitted after this split's input fences and graph submission.
+        submit_end = int(f['submit_end_ns']) if 'submit_end_ns' in f else None
+        if submit_end is not None:
+            if submit_end <= 0 or submit_end < previous_end:
+                raise ValueError(f'invalid split submission time {split}')
+            previous_end = submit_end
+        if submitted and split <= next(reversed(submitted)):
+            submitted.clear()
+        for key, group in copies.items():
+            if 'copy_src' not in group:
+                continue
+            backend, wait, _ = group['copy_src']
+            if not backend.startswith('SYCL'):
+                continue
+            if not wait:
+                raise ValueError(f'unmatched SET_ROWS source wait {key}')
+            source = int(wait.get('source_split', -1))
+            source_backend, stamp = submitted.get(source, (None, None))
+            if source_backend != backend:
+                stamp = None
+            destination = f['backend'] if int(wait['split']) == split else None
+            if (any(wait.get(k) in (None, '', '-') for k in ('input', 'consumer')) or
+                    int(wait.get('slot', -1)) < 0 or wait.get('user') != '0' or wait.get('view') not in ('0', '1') or
+                    wait.get('alias') not in ('same_addr', 'same_buffer', 'distinct_buffers', 'unknown')):
+                status = 'incomplete_identity'
+            elif (destination != 'CPU' or submit_end is None or list(group) != ['slot_reuse', 'copy_src', 'copy_dst'] or
+                  any(group[k][0] != destination for k in ('slot_reuse', 'copy_dst'))):
+                status = 'incomplete_destination'
+            elif source < 0 or source >= split or stamp is None:
+                status = 'unknown_source'
+            elif (wait['fence'] != 'event' or wait['producer_split'] != source or
+                  int(wait['submit_end_ns']) != stamp):
+                status = 'unconfirmed_event'
+            else:
+                status = 'bounded'
+            wait['readiness'] = dict(status=status, destination_backend=destination, source_submit_ns=stamp,
+                                     source_completion_upper_ns=int(wait['end_ns']) if status == 'bounded' else None,
+                                     bytes=None, copy_us=None, last_use_ns=None, device_us=None)
+            for site in ('slot_reuse', 'copy_src', 'copy_dst'):
+                wait['readiness'][site + '_us'] = group[site][2] if site in group else None
+        copies.clear()
+        operations.clear()
+        submitted[split] = f['backend'], submit_end
+
+
+def analyze(lines, skip=4, *, require_gate_probes=False, producer_readiness=False):
     """Join by host interval containment, not textual adjacency or relative device clocks."""
     closed, expected, clocks = {}, {}, {}
     probes: dict[int, dict[str, str]] = {}
@@ -191,14 +270,29 @@ def analyze(lines, skip=4, *, require_gate_probes=False):
     host_inputs: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
     last: dict[tuple[str, str], dict[str, str]] = {}
     pending: dict[tuple[str, str], dict[str, Any]] = {}
+    records = defaultdict(list)
     for line in lines:
+        if producer_readiness and ('[SYCL-ASYNC-FAILURE]' in line or '[SYCL-SYNC-DIAG]' in line):
+            raise ValueError(f'failed synchronization: {line.strip()}')
         if '[MOE-GATE-DROP]' in line:
             raise ValueError('gate observer dropped evidence; cannot qualify this capture')
         match = TAGS.search(line)
         if not match:
             continue
         tag, fields = match.groups()
-        f = dict(re.findall(r'(\w+)=([^\s]*)', fields))
+        pairs = re.findall(r'(\w+)=([^\s]*)', fields)
+        f = dict(pairs)
+        if producer_readiness and tag in ('MOE-SPLIT', 'MOE-SYNC', 'MOE-B8') and len(f) != len(pairs):
+            raise ValueError(f'duplicate field in {tag}')
+        if producer_readiness and tag == 'MOE-SYNC':
+            # Scheduler fields are merged into B8 records. Never let them supply
+            # a fence, timestamps from the driver, or a derived verdict.
+            allowed = {'thread', 'backend', 'site', 'split', 'slot', 'begin_ns', 'end_ns', 'input',
+                       'source_split', 'consumer', 'op', 'alias', 'view', 'user'}
+            if f.keys() - allowed or (f['site'] == 'copy_src' and not f.get('op')):
+                raise ValueError('invalid scheduler attribution fields')
+        if producer_readiness and tag == 'MOE-B8' and 'readiness' in f:
+            raise ValueError('unexpected B8 readiness verdict')
         token = int(f.get('token', -1))
         if tag == 'MOE-GATE-PROBE':
             stamp = int(f['host_submit_ns'])
@@ -250,6 +344,8 @@ def analyze(lines, skip=4, *, require_gate_probes=False):
             key = f['thread'], f['backend']
             if tag == 'MOE-SPLIT':
                 last[key] = f
+                if producer_readiness:
+                    records[f['thread']].append((f, None))
             elif tag == 'MOE-B8':
                 a, d, b = (int(f[k]) for k in ('begin_ns', 'driver_ns', 'end_ns'))
                 if not a <= d <= b:
@@ -270,7 +366,14 @@ def analyze(lines, skip=4, *, require_gate_probes=False):
                     wait.update({k: v for k, v in f.items() if k not in ('begin_ns', 'end_ns')})
                     if reads:
                         wait['host_inputs'] = reads
+                else:
+                    wait = None
+                if producer_readiness and f['site'] in ('slot_reuse', 'copy_src', 'copy_dst'):
+                    records[f['thread']].append((f, wait))
 
+    if producer_readiness:
+        for thread in {thread for thread, _ in clocks.values()}:
+            classify_set_rows(records[thread])
     result = []
     for token in list(closed)[skip:]:
         if token not in expected or sorted(jobs[token]) != list(range(expected[token])):
@@ -302,6 +405,13 @@ def analyze(lines, skip=4, *, require_gate_probes=False):
         raise ValueError('no closed censuses after warm-up')
     if require_gate_probes and not any('gate_probe' in j for r in result for j in r['jobs_detail']):
         raise ValueError('no scored gate probes after warm-up')
+    if producer_readiness:
+        scored = [e for row in result for e in row['edges']]
+        if any(e['site'] == 'unattributed' or (e['site'] == 'copy_src' and e.get('op') == 'SET_ROWS'
+                                               and 'readiness' not in e) for e in scored):
+            raise ValueError('unmatched wait or missing SET_ROWS consumer submission')
+        if not any('readiness' in e for e in scored):
+            raise ValueError('no scored SET_ROWS source waits')
     return result
 
 
@@ -326,6 +436,7 @@ def main():
     parser.add_argument('--skip', type=int, default=4, help='discard first N readback censuses (default 4)')
     parser.add_argument('--details', help='write one JSON line per closed census, with individual waits and gaps')
     parser.add_argument('--rank-edges', action='store_true', help='show per-census fence costs by input and consumer')
+    parser.add_argument('--producer-readiness', action='store_true', help='report SET_ROWS host completion bounds')
     parser.add_argument('--gate-controls', action='store_true', help='group adjacent gate gaps by zero-row triplets')
     parser.add_argument('--require-gate-probes', action='store_true', help='require level 4 evidence on scored gates')
     parser.add_argument('--submit-tail-us', type=int, help='show censuses above this pre-submit union, by destination kind')
@@ -335,7 +446,8 @@ def main():
     if args.submit_tail_us is not None and args.submit_tail_us < 0:
         parser.error('--submit-tail-us must be nonnegative')
     try:
-        rows = analyze(args.log, args.skip, require_gate_probes=args.require_gate_probes)
+        rows = analyze(args.log, args.skip, require_gate_probes=args.require_gate_probes,
+                       producer_readiness=args.producer_readiness)
         tails = submit_tails(rows, args.submit_tail_us) if args.submit_tail_us is not None else []
     except (KeyError, ValueError) as err:
         parser.error(f'invalid trace: {err}')
@@ -382,6 +494,15 @@ def main():
         for (previous, current), gaps in sorted(groups.items()):
             print(f'gate prev_zero={previous} current_zero={current} n={len(gaps)} '
                   f'mean_us={statistics.mean(gaps):.2f} median_us={statistics.median(gaps):.2f}')
+    if args.producer_readiness:
+        print('SET_ROWS host waits only; no transfer, device time, last use or removable wait inferred.')
+        for row in rows:
+            for edge in row['edges']:
+                if 'readiness' in edge:
+                    fields = ('token', 'backend', 'source_split', 'input', 'split', 'consumer', 'slot',
+                              'alias', 'view', 'fence', 'gate_us', 'driver_us')
+                    print('SET_ROWS', *(f'{k}={edge.get(k, "?")}' for k in fields),
+                          *(f'{k}={v if v is not None else "?"}' for k, v in edge['readiness'].items()))
     if args.rank_edges:
         for group in edge_totals(rows):
             print('edge', ' '.join(f'{k}={v:.3f}' if isinstance(v, float) else f'{k}={v}' for k, v in group.items()))
