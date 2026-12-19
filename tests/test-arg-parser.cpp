@@ -19,7 +19,8 @@
 #undef NDEBUG
 #include <cassert>
 
-static void test(void) {
+static void test(const char * executable) {
+    (void) executable;
     common_params params;
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,
@@ -484,23 +485,15 @@ static void test(void) {
 
 #ifndef _WIN32
     // --help and --version stay metadata-only with -c given: they exit inside the parse, so nothing after it (the
-    // model parameters, the load) runs. Each runs in a child, because both call exit(0).
+    // model parameters, the load) runs. Exec a fresh parser: fork alone inherits the logger's
+    // queue but not its worker, so --help can block forever in common_log_flush.
     for (const char * flag : { "--help", "--version" }) {
-        // the child inherits unflushed stdio buffers and would print them again on exit
-        fflush(stdout);
-        fflush(stderr);
         const pid_t pid = fork();
         assert(pid >= 0);
         if (pid == 0) {
-            alarm(30);  // a child that hangs on its way out (e.g. joining a logger thread) dies, and the assert fires
-            if (freopen("/dev/null", "w", stdout) == nullptr || freopen("/dev/null", "w", stderr) == nullptr) {
-                _exit(2);
-            }
-            common_params            meta_params;
-            std::vector<std::string> meta_argv = { "binary_name", "-c", "2048", flag };
-            common_params_parse(meta_argv.size(), list_str_to_char(meta_argv).data(), meta_params,
-                                LLAMA_EXAMPLE_COMMON);
-            _exit(3);  // the parse returned instead of exiting
+            alarm(30);
+            execlp(executable, executable, "--test-metadata", flag, static_cast<char *>(nullptr));
+            _exit(2);  // exec failed
         }
         int status = 0;
         assert(waitpid(pid, &status, 0) == pid);
@@ -657,9 +650,20 @@ static void test(void) {
     printf("test-arg-parser: all tests OK\n\n");
 }
 
-int main(void) {
+int main(int argc, char ** argv) {
     try {
-        test();
+        if (argc == 3 && std::string(argv[1]) == "--test-metadata") {
+            if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) {
+                return 2;
+            }
+            common_params params;
+            char          ctx[]  = "-c";
+            char          size[] = "2048";
+            char *        args[] = { argv[0], ctx, size, argv[2], nullptr };
+            common_params_parse(4, args, params, LLAMA_EXAMPLE_COMMON);
+            return 3;  // the parse returned instead of exiting
+        }
+        test(argv[0]);
     } catch (std::exception & e) {
         fprintf(stderr, "test-arg-parser: exception: %s\n", e.what());
         return 1;
