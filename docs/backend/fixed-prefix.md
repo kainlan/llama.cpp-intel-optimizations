@@ -125,7 +125,7 @@ captures before scratch cleanup. Compare **offline** after the replay:
 python3 scripts/compare-fixed-prefix.py "$REF" "$OUT" > "$OUT.compare.json"
 ```
 
-Exit 0: numerically equal observed values (signed zeros compare equal). 1: observed drift,
+By default, exit 0: numerically equal observed values (signed zeros compare equal). 1: observed drift,
 not necessarily a greedy flip. 2: invalid or unmatched evidence. Do not score divergence or
 weaken acceptance for near ties. Read `first_flip` and that step's two ranked IDs, logits,
 margins and full-vocab max/RMS delta. Step 0 predicts the first continuation; `position` is
@@ -134,6 +134,67 @@ first differing observed step/layer (zero-based), not a causal attribution. Each
 its earliest differing residual and ranked route. Residuals cover only the final token of
 prefill and each decode position. Prompt route IDs cover earlier positions too, not host/device
 execution or expert weights. Null with `layers_observed=false` means unavailable.
+
+## Strict same-placement checks (`Q4R A0`)
+
+For a new matched pair, archive an `evidence.json` alongside each `manifest.json`.
+The capture binary does not create this sidecar. The measurement owner records these
+six fields from the run artifacts, not from the other arm. Use lowercase hexadecimal
+SHA-256 digests of the following inputs; keep the inputs for independent review:
+
+| Field | Input |
+| --- | --- |
+| `manifest` | This arm's exact `manifest.json` bytes (the two manifests normally differ). |
+| `prompt` | Original prompt file bytes, in addition to the token comparison. |
+| `shards` | Nonempty JSON array of individual GGUF digests in shard order. |
+| `build` | Sorted digest list of the executable and loaded libraries, by basename, without absolute paths. |
+| `placement` | Final per-layer expert IDs, KV tier, ring geometry, compute and scratch reservations, not an early provisional plan or just totals. |
+| `instrumentation` | Card, driver, tracing, callbacks and profiler settings, excluding the predeclared treatment. |
+
+For the last two fields hash canonical UTF-8 JSON (sorted keys, compact separators,
+no newline). For `build` use one `digest`, two spaces, `basename`, LF per file.
+The comparator checks digest format and agreement, not the truth of the submitted
+measurements. Missing artifacts are a blocked comparison. Do not invent digests,
+copy a sidecar or omit an expected placement change to get a match. Intentional
+placement experiments require their own controls and are not same-placement evidence.
+
+```bash
+python3 scripts/compare-fixed-prefix.py "$REF" "$OUT" --qualify "$MODE"
+cmp "$REF/rows.bin" "$OUT/rows.bin"
+```
+
+`--qualify` checks the requested mode and requires byte equality of every observed
+binary (`exact_files`), including signed zeros. Byte drift exits 1 even if the numeric
+deltas are zero. Missing or unmatched evidence exits 2. `layers` and `prefill` require
+both prompt route histories. `plain` checks logits but **cannot certify routes**;
+collect separate matched route evidence. None of these checks qualifies speed.
+
+### Historical B70 grouped control (`ra16`)
+
+[Grouped result](data/qwen-tp42-qualification.md#reuse-host-q8-row-tiles-ra16),
+Qwen4-35B-A3B-Unbound v1.2 Q8_0, two shards, `code-2k.txt`, plain,
+`-n 128 --seed 42 --temp 0 -no-cnv --no-display-prompt -t 4 -tb 16`, no `-c`,
+1,766 prompt tokens, context 1,048,576, batch 2,048, ubatch 512. B70 only,
+`ZES_ENABLE_SYSMAN=1`, `GGML_SYCL_OP_TIMEOUT_MS=180000`, `LLAMA_GRAPH_RESULT_DEBUG=0`,
+`GGML_SYCL_MOE_PP_Q8_0_HYBRID=1`, `GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=1`,
+`GGML_SYCL_F16_DOT4=capture`, `GGML_SYCL_CPU_Q8_ROW_GROUPS=1`, `GGML_CPU_FA_F16_ROWS=1`,
+`LLAMA_QWEN4_PLE_OVERLAP=1`. No CPU Q8 DOT4, spread or swap.
+
+Archived SHA-256 values from `tp42-ra16/logs/grouped.{run,hashes}`:
+
+```text
+30a9430524da628c979d9a8d2b03d18625e420901af116ea89e630e040b606c6  code-2k.txt
+7c63ba94f80744b3905b90f065caac117389527b7d4b8068a09f4818a0b01fdf  rows.bin
+760ff730df508f1e44b574acb6f1e0964fe54b5dd1d7f32f4fcccc48db0560df  test-fixed-prefix
+13f082cb477e51e031804953620cefe7a52fa2b4d8638b81ddbcf1ad700d2c8e  libggml-sycl.so
+2fad32cff56235834a48d8fa2278f9893f90e259794ba1b830befb96db04f8b8  libggml-cpu.so
+24d535ef305b10a41b975ab38f6246ccb998ee559bb905cf916fc2e2bbbeca55  libggml-base.so
+8a47c5506036fa43aef66d37952a1858294cde4eee4e984686c070186abc59df  libllama.so
+```
+
+These historical hashes are not a complete sidecar or a new reference run.
+
+## Capture format
 
 `manifest.json` v1 contains the settings, exact prompt, EOG set, target and greedy IDs.
 `rows.bin` is little-endian, one row per prediction: `vocab` float32 logits followed for
