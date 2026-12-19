@@ -407,7 +407,15 @@ The pickup stamp reuses `t_start` in `CpuExpertPool::submit_batch`; `inputs_read
 native signal call. None is a device completion clock. Next isolate producer, copy and
 marker delay with external dependent markers, not a new submitter wait. Preserve last-use
 and failure propagation. Compare only matched, numerically exact pairs before changing
-scheduling. The 9 censuses with >1 ms before submission merit separate tail analysis.
+scheduling.
+
+`--submit-tail-us 1000` on that same `pickup.err` isolates the time **before** job
+submission, excluding all intervals covered by the first gate. Nine of 59 censuses
+account for 85.776 of 86.598 ms (99.1%); 45 have zero. The nine split by destination
+into 40.216 ms down, 29.479 ms up and 16.081 ms gate. These unions do not overlap
+in this trace, but may in others. Census 46 alone accounts for 24.961 ms. This is
+not worker pickup latency or time waiting for a device marker. The timestamps do
+not tell us whether the submitter was running or descheduled.
 
 The rebuilt `test-moe-pp-batched-dequant --iq4-nl-bench` also passed on B70 (guard VALID,
 exits zero): all 12 parity checks including both 68-expert shapes and 129-expert tail.

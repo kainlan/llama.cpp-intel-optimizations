@@ -126,6 +126,21 @@ class DecodeEdges(unittest.TestCase):
         self.assertEqual(script['gate_controls'](self.analyze(altered)), [])
         self.assertEqual(script['gate_controls'](self.analyze(TRACE)), [])
 
+    def test_submit_tails_union_by_destination_and_remove_first_gate_time(self):
+        script = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))
+        # First gate covers [10,110]. The two up gaps overlap it and each other.
+        jobs = [job(0, 0, 'down', 0, 5, 10, 10), job(1, 1, 'gate', 15, 110, 130, 130),
+                job(2, 1, 'up', 160, 165, 170, 170), job(3, 1, 'down', 10, 20, 25, 30),
+                job(4, 2, 'up', 150, 175, 185, 190), job(5, 2, 'down', 210, 212, 220, 220)]
+        row, = self.analyze([CENSUS[0].replace('B8=1', 'B8=0'), CENSUS[1].replace('=4 stamped=4', '=6 stamped=6'),
+                             *jobs])
+        self.assertEqual(row['residual_before_submit_us'], 70)
+        self.assertEqual(script['submit_tails']([row], 70), [])
+        self.assertEqual(script['submit_tails']([row], 69), [(4, 70, {'up': 50, 'down': 20})])
+        incomplete, = self.analyze([s.replace('signal=150us', 'signal=-') for s in TRACE])
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            script['submit_tails']([incomplete], 1000)
+
     def test_missing_signal_does_not_bridge(self):
         row, = self.analyze([s.replace('signal=150us', 'signal=-') for s in TRACE])
         self.assertEqual((row['missing_pairs'], row['residual_us']), (1, 10))

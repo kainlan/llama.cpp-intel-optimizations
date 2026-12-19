@@ -115,6 +115,31 @@ def job_chain(jobs, waits):
     }
 
 
+def submit_tails(rows, threshold_us):
+    """Expose long pre-submit unions separately from worker pickup and input waits.
+
+    Like job_chain, subtract the first gate's entire interval even from other jobs.
+    Per-kind unions may overlap; the census total is not their sum.
+    """
+    tails = []
+    for row in rows:
+        if row['missing_pairs'] or row['incomplete_jobs']:
+            raise ValueError(f"incomplete jobs in census {row['token']}")
+        total = row['residual_before_submit_us']
+        if total <= threshold_us:
+            continue
+        first, spans = [], defaultdict(list)
+        for gap in row['gaps']:
+            start = gap['signal_us']
+            if gap['first_gate']:
+                first.append((start, gap['ready_us']))
+            elif gap['submit_lag_us'] > 0:
+                spans[gap['kind']].append((start, start + gap['submit_lag_us']))
+        by_kind = {k: length(v + first) - length(first) for k, v in spans.items()}
+        tails.append((row['token'], total, {k: v for k, v in by_kind.items() if v}))
+    return tails
+
+
 def gate_controls(rows):
     """Adjacent down-to-gate gaps, including overlap (zero). No job is not a zero-row job."""
     samples = []
@@ -259,11 +284,15 @@ def main():
     parser.add_argument('--details', help='write one JSON line per closed census, with individual waits and gaps')
     parser.add_argument('--rank-edges', action='store_true', help='show per-census fence costs by input and consumer')
     parser.add_argument('--gate-controls', action='store_true', help='group adjacent gate gaps by zero-row triplets')
+    parser.add_argument('--submit-tail-us', type=int, help='show censuses above this pre-submit union, by destination kind')
     args = parser.parse_args()
     if args.skip < 0:
         parser.error('--skip must be nonnegative')
+    if args.submit_tail_us is not None and args.submit_tail_us < 0:
+        parser.error('--submit-tail-us must be nonnegative')
     try:
         rows = analyze(args.log, args.skip)
+        tails = submit_tails(rows, args.submit_tail_us) if args.submit_tail_us is not None else []
     except (KeyError, ValueError) as err:
         parser.error(f'invalid trace: {err}')
     if args.details:
@@ -289,6 +318,10 @@ def main():
         driver = sum(e['driver_us'] for e in group) / len(rows)
         print(f'{site} {fence} calls/census={len(group)/len(rows):.2f} gate_us/census={gate:.2f} '
               f'driver_us/census={driver:.2f}')
+    if args.submit_tail_us is not None:
+        print(f'submit tails n={len(tails)}/{len(rows)} total_us={sum(t[1] for t in tails)}')
+        for token, total, by_kind in tails:
+            print(f'submit tail token={token} union_us={total}', *(f'{k}_us={v}' for k, v in sorted(by_kind.items())))
     if args.gate_controls:
         groups = defaultdict(list)
         for _, previous, current, gap in gate_controls(rows):
