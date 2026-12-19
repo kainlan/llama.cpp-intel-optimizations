@@ -276,8 +276,8 @@ PHASE_CAP_CALL = ("moe_pp_batched_phase_experts(pp_woq_arm ? active_count : f16_
 HALF_ELEMS = "const size_t half_elems = phase_experts * weight_elems;"
 PHASES_BUILD = "for (size_t begin = 0; begin < active_count; begin += phase_experts) {"
 PHASE_IDS = ("std::vector<int32_t> phase_ids; if (pp_stream_windowed) { "
-             "phase_ids.reserve(active_count); for (const pp_onednn_batched_expert & expert : active_experts) { "
-             "phase_ids.push_back(expert.expert_id); } }")
+             "phase_ids.reserve(active_count); for (size_t i = 0; i < active_count; ++i) { "
+             "phase_ids.push_back(active_experts[i].expert_id); } }")
 
 
 def claim_phase_is_a_window(sycl: str) -> bool:
@@ -291,6 +291,20 @@ def claim_phase_is_a_window(sycl: str) -> bool:
     return (lam.count(PHASE_CAP) == 1 and "const size_t phase_experts" not in lam
             and ordered(lam, WINDOWED, PHASE_CAP, HALF_ELEMS, PHASES_BUILD)
             and lam.count(PHASE_IDS) == 1 and ordered(lam, SORT, PHASE_IDS, PHASE_LOOP))
+
+
+def test_hybrid_suffix_is_owned_and_joined_before_scatter():
+    lam = body(norm(SYCL), EXEC_SIG)
+    assert ordered(lam, "hybrid_candidate = staged_dot && stream_call.op.q8_hybrid && !resident_count",
+                   "std::stable_sort(active_experts.begin(), active_experts.end()",
+                   "moe_pp_pack_row_table(", "hybrid_dst = reserved.output_owner;",
+                   "batched_scratch_claim.take_owners(reserved);", "task.weight_lease = e.lease;",
+                   "hybrid_first = hybrid_candidate ? prepare_hybrid() : 0;", "active_count = hybrid_first;",
+                   "mem_copy_async(hybrid_x, 0, hybrid_src.handle", "x = hybrid_x, y = hybrid_y",
+                   "hybrid_pool.submit_batch(", PHASES_BUILD, PHASE_LOOP, "ggml_sycl::pp_q8_dot(",
+                   "moe_cpu_job_join_on_queue(", "mem_copy_async(hybrid_dst, pack.slot_base_row[hybrid_first] * nb1",
+                   "pp_split_host_rows * nb1, *stream, { joined }", "k_copy_dst_from_packed(",
+                   "batched_scratch_claim.record(done);")
 
 
 def test_phase_is_a_window():

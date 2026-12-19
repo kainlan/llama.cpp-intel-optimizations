@@ -830,7 +830,59 @@ void test_graph_split_claims() {
 
 }  // namespace
 
+static void test_hybrid_layer() {
+    ggml_sycl::moe_stream_op op{};
+    op.n_tokens      = 512;
+    op.n_expert      = 256;
+    op.n_expert_used = 8;
+    ggml_sycl::moe_stream_layer_info li{};
+    li.n_host_experts = 256;
+    li.n_streamable   = 768;
+    for (auto role : { expert_tensor_role::GATE, expert_tensor_role::UP, expert_tensor_role::DOWN }) {
+        li.role_items[ggml_sycl::detail::moe_stream_role_slot(role)] = 256;
+    }
+    li.host_mix.emplace_back(GGML_TYPE_Q8_0, 1);
+    const auto eligible = [&]() {
+        return ggml_sycl::moe_stream_q8_hybrid_layer(li, op);
+    };
+    CHECK(!eligible());
+    op.q8_hybrid = true;
+    CHECK(eligible());
+    op.policy = moe_exec_policy::CPU;
+    CHECK(!eligible());
+    op.policy = moe_exec_policy::RING;
+    CHECK(!eligible());
+    op.policy   = moe_exec_policy::AUTO;
+    op.n_tokens = 230;
+    CHECK(!eligible());
+    op.n_tokens = 512;
+    --li.n_host_experts;
+    CHECK(!eligible());
+    ++li.n_host_experts;
+    --li.n_streamable;
+    CHECK(!eligible());
+    ++li.n_streamable;
+    auto & down = li.role_items[ggml_sycl::detail::moe_stream_role_slot(expert_tensor_role::DOWN)];
+    --down;
+    CHECK(!eligible());
+    ++down;
+    li.host_mix.emplace_back(GGML_TYPE_Q4_0, 1);
+    CHECK(!eligible());
+
+    const int32_t                        ids[] = { 7, 12, 9 };
+    ggml_sycl::moe_stream_window_request req{};
+    req.experts = ids;
+    req.n       = 2;
+    CHECK(req.matches_prediction({}));
+    CHECK(req.matches_prediction({ 7, 12 }));
+    CHECK(!req.matches_prediction({ 7, 9 }));
+    CHECK(!req.matches_prediction({ 7, 12, 9 }));
+    req.n = 3;
+    CHECK(!req.matches_prediction({ 7, 12 }));
+}
+
 int main() {
+    test_hybrid_layer();
     test_graph_split_claims();
     // ---- the stage table's key: (layer << 32) | (expert << 8) | role ----
     const uint64_t k = ggml_sycl::moe_stream_table_key(1, 5, expert_tensor_role::UP);

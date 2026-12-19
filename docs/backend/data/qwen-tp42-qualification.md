@@ -587,6 +587,54 @@ bounce, peak sampled backing below 12 GiB. Probe SHA-256
 `add1c24cc1cfa8355354b45e6b3748d00ec9e6a684a352314759fe4f5e616bca`;
 local archive `.codescout/measurements/tp42-6ev2/`. No model execution.
 
+### Concurrent Q8 prompt execution (`8hrs`)
+
+`GGML_SYCL_MOE_PP_Q8_0_HYBRID=1` runs the `6ev2` candidate in the model. It
+requires single-device AUTO, 512 tokens, top 8 of 256, and Q8_0 projections
+2048 × 512 or 512 × 2048. Only all-host gate/up/down layers chosen for the ring
+qualify. The mixed layer keeps its resident groups and CPU island. The final
+230-token batch and decode do not take this path.
+
+Sort by routed rows, breaking ties by expert ID. Send whole experts through the
+first 67% of rows to the device. Queue one full input copy for the CPU workers
+and run direct dots on the device prefix. Join the job before copying the packed
+CPU suffix back to the same output slot, then scatter both parts together. A split
+refused before submission leaves the full staged path intact. Across projections,
+check the predicted first window against the actual expert IDs: a changed CPU
+split is not a lost ring entry. The two regions keep their reader dependencies.
+
+B70 Qwen4-35B-A3B-Unbound Q8_0, `test-fixed-prefix` plain `code-2k.txt`, 1766
+prompt tokens, 128 predictions, `-t 4 -tb 4`, default context 1048576 with 10 KV
+layers on host. Each arm loaded once. Times after startup are cumulative from
+prefill; the last column is the median of the 127 later prediction intervals.
+
+| Arm | Startup s | First logits s | Through 32 / 128 s | Later median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Default CPU split (`5158975956`) | 133.753 | 8.949 | 11.386 / 17.102 | 59.660 |
+| Hybrid, no cross-role prefetch (prototype) | 131.065 | 7.660 | 10.112 / 15.867 | 59.870 |
+| Hybrid, checked prefetch | 127.177 | 8.289 | 10.786 / 16.743 | 61.977 |
+| Same, `GGML_SYCL_MOE_EXEC_DECLINE_LAYER=26` | 108.375 | 8.131 | 10.554 / 16.338 | 60.009 |
+
+Both hybrid variants streamed 4118 MiB across 39 ring / 31 CPU layer-batches,
+171 windows and 39 exposed. Checked prefetch removed all 2312 misses but did
+**not** improve measured wall time over the prototype. At layer 26's first gate,
+49 GPU experts handled 2746 rows, the CPU 1350. Forcing layer 26 to CPU reduced
+the ring count by three, to 36 ring / 34 CPU, 3624 MiB, 153 windows, zero misses.
+This tests a layer decline, not a mid-job failure. The default streamed nothing.
+
+All four matched all 31,784,960 reference logits byte for byte (`rows.bin`
+SHA-256 `7c63ba94f80744b3905b90f065caac117389527b7d4b8068a09f4818a0b01fdf`).
+Peak sampled backing was 23.10 / 23.66 / 25.07 / 27.90 GiB. Final SYCL library
+`50ddcd7a2fa01e31584de02fd0907882774686614caddf65862fe8b2ac11bba5` also passed
+B50 Mistral through 10 and GPT-OSS with one exact `1, 2, 3, 4, 5` answer line
+(embedded template, medium effort, zero reasoning budget). All six guards VALID,
+inner and outer exits zero. Local evidence: `.codescout/measurements/tp42-8hrs/`.
+
+**Keep opt-in.** The checked version reached first logits 0.660 s earlier (7.4%)
+and prediction 128 0.359 s earlier (2.1%) than the default in these runs. Startup
+and later intervals varied too. These are single observations, not a throughput
+baseline or evidence that a particular prefetch order or split is optimal.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load

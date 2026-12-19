@@ -41063,7 +41063,15 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
         const char * value = std::getenv("GGML_SYCL_MOE_EXEC_LATE_CLAIM");
         return value && std::strcmp(value, "1") == 0;
     }();
-    if (late_claim) {
+    static const bool hybrid = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_HYBRID");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    call.op.q8_hybrid = hybrid && call.op.policy == ggml_sycl::moe_exec_policy::AUTO && !call.plan->multi_device &&
+                        src0->type == GGML_TYPE_Q8_0 && call.op.n_expert == 256 && call.op.n_expert_used == 8 &&
+                        call.op.n_tokens == 512 &&
+                        ((src0->ne[0] == 2048 && src0->ne[1] == 512) || (src0->ne[0] == 512 && src0->ne[1] == 2048));
+    if (late_claim || call.op.q8_hybrid) {
         call.op.late_plan = call.plan;
     }
     ggml_sycl_moe_stream_set_window(call.op, ctx.device);
@@ -103135,11 +103143,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 return value && std::strcmp(value, "1") == 0;
             }();
             const bool staged_dot =
-                q8_dot_enabled && pp_stream_windowed && !pp_woq_arm && src0->type == GGML_TYPE_Q8_0 &&
-                src1->type == GGML_TYPE_F32 && ne00 == ne10 && ne10 > 0 && ne10 % QK8_0 == 0 &&
-                size_t(ne10 / QK8_0) <= ggml_sycl::pp_q8_max_blocks && ne11 > 0 && nb10 == sizeof(float) &&
-                nb11 % sizeof(float) == 0 && nb12 % sizeof(float) == 0 && ne0 == ne01 && ne0 > 0 &&
-                ggml_sycl::pp_q8_dot_supported(ggml_sycl_info().devices[ctx.device].xmx_caps, ne10 / QK8_0);
+                (q8_dot_enabled || stream_call.op.q8_hybrid) && pp_stream_windowed && !pp_woq_arm &&
+                src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && ne00 == ne10 && ne10 > 0 &&
+                ne10 % QK8_0 == 0 && size_t(ne10 / QK8_0) <= ggml_sycl::pp_q8_max_blocks && ne11 > 0 &&
+                nb10 == sizeof(float) && nb11 % sizeof(float) == 0 && nb12 % sizeof(float) == 0 && ne0 == ne01 &&
+                ne0 > 0 && ggml_sycl::pp_q8_dot_supported(ggml_sycl_info().devices[ctx.device].xmx_caps, ne10 / QK8_0);
 
             // The host experts of a split op (moe_pp_cpu_split::EXECUTOR_AND_ISLAND), set aside by the expert loop.
             // The list lives in this lambda: a decline drops it with its leases, and the per-expert path below then
@@ -103287,7 +103295,15 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                       [](const pp_onednn_batched_expert & a, const pp_onednn_batched_expert & b) {
                           return (a.row_end - a.row_begin) > (b.row_end - b.row_begin);
                       });
-            const size_t                           resident_count = resident_end - active_experts.begin();
+            const size_t resident_count   = resident_end - active_experts.begin();
+            const bool   hybrid_candidate = staged_dot && stream_call.op.q8_hybrid && !resident_count &&
+                                          !pp_split_host_rows && row_maps_total == 4096;
+            if (hybrid_candidate) {
+                // One full matrix per copy: send the most reused experts to the ring first.
+                std::stable_sort(active_experts.begin(), active_experts.end(), [](const auto & a, const auto & b) {
+                    return a.row_end - a.row_begin > b.row_end - b.row_begin;
+                });
+            }
             std::vector<size_t>                    rows_desc;
             std::vector<std::pair<size_t, size_t>> packed_row_spans;
             rows_desc.reserve(resident_count);
@@ -103411,7 +103427,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 }
             }
 
-            const size_t active_count          = active_experts.size();
+            size_t       active_count          = active_experts.size();
             size_t       weight_elems          = 0;  // f16-arm only: half-elements per expert weight slot
             size_t       f16_expert_bytes      = 0;  // f16-arm only: one expert's f16 matrix
             size_t       total_act_elems       = 0;
@@ -103596,6 +103612,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 return reject_batched(moe_pp_batched_refusal::SCRATCH_SLOT, "cache-slot");
             }
             batched_scratch_claim.activate(ctx.device, ring_depth, scratch_slot, reserved.generation, ctx.stream());
+            ggml_sycl::mem_handle hybrid_dst;
+            if (hybrid_candidate) {
+                hybrid_dst = reserved.output_owner;
+            }
             batched_scratch_claim.take_owners(reserved);
             if (reserved.weight_size < weight_bytes || reserved.activation_size < act_bytes ||
                 reserved.output_size < out_bytes) {
@@ -103634,6 +103654,111 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const auto out_base = [&](size_t slot) -> float * {
                 return batched_out + pack.slot_base_row[slot] * static_cast<size_t>(ne0);
             };
+            // The packed table covers all rows. Only its prefix needs ring windows. Until the entire CPU
+            // suffix is admitted, a refusal leaves the original all-dot path responsible for every row.
+            ggml_sycl_tensor_storage_handle hybrid_src{};
+            ggml_sycl::mem_handle           hybrid_x, hybrid_y;
+            std::vector<cpu_expert_task>    hybrid_tasks;
+            std::vector<sycl::event>        hybrid_inputs;
+            auto &                          hybrid_pool    = g_cpu_expert_pools[ctx.device];
+            auto                            prepare_hybrid = [&]() -> size_t {
+                if (!hybrid_pool.is_active() || !hybrid_dst.valid() || !stream->is_in_order() ||
+                    moe_cpu_job_stream_recording(*stream) || ne12 != 512 || src1->ne[3] != 1 ||
+                    (ne11 != 1 && ne11 != 8) || nb12 != size_t(ne11) * nb11 ||
+                    !ggml_sycl_ensure_tensor_storage_handle(src1, ctx.device, &hybrid_src, "Q8 hybrid", "src1") ||
+                    hybrid_src.owner != ctx.device) {
+                    return 0;
+                }
+                // The cache builds the slot from output_owner. Check its DMA extent before submitting any work.
+                const auto input_view  = hybrid_src.handle.resolve(ctx.device);
+                const auto output_view = hybrid_dst.resolve(ctx.device);
+                if (!input_view.ptr || !input_view.on_device || hybrid_src.view_offset > input_view.extent ||
+                    nb12 * ne12 > input_view.extent - hybrid_src.view_offset ||
+                    static_cast<const char *>(input_view.ptr) + hybrid_src.view_offset != src1_original ||
+                    !output_view.ptr || !output_view.on_device || output_view.extent < out_bytes) {
+                    return 0;
+                }
+                size_t first = 0;
+                while (first < active_count && pack.slot_base_row[first] * 100 < row_maps_total * 67) {
+                    ++first;
+                }
+                if (!first || first == active_count) {
+                    return 0;
+                }
+                const size_t cpu_rows = row_maps_total - pack.slot_base_row[first];
+                auto         staging  = [&](size_t bytes, const char * cohort) {
+                    ggml_sycl::alloc_request req{};
+                    req.queue            = stream;
+                    req.device           = ctx.device;
+                    req.size             = bytes;
+                    req.intent.role      = ggml_sycl::alloc_role::EXPERT_STAGING;
+                    req.intent.category  = ggml_sycl::runtime_category::HOST_COMPUTE;
+                    req.intent.cohort_id = cohort;
+                    req.intent.constraints.must_host_pinned = true;
+                    return ggml_sycl::unified_allocate(req);
+                };
+                hybrid_x    = staging(nb12 * ne12, "moe_pp_cpu_island_act");
+                hybrid_y    = staging(cpu_rows * nb1, "moe_pp_cpu_island_out");
+                auto pinned = [&](const ggml_sycl::mem_handle & h) {
+                    ggml_sycl::alloc_metadata owner{};
+                    return h.valid() && h.owner_metadata(&owner) && owner.device == ctx.device &&
+                           owner.tier == ggml_sycl::alloc_tier::HOST_PINNED &&
+                           owner.host_zone != ggml_sycl::host_zone_id::COUNT;
+                };
+                if (!pinned(hybrid_x) || !pinned(hybrid_y)) {
+                    return 0;
+                }
+                const auto * x = static_cast<const float *>(hybrid_x.resolve().ptr);
+                auto *       y = static_cast<float *>(hybrid_y.resolve().ptr);
+                if (!x || !y) {
+                    return 0;
+                }
+                hybrid_tasks.reserve(cpu_rows);
+                for (size_t i = first; i < active_count; ++i) {
+                    auto & e     = active_experts[i];
+                    auto   route = retained_prompt_group_route_for_expert(e.expert_id);
+                    if (route.kind != moe_expert_route_kind::HOST || route.actual_layout != GGML_LAYOUT_AOS ||
+                        !route.ptr || !route.lease.valid() || route.lease.resolve().on_device) {
+                        return 0;
+                    }
+                    e.ptr   = route.ptr;
+                    e.lease = std::move(route.lease);
+                    if (route.has_ready_event) {
+                        hybrid_inputs.push_back(route.ready_event);
+                    }
+                    for (size_t r = e.row_begin; r < e.row_end; ++r) {
+                        const auto &    m = row_maps_flat[r];
+                        cpu_expert_task task{};
+                        task.weight_host = e.ptr;
+                        task.act_host    = x + (m.i2 * ne11 + m.i1 % ne11) * ne10;
+                        task.output_host = y + hybrid_tasks.size() * ne0;
+                        task.type        = GGML_TYPE_Q8_0;
+                        task.K           = int(ne10);
+                        task.N           = int(ne0);
+                        if (r == e.row_begin) {
+                            task.weight_lease = e.lease;
+                        }
+                        hybrid_tasks.push_back(std::move(task));
+                    }
+                }
+                GGML_ASSERT(hybrid_tasks.size() == cpu_rows);
+                return first;
+            };
+            const size_t hybrid_first = hybrid_candidate ? prepare_hybrid() : 0;
+            if (hybrid_first) {
+                active_count       = hybrid_first;
+                pp_split_host_rows = hybrid_tasks.size();
+            } else if (hybrid_candidate) {
+                static std::atomic<bool> warned{ false };
+                if (!warned.exchange(true)) {
+                    GGML_LOG_WARN(
+                        "[MOE-Q8-HYBRID] not admitted: %s pool=%d dst=%d shape=%lld,%lld,%lld "
+                        "src_device=%d staging=%d,%d; keeping all staged dots\n",
+                        src0->name, int(hybrid_pool.is_active()), int(hybrid_dst.valid()), (long long) ne10,
+                        (long long) ne11, (long long) ne12, hybrid_src.owner, int(hybrid_x.valid()),
+                        int(hybrid_y.valid()));
+                }
+            }
             batched_scratch_claim.mark_used();
             // Every decline from here on follows device work this dispatch submitted (see pp_batched_submitted).
             pp_batched_submitted = true;
@@ -103721,8 +103846,20 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             std::vector<sycl::event>     gemm_events;
             pp_onednn_batched_lease_hold lease_hold(*stream, active_experts, gemm_events, batched_scratch_claim);
 
-            // The packed-row table's upload: the gather waits for it and the row map; the scatter runs after the
-            // gather on the in-order queue.
+            std::shared_future<void> hybrid_job;
+            if (hybrid_first) {
+                hybrid_inputs.push_back(ggml_sycl::mem_copy_async(hybrid_x, 0, hybrid_src.handle,
+                                                                  hybrid_src.view_offset, nb12 * ne12, *stream));
+                // Even on a later window refusal, the worker closure owns both host buffers to job completion.
+                auto inputs_ready = [events = std::move(hybrid_inputs), x = hybrid_x, y = hybrid_y]() {
+                    (void) x;
+                    (void) y;
+                    moe_cpu_job_wait_inputs_native(events, nullptr, 0);
+                };
+                hybrid_job = hybrid_pool.submit_batch(std::move(hybrid_tasks), std::move(inputs_ready)).share();
+            }
+
+            // The packed-row table's upload and the final scatter share the in-order stream.
             const sycl::event packed_rows_ready =
                 ggml_sycl_safe_memcpy(*stream, packed_rows_dev.get(), packed_rows.data(),
                                       packed_rows.size() * sizeof(ggml_sycl::moe_pp_packed_row), {});
@@ -103892,8 +104029,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
             // The gather: one launch fills every routed row of the node into its packed activation row, one
             // work-group per packed-row table entry (Inkling Task 25). The scatter below is batched the same way. The
-            // per-expert f16 dequant in the phase loop below is llama.cpp-cl5q's remaining half.
-            {
+            // direct Q8 readers consume FP32 rows, so an all-dot layer needs no FP16 gather.
+            if (!staged_dot || resident_count) {
                 sycl::range<3>          block_dims(1, 1, pp_copy_work_group_size(ne10));
                 sycl::range<3>          grid_dims(1, 1, packed_rows.size());
                 // llama.cpp-iikr (sycl-kernel-profiler extension cycle, final
@@ -104080,8 +104217,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             std::vector<int32_t> phase_ids;
             if (pp_stream_windowed) {
                 phase_ids.reserve(active_count);
-                for (const pp_onednn_batched_expert & expert : active_experts) {
-                    phase_ids.push_back(expert.expert_id);
+                for (size_t i = 0; i < active_count; ++i) {
+                    phase_ids.push_back(active_experts[i].expert_id);
                 }
             }
             std::array<std::vector<sycl::event>, 2> half_readers;
@@ -104259,7 +104396,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 // (ggml_swiglu_split(gate, up)), ggml's graph walk visits src[0] first, and SYCL reorders no graph. A
                 // model with no gate runs UP, DOWN, which the same mapping serves; a wrong order would cost misses=,
                 // not output. A fused GATE_UP's next role is DOWN, which the same mapping gives it (Inkling Task 29f2
-                // (llama.cpp-8rmg)). No window prefetches across layers: DOWN's last phase names none. Every role's
+                // (llama.cpp-8rmg)). No window prefetches across layers: DOWN's last phase names none. The hybrid
+                // split can change on refusal, so window_begin checks the predicted ids. Otherwise every role's
                 // phases are the same: one ids tensor gives one active set and one sort, and every role's phase_experts
                 // is min(active_count, G_plan), because the ring plans G_plan from the largest per-expert unit over the
                 // streamable items (moe_stream_plan_index_build), so a role's f16 group (GATE_UP's unit is twice
@@ -104626,9 +104764,26 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 }
             }
 
-            for (const pp_onednn_batched_expert & expert : active_experts) {
-                append_pp_log_entries(pp_local_entries_for_log, expert.row_begin, expert.row_end, expert.expert_id,
-                                      expert.ptr, ctx.device, expert.layout, &expert.lease);
+            if (hybrid_first) {
+                // Submit the join after the last device reader, not before the ring work. The H2D owns both
+                // endpoints until completion. The existing scatter and scratch marker follow it on this stream.
+                const auto joined = moe_cpu_job_join_on_queue(*stream, std::move(hybrid_job), {});
+                ggml_sycl::mem_copy_async(hybrid_dst, pack.slot_base_row[hybrid_first] * nb1, hybrid_y, 0,
+                                          pp_split_host_rows * nb1, *stream, { joined });
+                static std::atomic<unsigned> reports{ 0 };
+                if (reports.fetch_add(1, std::memory_order_relaxed) < 3 || ggml_sycl_moe_exec_config().trace) {
+                    GGML_LOG_WARN("[MOE-Q8-HYBRID] tensor=%s gpu_experts=%zu gpu_rows=%zu cpu_rows=%zu misses=%u\n",
+                                  src0->name, active_count, row_maps_total - pp_split_host_rows, pp_split_host_rows,
+                                  pp_window_misses);
+                }
+            }
+            for (size_t i = 0; i < active_experts.size(); ++i) {
+                const auto & expert = active_experts[i];
+                const bool   host   = i >= active_count;
+                append_pp_log_entries(host ? pp_host_entries_for_log : pp_local_entries_for_log, expert.row_begin,
+                                      expert.row_end, expert.expert_id, expert.ptr,
+                                      host ? ggml_sycl::mem_handle::HOST_DEVICE : ctx.device, expert.layout,
+                                      &expert.lease);
             }
 
             // The scatter: one launch writes every packed output row to the dst row its row-map entry names (Inkling

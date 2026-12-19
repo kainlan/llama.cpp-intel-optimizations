@@ -1099,7 +1099,9 @@ def test_graph_claim_coverage_is_diagnostic_only():
 def test_late_ring_claim_is_opt_in_and_gated_before_reserve():
     prepare = body(norm(SYCL), "static bool ggml_sycl_moe_stream_prepare(")
     assert ordered(prepare, 'std::getenv("GGML_SYCL_MOE_EXEC_LATE_CLAIM")', 'std::strcmp(value, "1") == 0',
-                   "if (late_claim) { call.op.late_plan = call.plan; }")
+                   'std::getenv("GGML_SYCL_MOE_PP_Q8_0_HYBRID")', 'std::strcmp(value, "1") == 0',
+                   "call.op.q8_hybrid = hybrid && call.op.policy == ggml_sycl::moe_exec_policy::AUTO &&",
+                   "if (late_claim || call.op.q8_hybrid) { call.op.late_plan = call.plan; }")
     phase = norm(PHASE)
     assert ordered(body(phase, PREPARE_SIG), INDEX_CALL, "late_claim_ = moe_stream_late_prepare(",
                    "moe_stream_ring_geometry_same(geo, geo_)")
@@ -1378,6 +1380,16 @@ def claim_window_decline_reaches_the_executor(phase: str) -> bool:
             and ordered(body(n, NEXT_SIG), "stage_or_abort(nitems,", WHOLE_SET)
             and ordered(wb, PREFETCHED_BRANCH, RESTAGE_UNPREFETCHED, "prefetch_next(", STAGED_COUNT)
             and wb.endswith("return staged; }"))
+
+
+def test_hybrid_cross_role_prefetch_is_only_a_prediction():
+    phase = norm(PHASE)
+    assert "predicted_experts_.clear();" in body(phase, BEGIN_UBATCH_SIG)
+    assert ordered(body(phase, NEXT_SIG), "if (op.q8_hybrid && !same_role) {",
+                   "predicted_experts_.assign(req.next, req.next + req.n_next);")
+    assert ordered(body(phase, WINDOW_BEGIN_SIG),
+                   "if (!req.matches_prediction(predicted_experts_)) { next_window_id_ = UINT32_MAX; }",
+                   "predicted_experts_.clear();", PREFETCHED_BRANCH, RESTAGE_UNPREFETCHED)
 
 
 def test_window_decline_reaches_the_executor():

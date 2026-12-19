@@ -168,7 +168,9 @@ def test_streamed_bytes_come_from_the_windows():
            "log_->note_late_prefetch(bytes); }" in plan
     assert "void note_late_prefetch(size_t bytes) { std::lock_guard<std::mutex> lock(mu); " \
            "bytes_streamed += bytes; }" in policy
-    assert "next_window_whole_ = n.staged == static_cast<int>(nitems.size()); return n.bytes;" in plan
+    assert ("next_window_whole_ = n.staged == static_cast<int>(nitems.size()); "
+            "if (op.q8_hybrid && !same_role) { predicted_experts_.assign(req.next, req.next + req.n_next); } "
+            "return n.bytes;") in plan
     assert plan.count("log_->note(device_, layer, st.decision);") == 1
 
 

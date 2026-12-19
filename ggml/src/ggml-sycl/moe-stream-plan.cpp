@@ -78,6 +78,7 @@ void moe_stream_phase::begin_ubatch(uint32_t n_tokens) {
     prev_window_layer_ = -1;
     next_window_id_    = UINT32_MAX;
     next_window_whole_ = false;
+    predicted_experts_.clear();
     ++ubatch_seq_;  // the window timing's key: a window id repeats in every micro-batch
 }
 
@@ -215,6 +216,9 @@ size_t moe_stream_phase::prefetch_next(const moe_stream_window_request & req,
             const stage_counts n = stage_or_abort(nitems, req.layer, nrole, nphase, cache, op);
             next_window_id_      = moe_stream_window_id(req.layer, nrole, nphase);
             next_window_whole_   = n.staged == static_cast<int>(nitems.size());
+            if (op.q8_hybrid && !same_role) {
+                predicted_experts_.assign(req.next, req.next + req.n_next);
+            }
             return n.bytes;
         }
     }
@@ -262,6 +266,12 @@ uint32_t moe_stream_phase::window_begin(const moe_stream_window_request & req,
     for (const moe_stream_item & item : items) {
         missing += find(item.layer, item.expert_id, item.role) == nullptr ? 1u : 0u;
     }
+    // A changed split needs its actual window staged on demand. Keep the lost-entry
+    // check for an identical prediction, including when admission failed on both sides.
+    if (!req.matches_prediction(predicted_experts_)) {
+        next_window_id_ = UINT32_MAX;
+    }
+    predicted_experts_.clear();
     if (wid == next_window_id_) {
         // Prefetched. A matrix its prefetch could not take (no streamable lease) would meet the same lease again, so it
         // is not asked again: the executor reads that expert another way. A prefetch that took its whole window lost
@@ -562,6 +572,9 @@ moe_exec_decision moe_stream_phase::weigh(const moe_stream_layer_info & li, cons
     const double         probed_h2d_gbps = ggml_sycl_h2d_probed_gbps(device_);
     const moe_exec_rates r =
         moe_stream_rates_assemble(li.host_mix, record_valid_ ? &record_ : nullptr, probed_h2d_gbps, moe_stream_getenv);
+    if (op.q8_hybrid && op.policy == moe_exec_policy::AUTO && !moe_stream_q8_hybrid_layer(li, op)) {
+        return moe_exec_weigh(in, r, moe_exec_policy::CPU);
+    }
     return moe_exec_weigh(in, r, op.policy);
 }
 

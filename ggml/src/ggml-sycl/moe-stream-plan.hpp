@@ -814,7 +814,19 @@ struct moe_stream_op {
     moe_stream_window_hints window;
     // Opt-in only. The caller owns this immutable publication; never retain its graph or tensors.
     std::weak_ptr<const placement_plan> late_plan;
+    bool q8_hybrid = false;  // automatic policy only; never override an explicit CPU or ring decision
 };
+
+// A partially resident layer needs its existing device GEMM grouping and CPU island.
+// Require all three roles to be streamable, not just a host entry for each expert.
+static inline bool moe_stream_q8_hybrid_layer(const moe_stream_layer_info & li, const moe_stream_op & op) {
+    return op.q8_hybrid && op.policy == moe_exec_policy::AUTO && op.n_tokens == 512 && op.n_expert == 256 &&
+           op.n_expert_used == 8 && li.n_host_experts == op.n_expert && li.n_streamable == 3 * op.n_expert &&
+           li.role_items[detail::moe_stream_role_slot(expert_tensor_role::GATE)] == op.n_expert &&
+           li.role_items[detail::moe_stream_role_slot(expert_tensor_role::UP)] == op.n_expert &&
+           li.role_items[detail::moe_stream_role_slot(expert_tensor_role::DOWN)] == op.n_expert &&
+           li.host_mix.size() == 1 && li.host_mix.front().first == GGML_TYPE_Q8_0;
+}
 
 // A device-first split saw no streamable weights. Size against the plan alone, but do not reserve here.
 // This is an upper bound, not an executor claim. Reject a partial budget without changing either output.
@@ -1189,6 +1201,12 @@ struct moe_stream_window_request {
     expert_tensor_role next_role = expert_tensor_role::UNKNOWN;
     const int32_t *    next      = nullptr;  // the prefetched phase's experts; null: no prefetch
     size_t             n_next    = 0;
+
+    // An empty prediction means the split cannot vary. Otherwise even a whole prefetch is
+    // speculative: the next projection can refuse its CPU suffix and need more experts.
+    bool matches_prediction(const std::vector<int32_t> & predicted) const {
+        return predicted.empty() || (predicted.size() == n && std::equal(predicted.begin(), predicted.end(), experts));
+    }
 };
 
 // The resolver's STAGED_RING lookups over one prompt (llama.cpp-o9uw): how many it served and refused, and the refusals
@@ -1417,6 +1435,7 @@ class moe_stream_phase {
     int      prev_window_layer_ = -1;          // the layer of this micro-batch's last window_begin, -1 for none
     uint32_t next_window_id_    = UINT32_MAX;  // the window the last window_begin prefetched, UINT32_MAX for none
     bool     next_window_whole_ = false;       // that prefetch staged every matrix of its window
+    std::vector<int32_t> predicted_experts_;  // hybrid cross-role prefetch only; never retain a request pointer
     // The queue the window timing's marks go on under GGML_SYCL_MOE_EXEC_TRACE=2: built at the first mark
     // (timing_queue()), dropped when prepare() takes another compute queue, never built below trace level 2. Declared
     // ahead of the timeline, so the marks the records hold go before their queue does. Records may still hold marks
