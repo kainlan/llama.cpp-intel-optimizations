@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <string>
@@ -819,12 +820,35 @@ static void mem_copy_site_census_print_at_exit() {
     }
 }
 
+// Level 5 joins resolved copy legs to host waits by submitting thread and steady-clock time.
+static bool q4r_copy_trace_enabled() {
+    static const bool enabled = [] {
+        const char * trace = std::getenv("GGML_SYCL_MOE_IDS_COPY_TRACE");
+        return trace && std::atoi(trace) >= 5 && mem_copy_site_census_enabled();
+    }();
+    return enabled;
+}
+
+static size_t q4r_thread_id() {
+    return std::hash<std::thread::id>{}(std::this_thread::get_id());
+}
+
+static long long q4r_ns(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
+
 static void mem_copy_site_census_record(const char *      path,
                                         mem_copy_site_dir dir,
                                         size_t            bytes,
                                         const char *      file,
                                         int               line,
                                         const char *      function) {
+    if (q4r_copy_trace_enabled()) {
+        std::fprintf(stderr, "[Q4R-LEG] thread=%zu ns=%lld dir=%s bytes=%zu site=%s:%d path=%s\n", q4r_thread_id(),
+                     q4r_ns(std::chrono::steady_clock::now()), mem_copy_site_dir_name(dir), bytes,
+                     mem_copy_site_short_file(file), line, path);
+    }
+
     // Registered after the state exists, so it runs before the state's own
     // static teardown.
     mem_copy_site_census_state & st         = mem_copy_site_census();
@@ -907,8 +931,15 @@ static void staged_wait_record(mem_copy_staged_wait_kind kind, const char * file
     c.overflow_us += us;
 }
 
-static double staged_wait_us_since(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+static void q4r_wait_record(std::chrono::steady_clock::time_point t0,
+                            std::chrono::steady_clock::time_point t1,
+                            const char *                          file,
+                            int                                   line,
+                            const char *                          kind) {
+    file               = file != nullptr ? file : "?";
+    const char * slash = std::strrchr(file, '/');
+    std::fprintf(stderr, "[Q4R-WAIT] thread=%zu begin_ns=%lld end_ns=%lld site=%s:%d kind=%s\n", q4r_thread_id(),
+                 q4r_ns(t0), q4r_ns(t1), slash ? slash + 1 : file, line, kind);
 }
 
 // mem_copy_submit's synchronous wait on one event, counted by kind and by the copy's caller under the trace.
@@ -919,7 +950,11 @@ static void staged_wait_event(sycl::event & event, mem_copy_staged_wait_kind kin
     }
     const auto t0 = std::chrono::steady_clock::now();
     event.wait_and_throw();
-    staged_wait_record(kind, file, line, staged_wait_us_since(t0));
+    const auto t1 = std::chrono::steady_clock::now();
+    staged_wait_record(kind, file, line, std::chrono::duration<double, std::micro>(t1 - t0).count());
+    if (q4r_copy_trace_enabled()) {
+        q4r_wait_record(t0, t1, file, line, mem_copy_staged_wait_kind_name(kind));
+    }
 }
 
 // mem_copy_submit's synchronous wait on a copy's deps, counted the same way. An empty list does not wait.
@@ -936,7 +971,11 @@ static void staged_wait_deps(const std::vector<sycl::event> & deps,
     }
     const auto t0 = std::chrono::steady_clock::now();
     wait_deps(deps);
-    staged_wait_record(kind, file, line, staged_wait_us_since(t0));
+    const auto t1 = std::chrono::steady_clock::now();
+    staged_wait_record(kind, file, line, std::chrono::duration<double, std::micro>(t1 - t0).count());
+    if (q4r_copy_trace_enabled()) {
+        q4r_wait_record(t0, t1, file, line, mem_copy_staged_wait_kind_name(kind));
+    }
 }
 
 // A copy that took a staged branch, by direction. Unlike the waits above this counts with the trace off: a staged
@@ -1540,6 +1579,18 @@ sycl::event mem_copy_ptr_async(void *                           dst,
     });
 }
 
+// Submission can itself block on staged waits. Only time the returned event here.
+static void mem_copy_sync_wait(sycl::event & event, const char * file, int line) {
+    if (!q4r_copy_trace_enabled()) {
+        event.wait_and_throw();
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    event.wait_and_throw();
+    const auto t1 = std::chrono::steady_clock::now();
+    q4r_wait_record(t0, t1, file, line, "sync");
+}
+
 void mem_copy(const mem_handle &               dst,
               const mem_handle &               src,
               size_t                           size,
@@ -1548,7 +1599,8 @@ void mem_copy(const mem_handle &               dst,
               const char *                     file,
               int                              line,
               const char *                     function) {
-    mem_copy_submit(dst, src, size, queue, deps, false, file, line, function).wait_and_throw();
+    auto event = mem_copy_submit(dst, src, size, queue, deps, false, file, line, function);
+    mem_copy_sync_wait(event, file, line);
 }
 
 void mem_copy(const mem_handle &               dst,
@@ -1561,7 +1613,8 @@ void mem_copy(const mem_handle &               dst,
               const char *                     file,
               int                              line,
               const char *                     function) {
-    mem_copy_submit(dst, dst_offset, src, src_offset, size, queue, deps, false, file, line, function).wait_and_throw();
+    auto event = mem_copy_submit(dst, dst_offset, src, src_offset, size, queue, deps, false, file, line, function);
+    mem_copy_sync_wait(event, file, line);
 }
 
 void mem_fill(const mem_handle &               h,
