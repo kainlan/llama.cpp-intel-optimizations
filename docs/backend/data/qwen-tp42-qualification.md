@@ -270,6 +270,44 @@ zero CPU rows. This is not a device-only dispatch: IDs, activations and marker h
 still run. It does not justify dropping a wait. New `pickup=` timestamps separate time
 before worker entry from the input prologue. Older logs have no such split.
 
+### Worker pickup and input wait (w08y)
+
+B70, d3d2943ac0, Shift, 64 predictions, same settings as `edges38` except no
+`ZERO_ALLOC_TRACE`. `MOE_IDS_COPY_TRACE=3`, `F16_DOT4=capture`, spread and current swap.
+Default 262144 context. Guard VALID, exits zero, peak sampled backing 73.61 GiB. The log
+confirmed device-written input markers, 63 decode graphs, 4501 pairs, 188 ring batches
+and no staging misses. This is an attribution run, **not** a speed or parity result.
+
+`python3 scripts/sycl-decode-edges.py pickup.err --gate-controls --rank-edges`: 59 closed
+censuses after skipping four, each with 144 jobs, no missing stamps or pairs. Removing
+the first gate left 22.177 ms mean residual per census. In this run the following three
+unions partitioned it exactly in every census; this need not hold with overlapping jobs.
+
+| Exposed interval after previous signal | Mean / median / p95 ms |
+| --- | --- |
+| Until submit | 1.468 / 0 / 14.785 |
+| Submit to worker pickup | 0.654 / 0.507 / 1.616 |
+| Pickup to inputs ready | 20.056 / 19.941 / 21.268 |
+
+The gate subset alone contributed 19.173 ms of the last row. Neither CPU compute nor B8
+intersected the residual. For ordinary, current-empty, previous-empty and both-empty
+triplets respectively, median gaps were 405 / 437.5 / 454 / 509 us (2593 / 60 / 57 / 4
+samples). Compare within destination layer: median deviations from that layer's ordinary
+median were +7.25 / +49.5 / +50 us for the last three groups. Even when the worker does
+no expert math, the producer chain, activation and ID copies and marker observation remain.
+
+The pickup stamp reuses `t_start` in `CpuExpertPool::submit_batch`; `inputs_ready` follows
+`cpu_job_input_marker_wait` or the native event wait. A signal stamp is just **before** the
+native signal call. None is a device completion clock. Next isolate producer, copy and
+marker delay with external dependent markers, not a new submitter wait. Preserve last-use
+and failure propagation. Compare only matched, numerically exact pairs before changing
+scheduling. The 9 censuses with >1 ms before submission merit separate tail analysis.
+
+The rebuilt `test-moe-pp-batched-dequant --iq4-nl-bench` also passed on B70 (guard VALID,
+exits zero): all 12 parity checks including both 68-expert shapes and 129-expert tail.
+Grouped conversions took 1.611–1.631 ms vs 2.209–2.211 ms for single launches on the
+large shapes, with stale-output poisoning enabled. This does not measure model speed.
+
 Allocation snapshots identify the published oneDNN pair by arena allocation ID, offset and
 extent. Q4: 153 observations of +80.0 MiB = 8 to 32 MiB activation replacement plus 48 and
 8 MiB at offsets 25243918848 and 25294250496. The next 51 (+80.1) include a 69760-byte
