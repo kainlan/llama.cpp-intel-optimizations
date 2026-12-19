@@ -71,7 +71,8 @@ struct cpu_expert_job_tag {
 
 // One pool job's stamps, in nanoseconds of std::chrono::steady_clock since its
 // epoch; 0 means the stamp was not taken.
-//   t_submit         CpuExpertPool::submit_batch enqueued the job
+//   t_submit         CpuExpertPool::submit_batch began preparing the job for enqueue
+//   t_pickup         the worker entered the job, just before the prologue
 //   t_inputs_ready   the job's prologue input wait returned on the worker (the
 //                    worker's pickup when the job has no prologue)
 //   t_compute_start  the job's first row range started (the batched kernel's
@@ -194,8 +195,8 @@ inline cpu_expert_job_stamp_sums cpu_expert_job_stamps_sum(std::vector<cpu_exper
 }
 
 // The per-job line's fields: each stamp in us relative to t0_ns (the token's first
-// submit), "-" for a stamp not taken, and join=ready|waited|none. signal= comes last,
-// so the fields before it keep their places.
+// submit), "-" for a stamp not taken, and join=ready|waited|none. Append pickup only
+// when present, keeping the original fields through signal in their old positions.
 inline int cpu_expert_job_stamps_format(char *                        buf,
                                         size_t                        size,
                                         size_t                        index,
