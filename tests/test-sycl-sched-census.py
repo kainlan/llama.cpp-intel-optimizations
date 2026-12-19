@@ -398,6 +398,19 @@ def check_transfers(tmp: Path) -> None:
     host = log.copy()
     host[1] = host[1].replace('mode=alias', 'mode=host_input').replace('end_ns=112000', 'end_ns=112500')
     check(run(host).returncode == 2, 'host input without transfer')
+    check(run([line.replace('mode=host_input', 'mode=async') for line in host]).returncode == 2,
+          'async input without transfer')
+    check(run([line.replace('begin_ns=120030', 'begin_ns=0') for line in log]).returncode == 2,
+          'damaged wait treated as a host input marker')
+    decode = [re.sub(r'(ns=| id=)(\d+)', lambda m: m[1] + str(int(m[2]) + (120 if m[1] == ' id=' else 200000)),
+                     line.replace('generation=7', 'generation=8').replace('bytes=64', 'bytes=32'))
+              for line in log[:-2]]
+    manifest.write_text(json.dumps(dict(json.loads(original), targets=[5, 6], greedy=[5, 6], elapsed_us=[200, 400])))
+    totals = [line.replace('calls=40', 'calls=80').replace('2528', '3808') for line in log[-2:]]
+    check(run(log[:-2] + decode + totals).returncode == 0, 'valid decode coverage rejected')
+    check(run(log[:-2] + [line for line in decode if 'Q4R-WAIT' not in line] + totals).returncode == 2,
+          'prompt masked missing decode waits')
+    manifest.write_text(original)
     host[-2] = host[-2].replace('sites=1', 'sites=2').replace('calls=40', 'calls=41').replace('2528', '2784')
     host += ['[Q4R-LEG] thread=1 ns=112200 dir=H2D bytes=256 site=y.cpp:22 path=sycl.memcpy.mem_ops',
              '[SYCL-MEMCPY-SITE-CENSUS] rank=2 calls=1 bytes=256 dir=H2D path=sycl.memcpy.mem_ops site=y.cpp:22 fn=set']
