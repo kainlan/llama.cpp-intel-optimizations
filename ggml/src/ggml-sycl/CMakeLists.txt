@@ -6915,6 +6915,15 @@ set_tests_properties(test-moe-mixed-residency-q1-nvfp4 PROPERTIES
     ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
     TIMEOUT 300
 )
+# A separate mode of the same private fixture; its one load and named swap do not run in the Q1/NVFP4 cases.
+add_test(NAME test-moe-iq4-migration COMMAND test-moe-mixed-residency-q1-nvfp4 --iq4-migration)
+set_tests_properties(test-moe-iq4-migration PROPERTIES
+    LABELS "sycl;moe;device;B70;model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 300
+)
 endif() # private SYCL backend fixture
 
 # The Q1_0/NVFP4 batched-dispatch refusal at run time: on the mixed-residency vehicle (NVFP4, one card expert and three

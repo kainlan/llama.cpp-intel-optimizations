@@ -651,6 +651,11 @@ ggml_sycl_plan_dry_run_plan test_plan_dry_run_record(uint32_t index, const place
 // and resets the count. A case that passes while this is not zero has not passed.
 int test_expert_loan_take_teardown_failures();
 
+// Mixed-residency fixture: move one pair through the registered model, then (only after decode) check the
+// hybrid record's lease, device table and logical bytes against the original IQ4_NL expert.
+std::string test_iq4_move_pair(int evict, int admit);
+std::string test_iq4_consumed_weight(const ggml_tensor * tensor, int expert, bool host, const uint8_t * expected);
+
 // The expert loan transaction (llama.cpp-mwmr) on synthetic MoE tensors staged on logical device 0. Each returns an
 // empty string on a pass and otherwise names the first failed assertion. The shared-storage case reserves a WEIGHT
 // arena, so run it last: with an arena the other cases' experts become zone sub-allocations instead of raw device rows.

@@ -26463,6 +26463,24 @@ std::string test_txn_plan_cost(const lifecycle_plan_snapshot &          publishe
 
 }  // namespace
 
+std::string test_iq4_move_pair(int evict, int admit) {
+    const auto                     before = ggml_sycl_global_plan_snapshot();
+    ggml_sycl_expert_move_request  request;
+    ggml_sycl_expert_move_result   result;
+    request.evict.push_back({ 0, evict });
+    request.admit.push_back({ 0, admit });
+    const auto code = ggml_sycl_expert_move_transaction_run(0, request, nullptr, &result);
+    if (code != ggml_sycl_txn_result::ACCEPTED || result.n_evicted != 1 || result.n_admitted != 1) {
+        return "IQ4_NL swap incomplete: " + test_admit_answer(code, result);
+    }
+    const auto now = ggml_sycl_global_plan_snapshot();
+    if (!now || now == before || lifecycle_find_placement_plan(now->model_id, now->load_txn_id) != now ||
+        cache_placement_coherence(get_unified_cache_for_device(0)).coherence != placement_cache_coherence::MATCH) {
+        return "IQ4_NL swap did not publish a new coherent plan";
+    }
+    return {};
+}
+
 int test_expert_loan_take_teardown_failures() {
     return g_test_loan_teardown_failures.exchange(0, std::memory_order_acq_rel);
 }
@@ -94642,6 +94660,18 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
                 }
             }
         }
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        // Witness the actual decode job, after its inputs landed but before the ids turn into scatter flags.
+        if (type == GGML_TYPE_IQ4_NL && ggml_sycl_moe_hybrid_record_trace_level() >= 2) {
+            for (int64_t i = 0; i < n_ids; ++i) {
+                const int e = ids_rows[i];
+                if (e >= 0 && static_cast<size_t>(e) < record->n_as) {
+                    GGML_LOG_INFO("[IQ4-CONSUME] slot=%d expert=%d host=%d\n", int(i), e,
+                                  int(record->host_weight[e] != nullptr));
+                }
+            }
+        }
+#endif
         std::vector<ggml_sycl::moe_host_slot> host_slots;
         host_slots.reserve(static_cast<size_t>(n_ids));
         if (!ggml_sycl::moe_host_slots_from_ids(ids_rows, static_cast<size_t>(n_ids), record->host_weight.data(),
@@ -94717,6 +94747,48 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     pending_cpu_scatter_bind_scratch(slot, ctx);
     return true;
 }
+
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+std::string ggml_sycl::test_iq4_consumed_weight(const ggml_tensor * tensor, int expert, bool host,
+                                                const uint8_t * expected) {
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(tensor->extra);
+    if (!extra || !extra->weight_ext) {
+        return "missing tensor weight metadata";
+    }
+    const auto & rec = extra->weight_ext->moe_hybrid_decode[0];
+    if (!rec || rec->layout != GGML_LAYOUT_AOS || rec->n_withdrawn || size_t(expert) >= rec->n_as) {
+        return "missing or stale hybrid AOS record";
+    }
+    const auto & lease = rec->lease[expert];
+    const int    owner = host ? mem_handle::HOST_DEVICE : 0;
+    const auto   view  = lease.resolve(owner);
+    const size_t bytes = tensor->nb[2];
+    ggml_tensor_extra_gpu::resolved_moe_expert_storage_record published;
+    if (!extra->resolve_moe_storage_record(expert, GGML_LAYOUT_AOS, owner, bytes, &published) ||
+        published.ptr != view.ptr) {
+        return "hybrid record does not name the published expert";
+    }
+    if (!view.ptr || view.extent < bytes || view.on_device == host || view.layout != GGML_LAYOUT_AOS ||
+        rec->host_weight[expert] != (host ? view.ptr : nullptr) ||
+        rec->device_weight[expert] != (host ? nullptr : view.ptr)) {
+        return "hybrid record side, layout, extent or pointer mismatch";
+    }
+    if (host) {
+        return std::memcmp(view.ptr, expected, bytes) == 0 ? "" : "host payload mismatch";
+    }
+    const auto table = rec->table.resolve();
+    if (!table.ptr || table.on_device || table.extent < rec->n_as * sizeof(void *) ||
+        static_cast<const void * const *>(table.ptr)[expert] != view.ptr) {
+        return "device pointer table mismatch";
+    }
+    auto readback = ggml_sycl_host_expert_alloc(0, bytes);
+    if (!readback.valid()) {
+        return "no pinned storage for IQ4_NL readback";
+    }
+    mem_copy_async(readback, lease, bytes, get_unified_cache_for_device(0)->get_queue()).wait_and_throw();
+    return std::memcmp(readback.resolve().ptr, expected, bytes) == 0 ? "" : "device payload mismatch";
+}
+#endif
 
 // The exception text for a Q1_0/NVFP4 AOS operand whose batched dispatch refused, by the reason the dispatch named
 // (or no-ptr-table when it never ran). ggml_sycl_fallback_error keeps the pointer it is given, so every text is a

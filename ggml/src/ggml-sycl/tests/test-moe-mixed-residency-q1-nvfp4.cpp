@@ -1,3 +1,5 @@
+// --iq4-migration runs a separate Shift-shaped hybrid decode diagnostic (run_iq4_migration), not the cases below.
+//
 // Mixed-residency MUL_MAT_ID for Q1_0 and NVFP4 experts on one card: in ONE op, the MMID direct route runs the experts
 // the plan keeps on the card in its device kernel and the experts it puts on the host in its host leg (the HOST_CPU
 // recipe), and the op's result matches the CPU backend.
@@ -43,6 +45,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
+#include "ggml-sycl-test.hpp"
 #include "ggml.h"
 #include "moe-mixed-residency-fixture.hpp"  // the shape, the log capture, the route parser and the model's lifecycle
 #include "q1-nvfp4-production-route-test-seam.hpp"  // the direct route's counters
@@ -86,10 +89,10 @@ struct case_data {
 // fall on both sides in every op here: 1 card and 3 host occurrences at 1 token, 15 and 13 at 7 tokens, 1152 and 896
 // at 512 tokens.
 case_data make_case(ggml_type type, int role, int n_tokens, std::mt19937 & rng) {
-    const int                             ne11 = role == k_gate ? 1 : k_used;
+    const int                             ne11 = role == k_down ? k_used : 1;
     case_data                             c{ type, role, n_tokens, ne11, {}, {} };
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    c.input.resize(size_t(k_in) * ne11 * n_tokens);
+    c.input.resize(size_t(columns(type, role)) * ne11 * n_tokens);
     for (float & v : c.input) {
         v = dist(rng);
     }
@@ -110,16 +113,17 @@ ggml_status run_backend(ggml_backend_t               backend,
                         ggml_tensor *                loaded_weights,
                         const std::vector<uint8_t> & weight_bytes,
                         const case_data &            c,
-                        std::vector<float> &         out) {
+                        std::vector<float> &         out,
+                        bool                         move_pair = false) {
     ggml_init_params                                    params = { 1024 * 1024, nullptr, true };
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), &ggml_free);
     require(ctx != nullptr, "ggml_init failed");
     ggml_tensor * weights = loaded_weights;
     if (!weights) {
-        weights = ggml_new_tensor_3d(ctx.get(), c.type, k_in, k_out, k_experts);
+        weights = ggml_new_tensor_3d(ctx.get(), c.type, columns(c.type, c.role), rows(c.type, c.role), k_experts);
         ggml_set_name(weights, k_tensor_names[c.role]);
     }
-    ggml_tensor * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k_in, c.ne11, c.n_tokens);
+    ggml_tensor * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, columns(c.type, c.role), c.ne11, c.n_tokens);
     ggml_tensor * ids   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, k_used, c.n_tokens);
     ggml_set_name(input, "moe_input");
     ggml_set_name(ids, "moe_ids");
@@ -156,11 +160,17 @@ ggml_status run_backend(ggml_backend_t               backend,
     }
     ggml_backend_tensor_set(input, c.input.data(), 0, c.input.size() * sizeof(float));
     ggml_backend_tensor_set(ids, c.ids.data(), 0, c.ids.size() * sizeof(int32_t));
-    const std::vector<float> poison(size_t(k_out) * k_used * c.n_tokens, std::numeric_limits<float>::quiet_NaN());
+    const std::vector<float> poison(size_t(rows(c.type, c.role)) * k_used * c.n_tokens,
+                                    std::numeric_limits<float>::quiet_NaN());
     ggml_backend_tensor_set(dst, poison.data(), 0, poison.size() * sizeof(float));
 
     ggml_cgraph * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, dst);
+    if (move_pair) {
+        // Nothing, including input upload or a diagnostic readback, drains the queue between the swap and decode.
+        const auto why = ggml_sycl::test_iq4_move_pair(c.ids[2], c.ids[0]);
+        require(why.empty(), why);
+    }
     const ggml_status status = ggml_backend_graph_compute(backend, graph);
     ggml_backend_synchronize(backend);
     if (status == GGML_STATUS_SUCCESS) {
@@ -292,9 +302,112 @@ case_result run_case(lifecycle_fixture & life, ggml_backend_t cpu, const case_da
     return result;
 }
 
+// One model, one real transaction. The opposite-side twin supplies an independent destination answer
+// even when crossing CPU Q8_0 and device Q8_1 changes every bitwise comparison with the source.
+int run_iq4_migration(ggml_backend_t cpu, std::mt19937 & rng) {
+    using namespace moe_iq4_migration;
+    constexpr auto type = GGML_TYPE_IQ4_NL;
+    static_assert(k_used == std::size(ids));
+    lifecycle_fixture life(type, "test-moe-iq4-migration.gguf", rng);
+    // The hybrid route initializes its pools from the committed host-holder plan, not the first decode.
+    // Include down as well as gate/up so both the largest input and the largest output row fit.
+    ggml_backend_t backends[] = { life.backend, cpu };
+    std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+        ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false), &ggml_backend_sched_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({ 1024 * 1024, nullptr, true }), &ggml_free);
+    require(sched && ctx, "IQ4 holder planning failed");
+    ggml_backend_sycl_begin_host_holders(sched.get());
+    ggml_cgraph * graph = ggml_new_graph(ctx.get());
+    for (int role = 0; role < 3; ++role) {
+        auto * act = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, columns(type, role), role == k_down ? k_used : 1, 1);
+        auto * op = ggml_mul_mat_id(ctx.get(), life.tensors[role], act,
+                                    ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, k_used, 1));
+        ggml_build_forward_expand(graph, op);
+        ggml_backend_sched_set_tensor_backend(sched.get(), op, life.backend);
+    }
+    require(ggml_backend_sycl_plan_host_holders(sched.get(), graph) &&
+                ggml_backend_sycl_commit_host_holders(life.backend), "IQ4 host pool plan refused");
+
+    std::array<case_data, 3> c;
+    std::vector<float> before[3], first[3], repeat[3];
+    for (int role = 0; role < 3; ++role) {
+        c[role] = make_case(type, role, 1, rng);
+        c[role].ids.assign(std::begin(ids), std::end(ids));
+        if (role == k_down) {
+            const int k = columns(type, role);
+            for (int s : { 0, 2 }) {
+                float * row = c[role].input.data() + s * k;
+                std::copy_n(row, k, row + k);
+            }
+        }
+    }
+
+    auto decode = [&](int role, std::vector<float> & out, bool moved, bool swap) {
+        const auto from = g_log.mark();
+        require(run_backend(life.backend, life.tensors[role], life.iq4_weights[role], c[role], out, swap) ==
+                    GGML_STATUS_SUCCESS, "IQ4 decode failed");
+        const auto plan = ggml_sycl::lifecycle_find_placement_plan(life.model.model_id, life.model.load_txn_id);
+        require(plan && plan->plan, "missing published plan");
+        require(g_log.since(from, { "[IQ4-CONSUME]" }).size() == k_used, "expected one hybrid job");
+        for (int s = 0; s < k_used; ++s) {
+            const int e = ids[s];
+            const bool host = moved ? s >= 2 : s == 0 || s == 3;
+            const std::string key = "[IQ4-CONSUME] slot=" + std::to_string(s) + " expert=" + std::to_string(e) +
+                                    " host=" + std::to_string(host);
+            const auto p = plan->plan->lookup_expert_placement(k_tensor_names[role], e);
+            require(p.found() && p.on_device == !host && p.target_device == (host ? -1 : 0) &&
+                        p.layout == GGML_LAYOUT_AOS, "wrong publication: " + key);
+            require(g_log.since(from, { key.c_str() }).size() == 1, "wrong consumption: " + key);
+        }
+    };
+    for (int role = 0; role < 3; ++role) {
+        std::vector<float> ref;
+        require(run_backend(cpu, nullptr, life.iq4_weights[role], c[role], ref) == GGML_STATUS_SUCCESS,
+                "IQ4 CPU reference failed");
+        decode(role, before[role], false, false);
+        for (int s = 0; s < k_used; ++s) {
+            double err = 0, norm = 0;
+            for (int r = 0; r < rows(type, role); ++r) {
+                const int i = s * rows(type, role) + r;
+                const double d = double(before[role][i]) - ref[i];
+                err += d * d;
+                norm += double(ref[i]) * ref[i];
+            }
+            require(norm > 0 && err / norm <= k_nmse_tol, "bad static IQ4 row: " + std::to_string(s));
+        }
+    }
+    for (int role = 0; role < 3; ++role) {
+        decode(role, first[role], true, role == k_gate);
+    }
+    bool ok = true;
+    for (int role = 0; role < 3; ++role) {
+        decode(role, repeat[role], true, false);
+        for (int s = 0; s < k_used; ++s) {
+            const int e = ids[s];
+            const auto why = ggml_sycl::test_iq4_consumed_weight(life.tensors[role], e, s >= 2,
+                life.iq4_weights[role].data() + e * life.tensors[role]->nb[2]);
+            require(why.empty(), std::string(k_tensor_names[role]) + " expert=" + std::to_string(e) + ": " + why);
+        }
+        const auto a = compare(before[role].data(), first[role].data(), rows(type, role));
+        const auto b = compare(before[role].data(), repeat[role].data(), rows(type, role));
+        std::fprintf(stderr, "IQ4_MIGRATION tensor=%s ids=1,2,7,4 layout=aos payload=exact arithmetic=%zu "
+                             "max_abs=%.9g first_residual=%zu repeat_residual=%zu finite=%d\n",
+                     k_tensor_names[role], a.arithmetic, a.max_abs, a.residual, b.residual, int(a.finite && b.finite));
+        ok &= a.finite && b.finite && !a.residual && !b.residual;
+    }
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    const bool migration = argc == 2 && std::strcmp(argv[1], "--iq4-migration") == 0;
+    if (migration) {
+        setenv("GGML_SYCL_MOE_HYBRID_RECORD_TRACE", "2", 1);
+        setenv("GGML_SYCL_MOE_SWAP", "0", 1);  // only our named move
+    } else if (argc != 1) {
+        return 1;
+    }
     // Read once by the backend, so it is set before anything touches it.
     setenv("GGML_SYCL_MOE_ROUTE_LOG", "1", 1);
     ggml_log_set(log_callback, nullptr);
@@ -325,6 +438,9 @@ int main() {
         require(cpu != nullptr, "CPU backend init failed");
 
         std::mt19937 rng(1607);
+        if (migration) {
+            return run_iq4_migration(cpu.get(), rng);
+        }
         int          failed    = 0;
         int          one_sided = 0;
         for (ggml_type type : k_types) {

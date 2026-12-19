@@ -5,6 +5,9 @@
 #include "ggml-sycl/cow-chunked-vector.hpp"
 #include "ggml-sycl/moe-hybrid-record.hpp"
 #include "ggml-sycl/moe-storage-change-log.hpp"
+#include "../ggml/src/ggml-sycl/tests/moe-iq4-migration.hpp"
+
+#include <cmath>
 
 #include <cstdio>
 #include <cstring>
@@ -660,8 +663,27 @@ static int test_trace_patches() {
     return 0;
 }
 
+static int test_migration_control() {
+    using namespace moe_iq4_migration;
+    // Two distinct expert pairs, with deliberately different CPU and device answers for each.
+    const float baseline[] = { 1, 2, 1, 3, 4, 5, 6, 5 };
+    float       moved[]    = { 1, 3, 1, 3, 6, 5, 6, 5 };
+    const auto  good       = compare(baseline, moved, 2);
+    CHECK(good.arithmetic == 2 && good.residual == 0 && good.max_abs == 2, "side change alone");
+    CHECK(compare(baseline, baseline, 2).residual == 2, "stale pre-move rows must fail");
+    moved[1] = 2;
+    CHECK(compare(baseline, moved, 2).residual == 1, "one bad admission");
+    moved[1] = 3;
+    moved[6] = 4;
+    CHECK(compare(baseline, moved, 2).residual == 1, "unmoved control drift");
+    moved[6] = NAN;
+    CHECK(!compare(baseline, moved, 2).finite, "nonfinite row");
+    return 0;
+}
+
 int main() {
-    if (test_miss_classify() != 0 || test_trace_tokens() != 0 || test_trace_line() != 0 || test_change_log() != 0 ||
+    if (test_migration_control() != 0 || test_miss_classify() != 0 || test_trace_tokens() != 0 ||
+        test_trace_line() != 0 || test_change_log() != 0 ||
         test_patch_plan() != 0 || test_install() != 0 || test_shape() != 0 || test_plan_frame() != 0 ||
         test_withdraw() != 0 || test_withdraw_slot() != 0 || test_lease_chunks_shared() != 0 ||
         test_trace_patches() != 0) {

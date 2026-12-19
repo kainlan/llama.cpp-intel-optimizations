@@ -1,5 +1,5 @@
-// What the two Q1_0/NVFP4 mixed-residency MUL_MAT_ID tests share: test-moe-mixed-residency-q1-nvfp4.cpp, which runs
-// the op for both types at three token counts, and test-moe-q1-nvfp4-dispatch-refusal.cpp, which runs one NVFP4 op on
+// Shared mixed-residency fixture: Q1_0/NVFP4 at three token counts, the opt-in IQ4_NL migration diagnostic,
+// and test-moe-q1-nvfp4-dispatch-refusal.cpp, which runs one NVFP4 op on
 // the same vehicle with its batched dispatch made to refuse once. It holds the model's shape and the experts moved to
 // the host, the lines that say an op refused or ran another way, the capture of the backend's log, the [MOE-ROUTE]
 // partition line parser with its own controls, and the planned model's lifecycle with the plan edit that moves the
@@ -11,8 +11,11 @@
 #include "ggml-backend.h"
 #include "ggml-sycl.h"
 #include "ggml.h"
+#include "moe-host-scatter.hpp"
+#include "moe-iq4-migration.hpp"
 #include "unified-cache.hpp"  // the load's candidate plan, edited and staged again before the weights load
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -35,7 +38,7 @@ constexpr uint32_t k_n_ubatch = 512;
 constexpr uint32_t k_n_ctx    = 512;
 constexpr double   k_nmse_tol = 5e-4;
 
-// The three expert tensors share one shape. The gate ops run the first, the down ops the third.
+// The gate ops run the first tensor, the down ops the third.
 constexpr const char * k_tensor_names[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
                                              "blk.0.ffn_down_exps.weight" };
 constexpr int          k_gate            = 0;
@@ -171,7 +174,15 @@ inline void check_route_parser() {
             "the route parser read a retained prompt route line's a/b counts as counts");
 }
 
-// One planned model: three expert tensors of one shape.
+// The migration case uses Shift's actual widths, including the down projection's padded staging tail.
+inline int columns(ggml_type type, int role) {
+    return type == GGML_TYPE_IQ4_NL ? (role == k_down ? 640 : 2560) : k_in;
+}
+
+inline int rows(ggml_type type, int role) {
+    return type == GGML_TYPE_IQ4_NL ? (role == k_down ? 2560 : 640) : k_out;
+}
+
 struct expert_inventory {
     ggml_sycl_tensor_info        tensors[3]{};
     ggml_sycl_tensor_inventory   inventory{};
@@ -181,11 +192,11 @@ struct expert_inventory {
         for (int i = 0; i < 3; ++i) {
             tensors[i].name  = k_tensor_names[i];
             tensors[i].type  = type;
-            tensors[i].ne[0] = k_in;
-            tensors[i].ne[1] = k_out;
+            tensors[i].ne[0] = columns(type, i);
+            tensors[i].ne[1] = rows(type, i);
             tensors[i].ne[2] = k_experts;
             tensors[i].ne[3] = 1;
-            tensors[i].size  = ggml_row_size(type, k_in) * k_out * k_experts;
+            tensors[i].size  = ggml_row_size(type, columns(type, i)) * rows(type, i) * k_experts;
             inventory.total_size += tensors[i].size;
         }
         inventory.tensors       = tensors;
@@ -198,16 +209,17 @@ struct expert_inventory {
     }
 };
 
-// One expert tensor's quantized bytes: k_experts experts of k_out rows of k_in values.
-inline std::vector<uint8_t> make_weights(ggml_type type, std::mt19937 & rng) {
+inline std::vector<uint8_t> make_weights(ggml_type type, std::mt19937 & rng, int role) {
+    const int k = columns(type, role);
+    const int m = rows(type, role);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    std::vector<float>                    weight_f32(size_t(k_experts) * k_out * k_in);
+    std::vector<float>                    weight_f32(size_t(k_experts) * m * k);
     for (float & v : weight_f32) {
         v = 0.5f * dist(rng);
     }
-    std::vector<uint8_t> bytes(ggml_row_size(type, k_in) * k_out * k_experts);
+    std::vector<uint8_t> bytes(ggml_row_size(type, k) * m * k_experts);
     const size_t         written =
-        ggml_quantize_chunk(type, weight_f32.data(), bytes.data(), 0, int64_t(k_experts) * k_out, k_in, nullptr);
+        ggml_quantize_chunk(type, weight_f32.data(), bytes.data(), 0, int64_t(k_experts) * m, k, nullptr);
     require(written == bytes.size(), std::string("quantize wrote a short buffer for ") + ggml_type_name(type));
     return bytes;
 }
@@ -224,7 +236,8 @@ struct lifecycle_fixture {
     ggml_context *            weight_ctx    = nullptr;
     ggml_backend_buffer_t     weight_buffer = nullptr;
     ggml_tensor *             tensors[3]    = {};
-    std::vector<uint8_t>      weight_bytes;  // every expert tensor's quantized bytes, for the CPU reference
+    std::vector<uint8_t>      weight_bytes;  // shared Q1_0/NVFP4 reference
+    std::array<std::vector<uint8_t>, 3> iq4_weights;
     // Per expert tensor and expert: true when the plan the commit published puts the expert on the host.
     std::array<std::array<bool, k_experts>, 3> on_host{};
 
@@ -254,6 +267,18 @@ struct lifecycle_fixture {
                     "context create failed");
             require(ggml_backend_sycl_execution_context_bind_backend(backend, context) == GGML_SYCL_EXECUTION_OK,
                     "context bind failed");
+            if (type == GGML_TYPE_IQ4_NL) {
+                // The planner sized scatter before our demotion, for an all-card placement. Recompute
+                // the term for the edited plan before the runtime context claims the route's scratch.
+                std::vector<ggml_sycl::moe_host_scatter_tensor> scatter;
+                for (int i = 0; i < 3; ++i) {
+                    scatter.push_back({ 0, i != k_down, size_t(rows(type, i)), true, k_experts });
+                }
+                size_t bytes = 0;
+                require(ggml_sycl::moe_host_scatter_scratch_bytes_for_device(scatter, 0, k_used, &bytes),
+                        "scatter sizing failed");
+                ggml_sycl::unified_cache_set_planned_moe_host_scatter_scratch_bytes(0, bytes);
+            }
             require(
                 ggml_backend_sycl_set_runtime_context_for_model(backend, model, k_n_ctx, k_n_ubatch, 1,
                                                                 /*kv_unified=*/false, /*swa_full=*/false,
@@ -293,7 +318,7 @@ struct lifecycle_fixture {
         require(weight_ctx != nullptr, "ggml_init for the weights failed");
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         for (int i = 0; i < 3; ++i) {
-            tensors[i] = ggml_new_tensor_3d(weight_ctx, type, k_in, k_out, k_experts);
+            tensors[i] = ggml_new_tensor_3d(weight_ctx, type, columns(type, i), rows(type, i), k_experts);
             ggml_set_name(tensors[i], k_tensor_names[i]);
             const size_t nbytes = ggml_nbytes(tensors[i]);
             ggml_backend_sycl_register_gguf_file_identity(0, split_path.c_str(), uint64_t(3 * nbytes));
@@ -308,8 +333,21 @@ struct lifecycle_fixture {
         weight_buffer = ggml_backend_alloc_ctx_tensors_from_buft(weight_ctx, buft);
         require(weight_buffer != nullptr, "host weight buffer allocation failed");
         ggml_backend_buffer_set_usage(weight_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        // One quantization serves all three tensors, which share one shape.
-        weight_bytes = make_weights(type, rng);
+        if (type == GGML_TYPE_IQ4_NL) {
+            for (int i = 0; i < 3; ++i) {
+                auto & b = iq4_weights[i];
+                b = make_weights(type, rng, i);
+                const size_t stride = tensors[i]->nb[2];
+                for (int slot : { 0, 2 }) {
+                    const auto * pair = moe_iq4_migration::ids + slot;
+                    std::copy_n(b.data() + pair[0] * stride, stride, b.data() + pair[1] * stride);
+                }
+                ggml_backend_tensor_set(tensors[i], b.data(), 0, b.size());
+            }
+            return;
+        }
+        // One quantization serves all three Q1_0 or NVFP4 tensors, which share one shape.
+        weight_bytes = make_weights(type, rng, k_gate);
         for (int i = 0; i < 3; ++i) {
             ggml_backend_tensor_set(tensors[i], weight_bytes.data(), 0, weight_bytes.size());
         }
