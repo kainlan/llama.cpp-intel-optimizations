@@ -7,6 +7,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -84,7 +85,8 @@ static_assert(PLACEMENT_HOST_SPLIT_US_DEFAULT > 0.0 && PLACEMENT_CPU_EXPERT_GBPS
                   PLACEMENT_HOST_ATTN_GBPS_DEFAULT > 0.0,
               "the room's default costs must be positive");
 
-static_assert(GGML_TYPE_COUNT < 64, "kv_room_expert_types keeps one mask bit per ggml_type and one for untyped");
+// Type IDs are sparse (PTQ1_0 is 143). Keep a distinct final bit for an unknown type.
+using kv_room_type_mask = std::bitset<GGML_TYPE_COUNT + 1>;
 
 // llama.cpp-7fmt: the routed-expert weights a device's room would push to the host, by type. B's CPU rate is their
 // byte-weighted harmonic mean. GGML_TYPE_COUNT stands for a tensor whose type is not known.
@@ -92,8 +94,8 @@ struct kv_room_expert_types {
     size_t   bytes            = 0;    // every routed-expert byte
     size_t   unmeasured_bytes = 0;    // the bytes of the types with no measured rate
     double   measured_us      = 0.0;  // the measured types' bytes, each over its rate, in microseconds
-    uint64_t measured_mask    = 0;    // bit t: type t is present and has a measured rate
-    uint64_t unmeasured_mask  = 0;    // bit t: type t (GGML_TYPE_COUNT: untyped) is present and has none
+    kv_room_type_mask measured_mask{};      // bit t: type t is present and has a measured rate
+    kv_room_type_mask unmeasured_mask{};    // bit t: type t (GGML_TYPE_COUNT: untyped) is present and has none
 
     void add(ggml_type type, size_t n_bytes) {
         const bool   typed = type >= 0 && type < GGML_TYPE_COUNT;
@@ -102,10 +104,10 @@ struct kv_room_expert_types {
         bytes += n_bytes;
         if (gbps > 0.0) {
             measured_us += static_cast<double>(n_bytes) / (gbps * 1e3);
-            measured_mask |= uint64_t(1) << bit;
+            measured_mask.set(bit);
         } else {
             unmeasured_bytes += n_bytes;
-            unmeasured_mask |= uint64_t(1) << bit;
+            unmeasured_mask.set(bit);
         }
     }
 };
@@ -136,7 +138,7 @@ static inline kv_room_expert_rate kv_room_expert_rate_for(const kv_room_expert_t
     if (cpu_expert_gbps_set || types.bytes == 0) {
         return rate;
     }
-    if (types.unmeasured_mask != 0 && n_ctx_context_is_default) {
+    if (types.unmeasured_mask.any() && n_ctx_context_is_default) {
         rate.priced = false;
         return rate;
     }
@@ -151,10 +153,10 @@ typedef const char * (*kv_room_type_name_fn)(ggml_type type);
 
 // The types a mask of kv_room_expert_types names, joined with "/"; GGML_TYPE_COUNT is "untyped". The unpriced room's
 // WARN names the unmeasured types with it.
-static inline std::string kv_room_type_names(uint64_t mask, kv_room_type_name_fn type_name) {
+static inline std::string kv_room_type_names(const kv_room_type_mask & mask, kv_room_type_name_fn type_name) {
     std::string names;
     for (int t = 0; t <= GGML_TYPE_COUNT; ++t) {
-        if (((mask >> t) & 1) == 0) {
+        if (!mask[t]) {
             continue;
         }
         names += names.empty() ? "" : "/";
@@ -175,24 +177,24 @@ static inline std::string kv_room_rate_source(const kv_room_expert_rate & rate, 
         return "no routed experts";
     }
     std::string source;
-    uint64_t    left = rate.types.measured_mask;
+    auto        left = rate.types.measured_mask;
     for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
-        if (((left >> t) & 1) == 0) {
+        if (!left[t]) {
             continue;
         }
         const char * from = placement_cpu_expert_rate_measured(static_cast<ggml_type>(t)).source;
-        uint64_t     same = 0;  // the types left that the same measurement priced, t among them
+        kv_room_type_mask same{};  // the types left that the same measurement priced, t among them
         for (int u = t; u < GGML_TYPE_COUNT; ++u) {
             const char * other = placement_cpu_expert_rate_measured(static_cast<ggml_type>(u)).source;
-            if (((left >> u) & 1) != 0 && std::strcmp(other, from) == 0) {
-                same |= uint64_t(1) << u;
+            if (left[u] && std::strcmp(other, from) == 0) {
+                same.set(u);
             }
         }
         left &= ~same;
         source += source.empty() ? "" : "; ";
         source += kv_room_type_names(same, type_name) + " via " + from;
     }
-    if (rate.types.unmeasured_mask != 0) {
+    if (rate.types.unmeasured_mask.any()) {
         source += source.empty() ? "unmeasured " : "; unmeasured ";
         source += kv_room_type_names(rate.types.unmeasured_mask, type_name);
     }

@@ -5409,8 +5409,9 @@ static void mul_mat_vec_q4_K_q8_1_sycl(const void *    vx,
     const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
-    {
-        stream->submit([&](sycl::handler & cgh) {
+
+    auto submit = [&](sycl::queue & queue) {
+        return queue.submit([&](sycl::handler & cgh) {
             cgh.parallel_for<mmvq_kernel_name<GGML_TYPE_Q4_K>>(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
@@ -5419,7 +5420,17 @@ static void mul_mat_vec_q4_K_q8_1_sycl(const void *    vx,
                         fused_add_row_base);
                 });
         });
+    };
+    if (!ggml_sycl_kernel_profile_enabled()) {
+        (void) submit(*stream);
+        return;
     }
+
+    const std::string       profile_metadata = "ncols=" + std::to_string(ncols) + ";nrows=" + std::to_string(nrows);
+    ggml_sycl_profile_label profile_label =
+        mmvq_profile_label(*stream, "mulmat.mmvq.q4_k_aos", profile_metadata.c_str(), "mulmat");
+    profile_label.bytes = (size_t) ncols * nrows * sizeof(block_q4_K) / QK_K;
+    (void) ggml_sycl_profile_submit(*stream, profile_label, submit);
 }
 
 // Note: total_nrows is the full tensor row count (ne01), nrows is the slice size (row_diff)

@@ -346,7 +346,12 @@ void test_expert_rates() {
     kv_room_expert_types untyped;
     untyped.add(GGML_TYPE_COUNT, 1000);
     expect_true("an untyped expert tensor counts as unmeasured",
-                untyped.unmeasured_bytes == 1000 && untyped.unmeasured_mask == (1ull << GGML_TYPE_COUNT));
+                untyped.unmeasured_bytes == 1000 && untyped.unmeasured_mask.count() == 1 &&
+                    untyped.unmeasured_mask[GGML_TYPE_COUNT]);
+    untyped.add(GGML_TYPE_PTQ1_0, 100);
+    expect_true("a high type ID does not alias untyped or a low type",
+                untyped.unmeasured_mask.count() == 2 && untyped.unmeasured_mask[GGML_TYPE_PTQ1_0] &&
+                    untyped.unmeasured_mask[GGML_TYPE_COUNT]);
 }
 
 void test_qwen_mix() {

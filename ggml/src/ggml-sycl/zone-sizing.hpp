@@ -1340,6 +1340,13 @@ size_t zone_hold_spill_raw_demand(size_t spill_bound, size_t kv_zone_free);
 // KV already live (the recheck, a settle) passes 0 pending.
 size_t zone_kv_room_for_compute(size_t kv_largest_free, size_t kv_pending_bytes);
 
+// Driver floor shared by the placement estimate, hold-spill checks and graph entry.
+constexpr size_t k_zone_driver_headroom = 256ull * 1024 * 1024;
+
+// Minimum shared-zone room to leave for a dense hold when the load has no compute request record yet.
+// The runtime still verifies actual free memory, largest block and measured requests.
+size_t zone_dense_hold_room(size_t plan, size_t external_headroom);
+
 // llama.cpp-kpjw (kpjw-g7, P4: one fact, one source): ONE predicate for "does this demand leave the card its headroom".
 // `free_before` is the card WITHOUT the demand in place, `bound` the demand. The hold is blamed only when ITS demand
 // is what pushes the card under the driver headroom the arena expects outside itself (free_before >= headroom and

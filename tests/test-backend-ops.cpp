@@ -14741,6 +14741,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512, 5120, {128, 1}, {1, 1}));
 #endif
 
+    // Muse Glimmer 1.5 30B. Opt in: the output head alone needs over 5 GB for float initialization.
+    const char * glimmer_probe = getenv("GGML_TEST_GLIMMER_MATMUL");
+    if (glimmer_probe && strcmp(glimmer_probe, "1") == 0) {
+        for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+            const auto add = [&](int64_t m, int64_t n, int64_t k) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }));
+            };
+            for (int64_t n : { 1, 512 }) {
+                add(19968, n, 6656);  // FFN gate and up
+                add(6656, n, 19968);  // FFN down
+                add(4096, n, 6656);   // query and attention gate
+                add(256, n, 6656);    // key and value
+                add(6656, n, 4096);   // attention output
+            }
+            add(202048, 1, 6656);     // last-token output head
+        }
+    }
+
     for (ggml_type type_a : all_types) {
         for (int i = 1; i < 10; ++i) {
             test_cases.emplace_back(new test_mul_mat(type_a,    GGML_TYPE_F32, 16,  i, 1*256, { 1,  1}, {1, 1}));

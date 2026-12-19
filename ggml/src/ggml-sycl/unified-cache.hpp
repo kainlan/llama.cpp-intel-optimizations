@@ -826,7 +826,7 @@ struct placement_kv_info {
     // (GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX, 0 = none), which bounds the ring's window. moe_stream_nvfp4_woq picks
     // the window's per-expert unit for NVFP4 (moe_stream_expert_unit_bytes). The backend fills all three where it
     // copies the inventory in; a test sets them directly. Mask 0 sizes no ring and holds no room.
-    uint64_t              moe_stream_staged_types  = 0;
+    std::bitset<GGML_TYPE_COUNT> moe_stream_staged_types{};
     size_t                moe_stream_group_cap     = 0;
     // NVFP4's prompt experts take the WOQ arm, so the window ring's per-expert unit is its planes (Inkling Task 29e
     // (llama.cpp-bkc8)).
@@ -1309,6 +1309,14 @@ struct placement_plan {
     // experts, for the KV the context the model opens with adds on top of the KV charged at planner_n_ctx. Counted in
     // vram_bytes until the runtime context transaction re-derives the KV totals for its real shape.
     size_t                                     kv_context_reserve_bytes        = 0;
+    // A dense load leaves this much of the shared zone free for the hold-spill fit, not allocated to
+    // weights or KV. Persist across KV re-fits: this is a limit on capacity, not a second allocation.
+    size_t                                     dense_hold_room_bytes           = 0;
+
+    size_t kv_capacity_after_dense_hold(size_t available) const {
+        return available > dense_hold_room_bytes ? available - dense_hold_room_bytes : 0;
+    }
+
     // The device bytes of routed experts that room cost: the stored bytes a first-fit pack with the room added back
     // puts on the device, minus those the real pack put there (net). A load fact, for the log and the planner tests;
     // the runtime never promotes the experts back (fkpg).

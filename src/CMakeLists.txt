@@ -47,6 +47,7 @@ set(LLAMA_CORE_SOURCES
     llama-sampler.cpp
     llama-tensor-class.cpp
     llama-vocab.cpp
+    llama-vocab-regex.cpp
     unicode-data.cpp
     unicode.cpp
 )

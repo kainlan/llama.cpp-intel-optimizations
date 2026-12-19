@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+from collections.abc import Iterable
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HEADER = ROOT / "ggml" / "src" / "ggml-sycl" / "sycl-kernel-profiler.hpp"
@@ -261,7 +262,7 @@ def test_mmv_id_bench_rejects_down_q8_dpas_tile_rows_to_preserve_output_contract
     assert "/*weights=*/nullptr" not in mmv_id_body
 
 
-# Start/end markers bounding each decode arm's function body, shared by both tests
+# Start/end markers bounding each decode arm's function body, shared by the tests
 # below so the boundary specs aren't maintained in two places.
 ARM_BOUNDS: dict[str, tuple[str, str]] = {
     "mulmat.mmvq.q4_0_soa": (
@@ -288,6 +289,10 @@ ARM_BOUNDS: dict[str, tuple[str, str]] = {
         "static void mul_mat_vec_q8_0_q8_1_sycl",
         "// MoE dispatch: Q8_0 with expert routing via ids tensor (GPU-side, no host sync)",
     ),
+    "mulmat.mmvq.q4_k_aos": (
+        "static void mul_mat_vec_q4_K_q8_1_sycl",
+        "static void reorder_mul_mat_vec_q4_k_q8_1_sycl",
+    ),
     "mulmat.mmvq.q4_k_soa": (
         "static void reorder_mul_mat_vec_q4_k_q8_1_sycl",
         "static void mul_mat_vec_q5_K_q8_1_sycl",
@@ -299,7 +304,7 @@ ARM_BOUNDS: dict[str, tuple[str, str]] = {
 }
 
 
-def arm_bodies(mmvq: str, labels) -> dict:
+def arm_bodies(mmvq: str, labels: Iterable[str]) -> dict[str, str]:
     return {label: slice_between(mmvq, *ARM_BOUNDS[label]) for label in labels}
 
 
@@ -311,6 +316,7 @@ def test_mmvq_q4_0_and_kquant_decode_arms_have_named_profile_labels() -> None:
             "mulmat.mmvq.q4_0_soa",
             "mulmat.mmvq.q4_0_coalesced",
             "mulmat.mmvq.q4_0_aos",
+            "mulmat.mmvq.q4_k_aos",
             "mulmat.mmvq.q4_k_soa",
             "mulmat.mmvq.q6_k_soa",
         ],
@@ -321,15 +327,21 @@ def test_mmvq_q4_0_and_kquant_decode_arms_have_named_profile_labels() -> None:
         assert "stream->submit(" not in body, f"{label}: a bare stream->submit() remains"
 
 
-def test_mmvq_eight_decode_arms_use_shared_helper_with_bytes_set() -> None:
-    # llama.cpp-jnfo (P5): all eight hand-rolled 7-line profile-label blocks
-    # (three Q8_0 arms plus the five P1 arms already covered above) must be
-    # converted to call the shared mmvq_profile_label() helper -- already
-    # used by ~14 MXFP4 sites -- instead of hand-assigning
-    # name/category/queue_kind/metadata/device field-by-field, and each must
-    # set profile_label.bytes so the CSV `bytes` column (which the profiler
-    # sums over launch count, sycl-kernel-profiler.cpp) reads the per-launch
-    # weight-bytes figure directly instead of requiring hand arithmetic.
+def test_mmvq_q4_k_aos_skips_label_construction_when_disabled() -> None:
+    body = slice_between(MMVQ.read_text(encoding="utf-8"), *ARM_BOUNDS["mulmat.mmvq.q4_k_aos"])
+    before, guard, after = body.partition("if (!ggml_sycl_kernel_profile_enabled())")
+    assert guard and "return queue.submit(" in before
+    disabled, end, enabled = after.partition("}")
+    assert end and "submit(*stream);" in disabled and "return;" in disabled
+    for token in ("std::to_string(ncols)", "std::to_string(nrows)", "mmvq_profile_label("):
+        assert token in enabled and token not in before + disabled
+    assert "ggml_sycl_profile_submit(*stream, profile_label, submit)" in enabled
+    assert body.count("cgh.parallel_for<") == 1
+    assert ".wait" not in body
+
+
+def test_mmvq_decode_arms_use_shared_helper_with_bytes_set() -> None:
+    # The CSV sums per-launch weight bytes over all calls for each shape.
     mmvq = MMVQ.read_text(encoding="utf-8")
     bodies = arm_bodies(mmvq, ARM_BOUNDS)
     # (block_type, QK_constant) the bytes formula must reference for each arm, so a
@@ -342,10 +354,10 @@ def test_mmvq_eight_decode_arms_use_shared_helper_with_bytes_set() -> None:
         "mulmat.mmvq.q8_0_coalesced": ("block_q8_0", "QK8_0"),
         "mulmat.mmvq.q4_0_aos":       ("block_q4_0", "QK4_0"),
         "mulmat.mmvq.q8_0_aos":       ("block_q8_0", "QK8_0"),
+        "mulmat.mmvq.q4_k_aos":       ("block_q4_K", "QK_K"),
         "mulmat.mmvq.q4_k_soa":       ("block_q4_K", "QK_K"),
         "mulmat.mmvq.q6_k_soa":       ("block_q6_K", "QK_K"),
     }
-    assert len(bodies) == 8
     assert set(bytes_formula) == set(bodies)
     for label, body in bodies.items():
         assert f'"{label}"' in body, f"{label}: missing profile label"
@@ -363,11 +375,11 @@ def test_mmvq_eight_decode_arms_use_shared_helper_with_bytes_set() -> None:
         # Exactly one assignment: re.findall (not re.search, which only reports whether
         # a first match exists) so a stray duplicate assignment left behind by a bad
         # merge or copy-paste is caught rather than silently ignored.
-        bytes_assignments = re.findall(r"profile_label\.bytes\s*=\s*[^;]+;", body)
+        bytes_assignments = re.findall(r"profile_label\.bytes\s*=\s*([^;]+);", body)
         assert len(bytes_assignments) == 1, (
             f"{label}: expected exactly one profile_label.bytes assignment, found {len(bytes_assignments)}"
         )
-        bytes_expr = re.search(r"profile_label\.bytes\s*=\s*([^;]+);", bytes_assignments[0]).group(1)
+        bytes_expr = bytes_assignments[0]
         block_type, qk_const = bytes_formula[label]
         assert f"sizeof({block_type})" in bytes_expr, (
             f"{label}: bytes formula does not reference sizeof({block_type}): {bytes_expr!r}"

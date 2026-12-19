@@ -38937,7 +38937,7 @@ bool placement_moe_spread_enabled() {
 // load already holds them resident. Returns whether anything was marked; placement_plan_size_host_side keeps or
 // withdraws the answer once the plan is whole.
 static bool placement_pin_routed_experts_for_ring(placement_plan & plan, const placement_kv_info & kv_info) {
-    if (!plan.host_backing_maps_files || plan.host_mapped_locked || kv_info.moe_stream_staged_types == 0 ||
+    if (!plan.host_backing_maps_files || plan.host_mapped_locked || kv_info.moe_stream_staged_types.none() ||
         !placement_pin_host_experts_enabled()) {
         return false;
     }
@@ -40620,7 +40620,6 @@ static size_t hold_explicit_ubatch_room(placement_plan & plan, const placement_k
 // expert pack is about to produce, since the window and the slot are read from the host experts and the pack decides
 // which those are. The claim the geometry asks is the type half of the executor's staged claim, as a mask the backend
 // fills (placement_kv_info::moe_stream_staged_types).
-static_assert(GGML_TYPE_COUNT <= 64, "the staged-type mask holds one bit per ggml_type");
 // The room is n_slots x slot_bytes with no padding: a WEIGHT-zone block takes round_request(slot_bytes, alignment), which
 // is slot_bytes exactly when the slot alignment is the zone allocator's grain (slot_bytes is a multiple of it, and the
 // allocator keeps no header in the zone). Another alignment would need the room padded for it.
@@ -40629,7 +40628,7 @@ static_assert(MOE_STREAM_RING_SLOT_ALIGN == tlsf_allocator::block_grain,
 
 struct moe_stream_room_claims {
     std::unordered_map<uint64_t, ggml_type> types;  // (layer, role) keyed with expert 0 -> the role's expert type
-    uint64_t                                staged_types = 0;
+    std::bitset<GGML_TYPE_COUNT>            staged_types{};
 };
 
 static bool moe_stream_room_claims_by_type(void * graph_ctx, int layer, expert_tensor_role role) {
@@ -40639,7 +40638,7 @@ static bool moe_stream_room_claims_by_type(void * graph_ctx, int layer, expert_t
         return false;
     }
     const int type = static_cast<int>(it->second);
-    return type >= 0 && type < GGML_TYPE_COUNT && ((claims->staged_types >> type) & 1u) != 0;
+    return type >= 0 && type < GGML_TYPE_COUNT && claims->staged_types[type];
 }
 
 // The expert pack's first-fit (compute_placement_plan: a group goes on the device when its charge fits what is left)
@@ -40694,7 +40693,7 @@ static void hold_moe_stream_ring_room(placement_plan &                       pla
                                       size_t &                               remaining,
                                       bool                                   host_experts_pinned) {
     plan.moe_stream_ring_reserve_bytes = 0;
-    if (kv_info.moe_stream_staged_types == 0 || plan.pp_moe_onednn_weight_slot_bytes == 0 || groups.empty()) {
+    if (kv_info.moe_stream_staged_types.none() || plan.pp_moe_onednn_weight_slot_bytes == 0 || groups.empty()) {
         return;
     }
     moe_stream_room_claims claims;
@@ -41027,6 +41026,32 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             // zone, not an idealized budget, or S1 can mark experts device-
             // planned that zone_alloc(WEIGHT) can never materialize.
             remaining       = unified_cache_kv_weight_capacity(device_id, vram_budget, /*multi_device=*/false);
+
+            // The RUNTIME charge holds the dense buffers themselves. A compute request they displace
+            // needs different room: first the shared zone, then outside the arena. Leave the part the
+            // resolved external headroom cannot cover before packing whole layers. Read the same merged
+            // owner plan as the runtime fit; a load has no compute request record yet. The MoE ring has
+            // its own admission and loans, and the diagnostic pinned-KV order is left alone.
+            // A dry run has no load transaction and did not publish its own dense inputs. It must not
+            // displace weights on the strength of an unrelated model's hold alone.
+            if (kv_info.lazy_load_txn != 0 && n_experts == 0 && !planner_kv_pin_device_enabled() &&
+                cache->authority_resolved()) {
+                size_t dense = 0;
+                if (unified_cache_planned_dense_scratch_bytes_at(device_id, plan.context_n_ubatch, &dense) && dense) {
+                    // No rung is live for this load; even another owner's compute is persistent here.
+                    const size_t outside = zone_hold_free_before(
+                        cache->external_headroom(), unified_cache_raw_device_held_bytes(device_id, nullptr));
+                    plan.dense_hold_room_bytes = zone_dense_hold_room(dense, outside);
+                    if (plan.dense_hold_room_bytes != 0) {
+                        remaining = plan.kv_capacity_after_dense_hold(remaining);
+                        GGML_LOG_INFO(
+                            "[PLACEMENT] device %d dense hold: %.1f MiB at ub=%u, keeping %.1f MiB "
+                            "free in shared zone before weights and KV (external %.1f MiB)\n",
+                            device_id, dense / 1048576.0, plan.context_n_ubatch, plan.dense_hold_room_bytes / 1048576.0,
+                            outside / 1048576.0);
+                    }
+                }
+            }
             GGML_LOG_INFO(
                 "[PLACEMENT] Zone reservation: scratch=%.1f MB + oneDNN=%.1f MB + "
                 "runtime=%.1f MB (arena=%.1f MB, weight zone=%.1f MB)\n",
