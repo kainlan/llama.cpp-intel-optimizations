@@ -783,6 +783,84 @@ I/O path. Local timestamps and containment checks: `logs/ctx.patch` and
 `pre.py` under `.codescout/measurements/tp42-k5kc/`. Neither probe is compiled
 into the production backend.
 
+### Read only blocks containing a STORAGE row (`7qa5`)
+
+B70, same plain generation and settings as `lcmv`. The ring reserves the
+worst-case aligned span for each of 64 slots. Before `0f41dece01`, the gather
+also requested that maximum for **every** miss, even when the full 136-byte
+row lay in a single block. Use the actual file offset for the request, not
+for the reservation. No change to queue order, ticket lifetime or cache policy.
+
+Temporary timestamps at `945e3e74b9` and with the offset-aware window, excluding
+warmup and decode. The loop includes lookup and submission. Drain starts after
+the final submit; the workers can already be reading during the loop.
+
+| Four prompt batches, 28256 rows | Maximum span | Actual span |
+| --- | ---: | ---: |
+| Hits / submitted waiters | 3632 / 24624 | 3615 / 24641 |
+| One-block / straddling misses | 23869 / 755 | 23886 / 755 |
+| Dispatched reads / waiters joined to another read | 21503 / 3121 | 21506 / 3135 |
+| Requested MiB across dispatched reads | 167.992 | 86.559 |
+| Lookup / submit, ms | 4.523 / 25.654 | 4.666 / 28.553 |
+| Loop / ticket drain, ms | 30.986 / 580.406 | 34.016 / 489.111 |
+| Gather wall, ms | 611.392 | 523.127 |
+| Worker read / complete / cache insert, summed ms | 38572.561 / 49.167 / 5.073 | 33061.116 / 57.175 / 5.302 |
+
+Workers overlap. These are timed read calls, not device service time, and
+requested bytes, not physical media traffic. Only 653 dispatched reads now
+need a second block. Cache hits and in-flight joins depend on timing; dedup
+matches file, offset **and length**. The model-free engine test catches the old
+overread and checks an aligned start, an exact end and both sides of the boundary.
+
+| Run order | Startup s | First logits s | Through 128 s | Peak backing GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Maximum, traced | 99.368 | 5.954 | 11.028 | 24.25 |
+| Actual, production | 132.317 | 6.950 | 13.103 | 28.35 |
+| Actual, traced | 136.507 | 6.398 | 12.003 | 30.31 |
+
+All guards VALID, exits zero, 128 IDs and all 31784960 logits byte-identical
+to the reference. Same ten host KV layers, 52 ring / 18 CPU, 5268 MiB, 216 windows,
+zero misses. The traced gather was 88 ms shorter but first logits came later;
+these single observations do **not** establish an end-to-end speedup. Local
+logs, patches and checks: `.codescout/measurements/tp42-7qa5/`.
+
+### Interleave F16 queries on the host (`20uy`)
+
+`d4ab4daebb`, `GGML_CPU_FA_F16_ROWS=1`, off by default. For a single stream of
+at least 64 queries with D=256, F16 Q/K/V and a shared mask, process up to four
+queries of a head per K/V traversal. Each query sees columns in the same order
+as `one_chunk`, including the online maximum updates. Smaller work chunks help
+distribute causal rows. No change to KV placement or decode. The general path
+still handles sinks, bias, softcap, row indirection and reference mode.
+
+CPU-only synthetic graph, permuted F16 inputs, 16 query / 2 KV heads, 16 threads,
+causal mask with holes, finite penalties and a fully masked row. One warm reference,
+then reference / normal / normal / reference twice per shape; all outputs matched
+byte for byte. Production CPU library SHA-256
+`8d8601bd7cf0d8e2e3aa6dca6ff5e48eba45122067c64006caa001ee57db0c81`.
+
+| Query rows / KV columns | Reference median ms | Opt-in median ms |
+| --- | ---: | ---: |
+| 512 / 512 | 12.183 | 4.806 |
+| 512 / 1024 | 33.893 | 16.186 |
+| 512 / 1536 | 59.184 | 23.806 |
+| 230 / 1792 | 43.703 | 17.624 |
+| Sum of unrounded medians | 148.962 | 62.421 |
+
+The separate disabled control summed to 181.533 / 180.741 ms. Compare within a
+process only. A 17-query control took the fallback. `test-flash-attn-rel-bias`
+passed including the 131-query grouped-head tail and fallback cases; a debugger
+stop at the specialized dot call confirmed engagement in that host test.
+
+Same plain B70 generation as `7qa5` plus the opt-in: 157.484 s startup, **6.916 s**
+to first logits, 8.488 / 12.147 s through 32 / 128 predictions, peak backing
+29.38 GiB. All 128 IDs and 31784960 logits matched the archived reference.
+Same ten host KV layers, 52 ring / 18 CPU, 5268 MiB, 216 windows and zero misses.
+Same-build Mistral B70 counted through 10 and GPT-OSS B50 returned the exact line.
+All guards VALID and exits zero. This model run did not trace kernel selection;
+the 34 ms difference from `7qa5` production is not evidence of a model speedup.
+Keep opt-in. Local evidence: `.codescout/measurements/tp42-20uy/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
