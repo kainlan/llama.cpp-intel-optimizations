@@ -942,6 +942,35 @@ not a prediction of savings. First logits 5.091 s, through 128 predictions
 52 ring / 18 CPU, 5268 MiB, 216 windows and zero misses. Local timestamps,
 temporary patch and interval checks: `.codescout/measurements/tp42-j9g8/`.
 
+### Reuse host Q8 row tiles (`ra16`)
+
+`93083524e5`, `GGML_SYCL_CPU_Q8_ROW_GROUPS=1`, default off. A row worker
+runs the same row interval for up to eight adjacent activations of the same
+expert. The generic dot, bias, logical row and byte counts, and per-task
+pointers are unchanged. No change to placement or the 67% device target.
+
+Model-free: generated data, `fayu` routes, layers 26–38, all four batches.
+A preliminary row-loop sweep on layers 26/31/38 favored 64 rows over 16 or
+32 in aggregate for each shape. Then run the actual CPU dispatcher with
+22 row threads in off/on/on/off order. Each arm checks every result byte
+against the arena, including the activation quantization step. Of 59760
+suffix tasks per shape, 57964 shared an interval when enabled. This older
+capture is not the live `j9g8` route set (59792 tasks per projection).
+
+| K × N | Mean wall per 52 calls off / on, ms | Faster paired calls |
+| --- | ---: | ---: |
+| 2048 × 512 (gate or up) | 279.319 / 230.500 | 90/104 |
+| 512 × 2048 (down) | 382.802 / 255.397 | 102/104 |
+
+Same library, B70 plain generation as `j9g8`, no temporary probes. Startup
+125.771 s, first logits **4.893 s**, through 32 / 128 predictions **6.447 /
+9.912 s**. All 128 IDs and 31784960 logits byte-identical. Ten host KV
+layers, 52 ring / 18 CPU, 5268 MiB, 216 windows, zero misses. Peak sampled
+backing 27.15 GiB. Same build passed B70 Mistral and B50 GPT-OSS; all guards
+VALID, exits zero. Concurrent compilation and differing instrumentation
+preclude attributing the model wall change to grouping. Local evidence:
+`.codescout/measurements/tp42-ra16/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
