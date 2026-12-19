@@ -861,6 +861,34 @@ All guards VALID and exits zero. This model run did not trace kernel selection;
 the 34 ms difference from `7qa5` production is not evidence of a model speedup.
 Keep opt-in. Local evidence: `.codescout/measurements/tp42-20uy/`.
 
+### Four-row dispatch in the B70 model (`4l2q`)
+
+At `98d7d182b4`, same settings as `20uy`, instrument the eligibility check,
+then force alternating attention layers to the original kernel, reversing
+assignment each micro-batch. All 40 prompt calls qualified (F16 Q/K/V, 16:2
+heads, shared QSA mask). The four-row kernel won all 20 adjacent-layer pairs.
+These are different layers, not repeated evaluations of identical tensors.
+
+| KV columns | Original median ms (5) | Four-row median ms (5) |
+| ---: | ---: | ---: |
+| 512 | 12.180 | 5.256 |
+| 1024 | 30.255 | 13.019 |
+| 1536 | 62.446 | 25.858 |
+| 1792 | 33.211 | 18.569 |
+
+Total leader time through the existing barriers: 694.311 vs 319.363 ms.
+First logits took 6709.954 ms: SYCL graph calls 4594.750, CPU graph calls
+1163.433 (including both attention arms), split preparation 149.580 and
+outside splits 802.191. SYCL splits 60/70/80/90 alone totaled 2658.637 ms.
+These are host intervals, not kernel service times. Before split 0, graph
+build return to input setup took 252.628 ms and PLE gather took 536.848 ms.
+The mixed diagnostic is not an end-to-end speed comparison.
+
+Guard VALID, exit zero, peak backing 26.73 GiB, 128 IDs and all 31784960
+logits byte-identical. Same ten host KV layers, 52 ring / 18 CPU, 5268 MiB,
+216 windows and zero misses. Temporary patch, logs and analysis:
+`.codescout/measurements/tp42-4l2q/`. No diagnostic or control override ships.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
