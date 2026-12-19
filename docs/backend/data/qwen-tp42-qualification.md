@@ -250,6 +250,24 @@ matching (198, 5236). Do not score this run or enable late claim. The outstandin
 requirement is unchanged: match the CPU-split reference through 1766 + 128 without losing
 actual staging. Testing only the transfers, or matching only greedy tokens, cannot do that.
 
+### Staged Q8_0 dot: fixture parity did not predict model parity (fayu)
+
+In an isolated diagnostic build on `dddc9fd004`, replace the deferred experts' FP16
+path with a direct AOS dot before `window_done`. Quantize the original FP32 rows and
+match the x86 Q8_0 eight-lane FMA and reduction order. Leave resident experts on oneDNN.
+The non-DL build's `ggml_sycl_get_type_traits_cpu` calls `ggml_get_type_traits_cpu`,
+not the portable baseline. The fixture used that same CPU table. Both B70 and B50
+matched all 13,445 outputs at K/N 32/129, 512/2048 and 2048/512, including duplicate
+row mappings, stride padding, zeros and rounding ties.
+
+**Reject this build.** B70, same 1766 + 128 plain reference as above, late claim and the
+experimental dot enabled, SYCL library SHA-256
+`97b627dea44c5628181ad3319c6480fbe1a0ac2ef41f497761742340a63dada2`.
+Guard VALID and both process exits zero; layer 25 gate reported 33 staged experts of 147,
+42 ring layer-batches, 699 windows, zero misses. The comparator exited 1. Prediction 0
+already differed (max 0.167195, RMS 0.034668), with greedy changes at 91, 98 and 99.
+No speed claim. The fixture checks a small sample, not the packed outputs on the prompt.
+
 ### Capture and profiler controls
 
 The capture build's SYCL library SHA-256 is
