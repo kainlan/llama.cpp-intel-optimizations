@@ -149,7 +149,8 @@ class DecodeEdges(unittest.TestCase):
         tail = [s.replace('B8=1/', 'B8=2/') for s in TRACE[4:]]
         rows = analyze(first + second + tail, skip=0, producer_readiness=True)
         self.assertEqual(len(rows[0]['edges']), 2)
-        for bad in [first[4].replace('op=SET_ROWS', ''), first[4] + ' driver_us=-4000',
+        for bad in [first[4].replace('op=SET_ROWS', ''), first[4].replace('op=SET_ROWS', 'op=ADD'),
+                    first[4].replace('op=SET_ROWS', 'op=-'), first[4] + ' driver_us=-4000',
                     first[4] + ' fence=event', first[4] + ' readiness=bounded']:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 altered = [s.replace('fence=event', 'fence=stream') for s in first]

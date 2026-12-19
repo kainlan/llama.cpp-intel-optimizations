@@ -190,12 +190,20 @@ def classify_set_rows(records):
     """Join within one submitter's split sequence, which may wrap inside a census."""
     submitted = {}
     copies = defaultdict(dict)
+    operations = defaultdict(set)
     previous_end = 0
     for f, edge in records:
         split = int(f['split'])
         if 'site' in f:
             # The copy name alone can repeat across slots, views and graph runs.
             key = tuple(f.get(k) for k in ('split', 'slot', 'source_split', 'input', 'consumer', 'alias', 'view', 'user'))
+            # Check all three sites before filtering. An inconsistent copy_src
+            # operation must not silently remove a SET_ROWS wait from the census.
+            operations[key].add(f.get('op'))
+            if 'SET_ROWS' in operations[key] and len(operations[key]) != 1:
+                raise ValueError(f'conflicting SET_ROWS operations {key}')
+            if f.get('op') != 'SET_ROWS':
+                continue
             group = copies[key]
             if f['site'] in group:
                 raise ValueError(f'ambiguous SET_ROWS {key}')
@@ -247,6 +255,7 @@ def classify_set_rows(records):
             for site in ('slot_reuse', 'copy_src', 'copy_dst'):
                 wait['readiness'][site + '_us'] = group[site][2] if site in group else None
         copies.clear()
+        operations.clear()
         submitted[split] = f['backend'], submit_end
 
 
@@ -359,7 +368,7 @@ def analyze(lines, skip=4, *, require_gate_probes=False, producer_readiness=Fals
                         wait['host_inputs'] = reads
                 else:
                     wait = None
-                if producer_readiness and f.get('op') == 'SET_ROWS' and f['site'] in ('slot_reuse', 'copy_src', 'copy_dst'):
+                if producer_readiness and f['site'] in ('slot_reuse', 'copy_src', 'copy_dst'):
                     records[f['thread']].append((f, wait))
 
     if producer_readiness:
