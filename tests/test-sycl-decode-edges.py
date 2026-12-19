@@ -41,7 +41,8 @@ class DecodeEdges(unittest.TestCase):
         self.assertEqual((gate['serial'], gate['act'], gate['ready']), (0, 'reuse', 1))
         self.assertEqual(gate['bounds_ns'], dict(producer=40, act=3, ids=8, inputs=9, marker=14))
         self.assertNotIn('gate_probe', row['jobs_detail'][3])  # fused gate_up is not a gate
-        for bad in ([], [mark, mark], [next_mark], [mark.replace('layer=1', 'layer=2')],
+        for bad in ([], [mark, mark], [next_mark], [mark, '[MOE-GATE-DROP] observer backlog'],
+                    [mark.replace('layer=1', 'layer=2')],
                     [mark.replace('ids_ns=102', 'ids_ns=92')], [mark.replace('submit_ns=51', 'submit_ns=0')],
                     [mark.replace('serial=0', 'serial=4294967296')], [mark.replace('ready=1', 'ready=0')]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

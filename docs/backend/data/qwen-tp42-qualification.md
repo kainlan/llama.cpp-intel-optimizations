@@ -464,6 +464,20 @@ zero CPU rows. This is not a device-only dispatch: IDs, activations and marker h
 still run. It does not justify dropping a wait. New `pickup=` timestamps separate time
 before worker entry from the input prologue. Older logs have no such split.
 
+### Decode proposals not carried forward
+
+`n8ok` (tracker c-xipa, branch `task/n8ok`): the worker made 158 waits instead of 493,
+but still spent 77–81% of token wall awaiting completion. Waiting on the newest event
+mostly combined the same blocked time. The untraced lane/master rates went in opposite
+directions at 4096 and default context (9.43/9.25 and 9.43/9.84 tokens/s). The owner
+rejected this lane for `tp42`; retain the branch as evidence, not a production change.
+
+`hjny` (c-u1f4, c-61gs): the row-worker hold scheme missed its participation and compute
+gates (+1.02 workers vs +1.5 required; −0.55 ms vs −1.5 ms required). The 4096-context
+decode ratio was 0.933, not the required 1.05. Polling consumes CPU, but these runs do
+not show that changing it shortens the critical path. Leave the scheme frozen. Both sets
+of numbers are from the earlier lane gates, not measurements of the current binary.
+
 ### Worker pickup and input wait (w08y)
 
 B70, d3d2943ac0, Shift, 64 predictions, same settings as `edges38` except no

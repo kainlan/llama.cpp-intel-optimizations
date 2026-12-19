@@ -192,6 +192,8 @@ def analyze(lines, skip=4):
     last: dict[tuple[str, str], dict[str, str]] = {}
     pending: dict[tuple[str, str], dict[str, Any]] = {}
     for line in lines:
+        if '[MOE-GATE-DROP]' in line:
+            raise ValueError('gate observer dropped evidence; cannot qualify this capture')
         match = TAGS.search(line)
         if not match:
             continue
@@ -272,7 +274,7 @@ def analyze(lines, skip=4):
     result = []
     for token in list(closed)[skip:]:
         if token not in expected or sorted(jobs[token]) != list(range(expected[token])):
-            raise ValueError(f'incomplete job census {token}; use trace level 2 or 3')
+            raise ValueError(f'incomplete job census {token}; use trace level 2, 3 or 4')
         spans = None
         edges = []
         if clocks or waits:
