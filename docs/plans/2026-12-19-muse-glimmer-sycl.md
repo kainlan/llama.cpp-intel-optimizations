@@ -23,7 +23,7 @@ In the route trace, M is tokens, K is input width, N is output rows. In `test_mu
 
 ## Findings (2026-12-19)
 
-**Use Q4 on B70 for interactive text. Resolve Q8 placement before changing math.** Both B70 chat arms produced a final `to=user` payload of `42` for 17 + 25. With `--reasoning-format none`, the output also contained the self channel and delimiters: not a bare-number pass. The verbose Q8 run selects the Muse Spark parser (the embedded template includes commentary; see `common/chat.cpp:1499`, `common/parsers/muse-spark.cpp:46-61`). Check the final recipient, not a substring in the analysis or echoed prompt. This is a smoke test, not perplexity, long-context, multimodal or logit equivalence. On this build the B50 Mistral continuation stopped at 10 and GPT-OSS returned the exact line 1 through 5.
+**Use Q4 on B70 for interactive text. Q8 now opens at 4096 with default headroom (59ea76697b), but still runs part of the model on CPU.** The initial measurements below predate the placement fix; see the capacity and prompt results in steps 2 and 4. Both B70 chat arms produced a final `to=user` payload of `42` for 17 + 25. With `--reasoning-format none`, the output also contained the self channel and delimiters: not a bare-number pass. The verbose Q8 run selects the Muse Spark parser (the embedded template includes commentary; see `common/chat.cpp:1499`, `common/parsers/muse-spark.cpp:46-61`). Check the final recipient, not a substring in the analysis or echoed prompt. This is a smoke test, not perplexity, long-context, multimodal or logit equivalence. On this build the B50 Mistral continuation stopped at 10 and GPT-OSS returned the exact line 1 through 5.
 
 ### Short-context throughput
 
@@ -168,7 +168,23 @@ B70, no override, default graphs. One model load, `-p 512 -n 0 -b 512 -ub 512 -t
 
 The CPU Q8 matmul accounts for 74% / 70% of sampled user execution across threads, **not** of wall time. OpenMP samples were almost entirely waits. Driver samples do not isolate transfer latency. Guard VALID, throttle 0/0, peak backing 20.4 GiB. Host load 6.47 with a concurrent build, fixed test order, no per-core sample IDs: a diagnostic, not a baseline or a reason to change the default thread count.
 
+#### PP device split and route comparison (6c4365ae50, 2026-12-19)
+
+B70, driver and binaries as above, default 2048 MiB external headroom. Use the guarded diagnostic setup above with `GGML_SYCL_KERNEL_PROFILE_FORMAT=json`, `GGML_SYCL_KERNEL_PROFILE_RAW=1`, route limit 950, graph disabled and a fresh output prefix per arm. Run `llama-bench -m "$F" -p 512 -n 0 -b 512 -ub 512 -t "$T" -fa on -r 1 --progress -o json -v` with normal warmup. Set `GGML_SYCL_ONEDNN_PP_MMQ_TYPES=1` except for MMQ (0). No split-timing waits. All three guards VALID, throttle 0/0, free 31947.9–31948.0 MiB, budget 29888 MiB, no scratch op growth. The two Q4 arms had one scheduler split, 14947.1 MiB resident and no host weights. Q8 had nine splits and the same seven host blocks as the CPU sample.
+
+| Route | T | Host load / peak backing GiB | PP wall ms | t/s | Activation / weight / GEMM device ms | First to last profiled matmul ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Q4 oneDNN AOS | 4 | 10.16 / 15.7 | 533.012 | 960.58 | 24.919 / 208.788 / 240.490 | 526.492 |
+| Q4 MMQ AOS | 4 | 8.96 / 15.6 | 4867.521 | 105.19 | MMQ 4788.857 | 4861.066 |
+| Q8 oneDNN SOA + coalesced | 16 | 6.56 / 17.6 | 3910.727 | 130.92 | 22.203 / 449.946 / 216.085 | 732.912 |
+
+Match each `dispatched-legacy` M=512 trace in order to the raw activation, weight and unbatched GEMM triple. Check destination, type, M/K/N, actual layout, device placement, FP16 bytes (2MK and 2NK), non-overlapping device times and timestamp status. Both warmup and timed passes matched: 822 Q4 AOS and 720 Q8 (630 SOA, 90 coalesced), **4626/4626 events OK**, no cache hits. Drop the warmup half for the table. All 822 alternate MMQ events matched their nodes and there were no dense conversion/GEMM rows. B70 alternate shape gate: 22/22 CPU-reference cases; the standalone harness again grew its unplanned Q8_1 scratch twice. B50 profiler-off Mistral continued through 10 and GPT-OSS returned the requested 1–5 line; both VALID, 0/0.
+
+Q4 gate/up and down weight conversions took 115.293 and 56.909 ms, versus 118.860 and 77.703 ms for their GEMMs. Weight conversion alone was 39.2% of prompt wall on the in-order queue. This merits testing bounded overlap (ek9y), **not** enabling the existing opt-in PP pipeline, whose consumption path differs and whose GPT-OSS correctness is unresolved. Q8 activation plus weight conversion was only 12.1% of hybrid wall. The first-to-last interval does not include CPU work after the last GPU matmul. Copy/fill queries failed 909/52 times on each Q4 arm and 633/45 on Q8; no transfer latency is inferred (8xh4).
+
 ### 5. b47o and fiy6 — qualify or stop
+
+**Decision: stop without a default dispatch change.** MMQ took over nine times the prompt wall time, and workgroup packing missed the decode gate. These are single-process diagnostics with no candidate to promote. No baseline update or model-logit equivalence claim.
 
 **b47o** (bounded; after en6e, in8o, f5ru): the dispatch owner may integrate only a measured winner in the selector, layout policy and matching support predicate. Key by capability, type, shape and residency, never model name. Cover unsupported layouts, misalignment, tail rows, last-token output and fallback. Preserve all existing non-Glimmer paths. Run both selectors, compare graph on/off for correctness, verify the actual kernel and planner summary, and use the default graph policy for throughput. Require a reproducible >=10% B70 gain on the targeted phase outside the observed spread, no repeatable loss in the other phase or B50 control and no change to reference greedy answers. A change claiming a purely mechanical speedup should be logit-identical; qualify any arithmetic change separately against a CPU reference with predeclared tolerances. Recheck Mistral and GPT-OSS against [the fork guardrails](../backend/sycl-perf-baselines.md); stop on regression, new allocation growth, unexpected fallback or driver fault. No default change on inconclusive evidence.
 

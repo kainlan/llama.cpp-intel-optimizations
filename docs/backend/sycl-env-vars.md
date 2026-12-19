@@ -865,6 +865,18 @@ RMS_NORM family (`norm.rms_norm`, `norm.rms_norm_mul`, `norm.rms_norm_mul_add`,
 `norm.add_rms_norm`) plus `norm.norm` / `norm.group_norm`. `l2_norm` is
 deliberately unwrapped.
 
+For dense Q4_K and Q8_0 FP16 prompt matmuls outside graph recording, look for
+`mulmat.f16.activation` and `mulmat.f16.weight` alongside the consuming
+`mulmat.onednn_gemm.unbatched` (f5ru). The conversion rows time the original
+kernel events and count **FP16 output bytes**, not traffic. Their host-submit
+fields are unavailable (zero); the events are handed to the profiler just
+before GEMM. Match by raw node, occurrence and uppercase `M` (tokens), `K`
+(reduction), `N` (output rows); the historical lowercase `m` is oneDNN's
+transposed row count. The metadata also names the weight type, converter
+layout and source allocation kind. A cache or prefetch hit has no weight
+conversion on the consuming queue. An unobserved conversion is missing
+coverage, not zero time. This split does not cover WOQ or graph replay.
+
 Zero overhead when unset for the qmen wraps: the per-call metadata string is
 built only under `ggml_sycl_kernel_profile_enabled()`. Older per-batch-element
 sites (e.g. `mxfp4.pp.gemm.execute`'s 2-D fallback loop) predate that convention
