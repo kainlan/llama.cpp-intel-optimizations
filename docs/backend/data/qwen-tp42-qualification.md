@@ -783,6 +783,47 @@ I/O path. Local timestamps and containment checks: `logs/ctx.patch` and
 `pre.py` under `.codescout/measurements/tp42-k5kc/`. Neither probe is compiled
 into the production backend.
 
+### Read only blocks containing a STORAGE row (`7qa5`)
+
+B70, same plain generation and settings as `lcmv`. The ring reserves the
+worst-case aligned span for each of 64 slots. Before `0f41dece01`, the gather
+also requested that maximum for **every** miss, even when the full 136-byte
+row lay in a single block. Use the actual file offset for the request, not
+for the reservation. No change to queue order, ticket lifetime or cache policy.
+
+Temporary timestamps at `945e3e74b9` and with the offset-aware window, excluding
+warmup and decode. The loop includes lookup and submission. Drain starts after
+the final submit; the workers can already be reading during the loop.
+
+| Four prompt batches, 28256 rows | Maximum span | Actual span |
+| --- | ---: | ---: |
+| Hits / submitted waiters | 3632 / 24624 | 3615 / 24641 |
+| One-block / straddling misses | 23869 / 755 | 23886 / 755 |
+| Dispatched reads / waiters joined to another read | 21503 / 3121 | 21506 / 3135 |
+| Requested MiB across dispatched reads | 167.992 | 86.559 |
+| Lookup / submit, ms | 4.523 / 25.654 | 4.666 / 28.553 |
+| Loop / ticket drain, ms | 30.986 / 580.406 | 34.016 / 489.111 |
+| Gather wall, ms | 611.392 | 523.127 |
+| Worker read / complete / cache insert, summed ms | 38572.561 / 49.167 / 5.073 | 33061.116 / 57.175 / 5.302 |
+
+Workers overlap. These are timed read calls, not device service time, and
+requested bytes, not physical media traffic. Only 653 dispatched reads now
+need a second block. Cache hits and in-flight joins depend on timing; dedup
+matches file, offset **and length**. The model-free engine test catches the old
+overread and checks an aligned start, an exact end and both sides of the boundary.
+
+| Run order | Startup s | First logits s | Through 128 s | Peak backing GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Maximum, traced | 99.368 | 5.954 | 11.028 | 24.25 |
+| Actual, production | 132.317 | 6.950 | 13.103 | 28.35 |
+| Actual, traced | 136.507 | 6.398 | 12.003 | 30.31 |
+
+All guards VALID, exits zero, 128 IDs and all 31784960 logits byte-identical
+to the reference. Same ten host KV layers, 52 ring / 18 CPU, 5268 MiB, 216 windows,
+zero misses. The traced gather was 88 ms shorter but first logits came later;
+these single observations do **not** establish an end-to-end speedup. Local
+logs, patches and checks: `.codescout/measurements/tp42-7qa5/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
