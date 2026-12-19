@@ -720,6 +720,69 @@ This changes CPU parallelism beyond attention, not just one kernel. Different
 capture modes, host load and one observation per setting preclude a speedup
 claim. Do not generalize the thread count to other hosts or change defaults.
 
+### Host attention vs scheduler waits (`k5kc`)
+
+B70, `9e71507dd5` plus temporary host timestamps, same plain generation as
+`lcmv`. All 128 IDs and all reference logits matched; same placement, 52 ring /
+18 CPU and zero misses. Guard VALID, exits zero, peak backing 24.35 GiB. This
+is an attribution run, not a speed comparison. Local patch, logs and analysis:
+`.codescout/measurements/tp42-k5kc/`. No new synchronization or device clocks.
+
+From prefill start through first logits (6236.728 ms), the 404 non-overlapping
+scheduler splits account for 5376.837 ms. The following rows partition the wall:
+
+| Host interval | Count | Total ms |
+| --- | ---: | ---: |
+| SYCL graph calls, including host waits inside the backend | 204 | 4074.089 |
+| CPU graph calls | 200 | 1159.141 |
+| Split entry to graph call, including input copies | 404 | 143.607 |
+| Before split 0 of each micro-batch, from start or previous graph return | 4 | 857.927 |
+| All other gaps | | 1.964 |
+
+Inside CPU calls, leader spans through the existing node barriers measured
+1137.025 ms for 40 `FLASH_ATTN_EXT` calls. The four micro-batches accounted for
+106.874 / 294.599 / 464.001 / 271.551 ms. All used 16 threads, 16 query heads,
+D=256, F16 Q/K/V, no KV row indirection, and 512 / 1024 / 1536 / 1792 KV columns.
+F16 Q selects `ggml_compute_forward_flash_attn_ext_f16_one_chunk` in
+`ggml/src/ggml-cpu/ops.cpp`. The tiled path reads F32 queries and changes the
+softmax reduction order; do not just relax its gate. K/V `SET_ROWS` took
+0.893 ms combined, indexer `SET_ROWS` another 3.363 ms.
+
+The 448 synchronous fallback copy calls took 117.289 ms inside split preparation,
+including 71.752 ms for `attn_pregate`. This is call time, not DMA service. All
+1490 explicit `ggml_backend_sync_at` calls took 1.934 ms, including 0.005 ms
+outside split preparation. These are nested costs, **not** additional wall time.
+In contrast, across the 123 decode intervals after dropping the first four,
+SYCL `copy_src` waits took 784.165 ms and CPU attention 610.971 ms. Keep the
+producer and buffer-reuse fences; the prompt and decode have different costs.
+
+### Before the first split (`3luw`)
+
+A separate diagnostic added nested timestamps to `k5kc` at graph build,
+input setup, Qwen4 PLE lookup and `llama_lazy_storage::gather_f32`. Same
+16-thread plain generation, all IDs and logits exact, same placement and ring
+summary. Guard VALID, exits zero, peak backing 26.66 GiB. This run reached
+first logits in 6400.096 ms. Its four pre-split gaps totaled 864.729 ms:
+
+| Host interval | ms |
+| --- | ---: |
+| Until `process_ubatch` entry | 0.863 |
+| From entry to graph build | 0.996 |
+| `model.build_graph` | 2.712 |
+| Build return to input setup, including `sched_alloc_graph` | 240.251 |
+| `set_inputs` | 619.869 |
+| Input return to split 0 | 0.038 |
+
+Inside `set_inputs`, `gather_f32` took 616.175 ms, including 609.765 ms in
+`gather` and just 0.811 ms in `to_float`. The four raw gathers took 206.759,
+177.122, 174.296 and 51.588 ms for 8192 / 8192 / 8192 / 3680 requested rows
+of 136 bytes each. These are requested rows, **not** distinct file reads.
+The call includes locking, cache lookups, request submission and completion;
+it does not measure disk service. Separate those costs before optimizing the
+I/O path. Local timestamps and containment checks: `logs/ctx.patch` and
+`pre.py` under `.codescout/measurements/tp42-k5kc/`. Neither probe is compiled
+into the production backend.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
