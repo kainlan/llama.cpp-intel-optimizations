@@ -95,6 +95,47 @@ net jobs through 128. The peak transient pinned claims are 10110958080 / 2655682
 10052865024 bytes respectively. A smaller budget may invalidate these scenarios; the
 simulator does not predict partial admissions or retries.
 
+## Live Shift swap qualification (idor)
+
+**Reject all three movement policies.** B70, Qwen3.8 IQ4_NL, [Shift input](../../plans/2026-12-18-sycl-qwen-critical-path.md#measurement-contract-and-limits),
+1816 + 512, no EOG, `test-fixed-prefix` plain, `--seed 42 --temp 0 -no-cnv --no-display-prompt`.
+One load per arm in table order, `MOE_SPREAD_PLACEMENT=1` throughout, `MOE_SWAP=1` only
+on replay with the named `MOE_SWAP_POLICY` (all `GGML_SYCL_`). Each replay consumes the
+static reference's next token, never its own guess. All used the same b0caf8de30 binaries:
+probe SHA-256 `4c6c04dc75015f1a84ac42d7160e14bd77623287420c0a513a1915fb71a9e087`,
+SYCL `e68c9d6f44d8a3c630724b72b1623803ed4e3a8a78f88ceaa117371d17f81e37`.
+The source checkout advanced during the runs, not the executables. The same SYCL library
+passed B70 Mistral through 10 and B50 GPT-OSS with exactly one matching answer line
+(embedded template, medium reasoning effort, budget zero), both VALID with exits zero.
+
+Default 262144 context, 2048 / 512 batch, four threads, warmup, 4682 initial device
+triplets, 7665 MiB device KV room, 12352 MiB pinned headroom. All reported 188 ring / 47 CPU,
+2784 windows and zero misses. All model exits zero and bench-guard VALID. The *outer*
+wrapper exited zero except for current: editing the live wrapper broke its postflight
+(exit 2). A separate locked preflight passed afterwards. No rerun, no timing score.
+
+| Arm | First logit delta / first flip (zero based) | Flips | Peak backing GiB | Startup / first logits s | 32 / 128 / 512 s from prefill | Later median / p95 ms |
+| --- | --- | ---: | ---: | --- | --- | --- |
+| Static | reference | 0 | 75.24 | 191.172 / 10.160 | 13.262 / 20.295 / 49.667 | 71.918 / 86.255 |
+| Capped | 3 / 72 | 9 | 73.45 | 194.555 / 9.977 | 13.051 / 19.973 / 48.146 | 69.487 / 81.939 |
+| Freeze | 2 / 78 | 5 | 73.97 | 194.078 / 9.994 | 14.900 / 21.488 / 49.861 | 69.328 / 76.298 |
+| Current | 2 / 72 | 5 | 74.10 | excluded | excluded | excluded |
+
+Timings are diagnostic only, not speed comparisons. At prediction 72 capped chose 11069
+instead of 466 (static margin 0.03057). At 78 freeze chose 15495 instead of 65794
+(static margin 0.04149). Matching prompt logits do not establish post-migration parity.
+
+| Policy | Prompt admits | Total evictions = admissions | Accepted transactions | Host copy submit / remap / whole transaction calls, ms |
+| --- | ---: | ---: | ---: | --- |
+| Capped | 96 | 592 | 64 | 80.593 / 2.182 / 201.683 |
+| Freeze | 3624 | 3624 | 2 | 326.956 / 12.796 / 734.293 |
+| Current (diagnostic only) | 3614 | 12852 | 256 | excluded |
+
+Each moving arm reported 511 decode graphs, no busy or refused moves, zero open slots
+and zero unsettled moves. These are published transactions, **not** device copy end
+timestamps. The live cap admitted 96 + 31 x 16. Freeze made no periodic moves. Neither
+policy fixes drift; do not infer a break-even horizon or host jobs saved from these runs.
+
 ## Isolated numerical and conversion tests
 
 B70, integrated SYCL library SHA-256 `51e34041dba8e64d7fb93b768f03955bcdc1d12867c8f3e7752d0ff3b29afe94`.
