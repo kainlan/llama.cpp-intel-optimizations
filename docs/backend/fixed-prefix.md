@@ -48,6 +48,14 @@ prefill and the first four decode intervals, it reports count, median and p95 (s
 `floor(0.95 * count)`); an empty sample has null percentiles. These are diagnostics even on
 divergent captures, not a speed comparison. Keep them separate from untraced benchmarks.
 
+New manifests also include `prefill_steady_us`, a **process-local** anchor. For a single-device
+diagnostic, run `scripts/parse-sycl-profile-ledger.py --fixed-prefix OUT/manifest.json RAW.json`
+with raw kernel profile JSON from that very invocation. The parser checks whole-file sample counts,
+then selects host intervals within prefill through first logits. It reports missing anchors,
+boundary crossings and failed timestamps. Host spans, host submissions and device events are
+separate interval unions; do not add them or subtract device timestamps from host timestamps.
+A query failure is not zero device work. This report does not establish wall coverage or parity.
+
 In Bash, initialize `Q38`, `Q4` and `D` as in the linked contract. Create one fresh
 `RUN=$(codescout scratch new measure --owner lead --name fixed-prefix)` per diagnostic pair.
 Choose the reference or replay assignment below independently. Retain the reference between

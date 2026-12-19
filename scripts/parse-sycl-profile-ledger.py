@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib.machinery
 import importlib.util
+import json
 import math
 import pathlib
 import sys
@@ -98,14 +99,98 @@ def timeline_samples(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
     return filtered, counts, total_ns
 
 
+def union_duration(intervals: list[tuple[int, int]]) -> int:
+    total = last = 0
+    for begin, end in sorted(intervals):
+        total += max(0, end - max(last, begin))
+        last = max(last, end)
+    return total
+
+
+def prompt_ledger(manifest: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    # Select by host submission, then union *separately* on the host and single device clocks.
+    # Never infer idle time from missing events, or label the sum of overlapping spans as wall.
+    begin = unsigned(manifest.get("prefill_steady_us"), "prefill_steady_us")
+    elapsed = manifest.get("elapsed_us")
+    events = profile.get("raw_events")
+    if not begin or not isinstance(elapsed, list) or not elapsed or not isinstance(events, list):
+        raise ValueError("expected timed fixed-prefix manifest and raw kernel events")
+    end = begin + unsigned(elapsed[0], "elapsed_us[0]")
+    # Aggregate rows span the entire file, including warmup and decode. Reconcile before filtering.
+    expected: Counter[tuple[str, str]] = Counter()
+    for row in profile.get("kernels", []):
+        key = sample_key(row.get("name"), row.get("device"))
+        expected[key] += unsigned(row.get("count"), "count") + unsigned(row.get("failed_timestamps"), "failed")
+    ids: set[int] = set()
+    devices: set[str] = set()
+    labels: dict[str, Counter[str]] = {}
+    submissions, hosts, kernels = [], [], []
+    unanchored = crossed = failed = 0
+    for event in events:
+        eid = unsigned(event.get("event_id"), "event_id")
+        if eid in ids:
+            raise ValueError(f"duplicate raw event {eid}")
+        ids.add(eid)
+        name, device = sample_key(event.get("name"), event.get("device"))
+        expected[name, device] -= 1
+        start = unsigned(event.get("host_submit_begin_us"), "host_submit_begin_us")
+        stop = unsigned(event.get("host_submit_end_us"), "host_submit_end_us")
+        if stop < start:
+            raise ValueError(f"reversed host interval for {eid}")
+        if not start:
+            unanchored += 1
+            continue
+        if stop <= begin and start < begin or start >= end:
+            continue
+        if start < begin or stop > end:
+            crossed += 1
+            continue
+        devices.add(device)
+        stats = labels.setdefault(name, Counter(count=0, device_ns=0, host_us=0, submit_us=0, failed=0))
+        stats["count"] += 1
+        status = event.get("timestamp_status")
+        if (event.get("queue_kind") == "host") != (status == "host_span_only"):
+            raise ValueError(f"inconsistent host span for {eid}")
+        if status == "host_span_only":
+            hosts.append((start, stop))
+            stats["host_us"] += stop - start
+            continue
+        submissions.append((start, stop))
+        stats["submit_us"] += stop - start
+        left = unsigned(event.get("device_start_ns"), "device_start_ns")
+        right = unsigned(event.get("device_end_ns"), "device_end_ns")
+        if status not in ("ok", "submit_unavailable") or right <= left:
+            failed += 1
+            stats["failed"] += 1
+            continue
+        if right - left != unsigned(event.get("duration_ns"), "duration_ns"):
+            raise ValueError(f"inconsistent duration for {eid}")
+        kernels.append((left, right))
+        stats["device_ns"] += right - left
+    if any(expected.values()):
+        raise ValueError("raw event counts disagree with kernel aggregates")
+    if len(devices) != 1 or not kernels:
+        raise ValueError("expected prompt events on one device; check the manifest/profile pairing")
+    return {"wall_us": end - begin, "submit_union_us": union_duration(submissions),
+            "host_union_us": union_duration(hosts), "device_union_ns": union_duration(kernels),
+            "failed": failed, "unanchored_file_events": unanchored, "boundary_events": crossed,
+            "device_samples": len(kernels), "labels": labels}
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Reconcile SYCL timeline and named-kernel profile totals")
     parser.add_argument("timeline", type=pathlib.Path)
     parser.add_argument("kernel_profile", type=pathlib.Path)
     parser.add_argument("--coverage-ratio-threshold", type=parse_ratio, default=0.90)
+    parser.add_argument("--fixed-prefix", action="store_true",
+                        help="use a fixed-prefix manifest instead of timeline, and raw JSON from the same run")
     args = parser.parse_args(argv)
 
     try:
+        if args.fixed_prefix:
+            result = prompt_ledger(json.loads(args.timeline.read_bytes()), json.loads(args.kernel_profile.read_bytes()))
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         events, observed, timeline_ns = timeline_samples(timeline_parser.load_trace_events(args.timeline))
         _, _, wall_us, _, _, _ = timeline_parser.summarize_events(events)
         gap_classes_by_queue = timeline_parser.summarize_queue_gap_classes(events)

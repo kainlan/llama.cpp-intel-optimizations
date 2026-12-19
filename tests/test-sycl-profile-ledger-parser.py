@@ -189,6 +189,50 @@ def test_json_failures_and_device_identity(tmp_path: pathlib.Path) -> None:
         assert run_parser(timeline, kernels).returncode == 2
 
 
+def test_fixed_prefix_keeps_clocks_separate(tmp_path: pathlib.Path) -> None:
+    manifest, profile = tmp_path / "manifest.json", tmp_path / "raw.json"
+    manifest.write_text(json.dumps({"prefill_steady_us": 100, "elapsed_us": [50, 80]}))
+
+    def event(i, name, start, end, device_start, device_end, host=False):
+        return {"event_id": i, "name": name, "device": 0, "queue_kind": "host" if host else "compute",
+                "timestamp_status": "host_span_only" if host else "ok", "host_submit_begin_us": start,
+                "host_submit_end_us": end, "device_start_ns": device_start, "device_end_ns": device_end,
+                "duration_ns": device_end - device_start}
+
+    events = [event(1, "warmup", 70, 90, 100, 200), event(2, "a", 101, 110, 5000, 9000),
+              event(3, "b", 108, 120, 8000, 10000), event(4, "cpu", 120, 140, 120000, 140000, True),
+              event(5, "decode", 151, 155, 50000, 70000)]
+
+    def run():
+        rows = [{"name": e["name"], "device": e["device"], "count": int(e["timestamp_status"] != "query_failed"),
+                 "failed_timestamps": int(e["timestamp_status"] == "query_failed")} for e in events]
+        profile.write_text(json.dumps({"kernels": rows, "raw_events": events}))
+        return run_parser(manifest, profile, "--fixed-prefix")
+
+    result = run()
+    assert result.returncode == 0, result.stdout
+    report = json.loads(result.stdout)
+    assert report["wall_us"] == 50 and report["submit_union_us"] == 19
+    assert report["device_union_ns"] == 5000 and report["host_union_us"] == 20
+    assert set(report["labels"]) == {"a", "b", "cpu"}
+    assert report["labels"]["cpu"]["device_ns"] == 0
+    events[2]["timestamp_status"] = "query_failed"
+    events[2]["device_start_ns"] = events[2]["device_end_ns"] = events[2]["duration_ns"] = 0
+    report = json.loads(run().stdout)
+    assert report["failed"] == 1 and report["device_union_ns"] == 4000
+    events[2]["device"] = 1
+    assert run().returncode == 2
+    events[2]["device"] = 0
+    result = run()
+    assert result.returncode == 0
+    truncated = json.loads(profile.read_text())
+    truncated["raw_events"].pop()
+    profile.write_text(json.dumps(truncated))
+    assert run_parser(manifest, profile, "--fixed-prefix").returncode == 2
+    events[1]["event_id"] = 3
+    assert run().returncode == 2
+
+
 def test_ledger_reports_malformed_input_without_traceback() -> None:
     with tempfile.TemporaryDirectory() as tmp_raw:
         tmp = pathlib.Path(tmp_raw)

@@ -362,6 +362,50 @@ promote either switch. With both off on this library, Mistral B70 counted throug
 and GPT-OSS B50 returned one exact `1, 2, 3, 4, 5` answer line (embedded template,
 medium effort, zero budget). Both controls had VALID guards and zero exits.
 
+### Prompt attribution on the exact staged path (xx5d)
+
+`ea624d23d9`, library `244e0ff835afc937ee247ef9f6e5add60b5a7a394045e6f98a52ee73784a1a91`.
+Both model-free cards matched all 40335 outputs with 15 timed dot events each. Same B70
+plain replay as 4gjd plus queue profiling, raw kernel profile (final flush), `MOE_EXEC_TRACE=2`.
+VALID guard, exits zero, peak backing 22.10 GiB. Same 42 ring / 28 CPU, 699 windows,
+zero misses, byte-identical predictions and logits (`7c63ba94`). This is **not** a speed arm.
+Startup 133.842 s, first logits 10.782 s, cumulative 32/128 13.847/20.510 s, later median/p95
+69.150/74.838 ms. `--fixed-prefix` ledger: all 243434 raw records reconcile with aggregates;
+368 graph-safe copies lack host anchors across the file. No interval crossed the prompt boundary.
+
+| Prompt interval | Count | Seconds |
+| --- | ---: | ---: |
+| Device union, valid labels only | 120089 | 3.461 |
+| Staged dot | 20763 | 1.568 |
+| Resident Q8 dequant | 53739 | 1.295 |
+| Resident GEMM | 3552 | 0.317 |
+| FP16 gather / output scatter | 429 each | 0.012 / 0.023 |
+| Host submit union, including failed device queries | 140852 | 2.449 |
+| CPU island gather / setup / compute / scatter, including waits | 42 each | 0.012 / 0.015 / 0.283 / 0.037 |
+
+Do not add rows. The staged reader takes the original FP32 input, not gathered halves;
+removing even **all** gathers cannot recover seconds of measured gather time. The phase loop
+submits readers, `window_done`, then resident GEMMs on the ordered stream; it does not run
+independent resident and staged compute queues. Retain resident grouping for parity.
+
+All 20763 failed prompt timestamps were `stage_window` copies (23132307456 bytes) on the
+unprofiled copy queue. The separate 672 producer marker pairs span 920 ms in sum, not DMA
+service times. No positive reader wait in 670 timed reuse checks. Each current copy end mark
+preceded its consumer; the 672 consumer-to-ready intervals total 3.47 ms. **Zero reported
+exposure does not exclude a delay before the consumer marker.**
+
+Sort valid `moe.pp.*` device events by start. Place each ready marker in the gap before the
+next event (672 distinct gaps, no reversed brackets). Of 685.055 ms between adjacent dots,
+682.506 ms sits at 537 window boundaries, 679.492 ms before the consumer mark. Only 2.549 ms
+is inside windows. At all 498 such boundaries with a next prefetch (same ubatch/layer, phase+1
+or next role phase 0), its end marker precedes the **current** consumer by 208–1250 ns
+(median 625 ns). The timing and compute queues can share hardware. Test the observer effect
+before changing the prefetch schedule. Do not credit batching with these gaps.
+
+The named device union covers only 32.1% of prompt wall. Other gaps include 2.510 s between
+copies without node context and 1.231 s between unbatched `node_*` GEMMs. These are gaps in
+labels, not proof of idleness. Neither switch qualifies for promotion.
+
 ### Capture and profiler controls
 
 The capture build's SYCL library SHA-256 is
