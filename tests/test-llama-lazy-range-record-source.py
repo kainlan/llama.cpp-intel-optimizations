@@ -74,7 +74,7 @@ _LEXEME_RE = re.compile(
 
 
 def strip_comments(src: str) -> str:
-    def repl(m: re.Match) -> str:
+    def repl(m: re.Match[str]) -> str:
         tok = m.group(0)
         if tok[0] in "\"'":
             return tok
@@ -139,7 +139,7 @@ def prefill_wrapper_params() -> list[str]:
     return [re.sub(r"\s+", " ", a.strip()) for a in params.split(",")]
 
 
-def split_args(text: str, call: re.Match) -> list[str]:
+def split_args(text: str, call: re.Match[str]) -> list[str]:
     return [a.strip() for a in re.split(r",(?![^(]*\))", balanced(text, call.end() - 1, "(", ")"))]
 
 
@@ -269,7 +269,7 @@ def test_create_tensor_checks_the_record_and_refuses_storage_before_buft_for_ten
     ), "create_tensor() does not refuse a STORAGE row as the first statement of its TENSOR_READ_LAZY branch"
     call = re.search(r"llama_lazy_range_check_storage\s*\(", body)
     use = [m.start() for m in re.finditer(r"\bbuft_for_tensor\s*\(", body)]
-    assert use and call.start() < use[-1], "the STORAGE refusal must precede the last buft_for_tensor() call"
+    assert call and use and call.start() < use[-1], "the STORAGE refusal must precede the last buft_for_tensor() call"
     assert "LLAMA_LAZY_DEFERRAL_STORAGE" not in body, "create_tensor() decides STORAGE itself, not through the refusal function"
 
 
@@ -331,7 +331,7 @@ def test_the_auto_bridge_lives_exactly_as_long_as_the_refusal():
     hdr = read_code(RECORD_H)
     # the refusal is llama_lazy_range_check_storage() throwing, whatever its message says
     sig = re.search(r"void\s+llama_lazy_range_check_storage\s*\((?:[^()]|\([^()]*\))*\)\s*\{", cpp)
-    refusal = bool(sig) and "throw" in balanced(cpp, sig.end() - 1)
+    refusal = sig is not None and "throw" in balanced(cpp, sig.end() - 1)
     bridge_fn = bool(re.search(r"static\s+bool\s+llama_lazy_storage_consumer_present\s*\(\s*enum\s+llm_arch\s+arch\s*\)\s*\{", cpp))
     prefill = function_body(cpp, r"void\s+llama_lazy_range_record_prefill\s*\((?:[^()]|\([^()]*\))*\)")
     n_use = len(re.findall(r"!\s*llama_lazy_storage_consumer_present\s*\(\s*arch\s*\)", prefill))
@@ -450,7 +450,7 @@ ARG_CPP = ROOT / "common/arg.cpp"
 PLE_ADVICE = "--lazy-mode off"
 
 
-def if_block(code: str, m: re.Match):
+def if_block(code: str, m: re.Match[str]):
     """The condition and the braced block of the `if (` that `m` ends on, and the index just past the block; None when
     the statement has no braces."""
     open_paren = m.end() - 1
@@ -490,7 +490,7 @@ def drop_lambda_bodies(code: str) -> str:
 _LITERAL_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
 
 
-def call_args(text: str, call: re.Match) -> list[str]:
+def call_args(text: str, call: re.Match[str]) -> list[str]:
     """The whitespace-squashed arguments of the call whose `(` ends `call`, split on the commas at its own depth: a
     comma inside a nested (), [] or {}, or inside a string or char literal, does not split. A template argument list
     is not tracked, so `f<a, b>(x)` passed as an argument splits at its comma."""
@@ -592,9 +592,11 @@ def test_the_section_10_helpers():
     for kept in ("if (p[i]->x) { return; }", "if ((&u)[0]->n == 0) { return; }", "int a[2] { 1, 2 }"):
         assert drop_lambda_bodies(kept) == kept, f"drop_lambda_bodies took a subscript for a lambda: {kept}"
     call = re.search(r"f\s*\(", 'f(a, g(b, c), "x, (y", \',\', {1, 2}, s[i, j], h())')
+    assert call
     assert call_args('f(a, g(b, c), "x, (y", \',\', {1, 2}, s[i, j], h())', call) == [
         "a", "g(b, c)", '"x, (y"', "','", "{1, 2}", "s[i, j]", "h()"], "call_args split inside a nested argument"
-    assert call_args("f()", re.search(r"f\(", "f()")) == [], "call_args gave an argument to an empty call"
+    empty = re.search(r"f\(", "f()")
+    assert empty and call_args("f()", empty) == [], "call_args gave an argument to an empty call"
     assert reuse_answer("return p != nullptr ? e->ne[1] == n : r->ne[0] == n;") == ("p", ("e", 1, "n"), ("r", 0, "n"))
     assert reuse_answer("if (!p) { return n == r->ne[0]; } return e->ne[1] == n;") == (
         "p", ("e", 1, "n"), ("r", 0, "n")), "reuse_answer does not read the if form, or swaps a negated test's arms"
@@ -616,8 +618,8 @@ def test_qwen4exp_is_the_one_storage_consumer():
 
 def qwen4exp_ple_class() -> str:
     code = read_code(QWEN4EXP_CPP)
-    m = re.search(r"class\s+llm_graph_input_ple\s*:\s*public\s+llm_graph_input_i\s*\{", code)
-    assert m, "class llm_graph_input_ple is not defined in src/models/qwen4exp.cpp"
+    m = re.search(r"class\s+llm_graph_input_qwen4exp_ple\s*:\s*public\s+llm_graph_input_i\s*\{", code)
+    assert m, "class llm_graph_input_qwen4exp_ple is not defined in src/models/qwen4exp.cpp"
     return balanced(code, m.end() - 1)
 
 
@@ -625,7 +627,7 @@ def qwen4exp_ple_failed_flag() -> str:
     # the flag's name is read from the override, so the pins below test the shape and not a spelling
     m = re.search(r"\bbool\s+set_input_failed\s*\(\s*\)\s*const\s+override\s*\{\s*return\s+(\w+)\s*;\s*\}",
                   qwen4exp_ple_class())
-    assert m, "llm_graph_input_ple does not override set_input_failed() to return a member flag"
+    assert m, "llm_graph_input_qwen4exp_ple does not override set_input_failed() to return a member flag"
     return m.group(1)
 
 
@@ -668,7 +670,7 @@ def qwen4exp_ple_inputs():
 def qwen4exp_ple_set_input():
     """set_input's body, and the member it gathers through, which is the one it tests to pick the resident path."""
     body = function_body(read_code(QWEN4EXP_CPP),
-                         r"void\s+llm_graph_input_ple::set_input\s*\((?:[^()]|\([^()]*\))*\)")
+                         r"void\s+llm_graph_input_qwen4exp_ple::set_input\s*\((?:[^()]|\([^()]*\))*\)")
     g = re.findall(r"(\w+)\s*->\s*gather_f32\s*\(", body)
     assert len(g) == 1, f"set_input must read the STORAGE rows through one gather_f32 call, found {len(g)}"
     return body, g[0]
@@ -687,7 +689,9 @@ def test_qwen4exp_ple_input_is_f32_from_storage_and_get_rows_only_otherwise():
     # the handle is looked up by the name of the very tensor the resident branch gathers from: any other name finds no
     # handle and leaves the graph on a get_rows over a STORAGE tensor, which has no data
     _, _, _, handle = qwen4exp_ple_inputs()
-    table = re.search(r"ggml_get_name\s*\(\s*([\w.]+)\s*\)", cond).group(1)
+    table_match = re.search(r"ggml_get_name\s*\(\s*([\w.]+)\s*\)", cond)
+    assert table_match, "the STORAGE lookup must name the PLE table"
+    table = table_match.group(1)
     gathers = re.search(r"ggml_get_rows\s*\(\s*\w+\s*,\s*([\w.]+)\s*,", eager)
     assert gathers and gathers.group(1) == table, (
         f"the handle is looked up for {table}, but the resident branch gathers from "
@@ -726,7 +730,7 @@ def test_qwen4exp_ple_input_reports_failure_and_reuses_by_its_mode():
         f"{held}, which build_inp_ple gives the handle to, is not a llama_lazy_storage pointer member of the input")
     _, gathered = qwen4exp_ple_set_input()
     m = re.search(r"\bbool\s+can_reuse\s*\((?:[^()]|\([^()]*\))*\)\s*override\s*\{", cls)
-    assert m, "llm_graph_input_ple does not override can_reuse()"
+    assert m, "llm_graph_input_qwen4exp_ple does not override can_reuse()"
     reuse = reuse_answer(balanced(cls, m.end() - 1))
     assert reuse, "can_reuse must answer by whether one pointer is null, comparing an ne of a tensor with a count"
     tested, when_set, when_null = reuse
@@ -764,10 +768,10 @@ def test_qwen4exp_ple_set_input_clears_its_flag_and_fails_every_early_return():
     set_ids = list(re.finditer(r"ggml_backend_tensor_set\s*\(", eager))
     assert len(set_ids) == 1, "the resident path sets its input once"
     ids_args = call_args(eager, set_ids[0])
-    vec = re.fullmatch(r"(\w+)\.data\(\)", ids_args[1]) if len(ids_args) == 4 else None
-    assert ids_args[0] == ids and vec and ids_args[2] == "0", (
+    vec_match = re.fullmatch(r"(\w+)\.data\(\)", ids_args[1]) if len(ids_args) == 4 else None
+    assert ids_args[0] == ids and vec_match and ids_args[2] == "0", (
         f"the resident path must set {ids} from offset 0 out of a vector's data: {ids_args}")
-    vec = vec.group(1)
+    vec = vec_match.group(1)
 
     rest = body[past:]
     # the type dispatch and the conversion live in llama_lazy_storage::gather_f32, and nowhere else
