@@ -92,7 +92,7 @@ def can_crop_route(settings, pos, layer):
             (pos + 1) % settings['batch'] != 0)
 
 
-def compare_prompt_routes(ref, arm, settings):
+def compare_prompt_routes(ref, arm, settings, report):
     paths = [directory / 'prompt-routes.bin' for directory in (ref, arm)]
     if not any(path.exists() for path in paths):
         return None, None  # legacy layers or plain capture
@@ -102,6 +102,7 @@ def compare_prompt_routes(ref, arm, settings):
             'missing or malformed prompt routes')
     first = None
     last = []
+    first_rank = first_set = None
     with paths[0].open('rb') as a, paths[1].open('rb') as b:
         for pos in range(tokens):
             for layer in range(layers):
@@ -111,10 +112,20 @@ def compare_prompt_routes(ref, arm, settings):
                         continue  # cropped layer, no prediction requested here
                     check_ids(ids, settings['experts'], 'prompt expert')
                     require(len(set(ids)) == used, 'duplicate prompt expert')
-                if first is None and pair[0] != pair[1]:
-                    first = dict(position=pos, layer=layer, reference=pair[0], candidate=pair[1])
+                if pair[0] != pair[1]:
+                    if first is None:
+                        first = dict(position=pos, layer=layer, reference=pair[0], candidate=pair[1])
+                    if pos < settings.get('prefill_rows', 0):
+                        key = (layer, pos)
+                        if first_rank is None or key < first_rank:
+                            first_rank = key
+                        if (first_set is None or key < first_set) and set(pair[0]) != set(pair[1]):
+                            first_set = key
                 if pos == tokens - 1:
                     last.append(pair)
+    if 'prefill_rows' in settings:
+        for kind, change in (('rank', first_rank), ('set', first_set)):
+            report[f'first_prefill_{kind}_delta'] = {'layer': change[0], 'position': change[1]} if change else None
     return first, last
 
 
@@ -135,8 +146,10 @@ def compare_prefill(ref, arm, settings):
         for layer in range(layers - 1):
             for pos in range(rows):
                 x, y = read(a, width), read(b, width)
-                if first is None and x != y:
-                    first = {'layer': layer, 'position': pos, **delta(x, y)}
+                if (first is None or first['layer'] == layer) and x != y:
+                    if first is None:
+                        first = {'layer': layer, 'position': pos, 'changed_rows': 0, **delta(x, y)}
+                    first['changed_rows'] += 1
     return first
 
 
@@ -166,10 +179,10 @@ def compare(ref, arm):
     report = {'first_flip': None, 'first_logit_delta': None, 'first_layer_delta': None, 'first_route_delta': None,
               'layers_observed': bool(s['layers']), 'eog': left['eog'], 'steps': []}
     report['timing_us'] = {'reference': timing(left), 'candidate': timing(right)}
-    report['first_prompt_route_delta'], last = compare_prompt_routes(ref, arm, s)
+    report['first_prefill_delta'] = compare_prefill(ref, arm, s)
+    report['first_prompt_route_delta'], last = compare_prompt_routes(ref, arm, s, report)
     report['prompt_routes_observed'] = last is not None
     require(last is not None or 'prefill_rows' not in s, 'missing prefill route history')
-    report['first_prefill_delta'] = compare_prefill(ref, arm, s)
     with (ref / 'rows.bin').open('rb') as a, (arm / 'rows.bin').open('rb') as b:
         for i, target in enumerate(left['targets']):
             x, y = read(a, s['vocab']), read(b, s['vocab'])

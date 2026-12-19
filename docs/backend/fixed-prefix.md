@@ -32,7 +32,10 @@ repeat a GPU load of a test, or run B50 Qwen3.8. Pick **one** mode for both arms
 - `prefill`: like `layers`, plus `prefill.bin`, little-endian FP32 in [layer, position, width]
   order for the first micro-batch. Excludes the final layer because it can be cropped away.
   Requires `prefill_rows = min(ubatch, prompt length)` and a complete prompt-route history.
-  `first_prefill_delta` reports the earliest differing layer, then the first position there.
+  `first_prefill_delta` reports the earliest differing layer, the first position there and the
+  number of changed rows in that layer. `first_prefill_rank_delta` and `first_prefill_set_delta`
+  use the same layer-first order for ranked IDs and unordered membership, respectively. The
+  whole-prompt `first_prompt_route_delta` remains position-first for compatibility.
   Use this when a shorter CPU tail would otherwise replace the streamed batch's residuals.
   Check the executor trace for actual staging; the callback can change split visibility.
 

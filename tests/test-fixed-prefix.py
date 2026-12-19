@@ -94,8 +94,25 @@ def test_prefill_residual_history(tmp_path):
     b.write_bytes(a.read_bytes())
     assert compare(ref, arm, 0)['first_prefill_delta'] is None
     b.write_bytes(struct.pack('<8f', 0, 1, 2, 9, 0, 5, 6, 7))
-    first = compare(ref, arm, 1)['first_prefill_delta']
+    report = compare(ref, arm, 1)
+    first = report['first_prefill_delta']
     assert (first['layer'], first['position'], first['max_abs']) == (0, 1, 6)
+    assert first['changed_rows'] == 1
+    assert report['first_prefill_rank_delta'] is None
+    assert report['first_prefill_set_delta'] is None
+    # Position zero changes one layer later than position one. Ranking changes before membership.
+    routes = arm / 'prompt-routes.bin'
+    original = routes.read_bytes()
+    rows = arm / 'rows.bin'
+    predictions = rows.read_bytes()
+    rows.write_bytes(predictions[:24] + struct.pack('<2i', 3, 0) + predictions[32:])
+    routes.write_bytes(struct.pack('<12i', 1, 2, 1, 3, -1, -1, 3, 0, 1, 3, 1, 3))
+    report = compare(ref, arm, 1)
+    assert report['first_prefill_rank_delta'] == {'layer': 0, 'position': 1}
+    assert report['first_prefill_set_delta'] == {'layer': 1, 'position': 0}
+    assert report['first_prompt_route_delta']['position'] == 0
+    routes.write_bytes(original)
+    rows.write_bytes(predictions)
     for invalid in (a.read_bytes()[:-1], a.read_bytes() + b'x', struct.pack('<8f', *range(7), math.inf)):
         b.write_bytes(invalid)
         compare(ref, arm, 2)
