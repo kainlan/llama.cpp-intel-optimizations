@@ -76,6 +76,31 @@ def test_elapsed_horizons(tmp_path):
     assert times['later_p95'] == 971
 
 
+def test_prefill_residual_history(tmp_path):
+    ref = capture(tmp_path / 'ref', layers=True)
+    arm = capture(tmp_path / 'arm', replay=True, layers=True)
+    for directory in (ref, arm):
+        path = directory / 'manifest.json'
+        doc = json.loads(path.read_text())
+        doc['settings'].update(layers=3, prefill_rows=2)
+        path.write_text(json.dumps(doc))
+        old = (directory / 'rows.bin').read_bytes()
+        (directory / 'rows.bin').write_bytes(b''.join(old[i:i+48] + struct.pack('<2f2i', 1, 2, 1, 3)
+                                                      for i in range(0, len(old), 48)))
+        (directory / 'prompt-routes.bin').write_bytes(struct.pack('<12i', 1, 2, 0, 3, -1, -1, 0, 3, 1, 3, 1, 3))
+    a, b = (p / 'prefill.bin' for p in (ref, arm))
+    a.write_bytes(struct.pack('<8f', *range(8)))
+    compare(ref, arm, 2)
+    b.write_bytes(a.read_bytes())
+    assert compare(ref, arm, 0)['first_prefill_delta'] is None
+    b.write_bytes(struct.pack('<8f', 0, 1, 2, 9, 0, 5, 6, 7))
+    first = compare(ref, arm, 1)['first_prefill_delta']
+    assert (first['layer'], first['position'], first['max_abs']) == (0, 1, 6)
+    for invalid in (a.read_bytes()[:-1], a.read_bytes() + b'x', struct.pack('<8f', *range(7), math.inf)):
+        b.write_bytes(invalid)
+        compare(ref, arm, 2)
+
+
 def test_prompt_route_history(tmp_path):
     ref = capture(tmp_path / 'ref', layers=True)
     arm = capture(tmp_path / 'arm', replay=True, layers=True)

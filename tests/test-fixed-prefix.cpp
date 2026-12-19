@@ -35,7 +35,7 @@ static int metadata_count(const llama_model * model, const char * key) {
 }
 
 // A callback splits and synchronizes the graph. Keep this off the ordinary logits path.
-// Save just the prediction position (last row of the last micro-batch), not the PP history.
+// The optional prefill file records each uncropped layer's first micro-batch before the tail replaces it.
 struct layer_trace {
     struct layer {
         std::vector<float>   residual;
@@ -45,6 +45,10 @@ struct layer_trace {
     std::vector<layer>           layers;
     std::optional<prompt_routes> routes;
     std::vector<int32_t>         staging;
+    std::ofstream                prefill_file;
+    std::vector<float>           prefill_buffer;
+    size_t                       prefill_rows = 0;
+    size_t                       next_layer   = 0;
     int                          width   = 0;
     int                          experts = 0;
     int                          used    = 0;
@@ -124,7 +128,21 @@ struct layer_trace {
                 return true;
             }
             dst.residual.resize(trace.width);
-            ggml_backend_tensor_get(t, dst.residual.data(), ggml_nbytes(t) - bytes, bytes);
+            if (trace.prefill_rows && trace.next_layer < trace.layers.size() - 1) {
+                if (size_t(index) != trace.next_layer || size_t(t->ne[2]) != trace.prefill_rows) {
+                    trace.invalid = true;
+                    return true;
+                }
+                auto & buffer = trace.prefill_buffer;
+                ggml_backend_tensor_get(t, buffer.data(), 0, ggml_nbytes(t));
+                trace.prefill_file.write(reinterpret_cast<const char *>(buffer.data()), ggml_nbytes(t));
+                trace.invalid |= !trace.prefill_file ||
+                                 !std::all_of(buffer.begin(), buffer.end(), [](float x) { return std::isfinite(x); });
+                std::copy_n(buffer.end() - trace.width, trace.width, dst.residual.data());
+                ++trace.next_layer;
+            } else {
+                ggml_backend_tensor_get(t, dst.residual.data(), ggml_nbytes(t) - bytes, bytes);
+            }
         }
         return true;
     }
@@ -165,7 +183,8 @@ static llama_tokens replay_ids(const json & ref, const json & settings, const ll
     return result;
 }
 
-static void capture(common_params & params, const fs::path & out, const json & ref, bool trace_layers) {
+static void capture(common_params & params, const fs::path & out, const json & ref, const std::string & mode) {
+    const bool  trace_layers = mode != "plain";
     layer_trace trace;
     if (trace_layers) {
         params.cb_eval           = layer_trace::observe;
@@ -197,7 +216,7 @@ static void capture(common_params & params, const fs::path & out, const json & r
             eog_ids.push_back(id);
         }
     }
-    const json settings = {
+    json settings = {
         { "model",         params.model.path          },
         { "vocab",         n_vocab                    },
         { "prompt",        prompt                     },
@@ -214,6 +233,15 @@ static void capture(common_params & params, const fs::path & out, const json & r
         { "experts",       trace.experts              },
         { "used",          trace.used                 },
     };
+    if (mode == "prefill") {
+        trace.prefill_rows = std::min<size_t>(prompt.size(), llama_n_ubatch(ctx));
+        require(trace.prefill_rows && trace.prefill_rows <= trace.prefill_buffer.max_size() / trace.width,
+                "invalid prefill shape");
+        trace.prefill_buffer.resize(trace.prefill_rows * trace.width);
+        trace.prefill_file.open(out / "prefill.bin", std::ios::binary);
+        require(trace.prefill_file.is_open(), "cannot open prefill file");
+        settings["prefill_rows"] = trace.prefill_rows;
+    }
     const bool    replay  = !ref.is_null();
     llama_tokens  targets = replay ? replay_ids(ref, settings, vocab) : llama_tokens{};
     const size_t  steps   = replay ? targets.size() : size_t(params.n_predict);
@@ -234,6 +262,10 @@ static void capture(common_params & params, const fs::path & out, const json & r
         if (trace.routes) {
             require(!trace.invalid && trace.routes->complete_through(pos + count), "missing logical batch routes");
         }
+    }
+    if (trace.prefill_rows) {
+        trace.prefill_file.close();
+        require(trace.prefill_file && trace.next_layer == trace.layers.size() - 1, "incomplete prefill history");
     }
     for (size_t i = 0; i < steps; ++i) {
         if (i > 0) {
@@ -283,8 +315,10 @@ static void capture(common_params & params, const fs::path & out, const json & r
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 5 || (std::string(argv[3]) != "plain" && std::string(argv[3]) != "layers")) {
-        std::fprintf(stderr, "usage: %s OUT_DIR REF_DIR_OR_- plain|layers -m MODEL -f PROMPT -n CAP --temp 0 -no-cnv\n",
+    const std::string mode = argc >= 4 ? argv[3] : "";
+    if (argc < 5 || (mode != "plain" && mode != "layers" && mode != "prefill")) {
+        std::fprintf(stderr,
+                     "usage: %s OUT_DIR REF_DIR_OR_- plain|layers|prefill -m MODEL -f PROMPT -n CAP --temp 0 -no-cnv\n",
                      argv[0]);
         return 2;
     }
@@ -296,7 +330,6 @@ int main(int argc, char ** argv) {
                 "requires little-endian FP32");
         const fs::path out    = argv[1];
         const fs::path input  = argv[2];
-        const bool     layers = std::string(argv[3]) == "layers";
         json           ref;
         if (input != "-") {
             ref = json::parse(std::ifstream(input / "manifest.json"));
@@ -313,7 +346,7 @@ int main(int argc, char ** argv) {
         llama_backend_init();
         initialized = true;
         llama_numa_init(params.numa);
-        capture(params, out, ref, layers);
+        capture(params, out, ref, mode);
         status = 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "fixed-prefix: %s\n", e.what());

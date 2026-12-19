@@ -118,6 +118,28 @@ def compare_prompt_routes(ref, arm, settings):
     return first, last
 
 
+def compare_prefill(ref, arm, settings):
+    paths = [directory / 'prefill.bin' for directory in (ref, arm)]
+    if 'prefill_rows' not in settings:
+        require(not any(path.exists() for path in paths), 'unexpected prefill data')
+        return None
+    rows, layers, width = settings['prefill_rows'], settings['layers'], settings['width']
+    require(type(rows) is int and rows == min(len(settings['prompt']), settings['ubatch']) and layers >= 2,
+            'invalid prefill shape')
+    require(all(path.stat().st_size == 4 * rows * width * (layers - 1) for path in paths),
+            'truncated or trailing prefill data')
+    # The final layer can be cropped to zero rows. Compare in graph order before the tail,
+    # not token-major order: a change at any position can affect later attention layers.
+    first = None
+    with paths[0].open('rb') as a, paths[1].open('rb') as b:
+        for layer in range(layers - 1):
+            for pos in range(rows):
+                x, y = read(a, width), read(b, width)
+                if first is None and x != y:
+                    first = {'layer': layer, 'position': pos, **delta(x, y)}
+    return first
+
+
 def timing(doc):
     # Legacy captures have neither field. Always report raw arms, never a speed ratio.
     if 'startup_us' not in doc and 'elapsed_us' not in doc:
@@ -146,6 +168,8 @@ def compare(ref, arm):
     report['timing_us'] = {'reference': timing(left), 'candidate': timing(right)}
     report['first_prompt_route_delta'], last = compare_prompt_routes(ref, arm, s)
     report['prompt_routes_observed'] = last is not None
+    require(last is not None or 'prefill_rows' not in s, 'missing prefill route history')
+    report['first_prefill_delta'] = compare_prefill(ref, arm, s)
     with (ref / 'rows.bin').open('rb') as a, (arm / 'rows.bin').open('rb') as b:
         for i, target in enumerate(left['targets']):
             x, y = read(a, s['vocab']), read(b, s['vocab'])
