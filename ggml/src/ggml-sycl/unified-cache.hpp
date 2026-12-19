@@ -826,7 +826,7 @@ struct placement_kv_info {
     // (GGML_SYCL_MOE_PP_F16_GROUP_EXPERTS_MAX, 0 = none), which bounds the ring's window. moe_stream_nvfp4_woq picks
     // the window's per-expert unit for NVFP4 (moe_stream_expert_unit_bytes). The backend fills all three where it
     // copies the inventory in; a test sets them directly. Mask 0 sizes no ring and holds no room.
-    uint64_t              moe_stream_staged_types  = 0;
+    std::bitset<GGML_TYPE_COUNT> moe_stream_staged_types{};
     size_t                moe_stream_group_cap     = 0;
     // NVFP4's prompt experts take the WOQ arm, so the window ring's per-expert unit is its planes (Inkling Task 29e
     // (llama.cpp-bkc8)).

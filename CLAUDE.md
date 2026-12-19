@@ -72,7 +72,7 @@ ctest --test-dir build -R <name-or-regex> --output-on-failure
 # If it names a test, do not run the sweep. `-j 1` is not negotiable: `-j` multiplies memory.
 bash scripts/check-ctest-safety-net.sh --build-dir build
 ctest --test-dir build --output-on-failure -j 1 \
-      -LE 'residency|mem-handle|cache|^model$|^fatal-exit-device$' -E '^(test-backend-ops|test-generate-.*|test-llama-context.*|test-fp8-.*|test-speculative-rejection-sampling|test-thread-safety|test-sycl-model-lifecycle-hooks|test-state-restore-fragmented|test-eval-callback)$'
+      -LE 'residency|mem-handle|cache|^model$|^fatal-exit-device$' -E '^(test-backend-ops|test-backend-ops-groups|test-generate-.*|test-llama-context.*|test-fp8-.*|test-speculative-rejection-sampling|test-thread-safety|test-sycl-model-lifecycle-hooks|test-state-restore-fragmented|test-eval-callback)$'
 # Form 3: the excluded family, serially, with monitoring. Manually only, never in a subagent or background task.
 ctest --test-dir build -N -L 'cache|mem-handle'      # must list >= 1 test (`-L residency` selects nothing)
 ctest --test-dir build -L 'cache|mem-handle' --output-on-failure -j 1
@@ -262,9 +262,9 @@ unless you bisect attention; off costs ~39% of Mistral PP512). Opt-ins: `GGML_SY
 3. Test: prefer `-R <what your change gates>`. Never a bare `ctest --test-dir build --output-on-failure`: it runs
    every model-loading test on every device, the iGPU included. For a full sweep, run
    `bash scripts/check-ctest-safety-net.sh --build-dir build` first, then form 2 verbatim. Do not raise `-j`:
-   `-j 1 -LE 'residency|mem-handle|cache|^model$|^fatal-exit-device$' -E '^(test-backend-ops|test-generate-.*|test-llama-context.*|test-fp8-.*|test-speculative-rejection-sampling|test-thread-safety|test-sycl-model-lifecycle-hooks|test-state-restore-fragmented|test-eval-callback)$'`
+   `-j 1 -LE 'residency|mem-handle|cache|^model$|^fatal-exit-device$' -E '^(test-backend-ops|test-backend-ops-groups|test-generate-.*|test-llama-context.*|test-fp8-.*|test-speculative-rejection-sampling|test-thread-safety|test-sycl-model-lifecycle-hooks|test-state-restore-fragmented|test-eval-callback)$'`
 4. For ggml changes, run `test-backend-ops` on multiple backends, by hand only. It is a binary, not a ctest
-   (`ctest -R test-backend-ops` selects nothing): `ONEAPI_DEVICE_SELECTOR=level_zero:N ./build/bin/test-backend-ops`
+   (`ctest -R '^test-backend-ops$'` selects nothing; `test-backend-ops-groups` checks upstream registration only): `ONEAPI_DEVICE_SELECTOR=level_zero:N ./build/bin/test-backend-ops`
 5. Correctness: run the completion gates above. Tokens must be right, not just fast.
 6. Performance: `llama-bench` and `llama-perplexity` should not regress.
 

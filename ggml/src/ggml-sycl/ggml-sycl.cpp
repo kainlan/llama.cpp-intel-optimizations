@@ -16350,13 +16350,12 @@ static bool ggml_sycl_moe_pp_batched_claims_staged_type(ggml_type type) {
 // staged claim (ggml_sycl_moe_pp_batched_claims_staged_type). The planner sizes the window ring's room from it
 // (placement_kv_info::moe_stream_staged_types), since only a claimed matrix takes a ring slot. The claim's other term
 // reads a weight's planned layout, which the plan decides after this.
-static uint64_t ggml_sycl_moe_stream_staged_types() {
-    static_assert(GGML_TYPE_COUNT <= 64, "the staged-type mask holds one bit per ggml_type");
-    uint64_t mask = 0;
+static std::bitset<GGML_TYPE_COUNT> ggml_sycl_moe_stream_staged_types() {
+    std::bitset<GGML_TYPE_COUNT> mask;
     for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
         const ggml_type type = static_cast<ggml_type>(t);
         if (ggml_sycl_moe_pp_batched_claims_staged_type(type)) {
-            mask |= uint64_t(1) << t;
+            mask.set(t);
         }
     }
     return mask;
@@ -137710,6 +137709,10 @@ static bool ggml_sycl_mul_mat_scales_supported(const ggml_tensor * op) {
 //   FLASH_ATTN_EXT  upstream's additive bias (ggml_flash_attn_ext_set_bias) has no kernel. The fork's rel bias is a
 //           different form (ggml_flash_attn_ext_has_rel_bias) that ggml_flash_attn_ext_has_bias does not count.
 static bool ggml_sycl_op_core_semantics_supported(const ggml_tensor * op) {
+    // Upstream can request BF16 outputs even for unscaled matmuls. The SYCL kernels write F32.
+    if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) && op->type == GGML_TYPE_BF16) {
+        return false;
+    }
     switch (op->op) {
         case GGML_OP_ROPE:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
@@ -137719,7 +137722,9 @@ static bool ggml_sycl_op_core_semantics_supported(const ggml_tensor * op) {
         case GGML_OP_MUL_MAT_ID:
             return op->src[1]->type == GGML_TYPE_F32 && ggml_sycl_mul_mat_scales_supported(op);
         case GGML_OP_FLASH_ATTN_EXT:
-            return !ggml_flash_attn_ext_has_bias(op);
+            return op->src[0]->type != GGML_TYPE_BF16 && !ggml_flash_attn_ext_has_bias(op);
+        case GGML_OP_GATED_DELTA_NET:
+            return op->src[0]->type == GGML_TYPE_F32;
         default:
             return true;
     }

@@ -38937,7 +38937,7 @@ bool placement_moe_spread_enabled() {
 // load already holds them resident. Returns whether anything was marked; placement_plan_size_host_side keeps or
 // withdraws the answer once the plan is whole.
 static bool placement_pin_routed_experts_for_ring(placement_plan & plan, const placement_kv_info & kv_info) {
-    if (!plan.host_backing_maps_files || plan.host_mapped_locked || kv_info.moe_stream_staged_types == 0 ||
+    if (!plan.host_backing_maps_files || plan.host_mapped_locked || kv_info.moe_stream_staged_types.none() ||
         !placement_pin_host_experts_enabled()) {
         return false;
     }
@@ -40620,7 +40620,6 @@ static size_t hold_explicit_ubatch_room(placement_plan & plan, const placement_k
 // expert pack is about to produce, since the window and the slot are read from the host experts and the pack decides
 // which those are. The claim the geometry asks is the type half of the executor's staged claim, as a mask the backend
 // fills (placement_kv_info::moe_stream_staged_types).
-static_assert(GGML_TYPE_COUNT <= 64, "the staged-type mask holds one bit per ggml_type");
 // The room is n_slots x slot_bytes with no padding: a WEIGHT-zone block takes round_request(slot_bytes, alignment), which
 // is slot_bytes exactly when the slot alignment is the zone allocator's grain (slot_bytes is a multiple of it, and the
 // allocator keeps no header in the zone). Another alignment would need the room padded for it.
@@ -40629,7 +40628,7 @@ static_assert(MOE_STREAM_RING_SLOT_ALIGN == tlsf_allocator::block_grain,
 
 struct moe_stream_room_claims {
     std::unordered_map<uint64_t, ggml_type> types;  // (layer, role) keyed with expert 0 -> the role's expert type
-    uint64_t                                staged_types = 0;
+    std::bitset<GGML_TYPE_COUNT>            staged_types{};
 };
 
 static bool moe_stream_room_claims_by_type(void * graph_ctx, int layer, expert_tensor_role role) {
@@ -40639,7 +40638,7 @@ static bool moe_stream_room_claims_by_type(void * graph_ctx, int layer, expert_t
         return false;
     }
     const int type = static_cast<int>(it->second);
-    return type >= 0 && type < GGML_TYPE_COUNT && ((claims->staged_types >> type) & 1u) != 0;
+    return type >= 0 && type < GGML_TYPE_COUNT && claims->staged_types[type];
 }
 
 // The expert pack's first-fit (compute_placement_plan: a group goes on the device when its charge fits what is left)
@@ -40694,7 +40693,7 @@ static void hold_moe_stream_ring_room(placement_plan &                       pla
                                       size_t &                               remaining,
                                       bool                                   host_experts_pinned) {
     plan.moe_stream_ring_reserve_bytes = 0;
-    if (kv_info.moe_stream_staged_types == 0 || plan.pp_moe_onednn_weight_slot_bytes == 0 || groups.empty()) {
+    if (kv_info.moe_stream_staged_types.none() || plan.pp_moe_onednn_weight_slot_bytes == 0 || groups.empty()) {
         return;
     }
     moe_stream_room_claims claims;

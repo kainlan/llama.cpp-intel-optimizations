@@ -114,6 +114,12 @@ static void test(void) {
             const auto draft = common_base_params_to_speculative(base);
             assert(draft.n_ubatch == 8);
         }
+
+        base.moe_cache_fit = true;
+        {
+            const auto draft = common_base_params_to_speculative(base);
+            assert(!draft.moe_cache_fit); // the MoE cache is only used by the target context
+        }
     }
 
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
@@ -324,10 +330,11 @@ static void test(void) {
     }
     {
         common_params ubatch_params;
-        argv = {"binary_name", "-m", "model_file.gguf", "-ub", "auto"};
+        argv = {"binary_name", "-m", "model_file.gguf", "--moe-cache-fit", "-ub", "auto"};
         assert(true ==
                common_params_parse(argv.size(), list_str_to_char(argv).data(), ubatch_params, LLAMA_EXAMPLE_COMMON));
         assert(ubatch_params.n_ubatch_auto == true);
+        assert(ubatch_params.moe_cache_fit_keep.n_ubatch);
     }
     {
         // llama.cpp-y8xv quality round 1, Q1: every OTHER writer of
@@ -500,6 +507,25 @@ static void test(void) {
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
 #endif
+
+    // --moe-cache-fit keeps the arguments that are given
+    {
+        common_params fit_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--moe-cache-fit", "-t", "4", "-ub", "256"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), fit_params, LLAMA_EXAMPLE_COMMON));
+        assert(fit_params.moe_cache_fit);
+        assert(fit_params.moe_cache_fit_keep.threads && fit_params.moe_cache_fit_keep.n_ubatch);
+        assert(!fit_params.moe_cache_fit_keep.threads_batch && !fit_params.moe_cache_fit_keep.load_mode && !fit_params.moe_cache_fit_keep.cpu_share);
+        assert(!fit_params.moe_cache_fit_keep.n_batch);
+
+        common_params lm_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "-tb", "4", "-lm", "dio", "--moe-cache-cpu-share", "0.5", "-b", "1024"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), lm_params, LLAMA_EXAMPLE_COMMON));
+        assert(!lm_params.moe_cache_fit);
+        assert(lm_params.moe_cache_fit_keep.threads_batch && lm_params.moe_cache_fit_keep.load_mode && lm_params.moe_cache_fit_keep.cpu_share);
+        assert(lm_params.moe_cache_fit_keep.n_batch);
+        assert(!lm_params.moe_cache_fit_keep.threads && !lm_params.moe_cache_fit_keep.n_ubatch);
+    }
 
     // multi-value args (CSV)
     argv = {"binary_name", "--lora", "file1.gguf,\"file2,2.gguf\",\"file3\"\"3\"\".gguf\",file4\".gguf"};

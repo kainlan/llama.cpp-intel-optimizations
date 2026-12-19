@@ -301,7 +301,7 @@ llama_build_and_test(test-n-ctx-hint-resolve.cpp)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
@@ -1772,7 +1772,7 @@ llama_build_and_test(test-llama-bench-parse.cpp)
 target_include_directories(test-llama-bench-parse PRIVATE ${PROJECT_SOURCE_DIR}/tools/llama-bench)
 # Builds a tiny llama model with llama_model_init_from_user (devices = { nullptr }) and quantizes it: CPU only, but it
 # initialises the backend registry and runs the model loader, so it carries `model` like the loaders above.
-llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend model"  LINK llama)
+llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend model quantize"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -4512,9 +4512,28 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
+# Keep the SYCL regression matrix and its CLI at the path used by fork gates.
+# Build upstream's grouped suite separately until all fork cases are ported.
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+set(LLAMA_TEST_NAME test-backend-ops-upstream)
+llama_build(test-backend-ops/main.cpp
+            test-backend-ops/common.cpp
+            test-backend-ops/gemm.cpp
+            test-backend-ops/conv.cpp
+            test-backend-ops/attention.cpp
+            test-backend-ops/recurrent.cpp
+            test-backend-ops/fusion.cpp
+            test-backend-ops/other.cpp
+            test-backend-ops/example.cpp
+            LINK ggml Threads::Threads)
+# every test case must be registered from the file of its group
+llama_test(test-backend-ops-upstream NAME test-backend-ops-groups ARGS --check-groups)
+unset(LLAMA_TEST_NAME)
+llama_build(test-backend-allreduce.cpp LINK ggml)
 
-llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+# MoE cache internal ops and compute buffer borrowing
+llama_build_and_test(test-moe-cache-ops.cpp LABEL "backend cache")
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
@@ -4610,10 +4629,8 @@ add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
-    # Needs non-public ggml-impl.h
+    # Need non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
-
-    # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 
     # The scheduler's chunk query and its clean failure on a refused buffer.
@@ -4624,6 +4641,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # llama.cpp-pmzl: the classifier resolve_fused_ops() uses to say "placement" or "does not support it" for a fused
     # op that landed on the CPU. Fake device/buffers/tensors only: no backend, no model, no device.
     llama_build_and_test(test-llama-fused-landing.cpp)
+    llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 endif()
 
 # -------------------------------------------------------------------------

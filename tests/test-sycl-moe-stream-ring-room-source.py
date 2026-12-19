@@ -58,7 +58,7 @@ DRY_SIG = "static size_t moe_stream_room_dry_pack(placement_plan & plan,"
 REFRESH_SIG = "void refresh_kv_byte_totals() {"
 POPULATE_SIG = ("static void populate_inventory_globals(ggml_backend_sycl_context * ctx, "
                 "const ggml_sycl_tensor_inventory * inventory) {")
-MASK_SIG = "static uint64_t ggml_sycl_moe_stream_staged_types() {"
+MASK_SIG = "static std::bitset<GGML_TYPE_COUNT> ggml_sycl_moe_stream_staged_types() {"
 CLAIM_SIG = ("static bool ggml_sycl_moe_pp_onednn_batched_claims_tensor(const ggml_sycl::placement_plan * plan, "
              "const ggml_tensor * weight, int device, bool host_staged) {")
 

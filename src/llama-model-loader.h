@@ -142,6 +142,14 @@ struct llama_model_loader {
             return tensors.count(ggml_get_name(t)) > 0;
         }
 
+        size_t n_bytes() const {
+            size_t res = 0;
+            for (const auto & name : tensors) {
+                res += record->value(name).size;
+            }
+            return res;
+        }
+
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
