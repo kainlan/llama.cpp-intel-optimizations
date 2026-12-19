@@ -12,6 +12,30 @@ default. No runtime changes or measured speedups here.
 [Qwen3.8 profile](../backend/data/qwen38-native-profile-1ab0542510.txt) ·
 [prior matched placement survey](../backend/data/qwen38-matched-1ab0542510.md)
 
+## Qualification decision, 2026-12-19
+
+**Keep the existing defaults.** The [first diagnostics](../backend/data/qwen-tp42-b70.md)
+and [fixed-prefix follow-up](../backend/data/qwen-tp42-qualification.md) supersede the
+hypotheses below for deciding what to ship. The experiments found three different limits:
+
+- **Numerics:** the first DOT4 path changed logits at prediction zero. Every live Shift
+  movement policy changed predictions against static placement, including prompt-only
+  freeze. Do not score divergent arms. The separate keyed DOT4 capture matched 128 Qwen4
+  predictions byte for byte and reduced observed median decode from 58.071 to 35.402 ms,
+  but did not win including startup. It remains opt-in.
+- **Wall time:** the four-row staged dot halved isolated dot time and matched all logits,
+  but the 1766-token prompt took 10.810 s to first logits versus 8.316 s without the
+  staged route. Keep late claim, staged dot and SOA batching opt-in. The worker proposals
+  did not demonstrate a net gain either. No scheduler or lifetime fence is removed.
+- **Evidence:** the profiler can locate gaps but cannot certify 90% attribution. The
+  dedicated copy queue stays unprofiled. Neither marker spacing nor host submission
+  time measures DMA service. Missing timestamps are not zero-duration operations.
+
+The [KV review](../design/sycl-kv-commits-with-fill.md) retains full admission and physical
+backing. Shortening context, discarding guaranteed host pages or lending a suffix of a live
+linear tensor is not an accepted memory saving. These are decisions for this experiment,
+not completion claims for the independent profiler, worker or demand-backed KV projects.
+
 ## What the two runs establish
 
 One instrumented pass per workload. Q4 means Qwen4-35B-A3B-Unbound **v1.2 Q8_0**, not 4-bit.
