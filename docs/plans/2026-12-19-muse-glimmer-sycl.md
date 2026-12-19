@@ -118,6 +118,25 @@ Owner: `ggml/src/ggml-sycl/mmvq.cpp:5398,23424` and profiler tests. RED: a profi
 
 Report median/p95 and effective weight GB/s = sum of actual quantized bytes / sum of device nanoseconds, not the mean of per-row rates. Prioritize the down projection: it reads the same weight bytes as up but runs slower on both diagnostic paths. Compare the two large FFN shapes with the projections and single-token output head. If FFN dominates, try a diagnostic-only workgroup packing change on the same layout versus the existing AOS path. Check occupancy, row tails and fused-add indexing. SOA is a **different load**, not a reinterpretation of AOS bytes; test it only if both PP and TG support the resident layout. Do not start by tuning column splits: `mmvq-launch-geometry.hpp:125` returns one chunk for rows >= CU, and even K/V has 256 rows on a 256-CU B70. Drop a candidate unless the weighted time falls at least 10% and the end-to-end gate below confirms it.
 
+#### in8o result: reject simple workgroup packing (2026-12-19)
+
+With `217f3f658e`'s Q4_K AOS submit (binary built on `a84ce3f5cf` with the profiler patch), the event is from the original kernel, not a marker. With profiling off the submit bypasses shape strings, device lookup and event recording. No dispatch, graph or arithmetic change. The source checks failed before the wrap; all 64 MMVQ and launch census checks now pass. Exact shape gates: B70 profile on, graph off 22/22 (six one-row Q4_K events, zero failures); B50 defaults 22/22. B50 completion and GPT-OSS checks passed. With normal graph policy and `GGML_SYCL_GRAPH_DIAG=1`, verbose Q4 B70 chat returned final recipient `42`, one full record, 40 full replays, no recording failures.
+
+Reproduce the diagnostic above on B70 Q4 with **TG16** instead of TG32, format `json`, `GGML_SYCL_KERNEL_PROFILE_RAW=1`, trace limit **7200**. Guard VALID, 0/0 throttling, one-minute load 6.90, peak backing 17.2 GiB, free/budget 31948/29888 MiB; device/host weights 14947.1/0 MiB. There were 411 batched calls, then 6678 `dispatched-tg-fast` MMVQ_AOS rows (indices 411–7088). In dispatch order every `mulmat.mmvq.q4_k_aos` raw event matched the destination tensor, K, N and K × N × 144 / 256 bytes, and all six aggregate counts, durations and byte totals matched the raw events (239,588,444,160 bytes). No failed compute timestamps. Copy/fill failures persist; do not infer bus traffic from this.
+
+Remove indices 411–416 (prompt tail). Device time below is **not wall time**. Median and nearest-rank p95 are microseconds per call; GB/s is summed logical weight bytes divided by summed device ns.
+
+| TG projection | Calls | Total ms | Median | p95 | GB/s |
+|---|---:|---:|---:|---:|---:|
+| Query + attention gate | 1664 | 90.94 | 54.69 | 55.73 | 280.59 |
+| Key + value | 1664 | 19.38 | 11.67 | 11.98 | 82.29 |
+| Attention output | 832 | 50.74 | 61.15 | 62.29 | 251.48 |
+| FFN gate + up | 1664 | 407.16 | 245.83 | 262.81 | 305.53 |
+| FFN down | 832 | 235.46 | 284.90 | 302.08 | 264.17 |
+| Output head | 16 | 37.63 | 2356.56 | 2416.35 | 321.62 |
+
+FFN: 642.62 of 841.32 ms (76.4%). The down projection has fewer rows and a longer reduction, but the same weight bytes per launch as gate or up. A separate synthetic B70 probe used the unchanged `mul_mat_vec_q` and Q4_K dot helper with subgroup size 32, four rotating device-resident weight buffers, seed 42, two warm-up rounds and 64 measured rounds alternating 1/2/4/8 and 8/4/2/1 rows per workgroup. Full rows and N−3 rows with strided fused add (base 3, stride 8 bytes) matched one-row packing bitwise, including the untouched tail. All sizes expose at least 832 workgroups for 256 CUs; this is not a hardware occupancy measurement. Guard VALID, 0/0 throttling. Weighted mean per layer (2 × gate/up + down) was **749.34 / 748.09 / 746.45 / 749.68 µs** in 1/2/4/8 order. Best change: 0.39%, far below 10%. **Stop**: no packing knob or default change; no end-to-end gain claimed.
+
 ### 4. f5ru — separate conversion, GEMM and host execution (after py0y)
 
 Owner: measurement first (mechanical), then **only if coverage is incomplete** a bounded instrumentation change in `ggml/src/ggml-sycl/ggml-sycl.cpp:63963` and `gemm.hpp:446`. Coordinate edits to the same translation unit with en6e; use independent worktrees. RED: existing GEMM metadata groups O and down by output size 6656, and does not give separate weight/activation conversion time. GREEN: tag the existing events with M/K/N, type, loaded layout and placement; reconcile each conversion or cache hit with the GEMM that consumed it. For WOQ expect no standalone full-weight conversion. Account for CPU-owned dense layers and graph boundaries on hybrid runs. Keep synchronized diagnostic timings distinct from device events.
