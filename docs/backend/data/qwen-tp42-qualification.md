@@ -889,6 +889,35 @@ logits byte-identical. Same ten host KV layers, 52 ring / 18 CPU, 5268 MiB,
 216 windows and zero misses. Temporary patch, logs and analysis:
 `.codescout/measurements/tp42-4l2q/`. No diagnostic or control override ships.
 
+### Overlap PLE reads and graph allocation (`a16n`)
+
+`af73846e55`, `LLAMA_QWEN4_PLE_OVERLAP=1` (off by default). After the KV update
+and graph build, prepare the STORAGE rows in the input's host scratch while
+the scheduler allocates the graph on the calling thread. Join even on allocation
+failure. Only the caller publishes the tensor, and a failed read is consumed
+once without a retry. Reserve, reuse, resident tables and batches below 128
+tokens do not launch the worker.
+
+B70 plain replay as in `20uy`, four-row kernel enabled throughout, plus
+`-v` and `LLAMA_GRAPH_RESULT_DEBUG=3`. Times in ms, excluding tensor publication:
+
+| Tokens | Host preparation | Allocation | Intersection | Wall including launch and join |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 180.247 | 85.916 | 85.905 | 180.413 |
+| 512 | 154.965 | 54.130 | 54.123 | 155.131 |
+| 512 | 149.644 | 55.291 | 55.282 | 149.802 |
+| 230 | 43.175 | 74.221 | 43.175 | 74.351 |
+| Total | 528.031 | 269.558 | 238.485 | 559.697 |
+
+Wall was 237.892 ms less than the sum of the two concurrent intervals.
+That is not a separate serial timing. Startup 124.999 s, first logits **5.484 s**,
+through 32 / 128 predictions **7.042 / 10.564 s**, peak backing 25.71 GiB.
+Do not attribute the entire difference from `20uy` to overlap. All 128 IDs and
+31784960 logits byte-identical; ten host KV layers, 52 ring / 18 CPU, 5268 MiB,
+216 windows and zero misses. Same build passed B70 Mistral and B50 GPT-OSS.
+All guards VALID, exits zero; B50 post-throttle was set, correctness only.
+Local evidence: `.codescout/measurements/tp42-a16n/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
