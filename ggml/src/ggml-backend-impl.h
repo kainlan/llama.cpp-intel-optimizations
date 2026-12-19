@@ -310,6 +310,12 @@ extern "C" {
     GGML_API size_t ggml_backend_test_owner_close_attempts(void);
     GGML_API size_t ggml_backend_test_live_buffer_count(void);
     GGML_API size_t ggml_backend_test_owner_transfer_attempts(void);
+    void ggml_backend_test_block_next_unload(void);
+    void ggml_backend_test_wait_unload_blocked(void);
+    void ggml_backend_test_reentrant_mutation_on_next_unload(void);
+    void ggml_backend_test_release_unload(void);
+    size_t ggml_backend_test_active_calls(ggml_backend_reg_t reg);
+    const char * ggml_backend_test_registry_state(ggml_backend_reg_t reg);
     GGML_API size_t ggml_backend_test_unload_attempts(void);
     GGML_API size_t ggml_backend_test_durable_owners(ggml_backend_reg_t reg);
     GGML_API void ggml_backend_set_registry_lifecycle(

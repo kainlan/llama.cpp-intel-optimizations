@@ -10,12 +10,6 @@
 #include <stdexcept>
 #include <thread>
 
-extern "C" void ggml_backend_test_block_next_unload();
-extern "C" void ggml_backend_test_wait_unload_blocked();
-extern "C" void ggml_backend_test_reentrant_mutation_on_next_unload();
-extern "C" void ggml_backend_test_release_unload();
-extern "C" size_t ggml_backend_test_active_calls(ggml_backend_reg_t reg);
-extern "C" const char * ggml_backend_test_registry_state(ggml_backend_reg_t reg);
 extern "C" void ggml_backend_sycl_test_seed_moe_module_state();
 extern "C" bool ggml_backend_sycl_test_moe_module_state_clean();
 extern "C" bool ggml_backend_sycl_test_allocate_predictor_scores();
