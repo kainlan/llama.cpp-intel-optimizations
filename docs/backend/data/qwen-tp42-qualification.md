@@ -1009,6 +1009,32 @@ projections of one layer and 40.099 ms after each last down. These intervals
 are disjoint. They do not distinguish kernel execution from synchronization.
 Local accounting: `.codescout/measurements/tp42-n5hq/`.
 
+### Early SYCL split attribution (`ehq9`)
+
+Same settings as `akqp`. Time the scheduler call, node scopes of at least
+20 us (including fused work), existing queue waits and prompt ID refresh.
+Partition at every boundary, charging nested refresh and waits only once.
+The 24 early SYCL calls in `n5hq`'s split set took **1795.973 ms** here:
+
+| Disjoint host interval | ms |
+| --- | ---: |
+| 276 MUL_MAT_ID scopes excluding ID refresh | 1071.395 |
+| ID copy helper / subsequent event waits / cache hits | 379.152 / 0.215 / 0.002 |
+| MUL_MAT | 151.982 |
+| Graph exit / periodic drain / BCS + DMA drains | 91.915 / 27.256 / 0.089 |
+| Other timed operations / outside measured scopes | 10.028 / 63.939 |
+
+Layer 0 accounts for 89.624 ms of MUL_MAT. In split 60, from entry to the
+start of layer 26's gate **node** (earlier than `n5hq`'s job stamp), 211.284
+of 274.997 ms was also MUL_MAT_ID excluding refresh; layer 25 contributed
+133.509 ms of that. The copy helper can block on earlier commands. Neither
+its wall nor the remaining dispatch time measures device kernel duration.
+
+First logits 5.166 s, through 128 predictions 10.822 s. Guard VALID, exits
+zero, peak backing 27.15 GiB. All 128 IDs and 31784960 logits matched exactly;
+ten host KV layers, 52 ring / 18 CPU, 5268 MiB, 216 windows and zero misses.
+Local patch, logs and interval checks: `.codescout/measurements/tp42-ehq9/`.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
