@@ -102386,7 +102386,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
             const bool profile_host_detail = g_moe_profile_enabled;
             auto       host_phase_now      = []() {
-                return std::chrono::high_resolution_clock::now();
+                return std::chrono::steady_clock::now();
             };
             auto host_phase_us = [](auto a, auto b) {
                 return std::chrono::duration<double, std::micro>(b - a).count();
@@ -102464,6 +102464,25 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             }
             sycl::event::wait(h2d_events);
             auto t_h2d_end = host_phase_now();
+
+            // These intervals include the existing waits. They are host spans, not device copy timings.
+            if (ggml_sycl_kernel_profile_enabled()) {
+                const auto stamp = [](auto time) {
+                    return std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
+                };
+                const auto record = [&](const char * name, auto begin, auto end) {
+                    ggml_sycl_profile_label label{};
+                    label.name       = name;
+                    label.category   = "moe.pp.island";
+                    label.queue_kind = "host";
+                    label.device     = ctx.device;
+                    ggml_sycl_kernel_profile_record_host_span(label, stamp(begin), stamp(end));
+                };
+                record("moe.pp.island.gather_wait", t_d2h_begin, t_d2h_end);
+                record("moe.pp.island.setup", t_d2h_end, t_cpu_begin);
+                record("moe.pp.island.compute_wait", t_cpu_begin, t_cpu_end);
+                record("moe.pp.island.scatter_wait", t_h2d_begin, t_h2d_end);
+            }
 
             if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
                 static std::atomic<int> pp_cpu_island_log{ 0 };

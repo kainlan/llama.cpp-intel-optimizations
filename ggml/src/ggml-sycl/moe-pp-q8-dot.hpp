@@ -22,17 +22,17 @@ inline bool pp_q8_dot_supported(const XMXCapabilities & caps, size_t blocks) {
 }
 
 // Diagnostic counterpart of the x86 AVX2 Q8_0 CPU island. Neither input is a host pointer.
-inline sycl::event pp_q8_dot(sycl::queue &            queue,
-                             const void *             weights,
-                             const char *             src,
-                             const mmid_row_mapping * maps,
-                             float *                  dst,
-                             size_t                   rows,
-                             size_t                   k,
-                             size_t                   n,
-                             size_t                   ne11,
-                             size_t                   nb11,
-                             size_t                   nb12) {
+inline sycl::event pp_q8_dot_submit(sycl::queue &            queue,
+                                    const void *             weights,
+                                    const char *             src,
+                                    const mmid_row_mapping * maps,
+                                    float *                  dst,
+                                    size_t                   rows,
+                                    size_t                   k,
+                                    size_t                   n,
+                                    size_t                   ne11,
+                                    size_t                   nb11,
+                                    size_t                   nb12) {
     GGML_ASSERT(k && k % QK8_0 == 0 && k / QK8_0 <= pp_q8_max_blocks && rows && n && ne11);
     // Four rows share a weight load. Four adjacent subgroup lanes compute one column,
     // each holding two of the CPU's eight accumulators. One work-group covers 64 columns.
@@ -108,6 +108,33 @@ inline sycl::event pp_q8_dot(sycl::queue &            queue,
             }
         });
     });
+}
+
+inline sycl::event pp_q8_dot(sycl::queue &            queue,
+                             const void *             weights,
+                             const char *             src,
+                             const mmid_row_mapping * maps,
+                             float *                  dst,
+                             size_t                   rows,
+                             size_t                   k,
+                             size_t                   n,
+                             size_t                   ne11,
+                             size_t                   nb11,
+                             size_t                   nb12) {
+    auto submit = [&](sycl::queue & q) {
+        return pp_q8_dot_submit(q, weights, src, maps, dst, rows, k, n, ne11, nb11, nb12);
+    };
+    if (!ggml_sycl_kernel_profile_enabled()) {
+        return submit(queue);
+    }
+    ggml_sycl_profile_label label{};
+    label.name       = "moe.pp.staged_dot.q8_0";
+    label.category   = "moe.pp.staged_dot";
+    label.queue_kind = "compute";
+    label.metadata   = "bytes=logical_weight";
+    label.device     = ggml_sycl_get_device_id_from_queue(queue);
+    label.bytes      = n * (k / QK8_0) * sizeof(block_q8_0);
+    return ggml_sycl_profile_submit(queue, label, submit);
 }
 
 }  // namespace ggml_sycl

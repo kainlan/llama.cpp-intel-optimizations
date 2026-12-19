@@ -302,6 +302,9 @@ static void capture(common_params & params, const fs::path & out, const json & r
     const json manifest = {
         { "version", 1 },
         { "startup_us", std::chrono::duration_cast<std::chrono::microseconds>(prefill - start).count() },
+        // Join only to host submission spans in this process, never device profiling timestamps.
+        { "prefill_steady_us",
+         std::chrono::duration_cast<std::chrono::microseconds>(prefill.time_since_epoch()).count() },
         { "elapsed_us", elapsed_us },
         { "settings", settings },
         { "replay", replay },
