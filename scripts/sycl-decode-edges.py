@@ -275,6 +275,15 @@ def analyze(lines, skip=4, *, require_gate_probes=False, producer_readiness=Fals
         f = dict(pairs)
         if producer_readiness and tag in ('MOE-SPLIT', 'MOE-SYNC', 'MOE-B8') and len(f) != len(pairs):
             raise ValueError(f'duplicate field in {tag}')
+        if producer_readiness and tag == 'MOE-SYNC':
+            # Scheduler fields are merged into B8 records. Never let them supply
+            # a fence, timestamps from the driver, or a derived verdict.
+            allowed = {'thread', 'backend', 'site', 'split', 'slot', 'begin_ns', 'end_ns', 'input',
+                       'source_split', 'consumer', 'op', 'alias', 'view', 'user'}
+            if f.keys() - allowed or (f['site'] == 'copy_src' and not f.get('op')):
+                raise ValueError('invalid scheduler attribution fields')
+        if producer_readiness and tag == 'MOE-B8' and 'readiness' in f:
+            raise ValueError('unexpected B8 readiness verdict')
         token = int(f.get('token', -1))
         if tag == 'MOE-GATE-PROBE':
             stamp = int(f['host_submit_ns'])

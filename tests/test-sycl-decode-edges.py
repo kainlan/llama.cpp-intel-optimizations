@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host-only fixtures for scripts/sycl-decode-edges.py; no SYCL runtime required."""
+import re
 import runpy
 import unittest
 from pathlib import Path
@@ -139,6 +140,21 @@ class DecodeEdges(unittest.TestCase):
         self.assertEqual(r['status'], 'incomplete_destination')
         self.assertIsNone(r['slot_reuse_us'])
         self.assertIsNone(r['source_completion_upper_ns'])
+
+    def test_scheduler_cannot_overwrite_or_hide_a_source_fence(self):
+        analyze = runpy.run_path(str(ROOT / 'scripts/sycl-decode-edges.py'))['analyze']
+        first = set_rows()[:7]
+        second = [re.sub(r'(?<=_ns=)\d+', lambda m: str(int(m[0]) + 500000), line)
+                  for line in set_rows()[:7]]
+        tail = [s.replace('B8=1/', 'B8=2/') for s in TRACE[4:]]
+        rows = analyze(first + second + tail, skip=0, producer_readiness=True)
+        self.assertEqual(len(rows[0]['edges']), 2)
+        for bad in [first[4].replace('op=SET_ROWS', ''), first[4] + ' driver_us=-4000',
+                    first[4] + ' fence=event', first[4] + ' readiness=bounded']:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                altered = [s.replace('fence=event', 'fence=stream') for s in first]
+                altered[4] = bad
+                analyze(altered + second + tail, skip=0, producer_readiness=True)
 
     def test_set_rows_rejects_unmatched_or_failed_evidence_even_after_close(self):
         lines = set_rows()
