@@ -918,6 +918,72 @@ Do not attribute the entire difference from `20uy` to overlap. All 128 IDs and
 All guards VALID, exits zero; B50 post-throttle was set, correctness only.
 Local evidence: `.codescout/measurements/tp42-a16n/`.
 
+### What could RAM still save on PLE? (`7d45`, H6, design only)
+
+**Counterexample:** the 230-token tail above spent 43.175 ms preparing rows,
+all inside allocation. Instant reads would save none of that interval. And
+in [rq4e](qwen-placement-1ab0542510.md#what-the-counters-establish), 57257
+misses / 8823 hits / **zero evictions** on USB SSD do not imply 57257 reads
+avoidable by a larger cache. That separate 4065-token run includes 32 extra
+lookups and is not a timing control.
+
+B70 Qwen4-35B-A3B-Unbound v1.2 Q8_0, implicit 1048576 context, plain
+`code-2k.txt`, 1766 prompt tokens then 127 decode inputs. Separate captures
+under `.codescout/measurements/tp42-<id>/logs/` (abbreviated `<id>/`
+below); do not sum across runs.
+
+| `7qa5/candidate.err` | Lookups | Hits | Miss submissions | Distinct new rows, upper bound |
+| --- | ---: | ---: | ---: | ---: |
+| Warmup | 32 | 0 | 32 | 32 |
+| Prompt | 28256 | 3615 | 24641 | 21520 |
+| Decode | 2032 | 664 | 1368 | 1368 |
+
+Subtract warmup and prompt `SPAN7` from `LAZY-STORAGE` for decode. Count
+new bigrams/trigrams in `candidate.manifest.json` (EOS 248044 left padding,
+carry history across batches, append first 127 targets): 1243/1447 then
+73/98, eight heads each (`qwen4exp.cpp::make_indices`). Hash collisions
+can reduce first touches. At least 3121 prompt submissions were repeats;
+3135 joined outstanding spans, not necessarily the same row. Neither a
+hit nor an in-flight repeat needs extra retention. No evictions.
+
+- **Prompt:** `a16n/ple.err` preparation outside allocation was 528.031 minus
+  238.485 = **289.546 ms**. Wall less allocation was 290.139 ms including
+  launch/join overhead, not a disk timer or promised gain. Starting after KV
+  apply but before graph build buys little: even entry through build return
+  totaled only 3.661 ms (`4l2q/paired.err`, four prompt `K5CTX` records).
+- **Decode:** no worker at one token. In `j9g8/hybrid.err`, sum each split 0
+  `K5SPLIT` start minus the preceding logits timestamp (`hybrid/manifest.json`,
+  `prefill_steady_us + elapsed_us[i]`, i=0..126): **320.813 ms ceiling**,
+  260.652 after dropping four. Includes output handling, setup and all inputs;
+  storage alone is unknown. The next gather needs the selected token.
+
+**Backing at fixed placement** (`a16n/ple.err:1847–1863,2205–2210,2236`).
+Keep 6604 device / 3636 pinned host expert triplets (22072786944 / 12152733696 B),
+68 expert ring slots and ten host KV layers (25600 MiB, budget 25660 with
+rounding). Replacing the locked 2048 MiB cache and sole 2 MiB I/O ring with
+an eager HOST body costs **18704 MiB more** (21760487424 B at offset 192,
+20754 MiB mapped). Subtract KV and that delta from the final 130813074944 B
+leftover: 78.50 GiB slack; applying the same charges to pre-load MemAvailable
+less plan and 29 GiB P3 margin leaves 80.50 GiB. Paper fit only: verify locks,
+RSS and GPU backing separately; the sampled 25.71 GiB peak is not spare RAM.
+Against 124.999 s startup, even eliminating the whole prompt envelope pays
+for at most 0.290 s extra startup per such prompt. HOST must read the whole
+table up front (`lazy-table.cpp`); no matched startup measurement exists here.
+
+**Keep A12 and the cap.** `unified-cache.cpp` skips HOST for `storage_only`.
+Lowering the 16384-slot floor alone here still funds 2 GiB and retains one
+256 MiB chunk plus the 184 MiB index. A hypothetical 160 MiB cap already
+holds either trace even at worst skew: 1110256 slots, 144 MiB slab + 16 MiB
+index, at least 69390 per shard (`lazy-io-pool.hpp`, `lazy-row-cache.cpp`;
+16 shards, 75% bucket limit, 2 MiB rounding). This saves 1888 MiB, not first
+reads; the smaller cache has no yieldable chunks (1608 MiB now). Long sessions
+could evict useful rows.
+No `--lazy-mode off` proxy, second allocator or policy change. Reconsider only
+with owner approval and matched startup, phase waits, placement and safety.
+Preserve `allocate_with_inputs` joining even on allocation failure, caller-only
+publication and no retry or graph execution on failed input (`llama-graph.cpp`,
+`llama-context.cpp`, `test-llama-graph-input-failed.cpp`; source review only).
+
 ### Packed hybrid projection timing (`j9g8`)
 
 Same B70 settings as `a16n`, instrumented at `a40cfc83d0`. Of 3947.646 ms
