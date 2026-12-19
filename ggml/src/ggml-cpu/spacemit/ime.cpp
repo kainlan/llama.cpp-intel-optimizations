@@ -1524,6 +1524,7 @@ static const ggml_backend_buffer_i ggml_backend_riscv64_spacemit_buffer_i = {
     /* .set_tensor_n    = */ NULL,
     /* .get_tensor_n    = */ NULL,
     /* .cpy_tensor_n    = */ NULL,
+    /* .get_caps        = */ nullptr,
 };
 
 static const char * ggml_backend_cpu_riscv64_spacemit_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
@@ -1746,6 +1747,7 @@ ggml_backend_buffer_type_t ggml_backend_cpu_riscv64_spacemit_buffer_type(void) {
          /* .get_alloc_size     = */ ggml_backend_cpu_riscv64_spacemit_nbytes,
          /* .get_alloc_size_n   = */ NULL,
          /* .is_host            = */ nullptr,
+         /* .get_caps           = */ nullptr,
          },
  /* .device  = */
         ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
