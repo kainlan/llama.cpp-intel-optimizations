@@ -528,6 +528,7 @@ static void check_trace(std::ifstream & trace, int tokens, bool on, int iteratio
     std::string  line;
     int          branches    = 0;
     int          snapshots   = 0;
+    int          device_ids  = 0;
     int          batched     = 0;
     int          direct      = 0;
     bool         recorded    = false;
@@ -590,7 +591,13 @@ static void check_trace(std::ifstream & trace, int tokens, bool on, int iteratio
                 ++branches;
             }
         }
-        if (has("[Q4R-IDS]")) {
+        if (has("[Q4R-IDS]") && tokens == 1) {
+            require(branches == (replay ? 0 : 3) && !direct && !device_ids &&
+                        has(" layer=0 owner=SYCL0 tensor=ffn_moe_topk-0 consumer=blk.0.ffn_gate_exps.weight "
+                            "mode=device bytes=32 "),
+                    line);
+            ++device_ids;
+        } else if (has("[Q4R-IDS]")) {
             require(branches == 3 && batched == 0 &&
                         has(" layer=0 owner=SYCL0 tensor=ffn_moe_topk-0 consumer=blk.0.ffn_gate_exps.weight "
                             "mode=refresh bytes=" +
@@ -609,7 +616,7 @@ static void check_trace(std::ifstream & trace, int tokens, bool on, int iteratio
         // [MOE-PATH] mmvq_soa probe is a different route and cannot witness this direct-table dispatch.
         if (has("[MOE-ROUTE] decode direct")) {
             require(
-                branches == (replay ? 0 : 3) &&
+                device_ids == 1 && branches == (replay ? 0 : 3) &&
                     line == "[MOE-ROUTE] decode direct tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa rows=8",
                 line);
             ++direct;

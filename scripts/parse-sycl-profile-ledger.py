@@ -447,7 +447,8 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
                 owner = owners.get(("id", leg.get("id"))) or owners.get(("input_index", leg.get("input_index")))
                 deadlines[key] = (owner or split)["end_ns"]
             for r in split["edges"] + split["requests"]:
-                src, dst = r["owner"], "CPU" if "id" in r else split["backend"]
+                host_request = "id" in r and r["mode"] != "device"
+                src, dst = r["owner"], "CPU" if host_request else split["backend"]
                 if src not in ("CPU", "SYCL0") or dst not in ("CPU", "SYCL0"):
                     raise ValueError("unknown transfer backend")
                 direction = ("H" if src == "CPU" else "D") + "2" + ("H" if dst == "CPU" else "D")

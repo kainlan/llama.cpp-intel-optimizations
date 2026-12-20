@@ -492,6 +492,19 @@ def test_transfer_ledger_separates_prompt_and_decode(tmp_path: pathlib.Path) -> 
     assert report["windows"][39]["end_ns"] == 600000
     assert report["windows"][40]["phase"] == "decode" and report["windows"][-1]["end_ns"] == 1100000
     assert report["host_wait_union_ns"] == 8000 and report["device_copy_union_ns"] == 162000
+    # Layer 0 decode reads the three ID views in place, with no device copy or host snapshot.
+    direct = [re.sub('mode=(refresh|reuse)', 'mode=device', line) if ' layer=0 ' in line else line
+              for line in decode if ' ns=620001 ' not in line]
+    fewer = [line.replace('calls=82', 'calls=81').replace('4352', '4320')
+             .replace('calls=80 bytes=3840', 'calls=79 bytes=3808') for line in totals]
+    log.write_text("\n".join(lines[:-3] + direct + fewer))
+    events = [e for e in events if e['event_id'] != 44]
+    result = transfer_result(tmp_path, events)
+    assert result.returncode == 0, result.stderr
+    mixed = json.loads(result.stdout)
+    assert mixed['logical_bytes'] == {'H2D': 512, 'D2H': 11424, 'D2D': 96}
+    assert mixed['physical_bytes'] == {'H2D': 512, 'D2H': 3808}
+    assert mixed['windows'][40]['status'] == 'unknown'
     events[-1]["host_submit_begin_us"] = events[-1]["host_submit_end_us"] + 1
     assert transfer_result(tmp_path, events).returncode == 2
 

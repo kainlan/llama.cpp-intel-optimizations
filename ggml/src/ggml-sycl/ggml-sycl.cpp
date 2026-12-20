@@ -95912,6 +95912,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     table_hold.hold_until(table_done);
                 }
                 if (direct_ok) {
+                    // Level 5 counts every projection, including consumers that never request a host
+                    // snapshot. Mark successful device use, not a DMA interval or kernel completion.
+                    moe_ids_trace_end(moe_ids_trace_begin(src0), ids, src0, "device", ctx.device, ctx.device);
                     if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
                         static std::atomic<int> direct_log{ 0 };
                         if (direct_log.fetch_add(1, std::memory_order_relaxed) < 64) {

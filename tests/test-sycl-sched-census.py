@@ -408,6 +408,19 @@ def check_transfers(tmp: Path) -> None:
     manifest.write_text(json.dumps(dict(json.loads(original), targets=[5, 6], greedy=[5, 6], elapsed_us=[200, 400])))
     totals = [line.replace('calls=40', 'calls=80').replace('2528', '3808') for line in log[-2:]]
     check(run(log[:-2] + decode + totals).returncode == 0, 'valid decode coverage rejected')
+    # Direct MMVQ consumes device IDs, not a host snapshot. Require a witness for every role.
+    direct = [re.sub('mode=(refresh|reuse)', 'mode=device', line) if ' layer=0 ' in line else line
+              for line in decode]
+    check(run(log[:-2] + direct + totals).returncode == 2, 'accepted DMA under device-only consume')
+    direct = [line for line in direct if ' ns=320020 ' not in line]
+    fewer = [line.replace('calls=80', 'calls=79').replace('3808', '3776') for line in totals]
+    mixed = run(log[:-2] + direct + fewer)
+    check(mixed.returncode == 0 and json.loads(mixed.stdout)['id_copy_bytes'] == 3776,
+          'resident direct IDs miscounted as transfers')
+    check(run(log[:-2] + [line for line in direct if ' id=121 ' not in line] + fewer).returncode == 2,
+          'missing direct consumer accepted')
+    check(run(log[:-2] + [line.replace('mode=device', 'mode=reuse') if ' id=122 ' in line else line
+                          for line in direct] + fewer).returncode == 2, 'device consumption seeded a host snapshot')
     check(run(log[:-2] + [line for line in decode if 'Q4R-WAIT' not in line] + totals).returncode == 2,
           'prompt masked missing decode waits')
     manifest.write_text(original)
