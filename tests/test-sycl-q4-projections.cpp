@@ -86,6 +86,55 @@ static void check(sycl::queue & q, int count) {
 namespace ggml_sycl {
 uint64_t test_backend_graph_replay_count(ggml_backend_t backend);
 uint64_t test_decode_graph_key(ggml_backend_t backend, const ggml_cgraph * graph, uint64_t & structure);
+}  // namespace ggml_sycl
+
+// A projection keeps the same input slice when a preceding normalization is rebound.
+// The old graph still reads the old scale unless the key covers the producer's bindings.
+static void check_norm_bindings(ggml_backend_t backend,
+                                ggml_cgraph *  graph,
+                                ggml_tensor *  x,
+                                ggml_tensor *  scale,
+                                ggml_tensor *  alternate,
+                                ggml_tensor *  mul,
+                                ggml_tensor *  out) {
+    const int          k = int(x->ne[0]);
+    std::vector<float> values(k, -1.f);
+    ggml_backend_tensor_set(alternate, values.data(), 0, ggml_nbytes(alternate));
+    std::fill(values.begin(), values.end(), 1.f);
+    ggml_backend_tensor_set(scale, values.data(), 0, ggml_nbytes(scale));
+    out->src[1]        = mul;
+    uint64_t previous  = 0;
+    uint64_t structure = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        mul->src[1] = pass ? alternate : scale;
+        ggml_graph_clear(graph);
+        ggml_build_forward_expand(graph, out);
+        uint64_t   shape = 0;
+        const auto key   = ggml_sycl::test_decode_graph_key(backend, graph, shape);
+        GGML_ASSERT(graph->n_nodes == 10 && graph->n_leafs == 4);
+        const auto before = ggml_sycl::test_backend_graph_replay_count(backend);
+        for (int step = 0; step < 5; ++step) {
+            // Require fresh intermediates and a fresh write to every output row on replay.
+            std::fill(values.begin(), values.end(), step % 2 ? -1.f : 1.f);
+            ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+            std::fill(values.begin(), values.end(), 0.f);
+            ggml_backend_tensor_set(out, values.data(), 0, ggml_nbytes(out));
+            GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(out, values.data(), 0, ggml_nbytes(out));
+            const bool negative = (step % 2) != pass;
+            const bool correct  = std::all_of(values.begin(), values.begin() + out->ne[0], [negative](float v) {
+                return negative ? v < -25.f && v > -27.f : v > 25.f && v < 27.f;
+            });
+            if (!correct || (pass && (shape != structure || key == previous))) {
+                std::fprintf(stderr, "norm rebind pass=%d step=%d first=%g stale_key=%d\n", pass, step, values[0],
+                             int(key == previous));
+                throw std::runtime_error("stale projection input");
+            }
+        }
+        GGML_ASSERT(ggml_sycl::test_backend_graph_replay_count(backend) > before);
+        previous  = key;
+        structure = shape;
+    }
 }
 
 // The kernel test above submits one executable directly. Exercise the backend's choice of executable
@@ -95,7 +144,7 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
     constexpr int k       = 6656;
     constexpr int n       = 256;
     auto *        weights = ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true });
-    auto * ctx     = ggml_init({ 20 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true });
+    auto * ctx     = ggml_init({ 24 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true });
     auto * backend = ggml_backend_sycl_init(0);
     GGML_ASSERT(weights && ctx && backend);
     auto * x     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
@@ -107,6 +156,13 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
     for (int i = 0; i < 7; ++i) {
         act = ggml_mul(ctx, act, scale);
     }
+    // Keep both norm scales separate from the seven multiplies: changing the leaf count
+    // would force a structural miss even if the binding were ignored.
+    auto * norm_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+    auto * alternate  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+    ggml_set_input(norm_scale);
+    ggml_set_input(alternate);
+    auto *        normalized = ggml_mul(ctx, ggml_rms_norm(ctx, act, 1e-5f), norm_scale);
     ggml_tensor * w[4];
     ggml_tensor * out[6];
     const char *  names[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
@@ -168,8 +224,8 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
             ok = false;
             break;
         }
-        structure = shape;
-        previous  = key;
+        structure         = shape;
+        previous          = key;
         // The unplanned pinned weights must stay on CPU even after the recording warmup.
         const auto before = ggml_sycl::test_backend_graph_replay_count(backend);
         for (int pass = 0; pass < 5 && ok; ++pass) {
@@ -202,6 +258,9 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
                 }
             }
         }
+    }
+    if (ok && !pinned) {
+        check_norm_bindings(backend, graph, x, norm_scale, alternate, normalized, out[0]);
     }
     ggml_backend_free(backend);
     ggml_backend_buffer_free(gb);
