@@ -19,8 +19,8 @@ GGML_SYCL_FFN_FUSION, GGML_SYCL_PERSISTENT_TG_RMS_FUSION), which are tracked on 
 """
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "ggml/src/ggml-sycl/ggml-sycl.cpp"
