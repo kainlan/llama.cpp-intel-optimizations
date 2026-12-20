@@ -137,6 +137,25 @@ def roofline(work, gbps, fp16_tflops):
     return {'memory_tps': memory, 'fp16_equivalent_tps': compute, 'roof_tps': peak, 'target_80_tps': 0.8 * peak}
 
 
+def prompt_budget(weights, gbps, fp16_tflops):
+    """Cost the 512-row products only. The last-row gather excludes the head and five final products.
+
+    The write time is a traffic scenario, not a bound on fused or cache-resident kernels.
+    Multiply the FFN rate by the number of full blocks on an executor, ignoring other work.
+    """
+    work = phase(weights, 512)
+    seconds = work['tokens'] / roofline(work, gbps, fp16_tflops)['target_80_tps']
+    batched = weights['linear_mac_per_row'] - weights['after_gather_mac_per_row']
+    return {
+        'target_ms': seconds * 1e3,
+        'batched_linear_weights': batched,
+        'batched_linear_peak_ms': 2 * work['tokens'] * batched / (fp16_tflops * 1e9),
+        'expanded_fp16_bytes': 2 * batched,
+        'expanded_write_at_peak_ms': 2 * batched / (gbps * 1e6),
+        'one_full_ffn_required_tops': 2 * work['tokens'] * 3 * EMBED * FFN / (seconds * 1e12),
+    }
+
+
 def report(path, cards):
     weights = read_weights(path)
     result = {'file': str(path), 'weights': weights}
@@ -146,6 +165,8 @@ def report(path, cards):
         for card, (gbps, fp16, int8) in cards.items():
             rates = roofline(work, gbps, fp16)
             work[card] = {'GB_s': gbps, 'fp16_TFLOPS': fp16, **rates}
+            if tokens == 512:
+                work[card]['prompt_budget'] = prompt_budget(weights, gbps, fp16)
             if int8 is not None:
                 # Distinct arithmetic comparison only; do not price SDPA as INT8.
                 work[card]['int8_TOPS'] = int8
@@ -176,6 +197,18 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(tg['attention_mac'], 52 * 4096 * 128 * 129)
         self.assertAlmostEqual(roofline(tg, 608, 183.5008)['target_80_tps'], 32.60778012)
         self.assertAlmostEqual(roofline(pp, 224, 85.1968)['target_80_tps'], 1372.85451680)
+
+    def test_prompt_budget(self):
+        weights = inventory(self.tensors)
+        b70 = prompt_budget(weights, 608, 183.5008)
+        self.assertEqual(b70['batched_linear_weights'], 24_710_479_872)
+        self.assertEqual(b70['expanded_fp16_bytes'], 49_420_959_744)
+        self.assertAlmostEqual(b70['batched_linear_peak_ms'], 137.89330285714286)
+        self.assertAlmostEqual(b70['target_ms'], 173.153296875)
+        self.assertAlmostEqual(b70['expanded_write_at_peak_ms'], 81.28447326315789)
+        b50 = prompt_budget(weights, 224, 85.1968)
+        self.assertAlmostEqual(b50['target_ms'], 372.9455625)
+        self.assertAlmostEqual(38 * b50['one_full_ffn_required_tops'], 41.60133286446597)
 
     def test_q8(self):
         for t in self.tensors:

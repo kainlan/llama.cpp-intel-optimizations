@@ -570,3 +570,39 @@ replay protocol with the grouped §18 schedule, this saved a paired median 3.72 
 per mix; that is **not** the model's layer ratio. Both comparisons won 48/48 with exact
 outputs and guards, VALID 0/1. Neither establishes a 2.13 ms saving or justifies increasing
 the scratch plan. No production change.
+
+### 19. What must change for PP512 (47dv, acqj)
+
+The §12 command now reports a `prompt_budget` under each PP512 card. Neither the targets
+nor the useful work changed. Count only the 411 M=512 products before the last-row gather:
+24,710,479,872 weights. Ignore six one-row products, attention, activation conversion and
+all other work for this screen.
+
+| Ideal GPU | Whole prompt budget | Batched products at FP16 peak | Write expanded weights at rated bandwidth |
+|---|---:|---:|---:|
+| B70 | 173.15 ms | 137.89 ms | 81.28 ms |
+| B50 | 372.95 ms | 297.00 ms | 220.63 ms |
+
+**Serial expansion.** If all 49,420,959,744 bytes of FP16 weights must be written to VRAM
+once without overlapping compute, even ideal B70 products plus writes take 219.18 ms.
+This is conditional, not a measurement of DRAM traffic or a bound on cache-resident,
+fused or overlapping work. With peak compute, B70 has at most 35.26 ms for everything
+else. An expansion-only improvement cannot close the gap with the measured GEMMs.
+
+**Physical transpose.** Repeat §17 on B70 with M=512, rank three, both operand orders
+and all four combinations of physical FP16 transposes. Exclude transpose costs. Guard
+VALID 0/0. Original descriptors: 232.73 ms. Fastest exact choices: 210.92 ms. Ignoring
+parity: 207.58 ms. Weight-first with transposed weights and ordinary activations was
+exact for both FFN shapes (1.099063 and 1.218333 ms), but the 153 FFN products alone
+cost 174.24 ms. That same layout changed 109,726 K/V output floats in the 256-row case.
+Do not transpose the production weights.
+
+**Hybrid Q8.** The §6 B50 placement leaves 39 blocks on CPU. Even excluding the entire
+last block, 38 full FFNs require 38 × 3 × 6656 × 19968 × 512 × 2 operations. Giving them
+all 372.95 ms requires **41.60 TOPS**. The §6 CPU set (0–15) sums to 81 GHz using each
+core's individual maximum from `lscpu -e=cpu,maxmhz` (six at 5.4, two at 5.5, eight at
+4.7). Even at those clocks the AVX2/VNNI dot path would need 8.02 full 256-bit byte dot
+instructions per core per cycle, at 32 MACs each, before scales, loads and reductions.
+See `tinyBLAS_Q0_AVX::updot` in `ggml/src/ggml-cpu/llamafile/sgemm.cpp`. This is a
+required rate for that placement and algorithm, not a new CPU benchmark. GPU kernel
+tuning alone cannot address the measured 20.12 seconds in CPU graphs.
