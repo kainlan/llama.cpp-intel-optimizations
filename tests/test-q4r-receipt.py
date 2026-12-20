@@ -233,3 +233,11 @@ def test_custody(gate, tmp_path):
             gate.arm(path, seal())
         file.write_text(saved)
         assert seal() == pin
+
+    # A stale recovery override must not be accepted even if the producer reseals all evidence.
+    instrumentation['environment'] = sorted(set(gate.ENV) | {'SYCL_PREFLIGHT_USE_RECOVERY=1'})
+    (path / 'env').write_text(json.dumps(instrumentation, sort_keys=True, separators=(',', ':')))
+    evidence['instrumentation'] = gate.digest(path / 'env')
+    (path / 'evidence.json').write_text(json.dumps(evidence))
+    with pytest.raises(ValueError, match='unexpected environment'):
+        gate.arm(path, seal())
