@@ -464,6 +464,30 @@ def test_transfer_ledger_exposes_uncensused_copies(tmp_path: pathlib.Path) -> No
         assert report["device_event_union_ns"] == 83000 and report["censused_copy_union_ns"] == 81000
 
 
+def test_transfer_ledger_graph_safe_labels_are_not_extra_dma(tmp_path: pathlib.Path) -> None:
+    events = transfer_capture(tmp_path)
+    events[0].update(device_submit_ns=8999000, node_step=-1, node_idx=25, node_count=471,
+                     node_op="CPY", node_tensor="cache_r_l0", category="memory")
+    wrapper = dict(events[0], name="sycl.memcpy.graph_safe", queue_kind="compute", event_id=43,
+                   metadata="graph_recording=0", host_submit_begin_us=0, host_submit_end_us=0)
+    recorded = dict(wrapper, event_id=44, metadata="graph_recording=1", timestamp_status="query_failed",
+                    device_submit_ns=0, device_start_ns=0, device_end_ns=0, duration_ns=0)
+    result = transfer_result(tmp_path, [*events, wrapper, recorded])
+    assert result.returncode == 0, result.stdout[:400]
+    report = json.loads(result.stdout)
+    assert report["graph_safe_labels"] == {"verified_wrappers": 1, "unplaced_recordings": 1}
+    assert report["coverage_status"] == "unknown" and report["device_copy_union_ns"] is None
+    assert report["copy_events"] == 41 and report["censused_copy_union_ns"] == 81000
+    assert report["physical_bytes"] == {"H2D": 256, "D2H": 2560}
+    for extra in ([wrapper, dict(wrapper, event_id=45)], [dict(wrapper, bytes=64)],
+                  [dict(wrapper, node_idx=26)], [dict(wrapper, device_submit_ns=8999001)],
+                  [dict(wrapper, host_submit_end_us=1)], [dict(wrapper, metadata="other")],
+                  [dict(recorded, device_start_ns=1)], [dict(recorded, queue_kind="copy")],
+                  [dict(recorded, device=1)], [dict(recorded, graph_recorded=1)],
+                  [wrapper, dict(events[0], event_id=46, host_submit_begin_us=12, host_submit_end_us=13)]):
+        assert transfer_result(tmp_path, [*events, *extra]).returncode == 2
+
+
 def test_transfer_ledger_separates_prompt_and_decode(tmp_path: pathlib.Path) -> None:
     events = transfer_capture(tmp_path)
     manifest = tmp_path / "manifest.json"
