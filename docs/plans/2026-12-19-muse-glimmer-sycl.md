@@ -1277,3 +1277,22 @@ would take 0.741669 ms. That gives 150.12 ms across 51 FFNs vs the
 148.11 ms allowance. Under that same optimistic assumption, gate and
 up must average at most 1.08119 ms each (125.88 TFLOP/s); any down
 shortfall tightens the requirement.
+
+**Specialize the uncut gate/up groups (8mvu).** In the diagnostic
+oneDNN map, 48 of 78 column regions have no split in either half of
+the 512 rows. Order those 192 workgroups before the other 120.
+Specialize the first set to remove partial stores, resets and reloads.
+The separate kernel shrank from 28416 to 18240 bytes of G31 ISA.
+Keep the ordinary kernel for every group with a split. Same B70
+protocol, 12 balanced rounds, guards VALID 0/0 and bitwise exact.
+
+| Gate/up schedule | Total median µs | Wins vs native |
+|---|---:|---:|
+| Native order, generic | 1093.02 | — |
+| Reordered, two generic launches | 1094.11 | 5/12 |
+| Reordered, one launch branching by group | 1091.77 | 6/12 |
+| Reordered, two launches, specialized first | 1087.81 | 7/12 |
+
+Even the lowest median with hypothetical peak down projects to
+148.78 ms for full FFNs, above 148.11 ms. No convincing win, no
+production dependence on a driver-specific cut map.
