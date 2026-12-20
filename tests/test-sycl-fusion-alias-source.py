@@ -35,6 +35,11 @@ CHAIN_SITES = [
 ]
 FUNCTION_SITES = [
     (
+        "GGML_SYCL_FUSION_SITE_Q4_GATE",
+        "static bool ggml_sycl_try_fuse_q4_projections(",
+        ["ggml_sycl_planned_scratch_acquire(", "split_merge_drain();", "ggml_sycl_q4_gate_pack("],
+    ),
+    (
         "GGML_SYCL_FUSION_SITE_Q4_PREFIX",
         "static bool ggml_sycl_try_fuse_q4_projections(",
         ["ggml_sycl_planned_scratch_acquire(", "split_merge_drain();", "ggml_sycl_q4_norm_pack("],
@@ -64,6 +69,12 @@ FUNCTION_SITES = [
 # tensor, a dropped operand or `in_place_ok` flipped on the router activation (read by every subgroup) is a wiring
 # bug the host test cannot see.
 FUNCTION_PINS = {
+    "GGML_SYCL_FUSION_SITE_Q4_GATE": [
+        "gate_writes[]={{act,input,true},{gating->sig,sig,true}};",
+        "gate_reads[]={{gating->gate,gate,true},{gating->value,value,true},reads[1]};",
+        "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_GATE,first->name,gate_writes,sig?2:1,gate_reads,3)){returnfalse;}",
+        "ggml_sycl_q4_gate_pack(*queue,gate,value,sig,input,q8);",
+    ],
     "GGML_SYCL_FUSION_SITE_Q4_PREFIX": [
         "prefix_writes[]={{prefix->residual,residual,true},{act,input,true}};",
         "prefix_reads[]={{prefix->x,x,true},{prefix->skip,skip,true},{prefix->post,post,false},{prefix->pre,pre,false}};",
@@ -791,6 +802,24 @@ def test_q4_prefix_requires_both_norm_sites_and_live_bindings() -> None:
     assert "i+=5+count-1;" in dispatch
 
 
+def test_gate_pack_requires_recording_and_live_bindings() -> None:
+    code = strip_comments(SOURCE.read_text())
+    body = squash(function(code, "static bool ggml_sycl_try_fuse_q4_projections("))
+    for binding in ("gate=bind_compute(gating->gate);", "sig=bind_compute(gating->sig);",
+                    "value=bind_compute(", "ggml_sycl_fusion_alias_classify("):
+        assert body.index(binding) < body.index("ggml_sycl_planned_scratch_acquire(")
+    assert body.index("scratch.slot(device).invalidate()") < body.index("ggml_sycl_q4_gate_pack(")
+    dispatch = squash(function(code, "static void ggml_backend_sycl_graph_compute_impl("))
+    guards = dispatch.split("if(group_projections&&(node->op==GGML_OP_GLU", 1)[1].split("){", 1)[0]
+    for guard in ("!g_sycl_tg_dump_mul", "!ggml_sycl::e2e_tg_profile_enabled()", "!fusion_use_count_debug",
+                  "!(fusion_skip_mul_prefix&&*fusion_skip_mul_prefix)", "!g_pending_scatter.active",
+                  "!g_pending_scatter_sibling.active", "!g_pending_secondary_scatter.active",
+                  "!g_pending_attn_dispatch[sycl_ctx->device].active"):
+        assert guard in guards
+    key = squash(function(code, "static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key("))
+    assert "node->op==GGML_OP_GLU" in key and "GGML_UNARY_OP_SIGMOID" in key
+
+
 def test_miswired_operands_are_witnessed() -> None:
     """The sites keep their gate call but hand it the wrong tensor, a flipped in-place flag or a short list."""
     source = SOURCE.read_text()
@@ -807,6 +836,8 @@ def test_miswired_operands_are_witnessed() -> None:
     cases = [
         ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_Q4_PREFIX",
          "prefix_reads, 4)", "prefix_reads, 3)"),
+        ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_Q4_GATE",
+         "gate_reads, 3)", "gate_reads, 2)"),
         ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_PROJECTIONS",
          "writes[j] = { dst, output, false }", "writes[j] = { dst, output, true }"),
         ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_PROJECTIONS",

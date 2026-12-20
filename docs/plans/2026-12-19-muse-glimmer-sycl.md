@@ -855,3 +855,52 @@ At **32.43% PP and 76.03% TG**, the gaps are still 254.03 ms/prompt and
   panels. All activation readbacks, weight bits, outputs and guards matched.
   Even excluding packing, the medians fell from 102.65/72.60 to 88.57/68.71
   TFLOP/s for gate/up and down. Reject before changing activation storage.
+
+### 27. Gate packing before O and down (3qsa, diagnostic branch)
+
+**Decode.** While recording with bit 8 enabled, match the adjacent sigmoid,
+multiply and output projection, or split SwiGLU and down projection. Write
+the same intermediate floats and pack the product into the existing Q8_1
+slot. Keep the sigmoid division and SiLU division distinct. Load both inputs
+before same-lane stores; never allow sigmoid to overwrite the attention input.
+The matvec remains a separate launch. Key sigmoid and GLU bindings even on
+fallback. No stored weight, quantization or planner change.
+
+- B70 52-layer synthetic replay, already joining 102 norm pairs. All four
+  arms matched on six inputs before timing, including all intermediate
+  floats, Q8_1 bytes, KV rows and logits. Eight mutations detected. In 24
+  balanced rounds the separate median was 29.862 ms. Paired median savings
+  for SwiGLU only, attention only and both: 0.060, 0.182 and 0.286 ms,
+  respectively. Each won 24/24, VALID 0/1. Do not add these savings.
+- On both cards the isolated production packer matched separate device
+  kernels for 160 inputs/layouts including in-place cases (180 corruption
+  checks per card). The projection replay test passed both new widths,
+  output guards, nonzero minima and same-shape producer rebindings.
+- The B70 §12 capture recorded each of the 52 O and 52 down gates three
+  times, in addition to the 306 norm joins and 312 sibling groups. All 40
+  logit rows matched §13 byte for byte, three recordings and 30 replays.
+  Mistral stopped at 10, GPT-OSS gave the exact count and Glimmer answered 42.
+
+One B70 Q4 §12 observation: PP512 **1198.83**, TG128 **31.32** t/s. VALID
+0/0, load 3.06, peak backing 10.43 GiB. The timed run checked 104 gates,
+102 norm prefixes and 208 projections with zero declines. The Q8 slot had
+one allocation and no growth. Relative to §26 the observed difference was
+0.345 ms/token (1.08% higher TG); a single comparison is not a baseline.
+Still **32.43% PP and 76.85% TG**, 253.93 ms/prompt and 1.258 ms/token over
+budget. No B50 or Q8 throughput measurement.
+
+**Rejected synthetic alternatives, B70.** All passed the untimed device
+bit and guard checks. No dispatch changes for these probes.
+
+- f48q: §26 projection mix, constant loop lengths for 16, 26 and 78 blocks.
+  Preserve each lane's tail and accumulator order. All five variants lost
+  all 24 rounds. Best (unroll four) 28.476 vs 28.273 ms, VALID 0/1.
+- nm5k: 48 linear and 30 split gate/up stripes in separate launches,
+  counting the gap. All 26 down stripes require splitting; keep XMX2 there.
+  Twelve balanced rounds, VALID 0/0. Gate/up and down medians 97.59/72.93
+  vs original 98.89/73.24 TFLOP/s.
+- p7uh: seven dense DPAS schedules with both inputs prepacked for free,
+  no SLM, same §21 cuts. The linear controls reproduced the §24 mismatches.
+  Eight balanced rounds, VALID 0/0. Best exact gate/up and down medians
+  91.03/75.53 vs oneDNN event alone 98.47/89.99 TFLOP/s. Both prefill
+  screens missed 146.80064 TFLOP/s even before other prompt work.

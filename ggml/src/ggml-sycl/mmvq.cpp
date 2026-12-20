@@ -5511,8 +5511,12 @@ void ggml_sycl_mmvq_q4_projections(sycl::queue &                   queue,
     } else if (count == 3) {
         mmvq_q4_projections<3>(queue, activation, blocks, projections);
     } else {
-        GGML_ASSERT(count == 2);
-        mmvq_q4_projections<2>(queue, activation, blocks, projections);
+        if (count == 2) {
+            mmvq_q4_projections<2>(queue, activation, blocks, projections);
+        } else {
+            GGML_ASSERT(count == 1);
+            mmvq_q4_projections<1>(queue, activation, blocks, projections);
+        }
     }
 }
 #endif

@@ -10,10 +10,10 @@
 #include <stdexcept>
 #include <vector>
 
-static void check(sycl::queue & q, int count) {
-    constexpr int blocks = 6656 / QK_K;
+static void check(sycl::queue & q, int count, int width = 6656) {
+    const int     blocks = width / QK_K;
     constexpr int guard  = 16;
-    const int     rows[] = { count == 2 ? 19968 : 4096, count == 2 ? 19968 : 256, 256, 4096 };
+    const int     rows[] = { count == 1 ? 6656 : count == 2 ? 19968 : 4096, count == 2 ? 19968 : 256, 256, 4096 };
     int           total  = 0;
     for (int j = 0; j < count; ++j) {
         total += rows[j];
@@ -32,7 +32,7 @@ static void check(sycl::queue & q, int count) {
         throw std::bad_alloc();
     }
 
-    // Exact integer dots: one nonzero nibble pair per row pattern, unit scales, zero minima.
+    // Exact integer dots. Include a nonzero minimum on the first group for O and down.
     ggml_sycl_q4_projection slices[4];
     int                     offset = 0;
     for (int j = 0; j < count; ++j) {
@@ -40,9 +40,9 @@ static void check(sycl::queue & q, int count) {
         for (int r = 0; r < rows[j]; ++r) {
             for (int b = 0; b < blocks; ++b) {
                 auto & w = weights[(offset + r) * blocks + b];
-                w.dm     = sycl::half2(1, 0);
+                w.dm     = sycl::half2(1, count == 1 ? 1 : 0);
                 std::memset(w.scales, 0, sizeof(w.scales));
-                w.scales[0] = w.scales[1] = 1;
+                w.scales[0] = w.scales[1] = w.scales[4] = 1;
                 std::memset(w.qs, 0, sizeof(w.qs));
                 w.qs[0] = uint8_t(((j + 1) << 4) | (r % 15 + 1));
             }
@@ -75,7 +75,7 @@ static void check(sycl::queue & q, int count) {
                 break;
             }
             for (int r = 0; r < rows[j]; ++r) {
-                if (output[i++] != blocks * value * (r % 15 + 1 + j + 1)) {
+                if (output[i++] != blocks * value * (r % 15 + 1 + j + 1 - (count == 1 ? 32 : 0))) {
                     throw std::runtime_error("incorrect or stale projection");
                 }
             }
@@ -158,7 +158,7 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
     constexpr int k       = 6656;
     constexpr int n       = 256;
     auto *        weights = ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true });
-    auto * ctx     = ggml_init({ 24 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true });
+    auto * ctx     = ggml_init({ 26 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true });
     auto * backend = ggml_backend_sycl_init(0);
     GGML_ASSERT(weights && ctx && backend);
     auto * x     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
@@ -176,6 +176,8 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
     auto * alternate  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
     ggml_set_input(norm_scale);
     ggml_set_input(alternate);
+    auto *        sigmoid    = ggml_sigmoid(ctx, norm_scale);
+    auto *        glu        = ggml_swiglu_split(ctx, norm_scale, x);
     auto *        normalized = ggml_mul(ctx, ggml_rms_norm(ctx, act, 1e-5f), norm_scale);
     auto *        late       = ggml_add(ctx, normalized->src[0], x);
     ggml_tensor * w[4];
@@ -276,6 +278,23 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
     }
     if (ok && !pinned) {
         check_norm_bindings(backend, graph, x, norm_scale, alternate, normalized, out[0], late);
+        // Ordinary launches also capture the gate, even at widths where grouping declines.
+        for (auto * producer : { sigmoid, glu }) {
+            ggml_graph_clear(graph);
+            ggml_build_forward_expand(graph, producer);
+            uint64_t   shape    = 0;
+            const auto original = ggml_sycl::test_decode_graph_key(backend, graph, shape);
+            for (int s = 0; s < (producer == glu ? 2 : 1); ++s) {
+                auto * saved     = producer->src[s];
+                producer->src[s] = alternate;
+                ggml_graph_clear(graph);
+                ggml_build_forward_expand(graph, producer);
+                uint64_t   rebound_shape = 0;
+                const auto rebound       = ggml_sycl::test_decode_graph_key(backend, graph, rebound_shape);
+                GGML_ASSERT(rebound_shape == shape && rebound != original);
+                producer->src[s] = saved;
+            }
+        }
     }
     ggml_backend_free(backend);
     ggml_backend_buffer_free(gb);
@@ -291,6 +310,8 @@ int main() try {
     for (const auto & device : sycl::device::get_devices(sycl::info::device_type::gpu)) {
         if (ggml_sycl::family_from_device(device) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE) {
             sycl::queue q(device, sycl::property::queue::in_order{});
+            check(q, 1, 4096);
+            check(q, 1, 19968);
             check(q, 2);
             check(q, 3);
             check(q, 4);

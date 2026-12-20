@@ -11,6 +11,7 @@
 // resolved a tensor twice fails it.
 
 #include "ggml-sycl/fusion-alias.hpp"
+#include "ggml-sycl/q4-gate.hpp"
 #include "ggml-sycl/q4-norm-prefix.hpp"
 #include "ggml.h"
 
@@ -577,6 +578,71 @@ int main() {
         ggml_build_forward_expand(graph, ggml_add(ctx, first, skip));
         CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "external RMS consumer");
         CHECK(!ggml_sycl_q4_norm_prefix(&split, 0, prefix), "consumer outside the split");
+        ggml_free(ctx);
+    }
+    for (bool attention : { false, true }) {
+        auto * ctx   = ggml_init(params);
+        int    width = attention ? 4096 : 19968;
+        auto * gate  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        auto * value = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        auto * sig   = attention ? ggml_sigmoid(ctx, gate) : nullptr;
+        auto * act   = sig ? ggml_mul(ctx, value, sig) : ggml_swiglu_split(ctx, gate, value);
+        auto * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, width, 6656);
+        auto * out   = ggml_mul_mat(ctx, w, act);
+        auto * graph = ggml_new_graph(ctx);
+        ggml_set_output(act);
+        if (sig) {
+            ggml_set_output(sig);
+        }
+        ggml_build_forward_expand(graph, out);
+        const int count = graph->n_nodes;
+        ggml_build_forward_expand(graph, ggml_add(ctx, act, value));
+        auto              split = ggml_graph_view(graph, 0, count);
+        ggml_sycl_q4_gate match{};
+        auto              eligible = [&] {
+            return ggml_sycl_q4_gate_match(&split, 0, match);
+        };
+        CHECK(eligible(), "all intermediate outputs survive, including across splits");
+        CHECK(match.gate == gate && match.value == value && match.sig == sig && match.product == act &&
+                  match.length == count,
+              "gate bindings");
+        --split.n_nodes;
+        CHECK(!eligible(), "projection outside range");
+        ++split.n_nodes;
+        for (int j = 0; j < count; ++j) {
+            auto * node = split.nodes[j];
+            node->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            CHECK(!eligible(), "disabled gate node");
+            node->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        }
+        value->ne[0] /= 2;
+        CHECK(!eligible(), "broadcast");
+        value->ne[0] *= 2;
+        out->src[1] = value;
+        CHECK(!eligible(), "unrelated projection");
+        out->src[1] = act;
+        if (sig) {
+            act->src[1] = gate;
+            CHECK(!eligible(), "missing sigmoid edge");
+            act->src[1] = sig;
+            act->src[0] = sig;
+            CHECK(!eligible(), "internal attention input");
+            act->src[0] = value;
+            ggml_set_op_params_i32(sig, 0, GGML_UNARY_OP_SILU);
+            CHECK(!eligible(), "not sigmoid");
+            ggml_set_op_params_i32(sig, 0, GGML_UNARY_OP_SIGMOID);
+        } else {
+            act->src[1] = nullptr;
+            CHECK(!eligible(), "packed GLU");
+            act->src[1] = value;
+            ggml_set_op_params_i32(act, 1, 1);
+            CHECK(!eligible(), "swapped GLU");
+            ggml_set_op_params_i32(act, 1, 0);
+            ggml_set_op_params_i32(act, 0, GGML_GLU_OP_GEGLU);
+            CHECK(!eligible(), "not SwiGLU");
+            ggml_set_op_params_i32(act, 0, GGML_GLU_OP_SWIGLU);
+        }
+        CHECK(eligible(), "restored gate");
         ggml_free(ctx);
     }
     std::printf("test-sycl-fusion-alias: PASS\n");

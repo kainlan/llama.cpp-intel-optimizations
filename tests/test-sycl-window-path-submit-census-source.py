@@ -154,6 +154,8 @@ FILES = [
     "convert.cpp",  # also the window executor's expert dequant (to_fp16, the Q8_0 SOA dequant)
     "gemm.hpp",  # DnnlGemmWrapper, the window executor's GEMMs
     "mmvq.cpp",  # a staged ring slot is served by the plain MMVQ_COMPAT kernel
+    "sycl-q4-gate-pack.hpp",
+    "sycl-q4-norm-pack.hpp",
     # the window itself: the ring's plan and copies, the copy helper it calls (mem_copy_async), and the executor's
     # scratch admission
     "moe-pp-q8-dot.hpp",  # ggml-sycl.cpp calls pp_q8_dot for deferred window experts (staged_dot or Q8 hybrid)
@@ -501,7 +503,7 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:mem-ops.cpp:mem_copy_ptr_async":
         (1, "the window ring's copy helper (mem_copy_async), no dependencies: queue.memcpy; " + WRAP_USM),
     "shortcut:mmvq.cpp:mmvq_q4_projections": (
-        1, "recording-only sibling matvecs; graph admission declines profiling and direct window execution"),
+        1, "recording-only sibling or gated matvecs; graph admission declines profiling and direct window execution"),
     "shortcut:moe-sort.hpp:moe_convert_f32_to_f16": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_convert_f32_to_f16_async": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_count_tokens_per_expert": (1, MOE_XMX),
@@ -512,6 +514,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:moe-xmx.hpp:extract_q8_0_scales": (1, MOE_XMX),
     "shortcut:pad.cpp:pad_f32_sycl": (1, shortcut("PAD")),
     "shortcut:set.cpp:ggml_sycl_op_set": (1, shortcut("SET")),
+    "shortcut:sycl-q4-gate-pack.hpp:ggml_sycl_q4_gate_pack": (
+        1, "recording-only dense gate packing; disabled with kernel profiling and direct window execution"),
     "shortcut:top-k-mask-kernel.hpp:top_k_mask_submit": (1, shortcut("the top-k sparse attention mask kernel")),
     "shortcut:unified-kernel.cpp:UnifiedKernel::execute_deferred_copies":
         (1, "the unified kernel's deferred copies, queue.memcpy; " + WRAP_USM),
@@ -721,6 +725,8 @@ ALLOW: dict[str, tuple[int, str]] = {
         (2, kernel(TP + "the quantized all-reduce's min/max and INT16 quantize, two launches")),
     "submit:solve_tri.cpp:ggml_sycl_op_solve_tri": (1, kernel("SOLVE_TRI")),
     "submit:ssm_conv.cpp:kernel_ssm_conv": (1, kernel("SSM_CONV")),
+    "submit:sycl-q4-norm-pack.hpp:ggml_sycl_q4_norm_pack": (
+        1, "recording-only dense norm packing; disabled with kernel profiling and direct window execution"),
     "submit:unified-cache.cpp:cpu_job_input_marker_submit":
         (1, kernel("the input marker of a host expert job (a single_task that publishes a serial)")),
     "submit:unified-cache.cpp:unified_cache::onednn_graph_scratch_free":

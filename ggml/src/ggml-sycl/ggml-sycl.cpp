@@ -363,7 +363,9 @@ static void pp_scratch_profile_end() {
 #include "ggml-sycl/gpu-sampler.hpp"
 #include "ggml-sycl/mmvq.hpp"
 #ifdef GGML_SYCL_GRAPH
+#    include "ggml-sycl/q4-gate.hpp"
 #    include "ggml-sycl/q4-norm-prefix.hpp"
+#    include "ggml-sycl/sycl-q4-gate-pack.hpp"
 #    include "ggml-sycl/sycl-q4-norm-pack.hpp"
 #endif
 #include "ggml-sycl/moe-layer-plan.hpp"
@@ -118908,23 +118910,33 @@ struct ggml_sycl_execution_dispatch_scope {
 };
 
 #ifdef GGML_SYCL_GRAPH
-// Only adjacent siblings in the recorded range. The builder, not this pass, establishes their
+// Only adjacent siblings or a gated projection in the recorded range. The builder establishes their
 // live intervals. Quantize once; never publish a cache hit to a subsequent node or recording.
 static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
                                               const ggml_cgraph *         graph,
                                               int                         index,
                                               int &                       count,
-                                              const ggml_sycl_q4_prefix * prefix = nullptr) {
+                                              const ggml_sycl_q4_prefix * prefix = nullptr,
+                                              const ggml_sycl_q4_gate *   gating = nullptr) {
     const int           device = ctx.device;
     ggml_tensor *       first  = graph->nodes[index];
     const ggml_tensor * act    = first->src[1];
-    if (index + 1 >= graph->n_nodes || !act || !first->src[0] || first->src[0]->type != GGML_TYPE_Q4_K ||
-        act->type != GGML_TYPE_F32 || act->view_src || act->op != GGML_OP_MUL || !ggml_is_contiguous(act) ||
-        ggml_nrows(act) != 1 || act->ne[0] != 6656 || !ggml_sycl_graph_node_is_computed(act)) {
+    if (!act || !first->src[0] || first->src[0]->type != GGML_TYPE_Q4_K || act->type != GGML_TYPE_F32 ||
+        act->view_src || !ggml_is_contiguous(act) || ggml_nrows(act) != 1 || !ggml_sycl_graph_node_is_computed(act)) {
         return false;
     }
-    // FFN gate/up or Q/K/V, optionally followed by the independent attention gate.
-    count = first->ne[0] == 4096 ? 3 : 2;
+    if (gating) {
+        if (prefix || act != gating->product) {
+            return false;
+        }
+        count = 1;
+    } else {
+        if (act->op != GGML_OP_MUL || act->ne[0] != 6656) {
+            return false;
+        }
+        // FFN gate/up or Q/K/V, optionally followed by the independent attention gate.
+        count = first->ne[0] == 4096 ? 3 : 2;
+    }
     if (count == 3 && graph->n_nodes - index >= 4) {
         const auto * gate = graph->nodes[index + 3];
         if (gate && gate->op == GGML_OP_MUL_MAT && gate->src[1] == act && gate->ne[0] == 4096) {
@@ -118946,7 +118958,7 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
         return false;
     }
     std::vector<ggml_sycl::mem_handle> owners;
-    owners.reserve(2 * count + (prefix ? 6 : 1));
+    owners.reserve(2 * count + (prefix ? 6 : gating ? 4 : 1));
     // Retain the compute buffer itself, not a DIRECT alias of one of its suballocations.
     auto bind_compute = [&](const ggml_tensor * t) -> float * {
         if (!t->buffer || !ggml_backend_buffer_is_sycl(t->buffer) || t->view_src || !ggml_is_contiguous(t) ||
@@ -119009,7 +119021,7 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
     reads[0] = { act, input, false };
     for (int j = 0; j < count; ++j) {
         ggml_tensor * dst  = graph->nodes[index + j];
-        const int     rows = count == 2 ? 19968 : (j == 0 || j == 3 ? 4096 : 256);
+        const int     rows = count == 1 ? 6656 : count == 2 ? 19968 : (j == 0 || j == 3 ? 4096 : 256);
         if (!dst || dst->op != GGML_OP_MUL_MAT || ggml_sycl_is_noop(dst) || dst->src[1] != act || !dst->src[0] ||
             dst->type != GGML_TYPE_F32 || dst->ne[0] != rows || ggml_nrows(dst) != 1 ||
             ggml_sycl_mul_mat_has_scale(dst) || ggml_get_op_params_i32(dst, 0) != GGML_PREC_UNDEFINED) {
@@ -119062,6 +119074,43 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
             return false;
         }
     }
+    const float * gate  = nullptr;
+    const float * value = nullptr;
+    float *       sig   = nullptr;
+    if (gating) {
+        gate              = bind_compute(gating->gate);
+        // The matcher permits only a full, zero-offset attention reshape.
+        const auto * root = gating->value->view_src ? gating->value->view_src : gating->value;
+        value             = bind_compute(root);
+        if (!gate || !value || value != gating->value->data || root->buffer != gating->value->buffer) {
+            return false;
+        }
+        if (gating->sig) {
+            sig = bind_compute(gating->sig);
+            if (!sig) {
+                return false;
+            }
+            // The unfused multiply reads value AFTER the sigmoid store.
+            // Reading it early is wrong even for an exact in-place alias.
+            if (ggml_sycl_fusion_alias_classify({ gating->sig, sig, false }, { gating->value, value, false }) !=
+                GGML_SYCL_FUSION_ALIAS_SAFE) {
+                return false;
+            }
+        }
+        const ggml_sycl_fusion_operand gate_writes[] = {
+            { act,         input, true },
+            { gating->sig, sig,   true }
+        };
+        const ggml_sycl_fusion_operand gate_reads[] = {
+            { gating->gate,  gate,  true },
+            { gating->value, value, true },
+            reads[1]
+        };
+        if (!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_GATE, first->name, gate_writes, sig ? 2 : 1,
+                                          gate_reads, 3)) {
+            return false;
+        }
+    }
     const int    k       = int(act->ne[0]);
     const size_t bytes   = size_t(k / QK8_1) * sizeof(block_q8_1);
     auto &       scratch = ctx.mmvq_q8_activation_cache;
@@ -119080,11 +119129,16 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
         if (ggml_sycl_graph_diag_enabled()) {
             fprintf(stderr, "[SYCL-GRAPH] joined Q4_K prefix: %s count=%d\n", first->name, count);
         }
+    } else if (gating) {
+        ggml_sycl_q4_gate_pack(*queue, gate, value, sig, input, q8);
+        if (ggml_sycl_graph_diag_enabled()) {
+            fprintf(stderr, "[SYCL-GRAPH] joined Q4_K gate: %s k=%d\n", first->name, k);
+        }
     } else {
         quantize_row_q8_1_sycl<quantize_q8_1>(input, q8, k, 1, k, queue);
     }
     ggml_sycl_mmvq_q4_projections(*queue, q8, k / QK_K, slices, count);
-    if (ggml_sycl_graph_diag_enabled()) {
+    if (!gating && ggml_sycl_graph_diag_enabled()) {
         fprintf(stderr, "[SYCL-GRAPH] grouped Q4_K projections: %s count=%d\n", first->name, count);
     }
     return true;
@@ -120167,6 +120221,33 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
             }
 #ifdef GGML_SYCL_GRAPH
+            if (group_projections && (node->op == GGML_OP_GLU || node->op == GGML_OP_UNARY) && !g_sycl_tg_dump_mul &&
+                !ggml_sycl::e2e_tg_profile_enabled() && !g_ggml_sycl_debug &&
+                !std::getenv("GGML_SYCL_DISPATCH_TIMING") && !fusion_use_count_debug && !fusion_bit1_reach_debug &&
+                !(fusion_skip_mul_prefix && *fusion_skip_mul_prefix) && !g_pending_scatter.active &&
+                !g_pending_scatter_sibling.active && !g_pending_secondary_scatter.active &&
+                !g_pending_attn_dispatch[sycl_ctx->device].active && g_moe_precomputed_down_sum_final.empty()) {
+                ggml_sycl_q4_gate gating{};
+                if (ggml_sycl_q4_gate_match(cgraph, i, gating)) {
+                    bool skip = false;
+                    for (int j = 0; j < gating.length; ++j) {
+                        const auto * t = cgraph->nodes[i + j];
+                        skip |= fused_nodes.count(cgraph->nodes[i + j]) ||
+                                ggml_sycl_moe_precomputed_mmid_skip_pending(t, sycl_ctx->device);
+                    }
+                    if (node->op == GGML_OP_GLU) {
+                        auto * fusion = moe_fusion_find(parse_layer_id_from_name(node->name));
+                        skip |= fusion && fusion->fused_pending();
+                    }
+                    int count = 0;
+                    if (!skip && ggml_sycl_try_fuse_q4_projections(*sycl_ctx, cgraph, i + gating.length - 1, count,
+                                                                   nullptr, &gating)) {
+                        gpu_queue_dirty = true;
+                        i += gating.length - 1;
+                        continue;
+                    }
+                }
+            }
             if (group_projections && node->op == GGML_OP_MUL_MAT) {
                 int count = 0;
                 if (ggml_sycl_try_fuse_q4_projections(*sycl_ctx, cgraph, i, count)) {
@@ -128237,7 +128318,9 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
             // residual input or intermediate moves. Both fused and separate launches
             // capture those addresses, including the ADD result used by the next skip.
             const bool matmul    = node->op == GGML_OP_MUL_MAT && node->src[0] && node->src[1];
-            const bool pointwise = node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_MUL || node->op == GGML_OP_ADD;
+            const bool pointwise = node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_MUL || node->op == GGML_OP_ADD ||
+                                   node->op == GGML_OP_GLU ||
+                                   (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID);
             if (projections && (pointwise || (matmul && node->src[0]->type == GGML_TYPE_Q4_K)) &&
                 ggml_nrows(node) == 1) {
                 mix(i);
