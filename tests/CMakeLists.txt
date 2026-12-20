@@ -794,7 +794,7 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
 endif()
 
 if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
-    llama_build_and_test(test-sycl-q4-projections.cpp LABEL "sycl quant gpu-serial" LINK ggml-sycl)
+    llama_build_and_test(test-sycl-q4-projections.cpp LABEL "sycl quant gpu-serial" LINK ggml-sycl ggml-base)
     target_include_directories(test-sycl-q4-projections PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src ${CMAKE_SOURCE_DIR}/ggml/include)
     target_compile_definitions(test-sycl-q4-projections PRIVATE GGML_SYCL_GRAPH GGML_SYCL_WARP_SIZE=32)
     target_compile_options(test-sycl-q4-projections PRIVATE "-fsycl")

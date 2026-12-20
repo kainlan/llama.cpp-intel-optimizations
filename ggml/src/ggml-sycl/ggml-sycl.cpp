@@ -128078,16 +128078,42 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
                                                                                uint64_t graph_hash,
                                                                                bool     is_decode_phase) {
     ggml_backend_sycl_context::sycl_exec_graph_key key;
-    // Whole-graph replay bakes the dot's three addresses into the command. The structural signature alone
-    // cannot distinguish two equally shaped graphs backed by different allocations (llama.cpp-lxv6).
-    // A decode graph can also contain T > 1 nodes. Keep their binding checks even when the dot dispatch
-    // leaves them to legacy. Keyed MoE segments already include their buffer identities.
-    if (cgraph && ggml_sycl_f16_dot4_mode() != f16_dot4_mode::off) {
+
+    // Whole-graph replay captures bindings, not just shapes. Check them even when recording declines
+    // a fusion: the ordinary projection also captures its operands. Keyed MoE slots have their own key.
+    const bool dot4        = ggml_sycl_f16_dot4_mode() != f16_dot4_mode::off;
+    const bool projections = is_decode_phase && !moe_segment_keyed_mode(&ctx, is_decode_phase);
+    if (cgraph && (dot4 || projections)) {
         auto mix = [&](uint64_t v) { graph_hash = (graph_hash ^ v) * 1099511628211ULL; };
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
-            if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1] ||
-                !ggml_sycl_f16_dot4_shape(node->src[0], node->src[1], node)) {
+            if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1]) {
+                continue;
+            }
+            const auto * w = node->src[0];
+            if (projections && w->type == GGML_TYPE_Q4_K && ggml_nrows(node) == 1) {
+                mix(i);
+                // A mapped tensor names a cached weight, not the address the kernel reads. Its lease
+                // keeps that entry alive but cannot detect a later swap of equal-shaped K/V or gate/up.
+                if (w->extra && ggml_sycl_tensor_is_weight(w) &&
+                    (ggml_backend_buffer_is_sycl(w->buffer) || ggml_sycl_buffer_is_mapped(w->buffer))) {
+                    mix(ggml_sycl::detail::cache_id_hash{}(ggml_backend_sycl_get_weight_cache_key(w, ctx.device)));
+                }
+                // Different slices of one compute slab share the same owner. Never key by a raw address.
+                for (const ggml_tensor * t : { node->src[0], node->src[1], cgraph->nodes[i] }) {
+                    if (!t->data || !t->buffer ||
+                        (!ggml_backend_buffer_is_sycl(t->buffer) && !ggml_sycl_buffer_is_mapped(t->buffer))) {
+                        mix(0);
+                        continue;
+                    }
+                    mix(moe_segment_buffer_identity(t->buffer));
+                    const auto * base = moe_segment_buffer_base(t->buffer);
+                    mix(base ? reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(base) : 0);
+                }
+                continue;
+            }
+            // A decode graph can also contain T > 1 dots (llama.cpp-lxv6).
+            if (!dot4 || !ggml_sycl_f16_dot4_shape(w, node->src[1], node)) {
                 continue;
             }
             for (const ggml_tensor * t : { node->src[0], node->src[1], cgraph->nodes[i] }) {

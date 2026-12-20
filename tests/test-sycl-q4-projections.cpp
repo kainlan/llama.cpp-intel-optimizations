@@ -1,7 +1,9 @@
 // Exercise the production grouped MMVQ kernel with changing activations and guarded output slices.
+#include "ggml-alloc.h"
 #include "ggml-sycl/gpu-arch.hpp"
 #include "ggml-sycl/mmvq.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -78,12 +80,117 @@ static void check(sycl::queue & q, int count) {
     }
 }
 
+namespace ggml_sycl {
+uint64_t test_backend_graph_replay_count(ggml_backend_t backend);
+}
+
+// The kernel test above submits one executable directly. Exercise the backend's choice of executable
+// too: keep all slices live, swap equally shaped K/V weights, then change only V's destination offset.
+static void check_bindings() {
+    constexpr int k       = 6656;
+    constexpr int n       = 256;
+    auto *        weights = ggml_init({ 3 * ggml_tensor_overhead(), nullptr, true });
+    auto * ctx = ggml_init({ 24 * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(16, false), nullptr, true });
+    auto * backend = ggml_backend_sycl_init(0);
+    GGML_ASSERT(weights && ctx && backend);
+    auto * x     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+    auto * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+    ggml_set_input(x);
+    ggml_set_input(scale);
+    // Seven identity multiplies plus Q/K/V reach the default ten-node recording threshold.
+    auto * act = x;
+    for (int i = 0; i < 7; ++i) {
+        act = ggml_mul(ctx, act, scale);
+    }
+    ggml_tensor * w[3];
+    ggml_tensor * out[4];
+    const char *  names[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight" };
+    for (int j = 0; j < 3; ++j) {
+        w[j] = ggml_new_tensor_2d(weights, GGML_TYPE_Q4_K, k, j == 0 ? 4096 : n);
+        ggml_set_name(w[j], names[j]);
+        out[j] = ggml_mul_mat(ctx, w[j], act);
+    }
+    out[3] = ggml_mul_mat(ctx, w[1], act);
+    ggml_cgraph * graphs[2];
+    for (int i = 0; i < 2; ++i) {
+        graphs[i] = ggml_new_graph_custom(ctx, 16, false);
+        for (int j : { 0, 1, 2 + i }) {
+            ggml_set_output(out[j]);
+            ggml_build_forward_expand(graphs[i], out[j]);
+        }
+    }
+    auto * buft = ggml_backend_sycl_buffer_type(0);
+    auto * wb   = ggml_backend_alloc_ctx_tensors_from_buft(weights, buft);
+    auto * gb   = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    GGML_ASSERT(wb && gb);
+    ggml_backend_buffer_set_usage(wb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_set_usage(gb, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    for (int j = 0; j < 3; ++j) {
+        std::vector<block_q4_K> blocks(ggml_nelements(w[j]) / QK_K);
+        std::memset(blocks.data(), 0, ggml_nbytes(w[j]));
+        for (auto & b : blocks) {
+            b.dm        = sycl::half2(1, 0);
+            b.scales[0] = 1;
+            b.qs[0]     = uint8_t(j + 1);
+        }
+        ggml_backend_tensor_set(w[j], blocks.data(), 0, ggml_nbytes(w[j]));
+    }
+    std::vector<float> values(k, 1.f);
+    ggml_backend_tensor_set(scale, values.data(), 0, ggml_nbytes(scale));
+    bool ok = true;
+    for (int stage = 0; stage < 3 && ok; ++stage) {
+        if (stage == 1) {
+            std::swap(out[1]->src[0], out[2]->src[0]);
+        }
+        const auto before = ggml_sycl::test_backend_graph_replay_count(backend);
+        for (int pass = 0; pass < 5 && ok; ++pass) {
+            const int value = pass % 2 ? -127 : 127;
+            std::fill(values.begin(), values.end(), float(value));
+            ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+            std::fill_n(values.begin(), n, -123456.f);
+            for (int j : { 1, 2, 3 }) {
+                ggml_backend_tensor_set(out[j], values.data(), 0, ggml_nbytes(out[j]));
+            }
+            GGML_ASSERT(ggml_backend_graph_compute(backend, graphs[stage == 2]) == GGML_STATUS_SUCCESS);
+            const auto replays = ggml_sycl::test_backend_graph_replay_count(backend) - before;
+            if ((pass == 0 && replays != 0) || (pass == 4 && replays == 0)) {
+                std::fprintf(stderr, "stage=%d pass=%d unexpected replays=%llu\n", stage, pass,
+                             (unsigned long long) replays);
+                ok = false;
+            }
+            for (int j : { 1, 2, 3 }) {
+                ggml_backend_tensor_get(out[j], values.data(), 0, ggml_nbytes(out[j]));
+                const bool  unused   = j == (stage == 2 ? 2 : 3);
+                const int   factor   = out[j]->src[0] == w[1] ? 2 : 3;
+                const float expected = unused ? -123456.f : float(value * (k / QK_K) * factor);
+                for (int i = 0; i < n; ++i) {
+                    if (values[i] != expected) {
+                        std::fprintf(stderr, "stage=%d pass=%d output=%d row=%d got=%g expected=%g\n", stage, pass, j,
+                                     i, values[i], expected);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    ggml_backend_free(backend);
+    ggml_backend_buffer_free(gb);
+    ggml_backend_buffer_free(wb);
+    ggml_free(ctx);
+    ggml_free(weights);
+    if (!ok) {
+        throw std::runtime_error("incorrect projection replay binding");
+    }
+}
+
 int main() try {
     for (const auto & device : sycl::device::get_devices(sycl::info::device_type::gpu)) {
         if (ggml_sycl::family_from_device(device) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE) {
             sycl::queue q(device, sycl::property::queue::in_order{});
             check(q, 2);
             check(q, 3);
+            check_bindings();
             std::puts("Q4_K projection replay: PASS");
             return 0;
         }
