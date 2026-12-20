@@ -1,6 +1,6 @@
 # Fixed-prefix Qwen diagnosis (9ob1, yky5)
 
-Use `test-fixed-prefix` for a **new, authorized diagnostic**, not a benchmark or a rerun of
+Use `test-fixed-prefix` for a **new diagnostic**, not a benchmark or a rerun of
 [the placement survey](data/qwen38-matched-1ab0542510.md). The probe loads one model once.
 It tokenizes the raw prompt like non-conversation completion, takes the lowest-ID raw FP32
 argmax (no sampler, penalties, grammar or text round trip), and records through EOG or cap.
@@ -10,6 +10,10 @@ terminal EOG. A later step is conditional on the reference history, not free gen
 This cannot recover the original run's logits, prove ordinary completion parity or qualify speed.
 
 ## Lead only: one arm per invocation
+
+The lead session runs hardware tests without asking the user for permission. Before each arm,
+check [the repository safety rules](../../CLAUDE.md#running-tests) and the evidence below.
+Proceed when they pass. A failed check blocks that run; a prior pass never replaces a fresh check.
 
 Build `./scripts/sycl-build.sh test-fixed-prefix` per the repository build protocol. Use a clean
 shell, source `/opt/intel/oneapi/setvars.sh --force`, and follow the full
@@ -59,8 +63,8 @@ A query failure is not zero device work. This report does not establish wall cov
 In Bash, initialize `Q38`, `Q4` and `D` as in the linked contract. Create one fresh
 `RUN=$(codescout scratch new measure --owner lead --name fixed-prefix)` per diagnostic pair.
 Choose the reference or replay assignment below independently. Retain the reference between
-arms; inspect it, require valid logs/exit, and obtain authorization for the distinct replay
-before invoking it. Use no other overrides.
+arms. Validate the reference, logs and exit status before running the distinct replay.
+Use no other overrides.
 
 ```bash
 # 9ob1: B70 default vs spread only; expected 4065 input, ctx 262144, batch 2048 / auto 512.
