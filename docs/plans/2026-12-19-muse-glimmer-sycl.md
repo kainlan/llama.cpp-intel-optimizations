@@ -845,3 +845,13 @@ At **32.43% PP and 76.03% TG**, the gaps are still 254.03 ms/prompt and
   73.20 and 59.73, shared across 512 tokens (XMX2) 102.74 and 74.34.
   The oneDNN event alone measured 119.79 and 92.53, excluding conversion.
   Neither candidate met 146.80064 on either shape. No production dispatch.
+- oga1, same protocol as 8dyj, VALID 0/1. Prefetch one aligned cache line
+  per active lane, at most 18 complete lines within a row, starting 2, 4,
+  6, 8 or 16 Q4 blocks ahead of each eight-block group. Verify the prefetch
+  in the linked ISA. Every variant was exact but lost all 24 comparisons.
+  The best (four blocks ahead) took 30.146 ms versus 28.141 without hints.
+- 90w4, same protocol as 47dv, VALID 0/0. Replace each 2D activation load
+  with four linear 512-byte loads from a prepacked pair of 32-row K16
+  panels. All activation readbacks, weight bits, outputs and guards matched.
+  Even excluding packing, the medians fell from 102.65/72.60 to 88.57/68.71
+  TFLOP/s for gate/up and down. Reject before changing activation storage.
