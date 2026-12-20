@@ -5438,6 +5438,33 @@ static __dpct_inline__ float mmvq_q4_k_aos_dot(const void * __restrict__ vx,
     return float(x.dm[0]) * dot - float(x.dm[1]) * sub;
 }
 
+// Keep four independent sums, as in mul_mat_vec_q. Rotating them over one unrolled
+// loop body avoids the G31 compiler retry seen with four separate dot expressions.
+static inline float mmvq_q4_k_aos_row(const block_q4_K * x, const block_q8_1 * y, int blocks, int lane) {
+    const int iqs = 2 * (lane % 16);
+    int       i   = lane / 16;
+    // A lane reads every second block. Round its trip count down independently:
+    // for seven blocks the first half has four steps, the second only three.
+    const int end = (blocks + 1 - i) & ~7;
+    float     a = 0, b = 0, c = 0, d = 0;
+#pragma nounroll
+    for (; i < end; i += 8) {
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            const float next = a + mmvq_q4_k_aos_dot(x + i + j, y + 8 * (i + j), iqs);
+            a                = b;
+            b                = c;
+            c                = d;
+            d                = next;
+        }
+    }
+#pragma nounroll
+    for (; i < blocks; i += 2) {
+        a += mmvq_q4_k_aos_dot(x + i, y + 8 * i, iqs);
+    }
+    return (a + b) + (c + d);
+}
+
 static void mul_mat_vec_q4_K_q8_1_sycl(const void *    vx,
                                        const void *    vy,
                                        float *         dst,
@@ -5458,9 +5485,23 @@ static void mul_mat_vec_q4_K_q8_1_sycl(const void *    vx,
             cgh.parallel_for<mmvq_kernel_name<GGML_TYPE_Q4_K>>(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    mul_mat_vec_q<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, mmvq_q4_k_aos_dot>(
-                        vx, vy, dst, ncols, nrows, item_ct1, fused_add, fused_add_ne0, fused_add_nb0,
-                        fused_add_row_base);
+                    if constexpr (WARP_SIZE == 32 && GGML_SYCL_MMV_Y == 1) {
+                        const int    row    = item_ct1.get_group(2);
+                        const int    lane   = item_ct1.get_local_id(2);
+                        const int    blocks = ncols / QK_K;
+                        const auto * x      = static_cast<const block_q4_K *>(vx) + row * blocks;
+                        const auto * y      = static_cast<const block_q8_1 *>(vy);
+                        float        sum    = mmvq_q4_k_aos_row(x, y, blocks, lane);
+                        sum = sycl::reduce_over_group(item_ct1.get_sub_group(), sum, sycl::plus<float>());
+                        if (lane == 0) {
+                            dst[row] = sum + mmvq_fused_add_value(fused_add, fused_add_ne0, fused_add_nb0,
+                                                                  fused_add_row_base + row);
+                        }
+                    } else {
+                        mul_mat_vec_q<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, mmvq_q4_k_aos_dot>(
+                            vx, vy, dst, ncols, nrows, item_ct1, fused_add, fused_add_ne0, fused_add_nb0,
+                            fused_add_row_base);
+                    }
                 });
         });
     };
