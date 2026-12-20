@@ -248,6 +248,36 @@ submission. The model-free device gate uses two separate guarded B70 processes w
 replays on both bindings. Check the actual src1 capacity and `op_growths` in stderr. This fixture has
 no model publication and cannot prove expert placement, ordered routes or a latency improvement.
 
+### B70 device results, 2026-12-20 (diagnostics only)
+
+On the recovered B70, `80ca062471` passed both model-free processes above. The guard was VALID before
+accepting each output, with the same fixture and library hashes. The tiled arm matched all 124,210,600
+bytes of capture output across 50 passes including both decode widths and replacement bindings. Each
+of the four decode bindings replayed three times. Batched submissions increased from 33 to 63, with
+85 explicit-precision controls in each arm.
+
+| F16 src1 | capture | tiled |
+|---|---:|---:|
+| 8,192 channels, 230 tokens (bytes) | 15,073,280 | 3,768,320 |
+| 8,192 channels, 512 tokens (bytes) | 33,554,432 | 8,388,608 |
+| Peak demand and held capacity (MiB) | 32 | 8 |
+| In-op growths | 0 | 0 |
+
+The **24 MiB reduction is in activation scratch**, not total device memory. Both processes reported
+`planned=0` and the same sampled 30,030 MiB peak VRAM. Recheck the 8 MiB published plan, 6,604 triplets,
+1,048,576-token capacity, ordered expert IDs and exact logits with a model before promotion. No defaults
+changed. This is not a clean-boot timing comparison.
+
+`edf67ca827` adds `test-sycl-dnnl-decline-fallthrough --dot4` (CTest `test-sycl-f16-dot4-decline`),
+with `GGML_SYCL_DISABLE_GRAPH=1` and `GGML_SYCL_F16_DOT4=tiled`. At 129 tokens the first execute
+refusal fell through to 8,192 per-channel GEMMs and exact output. Refusals on executes 2, 3 and 4
+returned `GGML_STATUS_FAILED` after 1, 2 and 3 submissions, respectively. The fixture checked no failed
+output; the next graph on the same backend returned exact output. Peak src1 demand was 2,113,536 B.
+
+Local evidence: `.codescout/measurements/woon-80ca062471/` (`SHA256SUMS` SHA-256 prefix `a8354ced9414`).
+Run `sha256sum -c SHA256SUMS` and `python3 -B audit.py` there. The launch scripts record the original
+scratch paths; do not run them from the archive.
+
 ## Reproduce offline
 
 Run [the calculator](qwen4-b70-roofline.py) from the repository root, with assertions enabled. The first
