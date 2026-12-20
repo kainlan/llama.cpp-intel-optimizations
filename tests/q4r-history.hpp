@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -55,9 +56,33 @@ struct history {
         });
     }
 
-    bool matches(size_t i, int id, const float * logits, size_t vocab) const {
-        return i < 128 && logits && vocab == 248320 && doc.at("targets").at(i) == id &&
-               !std::memcmp(rows.data() + i * vocab * sizeof(float), logits, vocab * sizeof(float));
+    void verify(size_t i, int id, const float * logits, size_t vocab) const {
+        if (i >= 128 || !logits || vocab != 248320) {
+            throw std::runtime_error("Q4R: invalid history row");
+        }
+        const int    expected = doc.at("targets").at(i).get<int>();
+        const char * row      = rows.data() + i * vocab * sizeof(float);
+        const bool   equal    = !std::memcmp(row, logits, vocab * sizeof(float));
+        if (expected == id && equal) {
+            return;
+        }
+
+        // Failed rows are never written. Preserve the first bitwise difference, including signed zero.
+        const std::string error = "Q4R: history drift step=" + std::to_string(i) +
+                                  " expected_id=" + std::to_string(expected) + " actual_id=" + std::to_string(id);
+        for (size_t j = 0; !equal && j < vocab; ++j) {
+            uint32_t before, after;
+            static_assert(sizeof(float) == sizeof(before));
+            std::memcpy(&before, row + j * sizeof(float), sizeof(before));
+            std::memcpy(&after, logits + j, sizeof(after));
+            if (before != after) {
+                char bits[64];
+                std::snprintf(bits, sizeof(bits), " expected_bits=0x%08x actual_bits=0x%08x", unsigned(before),
+                              unsigned(after));
+                throw std::runtime_error(error + " first_logit=" + std::to_string(j) + bits);
+            }
+        }
+        throw std::runtime_error(error + " logits=equal");
     }
 
     nlohmann::json doc;

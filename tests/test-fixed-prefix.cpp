@@ -334,7 +334,7 @@ static void capture(common_params & params, const fs::path & out, const json & r
         greedy.push_back(std::max_element(logits, logits + n_vocab) - logits);
 #if defined(GGML_SYCL_Q4R_PRIVATE)
         require(q4r::capture.end(), "Q4R: incomplete PLE execution or uncovered drain");
-        require(q4r::oracle->matches(i, greedy.back(), logits, n_vocab), "Q4R: prediction or logit drift");
+        q4r::oracle->verify(i, greedy.back(), logits, n_vocab);
 #endif
         rows.write(reinterpret_cast<const char *>(logits), n_vocab * sizeof(float));
         trace.write(rows);
