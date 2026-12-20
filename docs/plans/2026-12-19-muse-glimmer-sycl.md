@@ -1076,3 +1076,19 @@ in TFLOP/s, not model throughput.
 
 Neither experiment enables a model path. Reducing activation traffic
 alone or eliminating conversion alone is insufficient on this schedule.
+
+**Two more random-input screens.** Same §31 gates and timing protocol,
+no dispatch change. No spills in any measured G31 kernel.
+
+- 8nqy: a K32 activation lookahead in every segment required 2,560
+  bytes of scratch per thread (2,048 with stagger), rejected offline.
+  Instead look ahead only before the first cut. Compare writing the
+  next panel into the other SLM bank just after the current barrier,
+  before consuming the current panel. TFLOP/s: control 102.30/74.95,
+  lookahead 101.34/63.71, stagger 98.57/68.93, both 101.27/59.82.
+- nd6f: convert nibbles by inserting them into the low bits of FP32
+  2^23 and subtracting 2^23, or convert two adjacent K values for
+  16 columns together. Audit all 132,907,008 half values per variant
+  and shape. Control 104.75/73.18, bit insertion 105.11/70.85,
+  paired conversion 106.24/80.68, both 104.73/66.58. Pairing saved
+  152 µs on down (12/12) but lost 6 µs on gate/up (4/12 wins).
