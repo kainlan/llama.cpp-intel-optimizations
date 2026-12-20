@@ -1296,3 +1296,67 @@ protocol, 12 balanced rounds, guards VALID 0/0 and bitwise exact.
 Even the lowest median with hypothetical peak down projects to
 148.78 ms for full FFNs, above 148.11 ms. No convincing win, no
 production dependence on a driver-specific cut map.
+
+### 36. Shared work, overlap and the cost of balancing (B70)
+
+Guarded synthetic comparisons, random inputs, 12 balanced rounds,
+VALID 0/0, identical parity and timed device code, no spills. As in
+§33, require bitwise agreement with deterministic oneDNN, half audits,
+negative controls and output guards. These are not new model results.
+
+- **ld7j:** transpose the accumulator shape, not the weights. Each worker
+  computes 64 rows × 32 columns, halving SLM reads but doubling logical
+  activation traffic. Eight workers, K32, projected 231.36 ms vs 191.14
+  for 32×64. At K16, eight and four workers projected 412.73 and
+  373.94 ms. Four workers repeat expansion across the two row groups.
+- **te7i:** cache a 2 KiB K32 activation block one, three or eight steps
+  ahead. Check the null-destination 2D send in each binary. Projected
+  201.13, 206.86 and 227.76 ms vs 184.80 without prefetch.
+- **axk8:** two independent gate/up weights, shared activation. The
+  linear controls changed 1,700,977 and 1,700,424 floats. Alternating
+  full 64-column gate and up groups in one launch took 2187.50 µs vs
+  2323.80 for separate launches (10/12 wins). The median gap between
+  the two kernels was just 0.42 µs. Computing 32 columns of each in
+  the same group took 2455.00 µs. Even 2187.50 misses the optimistic
+  2162.38 µs from §35. No epilogue included.
+- **czse:** fence local memory and signal a split barrier after all
+  reads of the old bank. Issue the next global weight reads between
+  signal and wait; no local access in this interval. The ISA contained
+  four transposed sends there for two 32-column panels. Gate/up improved
+  in 9/12 comparisons but down only 3/12; projected 176.94 ms vs
+  193.93 for fixed roles. Single launches had widely separated timings.
+- **0m3v:** repeat with unchanged kernel text and eight consecutive
+  calls per shape per sample, distinct addresses holding the same
+  random inputs. Check all eight outputs and guards after the last
+  event. Include all inter-launch gaps. First call vs mean of the
+  following seven, medians in µs: 1418/1069 gate, 1578/1278 down for
+  the four-send variant. Whole trains project to 180.53 ms vs 183.16
+  for fixed roles. Even ignoring each first call gives 174.17 ms.
+- **ju19:** split only at the existing reduction boundaries. Give
+  each job 256 rows × 64 columns and sort by decreasing K length.
+  For down, greedily assign 332 jobs to the least-loaded of 128 groups
+  (32352–32480 K steps per group). Merge FP32 partials in order, check
+  that no unsplit cell in the second buffer was written. End-to-end
+  down median 1726.88 vs 1556.67 µs for fixed roles, including 25.57 µs
+  of gap and merge. 64 groups or one per job took 3221.67/1892.34 µs.
+  The balanced variant expands weights again for the other 256 rows.
+  Balancing K alone did not recover the cost.
+
+**Reduction check (k6qn).** For M512, let T = 2N/256, P = K/32 + 1.
+For T > 32 with a nonempty tail, set R = 32 + (T mod 32) and
+C = ceil(RP/32). For i = 1…31 set x = RP − iC. In tile order
+(column region first, two row halves per region), the predicted split
+tile is T − R + floor(x/P), at 32 × ((x mod P) − 1). Keep only
+interior cuts. Otherwise predict linear. This fit reproduces the
+two FFN maps without storing coordinates. On B70 driver 1.18.40734+11
+it matched all random outputs for seven of eight (K,N) shapes:
+both FFNs, (4096,6656), (6656,4096), (6656,6912), (6144,12288) and
+(8192,8192). It failed on (6656,256): 120410 of 131072 floats.
+
+An independent witness starts with +2²⁴, adds a unit at each later
+K32 boundary and ends with −2²⁴ in the last K16. For a single split,
+prefix additions round away, and cancellation reveals the suffix
+length in K32 units. This matched the same seven shapes on new data.
+For K/V it gave 182 everywhere, but splitting at K832 still missed
+118045 floats. Neither a uniform witness nor zero primitive scratch
+certifies the summation order. Do not dispatch from either test.
