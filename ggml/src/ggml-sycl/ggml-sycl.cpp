@@ -128160,20 +128160,28 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
         auto mix = [&](uint64_t v) { graph_hash = (graph_hash ^ v) * 1099511628211ULL; };
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
-            if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1]) {
+            if (!node) {
                 continue;
             }
-            const auto * w = node->src[0];
-            if (projections && w->type == GGML_TYPE_Q4_K && ggml_nrows(node) == 1) {
+            // A projection may keep its activation slice while a preceding norm scale,
+            // residual input or intermediate moves. Both fused and separate launches
+            // capture those addresses, including the ADD result used by the next skip.
+            const bool matmul    = node->op == GGML_OP_MUL_MAT && node->src[0] && node->src[1];
+            const bool pointwise = node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_MUL || node->op == GGML_OP_ADD;
+            if (projections && (pointwise || (matmul && node->src[0]->type == GGML_TYPE_Q4_K)) &&
+                ggml_nrows(node) == 1) {
                 mix(i);
-                // A host or mapped tensor may name a cached weight, not the address the kernel reads.
-                // A lease keeps that entry alive but cannot detect a later swap of equal-shaped K/V or gate/up.
-                if (w->extra && ggml_sycl_tensor_is_weight(w) && sycl_storage(w->buffer)) {
-                    mix(ggml_sycl::detail::cache_id_hash{}(ggml_backend_sycl_get_weight_cache_key(w, ctx.device)));
-                }
                 // Different slices of one compute slab share the same owner. Never key by a raw address.
                 for (const ggml_tensor * t : { node->src[0], node->src[1], cgraph->nodes[i] }) {
-                    if (!t->data || !sycl_storage(t->buffer)) {
+                    if (!t || !sycl_storage(t->buffer)) {
+                        mix(0);
+                        continue;
+                    }
+                    // A mapped or host weight can name a cache entry rather than the address read.
+                    if (t->extra && ggml_sycl_tensor_is_weight(t)) {
+                        mix(ggml_sycl::detail::cache_id_hash{}(ggml_backend_sycl_get_weight_cache_key(t, ctx.device)));
+                    }
+                    if (!t->data) {
                         mix(0);
                         continue;
                     }
@@ -128183,6 +128191,10 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
                 }
                 continue;
             }
+            if (!matmul) {
+                continue;
+            }
+            const auto * w = node->src[0];
             // A decode graph can also contain T > 1 dots (llama.cpp-lxv6).
             if (!dot4 || !ggml_sycl_f16_dot4_shape(w, node->src[1], node)) {
                 continue;
