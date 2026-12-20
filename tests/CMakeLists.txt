@@ -483,13 +483,24 @@ set_tests_properties(test-llama-context PROPERTIES
 
 llama_build(test-fusion.cpp)
 
-# The model probe is manual. Only route packing and offline comparisons run under CTest.
+# The model probes are manual. Only host checks run under CTest.
 llama_build(test-fixed-prefix.cpp)
 llama_build_and_test(test-fixed-prefix-routes.cpp LABEL "host")
 
+add_executable(test-q4r-dot4-witness test-q4r-dot4-witness.cpp)
+target_compile_features(test-q4r-dot4-witness PRIVATE cxx_std_17)
+llama_test(test-q4r-dot4-witness LABEL "host")
+
 # Do not use llama_build: this probe must neither install nor link llama-common.
 if (TARGET llama-common-q4r)
-    add_executable(test-q4r-fixed-prefix EXCLUDE_FROM_ALL test-fixed-prefix.cpp)
+    # Keep the carrier's C++ SYCL flags off the C implementation.
+    add_library(q4r-sha256 OBJECT EXCLUDE_FROM_ALL ../vendor/hash/sha256/sha256.c)
+    target_include_directories(q4r-sha256 PRIVATE ../vendor/hash)
+    add_executable(test-q4r-history EXCLUDE_FROM_ALL test-q4r-history.cpp $<TARGET_OBJECTS:q4r-sha256>)
+    target_compile_features(test-q4r-history PRIVATE cxx_std_17)
+    target_link_libraries(test-q4r-history PRIVATE vendor::nlohmann)
+    add_executable(test-q4r-fixed-prefix EXCLUDE_FROM_ALL test-fixed-prefix.cpp $<TARGET_OBJECTS:q4r-sha256>)
+    target_include_directories(test-q4r-fixed-prefix PRIVATE ../src)
     target_compile_features(test-q4r-fixed-prefix PRIVATE cxx_std_17)
     target_compile_definitions(test-q4r-fixed-prefix PRIVATE GGML_SYCL_Q4R_PRIVATE=1)
     target_link_libraries(test-q4r-fixed-prefix PRIVATE llama-common-q4r ggml-sycl-private-fixtures)

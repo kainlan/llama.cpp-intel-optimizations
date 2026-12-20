@@ -4,6 +4,9 @@
 #include "fixed-prefix-routes.hpp"
 #include "ggml-backend.h"
 #include "llama.h"
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+#    include "q4r-capture.hpp"
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -285,6 +288,10 @@ static void capture(common_params & params, const fs::path & out, const json & r
     };
     std::vector<int64_t> elapsed_us;
     elapsed_us.reserve(steps);
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+    q4r::bind_model(*model, settings);
+    require(steps == 128 && q4r::capture.begin(0, int(prompt.size())), "Q4R: invalid prefill phase");
+#endif
     const auto prefill = clock::now();
     for (size_t pos = 0; pos < prompt.size(); pos += batch_size) {
         const size_t count = std::min<size_t>(batch_size, prompt.size() - pos);
@@ -302,6 +309,9 @@ static void capture(common_params & params, const fs::path & out, const json & r
             if (trace_layers) {
                 trace.step = decode_routes(trace.layers.size());
             }
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+            require(q4r::capture.begin(int(i), 1), "Q4R: invalid decode phase");
+#endif
             decode(&targets[i - 1], 1);  // never feed the candidate's prediction
             if (trace_layers) {
                 require(!trace.invalid && trace.step.complete(), "invalid or incomplete decode routes");
@@ -322,6 +332,10 @@ static void capture(common_params & params, const fs::path & out, const json & r
         require(logits && std::all_of(logits, logits + n_vocab, [](float x) { return std::isfinite(x); }),
                 "missing or nonfinite logits");
         greedy.push_back(std::max_element(logits, logits + n_vocab) - logits);
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+        require(q4r::capture.end(), "Q4R: incomplete PLE execution or uncovered drain");
+        require(q4r::oracle->matches(i, greedy.back(), logits, n_vocab), "Q4R: prediction or logit drift");
+#endif
         rows.write(reinterpret_cast<const char *>(logits), n_vocab * sizeof(float));
         trace.write(rows);
         if (!replay) {
@@ -354,6 +368,14 @@ static void capture(common_params & params, const fs::path & out, const json & r
 }
 
 int main(int argc, char ** argv) {
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+    const std::string mode = "layers";
+    if (argc != 7) {
+        std::fprintf(stderr, "usage: %s OUT REF_OR_- serial-reference|tiled-replay RA16_JSON WALLREF_BIN PROMPT\n",
+                     argv[0]);
+        return 2;
+    }
+#else
     const std::string mode = argc >= 4 ? argv[3] : "";
     if (argc < 5 || (mode != "plain" && mode != "layers" && mode != "prefill")) {
         std::fprintf(stderr,
@@ -361,6 +383,7 @@ int main(int argc, char ** argv) {
                      argv[0]);
         return 2;
     }
+#endif
     int  status      = 1;
     bool initialized = false;
     try {
@@ -374,10 +397,17 @@ int main(int argc, char ** argv) {
             ref = json::parse(std::ifstream(input / "manifest.json"));
             require(ref.is_object(), "invalid reference");
         }
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+        q4r::configure(argv, ref);
+#endif
         common_init();
         common_params params;
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+        q4r::parse(params, argv);
+#else
         argv[3] = argv[0];
         require(common_params_parse(argc - 3, argv + 3, params, LLAMA_EXAMPLE_COMPLETION), "invalid parameters");
+#endif
         require(params.n_predict > 0 && !params.prompt.empty() && params.sampling.temp == 0 &&
                     params.conversation_mode == COMMON_CONVERSATION_MODE_DISABLED,
                 "specify a prompt, positive cap, --temp 0 and -no-cnv");
@@ -386,6 +416,11 @@ int main(int argc, char ** argv) {
         initialized = true;
         llama_numa_init(params.numa);
         capture(params, out, ref, mode);
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+        llama_backend_free();
+        initialized = false;
+        q4r::publish(out, argv[3]);
+#endif
         status = 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "fixed-prefix: %s\n", e.what());
