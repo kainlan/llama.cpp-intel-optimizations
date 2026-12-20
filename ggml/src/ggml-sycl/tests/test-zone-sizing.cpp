@@ -2793,6 +2793,67 @@ int main() {
               "un-netted the same bound reads as 0 raw demand and F3 checks nothing");
     }
 
+    // Glimmer Q8_0 head (o56h). Hypothetical certified demand only; the full-reserve fixture below still applies.
+    {
+        using ggml_sycl::zone_q8_head_weight_bytes;
+        using ggml_sycl::zone_q8_head_window_bytes;
+        constexpr size_t  MiB   = 1024 * 1024;
+        constexpr int64_t k     = 6656;
+        constexpr int64_t rows  = 202048;
+        constexpr int64_t cap   = 16384;
+        constexpr size_t  tile  = 208 * MiB;
+        size_t            bytes = 0;
+        CHECK(ggml_sycl::k_zone_q8_head_tile_rows == cap, "Q8 head row cap");
+        CHECK(zone_q8_head_weight_bytes(k, 1, true, &bytes) && bytes == 13312, "one row is not a whole tile");
+        CHECK(zone_q8_head_weight_bytes(k, cap - 1, true, &bytes) && bytes == tile - 13312, "odd short head");
+        CHECK(zone_q8_head_weight_bytes(k, cap, true, &bytes) && bytes == tile, "exact tile");
+        CHECK(zone_q8_head_weight_bytes(k, cap + 1, true, &bytes) && bytes == tile, "one-row tail reuses the tile");
+        CHECK(zone_q8_head_weight_bytes(k, rows, true, &bytes) && bytes == tile, "Glimmer head tile");
+        CHECK(!zone_q8_head_weight_bytes(k, 0, true, &bytes) && !zone_q8_head_weight_bytes(k, -1, true, &bytes) &&
+                  !zone_q8_head_weight_bytes(k, 1, true, nullptr),
+              "no empty head or missing result");
+        CHECK(!zone_q8_head_weight_bytes(0, rows, true, &bytes) &&
+                  !zone_q8_head_weight_bytes(-32, rows, true, &bytes) &&
+                  !zone_q8_head_weight_bytes(k + 1, rows, true, &bytes),
+              "Q8_0 needs a positive K made of whole blocks");
+        CHECK(!zone_q8_head_weight_bytes(k, INT64_MAX, true, &bytes) &&
+                  !zone_q8_head_weight_bytes(INT64_MAX - 31, 2, true, &bytes),
+              "a cap must not mask overflow of the full plane or a tile");
+
+        CHECK(zone_q8_head_window_bytes(k, rows, 0, cap, tile, &bytes) && bytes == tile, "first tile fits exactly");
+        CHECK(zone_q8_head_window_bytes(k, rows, 12 * cap, 5440, tile, &bytes) && bytes == 5440 * 13312,
+              "last partial tile uses its actual rows, not the full row count");
+        CHECK(zone_q8_head_window_bytes(32, cap + 1, cap, 1, 64, &bytes) && bytes == 64,
+              "compact destination capacity counts raw bytes, not arena padding");
+        CHECK(!zone_q8_head_window_bytes(k, rows, 0, cap, tile - 1, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 12 * cap, 5440, 5440 * 13312 - 1, &bytes),
+              "short scratch must fail before conversion, including the tail");
+        CHECK(!zone_q8_head_window_bytes(k, rows, -1, 1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, rows, 1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 12 * cap, 5441, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, INT64_MAX, 2, tile, &bytes),
+              "window must fit the full plane without adding unchecked endpoints");
+        CHECK(!zone_q8_head_window_bytes(k, rows, 0, 0, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 0, -1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 0, cap + 1, SIZE_MAX, &bytes) &&
+                  !zone_q8_head_window_bytes(k + 1, rows, 0, 1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, INT64_MAX, 0, 1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 0, 1, tile, nullptr),
+              "reject invalid count, shape or result even for a roomy destination");
+
+        ggml_sycl::zone_dequant_f16_inputs owners[2];
+        CHECK(zone_q8_head_weight_bytes(k, rows, true, &owners[0].weight_bytes), "certified head owner");
+        owners[0].src1_bytes_per_token = 13312;
+        CHECK(ggml_sycl::zone_dequant_f16_weight_bytes(19968, k, &owners[1].weight_bytes), "ordinary FFN down");
+        owners[1].src1_bytes_per_token = 39936;
+        size_t w = 0, row = 0;
+        ggml_sycl::zone_dequant_f16_planned_at_merged(owners, 2, {}, 64, &w, &row);
+        CHECK(w == 253 * MiB + MiB / 2 && row == 39936, "non-head maximum exceeds one tile; keep the widest row");
+        CHECK(zone_q8_head_weight_bytes(k, rows, false, &owners[0].weight_bytes), "uncertified route");
+        ggml_sycl::zone_dequant_f16_planned_at_merged(owners, 2, {}, 64, &w, &row);
+        CHECK(w == 2626624ull * 1024 && row == 39936, "unsupported route keeps H0 full src0 and other owner's row");
+    }
+
     // Glimmer Q8_0, B70, -c 4096 -ub 64 (en6e). The load planned all three buffers in RUNTIME, but packed
     // weights into the shared zone without keeping the room that the hold-spill check will need there.
     {

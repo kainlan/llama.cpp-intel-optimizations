@@ -461,6 +461,21 @@ constexpr size_t k_zone_dequant_f16_align      = 256;  // buffer and plan figure
 // f16 bytes of a dequantized 2-D weight slice of ne0 x ne1. False on a non-positive extent or overflow.
 bool zone_dequant_f16_weight_bytes(int64_t ne0, int64_t ne1, size_t * out);
 
+// Hypothetical Q8_0 head demand (o56h). Only a caller that has proved tiled coverage for every use of this
+// weight may set tile_certified. Otherwise count the full copy. These are raw src0 bytes, before alignment
+// and before taking the maximum with other weights. Even a tile needs a representable full source plane.
+constexpr int64_t k_zone_q8_head_tile_rows = 16384;
+bool              zone_q8_head_weight_bytes(int64_t k, int64_t rows, bool tile_certified, size_t * out);
+
+// Validate a nonempty window of the full Q8_0 matrix and return its compact f16 destination bytes.
+// No layout or route is implied. The caller must separately validate the source storage and layout.
+bool zone_q8_head_window_bytes(int64_t  k,
+                               int64_t  rows,
+                               int64_t  first,
+                               int64_t  count,
+                               size_t   capacity_bytes,
+                               size_t * out);
+
 // f16 activation bytes per token for a weight whose K is `ne0`, times ne2 * ne3 for a batched operand.
 bool zone_dequant_f16_src1_bytes_per_token(int64_t ne0, int64_t ne2, int64_t ne3, size_t * out);
 

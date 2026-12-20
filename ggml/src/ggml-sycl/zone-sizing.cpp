@@ -673,6 +673,36 @@ bool zone_dequant_f16_weight_bytes(int64_t ne0, int64_t ne1, size_t * out) {
     return true;
 }
 
+bool zone_q8_head_weight_bytes(int64_t k, int64_t rows, bool tile_certified, size_t * out) {
+    constexpr int64_t block = 32;  // QK8_0
+    size_t            full  = 0;
+    if (!out || k % block != 0 || uint64_t(k) > SIZE_MAX || uint64_t(rows) > SIZE_MAX ||
+        !zone_dequant_f16_weight_bytes(k, rows, &full)) {
+        return false;
+    }
+    *out = tile_certified && rows > k_zone_q8_head_tile_rows ? full / rows * k_zone_q8_head_tile_rows : full;
+    return true;
+}
+
+bool zone_q8_head_window_bytes(int64_t  k,
+                               int64_t  rows,
+                               int64_t  first,
+                               int64_t  count,
+                               size_t   capacity_bytes,
+                               size_t * out) {
+    size_t full = 0;
+    if (!out || !zone_q8_head_weight_bytes(k, rows, false, &full) || first < 0 || first >= rows || count <= 0 ||
+        count > k_zone_q8_head_tile_rows || count > rows - first) {
+        return false;
+    }
+    const size_t bytes = full / rows * count;
+    if (bytes > capacity_bytes) {
+        return false;
+    }
+    *out = bytes;
+    return true;
+}
+
 bool zone_dequant_f16_src1_bytes_per_token(int64_t ne0, int64_t ne2, int64_t ne3, size_t * out) {
     if (!out || ne0 <= 0 || ne2 <= 0 || ne3 <= 0) {
         return false;
