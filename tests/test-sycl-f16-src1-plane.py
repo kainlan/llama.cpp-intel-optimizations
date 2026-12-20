@@ -147,20 +147,29 @@ class F16Src1Plane(unittest.TestCase):
         # would let the caller dispatch another implementation over the partially written output.
         start = self.backend.index('if (!convert || !gemm(0, true))', self.backend.index('ggml_sycl_mul_mat_small_dot('))
         loop = self.backend[start:self.backend.index('\n    }\n#endif', start)]
+        start = self.backend.index('static bool q4r_placement_enabled()')
+        gate = self.backend[start:self.backend.index('\n}', start) + 2]
         source = r'''
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <optional>
 #include <stdexcept>
 #include "fallback-error.hpp"
-void check(int64_t tokens, int tiles) {
+''' + gate + r'''
+void check(int64_t tokens, int tiles, bool recording = false) {
+    struct { int device; int64_t graph_compute_seq; } ctx{int(tokens == 512), 47 + tokens};
+    struct weight { const char * name; } w{tokens == 512 ? "blk.2.probe.weight" : "blk.1.ple_conv1d.weight"};
+    const auto * src0 = &w;
     const int64_t batch = 8192 / tiles, elems = 4 * tokens * batch;
+    const size_t bytes = 2 * elems;
     struct shape { int64_t ne[4]; } x{{4, tokens, 8192, 1}};
     const auto * src1 = &x;
-    static float b[4 * 230 * 8192];
-    static uint16_t act[4 * 230 * 2048];
+    static float b[4 * 512 * 8192];
+    static uint16_t act[4 * 512 * 8192];
     // 0: descriptor query; 1: first execute (dst untouched); 2..tiles: partial write.
     const int no_decline = tiles + 1;
     for (int fail = 0; fail <= no_decline; ++fail) {
@@ -199,7 +208,10 @@ void check(int64_t tokens, int tiles) {
 int main() {
     try {
         check(1, 1);
+        check(230, 1);
         check(230, 4);
+        check(230, 4, true);
+        check(512, 4);
     } catch (const std::exception &) {
         // Direct compute_forward treats this as fatal rather than returning GGML_STATUS_FAILED.
         return 1;
@@ -209,7 +221,24 @@ int main() {
         binary = self.binary.with_name('submit')
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-I', SYCL, '-x', 'c++', '-', '-o', binary],
                        input=source, text=True, check=True)
-        subprocess.run([binary], check=True, timeout=10)
+        def audit(value):
+            env = dict(os.environ, GGML_SYCL_Q4R_PLACEMENT=value)
+            return subprocess.run([binary], env=env, check=True, timeout=10, capture_output=True, text=True).stderr
+
+        for disabled in ('', '0', '1-extra'):
+            self.assertEqual(audit(disabled), '')
+        # Neither descriptor queries nor refused executes submit anything. A late failure
+        # leaves the successful prefix visible. Recording is not a direct submission.
+        expected = []
+        for tokens, tiles, recording in ((230, 1, 0), (230, 4, 0), (230, 4, 1), (512, 4, 0)):
+            batch = 8192 // tiles
+            identity = ('device=1 graph=559 weight=blk.2.probe.weight' if tokens == 512 else
+                        'device=0 graph=277 weight=blk.1.ple_conv1d.weight')
+            for successful in range(1, tiles + 1):
+                for i in range(successful):
+                    expected.append(f'[SYCL-Q4R-DOT4] {identity} tokens={tokens} first={i * batch} '
+                                    f'channels={batch} bytes={8 * tokens * batch} recording={recording}')
+        self.assertEqual(audit('1').splitlines(), expected)
 
     def test_unkeyed_moe_graphlet_rejects_dot4_on_both_bindings(self):
         # Use the backend's actual shape and recording predicates. A same-shape rebind must not

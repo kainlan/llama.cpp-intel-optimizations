@@ -70207,6 +70207,14 @@ static int64_t ggml_sycl_f16_dot4_batch(f16_dot4_mode mode, const ggml_tensor * 
                 }
                 throw ggml_sycl_fallback_error("dnnl_decline_after_write:dnnl_gemm");
             }
+            // A returned event witnesses submission, not completion or replay. Keep partial prefixes visible.
+            if (tokens > 1 && q4r_placement_enabled()) {
+                std::fprintf(stderr,
+                             "[SYCL-Q4R-DOT4] device=%d graph=%llu weight=%s tokens=%lld first=%lld channels=%lld "
+                             "bytes=%zu recording=%d\n",
+                             ctx.device, (unsigned long long) ctx.graph_compute_seq, src0->name, (long long) tokens,
+                             (long long) first, (long long) batch, bytes, int(recording));
+            }
             if (first + batch == src1->ne[2]) {
                 return finish(*event);
             }
