@@ -4638,6 +4638,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # and host-only: no device, no model.
     llama_build_and_test(test-sched-reserve-chunks.cpp)
     llama_build_and_test(test-sched-alloc-failure.cpp)
+    if (GGML_CPU AND NOT GGML_BACKEND_DL)
+        llama_build_and_test(test-qwen4-kpool.cpp LABEL "behavior backend" LINK ggml-cpu ggml-base)
+    endif()
     # llama.cpp-pmzl: the classifier resolve_fused_ops() uses to say "placement" or "does not support it" for a fused
     # op that landed on the CPU. Fake device/buffers/tensors only: no backend, no model, no device.
     llama_build_and_test(test-llama-fused-landing.cpp)

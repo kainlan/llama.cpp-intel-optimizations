@@ -1,4 +1,5 @@
 #include "models.h"
+#include "qwen4-kpool.h"
 #include "llama-impl.h"
 #include "llama-lazy-storage.h"
 #include "llama-memory-hybrid-idx.h"
@@ -1055,15 +1056,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
-
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
-    }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+    GGML_ASSERT(rows->ne[0] == idx_dim && rows->ne[1] == kpool*n_new);
+    ggml_tensor * pooled_new = qwen4_kpool_mean(ctx0, rows, kpool, cparams.qwen4_pack_kpool);
     pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
 
     pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);

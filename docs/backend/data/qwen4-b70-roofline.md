@@ -298,6 +298,26 @@ Local evidence: `.codescout/measurements/woon-model-cc46f6db33/` (`SHA256SUMS` S
 `be9fbbcd89c1`); run `sha256sum -c SHA256SUMS` and `python3 -B audit.py` there with the reference
 archives present.
 
+### Raw indexer pools: offline scheduler experiment only
+
+`LLAMA_QWEN4_PACK_KPOOL=1` selects a single-sequence Qwen4Exp experiment with KQV offload. Unset it
+for the original graph. For up to 129 four-member pools of width 128, materialize the gathered FP32
+keys before taking four strided views. Keep the original left-to-right additions and scale. Larger
+regroups still reshape without copying. This experiment was **not** active in the model runs above.
+
+`test-qwen4-kpool` pins the gather and reduction to opposite dummy backends. The real scheduler
+replaces four input views with one dense input. At 129 pools the four views span 1,050,624 B in total
+versus 264,192 B dense; at 58 pools, 468,992 versus 118,784 B. Applied to the 30 large and ten tail
+crossings in the prompt trace, that projects **36,208,640 → 9,113,600 B**. At one pool the four inputs
+still become one but both paths transfer 2,048 B. None of this changes expert staging.
+
+The extra CONT can cost a device read and write even when no transfer is saved. At one pool the
+isolated cold destination reservation grew from 2,560 to 4,096 B. After reserving 512 pools, the
+129 → 1 → 130 → 58 sequence caused three scheduler replans versus zero with packing off, both with
+and without a backend crossing, but no new buffer requests in this fixture. This does not prove the
+full model fits. Check both graph shapes against planned chunk limits, actual placement, route and
+logit equality, and measured PP and TG costs before considering promotion.
+
 ## Reproduce offline
 
 Run [the calculator](qwen4-b70-roofline.py) from the repository root, with assertions enabled. The first

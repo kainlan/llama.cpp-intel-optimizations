@@ -1450,6 +1450,12 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
+    // Keep the graph choice stable across reserve, execution and graph reuse.
+    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.offload_kqv && cparams.n_seq_max == 1) {
+        const char * pack = getenv("LLAMA_QWEN4_PACK_KPOOL");
+        cparams.qwen4_pack_kpool = pack && strcmp(pack, "1") == 0;
+    }
+
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
