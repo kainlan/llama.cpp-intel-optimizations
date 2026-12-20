@@ -11,6 +11,7 @@
 // resolved a tensor twice fails it.
 
 #include "ggml-sycl/fusion-alias.hpp"
+#include "ggml-sycl/q4-norm-prefix.hpp"
 #include "ggml.h"
 
 #include <cstdint>
@@ -486,6 +487,55 @@ int main() {
         ggml_free(ctx);
     }
 
+    {
+        auto * ctx = ggml_init(params);
+        auto   row = [&]() {
+            return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 6656);
+        };
+        auto * x        = row();
+        auto * skip     = row();
+        auto * post     = row();
+        auto * pre      = row();
+        auto * first    = ggml_rms_norm(ctx, x, 1e-8f);
+        auto * scaled   = ggml_mul(ctx, first, post);
+        auto * residual = ggml_add(ctx, scaled, skip);
+        auto * second   = ggml_rms_norm(ctx, residual, 1e-5f);
+        auto * norm     = ggml_mul(ctx, second, pre);
+        auto * w        = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 6656, 4096);
+        auto * proj     = ggml_mul_mat(ctx, w, norm);
+        auto * graph    = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, proj);
+        ggml_build_forward_expand(graph, ggml_add(ctx, residual, norm));
+        ggml_sycl_q4_prefix prefix{};
+        CHECK(ggml_sycl_q4_norm_prefix(graph, 0, prefix), "both live outputs are materialized");
+        CHECK(prefix.x == x && prefix.skip == skip && prefix.post == post && prefix.pre == pre &&
+                  prefix.residual == residual && prefix.normalized == norm && prefix.post_eps == 1e-8f &&
+                  prefix.pre_eps == 1e-5f,
+              "wrong prefix operands");
+        proj->src[1] = residual;
+        CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "projection must use final multiply");
+        proj->src[1] = norm;
+
+        // All uses stay within the chain, but the fused kernel never stores the first RMS.
+        residual->src[1] = first;
+        ggml_graph_clear(graph);
+        ggml_build_forward_expand(graph, proj);
+        CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "residual cannot read an elided intermediate");
+        residual->src[1] = skip;
+        for (auto * internal : { first, scaled, residual }) {
+            norm->src[1] = internal;
+            ggml_graph_clear(graph);
+            ggml_build_forward_expand(graph, proj);
+            CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "second scale must be an external input");
+        }
+        norm->src[1] = pre;
+        ggml_graph_clear(graph);
+        ggml_build_forward_expand(graph, proj);
+        CHECK(ggml_sycl_q4_norm_prefix(graph, 0, prefix), "restored chain");
+        ggml_build_forward_expand(graph, ggml_add(ctx, first, skip));
+        CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "external RMS consumer");
+        ggml_free(ctx);
+    }
     std::printf("test-sycl-fusion-alias: PASS\n");
     return 0;
 }
