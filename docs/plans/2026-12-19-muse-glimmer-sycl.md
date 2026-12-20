@@ -1172,3 +1172,21 @@ unprofiled parity, VALID 0/0. No spills in measured kernels.
   conversion, leaving just 8.85 ms for their combined cost and any
   shortfall from peak elsewhere. It is not a measured model time.
   No dispatch change.
+
+**Overlap with real, nonperiodic Q4_K.** Return to the original group
+counts and pitches. Prime only panel zero. After each workgroup barrier
+write the following K256 panel into the opposite bank, never overwriting
+the current panel. Keep the K32 loop, reduction cuts and output checks.
+
+- 0hly: add 16 work-items to the 16 doing DPAS. If idle, this drops
+  111.80/99.24 to 86.57/69.05 TFLOP/s. Using them for expansion instead
+  recovered some of the loss (98.16/76.42) but lost every round on both
+  shapes to the original 16 workers.
+- futc: keep just the 16 workers. Work-items 0–7 write their part of
+  the next panel before consuming the current one; 8–15 write theirs
+  afterwards. The same barrier publishes both halves. Fixed roles
+  124.80/103.04, swapping roles every panel 123.98/101.99, ordinary
+  K32 118.98/97.35 TFLOP/s. Fixed roles saved a paired median 44/76 µs
+  (8/12 and 12/12 wins). This projects to **178.60 ms** vs 187.98 ms
+  for full FFNs, still 30.49 ms over their optimistic allowance. The
+  driver-specific split map remains diagnostic only.
