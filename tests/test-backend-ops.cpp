@@ -24,6 +24,7 @@
 #include <atomic>
 #include <array>
 #include <cfloat>
+#include <charconv>
 #include <cinttypes>
 #include <cstdarg>
 #include <cstdint>
@@ -1689,8 +1690,7 @@ struct test_case {
         ggml_tensor * out             = build_graph(ctx.get(), ctx_weights.get());
         current_op_name               = op_desc(out);
         if (!matches_filter(out, op_names_filter)) {
-            //printf("  %s: skipping\n", op_desc(out).c_str());
-            return true;
+            return false;
         }
 
         if (!ggml_backend_supports_op(backend, out)) {
@@ -1700,7 +1700,7 @@ struct test_case {
 
             output_printer->print_test_result(result);
 
-            return true;
+            return false;
         }
 
         ggml_backend_buffer_ptr buf_weights(nullptr);
@@ -13025,6 +13025,38 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+static bool glimmer_matmul_enabled() {
+    const char * probe = getenv("GGML_TEST_GLIMMER_MATMUL");
+    return probe && strcmp(probe, "1") == 0;
+}
+
+// Muse Glimmer 1.5 30B. Keep the >5 GB float initialization of the last-token head out of perf and CPU PP.
+static void add_glimmer_matmuls(std::vector<std::unique_ptr<test_case>> & test_cases,
+                                bool                                      include_head,
+                                bool                                      cpu_pp = false) {
+    if (!glimmer_matmul_enabled()) {
+        return;
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        const auto add = [&](int64_t m, int64_t n, int64_t k) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }));
+        };
+        for (int64_t n : { 1, 512 }) {
+            if (cpu_pp && (type != GGML_TYPE_Q8_0 || n != 512)) {
+                continue;
+            }
+            add(19968, n, 6656);  // FFN gate and up
+            add(6656, n, 19968);  // FFN down
+            add(4096, n, 6656);   // query and attention gate
+            add(256, n, 6656);    // key and value
+            add(6656, n, 4096);   // attention output
+        }
+        if (include_head) {
+            add(202048, 1, 6656);
+        }
+    }
+}
+
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
@@ -14741,23 +14773,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512, 5120, {128, 1}, {1, 1}));
 #endif
 
-    // Muse Glimmer 1.5 30B. Opt in: the output head alone needs over 5 GB for float initialization.
-    const char * glimmer_probe = getenv("GGML_TEST_GLIMMER_MATMUL");
-    if (glimmer_probe && strcmp(glimmer_probe, "1") == 0) {
-        for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
-            const auto add = [&](int64_t m, int64_t n, int64_t k) {
-                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }));
-            };
-            for (int64_t n : { 1, 512 }) {
-                add(19968, n, 6656);  // FFN gate and up
-                add(6656, n, 19968);  // FFN down
-                add(4096, n, 6656);   // query and attention gate
-                add(256, n, 6656);    // key and value
-                add(6656, n, 4096);   // attention output
-            }
-            add(202048, 1, 6656);     // last-token output head
-        }
-    }
+    add_glimmer_matmuls(test_cases, /*include_head=*/true);
 
     for (ggml_type type_a : all_types) {
         for (int i = 1; i < 10; ++i) {
@@ -17134,6 +17150,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    add_glimmer_matmuls(test_cases, /*include_head=*/false);
+
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));
@@ -18117,7 +18135,10 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
 static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, const char * params_filter, const char * test_file_path) {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
-    if (test_file_path == nullptr) {
+    if (getenv("GGML_TEST_GLIMMER_CPU_THREADS")) {
+        // The width override is only for this bounded suite, never arbitrary operators or the head.
+        add_glimmer_matmuls(test_cases, /*include_head=*/false, /*cpu_pp=*/true);
+    } else if (test_file_path == nullptr) {
         switch (mode) {
         case MODE_TEST:
         case MODE_GRAD:
@@ -18178,9 +18199,27 @@ static bool test_case_selected(const test_mode mode, const char * op_names_filte
     return false;
 }
 
-static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,
-                         printer * output_printer, const char * test_file_path, int parallel_workers, const bool must_run) {
+static bool test_backend(ggml_backend_t     backend,
+                         ggml_backend_dev_t dev,
+                         test_mode          mode,
+                         const char *       op_names_filter,
+                         const char *       params_filter,
+                         printer *          output_printer,
+                         const char *       test_file_path,
+                         int                parallel_workers,
+                         const bool         must_run,
+                         bool               glimmer_cpu) {
     std::vector<std::unique_ptr<test_case>> test_cases = make_test_cases(mode, params_filter, test_file_path);
+    if (glimmer_cpu) {
+        std::set<std::string> shapes;
+        for (const auto & test : test_cases) {
+            shapes.insert(test->vars());
+        }
+        if (test_cases.size() != 5 || shapes.size() != 5) {
+            fprintf(stderr, "error: Glimmer CPU requires all five distinct Q8_0 PP512 shapes\n");
+            return false;
+        }
+    }
 
     // This opt-in fixture has a custom sequential test driver only. Never
     // label its inherited isolated graph as stateful grad/perf/support evidence.
@@ -18214,6 +18253,10 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         using ggml_backend_cpu_set_use_ref_t = void (*)(ggml_backend_t, bool);
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu.get()));
         auto * set_use_ref = (ggml_backend_cpu_set_use_ref_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_use_ref");
+        if (glimmer_cpu && (!set_use_ref || backend_cpu.get() == backend)) {
+            fprintf(stderr, "error: Glimmer CPU requires an independent CPU reference backend\n");
+            return false;
+        }
         if (set_use_ref) {
             set_use_ref(backend_cpu.get(), true);
         }
@@ -18307,7 +18350,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
 
         const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
 
-        return n_ok == tests_run && slice_ok && ran_any;
+        return n_ok == tests_run && slice_ok && ran_any && (!glimmer_cpu || tests_run == test_cases.size());
     }
 
     if (mode == MODE_GRAD) {
@@ -18322,7 +18365,9 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
 
     if (mode == MODE_PERF) {
         for (auto & test : test_cases) {
-            test->eval_perf(backend, op_names_filter, output_printer);
+            if (!test->eval_perf(backend, op_names_filter, output_printer) && glimmer_cpu) {
+                return false;
+            }
         }
         return !stateful_mode_unavailable;
     }
@@ -18462,6 +18507,33 @@ static void usage(char ** argv) {
     printf("  %s perf -o 'MUL_MAT.*'\n", argv[0]);
 }
 
+// Like MUL_MAT, GGML_N_TASKS_MAX uses the full CPU team. Check all worker indices on the
+// configured backend outside the timed graph: e.g. OpenMP may supply fewer than requested.
+static bool check_glimmer_cpu_workers(ggml_backend_t backend, int requested) {
+    const auto record = [](ggml_tensor *, int ith, int nth, void * data) {
+        if (ith >= 0 && ith < GGML_MAX_N_THREADS) {
+            static_cast<int *>(data)[ith] = nth;
+        }
+    };
+    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+    if (!ctx) {
+        return false;
+    }
+    std::array<int, GGML_MAX_N_THREADS> widths = {};
+    auto *                              probe =
+        ggml_custom_4d(ctx.get(), GGML_TYPE_F32, 1, 1, 1, 1, nullptr, 0, record, GGML_N_TASKS_MAX, widths.data());
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, probe);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buf || !ggml_backend_supports_op(backend, probe) ||
+        ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    const int workers = (int) std::count_if(widths.begin(), widths.end(), [](int n) { return n != 0; });
+    fprintf(stderr, "[GLIMMER-CPU] requested=%d effective=%d workers=%d\n", requested, widths[0], workers);
+    return workers == requested && std::count(widths.begin(), widths.begin() + requested, requested) == requested;
+}
+
 int main(int argc, char ** argv) {
     test_mode mode = MODE_TEST;
     output_formats output_format = CONSOLE;
@@ -18470,6 +18542,8 @@ int main(int argc, char ** argv) {
     const char * params_filter = nullptr;
     const char * test_file_path = nullptr;
     int parallel_workers = test_parallel_workers(1);
+
+    const char * glimmer_width = getenv("GGML_TEST_GLIMMER_CPU_THREADS");
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "test") == 0) {
@@ -18511,11 +18585,16 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
-        } else if (strcmp(argv[i], "--list-ops") == 0) {
-            list_all_ops();
-            return 0;
-        } else if (strcmp(argv[i], "--show-coverage") == 0) {
-            show_test_coverage();
+        } else if (strcmp(argv[i], "--list-ops") == 0 || strcmp(argv[i], "--show-coverage") == 0) {
+            if (glimmer_width) {
+                fprintf(stderr, "error: GGML_TEST_GLIMMER_CPU_THREADS requires a CPU test or perf run\n");
+                return 1;
+            }
+            if (strcmp(argv[i], "--list-ops") == 0) {
+                list_all_ops();
+            } else {
+                show_test_coverage();
+            }
             return 0;
         } else if (strcmp(argv[i], "--test-file") == 0) {
             if (i + 1 < argc) {
@@ -18537,6 +18616,27 @@ int main(int argc, char ** argv) {
             }
         } else {
             usage(argv);
+            return 1;
+        }
+    }
+
+    int glimmer_threads = 0;
+    if (glimmer_width) {
+        const char * end    = glimmer_width + strlen(glimmer_width);
+        const auto   parsed = std::from_chars(glimmer_width, end, glimmer_threads);
+        if (parsed.ec != std::errc() || parsed.ptr != end || glimmer_threads < 1 ||
+            glimmer_threads > GGML_MAX_N_THREADS) {
+            fprintf(stderr, "error: GGML_TEST_GLIMMER_CPU_THREADS must be a decimal integer in [1,%d]\n",
+                    GGML_MAX_N_THREADS);
+            return 1;
+        }
+        // Parallel test workers initialize their own backends, bypassing the setter below.
+        if (!glimmer_matmul_enabled() || (mode != MODE_TEST && mode != MODE_PERF) || test_file_path ||
+            parallel_workers != 1 || !backend_filter || strcmp(backend_filter, "CPU") != 0 || !op_names_filter ||
+            strcmp(op_names_filter, "MUL_MAT") != 0) {
+            fprintf(stderr,
+                    "error: GGML_TEST_GLIMMER_CPU_THREADS requires GGML_TEST_GLIMMER_MATMUL=1, "
+                    "test or perf -b CPU -o MUL_MAT -j 1, no --test-file\n");
             return 1;
         }
     }
@@ -18605,7 +18705,17 @@ int main(int argc, char ** argv) {
 
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
-        if (ggml_backend_set_n_threads_fn) {
+        if (glimmer_threads) {
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU || !ggml_backend_set_n_threads_fn) {
+                fprintf(stderr, "error: CPU backend thread setter unavailable\n");
+                return 1;
+            }
+            ggml_backend_set_n_threads_fn(backend.get(), glimmer_threads);
+            if (!check_glimmer_cpu_workers(backend.get(), glimmer_threads)) {
+                fprintf(stderr, "error: could not verify Glimmer CPU worker count\n");
+                return 1;
+            }
+        } else if (ggml_backend_set_n_threads_fn) {
             ggml_backend_set_n_threads_fn(backend.get(), std::max<int>(1, N_THREADS/2));
         }
 
@@ -18615,7 +18725,8 @@ int main(int argc, char ** argv) {
                                                              false, "", ggml_backend_dev_description(dev),
                                                              total / 1024 / 1024, free / 1024 / 1024, true));
 
-        bool ok = test_backend(backend.get(), dev, mode, op_names_filter, params_filter, output_printer.get(), test_file_path, parallel_workers, backend_filter != NULL);
+        bool ok = test_backend(backend.get(), dev, mode, op_names_filter, params_filter, output_printer.get(),
+                               test_file_path, parallel_workers, backend_filter != NULL, glimmer_threads != 0);
 
         if (ok) { n_ok++; }
         output_printer->print_backend_status(backend_status_info(ggml_backend_name(backend.get()), ok ? test_status_t::OK : test_status_t::FAIL));
