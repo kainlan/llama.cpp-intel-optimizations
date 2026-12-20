@@ -30,6 +30,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gguf-py'))
@@ -93,8 +94,18 @@ def inventory(tensors):
             'linear_mac_per_row': linear, 'after_gather_mac_per_row': gathered}
 
 
+def validate_causal(fields):
+    field = fields.get('muse-glimmer.attention.causal')
+    if field is not None and field.contents() is not True:
+        raise ValueError('expected causal attention')
+
+
 def read_weights(path):
-    reader = GGUFReader(path, mode='r')  # mmap views only; never access tensor.data
+    try:
+        reader = GGUFReader(path, mode='r')  # mmap views only; never access tensor.data
+    except IndexError as exc:
+        raise ValueError(f'{path}: truncated GGUF metadata') from exc
+    validate_causal(reader.fields)
     fields = {'general.architecture': 'muse-glimmer', 'muse-glimmer.block_count': LAYERS,
               'muse-glimmer.attention.head_count': HEADS, 'muse-glimmer.attention.head_count_kv': KV_HEADS,
               'muse-glimmer.attention.key_length': DIM, 'muse-glimmer.attention.value_length': DIM,
@@ -187,7 +198,22 @@ class SelfTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 inventory([SimpleNamespace(**{**vars(tensor), field: getattr(tensor, field) + 1}), *self.tensors[1:]])
 
+    def test_incompatible_work(self):
+        with self.assertRaisesRegex(ValueError, 'causal'):
+            validate_causal({'muse-glimmer.attention.causal': SimpleNamespace(contents=lambda: False)})
+        validate_causal({})
+        validate_causal({'muse-glimmer.attention.causal': SimpleNamespace(contents=lambda: True)})
+
+    def test_truncated_header(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'cut.gguf'
+            path.write_bytes(b'GGUF')
+            with self.assertRaisesRegex(ValueError, 'truncated'):
+                read_weights(path)
+
     def test_bad_peaks(self):
+        self.assertEqual(CARDS['B70'], (608, 183.5008, 367))
+        self.assertEqual(CARDS['B50'], (224, 85.1968, 170))
         work = phase(inventory(self.tensors), 128)
         for value in (0, -1, math.nan, math.inf):
             with self.assertRaises(ValueError):
