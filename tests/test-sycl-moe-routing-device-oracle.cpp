@@ -519,15 +519,20 @@ static void signatures(std::vector<uint8_t> & bytes) {
             "short expert quantization");
 }
 
-// The production branch and ID diagnostics use fprintf(stderr), not ggml_log. Read only this compute's records.
+// Read only this compute's stderr, including both the branch diagnostics and the executor's ggml_log records.
 // A CPU decision, missing branch, replay with no witness, or fallback must not be counted as a device test.
 static void check_trace(std::ifstream & trace, int tokens, bool on) {
     require(std::fflush(stderr) == 0, "trace write failed");
     trace.clear();
     std::string  line;
-    int          branches = 0, snapshots = 0, batched = 0, mmvq = 0;
+    int          branches    = 0;
+    int          snapshots   = 0;
+    int          batched     = 0;
+    int          direct      = 0;
     const char * producers[] = { "ffn_moe_logits-0", "ffn_moe_probs-0", "ffn_moe_argsort-0" };
+    const char * ops[]       = { "MUL_MAT", "SOFT_MAX", "ARGSORT" };
     bool         seen[3]{};
+    bool         device_decision = false;
     while (std::getline(trace, line)) {
         auto has = [&](const std::string & s) {
             return line.find(s) != std::string::npos;
@@ -535,42 +540,58 @@ static void check_trace(std::ifstream & trace, int tokens, bool on) {
         if (has("[MOE-ROUTING-DEVICE-TRACE]")) {
             for (int i = 0; i < 3; ++i) {
                 if (has(std::string(" dst=") + producers[i] + " ")) {
-                    require(has(" ne1=" + std::to_string(tokens) + " gate_enabled=" + std::to_string(on) +
-                                " ne1_ok=" + std::to_string(tokens > 1) + " hint_match=1 "),
+                    require(has(std::string(" op=") + ops[i] + " ne1=" + std::to_string(tokens) + " gate_enabled=" +
+                                std::to_string(on) + " ne1_ok=" + std::to_string(tokens > 1) + " hint_match=1 "),
                             line);
                     seen[i] = true;
                 }
             }
         }
-        if (has("[MOE-ROUTING-DEVICE-TRACE-BRANCH]") && has(" branch=")) {
-            require(branches < 3 && seen[branches] &&
-                        has(std::string(" dst=") + producers[branches] + " branch=GPU-DIRECT"),
-                    line);
-            ++branches;
+        if (has("[MOE-ROUTING-DEVICE-TRACE-BRANCH]")) {
+            require(branches < 3 && seen[branches], line);
+            const std::string dst = std::string(" dst=") + producers[branches];
+            if (has(" dispatch_to_cpu=")) {
+                const std::string decision = dst + " op=" + ops[branches] + " dispatch_to_cpu=0";
+                require(!device_decision && line.size() >= decision.size() &&
+                            line.compare(line.size() - decision.size(), decision.size(), decision) == 0,
+                        line);
+                device_decision = true;
+            } else {
+                require(device_decision && line == "[MOE-ROUTING-DEVICE-TRACE-BRANCH]" + dst + " branch=GPU-DIRECT",
+                        line);
+                device_decision = false;
+                ++branches;
+            }
         }
         if (has("[Q4R-IDS]")) {
-            require(has(" tensor=ffn_moe_topk-0 consumer=blk.0.ffn_gate_exps.weight mode=refresh bytes=" +
-                        std::to_string(tokens * slots * sizeof(int32_t)) + " "),
+            require(branches == 3 && batched == 0 &&
+                        has(" layer=0 owner=SYCL0 tensor=ffn_moe_topk-0 consumer=blk.0.ffn_gate_exps.weight "
+                            "mode=refresh bytes=" +
+                            std::to_string(tokens * slots * sizeof(int32_t)) + " "),
                     line);
             ++snapshots;
         }
         if (has("[MOE-PP-ONEDNN-F16-BATCHED]")) {
-            require(has("tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa ") &&
+            require(snapshots == 1 && has("tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa ") &&
                         has(" rows=" + std::to_string(tokens * slots) + " "),
                     line);
             ++batched;
         }
-        if (has("[MOE-PATH]")) {
-            require(has("path=mmvq_soa tensor=blk.0.ffn_gate_exps.weight ") &&
-                        has("gpu_entries=8 cpu_entries=0 ne11=1 ne12=1"),
-                    line);
-            ++mmvq;
+        // A fully resident decode returns immediately after dispatching MMVQ with device IDs. The later
+        // [MOE-PATH] mmvq_soa probe is a different route and cannot witness this direct-table dispatch.
+        if (has("[MOE-ROUTE] decode direct")) {
+            require(
+                branches == 3 &&
+                    line == "[MOE-ROUTE] decode direct tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa rows=8",
+                line);
+            ++direct;
         }
-        require(!has("[PP-MOE] refused") && !has("[MOE-PROMPT-REFUSAL]"), line);
+        require(!has("[MOE-PATH]") && !has("[PP-MOE] refused") && !has("[MOE-PROMPT-REFUSAL]"), line);
     }
-    require(trace.eof() && !trace.bad() && branches == 3 && snapshots == (tokens > 1) && batched == (tokens > 1) &&
-                mmvq == (tokens == 1),
-            "missing or unexpected producer/ID/consumer trace");
+    require(trace.eof() && !trace.bad() && branches == 3, "incomplete routing producer trace");
+    require(snapshots == (tokens > 1) && batched == (tokens > 1) && direct == (tokens == 1),
+            tokens == 1 ? "expected direct decode MMVQ without host ID refresh" :
+                          "expected PP ID refresh and batched gate");
 }
 
 // Reference is the stock switch-off SYCL graph, not CPU std::sort (no specified tie order). Also validate
@@ -744,8 +765,9 @@ static int run(const char * arm, const char * path, const char * log) {
             require(std::fgetc(ref.get()) == EOF && !std::ferror(ref.get()), "trailing reference or read error");
         }
         require(std::fclose(ref.release()) == 0, "reference close");
-        std::printf("Q4R %s: GPU-DIRECT x3, PP host ID refresh + batched gate, TG MMVQ; %s (not model placement)\n",
-                    arm, on ? "exact match" : "reference written");
+        std::printf(
+            "Q4R %s: GPU-DIRECT x3, PP host ID refresh + batched gate, TG direct MMVQ; %s (not model placement)\n", arm,
+            on ? "exact match" : "reference written");
         return 0;
     } catch (const std::exception & e) {
         std::printf("Q4R FAIL: %s; see %s\n", e.what(), log);
