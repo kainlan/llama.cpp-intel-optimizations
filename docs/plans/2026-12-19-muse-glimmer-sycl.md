@@ -1092,3 +1092,34 @@ no dispatch change. No spills in any measured G31 kernel.
   and shape. Control 104.75/73.18, bit insertion 105.11/70.85,
   paired conversion 106.24/80.68, both 104.73/66.58. Pairing saved
   152 µs on down (12/12) but lost 6 µs on gate/up (4/12 wins).
+
+### 32. Wider prefill tiles and the combined FFN budget
+
+For serial B70 FP16 products, reserve **25.047 ms** of the 173.153 ms
+target for all other counted MACs at theoretical peak. This includes
+causal attention and the last, single-row FFN. No allowance for launches,
+nonlinearities or bandwidth stalls. That leaves at most **2.904 ms**
+on average for gate + up + down across the 51 full FFNs (140.594 TFLOP/s
+combined). See `scripts/glimmer-roofline.py`, `prompt_budget`. The earlier
+146.80064 screen asks every shape to reach 80%; a slow shape could in
+principle be offset by a faster one. Neither screen qualifies the model.
+
+Random Q4_K, B70, §31 protocol. Both experiments passed the half audits,
+FP32 bit comparisons, guards and negative controls. Parity and timing
+VALID 0/0, identical G31 ISA, no spills. Doubling width to 64 halves
+logical activation loads to 2,028 MiB per product, not measured DRAM
+traffic. Two 32-column producers use 64 KiB of double-buffered SLM.
+
+- vxro: 16×64 accumulators double SLM reads. For 512 and 256 rows per
+  group respectively, gate/up and down reached 94.80/81.20 and
+  95.39/82.26 TFLOP/s against 103.45/74.07 for XMX2. Both lost gate/up
+  11/12 rounds. The smaller group also repeats weight expansion.
+- lxej: 32×64 accumulators, 16 work-items, 512 rows, K16 activation
+  loads. Each work-item splits its own K256 panel at its reduction cut,
+  writes the first partial to its own output cells and clears the
+  accumulators by bit mask. No barrier inside the variable-length
+  segments. This removed the 5,120 bytes/thread of scratch seen with
+  three explicit K32 segments. 102.69/82.28 vs XMX2 100.22/73.95,
+  paired savings 6/171 µs (6/12 and 11/12 wins). Projecting those medians
+  gives 51 × (2 × 1.325312 + 1.654011) = **219.54 ms** for full FFNs
+  alone. No production change.

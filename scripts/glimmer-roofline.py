@@ -144,7 +144,10 @@ def prompt_budget(weights, gbps, fp16_tflops):
     """Cost the 512-row products only. The last-row gather excludes the head and five final products.
 
     The write time is a traffic scenario, not a bound on fused or cache-resident kernels.
-    Multiply the FFN rate by the number of full blocks on an executor, ignoring other work.
+    Multiply one_full_ffn_required_tops by the full blocks on an executor to ignore other work.
+    For a serial all-GPU schedule, compare gate + up + down time with full_ffn_block_budget_ms.
+    This optimistic average reserves only peak FP16 time for all remaining MACs, including
+    the last layer's single-row FFN. It is not a target per product or a hybrid estimate.
     """
     work = phase(weights, 512)
     seconds = work['tokens'] / roofline(work, gbps, fp16_tflops)['target_80_tps']
@@ -152,13 +155,21 @@ def prompt_budget(weights, gbps, fp16_tflops):
     # The FFN denominator has the largest time multiplier in this report.
     if not math.isfinite(seconds * 1e12):
         raise ValueError('hardware peaks outside supported prompt budget range')
+    full_blocks = LAYERS - 1
+    ffn_ops = 2 * work['tokens'] * 3 * EMBED * FFN
+    other_seconds = (work['useful_ops'] - full_blocks * ffn_ops) / (fp16_tflops * 1e12)
+    block_seconds = (seconds - other_seconds) / full_blocks
     return {
         'target_ms': seconds * 1e3,
+        'full_ffn_blocks': full_blocks,
+        'other_fp16_peak_ms': other_seconds * 1e3,
+        'full_ffn_block_budget_ms': block_seconds * 1e3,
+        'full_ffn_required_tflops': ffn_ops / (block_seconds * 1e12),
         'batched_linear_weights': batched,
         'batched_linear_peak_ms': 2 * work['tokens'] * batched / (fp16_tflops * 1e9),
         'expanded_fp16_bytes': 2 * batched,
         'expanded_write_at_peak_ms': 2 * batched / (gbps * 1e6),
-        'one_full_ffn_required_tops': 2 * work['tokens'] * 3 * EMBED * FFN / (seconds * 1e12),
+        'one_full_ffn_required_tops': ffn_ops / (seconds * 1e12),
     }
 
 
@@ -215,6 +226,19 @@ class SelfTest(unittest.TestCase):
         b50 = prompt_budget(weights, 224, 85.1968)
         self.assertAlmostEqual(b50['target_ms'], 372.9455625)
         self.assertAlmostEqual(38 * b50['one_full_ffn_required_tops'], 41.60133286446597)
+
+    def test_full_ffn_screen(self):
+        weights = inventory(self.tensors)
+        b70 = prompt_budget(weights, 608, 183.5008)
+        self.assertEqual(b70['full_ffn_blocks'], 51)
+        self.assertAlmostEqual(b70['other_fp16_peak_ms'], 25.0473460714)
+        self.assertAlmostEqual(b70['full_ffn_block_budget_ms'], 2.9040382511)
+        self.assertAlmostEqual(b70['full_ffn_required_tflops'], 140.5939912907)
+        # At a low bandwidth, use the longer bandwidth-limited phase target.
+        slow = prompt_budget(weights, 10, 183.5008)
+        self.assertEqual(slow['other_fp16_peak_ms'], b70['other_fp16_peak_ms'])
+        self.assertAlmostEqual(51 * slow['full_ffn_block_budget_ms'] + slow['other_fp16_peak_ms'],
+                               phase(weights, 512)['useful_bytes'] / (0.8 * 10e6))
 
     def test_q8(self):
         for t in self.tensors:
