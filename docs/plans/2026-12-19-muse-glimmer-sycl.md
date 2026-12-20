@@ -1412,3 +1412,29 @@ candidate samples; kernels execute in order.
   to the eight-load control. All three projections are slower.
 
 No planner, layout or model dispatch change.
+
+**Can balancing close the gap now?** (smkl) Use byte-identical 4p1i
+device code for native dimensions, the same work with extra column
+pitch, and whole waves with the same extra pitch. Repeat leading
+columns and their original cuts for the larger cases; check all
+computed cells and untouched gaps. Same §37 protocol. Apply each
+measured rate to *only* the model's useful MACs. The last column
+additionally ignores the first kernel and every inter-launch gap
+(median of each sample's mean of seven durations).
+
+| Groups gate/down | Pitch gate/down | Projected ms | Excluding first and gaps, ms |
+|---|---|---:|---:|
+| 312/104 | 19968/6656 | 174.96 | 168.18 |
+| 312/104 | 20480/8192 | 175.42 | 168.53 |
+| 320/128 | 20480/8192 | 161.16 | 154.17 |
+| 256/64 | 20480/8192 | 163.88 | 154.72 |
+
+Even the optimistic **154.17 ms** misses 148.11 ms. This is not a
+hardware limit. It rules out relying on full-wave rates alone for
+this implementation. No credit for redundant work.
+
+**K32 loop unrolling** (gk93): keep the byte kernel's exact arithmetic
+cuts. Unroll by two, four and eight. Static DPAS counts grew from 32
+to 96/160/288 including the remainder. Same §37 checks; the original
+control binary kernel was unchanged. The three projections were
+177.75/177.95/180.20 ms vs 174.75 ms. Reject all three.
