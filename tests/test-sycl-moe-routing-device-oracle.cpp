@@ -1,3 +1,5 @@
+// The following notes concern the no-argument GPT-OSS test only. The separate --qwen4
+// diagnostic below compares fresh switch-off/on processes, including a real indexed gate.
 // llama.cpp-iikr (device-routing pivot, owner ruling on task llama.cpp-iikr,
 // 2026-08-23, task comment c-cgta): correctness oracle for stage (i) of fix
 // (B) from the design doc (c-ymuc) -- moving the MoE router forward chain
@@ -122,6 +124,7 @@
 // exactly the tooling needed to correctly classify whatever the fixed
 // readback now shows.
 
+#include "../ggml/src/ggml-sycl/tests/moe-planned-model-fixture.hpp"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
@@ -133,9 +136,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 // Set BEFORE any SYCL backend init/graph_compute call in this process --
@@ -491,7 +497,264 @@ static void print_structural_hypothesis(int                          trial,
     }
 }
 
-int main() {
+namespace qwen4 {
+using moe_planned_fixture::require;
+constexpr int          experts = 256, slots = 8, hidden = 2048, rows = 16;
+constexpr const char * names[] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                                   "blk.0.ffn_down_exps.weight" };
+
+// Synthetic Q8_0 gate, not a whole FFN. A spare 127 in the block makes the quantization scale exactly one.
+// Each output identifies the consumed expert, independently of the router readback and of the MMID executor.
+static void signatures(std::vector<uint8_t> & bytes) {
+    std::vector<float> data(size_t(experts) * rows * hidden);
+    for (int e = 0; e < experts; ++e) {
+        for (int r = 0; r < rows; ++r) {
+            float * w = data.data() + (e * rows + r) * hidden;
+            w[1024]   = 1 + ((e >> (r % 8)) & 1);
+            w[1025]   = 127;
+        }
+    }
+    require(ggml_quantize_chunk(GGML_TYPE_Q8_0, data.data(), bytes.data(), 0, experts * rows, hidden, nullptr) ==
+                bytes.size(),
+            "short expert quantization");
+}
+
+// The production branch and ID diagnostics use fprintf(stderr), not ggml_log. Read only this compute's records.
+// A CPU decision, missing branch, replay with no witness, or fallback must not be counted as a device test.
+static void check_trace(std::ifstream & trace, int tokens, bool on) {
+    require(std::fflush(stderr) == 0, "trace write failed");
+    trace.clear();
+    std::string  line;
+    int          branches = 0, snapshots = 0, batched = 0, mmvq = 0;
+    const char * producers[] = { "ffn_moe_logits-0", "ffn_moe_probs-0", "ffn_moe_argsort-0" };
+    bool         seen[3]{};
+    while (std::getline(trace, line)) {
+        auto has = [&](const std::string & s) {
+            return line.find(s) != std::string::npos;
+        };
+        if (has("[MOE-ROUTING-DEVICE-TRACE]")) {
+            for (int i = 0; i < 3; ++i) {
+                if (has(std::string(" dst=") + producers[i] + " ")) {
+                    require(has(" ne1=" + std::to_string(tokens) + " gate_enabled=" + std::to_string(on) +
+                                " ne1_ok=" + std::to_string(tokens > 1) + " hint_match=1 "),
+                            line);
+                    seen[i] = true;
+                }
+            }
+        }
+        if (has("[MOE-ROUTING-DEVICE-TRACE-BRANCH]") && has(" branch=")) {
+            require(branches < 3 && seen[branches] &&
+                        has(std::string(" dst=") + producers[branches] + " branch=GPU-DIRECT"),
+                    line);
+            ++branches;
+        }
+        if (has("[Q4R-IDS]")) {
+            require(has(" tensor=ffn_moe_topk-0 consumer=blk.0.ffn_gate_exps.weight mode=refresh bytes=" +
+                        std::to_string(tokens * slots * sizeof(int32_t)) + " "),
+                    line);
+            ++snapshots;
+        }
+        if (has("[MOE-PP-ONEDNN-F16-BATCHED]")) {
+            require(has("tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa ") &&
+                        has(" rows=" + std::to_string(tokens * slots) + " "),
+                    line);
+            ++batched;
+        }
+        if (has("[MOE-PATH]")) {
+            require(has("path=mmvq_soa tensor=blk.0.ffn_gate_exps.weight ") &&
+                        has("gpu_entries=8 cpu_entries=0 ne11=1 ne12=1"),
+                    line);
+            ++mmvq;
+        }
+        require(!has("[PP-MOE] refused") && !has("[MOE-PROMPT-REFUSAL]"), line);
+    }
+    require(trace.eof() && !trace.bad() && branches == 3 && snapshots == (tokens > 1) && batched == (tokens > 1) &&
+                mmvq == (tokens == 1),
+            "missing or unexpected producer/ID/consumer trace");
+}
+
+// Reference is the stock switch-off SYCL graph, not CPU std::sort (no specified tie order). Also validate
+// ranks independently, including the tied cutoff. Replays and the on arm must preserve even tied slots bitwise.
+static void run_shape(moe_planned_fixture::planned_model & model,
+                      int                                  tokens,
+                      bool                                 on,
+                      FILE *                               ref,
+                      std::ifstream &                      trace) {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> owner(ggml_init({ 2 * 1024 * 1024, nullptr, true }),
+                                                              &ggml_free);
+    auto *                                              ctx = owner.get();
+    require(ctx != nullptr, "graph context");
+    auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, experts);
+    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, tokens);
+    ggml_set_name(w, "blk.0.ffn_gate_inp.weight");
+    ggml_set_name(x, "ffn_inp-0");
+    ggml_set_input(x);
+    auto * logits = ggml_set_name(ggml_mul_mat(ctx, w, x), "ffn_moe_logits-0");
+    auto * probs  = ggml_set_name(ggml_soft_max(ctx, logits), "ffn_moe_probs-0");
+    auto * ids    = ggml_set_name(ggml_argsort_top_k(ctx, probs, slots), "ffn_moe_topk-0");
+    auto * sort   = ggml_set_name(ids->src[0], "ffn_moe_argsort-0");
+    require(sort->op == GGML_OP_ARGSORT && ids->op == GGML_OP_VIEW && ids->nb[1] == experts * sizeof(int32_t),
+            "not the strided argsort view");
+    auto * scores = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, experts, tokens), ids);
+    ggml_set_name(scores, "ffn_moe_weights-0");
+    auto * weights = ggml_reshape_2d(ctx, scores, slots, tokens);
+    auto * norm    = ggml_div(ctx, weights, ggml_clamp(ctx, ggml_sum_rows(ctx, weights), 6.103515625e-5f, INFINITY));
+    auto * gate    = ggml_mul_mat_id(ctx, model.gate, ggml_reshape_3d(ctx, x, hidden, 1, tokens), ids);
+    ggml_set_name(gate, "ffn_moe_gate-0");
+    auto * graph = ggml_new_graph(ctx);
+    for (auto * out : { logits, probs, sort, scores, norm, gate }) {
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+    }
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
+        ggml_backend_alloc_ctx_tensors(ctx, model.backend), &ggml_backend_buffer_free);
+    require(buffer && ids->data && ids->data == sort->data, "graph allocation or ID alias");
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * op = ggml_graph_node(graph, i);
+        require(ggml_backend_supports_op(model.backend, op), std::string("unsupported ") + ggml_op_name(op->op));
+    }
+    // One-hot columns: alternating ties across ranks 7/8/9 and a close but distinct 8/9 boundary.
+    // The second half rotates every expert by 128, so no selected expert can survive the change.
+    std::vector<float> matrix(hidden * experts);
+    for (int col = 0; col < 1024; ++col) {
+        for (int rank = 0; rank < 9; ++rank) {
+            int e                    = (col * 17 + (col / 512) * 128 + rank * 7) % experts;
+            matrix[e * hidden + col] = col % 2 == 0 && rank >= 6 ? 3.0f : rank == 8 ? 2.0f - 1.0f / 1024 : 9 - rank;
+        }
+    }
+    ggml_backend_tensor_set(w, matrix.data(), 0, ggml_nbytes(w));
+    const void *         address = ids->data;
+    std::vector<int32_t> previous;
+    std::vector<uint8_t> first;
+    for (int pass : { 0, 1, 0 }) {
+        std::vector<float> input(tokens * hidden);
+        for (int t = 0; t < tokens; ++t) {
+            input[t * hidden + pass * 512 + t + (tokens == 1 ? pass : 0)] = 1;
+            input[t * hidden + 1024]                                      = 127;
+        }
+        ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+        std::fprintf(stderr, "[Q4R] tokens=%d pass=%d ids=%p\n", tokens, pass, ids->data);
+        require(ggml_backend_graph_compute(model.backend, graph) == GGML_STATUS_SUCCESS, "graph compute failed");
+        ggml_backend_synchronize(model.backend);
+        require(ids->data == address && sort->data == address, "ID address changed");
+        check_trace(trace, tokens, on);
+        std::vector<int32_t> order(tokens * experts);
+        std::vector<float>   l(tokens * experts), p(tokens * experts), s(tokens * slots), n(tokens * slots),
+            g(tokens * slots * rows);
+        std::vector<uint8_t> record;
+        auto                 read = [&](ggml_tensor * out, auto & data) {
+            const size_t bytes = data.size() * sizeof(data[0]);
+            require(ggml_is_contiguous(out) && ggml_nbytes(out) == bytes, "wrong output shape");
+            ggml_backend_tensor_get(out, data.data(), 0, bytes);
+            auto * raw = reinterpret_cast<const uint8_t *>(data.data());
+            record.insert(record.end(), raw, raw + bytes);
+        };
+        read(logits, l);
+        read(probs, p);
+        read(sort, order);
+        read(scores, s);
+        read(norm, n);
+        read(gate, g);
+        for (int t = 0; t < tokens; ++t) {
+            const int base = t * experts, col = pass * 512 + t + (tokens == 1 ? pass : 0);
+            bool      used[experts]{};
+            for (int k = 0; k < experts; ++k) {
+                const int e = order[base + k];
+                require(e >= 0 && e < experts && !used[e], "invalid argsort");
+                used[e]       = true;
+                const int idx = base + e;
+                require(l[idx] == matrix[e * hidden + col] && std::isfinite(p[idx]) && p[idx] > 0, "logit/score");
+                if (k) {
+                    const int prev = base + order[base + k - 1];
+                    require(l[prev] >= l[idx] && (l[prev] == l[idx] ? p[prev] == p[idx] : p[prev] > p[idx]),
+                            "wrong rank or collapsed near tie");
+                }
+                if (k >= slots) {
+                    continue;
+                }
+                const int i = t * slots + k;
+                require(s[i] == p[idx] && std::isfinite(n[i]) && n[i] > 0, "gather or normalization");
+                require(previous.empty() || previous[base + k] != e, "stale ID");
+                for (int r = 0; r < rows; ++r) {
+                    require(g[i * rows + r] == 127 * (1 + ((e >> (r % 8)) & 1)), "stale or wrong gate row");
+                }
+            }
+        }
+        previous = order;
+        if (first.empty()) {
+            first = record;
+        }
+        if (!pass) {
+            require(record == first, "A/B/A replay drift");
+        }
+        if (on) {
+            std::vector<uint8_t> expected(record.size());
+            require(std::fread(expected.data(), 1, expected.size(), ref) == expected.size(), "short reference");
+            auto diff = std::mismatch(record.begin(), record.end(), expected.begin());
+            require(diff.first == record.end(),
+                    "switch drift at record byte " + std::to_string(diff.first - record.begin()));
+        } else {
+            require(std::fwrite(record.data(), 1, record.size(), ref) == record.size(), "reference write");
+        }
+    }
+}
+
+static int run(const char * arm, const char * path, const char * log) {
+    try {
+        const bool   on  = std::strcmp(arm, "on") == 0;
+        const char * env = std::getenv("GGML_SYCL_MOE_ROUTING_DEVICE");
+        require((on || std::strcmp(arm, "off") == 0) && env && std::strcmp(env, on ? "1" : "0") == 0,
+                "arm must match GGML_SYCL_MOE_ROUTING_DEVICE=0/1");
+        std::unique_ptr<FILE, decltype(&std::fclose)> ref(std::fopen(path, on ? "rb" : "wbx"), &std::fclose);
+        require(ref != nullptr, "cannot open reference");
+        require(std::freopen(log, "wx", stderr) != nullptr, "cannot create trace");
+        std::ifstream trace(log);
+        require(trace.good(), "cannot read trace");
+        for (auto name : { "GGML_SYCL_MOE_ROUTING_DEVICE_TRACE", "GGML_SYCL_MOE_PATH_TRACE", "GGML_SYCL_MOE_ROUTE_LOG",
+                           "GGML_SYCL_MOE_PP_ONEDNN_F16_BATCHED_TRACE" }) {
+#if defined(_WIN32)
+            require(_putenv_s(name, "1") == 0, name);
+#else
+            require(setenv(name, "1", 1) == 0, name);
+#endif
+        }
+#if defined(_WIN32)
+        require(_putenv_s("GGML_SYCL_MOE_IDS_COPY_TRACE", "5") == 0, "ID trace");
+#else
+        require(setenv("GGML_SYCL_MOE_IDS_COPY_TRACE", "5", 1) == 0, "ID trace");
+#endif
+        ggml_backend_load_all();
+        require(ggml_backend_sycl_get_device_count() == 1 && ggml_backend_sycl_weights_evictable() &&
+                    !ggml_backend_sycl_cpu_offload_available(),
+                "need one GPU, evictable weights, CPU offload off");
+        std::mt19937                       rng(42);
+        moe_planned_fixture::planned_shape shape{ GGML_TYPE_Q8_0, experts, slots, hidden, rows, names, 3, 512, 512 };
+        moe_planned_fixture::planned_model model(shape, "q4r-synthetic.gguf", rng, signatures);
+        for (int tokens : { 512, 230, 1 }) {
+            run_shape(model, tokens, on, ref.get(), trace);
+        }
+        if (on) {
+            require(std::fgetc(ref.get()) == EOF && !std::ferror(ref.get()), "trailing reference or read error");
+        }
+        require(std::fclose(ref.release()) == 0, "reference close");
+        std::printf("Q4R %s: GPU-DIRECT x3, PP host ID refresh + batched gate, TG MMVQ; %s (not model placement)\n",
+                    arm, on ? "exact match" : "reference written");
+        return 0;
+    } catch (const std::exception & e) {
+        std::printf("Q4R FAIL: %s; see %s\n", e.what(), log);
+        return 1;
+    }
+}
+}  // namespace qwen4
+
+int main(int argc, char ** argv) {
+    if (argc == 5 && std::strcmp(argv[1], "--qwen4") == 0) {
+        return qwen4::run(argv[2], argv[3], argv[4]);
+    }
+    if (argc != 1) {
+        std::fprintf(stderr, "usage: %s [--qwen4 off|on REF.bin TRACE]\n", argv[0]);
+        return 1;
+    }
     // GPT-OSS 20B's confirmed MoE shape: 32 experts, top-4 selected per
     // token (see the file header comment for the citation). hidden_dim and
     // n_tokens are less load-bearing for routing correctness specifically
