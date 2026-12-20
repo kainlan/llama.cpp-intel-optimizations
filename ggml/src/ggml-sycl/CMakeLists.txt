@@ -5109,6 +5109,14 @@ set_tests_properties(test-sycl-dnnl-decline-fallthrough PROPERTIES
 )
 
 if (GGML_SYCL_F16 AND GGML_SYCL_DNNL)
+    add_test(NAME test-sycl-f16-dot4-decline COMMAND test-sycl-dnnl-decline-fallthrough --dot4)
+    set_tests_properties(test-sycl-f16-dot4-decline PROPERTIES
+        LABELS "sycl;device;mem-handle;gpu-serial;decline"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;GGML_SYCL_DISABLE_GRAPH=1;GGML_SYCL_F16_DOT4=tiled"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180)
+
     add_executable(test-sycl-f16-dot4 ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-f16-dot4.cpp)
     target_compile_options(test-sycl-f16-dot4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
     target_link_options(test-sycl-f16-dot4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
