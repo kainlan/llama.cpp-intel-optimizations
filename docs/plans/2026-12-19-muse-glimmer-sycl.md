@@ -379,3 +379,43 @@ M=17/32/64 with both exact and guarded output, checking every element after ever
 the unused tail. Budget another `16384 × M × 4` bytes for this buffer in addition to conversion,
 output and any primitive scratch. This does not prove production graph lifetime or allow a
 reservation reduction (§10).
+
+### 13. Dense Q4_K lane dot (1706d72eb6)
+
+The replacement changes only the AOS dense MMVQ dot. Each lane still handles eight low and
+eight high nibbles; pairing words 16 bytes apart preserves the FP32 grouping. Keep the four
+accumulators, leftover blocks in accumulator zero, subgroup-32 reduction, and final add. No
+layout change, new allocation, environment switch, or change to the expert or SOA launchers.
+
+Under the §12 protocol, PP512 was **962.90** vs 958.23 and TG128 **26.25** vs 16.75 t/s.
+The candidate reached 26.1% and 64.4% of the ideal rates, **not** the 80% goal.
+Both guards VALID, start load 5.69 vs 13.92, candidate post-throttle 1 vs control 0.
+This is a single comparison, not a new baseline. The 40-row capture matched the control
+byte for byte (SHA256 `ccac730b7dc72db0f55e01980ab2b1e0ee9aa8b05492abc08999ea5753e1711e`).
+This is an observed match on G31, not a promise about FP contraction on every compiler.
+
+With the §1 test filter restricted to Q4_K, n=1: B70 passed all six shapes, B50 and
+CPU the five non-head shapes. Four additional B70 cases at 257 rows with 7/9/15/17 blocks
+passed. The isolated dot with production Q8_1 quantization matched the previous kernel
+bitwise in 84 cases per card, including strided, masked and in-place adds. B50 Mistral
+stopped at 10 and GPT-OSS returned the exact count line. B70 Glimmer's final recipient
+answered 42. These checks do not certify Q8 or hybrid throughput.
+
+Repeat the §3 TG16 diagnostic with §12's model and the raw event settings in §3 (no warmup,
+graphs disabled). In the measured run all 6678 Q4_K events had valid timestamps and the
+six aggregate count, byte and duration totals matched. Exclude six PP-tail events. The
+remaining 417 matvecs per token read 14,911,064,064 logical bytes.
+
+| Projection | ms/token | Useful GB/s |
+|---|---:|---:|
+| Q and attention gate | 3.335 | 478.22 |
+| K and V | 1.093 | 91.23 |
+| O | 1.810 | 440.55 |
+| FFN gate and up | 14.953 | 519.96 |
+| FFN down | 8.205 | 473.78 |
+| Head | 1.363 | 555.15 |
+
+The **30.759 ms** matvec sum alone exceeds the entire **30.67 ms** target. The fused
+norm/multiply and norm/multiply/add kernels added 1.631 ms, partitioned attention 0.484 ms,
+and SET_ROWS 0.346 ms. Do not subtract graph-off profiler timings from graph-on wall time;
+some operations lack timestamps. Reaching the target needs more than reducing launch overhead.
