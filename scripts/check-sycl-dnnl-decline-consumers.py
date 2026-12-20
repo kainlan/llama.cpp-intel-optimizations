@@ -135,7 +135,7 @@ RETHROW_PIN = ("batched_declined = !ggml_sycl_mul_mat_batched_sycl(ctx, src0, sr
 MAIN_PINS = (
     ('throw ggml_sycl_fallback_error("dnnl_gemm declined in mul_mat\'s f16 dense arm', 1),
     ('throw ggml_sycl_fallback_error("dnnl_gemm declined in mul_mat\'s f32 dense arm', 1),
-    ('throw ggml_sycl_fallback_error("dnnl_decline_after_write:dnnl_gemm");', 3),
+    ('throw ggml_sycl_fallback_error("dnnl_decline_after_write:dnnl_gemm");', 4),
     ('throw ggml_sycl_fallback_error("dnnl_gemm declined and batched_f16_fallback failed");', 2),
     ("batched_declined && !ggml_sycl_mul_mat_batched_f16_fallback(", 2),
     ("[[nodiscard]] static bool ggml_sycl_mul_mat_batched_sycl(", 1),
@@ -146,7 +146,7 @@ MAIN_PINS = (
     ("if (b_a == 0) { return false; } throw ggml_sycl_fallback_error(\"dnnl_decline_after_write:dnnl_gemm\");", 1),
     # the MXFP4 PP and the unified PP sites fall to their kernels
     ("DnnlGemmWrapper::to_dt<float>(), ctx.stream())) { used_onednn = false; break; }", 2),
-    ("DnnlGemmWrapper::to_dt<float>(), ctx.stream()) .has_value(); if (used_onednn_fp16) { unified_dispatched = true; }", 1),
+    ("DnnlGemmWrapper::to_dt<float>(), ctx.stream(), -1, detail) .has_value(); if (used_onednn_fp16) { unified_dispatched = true; }", 1),
     # the MoE batched arm: a declined group stops the loop and takes the stage-failure path the catch takes
     ("if (!group_event) { gemm_declined = true; break; }", 1),
     ('if (gemm_declined) { return gemm_stage_failed("oneDNN scratchpad declined"); }', 1),
@@ -178,11 +178,13 @@ MAIN_PINS = (
     ('case GGML_OP_MUL_MAT: return !ggml_sycl_unkeyed_dot4(node); case GGML_OP_GET_ROWS:', 1),
     ('if (!moe_segment_keyed && ggml_sycl_has_unkeyed_dot4(cgraph)) { compute_impl_unlocked(); '
      'record_completion(false); return GGML_STATUS_SUCCESS; }', 1),
-    # Dot4: preflight before conversion, and only publish the final event if the batched primitive ran. A
-    # declined execute has written scratch alone; return false to the per-channel orchestrator fallback.
-    ('"f16_dot4", query_only, GGML_SYCL_DNNL_FPMATH_BUILD, GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE, recording); }; '
-     'if (!convert || !gemm(true)) { return false; } mark_submitted(); convert(b, act, ggml_nelements(src1), stream); '
-     'const auto event = gemm(false); if (!event) { return false; } return finish(*event);', 1),
+    # Dot4: only the first decline leaves dst untouched. Publish once, after the final batch.
+    (('"f16_dot4", query_only, GGML_SYCL_DNNL_FPMATH_BUILD, GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE, recording); }; '
+     'if (!convert || !gemm(0, true)) { return false; } mark_submitted(); '
+     'for (int64_t first = 0;; first += batch) { convert(b + 4 * tokens * first, act, elems, stream); '
+     'const auto event = gemm(first, false); if (!event) { if (first == 0) { return false; } '
+     'throw ggml_sycl_fallback_error("dnnl_decline_after_write:dnnl_gemm"); } '
+     'if (first + batch == src1->ne[2]) { return finish(*event); }'), 1),
     # the BF16 grouped prompt arm of MUL_MAT_ID (Inkling 2 Mini Task 24): one gemm per active expert from one lambda,
     # asked with query_only once per GEMM width before anything is submitted (the query helper's false is a PRIMITIVE
     # decline, which leaves the node to the BF16 direct route with nothing written), then run per expert after the
@@ -682,9 +684,15 @@ def gemm_mutants(files, edit):
              "if (DnnlGemmWrapper::row_gemm(ctx, static_cast<int>(ne01),"),
             ("the batched fallback is never taken", "if (batched_declined && !ggml_sycl_mul_mat_batched_f16_fallback(",
              "if (false && batched_declined && !ggml_sycl_mul_mat_batched_f16_fallback("),
-            ("dot4 skips the scratchpad pre-query", "if (!convert || !gemm(true)) {", "if (!convert) {"),
-            ("dot4 reports a declined execute as success", "const auto event = gemm(false); if (!event) { return false; }",
-             "const auto event = gemm(false); if (!event) { return true; }"),
+            ("dot4 skips the scratchpad pre-query", "if (!convert || !gemm(0, true)) {", "if (!convert) {"),
+            ("dot4 reports a declined execute as success", "if (!event) { if (first == 0) { return false; }",
+             "if (!event) { if (first == 0) { return true; }"),
+            ("dot4 falls back over a partial write", "if (!event) { if (first == 0) {", "if (!event) { if (true) {"),
+            ("dot4 terminates on a later decline",
+             'if (first == 0) { return false; } throw ggml_sycl_fallback_error("dnnl_decline_after_write:dnnl_gemm");',
+             'if (first == 0) { return false; } throw std::runtime_error("dot4");'),
+            ("dot4 publishes the first batch", "if (first + batch == src1->ne[2]) { return finish(*event); }",
+             "return finish(*event);"),
             ("the MoE decline flag starts true", "bool gemm_declined = false;", "bool gemm_declined = true;"),
             ("the MoE event is dereferenced before the decline check",
              "if (!group_event) { gemm_declined = true; break; } gemm_events.push_back(*group_event);",
@@ -718,8 +726,8 @@ def gemm_mutants(files, edit):
             ("an MXFP4 PP decline does not leave the loop", "DnnlGemmWrapper::to_dt<float>(), ctx.stream())) { used_onednn = false; break; }",
              "DnnlGemmWrapper::to_dt<float>(), ctx.stream())) { used_onednn = false; }"),
             ("the unified PP marks the op dispatched after a decline",
-             "DnnlGemmWrapper::to_dt<float>(), ctx.stream()) .has_value(); if (used_onednn_fp16) { unified_dispatched = true; }",
-             "DnnlGemmWrapper::to_dt<float>(), ctx.stream()) .has_value(); unified_dispatched = true;"),
+             "detail) .has_value(); if (used_onednn_fp16) { unified_dispatched = true; }",
+             "detail) .has_value(); unified_dispatched = true;"),
             ("the MoE group loop goes on after a decline", "if (!group_event) { gemm_declined = true; break; }",
              "if (!group_event) { gemm_declined = true; }"),
             ("the MoE decline is not a failure", 'if (gemm_declined) { return gemm_stage_failed("oneDNN scratchpad declined"); }',

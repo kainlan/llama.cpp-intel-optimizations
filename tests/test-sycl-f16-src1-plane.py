@@ -150,22 +150,24 @@ class F16Src1Plane(unittest.TestCase):
         source = r'''
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <stdexcept>
-enum class f16_dot4_mode { tiled };
-int main() {
-    const auto mode = f16_dot4_mode::tiled;
-    const int64_t tokens = 230, batch = 2048, elems = 4 * tokens * batch;
+#include "fallback-error.hpp"
+void check(int64_t tokens, int tiles) {
+    const int64_t batch = 8192 / tiles, elems = 4 * tokens * batch;
     struct shape { int64_t ne[4]; } x{{4, tokens, 8192, 1}};
     const auto * src1 = &x;
-    static float b[4 * tokens * 8192];
-    static uint16_t act[elems];
-    for (int fail = 0; fail <= 5; ++fail) {
+    static float b[4 * 230 * 8192];
+    static uint16_t act[4 * 230 * 2048];
+    // 0: descriptor query; 1: first execute (dst untouched); 2..tiles: partial write.
+    const int no_decline = tiles + 1;
+    for (int fail = 0; fail <= no_decline; ++fail) {
         int queries = 0, marks = 0, copies = 0, submits = 0, commits = 0;
         auto mark_submitted = [&] { assert(++marks == 1 && queries == 1); };
         auto copy = [&](const float * input, uint16_t * output, int64_t n, int) {
-            assert(marks == 1 && copies == submits && copies < 4);
+            assert(marks == 1 && copies == submits && copies < tiles);
             assert(input == b + copies * elems && output == act && n == elems);
             ++copies;
         };
@@ -178,24 +180,34 @@ int main() {
             if (submits == fail) return std::nullopt;
             return submits;
         };
-        auto finish = [&](int event) { assert(event == 4 && ++commits == 1); return true; };
+        auto finish = [&](int event) { assert(event == tiles && ++commits == 1); return true; };
         auto submit = [&]() -> bool {
 ''' + loop + r'''
         };
         try {
             const bool success = submit();
-            assert(fail == 0 || fail == 5);
-            assert(success == (fail == 5));
-        } catch (const std::runtime_error &) {
-            assert(fail >= 1 && fail <= 4 && submits == fail);
+            assert(fail <= 1 || fail == no_decline);
+            assert(success == (fail == no_decline));
+        } catch (const ggml_sycl_fallback_error & e) {
+            assert(fail >= 2 && fail <= tiles && submits == fail);
+            assert(std::strcmp(e.what(), "dnnl_decline_after_write:dnnl_gemm") == 0);
         }
-        assert(queries == 1 && marks == (fail != 0) && commits == (fail == 5));
-        assert(submits == copies && submits == (fail == 5 ? 4 : fail));
+        assert(queries == 1 && marks == (fail != 0) && commits == (fail == no_decline));
+        assert(submits == copies && submits == (fail == no_decline ? tiles : fail));
+    }
+}
+int main() {
+    try {
+        check(1, 1);
+        check(230, 4);
+    } catch (const std::exception &) {
+        // Direct compute_forward treats this as fatal rather than returning GGML_STATUS_FAILED.
+        return 1;
     }
 }
 '''
         binary = self.binary.with_name('submit')
-        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-x', 'c++', '-', '-o', binary],
+        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-I', SYCL, '-x', 'c++', '-', '-o', binary],
                        input=source, text=True, check=True)
         subprocess.run([binary], check=True, timeout=10)
 

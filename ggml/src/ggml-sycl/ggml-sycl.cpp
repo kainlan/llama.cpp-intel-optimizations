@@ -70202,10 +70202,10 @@ static int64_t ggml_sycl_f16_dot4_batch(f16_dot4_mode mode, const ggml_tensor * 
             convert(b + 4 * tokens * first, act, elems, stream);
             const auto event = gemm(first, false);
             if (!event) {
-                if (mode == f16_dot4_mode::tiled) {
-                    throw std::runtime_error("F16 DOT4 tiled GEMM declined after submission");
+                if (first == 0) {
+                    return false;  // Only the scratch conversion ran. No GEMM wrote dst.
                 }
-                return false;  // Original single batch: only the conversion ran, dst is untouched.
+                throw ggml_sycl_fallback_error("dnnl_decline_after_write:dnnl_gemm");
             }
             if (first + batch == src1->ne[2]) {
                 return finish(*event);
