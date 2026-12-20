@@ -170,8 +170,7 @@ struct planned_inventory {
 // A planned model's lifecycle, as libllama drives it through the public entry points: stage the inventory plan,
 // register and fill the weights while the load is open, commit (its preload materializes the experts on the card in
 // the layout the planner chose), activate the plan, and bind an execution context and the runtime context to a backend
-// on the pinned card. The destructor unloads it as libllama does: drain the context, free the weights, report the
-// model unloaded, free the backend.
+// on the pinned card. As in libllama, the execution context and its backend die before the model.
 struct planned_model {
     ggml_backend_t            backend = nullptr;
     ggml_sycl_load_txn        load{};
@@ -290,17 +289,36 @@ struct planned_model {
         }
     }
 
-    void cleanup() noexcept {
-        ggml_sycl_exec_drain_ticket             ticket{};
-        ggml_sycl_exec_control_host_alloc_batch batch{};
-        if (context.value &&
-            ggml_backend_sycl_execution_context_begin_drain(context, &ticket) == GGML_SYCL_EXECUTION_OK &&
-            ggml_backend_sycl_execution_context_extract_control_host_allocs(&ticket, &batch) ==
-                GGML_SYCL_EXECUTION_OK) {
-            (void) ggml_backend_sycl_execution_context_release_control_host_allocs(ticket, &batch);
-            (void) ggml_backend_sycl_execution_context_finish_drain(ticket, &batch);
+    bool cleanup() noexcept {
+        bool ok = true;
+        if (context.value) {
+            // Match llama_context_sycl_exec_drain_and_close: quiesce before taking the ticket, then
+            // retire recorded graphs while a new epoch cannot start. A queue sync alone keeps leases.
+            ggml_sycl_exec_drain_ticket             ticket{};
+            ggml_sycl_exec_control_host_alloc_batch batch{};
+            const auto rc = ggml_backend_sycl_execution_context_drain_terminal_events(context);
+            if (rc == GGML_SYCL_EXECUTION_OK &&
+                ggml_backend_sycl_execution_context_begin_drain(context, &ticket) == GGML_SYCL_EXECUTION_OK) {
+                const auto wait = ggml_backend_sycl_execution_context_drain_terminal_events(context);
+                ok              = false;
+                if (ggml_backend_sycl_execution_context_extract_control_host_allocs(&ticket, &batch) ==
+                    GGML_SYCL_EXECUTION_OK) {
+                    const auto release =
+                        ggml_backend_sycl_execution_context_release_control_host_allocs(ticket, &batch);
+                    const auto finish = ggml_backend_sycl_execution_context_finish_drain(ticket, &batch);
+                    ok                = wait == GGML_SYCL_EXECUTION_OK && release == GGML_SYCL_EXECUTION_OK &&
+                         finish == GGML_SYCL_EXECUTION_OK;
+                }
+            } else {
+                ok = rc == GGML_SYCL_EXECUTION_STALE;
+            }
+            context = {};
         }
-        context = {};
+        // Backend destruction drains the last prompt scratch claim and drops keyed segment owners.
+        if (backend) {
+            ggml_backend_free(backend);
+            backend = nullptr;
+        }
         // libllama frees the model's buffers before it reports the model unloaded (llama_model's destructor).
         if (weight_buffer) {
             ggml_backend_buffer_free(weight_buffer);
@@ -314,16 +332,13 @@ struct planned_model {
         companion = nullptr;
         router    = nullptr;
         if (model.model_id) {
-            (void) ggml_backend_sycl_model_unloaded_token(model);
+            ok    = ggml_backend_sycl_model_unloaded_token(model) == GGML_SYCL_LIFECYCLE_OK && ok;
             model = {};
         } else if (load_open) {
             (void) ggml_backend_sycl_model_load_end(load, false, nullptr);
             load_open = false;
         }
-        if (backend) {
-            ggml_backend_free(backend);
-            backend = nullptr;
-        }
+        return ok;
     }
 
     ~planned_model() { cleanup(); }

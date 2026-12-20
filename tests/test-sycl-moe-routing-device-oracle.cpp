@@ -817,6 +817,20 @@ static int run(const char * phase, const char * arm, const char * path, const ch
         if (on) {
             require(std::fgetc(ref.get()) == EOF && !std::ferror(ref.get()), "trailing reference or read error");
         }
+        require(model.cleanup(), "execution drain or model unload failed");
+        require(std::fflush(stderr) == 0, "teardown trace flush");
+        trace.clear();
+        bool reclaimed = false;
+        for (std::string line; std::getline(trace, line);) {
+            require(line.find("still claimed") == std::string::npos &&
+                        line.find("weight_snapshot(copy)=") == std::string::npos &&
+                        line.find("preserved 1 of") == std::string::npos,
+                    line);
+            if (line == "[SYCL] model slot 0 released: 4 registry rows, 769 cache entries reclaimed") {
+                reclaimed = true;
+            }
+        }
+        require(trace.eof() && !trace.bad() && reclaimed, "incomplete model reclamation");
         require(std::fclose(ref.release()) == 0, "reference close");
         std::printf("Q4R %s %s: %s; %s (not model placement)\n", phase, arm,
                     decode ? "TG router warmup/record/replay + direct MMVQ" :

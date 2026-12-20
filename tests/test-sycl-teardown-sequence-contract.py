@@ -17,6 +17,7 @@ root    = Path(__file__).resolve().parents[1]
 backend = (root / "ggml/src/ggml-sycl/ggml-sycl.cpp").read_text()
 public  = (root / "ggml/include/ggml-sycl.h").read_text()
 context = (root / "src/llama-context.cpp").read_text()
+fixture = (root / "ggml/src/ggml-sycl/tests/moe-planned-model-fixture.hpp").read_text()
 
 
 def body_of(source, signature_prefix):
@@ -113,6 +114,20 @@ checks = {
     "owner iteration releases the binding lock before its callback":
         ordered(owned_by_impl, "std::lock_guard<std::mutex> lock(g_execution_backend_binding_mutex);",
                 "}", "for (auto & pin : snapshot)", "fn(pin.backend);"),
+
+    # Device tests bind a real execution context. Its backend retains both the
+    # segmented graph's weight leases and the last prompt scratch slot.
+    "planned MoE fixture quiesces the context before and under the drain ticket":
+        ordered(fixture, "cleanup() noexcept", "ggml_backend_sycl_execution_context_drain_terminal_events(context)",
+                "ggml_backend_sycl_execution_context_begin_drain(context, &ticket)",
+                "ggml_backend_sycl_execution_context_drain_terminal_events(context)",
+                "ggml_backend_sycl_execution_context_extract_control_host_allocs(&ticket, &batch)",
+                "ggml_backend_sycl_execution_context_release_control_host_allocs(ticket, &batch)",
+                "ggml_backend_sycl_execution_context_finish_drain(ticket, &batch)"),
+    "planned MoE fixture destroys backend owners before model weights and slot":
+        ordered(fixture, "cleanup() noexcept", "ggml_backend_sycl_execution_context_finish_drain(ticket, &batch)",
+                "ggml_backend_free(backend)", "ggml_backend_buffer_free(weight_buffer)", "ggml_free(weight_ctx)",
+                "ggml_backend_sycl_model_unloaded_token(model)"),
 
     # The caller performs the mandated order.
     "teardown caller runs quiesce -> begin_drain -> wait -> extract -> release -> finish":
