@@ -827,17 +827,29 @@ static int run(const char * phase, const char * arm, const char * path, const ch
         require(model.cleanup(), "execution drain or model unload failed");
         require(std::fflush(stderr) == 0, "teardown trace flush");
         trace.clear();
+        // The model slot and the arena report separately. Slot release alone can succeed even
+        // when a scratch or weight lease prevents the last model from returning its arena.
         bool reclaimed = false;
+        bool emptied   = false;
         for (std::string line; std::getline(trace, line);) {
-            require(line.find("still claimed") == std::string::npos &&
-                        line.find("weight_snapshot(copy)=") == std::string::npos &&
-                        line.find("preserved 1 of") == std::string::npos,
+            require(line.find("weight_snapshot(copy)=") == std::string::npos &&
+                        line.find("reclaim_weight_entries(model-teardown) preserved") == std::string::npos &&
+                        line.find("[SYCL] the release of the last model") == std::string::npos,
                     line);
-            if (line == "[SYCL] model slot 0 released: 4 registry rows, 769 cache entries reclaimed") {
+            if (line.find("[SYCL] model slot 0 released:") != std::string::npos) {
+                require(line == "[SYCL] model slot 0 released: 4 registry rows, 769 cache entries reclaimed", line);
                 reclaimed = true;
             }
+            if (line.find("[VRAM-ARENA] last release on device") != std::string::npos) {
+                require(reclaimed && line ==
+                                         "[VRAM-ARENA] last release on device 0 (model-release): no model is live; "
+                                         "the arena and the scratch sized for the last model are released, and the "
+                                         "next load reserves the early arena again",
+                        line);
+                emptied = true;
+            }
         }
-        require(trace.eof() && !trace.bad() && reclaimed, "incomplete model reclamation");
+        require(trace.eof() && !trace.bad() && reclaimed && emptied, "incomplete model reclamation");
         require(std::fclose(ref.release()) == 0, "reference close");
         std::printf("Q4R %s %s: %s; %s (not model placement)\n", phase, arm,
                     decode ? "TG router warmup/record/replay + direct MMVQ" :
