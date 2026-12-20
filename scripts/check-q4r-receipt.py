@@ -10,6 +10,7 @@ import importlib
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 projection = importlib.import_module('check-q4r-projection')
 require = projection.require
@@ -30,7 +31,7 @@ FILES = ('manifest.json', 'rows.bin', 'prompt-routes.bin', 'evidence.json', 'dot
          'guard', 'inner.rc', 'outer.rc', 'env', 'hashes')
 
 
-def validate(doc, path, serial):
+def validate(doc: dict[str, Any], path: Path, serial: bool) -> None:
     role = 'serial-reference' if serial else 'tiled-replay'
     fields = {'model', 'load', 'slot', 'generation', 'context', 'device', 'queue', 'plan'}
     require(type(doc) is dict and doc.keys() == fields | {'capture', 'role', 'weight', 'calls'} and
@@ -39,7 +40,7 @@ def validate(doc, path, serial):
     require(doc['role'] == role and doc['capture'] == str(path.resolve()) and doc['device'] == 0 and
             doc['weight'] == 'blk.1.ple_conv1d.weight' and doc['plan'] == 8388608 and doc['slot'] < 2**32 - 1,
             'wrong arm, owner or plan')
-    calls = doc['calls']
+    calls: list[dict[str, int]] = doc['calls']
     require(type(calls) is list and len(calls) == 131, 'missing or extra PLE calls')
     last_graph = last_drain = 0
     for i, call in enumerate(calls):
@@ -166,7 +167,10 @@ def digest(path):
 
 
 def parse(data):
-    return json.loads(data, object_pairs_hook=projection.prefix.unique_fields)
+    try:
+        return json.loads(data, object_pairs_hook=projection.prefix.unique_fields)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'invalid receipt JSON: {exc}') from exc
 
 
 def arm(path, pin, reference=None):
@@ -181,37 +185,8 @@ def arm(path, pin, reference=None):
     require(evidence['shards'] == SHARDS and evidence['build'] == receipt['files']['hashes'] and
             evidence['instrumentation'] == receipt['files']['env'], 'wrong build, shards or settings')
     require(evidence['placement'] == placement_digest(doc), 'wrong placement digest')
-    raw_env = (path / 'env').read_bytes()
-    env = parse(raw_env)
-    require(type(env) is dict and type(env.get('driver')) is str and env['driver'].strip() and
-            env == {'card': '0000:04:00.0', 'driver': env['driver'], 'trace': 'layers', 'profiler': False,
-                    'environment': ENV} and env['profiler'] is False and
-            raw_env == json.dumps(env, sort_keys=True, separators=(',', ':')).encode(), 'unexpected environment')
-    inventory = (path / 'hashes').read_bytes().decode()
-    names = []
-    for line in inventory.splitlines(keepends=True):
-        match = re.fullmatch(r'[0-9a-f]{64}  ([^/\s]+)\n', line)
-        require(match and (not names or match[1] > names[-1]), 'invalid build inventory')
-        names.append(match[1])
-    require('test-q4r-fixed-prefix' in names and all(
-        sum(bool(re.fullmatch(lib + r'\.so(?:\.\d+)*', name)) for name in names) == 1
-        for lib in ('libggml-base', 'libggml-cpu')), 'missing build inputs')
-    require(not any(p.startswith(('libllama', 'libggml.so', 'libggml-sycl')) for p in names),
-            'ordinary library in private inventory')
-    require(all((path / name).read_bytes() == b'0\n' for name in ('inner.rc', 'outer.rc')), 'failed process')
-    guard = (path / 'guard').read_text().splitlines()
-    require(len(guard) == 2 and guard[0].count(' cmd: ') == 1, 'missing or duplicate guard')
-    header, payload = guard[0].split(' cmd: ')
-    match = re.fullmatch(
-        r'# bench-guard: VALID pci=0000:04:00\.0 card=/sys/class/drm/card\d+ pre_throttle=0 post_throttle=0 '
-        r'pre_shmem_raw=\d+kB pre_tmpfs=\d+kB pre_shmem_eff=\d+kB post_shmem_raw=\d+kB '
-        r'post_tmpfs=\d+kB post_shmem_eff=\d+kB pre_remainder=\d+kB pre_backing=(\d+)kB '
-        r'post_remainder=\d+kB post_backing=(\d+)kB', header)
-    peak = re.fullmatch(r'peak_KiB ([1-9]\d*) peak_vram_MiB [1-9]\d* inner_rc 0', guard[1])
-    require(match and peak and max(int(match[1]), int(match[2]), int(peak[1])) < 100 * 1024**2, 'invalid guard')
-    command = payload.split()
-    require(len(command) == 11 and command[:2] == ['python3', '-B'] and command[2].endswith('/monitor.py') and
-            command[3] == str(path.resolve().parent) and command[4].endswith('/test-q4r-fixed-prefix') and
+    command, output = guard_and_build(path, 'test-q4r-fixed-prefix', 'layers', ENV)
+    require(not output and len(command) == 11 and command[3] == str(path.resolve().parent) and
             command[5] == doc['capture'] and command[7] == doc['role'] and
             command[8].endswith('/tp42-ra16/logs/grouped/manifest.json') and
             command[9].endswith('/tp42-capture/logs/wallref/rows.bin') and
@@ -220,15 +195,143 @@ def arm(path, pin, reference=None):
     return command[-5]
 
 
+def guard_and_build(path, binary, trace, environment):
+    raw_env = (path / 'env').read_bytes()
+    env = parse(raw_env)
+    require(type(env) is dict and type(env.get('driver')) is str and env['driver'].strip() and
+            env == {'card': '0000:04:00.0', 'driver': env['driver'], 'trace': trace, 'profiler': False,
+                    'environment': environment} and env['profiler'] is False and
+            raw_env == json.dumps(env, sort_keys=True, separators=(',', ':')).encode(), 'unexpected environment')
+    inventory = (path / 'hashes').read_bytes().decode()
+    names: list[str] = []
+    for line in inventory.splitlines(keepends=True):
+        match = re.fullmatch(r'[0-9a-f]{64}  ([^/\s]+)\n', line)
+        if not match or (names and match[1] <= names[-1]):
+            raise ValueError('invalid build inventory')
+        names.append(match[1])
+    require(binary in names and all(
+        sum(bool(re.fullmatch(lib + r'\.so(?:\.\d+)*', name)) for name in names) == 1
+        for lib in ('libggml-base', 'libggml-cpu')), 'missing build inputs')
+    require(not any(p.startswith(('libllama', 'libggml.so', 'libggml-sycl')) for p in names),
+            'ordinary library in private inventory')
+    require(all((path / name).read_bytes() == b'0\n' for name in ('inner.rc', 'outer.rc')), 'failed process')
+    guard = (path / 'guard').read_text().splitlines()
+    require(len(guard) >= 2 and guard[0].count(' cmd: ') == 1, 'missing or duplicate guard')
+    header, payload = guard[0].split(' cmd: ')
+    match = re.fullmatch(
+        r'# bench-guard: VALID pci=0000:04:00\.0 card=/sys/class/drm/card\d+ pre_throttle=0 post_throttle=0 '
+        r'pre_shmem_raw=\d+kB pre_tmpfs=\d+kB pre_shmem_eff=\d+kB post_shmem_raw=\d+kB '
+        r'post_tmpfs=\d+kB post_shmem_eff=\d+kB pre_remainder=\d+kB pre_backing=(\d+)kB '
+        r'post_remainder=\d+kB post_backing=(\d+)kB', header)
+    peak = re.fullmatch(r'peak_KiB ([1-9]\d*) peak_vram_MiB [1-9]\d* inner_rc 0', guard[-1])
+    require(match and peak and max(int(match[1]), int(match[2]), int(peak[1])) < 100 * 1024**2, 'invalid guard')
+    command = payload.split()
+    require(len(command) >= 5 and command[:2] == ['python3', '-B'] and command[2].endswith('/monitor.py') and
+            command[4].endswith('/' + binary), 'wrong guard command')
+    return command, guard[1:-1]
+
+
+PROBE_ENV = sorted(['GGML_SYCL_DISABLE_GRAPH=1', 'GGML_SYCL_F16_DOT4=tiled', 'GGML_SYCL_Q4R_PLACEMENT=1',
+                    'GGML_SYCL_ZERO_ALLOC_TRACE=1', 'ONEAPI_DEVICE_SELECTOR=level_zero:0', 'ZES_ENABLE_SYSMAN=1'])
+
+
+def probe_cases():
+    for t in (512, 230, 1):
+        for i in range(10):
+            yield t, i, (i + 1 if t > 1 and i in (1, 2) else 0)
+
+
+def probe_trace(serial):
+    for graph, (t, _, inject) in enumerate(probe_cases(), 1):
+        plane = (8 * t + 255) & ~255
+        demand = 8 * t * (8192 if t == 1 else 2048)
+        yield (f'[SYCL-ZERO-ALLOC-TRACE] device=0 f16-src1 node=dot4 full={65536 * t} '
+               f'plane={plane} demand={demand}')
+        if t == 1:
+            continue  # PP-only trace; decode is checked through the returned-event and site counters.
+        width = 1 if serial else 2048
+        for i in range(inject - 2 if inject else 8192 // width):
+            yield (f'{DOT}device=0 graph={graph} weight=blk.1.probe.weight tokens={t} first={width * i} '
+                   f'channels={width} bytes={plane if serial else demand} recording=0')
+
+
+def check_probe_log(stream, serial):
+    pending = probe_trace(serial)
+    stats = held = 0
+    cohort = 'cohort=mul-mat-dequant-f16-src1 '
+    for raw in stream:
+        line = raw.removesuffix('\n')
+        if '[SYCL-Q4R-DOT4' in line or 'f16-src1 node=' in line:
+            require(raw.endswith('\n') and line == next(pending, None), 'wrong graph walk or returned tile')
+        if cohort in line and '[SYCL-Q4R-PLAN]' in line:
+            held += 1
+            require(line == PLAN + 'scratch device=0 ' + cohort + 'bytes=8388608 planned=0', 'wrong holding')
+        if cohort in line and '[SCRATCH-STATS]' in line:
+            stats += 1
+            match = re.fullmatch(r'\[SCRATCH-STATS\] device=0 ' + cohort + r'uses=(\d+) allocs=1 op_growths=0 '
+                                 r'capacity=8192\.0 KB planned=0\.0 KB peak_demand=(\d+)\.0 KB', line)
+            require(match and int(match[1]) >= 30 and int(match[2]) == (64 if serial else 8192), 'bad scratch stats')
+        require(not re.search(r'op_growths=[1-9]|hold_spills_|\[SYCL-(?:ASYNC-FAILURE|SYNC-DIAG)\]', line),
+                'backend failure')
+    require(next(pending, None) is None and stats == held == 1, 'incomplete DOT4 evidence')
+
+
+def check_probe_rows(rows, serial):
+    output = iter(rows)
+    for t, i, inject in probe_cases():
+        n = 1 if t == 1 or inject == 3 else 8192 if serial or inject == 2 else 4
+        require(next(output, None) == (
+            f'private T={t} inject={inject} status={-int(inject == 3)} calls={1 + n + bool(inject)} '
+            f'declined={int(bool(inject))} engaged={n} ok=1'), 'unexpected decline or submission count')
+        if inject == 3:
+            continue
+        prefix = '' if serial else f'legacy_mismatches=0/{8192 * t} '
+        require(re.fullmatch(prefix + f'C=8192 T={t} S=1 f32=0 pass={i % 5} ' +
+                             r'compute_us=\d+\.\d sequential_diff=\d+ pairwise_diff=\d+ ok=1', next(output, '')),
+                'missing or mismatched output')
+        if t == 1 and i % 5 == 4:
+            require(next(output, None) == f'replays=0 rebind={i // 5}', 'unexpected replay or missing rebind')
+    require(next(output, None) is None, 'extra guard output')
+
+
+def probe_arm(path, pin, reference, parent_pin=None):
+    serial = parent_pin is None
+    raw = (path / 'receipt.json').read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == pin, 'wrong external receipt pin')
+    files = {name: digest(path / name) for name in ('guard', 'stderr', 'hashes', 'env', 'inner.rc', 'outer.rc')}
+    stream = reference / 'ref.bin'
+    require(not stream.is_symlink() and stream.is_file() and stream.stat().st_size == 219152384, 'wrong reference')
+    files['ref.bin'] = digest(stream)
+    role = '--write-serial' if serial else '--check-tiled'
+    require(parse(raw) == {'capture': str(path.resolve()), 'role': role, 'reference': parent_pin, 'files': files},
+            'wrong fixture receipt or artifacts')
+    command, rows = guard_and_build(path, 'test-q4r-dot4-device', 'dot4', PROBE_ENV)
+    require(command[3] == str(path.resolve()) and command[5:] == [role, str(stream.resolve())], 'wrong fixture arm')
+    check_probe_rows(rows, serial)
+    with (path / 'stderr').open(encoding='utf-8') as log:
+        check_probe_log(log, serial)
+    return files['hashes'], files['env'], files['ref.bin'], command[4]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--probe', action='store_true', help='model-free DOT4 fixture only')
     for name in ('ra16', 'wallref', 'reference', 'replay'):
-        parser.add_argument('--' + name, required=name != 'replay', type=Path)
+        parser.add_argument('--' + name, required=name == 'reference', type=Path)
     parser.add_argument('--reference-sha', required=True)
     parser.add_argument('--replay-sha')
     args = parser.parse_args()
     try:
         require((args.replay is None) == (args.replay_sha is None), 'provide replay and pin together')
+        if args.probe:
+            require(not args.ra16 and not args.wallref, 'model files not allowed with --probe')
+            baseline = probe_arm(args.reference, args.reference_sha, args.reference)
+            if args.replay:
+                require(baseline == probe_arm(args.replay, args.replay_sha, args.reference, args.reference_sha),
+                        'different fixture builds, inputs or settings')
+            print(json.dumps({'probe': 'pair' if args.replay else 'serial only', 'reference_sha256': baseline[2]}))
+            return
+        require(args.ra16 and args.wallref, 'model receipts require --ra16 and --wallref')
         require(arm(args.reference, args.reference_sha) == '-', 'reference used replay input')
         if args.replay:
             require(arm(args.replay, args.replay_sha, args.reference_sha) == str(args.reference.resolve()),

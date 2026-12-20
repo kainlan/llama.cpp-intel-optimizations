@@ -171,6 +171,41 @@ deltas are zero. Missing or unmatched evidence exits 2. `layers` and `prefill` r
 both prompt route histories. `plain` checks logits but **cannot certify routes**;
 collect separate matched route evidence. None of these checks qualifies speed.
 
+### Model-free Q4R prerequisite (`hgx4`)
+
+`test-q4r-dot4-device` is a manual Linux target, not a CTest, benchmark or authorization to run.
+It does **not** load Qwen. The existing `test-sycl-f16-dot4 --check-ple` checks a different control
+(`capture` versus `tiled`). Here the same private binary must run in two fresh, separately authorized
+B70 processes. Each needs lead supervision, global `GPU.lock`, normal pre/postflight, the backing
+monitor and a VALID bench guard per [host safety](sycl-host-safety.md). No recovery override,
+automatic second arm, retry, or model launch. Stop on any discrepancy, including a skip.
+
+- First arm: `--write-serial REF/ref.bin`, an exclusive new file in the serial evidence directory.
+  Review and independently pin its receipt **before** considering `--check-tiled REF/ref.bin` in
+  a different evidence directory. Use canonical absolute paths. Do not overwrite a failed reference.
+- Both use exactly the checker's `PROBE_ENV`: B70 `level_zero:0`, Sysman on, graphs off,
+  DOT4 `tiled`, placement and zero-allocation tracing on. Leave src1 plane sizing, profiling,
+  module overrides and loader injection unset. Check the linkage audit and actual loaded modules.
+- Both price 2,048 channels for PP, largest graph first. With no model plan the src1 holding must
+  reach 8 MiB once, with no growth in an op. Serial converts one channel per GEMM; tiled uses 2,048.
+  At 512 and 230 tokens, run five changing inputs per binding, then repeat with new pointers and
+  negated weights while the first allocation is live. On each original PP binding the first-execute
+  refusal must fall through before any write; the second-execute refusal must fail after one returned
+  event, with no partial readback. The next graph must succeed. Decode uses one 8,192-channel GEMM
+  on both bindings. The 30 graphs produce 28 complete F32 outputs (219,152,384 bytes). Require exact
+  bytes, including signed zero, and clean queue drains and teardown. PP trace counts are 131,074
+  serial or 66 tiled, including the two partial prefixes, **not** the fallback GEMMs.
+
+For **offline** review use `python3 scripts/check-q4r-receipt.py --probe --reference "$REF"`
+with `--reference-sha "$REVIEWED_REFERENCE_SHA"`; add `--replay "$OUT" --replay-sha "$REVIEWED_REPLAY_SHA"`
+only with real second-arm evidence. Use the sidecar and build formats below with `trace` set to
+`dot4`, `role` set to the literal arm flag and `files` covering `guard`, `stderr`, `inner.rc`,
+`outer.rc`, `env`, `hashes` and `ref.bin` (the same serial file for both). The guard command is
+`python3 -B …/monitor.py ARM_DIR …/test-q4r-dot4-device ROLE REF/ref.bin`; here the monitor takes
+**the arm directory itself**. Preserve stdout between the guard header and monitor peak line.
+A serial-only pass checks a candidate reference, not equality. Neither result establishes model
+placement, expert routes, 1M-context behavior or speed.
+
 ### Private Q4R carrier and offline review
 
 The [isolated DOT4 control](../plans/2026-12-20-q4r-isolated-dot4-control.md) is a correctness

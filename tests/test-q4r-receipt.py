@@ -32,8 +32,11 @@ def test_direct(gate, tmp_path, serial):
     assert len(events) == (32768 if serial else 16)
     assert events[0].startswith('[SYCL-Q4R-DOT4] device=0 graph=10 weight=blk.1.ple_conv1d.weight tokens=512 first=0 ')
     assert events[-1].endswith('bytes=2048 recording=0' if serial else 'bytes=3768320 recording=0')
-    for changed in [{'capture': 'other'}, {'plan': 33554432}, {'device': False}, {'generation': 0},
-                    {'context': 0}, {'queue': 0}, {'calls': doc['calls'][:-1]}, {'weight': 'decoy'}]:
+    changes: list[dict[str, object]] = [
+        {'capture': 'other'}, {'plan': 33554432}, {'device': False}, {'generation': 0},
+        {'context': 0}, {'queue': 0}, {'calls': doc['calls'][:-1]}, {'weight': 'decoy'},
+    ]
+    for changed in changes:
         with pytest.raises(ValueError):
             gate.validate(dict(doc, **changed), tmp_path, serial)
     with pytest.raises(ValueError):
@@ -66,6 +69,101 @@ def test_full_placement(gate, tmp_path):
                    for line in lines]]:
         with pytest.raises(ValueError):
             gate.check_plan(iter(wrong), doc)
+
+
+@pytest.mark.parametrize('serial', [True, False])
+def test_probe_trace(gate, serial):
+    import io
+
+    records = list(gate.probe_trace(serial))
+    assert len(records) == 30 + (131074 if serial else 66)
+    assert records[1].endswith('channels=1 bytes=4096 recording=0' if serial else
+                               'channels=2048 bytes=8388608 recording=0')
+    # Graph 2 declined before a write, graph 3 after exactly one returned event.
+    assert not any(' graph=2 ' in row for row in records)
+    assert sum(' graph=3 ' in row for row in records) == 1
+    records.extend(['[SYCL-Q4R-PLAN] scratch device=0 cohort=mul-mat-dequant-f16-src1 bytes=8388608 planned=0',
+                    ('[SCRATCH-STATS] device=0 cohort=mul-mat-dequant-f16-src1 uses=16414 allocs=1 op_growths=0 '
+                     f'capacity=8192.0 KB planned=0.0 KB peak_demand={64 if serial else 8192}.0 KB')])
+    log = '\n'.join(records) + '\n'
+    gate.check_probe_log(io.StringIO(log), serial)
+    for old, new in [('graph=1 ', 'graph=2 '), ('first=0 ', 'first=1 '), ('recording=0', 'recording=1'),
+                     ('demand=8388608', 'demand=33554432'), ('allocs=1', 'allocs=2'), ('planned=0\n', 'planned=1\n')]:
+        with pytest.raises(ValueError):
+            gate.check_probe_log(io.StringIO(log.replace(old, new, 1)), serial)
+    with pytest.raises(ValueError):
+        gate.check_probe_log(io.StringIO(log + records[1] + '\n'), serial)
+
+
+def probe_rows(serial):
+    rows = []
+    for t in (512, 230, 1):
+        for i in range(10):
+            inject = i + 1 if t > 1 and i in (1, 2) else 0
+            n = 1 if t == 1 or inject == 3 else 8192 if serial or inject else 4
+            rows.append(f'private T={t} inject={inject} status={-int(inject == 3)} calls={n + 1 + bool(inject)} '
+                        f'declined={int(bool(inject))} engaged={n} ok=1')
+            if inject != 3:
+                exact = '' if serial else f'legacy_mismatches=0/{t * 8192} '
+                rows.append(f'{exact}C=8192 T={t} S=1 f32=0 pass={i % 5} '
+                            'compute_us=32.1 sequential_diff=1 pairwise_diff=1 ok=1')
+            if t == 1 and i % 5 == 4:
+                rows.append(f'replays=0 rebind={i // 5}')
+    return rows
+
+
+def test_probe_rows(gate):
+    rows = probe_rows(False)
+    gate.check_probe_rows(rows, False)
+    for old, new in [('rebind=1', 'rebind=0'), ('engaged=4', 'engaged=8192'), ('calls=8194', 'calls=8193'),
+                     ('mismatches=0', 'mismatches=1'), ('status=-1', 'status=0'), ('inject=3', 'inject=0')]:
+        with pytest.raises(ValueError):
+            gate.check_probe_rows('\n'.join(rows).replace(old, new, 1).splitlines(), False)
+    with pytest.raises(ValueError):
+        gate.check_probe_rows(rows, True)
+
+
+def test_probe_pair(gate, tmp_path):
+    ref = tmp_path / 'serial'
+    ref.mkdir()
+    with (ref / 'ref.bin').open('wb') as stream:
+        stream.truncate(219152384)
+    parent = None
+    builds = []
+    for serial in (True, False):
+        path = ref if serial else tmp_path / 'tiled'
+        path.mkdir(exist_ok=True)
+        for name in ('inner.rc', 'outer.rc'):
+            (path / name).write_bytes(b'0\n')
+        role = '--write-serial' if serial else '--check-tiled'
+        env = {'card': '0000:04:00.0', 'driver': 'fixture', 'trace': 'dot4', 'profiler': False,
+               'environment': gate.PROBE_ENV}
+        (path / 'env').write_text(json.dumps(env, sort_keys=True, separators=(',', ':')))
+        (path / 'hashes').write_text(''.join('b' * 64 + '  ' + f + '\n' for f in
+                                            ['libggml-base.so', 'libggml-cpu.so', 'test-q4r-dot4-device']))
+        with (path / 'guard').open('w') as out:
+            print('# bench-guard: VALID pci=0000:04:00.0 card=/sys/class/drm/card0 pre_throttle=0 post_throttle=0 '
+                  'pre_shmem_raw=1kB pre_tmpfs=0kB pre_shmem_eff=1kB post_shmem_raw=1kB post_tmpfs=0kB '
+                  'post_shmem_eff=1kB pre_remainder=1kB pre_backing=2kB post_remainder=1kB post_backing=2kB '
+                  f'cmd: python3 -B /bin/monitor.py {path} /bin/test-q4r-dot4-device {role} {ref}/ref.bin', file=out)
+            print(*probe_rows(serial), 'peak_KiB 1000 peak_vram_MiB 2000 inner_rc 0', sep='\n', file=out)
+        with (path / 'stderr').open('w') as out:
+            for line in gate.probe_trace(serial):
+                print(line, file=out)
+            print('[SYCL-Q4R-PLAN] scratch device=0 cohort=mul-mat-dequant-f16-src1 bytes=8388608 planned=0', file=out)
+            print('[SCRATCH-STATS] device=0 cohort=mul-mat-dequant-f16-src1 uses=16414 allocs=1 op_growths=0 '
+                  f'capacity=8192.0 KB planned=0.0 KB peak_demand={64 if serial else 8192}.0 KB', file=out)
+        files = {name: gate.digest(path / name) for name in ('guard', 'stderr', 'env', 'hashes', 'inner.rc', 'outer.rc')}
+        files['ref.bin'] = gate.digest(ref / 'ref.bin')
+        receipt = {'capture': str(path), 'role': role, 'reference': parent, 'files': files}
+        (path / 'receipt.json').write_text(json.dumps(receipt))
+        pin = gate.digest(path / 'receipt.json')
+        builds.append(gate.probe_arm(path, pin, ref, parent))
+        if not serial:
+            with pytest.raises(ValueError, match='receipt'):
+                gate.probe_arm(path, pin, ref, 'a' * 64)
+        parent = pin
+    assert builds[0] == builds[1]
 
 
 def test_custody(gate, tmp_path):
