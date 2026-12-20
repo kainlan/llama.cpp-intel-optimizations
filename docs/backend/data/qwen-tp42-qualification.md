@@ -1037,6 +1037,57 @@ VALID, exits zero. Concurrent compilation and differing instrumentation
 preclude attributing the model wall change to grouping. Local evidence:
 `.codescout/measurements/tp42-ra16/`.
 
+#### Q4R A2 archive check: historical control only
+
+The `ra16` grouped run cannot serve as the matched level-5 baseline. It has
+no copy-site join, raw kernel profile or A0 evidence file. The archived
+`grouped/` contains the manifest but not `rows.bin`; the earlier byte check
+above is a historical result, not a comparison we can repeat from this arm.
+`grouped.run` records shard sizes and dates, not ordered content hashes.
+Do not splice in `xx5d/dot128trace`: it measured single dequants in a
+different invocation. None of the 50 manifests under the local
+`.codescout/measurements/` archive at this check had an `evidence.json`.
+
+Recomputed from `tp42-ra16/logs/grouped/manifest.json`: 1,766 prompt tokens,
+128 predictions, implicit 1,048,576 context. First logits took 4,892,749 us;
+the next 127 intervals totaled 5,019,354 us. Excluding four early decode
+intervals leaves 123 samples, median **35,722 us**, p95 **39,270 us**
+(sorted index 116). `grouped.guard` was VALID on 04:00.0, exits 0/0;
+`grouped.bk` peaked at 28,473,964 KiB of host backing, not device VRAM.
+
+| Evidence in `grouped.err` | What it establishes | Still unknown |
+| --- | --- | --- |
+| 332-335 | Planned 6,604 expert triplets, 68 ring slots, 181.88 MiB batched scratch bound, 2 GiB PLE cap | Peak device residency and overlap by layer |
+| 338-345 | Late compute/state checks 2,754.6/63.1 MiB; 10 host KV layers, 85.9 MiB KV headroom | Actual graph transfer bytes and waits per attention consumer |
+| 3986, 3991 | 52 ring and 18 CPU layer-batches, 216 windows, zero misses; 4,282 PLE hits, 26,038 misses, zero evictions | Per-layer executor and copy completion through the next gate |
+
+The [A1 trace](../fixed-prefix.md#qwen4-transfer-and-resident-projection-diagnostics)
+parser rejects `grouped.err` with `copy-site coverage mismatch` (exit 2).
+For a **single qualified diagnostic invocation**, join its files with:
+
+```sh
+python3 scripts/parse-sycl-profile-ledger.py --fixed-prefix --transfer-log RUN.stderr \
+    --placement baseline OUT/manifest.json RAW.json
+```
+
+Use the returned placement digest instead of `baseline` on a matched arm.
+The A3 report checks path/size populations and submission bounds, not the
+identity of individual device events. `observed_only` is not proof of full
+coverage. Never add host and device unions. Unmatched copies, absent
+completion bounds and failed timestamps preclude scoring. Retain the
+existing placement, fences and prestaging. No candidate is ranked by
+net savings until matched evidence includes graph copies, actual layer
+assignments, peak VRAM, and the downstream consumer. Do not repeat `ra16`.
+
+Archive SHA-256, relative to `tp42-ra16/logs/`:
+
+```text
+9695f282b0cb0774f351e1c712e20fc40a4ad8af24bfcae20c281d79925af5ec  grouped/manifest.json
+c140a649163d3dcd29297dcf92027f492eca48277a15284e026c97aa28389c63  grouped.err
+6fbbd57a17b533455ad50f15e977d54892ea59e3410901e94852f6f0234b2f50  grouped.bk
+b1ca0cf20d6eae5749c29600e26d34e94d3f61a95dc779f33d2924215ffb78d7  grouped.guard
+```
+
 ### Four-activation Q8 dot (`m329`, `akqp`)
 
 In the generated row-loop sweep, two-way dots lost to grouped single dots
