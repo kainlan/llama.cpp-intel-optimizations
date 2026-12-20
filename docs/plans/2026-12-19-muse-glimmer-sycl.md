@@ -332,3 +332,50 @@ H3: B70, deterministic oneDNN 3.13.2, in-order queue, FP16 inputs and FP32 outpu
 Release build `48f05fb6c1` passed all five non-head Q8 PP512 backend cases on B70 and the host sizing, owner, scale, GEMM and MMVQ geometry gates. The earlier B50 Mistral and GPT-OSS checks were controls on the unchanged inference path, not qualification of an optimized executor.
 
 No combined candidate survived. The checked window API, sizing helpers and tests do not change inference dispatch. The benchmark worker override is test-only; unset `GGML_TEST_GLIMMER_CPU_THREADS` and `GGML_TEST_GLIMMER_MATMUL` for normal tests. No runtime flag or rollback is needed. No baseline changes. Recheck §10 before using the helper to justify **any** memory reduction.
+
+### 12. Hardware targets and rejected shortcuts (5umx)
+
+Run `python3 -B scripts/glimmer-roofline.py /models/Muse-Glimmer-1.5-30B-{UD-Q4_K_XL,Q8_0}.gguf`
+for the metadata checks, useful bytes and MAC counts. The script includes sources and a synthetic
+`--self-test`. These are **ideal GPU references**, not predictions for hybrid execution. Compare
+whole PP512 and TG128 separately. Do not lower the bar for host-placed layers, use measured copy
+bandwidth as peak, or report a device kernel as end-to-end throughput.
+
+| Card | Rated GB/s | Derived dense XMX FP16 TFLOP/s | PP512 80%, either quant | TG128 80%, Q4 | TG128 80%, Q8 |
+|---|---:|---:|---:|---:|---:|
+| B70 | 608 | 183.5008 | 2956.92 | 32.61 | 17.27 |
+| B50 | 224 | 85.1968 | 1372.85 | 12.01 | 6.36 |
+
+The last three columns are tokens/s. See §6 for the four measured placements. TG uses 14,916,685,472 / 28,170,967,968 useful bytes per
+token, including one embedding row. PP uses 25,419,014,799,360 useful operations for one 512-token
+microbatch with causal attention, last-row gather and one output. INT8 TOPS do not price an FP16 GEMM.
+For PP, even a hypothetical conversion-free sequence of the 153 batched FFN GEMMs took an estimated
+197.7 ms (102 × 1.184063 + 51 × 1.508750 ms from synthetic median hits), already over the **173.15 ms**
+B70 whole-prompt budget. Nine paired rounds per shape with the deterministic route in §7: avoiding
+conversion saved 1.141/1.091 ms per gate-up/down call, but directly unpacking without the barrier
+cost 0.116/0.061 ms more than stock. An all-hit copy would not fit. These are not model timings.
+
+**Decode arithmetic gate.** B70 Q4, Release based on `dd5f661b41`, driver 26.44.40734.11,
+default graphs, guarded as above, `-p 512 -n 128 -b 512 -ub 512 -t 4 -fa on -r 1 --progress -o jsonl -v`,
+one normal warmup per phase. All 52 layers on device; decode replay engaged. The control measured
+958.23 PP / 16.75 TG. Two FFN rows per 16-lane subgroup sharing 16-byte RHS loads measured
+961.53 / 25.46, but **failed**. All 28 synthetic add and guard cases passed; the different
+floating-point grouping still changed greedy output at position 2047 (3938 to 744).
+
+The public-API replay check used a 4096 context, batch and microbatch 512, flash attention,
+one sequence, standard SWA, and the first 2067 tokens of `docs/development/HOWTO-add-model.md`
+at the control commit (add special tokens, do not parse special strings). Use identical inputs
+without feeding back predictions. Capture all 202048 FP32 logits after each batch: 512, sixteen
+singletons, 512, 512, 494, twenty singletons. The last input ID is a held-out label. Compare the 40
+rows, including positions 2046–2049. Peaks for the rejected candidate were 0.36138 absolute,
+0.002396 forward KL and 0.00010269 normalized squared error, failing the predeclared 0.001,
+0.000001 and 0.0000001 gates respectively. No tolerance change.
+
+**Head binding gate.** On B70 oneDNN 3.13.2, an unshifted parent destination plus a submemory
+descriptor passed all 13 M=32 descriptor checks, including resolved offsets and capacities.
+Nevertheless the second tile changed column 0 row 0 from −1 to −16385. Reject this route.
+In the same synthetic test, writing a compact FP32 product followed by explicit scatter passed
+M=17/32/64 with both exact and guarded output, checking every element after every tile and
+the unused tail. Budget another `16384 × M × 4` bytes for this buffer in addition to conversion,
+output and any primitive scratch. This does not prove production graph lifetime or allow a
+reservation reduction (§10).
