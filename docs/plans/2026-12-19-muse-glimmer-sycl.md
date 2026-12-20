@@ -606,3 +606,22 @@ instructions per core per cycle, at 32 MACs each, before scales, loads and reduc
 See `tinyBLAS_Q0_AVX::updot` in `ggml/src/ggml-cpu/llamafile/sgemm.cpp`. This is a
 required rate for that placement and algorithm, not a new CPU benchmark. GPU kernel
 tuning alone cannot address the measured 20.12 seconds in CPU graphs.
+
+**CPU issue-rate check (hb76).** The Release library's Q8_0 × Q8_0 tinyBLAS uses VEX
+`vpdpbusd` on YMM registers. In a register-only loop, use 14 independent destinations
+and two fixed sources. Unroll 12 times and execute four million iterations. Force
+`{vex}` in Intel syntax and verify all 168 dot encodings start with C4: the assembler's
+default EVEX encoding does not run here. With `taskset -c 0` and then `-c 8`, measure
+`perf stat -e cycles:u,instructions:u`. The 672 million dot instructions took
+343,876,259 P-core and 336,358,852 E-core cycles (1.95 and 2.00 dots/cycle).
+This is not a formal issue limit. Even extrapolating two dots per cycle at individual
+maxima gives 10.37 TOPS for cores 0–15 and 15.18 TOPS for all 24. Neither suffices
+for the B50 Q8 host FFNs. A register-only dot loop omits the scale work, conversion,
+reduction and data movement of the actual kernel.
+
+**Decode layout check (xpog).** On the §18 grouped projection mix, split each 144-byte
+block into 16-byte header and 128-byte payload planes. Test unmodified payloads and a
+permutation placing each subgroup's 32 lane words together across two adjacent blocks.
+Both produced identical outputs in the §17 synthetic replay protocol. B70 VALID 0/1:
+351.48 µs/layer baseline, 393.67 and 353.45 µs respectively (0 and 17 wins in 48).
+Reject before changing the stored layout or converter.
