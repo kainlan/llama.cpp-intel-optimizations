@@ -44,6 +44,7 @@ struct layer_trace {
 
     std::vector<layer>           layers;
     std::optional<prompt_routes> routes;
+    decode_routes                step{ 0 };
     std::vector<int32_t>         staging;
     std::ofstream                prefill_file;
     std::vector<float>           prefill_buffer;
@@ -70,23 +71,23 @@ struct layer_trace {
     static bool observe(ggml_tensor * t, bool ask, void * user) {
         auto & trace = *static_cast<layer_trace *>(user);
         // PP micro-batches with no requested output have empty last-layer tensors.
-        if (trace.layers.empty() || ggml_is_empty(t)) {
+        if (trace.layers.empty() || (trace.routes && ggml_is_empty(t))) {
             return false;
         }
-        int        index = -1;
-        char       extra;
-        const bool route = std::sscanf(t->name, "ffn_moe_topk-%d%c", &index, &extra) == 1;
-        if (!route && std::sscanf(t->name, "l_last-%d%c", &index, &extra) != 1) {
+        const int  topk  = trace_layer_index(t->name, "ffn_moe_topk-");
+        const bool route = topk >= 0;
+        const int  index = route ? topk : trace_layer_index(t->name, "l_last-");
+        if (index < 0) {
             return false;
         }
         if (ask) {
             return true;
         }
-        if (index < 0 || size_t(index) >= trace.layers.size() || !ggml_backend_tensor_has_storage(t)) {
+        if (size_t(index) >= trace.layers.size() || !ggml_backend_tensor_has_storage(t)) {
             trace.invalid = true;
             return true;
         }
-        if (route && index == 0) {
+        if (trace.routes && route && index == 0) {
             // Never fill a missing callback from an earlier prompt micro-batch.
             for (auto & l : trace.layers) {
                 l.residual.clear();
@@ -98,6 +99,10 @@ struct layer_trace {
             // Top-k is a strided view of the full argsort. Only the IDs within a row are packed.
             if (t->type != GGML_TYPE_I32 || t->ne[0] != trace.used || t->ne[1] < 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
                 t->nb[0] != sizeof(int32_t)) {
+                trace.invalid = true;
+                return true;
+            }
+            if (!trace.routes && !trace.step.add(index, t->ne[1], dst.ids)) {
                 trace.invalid = true;
                 return true;
             }
@@ -118,7 +123,7 @@ struct layer_trace {
                 }
                 std::copy_n(trace.staging.data() + last, trace.used, dst.ids.data());
             } else {
-                ggml_backend_tensor_get(t, dst.ids.data(), (t->ne[1] - 1) * t->nb[1], trace.used * sizeof(int32_t));
+                ggml_backend_tensor_get(t, dst.ids.data(), 0, trace.used * sizeof(int32_t));
             }
         } else {
             const size_t bytes = trace.width * sizeof(float);
@@ -272,7 +277,13 @@ static void capture(common_params & params, const fs::path & out, const json & r
     }
     for (size_t i = 0; i < steps; ++i) {
         if (i > 0) {
+            if (trace_layers) {
+                trace.step = decode_routes(trace.layers.size());
+            }
             decode(&targets[i - 1], 1);  // never feed the candidate's prediction
+            if (trace_layers) {
+                require(!trace.invalid && trace.step.complete(), "invalid or incomplete decode routes");
+            }
         }
         const float * logits = llama_get_logits_ith(ctx, -1);
         elapsed_us.push_back(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - prefill).count());

@@ -29,6 +29,8 @@ repeat a GPU load of a test, or run B50 Qwen3.8. Pick **one** mode for both arms
   Each logical batch's final position requires a route, even before the end of the prompt.
   The comparator reports the first differing prompt route and checks the last position against step 0.
   Both inputs must have this file or neither (legacy captures). Don't count the last position twice.
+  Each subsequent decode call must deliver one top-k row for every layer, in layer order. A second
+  layer-zero callback cannot restart a step. Missing, duplicate, stale or multirow evidence fails capture.
 - `prefill`: like `layers`, plus `prefill.bin`, little-endian FP32 in [layer, position, width]
   order for the first micro-batch. Excludes the final layer because it can be cropped away.
   Requires `prefill_rows = min(ubatch, prompt length)` and a complete prompt-route history.
