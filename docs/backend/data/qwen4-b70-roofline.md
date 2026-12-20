@@ -143,6 +143,29 @@ activation traffic as well as weight traffic, and pay for its CPU work and DDR r
 the archived `fayu` work count; the separate staging census does not establish equal routes. Moving
 traffic into startup is not elimination.
 
+### Can smaller staged expert sets meet either prompt budget?
+
+**No, not by changing the prefix alone.** Hold the `ple-replay` routes, placement and transport fixed.
+Across 52 hybrid layer-batches (layers 26–38), staging one more expert costs 3,342,336 B. Returning
+one more CPU row costs `(512 + 512 + 2048) × 4 = 12,288 B` for gate, up and down. The two costs
+break even at **272 rows per expert** on H2D alone. This is not a latency threshold: it ignores
+compute, DDR, D2H, joins and overlap. The 734,724,096 B of existing replies are already in non-ring H2D.
+
+| Cap on each existing GPU prefix | Remaining staged B | Additional CPU rows, bounds | Minimum total H2D, B |
+|---|---:|---:|---:|
+| 54 (unchanged) | 5,524,881,408 | 0 | 6,665,337,448 |
+| 8 | 1,390,411,776 | 19,729–90,656 | 2,773,297,768 |
+| 7 | 1,216,610,304 | 20,601–94,803 | 2,610,211,432 |
+| 4 | 695,205,888 | 34,528–107,252 | 2,259,941,992 |
+| 0 (accounting only) | 0 | 123,872 | 2,662,595,176 |
+
+The [prefix calculator](qwen4-b70-prefix.py) bounds displaced rows using the sorted frequencies,
+the 67% crossing, the maximum of one hit per token per expert and an upper bound on the number of
+CPU experts. Cap 4 minimizes the **lower bound**, not necessarily traffic or time. Even choosing a
+different cap for every layer-batch leaves at least **2,189,519,464 B**, above the 2.005 GB joint
+budget. Weights and CPU replies alone cost at least **1,783,787,520 B**, above the 1.040 GB compute
+budget even if all other H2D vanished. A different transport, placement or executor needs a new bound.
+
 ### Decode sensitivity
 
 The weight-only stream is `B0+320*q(E)+4352` = **3,610,256,128 B**. For the second model count one read and
@@ -323,12 +346,14 @@ logit equality, and measured PP and TG costs before considering promotion.
 Run [the calculator](qwen4-b70-roofline.py) from the repository root, with assertions enabled. The first
 command requires only Python 3. The second independently checks the recorded route digest, crop sentinels,
 per-row uniqueness, batch and placement counts and adjacent manifest n-grams. The third checks the separate
-staging ledger digest, phase sizes and every ring leg if the private captures are available.
+staging ledger digest, phase sizes and every ring leg if the private captures are available. The fourth
+checks 15,310 small histogram cases, then joins the archived hybrid decisions, role counts and replies.
 
 ```sh
 python3 docs/backend/data/qwen4-b70-roofline.py
 python3 docs/backend/data/qwen4-b70-roofline.py --routes /Apps/llama.cpp/.codescout/measurements/tp42-fayu/probe/prompt-routes.bin
 python3 docs/backend/data/qwen4-b70-roofline.py --transfers /Apps/llama.cpp/.codescout/measurements/q4r-ple-8d264ae8b0/ple-replay/transfers.json
+python3 docs/backend/data/qwen4-b70-prefix.py /Apps/llama.cpp/.codescout/measurements/q4r-ple-8d264ae8b0/ple-replay
 ```
 
 Local sources under `.codescout/measurements/` (SHA-256 prefixes): `tp42-a16n/logs/ple.err` (`18f44feb7f3a`,
