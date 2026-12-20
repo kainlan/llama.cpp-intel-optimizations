@@ -362,6 +362,10 @@ static void pp_scratch_profile_end() {
 #include "ggml-sycl/gpu-arch.hpp"
 #include "ggml-sycl/gpu-sampler.hpp"
 #include "ggml-sycl/mmvq.hpp"
+#ifdef GGML_SYCL_GRAPH
+#    include "ggml-sycl/q4-norm-prefix.hpp"
+#    include "ggml-sycl/sycl-q4-norm-pack.hpp"
+#endif
 #include "ggml-sycl/moe-layer-plan.hpp"
 #include "ggml-sycl/moe-sort.hpp"
 #include "ggml-sycl/moe-tile-convert.hpp"
@@ -118905,7 +118909,8 @@ struct ggml_sycl_execution_dispatch_scope {
 static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
                                               const ggml_cgraph *         graph,
                                               int                         index,
-                                              int &                       count) {
+                                              int &                       count,
+                                              const ggml_sycl_q4_prefix * prefix = nullptr) {
     const int           device = ctx.device;
     ggml_tensor *       first  = graph->nodes[index];
     const ggml_tensor * act    = first->src[1];
@@ -118937,7 +118942,7 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
         return false;
     }
     std::vector<ggml_sycl::mem_handle> owners;
-    owners.reserve(2 * count + 1);
+    owners.reserve(2 * count + (prefix ? 6 : 1));
     // Retain the compute buffer itself, not a DIRECT alias of one of its suballocations.
     auto bind_compute = [&](const ggml_tensor * t) -> float * {
         if (!t->buffer || !ggml_backend_buffer_is_sycl(t->buffer) || t->view_src || !ggml_is_contiguous(t) ||
@@ -118965,9 +118970,35 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
         owners.push_back(buf->managed_handle);
         return static_cast<float *>(view.ptr);
     };
+    auto bind_weight = [&](const ggml_tensor * w) -> const void * {
+        if (!w->buffer || (!ggml_backend_buffer_is_sycl(w->buffer) && !ggml_sycl_buffer_is_mapped(w->buffer)) ||
+            !ggml_sycl_tensor_is_weight(w) || w->view_src || !ggml_is_contiguous(w) ||
+            ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
+            return nullptr;
+        }
+        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
+        if (w->op != GGML_OP_NONE || !extra || extra->optimized_feature.is_reordered() ||
+            ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) ||
+            ggml_sycl_weight_is_planned_on_host(w, device)) {
+            return nullptr;
+        }
+        // SYCL_Mapped describes the source, not the device placement. Only use an already resident
+        // cache entry and keep its lease for the graph. Never dereference the mapped source here.
+        auto lease = cache->get_weight_ptr(ggml_backend_sycl_get_weight_cache_key(w, device));
+        if (!lease || !lease.on_device || !lease.retained_handle || lease.layout != GGML_LAYOUT_AOS ||
+            lease.byte_size < ggml_nbytes(w) || !lease.retained_handle->is_weight() ||
+            lease.retained_handle->device() != device ||
+            (lease.has_ready_event &&
+             ggml_sycl_should_add_dependency(lease.ready_event, GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT))) {
+            return nullptr;
+        }
+        const auto * ptr = lease.ptr;
+        owners.push_back(std::move(*lease.retained_handle));
+        return ptr;
+    };
     ggml_sycl_q4_projection  slices[4];
     ggml_sycl_fusion_operand writes[4], reads[5];
-    const auto *             input = bind_compute(act);
+    auto *                   input = bind_compute(act);
     if (!input) {
         return false;
     }
@@ -118981,33 +119012,14 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
             return false;
         }
         const auto * w = dst->src[0];
-        if (!w->buffer || (!ggml_backend_buffer_is_sycl(w->buffer) && !ggml_sycl_buffer_is_mapped(w->buffer)) ||
-            !ggml_sycl_tensor_is_weight(w) || w->view_src || !ggml_is_contiguous(w) ||
-            ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
+        if (w->type != GGML_TYPE_Q4_K || w->ne[0] != act->ne[0] || w->ne[1] != rows || ggml_nrows(w) != rows) {
             return false;
         }
-        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
-        if (w->op != GGML_OP_NONE || w->type != GGML_TYPE_Q4_K || w->ne[0] != act->ne[0] || w->ne[1] != rows ||
-            ggml_nrows(w) != rows || !extra || extra->optimized_feature.is_reordered() ||
-            ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) ||
-            ggml_sycl_weight_is_planned_on_host(w, device)) {
-            return false;
-        }
-        // SYCL_Mapped describes the source, not the device placement. Only use an already resident
-        // cache entry and keep its lease for the graph. Never dereference the mapped source here.
-        auto lease = cache->get_weight_ptr(ggml_backend_sycl_get_weight_cache_key(w, device));
-        if (!lease || !lease.on_device || lease.layout != GGML_LAYOUT_AOS || lease.byte_size < ggml_nbytes(w) ||
-            !lease.retained_handle->is_weight() || lease.retained_handle->device() != device ||
-            (lease.has_ready_event &&
-             ggml_sycl_should_add_dependency(lease.ready_event, GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT))) {
-            return false;
-        }
-        const auto * weight = static_cast<const block_q4_K *>(lease.ptr);
+        const auto * weight = static_cast<const block_q4_K *>(bind_weight(w));
         auto *       output = bind_compute(dst);
-        if (!output) {
+        if (!weight || !output) {
             return false;
         }
-        owners.push_back(std::move(*lease.retained_handle));
         slices[j]    = { weight, output, rows };
         writes[j]    = { dst, output, false };
         reads[j + 1] = { w, weight, false };
@@ -119015,6 +119027,40 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
     if (!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_PROJECTIONS, first->name, writes, count, reads,
                                       count + 1)) {
         return false;
+    }
+    const float * x        = nullptr;
+    const float * skip     = nullptr;
+    const float * post     = nullptr;
+    const float * pre      = nullptr;
+    float *       residual = nullptr;
+    if (prefix) {
+        x        = bind_compute(prefix->x);
+        skip     = bind_compute(prefix->skip);
+        residual = bind_compute(prefix->residual);
+        post     = static_cast<const float *>(bind_weight(prefix->post));
+        pre      = static_cast<const float *>(bind_weight(prefix->pre));
+        if (!x || !skip || !residual || !post || !pre) {
+            return false;
+        }
+        // Each work-item reads x and skip before reusing that element. The two live
+        // outputs must remain distinct, even for identical layouts.
+        if (residual == input) {
+            return false;
+        }
+        const ggml_sycl_fusion_operand prefix_writes[] = {
+            { prefix->residual, residual, true },
+            { act,              input,    true }
+        };
+        const ggml_sycl_fusion_operand prefix_reads[] = {
+            { prefix->x,    x,    true  },
+            { prefix->skip, skip, true  },
+            { prefix->post, post, false },
+            { prefix->pre,  pre,  false }
+        };
+        if (!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_PREFIX, first->name, prefix_writes, 2, prefix_reads,
+                                          4)) {
+            return false;
+        }
     }
     const int    k       = int(act->ne[0]);
     const size_t bytes   = size_t(k / QK8_1) * sizeof(block_q8_1);
@@ -119029,7 +119075,14 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
     ggml_sycl::retain_handles_until_event(std::move(owners), sycl::event{});
     split_merge_drain();
     scratch.slot(device).invalidate();
-    quantize_row_q8_1_sycl<quantize_q8_1>(input, q8, k, 1, k, queue);
+    if (prefix) {
+        ggml_sycl_q4_norm_pack(*queue, x, post, skip, pre, residual, input, q8, prefix->post_eps, prefix->pre_eps, k);
+        if (ggml_sycl_graph_diag_enabled()) {
+            fprintf(stderr, "[SYCL-GRAPH] joined Q4_K prefix: %s count=%d\n", first->name, count);
+        }
+    } else {
+        quantize_row_q8_1_sycl<quantize_q8_1>(input, q8, k, 1, k, queue);
+    }
     ggml_sycl_mmvq_q4_projections(*queue, q8, k / QK_K, slices, count);
     if (ggml_sycl_graph_diag_enabled()) {
         fprintf(stderr, "[SYCL-GRAPH] grouped Q4_K projections: %s count=%d\n", first->name, count);
@@ -120024,14 +120077,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     const bool   group_projections =
         fusion_site_on(8) && sycl_ctx->graph_recording_dispatch && ggml_sycl_graph_recording_this_thread() &&
         ggml_sycl::graph_retention_token() != 0 && !dense_run.ranges_active() && !cpu_offload_active &&
-        !host_compute_enabled && !g_sycl_tp_config.enabled && !g_sycl_tp_config.is_multiprocess &&
-        ggml_sycl_info().total_gpu_count == 1 && WARP_SIZE == 32 && GGML_SYCL_MMV_Y == 1 && !do_nan_check &&
-        !timeline_spans_enabled && !ggml_sycl_op_timing_mode() && !ggml_sycl_debug_sync_any_enabled() &&
-        !ggml_sycl_tensor_trace_pattern() && !g_sycl_tg_trace_hash && !g_sycl_tg_dump_matmul &&
-        !ggml_sycl_kernel_profile_enabled() && !ggml_sycl_mul_mat_route_trace_enabled() &&
-        !std::getenv("GGML_SYCL_MMVQ_STAGE_TIMING") && !std::getenv("GGML_SYCL_MMVQ_STAGE_TRACE") &&
-        (!fast || std::atoi(fast) != 0) && !std::getenv("GGML_SYCL_FORCE_KERNEL") &&
-        !std::getenv("GGML_SYCL_FFN_FUSION") &&
+        ggml_sycl_graph_is_decode(cgraph, false) && !sycl_ctx->moe_graph_rerecord && !host_compute_enabled &&
+        !g_sycl_tp_config.enabled && !g_sycl_tp_config.is_multiprocess && ggml_sycl_info().total_gpu_count == 1 &&
+        WARP_SIZE == 32 && GGML_SYCL_MMV_Y == 1 && !do_nan_check && !timeline_spans_enabled &&
+        !ggml_sycl_op_timing_mode() && !ggml_sycl_debug_sync_any_enabled() && !ggml_sycl_tensor_trace_pattern() &&
+        !g_sycl_tg_trace_hash && !g_sycl_tg_dump_matmul && !ggml_sycl_kernel_profile_enabled() &&
+        !ggml_sycl_mul_mat_route_trace_enabled() && !std::getenv("GGML_SYCL_MMVQ_STAGE_TIMING") &&
+        !std::getenv("GGML_SYCL_MMVQ_STAGE_TRACE") && (!fast || std::atoi(fast) != 0) &&
+        !std::getenv("GGML_SYCL_FORCE_KERNEL") && !std::getenv("GGML_SYCL_FFN_FUSION") &&
         ggml_sycl::family_from_device(sycl_ctx->stream()->get_device()) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE;
 #endif
     for (int range_idx = 0; dense_run.enter_range(range_idx); ++range_idx) {
@@ -120284,6 +120337,23 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                             (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->name) ? cgraph->nodes[i + 1]->name : "?",
                             fusion_skip_count);
                 }
+#ifdef GGML_SYCL_GRAPH
+                // A prefix filter can target either multiply. Let the ordinary paths
+                // handle filtered or instrumented graphs, including their counters.
+                if (group_projections && fusion_site_on(1) && fusion_site_on(4) && !fusion_bit1_reach_debug &&
+                    !fusion_use_count_debug && !(fusion_skip_mul_prefix && *fusion_skip_mul_prefix) &&
+                    !g_pending_scatter.active && !g_pending_scatter_sibling.active &&
+                    !g_pending_secondary_scatter.active && !g_pending_attn_dispatch[sycl_ctx->device].active) {
+                    ggml_sycl_q4_prefix prefix{};
+                    int                 count = 0;
+                    if (ggml_sycl_q4_norm_prefix(cgraph, i, prefix) &&
+                        ggml_sycl_try_fuse_q4_projections(*sycl_ctx, cgraph, i + 5, count, &prefix)) {
+                        gpu_queue_dirty = true;
+                        i += 5 + count - 1;
+                        continue;
+                    }
+                }
+#endif
                 // Try 3-way kernel fusion: RMS_NORM + MUL + ADD
                 if (!skip_chain && fusion_site_on(1) &&
                     ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 }) &&

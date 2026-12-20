@@ -66,6 +66,7 @@ enum ggml_sycl_fusion_alias_site {
     GGML_SYCL_FUSION_SITE_MUL_MAT_ADD,       // bit0: MUL_MAT + ADD          -> writes the ADD
     GGML_SYCL_FUSION_SITE_ROUTER,            // bit0: router MUL_MAT+ADD+ARGSORT -> writes probs and argsort
     GGML_SYCL_FUSION_SITE_PROJECTIONS,       // bit8: sibling Q4_K matvecs, all outputs written
+    GGML_SYCL_FUSION_SITE_Q4_PREFIX,         // bits 1+4+8: write the residual and normalized activation
     GGML_SYCL_FUSION_SITE_COUNT,
 };
 
@@ -85,6 +86,8 @@ static inline const char * ggml_sycl_fusion_alias_site_name(ggml_sycl_fusion_ali
             return "router";
         case GGML_SYCL_FUSION_SITE_PROJECTIONS:
             return "Q4_K projections";
+        case GGML_SYCL_FUSION_SITE_Q4_PREFIX:
+            return "Q4_K residual and norm";
         case GGML_SYCL_FUSION_SITE_COUNT:
             break;
     }
