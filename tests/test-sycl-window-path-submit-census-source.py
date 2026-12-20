@@ -349,6 +349,9 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:concat.cpp:concat_T_sycl": (3, shortcut("CONCAT of contiguous sources, three launches")),
     "shortcut:concat.cpp:concat_T_sycl_non_cont": (1, shortcut("CONCAT of non-contiguous sources")),
     "shortcut:convert.cpp:convert_unary_nc_sycl": (1, shortcut("a non-contiguous type conversion (to_fp16_nc)")),
+    "shortcut:convert.cpp:convert_unary_sycl":
+        (1, "the Xe2 contiguous F32 to F16 activation event goes to dense_f16_record_conversion; "
+            "a second profiler wrapper would double count the dense path"),
     "shortcut:convert.cpp:dequant_q4_k_aos_f16":
         (1, "the Xe2 Q4_K AOS conversion returns its event to dequantize_row_q4_K_sycl for "
             "dense_f16_record_conversion; a wrap task leaves it to avoid double counting the dense path"),
