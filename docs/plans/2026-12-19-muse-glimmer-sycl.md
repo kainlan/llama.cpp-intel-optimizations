@@ -502,3 +502,71 @@ alignment boundaries. It passed on B50. The extended isolated check passed on bo
 including the 106,496-block projection. Both passed the five §1 Q4_K PP512 shapes and the
 §12 B70 capture matched §13 byte for byte. Mistral, GPT-OSS and Glimmer answers were
 unchanged. No Q8 improvement is claimed.
+
+### 17. Testing the remaining budget (47dv, j5jn)
+
+**PP512.** For the five batched (K,N) shapes in §1, compare the deterministic oneDNN
+primitive with and without the leading size-one dimension, both operand orders, and
+rank-two M tiles of 256 and 128. Same FP16 inputs and FP32 destination, no conversion.
+One warm-up, 16 balanced rounds; check every float and guards on the first and last
+iterations. Weight the medians by 102 gate/up, 51 down, 103 query/gate, 51 output and
+104 key/value calls. B70, guard VALID 0/0. The original descriptors cost 239.93 ms.
+Taking the fastest exact result per shape gives **232.50 ms**, including 191.88 ms for
+FFN alone. Even ignoring parity gives 223.48 ms. The faster M=256 down product changed
+1,834,849 floats. Reject these descriptor and tiling changes; these are estimates from
+synthetic GEMMs, not a limit on other algorithms.
+
+**TG.** Replay an eight-layer synthetic graph on B70 with Q, K, V, attention gate and
+FFN gate/up projections only. Change the two inputs per layer each round. Compare all
+389,120 output floats with separate quantization and matvecs; four warm-up and 48 balanced
+measured rounds, three replays per sample. The first probe attributed 6.70 µs/layer to
+reusing the Q8_1 input alone. With separate guarded output slices, grouping QKV and FFN
+gate/up saved a paired median 18.79 µs/layer (48/48 wins), about **0.98 ms/token** if
+all 52 layers qualify. Both guards VALID, post-throttle 1. Grouping the attention gate
+too gave 24.89 µs/layer but would move work across attention and the last-layer gather.
+Leave it separate. These projections exclude interleaved operators and recording costs.
+
+### 18. Grouped Q4_K decode (j5jn, 87be20f40a)
+
+For one-token Glimmer decode, schedule independent Q, K and V products before their
+consumers, before allocation. Packed weights and transformed branches keep the original
+schedule. During whole-graph recording on one Xe2 GPU, adjacent QKV or FFN gate/up products
+can share one quantization into the existing planned Q8_1 slot. Keep the ordinary AOS dot,
+separate output slices, and the graph's leases on device weights, compute and scratch.
+A mapped file is not evidence of residency. Reject missing, host, reordered or unready
+weights and overlapping outputs. No activation reuse across groups or replays.
+
+**Route check.** The first capture matched §13 but never grouped: the mapped source buffer
+failed the device-buffer check. With the resident weight lookup, the §12 B70 capture with
+`GGML_SYCL_GRAPH_DIAG=1` recorded 156 triples and 156 pairs across three recordings and
+30 full replays. All 40 rows matched §13 byte for byte. Run `test-sycl-q4-projections`
+to check both sizes on changed activations and output guards; passed on both devices.
+`GGML_SYCL_FUSION_MASK=0xff` disables grouped dispatch, not the builder's ordering.
+
+| §12 Q4 benchmark | PP512 before → after | TG128 before → after | Launch load | Peak backing |
+|---|---:|---:|---:|---:|
+| B70, 4 threads | 1171.48 → 1170.52 | 29.79 → 30.49 | 5.40 | 16.23 GiB |
+| B50, 16 threads | 204.69 → 202.38 | 9.57 → 9.44 | 5.75 | 15.57 GiB |
+
+Both after-runs VALID, throttle 0/0. B70 timed run: 104 projection alias checks, none
+declined. Decode saved **0.77 ms/token** in this comparison, reaching **74.8%** of peak,
+still 2.13 ms/token over budget. B50: fragmented split, no projection checks. No hybrid,
+prefill or Q8 gain claimed. Single observations, not baselines. Mistral stopped at 10,
+GPT-OSS gave the exact count line and Glimmer answered 42.
+
+**Joined norms (d9mt), not enabled.** Replay the §15 joined SLM body without quantization
+against two disjoint reference launches. Both outputs and guards matched in 336 cases:
+16 inputs × three pre-norm epsilons × seven placements (either output may reuse the
+activation or residual input, but outputs cannot overlap). B70, guard VALID 0/0. On 102
+pairs reusing disjoint buffers, four warm-ups, 48 balanced rounds and four replays per
+sample, median time fell from 877 to 620 µs (48/48 wins). This isolated result does not
+establish live-range eligibility or end-to-end savings.
+
+**Exact activation sums (eqja), not enabled.** Store four signed 16-bit sums per Q8_1
+block alongside the quantized input. Each sums the same eight signed bytes as a lane's
+two dot products against ones. Never substitute the rounded FP16 block sum. Using §17's
+replay protocol with the grouped §18 schedule, this saved a paired median 3.72 µs/layer
+(0.19 ms over 52 layers). A second mix of five down products plus one head saved 31.55 µs
+per mix; that is **not** the model's layer ratio. Both comparisons won 48/48 with exact
+outputs and guards, VALID 0/1. Neither establishes a 2.13 ms saving or justifies increasing
+the scratch plan. No production change.
