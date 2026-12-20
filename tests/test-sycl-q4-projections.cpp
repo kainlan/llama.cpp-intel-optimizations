@@ -82,15 +82,16 @@ static void check(sycl::queue & q, int count) {
 
 namespace ggml_sycl {
 uint64_t test_backend_graph_replay_count(ggml_backend_t backend);
+uint64_t test_decode_graph_key(ggml_backend_t backend, const ggml_cgraph * graph, uint64_t & structure);
 }
 
 // The kernel test above submits one executable directly. Exercise the backend's choice of executable
 // too: keep all slices live, swap equally shaped K/V weights, then change only V's destination offset.
-static void check_bindings() {
+static void check_bindings(bool pinned) {
     constexpr int k       = 6656;
     constexpr int n       = 256;
     auto *        weights = ggml_init({ 3 * ggml_tensor_overhead(), nullptr, true });
-    auto * ctx = ggml_init({ 24 * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(16, false), nullptr, true });
+    auto * ctx     = ggml_init({ 16 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true });
     auto * backend = ggml_backend_sycl_init(0);
     GGML_ASSERT(weights && ctx && backend);
     auto * x     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
@@ -111,18 +112,13 @@ static void check_bindings() {
         out[j] = ggml_mul_mat(ctx, w[j], act);
     }
     out[3] = ggml_mul_mat(ctx, w[1], act);
-    ggml_cgraph * graphs[2];
-    for (int i = 0; i < 2; ++i) {
-        graphs[i] = ggml_new_graph_custom(ctx, 16, false);
-        for (int j : { 0, 1, 2 + i }) {
-            ggml_set_output(out[j]);
-            ggml_build_forward_expand(graphs[i], out[j]);
-        }
-    }
-    auto * buft = ggml_backend_sycl_buffer_type(0);
-    auto * wb   = ggml_backend_alloc_ctx_tensors_from_buft(weights, buft);
-    auto * gb   = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
-    GGML_ASSERT(wb && gb);
+    auto * graph      = ggml_new_graph_custom(ctx, 16, false);
+    auto * buft       = ggml_backend_sycl_buffer_type(0);
+    auto * weight_buf = pinned ? ggml_backend_sycl_host_buffer_type() : buft;
+    auto * wb         = ggml_backend_alloc_ctx_tensors_from_buft(weights, weight_buf);
+    auto * gb         = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    GGML_ASSERT(wb && gb && ggml_backend_buffer_is_host(wb) == pinned);
+    std::fprintf(stderr, "Q4_K replay bindings: %s\n", ggml_backend_buffer_name(wb));
     ggml_backend_buffer_set_usage(wb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_buffer_set_usage(gb, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
     for (int j = 0; j < 3; ++j) {
@@ -137,10 +133,34 @@ static void check_bindings() {
     }
     std::vector<float> values(k, 1.f);
     ggml_backend_tensor_set(scale, values.data(), 0, ggml_nbytes(scale));
-    bool ok = true;
+    bool     ok        = true;
+    uint64_t structure = 0;
+    uint64_t previous  = 0;
     for (int stage = 0; stage < 3 && ok; ++stage) {
         if (stage == 1) {
             std::swap(out[1]->src[0], out[2]->src[0]);
+        }
+        // Build after the swap: otherwise the moved-output graph has a duplicate weight and one
+        // fewer leaf, so a purely structural key would miss without checking the destination.
+        ggml_graph_clear(graph);
+        for (int j : { 0, 1, stage == 2 ? 3 : 2 }) {
+            ggml_set_output(out[j]);
+            ggml_build_forward_expand(graph, out[j]);
+        }
+        GGML_ASSERT(graph->n_nodes == 10 && graph->n_leafs == 5);
+        uint64_t   shape = 0;
+        const auto key   = ggml_sycl::test_decode_graph_key(backend, graph, shape);
+        if (stage > 0 && (shape != structure || key == previous)) {
+            std::fprintf(stderr, "stage=%d structure changed or binding key did not change\n", stage);
+            ok = false;
+            break;
+        }
+        structure = shape;
+        previous  = key;
+        // Without a model placement plan SYCL_Host runs the CPU fallback. Test its actual key,
+        // not a synthetic CPU execution pretending to be a recording of a resident device weight.
+        if (pinned) {
+            continue;
         }
         const auto before = ggml_sycl::test_backend_graph_replay_count(backend);
         for (int pass = 0; pass < 5 && ok; ++pass) {
@@ -151,7 +171,7 @@ static void check_bindings() {
             for (int j : { 1, 2, 3 }) {
                 ggml_backend_tensor_set(out[j], values.data(), 0, ggml_nbytes(out[j]));
             }
-            GGML_ASSERT(ggml_backend_graph_compute(backend, graphs[stage == 2]) == GGML_STATUS_SUCCESS);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
             const auto replays = ggml_sycl::test_backend_graph_replay_count(backend) - before;
             if ((pass == 0 && replays != 0) || (pass == 4 && replays == 0)) {
                 std::fprintf(stderr, "stage=%d pass=%d unexpected replays=%llu\n", stage, pass,
@@ -190,7 +210,8 @@ int main() try {
             sycl::queue q(device, sycl::property::queue::in_order{});
             check(q, 2);
             check(q, 3);
-            check_bindings();
+            check_bindings(false);
+            check_bindings(true);
             std::puts("Q4_K projection replay: PASS");
             return 0;
         }

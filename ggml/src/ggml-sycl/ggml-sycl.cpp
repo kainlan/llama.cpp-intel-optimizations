@@ -128079,6 +128079,13 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
                                                                                bool     is_decode_phase) {
     ggml_backend_sycl_context::sycl_exec_graph_key key;
 
+    // Match the owners recognized by moe_segment_buffer_identity, including pinned loader buffers
+    // and the host-compute and CPU-offload variants of the SYCL buffer context.
+    const auto sycl_storage = [](ggml_backend_buffer_t buffer) {
+        return buffer && (ggml_backend_buffer_has_sycl_context(buffer) || ggml_sycl_buffer_is_mapped(buffer) ||
+                          buffer->iface.free_buffer == ggml_backend_sycl_host_buffer_free_buffer);
+    };
+
     // Whole-graph replay captures bindings, not just shapes. Check them even when recording declines
     // a fusion: the ordinary projection also captures its operands. Keyed MoE slots have their own key.
     const bool dot4        = ggml_sycl_f16_dot4_mode() != f16_dot4_mode::off;
@@ -128093,16 +128100,14 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
             const auto * w = node->src[0];
             if (projections && w->type == GGML_TYPE_Q4_K && ggml_nrows(node) == 1) {
                 mix(i);
-                // A mapped tensor names a cached weight, not the address the kernel reads. Its lease
-                // keeps that entry alive but cannot detect a later swap of equal-shaped K/V or gate/up.
-                if (w->extra && ggml_sycl_tensor_is_weight(w) &&
-                    (ggml_backend_buffer_is_sycl(w->buffer) || ggml_sycl_buffer_is_mapped(w->buffer))) {
+                // A host or mapped tensor may name a cached weight, not the address the kernel reads.
+                // A lease keeps that entry alive but cannot detect a later swap of equal-shaped K/V or gate/up.
+                if (w->extra && ggml_sycl_tensor_is_weight(w) && sycl_storage(w->buffer)) {
                     mix(ggml_sycl::detail::cache_id_hash{}(ggml_backend_sycl_get_weight_cache_key(w, ctx.device)));
                 }
                 // Different slices of one compute slab share the same owner. Never key by a raw address.
                 for (const ggml_tensor * t : { node->src[0], node->src[1], cgraph->nodes[i] }) {
-                    if (!t->data || !t->buffer ||
-                        (!ggml_backend_buffer_is_sycl(t->buffer) && !ggml_sycl_buffer_is_mapped(t->buffer))) {
+                    if (!t->data || !sycl_storage(t->buffer)) {
                         mix(0);
                         continue;
                     }
@@ -128133,6 +128138,13 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
     key.is_decode  = is_decode_phase;
     return key;
 }
+
+namespace ggml_sycl {
+uint64_t test_decode_graph_key(ggml_backend_t backend, const ggml_cgraph * graph, uint64_t & structure) {
+    structure = ggml_sycl_graph_signature(graph);
+    return sycl_exec_graph_make_key(*test_get_backend_ctx(backend), graph, structure, true).graph_hash;
+}
+}  // namespace ggml_sycl
 
 static const char * sycl_exec_graph_miss_reason(const ggml_backend_sycl_context &                      ctx,
                                                 const ggml_backend_sycl_context::sycl_exec_graph_key & key) {
