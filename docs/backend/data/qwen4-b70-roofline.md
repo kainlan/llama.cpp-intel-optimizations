@@ -387,6 +387,26 @@ Local evidence: `.codescout/measurements/woon-model-cc46f6db33/` (`SHA256SUMS` S
 `be9fbbcd89c1`); run `sha256sum -c SHA256SUMS` and `python3 -B audit.py` there with the reference
 archives present.
 
+### Bounded serial versus tiled DOT4: model-free pass, live reference failed
+
+At `1c122b28a7`, the private model-free B70 pair matched all 219,152,384 output bytes (28 complete
+outputs over 30 graphs per process). The 131,074 serial versus 66 tiled prompt submissions include
+two deliberately interrupted prefixes. Each process held 8 MiB once without in-op growth. These
+counts are not latency measurements. Local evidence: `.codescout/measurements/x5ms-1c122b28a7/`
+(`SHA256SUMS` prefix `42f57e0dc48e`).
+
+The new **serial** `layers` reference failed on prediction 3 against the historical plain logits.
+Predictions 1 and 2 matched all 248,320 logits each and selected IDs 198 and 5236. The archive's
+third argmax is 524. Both sides take the first maximum, so identical logits could not have produced
+this rejection. The failed row was not written; its actual ID and differing bits are unknown.
+
+Both placement frames matched at 1,048,576-token capacity, with 6,604 device expert triplets and ten
+host KV layers. After warmup, the four prompt calls submitted 8,192 one-channel GEMMs each. The
+8 MiB scratch allocation did not grow. These checks do not identify the source of the logit drift.
+There is no accepted reference, tiled model replay, route comparison or speed result for this pair.
+Local failed evidence: `.codescout/measurements/woon-layers-1c122b28a7/` (`SHA256SUMS` prefix
+`b57977670495`). Do not reuse the partial rows as a reference.
+
 ### Raw indexer pools: offline scheduler experiment only
 
 `LLAMA_QWEN4_PACK_KPOOL=1` selects a single-sequence Qwen4Exp experiment with KQV offload. Unset it

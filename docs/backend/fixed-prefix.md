@@ -218,14 +218,19 @@ target embeds a private SYCL backend. It takes six positional arguments: a fresh
 directory, `-` or an independently reviewed reference directory, `serial-reference` or `tiled-replay`,
 the grouped manifest, the plain wallref rows and the prompt file. It fixes `layers` mode and the
 common arguments internally. Unlike the ordinary CLI it rejects a changed historical prediction or
-logit row before proceeding. `dot4.json` is written only after context and model destruction, the
+logit row before proceeding. On drift it reports the zero-based step, expected and actual greedy IDs,
+and the first differing vocabulary index and FP32 bit patterns (or `logits=equal` for ID-only drift).
+The failed row is not written. `dot4.json` is written only after context and model destruction, the
 backend shutdown and final failure-latch check. A manifest without that file is not a valid arm.
 Run each arm in a fresh process after its own checks. No automated retries.
 
 Offline (no model or device), `test-q4r-history` takes only the last three files. The Python gates
 are cumulative: `scripts/check-q4r-projection.py` checks history and traced data, while
 `scripts/check-q4r-receipt.py` also checks the private witness, plan, raw prompt submissions,
-executor summary, scratch and guard. Run the latter first for the reference alone:
+executor summary, scratch and guard. The live log must start its DOT4 records with the two-token
+warmup (graph 1, 8,192 channels, 131,072 bytes, not recording). This runs before witness binding:
+it is neither a prompt tile nor one of the 131 traced calls. Run the latter checker first for the
+reference alone:
 
 ```bash
 python3 scripts/check-q4r-receipt.py --ra16 "$RA16_JSON" --wallref "$PLAIN_ROWS" \
