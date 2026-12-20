@@ -1,6 +1,6 @@
 # Fixed-prefix Qwen diagnosis (9ob1, yky5)
 
-Use `test-fixed-prefix` for a **new, authorized diagnostic**, not a benchmark or a rerun of
+Use `test-fixed-prefix` for a **new diagnostic**, not a benchmark or a rerun of
 [the placement survey](data/qwen38-matched-1ab0542510.md). The probe loads one model once.
 It tokenizes the raw prompt like non-conversation completion, takes the lowest-ID raw FP32
 argmax (no sampler, penalties, grammar or text round trip), and records through EOG or cap.
@@ -10,6 +10,10 @@ terminal EOG. A later step is conditional on the reference history, not free gen
 This cannot recover the original run's logits, prove ordinary completion parity or qualify speed.
 
 ## Lead only: one arm per invocation
+
+The lead session runs hardware tests without asking the user for permission. Before each arm,
+check [the repository safety rules](../../CLAUDE.md#running-tests) and the evidence below.
+Proceed when they pass. A failed check blocks that run; a prior pass never replaces a fresh check.
 
 Build `./scripts/sycl-build.sh test-fixed-prefix` per the repository build protocol. Use a clean
 shell, source `/opt/intel/oneapi/setvars.sh --force`, and follow the full
@@ -61,8 +65,8 @@ A query failure is not zero device work. This report does not establish wall cov
 In Bash, initialize `Q38`, `Q4` and `D` as in the linked contract. Create one fresh
 `RUN=$(codescout scratch new measure --owner lead --name fixed-prefix)` per diagnostic pair.
 Choose the reference or replay assignment below independently. Retain the reference between
-arms; inspect it, require valid logs/exit, and obtain authorization for the distinct replay
-before invoking it. Use no other overrides.
+arms. Validate the reference, logs and exit status before running the distinct replay.
+Use no other overrides.
 
 ```bash
 # 9ob1: B70 default vs spread only; expected 4065 input, ctx 262144, batch 2048 / auto 512.
@@ -173,9 +177,9 @@ collect separate matched route evidence. None of these checks qualifies speed.
 
 ### Model-free Q4R prerequisite (`hgx4`)
 
-`test-q4r-dot4-device` is a manual Linux target, not a CTest, benchmark or authorization to run.
+`test-q4r-dot4-device` is a manual Linux target, not a CTest or benchmark.
 It does **not** load Qwen. The existing `test-sycl-f16-dot4 --check-ple` checks a different control
-(`capture` versus `tiled`). Here the same private binary must run in two fresh, separately authorized
+(`capture` versus `tiled`). Here the same private binary must run in two fresh, separately guarded
 B70 processes. Each needs lead supervision, global `GPU.lock`, normal pre/postflight, the backing
 monitor and a VALID bench guard per [host safety](sycl-host-safety.md). No recovery override,
 automatic second arm, retry, or model launch. Stop on any discrepancy, including a skip.
@@ -209,14 +213,14 @@ placement, expert routes, 1M-context behavior or speed.
 ### Private Q4R carrier and offline review
 
 The [isolated DOT4 control](../plans/2026-12-20-q4r-isolated-dot4-control.md) is a correctness
-experiment, **not a benchmark or permission to run**. The manual Linux `test-q4r-fixed-prefix`
+experiment, **not a benchmark**. The manual Linux `test-q4r-fixed-prefix`
 target embeds a private SYCL backend. It takes six positional arguments: a fresh absolute output
 directory, `-` or an independently reviewed reference directory, `serial-reference` or `tiled-replay`,
 the grouped manifest, the plain wallref rows and the prompt file. It fixes `layers` mode and the
 common arguments internally. Unlike the ordinary CLI it rejects a changed historical prediction or
 logit row before proceeding. `dot4.json` is written only after context and model destruction, the
 backend shutdown and final failure-latch check. A manifest without that file is not a valid arm.
-The two invocations would require **separate decisions and fresh processes**. No automated retries.
+Run each arm in a fresh process after its own checks. No automated retries.
 
 Offline (no model or device), `test-q4r-history` takes only the last three files. The Python gates
 are cumulative: `scripts/check-q4r-projection.py` checks history and traced data, while

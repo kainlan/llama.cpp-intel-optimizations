@@ -1,7 +1,7 @@
 # Q4R: isolate the bounded DOT4 control
 
 Design review `llama.cpp-giib` for `woon` and `31oy`. Source baseline `0c5ee778ce`.
-This is a proposed correctness experiment, not permission to load a model, a benchmark or a default change.
+This is a correctness experiment, not a benchmark or a default change.
 
 ## Decision
 
@@ -10,7 +10,7 @@ Give it two immutable roles: a greedy `layers` reference with one channel per on
 `layers` replay with 2,048 channels per GEMM. Both use the tiled planner, the same 8 MiB activation
 reservation and the same decode path. Change only the batch width of the four large prompt PLE calls.
 
-This design needs **two distinct, separately authorized diagnostics**, one model load in each fresh
+The lead session runs **two distinct, separately guarded diagnostics**, one model load in each fresh
 process. It does not meet a one-load-total constraint. Follow the [fixed-prefix protocol](../backend/fixed-prefix.md)
 and [host safety rules](../backend/sycl-host-safety.md): no automatic second invocation, repeat, retry,
 loop or model-loading CTest. Reuse compatible evidence first. If either diagnostic is not admitted as
@@ -153,15 +153,15 @@ capture, no late failure through teardown, both exit codes and the external guar
    library hashes, two ordered shards, prompt bytes and IDs, B70, driver, cache policy, instrumentation,
    seed 42, greedy, warmup, 4/16 threads, batch 2,048, ubatch 512, native 1,048,576 context, 40 layers,
    256 experts, eight ranks, vocabulary 248,320. No swap, spread, forced offload or shorter context.
-2. **Reference only if approved.** Run one fresh greedy `layers` capture, `replay=false`. Require
+2. **Reference after the host and model-free checks pass.** Run one fresh greedy `layers` capture, `replay=false`. Require
    1,766 prompt tokens and 128 predictions, no early EOG. Validate each step against the saved plain
    history before admitting the next: compare the lowest-ID argmax and raw vocabulary prefix of each
    traced row, not whole traced files against plain. The 127,139,840 projected bytes must match the
    [historical digest](../backend/fixed-prefix.md#historical-b70-grouped-control-ra16) and verified
    `wallref` bytes; compare target IDs and prompt to `ra16`. Use the archived 16-thread settings for
    identity, not `wallref`'s 4-thread manifest. The plain archive has no routes. Never relabel it.
-   Validate and archive all evidence after teardown. **Stop here for independent review.**
-3. **Replay only by separate authorization.** With a fresh process and custody, read the genuine
+   Validate and archive all evidence after teardown. Get an independent offline review of the receipt.
+3. **Replay after that review and a fresh preflight pass.** With a fresh process and custody, read the genuine
    reference, `replay=true`. Feed its 127 preceding greedy IDs, never candidate IDs. Because the
    reference was checked against history, this forces the same history without changing the v1
    manifest contract. Verify the replay's own predictions and projected logits independently.
@@ -187,7 +187,7 @@ For any later device work the lead follows the [execution gates](2026-12-19-qwen
 under fresh global GPU custody, normal pre/postflight, backing checks and `bench-guard` for each
 payload. Require recovery, VALID and no skip, fault, reset or throttle. The protocol has no retry edge.
 
-## Before a model request
+## Before loading the model
 
 - **Host prerequisites:** both `9hqy` and `dgc3` must pass. For the link proof, build the private closure and ordinary controls. Run
   `python3 tests/test-sycl-private-carrier-linkage.py "$PRIVATE_BINARY"`, inspect the complete link
