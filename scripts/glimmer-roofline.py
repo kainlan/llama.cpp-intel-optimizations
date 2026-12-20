@@ -134,7 +134,10 @@ def roofline(work, gbps, fp16_tflops):
     memory = gbps * 1e9 * work['tokens'] / work['useful_bytes']
     compute = fp16_tflops * 1e12 * work['tokens'] / work['useful_ops']
     peak = min(memory, compute)
-    return {'memory_tps': memory, 'fp16_equivalent_tps': compute, 'roof_tps': peak, 'target_80_tps': 0.8 * peak}
+    target = 0.8 * peak
+    if not math.isfinite(memory) or not math.isfinite(compute) or target == 0:
+        raise ValueError('hardware peaks outside supported rate range')
+    return {'memory_tps': memory, 'fp16_equivalent_tps': compute, 'roof_tps': peak, 'target_80_tps': target}
 
 
 def prompt_budget(weights, gbps, fp16_tflops):
@@ -146,6 +149,9 @@ def prompt_budget(weights, gbps, fp16_tflops):
     work = phase(weights, 512)
     seconds = work['tokens'] / roofline(work, gbps, fp16_tflops)['target_80_tps']
     batched = weights['linear_mac_per_row'] - weights['after_gather_mac_per_row']
+    # The FFN denominator has the largest time multiplier in this report.
+    if not math.isfinite(seconds * 1e12):
+        raise ValueError('hardware peaks outside supported prompt budget range')
     return {
         'target_ms': seconds * 1e3,
         'batched_linear_weights': batched,
@@ -243,6 +249,12 @@ class SelfTest(unittest.TestCase):
             path.write_bytes(b'GGUF')
             with self.assertRaisesRegex(ValueError, 'truncated'):
                 read_weights(path)
+
+    def test_peak_range(self):
+        weights = inventory(self.tensors)
+        for gbps, fp16 in [(1e308, 1e308), (608, 1e308), (1e308, 85), (5e-324, 85), (608, 1e-300)]:
+            with self.subTest(gbps=gbps, fp16=fp16), self.assertRaisesRegex(ValueError, 'range'):
+                prompt_budget(weights, gbps, fp16)
 
     def test_bad_peaks(self):
         self.assertEqual(CARDS['B70'], (608, 183.5008, 367))
