@@ -49,6 +49,8 @@ static test_graph make_graph(const std::vector<size_t> & input_bytes) {
     for (size_t bytes : input_bytes) {
         ggml_tensor * x = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, (int64_t) (bytes / 4));
         ggml_set_input(x);
+        // Keep the inputs live: ADD may otherwise reuse a zero-offset view and hide the second chunk.
+        ggml_set_output(x);
         g.inputs.push_back(x);
         if (!acc) {
             acc = x;
