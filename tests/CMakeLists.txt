@@ -487,6 +487,21 @@ llama_build(test-fusion.cpp)
 llama_build(test-fixed-prefix.cpp)
 llama_build_and_test(test-fixed-prefix-routes.cpp LABEL "host")
 
+# Do not use llama_build: this probe must neither install nor link llama-common.
+if (TARGET llama-common-q4r)
+    add_executable(test-q4r-fixed-prefix EXCLUDE_FROM_ALL test-fixed-prefix.cpp)
+    target_compile_features(test-q4r-fixed-prefix PRIVATE cxx_std_17)
+    target_compile_definitions(test-q4r-fixed-prefix PRIVATE GGML_SYCL_Q4R_PRIVATE=1)
+    target_link_libraries(test-q4r-fixed-prefix PRIVATE llama-common-q4r ggml-sycl-private-fixtures)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_custom_command(TARGET test-q4r-fixed-prefix POST_BUILD
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-private-carrier-linkage.py
+                    $<TARGET_FILE:test-q4r-fixed-prefix>
+            VERBATIM)
+    endif()
+endif()
+
 # Gates the results table of test-llama-archs against the log output it shares a stream with
 # (llama.cpp-to9m). Registered unconditionally and outside the block above: it drives the
 # emitter in test-archs-table.h directly, so it loads no model, touches no device, and

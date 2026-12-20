@@ -63,8 +63,6 @@ set_target_properties(llama PROPERTIES
     VERSION ${LLAMA_VERSION_BASE}
     SOVERSION ${LLAMA_VERSION_MAJOR}
     MACHO_CURRENT_VERSION 0 # keep macOS linker from seeing oversized version number
-    UNITY_BUILD ON
-    UNITY_BUILD_BATCH_SIZE 16
 )
 
 # exclude non-model sources from unity build
@@ -73,15 +71,30 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
-target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
-target_include_directories(llama PUBLIC ../include)
-target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
-
 find_package(Threads REQUIRED)
-target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+function(llama_configure_core target backend)
+    set_target_properties(${target} PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 16)
+    target_include_directories(${target} PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+    target_include_directories(${target} PUBLIC ../include)
+    target_compile_features   (${target} PRIVATE cxx_std_17) # don't bump
+    target_link_libraries(${target} PUBLIC ${backend} PRIVATE Threads::Threads)
+    if (BUILD_SHARED_LIBS)
+        set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endif()
+endfunction()
 
+llama_configure_core(llama ggml)
 if (BUILD_SHARED_LIBS)
-    set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
     target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
+endif()
+
+# Use the same model unity batches, but not the production dispatcher's DSO
+# closure. Only the executable embeds the SYCL backend objects.
+if (LLAMA_BUILD_TESTS AND LLAMA_BUILD_COMMON AND TARGET ggml-sycl-private-fixtures AND GGML_SYCL_F16)
+    get_target_property(_llama_sources llama SOURCES)
+    add_library(llama-q4r STATIC EXCLUDE_FROM_ALL ${_llama_sources})
+    llama_configure_core(llama-q4r ggml-private-test-registry)
+    target_link_libraries(llama-q4r PUBLIC ggml-cpu)
+    target_compile_definitions(llama-q4r PUBLIC GGML_USE_CPU GGML_SYCL_F16)
 endif()
