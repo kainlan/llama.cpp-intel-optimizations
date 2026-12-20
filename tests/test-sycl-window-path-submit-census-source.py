@@ -349,6 +349,9 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:concat.cpp:concat_T_sycl": (3, shortcut("CONCAT of contiguous sources, three launches")),
     "shortcut:concat.cpp:concat_T_sycl_non_cont": (1, shortcut("CONCAT of non-contiguous sources")),
     "shortcut:convert.cpp:convert_unary_nc_sycl": (1, shortcut("a non-contiguous type conversion (to_fp16_nc)")),
+    "shortcut:convert.cpp:dequant_q4_k_aos_f16":
+        (1, "the Xe2 Q4_K AOS conversion returns its event to dequantize_row_q4_K_sycl for "
+            "dense_f16_record_conversion; a wrap task leaves it to avoid double counting the dense path"),
     "shortcut:convert.cpp:dequantize_block_sycl": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_mxfp4_soa_to_fp16_rowmajor":
         (1, shortcut("an MXFP4 dequantize to f16; " + NO_MXFP4)),
@@ -367,6 +370,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:convert.cpp:dequantize_row_q6_K_sycl_reorder_event": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_q8_0_coalesced_rowmajor": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_q8_0_soa_to_fp16_rowmajor": (1, shortcut(DEQUANT)),
+    "shortcut:convert.cpp:ggml_sycl_dequant_q8_0_window_to_fp16":
+        (1, "the Q8_0 SOA window helper records its own dense_f16_record_conversion event; " + TEST_ENTRY),
     "shortcut:convert.cpp:reorder_mxfp4_aos_to_soa_sycl":
         (1, "an AOS to SOA weight reorder (reorder_aos_to_soa_device); " + WEIGHT_LAYOUT),
     "shortcut:convert.cpp:reorder_q4_0_aos_to_soa_sycl":

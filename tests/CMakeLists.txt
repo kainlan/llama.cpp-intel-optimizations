@@ -793,6 +793,18 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     endif()
 endif()
 
+# Exercise the real Q4_K AOS converter, including its aligned Xe2 path and scalar-reference checks.
+if (GGML_SYCL AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-sycl-q4-k-f16.cpp LABEL "sycl quant gpu-serial" LINK ggml-sycl)
+    target_include_directories(test-sycl-q4-k-f16 PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src ${CMAKE_SOURCE_DIR}/ggml/include)
+    target_compile_options(test-sycl-q4-k-f16 PRIVATE "-fsycl")
+    target_link_options(test-sycl-q4-k-f16 PRIVATE "-fsycl")
+    set_tests_properties(test-sycl-q4-k-f16 PROPERTIES
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77)
+endif()
+
 # SOA MXFP4 -> WOQ repack kernel device test (perf-recovery epic, track C,
 # llama.cpp-8rug): the production repack_mxfp4_soa_to_woq (ggml-sycl/convert.
 # cpp/.hpp) must reproduce a CPU reference of the nibble de-interleave +

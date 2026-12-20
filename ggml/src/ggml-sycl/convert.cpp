@@ -5,6 +5,7 @@
 #include "dense-f16-profile.hpp"
 #include "dequantize.hpp"
 #include "dmmv-coalesced-q4-0-layout.hpp"
+#include "gpu-arch.hpp"
 #include "mem-handle.hpp"
 #include "mem-ops.hpp"
 #include "presets.hpp"
@@ -259,11 +260,65 @@ static void dequantize_row_q4_1_sycl(const void * vx, dst_t * y, const int64_t k
     }
 }
 
+#if GGML_SYCL_ESIMD_DEQUANT_AVAILABLE && QK_K == 256
+class dequant_q4_k_aos_f16_kernel;
+
+// One Xe2 thread owns a complete superblock. Load its header once, then unpack
+// the four 32-byte runs without staging the scales in local memory.
+static sycl::event dequant_q4_k_aos_f16(sycl::queue & queue, const void * vx, sycl::half * y, size_t nb) {
+    static_assert(sizeof(block_q4_K) == 144 && offsetof(block_q4_K, scales) == 4 && offsetof(block_q4_K, qs) == 16);
+    const auto * words = static_cast<const uint32_t *>(vx);
+    return queue.parallel_for<dequant_q4_k_aos_f16_kernel>(
+        sycl::nd_range<1>(nb, 4), [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+            using namespace esimd;
+            const size_t block = item.get_global_linear_id();
+            const auto * src   = words + block * (sizeof(block_q4_K) / sizeof(uint32_t));
+            auto         meta  = block_load<uint32_t, 4>(src);
+            auto         data  = block_load<uint32_t, 32>(src + 4);
+            auto         dm    = meta.bit_cast_view<sycl::half>();
+            auto         bytes = data.bit_cast_view<uint8_t>();
+            const float  d     = sycl::half(dm[0]);
+            const float  dmin  = sycl::half(dm[1]);
+
+            simd<sycl::half, QK_K> out;
+#    pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                // The upper groups borrow two high bits from the lower groups' metadata.
+                const int      shift = 8 * (g % 4);
+                const uint32_t a     = meta[1] >> shift;
+                const uint32_t b     = meta[2] >> shift;
+                const uint32_t c     = meta[3] >> shift;
+                const float    scale = d * (g < 4 ? a & 63 : ((a & 192) >> 2) | (c & 15));
+                const float    bias  = dmin * (g < 4 ? b & 63 : ((b & 192) >> 2) | ((c >> 4) & 15));
+
+                const simd<uint8_t, 32> packed = bytes.select<32, 1>(32 * (g / 2));
+                const simd<uint8_t, 32> codes  = (packed >> (4 * (g % 2))) & 15;
+                // Round once after the same FP32 affine transform as dequantize_q4_K_common.
+                const simd<float, 32>   values = simd<float, 32>(codes) * scale - bias;
+                out.select<32, 1>(32 * g)      = simd<sycl::half, 32>(values);
+            }
+            block_store<sycl::half, QK_K>(y + block * QK_K, out);
+        });
+}
+#endif
+
 template <typename dst_t>
 static void dequantize_row_q4_K_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
     {
         dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+#if GGML_SYCL_ESIMD_DEQUANT_AVAILABLE && QK_K == 256
+        if constexpr (std::is_same_v<dst_t, sycl::half>) {
+            // Limit the block transfers to large, aligned AOS conversions with complete workgroups.
+            if (nb >= 65536 && nb % 4 == 0 && k % QK_K == 0 &&
+                (reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(y)) % 16 == 0 &&
+                ggml_sycl::family_from_device(stream->get_device()) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE) {
+                const auto event = dequant_q4_k_aos_f16(*stream, vx, y, nb);
+                ggml_sycl::dense_f16_record_conversion(stream, event, vx);
+                return;
+            }
+        }
+#endif
 
         const auto event = stream->submit([&](sycl::handler & cgh) {
             sycl::local_accessor<uint8_t, 1> scale_local_acc(sycl::range<1>(12), cgh);
