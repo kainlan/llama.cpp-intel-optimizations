@@ -5395,6 +5395,49 @@ static void mul_mat_vec_q3_K_q8_1_sycl(const void *    vx,
     }
 }
 
+// Same eight products per nibble and lane as vec_dot_q4_K_q8_1_common. On G31, using
+// scalar packed operands doubled the number of native DP4As in the AOT kernel.
+// The rounded ds[1] is not a substitute for the two integer partial sums.
+static __dpct_inline__ float mmvq_q4_k_aos_dot(const void * __restrict__ vx,
+                                               const block_q8_1 * __restrict__ y,
+                                               const int & iqs) {
+    static_assert(QK_K == 256 && QK8_1 == 32 && QI4_K == 32 && VDR_Q4_K_Q8_1_MMVQ == 2);
+    const auto & x    = *static_cast<const block_q4_K *>(vx);
+    const int    pair = iqs / 8;
+    const int    part = (iqs / 2) % 4;
+    const auto * rhs  = y + 2 * pair;
+
+    // Two adjacent 6-bit scales and minima. Pairs 2 and 3 take their
+    // high bits from the first eight bytes and low nibbles from the last four.
+    const uint8_t * s = x.scales + 2 * (pair % 2);
+    uint16_t        lo, mid, hi;
+    std::memcpy(&lo, s, 2);
+    std::memcpy(&mid, s + 4, 2);
+    std::memcpy(&hi, s + 8, 2);
+    const int scale = pair < 2 ? lo & 0x3f3f : (hi & 0x0f0f) | ((lo & 0xc0c0) >> 2);
+    const int bias  = pair < 2 ? mid & 0x3f3f : ((hi >> 4) & 0x0f0f) | ((mid & 0xc0c0) >> 2);
+
+    int dot0 = 0, dot1 = 0, sum0 = 0, sum1 = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int offset = 4 * part + 16 * i;
+        int       a, b;
+        uint32_t  q;
+        std::memcpy(&a, rhs[0].qs + offset, 4);
+        std::memcpy(&b, rhs[1].qs + offset, 4);
+        std::memcpy(&q, x.qs + 32 * pair + offset, 4);
+        sum0 = dpct::dp4a(0x01010101, a, sum0);
+        sum1 = dpct::dp4a(0x01010101, b, sum1);
+        dot0 = dpct::dp4a(int(q & 0x0f0f0f0fu), a, dot0);
+        dot1 = dpct::dp4a(int((q >> 4) & 0x0f0f0f0fu), b, dot1);
+    }
+    const float d0  = rhs[0].ds[0];
+    const float d1  = rhs[1].ds[0];
+    const float dot = d0 * (dot0 * (scale & 63)) + d1 * (dot1 * (scale >> 8));
+    const float sub = d0 * (sum0 * (bias & 63)) + d1 * (sum1 * (bias >> 8));
+    return float(x.dm[0]) * dot - float(x.dm[1]) * sub;
+}
+
 static void mul_mat_vec_q4_K_q8_1_sycl(const void *    vx,
                                        const void *    vy,
                                        float *         dst,
@@ -5415,7 +5458,7 @@ static void mul_mat_vec_q4_K_q8_1_sycl(const void *    vx,
             cgh.parallel_for<mmvq_kernel_name<GGML_TYPE_Q4_K>>(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    mul_mat_vec_q<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1>(
+                    mul_mat_vec_q<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, mmvq_q4_k_aos_dot>(
                         vx, vy, dst, ncols, nrows, item_ct1, fused_add, fused_add_ne0, fused_add_nb0,
                         fused_add_row_base);
                 });
