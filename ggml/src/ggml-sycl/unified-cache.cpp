@@ -62,9 +62,11 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
@@ -6300,8 +6302,10 @@ static std::shared_ptr<const zero_alloc_snapshot> zero_alloc_capture(int device,
             }
         }
         return result;
-    } catch (...) {
-        return {};  // A failed diagnostic must not bypass the check, including mode 2's abort.
+    } catch (const std::bad_alloc &) {
+        return {};  // Losing the snapshot must not bypass the check, including mode 2's abort.
+    } catch (const std::system_error &) {
+        return {};  // A cache, registry or scratch lock failed.
     }
 }
 
