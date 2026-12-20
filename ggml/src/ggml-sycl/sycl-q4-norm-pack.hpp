@@ -2,8 +2,8 @@
 
 #include "ggml-sycl/common.hpp"
 
-// Caller checks one full 6656-wide row, SG32 and exact aliases only. The two
-// float outputs are distinct; either may reuse x or skip. Keep ncols runtime
+// Caller checks one full 6656-wide row, SG32 and distinct float outputs.
+// Only normalized may partially overlap skip (see below). Keep ncols runtime
 // for both divisors to match rms_norm_mul_registers rounding.
 static inline void ggml_sycl_q4_norm_pack(sycl::queue & q,
                                           const float * x,
@@ -63,6 +63,8 @@ static inline void ggml_sycl_q4_norm_pack(sycl::queue & q,
                     residual[col] = v[j];
                 }
             }
+            // The workgroup barrier in scale also orders global skip reads
+            // before normalized stores. The alias gate relies on one group.
             const float pre_scale = scale(32, pre_eps);
 #pragma unroll
             for (int j = 0; j < count; ++j) {

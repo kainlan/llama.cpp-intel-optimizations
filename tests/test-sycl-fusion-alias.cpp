@@ -512,6 +512,46 @@ int main() {
                   prefix.residual == residual && prefix.normalized == norm && prefix.post_eps == 1e-8f &&
                   prefix.pre_eps == 1e-5f,
               "wrong prefix operands");
+        ggml_sycl_fusion_operand writes[] = {
+            { residual, at(hi),   true },
+            { norm,     at(base), true }
+        };
+        ggml_sycl_fusion_operand reads[] = {
+            { x,    at(hi),  true  },
+            { skip, at(lo),  true  },
+            { post, at(far), false },
+            { pre,  at(vec), false }
+        };
+        auto verdict = [&]() {
+            return ggml_sycl_q4_prefix_alias_check(writes, 2, reads, 4).verdict;
+        };
+        for (int delta : { -26620, -8192, -4, 4, 8192, 26620 }) {
+            writes[1].ptr = at(lo + delta);
+            CHECK(ggml_sycl_fusion_alias_check(writes, 2, reads, 4).verdict == GGML_SYCL_FUSION_ALIAS_OVERLAP,
+                  "ordinary kernels cannot reuse shifted skip");
+            CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_SAFE, "one group consumes skip before the final store");
+            for (int j : { 0, 2, 3 }) {
+                const auto saved = reads[j].ptr;
+                reads[j].ptr     = at(lo);
+                CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_OVERLAP, "a second conflict must still decline");
+                reads[j].ptr = saved;
+            }
+        }
+        writes[1].ptr = at(base);
+        writes[0].ptr = at(lo + 22000);
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_OVERLAP, "residual races a shifted skip");
+        writes[0].ptr = at(lo);
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_OVERLAP, "partial overlap of live outputs");
+        writes[0].ptr = at(base);
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_INPLACE, "identical live outputs");
+        writes[0].ptr = at(hi);
+        reads[1].ptr  = nullptr;
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_UNRESOLVED, "unresolved skip");
+        reads[1].ptr = at(lo);
+        reads[1].t   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3328, 2);
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_OVERLAP, "shifted skip needs a single matching row");
+        CHECK(ggml_sycl_q4_prefix_alias_check(writes, 2, reads, 3).verdict == GGML_SYCL_FUSION_ALIAS_UNRESOLVED,
+              "incomplete prefix");
         proj->src[1] = residual;
         CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "projection must use final multiply");
         proj->src[1] = norm;

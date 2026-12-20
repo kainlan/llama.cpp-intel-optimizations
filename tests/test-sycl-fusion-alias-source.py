@@ -67,7 +67,6 @@ FUNCTION_PINS = {
     "GGML_SYCL_FUSION_SITE_Q4_PREFIX": [
         "prefix_writes[]={{prefix->residual,residual,true},{act,input,true}};",
         "prefix_reads[]={{prefix->x,x,true},{prefix->skip,skip,true},{prefix->post,post,false},{prefix->pre,pre,false}};",
-        "if(residual==input){returnfalse;}",
         "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_PREFIX,first->name,prefix_writes,2,prefix_reads,4)){returnfalse;}",
         "ggml_sycl_q4_norm_pack(*queue,x,post,skip,pre,residual,input,q8,prefix->post_eps,prefix->pre_eps,k);",
     ],
@@ -128,6 +127,10 @@ static bool ggml_sycl_fusion_alias_account(ggml_sycl_fusion_alias_site site, con
 static bool ggml_sycl_fusion_alias_admit(ggml_sycl_fusion_alias_site site, const char * start_name,
                                          const ggml_sycl_fusion_operand * writes, int n_writes,
                                          const ggml_sycl_fusion_operand * reads, int n_reads) {
+    if (site == GGML_SYCL_FUSION_SITE_Q4_PREFIX) {
+        return ggml_sycl_fusion_alias_account(site, start_name,
+                                              ggml_sycl_q4_prefix_alias_check(writes, n_writes, reads, n_reads));
+    }
     return ggml_sycl_fusion_alias_account(site, start_name,
                                           ggml_sycl_fusion_alias_check(writes, n_writes, reads, n_reads));
 }
@@ -461,6 +464,18 @@ def gate_violations(source: str) -> list[str]:
             )
 
     return found
+
+
+def test_q4_skip_reuse_is_ordered() -> None:
+    kernel = strip_comments(SOURCE.with_name("sycl-q4-norm-pack.hpp").read_text())
+    body = function(kernel, "static inline void ggml_sycl_q4_norm_pack(")
+    assert body is not None
+    code = squash(body)
+    assert "sycl::nd_range<3>(r,r)" in code
+    scale = function(body, "scale =")
+    assert scale and "sycl::group_barrier(it.get_group(),sycl::memory_scope::work_group);" in squash(scale)
+    assert code.count("skip[") == code.count("normalized[") == 1
+    assert code.index("skip[col]") < code.index("scale(32,pre_eps)") < code.index("normalized[col]=")
 
 
 def test_every_fused_site_calls_the_gate() -> None:

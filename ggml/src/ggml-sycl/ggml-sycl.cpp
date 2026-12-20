@@ -110044,6 +110044,10 @@ static bool ggml_sycl_fusion_alias_admit(ggml_sycl_fusion_alias_site      site,
                                          int                              n_writes,
                                          const ggml_sycl_fusion_operand * reads,
                                          int                              n_reads) {
+    if (site == GGML_SYCL_FUSION_SITE_Q4_PREFIX) {
+        return ggml_sycl_fusion_alias_account(site, start_name,
+                                              ggml_sycl_q4_prefix_alias_check(writes, n_writes, reads, n_reads));
+    }
     return ggml_sycl_fusion_alias_account(site, start_name,
                                           ggml_sycl_fusion_alias_check(writes, n_writes, reads, n_reads));
 }
@@ -119042,11 +119046,7 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
         if (!x || !skip || !residual || !post || !pre) {
             return false;
         }
-        // Each work-item reads x and skip before reusing that element. The two live
-        // outputs must remain distinct, even for identical layouts.
-        if (residual == input) {
-            return false;
-        }
+        // Operand order is part of ggml_sycl_q4_prefix_alias_check's contract.
         const ggml_sycl_fusion_operand prefix_writes[] = {
             { prefix->residual, residual, true },
             { act,              input,    true }
