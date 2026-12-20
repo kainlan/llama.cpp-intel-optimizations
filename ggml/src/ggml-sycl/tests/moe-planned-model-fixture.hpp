@@ -53,6 +53,8 @@ struct planned_shape {
     uint32_t             n_ubatch;
     ggml_type            companion_type = GGML_TYPE_COUNT;  // GGML_TYPE_COUNT: no companion
     const char *         companion_name = nullptr;
+    const char *         router_name    = nullptr;          // Optional dense F32 [n_in, n_experts], not another expert.
+    bool                 decode_only    = false;            // Single-token fixture without a prompt scratch ring.
 };
 
 inline bool planned_has_companion(const planned_shape & shape) {
@@ -105,7 +107,7 @@ inline size_t planned_woq_slot_bytes(ggml_type type, int n_in, int n_out) {
 // for them with GGML_SYCL_MOE_PP_WOQ at its default (on): weight slots sized for the largest WOQ slot of any of its
 // expert tensors, the companion included, about a quarter of every expert in f16.
 struct planned_inventory {
-    ggml_sycl_tensor_info        tensors[4]{};
+    ggml_sycl_tensor_info        tensors[5]{};  // Three expert tensors, optional companion and dense router.
     ggml_sycl_tensor_inventory   inventory{};
     ggml_sycl_placement_envelope envelope{};
 
@@ -125,11 +127,26 @@ struct planned_inventory {
         }
         inventory.tensors       = tensors;
         inventory.count         = planned_tensor_count(shape);
+        if (shape.router_name) {
+            // A plan containing only expert entries has no dense layer placement for the router.
+            auto & router = tensors[inventory.count++];
+            router.name   = shape.router_name;
+            router.type   = GGML_TYPE_F32;
+            router.ne[0]  = shape.n_in;
+            router.ne[1]  = shape.n_experts;
+            router.ne[2] = router.ne[3] = 1;
+            router.size                 = ggml_row_size(router.type, shape.n_in) * shape.n_experts;
+            inventory.total_size += router.size;
+        }
         inventory.n_expert      = shape.n_experts;
         inventory.n_expert_used = shape.n_used;
         inventory.n_layer       = 1;
         inventory.n_ctx         = shape.n_ctx;
         inventory.n_ubatch      = shape.n_ubatch;
+        if (shape.decode_only) {
+            require(shape.n_ubatch == 1, "decode-only inventory requires a single-token microbatch");
+            return;
+        }
 
         // libllama plans the largest WOQ slot over every expert tensor, each by its own type and shape, so a BF16 model
         // with an NVFP4 companion plans NVFP4's slot.
@@ -165,6 +182,7 @@ struct planned_model {
     ggml_backend_buffer_t     weight_buffer = nullptr;
     ggml_tensor *             gate          = nullptr;  // the first expert tensor, the one the tests run
     ggml_tensor *             companion     = nullptr;  // the companion tensor, when the shape names one
+    ggml_tensor *             router        = nullptr;  // dense router in the same model slot
     std::vector<uint8_t>      gate_bytes;               // the first expert tensor's bytes, for the CPU reference
 
     // `split_path` names the model's one split: a test that loads several models in one process names each its own, so
@@ -172,7 +190,10 @@ struct planned_model {
     planned_model(const planned_shape &                               shape,
                   const std::string &                                 split_path,
                   std::mt19937 &                                      rng,
-                  const std::function<void(std::vector<uint8_t> &)> & rewrite = {}) {
+                  const std::function<void(std::vector<uint8_t> &)> & rewrite     = {},
+                  const std::vector<float> &                          router_data = {}) {
+        require(router_data.size() == (shape.router_name ? size_t(shape.n_in) * shape.n_experts : 0),
+                "router data does not match inventory");
         try {
             require(ggml_backend_sycl_model_load_begin(&load) == GGML_SYCL_LIFECYCLE_OK, "load begin failed");
             load_open = true;
@@ -185,7 +206,7 @@ struct planned_model {
             // lookup cannot observe a transient context that was cleared.
             backend = ggml_backend_sycl_init(0);
             require(backend != nullptr, "ggml_backend_sycl_init(0) returned null");
-            load_weights(shape, split_path, rng, rewrite);
+            load_weights(shape, fixture, split_path, rng, rewrite, router_data);
             const auto commit = ggml_backend_sycl_model_load_end(load, true, &model);
             if (commit != GGML_SYCL_LIFECYCLE_BUSY) {
                 load_open = false;
@@ -213,25 +234,25 @@ struct planned_model {
     // tensors in the device's SYCL host buffer type, then fill them. One quantization serves every tensor: only the
     // first runs, and the single-threaded IQ quantizers (IQ2_S, IQ1_M) dominate a test's time.
     void load_weights(const planned_shape &                               shape,
+                      const planned_inventory &                           fixture,
                       const std::string &                                 split_path,
                       std::mt19937 &                                      rng,
-                      const std::function<void(std::vector<uint8_t> &)> & rewrite) {
-        const int        n_tensors = planned_tensor_count(shape);
+                      const std::function<void(std::vector<uint8_t> &)> & rewrite,
+                      const std::vector<float> &                          router_data) {
+        const int        n_tensors = int(fixture.inventory.count);
         ggml_init_params params    = { size_t(n_tensors) * ggml_tensor_overhead(), nullptr, true };
         weight_ctx                 = ggml_init(params);
         require(weight_ctx != nullptr, "ggml_init for the weights failed");
         ggml_backend_dev_t dev        = ggml_backend_get_device(backend);
-        ggml_tensor *      tensors[4] = {};
-        // The split holds the tensors one after another, the companion last.
-        uint64_t           file_size  = 0;
+        ggml_tensor *      tensors[5] = {};
+        // Use the staged dimensions and offsets for the entire split, including the optional router.
+        const uint64_t     file_size  = fixture.inventory.total_size;
+        size_t             offset     = 0;
         for (int i = 0; i < n_tensors; ++i) {
-            file_size += planned_tensor_bytes(shape, i);
-        }
-        size_t offset = 0;
-        for (int i = 0; i < n_tensors; ++i) {
-            const char * name = planned_tensor_name(shape, i);
-            tensors[i] =
-                ggml_new_tensor_3d(weight_ctx, planned_tensor_type(shape, i), shape.n_in, shape.n_out, shape.n_experts);
+            const auto & info      = fixture.tensors[i];
+            const char * name      = info.name;
+            const bool   is_router = i == planned_tensor_count(shape);
+            tensors[i]             = ggml_new_tensor_3d(weight_ctx, info.type, info.ne[0], info.ne[1], info.ne[2]);
             ggml_set_name(tensors[i], name);
             const size_t nbytes = ggml_nbytes(tensors[i]);
             ggml_backend_sycl_register_gguf_file_identity(0, split_path.c_str(), file_size);
@@ -239,7 +260,8 @@ struct planned_model {
             if (ggml_backend_sycl_weights_evictable()) {
                 ggml_backend_sycl_register_host_weight_tensor(dev, tensors[i]);
             }
-            require(ggml_backend_sycl_try_register_weight_usage(name, GGML_SYCL_TENSOR_USAGE_MOE_EXPERT_WEIGHT),
+            const auto usage = is_router ? GGML_SYCL_TENSOR_USAGE_MOE_GATE : GGML_SYCL_TENSOR_USAGE_MOE_EXPERT_WEIGHT;
+            require(ggml_backend_sycl_try_register_weight_usage(name, usage),
                     std::string("usage registration refused for ") + name);
             offset += nbytes;
         }
@@ -260,6 +282,11 @@ struct planned_model {
             companion = tensors[shape.count];
             const std::vector<uint8_t> zeros(ggml_nbytes(companion), 0);
             ggml_backend_tensor_set(companion, zeros.data(), 0, zeros.size());
+        }
+        if (shape.router_name) {
+            router = tensors[planned_tensor_count(shape)];
+            require(ggml_nbytes(router) == router_data.size() * sizeof(float), "router size mismatch");
+            ggml_backend_tensor_set(router, router_data.data(), 0, ggml_nbytes(router));
         }
     }
 
@@ -285,6 +312,7 @@ struct planned_model {
         }
         gate      = nullptr;
         companion = nullptr;
+        router    = nullptr;
         if (model.model_id) {
             (void) ggml_backend_sycl_model_unloaded_token(model);
             model = {};
