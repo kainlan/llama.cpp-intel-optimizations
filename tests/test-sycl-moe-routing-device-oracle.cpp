@@ -570,7 +570,8 @@ static void check_trace(std::ifstream & trace, int tokens, bool on, int iteratio
             };
             const char * calls[] = { " calls=1 pp=0 tg=1 ", " calls=2 pp=0 tg=2 ", " calls=3 pp=0 tg=3 ",
                                      " calls=4 pp=0 tg=4 " };
-            require(!reported && direct == 1 && recorded == (iteration == 1) && has("[GRAPH-DIAG] phase=TG ") &&
+            require(!reported && direct == 1 && recorded == (iteration == 1) &&
+                        line.find("[GRAPH-DIAG] phase=TG ") == 0 && line.rfind("[GRAPH-DIAG]") == 0 &&
                         has(calls[iteration]) && has(expected[iteration]),
                     line);
             reported = true;
