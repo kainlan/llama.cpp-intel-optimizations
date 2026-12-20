@@ -473,3 +473,32 @@ weight bytes. Gate/up and down reached 565.05 and 533.82 GB/s respectively. This
   in bits. Best synthetic medians over 12 rounds were 1.529 and 2.064 ms, versus 2.519
   and 2.611 ms for conversion plus oneDNN. Both missed the 0.927 ms per-product screen.
   Retain the existing GEMM and test conversion separately.
+
+### 16. Xe2 Q4_K AOS to half (48oq, cbe781d90f)
+
+One ESIMD thread unpacks a complete 144-byte block into 256 consecutive halves. The four
+threads in a workgroup do not share scales or need a barrier. Keep the FP32 affine transform,
+round once to half, and return the actual conversion event to the dense profiler. No change
+to oneDNN, weight storage or scratch. This applies to all Battlemage callers of the AOS
+FP16 converter with 16-byte aligned input and output, at least 65,536 blocks and no
+partial workgroup. The other paths, including the SOA converter, are unchanged.
+
+| Q4 model, §12 flags | PP512 before → after | TG128 before → after | Launch load | Peak backing | Throttle |
+|---|---:|---:|---:|---:|---:|
+| B70, 4 threads | 963.59 → 1171.48 | 29.72 → 29.79 | 4.87 | 16.92 GiB | 0/0 |
+| B50, 16 threads | 191.43 → 204.69 | 9.32 → 9.57 | 4.96 | 16.91 GiB | 0/1 |
+
+After-run telemetry above. Both guards VALID, same placements as §14, single comparisons,
+not baselines. B70 PP time fell from 531.35 to 437.06 ms. The small TG differences are
+inconclusive. The B70 result represents **31.7% PP and 73.1% TG**, not the 80% target.
+
+The separate §13 diagnostic recorded all 411 activation conversions, weight conversions
+and GEMMs at M=512. Weight conversion fell from 208.67 to 116.65 ms, including 172.16
+to 96.12 ms across 153 FFN matrices. Total GEMM time was 241.30 versus 239.60 ms. Even
+without any conversion, this GEMM time alone exceeds the 173.15 ms whole-prompt budget.
+
+Run `test-sycl-q4-k-f16` for output bits, guards and event identity across the size and
+alignment boundaries. It passed on B50. The extended isolated check passed on both cards,
+including the 106,496-block projection. Both passed the five §1 Q4_K PP512 shapes and the
+§12 B70 capture matched §13 byte for byte. Mistral, GPT-OSS and Glimmer answers were
+unchanged. No Q8 improvement is claimed.
