@@ -572,7 +572,8 @@ static void check_trace(std::ifstream & trace, int tokens, bool on) {
             ++snapshots;
         }
         if (has("[MOE-PP-ONEDNN-F16-BATCHED]")) {
-            require(snapshots == 1 && has("tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa ") &&
+            require(snapshots == 1 &&
+                        has("[MOE-PP-ONEDNN-F16-BATCHED] tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa ") &&
                         has(" rows=" + std::to_string(tokens * slots) + " "),
                     line);
             ++batched;
@@ -725,14 +726,26 @@ static void run_shape(moe_planned_fixture::planned_model & model,
     }
 }
 
-static int run(const char * arm, const char * path, const char * log) {
+static int run(const char * phase, const char * arm, const char * path, const char * log) {
     try {
+        const bool decode = std::strcmp(phase, "decode") == 0;
+        require(decode || std::strcmp(phase, "prompt") == 0, "expected prompt or decode");
         const bool   on  = std::strcmp(arm, "on") == 0;
         const char * env = std::getenv("GGML_SYCL_MOE_ROUTING_DEVICE");
         require((on || std::strcmp(arm, "off") == 0) && env && std::strcmp(env, on ? "1" : "0") == 0,
                 "arm must match GGML_SYCL_MOE_ROUTING_DEVICE=0/1");
         std::unique_ptr<FILE, decltype(&std::fclose)> ref(std::fopen(path, on ? "rb" : "wbx"), &std::fclose);
         require(ref != nullptr, "cannot open reference");
+        if (on) {
+            // Check the phase before device initialization. Each A/B/A record contains logits, probabilities,
+            // full sort indices, gathered and normalized scores, and one indexed gate output per slot.
+            constexpr long token_bytes =
+                2 * experts * sizeof(float) + experts * sizeof(int32_t) + slots * (2 + rows) * sizeof(float);
+            const long expected = 3 * (decode ? 1 : 512 + 230) * token_bytes;
+            require(std::fseek(ref.get(), 0, SEEK_END) == 0 && std::ftell(ref.get()) == expected &&
+                        std::fseek(ref.get(), 0, SEEK_SET) == 0,
+                    "wrong phase or incomplete reference");
+        }
         require(std::freopen(log, "wx", stderr) != nullptr, "cannot create trace");
         std::ifstream trace(log);
         require(trace.good(), "cannot read trace");
@@ -755,19 +768,28 @@ static int run(const char * arm, const char * path, const char * log) {
                 "need one GPU, evictable weights, CPU offload off");
         std::mt19937                       rng(42);
         moe_planned_fixture::planned_shape shape{ GGML_TYPE_Q8_0, experts, slots, hidden, rows, names, 3, 512, 512 };
-        shape.router_name                         = "blk.0.ffn_gate_inp.weight";
+        shape.router_name = "blk.0.ffn_gate_inp.weight";
+        if (decode) {
+            shape.n_ubatch    = 1;
+            shape.decode_only = true;
+        }
         const auto                         matrix = router_matrix();
-        moe_planned_fixture::planned_model model(shape, "q4r-dense-router.gguf", rng, signatures, matrix);
-        for (int tokens : { 512, 230, 1 }) {
-            run_shape(model, matrix, tokens, on, ref.get(), trace);
+        const char *                       split  = decode ? "q4r-decode-only.gguf" : "q4r-dense-router.gguf";
+        moe_planned_fixture::planned_model model(shape, split, rng, signatures, matrix);
+        if (decode) {
+            run_shape(model, matrix, 1, on, ref.get(), trace);
+        } else {
+            for (int tokens : { 512, 230 }) {
+                run_shape(model, matrix, tokens, on, ref.get(), trace);
+            }
         }
         if (on) {
             require(std::fgetc(ref.get()) == EOF && !std::ferror(ref.get()), "trailing reference or read error");
         }
         require(std::fclose(ref.release()) == 0, "reference close");
-        std::printf(
-            "Q4R %s: GPU-DIRECT x3, PP host ID refresh + batched gate, TG direct MMVQ; %s (not model placement)\n", arm,
-            on ? "exact match" : "reference written");
+        std::printf("Q4R %s %s: GPU-DIRECT x3, %s; %s (not model placement)\n", phase, arm,
+                    decode ? "TG direct MMVQ" : "PP host ID refresh + batched gate",
+                    on ? "exact match" : "reference written");
         return 0;
     } catch (const std::exception & e) {
         std::printf("Q4R FAIL: %s; see %s\n", e.what(), log);
@@ -777,11 +799,11 @@ static int run(const char * arm, const char * path, const char * log) {
 }  // namespace qwen4
 
 int main(int argc, char ** argv) {
-    if (argc == 5 && std::strcmp(argv[1], "--qwen4") == 0) {
-        return qwen4::run(argv[2], argv[3], argv[4]);
+    if (argc == 6 && std::strcmp(argv[1], "--qwen4") == 0) {
+        return qwen4::run(argv[2], argv[3], argv[4], argv[5]);
     }
     if (argc != 1) {
-        std::fprintf(stderr, "usage: %s [--qwen4 off|on REF.bin TRACE]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--qwen4 prompt|decode off|on REF.bin TRACE]\n", argv[0]);
         return 1;
     }
     // GPT-OSS 20B's confirmed MoE shape: 32 experts, top-4 selected per

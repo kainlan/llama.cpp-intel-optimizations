@@ -54,6 +54,7 @@ struct planned_shape {
     ggml_type            companion_type = GGML_TYPE_COUNT;  // GGML_TYPE_COUNT: no companion
     const char *         companion_name = nullptr;
     const char *         router_name    = nullptr;          // Optional dense F32 [n_in, n_experts], not another expert.
+    bool                 decode_only    = false;            // Single-token fixture without a prompt scratch ring.
 };
 
 inline bool planned_has_companion(const planned_shape & shape) {
@@ -142,6 +143,10 @@ struct planned_inventory {
         inventory.n_layer       = 1;
         inventory.n_ctx         = shape.n_ctx;
         inventory.n_ubatch      = shape.n_ubatch;
+        if (shape.decode_only) {
+            require(shape.n_ubatch == 1, "decode-only inventory requires a single-token microbatch");
+            return;
+        }
 
         // libllama plans the largest WOQ slot over every expert tensor, each by its own type and shape, so a BF16 model
         // with an NVFP4 companion plans NVFP4's slot.
