@@ -250,3 +250,26 @@ Scratch probe from the production AOS Q4_K × Q8_1 dot and fused-add body. Chang
 | Fused | 265.78 / 285.73 | 206.09 / 224.79 | 1.291× |
 
 The plain tail was noisy. Establish the fraction separately in **one** guarded graph-off Q4 PP512/TG32 profile with §6 flags, no warmup, four workers, raw JSON and route limit 14500. Remove six PP tail matvecs: 13,344 remaining, 1,664 down (470.651 ms, 264.32 GB/s) and 3,328 gate/up (814.038 ms, 305.64 GB/s). All matvec timestamps valid, not all copy/fill timestamps. TG wall 3,226.565 ms includes diagnostic overhead. Down alone was 14.59% of that wall, giving only 3.4–4.3% projected TG improvement using 1 / (1 − f + f / speedup). Even using only 1,683.095 ms of non-overlapping matvec time as the denominator gives 27.96%, requiring 1.482× down for 10% TG, above both trials. These projections are not graph-on speedups. Retire D1–D3 without changing dispatch.
+
+### 8. Hybrid CLI thread controls (T1, f2a1)
+
+**No default change.** In these single trials 4/16 had the shortest combined time in all three hybrid cells. B70 Q8 had faster decode at 8/8 and faster first token at 16/16. On B50 Q8, 4/16 and 16/16 use the same PP team but differ by 17 s in PP alone. The controls are not load-matched enough for causal attribution. Treat 4/16 as a follow-up candidate, not a qualified setting.
+
+Diagnostic CLI (`fa5790dd74` with scheduler timestamps and team observation), `-c 4096 -b 512 -ub 512 -fa on -st --simple-io --no-display-prompt --chat-template-kwargs '{"reasoning_effort":"low"}' --reasoning-format none -n 128 --seed 42 --temp 0 -v`. `taskset -c 0-15`, strict for both pools, `-t/-tb` as shown, `-C/-Cb` respectively 0xf, 0xff or 0xffff for 4, 8 or 16 workers. Linux cpu_core reported CPUs 0–7. Same 577-token chat: “Read the following neutral context silently.” then 31 lines of “The garden has trees near the river. The paths are clear.” then “What is 17 plus 25? Reply with just the decimal number.” All ended with `assistant to=user<|message|>42<|eot|>`. Graphs allowed, **zero** full or segment replays. Final placement device weights 24795.5 / 12350.1 / 8610.8 MiB respectively, constant within cell.
+
+| Cell | TG/PP workers | PP t/s | TG t/s | TTFT s | PP+TG s | PP split ms | TG split ms | TG CPU ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| B70 Q8 | 16/16 | 92.34 | 6.35 | 6.249 | 12.389 | 2.33/323.29 | 0.90/84.15 | 100.24/117.41 |
+| B70 Q8 | 4/16 | 88.03 | 6.99 | 6.555 | 12.135 | 1.68/329.40 | 0.19/78.93 | 84.68/102.5 |
+| B70 Q8 | 4/4 | 48.39 | 5.24 | 11.924 | 19.363 | 1.00/741.77 | 0.36/95.37 | 106.02/244.74 |
+| B70 Q8 | 8/8 | 76.56 | 7.38 | 7.537 | 12.824 | 2.21/448.50 | 0.35/71.52 | 79.38/90.07 |
+| B50 Q4 | 16/16 | 100.23 | 4.21 | 5.756 | 15.012 | 1.27/12.64 | 0.69/2.73 | 129.48/154.08 |
+| B50 Q4 | 4/16 | 100.74 | 4.49 | 5.728 | 14.422 | 1.31/13.49 | 0.13/0.78 | 109.16/117.66 |
+| B50 Q4 | 4/4 | 61.33 | 4.51 | 9.408 | 18.052 | 0.44/31.03 | 0.14/0.78 | 107.46/119.09 |
+| B50 Q4 | 8/8 | 75.48 | 4.29 | 7.645 | 16.727 | 2.61/20.98 | 0.11/2.72 | 123.29/152.76 |
+| B50 Q8 | 16/16 | 13.39 | 1.55 | 43.097 | 68.232 | 41.53/12727.25 | 2.57/611.75 | 567.18/715.82 |
+| B50 Q8 | 4/16 | 22.22 | 2.13 | 25.962 | 44.229 | 8.89/7007.89 | 1.28/426.69 | 420.89/449.67 |
+| B50 Q8 | 4/4 | 9.81 | 2.13 | 58.838 | 77.118 | 17.79/16602.00 | 1.26/425.99 | 422.1/440.53 |
+| B50 Q8 | 8/8 | 15.90 | 1.97 | 36.28 | 56.036 | 15.13/10101.09 | 1.24/474.82 | 457.49/492.36 |
+
+TTFT is slot new prompt to first generated token, not process launch or first user-facing answer. TTFT and combined times use slot timings, 39 decode intervals. Last three columns: linear p50/p95 of individual CPU split submission-to-return spans or their sum per decode graph. Skip two warmups, count four PP graphs (65+81+427+4) and 39 single-token graphs; requested and observed teams matched for both. Guard VALID for all; post-throttle set on B50 Q4 4/4. Peak host backing ≤18.2 GiB. The worker counts do not attest each worker’s live CPU affinity. One-minute load at launch ranged from 7.03 to at least 17.69. These are not PP512/TG128 benchmarks.
