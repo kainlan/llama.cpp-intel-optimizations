@@ -87,7 +87,7 @@ uint64_t test_decode_graph_key(ggml_backend_t backend, const ggml_cgraph * graph
 
 // The kernel test above submits one executable directly. Exercise the backend's choice of executable
 // too: keep all slices live, swap equally shaped K/V weights, then change only V's destination offset.
-static void check_bindings(bool pinned) {
+static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[3]) {
     constexpr int k       = 6656;
     constexpr int n       = 256;
     auto *        weights = ggml_init({ 3 * ggml_tensor_overhead(), nullptr, true });
@@ -122,7 +122,9 @@ static void check_bindings(bool pinned) {
     ggml_backend_buffer_set_usage(wb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_buffer_set_usage(gb, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
     for (int j = 0; j < 3; ++j) {
-        std::vector<block_q4_K> blocks(ggml_nelements(w[j]) / QK_K);
+        std::vector<block_q4_K> host_blocks;
+        auto &                  blocks = pinned ? host_blocks : uploads[j];
+        blocks.resize(ggml_nelements(w[j]) / QK_K);
         std::memset(blocks.data(), 0, ggml_nbytes(w[j]));
         for (auto & b : blocks) {
             b.dm        = sycl::half2(1, 0);
@@ -157,11 +159,7 @@ static void check_bindings(bool pinned) {
         }
         structure = shape;
         previous  = key;
-        // Without a model placement plan SYCL_Host runs the CPU fallback. Test its actual key,
-        // not a synthetic CPU execution pretending to be a recording of a resident device weight.
-        if (pinned) {
-            continue;
-        }
+        // The unplanned pinned weights must stay on CPU even after the recording warmup.
         const auto before = ggml_sycl::test_backend_graph_replay_count(backend);
         for (int pass = 0; pass < 5 && ok; ++pass) {
             const int value = pass % 2 ? -127 : 127;
@@ -173,7 +171,7 @@ static void check_bindings(bool pinned) {
             }
             GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
             const auto replays = ggml_sycl::test_backend_graph_replay_count(backend) - before;
-            if ((pass == 0 && replays != 0) || (pass == 4 && replays == 0)) {
+            if (((pinned || pass == 0) && replays != 0) || (!pinned && pass == 4 && replays == 0)) {
                 std::fprintf(stderr, "stage=%d pass=%d unexpected replays=%llu\n", stage, pass,
                              (unsigned long long) replays);
                 ok = false;
@@ -210,8 +208,14 @@ int main() try {
             sycl::queue q(device, sycl::property::queue::in_order{});
             check(q, 2);
             check(q, 3);
-            check_bindings(false);
-            check_bindings(true);
+            std::vector<block_q4_K> uploads[3];
+            check_bindings(false, uploads);
+            // set_tensor borrows its source only during upload. Keep the bytes live but wrong so a
+            // lookup by the previous model's names fails deterministically instead of reading freed memory.
+            for (auto & blocks : uploads) {
+                std::memset(blocks.data(), 0, blocks.size() * sizeof(block_q4_K));
+            }
+            check_bindings(true, uploads);
             std::puts("Q4_K projection replay: PASS");
             return 0;
         }

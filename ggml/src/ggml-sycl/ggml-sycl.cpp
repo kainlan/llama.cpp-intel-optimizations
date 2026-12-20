@@ -41608,6 +41608,37 @@ struct ggml_backend_sycl_buffer_context {
     // dereference a tensor to recompute them.
     ggml_sycl::lifecycle::ModelToken                               buffer_owner{};
     std::vector<ggml_sycl_cache_id>                                provenance_cache_keys;
+
+    // Optional CPU-offload copies belong to this buffer, indexed by the weight's byte offset.
+    // Store the logical extent separately: the pinned allocation may include alignment padding.
+    struct cpu_copy {
+        size_t                bytes;
+        ggml_sycl::mem_handle handle;
+    };
+
+    std::mutex                 cpu_copies_mutex;
+    std::map<size_t, cpu_copy> cpu_copies;
+
+    size_t cpu_copy_offset(const ggml_tensor * tensor) const {
+        return reinterpret_cast<uintptr_t>(tensor->data) - reinterpret_cast<uintptr_t>(dev_ptr);
+    }
+
+    void invalidate_cpu_copy(const ggml_tensor * tensor) {
+        if (!ggml_sycl_cpu_offload_enabled() || !tensor || !tensor->data) {
+            return;
+        }
+        const size_t                offset = cpu_copy_offset(tensor);
+        std::lock_guard<std::mutex> lock(cpu_copies_mutex);
+        // A write through a view also invalidates the containing weight.
+        auto                        it = cpu_copies.upper_bound(offset);
+        if (it != cpu_copies.begin()) {
+            --it;
+            if (offset - it->first < it->second.bytes) {
+                cpu_copies.erase(it);
+            }
+        }
+    }
+
     // TP compute buffer support: per-device pointers
     // For TP compute buffers, we allocate on ALL TP devices and track base pointers here
     bool                                                           is_tp_compute_buffer               = false;
@@ -41924,6 +41955,29 @@ static bool ggml_backend_buffer_has_sycl_context(ggml_backend_buffer_t buffer) {
            get_name == ggml_backend_sycl_cpu_offload_compute_buffer_type_name;
 }
 
+const void * ggml_sycl_cpu_dispatch_get_host_ptr(const ggml_tensor * tensor, ggml_sycl::mem_handle & lease) {
+    if (!tensor || !tensor->buffer || !tensor->data) {
+        return nullptr;
+    }
+    if (ggml_backend_buffer_is_host(tensor->buffer)) {
+        return ggml_sycl_host_data(tensor);
+    }
+    if (!ggml_sycl_cpu_offload_enabled() || !ggml_backend_buffer_has_sycl_context(tensor->buffer)) {
+        return nullptr;
+    }
+    auto *       ctx    = static_cast<ggml_backend_sycl_buffer_context *>(tensor->buffer->context);
+    const size_t offset = ctx->cpu_copy_offset(tensor);
+    {
+        std::lock_guard<std::mutex> lock(ctx->cpu_copies_mutex);
+        const auto                  it = ctx->cpu_copies.find(offset);
+        if (it == ctx->cpu_copies.end() || it->second.bytes != ggml_nbytes(tensor)) {
+            return nullptr;
+        }
+        lease = it->second.handle;
+    }
+    return lease.resolve().ptr;
+}
+
 static void ggml_backend_sycl_buffer_free_buffer(ggml_backend_buffer_t buffer) try {
     if (!buffer || !buffer->context) {
         return;
@@ -42228,6 +42282,9 @@ static bool ggml_sycl_publish_backend_aos_expert_handles(ggml_backend_sycl_buffe
 // Single invalidation authority for every backend destination mutation.
 // Call after prior queue users are fenced and strictly before the write.
 static void ggml_sycl_invalidate_backend_weight_mutation(ggml_backend_sycl_buffer_context * ctx, ggml_tensor * tensor) {
+    if (ctx) {
+        ctx->invalidate_cpu_copy(tensor);
+    }
     if (!ctx || !tensor || !tensor->extra || ggml_sycl_get_tensor_usage(tensor) != tensor_usage::MOE_EXPERT_WEIGHT) {
         return;
     }
@@ -52177,10 +52234,15 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                 ggml_backend_sycl_register_host_weight_tensor(dev, tensor);
             }
         }
-        // Register the original host (mmap) pointer for CPU dispatch.
-        // CPU compute path needs host-accessible weight data for vec_dot.
+        // set_tensor borrows data only until it returns. Never publish a partial upload as a complete weight.
+        if (ggml_sycl_cpu_offload_enabled() && !tensor->view_src && size == ggml_nbytes(tensor)) {
+            auto copy = ggml_sycl_cpu_dispatch_register_host_ptr(ctx->device, data, size);
+            if (copy.valid()) {
+                std::lock_guard<std::mutex> lock(ctx->cpu_copies_mutex);
+                ctx->cpu_copies[ctx->cpu_copy_offset(tensor)] = { size, std::move(copy) };
+            }
+        }
         if (tensor->name) {
-            ggml_sycl_cpu_dispatch_register_host_ptr(tensor->name, data, size);
             ggml_sycl::layer_streaming_register_host_ptr(ctx->device, tensor->name, data, size);
         }
     }
@@ -53276,6 +53338,10 @@ static void ggml_backend_sycl_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     queue_ptr stream = ctx->stream;
     SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_get_device(ctx->device).queues_wait_and_throw()));
     ggml_sycl_invalidate_backend_buffer_weights(ctx);
+    {
+        std::lock_guard<std::mutex> lock(ctx->cpu_copies_mutex);
+        ctx->cpu_copies.clear();
+    }
 
     // Host-pinned buffers (CPU offload compute): Level Zero GPU queue can't memset
     // host USM pointers (UR_RESULT_ERROR_DEVICE_LOST).  Detect BEFORE touching the
@@ -53603,6 +53669,10 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
 
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     if (ctx != nullptr) {
+        {
+            std::lock_guard<std::mutex> lock(ctx->cpu_copies_mutex);
+            ctx->cpu_copies.clear();
+        }
         GGML_SYCL_DEBUG("[SOA-DEBUG] buffer_reset: freeing %zu extras (buffer=%p)\n", ctx->tensor_extras.size(),
                         (void *) buffer);
         for (auto & [tensor, extra] : ctx->tensor_extras) {
@@ -85397,11 +85467,8 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
         if (!cpu_traits || !cpu_traits->vec_dot) {
             return false;
         }
-        const void * weight_host =
-            src0->name[0] ? static_cast<const void *>(ggml_sycl_cpu_dispatch_get_host_ptr(src0->name)) : nullptr;
-        if (!weight_host) {
-            weight_host = ggml_sycl_host_data(src0);
-        }
+        ggml_sycl::mem_handle weight_lease;
+        const void *          weight_host = ggml_sycl_cpu_dispatch_get_host_ptr(src0, weight_lease);
         if (!weight_host) {
             GGML_LOG_WARN("[SYCL] output.weight CPU vecdot missing host weight pointer (%s)\n",
                           reason ? reason : "unknown");
@@ -104784,11 +104851,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                 "err=%s\n",
                                 src0 && src0->name ? src0->name : "?", expert.expert_id, rows, e.what());
                     }
-                    const void * weight_base =
-                        (readback_ok && src0 && src0->name) ? ggml_sycl_cpu_dispatch_get_host_ptr(src0->name) : nullptr;
-                    if (readback_ok && !weight_base) {
-                        weight_base = ggml_sycl_host_data(src0);
-                    }
+                    ggml_sycl::mem_handle weight_lease;
+                    const void *          weight_base =
+                        readback_ok ? ggml_sycl_cpu_dispatch_get_host_ptr(src0, weight_lease) : nullptr;
                     if (readback_ok && weight_base && rows > 0) {
                         const char * expert_weight =
                             static_cast<const char *>(weight_base) +
@@ -105857,11 +105922,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                 moe_tensor_type_name(pp_role), (long long) expert_id, (long long) rows);
                         return;
                     }
-                    const void * weight_base =
-                        src0 && src0->name ? ggml_sycl_cpu_dispatch_get_host_ptr(src0->name) : nullptr;
-                    if (!weight_base) {
-                        weight_base = ggml_sycl_host_data(src0);
-                    }
+                    ggml_sycl::mem_handle weight_lease;
+                    const void *          weight_base = ggml_sycl_cpu_dispatch_get_host_ptr(src0, weight_lease);
                     if (!weight_base || expert_id < 0 || expert_id >= src0->ne[2]) {
                         fprintf(stderr,
                                 "[MOE-PP-SCRATCH-COMPARE] label=%s tensor=%s layer=%d role=%s expert=%lld rows=%lld "
@@ -105975,11 +106037,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     if (!copy_src1_current_f32()) {
                         return false;
                     }
-                    const void * weight_base =
-                        src0 && src0->name ? ggml_sycl_cpu_dispatch_get_host_ptr(src0->name) : nullptr;
-                    if (!weight_base) {
-                        weight_base = ggml_sycl_host_data(src0);
-                    }
+                    ggml_sycl::mem_handle weight_lease;
+                    const void *          weight_base = ggml_sycl_cpu_dispatch_get_host_ptr(src0, weight_lease);
                     if (!weight_base || i02 < 0 || i02 >= src0->ne[2]) {
                         static std::atomic<int> missing_weight_warn{ 0 };
                         if (missing_weight_warn.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -110308,6 +110367,9 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
     ggml_sycl::resolved_ptr resolved = ggml_sycl_resolve(tensor, owner);
     void *                  dst_ptr  = resolved.ptr ? resolved.ptr : tensor->data;
     GGML_ASSERT(dst_ptr != nullptr && "SYCL set_tensor_async could not resolve tensor storage");
+    if (buf->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        static_cast<ggml_backend_sycl_buffer_context *>(buf->context)->invalidate_cpu_copy(tensor);
+    }
 
     queue_ptr stream = nullptr;
     if (owner == sycl_ctx->device) {
@@ -126390,14 +126452,12 @@ static ggml_sycl_graph_compat check_graph_compatibility(ggml_backend_sycl_contex
                 }
                 break;
             case GGML_OP_MUL_MAT:
-
-                // MUL_MAT is graph-compatible once layouts are finalized before recording.
-                // No layout conversions or allocations should occur during recording.
-                // Note: MoE models now support graph recording via pre-allocated Q8_1 buffers
-
-                // (ggml_sycl_moe_pre_allocate_buffers). The MUL_MAT_ID handler checks for
-                // pre-allocated buffers during recording and falls back to pool allocation
-                // when not recording.
+                // Recording skips CPU dispatch. A host buffer alone is not a veto: its weight may
+                // already be materialized on device. Use the same placement decision as direct execution.
+                if (!ggml_sycl_is_noop(cgraph->nodes[i]) &&
+                    ggml_sycl_mul_mat_weight_resolves_to_host(ctx, cgraph->nodes[i], nullptr)) {
+                    return GGML_SYCL_GRAPH_COMPAT_NONE;
+                }
                 break;
         }
     }

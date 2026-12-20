@@ -22954,12 +22954,9 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
             ne02 > 0 && n_ids > 0 && num_tokens > 0 && total_batches > 0) {
             const int validate_idx = mmvq_id_validate_count.fetch_add(1, std::memory_order_relaxed);
             if (validate_idx < mmvq_id_validate_limit) {
-                const char * weight_base =
-                    src0 && src0->name ? static_cast<const char *>(ggml_sycl_cpu_dispatch_get_host_ptr(src0->name)) :
-                                         nullptr;
-                if (!weight_base) {
-                    weight_base = static_cast<const char *>(ggml_sycl_host_data(src0));
-                }
+                ggml_sycl::mem_handle weight_lease;
+                const char *          weight_base =
+                    static_cast<const char *>(ggml_sycl_cpu_dispatch_get_host_ptr(src0, weight_lease));
                 if (!weight_base) {
                     fprintf(stderr, "[MMVQ-ID-VALIDATE] tensor=%s layer=%d role=%s layout=%s failed=weight-host\n",
                             src0 && src0->name ? src0->name : "?", validate_layer,
