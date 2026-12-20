@@ -42,12 +42,216 @@ def compare(ref, arm, rc, *options):
 
 
 def record_evidence(directory, **changes):
-    evidence = {key: hashlib.sha256(key.encode()).hexdigest()
-                for key in ('build', 'prompt', 'placement', 'instrumentation')}
+    evidence: dict[str, object] = {
+        key: hashlib.sha256(key.encode()).hexdigest() for key in ('build', 'prompt', 'placement', 'instrumentation')
+    }
     evidence['shards'] = ['a' * 64, 'b' * 64]
     evidence['manifest'] = hashlib.sha256((directory / 'manifest.json').read_bytes()).hexdigest()
     evidence.update(changes)
     (directory / 'evidence.json').write_text(json.dumps(evidence))
+
+
+# Compile the real capture CLI against the public llama/ggml declarations, but supply
+# only host buffers and callbacks. The output embedding is NOT the pre-mixer width.
+MOCK_COMMON = r'''
+#include "llama.h"
+#include <cassert>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using llama_tokens = std::vector<llama_token>;
+enum { LLAMA_EXAMPLE_COMPLETION, COMMON_CONVERSATION_MODE_DISABLED };
+struct common_params {
+    struct { std::string path = "mock"; } model;
+    struct { bool backend_sampling = false; float temp = 0; } sampling;
+    int n_predict = 2, conversation_mode = COMMON_CONVERSATION_MODE_DISABLED;
+    bool warmup = false;
+    ggml_numa_strategy numa = GGML_NUMA_STRATEGY_DISABLED;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
+    std::string prompt;
+};
+void common_init() {}
+void llama_backend_init() {}
+void llama_backend_free() {}
+void llama_numa_init(ggml_numa_strategy) {}
+bool common_params_parse(int argc, char ** argv, common_params & p, int) {
+    p.prompt = argv[1];
+    if (p.prompt == "delayed") p.n_predict = 1;
+    return argc == 2;
+}
+struct llama_model {};
+struct llama_context {
+    common_params & p;
+    llama_context * context() { return this; }
+    llama_model * model() { static llama_model m; return &m; }
+};
+std::string fault;
+llama_context * common_init_from_params(common_params & p) {
+    static llama_context ctx{p};
+    fault = p.prompt;
+    assert((fault == "plain") == (p.cb_eval == nullptr));
+    return &ctx;
+}
+int32_t llama_model_n_embd_out(const llama_model *) { return 2048; }
+int32_t llama_model_n_embd_nextn(const llama_model *) { return fault == "width" ? 2048 : 8192; }
+// A wrapping 32-bit multiply would accept (2^30 + 2048) * 4 == 8192.
+int32_t llama_model_n_embd(const llama_model *) { return fault == "overflow" ? (1 << 30) + 2048 : 2048; }
+int32_t llama_model_n_layer(const llama_model *) { return 2; }
+int32_t llama_model_meta_val_str(const llama_model *, const char * key, char * buf, size_t size) {
+    assert(fault != "plain");
+    if (!strcmp(key, "qwen4exp.hyper_connection.count")) {
+        if (fault == "missing") return -1;
+        return snprintf(buf, size, "%s", fault == "malformed" ? "4x" : fault == "count" ? "3" : "4");
+    }
+    return snprintf(buf, size, "%d", !strcmp(key, "qwen4exp.expert_count") ? 4 : 2);
+}
+const llama_vocab * llama_model_get_vocab(const llama_model *) { return nullptr; }
+int32_t llama_vocab_n_tokens(const llama_vocab *) { return 4; }
+bool llama_vocab_is_eog(const llama_vocab *, llama_token) { return false; }
+llama_tokens common_tokenize(llama_context *, const std::string &, bool, bool) {
+    if (fault == "delayed") return {0, 1, 0, 1};
+    return {0, 1};
+}
+uint32_t llama_n_ctx_seq(const llama_context *) { return 8; }
+uint32_t llama_n_batch(const llama_context *) { return 2; }
+uint32_t llama_n_ubatch(const llama_context *) { return 2; }
+int32_t llama_n_threads(llama_context *) { return 1; }
+int32_t llama_n_threads_batch(llama_context *) { return 1; }
+float * llama_get_logits_ith(llama_context *, int32_t) { static float row[] = {1, 0, 0, 0}; return row; }
+struct llama_batch_ext { int rows; };
+std::unique_ptr<llama_batch_ext> common_batch_get_one(llama_context *, const llama_token *, int count) {
+    return std::make_unique<llama_batch_ext>(llama_batch_ext{count});
+}
+bool ggml_is_empty(const ggml_tensor * t) { return !t->ne[2]; }
+bool ggml_backend_tensor_has_storage(const ggml_tensor * t) { return t->data != nullptr; }
+bool ggml_is_contiguous(const ggml_tensor * t) {
+    size_t stride = 4;
+    for (int i = 0; i < 4; ++i) {
+        if (t->ne[i] != 1 && t->nb[i] != stride) return false;
+        stride *= t->ne[i];
+    }
+    return true;
+}
+size_t ggml_nbytes(const ggml_tensor * t) {
+    size_t size = 4;
+    for (int i = 0; i < 4; ++i) size += (t->ne[i] - 1) * t->nb[i];
+    return size;
+}
+void ggml_backend_tensor_get(const ggml_tensor * t, void * dst, size_t off, size_t bytes) {
+    assert(off + bytes <= ggml_nbytes(t));
+    memcpy(dst, static_cast<const char *>(t->data) + off, bytes);
+}
+int32_t llama_process(llama_context * ctx, llama_process_type, llama_batch_ext * batch) {
+    auto & p = ctx->p;
+    if (!p.cb_eval) return 0;
+    auto emit = [&](ggml_tensor & t) {
+        if (p.cb_eval(&t, true, p.cb_eval_user_data)) assert(p.cb_eval(&t, false, p.cb_eval_user_data));
+    };
+    const bool pp = batch->rows == 2;
+    for (int layer = 0; layer < 2; ++layer) {
+        int rows = layer == 1 ? 1 : batch->rows;  // final layer cropped to the requested token
+        int32_t ids[] = {0, 1, 2, 3};
+        ggml_tensor route{};
+        route.type = GGML_TYPE_I32;
+        route.data = ids;
+        snprintf(route.name, sizeof(route.name), "ffn_moe_topk-%d", layer);
+        route.ne[0] = 2; route.ne[1] = rows; route.ne[2] = route.ne[3] = 1;
+        route.nb[0] = 4; route.nb[1] = 8; route.nb[2] = route.nb[3] = 8 * rows;
+        static ggml_tensor delayed{};
+        static std::vector<float> saved;
+        if (layer && delayed.data) emit(delayed);  // late PP1 residual before the last PP2 route
+        emit(route);
+        if (!pp && fault == "stale") continue;
+        ggml_tensor t{};
+        snprintf(t.name, sizeof(t.name), "l_last-%d", layer);
+        t.type = fault == "dtype" ? GGML_TYPE_I32 : GGML_TYPE_F32;
+        t.ne[0] = 2048; t.ne[1] = 4; t.ne[2] = rows; t.ne[3] = 1;
+        if (fault == "transpose") std::swap(t.ne[0], t.ne[1]);
+        if (fault == "short") t.ne[1] = 3;
+        if (fault == "crop") t.ne[2] = 1;
+        if (fault == "multi" && !pp) t.ne[2] = 2;
+        t.nb[0] = 4;
+        for (int i = 1; i < 4; ++i) t.nb[i] = t.nb[i-1] * t.ne[i-1];
+        if (fault == "stride" && !pp) t.nb[2] += 4;  // singleton: ggml_is_contiguous ignores this
+        if (fault == "padded") t.nb[1] += 4;
+        if (fault == "extent") t.nb[3] += 4;
+        std::vector<float> data(t.nb[3] / 4);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = (pp ? 0 : 40000) + layer * 20000 + i;
+        if (fault == "flip" && !pp && layer == 1) data.back() = std::nextafter(data.back(), 100000.f);
+        t.data = data.data();
+        if (layer && fault == "delayed") {
+            saved = data;
+            delayed = t;
+            delayed.data = saved.data();
+            continue;
+        }
+        emit(t);
+        if (fault == "duplicate") emit(t);
+    }
+    return 0;
+}
+'''
+
+
+def test_qwen4exp_capture(tmp_path):
+    root = SCRIPT.parents[1]
+    (tmp_path / 'arg.h').write_text('')
+    (tmp_path / 'common.h').write_text(MOCK_COMMON)
+    binary = tmp_path / 'capture'
+    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', tmp_path, '-I', root / 'include',
+                    '-I', root / 'ggml/include', '-I', root / 'vendor', root / 'tests/test-fixed-prefix.cpp',
+                    '-o', binary], check=True)
+
+    def run(mode, fault='valid', ref='-', error=None):
+        path = tmp_path / f'{mode}-{fault}-{ref != "-"}'
+        result = subprocess.run([binary, path, ref, mode, fault], capture_output=True, text=True, check=False)
+        if error:
+            assert result.returncode == 1 and error in result.stderr, (fault, result.stderr)
+            assert not (path / 'manifest.json').exists()
+        else:
+            assert result.returncode == 0, result.stderr
+        return path
+
+    plain = run('plain', 'plain')
+    assert json.loads((plain / 'manifest.json').read_text())['settings']['width'] == 0
+    assert (plain / 'rows.bin').read_bytes() == struct.pack('<4f', 1, 0, 0, 0) * 2
+    for mode in ('layers', 'prefill'):
+        ref = run(mode)
+        arm = run(mode, ref=ref)
+        assert json.loads((ref / 'manifest.json').read_text())['settings']['width'] == 8192
+        assert (ref / 'prompt-routes.bin').read_bytes() == struct.pack('<8i', 0, 1, -1, -1, 2, 3, 0, 1)
+        if mode == 'prefill':
+            assert (ref / 'prefill.bin').read_bytes() == struct.pack('<16384f', *range(16384))
+        rows = bytearray((ref / 'rows.bin').read_bytes())
+        logits = struct.pack('<4f', 1, 0, 0, 0)
+
+        def layer(start, *ids):
+            return struct.pack('<8192f2i', *range(start, start + 8192), *ids)
+
+        prompt = logits + layer(8192, 2, 3) + layer(20000, 0, 1)
+        decode = logits + layer(40000, 0, 1) + layer(60000, 0, 1)
+        assert rows == prompt + decode
+        for path in (ref, arm):
+            record_evidence(path)
+        compare(ref, arm, 0, '--qualify', mode)
+        changed = run(mode, 'flip', ref=ref)
+        record_evidence(changed)
+        rows[-12] ^= 1  # last F32 in channel four, before the two expert IDs
+        assert (changed / 'rows.bin').read_bytes() == rows
+        report = compare(ref, changed, 1, '--qualify', mode)
+        assert report['first_layer_delta'] == {'step': 1, 'layer': 1}
+    for fault in ('width', 'count', 'overflow', 'missing', 'malformed'):
+        run('layers', fault, error='qwen4exp')
+    for fault in ('transpose', 'short', 'crop', 'dtype', 'padded', 'extent', 'duplicate'):
+        run('layers', fault, error='missing logical batch routes')
+    for fault in ('stride', 'multi'):
+        run('layers', fault, error='invalid or incomplete decode routes')
+    run('layers', 'stale', error='missing layer or route callback')
+    run('layers', 'delayed', error='missing logical batch routes')
 
 
 def test_byte_gate_not_just_numeric_equality(tmp_path):

@@ -6,6 +6,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -30,8 +31,11 @@ static void require(bool ok, const char * message) {
 static int metadata_count(const llama_model * model, const char * key) {
     char      value[32];
     const int n = llama_model_meta_val_str(model, key, value, sizeof(value));
-    require(n > 0 && size_t(n) < sizeof(value), "missing qwen4exp expert metadata");
-    return std::stoi(value);
+    require(n > 0 && size_t(n) < sizeof(value), "missing qwen4exp metadata");
+    int        count;
+    const auto result = std::from_chars(value, value + n, count);
+    require(result.ec == std::errc{} && result.ptr == value + n, "invalid qwen4exp metadata");
+    return count;
 }
 
 // A callback splits and synchronizes the graph. Keep this off the ordinary logits path.
@@ -40,6 +44,7 @@ struct layer_trace {
     struct layer {
         std::vector<float>   residual;
         std::vector<int32_t> ids;
+        int64_t              pending_rows = 0;
     };
 
     std::vector<layer>           layers;
@@ -50,16 +55,24 @@ struct layer_trace {
     std::vector<float>           prefill_buffer;
     size_t                       prefill_rows = 0;
     size_t                       next_layer   = 0;
-    int                          width   = 0;
-    int                          experts = 0;
-    int                          used    = 0;
-    bool                         invalid = false;
+    int                          n_embd       = 0;
+    int                          channels     = 0;
+    int                          width        = 0;
+    int                          experts      = 0;
+    int                          used         = 0;
+    bool                         invalid      = false;
 
     void init(const llama_model * model) {
-        width   = llama_model_n_embd_out(model);
+        // Qwen4Exp names l_last before the final mixer, with all hyper-connection channels.
+        n_embd   = llama_model_n_embd(model);
+        channels = metadata_count(model, "qwen4exp.hyper_connection.count");
+        width    = llama_model_n_embd_nextn(model);
+        require(n_embd > 0 && channels > 1 && int64_t(n_embd) * channels == width &&
+                    size_t(width) <= SIZE_MAX / sizeof(float),
+                "invalid qwen4exp residual width");
         experts = metadata_count(model, "qwen4exp.expert_count");
         used    = metadata_count(model, "qwen4exp.expert_used_count");
-        require(width > 0 && used > 0 && used <= experts, "invalid trace shape");
+        require(used > 0 && used <= experts, "invalid trace shape");
         layers.resize(llama_model_n_layer(model));
         require(!layers.empty(), "missing model layers");
         for (auto & l : layers) {
@@ -90,6 +103,10 @@ struct layer_trace {
         if (trace.routes && route && index == 0) {
             // Never fill a missing callback from an earlier prompt micro-batch.
             for (auto & l : trace.layers) {
+                if (l.pending_rows) {
+                    trace.invalid = true;
+                    return true;
+                }
                 l.residual.clear();
                 l.ids.clear();
             }
@@ -98,7 +115,7 @@ struct layer_trace {
         if (route) {
             // Top-k is a strided view of the full argsort. Only the IDs within a row are packed.
             if (t->type != GGML_TYPE_I32 || t->ne[0] != trace.used || t->ne[1] < 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
-                t->nb[0] != sizeof(int32_t)) {
+                t->nb[0] != sizeof(int32_t) || dst.pending_rows) {
                 trace.invalid = true;
                 return true;
             }
@@ -125,19 +142,24 @@ struct layer_trace {
             } else {
                 ggml_backend_tensor_get(t, dst.ids.data(), 0, trace.used * sizeof(int32_t));
             }
+            // The final PP layer may be cropped. Match its own top-k, not the first layer's batch.
+            dst.pending_rows = t->ne[1];
         } else {
             const size_t bytes = trace.width * sizeof(float);
-            if (t->type != GGML_TYPE_F32 || t->ne[0] * t->ne[1] != trace.width || t->ne[2] < 1 || t->ne[3] != 1 ||
-                !ggml_is_contiguous(t)) {
+            // ggml_is_contiguous ignores singleton strides, including the token stride at decode.
+            if (t->type != GGML_TYPE_F32 || t->ne[0] != trace.n_embd || t->ne[1] != trace.channels || t->ne[2] < 1 ||
+                t->ne[2] != dst.pending_rows || t->ne[3] != 1 || size_t(t->ne[2]) > SIZE_MAX / bytes ||
+                !ggml_is_contiguous(t) || t->nb[0] != sizeof(float) || t->nb[2] != bytes ||
+                t->nb[3] != bytes * t->ne[2] || ggml_nbytes(t) != t->nb[3]) {
                 trace.invalid = true;
                 return true;
             }
+            dst.pending_rows = 0;
             dst.residual.resize(trace.width);
             if (trace.prefill_rows && trace.next_layer < trace.layers.size() - 1) {
                 auto &       buffer = trace.prefill_buffer;
                 const size_t size   = buffer.size() * sizeof(float);
-                if (size_t(index) != trace.next_layer || size_t(t->ne[2]) != trace.prefill_rows ||
-                    ggml_nbytes(t) != size) {
+                if (size_t(index) != trace.next_layer || size_t(t->ne[2]) != trace.prefill_rows || t->nb[3] != size) {
                     trace.invalid = true;
                     return true;
                 }
@@ -148,7 +170,7 @@ struct layer_trace {
                 std::copy_n(buffer.end() - trace.width, trace.width, dst.residual.data());
                 ++trace.next_layer;
             } else {
-                ggml_backend_tensor_get(t, dst.residual.data(), ggml_nbytes(t) - bytes, bytes);
+                ggml_backend_tensor_get(t, dst.residual.data(), t->nb[3] - bytes, bytes);
             }
         }
         return true;
@@ -157,7 +179,7 @@ struct layer_trace {
     void write(std::ostream & rows) {
         require(!invalid, "unexpected layer tensor");
         for (auto & l : layers) {
-            require(!l.residual.empty() && !l.ids.empty(), "missing layer or route callback");
+            require(!l.pending_rows && !l.residual.empty() && !l.ids.empty(), "missing layer or route callback");
             require(std::all_of(l.residual.begin(), l.residual.end(), [](float x) { return std::isfinite(x); }),
                     "nonfinite layer output");
             for (auto it = l.ids.begin(); it != l.ids.end(); ++it) {
@@ -345,8 +367,8 @@ int main(int argc, char ** argv) {
         const int one = 1;
         require(sizeof(float) == 4 && *reinterpret_cast<const unsigned char *>(&one) == 1,
                 "requires little-endian FP32");
-        const fs::path out    = argv[1];
-        const fs::path input  = argv[2];
+        const fs::path out   = argv[1];
+        const fs::path input = argv[2];
         json           ref;
         if (input != "-") {
             ref = json::parse(std::ifstream(input / "manifest.json"));
