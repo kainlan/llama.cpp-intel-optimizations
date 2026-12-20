@@ -35,6 +35,11 @@ CHAIN_SITES = [
 ]
 FUNCTION_SITES = [
     (
+        "GGML_SYCL_FUSION_SITE_Q4_HEADS",
+        "static bool ggml_sycl_try_fuse_q4_heads(",
+        ["ggml_sycl::retain_handles_until_event(", "split_merge_drain();", "ggml_sycl_q4_prepare_heads("],
+    ),
+    (
         "GGML_SYCL_FUSION_SITE_Q4_GATE",
         "static bool ggml_sycl_try_fuse_q4_projections(",
         ["ggml_sycl_planned_scratch_acquire(", "split_merge_drain();", "ggml_sycl_q4_gate_pack("],
@@ -69,6 +74,16 @@ FUNCTION_SITES = [
 # tensor, a dropped operand or `in_place_ok` flipped on the router activation (read by every subgroup) is a wiring
 # bug the host test cannot see.
 FUNCTION_PINS = {
+    "GGML_SYCL_FUSION_SITE_Q4_HEADS": [
+        "writes[]={{h.q_out,q.out,true},{h.k_out,k.out,true},{h.q_mul,q.mul,true},{h.k_mul,k.mul,true},{},{},{}};",
+        "reads[]={{h.q,q.x,true},{h.k,k.x,true},{h.q_mul->src[1],q.weight,false},{h.k_mul->src[1],k.weight,false},{h.pos,pos,false},{},{},{}};",
+        "intnw=h.pos?4:2;intnr=h.pos?5:4;",
+        "reads[nr++]={h.v,value,false};reads[nr++]={h.ks->src[1],ks.index,false};reads[nr++]={h.vs->src[1],vs.index,false};",
+        "writes[nw++]={h.ks,ks.dst,false};writes[nw++]={h.vs,vs.dst,false};",
+        "writes[nw]={h.cast,cast,false};",
+        "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_HEADS,h.q_out->name,writes,nw,reads,nr)){returnfalse;}",
+        "ggml_sycl_q4_prepare_heads(*queue,q,k,pos,v,ks,vs,cast);",
+    ],
     "GGML_SYCL_FUSION_SITE_Q4_GATE": [
         "gate_writes[]={{act,input,true},{gating->sig,sig,true}};",
         "gate_reads[]={{gating->gate,gate,true},{gating->value,value,true},reads[1]};",
@@ -771,6 +786,11 @@ def test_projection_replay_requires_ownership_and_no_observers() -> None:
         assert guard in admission
     body = function(code, "static bool ggml_sycl_try_fuse_q4_projections(")
     assert body is not None
+    assert "ggml_sycl_q4_bindings bindings" in body
+    assert "bindings.bind_weight(w)" in body and "bindings.bind_compute(t)" in body
+    shared = function(code, "struct ggml_sycl_q4_bindings")
+    assert shared is not None
+    body = shared + body
     ordered = ("buf->managed_handle.owns_allocation()", "owners.push_back(buf->managed_handle)",
                "cache->get_weight_ptr(", "!lease.on_device", "owners.push_back(std::move(*lease.retained_handle))",
                "ggml_sycl_fusion_alias_admit(", "ggml_sycl_planned_scratch_acquire(",
@@ -802,22 +822,45 @@ def test_q4_prefix_requires_both_norm_sites_and_live_bindings() -> None:
     assert "i+=5+count-1;" in dispatch
 
 
+def required_body(code: str, signature: str) -> str:
+    body = function(code, signature)
+    assert body is not None, signature
+    return squash(body)
+
+
 def test_gate_pack_requires_recording_and_live_bindings() -> None:
     code = strip_comments(SOURCE.read_text())
-    body = squash(function(code, "static bool ggml_sycl_try_fuse_q4_projections("))
+    body = required_body(code, "static bool ggml_sycl_try_fuse_q4_projections(")
     for binding in ("gate=bind_compute(gating->gate);", "sig=bind_compute(gating->sig);",
                     "value=bind_compute(", "ggml_sycl_fusion_alias_classify("):
         assert body.index(binding) < body.index("ggml_sycl_planned_scratch_acquire(")
     assert body.index("scratch.slot(device).invalidate()") < body.index("ggml_sycl_q4_gate_pack(")
-    dispatch = squash(function(code, "static void ggml_backend_sycl_graph_compute_impl("))
+    dispatch = required_body(code, "static void ggml_backend_sycl_graph_compute_impl(")
     guards = dispatch.split("if(group_projections&&(node->op==GGML_OP_GLU", 1)[1].split("){", 1)[0]
     for guard in ("!g_sycl_tg_dump_mul", "!ggml_sycl::e2e_tg_profile_enabled()", "!fusion_use_count_debug",
                   "!(fusion_skip_mul_prefix&&*fusion_skip_mul_prefix)", "!g_pending_scatter.active",
                   "!g_pending_scatter_sibling.active", "!g_pending_secondary_scatter.active",
                   "!g_pending_attn_dispatch[sycl_ctx->device].active"):
         assert guard in guards
-    key = squash(function(code, "static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key("))
+    key = required_body(code, "static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(")
     assert "node->op==GGML_OP_GLU" in key and "GGML_UNARY_OP_SIGMOID" in key
+
+
+def test_head_replay_requires_live_inputs_and_tiered_owners() -> None:
+    code = strip_comments(SOURCE.read_text())
+    body = required_body(code, "static bool ggml_sycl_try_fuse_q4_heads(")
+    for marker in ("ggml_sycl_graph_input_staged_ptr(", "bindings.owners.push_back(std::move(handle))",
+                   "ggml_sycl_plan_set_rows(", "plan.src0_needs_staging", "bindings.owners.push_back(layer->zone_handle)",
+                   "bind_input(h.pos)", "bind_input(dst->src[1])", "GGML_SYCL_PACKED_K_SIDECAR", "GGML_SYCL_FA_FORCE_PATH"):
+        assert body.index(marker) < body.index("ggml_sycl_q4_prepare_heads(")
+    key = required_body(code, "static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(")
+    for marker in ("GGML_OP_ROPE", "GGML_OP_CPY", "GGML_OP_SET_ROWS", "ggml_node_get_use_count(cgraph,i)",
+                   "mix(moe_segment_handle_identity(layer->zone_handle));mix(offset);", "binding(t->buffer)",
+                   "moe_segment_slot_input_staging(&ctx,input)", "moe_segment_handle_identity(staged)"):
+        assert marker in key
+    compute = required_body(code, "static ggml_status ggml_backend_sycl_graph_compute_unchecked(")
+    assert compute.count("mark_recorded();") == 2
+    assert "stage_generation==sycl_ctx->graph_input_staging_generation?graph_key:sycl_exec_graph_make_key(" in compute
 
 
 def test_miswired_operands_are_witnessed() -> None:

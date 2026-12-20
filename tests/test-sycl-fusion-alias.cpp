@@ -12,6 +12,7 @@
 
 #include "ggml-sycl/fusion-alias.hpp"
 #include "ggml-sycl/q4-gate.hpp"
+#include "ggml-sycl/q4-heads.hpp"
 #include "ggml-sycl/q4-norm-prefix.hpp"
 #include "ggml.h"
 
@@ -578,6 +579,149 @@ int main() {
         ggml_build_forward_expand(graph, ggml_add(ctx, first, skip));
         CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "external RMS consumer");
         CHECK(!ggml_sycl_q4_norm_prefix(&split, 0, prefix), "consumer outside the split");
+        ggml_free(ctx);
+    }
+    for (bool rope : { false, true }) {
+        auto * ctx     = ggml_init(params);
+        auto * graph   = ggml_new_graph(ctx);
+        auto * x       = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 6656);
+        auto * pos     = rope ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        auto   project = [&](int heads) {
+            auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 6656, 128 * heads);
+            auto * p = ggml_mul_mat(ctx, w, x);
+            ggml_build_forward_expand(graph, p);
+            return ggml_reshape_3d(ctx, p, 128, heads, 1);
+        };
+        auto * q = project(32);
+        auto * k = project(2);
+        auto * v = project(2);
+
+        // Expand each branch separately, as in build_attn. The match starts after Q's reshape.
+        auto normalize = [&](ggml_tensor * t) {
+            auto * rms = ggml_rms_norm(ctx, t, 1e-5f);
+            return ggml_mul(ctx, rms, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128));
+        };
+        auto expand = [&](ggml_tensor * mul) {
+            auto * out = rope ? ggml_rope_ext(ctx, mul, pos, nullptr, 128, GGML_ROPE_TYPE_NORMAL, 8192, 500000.0f, 1.0f,
+                                              0.0f, 1.0f, 32.0f, 1.0f) :
+                                mul;
+            ggml_build_forward_expand(graph, out);
+            return out;
+        };
+        const int i     = graph->n_nodes + 1;
+        auto *    q_mul = normalize(q);
+        auto *    q_out = expand(q_mul);
+        auto *    k_mul = normalize(k);
+        auto *    k_out = expand(k_mul);
+        const int heads = graph->n_nodes;
+        ggml_build_forward_expand(graph, v);
+        auto store = [&](ggml_tensor * t) {
+            auto * row   = ggml_view_2d(ctx, t, 256, 1, t->nb[2], 0);
+            auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, 256);
+            auto * idx   = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+            auto * set   = ggml_set_rows(ctx, cache, row, idx);
+            ggml_build_forward_expand(graph, set);
+            return set;
+        };
+        auto *    ks   = store(k_out);
+        auto *    vs   = store(v);
+        const int kv   = graph->n_nodes;
+        auto *    view = ggml_view_4d(ctx, q_out, 128, 32, 1, 1, q_out->nb[1], q_out->nb[2], q_out->nb[3], 0);
+        auto *    cast = ggml_cast(ctx, ggml_permute(ctx, view, 0, 2, 1, 3), GGML_TYPE_F16);
+        ggml_build_forward_expand(graph, cast);
+        const int full = graph->n_nodes;
+
+        // Only RMS results are elided. Consumers outside the split still count.
+        ggml_build_forward_expand(graph, ggml_add(ctx, q_mul, q_out));
+        ggml_build_forward_expand(graph, ggml_add(ctx, k_mul, k_out));
+        auto               split = ggml_graph_view(graph, 0, full);
+        ggml_sycl_q4_heads match{};
+        auto               eligible = [&] {
+            return ggml_sycl_q4_heads_match(&split, i, match);
+        };
+        auto through = [&](int end) {
+            return eligible() && match.length == end - i && match.norm_length == heads - i &&
+                   match.store_length == (end >= kv ? kv - i : 0) && match.q == q && match.k == k &&
+                   match.q_mul == q_mul && match.k_mul == k_mul && match.q_out == q_out && match.k_out == k_out &&
+                   match.pos == pos && match.v == (end >= kv ? v : nullptr) && match.ks == (end >= kv ? ks : nullptr) &&
+                   match.vs == (end >= kv ? vs : nullptr) && match.cast == (end == full ? cast : nullptr);
+        };
+        CHECK(through(full), "head, cache and cast bindings");
+        CHECK(!ggml_sycl_q4_heads_match(&split, i - 1, match), "Q reshape is not the fusion start");
+        split.n_nodes = heads - 1;
+        CHECK(!eligible(), "split before K output");
+        for (int end = heads; end < full; ++end) {
+            split.n_nodes = end;
+            CHECK(through(end < kv ? heads : kv), "never swallow a partial KV pair or cast");
+        }
+        split.n_nodes = full;
+        for (int j = i; j < heads; ++j) {
+            auto * node = split.nodes[j];
+            node->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            CHECK(!eligible(), "disabled head op");
+            node->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        }
+        for (auto * node : { v, ks, vs, cast }) {
+            node->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            CHECK(through(node == cast ? kv : heads), "disabled optional op");
+            node->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        }
+        q->src[0]->src[0]->type = GGML_TYPE_Q5_K;
+        CHECK(!eligible(), "non-Q4 projection");
+        q->src[0]->src[0]->type = GGML_TYPE_Q4_K;
+        k->src[0]->src[1]       = ggml_dup_tensor(ctx, x);
+        CHECK(!eligible(), "different K activation");
+        k->src[0]->src[1] = x;
+        q->nb[1] += sizeof(float);
+        CHECK(!eligible(), "strided Q heads");
+        q->nb[1] -= sizeof(float);
+        auto * weight = k_mul->src[1];
+        k_mul->src[1] = k;
+        CHECK(!eligible(), "K scale must be a single head vector");
+        k_mul->src[1] = weight;
+        auto * q_rms  = q_mul->src[0];
+        auto * k_rms  = k_mul->src[0];
+        ggml_set_op_params_f32(k_rms, 0, 1e-6f);
+        CHECK(!eligible(), "invalid K epsilon");
+        ggml_set_op_params_f32(k_rms, 0, 1e-5f);
+        if (rope) {
+            k_out->src[1] = ggml_dup_tensor(ctx, pos);
+            CHECK(!eligible(), "different K positions");
+            k_out->src[1] = pos;
+            ggml_set_op_params_i32(q_out, 2, GGML_ROPE_TYPE_NEOX);
+            CHECK(!eligible(), "non-normal Q rotation");
+            ggml_set_op_params_i32(q_out, 2, GGML_ROPE_TYPE_NORMAL);
+            ggml_set_op_params_i32(k_out, 1, 64);
+            CHECK(!eligible(), "partial K rotation");
+            ggml_set_op_params_i32(k_out, 1, 128);
+            for (int p : { 5, 6, 7, 8 }) {  // base, scale, extension, attention factor
+                const float saved = ggml_get_op_params_f32(k_out, p);
+                ggml_set_op_params_f32(k_out, p, saved + 1.0f);
+                CHECK(!eligible(), "nonstandard K rotation parameters");
+                ggml_set_op_params_f32(k_out, p, saved);
+            }
+        }
+        v->src[0]->src[1] = ggml_dup_tensor(ctx, x);
+        CHECK(through(heads), "different V activation");
+        v->src[0]->src[1]  = x;
+        vs->src[0]->src[0] = k_out;
+        CHECK(through(heads), "V store wired to K");
+        vs->src[0]->src[0] = v;
+        ks->src[1]->type   = GGML_TYPE_I32;
+        CHECK(through(heads), "unsupported cache index type");
+        ks->src[1]->type = GGML_TYPE_I64;
+        view->view_offs  = sizeof(float);
+        CHECK(through(kv), "offset query view keeps both stores");
+        view->view_offs = 0;
+        cast->type      = GGML_TYPE_BF16;
+        CHECK(through(kv), "unsupported cast keeps both stores");
+        cast->type = GGML_TYPE_F16;
+        CHECK(through(full), "restored heads");
+        ggml_set_output(k_rms);
+        CHECK(!eligible(), "K RMS must not be an output");
+        k_rms->flags &= ~GGML_TENSOR_FLAG_OUTPUT;
+        ggml_build_forward_expand(graph, ggml_add(ctx, q_rms, q));
+        CHECK(!eligible(), "Q RMS consumed outside split");
         ggml_free(ctx);
     }
     for (bool attention : { false, true }) {

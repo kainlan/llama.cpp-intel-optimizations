@@ -364,8 +364,11 @@ static void pp_scratch_profile_end() {
 #include "ggml-sycl/mmvq.hpp"
 #ifdef GGML_SYCL_GRAPH
 #    include "ggml-sycl/q4-gate.hpp"
+#    include "ggml-sycl/q4-heads.hpp"
+#    include "ggml-sycl/graph-input-staged.hpp"
 #    include "ggml-sycl/q4-norm-prefix.hpp"
 #    include "ggml-sycl/sycl-q4-gate-pack.hpp"
+#    include "ggml-sycl/sycl-q4-heads.hpp"
 #    include "ggml-sycl/sycl-q4-norm-pack.hpp"
 #endif
 #include "ggml-sycl/moe-layer-plan.hpp"
@@ -118910,6 +118913,211 @@ struct ggml_sycl_execution_dispatch_scope {
 };
 
 #ifdef GGML_SYCL_GRAPH
+// One recording owns all resident weights and compute buffers until its executable retires.
+struct ggml_sycl_q4_bindings {
+    int                                device;
+    std::vector<ggml_sycl::mem_handle> owners;
+
+    // Retain the compute buffer itself, not a DIRECT alias of one of its suballocations.
+    float * bind_compute(const ggml_tensor * t) {
+        if (!t->buffer || !ggml_backend_buffer_is_sycl(t->buffer) || t->view_src || !ggml_is_contiguous(t) ||
+            ggml_backend_buffer_is_sycl_split(t->buffer) || ggml_backend_buffer_is_sycl_tp(t->buffer) ||
+            ggml_backend_sycl_buffer_is_lazy(t->buffer) || ggml_sycl_tensor_is_weight(t)) {
+            return nullptr;
+        }
+        auto * buf = static_cast<ggml_backend_sycl_buffer_context *>(t->buffer->context);
+        if (!buf || !buf->managed_handle.owns_allocation() || buf->managed_handle.device() != device) {
+            return nullptr;
+        }
+        const auto base  = buf->managed_handle.resolve(device);
+        const auto view  = ggml_sycl_resolve_no_materialize(t, device);
+        const auto ready = [](const ggml_sycl::resolved_ptr & p) {
+            return p && p.on_device && p.layout == GGML_LAYOUT_AOS && !p.retention &&
+                   (!p.has_ready_event || !ggml_sycl_should_add_dependency(p.ready_event));
+        };
+        if (!ready(base) || !ready(view) || view.ptr != t->data || view.extent < ggml_nbytes(t)) {
+            return nullptr;
+        }
+        const auto offset = reinterpret_cast<uintptr_t>(view.ptr) - reinterpret_cast<uintptr_t>(base.ptr);
+        if (offset > base.extent || ggml_nbytes(t) > base.extent - offset) {
+            return nullptr;
+        }
+        owners.push_back(buf->managed_handle);
+        return static_cast<float *>(view.ptr);
+    }
+
+    const void * bind_weight(const ggml_tensor * w) {
+        auto * cache = ggml_sycl::get_unified_cache_for_device(device);
+        if (!cache) {
+            return nullptr;
+        }
+        if (!w->buffer || (!ggml_backend_buffer_is_sycl(w->buffer) && !ggml_sycl_buffer_is_mapped(w->buffer)) ||
+            !ggml_sycl_tensor_is_weight(w) || w->view_src || !ggml_is_contiguous(w) ||
+            ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
+            return nullptr;
+        }
+        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
+        if (w->op != GGML_OP_NONE || !extra || extra->optimized_feature.is_reordered() ||
+            ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) ||
+            ggml_sycl_weight_is_planned_on_host(w, device)) {
+            return nullptr;
+        }
+        // SYCL_Mapped describes the source, not the device placement. Only use an already resident
+        // cache entry and keep its lease for the graph. Never dereference the mapped source here.
+        auto lease = cache->get_weight_ptr(ggml_backend_sycl_get_weight_cache_key(w, device));
+        if (!lease || !lease.on_device || !lease.retained_handle || lease.layout != GGML_LAYOUT_AOS ||
+            lease.byte_size < ggml_nbytes(w) || !lease.retained_handle->is_weight() ||
+            lease.retained_handle->device() != device ||
+            (lease.has_ready_event &&
+             ggml_sycl_should_add_dependency(lease.ready_event, GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT))) {
+            return nullptr;
+        }
+        const auto * ptr = lease.ptr;
+        owners.push_back(std::move(*lease.retained_handle));
+        return ptr;
+    }
+};
+
+// The tiered buffer base is synthetic. Key and retain the actual layer owner and
+// distinguish its K and V slices. A view extra alone need not own the allocation.
+static const kv_layer_alloc * ggml_sycl_head_layer(const ggml_tensor * dst, int device, size_t & offset) {
+    const auto * root = dst->view_src;
+    if (!root || !root->buffer || !root->buffer->context || root->buffer->iface.free_buffer != tiered_kv_buffer_free ||
+        !root->data || root->data != dst->data || dst->buffer != root->buffer) {
+        return nullptr;
+    }
+    const auto & layers = static_cast<const tiered_kv_buffer_context *>(root->buffer->context)->layer_allocs;
+    const int    layer  = ggml_sycl::kv_cache_tensor_layer_id(root->name);
+    if (layer < 0 || size_t(layer) >= layers.size()) {
+        return nullptr;
+    }
+    const auto & la = layers[layer];
+    if (!tiered_kv_layer_is_arena_kv(la) || !la.on_device || la.owner_device != device ||
+        !la.zone_handle.has_stable_owner_identity()) {
+        return nullptr;
+    }
+    offset = reinterpret_cast<uintptr_t>(root->data) - reinterpret_cast<uintptr_t>(la.ptr);
+    return offset <= la.size && ggml_nbytes(dst) <= la.size - offset ? &la : nullptr;
+}
+
+static bool ggml_sycl_try_fuse_q4_heads(ggml_backend_sycl_context & ctx, const ggml_sycl_q4_heads & h, int & count) {
+    auto * queue = ctx.stream();
+    if (g_recording_queue_ptr != queue || queue->ext_oneapi_get_state() != sycl_ex::queue_state::recording) {
+        return false;
+    }
+    ggml_sycl_q4_bindings bindings{ ctx.device, {} };
+    bindings.owners.reserve(16);
+    auto bind_row = [&](const ggml_tensor * t) {
+        const auto * root = t->view_src ? t->view_src : t;
+        return root->buffer == t->buffer && root->data == t->data ? bindings.bind_compute(root) : nullptr;
+    };
+    auto bind_branch = [&](const ggml_tensor * x, const ggml_tensor * mul, const ggml_tensor * out) {
+        auto * mid = bindings.bind_compute(mul);
+        return ggml_sycl_head_args{ bind_row(x), static_cast<const float *>(bindings.bind_weight(mul->src[1])), mid,
+                                    out == mul ? mid : bindings.bind_compute(out) };
+    };
+    const auto q          = bind_branch(h.q, h.q_mul, h.q_out);
+    const auto k          = bind_branch(h.k, h.k_mul, h.k_out);
+    auto       bind_input = [&](const ggml_tensor * t) -> const void * {
+        ggml_sycl::mem_handle handle;
+        if (auto * staged = ggml_sycl_graph_input_staged_ptr(ctx, t, ggml_nbytes(t), ctx.device, &handle)) {
+            bindings.owners.push_back(std::move(handle));
+            return staged;
+        }
+        return bindings.bind_compute(t);
+    };
+    const auto * pos = h.pos ? static_cast<const int32_t *>(bind_input(h.pos)) : nullptr;
+    if (!q.x || !k.x || !q.weight || !k.weight || !q.mul || !k.mul || !q.out || !k.out || (h.pos && !pos)) {
+        return false;
+    }
+
+    // The two branches have different shapes, so even equal-base cross-branch overlaps
+    // fail the layout check. Within a branch only exact same-lane reuse is legal.
+    ggml_sycl_fusion_operand writes[] = {
+        { h.q_out, q.out, true },
+        { h.k_out, k.out, true },
+        { h.q_mul, q.mul, true },
+        { h.k_mul, k.mul, true },
+        {},
+        {},
+        {}
+    };
+    ggml_sycl_fusion_operand reads[] = {
+        { h.q, q.x, true },
+        { h.k, k.x, true },
+        { h.q_mul->src[1], q.weight, false },
+        { h.k_mul->src[1], k.weight, false },
+        { h.pos, pos, false },
+        {},
+        {},
+        {}
+    };
+    int nw = h.pos ? 4 : 2;
+    int nr = h.pos ? 5 : 4;
+    count  = h.norm_length;
+    ggml_sycl_head_store ks{}, vs{};
+    const float *        v          = nullptr;
+    sycl::half *         cast       = nullptr;
+    auto                 bind_store = [&](const ggml_tensor * dst, const float * row, ggml_sycl_head_store & store) {
+        ggml_sycl_set_rows_plan plan{};
+        size_t                  offset = 0;
+        const auto *            layer  = ggml_sycl_head_layer(dst, ctx.device, offset);
+        if (!layer || !ggml_sycl_plan_set_rows(dst, ctx.device, &plan) || plan.owner_device != ctx.device ||
+            plan.src0_needs_staging || plan.src0_ptr != row || plan.dst_ptr != dst->data) {
+            return false;
+        }
+        const auto * index = static_cast<const int64_t *>(bind_input(dst->src[1]));
+        const auto   base  = layer->zone_handle.resolve(ctx.device);
+        if (!index || !base || !base.on_device || base.layout != GGML_LAYOUT_AOS || base.retention ||
+            (base.has_ready_event && ggml_sycl_should_add_dependency(base.ready_event)) || offset > base.extent ||
+            ggml_nbytes(dst) > base.extent - offset || static_cast<char *>(base.ptr) + offset != plan.dst_ptr) {
+            return false;
+        }
+        bindings.owners.push_back(layer->zone_handle);
+        store = { static_cast<sycl::half *>(plan.dst_ptr), index, dst->ne[1] };
+        return true;
+    };
+    if (h.v && !std::getenv("GGML_SYCL_PACKED_K_SIDECAR") && !std::getenv("GGML_SYCL_FA_FORCE_PATH") &&
+        !std::getenv("GGML_SYCL_SET_ROWS_VALIDATE")) {
+        const auto * value = bind_row(h.v);
+        if (value && bind_store(h.ks, k.out, ks) && bind_store(h.vs, value, vs)) {
+            reads[nr++]  = { h.v, value, false };
+            reads[nr++]  = { h.ks->src[1], ks.index, false };
+            reads[nr++]  = { h.vs->src[1], vs.index, false };
+            writes[nw++] = { h.ks, ks.dst, false };
+            writes[nw++] = { h.vs, vs.dst, false };
+            v            = value;
+            count        = h.store_length;
+            if (h.cast) {
+                cast = reinterpret_cast<sycl::half *>(bindings.bind_compute(h.cast));
+                if (cast) {
+                    writes[nw] = { h.cast, cast, false };
+                    if (ggml_sycl_fusion_alias_check(writes, nw + 1, reads, nr).verdict ==
+                        GGML_SYCL_FUSION_ALIAS_SAFE) {
+                        ++nw;
+                        count = h.length;
+                    } else {
+                        cast = nullptr;
+                    }
+                }
+            }
+        } else {
+            ks = vs = {};
+        }
+    }
+    if (!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_HEADS, h.q_out->name, writes, nw, reads, nr)) {
+        return false;
+    }
+    ggml_sycl::retain_handles_until_event(std::move(bindings.owners), sycl::event{});
+    split_merge_drain();
+    ggml_sycl_q4_prepare_heads(*queue, q, k, pos, v, ks, vs, cast);
+    if (ggml_sycl_graph_diag_enabled()) {
+        fprintf(stderr, "[SYCL-GRAPH] joined Q4_K heads: %s rope=%d kv=%d cast=%d\n", h.q_out->name, !!pos, !!v,
+                !!cast);
+    }
+    return true;
+}
+
 // Only adjacent siblings or a gated projection in the recorded range. The builder establishes their
 // live intervals. Quantize once; never publish a cache hit to a subsequent node or recording.
 static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
@@ -118953,64 +119161,14 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
     if (g_recording_queue_ptr != queue || queue->ext_oneapi_get_state() != sycl_ex::queue_state::recording) {
         return false;
     }
-    auto * cache = ggml_sycl::get_unified_cache_for_device(device);
-    if (!cache) {
-        return false;
-    }
-    std::vector<ggml_sycl::mem_handle> owners;
+    ggml_sycl_q4_bindings bindings{ device, {} };
+    auto &                owners = bindings.owners;
     owners.reserve(2 * count + (prefix ? 6 : gating ? 4 : 1));
-    // Retain the compute buffer itself, not a DIRECT alias of one of its suballocations.
-    auto bind_compute = [&](const ggml_tensor * t) -> float * {
-        if (!t->buffer || !ggml_backend_buffer_is_sycl(t->buffer) || t->view_src || !ggml_is_contiguous(t) ||
-            ggml_backend_buffer_is_sycl_split(t->buffer) || ggml_backend_buffer_is_sycl_tp(t->buffer) ||
-            ggml_backend_sycl_buffer_is_lazy(t->buffer) || ggml_sycl_tensor_is_weight(t)) {
-            return nullptr;
-        }
-        auto * buf = static_cast<ggml_backend_sycl_buffer_context *>(t->buffer->context);
-        if (!buf || !buf->managed_handle.owns_allocation() || buf->managed_handle.device() != device) {
-            return nullptr;
-        }
-        const auto base  = buf->managed_handle.resolve(device);
-        const auto view  = ggml_sycl_resolve_no_materialize(t, device);
-        const auto ready = [](const ggml_sycl::resolved_ptr & p) {
-            return p && p.on_device && p.layout == GGML_LAYOUT_AOS && !p.retention &&
-                   (!p.has_ready_event || !ggml_sycl_should_add_dependency(p.ready_event));
-        };
-        if (!ready(base) || !ready(view) || view.ptr != t->data || view.extent < ggml_nbytes(t)) {
-            return nullptr;
-        }
-        const auto offset = reinterpret_cast<uintptr_t>(view.ptr) - reinterpret_cast<uintptr_t>(base.ptr);
-        if (offset > base.extent || ggml_nbytes(t) > base.extent - offset) {
-            return nullptr;
-        }
-        owners.push_back(buf->managed_handle);
-        return static_cast<float *>(view.ptr);
+    auto bind_compute = [&](const ggml_tensor * t) {
+        return bindings.bind_compute(t);
     };
-    auto bind_weight = [&](const ggml_tensor * w) -> const void * {
-        if (!w->buffer || (!ggml_backend_buffer_is_sycl(w->buffer) && !ggml_sycl_buffer_is_mapped(w->buffer)) ||
-            !ggml_sycl_tensor_is_weight(w) || w->view_src || !ggml_is_contiguous(w) ||
-            ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
-            return nullptr;
-        }
-        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
-        if (w->op != GGML_OP_NONE || !extra || extra->optimized_feature.is_reordered() ||
-            ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) ||
-            ggml_sycl_weight_is_planned_on_host(w, device)) {
-            return nullptr;
-        }
-        // SYCL_Mapped describes the source, not the device placement. Only use an already resident
-        // cache entry and keep its lease for the graph. Never dereference the mapped source here.
-        auto lease = cache->get_weight_ptr(ggml_backend_sycl_get_weight_cache_key(w, device));
-        if (!lease || !lease.on_device || !lease.retained_handle || lease.layout != GGML_LAYOUT_AOS ||
-            lease.byte_size < ggml_nbytes(w) || !lease.retained_handle->is_weight() ||
-            lease.retained_handle->device() != device ||
-            (lease.has_ready_event &&
-             ggml_sycl_should_add_dependency(lease.ready_event, GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT))) {
-            return nullptr;
-        }
-        const auto * ptr = lease.ptr;
-        owners.push_back(std::move(*lease.retained_handle));
-        return ptr;
+    auto bind_weight = [&](const ggml_tensor * w) {
+        return bindings.bind_weight(w);
     };
     ggml_sycl_q4_projection  slices[4];
     ggml_sycl_fusion_operand writes[4], reads[5];
@@ -120425,6 +120583,25 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     !fusion_use_count_debug && !(fusion_skip_mul_prefix && *fusion_skip_mul_prefix) &&
                     !g_pending_scatter.active && !g_pending_scatter_sibling.active &&
                     !g_pending_secondary_scatter.active && !g_pending_attn_dispatch[sycl_ctx->device].active) {
+                    if (node->ne[0] == 128 && !g_sycl_tg_dump_mul && !ggml_sycl::e2e_tg_profile_enabled() &&
+                        !g_ggml_sycl_debug && !std::getenv("GGML_SYCL_DISPATCH_TIMING") &&
+                        !std::getenv("GGML_SYCL_RMS_DEBUG") && g_moe_precomputed_down_sum_final.empty()) {
+                        ggml_sycl_q4_heads heads{};
+                        if (ggml_sycl_q4_heads_match(cgraph,i,heads)) {
+                            bool skip = false;
+                            for (int j = 0; j < heads.length; ++j) {
+                                auto * t = cgraph->nodes[i + j];
+                                skip |= fused_nodes.count(t) ||
+                                        ggml_sycl_moe_precomputed_mmid_skip_pending(t, sycl_ctx->device);
+                            }
+                            int used = 0;
+                            if (!skip && ggml_sycl_try_fuse_q4_heads(*sycl_ctx, heads, used)) {
+                                gpu_queue_dirty = true;
+                                i += used - 1;
+                                continue;
+                            }
+                        }
+                    }
                     ggml_sycl_q4_prefix prefix{};
                     int                 count = 0;
                     if (ggml_sycl_q4_norm_prefix(cgraph, i, prefix) &&
@@ -128290,7 +128467,7 @@ static bool ggml_sycl_graph_has_split_boundary_tensor(const ggml_cgraph * cgraph
     return false;
 }
 
-static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(const ggml_backend_sycl_context & ctx,
+static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(ggml_backend_sycl_context & ctx,
                                                                                const ggml_cgraph *               cgraph,
                                                                                uint64_t graph_hash,
                                                                                bool     is_decode_phase) {
@@ -128308,7 +128485,26 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
     const bool dot4        = ggml_sycl_f16_dot4_mode() != f16_dot4_mode::off;
     const bool projections = is_decode_phase && !moe_segment_keyed_mode(&ctx, is_decode_phase);
     if (cgraph && (dot4 || projections)) {
-        auto mix = [&](uint64_t v) { graph_hash = (graph_hash ^ v) * 1099511628211ULL; };
+        auto mix = [&](uint64_t v) {
+            graph_hash = (graph_hash ^ v) * 1099511628211ULL;
+        };
+        // Only within this walk: compute, weights and inputs reuse a handful of buffers.
+        // Never reuse an identity across calls, or cache tensor offsets or weight keys.
+        graph_prologue_memo::identity seen[8];
+        size_t                        used    = 0;
+        auto                          binding = [&](ggml_backend_buffer_t buffer) -> graph_prologue_memo::identity {
+            for (size_t j = 0; j < used; ++j) {
+                if (seen[j].buffer == buffer) {
+                    return seen[j];
+                }
+            }
+            graph_prologue_memo::identity entry{ buffer, moe_segment_buffer_identity(buffer),
+                                                 moe_segment_buffer_base(buffer) };
+            if (used < std::size(seen)) {
+                seen[used++] = entry;
+            }
+            return entry;
+        };
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
             if (!node) {
@@ -128321,13 +128517,38 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
             const bool pointwise = node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_MUL || node->op == GGML_OP_ADD ||
                                    node->op == GGML_OP_GLU ||
                                    (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID);
-            if (projections && (pointwise || (matmul && node->src[0]->type == GGML_TYPE_Q4_K)) &&
-                ggml_nrows(node) == 1) {
+            // Include position, both store indices, KV backing and cast bindings even
+            // when this recording uses only the Q/K prefix or the separate path.
+            const bool head = (node->ne[0] == 128 &&
+                               (node->op == GGML_OP_ROPE || node->op == GGML_OP_CPY || node->op == GGML_OP_RMS_NORM ||
+                                node->op == GGML_OP_MUL) &&
+                               (ggml_nrows(node) == 32 || ggml_nrows(node) == 2)) ||
+                              (node->op == GGML_OP_SET_ROWS && node->ne[0] == 256 && node->type == GGML_TYPE_F16);
+            if (projections &&
+                (head || ((pointwise || (matmul && node->src[0]->type == GGML_TYPE_Q4_K)) && ggml_nrows(node) == 1))) {
                 mix(i);
                 // A split borrows the parent graph's use counts. A consumer beyond the split
                 // can make an elided norm result live without changing any local binding.
                 if (pointwise && cgraph->use_counts && cgraph->visited_hash_set.size) {
                     mix(ggml_node_get_use_count(cgraph, i));
+                }
+                // A rebuilt graph can stage the same host bytes into a different device allocation.
+                // Key the copy the recorder reads, not just the source buffer (possibly plain CPU).
+                if (head && (node->op == GGML_OP_ROPE || node->op == GGML_OP_SET_ROWS)) {
+                    const auto * input = node->src[1];
+                    if (input && input->name[0] && ggml_sycl_prestage_is_input(input)) {
+                        const auto staged = moe_segment_slot_input_staging(&ctx, input);
+                        mix(staged.valid() ? moe_segment_handle_identity(staged) : 0);
+                    }
+                }
+                if (head && node->op == GGML_OP_SET_ROWS) {
+                    size_t offset = 0;
+                    if (const auto * layer = ggml_sycl_head_layer(node, ctx.device, offset)) {
+                        mix(moe_segment_handle_identity(layer->zone_handle));
+                        mix(offset);
+                    } else {
+                        mix(0);
+                    }
                 }
                 // Different slices of one compute slab share the same owner. Never key by a raw address.
                 for (const ggml_tensor * t : { node->src[0], node->src[1], cgraph->nodes[i] }) {
@@ -128343,9 +128564,10 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
                         mix(0);
                         continue;
                     }
-                    mix(moe_segment_buffer_identity(t->buffer));
-                    const auto * base = moe_segment_buffer_base(t->buffer);
-                    mix(base ? reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(base) : 0);
+                    const auto owner = binding(t->buffer);
+                    mix(owner.identity);
+                    mix(owner.base ? reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(owner.base) :
+                                     0);
                 }
                 continue;
             }
@@ -128376,6 +128598,11 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
 }
 
 namespace ggml_sycl {
+void test_stage_decode_input(ggml_backend_t backend, const ggml_tensor * input) {
+    auto * ctx = test_get_backend_ctx(backend);
+    GGML_ASSERT(ctx->graph_input_stage(input, input->data, ggml_nbytes(input), *ctx->stream()));
+}
+
 uint64_t test_decode_graph_key(ggml_backend_t backend, const ggml_cgraph * graph, uint64_t & structure) {
     structure = ggml_sycl_graph_signature(graph);
     return sycl_exec_graph_make_key(*test_get_backend_ctx(backend), graph, structure, true).graph_hash;
@@ -136172,6 +136399,15 @@ normal_dispatch:
         bool       is_decode_phase = cached_is_decode;
         bool       is_prompt_phase = !cached_is_decode && cgraph->n_nodes > 0;
         const auto graph_key       = sycl_exec_graph_make_key(*sycl_ctx, cgraph, graph_hash, is_decode_phase);
+        // Pre-staging can create a new input owner after the replay check. Publish the
+        // post-stage key at both finalize sites. A replay never pays a second walk.
+        const auto stage_generation = sycl_ctx->graph_input_staging_generation;
+        auto mark_recorded = [&] {
+            const auto key = stage_generation == sycl_ctx->graph_input_staging_generation ?
+                                 graph_key :
+                                 sycl_exec_graph_make_key(*sycl_ctx, cgraph, graph_hash, is_decode_phase);
+            sycl_exec_graph_mark_active(*sycl_ctx, key, cgraph);
+        };
         // This decode split runs from its own keyed segment slot (llama.cpp-7pm2). The single-slot machinery
         // below (failed-graph memo, '#' futility trip, warmup slot, MoE expert preload) does not apply to it.
         const bool moe_segment_keyed = moe_segment_keyed_mode(sycl_ctx, is_decode_phase);
@@ -136906,7 +137142,7 @@ normal_dispatch:
                 auto exec_graph = model_sycl_graph.finalize();
                 sycl_ctx->exec_graph =
                     std::make_unique<sycl_ex::command_graph<sycl_ex::graph_state::executable>>(exec_graph);
-                sycl_exec_graph_mark_active(*sycl_ctx, graph_key, cgraph);
+                mark_recorded();
 
                 graph_executed = true;
                 ggml_sycl::graph_exec_submit(*sycl_ctx->stream(), *(sycl_ctx->exec_graph));
@@ -137068,7 +137304,7 @@ normal_dispatch:
                 GGML_SYCL_DEBUG("[SYCL-GRAPH] finalize done, creating unique_ptr...\n");
                 sycl_ctx->exec_graph =
                     std::make_unique<sycl_ex::command_graph<sycl_ex::graph_state::executable>>(exec_graph);
-                sycl_exec_graph_mark_active(*sycl_ctx, graph_key, cgraph);
+                mark_recorded();
                 GGML_SYCL_DEBUG("[SYCL-GRAPH] unique_ptr created, cached n_nodes=%d, phase=%s\n", cgraph->n_nodes,
                                 is_decode_phase ? "decode" : "prompt");
                 GGML_SYCL_DEBUG("[SYCL-GRAPH] execute new graph...\n");

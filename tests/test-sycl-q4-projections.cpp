@@ -85,6 +85,7 @@ static void check(sycl::queue & q, int count, int width = 6656) {
 
 namespace ggml_sycl {
 uint64_t test_backend_graph_replay_count(ggml_backend_t backend);
+void     test_stage_decode_input(ggml_backend_t backend, const ggml_tensor * input);
 uint64_t test_decode_graph_key(ggml_backend_t backend, const ggml_cgraph * graph, uint64_t & structure);
 }  // namespace ggml_sycl
 
@@ -149,6 +150,89 @@ static void check_norm_bindings(ggml_backend_t backend,
     if (shape != structure || live == fused) {
         throw std::runtime_error("stale split liveness key");
     }
+}
+
+// Exercise equal-shape rebinding separately from arithmetic: the cast, position, per-head scale and
+// row index can all move while the projections retain exactly the same bindings.
+static void check_head_keys(ggml_backend_t backend) {
+    auto * ctx = ggml_init({ 24 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true });
+    GGML_ASSERT(ctx);
+    auto * graph       = ggml_new_graph_custom(ctx, 16, false);
+    auto * q           = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 32);
+    auto * rms         = ggml_rms_norm(ctx, q, 1e-5f);
+    auto * scale       = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+    auto * mul         = ggml_mul(ctx, rms, scale);
+    auto * pos         = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    auto * rope        = ggml_rope(ctx, mul, pos, 128, GGML_ROPE_TYPE_NORMAL);
+    auto * cast        = ggml_cast(ctx, rope, GGML_TYPE_F16);
+    auto * other_cast  = ggml_cast(ctx, rope, GGML_TYPE_F16);
+    auto * row         = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+    auto * cache       = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, 4);
+    auto * index       = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+    auto * store       = ggml_set_rows(ctx, cache, row, index);
+    auto * other_index = ggml_dup_tensor(ctx, index);
+    auto * other_pos   = ggml_dup_tensor(ctx, pos);
+    auto * other_scale = ggml_dup_tensor(ctx, scale);
+    auto * late        = ggml_add(ctx, rms, q);
+    auto * buffer      = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_sycl_buffer_type(0));
+    GGML_ASSERT(buffer);
+    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    auto build = [&](ggml_tensor * dst) {
+        ggml_graph_clear(graph);
+        ggml_build_forward_expand(graph, dst);
+        ggml_build_forward_expand(graph, store);
+    };
+    build(cast);
+    uint64_t   structure = 0;
+    const auto key       = ggml_sycl::test_decode_graph_key(backend, graph, structure);
+    for (int i = 0; i < 4; ++i) {
+        mul->src[1]   = i == 0 ? other_scale : scale;
+        rope->src[1]  = i == 1 ? other_pos : pos;
+        store->src[1] = i == 2 ? other_index : index;
+        build(i == 3 ? other_cast : cast);
+        uint64_t   shape   = 0;
+        const auto changed = ggml_sycl::test_decode_graph_key(backend, graph, shape);
+        GGML_ASSERT(shape == structure && changed != key);
+    }
+    build(cast);
+    auto       split  = ggml_graph_view(graph, 0, graph->n_nodes);
+    uint64_t   shape  = 0;
+    const auto before = ggml_sycl::test_decode_graph_key(backend, &split, structure);
+    ggml_build_forward_expand(graph, late);
+    const auto after = ggml_sycl::test_decode_graph_key(backend, &split, shape);
+    GGML_ASSERT(before != after && shape == structure);
+
+    // CPU buffers have no SYCL owner. Name and shape stay fixed while staging switches
+    // from one device copy to another. Refreshing the same copy must not cause a miss.
+    auto * host = ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true });
+    GGML_ASSERT(host);
+    ggml_tensor * positions[] = { ggml_dup_tensor(host, pos), ggml_dup_tensor(host, pos) };
+    ggml_tensor * indices[]   = { ggml_dup_tensor(host, index), ggml_dup_tensor(host, index) };
+    auto *        cpu         = ggml_backend_alloc_ctx_tensors_from_buft(host, ggml_backend_cpu_buffer_type());
+    GGML_ASSERT(cpu);
+    for (auto * t : { positions[0], positions[1], indices[0], indices[1] }) {
+        ggml_set_name(t, t->type == GGML_TYPE_I32 ? "positions" : "indices");
+        ggml_set_input(t);
+        std::memset(t->data, 0, ggml_nbytes(t));
+        ggml_sycl::test_stage_decode_input(backend, t);
+    }
+    auto staged_key = [&](int p, int i) {
+        rope->src[1]  = positions[p];
+        store->src[1] = indices[i];
+        build(cast);
+        return ggml_sycl::test_decode_graph_key(backend, graph, shape);
+    };
+    const auto staged = staged_key(0, 0);
+    structure         = shape;
+    GGML_ASSERT(staged_key(1, 0) != staged && shape == structure);
+    GGML_ASSERT(staged_key(0, 1) != staged && shape == structure);
+    *static_cast<int64_t *>(indices[0]->data) = 2;
+    ggml_sycl::test_stage_decode_input(backend, indices[0]);
+    GGML_ASSERT(staged_key(0, 0) == staged && shape == structure);
+    ggml_backend_buffer_free(cpu);
+    ggml_free(host);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
 }
 
 // The kernel test above submits one executable directly. Exercise the backend's choice of executable
@@ -277,6 +361,7 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
         }
     }
     if (ok && !pinned) {
+        check_head_keys(backend);
         check_norm_bindings(backend, graph, x, norm_scale, alternate, normalized, out[0], late);
         // Ordinary launches also capture the gate, even at widths where grouping declines.
         for (auto * producer : { sigmoid, glu }) {

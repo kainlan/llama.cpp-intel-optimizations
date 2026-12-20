@@ -155,6 +155,7 @@ FILES = [
     "gemm.hpp",  # DnnlGemmWrapper, the window executor's GEMMs
     "mmvq.cpp",  # a staged ring slot is served by the plain MMVQ_COMPAT kernel
     "sycl-q4-gate-pack.hpp",
+    "sycl-q4-heads.hpp",
     "sycl-q4-norm-pack.hpp",
     # the window itself: the ring's plan and copies, the copy helper it calls (mem_copy_async), and the executor's
     # scratch admission
@@ -516,6 +517,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:set.cpp:ggml_sycl_op_set": (1, shortcut("SET")),
     "shortcut:sycl-q4-gate-pack.hpp:ggml_sycl_q4_gate_pack": (
         1, "recording-only dense gate packing; disabled with kernel profiling and direct window execution"),
+    "shortcut:sycl-q4-heads.hpp:ggml_sycl_q4_prepare_heads": (
+        1, "recording-only Q/K normalization; disabled with kernel profiling and direct window execution"),
     "shortcut:top-k-mask-kernel.hpp:top_k_mask_submit": (1, shortcut("the top-k sparse attention mask kernel")),
     "shortcut:unified-kernel.cpp:UnifiedKernel::execute_deferred_copies":
         (1, "the unified kernel's deferred copies, queue.memcpy; " + WRAP_USM),

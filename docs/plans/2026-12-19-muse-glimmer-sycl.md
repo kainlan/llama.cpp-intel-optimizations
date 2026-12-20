@@ -911,3 +911,38 @@ bit and guard checks. No dispatch changes for these probes.
   for the 102 joined norms, 0.096 ms for the 104 gates and 0.086 ms for
   both (4, 24 and 24 wins). None reached the 0.15 ms screen. Do not
   extrapolate the five-down-to-one-head mix or extend production scratch.
+
+### 28. Head normalization and KV writes (8n7s, 2s8g, diagnostic branch)
+
+Combine adjacent Q and K head norms, scales and optional RoPE during
+recording (fusion bits 4 and 8). Keep both float products. Include the
+two row writes only for supported tiered KV bindings, using independent
+indices. Include the Q cast only if its destination is safe. Keep the
+existing attention kernel and mask. Cache buffer owner and base only
+within a key walk, never tensor offsets or weight keys across tokens.
+
+- B70 synthetic 52-layer replay against §27: in 24 balanced rounds, paired
+  median savings were 0.188 ms for Q/K, 0.278 with stores and 0.330 with
+  stores and cast. Each won 24/24, VALID 0/1. All intermediates, packed
+  activations, KV and logits matched on 28 inputs.
+- B70 §12 capture: 156 joins, all with KV, 153 with cast (not layer 51).
+  Three recordings and 30 replays; all 40 rows matched §13 byte for byte.
+  Mistral stopped at 10, GPT-OSS printed the count, Glimmer answered 42.
+- One §12 B70 Q4 observation before the staged-input review fix below:
+  **1197.53 PP512 / 31.96 TG128**, 53/53 layers, VALID 0/0, load 4.28,
+  peak backing 11.72 GiB. 52 head checks, 104 gate packs, 102 norm
+  prefixes and 208 projection groups, no alias declines or Q8 slot growth.
+  **32.40% PP / 78.41% TG**, 254.39 ms/prompt and 0.623 ms/token over
+  budget. Not a baseline or an isolated timing of either change.
+- A host position or row index can get a different staging owner with the
+  same shape. Include that owner in the key and publish the post-stage
+  key when recording. Device and plain CPU rebind tests passed on both
+  cards, including refresh without rebind. Repeated the B70 capture after
+  this fix: identical rows, joins and replay counts.
+
+**PP (47dv).** With free packed inputs, compare 2 KiB transfers, L1
+prefetch, K64 pipelining and a 64×32 tile reusing weights. B70 VALID 0/0,
+12 balanced rounds per shape, all bits and guards matched and both linear
+controls reproduced the §15 failures. Best new gate/up and down medians
+61.34/62.47 TFLOP/s vs XMX2 94.69/75.19 and the oneDNN event 98.68/92.62.
+All miss the 146.80064 screen. No prefill dispatch change.
