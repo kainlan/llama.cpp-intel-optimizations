@@ -1250,3 +1250,30 @@ spills. B70 VALID 0/0, 12 balanced rounds per shape:
 The new schedules won only 2/12 and 3/12 down rounds, respectively.
 Neither reduces the partially occupied final wave. Reject both; no
 production dispatch change.
+
+### 35. Repartitioning the last 2560 down columns (tr3g)
+
+B70 synthetic K19968, N6656, M512. Keep §34's 64-column fixed-role
+groups for the first 4096 columns. Use a second launch for the rest,
+preserving every 256-column cut boundary without padding. Time from
+the first kernel start through the last kernel end, including the gap.
+Compare against both the original single launch and a two-launch
+control with the original width. Same §34 checks, 12 balanced rounds
+per comparison, VALID 0/0 for both parity and timing, no spills.
+
+- 32 groups of 48 columns plus 32 of 32, 256 registers and 64 KiB
+  shared local memory per group (register count per thread). With
+  48-column groups first or last, medians were 1375/1378 µs vs
+  1309 µs single and 1338 µs two-launch control. The gap was just
+  0.42 µs. The mixed tail itself took 700/703 vs 662 µs.
+- 80 groups of 32 columns, 128 registers and 32 KiB shared local
+  memory. Median 1722 µs vs 1357 µs single and 1369 µs two-launch
+  control, only 1/12 wins against single. Using 32 columns for the
+  entire product in one launch took 1753 µs. Neither change qualifies.
+
+**Down alone cannot close the gap.** Keeping §34's 1.100938 ms gate
+and up median, even 136,096,776,192 down ops at 183.5008 TFLOP/s
+would take 0.741669 ms. That gives 150.12 ms across 51 FFNs vs the
+148.11 ms allowance. Under that same optimistic assumption, gate and
+up must average at most 1.08119 ms each (125.88 TFLOP/s); any down
+shortfall tightens the requirement.
