@@ -1048,3 +1048,31 @@ changed the median by under 1 µs per shape. At 4.253 GB requested
 per operand per product (not DRAM traffic), the screen requires
 4.588 TB/s per operand. Address activation service and its interaction
 with the down shape before further tuning conversion.
+
+### 31. Does a smaller activation working set suffice? (mnhn, mvz6)
+
+No. Both B70 experiments ran unprofiled parity before 12 balanced
+timing rounds per shape, VALID 0/0 throughout. Keep §30's XMX2 map,
+compare all FP32 bits and guards, audit both expanded weight matrices
+and reproduce the §24 linear failures. Figures are gate/up then down
+in TFLOP/s, not model throughput.
+
+- **Pitch (mnhn).** On random Q4_K and random activations repeated
+  every 256 columns, the best of ordinary, runtime stride and four
+  padded strides (32, 64, 128, 256 extra halves) reached 104.62/78.36.
+  Even reusing just 256 columns at compact stride reached only
+  108.82/92.30. This saved a paired 69/247 µs vs runtime stride, winning
+  9/12 and 11/12. All six full variants passed on non-periodic inputs;
+  all six truncated variants (256, 1024 or 4096 columns, compact or
+  full pitch) correctly failed that comparison.
+- **Operand values (mvz6).** Same machine code as §30, but repeat
+  a 32×16 indexed activation tile against random Q4_K. Full vs
+  register A: 88.73/73.79 vs 131.71/123.51, saving 506/764 µs
+  (12/12 each). Even free activation reads missed both screens.
+  Separately, with register B and no unpack, ordinary A reached
+  120.94/108.77 vs 165.80/155.20 with register A. Primed B, register B
+  and random Q4_K used three distinct deterministic references. Do not
+  add their savings or rely on the uniform-input rates for dispatch.
+
+Neither experiment enables a model path. Reducing activation traffic
+alone or eliminating conversion alone is insufficient on this schedule.
