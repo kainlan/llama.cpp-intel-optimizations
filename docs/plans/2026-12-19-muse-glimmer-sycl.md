@@ -428,3 +428,48 @@ in the host tier and 44–51 on CPU. The late runtime reserve rose from 512 to 6
 the earlier 44/8 count misses the host-tier block. The fragmented-split diagnostic disabled
 SYCL command-graph replay despite the graph reuse counter. Neither that counter nor the
 loader's 53/53 offload message establishes fully resident replay.
+
+### 14. Four rotating accumulators (lm1y)
+
+On the dense Q4_K AOS path with one 32-lane subgroup per workgroup, keep the §13 lane dot
+but spell the four updates as one unrolled loop. The accumulator names rotate back after
+four steps. Each lane rounds down **its own** trip count: at seven blocks the low half of
+the subgroup runs a full group of four, while the high half takes three remainder steps.
+All remainder steps accumulate into the first sum. Other launch shapes retain the original
+template. No weight, scratch or graph lifetime changes.
+
+B70 Q4, §12 protocol: **963.59 PP512 / 29.72 TG128** versus §13's 962.90 / 26.25.
+The 13.2% decode improvement still leaves **2.98 ms/token** to remove for 80%. Launch load
+7.12, peak backing 18.36 GiB, guard VALID, post-throttle 1 in both comparisons. These are
+single observations. The 40-row capture again had the §13 SHA256. Disabling outer loop
+unrolling or just changing the bound in the original template did not give the same gain.
+A single-step alternative changed bits and was rejected.
+
+The production Q8_1 quantizer plus isolated row arithmetic passed all 126 synthetic cases
+on each card: nine shapes including odd block counts, each with 14 add/guard variants.
+B50 Mistral stopped at 10, GPT-OSS printed the requested exact line and the B70 Glimmer
+final answer was 42. The filtered backend tests passed 10/10 cases on B70 and 9/9
+on B50 (omit the head), including four odd-block shapes on both. B50 at 16 threads with
+the §13 hybrid placement measured **191.43 PP512 / 9.32 TG128**, guard VALID 0/0,
+peak backing 17.16 GiB, launch load 6.90.
+
+The §13 B70 graph-off diagnostic at `b46fbb9e5a` again passed the 6678-event checks.
+The 417 matvecs now took **28.086 ms/token**, 87.3% of rated bandwidth for their useful
+weight bytes. Gate/up and down reached 565.05 and 533.82 GB/s respectively. This is
+**not** 87.3% end-to-end: the graph-on TG128 result was 72.9% of peak. No baseline change.
+
+### 15. Isolated follow-ups, not enabled
+
+- **Decode norms (sm29).** Of the two norm chains per block, only 102 per token had the
+  five consecutive nodes and matching recorded kernels. Joining the original bodies in
+  one 1024-thread workgroup matched 48 synthetic cases with disjoint buffers, including
+  the real pre/post epsilons of 1e-5 and 1e-8. All six register variants changed bits.
+  The joined kernel saved 2.47 µs of device time per pair, or 1.88 µs when also producing
+  Q8_1. Do not project host launch savings into graph replay. In-place aliases and graph
+  observers still need separate validation.
+- **Prefill (oyqo).** A fused Q4_K unpack and XMX product matched all 132,907,008 half
+  operands per FFN shape and a dense control using the same reduction order. It did not
+  match deterministic oneDNN: 1,700,977 gate/up and 1,830,783 down FP32 results differed
+  in bits. Best synthetic medians over 12 rounds were 1.529 and 2.064 ms, versus 2.519
+  and 2.611 ms for conversion plus oneDNN. Both missed the 0.927 ms per-product screen.
+  Retain the existing GEMM and test conversion separately.
