@@ -200,4 +200,100 @@ struct opportunity {
 // Defined once by the embedded backend, never exported by the ordinary library.
 extern witness capture;
 bool           clean_teardown();
+
+// A standalone graph has no model token or published plan. Never give it a
+// synthetic owner or let its submissions satisfy the live capture ledger.
+class fixture {
+  public:
+    bool configure(bool serial) {
+        if (configured_ || capture.enabled()) {
+            return false;
+        }
+        configured_ = true;
+        serial_     = serial;
+        return true;
+    }
+
+    bool begin(const void * weight, int tokens) {
+        if (!configured_ || failed_ || capture.enabled() || weight_ || !weight ||
+            (tokens != 512 && tokens != 230 && tokens != 1)) {
+            return false;
+        }
+        weight_ = weight;
+        tokens_ = tokens;
+        count_  = 0;
+        queue_  = nullptr;
+        walked_ = finished_ = drained_ = false;
+        return true;
+    }
+
+    bool active() const { return weight_ != nullptr; }
+
+    // No model floor. Even the single-channel control must price the normal tiled walk.
+    bool walk(int device, size_t planned, size_t demand, size_t held) {
+        const size_t expected = size_t(tokens_) * (tokens_ == 1 ? 8192 : 2048) * 8;
+        walked_               = device == 0 && planned <= budget && demand == expected && (held == 0 || held == budget);
+        return walked_;
+    }
+
+    int start(const void * weight,
+              const char * name,
+              int64_t      tokens,
+              int64_t      natural,
+              bool         direct,
+              const void * queue,
+              uint64_t     graph) {
+        if (!active() || capture.enabled() || !walked_ || queue_ || weight != weight_ || !direct || tokens != tokens_ ||
+            std::strcmp(name, "blk.1.probe.weight") || natural != (tokens == 1 ? 8192 : 2048) || !queue || !graph) {
+            fail();
+            return 0;
+        }
+        queue_ = queue;
+        graph_ = graph;
+        width_ = tokens == 1 ? 8192 : serial_ ? 1 : 2048;
+        return width_;
+    }
+
+    bool executed(int64_t first, int64_t width, size_t bytes) {
+        if (!queue_ || finished_ || first >= 8192 || first != width_ * count_ || width != width_ ||
+            bytes != (size_t(tokens_) * width_ * 8 + 255) / 256 * 256) {
+            return false;
+        }
+        ++count_;
+        return true;
+    }
+
+    bool submitted() {
+        finished_ = queue_ && count_ * width_ == 8192;
+        return finished_;
+    }
+
+    void drain(const void * queue, uint64_t graph, bool deferred) {
+        if (queue_ && queue_ == queue && graph_ == graph && !deferred) {
+            drained_ = true;
+        }
+    }
+
+    void fail() {
+        if (configured_) {
+            failed_ = true;
+        }
+    }
+
+    bool valid() const { return !failed_; }
+
+    bool end(int events, bool finished) {
+        weight_ = nullptr;
+        return valid() && queue_ && drained_ && count_ == events && finished_ == finished;
+    }
+
+  private:
+    const void * weight_ = nullptr;
+    const void * queue_  = nullptr;
+    uint64_t     graph_  = 0;
+    bool configured_ = false, serial_ = false, walked_ = false, finished_ = false, drained_ = false, failed_ = false;
+    int  tokens_ = 0, width_ = 0, count_ = 0;
+};
+
+extern fixture probe;
 }  // namespace q4r

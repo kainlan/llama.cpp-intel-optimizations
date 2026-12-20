@@ -36,6 +36,7 @@ def fixture():
 #define GGML_SYCL_F16 1
 #define GGML_SYCL_DNNL 1
 q4r::witness q4r::capture;
+q4r::fixture q4r::probe;
 ggml_tensor weight{}, x{}, y{};
 bool ggml_sycl_tensor_is_weight(const ggml_tensor * t) { return t->type == GGML_TYPE_F16; }
 bool ggml_is_contiguous(const ggml_tensor *) { return true; }
@@ -127,6 +128,52 @@ int main(int argc, char ** argv) {
         t->ne[1] = t->ne[3] = 1;
         t->ne[2] = 8192;
     }
+    if (test == "probe-serial" || test == "probe-tiled") {
+        const bool single = test == "probe-serial";
+        std::strcpy(weight.name, "blk.1.probe.weight");
+        assert(q4r::probe.configure(single));
+        ggml_tensor rebound = weight;
+        auto & p = q4r::probe;
+        assert(!p.begin(&weight, 513));
+        for (int t : {512, 230, 1}) {
+            const int count = t == 1 ? 1 : (single ? 8192 : 4);
+            for (auto * ptr : {&weight, &rebound}) {
+                for (auto error : {"first", "late", ""}) {
+                    fault = error;
+                    if (t == 1 && !fault.empty()) continue;
+                    int before = events;
+                    assert(p.begin(ptr, t));
+                    assert(p.walk(0, 0, size_t(t) * (t == 1 ? 65536 : 16384), q4r::budget));
+                    bool threw = false, ok = false;
+                    try { ok = dispatch(ptr, t); } catch (const ggml_sycl_fallback_error &) { threw = true; }
+                    assert(threw == (fault == "late") && ok == fault.empty());
+                    sync(t == 1);
+                    sync(false);
+                    const int expected = fault.empty() ? count : fault == "late";
+                    assert(events - before == expected && p.end(expected, ok));
+                }
+            }
+        }
+        assert(!q4r::probe.configure(!single));
+        return 0;
+    }
+    if (test.rfind("bad-", 0) == 0) {
+        auto & p = q4r::probe;
+        std::strcpy(weight.name, "blk.1.probe.weight");
+        assert(p.configure(false) && p.begin(&weight, 512));
+        if (test == "bad-plan") return p.walk(0, q4r::budget + 1, q4r::budget, 0);
+        if (test == "bad-capacity") return p.walk(0, 0, q4r::budget, q4r::budget - 1);
+        if (test == "bad-demand") return p.walk(0, 0, 4 * q4r::budget, 0);
+        assert(p.walk(0, 0, q4r::budget, 0));
+        fault = test.substr(4);
+        ggml_tensor alias = weight;
+        if (fault == "name") std::strcpy(weight.name, q4r::ple_name);
+        try { dispatch(fault == "alias" ? &alias : &weight, 512); }
+        catch (const ggml_sycl_fallback_error &) {}
+        if (fault == "stale") ++ctx.graph_compute_seq;
+        sync(fault == "deferred");
+        return p.end(4, true);
+    }
     std::strcpy(weight.name, q4r::ple_name);
     assert(w.configure(serial ? "serial-reference" : "tiled-replay", !serial));
     assert(w.bind({1, 2, 0, 3}, &weight));
@@ -156,13 +203,57 @@ int main(int argc, char ** argv) {
 
 
 class TestPrivateDispatch(unittest.TestCase):
+    def test_reference_stream(self):
+        # Compile only the file protocol, with no SYCL or ggml linkage. A sparse exact-size
+        # stream lets us check truncation, trailing data and signed zero without device output.
+        source = (ROOT / 'tests/test-sycl-f16-dot4.cpp').read_text()
+        start = source.index('struct reference_file {')
+        end = source.index('\n};', start) + 3
+        code = r'''
+#define GGML_SYCL_Q4R_FIXTURE 1
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+''' + source[start:end] + r'''
+int main(int argc, char ** argv) {
+    assert(argc == 3);
+    using ref = reference_file;
+    static_assert(ref::size == 219152384);
+    ref out, in;
+    assert(out.open(argv[1], true));
+    assert(!in.open(argv[1], true) && !in.open(argv[1], false));
+    assert(out.compare({-0.f, 2.f}));
+    assert(!out.finish() && !in.open(argv[1], false));
+    assert(!truncate(argv[1], ref::size));
+    assert(!symlink(argv[1], argv[2]) && !in.open(argv[2], false));
+    assert(in.open(argv[1], false) && in.compare({-0.f, 2.f}) && in.exact);
+    assert(!in.finish());
+    assert(in.open(argv[1], false) && in.compare({0.f, 2.f}) && !in.exact);
+    assert(!fseek(in.file, ref::size, SEEK_SET) && in.finish());
+    assert(in.open(argv[1], false) && !fseek(in.file, ref::size, SEEK_SET));
+    assert(!truncate(argv[1], ref::size + 1));
+    assert(!in.finish() && !in.open(argv[1], false));
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'stream'
+            subprocess.run(['c++', '-std=c++17', '-x', 'c++', '-', '-o', exe], input=code, text=True, check=True)
+            subprocess.run([exe, Path(tmp) / 'ref', Path(tmp) / 'link'], check=True, timeout=5,
+                           stdout=subprocess.PIPE)
+
     def test_private_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'dispatch'
             subprocess.run(['c++', '-std=c++17', '-I', SYCL, '-I', ROOT / 'ggml/include',
                             '-x', 'c++', '-', '-o', exe], input=fixture(), text=True, check=True)
             for case in ['tiled', 'serial', 'deferred', 'alias', 'precision', 'phase', 'graph', 'query',
-                         'first', 'late', 'pin', 'empty']:
+                         'first', 'late', 'pin', 'empty', 'probe-serial', 'probe-tiled', 'bad-empty',
+                         'bad-pin', 'bad-name', 'bad-alias', 'bad-stale', 'bad-deferred', 'bad-graph',
+                         'bad-phase', 'bad-plan', 'bad-capacity', 'bad-demand']:
                 with self.subTest(case=case):
                     subprocess.run([exe, case], check=True, timeout=5, env=dict(os.environ, GGML_SYCL_F16_DOT4='tiled'))
 

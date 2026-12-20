@@ -6,6 +6,14 @@
 #include "ggml.h"
 #include "sycl-selector-fallback.hpp"
 #include "test-skip.h"
+#if defined(GGML_SYCL_Q4R_FIXTURE)
+#    include "../ggml/src/ggml-sycl/tests/q4r-dot4-witness.hpp"
+
+#    include <fcntl.h>
+#    include <sys/stat.h>
+#    include <unistd.h>
+bool q4r_fixture_scratch_ok(ggml_backend_t backend);
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -30,12 +38,49 @@ bool     test_backend_graphs_disabled(ggml_backend_t backend);
 // Use separate processes: the backend reads GGML_SYCL_F16_DOT4 once, and an in-process toggle could
 // accidentally compare a graph to itself. The reference is the raw F32 output stream in fixture order.
 struct reference_file {
+#if defined(GGML_SYCL_Q4R_FIXTURE)
+    // Nine complete results at each prompt width (one partial failure), ten at decode.
+    static constexpr size_t size   = 8192 * sizeof(float) * (9 * (512 + 230) + 10);
+    FILE *                  file   = nullptr;
+    bool                    serial = false;
+
+    bool open(const char * path, bool write) {
+        serial          = write;
+        const int flags = write ? O_WRONLY | O_CREAT | O_EXCL : O_RDONLY | O_NONBLOCK;
+        const int fd    = ::open(path, flags | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return false;
+        }
+        struct stat st{};
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (!write && st.st_size != off_t(size)) ||
+            !(file = fdopen(fd, write ? "wb" : "rb"))) {
+            close(fd);
+            return false;
+        }
+        return true;
+    }
+
+    bool finish() {
+        const bool complete = ftell(file) == long(size) && (serial || fgetc(file) == EOF) && !ferror(file);
+        return fclose(file) == 0 && complete;
+    }
+#else
     std::ofstream output;
     std::ifstream input;
-    bool          exact = true;
+#endif
+    bool exact = true;
 
     bool compare(const std::vector<float> & values) {
         const auto bytes = values.size() * sizeof(float);
+#if defined(GGML_SYCL_Q4R_FIXTURE)
+        if (serial) {
+            return fwrite(values.data(), 1, bytes, file) == bytes;
+        }
+        std::vector<float> expected(values.size());
+        if (fread(expected.data(), 1, bytes, file) != bytes) {
+            return false;
+        }
+#else
         if (output.is_open()) {
             return bool(output.write(reinterpret_cast<const char *>(values.data()), bytes));
         }
@@ -47,6 +92,7 @@ struct reference_file {
             std::fprintf(stderr, "truncated legacy reference\n");
             return false;
         }
+#endif
         size_t mismatches = 0;
         for (size_t i = 0; i < values.size(); ++i) {
             if (std::memcmp(&values[i], &expected[i], sizeof(float)) != 0 && ++mismatches == 1) {
@@ -58,6 +104,38 @@ struct reference_file {
         return true;
     }
 };
+
+#if defined(GGML_SYCL_Q4R_FIXTURE)
+// Query is call 1. Refuse the first execute, then the second (after a write),
+// and require a successful recovery on the same backend. Never read a partial destination.
+static bool fixture_pass(ggml_backend_t backend,
+                         ggml_cgraph *  graph,
+                         ggml_tensor *  weight,
+                         int            tokens,
+                         int            inject,
+                         bool           serial) {
+    const char * site = "dnnl_gemm";
+    ggml_sycl_test_scratchpad_sites_reset();
+    if (!q4r::probe.begin(weight, tokens) || !ggml_sycl_test_inject_scratchpad_decline(site, inject)) {
+        return false;
+    }
+    const auto status = ggml_backend_graph_compute(backend, graph);
+    // graph_compute can consume the deferred decode barrier. Require a full stream drain as well.
+    ggml_backend_synchronize(backend);
+    const int      expected         = inject ? inject - 2 : tokens == 1 ? 1 : serial ? 8192 : 4;
+    const uint64_t expected_engaged = inject == 2 ? 8192 : expected;
+    uint64_t       calls = 0, declined = 0, engaged = 0;
+    const bool     counts = ggml_sycl_test_scratchpad_site_counts(site, &calls, &declined, &engaged);
+    const bool     ok     = q4r::probe.end(expected, !inject) && q4r_fixture_scratch_ok(backend) && counts &&
+                    status == (inject == 3 ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS) &&
+                    declined == uint64_t(inject != 0) && engaged == expected_engaged && calls == 1 + declined + engaged;
+    ggml_sycl_test_scratchpad_sites_reset();
+    std::printf("private T=%d inject=%d status=%d calls=%llu declined=%llu engaged=%llu ok=%d\n", tokens, inject,
+                int(status), (unsigned long long) calls, (unsigned long long) declined, (unsigned long long) engaged,
+                ok);
+    return ok;
+}
+#endif
 
 static bool run_case(ggml_backend_t   backend,
                      reference_file & reference,
@@ -125,7 +203,15 @@ static bool run_case(ggml_backend_t   backend,
         }
         ggml_backend_tensor_set(x, b.data(), 0, ggml_nbytes(x));
         auto start = std::chrono::steady_clock::now();
+#if defined(GGML_SYCL_Q4R_FIXTURE)
+        const int inject = tokens > 1 && !rebind ? (pass == 1 ? 2 : pass == 2 ? 3 : 0) : 0;
+        ok               = fixture_pass(backend, gf, w, tokens, inject, reference.serial);
+        if (!ok || inject == 3) {
+            continue;
+        }
+#else
         GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+#endif
         if (rebind && pass == 0 && ggml_sycl::test_backend_graph_replay_count(backend) != replays) {
             std::fprintf(stderr, "replayed the previous graph after replacement\n");
             ok = false;
@@ -156,6 +242,9 @@ static bool run_case(ggml_backend_t   backend,
             }
         }
         ok = reference.compare(c) && ok;
+#if defined(GGML_SYCL_Q4R_FIXTURE)
+        ok = ok && reference.exact;
+#endif
         std::printf("C=%d T=%d S=%d f32=%d pass=%d compute_us=%.1f sequential_diff=%zu pairwise_diff=%zu ok=%d\n",
                     channels, tokens, seqs, full_precision, pass, us, sequential_diff, pairwise_diff, ok);
     }
@@ -165,7 +254,11 @@ static bool run_case(ggml_backend_t   backend,
         ok = ok && (ggml_sycl::test_backend_graphs_disabled(backend) ? count == 0 : count > 0);
     }
     // Keep the old graph and allocations live to rule out accidental address reuse.
+#if defined(GGML_SYCL_Q4R_FIXTURE)
+    if (ok && !rebind) {
+#else
     if (ok && tokens == 1 && !rebind) {
+#endif
         ok = run_case(backend, reference, channels, tokens, seqs, full_precision, true);
     }
     ggml_backend_buffer_free(gb);
@@ -175,6 +268,40 @@ static bool run_case(ggml_backend_t   backend,
     return ok;
 }
 
+#if defined(GGML_SYCL_Q4R_FIXTURE)
+int main(int argc, char ** argv) {
+    const auto setting = [](const char * key, const char * expected) {
+        const auto * value = std::getenv(key);
+        return value && !std::strcmp(value, expected);
+    };
+    if (argc != 3 || !setting("ONEAPI_DEVICE_SELECTOR", "level_zero:0") || !setting("GGML_SYCL_DISABLE_GRAPH", "1") ||
+        !setting("GGML_SYCL_F16_DOT4", "tiled") || !setting("GGML_SYCL_ZERO_ALLOC_TRACE", "1") ||
+        !setting("GGML_SYCL_Q4R_PLACEMENT", "1") || std::getenv("GGML_SYCL_F16_SRC1_PLANE") ||
+        std::getenv("GGML_BACKEND_PATH") || std::getenv("LD_PRELOAD") || std::getenv("LD_AUDIT")) {
+        return 2;
+    }
+    const bool     serial = !std::strcmp(argv[1], "--write-serial");
+    reference_file reference;
+    if (!serial && std::strcmp(argv[1], "--check-tiled")) {
+        return 2;
+    }
+    if (!q4r::probe.configure(serial) || !reference.open(argv[2], serial)) {
+        return 1;
+    }
+    ggml_backend_t backend = ggml_backend_sycl_init(0);
+    if (!backend) {
+        reference.finish();
+        return LLAMA_TEST_EXIT_SKIP;
+    }
+    // Largest first: the model-free graph has no published plan. Demand must allocate once, at 8 MiB.
+    bool ok = ggml_sycl::test_backend_graphs_disabled(backend);
+    for (int tokens : { 512, 230, 1 }) {
+        ok = ok && run_case(backend, reference, 8192, tokens, 1, false);
+    }
+    ggml_backend_free(backend);
+    return reference.finish() && ok && q4r::clean_teardown() ? 0 : 1;
+}
+#else
 // A single successful batch must not mask fallback on another shape. Include failed timestamps: these
 // are submissions too, but not duration samples. The profiler sanitizes commas inside metadata.
 static size_t submissions(const std::string & csv, const std::string & prefix) {
@@ -202,7 +329,7 @@ int main(int argc, char ** argv) {
     const std::string mode   = value ? value : "";
     const bool        legacy = mode.empty() || mode == "0";
     // The legacy baseline does not key rebound buffers. A warmed strided capture must actually replay.
-    const char * direct = std::getenv("GGML_SYCL_DISABLE_GRAPH");
+    const char *      direct = std::getenv("GGML_SYCL_DISABLE_GRAPH");
     if ((legacy || mode == "batched") && (!direct || std::strcmp(direct, "1") != 0)) {
         std::fprintf(stderr, "legacy and batched comparisons require GGML_SYCL_DISABLE_GRAPH=1\n");
         return 1;
@@ -276,3 +403,4 @@ int main(int argc, char ** argv) {
     ggml_backend_free(backend);
     return ok ? 0 : 1;
 }
+#endif

@@ -506,10 +506,20 @@ if (TARGET llama-common-q4r)
     target_link_libraries(test-q4r-fixed-prefix PRIVATE llama-common-q4r ggml-sycl-private-fixtures)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
-        add_custom_command(TARGET test-q4r-fixed-prefix POST_BUILD
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-private-carrier-linkage.py
-                    $<TARGET_FILE:test-q4r-fixed-prefix>
-            VERBATIM)
+        set(q4r_carriers test-q4r-fixed-prefix)
+        if (TARGET test-sycl-f16-dot4)
+            add_executable(test-q4r-dot4-device EXCLUDE_FROM_ALL test-sycl-f16-dot4.cpp)
+            target_compile_features(test-q4r-dot4-device PRIVATE cxx_std_17)
+            target_compile_definitions(test-q4r-dot4-device PRIVATE GGML_SYCL_Q4R_FIXTURE=1 GGML_SYCL_PRIVATE_TESTING=1)
+            target_link_libraries(test-q4r-dot4-device PRIVATE ggml-sycl-private-fixtures ggml-cpu)
+            list(APPEND q4r_carriers test-q4r-dot4-device)
+        endif()
+        foreach(carrier IN LISTS q4r_carriers)
+            add_custom_command(TARGET ${carrier} POST_BUILD
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-private-carrier-linkage.py
+                        $<TARGET_FILE:${carrier}>
+                VERBATIM)
+        endforeach()
     endif()
 endif()
 

@@ -185,6 +185,7 @@
 #    include "tests/staging-replacement-failpoint-seam.hpp"
 #    include "tests/q4r-dot4-witness.hpp"
 q4r::witness q4r::capture;
+q4r::fixture q4r::probe;
 #endif
 
 // The XMX GEMM dispatch sites below call ggml_sycl_xmx_available() and
@@ -10691,7 +10692,18 @@ static bool q4r_direct_only() {
 // The private process owns exactly one capture. Include failures delivered after
 // its last graph boundary, even during model/context destruction.
 bool q4r::clean_teardown() {
-    return q4r_direct_only() && !ggml_sycl_async_failure_since({ 0, 0, 0 });
+    return q4r::probe.valid() && q4r_direct_only() && !ggml_sycl_async_failure_since({ 0, 0, 0 });
+}
+
+bool q4r_fixture_scratch_ok(ggml_backend_t backend) {
+    auto * ctx = ggml_sycl::test_get_backend_ctx(backend);
+    if (!ctx || ctx->device != 0 || q4r::capture.enabled()) {
+        return false;
+    }
+    auto &       buffer = ctx->dequant_f16_src1_scratch;
+    const auto & stats = buffer.stats(0);
+    return buffer.capacity(0) == q4r::budget && stats.allocs == 1 && !stats.op_growths &&
+           stats.peak_demand <= q4r::budget && q4r::clean_teardown();
 }
 #endif
 
@@ -64006,6 +64018,10 @@ static void * ggml_sycl_dequant_f16_scratch(ggml_backend_sycl_context::dequant_f
                                             size_t                                             required_bytes,
                                             bool                                               src1_copy) {
 #if defined(GGML_SYCL_PRIVATE_TESTING)
+    if (src1_copy && q4r::probe.active() && (required_bytes > q4r::budget || buffer.capacity(device) != q4r::budget)) {
+        q4r::probe.fail();
+        throw ggml_sycl_fallback_error("Q4R: fixture scratch outside budget");
+    }
     if (src1_copy && q4r::capture.enabled() &&
         !q4r::capture.acquire(device, ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(device, true),
                               required_bytes, buffer.capacity(device), buffer.stats(device).allocs,
@@ -70195,6 +70211,7 @@ static int64_t ggml_sycl_f16_dot4_batch(f16_dot4_mode mode, const ggml_tensor * 
                 if (q4r::capture.enabled()) {
                     q4r::capture.fail();
                 }
+                q4r::probe.fail();
 #endif
                 // Fall through to ~small_gemv_pin_guard(), which drains stream and unpins remaining pins.
             }
@@ -70211,11 +70228,18 @@ static int64_t ggml_sycl_f16_dot4_batch(f16_dot4_mode mode, const ggml_tensor * 
         // Keep graph pricing identical. Only the private single-capture harness can arm this witness.
         const bool measured = q4r::capture.matches(src0);
         int64_t batch = ggml_sycl_f16_dot4_batch(mode, src1);
-        if (measured) {
-            const bool direct = mode == f16_dot4_mode::tiled && src1->ne[2] == 8192 &&
-                                std::strcmp(src0->name, q4r::ple_name) == 0 && q4r_direct_only() &&
+        const bool fixture = q4r::probe.active();
+        if (measured || fixture) {
+            const bool direct = mode == f16_dot4_mode::tiled && src1->ne[2] == 8192 && q4r_direct_only() &&
                                 !ggml_sycl_graph_recording_active() && stream == ctx.stream(ctx.device, 0);
-            batch = q4r::capture.start(q4r_binding(ctx, stream), src0, ctx.graph_compute_seq, tokens, batch, direct);
+            if (fixture) {
+                const bool decode = ctx.graph_phase_is_decode.load(std::memory_order_relaxed);
+                batch = q4r::probe.start(src0, src0->name, tokens, batch, direct && decode == (tokens == 1), stream,
+                                         ctx.graph_compute_seq);
+            } else {
+                batch = q4r::capture.start(q4r_binding(ctx, stream), src0, ctx.graph_compute_seq, tokens, batch,
+                                           direct && std::strcmp(src0->name, q4r::ple_name) == 0);
+            }
             if (!batch) {
                 throw ggml_sycl_fallback_error("Q4R: unexpected PLE execution");
             }
@@ -70264,7 +70288,8 @@ static int64_t ggml_sycl_f16_dot4_batch(f16_dot4_mode mode, const ggml_tensor * 
                 throw ggml_sycl_fallback_error("dnnl_decline_after_write:dnnl_gemm");
             }
 #if defined(GGML_SYCL_PRIVATE_TESTING)
-            if (measured && !q4r::capture.executed(first, batch, bytes)) {
+            if ((measured && !q4r::capture.executed(first, batch, bytes)) ||
+                (fixture && !q4r::probe.executed(first, batch, bytes))) {
                 throw ggml_sycl_fallback_error("Q4R: invalid PLE tile sequence");
             }
 #endif
@@ -70278,6 +70303,9 @@ static int64_t ggml_sycl_f16_dot4_batch(f16_dot4_mode mode, const ggml_tensor * 
             }
             if (first + batch == src1->ne[2]) {
 #if defined(GGML_SYCL_PRIVATE_TESTING)
+                if (fixture) {
+                    return finish(*event) && q4r::probe.submitted();
+                }
                 if (measured) {
                     return finish(*event) && q4r::capture.submitted();
                 }
@@ -110634,6 +110662,7 @@ static void ggml_sycl_async_failure_report(ggml_backend_sycl_context * ctx, cons
     if (q4r::capture.enabled()) {
         q4r::capture.fail();
     }
+    q4r::probe.fail();
 #endif
     if (ctx->async_failure_reported) {
         return;
@@ -110687,6 +110716,7 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
             if (q4r::capture.enabled()) {
                 q4r::capture.fail();  // Even a wait exception with an empty diagnostic is not a receipt.
             }
+            q4r::probe.fail();
 #endif
             drain_error = e.what();
         } catch (...) {
@@ -110799,6 +110829,9 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
             (void) ggml_sycl::unified_alloc_validate_registry(sycl_ctx->device, "post_synchronize");
         }
 #if defined(GGML_SYCL_PRIVATE_TESTING)
+        if (q4r::probe.active()) {
+            q4r::probe.drain(stream, sycl_ctx->graph_compute_seq, use_deferred_decode_event);
+        }
         if (q4r::capture.active()) {
             if (!q4r_direct_only()) {
                 q4r::capture.fail();
@@ -110812,6 +110845,7 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
         if (q4r::capture.enabled()) {
             q4r::capture.fail();
         }
+        q4r::probe.fail();
 #endif
         ggml_backend_sycl_graph_boundary_exception_cleanup(sycl_ctx, "synchronize", exc.what());
     } catch (...) {
@@ -110819,6 +110853,7 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
         if (q4r::capture.enabled()) {
             q4r::capture.fail();
         }
+        q4r::probe.fail();
 #endif
         ggml_backend_sycl_graph_boundary_exception_cleanup(sycl_ctx, "synchronize", "unknown exception");
     }
@@ -126891,6 +126926,10 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
             }
             const size_t  planned = ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(d, b.is_src1);
 #        if defined(GGML_SYCL_PRIVATE_TESTING)
+            if (b.is_src1 && q4r::probe.active() && !q4r::probe.walk(d, planned, b.demand, b.buffer.capacity(d))) {
+                q4r::probe.fail();
+                return false;
+            }
             if (b.is_src1 && q4r::capture.enabled() &&
                 !q4r::capture.walk(d, planned, b.demand, b.buffer.capacity(d))) {
                 return false;
