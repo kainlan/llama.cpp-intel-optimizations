@@ -171,6 +171,49 @@ deltas are zero. Missing or unmatched evidence exits 2. `layers` and `prefill` r
 both prompt route histories. `plain` checks logits but **cannot certify routes**;
 collect separate matched route evidence. None of these checks qualifies speed.
 
+### Private Q4R carrier and offline review
+
+The [isolated DOT4 control](../plans/2026-12-20-q4r-isolated-dot4-control.md) is a correctness
+experiment, **not a benchmark or permission to run**. The manual Linux `test-q4r-fixed-prefix`
+target embeds a private SYCL backend. It takes six positional arguments: a fresh absolute output
+directory, `-` or an independently reviewed reference directory, `serial-reference` or `tiled-replay`,
+the grouped manifest, the plain wallref rows and the prompt file. It fixes `layers` mode and the
+common arguments internally. Unlike the ordinary CLI it rejects a changed historical prediction or
+logit row before proceeding. `dot4.json` is written only after context and model destruction, the
+backend shutdown and final failure-latch check. A manifest without that file is not a valid arm.
+The two invocations would require **separate decisions and fresh processes**. No automated retries.
+
+Offline (no model or device), `test-q4r-history` takes only the last three files. The Python gates
+are cumulative: `scripts/check-q4r-projection.py` checks history and traced data, while
+`scripts/check-q4r-receipt.py` also checks the private witness, plan, raw prompt submissions,
+executor summary, scratch and guard. Run the latter first for the reference alone:
+
+```bash
+python3 scripts/check-q4r-receipt.py --ra16 "$RA16_JSON" --wallref "$PLAIN_ROWS" \
+    --reference "$REF" --reference-sha "$REVIEWED_REFERENCE_SHA"
+```
+
+Only after an independent replay, add `--replay "$OUT" --replay-sha "$REVIEWED_REPLAY_SHA"`.
+The SHA arguments are **external pins** for the respective `receipt.json` bytes. Hashing an
+untrusted receipt at comparison time does not establish provenance. Retain the original canonical
+capture paths: moving or renaming a directory invalidates the path binding. Each sidecar is an
+object with exactly `capture` (that absolute path), `role`, `reference` (null for serial, reviewed
+reference receipt SHA for replay), and `files` (basename to SHA-256 for each file in the checker's
+`FILES`). The measurement owner must preserve the monitor's unmodified `stderr`, `guard`, `inner.rc`
+and `outer.rc` beside the capture, and supply `hashes`, `env`, and the usual six-field `evidence.json`.
+
+- `hashes` is the sorted build digest list above. `env` is canonical JSON containing `card` (PCI BDF),
+  `driver` (exact version string), `trace` (`layers`), `profiler` (false), and `environment` (sorted
+  `NAME=value` entries as in the checker's `ENV`). Hash the actual inventory and settings, not the template.
+- Placement is canonical JSON with `host_kv_layers` and `plan`, the sorted list of all raw plan
+  payloads without `[SYCL-Q4R-PLAN] `, including duplicates. After matching both frames to the
+  witness, normalize `model/load/slot/generation` to `1/1/0/1`. Both frames must match the full
+  expected geometry, not just the resident count. The checker reconstructs this digest independently.
+- Review actual loaded modules, driver, shard bytes, monitor identity, pre/postflight, backing recovery,
+  kernel errors and guard custody independently. The checker cannot authenticate a producer or prove
+  the absence of unlogged failures. It requires the `python3 -B …/monitor.py` guard format, with the
+  parent of the capture as the monitor directory. It does not execute commands from the evidence.
+
 ### Historical B70 grouped control (`ra16`)
 
 [Grouped result](data/qwen-tp42-qualification.md#reuse-host-q8-row-tiles-ra16),
