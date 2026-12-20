@@ -681,3 +681,22 @@ across two weight tiles did not pass either the speed or oneDNN bitwise gate.
 With repeated input tiles, splitting K at a tile-dependent boundary and adding
 two FP32 partials reproduced the non-linear oneDNN classes (srtn). This is a
 diagnostic fingerprint for these shapes and driver, not a portable schedule.
+
+### 22. Register-resident decode RMS (khwn)
+
+For a single 6656-wide row on Battlemage with full-width operands, SG32 and 1024
+work-items, keep six or seven values per thread and use local memory only for
+32 partial sums. Keep the reduction order, the two existing launches, both live
+outputs and their alias checks. A synthetic replay of 102 pairs saved a median
+399 µs (48/48 wins). Joining the launches saved 568 µs but would also change
+fusion eligibility and buffer lifetimes. Only the separate kernels shipped.
+
+`test-rms-norm-mul-add-broadcast` passed 22 checks on both cards, comparing both
+outputs bitwise to duplicated SLM rows. B70 UR tracing confirmed both new launches.
+The §12 capture matched all 40 rows, with three recordings, 30 replays, no alias
+refusals and no copies outside materialization. All three model controls passed.
+
+Single §12 B70 Q4 observations from §21 to this change: TG128 **30.34 → 30.86**
+(+1.71%), PP512 1197.68 → 1195.06 (−0.22%). After: VALID 0/0, load 6.92, peak
+backing 15.58 GiB. At 75.71% of peak, decode still needs 1.74 ms/token to reach
+80%. Prefill is at 32.33%; no prefill gain is claimed.

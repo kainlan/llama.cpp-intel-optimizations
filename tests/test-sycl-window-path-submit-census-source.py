@@ -784,6 +784,8 @@ SET_ASIDE_BY_RECEIVER = {
         1, "a file-scope std::array<size_t, GGML_SYCL_MAX_DEVICES> (ggml-sycl.cpp:4208): a host fill"),
     "shortcut:mmq.cpp:ggml_sycl_parallel_for_grf:cgh": (
         3, "the `sycl::handler & cgh` parameter (mmq.cpp:321), one launch per GRF mode; the callers submit"),
+    "shortcut:norm.cpp:rms_norm_mul_registers:h": (
+        1, "the sycl::handler & h parameter of rms_norm_mul_registers; both callers submit inside ggml_sycl_profile_submit"),
     "shortcut:unified-cache.cpp:arena_pp_profile_snapshot_zones:cap_out": (
         1, "a std::array & parameter (unified-cache.cpp:5443): a host fill"),
     "shortcut:unified-cache.cpp:arena_pp_profile_snapshot_zones:used_out": (

@@ -70,6 +70,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <sycl/sycl.hpp>
 #include <vector>
@@ -336,6 +337,54 @@ static bool run_case_view_offset(ggml_backend_t backend, int ncols, int nrows, c
     return ok;
 }
 
+// A duplicated second row keeps the SLM kernel as the bitwise reference for both fusions.
+static void check_decode_row(ggml_backend_t backend) {
+    constexpr int width = 6656;
+    auto *        ctx   = ggml_init({ 14 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
+    GGML_ASSERT(ctx);
+    auto *        gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+    auto *        skip  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+    auto *        graph = ggml_new_graph(ctx);
+    ggml_tensor * x[2];
+    ggml_tensor * out[2][2];
+    for (int i = 0; i < 2; ++i) {
+        x[i]        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, i + 1);
+        auto * post = ggml_mul(ctx, ggml_rms_norm(ctx, x[i], 1.e-8f), gamma);
+        out[i][0]   = ggml_add(ctx, post, skip);
+        out[i][1]   = ggml_mul(ctx, ggml_rms_norm(ctx, out[i][0], 1.e-5f), gamma);
+        ggml_set_output(out[i][0]);
+        ggml_set_output(out[i][1]);
+        ggml_build_forward_expand(graph, out[i][1]);
+    }
+    auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buffer);
+    std::mt19937       rng(42);
+    std::vector<float> input(2 * width), one(width), two(2 * width);
+    const size_t       bytes = width * sizeof(float);
+    for (int pass = 0; pass < 8; ++pass) {
+        for (auto * t : { gamma, skip, x[0] }) {
+            for (int j = 0; j < width; ++j) {
+                input[j] = std::ldexp(std::generate_canonical<float, 24>(rng) - 0.5f, int(rng() % 20) - 10);
+            }
+            ggml_backend_tensor_set(t, input.data(), 0, bytes);
+        }
+        std::memcpy(input.data() + width, input.data(), bytes);
+        ggml_backend_tensor_set(x[1], input.data(), 0, 2 * bytes);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        for (int j = 0; j < 2; ++j) {
+            ggml_backend_tensor_get(out[0][j], one.data(), 0, bytes);
+            ggml_backend_tensor_get(out[1][j], two.data(), 0, 2 * bytes);
+            ++g_checks;
+            if (std::memcmp(one.data(), two.data(), bytes) || std::memcmp(one.data(), two.data() + width, bytes)) {
+                std::fprintf(stderr, "decode RMS mismatch: pass=%d output=%d\n", pass, j);
+                ++g_failures;
+            }
+        }
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+}
+
 int main() {
     std::vector<sycl::device> gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
     if (gpus.empty()) {
@@ -380,6 +429,7 @@ int main() {
     run_case_view_offset(backend, 64, 8, "ncols=64 view-at-nonzero-offset (root cause)");
     run_case_view_offset(backend, 256, 8, "ncols=256 view-at-nonzero-offset (root cause)");
 
+    check_decode_row(backend);
     ggml_backend_free(backend);
 
     std::fprintf(stderr, "\n=== %d checks, %d failures ===\n", g_checks, g_failures);
