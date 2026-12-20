@@ -233,10 +233,18 @@ sycl_gpu_preflight_check() {
         return 0
     fi
 
-    if sycl_preflight_journal_has_current_boot_gpu_faults; then
+    # Explicit recovery requests must verify even if the advisory journal probe
+    # would fail open. A receipt never covers another selector or a new fault.
+    if [[ "${SYCL_PREFLIGHT_USE_RECOVERY:-0}" == 1 ]]; then
+        if [[ "$selector" != level_zero:0 || "${ONEAPI_DEVICE_SELECTOR:-$selector}" != "$selector" ]] ||
+           ! python3 -B "$(sycl_preflight_repo_root)/scripts/sycl-gpu-recover.py" verify; then
+            echo "[sycl-preflight] no verified recovery for '$selector'" >&2
+            return 4
+        fi
+    elif sycl_preflight_journal_has_current_boot_gpu_faults; then
         cat >&2 <<EOF
 [sycl-preflight] refusing Level Zero selector '$selector': current boot has xe/TTM reset, timeout, oops, or lockup evidence.
-[sycl-preflight] reboot before running more Level Zero workloads; sysfs or sycl-ls success is not a clean bill of health after this class of fault.
+[sycl-preflight] clean boot required unless B70 recovery is verified (scripts/sycl-gpu-recover.py status); sysfs or sycl-ls success is insufficient.
 EOF
         return 4
     fi

@@ -494,6 +494,33 @@ Old location: `CLAUDE.md`, "Hard-Won Rules", "Safety", the items after the never
 - **Check for competing load before any throughput measurement.** `uptime` plus `pgrep -af 'codescout|ninja|icpx|ffmpeg'`. A codescout re-index has been observed holding 600–1430% CPU for hours; Frigate ffmpeg adds ~250%. Interleaved paired A/Bs survive sustained load, but **absolute** numbers taken under it are depressed and must not become baselines.
   ⚠️ **Owner ruling 2026-08-07: this host's ambient load (~60 — Emby, the ws2022ci qemu VM, Frigate ffmpeg) is permanent. Never defer or block a measurement waiting for a quiet host** — "re-run when quiet" is not an available disposition. The check above still runs (so you know what you measured under), verdicts come from interleaved paired A/Bs on the same host state, and absolute numbers taken under load still must not become baselines. Note the floors in `docs/backend/sycl-perf-baselines.md` were themselves validated under load (2026-07-25), so a floor miss is not automatically excused by load — discriminate with a pairing against a known-good build before blaming either.
 
+### B70 recovery after a process crash (lead only)
+
+A per-engine reset is not a whole-GT reset. A nearby userspace crash is not proof of recovery either.
+Normal preflight still refuses a faulted boot. On this workstation only, an operator may qualify the single
+B70 (`level_zero:0`) for diagnostics on the same boot. Do not use this for clean-boot comparisons, other
+selectors, tracing, or to retry the crashing program. Never clear logs or reset/unbind the PCI device.
+
+```bash
+python3 -B scripts/sycl-gpu-recover.py status     # passive; never authorizes work
+# After reviewing the incidents, only when status reports a candidate:
+source /opt/intel/oneapi/setvars.sh --force
+# Set TMPDIR to a private codescout scratch directory. Do not already hold BUILD.lock or GPU.lock.
+ONEAPI_DEVICE_SELECTOR=level_zero:0 python3 -B scripts/sycl-gpu-recover.py qualify
+# Before each subsequent diagnostic, under GPU.lock, with the usual backing and bench-guard checks:
+SYCL_PREFLIGHT_USE_RECOVERY=1 ONEAPI_DEVICE_SELECTOR=level_zero:0 bash scripts/sycl-gpu-preflight.sh level_zero:0
+```
+
+The exception requires a readable boot history beginning with the kernel banner. Only the observed Xe
+address fault, `-ENOENT` response and state `0x289` CCS/BCS reset sequence within two seconds of a crash
+qualifies for a probe. A quiet hour on the monotonic clock is necessary, never sufficient. A GT reset,
+CAT error, hang, timeout, unexplained reset, incomplete evidence, stuck thread or active consumer blocks it.
+The helper locks the build and device separately. It runs one time-limited 256 KiB copy/compute/copy test,
+checks all 65,536 words, requires a VALID guard log, then checks backing and journal after teardown.
+A failed or interrupted attempt is not permission to retry. The private `/run/user/$UID` receipt is local
+operator state, not a security boundary. Verification rechecks boot, PCI mapping, reset records and live
+conditions. Stop on any failure or new fault. Do not delete or edit the receipt to force another attempt.
+
 ## 8. The integrated GPU and the VRAM budget
 
 Old location: `CLAUDE.md`, "Hard-Won Rules", "Architecture". This is the cause that section 3 points

@@ -1883,6 +1883,12 @@ if (NOT WIN32)
         SKIP_RETURN_CODE 77
     )
 
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME test-sycl-gpu-recovery
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-gpu-recovery.py)
+        set_tests_properties(test-sycl-gpu-recovery PROPERTIES LABELS "sycl;source;hostonly")
+    endif()
+
     # sycl-decode-mode-capture unit tests (plan task S4, llama.cpp-gvu7): the
     # one-run freq/throttle/RssAnon timeline + kprof capture for the B70
     # GPT-OSS decode slow mode. Invokes bench-guard.sh (above) as a child for
