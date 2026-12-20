@@ -87,6 +87,7 @@ def check_capture(path):
 # A separate diagnostic, not route evidence. One ring leg carries one expert matrix, not a triplet.
 ring_legs = (1140, 1251, 1485, 1083)
 ring_matrix = q(d * 512)
+prompt_h2d = (1598673212, 1724747952, 1985786360, 1356129924)
 
 
 def check_transfers(path):
@@ -100,7 +101,10 @@ def check_transfers(path):
         prompt = i < len(batches)
         assert graph['phase'] == ('prompt' if prompt else 'decode')
         assert graph['tokens'] == (batches[i] if prompt else 1)
-        legs = [leg for split in graph['splits'] for leg in split['legs'] if leg['site'] == 'moe-stream-plan.cpp:685']
+        all_legs = [leg for split in graph['splits'] for leg in split['legs']]
+        if prompt:
+            assert sum(leg['bytes'] for leg in all_legs if leg['dir'] == 'H2D') == prompt_h2d[i]
+        legs = [leg for leg in all_legs if leg['site'] == 'moe-stream-plan.cpp:685']
         assert len(legs) == (ring_legs[i] if prompt else 0)
         assert all(leg['dir'] == 'H2D' and leg['bytes'] == ring_matrix for leg in legs)
     print('archived ple-replay staging census passed')
@@ -151,12 +155,17 @@ def main():
     # the same demand transfers in the timed phase, even with perfect overlap and no packet cost.
     staged = sum(ring_legs) * ring_matrix
     link = pcie / 2  # 02:00.0 negotiated Gen5 x8
-    target_s = pp / (.8 * pp_peak)
-    budget = link * target_s
-    assert staged == 5524881408 and int(budget // ring_matrix) == 1799
+    other = sum(prompt_h2d) - staged
+    assert staged == 5524881408 and other == 1140456040
     print(f'ple-replay staging alone: {1000 * staged / link:.3f} ms, at most {pp * link / staged:.2f} PP t/s; '
-          f'80% target allows {budget / 1e9:.3f} GB H2D, cut staged bytes by at least '
-          f'{100 * (1 - budget / staged):.2f}% even with no other H2D')
+          f'non-ring H2D={other} B ({1000 * other / link:.3f} ms minimum)')
+    for label, peak, expected in [('compute', compute, 933), ('joint', pp_peak, 1799)]:
+        budget = link * pp / (.8 * peak)
+        matrices = int(budget // ring_matrix)
+        assert matrices == expected
+        print(f'PP 80% {label} budget: {budget / 1e9:.3f} GB H2D, {matrices} matrices if nothing else crosses; '
+              f'cut staged bytes by at least {100 * (1 - budget / staged):.2f}%; '
+              f'after fixed non-ring H2D: {budget - other:+.0f} B')
     host = 382e6 + mean_kv
     gpu = tg_weights + 2 * state - 382e6
     print(f'later TG sensitivity: {gpu / bw * 1000:.3f} ms device, {host / ddr * 1000:.3f} ms host, '

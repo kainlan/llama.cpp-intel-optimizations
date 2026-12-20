@@ -129,14 +129,19 @@ bound. No measured CPU kernel rate is used as a hardware peak.
 Hold the [ple-replay](#guarded-diagnostics-not-speed-results) demand transfers fixed. The four prompt
 micro-batches staged 1,140 + 1,251 + 1,485 + 1,083 matrices of 1,114,112 B each. At the observed Gen5 ×8
 link rate, **5,524,881,408 B / 31.508 GB/s ≈ 175.350 ms minimum**. Even perfect overlap caps this path at
-**10,071 PP t/s**, below the 27,747 target. This is a payload bound, not a measured wait or a claim that
-PCIe dominates the current wall.
+**10,071 PP t/s**, below both the compute goal and the joint roof. This is a payload bound, not a
+measured wait or a claim that PCIe dominates the current wall.
 
-The 63.647 ms target permits just 2.005 GB H2D, or 1,799 whole matrices **if nothing else crosses H2D**.
-At least 63.70% of staged bytes must leave the timed path even in that optimistic case. A different split
-must also pay for its CPU work, DDR reads and activation traffic. The target uses the archived `fayu` work
-count; the separate staging census does not establish equal routes. Moving traffic into startup is not
-elimination.
+| PP budget | Time | Total H2D allowed | Whole matrices if only weights cross | Minimum staging cut |
+|---|---:|---:|---:|---:|
+| **80% INT8 compute** | **32.993 ms** | 1.040 GB | 933 | 81.18% |
+| 80% of the lower joint roof | 63.647 ms | 2.005 GB | 1,799 | 63.70% |
+
+Even removing **all** ring staging leaves 1,140,456,040 B of other H2D in this trace. At ×8 that alone
+needs **36.196 ms**, exceeding the compute budget by 100,923,540 B. A different split must address
+activation traffic as well as weight traffic, and pay for its CPU work and DDR reads. These budgets use
+the archived `fayu` work count; the separate staging census does not establish equal routes. Moving
+traffic into startup is not elimination.
 
 ### Decode sensitivity
 
@@ -277,6 +282,21 @@ output; the next graph on the same backend returned exact output. Peak src1 dema
 Local evidence: `.codescout/measurements/woon-80ca062471/` (`SHA256SUMS` SHA-256 prefix `a8354ced9414`).
 Run `sha256sum -c SHA256SUMS` and `python3 -B audit.py` there. The launch scripts record the original
 scratch paths; do not run them from the archive.
+
+### Tiled full-model check, not a speed comparison
+
+At `cc46f6db33`, one guarded plain `test-fixed-prefix` replay with `GGML_SYCL_F16_DOT4=tiled`
+kept the `ple-replay` graph controls and 1,048,576-token capacity. Both placement publications matched
+all 30,720 role records: 6,604 device triplets, 68 ring slots and ten host KV layers. F16 src1 plan,
+peak demand and capacity were all **8 MiB**, with one allocation and zero in-op growths. The prompt
+still streamed 5,268 MiB (52 ring / 18 CPU layer-batches). Peak sampled VRAM was 30,696 MiB.
+
+All 128 greedy IDs and 31,784,960 FP32 logits matched the saved reference byte for byte. Diagnostic
+rates were 336.97 PP t/s and 21.57 TG t/s (127 decode inputs). Plain replay did **not** record ordered
+expert routes or per-tile events. Do not score this as a matched baseline, speedup or default change.
+Local evidence: `.codescout/measurements/woon-model-cc46f6db33/` (`SHA256SUMS` SHA-256 prefix
+`be9fbbcd89c1`); run `sha256sum -c SHA256SUMS` and `python3 -B audit.py` there with the reference
+archives present.
 
 ## Reproduce offline
 
