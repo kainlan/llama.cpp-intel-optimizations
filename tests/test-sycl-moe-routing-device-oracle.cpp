@@ -521,7 +521,8 @@ static void signatures(std::vector<uint8_t> & bytes) {
 
 // Read only this compute's stderr, including both the branch diagnostics and the executor's ggml_log records.
 // A CPU decision, missing branch, replay with no witness, or fallback must not be counted as a device test.
-static void check_trace(std::ifstream & trace, int tokens, bool on) {
+static void check_trace(std::ifstream & trace, int tokens, bool on, int iteration) {
+    require(iteration >= 0 && iteration < 3, "invalid A/B/A iteration");
     require(std::fflush(stderr) == 0, "trace write failed");
     trace.clear();
     std::string  line;
@@ -529,6 +530,9 @@ static void check_trace(std::ifstream & trace, int tokens, bool on) {
     int          snapshots   = 0;
     int          batched     = 0;
     int          direct      = 0;
+    bool         recorded    = false;
+    bool         reported    = false;
+    const bool   replay      = tokens == 1 && iteration == 2;
     const char * producers[] = { "ffn_moe_logits-0", "ffn_moe_probs-0", "ffn_moe_argsort-0" };
     const char * ops[]       = { "MUL_MAT", "SOFT_MAX", "ARGSORT" };
     bool         seen[3]{};
@@ -537,7 +541,30 @@ static void check_trace(std::ifstream & trace, int tokens, bool on) {
         auto has = [&](const std::string & s) {
             return line.find(s) != std::string::npos;
         };
+        // A fresh decode-only process warms up on A, records on B and replays on the final A.
+        // Replay submits the recorded router as one graph, but still dispatches the indexed gate directly.
+        // Require the full split and per-call counter progression, never infer a replay from missing branches.
+        if (has("[SYCL-SEG-SLOT] recorded split:")) {
+            require(tokens == 1 && iteration == 1 && !recorded && direct == 1 &&
+                        has("recorded split: 1 segment graphs + 1 direct boundaries + 0 direct segments (11/12 nodes "
+                            "in graphs, "),
+                    line);
+            recorded = true;
+        }
+        if (tokens == 1 && has("[GRAPH-DIAG] phase=")) {
+            const char * expected[] = {
+                " seg_record=0/0 fail=0 seg_replay=0 seg_graphs=0 seg_direct=0 seg_moe=0 ",
+                " seg_record=1/1 fail=0 seg_replay=0 seg_graphs=1 seg_direct=0 seg_moe=0 ",
+                " seg_record=1/1 fail=0 seg_replay=1 seg_graphs=1 seg_direct=0 seg_moe=1 ",
+            };
+            const char * calls[] = { " calls=1 pp=0 tg=1 ", " calls=2 pp=0 tg=2 ", " calls=3 pp=0 tg=3 " };
+            require(!reported && direct == 1 && recorded == (iteration == 1) && has("[GRAPH-DIAG] phase=TG ") &&
+                        has(calls[iteration]) && has(expected[iteration]),
+                    line);
+            reported = true;
+        }
         if (has("[MOE-ROUTING-DEVICE-TRACE]")) {
+            require(!replay, line);
             for (int i = 0; i < 3; ++i) {
                 if (has(std::string(" dst=") + producers[i] + " ")) {
                     require(has(std::string(" op=") + ops[i] + " ne1=" + std::to_string(tokens) + " gate_enabled=" +
@@ -582,14 +609,15 @@ static void check_trace(std::ifstream & trace, int tokens, bool on) {
         // [MOE-PATH] mmvq_soa probe is a different route and cannot witness this direct-table dispatch.
         if (has("[MOE-ROUTE] decode direct")) {
             require(
-                branches == 3 &&
+                branches == (replay ? 0 : 3) &&
                     line == "[MOE-ROUTE] decode direct tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa rows=8",
                 line);
             ++direct;
         }
         require(!has("[MOE-PATH]") && !has("[PP-MOE] refused") && !has("[MOE-PROMPT-REFUSAL]"), line);
     }
-    require(trace.eof() && !trace.bad() && branches == 3, "incomplete routing producer trace");
+    require(trace.eof() && !trace.bad() && branches == (replay ? 0 : 3), "incomplete routing producer trace");
+    require(tokens != 1 || (reported && recorded == (iteration == 1)), "incomplete decode record/replay evidence");
     require(snapshots == (tokens > 1) && batched == (tokens > 1) && direct == (tokens == 1),
             tokens == 1 ? "expected direct decode MMVQ without host ID refresh" :
                           "expected PP ID refresh and batched gate");
@@ -653,7 +681,8 @@ static void run_shape(moe_planned_fixture::planned_model & model,
     const void *         address = ids->data;
     std::vector<int32_t> previous;
     std::vector<uint8_t> first;
-    for (int pass : { 0, 1, 0 }) {
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        const int          pass = iteration == 1 ? 1 : 0;
         std::vector<float> input(tokens * hidden);
         for (int t = 0; t < tokens; ++t) {
             input[t * hidden + pass * 512 + t + (tokens == 1 ? pass : 0)] = 1;
@@ -664,7 +693,7 @@ static void run_shape(moe_planned_fixture::planned_model & model,
         require(ggml_backend_graph_compute(model.backend, graph) == GGML_STATUS_SUCCESS, "graph compute failed");
         ggml_backend_synchronize(model.backend);
         require(ids->data == address && sort->data == address, "ID address changed");
-        check_trace(trace, tokens, on);
+        check_trace(trace, tokens, on, iteration);
         std::vector<int32_t> order(tokens * experts);
         std::vector<float>   l(tokens * experts), p(tokens * experts), s(tokens * slots), n(tokens * slots),
             g(tokens * slots * rows);
@@ -758,8 +787,10 @@ static int run(const char * phase, const char * arm, const char * path, const ch
 #endif
         }
 #if defined(_WIN32)
+        require(!decode || _putenv_s("GGML_SYCL_GRAPH_DIAG", "1") == 0, "decode graph trace");
         require(_putenv_s("GGML_SYCL_MOE_IDS_COPY_TRACE", "5") == 0, "ID trace");
 #else
+        require(!decode || setenv("GGML_SYCL_GRAPH_DIAG", "1", 1) == 0, "decode graph trace");
         require(setenv("GGML_SYCL_MOE_IDS_COPY_TRACE", "5", 1) == 0, "ID trace");
 #endif
         ggml_backend_load_all();
@@ -787,8 +818,9 @@ static int run(const char * phase, const char * arm, const char * path, const ch
             require(std::fgetc(ref.get()) == EOF && !std::ferror(ref.get()), "trailing reference or read error");
         }
         require(std::fclose(ref.release()) == 0, "reference close");
-        std::printf("Q4R %s %s: GPU-DIRECT x3, %s; %s (not model placement)\n", phase, arm,
-                    decode ? "TG direct MMVQ" : "PP host ID refresh + batched gate",
+        std::printf("Q4R %s %s: %s; %s (not model placement)\n", phase, arm,
+                    decode ? "TG router warmup/record/replay + direct MMVQ" :
+                             "GPU-DIRECT x3, PP host ID refresh + batched gate",
                     on ? "exact match" : "reference written");
         return 0;
     } catch (const std::exception & e) {
