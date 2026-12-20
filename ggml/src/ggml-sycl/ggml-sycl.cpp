@@ -119269,21 +119269,28 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
             return false;
         }
     }
-    const int    k       = int(act->ne[0]);
-    const size_t bytes   = size_t(k / QK8_1) * sizeof(block_q8_1);
-    auto &       scratch = ctx.mmvq_q8_activation_cache;
-    const char * why     = nullptr;
-    auto *       q8      = static_cast<block_q8_1 *>(ggml_sycl_planned_scratch_acquire(
-        scratch, device, *queue, bytes, ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(device),
-        "mmq-src1-q8", &why));
+    const int    k        = int(act->ne[0]);
+    const size_t bytes    = size_t(k / QK8_1) * sizeof(block_q8_1);
+    auto &       scratch  = ctx.mmvq_q8_activation_cache;
+    const size_t planned  = ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(device);
+    // Never grow the slot for this optimization. The prefix writes both representations
+    // in the same launch and the adjacent projections are their only readers.
+    const size_t combined = bytes + size_t(k / QK_K) * sizeof(ggml_sycl_q4_rhs);
+    const bool   use_rhs =
+        prefix && k == 6656 && combined <= planned && combined <= scratch.capacity(device) && ggml_sycl_q4_g31(*queue);
+    const char * why = nullptr;
+    auto *       q8  = static_cast<block_q8_1 *>(ggml_sycl_planned_scratch_acquire(
+        scratch, device, *queue, use_rhs ? combined : bytes, planned, "mmq-src1-q8", &why));
     if (!q8) {
         return false;
     }
     ggml_sycl::retain_handles_until_event(std::move(owners), sycl::event{});
     split_merge_drain();
     scratch.slot(device).invalidate();
+    auto * rhs = use_rhs ? reinterpret_cast<ggml_sycl_q4_rhs *>(q8 + k / QK8_1) : nullptr;
     if (prefix) {
-        ggml_sycl_q4_norm_pack(*queue, x, post, skip, pre, residual, input, q8, prefix->post_eps, prefix->pre_eps, k);
+        ggml_sycl_q4_norm_pack(*queue, x, post, skip, pre, residual, input, q8, prefix->post_eps, prefix->pre_eps, k,
+                               rhs);
         if (ggml_sycl_graph_diag_enabled()) {
             fprintf(stderr, "[SYCL-GRAPH] joined Q4_K prefix: %s count=%d\n", first->name, count);
         }
@@ -119295,7 +119302,10 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
     } else {
         quantize_row_q8_1_sycl<quantize_q8_1>(input, q8, k, 1, k, queue);
     }
-    ggml_sycl_mmvq_q4_projections(*queue, q8, k / QK_K, slices, count);
+    ggml_sycl_mmvq_q4_projections(*queue, q8, k / QK_K, slices, count, rhs);
+    if (rhs && ggml_sycl_graph_diag_enabled()) {
+        fprintf(stderr, "[SYCL-GRAPH] packed Q4_K lane planes: %s count=%d\n", first->name, count);
+    }
     if (!gating && ggml_sycl_graph_diag_enabled()) {
         fprintf(stderr, "[SYCL-GRAPH] grouped Q4_K projections: %s count=%d\n", first->name, count);
     }

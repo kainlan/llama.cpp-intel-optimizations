@@ -94,7 +94,7 @@ FUNCTION_PINS = {
         "prefix_writes[]={{prefix->residual,residual,true},{act,input,true}};",
         "prefix_reads[]={{prefix->x,x,true},{prefix->skip,skip,true},{prefix->post,post,false},{prefix->pre,pre,false}};",
         "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_PREFIX,first->name,prefix_writes,2,prefix_reads,4)){returnfalse;}",
-        "ggml_sycl_q4_norm_pack(*queue,x,post,skip,pre,residual,input,q8,prefix->post_eps,prefix->pre_eps,k);",
+        "ggml_sycl_q4_norm_pack(*queue,x,post,skip,pre,residual,input,q8,prefix->post_eps,prefix->pre_eps,k,rhs);",
     ],
     "GGML_SYCL_FUSION_SITE_PROJECTIONS": [
         "reads[0]={act,input,false};",
@@ -798,6 +798,16 @@ def test_projection_replay_requires_ownership_and_no_observers() -> None:
                "quantize_row_q8_1_sycl<quantize_q8_1>(", "ggml_sycl_mmvq_q4_projections(")
     positions = [body.index(marker) for marker in ordered]
     assert positions == sorted(positions)
+
+
+def test_q4_lane_planes_only_use_existing_prefix_capacity() -> None:
+    body = squash(required_body(strip_comments(SOURCE.read_text()), "static bool ggml_sycl_try_fuse_q4_projections("))
+    assert "combined=bytes+size_t(k/QK_K)*sizeof(ggml_sycl_q4_rhs);" in body
+    assert ("use_rhs=prefix&&k==6656&&combined<=planned&&combined<=scratch.capacity(device)&&"
+            "ggml_sycl_q4_g31(*queue);") in body
+    assert 'ggml_sycl_planned_scratch_acquire(scratch,device,*queue,use_rhs?combined:bytes,planned,' in body
+    assert "rhs=use_rhs?reinterpret_cast<ggml_sycl_q4_rhs*>(q8+k/QK8_1):nullptr;" in body
+    assert "ggml_sycl_mmvq_q4_projections(*queue,q8,k/QK_K,slices,count,rhs);" in body
 
 
 def test_q4_prefix_requires_both_norm_sites_and_live_bindings() -> None:

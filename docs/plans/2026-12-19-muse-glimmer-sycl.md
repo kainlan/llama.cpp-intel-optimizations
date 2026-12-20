@@ -982,3 +982,69 @@ only the losing halves to local memory. The 52-launch graph matched all
 212,992 outputs and guards across 30 inputs. In 24 balanced rounds,
 VALID 0/0, the median was 0.4263 vs 0.4251 ms, just five wins. Keep
 the existing partitioned kernel.
+
+**Other screens.** A host-only 2225-node key fixture (4ktj) saved
+about 29 microseconds by folding runs of zeroes, without changing the
+hash. No production shortcut. On G31 (a28n), grouping independent
+SG32 rows lost at all three group sizes. With the balanced down path
+fixed, a separate eight-way replay tested adjacent splits for QKVG,
+gate/up and O. The best split (QKVG only) saved 0.077 ms over 28.008
+ms, 22/24 wins; gate/up and O alone lost 0.197 and 0.081 ms. All bits
+and guards matched, VALID 0/1. None reached the 0.15 ms screen.
+
+### 30. Packed activation lanes (mafv, G31 diagnostic branch)
+
+In the 6656-column norm prefix, use SG32 shuffles to collect the
+same eight signed bytes per lane as the two dots against ones. Store
+four payload words and two scale/sum words per lane in six contiguous
+planes per K256 block. Keep the original Q8_1, including its floating
+sum. The companion uses 9,984 bytes immediately after the 7,488-byte
+activation, only when both the plan and existing slot cover the full
+17,472 bytes. No new allocation, launch or retained source. Ordinary
+Q8_1 still serves O, down, the output head and unjoined projections.
+
+- Synthetic §29 mix with ordinary activation quantization, not fused
+  norms. Compared eight layouts/schedules in 24 balanced rounds, VALID
+  0/0. All 3,423,552 output floats, 60,944 Q8_1 blocks and guards
+  matched over 32 inputs. Paired median savings over 27.616 ms:
+  six planes 0.557 ms, paired words 0.450, padded four-word records
+  0.529. Packing just gate/up saved 0.300 ms with six planes. All
+  won 24/24. This does not isolate model time.
+- Production projection tests on both cards compared every companion
+  word to the host, output bits to ordinary Q8_1 and guards on two
+  input changes per group size. B70 §12 capture: 306 packed prefixes,
+  156 balanced down launches, three recordings and 30 replays. All
+  40 logit rows matched §13 byte for byte. No Q8 slot growth.
+  Mistral stopped at 10, GPT-OSS returned the exact count and Glimmer
+  answered 42.
+- B70 Q4 §12: **1197.30 PP512 / 33.4502 TG128**, VALID 0/0, load 1.97,
+  peak backing 10.42 GiB, 53/53 layers on device, FA replay engaged.
+  At 29.895 ms/token this is **82.07%** of rated bandwidth, 0.772 ms
+  inside budget. First qualifying decode observation, not a sustained
+  result or a new baseline. The difference from §29 was 1.003 ms/token
+  in single runs, not an isolated speedup. Prompt processing is still
+  **32.39%**, 254.47 ms over budget. No hybrid or Q8 rate inference.
+
+**Prefill service experiment (0sei, not a dispatch).** Keep XMX2's
+512×32 groups, 256 registers, K cuts, outputs and FP32 arithmetic.
+For each operand compare the ordinary reads against preloaded register
+fragments on identical uniform inputs. The register variants are not
+valid for arbitrary inputs. Check random full parity and §24 negatives,
+tagged periodic operands against matching dense references, row/column
+swaps, seed poisoning, expanded halves, every timed output and guards.
+B70 parity and timing VALID 0/0. Medians in TFLOP/s, 12 balanced rounds:
+
+| K | Full | Register A | Register B | Both registers, still unpack | Prime B once, ordinary A | A only, no unpack | Neither, no unpack |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 6656 | 125.09 | 153.20 | 132.83 | 134.19 | 144.58 | 156.73 | 175.92 |
+| 19968 | 83.45 | 139.01 | 99.95 | 128.83 | 74.04 | 124.95 | 167.69 |
+
+Removing activation reads alone saved a paired median 200/661 µs,
+12/12 wins per shape. Removing SLM reads alone saved 62/275 µs.
+Removing repeated unpack while keeping both feeds saved 149 µs on
+gate/up but **lost** 236 µs on down. These effects are not additive.
+Without either feed or unpack, dropping the 32 KiB SLM reservation
+changed the median by under 1 µs per shape. At 4.253 GB requested
+per operand per product (not DRAM traffic), the screen requires
+4.588 TB/s per operand. Address activation service and its interaction
+with the down shape before further tuning conversion.

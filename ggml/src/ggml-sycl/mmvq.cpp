@@ -5399,9 +5399,11 @@ static void mul_mat_vec_q3_K_q8_1_sycl(const void *    vx,
 // Same eight products per nibble and lane as vec_dot_q4_K_q8_1_common. On G31, using
 // scalar packed operands doubled the number of native DP4As in the AOT kernel.
 // The rounded ds[1] is not a substitute for the two integer partial sums.
-static __dpct_inline__ float mmvq_q4_k_aos_dot(const void * __restrict__ vx,
-                                               const block_q8_1 * __restrict__ y,
-                                               const int & iqs) {
+template <bool Packed>
+static __dpct_inline__ float mmvq_q4_k_aos_dot_impl(const void * __restrict__ vx,
+                                                    const block_q8_1 * __restrict__ y,
+                                                    const int &              iqs,
+                                                    const ggml_sycl_q4_rhs * planes = nullptr) {
     static_assert(QK_K == 256 && QK8_1 == 32 && QI4_K == 32 && VDR_Q4_K_Q8_1_MMVQ == 2);
     const auto & x    = *static_cast<const block_q4_K *>(vx);
     const int    pair = iqs / 8;
@@ -5418,31 +5420,61 @@ static __dpct_inline__ float mmvq_q4_k_aos_dot(const void * __restrict__ vx,
     const int scale = pair < 2 ? lo & 0x3f3f : (hi & 0x0f0f) | ((lo & 0xc0c0) >> 2);
     const int bias  = pair < 2 ? mid & 0x3f3f : ((hi >> 4) & 0x0f0f) | ((mid & 0xc0c0) >> 2);
 
-    int dot0 = 0, dot1 = 0, sum0 = 0, sum1 = 0;
+    int   dot0 = 0, dot1 = 0, sum0 = 0, sum1 = 0;
+    float d0, d1;
+    if constexpr (Packed) {
+        const int      index = iqs / 2;
+        const uint32_t md0   = planes->plane[4][index];
+        const uint32_t md1   = planes->plane[5][index];
+        sum0                 = int32_t(md0) >> 16;
+        sum1                 = int32_t(md1) >> 16;
+        d0                   = float(sycl::bit_cast<sycl::half>(uint16_t(md0)));
+        d1                   = float(sycl::bit_cast<sycl::half>(uint16_t(md1)));
+    } else {
+        d0 = rhs[0].ds[0];
+        d1 = rhs[1].ds[0];
+    }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int offset = 4 * part + 16 * i;
         int       a, b;
         uint32_t  q;
-        std::memcpy(&a, rhs[0].qs + offset, 4);
-        std::memcpy(&b, rhs[1].qs + offset, 4);
+        if constexpr (Packed) {
+            a = int(planes->plane[i][iqs / 2]);
+            b = int(planes->plane[i + 2][iqs / 2]);
+        } else {
+            std::memcpy(&a, rhs[0].qs + offset, 4);
+            std::memcpy(&b, rhs[1].qs + offset, 4);
+            sum0 = dpct::dp4a(0x01010101, a, sum0);
+            sum1 = dpct::dp4a(0x01010101, b, sum1);
+        }
         std::memcpy(&q, x.qs + 32 * pair + offset, 4);
-        sum0 = dpct::dp4a(0x01010101, a, sum0);
-        sum1 = dpct::dp4a(0x01010101, b, sum1);
         dot0 = dpct::dp4a(int(q & 0x0f0f0f0fu), a, dot0);
         dot1 = dpct::dp4a(int((q >> 4) & 0x0f0f0f0fu), b, dot1);
     }
-    const float d0  = rhs[0].ds[0];
-    const float d1  = rhs[1].ds[0];
     const float dot = d0 * (dot0 * (scale & 63)) + d1 * (dot1 * (scale >> 8));
     const float sub = d0 * (sum0 * (bias & 63)) + d1 * (sum1 * (bias >> 8));
     return float(x.dm[0]) * dot - float(x.dm[1]) * sub;
 }
 
+// Keep the three-argument callback for the generic mul_mat_vec_q path.
+static __dpct_inline__ float mmvq_q4_k_aos_dot(const void * __restrict__ vx,
+                                               const block_q8_1 * __restrict__ y,
+                                               const int & iqs) {
+    return mmvq_q4_k_aos_dot_impl<false>(vx, y, iqs, nullptr);
+}
+
 // Keep four independent sums, as in mul_mat_vec_q. Rotating them over one unrolled
 // loop body avoids the G31 compiler retry seen with four separate dot expressions.
-static inline float mmvq_q4_k_aos_row(const block_q4_K * x, const block_q8_1 * y, int blocks, int lane) {
-    const int iqs = 2 * (lane % 16);
+template <bool Packed = false>
+static inline float mmvq_q4_k_aos_row(const block_q4_K *       x,
+                                      const block_q8_1 *       y,
+                                      int                      blocks,
+                                      int                      lane,
+                                      const ggml_sycl_q4_rhs * planes = nullptr) {
+    auto dot = [&](int b) {
+        return mmvq_q4_k_aos_dot_impl<Packed>(x + b, y + 8 * b, 2 * (lane % 16), Packed ? planes + b : nullptr);
+    };
     int       i   = lane / 16;
     // A lane reads every second block. Round its trip count down independently:
     // for seven blocks the first half has four steps, the second only three.
@@ -5452,7 +5484,7 @@ static inline float mmvq_q4_k_aos_row(const block_q4_K * x, const block_q8_1 * y
     for (; i < end; i += 8) {
 #pragma unroll
         for (int j = 0; j < 8; j += 2) {
-            const float next = a + mmvq_q4_k_aos_dot(x + i + j, y + 8 * (i + j), iqs);
+            const float next = a + dot(i + j);
             a                = b;
             b                = c;
             c                = d;
@@ -5461,7 +5493,7 @@ static inline float mmvq_q4_k_aos_row(const block_q4_K * x, const block_q8_1 * y
     }
 #pragma nounroll
     for (; i < blocks; i += 2) {
-        a += mmvq_q4_k_aos_dot(x + i, y + 8 * i, iqs);
+        a += dot(i);
     }
     return (a + b) + (c + d);
 }
@@ -5516,7 +5548,7 @@ static void mmvq_q4_split_down(sycl::queue & queue, const block_q8_1 * y, int bl
     });
 }
 
-static bool mmvq_q4_split_device(const sycl::queue & queue) {
+bool ggml_sycl_q4_g31(const sycl::queue & queue) {
     namespace ex = sycl::ext::oneapi::experimental;
     try {
         return queue.get_device().get_info<ex::info::device::architecture>() == ex::architecture::intel_gpu_bmg_g31;
@@ -5527,11 +5559,12 @@ static bool mmvq_q4_split_device(const sycl::queue & queue) {
 
 // Sibling matvecs have different allocations, not a concatenated weight or destination.
 // Select one slice per subgroup; the lane arithmetic and the reduction are the ordinary AOS path.
-template <int Count>
+template <int Count, bool Packed = false>
 static void mmvq_q4_projections(sycl::queue &                   queue,
                                 const block_q8_1 *              activation,
                                 int                             blocks,
-                                const ggml_sycl_q4_projection * projections) {
+                                const ggml_sycl_q4_projection * projections,
+                                const ggml_sycl_q4_rhs *        rhs = nullptr) {
     std::array<ggml_sycl_q4_projection, Count> slices;
     size_t                                     rows = 0;
     for (int i = 0; i < Count; ++i) {
@@ -5551,8 +5584,9 @@ static void mmvq_q4_projections(sycl::queue &                   queue,
                                    slice = slices[i];
                                }
                            }
-                           float sum = mmvq_q4_k_aos_row(slice.weight + row * blocks, activation, blocks, lane);
-                           sum       = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+                           float sum =
+                               mmvq_q4_k_aos_row<Packed>(slice.weight + row * blocks, activation, blocks, lane, rhs);
+                           sum = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
                            if (lane == 0) {
                                slice.dst[row] = sum + 0.0f;
                            }
@@ -5563,7 +5597,19 @@ void ggml_sycl_mmvq_q4_projections(sycl::queue &                   queue,
                                    const block_q8_1 *              activation,
                                    int                             blocks,
                                    const ggml_sycl_q4_projection * projections,
-                                   int                             count) {
+                                   int                             count,
+                                   const ggml_sycl_q4_rhs *        rhs) {
+    if (rhs) {
+        GGML_ASSERT(blocks == 26 && count >= 2 && count <= 4);
+        if (count == 4) {
+            mmvq_q4_projections<4, true>(queue, activation, blocks, projections, rhs);
+        } else if (count == 3) {
+            mmvq_q4_projections<3, true>(queue, activation, blocks, projections, rhs);
+        } else {
+            mmvq_q4_projections<2, true>(queue, activation, blocks, projections, rhs);
+        }
+        return;
+    }
     if (count == 4) {
         mmvq_q4_projections<4>(queue, activation, blocks, projections);
     } else if (count == 3) {
@@ -5573,7 +5619,7 @@ void ggml_sycl_mmvq_q4_projections(sycl::queue &                   queue,
             mmvq_q4_projections<2>(queue, activation, blocks, projections);
         } else {
             GGML_ASSERT(count == 1);
-            if (blocks == 78 && projections[0].rows == 6656 && mmvq_q4_split_device(queue)) {
+            if (blocks == 78 && projections[0].rows == 6656 && ggml_sycl_q4_g31(queue)) {
                 mmvq_q4_split_down(queue, activation, blocks, projections[0]);
                 const char * diag = std::getenv("GGML_SYCL_GRAPH_DIAG");
                 if (diag && std::atoi(diag)) {

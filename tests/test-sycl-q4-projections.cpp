@@ -2,6 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-sycl/gpu-arch.hpp"
 #include "ggml-sycl/mmvq.hpp"
+#include "ggml-sycl/sycl-q4-norm-pack.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -81,15 +82,34 @@ static void check(sycl::queue & q, int count, int width = 6656) {
             }
         }
     }
-    if (count != 1 || blocks != 78) {
+    if (count == 1 && blocks != 78) {
         return;
     }
 
-    // Reuse the recorded down kernel, but make every stream and the three tail
-    // additions distinguishable. The same rows in two shorter calls take the
-    // ordinary one-subgroup path, including on G31.
-    uint32_t state = 42;
-    auto     next  = [&] {
+    // Distinguish the four accumulators and all three down tail additions.
+    // For siblings, compare the lane planes against the ordinary Q8_1 replay.
+    const bool                                           planes = count > 1;
+    std::unique_ptr<ggml_sycl_q4_rhs, decltype(release)> storage(
+        planes ? sycl::malloc_device<ggml_sycl_q4_rhs>(blocks + 2, q) : nullptr, release);
+    if (planes && !storage) {
+        throw std::bad_alloc();
+    }
+    sycl_ex::command_graph packed(q, { sycl_ex::property::graph::assume_buffer_outlives_graph{} });
+    if (planes) {
+        auto * rhs = storage.get() + 1;
+        auto * src = y.get();
+        packed.begin_recording(q);
+        q.parallel_for(sycl::nd_range<1>(width, 32), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int block = it.get_group_linear_id();
+            ggml_sycl_q4_pack_rhs(it.get_sub_group(), rhs, block, src[block].qs[it.get_local_linear_id()],
+                                  src[block].ds[0]);
+        });
+        ggml_sycl_mmvq_q4_projections(q, src, blocks, slices, count, rhs);
+        packed.end_recording(q);
+    }
+    auto     candidate = planes ? packed.finalize() : exec;
+    uint32_t state     = 42;
+    auto     next      = [&] {
         state = state * 1664525u + 1013904223u;
         return state >> 16;
     };
@@ -116,16 +136,46 @@ static void check(sycl::queue & q, int count, int width = 6656) {
         }
         q.copy(activation.data(), y.get(), activation.size());
         q.fill(dst.get(), -123456.f, output.size());
-        for (int base : { 0, total / 2 }) {
-            const ggml_sycl_q4_projection part{ x.get() + base * blocks, dst.get() + guard + base, total / 2 };
-            ggml_sycl_mmvq_q4_projections(q, y.get(), blocks, &part, 1);
+        if (planes) {
+            q.ext_oneapi_graph(exec);
+            q.memset(storage.get(), 0xa5, (blocks + 2) * sizeof(ggml_sycl_q4_rhs));
+        } else {
+            for (int base : { 0, total / 2 }) {
+                const ggml_sycl_q4_projection part{ x.get() + base * blocks, dst.get() + guard + base, total / 2 };
+                ggml_sycl_mmvq_q4_projections(q, y.get(), blocks, &part, 1);
+            }
         }
         q.copy(dst.get(), reference.data(), reference.size());
-        q.fill(dst.get() + guard, 123456.f, total);
-        q.ext_oneapi_graph(exec);
+        for (int j = 0; j < count; ++j) {
+            q.fill(slices[j].dst, 123456.f, rows[j]);
+        }
+        q.ext_oneapi_graph(candidate);
         q.copy(dst.get(), output.data(), output.size()).wait_and_throw();
         if (std::memcmp(reference.data(), output.data(), output.size() * sizeof(float))) {
-            throw std::runtime_error("down projection changed lane arithmetic or guards");
+            throw std::runtime_error("projection changed lane arithmetic or guards");
+        }
+        if (planes) {
+            std::vector<ggml_sycl_q4_rhs> got(blocks + 2), expected(blocks + 2);
+            q.copy(storage.get(), got.data(), got.size()).wait_and_throw();
+            std::memset(expected.data(), 0xa5, expected.size() * sizeof(expected[0]));
+            for (int b = 0; b < blocks; ++b) {
+                auto & p = expected[b + 1].plane;
+                for (int lane = 0; lane < 16; ++lane) {
+                    for (int side = 0; side < 2; ++side) {
+                        const auto & a   = activation[8 * b + 2 * (lane / 4) + side];
+                        int          sum = 0;
+                        for (int word = 0; word < 2; ++word) {
+                            const int8_t * src = a.qs + 16 * word + 4 * (lane % 4);
+                            std::memcpy(&p[2 * side + word][lane], src, 4);
+                            sum += src[0] + src[1] + src[2] + src[3];
+                        }
+                        p[4 + side][lane] = sycl::bit_cast<uint16_t>(sycl::half(a.ds[0])) | (uint32_t(sum) << 16);
+                    }
+                }
+            }
+            if (std::memcmp(got.data(), expected.data(), got.size() * sizeof(got[0]))) {
+                throw std::runtime_error("incorrect lane words, scale, signed sum or guards");
+            }
         }
     }
 }
