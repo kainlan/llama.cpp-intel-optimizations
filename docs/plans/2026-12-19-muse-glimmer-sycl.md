@@ -719,3 +719,35 @@ backing 15.58 GiB. At 75.71% of peak, decode still needs 1.74 ms/token to reach
   differed only in the 31 split tiles per shape. Four balanced rounds, VALID 0/0:
   54.02 / 45.27 TFLOP/s fused versus 95.41 / 90.40 for oneDNN without conversion.
   This is a shape- and driver-specific diagnostic, not a production split map.
+
+### 24. B70 correctness diagnostics (2026-12-20)
+
+These are synthetic checks on driver 1.18.40734+11 after verified B70 recovery,
+not clean-boot timings, model results or changes to the §22 baseline.
+
+- **Replay identity (nmey).** With the same test executable (f97798b3f8), change
+  only the normalization scale binding, keeping the shape and projection input
+  slice fixed. The original library reused the key and returned +25.9984 where
+  the sign should have reversed. Including the single-row RMS, MUL and ADD
+  bindings in the decode key passed both device replay and pinned-host fallback
+  checks. This candidate still needs the model gates before integration.
+- **Combined decode (rsan, qxqf).** Residual ADD, normalized MUL and Q8_1 bytes
+  matched the separate kernels in 8,192 cases (eight alias layouts, four epsilon
+  pairs, 256 inputs). All 384 missing-write and guard controls were detected.
+  A separate 52-layer synthetic graph with eight rotating weight slots matched
+  across six inputs, including distinct K/V indices. Compare the joined path
+  against separate launches; the matvec-only control consumes reference
+  activations and must leave the initial KV cache unchanged. This does not
+  establish how many joins the production allocator and graph permit.
+- **Half conversion oracle.** At layer 2, column 469, the device converted
+  `0x1.f7ead4p-17` to `0x1.f8p-17`, while oneAPI 2026.2 host `sycl::half`
+  returned `0x1.f6p-17`. Use independent nearest-even half bits for Q/K/V.
+  Across 317,430 signed endpoints, midpoints and adjacent floats, host
+  `_Float16` matched the oracle; the SYCL host conversion differed 6,144 times.
+  No GPU arithmetic was changed to make the comparison pass.
+- **Shared-memory prefill (fksd).** With the §21 split map, the cooperative
+  unpack matched all 132,907,008 half operands per FFN shape. Both executions
+  matched deterministic oneDNN on all 10,223,616 gate/up and 3,407,872 down
+  floats. The unsplit control differed on 1,700,977 and 1,830,783 floats,
+  respectively, confined to split regions. This does not prove a portable map
+  or that either shape meets the 146.80064 TFLOP/s threshold.
