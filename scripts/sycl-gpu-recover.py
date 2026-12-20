@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import pwd
 import re
 import signal
 import subprocess
@@ -119,6 +120,10 @@ def snapshot():
     return result
 
 
+class CustodyUnknown(Refused):
+    """The caller must retain GPU.lock for manual inspection."""
+
+
 @contextmanager
 def locked(name):
     # All worktrees must contend for the same locks. Never reclaim a foreign lock.
@@ -126,10 +131,15 @@ def locked(name):
     lock = root / f'{name}.lock'
     holder = f'B70 recovery pid={os.getpid()} start={time.monotonic_ns()}'
     shell('source ./sycl-lock.sh; sycl_lock_take "$1" "$2" 1', lock, holder)
+    release = True
     try:
         yield
+    except CustodyUnknown:
+        release = False
+        raise
     finally:
-        shell('source ./sycl-lock.sh; sycl_lock_release "$1" "$2"', lock, holder)
+        if release:
+            shell('source ./sycl-lock.sh; sycl_lock_release "$1" "$2"', lock, holder)
 
 
 def interrupted(signum, _frame):
@@ -155,6 +165,29 @@ def check_result(rc, output, pci):
     require(lines[1:] == [f'EXACT pci={pci} words=65536'], 'missing or unexpected canary output')
 
 
+def run_guard(command, env):
+    # timeout can create another process group. Inspect the entire isolated session,
+    # not just the bash PID or its group, before allowing the context to unlock.
+    try:
+        guard = subprocess.Popen(command, env=env, start_new_session=True)
+        rc = guard.wait()
+        sessions = subprocess.check_output(['ps', '-eo', 'sid='], text=True).split()
+        if not sessions or str(guard.pid) in sessions:
+            raise CustodyUnknown('guard descendants not confirmed gone; GPU.lock retained')
+    except (OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        raise CustodyUnknown('cannot confirm guard exit; GPU.lock retained') from exc
+    return rc
+
+
+def receipt_path(boot):
+    # Use the account home, not $HOME or the login-scoped XDG runtime directory.
+    state = Path(pwd.getpwuid(os.getuid()).pw_dir) / '.local/state/llama-sycl-recovery'
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not state.is_symlink() and state.stat().st_uid == os.getuid() and not state.stat().st_mode & 0o077,
+            'unsafe recovery state directory')
+    return state / f'{boot}.json'
+
+
 def qualify(work, receipt, before):
     binary = work / 'canary'
     log = work / 'guard.log'
@@ -170,13 +203,13 @@ def qualify(work, receipt, before):
             f.write('NOT QUALIFIED\n')
         pci = before['pci']
         env = dict(os.environ, ONEAPI_DEVICE_SELECTOR=SELECTOR, BENCH_GUARD_POST_RECHECK_S='5')
-        result = subprocess.run(['bash', HERE / 'bench-guard.sh', '--max-wait', '0', '--budget', '30',
-                                 '--log', log, '--', binary, pci], env=env, check=False, start_new_session=True)
+        rc = run_guard(['bash', HERE / 'bench-guard.sh', '--max-wait', '0', '--budget', '30',
+                        '--log', log, '--', binary, pci], env)
         time.sleep(5)
         backing()
         output = log.read_text() if log.exists() else ''
         print(output, end='')
-        check_result(result.returncode, output, pci)
+        check_result(rc, output, pci)
         require(snapshot() == before, 'history changed during probe or teardown')
         require(stop_signal is None, 'interrupted during qualification')
         with tempfile.NamedTemporaryFile(dir=receipt.parent, mode='w', delete=False) as f:
@@ -192,16 +225,17 @@ def main():
     require(not any(os.environ.get(k) for k in ('LD_PRELOAD', 'ZE_ENABLE_TRACING_LAYER', 'ZET_ENABLE_API_TRACING_EXP',
                                                 'ZE_AFFINITY_MASK', 'SYCL_DEVICE_FILTER', 'ZE_FLAT_DEVICE_HIERARCHY')),
             'tracing, preload or device overrides present')
+    if args.action != 'status':
+        require(os.environ.get('ONEAPI_DEVICE_SELECTOR') == SELECTOR, 'export ONEAPI_DEVICE_SELECTOR=level_zero:0')
     before = snapshot()
-    runtime = Path('/run/user') / str(os.getuid())
-    require(runtime.stat().st_uid == os.getuid() and not runtime.stat().st_mode & 0o077, 'unsafe runtime directory')
-    receipt = runtime / f"llama-sycl-b70-recovery-{before['boot']}.json"
+    receipt = receipt_path(before['boot'])
     if args.action == 'status':
         print(f"Candidate only: {before['pci']}, {len(before['resets'])} resets; attempt recorded={receipt.exists()}")
         return
     if args.action == 'qualify':
         require(not receipt.exists(), 'attempt already recorded')
-        require(os.environ.get('ONEAPI_DEVICE_SELECTOR', SELECTOR) == SELECTOR, 'unexpected device selector')
+        legacy = Path('/run/user') / str(os.getuid()) / f"llama-sycl-b70-recovery-{before['boot']}.json"
+        require(not legacy.exists(), 'attempt already recorded by previous guard')
         require(os.environ.get('TMPDIR') and Path(os.environ['TMPDIR']).is_dir(), 'set TMPDIR to a scratch directory')
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, interrupted)

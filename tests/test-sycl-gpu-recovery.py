@@ -77,11 +77,11 @@ class Recovery(unittest.TestCase):
                     patch.object(recovery, 'locked', return_value=nullcontext()), \
                     patch.object(recovery, 'snapshot', side_effect=[pre, post]), \
                     patch.object(recovery, 'backing'), patch.object(recovery.time, 'sleep'), \
+                    patch.object(recovery, 'run_guard', return_value=rc), \
                     patch('builtins.print'), patch.object(recovery.subprocess, 'run') as run:
                 work = Path(tmp)
                 receipt = work / 'receipt'
                 (work / 'guard.log').write_text(PASS)
-                run.return_value.returncode = rc
                 if ok:
                     recovery.qualify(work, receipt, before)
                     self.assertEqual(receipt.read_text(), json.dumps(before))
@@ -94,6 +94,35 @@ class Recovery(unittest.TestCase):
                         self.assertFalse(receipt.exists())
                         self.assertEqual(run.call_count, 1)  # Compile only.
 
+    def test_interrupted_or_orphaned_guard_retains_lock(self):
+        for exception, sessions in [(KeyboardInterrupt(), '1'), (None, '1 42'), (None, ''), (None, '1 13')]:
+            with self.subTest(sessions=sessions), patch.object(recovery, 'shell', return_value='/fake/.git') as shell, \
+                    patch.object(recovery.subprocess, 'Popen') as popen, \
+                    patch.object(recovery.subprocess, 'check_output', return_value=sessions):
+                popen.return_value.pid = 42
+                popen.return_value.wait.side_effect = exception
+                popen.return_value.wait.return_value = 0
+                if sessions == '1 13':
+                    with recovery.locked('GPU'):
+                        self.assertEqual(recovery.run_guard(['fake'], {}), 0)
+                    self.assertIn('sycl_lock_release', shell.call_args.args[0])
+                else:
+                    with self.assertRaises(recovery.CustodyUnknown), recovery.locked('GPU'):
+                        recovery.run_guard(['fake'], {})
+                    self.assertIn('sycl_lock_take', shell.call_args.args[0])
+                self.assertTrue(popen.call_args.kwargs['start_new_session'])
+
+    def test_marker_survives_login_change(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(recovery.pwd, 'getpwuid') as account:
+            account.return_value.pw_dir = tmp
+            first = recovery.receipt_path('boot1')
+            first.write_text('NOT QUALIFIED')
+            with patch.dict(recovery.os.environ, HOME='/other', XDG_RUNTIME_DIR='/other'):
+                self.assertEqual(recovery.receipt_path('boot1'), first)
+                self.assertFalse(recovery.receipt_path('boot2').exists())
+                with self.assertRaises(FileExistsError):
+                    recovery.receipt_path('boot1').touch(exist_ok=False)
+
     def test_preflight_is_opt_in_and_narrow(self):
         # Stub the receipt verifier: no system journal, selector enumeration or GPU operations.
         script = '''
@@ -102,10 +131,13 @@ class Recovery(unittest.TestCase):
             sycl_preflight_uninterruptible_gpu_work() { :; }
             sycl_preflight_external_gpu_consumers() { :; }
             python3() { [[ $3 == verify && $verified == yes ]]; }
-            SYCL_PREFLIGHT_USE_RECOVERY=$2 verified=$3 ONEAPI_DEVICE_SELECTOR=$4 sycl_gpu_preflight_check "$5"
+            unset ONEAPI_DEVICE_SELECTOR
+            if [[ $4 != unset ]]; then export ONEAPI_DEVICE_SELECTOR=$4; fi
+            SYCL_PREFLIGHT_USE_RECOVERY=$2 verified=$3 sycl_gpu_preflight_check "$5"
         '''
         s = recovery.SELECTOR
         for args, rc in [(('1', 'yes', s, s), 0), (('0', 'yes', s, s), 4), (('1', 'no', s, s), 4),
+                         (('1', 'yes', 'unset', s), 4), (('1', 'yes', '', s), 4), (('1', 'yes', s, 'opencl:0'), 4),
                          (('1', 'yes', s, 'level_zero:1'), 4), (('1', 'yes', 'level_zero:0,1', s), 4),
                          (('1', 'yes', 'level_zero:gpu', 'level_zero:gpu'), 4)]:
             with self.subTest(args=args):

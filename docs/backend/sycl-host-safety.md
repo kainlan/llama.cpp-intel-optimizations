@@ -506,9 +506,10 @@ python3 -B scripts/sycl-gpu-recover.py status     # passive; never authorizes wo
 # After reviewing the incidents, only when status reports a candidate:
 source /opt/intel/oneapi/setvars.sh --force
 # Set TMPDIR to a private codescout scratch directory. Do not already hold BUILD.lock or GPU.lock.
-ONEAPI_DEVICE_SELECTOR=level_zero:0 python3 -B scripts/sycl-gpu-recover.py qualify
+export ONEAPI_DEVICE_SELECTOR=level_zero:0  # required for both the check and the workload
+python3 -B scripts/sycl-gpu-recover.py qualify
 # Before each subsequent diagnostic, under GPU.lock, with the usual backing and bench-guard checks:
-SYCL_PREFLIGHT_USE_RECOVERY=1 ONEAPI_DEVICE_SELECTOR=level_zero:0 bash scripts/sycl-gpu-preflight.sh level_zero:0
+SYCL_PREFLIGHT_USE_RECOVERY=1 bash scripts/sycl-gpu-preflight.sh level_zero:0 || exit 4
 ```
 
 The exception requires a readable boot history beginning with the kernel banner. Only the observed Xe
@@ -517,8 +518,10 @@ qualifies for a probe. A quiet hour on the monotonic clock is necessary, never s
 CAT error, hang, timeout, unexplained reset, incomplete evidence, stuck thread or active consumer blocks it.
 The helper locks the build and device separately. It runs one time-limited 256 KiB copy/compute/copy test,
 checks all 65,536 words, requires a VALID guard log, then checks backing and journal after teardown.
-A failed or interrupted attempt is not permission to retry. The private `/run/user/$UID` receipt is local
-operator state, not a security boundary. Verification rechecks boot, PCI mapping, reset records and live
+A failed or interrupted attempt is not permission to retry. If guard descendants cannot be confirmed gone,
+the helper retains `GPU.lock` for manual inspection. The boot-keyed receipt in the account's private
+`~/.local/state/llama-sycl-recovery/` directory survives logout. It is local operator state, not a security
+boundary. Verification rechecks boot, PCI mapping, reset records and live
 conditions. Stop on any failure or new fault. Do not delete or edit the receipt to force another attempt.
 
 ## 8. The integrated GPU and the VRAM budget

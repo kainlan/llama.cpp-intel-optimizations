@@ -229,18 +229,16 @@ sycl_preflight_uninterruptible_gpu_work() {
 sycl_gpu_preflight_check() {
     local selector="${1:-${ONEAPI_DEVICE_SELECTOR:-level_zero:0}}"
 
-    if ! sycl_preflight_selector_uses_level_zero "$selector"; then
-        return 0
-    fi
-
     # Explicit recovery requests must verify even if the advisory journal probe
     # would fail open. A receipt never covers another selector or a new fault.
     if [[ "${SYCL_PREFLIGHT_USE_RECOVERY:-0}" == 1 ]]; then
-        if [[ "$selector" != level_zero:0 || "${ONEAPI_DEVICE_SELECTOR:-$selector}" != "$selector" ]] ||
+        if [[ "$selector" != level_zero:0 || "${ONEAPI_DEVICE_SELECTOR:-}" != "$selector" ]] ||
            ! python3 -B "$(sycl_preflight_repo_root)/scripts/sycl-gpu-recover.py" verify; then
             echo "[sycl-preflight] no verified recovery for '$selector'" >&2
             return 4
         fi
+    elif ! sycl_preflight_selector_uses_level_zero "$selector"; then
+        return 0
     elif sycl_preflight_journal_has_current_boot_gpu_faults; then
         cat >&2 <<EOF
 [sycl-preflight] refusing Level Zero selector '$selector': current boot has xe/TTM reset, timeout, oops, or lockup evidence.
