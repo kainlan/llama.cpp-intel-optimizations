@@ -788,3 +788,60 @@ had identical candidate machine code, 256 registers and 32 KiB shared local
 memory. These are compile and layout results, not device parity or throughput.
 Keep the §24 half and float comparisons and the 146.80064 TFLOP/s per-shape
 screen before considering any integration.
+
+### 26. Clean-boot retest of §25 (diagnostic branch only)
+
+**Decode.** With the resident AoS fixture, the reference and all five
+candidate controls grouped, but only the unmasked three- and four-projection
+candidates joined. Each ran five calls with three replays. Retire direct-stage
+mirror leases before retiring the fixture's weight buffer; otherwise even
+the reference leaked leases. All six controls finished with zero dense entries.
+
+The first B70 §12 capture (5aa087fce7) grouped 312 times but joined only
+153 FFN prefixes. The other 153 attempted joins declined and retried the
+projection gate: 465 checks are not 465 launches. The allocator can place
+the final normalized row partway across the previous skip row. In e5854d1a8c
+only this pair can overlap at an offset. One workgroup reads the entire skip
+before the second reduction's barrier, then stores the normalized row. The
+residual store precedes that barrier and gets no such exemption. Do not apply
+this to a multi-workgroup kernel. On each card, 24 placements × four epsilon
+pairs × 64 inputs matched bytewise, including guards and shifted skip edges.
+Both signs of 4, 128, 8192 and 26620 bytes were tested.
+
+The second capture recorded all 306 joins (Qcur 1–51 and FFN 0–50, three
+recordings), 312 grouped projections and no declines. Both captures matched
+the §13 SHA256 across all 40 rows with 30 replays. The projection regression
+passed on both GPUs. Mistral stopped at 10, GPT-OSS printed the exact count
+line and Glimmer answered 42 for each build.
+
+| Single B70 Q4 §12 observation | PP512 | TG128 | Load | Peak backing | Throttle |
+|---|---:|---:|---:|---:|---:|
+| FFN joins only | 1195.80 | 30.89 | 1.98 | 10.69 GiB | 0/0 |
+| Both sets of joins | 1198.55 | 30.99 | 2.50 | 10.41 GiB | 0/1 |
+
+Both guards VALID. The latter checked 104 groups and 102 prefixes with zero
+declines, a single Q8 scratch allocation and no growth. The difference is
+only 0.107 ms/token in single observations, not a demonstrated speedup.
+At **32.43% PP and 76.03% TG**, the gaps are still 254.03 ms/prompt and
+1.60 ms/token. No baseline change or inference about hybrid or Q8 rates.
+
+**Synthetic screens, not additive savings.** B70 driver 1.18.40734+11:
+
+- qxqf (§24), 24 balanced rounds, VALID 0/1. Separate launches, combined
+  launches and products alone took median 30.076, 29.189 and 27.593 ms.
+  The combination also joins Q/K transforms, cache stores, attention gating
+  and SwiGLU packing. It saved a paired median 0.889 ms (24/24 wins) over
+  separate launches, including work already joined above. All observables
+  matched, including updated KV and the unchanged products-only KV control.
+- 8dyj, same 52-layer projection mix, eight rotating slots and changed
+  inputs. Check every output and every byte of Q8_1, including scales.
+  The ordinary path won all 24 comparisons against every variant, VALID
+  0/0. Median ms: ordinary 27.729, explicit default loads 28.288, uncached
+  L1 with cached L3 31.258, streaming with cached L3 28.579, uncached at
+  both levels 408.926, streaming with uncached L3 111.092. Reject all.
+- 47dv (§25), 12 balanced rounds, VALID 0/0. All half operands, FP32 output
+  bits and guards matched; the linear negative controls reproduced §24.
+  Gate/up and down median TFLOP/s respectively: cooperative unpack (fksd)
+  73.20 and 59.73, shared across 512 tokens (XMX2) 102.74 and 74.34.
+  The oneDNN event alone measured 119.79 and 92.53, excluding conversion.
+  Neither candidate met 146.80064 on either shape. No production dispatch.
