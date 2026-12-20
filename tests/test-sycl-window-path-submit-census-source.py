@@ -497,6 +497,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:ggml-sycl.cpp:tp_device1_worker_thread_func": (1, shortcut(TP + "device 1's worker GLU")),
     "shortcut:mem-ops.cpp:mem_copy_ptr_async":
         (1, "the window ring's copy helper (mem_copy_async), no dependencies: queue.memcpy; " + WRAP_USM),
+    "shortcut:mmvq.cpp:mmvq_q4_projections": (
+        1, "recording-only sibling matvecs; graph admission declines profiling and direct window execution"),
     "shortcut:moe-sort.hpp:moe_convert_f32_to_f16": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_convert_f32_to_f16_async": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_count_tokens_per_expert": (1, MOE_XMX),

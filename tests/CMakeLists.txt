@@ -793,6 +793,18 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     endif()
 endif()
 
+if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-sycl-q4-projections.cpp LABEL "sycl quant gpu-serial" LINK ggml-sycl)
+    target_include_directories(test-sycl-q4-projections PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src ${CMAKE_SOURCE_DIR}/ggml/include)
+    target_compile_definitions(test-sycl-q4-projections PRIVATE GGML_SYCL_GRAPH GGML_SYCL_WARP_SIZE=32)
+    target_compile_options(test-sycl-q4-projections PRIVATE "-fsycl")
+    target_link_options(test-sycl-q4-projections PRIVATE "-fsycl")
+    set_tests_properties(test-sycl-q4-projections PROPERTIES
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77)
+endif()
+
 # Exercise the real Q4_K AOS converter, including its aligned Xe2 path and scalar-reference checks.
 if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     llama_build_and_test(test-sycl-q4-k-f16.cpp LABEL "sycl quant gpu-serial" LINK ggml-sycl)

@@ -93,6 +93,23 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
+            // Schedule the three independent decode projections before any of their consumers.
+            // Do this before allocation: moving K/V past Q's norm later can overwrite live storage.
+            // Leave transformed branches (including adapters) and prompt scheduling alone.
+            if (n_tokens == 1 && !model.layers[il].wqkv) {
+                const auto direct = [&](ggml_tensor * t, ggml_tensor * w) {
+                    const auto * mm = t->op == GGML_OP_RESHAPE ? t->src[0] : nullptr;
+                    return w && mm && mm->op == GGML_OP_MUL_MAT && mm->src[0] == w && mm->src[1] == cur &&
+                           w->type == GGML_TYPE_Q4_K;
+                };
+                if (direct(Qcur, model.layers[il].wq) && direct(Kcur, model.layers[il].wk) &&
+                    direct(Vcur, model.layers[il].wv)) {
+                    ggml_build_forward_expand(gf, Qcur->src[0]);
+                    ggml_build_forward_expand(gf, Kcur->src[0]);
+                    ggml_build_forward_expand(gf, Vcur->src[0]);
+                }
+            }
+
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);

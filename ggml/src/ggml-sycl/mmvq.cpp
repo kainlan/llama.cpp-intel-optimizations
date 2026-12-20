@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -5464,6 +5465,55 @@ static inline float mmvq_q4_k_aos_row(const block_q4_K * x, const block_q8_1 * y
     }
     return (a + b) + (c + d);
 }
+
+#ifdef GGML_SYCL_GRAPH
+// Sibling matvecs have different allocations, not a concatenated weight or destination.
+// Select one slice per subgroup; the lane arithmetic and the reduction are the ordinary AOS path.
+template <int Count>
+static void mmvq_q4_projections(sycl::queue &                   queue,
+                                const block_q8_1 *              activation,
+                                int                             blocks,
+                                const ggml_sycl_q4_projection * projections) {
+    std::array<ggml_sycl_q4_projection, Count> slices;
+    size_t                                     rows = 0;
+    for (int i = 0; i < Count; ++i) {
+        slices[i] = projections[i];
+        rows += slices[i].rows;
+    }
+    const sycl::range<3> local(1, 1, WARP_SIZE);
+    queue.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, rows) * local, local),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                           int       row   = it.get_group(2);
+                           const int lane  = it.get_local_id(2);
+                           auto      slice = slices[0];
+#    pragma unroll
+                           for (int i = 1; i < Count; ++i) {
+                               if (row >= slice.rows) {
+                                   row -= slice.rows;
+                                   slice = slices[i];
+                               }
+                           }
+                           float sum = mmvq_q4_k_aos_row(slice.weight + row * blocks, activation, blocks, lane);
+                           sum       = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+                           if (lane == 0) {
+                               slice.dst[row] = sum + 0.0f;
+                           }
+                       });
+}
+
+void ggml_sycl_mmvq_q4_projections(sycl::queue &                   queue,
+                                   const block_q8_1 *              activation,
+                                   int                             blocks,
+                                   const ggml_sycl_q4_projection * projections,
+                                   int                             count) {
+    if (count == 3) {
+        mmvq_q4_projections<3>(queue, activation, blocks, projections);
+    } else {
+        GGML_ASSERT(count == 2);
+        mmvq_q4_projections<2>(queue, activation, blocks, projections);
+    }
+}
+#endif
 
 static void mul_mat_vec_q4_K_q8_1_sycl(const void *    vx,
                                        const void *    vy,

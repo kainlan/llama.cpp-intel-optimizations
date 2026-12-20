@@ -12,10 +12,13 @@ gate does not admit its layout; the unfused kernels are correct for any layout.
 Gated sites (the host test tests/test-sycl-fusion-alias.cpp pins what each admits and declines):
   bit1 RMS_NORM+MUL+ADD, bit4 RMS_NORM+MUL, bit5 ADD+RMS_NORM, bit6 MUL+ADD   (chains in graph_compute_impl)
   bit0 MUL_MAT+ADD (ggml_sycl_try_fuse_tg_mul_mat_add), bit0 router (ggml_sycl_try_fuse_tg_router_f32_add_argsort)
+  bit8 Q4_K decode projections (ggml_sycl_try_fuse_q4_projections)
 Not gated, by design and stated in the commit: bit2/bit3 (the activation is quantised to scratch by a
 separate kernel before the MMQ kernel runs), and the opt-in fusions (MoE down-weighted-sum,
 GGML_SYCL_FFN_FUSION, GGML_SYCL_PERSISTENT_TG_RMS_FUSION), which are tracked on a follow-up ticket.
 """
+from __future__ import annotations
+
 from pathlib import Path
 import re
 
@@ -32,6 +35,12 @@ CHAIN_SITES = [
 ]
 FUNCTION_SITES = [
     (
+        "GGML_SYCL_FUSION_SITE_PROJECTIONS",
+        "static bool ggml_sycl_try_fuse_q4_projections(",
+        ["ggml_sycl_planned_scratch_acquire(", "split_merge_drain();", "quantize_row_q8_1_sycl<quantize_q8_1>(",
+         "ggml_sycl_mmvq_q4_projections("],
+    ),
+    (
         "GGML_SYCL_FUSION_SITE_MUL_MAT_ADD",
         "static bool ggml_sycl_try_fuse_tg_mul_mat_add(",
         ["split_merge_drain();", "ggml_sycl_mmvq_set_fused_add("],
@@ -44,12 +53,19 @@ FUNCTION_SITES = [
 ]
 
 
-# What each bit0 site must hand to the gate, whitespace-insensitive: the output it writes (and, for the router,
+# What each standalone site must hand to the gate, whitespace-insensitive: the output it writes (and, for the router,
 # the argsort), the operands it reads, whether each may be in place, and the counts; and the decline itself, as the
 # whole `if (!gate(...)) { return ...; }` statement, so a decline cannot be dead behind `&& false`. A different
 # tensor, a dropped operand or `in_place_ok` flipped on the router activation (read by every subgroup) is a wiring
 # bug the host test cannot see.
 FUNCTION_PINS = {
+    "GGML_SYCL_FUSION_SITE_PROJECTIONS": [
+        "reads[0]={act,input,false};",
+        "writes[j]={dst,output,false};",
+        "reads[j+1]={w,weight,false};",
+        "slices[j]={weight,output,rows};",
+        "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_PROJECTIONS,first->name,writes,count,reads,count+1)){returnfalse;}",
+    ],
     "GGML_SYCL_FUSION_SITE_MUL_MAT_ADD": [
         "constggml_sycl_fusion_operandwrites={add,out_ptr,true};",
         "constggml_sycl_fusion_operandreads={addend,addend_ptr,true};",
@@ -246,7 +262,7 @@ def strip_comments(text: str) -> str:
     return re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), text)
 
 
-def gate_call(site: str) -> re.Pattern:
+def gate_call(site: str) -> re.Pattern[str]:
     return re.compile(r"ggml_sycl_fusion_alias_admit(?:_chain)?\(\s*" + re.escape(site) + r"\b")
 
 
@@ -402,7 +418,8 @@ def gate_violations(source: str) -> list[str]:
                 found.append(f"{site}: the operands handed to the gate changed; expected `{pin}` in {signature}")
         # A declined fusion must return false (the router's `reject` helper returns false) so the unfused
         # kernels run.
-        tail = body[gates[0]:gates[0] + 700]
+        # A later scratch allocation refusal must not mask a missing alias refusal.
+        tail = body[gates[0]:body.find("}", gates[0])]
         if "return false;" not in tail and "return reject(" not in tail:
             found.append(f"{site}: no `return false;` follows the gate call, so a decline would still launch")
 
@@ -512,7 +529,7 @@ def test_an_ignored_decline_is_witnessed() -> None:
         )
 
 
-def chain_call_regex(site: str) -> re.Pattern:
+def chain_call_regex(site: str) -> re.Pattern[str]:
     return re.compile(
         r"ggml_sycl_fusion_alias_admit_chain\(\s*" + re.escape(site) + r"\s*,\s*cgraph\s*,\s*i\s*,\s*sycl_ctx->device\s*\)"
     )
@@ -707,8 +724,26 @@ def test_macro_redefinitions_of_anything_a_helper_uses_are_witnessed() -> None:
         assert any(v.startswith("gate helper:") and "preprocessor" in v for v in violations), f"`{name}` survived: {violations}"
 
 
-def test_miswired_bit0_operands_are_witnessed() -> None:
-    """The bit0 sites keep their gate call but hand it the wrong tensor, a flipped in-place flag or a short list."""
+def test_projection_replay_requires_ownership_and_no_observers() -> None:
+    code = strip_comments(SOURCE.read_text())
+    admission = squash(code.split("const bool   group_projections =", 1)[1].split(";", 1)[0])
+    for guard in ("fusion_site_on(8)", "ggml_sycl_graph_recording_this_thread()", "ggml_sycl::graph_retention_token()!=0",
+                  "!timeline_spans_enabled", "!ggml_sycl_op_timing_mode()", "!ggml_sycl_tensor_trace_pattern()",
+                  "!ggml_sycl_kernel_profile_enabled()", "!ggml_sycl_debug_sync_any_enabled()"):
+        assert guard in admission
+    body = function(code, "static bool ggml_sycl_try_fuse_q4_projections(")
+    assert body is not None
+    ordered = ("buf->managed_handle.owns_allocation()", "owners.push_back(buf->managed_handle)",
+               "cache->get_weight_ptr(", "!lease.on_device", "owners.push_back(std::move(*lease.retained_handle))",
+               "ggml_sycl_fusion_alias_admit(", "ggml_sycl_planned_scratch_acquire(",
+               "ggml_sycl::retain_handles_until_event(", "scratch.slot(device).invalidate()",
+               "quantize_row_q8_1_sycl<quantize_q8_1>(", "ggml_sycl_mmvq_q4_projections(")
+    positions = [body.index(marker) for marker in ordered]
+    assert positions == sorted(positions)
+
+
+def test_miswired_operands_are_witnessed() -> None:
+    """The sites keep their gate call but hand it the wrong tensor, a flipped in-place flag or a short list."""
     source = SOURCE.read_text()
 
     def mutate(signature: str, old: str, new: str) -> str:
@@ -721,6 +756,10 @@ def test_miswired_bit0_operands_are_witnessed() -> None:
         return source.replace(body, mutated_body, 1)
 
     cases = [
+        ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_PROJECTIONS",
+         "writes[j] = { dst, output, false }", "writes[j] = { dst, output, true }"),
+        ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_PROJECTIONS",
+         "writes, count, reads, count + 1)", "writes, count, reads, count)"),
         ("static bool ggml_sycl_try_fuse_tg_mul_mat_add(", "GGML_SYCL_FUSION_SITE_MUL_MAT_ADD",
          "writes  = { add, out_ptr, true }", "writes  = { addend, addend_ptr, true }"),
         ("static bool ggml_sycl_try_fuse_tg_mul_mat_add(", "GGML_SYCL_FUSION_SITE_MUL_MAT_ADD",

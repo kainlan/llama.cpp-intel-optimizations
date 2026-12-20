@@ -431,6 +431,28 @@ int main() {
         ggml_free(ctx);
     }
     {
+        // Sibling projections write every output from different subgroups, even for equal row counts.
+        ggml_context *           ctx      = ggml_init(params);
+        ggml_tensor *            q        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096);
+        ggml_tensor *            k        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+        ggml_tensor *            v        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+        ggml_sycl_fusion_operand writes[] = {
+            { q, at(hi),         false },
+            { k, at(hi + 16384), false },
+            { v, at(hi + 17408), false }
+        };
+        ggml_sycl_fusion_operand read = { q, at(hi + 18432), false };
+        CHECK(ggml_sycl_fusion_alias_check(writes, 3, &read, 1).verdict == GGML_SYCL_FUSION_ALIAS_SAFE,
+              "back-to-back projections must fuse");
+        writes[2].ptr = writes[1].ptr;
+        CHECK(ggml_sycl_fusion_alias_check(writes, 3, &read, 1).verdict == GGML_SYCL_FUSION_ALIAS_INPLACE,
+              "identical K/V outputs are not an in-place operation");
+        writes[2].ptr = at(hi + 17408 + 4);
+        CHECK(ggml_sycl_fusion_alias_check(writes, 3, &read, 1).verdict == GGML_SYCL_FUSION_ALIAS_OVERLAP,
+              "the last projection must not straddle a read");
+        ggml_free(ctx);
+    }
+    {
         // Router: other subgroups still read the activation while a lane writes probs, so the activation is
         // never in place; the bias is read and written by the same lane; the argsort is written last.
         ggml_context *           ctx       = ggml_init(params);

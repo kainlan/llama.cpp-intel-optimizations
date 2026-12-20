@@ -30,6 +30,20 @@ inline bool mmvq_q1_nvfp4_aos_id_batch_shape_valid(int total_batches, int n_ids,
 
 #if !defined(GGML_SYCL_MMVQ_VALIDATION_STANDALONE)
 
+#    ifdef GGML_SYCL_GRAPH
+struct ggml_sycl_q4_projection {
+    const block_q4_K * weight;
+    float *            dst;
+    int                rows;
+};
+
+void ggml_sycl_mmvq_q4_projections(sycl::queue &                   queue,
+                                   const block_q8_1 *              activation,
+                                   int                             blocks,
+                                   const ggml_sycl_q4_projection * projections,
+                                   int                             count);
+#    endif
+
 void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx,
                                 const ggml_tensor *         src0,
                                 const ggml_tensor *         src1,
