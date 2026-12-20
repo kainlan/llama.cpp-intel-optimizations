@@ -751,3 +751,40 @@ not clean-boot timings, model results or changes to the §22 baseline.
   floats. The unsplit control differed on 1,700,977 and 1,830,783 floats,
   respectively, confined to split regions. This does not prove a portable map
   or that either shape meets the 146.80064 TFLOP/s threshold.
+
+### 25. Joined-prefix diagnostic branch (not qualified)
+
+**Decode.** On `glimmer/rsan-diagnostic`, b208c754da keys the single-row bindings
+from §24. efc726cf1d also keys pointwise use counts. A scheduler view borrows
+these counts from its parent: adding a consumer *outside* the split can make
+the first RMS, its MUL or the second RMS observable. All three changes collided
+before the fix in a host test of the extracted key with synthetic storage IDs.
+The fixed key distinguished all three, with identical local structure and bindings.
+The view test in `test-sycl-q4-projections` checks key invalidation, not execution
+of a second split.
+
+5aa087fce7 combines the two norms, residual addition and Q8_1 packing only
+when the following grouped projections qualify. Both the residual and the
+normalized row must be written. Count checks alone accept four bad wirings:
+the skip reads the first RMS, or the second scale reads one of the first three
+nodes. Require all four external inputs to come from outside the prefix.
+Host admission passed 142 checks. The isolated kernel built from the new
+header passed the §24 B70 bit and guard tests, not an end-to-end speed gate.
+
+**Do not count fallback as fusion.** With only a device buffer marked WEIGHTS,
+the reference backend passed five poisoned-input calls, including three
+replays, but had zero grouped launches. For the resident-weight test verify
+each device AoS lease and require the grouped marker for both libraries.
+Require the joined marker only for the candidate, absent with either norm
+site masked or a matching skip filter. Check all projection rows, both prefix
+outputs and a later residual consumer. This test and the §12 model gates are
+still outstanding. A recovery preflight refused the resident test before launch.
+
+**Prefill.** A separate offline schedule (47dv) shares each decoded weight
+tile across 512 tokens. Retain both 256-row reduction cuts even when they
+differ. The host layout check matched 1,048,576 half values and rejected
+nibble, split and activation-load mutations. The G31 parity and timing builds
+had identical candidate machine code, 256 registers and 32 KiB shared local
+memory. These are compile and layout results, not device parity or throughput.
+Keep the §24 half and float comparisons and the 146.80064 TFLOP/s per-shape
+screen before considering any integration.
