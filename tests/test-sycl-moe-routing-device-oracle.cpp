@@ -575,7 +575,22 @@ static void check_trace(std::ifstream & trace, int tokens, bool on) {
 
 // Reference is the stock switch-off SYCL graph, not CPU std::sort (no specified tie order). Also validate
 // ranks independently, including the tied cutoff. Replays and the on arm must preserve even tied slots bitwise.
+static std::vector<float> router_matrix() {
+    // Alternate tied ranks 7/8/9 and a close but distinct 8/9 boundary.
+    // The second half rotates every expert by 128, so the selected sets are disjoint.
+    std::vector<float> matrix(hidden * experts);
+    for (int col = 0; col < 1024; ++col) {
+        for (int rank = 0; rank < 9; ++rank) {
+            const int   e            = (col * 17 + (col / 512) * 128 + rank * 7) % experts;
+            const float score        = rank == 8 ? 2.0f - 1.0f / 1024 : 9 - rank;
+            matrix[e * hidden + col] = col % 2 == 0 && rank >= 6 ? 3.0f : score;
+        }
+    }
+    return matrix;
+}
+
 static void run_shape(moe_planned_fixture::planned_model & model,
+                      const std::vector<float> &           matrix,
                       int                                  tokens,
                       bool                                 on,
                       FILE *                               ref,
@@ -584,9 +599,9 @@ static void run_shape(moe_planned_fixture::planned_model & model,
                                                               &ggml_free);
     auto *                                              ctx = owner.get();
     require(ctx != nullptr, "graph context");
-    auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, experts);
+    auto * w = model.router;
+    require(w && w->ne[0] == hidden && w->ne[1] == experts && ggml_is_matrix(w), "missing dense router");
     auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, tokens);
-    ggml_set_name(w, "blk.0.ffn_gate_inp.weight");
     ggml_set_name(x, "ffn_inp-0");
     ggml_set_input(x);
     auto * logits = ggml_set_name(ggml_mul_mat(ctx, w, x), "ffn_moe_logits-0");
@@ -613,16 +628,6 @@ static void run_shape(moe_planned_fixture::planned_model & model,
         auto * op = ggml_graph_node(graph, i);
         require(ggml_backend_supports_op(model.backend, op), std::string("unsupported ") + ggml_op_name(op->op));
     }
-    // One-hot columns: alternating ties across ranks 7/8/9 and a close but distinct 8/9 boundary.
-    // The second half rotates every expert by 128, so no selected expert can survive the change.
-    std::vector<float> matrix(hidden * experts);
-    for (int col = 0; col < 1024; ++col) {
-        for (int rank = 0; rank < 9; ++rank) {
-            int e                    = (col * 17 + (col / 512) * 128 + rank * 7) % experts;
-            matrix[e * hidden + col] = col % 2 == 0 && rank >= 6 ? 3.0f : rank == 8 ? 2.0f - 1.0f / 1024 : 9 - rank;
-        }
-    }
-    ggml_backend_tensor_set(w, matrix.data(), 0, ggml_nbytes(w));
     const void *         address = ids->data;
     std::vector<int32_t> previous;
     std::vector<uint8_t> first;
@@ -729,9 +734,11 @@ static int run(const char * arm, const char * path, const char * log) {
                 "need one GPU, evictable weights, CPU offload off");
         std::mt19937                       rng(42);
         moe_planned_fixture::planned_shape shape{ GGML_TYPE_Q8_0, experts, slots, hidden, rows, names, 3, 512, 512 };
-        moe_planned_fixture::planned_model model(shape, "q4r-synthetic.gguf", rng, signatures);
+        shape.router_name                         = "blk.0.ffn_gate_inp.weight";
+        const auto                         matrix = router_matrix();
+        moe_planned_fixture::planned_model model(shape, "q4r-dense-router.gguf", rng, signatures, matrix);
         for (int tokens : { 512, 230, 1 }) {
-            run_shape(model, tokens, on, ref.get(), trace);
+            run_shape(model, matrix, tokens, on, ref.get(), trace);
         }
         if (on) {
             require(std::fgetc(ref.get()) == EOF && !std::ferror(ref.get()), "trailing reference or read error");
