@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Calculate Muse-Glimmer-1.5-30B hardware references from read-only GGUF metadata.
+
+Example: python3 -B scripts/glimmer-roofline.py /models/Muse-Glimmer-1.5-30B-*.gguf
+
+Fixed work: empty prefix, TG128 sequential steps or PP512 in one ubatch with
+one output row. Count each non-embedding weight once per pass (including norms),
+one embedding row per token, and two ops per linear or causal attention MAC.
+Ignore padding, KV/activation traffic, dequantization, softmax, elementwise ops,
+launches and transfers. Useful bytes are not physical bus counters. Compare the
+whole phase, even with CPU blocks: these are ideal GPU references, not predicted
+hybrid ceilings. Never add CPU bandwidth or lower a target for partial residency.
+
+Intel ARK: decimal memory bandwidth, Xe cores, max dynamic clock, dense INT8 TOPS:
+https://www.intel.com/content/www/us/en/products/sku/245797/intel-arc-pro-b70-graphics/specifications.html
+https://www.intel.com/content/www/us/en/products/sku/242615/intel-arc-pro-b50-graphics/specifications.html
+FP16 is a derived Xe2 dense XMX max-clock reference, not a published ARK rate:
+8 engines/core x 128 MAC/engine/cycle x 2 ops. At twice that op rate, INT8
+rounds to the published 367/170 TOPS. The 1:2 ratio agrees with Intel Triton's
+Xe2 B580 DPAS reference (116.74 FP16 TFLOPS vs 233 INT8 TOPS, ARK SKU 241598).
+See docs/plans/2026-09-01-sycl-utilization-plan.md section 0 and
+https://github.com/intel/intel-xpu-backend-for-triton/blob/d59f0850be042cadbd3be05f78db2df9c1ac32d5/benchmarks/gpu_info.json
+Neither peak is sustained throughput or a native Q4_K/Q8_0 kernel rate.
+"""
+
+import argparse
+import json
+import math
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gguf-py'))
+from gguf import GGML_QUANT_SIZES, GGUFReader
+from gguf import GGMLQuantizationType as Quant
+
+# GB/s, derived dense FP16 TFLOPS, published dense INT8 TOPS (separate reference).
+CARDS = {
+    'B70': (608, 32 * 2048 * 2800 / 1e6, 367),
+    'B50': (224, 16 * 2048 * 2600 / 1e6, 170),
+}
+LAYERS, EMBED, FFN, VOCAB = 52, 6656, 19968, 202048
+HEADS, KV_HEADS, DIM = 32, 2, 128
+
+
+def shapes():
+    # src/models/muse-glimmer.cpp, GGML dimension order. Reject other architectures.
+    expected = {'token_embd.weight': (EMBED, VOCAB), 'output.weight': (EMBED, VOCAB),
+                'output_norm.weight': (EMBED,)}
+    q, kv = HEADS * DIM, KV_HEADS * DIM
+    block = {
+        'attn_q': (EMBED, q), 'attn_k': (EMBED, kv), 'attn_v': (EMBED, kv),
+        'attn_gate': (EMBED, q), 'attn_output': (q, EMBED),
+        'ffn_up': (EMBED, FFN), 'ffn_gate': (EMBED, FFN), 'ffn_down': (FFN, EMBED),
+        'attn_norm': (EMBED,), 'attn_q_norm': (DIM,), 'attn_k_norm': (DIM,),
+        'post_attention_norm': (EMBED,), 'ffn_norm': (EMBED,), 'post_ffw_norm': (EMBED,),
+    }
+    for i in range(LAYERS):
+        expected.update({f'blk.{i}.{key}.weight': shape for key, shape in block.items()})
+    return expected
+
+
+def inventory(tensors):
+    expected = shapes()
+    weight_bytes = row_bytes = linear = gathered = 0
+    by_type = {}
+    for t in tensors:
+        shape = expected.pop(t.name, None)
+        dims = tuple(map(int, t.shape))
+        if not shape or dims[:len(shape)] != shape or any(d != 1 for d in dims[len(shape):]):
+            raise ValueError(f'unexpected or duplicate tensor: {t.name} {dims}')
+        block, size = GGML_QUANT_SIZES[t.tensor_type]
+        if (t.n_elements != math.prod(shape) or shape[0] % block or
+                t.n_bytes != math.prod(shape) // block * size):
+            raise ValueError(f'invalid element/byte count for {t.name}')
+        if t.name == 'token_embd.weight':
+            row_bytes = int(t.n_bytes) // VOCAB
+            continue
+        weight_bytes += int(t.n_bytes)
+        key = t.tensor_type.name
+        by_type[key] = by_type.get(key, 0) + int(t.n_bytes)
+        if len(shape) == 2:
+            linear += int(t.n_elements)
+            # Final-layer get_rows is AFTER SDPA but BEFORE gate, O, FFN and head.
+            if t.name == 'output.weight' or t.name.startswith((
+                    f'blk.{LAYERS - 1}.attn_gate.', f'blk.{LAYERS - 1}.attn_output.', f'blk.{LAYERS - 1}.ffn_')):
+                gathered += int(t.n_elements)
+    if expected:
+        raise ValueError(f'missing tensor: {next(iter(expected))}')
+    return {'non_embedding_bytes': weight_bytes, 'bytes_by_type': by_type, 'embedding_row_bytes': row_bytes,
+            'linear_mac_per_row': linear, 'after_gather_mac_per_row': gathered}
+
+
+def read_weights(path):
+    reader = GGUFReader(path, mode='r')  # mmap views only; never access tensor.data
+    fields = {'general.architecture': 'muse-glimmer', 'muse-glimmer.block_count': LAYERS,
+              'muse-glimmer.attention.head_count': HEADS, 'muse-glimmer.attention.head_count_kv': KV_HEADS,
+              'muse-glimmer.attention.key_length': DIM, 'muse-glimmer.attention.value_length': DIM,
+              'muse-glimmer.attention.sliding_window': 2048}
+    for key, value in fields.items():
+        if key not in reader.fields or reader.fields[key].contents() != value:
+            raise ValueError(f'{path}: expected {key} = {value}')
+    return inventory(reader.tensors)
+
+
+def phase(weights, tokens):
+    if tokens not in (128, 512):
+        raise ValueError('expected TG128 or PP512')
+    passes = 1 if tokens == 512 else tokens
+    useful = weights['non_embedding_bytes'] * passes + tokens * weights['embedding_row_bytes']
+    linear = tokens * weights['linear_mac_per_row'] - (tokens - passes) * weights['after_gather_mac_per_row']
+    # QK and PV each see n*(n+1)/2 causal pairs: both phases fit inside SWA.
+    attention = LAYERS * HEADS * DIM * tokens * (tokens + 1)
+    return {'tokens': tokens, 'useful_bytes': useful, 'linear_mac': linear, 'attention_mac': attention,
+            'useful_ops': 2 * (linear + attention)}
+
+
+def roofline(work, gbps, fp16_tflops):
+    if not all(math.isfinite(x) and x > 0 for x in (gbps, fp16_tflops)):
+        raise ValueError('both hardware peaks must be finite and positive')
+    memory = gbps * 1e9 * work['tokens'] / work['useful_bytes']
+    compute = fp16_tflops * 1e12 * work['tokens'] / work['useful_ops']
+    peak = min(memory, compute)
+    return {'memory_tps': memory, 'fp16_equivalent_tps': compute, 'roof_tps': peak, 'target_80_tps': 0.8 * peak}
+
+
+def report(path, cards):
+    weights = read_weights(path)
+    result = {'file': str(path), 'weights': weights}
+    for name, tokens in [('TG128', 128), ('PP512', 512)]:
+        work = phase(weights, tokens)
+        result[name] = work
+        for card, (gbps, fp16, int8) in cards.items():
+            rates = roofline(work, gbps, fp16)
+            work[card] = {'GB_s': gbps, 'fp16_TFLOPS': fp16, **rates}
+            if int8 is not None:
+                # Distinct arithmetic comparison only; do not price SDPA as INT8.
+                work[card]['int8_TOPS'] = int8
+                work[card]['int8_linear_only_tps'] = int8 * 1e12 * tokens / (2 * work['linear_mac'])
+    return result
+
+
+class SelfTest(unittest.TestCase):
+    def setUp(self):
+        # Synthetic metadata only. Include the singleton dimensions used by Q8_0.
+        self.tensors = []
+        for name, shape in shapes().items():
+            n = math.prod(shape)
+            is_norm = len(shape) == 1
+            self.tensors.append(SimpleNamespace(
+                name=name, shape=(*shape, 1, 1), n_elements=n,
+                tensor_type=Quant.F32 if is_norm else Quant.Q4_K,
+                n_bytes=n * 4 if is_norm else n // 256 * 144))
+
+    def test_accounting(self):
+        weights = inventory(self.tensors)
+        tg, pp = (phase(weights, n) for n in (128, 512))
+        self.assertEqual(tg['useful_bytes'], 14_916_685_472 * 128)
+        self.assertEqual(pp['useful_bytes'], 14_916_681_728 + 512 * 3744)
+        self.assertEqual(tg['linear_mac'], 128 * 26_508_558_336)
+        self.assertEqual(pp['linear_mac'], 512 * 26_508_558_336 - 511 * 1_798_078_464)
+        self.assertEqual(pp['attention_mac'], 52 * 4096 * 512 * 513)
+        self.assertEqual(tg['attention_mac'], 52 * 4096 * 128 * 129)
+        self.assertAlmostEqual(roofline(tg, 608, 183.5008)['target_80_tps'], 32.60778012)
+        self.assertAlmostEqual(roofline(pp, 224, 85.1968)['target_80_tps'], 1372.85451680)
+
+    def test_q8(self):
+        for t in self.tensors:
+            if t.tensor_type == Quant.Q4_K:
+                t.tensor_type = Quant.Q8_0
+                t.n_bytes = t.n_elements // 32 * 34
+        weights = inventory(self.tensors)
+        self.assertEqual(weights['embedding_row_bytes'], 7072)
+        self.assertEqual(weights['non_embedding_bytes'], 28_170_960_896)
+        self.assertEqual(phase(weights, 512)['useful_ops'], 25_419_014_799_360)
+
+    def test_bad_counts(self):
+        for bad in (self.tensors[:-1], self.tensors + self.tensors[:1]):
+            with self.assertRaises(ValueError):
+                inventory(bad)
+        tensor = self.tensors[0]
+        with self.assertRaises(ValueError):
+            inventory([SimpleNamespace(**{**vars(tensor), 'shape': (VOCAB, EMBED)}), *self.tensors[1:]])
+        for field in ('n_bytes', 'n_elements'):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                inventory([SimpleNamespace(**{**vars(tensor), field: getattr(tensor, field) + 1}), *self.tensors[1:]])
+
+    def test_bad_peaks(self):
+        work = phase(inventory(self.tensors), 128)
+        for value in (0, -1, math.nan, math.inf):
+            with self.assertRaises(ValueError):
+                roofline(work, value, 85)
+            with self.assertRaises(ValueError):
+                roofline(work, 224, value)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('gguf', nargs='*', type=Path)
+    parser.add_argument('--self-test', action='store_true', help='run synthetic checks without model files')
+    parser.add_argument('--gbps', type=float, help='custom peak GB/s (supply both peaks to replace B70/B50)')
+    parser.add_argument('--fp16-tflops', type=float, help='custom dense FP16 peak TFLOPS')
+    args = parser.parse_args()
+    if args.self_test:
+        if args.gguf or args.gbps is not None or args.fp16_tflops is not None:
+            parser.error('use --self-test alone')
+        unittest.main(argv=[sys.argv[0]])
+    if not args.gguf:
+        parser.error('specify at least one GGUF or --self-test')
+    cards = CARDS
+    if args.gbps is not None or args.fp16_tflops is not None:
+        if args.gbps is None or args.fp16_tflops is None:
+            parser.error('supply both --gbps and --fp16-tflops')
+        cards = {'custom': (args.gbps, args.fp16_tflops, None)}
+    try:
+        reports = [report(path, cards) for path in args.gguf]
+        print(json.dumps({
+            'reference': 'Ideal GPU, empty prefix, one PP ubatch, last-row logits. No CPU placement discount.',
+            'target': '80% of min(useful weight bandwidth, dense FP16-equivalent MAC rate); not native quant rate.',
+            'models': reports,
+        }, indent=2, allow_nan=False))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == '__main__':
+    main()
