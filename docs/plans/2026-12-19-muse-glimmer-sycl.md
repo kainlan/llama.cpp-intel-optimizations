@@ -700,3 +700,22 @@ Single §12 B70 Q4 observations from §21 to this change: TG128 **30.34 → 30.8
 (+1.71%), PP512 1197.68 → 1195.06 (−0.22%). After: VALID 0/0, load 6.92, peak
 backing 15.58 GiB. At 75.71% of peak, decode still needs 1.74 ms/token to reach
 80%. Prefill is at 32.33%; no prefill gain is claimed.
+
+### 23. Negative results after the register change (B70 Q4)
+
+- **Host policy (fo6r).** On the §21 trace, scheduler entry to submission averaged
+  0.699 ms on the 126 steady calls. Skipping the host-input walk when no opt-out
+  or diagnostic consumed it preserved all 40 logit rows and the model controls.
+  One §12 comparison to §22 gave 1196.64 PP512 and 30.74 TG128 (VALID 0/0).
+  No decode improvement demonstrated; restored the original policy.
+- **Row order (g28h).** Interleave output rows across 4, 8, 16, 32 or 64 stripes.
+  With the §17 replay protocol on grouped projections, all results and guards
+  matched. Best paired median savings: 0.799 µs/layer for gate/up and 0.434
+  for Q/K/V/attention gate (VALID 0/1). Not enough to change dispatch.
+- **Prefill reduction (htse).** Apply the §21 fingerprint to non-repeated inputs.
+  The fused in-loop restart failed even with exact unpack-only half bits.
+  Separate accumulation phases followed by one FP32 add matched deterministic
+  oneDNN for all 10,223,616 gate/up and 3,407,872 down floats. Unsplit controls
+  differed only in the 31 split tiles per shape. Four balanced rounds, VALID 0/0:
+  54.02 / 45.27 TFLOP/s fused versus 95.41 / 90.40 for oneDNN without conversion.
+  This is a shape- and driver-specific diagnostic, not a production split map.
