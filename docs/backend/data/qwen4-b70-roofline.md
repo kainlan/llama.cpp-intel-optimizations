@@ -229,6 +229,25 @@ retain the direct-convolution control, and prove the same 6,604 triplets, capaci
 The archived `group-plan.py --audit ple-replay/stderr` exits 2 on `above-plan scratch: mul-mat-dequant-f16-src1`.
 Keep that refusal until the independent owner limits reconcile (`llama.cpp-woon`).
 
+### Bounded PLE diagnostic
+
+The `ple-replay` triplet pack reported just 1.2 MiB remaining. Instead of adding a 24 MiB claim,
+`GGML_SYCL_F16_DOT4=tiled` changes the amount the operation needs. For 8,192 channels and 129–512
+tokens, convert and multiply 2,048 channels at a time on the same in-order stream. Each batch writes
+distinct output rows and reads all four terms of each dot. The last event covers all four batches.
+At 512 tokens the activation is 8,388,608 B; at 230 it is 3,768,320 B. The graph still reserves at
+least the plan. Other widths and decode keep the `capture` geometry. Roll back by selecting `capture`;
+unset the variable to return to the default. The original archive remains unqualified.
+
+`python3 -B tests/test-sycl-f16-src1-plane.py` exercises the graph walk and refusals before and after
+submission. The model-free device gate uses two separate guarded B70 processes with the same binary,
+`GGML_SYCL_GRAPH_MIN_NODES=1`, kernel and queue profiling, `GGML_SYCL_Q4R_PLACEMENT=1` and
+`GGML_SYCL_ZERO_ALLOC_TRACE=1`. Leave `GGML_SYCL_F16_SRC1_PLANE` unset. First use `capture` with
+`test-sycl-f16-dot4 --write-ple FILE`, then `tiled` with `--check-ple FILE`. Require byte equality,
+33 vs 63 batched submissions, 85 explicit-precision control submissions in each and successful decode
+replays on both bindings. Check the actual src1 capacity and `op_growths` in stderr. This fixture has
+no model publication and cannot prove expert placement, ordered routes or a latency improvement.
+
 ## Reproduce offline
 
 Run [the calculator](qwen4-b70-roofline.py) from the repository root, with assertions enabled. The first

@@ -122,12 +122,12 @@ class F16Src1Plane(unittest.TestCase):
     def test_walk(self):
         for switch in ('', '0', '1', 'yes'):
             with self.subTest(switch=switch):
-                env = dict(os.environ, GGML_SYCL_ZERO_ALLOC_TRACE='1')
+                env = dict(os.environ, GGML_SYCL_ZERO_ALLOC_TRACE='1', GGML_SYCL_F16_DOT4='0')
                 env.pop('GGML_SYCL_F16_SRC1_PLANE', None)
                 if switch:
                     env['GGML_SYCL_F16_SRC1_PLANE'] = switch
                 result = subprocess.run([self.binary] + (['enabled'] if switch == '1' else []),
-                                        env=env, capture_output=True, text=True, timeout=10)
+                                        env=env, capture_output=True, text=True, timeout=10, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('full=33554432 plane=4096', result.stderr)
                 self.assertIn('full=41943040 plane=4096', result.stderr)
@@ -139,8 +139,65 @@ class F16Src1Plane(unittest.TestCase):
                 with self.subTest(mode=mode, plane=plane):
                     env = dict(os.environ, GGML_SYCL_F16_DOT4=mode, GGML_SYCL_F16_SRC1_PLANE=plane)
                     result = subprocess.run([self.binary] + (['enabled'] if plane == '1' else []),
-                                            env=env, capture_output=True, text=True, timeout=10)
+                                            env=env, capture_output=True, text=True, timeout=10, check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tiled_submission_failures(self):
+        # Run the production submit loop with a declining GEMM. Returning false after a write
+        # would let the caller dispatch another implementation over the partially written output.
+        start = self.backend.index('if (!convert || !gemm(0, true))', self.backend.index('ggml_sycl_mul_mat_small_dot('))
+        loop = self.backend[start:self.backend.index('\n    }\n#endif', start)]
+        source = r'''
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+enum class f16_dot4_mode { tiled };
+int main() {
+    const auto mode = f16_dot4_mode::tiled;
+    const int64_t tokens = 230, batch = 2048, elems = 4 * tokens * batch;
+    struct shape { int64_t ne[4]; } x{{4, tokens, 8192, 1}};
+    const auto * src1 = &x;
+    static float b[4 * tokens * 8192];
+    static uint16_t act[elems];
+    for (int fail = 0; fail <= 5; ++fail) {
+        int queries = 0, marks = 0, copies = 0, submits = 0, commits = 0;
+        auto mark_submitted = [&] { assert(++marks == 1 && queries == 1); };
+        auto copy = [&](const float * input, uint16_t * output, int64_t n, int) {
+            assert(marks == 1 && copies == submits && copies < 4);
+            assert(input == b + copies * elems && output == act && n == elems);
+            ++copies;
+        };
+        std::function<void(const float *, uint16_t *, int64_t, int)> convert = copy;
+        const int stream = 0;
+        auto gemm = [&](int64_t first, bool query) -> std::optional<int> {
+            assert(first == submits * batch);
+            if (query) { assert(!copies && ++queries == 1); }
+            else { assert(++submits == copies); }
+            if (submits == fail) return std::nullopt;
+            return submits;
+        };
+        auto finish = [&](int event) { assert(event == 4 && ++commits == 1); return true; };
+        auto submit = [&]() -> bool {
+''' + loop + r'''
+        };
+        try {
+            const bool success = submit();
+            assert(fail == 0 || fail == 5);
+            assert(success == (fail == 5));
+        } catch (const std::runtime_error &) {
+            assert(fail >= 1 && fail <= 4 && submits == fail);
+        }
+        assert(queries == 1 && marks == (fail != 0) && commits == (fail == 5));
+        assert(submits == copies && submits == (fail == 5 ? 4 : fail));
+    }
+}
+'''
+        binary = self.binary.with_name('submit')
+        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-x', 'c++', '-', '-o', binary],
+                       input=source, text=True, check=True)
+        subprocess.run([binary], check=True, timeout=10)
 
     def test_unkeyed_moe_graphlet_rejects_dot4_on_both_bindings(self):
         # Use the backend's actual shape and recording predicates. A same-shape rebind must not
