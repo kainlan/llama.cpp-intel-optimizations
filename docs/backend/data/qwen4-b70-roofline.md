@@ -124,6 +124,20 @@ bytes/link, device ops/peak and host compute time, in consistent units. Count CP
 together on DDR; charge actual activation/control crossings by direction. Serial dependencies can raise this
 bound. No measured CPU kernel rate is used as a hardware peak.
 
+### Why overlap alone cannot reach the prompt target
+
+Hold the [ple-replay](#guarded-diagnostics-not-speed-results) demand transfers fixed. The four prompt
+micro-batches staged 1,140 + 1,251 + 1,485 + 1,083 matrices of 1,114,112 B each. At the observed Gen5 ×8
+link rate, **5,524,881,408 B / 31.508 GB/s ≈ 175.350 ms minimum**. Even perfect overlap caps this path at
+**10,071 PP t/s**, below the 27,747 target. This is a payload bound, not a measured wait or a claim that
+PCIe dominates the current wall.
+
+The 63.647 ms target permits just 2.005 GB H2D, or 1,799 whole matrices **if nothing else crosses H2D**.
+At least 63.70% of staged bytes must leave the timed path even in that optimistic case. A different split
+must also pay for its CPU work, DDR reads and activation traffic. The target uses the archived `fayu` work
+count; the separate staging census does not establish equal routes. Moving traffic into startup is not
+elimination.
+
 ### Decode sensitivity
 
 The weight-only stream is `B0+320*q(E)+4352` = **3,610,256,128 B**. For the second model count one read and
@@ -194,20 +208,42 @@ manifest, not another logit file. This is not same-build A0 evidence. Local arch
   42 unplaced recording labels. Device copy service is unknown. Retain static KV, no indexed-lease
   promotion, no inferred overlap win. Fix scratch accounting and obtain route evidence before scoring.
 
+### Why the PLE replay fails the scratch gate
+
+At `8d264ae8b0`, [im2col](../../../src/models/qwen4exp.cpp#L1937) produces an F32 activation of shape
+`[4, tokens, 8192, 1]`. The [batched DOT4 path](../../../ggml/src/ggml-sycl/ggml-sycl.cpp#L70154)
+checks the full buffer before converting all planes to half. That is 65,536 B/token, **32 MiB** at 512
+tokens. A one-plane estimate (4 KiB) describes the legacy serial loop, not this GEMM. Forcing
+`GGML_SYCL_F16_SRC1_PLANE=1` could make DOT4 decline; it is not an equivalent fix.
+
+The [inventory](../../../ggml/src/ggml-sycl/unified-cache.cpp#L37659) sizes dense quantized copies and
+eligible BF16 rows, not this native F16 operand. The [RUNTIME sum](../../../ggml/src/ggml-sycl/unified-cache.cpp#L4314)
+charges **970 MiB src0 + 8 MiB src1**. The teardown record shows **0 + 32 MiB** held, not 1,002 MiB
+allocated. The [graph walk](../../../ggml/src/ggml-sycl/zone-sizing.hpp#L904) ensures the larger of plan
+and demand. Thus zero in-op growth is compatible with two allocations. Neither a spill nor permanent
+slack follows from these observations. The unused src0 reservation is not permission to borrow it.
+
+Preserving the src0 guarantee and charging the whole activation would increase the pair by **24 MiB**.
+That is not a measured expert loss. A candidate must account for the selected graph before placement,
+retain the direct-convolution control, and prove the same 6,604 triplets, capacity and ordered routes.
+The archived `group-plan.py --audit ple-replay/stderr` exits 2 on `above-plan scratch: mul-mat-dequant-f16-src1`.
+Keep that refusal until the independent owner limits reconcile (`llama.cpp-woon`).
+
 ## Reproduce offline
 
 Run [the calculator](qwen4-b70-roofline.py) from the repository root, with assertions enabled. The first
 command requires only Python 3. The second independently checks the recorded route digest, crop sentinels,
-per-row uniqueness, batch and placement counts and adjacent manifest n-grams if the private capture is
-available.
+per-row uniqueness, batch and placement counts and adjacent manifest n-grams. The third checks the separate
+staging ledger digest, phase sizes and every ring leg if the private captures are available.
 
 ```sh
 python3 docs/backend/data/qwen4-b70-roofline.py
 python3 docs/backend/data/qwen4-b70-roofline.py --routes /Apps/llama.cpp/.codescout/measurements/tp42-fayu/probe/prompt-routes.bin
+python3 docs/backend/data/qwen4-b70-roofline.py --transfers /Apps/llama.cpp/.codescout/measurements/q4r-ple-8d264ae8b0/ple-replay/transfers.json
 ```
 
 Local sources under `.codescout/measurements/` (SHA-256 prefixes): `tp42-a16n/logs/ple.err` (`18f44feb7f3a`,
 GGUF fields 7–45, vocabulary, 912 tensors: 554 Q8_0, 335 F32, 22 BF16, one F16); `tp42-ra16/logs/grouped.err`
 (`c140a649163d`, skipped tensor sizes, shape/type diagnostics, placement lines 332–345 and cache shapes);
 `tp42-fayu/probe/manifest.json` (`5d80c4e1789f`) and `tp42-ra16/logs/grouped/manifest.json` (`9695f282b0cb`).
-No model execution or new throughput measurement.
+The calculator does not execute a model or measure throughput.

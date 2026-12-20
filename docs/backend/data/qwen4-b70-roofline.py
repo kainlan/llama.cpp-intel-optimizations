@@ -84,12 +84,37 @@ def check_capture(path):
     print('archived route and prompt census passed')
 
 
+# A separate diagnostic, not route evidence. One ring leg carries one expert matrix, not a triplet.
+ring_legs = (1140, 1251, 1485, 1083)
+ring_matrix = q(d * 512)
+
+
+def check_transfers(path):
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != 'ce3596a02c374fe19836fab65b24e0964090b1188ca21646b2282c63749b203e':
+        raise ValueError('expected the archived ple-replay/transfers.json')
+    ledger = json.loads(data)
+    graphs = ledger['graphs']
+    assert ledger['ctx'] == 1048576 and len(graphs) == len(batches) + len(tg_prior)
+    for i, graph in enumerate(graphs):
+        prompt = i < len(batches)
+        assert graph['phase'] == ('prompt' if prompt else 'decode')
+        assert graph['tokens'] == (batches[i] if prompt else 1)
+        legs = [leg for split in graph['splits'] for leg in split['legs'] if leg['site'] == 'moe-stream-plan.cpp:685']
+        assert len(legs) == (ring_legs[i] if prompt else 0)
+        assert all(leg['dir'] == 'H2D' and leg['bytes'] == ring_matrix for leg in legs)
+    print('archived ple-replay staging census passed')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--routes', type=Path, help='verify local fayu/probe capture and adjacent manifest.json')
+    parser.add_argument('--transfers', type=Path, help='verify local ple-replay/transfers.json staging legs')
     args = parser.parse_args()
     if args.routes:
         check_capture(args.routes)
+    if args.transfers:
+        check_transfers(args.transfers)
     assert sum(batches) == pp and expert_rows == 551000
     assert triplet == 3342336 and q(128) * 160003584 == 21760487424
     assert round((trunk + 915168256) / 2**20, 1) == 36451.1  # archived NextN and total, excluding lazy table
@@ -98,7 +123,7 @@ def main():
     assert pp_batch_triplets == 26804 and (pp_batch_triplets - 8891) * 3 == 53739
     assert roof(100, 50, 25, 10, 1) == (20, 4, 4)
     assert pp_weights == 30958141440 and tg_weights == 3610256128
-    compute, memory, _ = roof(pp, pp_ops, pp_weights)
+    compute, memory, pp_peak = roof(pp, pp_ops, pp_weights)
     assert 53526.5 < .8 * compute < 53526.6 and memory < .8 * compute
     assert 134.72 < .8 * bw / tg_weights < 134.74
     print(f'trunk={trunk} fixed={fixed} state={state} triplet={triplet} expert rows={expert_rows}')
@@ -122,6 +147,16 @@ def main():
     for label, n in [('oracle', pp_unique - 6604), ('fixed', host_unique)]:
         print(f'{label} host B={n * triplet}, service ms at DDR, Gen5 x16, x8:',
               *(f'{n * triplet * 1000 / rate:.3f}' for rate in (ddr, pcie, pcie / 2)))
+    # ple-replay H2D window legs, not inferred from fayu routes. This conditional ceiling assumes
+    # the same demand transfers in the timed phase, even with perfect overlap and no packet cost.
+    staged = sum(ring_legs) * ring_matrix
+    link = pcie / 2  # 02:00.0 negotiated Gen5 x8
+    target_s = pp / (.8 * pp_peak)
+    budget = link * target_s
+    assert staged == 5524881408 and int(budget // ring_matrix) == 1799
+    print(f'ple-replay staging alone: {1000 * staged / link:.3f} ms, at most {pp * link / staged:.2f} PP t/s; '
+          f'80% target allows {budget / 1e9:.3f} GB H2D, cut staged bytes by at least '
+          f'{100 * (1 - budget / staged):.2f}% even with no other H2D')
     host = 382e6 + mean_kv
     gpu = tg_weights + 2 * state - 382e6
     print(f'later TG sensitivity: {gpu / bw * 1000:.3f} ms device, {host / ddr * 1000:.3f} ms host, '
