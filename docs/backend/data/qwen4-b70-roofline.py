@@ -60,6 +60,20 @@ def roof(tokens, ops, size, compute=xmx, bandwidth=bw):
     return math, memory, min(math, memory)
 
 
+def pp_break_even():
+    # Integer payload floors, not rounded times or rates. Relax placement entirely: an ideal
+    # split reads any byte on either bus, no PCIe cost, unlimited CPU throughput, no rereads.
+    target = 293_600_000_000_000
+    base = pp_weights - pp_unique * triplet
+    assert target == xmx * .8 and base == 2_544_943_104
+    for label, rate, fits in [('device', bw, 5240), ('device + DDR', bw + ddr, 6124)]:
+        capacity = pp_ops * int(rate) // target
+        assert (capacity - base) // triplet == fits
+        bits = 8 * (capacity - base) / (pp_unique * expert)
+        print(f'PP 80% {label}: {capacity} B, short {pp_weights - capacity} B; '
+              f'after fixed + gathers: {fits} whole Q8 triplets or {bits:.5f} bits/routed element')
+
+
 def check_capture(path):
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != '89c153b80d986b2c9269de10a4a5a74ff2313d430bc00f3bd2787283ce81493a':
@@ -76,6 +90,17 @@ def check_capture(path):
     assert tuple(map(len, sets)) == batch_unique and len(union) == pp_unique
     assert sum(key >= (25, 204) for key in union) == host_unique
     assert sum(key >= (25, 204) for batch in sets for key in batch) == 8891
+    # Count repeated identities, not repeated outputs: the input rows are different each time.
+    for name, resident in [('device', True), ('host', False)]:
+        groups = [{key for key in batch if (key < (25, 204)) == resident} for batch in sets]
+        distinct = set.union(*groups)
+        histogram = [sum(sum(key in batch for batch in groups) == n for key in distinct) for n in range(1, 5)]
+        assert sum(n * count for n, count in enumerate(histogram, 1)) == sum(map(len, groups))
+        adjacent = sum(len(groups[i - 1] & groups[i]) for i in range(1, len(groups)))
+        repeats = sum(map(len, groups)) - len(distinct)
+        assert (repeats, adjacent) == ((12258, 11812) if resident else (6045, 5814))
+        print(f'fayu {name}: active in 1/2/3/4 batches={histogram}; repeated={repeats} '
+              f'({repeats * triplet} B), adjacent={adjacent}, after a gap={repeats - adjacent}')
     prompt = json.loads(path.with_name('manifest.json').read_text())['settings']['prompt']
     assert len(prompt) == pp and len(set(prompt)) == 603 and 248044 not in prompt
     padded = [248044, 248044] + prompt
@@ -197,6 +222,7 @@ def main():
     assert pp_batch_triplets == 26804 and (pp_batch_triplets - 8891) * 3 == 53739
     assert roof(100, 50, 25, 10, 1) == (20, 4, 4)
     assert pp_weights == 30958141440 and tg_weights == 3610256128
+    pp_break_even()
     compute, memory, pp_peak = roof(pp, pp_ops, pp_weights)
     assert 53526.5 < .8 * compute < 53526.6 and memory < .8 * compute
     assert 134.72 < .8 * bw / tg_weights < 134.74

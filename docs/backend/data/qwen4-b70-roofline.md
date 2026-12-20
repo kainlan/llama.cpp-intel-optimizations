@@ -94,6 +94,25 @@ That's 312.9 useful ops/B, at most **51.84%** of INT8 peak at 608 GB/s. The lite
 Reading a triplet once per micro-batch instead would stream 89.588 GB of experts alone; that is not the goal
 denominator.
 
+### Would perfect host/device overlap be enough?
+
+No, under the same cold, one-read Q8 model. Even granting free interconnect, unlimited CPU compute and
+arbitrary byte-level splitting across both memories, `floor(9,686,737,420,288 * (608 + 89.6) / 293600)`
+is **23,015,899,265 B**, short by **7,942,242,175 B**. After 2,544,943,104 B of fixed weights and gathers,
+that buys 6,124 of 8,501 triplets (5,240 on the device bus alone). Keeping every route would require at
+most **6.12402 bits per routed element** including scales, versus 8.5 now, without charging a single byte
+for activations. This is a necessary traffic bound, not evidence that a lossless representation exists.
+Requantization is not an exact-logit control.
+
+The `--routes` census separates reuse of weights from reuse of results. With the static split below,
+3,149 resident and 1,544 host identities occur in all four micro-batches. Of 12,258 repeated resident
+touches, 11,812 also appear in the immediately preceding batch; for host weights it is 5,814 of 6,045.
+These are **logical** rereads (40.970 and 20.204 GB if streamed once per batch), not measured H2D.
+The data favor testing adjacent batches of the same layer together, not keeping a few last-used matrices
+in the ring across a whole model traversal. The inputs differ: only weights or their conversions could
+be shared. Any such schedule must still respect recurrent state, KV order and the reserved memory budget.
+Even eliminating every reread only gets back to the one-read bound above.
+
 ## Capacity and conditional service limits
 
 [Grouped placement](qwen-tp42-qualification.md#reuse-host-q8-row-tiles-ra16): 6,604 device and 3,636 pinned
