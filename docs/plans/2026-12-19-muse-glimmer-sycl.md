@@ -222,3 +222,31 @@ For hybrid cases a scratch-only copy of `ggml-backend.cpp` in the otherwise iden
 1. **Hybrid thread policy (f2a1).** Test graph-on CLI `-t 4 -tb 16` for Q8 against fixed widths and an eight-P-core control. This combination was not itself benchmarked. Median CPU graph time per token rose from 74 to 93 ms on B70 Q8 and 404 to 473 ms on B50 Q8. B70 had a 536 ms CPU outlier at 16 threads, but the median also worsened. Inside CPU graph windows OpenMP flag waits rose from 6.7% to 46.4% of sampled user execution on B70 Q8 and 6.3% to 40.0% on B50 Q8. These are sample shares, not elapsed stalls. B50 Q4 only gained 4.6% TG at 16; check variance before choosing a decode default.
 2. **Q8 placement (rpr5) and CPU kernels (zqwo).** The largest observed FP16 weight conversion was 253.5 MiB, yet all-logits support requires 2565.1 MiB for the untiled head. Prototype a bounded full-logits head tile and recompute both the runtime charge and shared spill protection (803.5/1221.1 MiB B70/B50). Do not remove the existing reservation without a safe path for every caller. B50 Q8 still has 39 CPU blocks: at 16 threads CPU graphs consumed 97.7% of PP wall. Q8 tinyBLAS accounted for 75–76% of CPU-window PP samples on both cards. At four threads Q8 dot products took about 93% of CPU-window TG samples. Compare real FFN shapes and packing before tuning GPU attention.
 3. **Resident Q4 (ek9y).** Conversion of weights cost 39.2% of B70 prompt wall; 172.2 ms of it was gate/up/down. Test bounded conversion overlap. FFN matvecs cost 65.7% of decode wall; down read the same bytes per call at 260 vs 301 GB/s for gate/up. Target the long reduction, not the rejected workgroup-packing change. Attention's measured decode event was only 0.51 ms/token.
+
+### 7. Execution: B70 Q4 feasibility (2026-12-19)
+
+**Stop both proposed Q4 changes at the spike.** The second queue did not hide conversion. Splitting the reduction did help the kernel but did not clear the 10% end-to-end screen. These are guarded diagnostics, not new baselines. B70 G31, driver 1.18.40734+11, source `fa5790dd74`, Release oneAPI 2026.2.1. All three guard logs VALID, throttle 0/0. No production switch or extra memory reservation.
+
+#### P0 (p90b): next-weight conversion
+
+Model-free replay of two PP512 FFNs per wave, shapes as in §4. Distinct in-order queues in one context, oneDNN deterministic FP16 inputs and FP32 output, one 253.5 MiB extra weight slot. Prefetch up during gate GEMM, or down during up GEMM. Start the side conversion after the current weight conversion, source readiness and the previous slot reader. Make its GEMM depend on it. Compare against ordinary serial and side-queue serial controls. Rotate four modes for eight measured rounds after warmup. Check scalar dequantization (797,442,048 half values), all 47,710,208 output floats per trial against serial, and producer, consumer and slot reuse ordering. All passed.
+
+| Per FFN (ms) | Median device span | Median conversion/GEMM intersection | Paired device saving | Paired wall saving |
+|---|---:|---:|---:|---:|
+| Serial | 7.6083 | 0 | 0 | 0 |
+| Side serial | 7.6829 | 0 | −0.0657 | −0.0656 |
+| Prefetch up | 7.6915 | 0 | −0.0634 | −0.0631 |
+| Prefetch down | 7.6588 | 0 | −0.0477 | −0.0473 |
+
+Savings are medians of paired differences, not differences of medians. Even the best down pair saved only 0.0613 ms; §4 would need ~0.95 ms per full FFN (533.012 / 11 / 51). This tests these shapes and queue ordering, not a universal claim about the device. No reason to add P1–P4 or enable the old opt-in pipeline.
+
+#### D0 (bgao): long reduction
+
+Scratch probe from the production AOS Q4_K × Q8_1 dot and fused-add body. Change one subgroup per row to two alternating the 39 lane steps (20 + 19), share one partial via local memory, synchronize and add the residual once. Seed 42, four rotating weight buffers, two warm rounds, 64 alternating pairs per mode. All 32 checks passed including strided residual on N−3 rows, alias, odd block count and sentinels; worst absolute error 3.83e−6.
+
+| Down only | Stock p50/p95 µs | Split p50/p95 µs | Ratio of summed times |
+|---|---:|---:|---:|
+| Plain | 261.35 / 1067.50 | 203.75 / 852.81 | 1.400× |
+| Fused | 265.78 / 285.73 | 206.09 / 224.79 | 1.291× |
+
+The plain tail was noisy. Establish the fraction separately in **one** guarded graph-off Q4 PP512/TG32 profile with §6 flags, no warmup, four workers, raw JSON and route limit 14500. Remove six PP tail matvecs: 13,344 remaining, 1,664 down (470.651 ms, 264.32 GB/s) and 3,328 gate/up (814.038 ms, 305.64 GB/s). All matvec timestamps valid, not all copy/fill timestamps. TG wall 3,226.565 ms includes diagnostic overhead. Down alone was 14.59% of that wall, giving only 3.4–4.3% projected TG improvement using 1 / (1 − f + f / speedup). Even using only 1,683.095 ms of non-overlapping matvec time as the denominator gives 27.96%, requiring 1.482× down for 10% TG, above both trials. These projections are not graph-on speedups. Retire D1–D3 without changing dispatch.
