@@ -21379,15 +21379,23 @@ static bool q4r_placement_enabled() {
     return value && std::strcmp(value, "1") == 0;
 }
 
-static void q4r_report_placement(const ggml_sycl::placement_plan & plan, uint32_t n_ctx, uint32_t ubatch) {
+static void q4r_report_placement(const ggml_sycl::lifecycle_plan_snapshot & snapshot, uint32_t n_ctx, uint32_t ubatch) {
+    const auto &                 plan = *snapshot.plan;
+    // Stable MMID workspaces can keep the same version across context publications.
+    static std::atomic<uint64_t> reports{ 0 };
+    char                         identity[192];
+    std::snprintf(identity, sizeof(identity), "model=%llu load=%llu slot=%u generation=%llu version=%llu sequence=%llu",
+                  (unsigned long long) snapshot.model_id, (unsigned long long) snapshot.load_txn_id, snapshot.slot,
+                  (unsigned long long) snapshot.slot_generation, (unsigned long long) snapshot.version,
+                  (unsigned long long) (reports.fetch_add(1, std::memory_order_relaxed) + 1));
     std::fprintf(stderr,
                  "[SYCL-Q4R-PLAN] begin device=%d ctx=%u ubatch=%u kv_slots=%zu ring_room=%zu mmvq=%zu "
-                 "mmid=%zu onednn=%zu pp_depth=%u pp_weight=%zu pp_activation=%zu pp_output=%zu pp_scratch=%zu\n",
+                 "mmid=%zu onednn=%zu pp_depth=%u pp_weight=%zu pp_activation=%zu pp_output=%zu pp_scratch=%zu %s\n",
                  plan.device_id, n_ctx, ubatch, plan.kv_device.size(), plan.moe_stream_ring_reserve_bytes,
                  plan.moe_mmvq_scratch_bytes, plan.moe_mmid_device_pool_bytes, plan.onednn_scratchpad_bytes,
                  plan.pp_moe_onednn_ring_depth, plan.pp_moe_onednn_weight_slot_bytes,
                  plan.pp_moe_onednn_activation_slot_bytes, plan.pp_moe_onednn_output_slot_bytes,
-                 plan.pp_moe_onednn_scratch_bytes);
+                 plan.pp_moe_onednn_scratch_bytes, identity);
     for (const auto & kv : plan.kv_device) {
         std::fprintf(stderr, "[SYCL-Q4R-PLAN] kv slot=%d target=%d\n", kv.first, kv.second);
     }
@@ -21402,7 +21410,7 @@ static void q4r_report_placement(const ggml_sycl::placement_plan & plan, uint32_
                      int(entry.on_device), entry.target_device, int(entry.layout), int(entry.host_backing));
         ++count;
     }
-    std::fprintf(stderr, "[SYCL-Q4R-PLAN] end experts=%zu\n", count);
+    std::fprintf(stderr, "[SYCL-Q4R-PLAN] end experts=%zu %s\n", count, identity);
 }
 
 // llama.cpp-3aos: kv_unified -- see placement_kv_info::kv_unified
@@ -22535,7 +22543,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     announce_kv_host_demotions(*immutable->plan);
     announce_explicit_ubatch_placement(*immutable->plan, warn_explicit_ubatch);
     if (q4r_placement_enabled()) {
-        q4r_report_placement(*immutable->plan, n_ctx, n_ubatch);
+        q4r_report_placement(*immutable, n_ctx, n_ubatch);
     }
     // The load reports the host recipe workspace it planned; a context that moves the bound reports it here, once the
     // plan is published, so a log can be read against the bound its recipe dispatches were checked against. The keep
