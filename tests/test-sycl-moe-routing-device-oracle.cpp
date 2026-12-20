@@ -519,10 +519,19 @@ static void signatures(std::vector<uint8_t> & bytes) {
             "short expert quantization");
 }
 
+// Temporary load backends also print final graph counters. Exclude setup and readbacks, but never
+// discard an unexpected report between the beginning and end of a graph compute.
+static void begin_trace(std::ifstream & trace) {
+    require(std::fflush(stderr) == 0, "trace flush failed");
+    trace.clear();
+    trace.seekg(0, std::ios::end);
+    require(trace.good(), "trace seek failed");
+}
+
 // Read only this compute's stderr, including both the branch diagnostics and the executor's ggml_log records.
 // A CPU decision, missing branch, replay with no witness, or fallback must not be counted as a device test.
 static void check_trace(std::ifstream & trace, int tokens, bool on, int iteration) {
-    require(iteration >= 0 && iteration < 3, "invalid A/B/A iteration");
+    require(iteration >= 0 && iteration < (tokens == 1 ? 4 : 3), "invalid routing iteration");
     require(std::fflush(stderr) == 0, "trace write failed");
     trace.clear();
     std::string  line;
@@ -533,7 +542,7 @@ static void check_trace(std::ifstream & trace, int tokens, bool on, int iteratio
     int          direct      = 0;
     bool         recorded    = false;
     bool         reported    = false;
-    const bool   replay      = tokens == 1 && iteration == 2;
+    const bool   replay      = tokens == 1 && iteration >= 2;
     const char * producers[] = { "ffn_moe_logits-0", "ffn_moe_probs-0", "ffn_moe_argsort-0" };
     const char * ops[]       = { "MUL_MAT", "SOFT_MAX", "ARGSORT" };
     bool         seen[3]{};
@@ -542,7 +551,7 @@ static void check_trace(std::ifstream & trace, int tokens, bool on, int iteratio
         auto has = [&](const std::string & s) {
             return line.find(s) != std::string::npos;
         };
-        // A fresh decode-only process warms up on A, records on B and replays on the final A.
+        // A fresh decode-only process warms up on A, records on B and replays both A and B.
         // Replay submits the recorded router as one graph, but still dispatches the indexed gate directly.
         // Require the full split and per-call counter progression, never infer a replay from missing branches.
         if (has("[SYCL-SEG-SLOT] recorded split:")) {
@@ -557,8 +566,10 @@ static void check_trace(std::ifstream & trace, int tokens, bool on, int iteratio
                 " seg_record=0/0 fail=0 seg_replay=0 seg_graphs=0 seg_direct=0 seg_moe=0 ",
                 " seg_record=1/1 fail=0 seg_replay=0 seg_graphs=1 seg_direct=0 seg_moe=0 ",
                 " seg_record=1/1 fail=0 seg_replay=1 seg_graphs=1 seg_direct=0 seg_moe=1 ",
+                " seg_record=1/1 fail=0 seg_replay=2 seg_graphs=1 seg_direct=0 seg_moe=2 ",
             };
-            const char * calls[] = { " calls=1 pp=0 tg=1 ", " calls=2 pp=0 tg=2 ", " calls=3 pp=0 tg=3 " };
+            const char * calls[] = { " calls=1 pp=0 tg=1 ", " calls=2 pp=0 tg=2 ", " calls=3 pp=0 tg=3 ",
+                                     " calls=4 pp=0 tg=4 " };
             require(!reported && direct == 1 && recorded == (iteration == 1) && has("[GRAPH-DIAG] phase=TG ") &&
                         has(calls[iteration]) && has(expected[iteration]),
                     line);
@@ -687,15 +698,16 @@ static void run_shape(moe_planned_fixture::planned_model & model,
     }
     const void *         address = ids->data;
     std::vector<int32_t> previous;
-    std::vector<uint8_t> first;
-    for (int iteration = 0; iteration < 3; ++iteration) {
-        const int          pass = iteration == 1 ? 1 : 0;
+    std::vector<uint8_t> first[2];
+    for (int iteration = 0; iteration < (tokens == 1 ? 4 : 3); ++iteration) {
+        const int          pass = iteration % 2;
         std::vector<float> input(tokens * hidden);
         for (int t = 0; t < tokens; ++t) {
             input[t * hidden + pass * 512 + t + (tokens == 1 ? pass : 0)] = 1;
             input[t * hidden + 1024]                                      = 127;
         }
         ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+        begin_trace(trace);
         std::fprintf(stderr, "[Q4R] tokens=%d pass=%d ids=%p\n", tokens, pass, ids->data);
         require(ggml_backend_graph_compute(model.backend, graph) == GGML_STATUS_SUCCESS, "graph compute failed");
         ggml_backend_synchronize(model.backend);
@@ -744,11 +756,10 @@ static void run_shape(moe_planned_fixture::planned_model & model,
             }
         }
         previous = order;
-        if (first.empty()) {
-            first = record;
-        }
-        if (!pass) {
-            require(record == first, "A/B/A replay drift");
+        if (iteration >= 2) {
+            require(record == first[pass], "routing replay drift");
+        } else if (!pass || tokens == 1) {
+            first[pass] = record;
         }
         if (on) {
             std::vector<uint8_t> expected(record.size());
@@ -773,11 +784,11 @@ static int run(const char * phase, const char * arm, const char * path, const ch
         std::unique_ptr<FILE, decltype(&std::fclose)> ref(std::fopen(path, on ? "rb" : "wbx"), &std::fclose);
         require(ref != nullptr, "cannot open reference");
         if (on) {
-            // Check the phase before device initialization. Each A/B/A record contains logits, probabilities,
+            // Check the phase before device initialization. Each record contains logits, probabilities,
             // full sort indices, gathered and normalized scores, and one indexed gate output per slot.
             constexpr long token_bytes =
                 2 * experts * sizeof(float) + experts * sizeof(int32_t) + slots * (2 + rows) * sizeof(float);
-            const long expected = 3 * (decode ? 1 : 512 + 230) * token_bytes;
+            const long expected = (decode ? 4 : 3 * (512 + 230)) * token_bytes;
             require(std::fseek(ref.get(), 0, SEEK_END) == 0 && std::ftell(ref.get()) == expected &&
                         std::fseek(ref.get(), 0, SEEK_SET) == 0,
                     "wrong phase or incomplete reference");
