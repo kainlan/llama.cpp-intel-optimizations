@@ -273,3 +273,62 @@ Diagnostic CLI (`fa5790dd74` with scheduler timestamps and team observation), `-
 | B50 Q8 | 8/8 | 15.90 | 1.97 | 36.28 | 56.036 | 15.13/10101.09 | 1.24/474.82 | 457.49/492.36 |
 
 TTFT is slot new prompt to first generated token, not process launch or first user-facing answer. TTFT and combined times use slot timings, 39 decode intervals. Last three columns: linear p50/p95 of individual CPU split submission-to-return spans or their sum per decode graph. Skip two warmups, count four PP graphs (65+81+427+4) and 39 single-token graphs; requested and observed teams matched for both. Guard VALID for all; post-throttle set on B50 Q4 4/4. Peak host backing ≤18.2 GiB. The worker counts do not attest each worker’s live CPU affinity. One-minute load at launch ranged from 7.03 to at least 17.69. These are not PP512/TG128 benchmarks.
+
+### 9. CPU Q8 prompt trial (C1–C3, zqwo/l3ul/zkmp)
+
+**Do not ship the bypass.** With 16 workers the chunked dot path beat tinyBLAS on the isolated FFNs, but the target B50 Q8 CPU prompt graph did not get faster. At eight workers even the isolated result went the other way.
+
+C0's five Q8_0/F32 `test-backend-ops perf` cases, 512 columns, seed 42, one case at a time on CPU (`-j 1`). Pin the process to 0–7 or 0–15, set `GGML_TEST_GLIMMER_MATMUL=1` and `GGML_TEST_GLIMMER_CPU_THREADS=8` or `16`. All requested teams observed. Stock CPU library from `fa5790dd74`; rebuild without LLAMAFILE for the control. Both quantize the RHS to Q8_0; the post-conversion path changes. No Q8_0 repack kernel selected on this x86 host. Times in ms per call. The last column sums the preceding five with multiplicities **2,1,2,2,1** from the model graph (gate/up, down, query/attention gate, K/V, output); not a measured layer time.
+
+| Workers / LLAMAFILE | Gate or up | Down | Q or gate | K or V | O | Weighted ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 16 on | 220.21 | 200.61 | 35.10 | 2.46 | 44.00 | 760.16 |
+| 16 off | 128.58 | 133.20 | 25.36 | 1.76 | 25.02 | 469.62 |
+| 8 off | 228.78 | 234.20 | 46.12 | 3.19 | 44.21 | 834.61 |
+| 8 on | 189.35 | 188.04 | 38.96 | 2.90 | 38.62 | 689.08 |
+| 16 trial | 132.48 | 159.00 | 53.40 | 3.26 | 52.05 | 589.33 |
+
+At 16 workers `perf record -e cpu-clock:u -F 299` attributed 50.00% of stock samples to tinyBLAS and 45.61% to OpenMP flag waits, vs 83.05% vec-dot and 12.57% waits with LLAMAFILE off. RHS quantization was 0.80/1.04%. These are process samples, not additive latencies. Peak RSS 1,104,724–1,119,260 KiB across the five perf runs.
+
+The scratch trial kept LLAMAFILE on but skipped the **second** sgemm attempt only for 16 workers, contiguous unbatched Q8_0 × F32 → F32, 512 columns, K/N 6656/19968 or 19968/6656, AVX2 + AVX-VNNI + AVX-VNNI-INT8 without AVX512F. No new packing or persistent allocation. Stock, off and trial passed 5/5 backend cases at 16 workers. A separate seed-42 graph harness compared all 29,604,352 floats of these five plus 511-column up, 17-column down and one-column up against stock and CPU `use_ref`: bitwise equal. This checks dispatch parity, not an independent high-precision arithmetic implementation.
+
+B50 Q8, selector 1, same §6 bench command but 16 workers only, graphs allowed, §8 scheduler probe, no kernel profiling. Each had 13 GPU and 39 CPU blocks, 9101.2/19127.4 MiB device/host, three splits, throttle 0/0, VALID. Skip the first 512-row graph and first decode warmup. CPU TG values are per-graph p50/p95.
+
+| Arm | Launch load | PP512 t/s | CPU PP s | TG128 t/s | CPU TG ms | Preload s | Peak RSS KiB | Peak backing GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Stock | 3.88 | 25.10 | 19.964 | 1.923 | 469/504 | 23.764 | 29763276 | 16.92 |
+| Trial | 17.54 | 21.89 | 22.964 | 1.496 | 510/1118 | 23.294 | 29763828 | 18.00 |
+
+Different host load and the large swing even at unchanged TG rule out attributing the difference to the patch. The required reduction in CPU prompt time was absent. Stop before further model controls or greedy qualification; no model parity claim for the trial.
+
+### 10. Q8 output head (H0–H5)
+
+**Keep the 2565.1 MiB reservation.** The isolated row conversion and the padded product passed; an exact-sized output allocation did not pass descriptor preflight. No live route uses the new helper. No extra resident block or performance improvement is claimed.
+
+| Caller / owner | Witness or constraint | Placement decision |
+|---|---|---|
+| B70 hybrid, whole SOA head on GPU, one output | `output.weight`, M=1, MMVQ_SOA | Keep decode unchanged; says nothing about other outputs |
+| Same model, scored logits | Two M=32 legacy ONEDNN_SOA FP16 dequants, K=6656, N=202048 | Full; actual weight scratch peak 2,626,624 KiB, no growth |
+| CPU or head bypass | No GPU head product for that call | No inference about other graphs sharing the plan |
+| Split, tied, strided, unknown or different layout; precision override; capture or rebind | Not certified by the observed route | Existing plan and fallback only |
+
+H0 used the guarded B70 64-token logit oracle, two chunks, 62 scored rows, 4/16 workers on `fa5790dd74`. The load inventory in `unified-cache.cpp` does not establish the resolved pointer, batch or graph dispatch decision. The graph-entry walk in `ggml-sycl.cpp` still counts the full dequantization. Shrinking only one estimate could force a refusal or unplanned growth.
+
+H1/H2: 12 × 16,384 rows plus 5,440. The isolated weight tile needs 208 MiB, **not** the maximum across all owners. `46017d1fc4` checks dimensions, range and capacity. `cb2eb5cda1` takes the full SOA base, starts quant bytes at `first*K` and scales at byte `N*K + 2*first*(K/32)`. A tile-relative scale base failed even for row zero. On B70, build `tests/test-sycl-q8-scale-plane-index.cpp` with `GGML_SYCL_TEST_Q8_WINDOW_DEVICE` and link the SYCL converter, sizing and backend libraries. The fixture checked rejection, event metadata, odd starts, guards, unused tail capacity and **all 1,344,831,488 halves** of the real shape against an independent host conversion. A different signed-byte/scale generator and host `_Float16` oracle checked the same count on B50. Both exact, both guarded VALID. Without the define the test remains host-only.
+
+H3: B70, deterministic oneDNN 3.13.2, in-order queue, FP16 inputs and FP32 output. Compared every raw float from full and tiled products with full leading dimension 202048 and a **padded** destination. Standalone FP16 M=17/32/64: all bits and guards matched, 42 valid execution intervals, injected final-element corruption detected. A second M=32 probe used synthetic Q8_0 SOA, the production full converter and H2 converter, one activation matrix and a reused weight slot under full reservation. Every one of 6,465,536 outputs (174,080 tail) matched both the untiled product and an exact integer CPU oracle for dyadic inputs. Fourteen valid GEMM intervals. No graph capture or production dispatch in either probe.
+
+**Why stop:** for M=32 the tail descriptor has shape [1,5440,32], strides [6465536,1,202048]. Its logical span is 25,075,712 bytes. The oneDNN memory descriptor contract (`oneapi/dnnl/dnnl.hpp`, memory documentation) requires sizing by `get_size()`. It reports **25,862,144 bytes** starting at output + 196608 floats: 786,432 bytes more than remain. The same excess occurs at M=17 and 64. Clean canaries in a larger allocation do not establish a storage contract for an ordinary tensor. No partial-product fallback. No bounded placement or H5 model tests until a supported destination binding, scratch refusal and capture/rebind are proven across all eligible callers (xv82).
+
+### 11. Integration decision (b7km)
+
+| Selector / model | Evidence | Decision |
+|---|---|---|
+| 0 B70 Q4 | §7: no median PP overlap; down reduction below TG gate | Keep serial conversion and stock matvec |
+| 0 B70 Q8 | §8: no stable worker winner; §10: exact-size head not certified | Keep thread policy, full head and placement |
+| 1 B50 Q4 | §8: mixed widths work but load and throttle confound timings | No default change |
+| 1 B50 Q8 | §§8–10: CPU trial failed the end-to-end screen; full head required | Keep LLAMAFILE and current placement |
+
+Release build `48f05fb6c1` passed all five non-head Q8 PP512 backend cases on B70 and the host sizing, owner, scale, GEMM and MMVQ geometry gates. The earlier B50 Mistral and GPT-OSS checks were controls on the unchanged inference path, not qualification of an optimized executor.
+
+No combined candidate survived. The checked window API, sizing helpers and tests do not change inference dispatch. The benchmark worker override is test-only; unset `GGML_TEST_GLIMMER_CPU_THREADS` and `GGML_TEST_GLIMMER_MATMUL` for normal tests. No runtime flag or rollback is needed. No baseline changes. Recheck §10 before using the helper to justify **any** memory reduction.
