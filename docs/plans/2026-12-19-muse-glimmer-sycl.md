@@ -946,3 +946,39 @@ prefetch, K64 pipelining and a 64×32 tile reusing weights. B70 VALID 0/0,
 controls reproduced the §15 failures. Best new gate/up and down medians
 61.34/62.47 TFLOP/s vs XMX2 94.69/75.19 and the oneDNN event 98.68/92.62.
 All miss the 146.80064 screen. No prefill dispatch change.
+
+### 29. Split down projection (9kjd, G31 diagnostic branch)
+
+For a single grouped projection with 78 Q4_K blocks and 6656 rows, two
+SG32 subgroups process each row. Keep (a,b) and (c,d) separate for nine
+iterations. SG1 publishes c+d and its last dot, **not** their sum. SG0
+adds all three remaining dots to a in original order, then forms
+(a+b)+(c+d) before the usual subgroup reduction. This divides 39 lane
+dots 20:19, with 256 bytes of local storage and one workgroup barrier.
+Other widths, devices and ordinary matvecs retain their previous path.
+
+- B70 52-layer projection replay including the head, eight rotating
+  weight slots. Untimed parity first, then 24 balanced rounds, VALID
+  0/1. All 3,423,552 outputs and 60,944 Q8_1 blocks matched on 32 inputs.
+  Paired median savings vs 28.281 ms control: two interleaved subgroups
+  0.153 ms, adjacent 0.357, balanced interleaved 0.308 and balanced
+  adjacent **0.416** (24/24 wins each). Four subgroups lost 0.511 ms;
+  two and four interleaved subgroups at K=6656 also lost.
+- The production replay test compared one full down call with two
+  half-height reference calls on two irregular inputs, including guards.
+  Both cards passed. B70 §12 capture: all 156 splits, 156 head joins,
+  153 casts, three recordings, 30 replays and all 40 logit rows bit
+  identical to §13. Mistral stopped at 10, GPT-OSS printed the exact
+  count and Glimmer answered 42.
+- B70 Q4 §12 observation: **1197.63 PP512 / 32.3646 TG128**, VALID
+  0/0, load 2.77, peak backing 12.07 GiB, 53/53 layers on device.
+  The Q8 slot did not grow. This is 0.393 ms/token below §28 in single
+  runs, not an isolated speedup. **32.40% PP / 79.40% TG**, still
+  254.36 ms/prompt and 0.2304 ms/token over budget. No baseline change.
+
+**Attention (zwwj), rejected.** At D=128, 32 heads, two KV heads and
+256 padded positions, keep winning partials in registers and publish
+only the losing halves to local memory. The 52-launch graph matched all
+212,992 outputs and guards across 30 inputs. In 24 balanced rounds,
+VALID 0/0, the median was 0.4263 vs 0.4251 ms, just five wins. Keep
+the existing partitioned kernel.

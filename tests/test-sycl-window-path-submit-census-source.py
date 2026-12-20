@@ -638,6 +638,7 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:mmvq.cpp:convert_q6_k_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:convert_q8_0_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:ggml_sycl_build_moe_compact_list": (2, kernel("builds the MoE compact expert list, two launches")),
+    "submit:mmvq.cpp:mmvq_q4_split_down": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mmvq_submit_aos_impl": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mmvq_submit_mxfp4_soa": (1, kernel(MXFP4)),
     "submit:mmvq.cpp:mmvq_submit_q4_0_soa": (1, kernel(VECTOR)),

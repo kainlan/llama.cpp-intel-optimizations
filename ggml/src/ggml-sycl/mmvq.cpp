@@ -5467,6 +5467,64 @@ static inline float mmvq_q4_k_aos_row(const block_q4_K * x, const block_q8_1 * y
 }
 
 #ifdef GGML_SYCL_GRAPH
+// G31, 78 blocks per row. Split the four existing lane accumulators into (a,b) and
+// (c,d). Both lane halves have nine full iterations and three more terms for a.
+// SG1 computes the third tail term but must not add it to its own partials.
+static void mmvq_q4_split_down(sycl::queue & queue, const block_q8_1 * y, int blocks, ggml_sycl_q4_projection slice) {
+    queue.submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> exchange(64, h);
+        h.parallel_for(sycl::nd_range<1>(slice.rows * 64, 64),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           const auto   sg    = it.get_sub_group();
+                           const int    id    = sg.get_group_linear_id();
+                           const int    lane  = sg.get_local_linear_id();
+                           const int    row   = it.get_group_linear_id();
+                           const auto * x     = slice.weight + row * blocks;
+                           const int    iqs   = 2 * (lane % 16);
+                           const int    start = lane / 16;
+                           const int    end   = (blocks + 1 - start) & ~7;
+                           float        lo = 0, hi = 0;
+#    pragma nounroll
+                           for (int i = start; i < end; i += 8) {
+#    pragma unroll
+                               for (int j = 0; j < 2; ++j) {
+                                   const int   b    = i + 4 * id + 2 * j;
+                                   const float next = lo + mmvq_q4_k_aos_dot(x + b, y + 8 * b, iqs);
+                                   lo               = hi;
+                                   hi               = next;
+                               }
+                           }
+                           const int   b    = 72 + start + 4 * id;
+                           const float tail = mmvq_q4_k_aos_dot(x + b, y + 8 * b, iqs);
+                           if (id == 0) {
+                               lo += tail;
+                               lo += mmvq_q4_k_aos_dot(x + b + 2, y + 8 * (b + 2), iqs);
+                           } else {
+                               exchange[32 + lane] = tail;
+                               exchange[lane]      = lo + hi;
+                           }
+                           sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+                           if (id == 0) {
+                               lo += exchange[32 + lane];
+                               float sum = (lo + hi) + exchange[lane];
+                               sum       = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                               if (lane == 0) {
+                                   slice.dst[row] = sum + 0.0f;
+                               }
+                           }
+                       });
+    });
+}
+
+static bool mmvq_q4_split_device(const sycl::queue & queue) {
+    namespace ex = sycl::ext::oneapi::experimental;
+    try {
+        return queue.get_device().get_info<ex::info::device::architecture>() == ex::architecture::intel_gpu_bmg_g31;
+    } catch (const sycl::exception &) {
+        return false;
+    }
+}
+
 // Sibling matvecs have different allocations, not a concatenated weight or destination.
 // Select one slice per subgroup; the lane arithmetic and the reduction are the ordinary AOS path.
 template <int Count>
@@ -5515,7 +5573,15 @@ void ggml_sycl_mmvq_q4_projections(sycl::queue &                   queue,
             mmvq_q4_projections<2>(queue, activation, blocks, projections);
         } else {
             GGML_ASSERT(count == 1);
-            mmvq_q4_projections<1>(queue, activation, blocks, projections);
+            if (blocks == 78 && projections[0].rows == 6656 && mmvq_q4_split_device(queue)) {
+                mmvq_q4_split_down(queue, activation, blocks, projections[0]);
+                const char * diag = std::getenv("GGML_SYCL_GRAPH_DIAG");
+                if (diag && std::atoi(diag)) {
+                    std::fprintf(stderr, "[SYCL-GRAPH] split Q4_K down: 78 blocks, 2 subgroups\n");
+                }
+            } else {
+                mmvq_q4_projections<1>(queue, activation, blocks, projections);
+            }
         }
     }
 }

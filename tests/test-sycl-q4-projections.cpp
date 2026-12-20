@@ -81,6 +81,53 @@ static void check(sycl::queue & q, int count, int width = 6656) {
             }
         }
     }
+    if (count != 1 || blocks != 78) {
+        return;
+    }
+
+    // Reuse the recorded down kernel, but make every stream and the three tail
+    // additions distinguishable. The same rows in two shorter calls take the
+    // ordinary one-subgroup path, including on G31.
+    uint32_t state = 42;
+    auto     next  = [&] {
+        state = state * 1664525u + 1013904223u;
+        return state >> 16;
+    };
+    for (auto & w : weights) {
+        w.dm = sycl::half2(float(next()) / 65536.f, float(next()) / 65536.f);
+        for (auto & scale : w.scales) {
+            scale = uint8_t(next());
+        }
+        for (auto & code : w.qs) {
+            code = uint8_t(next());
+        }
+    }
+    q.copy(weights.data(), x.get(), weights.size());
+    std::vector<float> reference(output.size());
+    for (int pass = 0; pass < 2; ++pass) {
+        for (auto & a : activation) {
+            int sum = 0;
+            for (auto & code : a.qs) {
+                code = int(next() % 255) - 127;
+                sum += code;
+            }
+            const float d = float(next()) / 65536.f;
+            a.ds          = sycl::half2(d, d * sum);
+        }
+        q.copy(activation.data(), y.get(), activation.size());
+        q.fill(dst.get(), -123456.f, output.size());
+        for (int base : { 0, total / 2 }) {
+            const ggml_sycl_q4_projection part{ x.get() + base * blocks, dst.get() + guard + base, total / 2 };
+            ggml_sycl_mmvq_q4_projections(q, y.get(), blocks, &part, 1);
+        }
+        q.copy(dst.get(), reference.data(), reference.size());
+        q.fill(dst.get() + guard, 123456.f, total);
+        q.ext_oneapi_graph(exec);
+        q.copy(dst.get(), output.data(), output.size()).wait_and_throw();
+        if (std::memcmp(reference.data(), output.data(), output.size() * sizeof(float))) {
+            throw std::runtime_error("down projection changed lane arithmetic or guards");
+        }
+    }
 }
 
 namespace ggml_sycl {
