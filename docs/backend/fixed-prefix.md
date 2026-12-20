@@ -194,6 +194,18 @@ Archived SHA-256 values from `tp42-ra16/logs/grouped.{run,hashes}`:
 
 These historical hashes are not a complete sidecar or a new reference run.
 
+### Reconstructing the grouped graph after the QSA and PLE changes
+
+The historical environment alone no longer selects the historical graph. In the
+[Q4R diagnostic](data/qwen4-b70-roofline.md#guarded-diagnostics-not-speed-results),
+`LLAMA_KV_ROWS_DISABLE=1` restored dense QSA masks and the expert cutoff. It did
+not restore the logits. Adding `LLAMA_QWEN4_PLE_IM2COL=1` selected the existing
+im2col + matmul PLE path before measurement and allocation, avoiding the CPU
+direct depthwise convolution. Only the literal `1` opts in for Qwen4Exp with a
+PLE convolution. The K/V row switch tests presence, not value. **Unset both**
+for rollback; do not infer support for a new default. The im2col arm grew the
+F16 activation scratch beyond its planned size (`llama.cpp-woon`).
+
 ## Qwen4 transfer and resident projection diagnostics
 
 For a predeclared **plain** B70 Qwen4 Q8_0 diagnostic, set `GGML_SYCL_MOE_IDS_COPY_TRACE=5`
@@ -213,6 +225,14 @@ assumes 40 layers and eight int32 IDs per token. A copy of a view counts only wh
 resolved leg. A reused snapshot is not another DMA. A worker's `ready_upper_ns` includes all job
 inputs. Host waits are interval unions, not device time. Outside-split waits and unmatched bytes
 are separate; no observed copy waits in a graph means insufficient evidence, not zero cost.
+
+For the transfer join, use `--fixed-prefix --transfer-log RUN.stderr --placement DIGEST`
+with the manifest and raw JSON. `graph_safe_labels` covers the entire profiler file,
+not just timed steps. A `graph_recording=0` return label must have one matching
+mem-ops event by device, size, node and all device stamps. Only the latter counts
+as a copy. Unplaced `graph_recording=1` labels are not replay counts or timings;
+the total stays unknown. Do not enable copy-queue profiling to fill missing BCS
+stamps on this card.
 
 The second command also requires raw kernel profile JSON with profiling timestamps from that
 invocation. It brackets resident prompt projections from one gate refresh end to the next.

@@ -104,8 +104,9 @@ scratch and handback accounting. Do not shrink context to meet a rate.
 
 [Host](../sycl-cpu-expert-bandwidth.md): two DDR5-5600 channels × 8 B = **89.6 GB/s**, shared by CPU and DMA.
 The card supports native PCIe Gen5 ×16. Per direction, `32 GT/s * lanes * 128/130 / 8` gives **63.015 GB/s**
-before packet overhead, **31.508** for ×8 or Gen4 ×16. Negotiated width/speed under load not established by
-these logs; neither is the measured 23.8 GB/s staging probe a line rate.
+before packet overhead, **31.508** for ×8 or Gen4 ×16. The B70's upstream port `02:00.0` reported **32 GT/s ×8**
+throughout all three diagnostics below. The internal `04:00.0` endpoint reports 2.5 GT/s ×1 even as its
+maximum; do not use that for the host link. Neither is the measured 23.8 GB/s staging probe a line rate.
 
 | PP constraint, one read per distinct off-device triplet | Host bytes | DDR minimum ms | If all staged, ×16 ms | If all staged, ×8 ms |
 | --- | ---: | ---: | ---: | ---: |
@@ -145,6 +146,53 @@ each step would alone take ≥6.06/12.12 ms at ×16/×8. Do not infer actual lay
 safety or host compute from the payload. The
 [4.893 s / 9.912 s grouped diagnostic](qwen-tp42-qualification.md#q4r-a2-archive-check-historical-control-only)
 is neither a peak nor a matched timing control.
+
+## Guarded diagnostics, not speed results
+
+**No performance arm admitted.** B70, [grouped settings](../fixed-prefix.md#historical-b70-grouped-control-ra16),
+full capacity, plain mode, 1,766 input tokens, 128-prediction cap. All three exits 0/0, guard VALID,
+no throttle. Level-5 IDs, site census, executor trace, `GGML_SYCL_Q4R_PLACEMENT=1`, S1 expert and event
+tracing, queue profiling and raw kernel JSON were on. These timings include observation and file I/O.
+No callback means no ordered model routes. Do not compare the three walls as speedups.
+
+| Diagnostic | Graph / history | Device triplets | Startup / first / through 32 / 128 (s) | Greedy vs historical |
+| --- | --- | ---: | --- | --- |
+| `1e3e26a04e` a2 | K/V lists, CPU PLE, free | 6,610 | 120.284 / 6.206 / 8.358 / unavailable | EOG at 36; first flip step 1 |
+| `1e3e26a04e` mask-replay | Dense mask, CPU PLE, forced | 6,604 | 113.513 / 5.537 / 7.742 / 13.082 | 119/128 |
+| `8d264ae8b0` ple-replay | Dense mask, im2col PLE, forced | 6,604 | 104.068 / 5.342 / 7.534 / 12.827 | 128/128 |
+
+`a2` used grouped flags but `kv_rows` excludes the F16 row kernel (`ggml/src/ggml-cpu/ops.cpp:9928`).
+Its compute term fell by 20 MiB, placing six more triplets on device. Both replay arms set
+`LLAMA_KV_ROWS_DISABLE=1` and fed the archived `ra16` targets, even after a different prediction.
+Only the last added `LLAMA_QWEN4_PLE_IM2COL=1`; profiler metadata includes `src0=f16_dot4;m=1;variant=cached`.
+This restores the reference, not a proof of the first divergent op. The first row already differed for
+both other arms (max absolute delta 1.392883 and 1.247470). At step 1, 5236 became 11861 in both.
+
+`ple-replay` matched all 127,139,840 bytes of `tp42-capture/logs/wallref/rows.bin` (tb4, SHA-256
+`7c63ba94f80744b3905b90f065caac117389527b7d4b8068a09f4818a0b01fdf`). `ra16` supplies the tb16
+manifest, not another logit file. This is not same-build A0 evidence. Local archive:
+`.codescout/measurements/q4r-ple-8d264ae8b0/` (stderr SHA-256 prefixes `77ca85ef23d6`, `7bc91ef7e5a9`,
+`20d932080310` respectively). The following figures refer only to `ple-replay`.
+
+- **Placement:** layers 0–24 fully resident, layer 25 IDs 0–203 on device, remaining triplets host.
+  Ten host attention layers; 68 ring slots. Compute term 2,888,385,280 B; first chunk 128 B larger than
+  mask-replay on each reserve. F16 src1 grew from 8 to 32 MiB (two allocations, zero in-op growth;
+  `stderr:377061–64`). This blocks memory qualification, not evidence of a leak. Peak sampled VRAM
+  30,694 MiB, host backing 27,554,300 KiB, recovered to 5,656,920 KiB. Arena release `:377074`.
+- **Prompt:** 52 ring / 18 CPU, 216 windows, zero misses. Of 6,665,337,448 B H2D, 5,524,881,408 B
+  staged weights (`moe-stream-plan.cpp:685`). All 4,959 staging timestamps failed on the unprofiled
+  copy queue. Hybrid input D2H 752,287,744 B and output H2D 734,724,096 B. PLE input H2D 14,467,072 B.
+  There were 156 ID refreshes, 312 reuses and three chained requests. The 100 resident gate-to-next
+  windows (layers 0–24) covered 2,312.682 ms; their 1,689 batched dequants occupied 774.462 ms of
+  device event unions. 3,429 GEMM completions do not price GEMM service. No kernel choice follows.
+- **Decode:** 127 inputs after prefill; median 54.083 ms, p95 62.656 ms excluding the first four.
+  Each had 75 device ID consumers and 45 chained requests. Indexer K H2D alone accounted for
+  324,730,880 of 548,520,860 B H2D. Check indexer reuse and invalidation before optimizing ID copies.
+  The CPU splits taking QSA masks accounted for 668.043 ms host compute intervals (PP: 476.817 ms).
+- **Unresolved:** 934.761 ms host wait union across phases; 9,419.537 ms outside observed host spans,
+  waits and submissions is not idle time. The join reconciles 326 duplicate event labels and separates
+  42 unplaced recording labels. Device copy service is unknown. Retain static KV, no indexed-lease
+  promotion, no inferred overlap win. Fix scratch accounting and obtain route evidence before scoring.
 
 ## Reproduce offline
 
