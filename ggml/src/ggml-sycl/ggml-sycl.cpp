@@ -69949,7 +69949,7 @@ static ggml_sycl_mul_mat_f32_small_gemv_env ggml_sycl_mul_mat_f32_small_gemv_env
 struct f32_small_gemv_kernel;
 struct f16_dot4_kernel;
 
-enum class f16_dot4_mode { off, decode, scalar, batched, capture };
+enum class f16_dot4_mode { off, decode, scalar, batched, capture, tiled };
 
 static f16_dot4_mode ggml_sycl_f16_dot4_mode() {
     static const auto mode = [] {
@@ -69966,6 +69966,9 @@ static f16_dot4_mode ggml_sycl_f16_dot4_mode() {
         }
         if (value && std::strcmp(value, "capture") == 0) {
             return f16_dot4_mode::capture;
+        }
+        if (value && std::strcmp(value, "tiled") == 0) {
+            return f16_dot4_mode::tiled;
         }
         return f16_dot4_mode::off;
     }();
@@ -69997,6 +70000,14 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
     const auto mode = ggml_sycl_f16_dot4_mode();
     return mode != f16_dot4_mode::off && (mode != f16_dot4_mode::decode || b->ne[1] == 1) &&
            ggml_sycl_f16_dot4_shape(a, b, dst);
+}
+
+// Qwen4 PLE: four equal batches keep the conversion within the existing 8 MiB src1 plan at T=512.
+// Do not split a reduction, change decode, or introduce a second (tail) primitive after the first write.
+static int64_t ggml_sycl_f16_dot4_batch(f16_dot4_mode mode, const ggml_tensor * src1) {
+    const int64_t channels = src1->ne[2];
+    return mode == f16_dot4_mode::tiled && channels == 8192 && src1->ne[1] > 128 && src1->ne[1] <= 512 ? channels / 4 :
+                                                                                                         channels;
 }
 
 // Both small dot routes must retain the same weights and dependencies during direct submission and capture.
@@ -70152,16 +70163,18 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
 
 #if GGML_SYCL_DEQUANT_F16_ARM
     const auto mode = dot4 ? ggml_sycl_f16_dot4_mode() : f16_dot4_mode::off;
-    if (mode == f16_dot4_mode::batched || mode == f16_dot4_mode::capture) {
-        // The graph walk sizes the activation buffer for all planes. Only the recording thread can
-        // pin that backing in its graph sink. Decline a foreign or partially entered recording.
+    const bool can_record = mode == f16_dot4_mode::capture || mode == f16_dot4_mode::tiled;
+    if (mode == f16_dot4_mode::batched || can_record) {
+        // Only the recording thread can pin the activation backing in its graph sink.
+        const int64_t batch     = ggml_sycl_f16_dot4_batch(mode, src1);
+        const int64_t elems     = 4 * tokens * batch;
         const bool recording = ggml_sycl_graph_recording_this_thread();
         const bool capturing = stream->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
         size_t     bytes     = 0;
         if (!stream->is_in_order() || recording != capturing ||
-            (recording ? mode != f16_dot4_mode::capture : ggml_sycl_graph_recording_active()) ||
-            tokens > INT_MAX || reinterpret_cast<uintptr_t>(src0_r.ptr) % 4 != 0 ||
-            !ggml_sycl::zone_dequant_f16_region_bytes(ggml_nelements(src1), &bytes) ||
+            (recording ? !can_record : ggml_sycl_graph_recording_active()) || tokens > INT_MAX ||
+            reinterpret_cast<uintptr_t>(src0_r.ptr) % 4 != 0 ||
+            !ggml_sycl::zone_dequant_f16_region_bytes(elems, &bytes) ||
             ctx.dequant_f16_src1_scratch.capacity(ctx.device) < bytes) {
             return false;
         }
@@ -70172,23 +70185,32 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
         const auto f32     = DnnlGemmWrapper::to_dt<float>();
         // row_gemm(1, T, 4, ldc=1) with only the two batch counts changed from 1 to C. oneDNN may
         // still pick a different reduction, so check the actual output bits against the per-channel loop.
-        auto       gemm    = [&](bool query_only) {
-            return DnnlGemmWrapper::gemm(ctx, 1, static_cast<int>(tokens), 4, src0_r.ptr, f16, 1, 4, 4, act, f16, 1, 4,
-                                                  4 * tokens, c, f32, stream, src0->ne[2], src1->ne[2], 1, {}, "f16_dot4",
-                                                  query_only, GGML_SYCL_DNNL_FPMATH_BUILD,
-                                                  GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE, recording);
+        const auto * weights = static_cast<const sycl::half *>(src0_r.ptr);
+        auto         gemm    = [&](int64_t first, bool query_only) {
+            return DnnlGemmWrapper::gemm(ctx, 1, static_cast<int>(tokens), 4, weights + 4 * first, f16, 1, 4, 4, act,
+                                                    f16, 1, 4, 4 * tokens, c + tokens * first, f32, stream, batch, batch, 1, {},
+                                                    "f16_dot4", query_only, GGML_SYCL_DNNL_FPMATH_BUILD,
+                                                    GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE, recording);
         };
-        if (!convert || !gemm(true)) {
+        if (!convert || !gemm(0, true)) {
             return false;
         }
-        // Cover the conversion too on exceptional exits. A late decline leaves the destination untouched.
+        // The in-order stream consumes act before the next conversion. Keep the original pin and
+        // retention ticket through the last reader. Never restart the op over a partially written dst.
         mark_submitted();
-        convert(b, act, ggml_nelements(src1), stream);
-        const auto event = gemm(false);
-        if (!event) {
-            return false;
+        for (int64_t first = 0;; first += batch) {
+            convert(b + 4 * tokens * first, act, elems, stream);
+            const auto event = gemm(first, false);
+            if (!event) {
+                if (mode == f16_dot4_mode::tiled) {
+                    throw std::runtime_error("F16 DOT4 tiled GEMM declined after submission");
+                }
+                return false;  // Original single batch: only the conversion ran, dst is untouched.
+            }
+            if (first + batch == src1->ne[2]) {
+                return finish(*event);
+            }
         }
-        return finish(*event);
     }
 #endif
 
@@ -126704,12 +126726,20 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
             if (!ggml_sycl::zone_dequant_f16_region_bytes(src1->ne[1] * src1->ne[0], &plane)) {
                 return false;
             }
+            const size_t full  = src1_bytes;
+            const auto   mode  = ggml_sycl_f16_dot4_mode();
+            const auto   batch = ggml_sycl_f16_dot4_batch(mode, src1);
+            if (batch < src1->ne[2] && ggml_sycl_f16_dot4_admits(src0, src1, node)) {
+                // Price the actual batch before rounding. A preflight decline uses the smaller legacy plane.
+                if (!ggml_sycl::zone_dequant_f16_region_bytes(batch * src1->ne[1] * src1->ne[0], &src1_bytes)) {
+                    return false;
+                }
+            } else if (use_plane) {
+                src1_bytes = plane;
+            }
             if (trace) {
                 GGML_LOG_WARN("[SYCL-ZERO-ALLOC-TRACE] device=%d f16-src1 node=%s full=%zu plane=%zu demand=%zu\n",
-                              ctx.device, node->name, src1_bytes, plane, use_plane ? plane : src1_bytes);
-            }
-            if (use_plane) {
-                src1_bytes = plane;
+                              ctx.device, node->name, full, plane, src1_bytes);
             }
         }
         const int  d_begin = split ? 0 : ctx.device;

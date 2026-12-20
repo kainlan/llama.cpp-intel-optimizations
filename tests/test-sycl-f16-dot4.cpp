@@ -207,8 +207,16 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "legacy and batched comparisons require GGML_SYCL_DISABLE_GRAPH=1\n");
         return 1;
     }
+    // Compare the full PLE batches directly with the grouped capture control, not a scalar approximation.
+    const bool     tiled = mode == "tiled";
+    const bool     ple   = argc == 3 && ((mode == "capture" && std::strcmp(argv[1], "--write-ple") == 0) ||
+                                   (tiled && std::strcmp(argv[1], "--check-ple") == 0));
     reference_file reference;
-    if (argc == 3 && legacy && std::strcmp(argv[1], "--write-reference") == 0) {
+    if (ple && tiled) {
+        reference.input.open(argv[2], std::ios::binary);
+    } else if (ple) {
+        reference.output.open(argv[2], std::ios::binary);
+    } else if (argc == 3 && legacy && std::strcmp(argv[1], "--write-reference") == 0) {
         reference.output.open(argv[2], std::ios::binary);
     } else if (argc == 3 && !legacy && std::strcmp(argv[1], "--check-reference") == 0) {
         reference.input.open(argv[2], std::ios::binary);
@@ -217,8 +225,9 @@ int main(int argc, char ** argv) {
                      "use --write-reference FILE with dot4 unset, then --check-reference FILE with dot4 enabled\n");
         return 1;
     }
-    const bool capture = mode == "capture";
-    if (!reference.output || !reference.input || (capture && !reference.input.is_open()) ||
+    const bool capture = mode == "capture" || tiled;
+    if (!reference.output || !reference.input ||
+        (capture && !reference.input.is_open() && !reference.output.is_open()) || (tiled && !ple) ||
         (!legacy && mode != "1" && mode != "scalar" && mode != "batched" && !capture)) {
         std::fprintf(stderr, "invalid reference file or GGML_SYCL_F16_DOT4 mode\n");
         return 1;
@@ -231,6 +240,10 @@ int main(int argc, char ** argv) {
               run_case(backend, reference, 131, 7, 2, false) && run_case(backend, reference, 131, 7, 1, false) &&
               run_case(backend, reference, 127, 230, 1, false) && run_case(backend, reference, 127, 512, 1, false) &&
               run_case(backend, reference, 17, 3, 1, true);
+    if (ple) {
+        ok = ok && run_case(backend, reference, 8192, 230, 1, false) &&
+             run_case(backend, reference, 8192, 512, 1, false);
+    }
     ggml_sycl_kernel_profile_flush(true, "dot4-test");
     const auto csv     = ggml_sycl_kernel_profile_format_csv_for_test();
     const auto decode  = submissions(csv, "mulmat.f16_dot4,");
@@ -242,8 +255,9 @@ int main(int argc, char ** argv) {
          (batched != 0) == (mode == "batched" || capture);
     if (capture) {
         // A fallback during recording would issue thousands of legacy calls, even with correct output.
-        ok = ok && !ggml_sycl::test_backend_graphs_disabled(backend) && ggml_sycl::test_backend_supports_graphs(backend) &&
-             loop == 85 && batched == 23;
+        ok = ok && !ggml_sycl::test_backend_graphs_disabled(backend) &&
+             ggml_sycl::test_backend_supports_graphs(backend) && loop == 85 &&
+             batched == 23 + (ple ? 2 * 5 * (tiled ? 4 : 1) : 0);
     }
     if (ggml_sycl::test_backend_graphs_disabled(backend)) {
         // Five passes on two decode widths with two bindings each, three PP widths and one F32 control.
