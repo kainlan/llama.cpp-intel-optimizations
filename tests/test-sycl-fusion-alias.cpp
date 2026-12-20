@@ -532,8 +532,11 @@ int main() {
         ggml_graph_clear(graph);
         ggml_build_forward_expand(graph, proj);
         CHECK(ggml_sycl_q4_norm_prefix(graph, 0, prefix), "restored chain");
+        auto split = ggml_graph_view(graph, 0, graph->n_nodes);
+        CHECK(ggml_sycl_q4_norm_prefix(&split, 0, prefix), "eligible split");
         ggml_build_forward_expand(graph, ggml_add(ctx, first, skip));
         CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "external RMS consumer");
+        CHECK(!ggml_sycl_q4_norm_prefix(&split, 0, prefix), "consumer outside the split");
         ggml_free(ctx);
     }
     std::printf("test-sycl-fusion-alias: PASS\n");

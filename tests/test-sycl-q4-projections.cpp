@@ -96,7 +96,8 @@ static void check_norm_bindings(ggml_backend_t backend,
                                 ggml_tensor *  scale,
                                 ggml_tensor *  alternate,
                                 ggml_tensor *  mul,
-                                ggml_tensor *  out) {
+                                ggml_tensor *  out,
+                                ggml_tensor *  late) {
     const int          k = int(x->ne[0]);
     std::vector<float> values(k, -1.f);
     ggml_backend_tensor_set(alternate, values.data(), 0, ggml_nbytes(alternate));
@@ -135,6 +136,19 @@ static void check_norm_bindings(ggml_backend_t backend,
         previous  = key;
         structure = shape;
     }
+
+    // The scheduler's view borrows the parent graph's use counts. A new consumer
+    // outside the split requires the RMS output even with identical bindings.
+    auto split = ggml_graph_view(graph, 0, graph->n_nodes);
+    GGML_ASSERT(ggml_can_fuse_subgraph(&split, 7, { GGML_OP_RMS_NORM, GGML_OP_MUL }, { 8 }));
+    const auto fused = ggml_sycl::test_decode_graph_key(backend, &split, structure);
+    ggml_build_forward_expand(graph, late);
+    GGML_ASSERT(!ggml_can_fuse_subgraph(&split, 7, { GGML_OP_RMS_NORM, GGML_OP_MUL }, { 8 }));
+    uint64_t   shape = 0;
+    const auto live  = ggml_sycl::test_decode_graph_key(backend, &split, shape);
+    if (shape != structure || live == fused) {
+        throw std::runtime_error("stale split liveness key");
+    }
 }
 
 // The kernel test above submits one executable directly. Exercise the backend's choice of executable
@@ -163,6 +177,7 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
     ggml_set_input(norm_scale);
     ggml_set_input(alternate);
     auto *        normalized = ggml_mul(ctx, ggml_rms_norm(ctx, act, 1e-5f), norm_scale);
+    auto *        late       = ggml_add(ctx, normalized->src[0], x);
     ggml_tensor * w[4];
     ggml_tensor * out[6];
     const char *  names[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
@@ -260,7 +275,7 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
         }
     }
     if (ok && !pinned) {
-        check_norm_bindings(backend, graph, x, norm_scale, alternate, normalized, out[0]);
+        check_norm_bindings(backend, graph, x, norm_scale, alternate, normalized, out[0], late);
     }
     ggml_backend_free(backend);
     ggml_backend_buffer_free(gb);

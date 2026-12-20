@@ -128171,6 +128171,11 @@ static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(c
             if (projections && (pointwise || (matmul && node->src[0]->type == GGML_TYPE_Q4_K)) &&
                 ggml_nrows(node) == 1) {
                 mix(i);
+                // A split borrows the parent graph's use counts. A consumer beyond the split
+                // can make an elided norm result live without changing any local binding.
+                if (pointwise && cgraph->use_counts && cgraph->visited_hash_set.size) {
+                    mix(ggml_node_get_use_count(cgraph, i));
+                }
                 // Different slices of one compute slab share the same owner. Never key by a raw address.
                 for (const ggml_tensor * t : { node->src[0], node->src[1], cgraph->nodes[i] }) {
                     if (!t || !sycl_storage(t->buffer)) {
