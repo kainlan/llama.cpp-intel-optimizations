@@ -694,6 +694,12 @@ int main() {
             ggml_set_op_params_i32(k_out, 1, 64);
             CHECK(!eligible(), "partial K rotation");
             ggml_set_op_params_i32(k_out, 1, 128);
+            for (auto * rotation : { q_out, k_out }) {
+                ggml_rope_set_offset(rotation, 2);
+                CHECK(!eligible(), "offset head rotation");
+                ggml_rope_set_offset(rotation, 0);
+                CHECK(through(full), "zero-offset head rotation");
+            }
             for (int p : { 5, 6, 7, 8 }) {  // base, scale, extension, attention factor
                 const float saved = ggml_get_op_params_f32(k_out, p);
                 ggml_set_op_params_f32(k_out, p, saved + 1.0f);

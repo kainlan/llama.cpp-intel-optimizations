@@ -74,7 +74,8 @@ static inline bool ggml_sycl_q4_heads_match(const ggml_cgraph * graph, int i, gg
             !matrix(pos, GGML_TYPE_I32, 1, 1) || pos->op != GGML_OP_NONE || (h.pos && pos != h.pos) ||
             ggml_get_op_params_i32(out, 1) != 128 || ggml_get_op_params_i32(out, 2) != 0 ||
             ggml_get_op_params_f32(out, 5) != 500000.f || ggml_get_op_params_f32(out, 6) != 1.f ||
-            ggml_get_op_params_f32(out, 7) != 0.f || ggml_get_op_params_f32(out, 8) != 1.f) {
+            ggml_get_op_params_f32(out, 7) != 0.f || ggml_get_op_params_f32(out, 8) != 1.f ||
+            ggml_get_op_params_i32(out, 15) != 0) {  // The fused kernel rotates from dimension zero.
             return false;
         }
         h.pos = pos;
