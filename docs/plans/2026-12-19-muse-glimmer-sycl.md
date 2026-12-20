@@ -1210,3 +1210,43 @@ Even the optimistic 160.84 ms misses 148.11 ms. The 153 products use
 writing those images at 608 GB/s would cost 37.63 or 52.26 ms if all
 traffic reached DRAM. These are scenarios, not measurements. Reject
 both before changing the planner, stored layout or decode path.
+
+### 34. Head guard verification and prefill scheduling (z4ud, pk3y)
+
+After rejecting nonzero RoPE offsets in the Q4 head matcher (d0ffbb64ee),
+the Release projection replay test passed on B70 and B50. B70 §12
+capture matched every bit of 40 logit rows. All 156 Q/K joins (117 RoPE,
+39 global), 306 packed prefixes and 156 split downs still engaged. All
+three guards VALID 0/0. The offset rejection itself is a host matcher
+test; the ordinary model uses zero offset.
+
+B70 Q4 §12, 53/53 offloaded, load 2.15, peak backing 10.38 GiB:
+**1197.70 PP512 / 33.4591 TG128** (32.40% / 82.09%). VALID 0/1:
+post-run throttling flagged. A second observation over the decode
+target, not sustained qualification or evidence of a speedup.
+
+**Within-panel scheduling.** A 512×64 group does 16,777,216 useful
+ops per K256 panel (4096 DPAS). One Xe core at peak would need 8192
+cycles, compared with 10692 core cycles at the §32 combined rate and
+max clock. For §33 K32, 16 workers each read eight 512-byte SLM
+fragments and one 2048-byte activation tile eight times. With the
+32 KiB SLM write, that requires 52.10 SLM bytes and 24.52 activation
+bytes per core cycle on average. These are logical requests, not bus
+traffic. Conversion, barriers and any idle time share the same budget.
+
+On random inputs move one of each worker's two next-panel expansions
+inside the K256 compute loop. Split at K128 or stagger at K64/K192 by
+worker parity. Keep partial sums live across this boundary; reset only
+at the original arithmetic cut. Same exact half audit, FP32 reference,
+negative controls and guards as §33; identical parity/timed ISA, no
+spills. B70 VALID 0/0, 12 balanced rounds per shape:
+
+| Expansion schedule | Gate/up TFLOP/s | Down TFLOP/s | 51 full FFNs, projected ms |
+|---|---:|---:|---:|
+| Fixed roles | 123.62 | 103.86 | 179.13 |
+| K128 | 123.02 | 100.62 | 181.83 |
+| K64/K192 | 122.12 | 100.94 | 182.43 |
+
+The new schedules won only 2/12 and 3/12 down rounds, respectively.
+Neither reduces the partially occupied final wave. Reject both; no
+production dispatch change.
