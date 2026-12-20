@@ -1453,6 +1453,17 @@ llama_context::llama_context(
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
+    // Select the pre-fusion PLE graph before both placement measurement and runtime reservation.
+    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.auto_fcdw) {
+        const char * im2col = getenv("LLAMA_QWEN4_PLE_IM2COL");
+        if (im2col && strcmp(im2col, "1") == 0) {
+            cparams.fused_conv_2d_dw = false;
+            cparams.auto_fcdw        = false;
+            if (!measure_only) {
+                LLAMA_LOG_INFO("%s: LLAMA_QWEN4_PLE_IM2COL=1, using im2col for PLE convolution\n", __func__);
+            }
+        }
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
