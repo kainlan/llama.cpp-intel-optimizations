@@ -39,6 +39,27 @@ constexpr int64_t ggml_sycl_q8_0_soa_scale_src_index(int64_t row, int64_t kb, in
     return row * blocks_per_row + kb;
 }
 
+// Byte offsets of the first window row in a complete SOA source. Check the
+// entire materialization before multiplying; zone_q8_head_window_bytes checks
+// the row count and compact destination separately. Leave both outputs alone
+// on failure.
+constexpr bool ggml_sycl_q8_0_soa_window_offsets(int64_t  nrows,
+                                                 int64_t  blocks_per_row,
+                                                 int64_t  first,
+                                                 size_t   src_bytes,
+                                                 size_t & qs_offset,
+                                                 size_t & d_offset) {
+    constexpr size_t block_bytes = GGML_SYCL_Q8_SCALE_PLANE_QK + sizeof(uint16_t);
+    if (blocks_per_row <= 0 || first < 0 || first >= nrows ||
+        uint64_t(nrows) > src_bytes / block_bytes / uint64_t(blocks_per_row)) {
+        return false;
+    }
+    const size_t block = ggml_sycl_q8_0_soa_scale_src_index(first, 0, blocks_per_row);
+    qs_offset          = block * GGML_SYCL_Q8_SCALE_PLANE_QK;
+    d_offset           = ggml_sycl_q8_0_soa_scale_plane_offset_bytes(nrows, blocks_per_row) + block * sizeof(uint16_t);
+    return true;
+}
+
 // Element index of block (row, kb) in the oneDNN [K/32][N] scale plane: stored [blocks_per_row][nrows].
 constexpr int64_t ggml_sycl_q8_0_soa_scale_kbn_index(int64_t row, int64_t kb, int64_t nrows) {
     return kb * nrows + row;
