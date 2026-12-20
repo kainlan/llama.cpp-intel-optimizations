@@ -11,6 +11,66 @@
 #include <stdexcept>
 #include <vector>
 
+static int check_activation(sycl::queue & q) {
+    constexpr size_t threshold = 1 << 21;
+    constexpr size_t guard     = 8;
+    constexpr size_t capacity  = 6656 * 512;
+    const auto       convert   = ggml_get_to_fp16_sycl_for_layout(GGML_TYPE_F32, GGML_LAYOUT_AOS);
+    if (!convert) {
+        throw std::runtime_error("missing activation converter");
+    }
+
+    std::mt19937       rng(42);
+    std::vector<float> input(capacity);
+    for (auto & x : input) {
+        const uint32_t bits = rng();
+        std::memcpy(&x, &bits, sizeof(x));
+    }
+    const float edges[] = { 0.f, -0.f, 0x1p-25f, -0x1p-24f, 0x1p-14f, 1.f + 0x1p-11f, 65504.f, 65520.f };
+    std::memcpy(input.data(), edges, sizeof(edges));
+    std::vector<sycl::half> result(capacity + 2 * guard);
+    std::vector<sycl::half> reference(capacity);
+    const auto              release = [&](void * p) {
+        sycl::free(p, q);
+    };
+    std::unique_ptr<float, decltype(release)>      src(sycl::aligned_alloc_device<float>(16, capacity + 1, q), release);
+    std::unique_ptr<sycl::half, decltype(release)> dst(sycl::aligned_alloc_device<sycl::half>(16, result.size(), q),
+                                                       release);
+    if (!src || !dst) {
+        throw std::bad_alloc();
+    }
+
+    // A one-element offset forces the scalar path. Compare device bits, including NaN payloads.
+    q.copy(input.data(), src.get() + 1, capacity);
+    convert(src.get() + 1, dst.get(), capacity, &q);
+    q.copy(dst.get(), reference.data(), capacity).wait_and_throw();
+    q.copy(input.data(), src.get(), capacity);
+    for (size_t n : { threshold - 1024, threshold, threshold + 1, capacity }) {
+        for (size_t first : { guard, guard - 1 }) {
+            q.memset(dst.get(), 0x5a, result.size() * sizeof(sycl::half));
+            ggml_sycl::dense_f16_events events(&q);
+            convert(src.get(), dst.get() + first, n, &q);
+            q.copy(dst.get(), result.data(), result.size()).wait_and_throw();
+            if (!events.activation || events.weight || events.source) {
+                throw std::runtime_error("missing or misclassified activation event");
+            }
+            if (std::memcmp(reference.data(), result.data() + first, n * sizeof(sycl::half))) {
+                throw std::runtime_error("activation bits changed");
+            }
+            for (size_t i = 0; i < result.size(); ++i) {
+                if (i < first || i >= first + n) {
+                    const uint16_t poison = 0x5a5a;
+                    if (std::memcmp(&result[i], &poison, sizeof(poison))) {
+                        throw std::runtime_error("activation output guard overwritten");
+                    }
+                }
+            }
+        }
+    }
+    std::puts("PASS: F32 activation half bits, output guards and activation events");
+    return 0;
+}
+
 static int check(sycl::queue & q) {
     constexpr size_t threshold = 65536;
     constexpr size_t capacity  = threshold + 4;
@@ -102,7 +162,7 @@ int main() try {
     for (const auto & device : sycl::device::get_devices(sycl::info::device_type::gpu)) {
         if (ggml_sycl::family_from_device(device) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE) {
             sycl::queue q(device, sycl::property::queue::in_order{});
-            return check(q);
+            return check(q) || check_activation(q);
         }
     }
     std::puts("SKIP: no Battlemage device");

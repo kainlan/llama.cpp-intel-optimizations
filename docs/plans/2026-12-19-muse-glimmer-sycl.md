@@ -648,3 +648,36 @@ backing 16.83 / 16.90 GiB, throttle 0/0 and 0/1, both VALID. Observed decode sav
 0.320 ms/token, consistent with §17's 51 × 6.10 µs estimate. This is still only
 74.8% of rated bandwidth (2.126 ms/token over budget), not an improvement over the
 historical §18 point or evidence of a prefill gain. No Q8 or hybrid rate claim.
+
+### 21. Contiguous activation staging (lcg6)
+
+For aligned contiguous F32 → F16 on Battlemage, each ESIMD work-item converts
+128 elements. Use eight per workgroup, ≥ 2²¹ elements and no partial groups.
+Keep the destination, queue and activation event; strided calls are unchanged.
+B70 synthetic, 512 rows, eight rotating buffers, 64 balanced rounds: paired savings
+16.93 / 49.38 / 10.94 µs for widths 6656 / 19968 / 4096, all 64 wins per width.
+On both cards `test-sycl-q4-k-f16` compared device bits (including arbitrary FP32
+patterns), guards and event classification against an unaligned scalar reference.
+With `SYCL_UR_TRACE=2` on B70, the 2²¹ and 6656 × 512 aligned cases launched
+16384 and 26624 work-items in groups of eight; all other activation cases used 256.
+
+Single §12 runs before → after on B70 Q4: PP512 **1169.56 → 1197.68** (+2.40%),
+TG128 30.49 → 30.34 (−0.51%). After: VALID 0/0, load 6.34, peak backing 16.93 GiB.
+No decode gain expected or claimed. §20 route and logits unchanged. Mistral,
+GPT-OSS and Glimmer controls passed.
+
+**Remaining gap.** On the §20 build a separate TG-only host trace bracketed
+`llama_process`, graph compute, graph submit and synchronization. After warmup,
+one direct call (34.235 ms), then first submit (48.924 ms), then 126 calls
+averaging 32.642 ms. The direct and recording excess over that mean cost just
+0.140 ms/token. From graph submission start to sync completion averaged 31.912 ms
+on those 126 calls, already over the 30.668 ms budget. These are elapsed spans,
+not kernel times. Trace residual 0.246 ms of 4196.274 ms. No extra waits.
+
+The §15 prefill follow-up (47dv) reached 183.42 TFLOP/s with four independent
+register-only FP16 DPAS chains, but at best 89.78 / 78.70 TFLOP/s with actual
+fused gate/up and down arithmetic. Changing grid order or sharing activations
+across two weight tiles did not pass either the speed or oneDNN bitwise gate.
+With repeated input tiles, splitting K at a tile-dependent boundary and adding
+two FP32 partials reproduced the non-linear oneDNN classes (srtn). This is a
+diagnostic fingerprint for these shapes and driver, not a portable schedule.

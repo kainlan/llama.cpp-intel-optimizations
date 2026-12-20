@@ -652,6 +652,27 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx,
 
 template <typename src_t, typename dst_t>
 static void convert_unary_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr queue) {
+#if GGML_SYCL_ESIMD_DEQUANT_AVAILABLE
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, sycl::half>) {
+        // Only the contiguous entry point can flatten the whole activation into block transfers.
+        constexpr size_t width = 128;
+        constexpr size_t group = 8;
+        if (k >= (1 << 21) && k % (width * group) == 0 &&
+            (reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(y)) % 16 == 0 &&
+            ggml_sycl::family_from_device(queue->get_device()) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE) {
+            dpct::has_capability_or_fail(queue->get_device(), { sycl::aspect::fp16 });
+            const auto * x = static_cast<const float *>(vx);
+            const auto   event =
+                queue->parallel_for(sycl::nd_range<1>(k / width, group), [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                    const size_t i = item.get_global_linear_id() * width;
+                    const auto   v = esimd::block_load<float, width>(x + i);
+                    esimd::block_store<sycl::half, width>(y + i, esimd::simd<sycl::half, width>(v));
+                });
+            ggml_sycl::dense_f16_record_conversion(queue, event);
+            return;
+        }
+    }
+#endif
     convert_unary_nc_sycl<src_t>(vx, y, k, 1, 1, 1, k, k, k, queue);
 }
 
