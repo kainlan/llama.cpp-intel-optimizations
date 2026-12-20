@@ -21372,6 +21372,39 @@ struct ggml_sycl_dense_scratch_txn_guard {
     ggml_sycl_dense_scratch_txn_guard & operator=(const ggml_sycl_dense_scratch_txn_guard &) = delete;
 };
 
+// Fixed-prefix evidence: log the immutable winner, never a provisional load or a sizing probe.
+// Keep placement records distinct from the scheduler's transfer trace.
+static bool q4r_placement_enabled() {
+    const char * value = std::getenv("GGML_SYCL_Q4R_PLACEMENT");
+    return value && std::strcmp(value, "1") == 0;
+}
+
+static void q4r_report_placement(const ggml_sycl::placement_plan & plan, uint32_t n_ctx, uint32_t ubatch) {
+    std::fprintf(stderr,
+                 "[SYCL-Q4R-PLAN] begin device=%d ctx=%u ubatch=%u kv_slots=%zu ring_room=%zu mmvq=%zu "
+                 "mmid=%zu onednn=%zu pp_depth=%u pp_weight=%zu pp_activation=%zu pp_output=%zu pp_scratch=%zu\n",
+                 plan.device_id, n_ctx, ubatch, plan.kv_device.size(), plan.moe_stream_ring_reserve_bytes,
+                 plan.moe_mmvq_scratch_bytes, plan.moe_mmid_device_pool_bytes, plan.onednn_scratchpad_bytes,
+                 plan.pp_moe_onednn_ring_depth, plan.pp_moe_onednn_weight_slot_bytes,
+                 plan.pp_moe_onednn_activation_slot_bytes, plan.pp_moe_onednn_output_slot_bytes,
+                 plan.pp_moe_onednn_scratch_bytes);
+    for (const auto & kv : plan.kv_device) {
+        std::fprintf(stderr, "[SYCL-Q4R-PLAN] kv slot=%d target=%d\n", kv.first, kv.second);
+    }
+    size_t count = 0;
+    for (const auto & entry : plan.entries) {
+        if (entry.expert_id < 0) {
+            continue;
+        }
+        std::fprintf(stderr,
+                     "[SYCL-Q4R-PLAN] expert layer=%d role=%s index=%d resident=%d target=%d layout=%d backing=%d\n",
+                     entry.layer_id, ggml_sycl::expert_tensor_role_name(entry.expert_role), entry.expert_id,
+                     int(entry.on_device), entry.target_device, int(entry.layout), int(entry.host_backing));
+        ++count;
+    }
+    std::fprintf(stderr, "[SYCL-Q4R-PLAN] end experts=%zu\n", count);
+}
+
 // llama.cpp-3aos: kv_unified -- see placement_kv_info::kv_unified
 // / kv_layer_bytes_for_kind() (unified-cache.hpp) for the rationale.
 // Threaded the same way n_seq_max already is: onto next_kv_info and
@@ -22501,6 +22534,9 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
                                                       hold_kv_room);
     announce_kv_host_demotions(*immutable->plan);
     announce_explicit_ubatch_placement(*immutable->plan, warn_explicit_ubatch);
+    if (q4r_placement_enabled()) {
+        q4r_report_placement(*immutable->plan, n_ctx, n_ubatch);
+    }
     // The load reports the host recipe workspace it planned; a context that moves the bound reports it here, once the
     // plan is published, so a log can be read against the bound its recipe dispatches were checked against. The keep
     // step never lowers a finite figure, so a changed one is the figure re-sized at this context's micro-batch.
@@ -53829,6 +53865,10 @@ static const char * ggml_sycl_compute_buffer_zone(const ggml_sycl::alloc_handle 
 // in `runtime` with a nonzero term is the load's reservation at work, and one that lands `raw` beside a nonzero term
 // is a reservation that did not hold it.
 static void ggml_sycl_log_compute_buffer_landing(int device, const std::string & name, size_t size, const char * zone) {
+    if (q4r_placement_enabled()) {
+        std::fprintf(stderr, "[SYCL-Q4R-PLAN] compute device=%d bytes=%zu zone=%s term=%zu\n", device, size, zone,
+                     ggml_sycl::unified_cache_get_planned_compute_term_bytes(device));
+    }
     GGML_LOG_WARN("[SCRATCH-STATS] device=%d compute_buffer=%s size=%.1f MB zone=%s planned_compute_term=%.1f MiB\n",
                   device, name.c_str(), size / (1024.0 * 1024.0), zone,
                   ggml_sycl::unified_cache_get_planned_compute_term_bytes(device) / (1024.0 * 1024.0));
@@ -62099,6 +62139,10 @@ void ggml_backend_sycl_context::log_planned_scratch_stats() {
              ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev) },
         };
         for (const cohort_t & c : cohorts) {
+            if (dev == device && q4r_placement_enabled()) {
+                std::fprintf(stderr, "[SYCL-Q4R-PLAN] scratch device=%d cohort=%s bytes=%zu planned=%zu\n", dev, c.name,
+                             c.capacity, c.planned);
+            }
             if (c.stats->uses == 0) {
                 continue;
             }
