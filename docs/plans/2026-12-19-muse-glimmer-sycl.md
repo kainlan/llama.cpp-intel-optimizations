@@ -1190,3 +1190,23 @@ the current panel. Keep the K32 loop, reduction cuts and output checks.
   (8/12 and 12/12 wins). This projects to **178.60 ms** vs 187.98 ms
   for full FFNs, still 30.49 ms over their optimistic allowance. The
   driver-specific split map remains diagnostic only.
+
+**Layout control (lzys).** With fixed roles, compare original AOS with
+a lossless 16-column word transpose and with packed nibbles plus exact
+FP32 scale and minimum products. Verify all half operands and compare
+each FP32 result to the deterministic reference. Both the three-layout
+run and the six-arm group-count test passed, VALID 0/0. Kernel ISA
+unchanged between tests. Projected ms for 51 full FFNs, **excluding**
+all packing, from the group-count test:
+
+| Group counts | AOS | Transposed | FP32 metadata |
+|---|---:|---:|---:|
+| 312/104 | 177.79 | 177.89 | 174.81 |
+| 320/128 rates, normalized | 163.62 | 163.72 | 160.84 |
+
+Even the optimistic 160.84 ms misses 148.11 ms. The 153 products use
+79,432,704 blocks. Retaining a second image would cost 10.65 GiB at
+144 bytes/block or 18.94 GiB at 256. A per-prompt pass reading AOS and
+writing those images at 608 GB/s would cost 37.63 or 52.26 ms if all
+traffic reached DRAM. These are scenarios, not measurements. Reject
+both before changing the planner, stored layout or decode path.
