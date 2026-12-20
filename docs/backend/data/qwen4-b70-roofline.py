@@ -1,0 +1,132 @@
+"""Offline Qwen4 v1.2 Q8_0 B70 roofline. No model, GPU, or third-party packages."""
+
+import argparse
+import hashlib
+import json
+import struct
+from pathlib import Path
+
+pp = 1766
+batches = (512, 512, 512, 230)
+tg_prior = range(pp, pp + 127)  # prediction 1 came from PP
+bw, xmx, ddr, pcie = 608e9, 367e12, 89.6e9, 32e9 * 16 * 128 / 130 / 8
+
+
+def q(n):
+    assert n % 32 == 0
+    return n // 32 * 34
+
+
+# Counts in matrix elements (one MAC per used element per row).
+d = 2048
+hc = 8192 * (260 + 256)
+expert = 3 * d * 512
+triplet = q(expert)
+recurrent = 30 * d * (8192 + 4096 + 64 + 4096)
+attention = 10 * d * (8192 + 2 * 512 + 4096)
+ple = d * (8192 + d)
+head = 2 * 8192 * 256 + d * 248320
+router = d * (256 + 1)
+indexer = 10 * d * (512 + 128)
+# Other learned vectors and convolutions, including the final HC norm.
+small = (81 * 8192 + 30 * (8192 * 4 + 32 * 2 + 128) + 10 * (2 * 256 + 2 * 128) + 3 * 8192) * 4 + 4 * 8192 * 2
+fixed = q(80 * hc + recurrent + attention + ple + head + 40 * expert) + 4 * 40 * router + 2 * indexer + small
+trunk = fixed + 40 * 256 * triplet + q(d * 248320)  # full input embeddings, excludes lazy PLE and NextN
+state = 4 * (30 * (128 * 4096 + 3 * 8192) + 9 * 8192)
+
+ffn_rows = 39 * pp + 1
+expert_rows = 8 * ffn_rows
+pp_ops = 2 * (pp * (recurrent + attention + ple + 40 * hc) + ffn_rows * (hc + 9 * expert) + head)
+tg_ops = 2 * (recurrent + attention + ple + 80 * hc + 40 * 9 * expert + head)
+pp_unique, host_unique = 8501, 2846  # archived fayu/probe, not a prediction of future routes
+batch_unique = (6723, 6955, 7342, 5784)
+pp_batch_triplets = sum(batch_unique)
+pp_weights = fixed + pp_unique * triplet + q(603 * d + (1243 + 1447) * 8 * 128)
+tg_weights = fixed + 40 * 8 * triplet + q(d + 16 * 128)
+
+
+def kv_bytes(prior):
+    # Contiguous sequence. Read prior selected KV and old pooled keys; append KV and raw key.
+    # On pool completion read three old raw keys and write the new pooled key.
+    pools, tail = divmod(prior + 1, 4)
+    kv = 2048 * (min(pools, 512) * 4 + tail)  # includes this input's write
+    idx = 256 * (prior // 4 + 1 + (4 if not tail else 0))
+    return 10 * (kv + idx)
+
+
+def roof(tokens, ops, size, compute=xmx, bandwidth=bw):
+    math = tokens * compute / ops
+    memory = tokens * bandwidth / size
+    return math, memory, min(math, memory)
+
+
+def check_capture(path):
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != '89c153b80d986b2c9269de10a4a5a74ff2313d430bc00f3bd2787283ce81493a':
+        raise ValueError('expected the archived fayu/probe prompt-routes.bin')
+    sets = [set() for _ in batches]
+    for i, row in enumerate(struct.iter_unpack('<8i', data)):
+        token, layer = divmod(i, 40)
+        if layer == 39 and token != pp - 1:
+            assert row == (-1,) * 8
+            continue
+        assert len(set(row)) == 8 and 0 <= min(row) <= max(row) < 256
+        sets[token // 512].update((layer, e) for e in row)
+    union = set.union(*sets)
+    assert tuple(map(len, sets)) == batch_unique and len(union) == pp_unique
+    assert sum(key >= (25, 204) for key in union) == host_unique
+    assert sum(key >= (25, 204) for batch in sets for key in batch) == 8891
+    prompt = json.loads(path.with_name('manifest.json').read_text())['settings']['prompt']
+    assert len(prompt) == pp and len(set(prompt)) == 603 and 248044 not in prompt
+    padded = [248044, 248044] + prompt
+    for n, expected in [(2, 1243), (3, 1447)]:
+        assert len({tuple(padded[i - n:i]) for i in range(3, pp + 3)}) == expected
+    print('archived route and prompt census passed')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--routes', type=Path, help='verify local fayu/probe capture and adjacent manifest.json')
+    args = parser.parse_args()
+    if args.routes:
+        check_capture(args.routes)
+    assert sum(batches) == pp and expert_rows == 551000
+    assert triplet == 3342336 and q(128) * 160003584 == 21760487424
+    assert round((trunk + 915168256) / 2**20, 1) == 36451.1  # archived NextN and total, excluding lazy table
+    assert state == 66158592 and kv_bytes(0) == 23040
+    assert len(tg_prior) == 127 and kv_bytes(2**20 - 1) == 713041920
+    assert pp_batch_triplets == 26804 and (pp_batch_triplets - 8891) * 3 == 53739
+    assert roof(100, 50, 25, 10, 1) == (20, 4, 4)
+    assert pp_weights == 30958141440 and tg_weights == 3610256128
+    compute, memory, _ = roof(pp, pp_ops, pp_weights)
+    assert 53526.5 < .8 * compute < 53526.6 and memory < .8 * compute
+    assert 134.72 < .8 * bw / tg_weights < 134.74
+    print(f'trunk={trunk} fixed={fixed} state={state} triplet={triplet} expert rows={expert_rows}')
+    print(f'non-Q8 PP projection ops={2 * (ffn_rows * router + pp * indexer)}')
+    print(f'causal QK+AV ops={4 * 10 * 16 * 256 * pp * (pp + 1) // 2}')
+    print(f'PP at 80% compute: {pp_ops / (.8 * xmx) * 1000:.3f} ms, '
+          f'{pp_weights * .8 * xmx / pp_ops / 1e9:.2f} GB/s required')
+    mean_kv = sum(map(kv_bytes, tg_prior)) / len(tg_prior)
+    print(f'KV+index B/input={mean_kv:.2f} last-capacity-step={kv_bytes(2**20 - 1)}')
+    for name, tokens, ops, size in [('PP', pp, pp_ops, pp_weights), ('TG weights', 1, tg_ops, tg_weights),
+                                    ('TG + state/KV', 1, tg_ops, tg_weights + 2 * state + mean_kv)]:
+        rates = roof(tokens, ops, size)
+        target = min(rates) * .8
+        count = pp if name == 'PP' else len(tg_prior)
+        print(f'{name}: {ops} ops, {size:.2f} B; compute, memory, joint t/s at 100% then 80%:')
+        for factor in (1, .8):
+            print('  ', *(f'{rate * factor:.2f}' for rate in rates))
+        print(f'  joint 80% for {count} inputs: {count * 1000 / target:.3f} ms')
+    tg128 = sum(tg_weights + 2 * state + kv_bytes(i) for i in range(pp, pp + 128))
+    print(f'128 actual TG inputs (129 predictions), 80%: {tg128 * 1000 / (.8 * bw):.3f} ms')
+    for label, n in [('oracle', pp_unique - 6604), ('fixed', host_unique)]:
+        print(f'{label} host B={n * triplet}, service ms at DDR, Gen5 x16, x8:',
+              *(f'{n * triplet * 1000 / rate:.3f}' for rate in (ddr, pcie, pcie / 2)))
+    host = 382e6 + mean_kv
+    gpu = tg_weights + 2 * state - 382e6
+    print(f'later TG sensitivity: {gpu / bw * 1000:.3f} ms device, {host / ddr * 1000:.3f} ms host, '
+          f'{.8 / max(gpu / bw, host / ddr):.2f} t/s at 80% of overlapped roof')
+
+
+if __name__ == '__main__':
+    main()

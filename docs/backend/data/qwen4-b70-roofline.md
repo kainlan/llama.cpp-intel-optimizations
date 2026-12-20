@@ -1,0 +1,165 @@
+# Qwen4 Q8_0 on Arc Pro B70: what would 80% take?
+
+`llama.cpp-exbv` · [Q4R control](../../plans/2026-12-19-qwen4-b70-residency.md) · graph at `9c7702e836`.
+**Analytical targets, not benchmark results.**
+
+**80% of dense INT8 compute is out of reach for this prompt under the single-card streaming model.** Even
+reading each touched expert just once would exceed the available bandwidth. Decode is different: its useful
+weight stream needs **134.73 tokens/s** to reach 80% of card bandwidth. Keep both hardware goals visible even
+when the placement cannot deliver them.
+
+| Useful work on one ideal B70 | Compute peak, t/s | Memory peak, t/s | 80% compute, t/s | 80% memory, t/s | Time at 80% of limiting peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PP1766, one read per distinct weight | 66,908.18 | 34,683.22 | **53,526.55** | 27,746.58 | 63.647 ms |
+| Decode, active weights only | 55,816.68 | 168.41 | 44,653.34 | **134.73** | 942.645 ms |
+| Decode, also streaming logical state and KV | 55,816.68 | 160.79 | 44,653.34 | 128.64 | 987.286 ms |
+
+The first prediction is from PP. Through prediction 128 there are **127** further forwards, prior fills 1,766
+through 1,892 inclusive. The two decode rows are alternatives (7.422 vs 7.774 ms/input), not additive. For
+**128 actual decode inputs** after PP, include prior fill 1,893: 950.067 or 995.062 ms respectively, through
+prediction 129. Exclude startup; score phases separately. Use elapsed wall, not the sum of profiler durations.
+
+## Hardware and scoring contract
+
+- [Intel B70 datasheet, specifications and footnote 1](https://www.intel.com/content/dam/www/central-libraries/us/en/documents/2026-03/datasheet-b70-gpu.pdf):
+  32 GB VRAM, 256-bit bus, **608 GB/s** (equivalent to 19 Gb/s per pin), 32 Xe2 cores, 256 XMX engines, **367
+  dense INT8 TOPS**. Decimal GB, TOP and TFLOP throughout; MiB/GiB binary. Hence **486.4 GB/s** and **293.6
+  TOPS**. [Local maximum `rp0_freq`](inkling2/m21-reprofile-b70-06e1c3858.md) is 2.8 GHz, not an observed
+  sustained clock. Cross-check: 32 × 4,096 INT8 ops/core/cycle × 2.8 GHz ≈ 367 TOPS; half the issue rate gives
+  about 183.5 TFLOP/s for dense FP16/BF16 XMX. The latter's 80% is about 26,763 PP t/s on the same dots,
+  **not** a replacement target when kernels dequantize.
+- Follow the [INT8 ruling, §0.1](../../plans/2026-09-01-sycl-utilization-plan.md). Count two ops per useful Q8
+  projection MAC, independent of implementation. For N inputs, O ops, B bytes: `compute = N*367e12/O`,
+  `memory = N*608e9/B`, `joint = min(compute,memory)` in t/s. The joint target is `0.8*joint`, **not** a claim
+  of 80% on both engines. The literal PP compute budget is only **32.993 ms**. At observed wall T seconds
+  report `O/(367e12*T)` and `B/(608e9*T)` as useful-work equivalents, not counters. CPU-served work is not GPU
+  utilization; also separate the device numerator by actual executor when available.
+- Assume perfect reuse within a phase (within a single step for decode), no cross-step cache hits, compression
+  or speculation, perfect overlap of independent resources, zero setup and enough memory for the idealized
+  stream. No credit for dequant buffers, repeated weight reads, padded rows, packing, reordered replicas, extra
+  copies or allocating empty context. These assumptions define a comparison, not a physical bound on all
+  algorithms.
+
+## Work behind the numbers
+
+Qwen4-35B-A3B-Unbound-GGUF-v1.2/Q8_0, two shards; `code-2k.txt`, batch 2048, micro-batches 512/512/512/230,
+plain single sequence, implicit 1,048,576 capacity. No MTP: 41 blocks stored, **40** executed.
+[Tensor construction, graph and PLE](../../../src/models/qwen4exp.cpp) (`load_arch_tensors`, trunk loop,
+`build_layer_ffn`, `make_indices`), [crop rule](../../../src/llama-graph.h) and
+[Q8_0 layout](../../../ggml/src/ggml-common.h) determine the following ledger. `D=2048`, `q(n)=34*n/32` bytes
+for n aligned Q8_0 values (32 signed bytes plus FP16 scale).
+
+| Q8_0 matrix elements | Formula | PP uses | Per decode |
+| --- | --- | ---: | ---: |
+| H: hyper-connection down/inject + up | `8192*(260+256)` | `40*N+F` | 80 |
+| R: all 30 recurrent QKV, gate, beta/alpha, output | `30*D*(8192+4096+64+4096)` | N | 1 |
+| A: every fourth layer, gated Q, K/V, output | `10*D*(8192+2*512+4096)` | N | 1 |
+| P: PLE key and value at layer 1 | `D*(8192+D)` | N | 1 |
+| E: expert gate, up, down | `3*D*512` | `9*F` | 360 |
+| L: final HC and untied output | `2*8192*256+D*248320` | 1 | 1 |
+
+`N=1766`, `F=39*N+1=68,875`: layer 39 crops **after** attention, before its FFN mixer. Every FFN uses 8 of 256
+routed experts and one shared expert. PP has 551,000 routed rows, not 1,766 × 40 × 8. Double the sum of
+elements times uses: **9,686,737,420,288 ops** for PP (5.48513 GOP/input), **6,575,095,808** per decode. The
+output matrix alone reads 540,344,320 B once per logits row. Embedding gathers are not matrix multiplies.
+
+This is not a total instruction count. FP32 routing and shared gates `D*(256+1)` per FFN and BF16 index
+projections `10*D*(512+128)` per input add 118,797,414,400 PP ops. Including them as if INT8 would give 52,878
+t/s at 80%. Causal QK and AV add `4*10*16*256*N*(N+1)/2` = 255.63 GFLOP at this fill. Index scoring, recurrent
+updates, convolutions, nonlinearities, selection and activation traffic also cost time; none earns INT8 MAC
+credit.
+
+**Bytes.** Fixed active weights B0 = `q(80*H+R+A+P+40*E+L)` plus the router and index matrices at 4 and 2
+bytes/element respectively, plus 6,803,968 B of norms, biases, SSM coefficients and convolution weights
+(including the FP16 PLE convolution): **2,540,704,256 B**. One routed triplet `q(E)` = **3,342,336 B**; 320 per
+decode, not all 10,240. `B0+10240*q(E)+q(D*248320)` = 37,306,569,216 B for the trunk with full input
+embeddings. Adding the skipped 915,168,256 B of NextN reproduces the logged non-lazy inventory of 36,451.1 MiB.
+
+The separate PLE table is 160,003,584 × `q(128)` = **21,760,487,424 B**. Look up eight bigram and eight trigram
+rows, **2,176 B/input**, plus a separate 2,176 B token embedding. PP's 603 distinct token IDs and 1,243/1,447
+distinct n-grams give 1,312,128 + 2,926,720 B under one-read reuse, ignoring rare hash collisions. This is not
+disk traffic: the
+[2 GiB locked STORAGE cache, repeats and overlap](qwen-tp42-qualification.md#what-could-ram-still-save-on-ple-7d45-h6-design-only)
+matter. Current F32 PLE publication is 8,192 B/input, 14,467,072 B for PP, not useful compressed bytes. No
+storage latency floor follows from row count alone.
+
+## Why PP misses the compute target even before placement
+
+Count distinct **(layer, expert)** pairs in the [archived `fayu` probe](qwen-tp42-qualification.md) using the
+[capture layout](../../../ggml/src/ggml-sycl/tests/moe-pp-mixed-replay.hpp). Across batches: 6,723 / 6,955 /
+7,342 / 5,784, **union 8,501**. Its prompt IDs match `ra16`; plain logits do **not** establish identical
+routes. Recount on any different route capture. PP bytes = `B0 + 8501*q(E) + gathers` = **30,958,141,440**.
+That's 312.9 useful ops/B, at most **51.84%** of INT8 peak at 608 GB/s. The literal compute target requires
+**938.33 GB/s**. Even the routed weights alone (28.413 GB) exceed the 20.060 GB transferable in 32.993 ms.
+Reading a triplet once per micro-batch instead would stream 89.588 GB of experts alone; that is not the goal
+denominator.
+
+## Capacity and conditional service limits
+
+[Grouped placement](qwen-tp42-qualification.md#reuse-host-q8-row-tiles-ra16): 6,604 device and 3,636 pinned
+host triplets (22,072,786,944 and 12,152,733,696 B), 68 ring slots, 2,754.6 MiB compute, 63.1 MiB state, 85.9
+MiB KV headroom. All ten attention KV layers are host-backed with CPU attention. `10*1048576*2560` = **25 GiB**
+guaranteed, not traffic. Even 1,792 cells need 43.75 MiB raw; this proves no device fit without pitch, growth,
+scratch and handback accounting. Do not shrink context to meet a rate.
+
+[Host](../sycl-cpu-expert-bandwidth.md): two DDR5-5600 channels × 8 B = **89.6 GB/s**, shared by CPU and DMA.
+The card supports native PCIe Gen5 ×16. Per direction, `32 GT/s * lanes * 128/130 / 8` gives **63.015 GB/s**
+before packet overhead, **31.508** for ×8 or Gen4 ×16. Negotiated width/speed under load not established by
+these logs; neither is the measured 23.8 GB/s staging probe a line rate.
+
+| PP constraint, one read per distinct off-device triplet | Host bytes | DDR minimum ms | If all staged, ×16 ms | If all staged, ×8 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Oracle initial 6,604 from this union, 1,897 missing | 6,340,411,392 | 70.764 | 100.617 | 201.234 |
+| Static layers 0–24 and IDs 0–203 in 25, 2,846 missing | 9,512,288,256 | 106.164 | 150.952 | 301.904 |
+
+For example the static DDR-only cap is **16,635 PP t/s**, 13,308 at 80%; all-staged ×16 caps it at 11,699,
+9,359 at 80%. Neither changes the card goal. Static per-batch host touches sum to 8,891; `(26804-8891)*3=53739`
+resident matrices. The hybrid CPU suffix does **not** ship its weights. For the historical 5,268 MiB staged
+payload alone, service is ≥87.66 ms at ×16 or ~232 ms at 23.8 GB/s. Do not add this to a different trace or
+assume all of it exposed.
+
+For any split, lower-bound time by the **maximum** of device bytes/608, host bytes/89.6, directional PCIe
+bytes/link, device ops/peak and host compute time, in consistent units. Count CPU-served and DMA source reads
+together on DDR; charge actual activation/control crossings by direction. Serial dependencies can raise this
+bound. No measured CPU kernel rate is used as a hardware peak.
+
+### Decode sensitivity
+
+The weight-only stream is `B0+320*q(E)+4352` = **3,610,256,128 B**. For the second model count one read and
+write of [logical FP32 state](../../../src/llama-hparams.cpp) `4*(30*(128*4096+3*8192)+9*8192)` = 66,158,592 B
+each. A rolling history or cache can avoid traffic; this is not a requirement to shift whole buffers.
+
+At prior fill p, `(g,r)=divmod(p+1,4)`. [QSA pools](../../../src/llama-memory-hybrid-idx.cpp) select up to 512
+complete groups plus tail. Per layer model `2048*(4*min(g,512)+r)` B (two FP16 K/V heads of 256, current write
+included), and `256*(floor(p/4)+1+4*[r=0])` B for old pooled keys, one raw key write and, on completion, three
+raw reads and a pooled write. Assume the new key stays local; if the latest complete group is unselected at
+deep fill, add one KV write. Average over the 127 actual inputs: **38,653,138 B** across ten layers, not the
+padded allocation. At the last capacity step this model gives ~713 MB (including a scan of 262,143 prior pooled
+keys/layer), not 25 GiB. Full-depth rates cannot be inferred from shallow timing.
+
+[Separate later decode census](../../plans/2026-12-18-sycl-qwen-critical-path.md#resource-accounting) suggests
+~382 MB of CPU expert jobs per step. **Sensitivity only:** with those weights and logical KV on host and all
+other bytes on device, full overlap gives `max(5.527,4.695)` ms, **144.74 t/s at 80%**. Parallel DDR can beat a
+single-stream estimate; disjoint service would instead yield ~78.3 t/s at 80%. Moving those weights over PCIe
+each step would alone take ≥6.06/12.12 ms at ×16/×8. Do not infer actual layer overlap, crossings, backing
+safety or host compute from the payload. The
+[4.893 s / 9.912 s grouped diagnostic](qwen-tp42-qualification.md#q4r-a2-archive-check-historical-control-only)
+is neither a peak nor a matched timing control.
+
+## Reproduce offline
+
+Run [the calculator](qwen4-b70-roofline.py) from the repository root, with assertions enabled. The first
+command requires only Python 3. The second independently checks the recorded route digest, crop sentinels,
+per-row uniqueness, batch and placement counts and adjacent manifest n-grams if the private capture is
+available.
+
+```sh
+python3 docs/backend/data/qwen4-b70-roofline.py
+python3 docs/backend/data/qwen4-b70-roofline.py --routes /Apps/llama.cpp/.codescout/measurements/tp42-fayu/probe/prompt-routes.bin
+```
+
+Local sources under `.codescout/measurements/` (SHA-256 prefixes): `tp42-a16n/logs/ple.err` (`18f44feb7f3a`,
+GGUF fields 7–45, vocabulary, 912 tensors: 554 Q8_0, 335 F32, 22 BF16, one F16); `tp42-ra16/logs/grouped.err`
+(`c140a649163d`, skipped tensor sizes, shape/type diagnostics, placement lines 332–345 and cache shapes);
+`tp42-fayu/probe/manifest.json` (`5d80c4e1789f`) and `tp42-ra16/logs/grouped/manifest.json` (`9695f282b0cb`).
+No model execution or new throughput measurement.
