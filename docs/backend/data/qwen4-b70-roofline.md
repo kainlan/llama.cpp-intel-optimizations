@@ -236,6 +236,46 @@ manifest, not another logit file. This is not same-build A0 evidence. Local arch
   42 unplaced recording labels. Device copy service is unknown. Retain static KV, no indexed-lease
   promotion, no inferred overlap win. Fix scratch accounting and obtain route evidence before scoring.
 
+### What crosses for QSA pool scoring
+
+The [indexer](../../../src/models/qwen4exp.cpp) gathers pooled keys on CPU, then uploads 128 FP32
+values per padded pool per layer for scoring on SYCL. The [layout](../../../src/llama-memory-hybrid-idx.cpp)
+reserves a sentinel: for this contiguous append, round `floor(fill/4) + 1` up to 64. Count each actual
+`indexer_k` H2D leg once, not once for the scheduler edge and again for the copy.
+
+| Phase | H2D edges | Padded pools per layer | H2D bytes | Of which padding | Host edge wall |
+|---|---:|---|---:|---:|---:|
+| PP | 40 | 192, 320, 448, 448 | 7,208,960 | 1,018,880 | 3.613 ms |
+| TG | 1,270 | 25 steps at 448, 102 at 512 | 324,730,880 | 27,489,280 | 131.328 ms |
+
+Decode uploads 58,055 complete pool rows per layer over 127 inputs. In an append-only model 441
+pools already exist and 32 complete during decode. Counting each of the 473 once across ten layers
+costs 2,421,760 B; **294,819,840 B** represent repeated logical rows. This is not evidence of stable
+allocation identity, or measured savings. Sequence edits can change representatives and require
+re-pooling. Retain raw-key writes and pooled-key scatters even when scoring looks redundant: later
+steps may need them. Any reuse needs generation, stream, sequence and cache invalidation checks.
+
+An unindexed D2H submission after each split's inputs and **before** compute matches the next CPU
+split's prefetched query in size (144,670,720 B PP, 10,403,840 B TG). The separate mask D2H costs
+39,700,480 B PP and 5,068,800 B TG. Neither is counted as avoided. Edge wall includes synchronization;
+it is neither DMA time nor a prediction of speedup.
+
+**Offline mask experiment, not a dispatch change.** With ungrouped fused `TOP_K_MASK`, four cells
+per pool and 2,048 selected cells, at most 512 padded pools guarantees top-k picks every pool. For
+finite pre-mask scores, visible pools pass the `> -inf` test and hidden pools fail it. Order cannot
+change the union of disjoint valid cells and the tail. This argument does not cover ordered row lists,
+nonfinite scores, aliases or invalid indices. The sufficient shape condition ends at fill 2,047, not
+because the next token must diverge but because 512 real pools pad to 576.
+
+A CPU graph compared `LIGHTNING_INDEXER → TOP_K → TOP_K_MASK` against identity picks with the
+visibility mask, and an independent F16 cell union. At one and 512 tokens the masks matched byte for
+byte through 512 padded pools and also with 512 real pools padded to 576. At **513 visible pools**
+the shortcut kept four extra cells in one decode row. An injected NaN failed the mask-only score gate;
+no NaN was sorted. These are synthetic cases, not evidence of device execution or model parity.
+Local fixture and results: `.codescout/measurements/q4r-n3ih-5a908e2029/` (`SHA256SUMS` SHA-256
+prefix `d275a9b58dc5`). Link `mask.cpp` against the CPU and base libraries only; `--unguarded` must
+fail the 513-pool equality check and the normal invocation must pass.
+
 ### Why the PLE replay fails the scratch gate
 
 At `8d264ae8b0`, [im2col](../../../src/models/qwen4exp.cpp#L1937) produces an F32 activation of shape
@@ -306,6 +346,13 @@ Local evidence: `.codescout/measurements/woon-80ca062471/` (`SHA256SUMS` SHA-256
 Run `sha256sum -c SHA256SUMS` and `python3 -B audit.py` there. The launch scripts record the original
 scratch paths; do not run them from the archive.
 
+At `36ddcb0cf6`, a guarded **model-free** `--check-ple` run with `GGML_SYCL_Q4R_PLACEMENT=1`
+logged 40 direct submissions: five graphs each at 230 and 512 tokens, with four 2,048-channel tiles
+per graph at offsets 0, 2048, 4096 and 6144. All 50 outputs matched and four decode bindings each
+replayed three times. A returned event witnesses submission, not completion or graph replay. The
+output comparison is separate evidence. Check `sha256sum -c SHA256SUMS` and `python3 -B verify.py tiled`
+in `.codescout/measurements/q4r-dot4-36ddcb0cf6/` (`SHA256SUMS` SHA-256 prefix `91c57e87fbd9`).
+
 ### Tiled full-model check, not a speed comparison
 
 At `cc46f6db33`, one guarded plain `test-fixed-prefix` replay with `GGML_SYCL_F16_DOT4=tiled`
@@ -346,7 +393,7 @@ logit equality, and measured PP and TG costs before considering promotion.
 Run [the calculator](qwen4-b70-roofline.py) from the repository root, with assertions enabled. The first
 command requires only Python 3. The second independently checks the recorded route digest, crop sentinels,
 per-row uniqueness, batch and placement counts and adjacent manifest n-grams. The third checks the separate
-staging ledger digest, phase sizes and every ring leg if the private captures are available. The fourth
+staging ledger digest, phase sizes, ring legs and QSA crossings if the private captures are available. The fourth
 checks 15,310 small histogram cases, then joins the archived hybrid decisions, role counts and replies.
 
 ```sh

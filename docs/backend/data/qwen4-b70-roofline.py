@@ -90,6 +90,74 @@ ring_matrix = q(d * 512)
 prompt_h2d = (1598673212, 1724747952, 1985786360, 1356129924)
 
 
+def padded_pools(fill):
+    # kpool_pad reserves a sentinel even at an exact multiple of 64.
+    return (fill // 4 // 64 + 1) * 64
+
+
+def check_attention_inputs(graph, split, layer):
+    # The unindexed D2H occurs after the indexer inputs, BEFORE compute. Check
+    # consistency with the next split's prefetch, not a unique allocation identity.
+    following = graph['splits'][split['split'] + 1]
+    assert following['backend'] == 'CPU' and following['generation'] == graph['generation']
+    query, mask = following['edges']
+    assert query['consumer'] == mask['consumer'] and query['owner'] == mask['owner'] == 'SYCL0'
+    assert query['tensor'] == f'Qcur-{layer}_(view)_(permuted)_(copy)'
+    assert query['mode'] == 'prefetch' and query['physical'] == {}
+    prefetch, = [leg for leg in split['legs'] if 'input_index' not in leg]
+    assert max(e['end_ns'] for e in split['edges']) <= prefetch['ns'] <= split['compute_ns']
+    assert prefetch['dir'] == 'D2H' and prefetch['bytes'] == query['bytes'] == graph['tokens'] * 8192
+    assert mask['tensor'] == f'kq_mask_qsa-{layer}' and mask['mode'] == 'sync'
+    assert mask['producer'] == split['split'] and mask['physical'] == {'D2H': mask['bytes']}
+    copy, = following['legs']
+    assert copy['input_index'] == mask['index'] and copy['dir'] == 'D2H' and copy['bytes'] == mask['bytes']
+    assert mask['begin_ns'] <= copy['ns'] <= mask['end_ns']
+    return prefetch['bytes'], copy['bytes']
+
+
+def check_indexer(graphs):
+    # Only this digest-pinned, contiguous, single-sequence replay. Count the actual
+    # leg once, not the logical edge plus its physical copy. No allocator identity.
+    for phase, group in [('PP', graphs[:len(batches)]), ('TG', graphs[len(batches):])]:
+        fill = 0 if phase == 'PP' else pp
+        edges = total = padding = wall = queries = masks = 0
+        for graph in group:
+            fill += graph['tokens']
+            pools = padded_pools(fill)
+            assert pools <= 2048 // 4
+            layers = []
+            for split in graph['splits']:
+                for edge in split['edges']:
+                    if not edge['tensor'].startswith('indexer_k-'):
+                        continue
+                    layer = int(edge['tensor'].split('-')[1])
+                    layers.append(layer)
+                    assert (edge['owner'], split['backend'], edge['mode'], edge['consumer']) == (
+                        'CPU', 'SYCL0', 'sync', f'indexer_score-{layer}')
+                    assert edge['split'] == split['split'] == edge['producer'] + 1
+                    assert graph['generation'] == split['generation'] == edge['generation']
+                    q_bytes, mask_bytes = check_attention_inputs(graph, split, layer)
+                    queries += q_bytes
+                    masks += mask_bytes
+                    leg, = [leg for leg in split['legs'] if leg.get('input_index') == edge['index']]
+                    assert split['thread'] == edge['thread'] == leg['thread']
+                    assert leg['dir'] == 'H2D' and leg['bytes'] == edge['bytes'] == pools * 128 * 4
+                    assert edge['physical'] == {'H2D': leg['bytes']}
+                    assert edge['begin_ns'] <= leg['ns'] <= edge['end_ns']
+                    edges += 1
+                    total += leg['bytes']
+                    padding += (pools - fill // 4) * 128 * 4
+                    wall += edge['end_ns'] - edge['begin_ns']
+            assert layers == list(range(3, 40, 4))
+        print(f'{phase} indexer_k: {edges} edges, {total} B, padding={padding} B, '
+              f'host edge wall={wall / 1e6:.3f} ms (not DMA time or savings)')
+        print(f'{phase} D2H consistent with Qcur={queries} B, mask={masks} B')
+        if phase == 'TG':
+            # The first decode upload includes all complete prompt pools. Count it once.
+            unique = (fill // 4) * 10 * 128 * 4
+            print(f'TG append-only pool model: distinct={unique} B, repeated={total - padding - unique} B')
+
+
 def check_transfers(path):
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != 'ce3596a02c374fe19836fab65b24e0964090b1188ca21646b2282c63749b203e':
@@ -107,6 +175,7 @@ def check_transfers(path):
         legs = [leg for leg in all_legs if leg['site'] == 'moe-stream-plan.cpp:685']
         assert len(legs) == (ring_legs[i] if prompt else 0)
         assert all(leg['dir'] == 'H2D' and leg['bytes'] == ring_matrix for leg in legs)
+    check_indexer(graphs)
     print('archived ple-replay staging census passed')
 
 
@@ -119,6 +188,7 @@ def main():
         check_capture(args.routes)
     if args.transfers:
         check_transfers(args.transfers)
+    assert [padded_pools(fill) for fill in (0, 1791, 1792, 2047, 2048)] == [64, 448, 512, 512, 576]
     assert sum(batches) == pp and expert_rows == 551000
     assert triplet == 3342336 and q(128) * 160003584 == 21760487424
     assert round((trunk + 915168256) / 2**20, 1) == 36451.1  # archived NextN and total, excluding lazy table
