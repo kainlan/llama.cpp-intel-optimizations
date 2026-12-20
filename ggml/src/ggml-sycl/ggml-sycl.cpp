@@ -118914,8 +118914,14 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
         ggml_nrows(act) != 1 || act->ne[0] != 6656 || !ggml_sycl_graph_node_is_computed(act)) {
         return false;
     }
-    // Restrict admission to the two geometries with measured replay gains.
+    // FFN gate/up or Q/K/V, optionally followed by the independent attention gate.
     count = first->ne[0] == 4096 ? 3 : 2;
+    if (count == 3 && graph->n_nodes - index >= 4) {
+        const auto * gate = graph->nodes[index + 3];
+        if (gate && gate->op == GGML_OP_MUL_MAT && gate->src[1] == act && gate->ne[0] == 4096) {
+            count = 4;
+        }
+    }
     if (graph->n_nodes - index < count) {
         return false;
     }
@@ -118959,8 +118965,8 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
         owners.push_back(buf->managed_handle);
         return static_cast<float *>(view.ptr);
     };
-    ggml_sycl_q4_projection  slices[3];
-    ggml_sycl_fusion_operand writes[3], reads[4];
+    ggml_sycl_q4_projection  slices[4];
+    ggml_sycl_fusion_operand writes[4], reads[5];
     const auto *             input = bind_compute(act);
     if (!input) {
         return false;
@@ -118968,7 +118974,7 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
     reads[0] = { act, input, false };
     for (int j = 0; j < count; ++j) {
         ggml_tensor * dst  = graph->nodes[index + j];
-        const int     rows = count == 2 ? 19968 : (j == 0 ? 4096 : 256);
+        const int     rows = count == 2 ? 19968 : (j == 0 || j == 3 ? 4096 : 256);
         if (!dst || dst->op != GGML_OP_MUL_MAT || ggml_sycl_is_noop(dst) || dst->src[1] != act || !dst->src[0] ||
             dst->type != GGML_TYPE_F32 || dst->ne[0] != rows || ggml_nrows(dst) != 1 ||
             ggml_sycl_mul_mat_has_scale(dst) || ggml_get_op_params_i32(dst, 0) != GGML_PREC_UNDEFINED) {

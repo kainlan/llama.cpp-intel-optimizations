@@ -13,8 +13,11 @@
 static void check(sycl::queue & q, int count) {
     constexpr int blocks = 6656 / QK_K;
     constexpr int guard  = 16;
-    const int     rows[] = { count == 3 ? 4096 : 19968, count == 3 ? 256 : 19968, count == 3 ? 256 : 0 };
-    const int     total  = rows[0] + rows[1] + rows[2];
+    const int     rows[] = { count == 2 ? 19968 : 4096, count == 2 ? 19968 : 256, 256, 4096 };
+    int           total  = 0;
+    for (int j = 0; j < count; ++j) {
+        total += rows[j];
+    }
 
     std::vector<block_q4_K> weights(total * blocks);
     std::vector<block_q8_1> activation(blocks * QK_K / QK8_1);
@@ -30,7 +33,7 @@ static void check(sycl::queue & q, int count) {
     }
 
     // Exact integer dots: one nonzero nibble pair per row pattern, unit scales, zero minima.
-    ggml_sycl_q4_projection slices[3];
+    ggml_sycl_q4_projection slices[4];
     int                     offset = 0;
     for (int j = 0; j < count; ++j) {
         slices[j] = { x.get() + offset * blocks, dst.get() + offset + (j + 1) * guard, rows[j] };
@@ -86,12 +89,13 @@ uint64_t test_decode_graph_key(ggml_backend_t backend, const ggml_cgraph * graph
 }
 
 // The kernel test above submits one executable directly. Exercise the backend's choice of executable
-// too: keep all slices live, swap equally shaped K/V weights, then change only V's destination offset.
-static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[3]) {
+// too: keep all slices live, swap equally shaped K/V weights and move only V's destination.
+// Then append the attention gate and rebind only that fourth destination.
+static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[4]) {
     constexpr int k       = 6656;
     constexpr int n       = 256;
-    auto *        weights = ggml_init({ 3 * ggml_tensor_overhead(), nullptr, true });
-    auto * ctx     = ggml_init({ 16 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true });
+    auto *        weights = ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true });
+    auto * ctx     = ggml_init({ 20 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true });
     auto * backend = ggml_backend_sycl_init(0);
     GGML_ASSERT(weights && ctx && backend);
     auto * x     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
@@ -103,15 +107,17 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[3]) {
     for (int i = 0; i < 7; ++i) {
         act = ggml_mul(ctx, act, scale);
     }
-    ggml_tensor * w[3];
-    ggml_tensor * out[4];
-    const char *  names[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight" };
-    for (int j = 0; j < 3; ++j) {
-        w[j] = ggml_new_tensor_2d(weights, GGML_TYPE_Q4_K, k, j == 0 ? 4096 : n);
+    ggml_tensor * w[4];
+    ggml_tensor * out[6];
+    const char *  names[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
+                              "blk.0.attn_gate.weight" };
+    for (int j = 0; j < 4; ++j) {
+        w[j] = ggml_new_tensor_2d(weights, GGML_TYPE_Q4_K, k, j == 0 || j == 3 ? 4096 : n);
         ggml_set_name(w[j], names[j]);
         out[j] = ggml_mul_mat(ctx, w[j], act);
     }
-    out[3] = ggml_mul_mat(ctx, w[1], act);
+    out[4]            = ggml_mul_mat(ctx, w[1], act);
+    out[5]            = ggml_mul_mat(ctx, w[3], act);
     auto * graph      = ggml_new_graph_custom(ctx, 16, false);
     auto * buft       = ggml_backend_sycl_buffer_type(0);
     auto * weight_buf = pinned ? ggml_backend_sycl_host_buffer_type() : buft;
@@ -121,7 +127,7 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[3]) {
     std::fprintf(stderr, "Q4_K replay bindings: %s\n", ggml_backend_buffer_name(wb));
     ggml_backend_buffer_set_usage(wb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_buffer_set_usage(gb, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < 4; ++j) {
         std::vector<block_q4_K> host_blocks;
         auto &                  blocks = pinned ? host_blocks : uploads[j];
         blocks.resize(ggml_nelements(w[j]) / QK_K);
@@ -138,22 +144,27 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[3]) {
     bool     ok        = true;
     uint64_t structure = 0;
     uint64_t previous  = 0;
-    for (int stage = 0; stage < 3 && ok; ++stage) {
+    for (int stage = 0; stage < 5 && ok; ++stage) {
         if (stage == 1) {
             std::swap(out[1]->src[0], out[2]->src[0]);
         }
         // Build after the swap: otherwise the moved-output graph has a duplicate weight and one
         // fewer leaf, so a purely structural key would miss without checking the destination.
         ggml_graph_clear(graph);
-        for (int j : { 0, 1, stage == 2 ? 3 : 2 }) {
-            ggml_set_output(out[j]);
-            ggml_build_forward_expand(graph, out[j]);
+        const int v    = stage >= 2 ? 4 : 2;
+        const int gate = stage < 3 ? -1 : (stage == 3 ? 3 : 5);
+        for (int j : { 0, 1, v, gate }) {
+            if (j >= 0) {
+                ggml_set_output(out[j]);
+                ggml_build_forward_expand(graph, out[j]);
+            }
         }
-        GGML_ASSERT(graph->n_nodes == 10 && graph->n_leafs == 5);
+        GGML_ASSERT(graph->n_nodes == 10 + (gate >= 0) && graph->n_leafs == 5 + (gate >= 0));
         uint64_t   shape = 0;
         const auto key   = ggml_sycl::test_decode_graph_key(backend, graph, shape);
-        if (stage > 0 && (shape != structure || key == previous)) {
-            std::fprintf(stderr, "stage=%d structure changed or binding key did not change\n", stage);
+        // Only adding the gate changes the shape; every rebind must change the key.
+        if (stage > 0 && ((shape != structure) != (stage == 3) || key == previous)) {
+            std::fprintf(stderr, "stage=%d unexpected structure or stale binding key\n", stage);
             ok = false;
             break;
         }
@@ -165,8 +176,8 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[3]) {
             const int value = pass % 2 ? -127 : 127;
             std::fill(values.begin(), values.end(), float(value));
             ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
-            std::fill_n(values.begin(), n, -123456.f);
-            for (int j : { 1, 2, 3 }) {
+            std::fill(values.begin(), values.end(), -123456.f);
+            for (int j = 0; j < 6; ++j) {
                 ggml_backend_tensor_set(out[j], values.data(), 0, ggml_nbytes(out[j]));
             }
             GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
@@ -176,12 +187,12 @@ static void check_bindings(bool pinned, std::vector<block_q4_K> (&uploads)[3]) {
                              (unsigned long long) replays);
                 ok = false;
             }
-            for (int j : { 1, 2, 3 }) {
+            for (int j = 0; j < 6; ++j) {
                 ggml_backend_tensor_get(out[j], values.data(), 0, ggml_nbytes(out[j]));
-                const bool  unused   = j == (stage == 2 ? 2 : 3);
-                const int   factor   = out[j]->src[0] == w[1] ? 2 : 3;
+                const bool  unused   = j != 0 && j != 1 && j != v && j != gate;
+                const int   factor   = 1 + int(std::find(w, w + 4, out[j]->src[0]) - w);
                 const float expected = unused ? -123456.f : float(value * (k / QK_K) * factor);
-                for (int i = 0; i < n; ++i) {
+                for (int i = 0; i < out[j]->ne[0]; ++i) {
                     if (values[i] != expected) {
                         std::fprintf(stderr, "stage=%d pass=%d output=%d row=%d got=%g expected=%g\n", stage, pass, j,
                                      i, values[i], expected);
@@ -208,7 +219,8 @@ int main() try {
             sycl::queue q(device, sycl::property::queue::in_order{});
             check(q, 2);
             check(q, 3);
-            std::vector<block_q4_K> uploads[3];
+            check(q, 4);
+            std::vector<block_q4_K> uploads[4];
             check_bindings(false, uploads);
             // set_tensor borrows its source only during upload. Keep the bytes live but wrong so a
             // lookup by the previous model's names fails deterministically instead of reading freed memory.

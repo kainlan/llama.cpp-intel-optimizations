@@ -625,3 +625,26 @@ permutation placing each subgroup's 32 lane words together across two adjacent b
 Both produced identical outputs in the §17 synthetic replay protocol. B70 VALID 0/1:
 351.48 µs/layer baseline, 393.67 and 353.45 µs respectively (0 and 17 wins in 48).
 Reject before changing the stored layout or converter.
+
+### 20. Attention gate scheduling (vp8t)
+
+The §17 fourth projection need not cross a gather. For direct, separate one-token
+Q4_K projections, expand the gate from the same normalized input with QKV before
+allocation. This keeps the gate result live across attention. Leave the last gather
+and transformed branches alone. Record the four products under the same §18 checks,
+including the fourth weight, output, leases and alias spans.
+
+**Correctness.** On B70 the §12 capture against `ad38e09c7f` went from 156 triples to
+153 quadruples and three triples (layer 51), with 156 FFN pairs in both. Both passed
+three recordings, 30 replays and the §13 SHA256. The unchanged 312 alias checks alone
+would not distinguish these schedules. The extended projection test passed on both
+cards: swapping K/V weights or moving the V or gate output must invalidate replay. After
+poisoning earlier uploads, same-name pinned products ran directly. Glimmer answered
+42 and the Mistral and GPT-OSS controls passed.
+
+**Performance.** Single guarded §12 B70 runs, control then candidate. PP512
+1170.65 → 1169.56 t/s, TG128 30.20 → 30.49 t/s. Launch load 7.22 / 7.12, peak
+backing 16.83 / 16.90 GiB, throttle 0/0 and 0/1, both VALID. Observed decode saving
+0.320 ms/token, consistent with §17's 51 × 6.10 µs estimate. This is still only
+74.8% of rated bandwidth (2.126 ms/token over budget), not an improvement over the
+historical §18 point or evidence of a prefill gain. No Q8 or hybrid rate claim.

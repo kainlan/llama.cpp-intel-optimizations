@@ -5506,7 +5506,9 @@ void ggml_sycl_mmvq_q4_projections(sycl::queue &                   queue,
                                    int                             blocks,
                                    const ggml_sycl_q4_projection * projections,
                                    int                             count) {
-    if (count == 3) {
+    if (count == 4) {
+        mmvq_q4_projections<4>(queue, activation, blocks, projections);
+    } else if (count == 3) {
         mmvq_q4_projections<3>(queue, activation, blocks, projections);
     } else {
         GGML_ASSERT(count == 2);

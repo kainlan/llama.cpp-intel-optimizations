@@ -93,7 +93,8 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
-            // Schedule the three independent decode projections before any of their consumers.
+            ggml_tensor * gate = nullptr;
+            // Schedule independent decode projections before any of their consumers.
             // Do this before allocation: moving K/V past Q's norm later can overwrite live storage.
             // Leave transformed branches (including adapters) and prompt scheduling alone.
             if (n_tokens == 1 && !model.layers[il].wqkv) {
@@ -107,6 +108,16 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                     ggml_build_forward_expand(gf, Qcur->src[0]);
                     ggml_build_forward_expand(gf, Kcur->src[0]);
                     ggml_build_forward_expand(gf, Vcur->src[0]);
+
+                    // The gate reads the same normalized input, except after the final output gather.
+                    // Extend its output lifetime through attention before the allocator assigns slices.
+                    const auto * w = model.layers[il].wqkv_gate;
+                    if (!(il == n_layer - 1 && inp_out_ids) && w->type == GGML_TYPE_Q4_K) {
+                        gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                        if (gate->op == GGML_OP_MUL_MAT && gate->src[0] == w && gate->src[1] == attn_inp) {
+                            ggml_build_forward_expand(gf, gate);
+                        }
+                    }
                 }
             }
 
@@ -136,7 +147,9 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             }
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+            if (!gate) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+            }
             cb(gate, "attn_gate_proj", il);
 
             gate = ggml_sigmoid(ctx0, gate);
