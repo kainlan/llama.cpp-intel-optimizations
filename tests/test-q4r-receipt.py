@@ -43,7 +43,7 @@ def test_direct(gate, tmp_path, serial):
         gate.validate(doc, tmp_path, not serial)
 
 
-@pytest.mark.parametrize('i,change', [(0, {'graph': 0}), (1, {'graph': 10}), (2, {'tokens': 230}),
+@pytest.mark.parametrize('i,change', [(0, {'graph': 0}), (0, {'graph': 1}), (1, {'graph': 10}), (2, {'tokens': 230}),
                                       (3, {'request': 1840}), (4, {'width': 2048}), (5, {'events': True}),
                                       (6, {'drain': 1}), (7, {'drain': 10000}), (130, {'events': 2})])
 def test_bad_call(gate, tmp_path, i, change):
@@ -189,6 +189,9 @@ def test_custody(gate, tmp_path):
     with (path / 'stderr').open('w') as stream:
         for record in gate.plan_records(doc):
             print(gate.PLAN + record, file=stream)
+        warmup = ('[SYCL-Q4R-DOT4] device=0 graph=1 weight=blk.1.ple_conv1d.weight '
+                  'tokens=2 first=0 channels=8192 bytes=131072 recording=0\n')
+        stream.write(warmup)
         for tile in gate.tiles(doc):
             print(tile, file=stream)
         print('[SCRATCH-STATS] device=0 cohort=mul-mat-dequant-f16-src1 uses=132 allocs=1 op_growths=0 '
@@ -219,6 +222,9 @@ def test_custody(gate, tmp_path):
                            ('stderr', '52 layer-ubatches', '152 layer-ubatches'),
                            ('stderr', '0 misses', '0 misses\n[MOE-EXEC] summary: 52 layer-ubatches ring, 5 misses'),
                            ('stderr', '0 on CPU', '0 on CPU\nkv residency: 10 layer(s) on device, 0 on the host KV tier'),
+                           ('stderr', warmup, ''), ('stderr', warmup, warmup * 2),
+                           ('stderr', warmup, warmup.replace('graph=1 ', 'graph=10 ')),
+                           ('stderr', warmup, warmup.replace('tokens=2 ', 'tokens=1 ')),
                            ('stderr', 'first=1 ', 'first=0 '), ('stderr', 'allocs=1', 'allocs=2'),
                            ('stderr', 'recording=0', 'recording=1'), ('stderr', 'uses=132', 'uses=87'),
                            ('guard', 'post_throttle=0 ', 'post_throttle=0 post_throttle=1 '),

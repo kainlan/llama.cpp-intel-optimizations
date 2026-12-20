@@ -7,6 +7,7 @@ who ran a command. Never discovers devices, launches a process or issues approva
 import argparse
 import hashlib
 import importlib
+import itertools
 import json
 import re
 from pathlib import Path
@@ -41,7 +42,8 @@ def validate(doc: dict[str, Any], path: Path, serial: bool) -> None:
             'wrong arm, owner or plan')
     calls: list[dict[str, int]] = doc['calls']
     require(type(calls) is list and len(calls) == 131, 'missing or extra PLE calls')
-    last_graph = last_drain = 0
+    last_graph = 1  # The fixed two-token warmup precedes traced prompt graphs.
+    last_drain = 0
     for i, call in enumerate(calls):
         require(type(call) is dict and call.keys() == {'graph', 'drain', 'tokens', 'width', 'events', 'request'} and
                 all(type(v) is int and 0 < v < 2**64 for v in call.values()), f'bad call {i}')
@@ -120,7 +122,10 @@ def check_plan(lines, doc):
 
 
 def check_log(path, doc):
-    pending = iter(tiles(doc))
+    # Warmup runs before the private witness binds. Verify it separately from the four PP calls.
+    warmup = (f"{DOT}device=0 graph=1 weight={doc['weight']} tokens=2 first=0 "
+              'channels=8192 bytes=131072 recording=0')
+    pending = itertools.chain((warmup,), tiles(doc))
     plan = []
     stats = kv = ring = released = 0
     with path.open(encoding='utf-8') as stream:
