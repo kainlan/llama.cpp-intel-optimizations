@@ -2,6 +2,7 @@
 """Calculate Muse-Glimmer-1.5-30B hardware references from read-only GGUF metadata.
 
 Example: python3 -B scripts/glimmer-roofline.py /models/Muse-Glimmer-1.5-30B-*.gguf
+Type check: MYPYPATH=gguf-py mypy --follow-imports=silent scripts/glimmer-roofline.py
 
 Fixed work: empty prefix, TG128 sequential steps or PP512 in one ubatch with
 one output row. Count each non-embedding weight once per pass (including norms),
@@ -36,7 +37,7 @@ from gguf import GGML_QUANT_SIZES, GGUFReader
 from gguf import GGMLQuantizationType as Quant
 
 # GB/s, derived dense FP16 TFLOPS, published dense INT8 TOPS (separate reference).
-CARDS = {
+CARDS: dict[str, tuple[float, float, int | None]] = {
     'B70': (608, 32 * 2048 * 2800 / 1e6, 367),
     'B50': (224, 16 * 2048 * 2600 / 1e6, 170),
 }
@@ -64,7 +65,7 @@ def shapes():
 def inventory(tensors):
     expected = shapes()
     weight_bytes = row_bytes = linear = gathered = 0
-    by_type = {}
+    by_type: dict[str, int] = {}
     for t in tensors:
         shape = expected.pop(t.name, None)
         dims = tuple(map(int, t.shape))
