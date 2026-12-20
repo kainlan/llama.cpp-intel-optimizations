@@ -60,6 +60,17 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(recovery.Refused):
             recovery.classify(entries, 'boot', PCI, 2 * recovery.HOUR)
 
+    def test_process_snapshot_refusals(self):
+        quiet = 'S 1 1 - systemd\nS 2 3 - Paseo Daemon\n'
+        for rows, reason in [('', 'no process list'), ('S 1', 'incomplete process row'),
+                             (quiet + 'S 4 5 - llama-cli', 'GPU consumer active'),
+                             (quiet + 'D 6 7 jbd2_log_wait_commit Paseo Daemon',
+                              'uninterruptible task: pid=6 tid=7 wchan=jbd2_log_wait_commit comm=Paseo Daemon'),
+                             (quiet + 'D 8 9 dma_fence_wait worker', 'uninterruptible task: pid=8 tid=9')]:
+            with self.subTest(rows=rows), self.assertRaisesRegex(recovery.Refused, reason):
+                recovery.check_processes(rows)
+        recovery.check_processes(quiet)
+
     def test_guard_and_exact_result(self):
         recovery.check_result(0, PASS, PCI)
         for rc, output in [(124, PASS), (139, PASS), (1, PASS), (0, ''), (0, PASS.replace('VALID', 'SUSPECT')),

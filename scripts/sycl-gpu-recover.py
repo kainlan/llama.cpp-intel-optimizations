@@ -111,13 +111,24 @@ def snapshot():
     raw = subprocess.check_output(['journalctl', '-k', '-b', '--no-pager', '--all', '-o', 'json',
                                    '--output-fields=MESSAGE', '--grep', query], timeout=30)
     result = classify(map(json.loads, raw.splitlines()), boot, pci, time.monotonic_ns() // 1000)
-    processes = subprocess.check_output(['ps', '-eLo', 'state=,comm='], text=True).splitlines()
-    require(processes and not any(p.lstrip().startswith('D') for p in processes),
-            'uninterruptible task or no process list')
+    # A later ps can miss a transient wait. Report the thread from this same snapshot.
+    check_processes(subprocess.check_output(['ps', '-eLo', 'state=,pid=,tid=,wchan:36=,comm='], text=True))
+    return result
+
+
+def check_processes(output):
+    require(output.strip(), 'no process list')
     consumers = {'llama-bench', 'llama-cli', 'llama-completio', 'llama-server', 'sycl-ls', 'clinfo', 'vainfo',
                  'intel_gpu_top'}
-    require(not any(p.split(maxsplit=1)[-1] in consumers for p in processes if p.strip()), 'GPU consumer active')
-    return result
+    active = False
+    for row in output.splitlines():
+        fields = row.split(maxsplit=4)
+        require(len(fields) == 5, 'incomplete process row')
+        state, pid, tid, wchan, comm = fields
+        if state == 'D':
+            raise Refused(f'uninterruptible task: pid={pid} tid={tid} wchan={wchan} comm={comm}')
+        active |= comm in consumers
+    require(not active, 'GPU consumer active')
 
 
 class CustodyUnknown(Refused):
