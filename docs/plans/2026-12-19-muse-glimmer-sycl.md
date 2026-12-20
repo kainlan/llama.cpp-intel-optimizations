@@ -419,3 +419,12 @@ The **30.759 ms** matvec sum alone exceeds the entire **30.67 ms** target. The f
 norm/multiply and norm/multiply/add kernels added 1.631 ms, partitioned attention 0.484 ms,
 and SET_ROWS 0.346 ms. Do not subtract graph-off profiler timings from graph-on wall time;
 some operations lack timestamps. Reaching the target needs more than reducing launch overhead.
+
+**B50 Q4 hybrid control (9xue).** With selector 1, 16 threads and otherwise the same §12
+benchmark, PP512 was 190.24 → 190.31 and TG128 was 6.65 → 9.07 t/s. Both guards VALID,
+throttle 0/0, launch loads 8.21 and 10.15, peak host backing 17.30 and 16.82 GiB. These
+are single observations, not baselines. Both final plans placed blocks 0–42 in VRAM, 43
+in the host tier and 44–51 on CPU. The late runtime reserve rose from 512 to 691.6 MB;
+the earlier 44/8 count misses the host-tier block. The fragmented-split diagnostic disabled
+SYCL command-graph replay despite the graph reuse counter. Neither that counter nor the
+loader's 53/53 offload message establishes fully resident replay.
