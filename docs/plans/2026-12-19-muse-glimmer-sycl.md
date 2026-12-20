@@ -1123,3 +1123,52 @@ traffic. Two 32-column producers use 64 KiB of double-buffered SLM.
   paired savings 6/171 µs (6/12 and 11/12 wins). Projecting those medians
   gives 51 × (2 × 1.325312 + 1.654011) = **219.54 ms** for full FFNs
   alone. No production change.
+
+### 33. Where the wider tile still loses time
+
+Same synthetic B70 protocol, 12 balanced timing rounds per shape after
+unprofiled parity, VALID 0/0. No spills in measured kernels.
+
+- **K32 (xe58).** Keep §32's per-work-item cut. Each cut is a multiple
+  of 32. Load two K16 activation blocks with one 2D send. Each feeds
+  four SLM reads and 16 DPAS, with the same 16 FP32 accumulator fragments
+  updated twice. The K32 loop contains no stores or barriers. Gate/up
+  and down: 114.93/98.04 vs K16 101.26/85.14 TFLOP/s, 9/12 and 12/12
+  paired wins. Projected full FFNs: 191.58 ms.
+- **Reset and unpack (nhqf).** G31 emitted 64 predicated zero moves
+  even on the uncut K256 path. Branching around them required 4,096
+  bytes/thread scratch; reject offline. Pairing adjacent nibbles as
+  in §31 won only 4/12 and 5/12 vs unchanged K32 (identical ISA to
+  xe58), 186.48 vs 185.93 ms projected.
+- **Group count (s9ir).** Keep the exact xe58 binary kernel. For down,
+  launch 64/80/96/104/128 groups with an 8,192-column output pitch.
+  Check every column against its oneDNN reference, including duplicated
+  leading columns and untouched gaps. Medians 697/1247/1334/1366/1374 µs;
+  the ordinary 104 groups at native pitch took 1368 µs. Consistent with
+  a partially filled second wave, not a pitch problem. Even at saturated
+  group counts (320 gate/up and 128 down), only 121.80/121.90 TFLOP/s
+  counting all synthetic work. Duplicating work cannot improve useful rate.
+- **Recurring conversion (hzoc).** Repeat one random Q4_K block per
+  output row across K, keeping random activations. Ordinary K32
+  117.95/97.85, priming both SLM banks once but retaining barriers
+  133.03/115.14, priming one bank without recurring barriers
+  143.95/121.28 TFLOP/s. The last case still projects to 153.66 ms,
+  above 148.11 ms. Both primed controls failed on nonperiodic weights
+  as required. Neither implements general Q4_K.
+- **Joint control (8pc2).** On the same periodic inputs and padded
+  pitches, use the exact xe58 and hzoc kernels. Compare 256/312/320
+  gate/up groups and 64/104/128 down groups. At 312/104, ordinary vs
+  primed gave 119.55/99.67 vs 144.40/124.78 TFLOP/s. At 320/128,
+  122.07/121.24 vs 147.77/153.20. Apply those rates to just the
+  model's useful operations to isolate the two costs:
+
+  | Projected ms, 51 full FFNs | Ordinary | Primed |
+  |---|---:|---:|
+  | Model group counts | 185.75 | 151.76 |
+  | Full-wave rates, normalized | 170.97 | 139.25 |
+
+  Only the last cell fits §32's optimistic 148.11 ms allowance. It
+  assumes both full utilization of the last wave and no repeated
+  conversion, leaving just 8.85 ms for their combined cost and any
+  shortfall from peak elsewhere. It is not a measured model time.
+  No dispatch change.
