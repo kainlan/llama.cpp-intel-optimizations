@@ -1360,3 +1360,55 @@ length in K32 units. This matched the same seven shapes on new data.
 For K/V it gave 182 everywhere, but splitting at K832 still missed
 118045 floats. Neither a uniform witness nor zero primitive scratch
 certifies the summation order. Do not dispatch from either test.
+
+### 37. Feeding the 32×64 tile (B70 Q4, synthetic only)
+
+Use §36's eight consecutive launches at distinct addresses. Twelve
+balanced samples per arm and shape, guard VALID 0/0 for parity and
+timing, no scratch, identical G31 device text. Check the expanded
+operands, repeated oneDNN reference, linear negative control, output
+bits and guards. Project from the median whole-train span divided by
+eight, including device gaps. Interleave each trial’s control and
+candidate samples; kernels execute in order.
+
+| Trial | Control ms | Alternative ms for 51 full FFNs |
+|---|---:|---:|
+| jh6a: delayed expansion | 180.63 | 181.38 / 180.27 / 182.35 |
+| jp4f: earlier SLM reads | 180.85 | 178.76 / 178.25 / 176.96 |
+| 4p1i: nibble conversion | 177.16 | 184.03 / 177.91 / **175.09** |
+| 7yr8: preexpanded FP16 | 181.30 | 182.12 / 253.53 |
+| 3wpr: activation lookahead | 175.15 | 177.06 / 208.59 / 182.26 |
+
+- **jh6a:** start with the split barrier and four sends from §36.
+  Late workers also load one or both compressed 32-column panels
+  before the wait, holding the data in registers through the compute
+  loop. Third variant expands both panels early on all workers. No
+  clear win; competing host load rose after the run.
+- **jp4f:** control ISA issues four SLM reads, waits, runs 16 DPAS,
+  then repeats. Request operands in sets of one, two or four 16-column
+  strips across both K16 halves. In all three binaries the compiler
+  issued **all eight reads before the first DPAS**, retaining two
+  waits. The four-strip version won 12/12 gate and 9/12 down rounds.
+- **4p1i:** start with the four-strip version. First interpret a
+  nibble as a half subnormal and compensate in the FP32 scale by
+  2²⁴. Then mask whole words with 0x0f0f0f0f or 0xf0f0f0f0, extract
+  bytes, compensate high nibbles by 2²⁰ instead. Last, keep the
+  byte masks but convert unsigned bytes numerically, using the original
+  scale or one sixteenth of it. All passed the full half audit; only
+  the last won both shapes, 12/12 each. Gate/down 1078.33/1276.53 µs.
+  Even ignoring each first call gives 168.15 ms vs 148.11 allowed.
+- **7yr8:** return to §33 fixed roles. Replace Q4 expansion with
+  copying prepacked FP16 from global memory through SLM, or bypass
+  SLM altogether. Verify every packed copy, all three readback paths
+  and negative controls substituting columns 16–31 for 0–15. Direct
+  access requests 16× as many logical weight bytes as staging. Neither
+  wins even with free preparation. Changed load traffic makes this
+  a comparison of complete operand paths, not pure conversion cost.
+  A second FP16 image for the 153 products would cost 37.88 GiB.
+- **3wpr:** with byte conversion and all eight SLM loads up front,
+  carrying either K16 or K32 activations to the next iteration needed
+  2048 bytes of scratch per thread. Reject offline. With four loads
+  per K16 half, no spills. Compare no lookahead, K16 and K32 lookahead
+  to the eight-load control. All three projections are slower.
+
+No planner, layout or model dispatch change.
