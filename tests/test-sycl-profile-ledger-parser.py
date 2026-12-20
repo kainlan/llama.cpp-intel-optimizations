@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -450,6 +451,51 @@ def test_transfer_ledger_refuses_unmatched_or_bad_clock(tmp_path: pathlib.Path) 
         assert result.returncode == 2 and "Traceback" not in result.stdout, result.stdout
 
 
+def test_transfer_ledger_exposes_uncensused_copies(tmp_path: pathlib.Path) -> None:
+    events = transfer_capture(tmp_path)
+    for name, queue in (("sycl.memcpy.unknown", "copy"), ("sycl.memcpy.graph_safe", "compute"), ("other", "copy")):
+        extra = dict(events[1], event_id=43, name=name, queue_kind=queue, bytes=4096,
+                     device_start_ns=9121000, device_end_ns=9123000)
+        result = transfer_result(tmp_path, [*events, extra])
+        assert result.returncode == 0, result.stdout[:400]
+        report = json.loads(result.stdout)
+        assert report["coverage_status"] == "unknown" and report["device_copy_union_ns"] is None
+        assert report["unmatched_copy_events"] == {name: 1} and report["unmatched_copy_bytes"] == 4096
+        assert report["device_event_union_ns"] == 83000 and report["censused_copy_union_ns"] == 81000
+
+
+def test_transfer_ledger_separates_prompt_and_decode(tmp_path: pathlib.Path) -> None:
+    events = transfer_capture(tmp_path)
+    manifest = tmp_path / "manifest.json"
+    data = json.loads(manifest.read_text())
+    data.update(elapsed_us=[500, 1000], targets=[5, 6], greedy=[5, 6])
+    manifest.write_text(json.dumps(data))
+    log = tmp_path / "run.log"
+    lines = log.read_text().splitlines()
+    decode = [re.sub(r"(ns=| id=)(\d+)", lambda m: m[1] + str(int(m[2]) + (120 if m[1] == " id=" else 500000)),
+                     line.replace("generation=7", "generation=8").replace("bytes=64", "bytes=32"))
+              for line in lines[:-3]]
+    totals = [lines[-3].replace("calls=41", "calls=82").replace("2816", "4352"),
+              lines[-2].replace("calls=40 bytes=2560", "calls=80 bytes=3840"),
+              lines[-1].replace("calls=1 bytes=256", "calls=2 bytes=512")]
+    log.write_text("\n".join(lines[:-3] + decode + totals))
+    for e in list(events[:-1]):
+        events.append({**e, "event_id": e["event_id"] + 42, "bytes": 32 if e["bytes"] == 64 else 256,
+                       "host_submit_begin_us": e["host_submit_begin_us"] + 500,
+                       "host_submit_end_us": e["host_submit_end_us"] + 500,
+                       "device_start_ns": e["device_start_ns"] + 500000,
+                       "device_end_ns": e["device_end_ns"] + 500000})
+    result = transfer_result(tmp_path, events)
+    assert result.returncode == 0, result.stdout[:400]
+    report = json.loads(result.stdout)
+    assert report["physical_bytes"] == {"H2D": 512, "D2H": 3840}
+    assert report["windows"][39]["end_ns"] == 600000
+    assert report["windows"][40]["phase"] == "decode" and report["windows"][-1]["end_ns"] == 1100000
+    assert report["host_wait_union_ns"] == 8000 and report["device_copy_union_ns"] == 162000
+    events[-1]["host_submit_begin_us"] = events[-1]["host_submit_end_us"] + 1
+    assert transfer_result(tmp_path, events).returncode == 2
+
+
 def test_transfer_ledger_failed_sample_is_not_zero_time(tmp_path: pathlib.Path) -> None:
     events = transfer_capture(tmp_path)
     events[1].update(timestamp_status="query_failed", device_start_ns=0, device_end_ns=0, duration_ns=0)
@@ -458,6 +504,10 @@ def test_transfer_ledger_failed_sample_is_not_zero_time(tmp_path: pathlib.Path) 
     report = json.loads(result.stdout)
     assert report["failed_copy_samples"] == 1 and report["device_copy_union_ns"] is None
     assert report["coverage_status"] == "unknown" and report["physical_bytes"]["D2H"] == 2560
+    events[1].update(timestamp_status="ok", device_start_ns=9001000, device_end_ns=9001000)
+    result = transfer_result(tmp_path, events)
+    assert result.returncode == 0, result.stdout[:400]
+    assert json.loads(result.stdout)["device_copy_union_ns"] is None
 
 
 def test_transfer_ledger_chain_readiness_is_not_completion(tmp_path: pathlib.Path) -> None:

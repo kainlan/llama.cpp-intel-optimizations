@@ -472,13 +472,16 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
     submissions: list[Span] = []
     device: list[Span] = []
     dma: list[Span] = []
-    failed = failed_copies = unanchored = 0
+    failed = failed_copies = unanchored = unmatched_bytes = 0
+    unmatched: Counter[str] = Counter()
     for event in profile["raw_events"]:
         name = event["name"]
+        other_copy = (name not in COPY_PATHS and name != "sycl.memcpy.mem_fill" and
+                      (name.startswith("sycl.memcpy.") or event["queue_kind"] == "copy"))
         a, b = (unsigned(event[f"host_submit_{key}_us"], key) * 1000 for key in ("begin", "end"))
         if not a:
             unanchored += 1
-            if name in COPY_PATHS:
+            if name in COPY_PATHS or other_copy:
                 raise ValueError("unanchored memcpy")
             continue
         if a >= end or (a < start and b <= start):
@@ -488,6 +491,11 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
         status = event["timestamp_status"]
         if (event["queue_kind"] == "host") != (status == "host_span_only"):
             raise ValueError("inconsistent host event")
+        # Graph-safe and private copies do not necessarily pass through mem-ops.
+        # Retain their raw population separately; never assign a direction by guesswork.
+        if other_copy:
+            unmatched[name] += 1
+            unmatched_bytes += unsigned(event["bytes"], "bytes")
         if name in COPY_PATHS:
             if event["queue_kind"] != "copy" or event.get("graph_recorded") != 0:
                 raise ValueError("not a submitted memcpy")
@@ -503,8 +511,13 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
             failed_copies += name in COPY_PATHS
             continue
         left, right = unsigned(event["device_start_ns"], "start"), unsigned(event["device_end_ns"], "end")
-        if not 0 < left < right or right - left != unsigned(event["duration_ns"], "duration") or right - left > end - start:
+        if right < left or right - left != unsigned(event["duration_ns"], "duration") or right - left > end - start:
             raise ValueError("inconsistent device stamps")
+        if not left or left == right:
+            # The profiler admits equal stamps. They cannot establish zero-cost service.
+            failed += 1
+            failed_copies += name in COPY_PATHS
+            continue
         device.append((left, right))
         if name in COPY_PATHS:
             dma.append((left, right))
@@ -520,7 +533,8 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
     hosts = merged_spans(hosts)
     observed = union_duration(waits + hosts + submissions)
     windows = transfer_windows(ledger["graphs"], boundaries, hosts, waits)
-    incomplete = failed or unanchored or any(w["status"] == "unknown" for w in windows)
+    incomplete = failed or unanchored or unmatched or any(w["status"] == "unknown" for w in windows)
+    censused = None if failed_copies else union_duration(dma)
     return {"coverage_status": "unknown" if incomplete else "observed_only",
             "placement": ledger["placement"], "ctx": ledger["ctx"], "wall_ns": end - start,
             "logical_bytes": logical, "physical_bytes": physical, "consumers": consumers,
@@ -529,7 +543,8 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
             "host_submit_union_ns": union_duration(submissions), "observed_host_union_ns": observed,
             "unknown_host_ns": end - start - observed, "failed_samples": failed, "unanchored_events": unanchored,
             "device_event_union_ns": union_duration(device) if device else None,
-            "device_copy_union_ns": None if failed_copies else union_duration(dma),
+            "device_copy_union_ns": None if unmatched else censused, "censused_copy_union_ns": censused,
+            "unmatched_copy_events": unmatched, "unmatched_copy_bytes": unmatched_bytes,
             "copy_events": sum(map(len, copies.values())), "failed_copy_samples": failed_copies,
             "consumer_device_attribution": "unknown", "cpu_scatter_completion_ns": None}
 
