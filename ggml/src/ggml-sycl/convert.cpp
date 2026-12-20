@@ -11,7 +11,9 @@
 #include "q8-scale-plane.hpp"
 #include "quants.hpp"
 #include "sycl-kernel-profiler.hpp"
+#include "zone-sizing.hpp"
 
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -1308,6 +1310,53 @@ void dequantize_row_q8_0_soa_to_fp16_rowmajor(const void *    src,
     if (out_event != nullptr) {
         *out_event = ev;
     }
+}
+
+std::optional<sycl::event> ggml_sycl_dequant_q8_0_window_to_fp16(sycl::queue & stream,
+                                                                 layout_mode   layout,
+                                                                 const void *  src,
+                                                                 size_t        src_bytes,
+                                                                 sycl::half *  dst,
+                                                                 size_t        dst_bytes,
+                                                                 int64_t       k,
+                                                                 int64_t       rows,
+                                                                 int64_t       first,
+                                                                 int64_t       count) {
+    static_assert(sizeof(sycl::half) == ggml_sycl::k_zone_dequant_f16_elem_bytes);
+    size_t bytes = 0, qs_offset = 0, d_offset = 0;
+    if (layout != GGML_LAYOUT_SOA || !src || !dst ||
+        !ggml_sycl::zone_q8_head_window_bytes(k, rows, first, count, dst_bytes, &bytes) ||
+        !ggml_sycl_q8_0_soa_window_offsets(rows, k / QK8_0, first, src_bytes, qs_offset, d_offset)) {
+        return std::nullopt;
+    }
+
+    // A compact output must not overwrite a later window's input. Compare
+    // distances rather than adding potentially large extents to addresses.
+    const auto src_addr = reinterpret_cast<uintptr_t>(src);
+    const auto dst_addr = reinterpret_cast<uintptr_t>(dst);
+    if (src_addr % alignof(sycl::half) || dst_addr % alignof(sycl::half) ||
+        (src_addr <= dst_addr ? dst_addr - src_addr < src_bytes : src_addr - dst_addr < bytes)) {
+        return std::nullopt;
+    }
+
+    // One lane per element. DPC++ default range queries require the padded launch to fit in int.
+    constexpr size_t wg_size = 256;
+    const size_t     elems   = bytes / sizeof(sycl::half);
+    if (elems > std::numeric_limits<int>::max() / wg_size * wg_size || !stream.get_device().has(sycl::aspect::fp16)) {
+        return std::nullopt;
+    }
+
+    const auto *      qs = static_cast<const int8_t *>(src) + qs_offset;
+    const auto *      d  = reinterpret_cast<const sycl::half *>(static_cast<const int8_t *>(src) + d_offset);
+    const sycl::event ev = stream.parallel_for(
+        sycl::nd_range<1>(((elems + wg_size - 1) / wg_size) * wg_size, wg_size), [=](sycl::nd_item<1> item) {
+            const size_t i = item.get_global_id(0);
+            if (i < elems) {
+                dst[i] = sycl::half(static_cast<float>(d[i / QK8_0]) * static_cast<float>(qs[i]));
+            }
+        });
+    ggml_sycl::dense_f16_record_conversion(&stream, ev, src, GGML_LAYOUT_SOA);
+    return ev;
 }
 
 // llama.cpp-nz1k (prefill L2b phase 1): Q8_0 SOA d plane [nrows][K/32] f16 ->

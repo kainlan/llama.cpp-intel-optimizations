@@ -229,6 +229,22 @@ void dequantize_row_q8_0_soa_to_fp16_rowmajor(
     dpct::queue_ptr stream,
     sycl::event * out_event = nullptr);
 
+// Convert rows [first, first + count) of a complete contiguous Q8_0 SOA
+// weight [rows][k] to a compact [count][k] f16 buffer. Pass the unshifted
+// source and the actual capacities of the two disjoint, device-accessible
+// buffers in bytes. The caller owns both buffers through completion. Returns
+// the raw conversion event, or nullopt on rejection before submission.
+std::optional<sycl::event> ggml_sycl_dequant_q8_0_window_to_fp16(sycl::queue & stream,
+                                                                 layout_mode   layout,
+                                                                 const void *  src,
+                                                                 size_t        src_bytes,
+                                                                 sycl::half *  dst,
+                                                                 size_t        dst_bytes,
+                                                                 int64_t       k,
+                                                                 int64_t       rows,
+                                                                 int64_t       first,
+                                                                 int64_t       count);
+
 // llama.cpp-nz1k (prefill L2b phase 1): stage the Q8_0 SOA d plane
 // ([nrows][K/32] f16, located at ggml_sycl_q8_0_soa_scale_plane_offset_bytes
 // from `soa_base`) into the [K/32][nrows] f16 order oneDNN's K/32 grouped
