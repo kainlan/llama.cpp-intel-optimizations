@@ -904,3 +904,10 @@ bit and guard checks. No dispatch changes for these probes.
   Eight balanced rounds, VALID 0/0. Best exact gate/up and down medians
   91.03/75.53 vs oneDNN event alone 98.47/89.99 TFLOP/s. Both prefill
   screens missed 146.80064 TFLOP/s even before other prompt work.
+- ddqm: repeat §18's signed sums in the 52-layer replay, now with both
+  §27 gate joins. Keep the head and unjoined producers unchanged. Check
+  each sum independently from the eight signed codes; 14 mutations caught.
+  In 24 balanced rounds (VALID 0/1), paired median savings were −0.040 ms
+  for the 102 joined norms, 0.096 ms for the 104 gates and 0.086 ms for
+  both (4, 24 and 24 wins). None reached the 0.15 ms screen. Do not
+  extrapolate the five-down-to-one-head mix or extend production scratch.
