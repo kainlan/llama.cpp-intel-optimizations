@@ -2244,3 +2244,26 @@ whole-group peak (26.84 ms), that leaves only **2.50 ms**, less than
 the 5.95 ms serial traffic scenario. These are sensitivity estimates,
 not cycle counters, clock limits, or proof of impossibility. The gaps
 between these launches are not the missing 97 ms.
+
+### 60. Eliminating the per-panel accumulator reset (pnpi)
+
+The §57 joint and down loops still have §33's 64 predicated SIMD32
+clears after an uncut K256 panel (60 on the no-store path plus four
+at the join). Simply branching around the reset required 9728/10816
+bytes of per-thread scratch on joint/down. Reject offline.
+
+Instead save the prefix without clearing. Begin the suffix with a
+zero-accumulator DPAS at the first K16 of the cut. Handle a cut at the
+start of a new K256 panel too: four of 31 gate/up and six of 31 down
+cuts. G31 emitted no predicated clears or spills but 64 static DPAS
+instead of 32. Run §59 once per arm, control first. Both trains passed
+the full half, down, event and guard checks, VALID 0/0.
+
+| Schedule | Joint ms | Down ms | Span ms | Mean MHz | Flagged samples | Estimated Mcycles |
+|---|---:|---:|---:|---:|---:|---:|
+| §57 | 109.70 | 69.34 | 179.08 | 2232 | 18/77 | 399.65 |
+| First suffix DPAS from zero | 125.89 | 75.92 | 201.85 | 2301 | 46/87 | 464.46 |
+
+Reject. Despite a higher sampled mean clock, both products missed
+the control. Single trains do not isolate the extra branch cost.
+No additional model load or dispatch change.
