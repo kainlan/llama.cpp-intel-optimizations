@@ -2310,3 +2310,31 @@ until after eight DPAS. All three have 32 DPAS and no scratch.
 All exact, VALID 0/0. No evidence of a gain for the row split;
 delaying the second K16 load lost over 18 ms on Joint. Single
 observations. Retain §57, no model timing or production change.
+
+### 63. Reconstruct the integrated caller (2z3e, B70 Q4)
+
+The kernels alone do not reproduce §57. See the isolated
+[graph overlay and public-API capture](../../tools/sycl-kernel-bench/kernels/glimmer-pp/README.md).
+No ordinary build applies the patch. Use the measured §57 device
+sections and §55 ordering before allocation. Reject partial FFN
+chains, keep the planned norm and down inputs distinct, and retain
+all grouped owners through the last event on the main queue.
+
+The first reconstruction tried to dispatch O only in the eager
+group matcher. The §13 hash, decode graph and alias checks all
+passed, but **0 of 153** O products used the experiment. Reject.
+Restore the O hook after the ordinary matrix activation cast. The
+changed build then passed all 40 rows, 153 joint, 153 down, 309 Q
+and attention gate, 312 K/V and 153 O calls, three decode recordings,
+30 replays and no scratch growth. The two dequantization slots had
+720 src0 and 873 src1 uses including the short prompt. Capture and
+three short controls VALID 0/0. No experimental projection on the
+short B50 Mistral, B50 GPT-OSS or B70 Glimmer controls.
+
+The offline checker rejects the first reconstruction even with
+correct logits. Also tested damaged capture bytes, a duplicate
+report, incorrect replay count, missing experiment library, wrong
+alias denominator and scratch growth. Checked patch application
+and CMake link generation separately; the tested binaries relinked
+the two changed translation units against the existing isolated
+Release objects. Host changes preserved all five G31 text hashes.

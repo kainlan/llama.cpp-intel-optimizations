@@ -1,5 +1,6 @@
 // Offline B70 G31 diagnostic. Not a general oneDNN replacement.
 // See README.md for the exact input contract and verification procedure.
+#include "experiment.hpp"
 #include "split.hpp"
 #include "xmx-compat.hpp"
 
@@ -378,9 +379,10 @@ namespace {
 struct Report {
     std::atomic<unsigned> up{ 0 }, down{ 0 }, qg{ 0 }, o{ 0 };
 
-    std::atomic<unsigned> kv{ 0 };
+    std::atomic<unsigned> kv{ 0 }, joint{ 0 };
 
     ~Report() {
+        fprintf(stderr, "JOINT ep=%u\n", joint.load());
         fprintf(stderr, "ZGAF kv=%u\n", kv.load());
         fprintf(stderr, "U5WR gate_up=%u down=%u qg=%u o=%u\n", up.load(), down.load(), qg.load(), o.load());
     }
@@ -422,6 +424,7 @@ extern "C" void glimmer_joint_swiglu(void *       queue,
         xmx2::Joint<4, 4, 16, 2, 3, false>{ static_cast<const uint32_t *>(wu), up_prefix,
                                             static_cast<sycl::half *>(down_input), static_cast<const uint32_t *>(w),
                                             static_cast<const uint32_t *>(a), prefix, nullptr, 6656, 19968 });
+    ++report.joint;
     report.up += 2;
 }
 
@@ -443,25 +446,36 @@ extern "C" void glimmer_gate_swiglu(void *        queue,
     ++report.up;
 }
 
-extern "C" void glimmer_kv(void * queue, const void * w, const void * a, void * scratch, float * out) {
-    auto & q = checked_queue(queue);
+sycl::event glimmer_project_kv(sycl::queue & queue, const void * w, const void * a, void * scratch, float * out) {
+    auto & q = checked_queue(&queue);
     if (!w || !a || !scratch || !out || ((uintptr_t(w) | uintptr_t(a) | uintptr_t(scratch) | uintptr_t(out)) & 63)) {
         throw std::runtime_error("unsupported Glimmer KV input");
     }
     auto * leaves = static_cast<float *>(scratch);
     q.parallel_for(sycl::nd_range<1>(32 * 16, 16),
                    xmx2::KV<0>{ static_cast<const uint32_t *>(w), nullptr, static_cast<const uint32_t *>(a), leaves });
-    q.parallel_for(sycl::nd_range<1>(1024, 8), xmx2::Fold<0>{ leaves, out, nullptr });
+    auto done = q.parallel_for(sycl::nd_range<1>(1024, 8), xmx2::Fold<0>{ leaves, out, nullptr });
     ++report.kv;
+    return done;
 }
 
-extern "C" void glimmer_pp_experiment(void * queue, const void * w, const void * a, float * o, int k, int n) {
-    auto &     q         = checked_queue(queue);
+extern "C" void glimmer_kv(void * queue, const void * w, const void * a, void * scratch, float * out) {
+    glimmer_project_kv(checked_queue(queue), w, a, scratch, out);
+}
+
+sycl::event glimmer_project(sycl::queue & queue, const void * w, const void * a, float * o, int k, int n) {
+    auto &     q         = checked_queue(&queue);
     const bool ffn       = (k == 6656 && n == 19968) || (k == 19968 && n == 6656);
     const bool attention = (k == 6656 && n == 4096) || (k == 4096 && n == 6656);
     if (!(ffn || attention) || !w || !a || !o || ((uintptr_t(w) | uintptr_t(a) | uintptr_t(o)) & 63)) {
         throw std::runtime_error("unsupported Glimmer PP input");
     }
-    xmx2::submit<4, 4, 16, 2, 3>(q, static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), o, k, n);
+    auto done =
+        xmx2::submit<4, 4, 16, 2, 3>(q, static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), o, k, n);
     ++(n == 4096 ? report.qg : k == 4096 ? report.o : k == 6656 ? report.up : report.down);
+    return done;
+}
+
+extern "C" void glimmer_pp_experiment(void * queue, const void * w, const void * a, float * o, int k, int n) {
+    glimmer_project(checked_queue(queue), w, a, o, k, n);
 }

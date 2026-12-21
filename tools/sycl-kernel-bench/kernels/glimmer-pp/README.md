@@ -106,3 +106,64 @@ replay and the window crossing, before timing. Expect 102 up/gate, 51 down,
 103 Q/gate and 51 O submissions per complete 512-row batch. With
 section 54 enabled, also require 104 K/V submissions per batch. Reject a
 nonzero exit even if the process printed timings.
+
+## Reconstructing the section 57 graph (diagnostic only)
+
+Use a **separate disposable checkout** of this revision and a separate
+build. Nothing in the ordinary build applies `graph.patch`. Applying it
+changes the Glimmer graph builder even without the kernel interlock.
+Do not install or distribute this build. Use the normal shared Release
+SYCL configuration with graph support, deterministic oneDNN and F16.
+After the offline checks above, use absolute scratch paths `D` and `B`
+(the latter a new build directory), from the disposable checkout:
+
+```sh
+git apply --check "$src/graph.patch" && git apply "$src/graph.patch"
+cmake -S . -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+    -DGGML_SYCL=ON -DGGML_SYCL_TARGET=INTEL -DGGML_SYCL_F16=ON \
+    -DGGML_SYCL_ONECCL=ON -DoneCCL_DIR="$CCL_ROOT/lib/cmake/oneCCL" \
+    -DGLIMMER_DIAGNOSTIC_LIBRARY="$D/libexperiment.so"
+cmake --build "$B" --target llama-bench llama-cli llama-completion
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude -Iggml/include \
+    "$src/capture.cpp" -L"$B/bin" -Wl,-rpath-link,"$B/bin" \
+    -lllama -lggml -lggml-base -ldl -o "$B/bin/capture"
+export LD_LIBRARY_PATH="$D:$B/bin:$LD_LIBRARY_PATH"
+test "$B/bin/libggml-sycl.so" -ef "$B/bin/libggml-sycl.so.1"
+ldd -r "$B/bin/capture"
+```
+
+Stop on any error or loader mismatch. Check that the diagnostic DSO,
+patched libllama and exactly one patched SYCL backend are loaded.
+The overlay uses `caller.hpp` only in eager execution. It declines
+incomplete FFNs instead of emulating the older partial-fusion variants.
+K/V reuse the same leaves in queue order. Down may reuse dead graph
+storage but may not overwrite its weights. The caller retains the
+leases through the final projection or fold, not just the cast or
+the joint submission. O uses the ordinary matrix bindings after the
+activation cast. Trying to admit O only at the eager sibling matcher
+gave byte-identical logits but **zero** experimental O submissions.
+
+**Manual GPU gate, not a build step.** Follow CLAUDE.md for GPU.lock,
+preflight, host backing and bench-guard. Run only once on a changed
+build, not once per validation step. Use the pinned B70 Q4 model from
+section 12. Verify `docs/development/HOWTO-add-model.md` has SHA256
+`69912ff14b12f6fa58428e2775e23819fcd4dbc921825694fd2a1c2dec09aa1c`.
+Set `ONEAPI_DEVICE_SELECTOR=level_zero:0`, `GGML_SYCL_GRAPH_DIAG=1` and
+`GLIMMER_R0NK=guarded` for the capture. The command **inside** the
+guard is `timeout 320 "$B/bin/capture" --guarded-b70 docs/development/HOWTO-add-model.md "$L/capture.bin"`,
+where `L` is a fresh logs directory. Save the guard output as
+`$L/capture.log`. Require successful exit and inspect loaded paths.
+Then run offline:
+
+```sh
+python3 -B "$src/check-capture.py" "$L/capture.bin" "$L/capture.log"
+```
+
+The file includes the complete header, input IDs, positions and FP32
+logits. The reference digest covers the entire file. A byte match
+alone does not show that the overlay ran: require 153 joint calls,
+312 K/V calls, the full projection counts, three decode recordings
+and 30 replays. Do not time a build that fails this check or any of
+the three short controls in section 57. Do not leave graph diagnostics
+on for timing.
