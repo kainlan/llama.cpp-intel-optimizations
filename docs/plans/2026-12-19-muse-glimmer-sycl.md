@@ -1931,3 +1931,22 @@ both guards VALID 0/0. Median µs: 1277.39 vs 1283.43, 1278.52 and
 difference in favor of a candidate scales to just 0.042 ms across 51
 products. Keep the original. These are isolated screens, not changes
 to §50's model time.
+
+### 52. Activation cache hints for the fused K32 loop (y91f)
+
+Keep §46's AOS expansion and change the 2 KiB activation block load.
+On B70, §37 synthetic protocol, both guards VALID 0/0, exact operands,
+outputs and guards, both reduction negative controls detected. No spills.
+Projections from 12 balanced samples per shape, not model timings:
+
+| Load message | 51 FFNs, ms | Wins vs default, up/down |
+|---|---:|---:|
+| Default | 174.90 | — |
+| ca.ca | 195.95 | 0/0 |
+| st.ca | 174.68 | 9/8 |
+| uc.ca | 174.93 | 5/6 |
+
+Parity and timed device code matched per variant. Streaming and uncached
+each changed only one byte of the reference kernel. Explicit caching
+changed 146 bytes, including DPAS ordering; it is not an isolated test
+of cache behavior. No material improvement. Keep the default.
