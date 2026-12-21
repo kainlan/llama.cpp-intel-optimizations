@@ -407,6 +407,54 @@ There is no accepted reference, tiled model replay, route comparison or speed re
 Local failed evidence: `.codescout/measurements/woon-layers-1c122b28a7/` (`SHA256SUMS` prefix
 `b57977670495`). Do not reuse the partial rows as a reference.
 
+#### Prediction 3: the arithmetic changes in the passing control
+
+Run `python3 -B docs/backend/data/qwen4-b70-drift.py .codescout/measurements` against the local archives.
+The [offline audit](qwen4-b70-drift.py) checks input digests, not just file sizes. The rejected prompt
+routes agree with `q4r-ple-8d264ae8b0/ple-replay` on 312 resident projection counts and 156 staged row
+totals. These are aggregates, not ordered IDs or evidence for the cropped last layer.
+
+The passing plain run switches from [direct warmup](../../../ggml/src/ggml-sycl/ggml-sycl.cpp#L136483)
+to [per-node recording](../../../ggml/src/ggml-sycl/ggml-sycl.cpp#L124764). The latter bypasses the
+adjacent-node fusions. Counts below are host submissions, **not** timed kernels or replay counts.
+
+| Plain prediction | Newly recorded splits | MUL+ADD | RMS+MUL | ADD+RMS | Standalone RMS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 (input 198) | 0 | 40 | 153 | 1 | 60 |
+| 3 (input 5236) | 41 | 0 | 0 | 0 | 214 |
+
+After excluding copies/fills and expanding these three fusions, the two sequences match on all 2,609
+profiler names and RMS shapes. This does not compare tensor values or unprofiled work. Ten 128x4
+RMS+MUL calls appear again on prediction 28; ten more splits record on 29. The rejected `layers`
+process never records. Its lifetime check totals exceed plain by 40, 143 and 1 respectively, consistent
+with another direct decode minus those ten late warmups. A global fusion mask or a fixed step cutoff
+would not reproduce this history.
+
+**Model-free B70 checks.** Build `test-q4r-shared-gate` explicitly. Under the normal lead-only GPU
+protocol use `ONEAPI_DEVICE_SELECTOR=level_zero:0`, `GGML_SYCL_DISABLE_GRAPH=1`,
+`GGML_SYCL_KERNEL_PROFILE=1`, `GGML_SYCL_QUEUE_PROFILING=1` and `ZES_ENABLE_SYSMAN=1`. The
+[diagnostic](../../../tests/test-q4r-shared-gate.cpp) compares one graph with two separate submissions,
+not actual graph replay. Both runs returned **1** for unequal bits; `VALID` describes host health only.
+
+- No arguments (`lrfn-306433dbf6`, checksum-list prefix `e29f4b10f405`): the [shared gate](../../../src/models/qwen4exp.cpp#L1592)
+  gave `a8000000` fused vs `00000000` separate on 1,024 cancellation lanes. All 1,024 controls matched.
+  One fused, one multiply and one add were submitted. The extracted `k_mul_add_fused` compiled to `mad`
+  with icpx 2026.2.1 and offline `ocloc -device bmg`, versus `mul` then `add` with `#pragma clang fp contract(off)`.
+  Sources, flags and assembly: `nla0-ef4d793043` (`e630dba0be23`); use fresh scratch, not the archived paths.
+- `--rms` (`2szo-7fd5d7bb1c`, `05922817b0ef`): [scalar fused reduction](../../../ggml/src/ggml-sycl/norm.cpp#L595)
+  versus [aligned float4](../../../ggml/src/ggml-sycl/norm.cpp#L217) changed all four nonzero test lanes by
+  two ULPs in each of RMS+MUL 2048x4, 128x4, 256x16 and ADD+RMS 2048x4. All one-hot rows matched.
+  The profiler confirmed all four fusions and four separate RMS submissions.
+
+**The first changed dispatch need not change the numbers.** Pass `--shard` with the first v1.2 Q8_0
+GGUF to check just the 2,176-byte embedding row for token 5236. PLE begins at layer 1. Assuming the
+[coalesced F32 gather](../../../ggml/src/ggml-sycl/getrows.cpp#L2082), [four repeated streams](../../../src/models/qwen4exp.cpp#L546),
+1,024 work-items and the 32-lane XOR tree, both lower and upper bounds on the first RMS sum of squares
+are `3e92dd6a` for both paths. This allows grouping and optional FP32 rounding inside each work-item;
+it does not check `rsqrt`, gamma multiplication or the rejected device buffers. The next changed RMS
+is 128x32 before `linear_attn_out-0` and depends on recurrent state. Neither synthetic counterexample
+identifies the first live mismatch. Keep the exact history gate closed.
+
 ### Raw indexer pools: offline scheduler experiment only
 
 `LLAMA_QWEN4_PACK_KPOOL=1` selects a single-sequence Qwen4Exp experiment with KQV offload. Unset it
