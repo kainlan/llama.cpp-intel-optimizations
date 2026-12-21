@@ -2401,3 +2401,43 @@ would require speeding up **11.10%** of FFN MACs by 2× to reach
 the target: 2 × (1 − 2138.18/2240) × 25.419/20.823. Reject this
 affine-byte shortcut. This is not a bound on nonlinear coding,
 other prompts, or a schedule with different clocks.
+
+### 66. Can reciprocal binary shifts reduce switching? (zvoo)
+
+Try X/2 and 2W, or 2X and W/2, **after** half rounding. Require
+exact halves across all 512 rows and all columns sharing a scale,
+including both matrices for joint. Halving fails for odd unsigned
+magnitudes below 0x0800 (including the lowest normal binade).
+Doubling fails from 0x7800. Check boundary witnesses including zero,
+the two smallest subnormals, the lowest normal plus one ULP and
+32768. On §42's operands no doubling overflowed. All three §43
+zero counts matched. Host-only eligibility, not device parity.
+
+| Input | Channels permitting X/2 | K16 permitting X/2 | K256 permitting X/2 |
+|---|---:|---:|---:|
+| Joint | 328441/339456 | 12704/21216 | 2/1326 |
+| Down | 481979/1018368 | 95/63648 | 0/3978 |
+
+No K16 permits W/2, even restricting to just its even or odd
+channels. A fixed nonzero shift over an entire projection fails
+in either direction. Larger shifts cannot repair lost bits.
+
+For the remaining K16 choices, count differing activation bits
+between successive DPAS operands **within** each K16 in §57's
+source order. Per worker, four eight-row fragments repeat four
+times. Count 12 within-traversal and three wrap transitions;
+omit the K16 boundary. Count each input tile once, not once per
+output group. Independently check X/2 by a half round trip.
+
+| Input | Original flips | Shift every eligible K16 | Best per K16 | Best per channel |
+|---|---:|---:|---:|---:|
+| Joint | 4454660669 | 4421195288 | 4402964257 | 4368882961 |
+| Down | 13771444245 | 13771308980 | 13771297884 | 13729370629 |
+
+Even choosing X/2 or identity per channel with free hindsight
+saves only 1.93% and 0.31% on this proxy. It excludes weight
+switching, decisions, scaling and the cost of checking live
+inputs. It is not a power or frequency model. At unchanged
+§59 cycle cost even 2800 MHz projects to 143.80 ms for FFNs
+alone; §64 already rejects a clock-only solution for the full
+graph. Do not add data-dependent scaling or run a GPU trial.
