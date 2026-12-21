@@ -2014,3 +2014,25 @@ rounds, from first start through last end, divided by eight:
 All arms start with half activations. The faster joint launch does
 not prove graph adjacency. First test separate submissions: preserve
 the original consumer order and reuse one scratch slot.
+
+**Full model (zgaf, §12 B70 UD-Q4_K_XL).** Extend §50's scratch
+backend at the same point after activation conversion. For the two
+6656×256 AOS projections, require 4 MiB in the existing planned src0
+dequantization slot before submitting the leaves and merge. No new
+allocation, layout, queue or graph reorder. G31 code for the new
+kernels matched the single-matrix probe, and the other products and
+dual-output math were unchanged. The §13 differential capture admitted
+312 K/V products, with all 40 logit rows identical, 30 graph replays
+and no alias refusals. B50 Mistral and GPT-OSS and B70 Glimmer short
+answers passed without experimental launches. All guards VALID 0/0.
+
+One unprofiled run: **1773.76 PP512 / 33.42 TG128** (47.99% / 81.99%).
+288.65 ms per prompt, **115.50 ms over budget**. Load 2.17 at launch,
+peak host backing 10.81 GiB, 53/53 layers on device, graph replay
+engaged. Warm-up and prompt together used 208 K/V, 204 up/gate, 102
+down, 206 Q/attention gate and 102 O products. All 822 now expand
+weights in the kernel. The 208 src0 scratch uses are **partial sums**,
+not weight conversions. Peak demand 4096 KiB, capacity still 259584
+KiB; src1 used 822 times, no growth in either slot. The difference of
+3.31 ms from §50 is between single observations, not a paired estimate
+or sustained qualification. No production change.
