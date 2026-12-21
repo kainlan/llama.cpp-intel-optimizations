@@ -2524,3 +2524,39 @@ Across experiments: **33.378 ± 0.066 t/s** (sample SD), range
 flags clear averaged 33.355 ± 0.078 (33.230–33.423). This subset
 is not throttle-free (§64). Neither set establishes a sustained
 single-build baseline, an A/B gain, or PP512 qualification.
+
+### 69. Projection time in the actual joint graph (v1of)
+
+The §47 breakdown predates the joint, shared casts and parallel
+K/V leaves. Use the optional event capture in the §63 fixture.
+Both builds matched all five device text hashes. B70 Q4, VALID
+0/0, peak backing 10.73 GiB. All 40 logit rows exact. Projection
+counts, replay, scratch and alias gates passed. Read events only
+after ordinary logits readback. All 1392 intervals were positive,
+ordered and non-overlapping. Reject missing, extra, misplaced,
+relabelled, reversed or overlapping events and a too-short wall.
+
+Milliseconds per full batch. Sum includes all 464 events, including
+the K/V folds. Wall covers llama_process through logits readback.
+Outside excludes the span from first event start to last event end.
+
+| Start | Q + gate | K/V + folds | O | Joint | Down | Sum | Gaps | Outside | Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 23.98 | 2.96 | 14.67 | 113.89 | 66.81 | 222.30 | 137.49 | 42.17 | 401.96 |
+| 528 | 23.85 | 2.89 | 14.55 | 111.28 | 66.78 | 219.35 | 60.54 | 26.32 | 306.21 |
+| 1040 | 24.51 | 2.96 | 14.79 | 114.12 | 68.33 | 224.72 | 71.29 | 25.15 | 321.15 |
+
+The attention gate to O gaps include attention, gating and the O
+input cast. They totalled 121.65/44.73/55.12 ms. The first layer
+alone accounted for 95.48/3.59/3.22 ms; the respective medians
+over 51 layers were 0.529/0.830/1.035 ms. Do not charge the cold
+outlier to steady attention or call these intervals idle. O to
+Joint and Down to the next Q together took 15.56/15.52/15.87 ms,
+including residuals, norms and casts. All other gaps combined
+were below 0.30 ms per batch.
+
+Only the first row starts empty. None is an unprofiled benchmark.
+Even deleting everything outside the projection events leaves
+**222.30 ms** there. Joint plus down alone cost **180.69 ms**.
+These numbers confirm the FFN problem inside the graph, not just
+in §59's replay. Do not subtract them from §57's model wall.

@@ -61,13 +61,51 @@ def check(data: bytes, log: str) -> None:
             raise ValueError(f'wrong decode coverage: {pattern}')
 
 
+def projection_times(log: str) -> list[dict[str, int]]:
+    """Partition each process-to-logits interval, without comparing host and device epochs."""
+    records = [line.split() for line in log.splitlines() if line.startswith(('PP_WALL', 'PP_EVENT'))]
+    # Q, K leaves and fold, V leaves and fold, attention gate, O, joint, down.
+    order = 'QLFLFQOJD' * 51 + 'QLFLF'
+    if len(records) != 3 * (1 + len(order)):
+        raise ValueError('wrong number of profiling records')
+    rows = iter(records)
+    result = []
+    last = 0
+    for start in (0, 528, 1040):
+        tag, pos, duration = next(rows)
+        if (tag, pos) != ('PP_WALL', str(start)):
+            raise ValueError(f'wrong profiling batch at {start}')
+        totals: Counter[str] = Counter()
+        prev = ''
+        for kind in order:
+            tag, pos, name, begin_ns, end_ns = next(rows)
+            begin, end = int(begin_ns), int(end_ns)
+            if (tag, pos, name) != ('PP_EVENT', str(start), kind) or not 0 < begin < end or begin < last:
+                raise ValueError(f'wrong or overlapping event at {start}: {kind}')
+            if prev:
+                totals[prev + kind] += begin - last
+            totals[kind] += end - begin
+            prev, last = kind, end
+        wall = int(duration)
+        outside = wall - sum(totals.values())
+        if outside < 0:
+            raise ValueError(f'device span exceeds host interval at {start}')
+        result.append(dict(start=start, wall=wall, outside=outside, **totals))
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture', type=Path)
     parser.add_argument('log', type=Path)
+    parser.add_argument('--events', action='store_true', help='require the optional queue profiling records')
     args = parser.parse_args()
     try:
-        check(args.capture.read_bytes(), args.log.read_text(errors='replace'))
+        log = args.log.read_text(errors='replace')
+        check(args.capture.read_bytes(), log)
+        if args.events:
+            for row in projection_times(log):
+                print('ns:', ' '.join(f'{key}={value}' for key, value in row.items()))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print('40 exact rows; joint, K/V, graph replay, scratch and alias checks passed')

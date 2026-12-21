@@ -5,6 +5,7 @@
 #include <link.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -26,6 +27,11 @@ static void require(bool ok, const std::string & message) {
         throw std::runtime_error(message);
     }
 }
+
+#ifdef GLIMMER_CAPTURE_EVENTS
+extern "C" void glimmer_start_events();
+extern "C" void glimmer_finish_events(int start, long long wall_ns);
+#endif
 
 static int capture(const char * prompt_path, const char * output_path) {
     // One stream: 512 PP, 16 short singletons, 512+512+494 PP, 20 window singletons.
@@ -114,10 +120,22 @@ static int capture(const char * prompt_path, const char * output_path) {
                             llama_batch_ext_set_output_logits(batch.get(), idx, i == n - 1),
                         "cannot populate batch");
         }
+#ifdef GLIMMER_CAPTURE_EVENTS
+        if (n == 512) {
+            glimmer_start_events();
+        }
+        const auto begin = std::chrono::steady_clock::now();
+#endif
         const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
         require(rc == 0, "decode at " + std::to_string(start) + " returned " + std::to_string(rc));
         const float * logits = llama_get_logits_ith(ctx.get(), -1);
         require(logits, "missing logits");
+#ifdef GLIMMER_CAPTURE_EVENTS
+        if (n == 512) {
+            const auto wall = std::chrono::steady_clock::now() - begin;
+            glimmer_finish_events(start, std::chrono::duration_cast<std::chrono::nanoseconds>(wall).count());
+        }
+#endif
         start += n;
         const uint32_t pos = start - 1;
         for (int j = 0; j < nv; ++j) {

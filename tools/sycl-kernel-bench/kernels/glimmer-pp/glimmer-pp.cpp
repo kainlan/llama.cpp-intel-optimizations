@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <vector>
 
 namespace xmx2 {
 using namespace sycl::ext::intel::esimd;
@@ -375,6 +376,38 @@ template <int Pair> struct Fold {
 };
 }  // namespace xmx2
 
+#ifdef GLIMMER_CAPTURE_EVENTS
+// Only for the serial capture executable. No waits in the submission path.
+namespace {
+struct Projection {
+    char        kind;
+    sycl::event event;
+};
+
+constexpr size_t        projections = 51 * 9 + 5;
+std::vector<Projection> pending;
+}  // namespace
+
+extern "C" void glimmer_start_events() {
+    pending.reserve(projections);
+}
+
+extern "C" void glimmer_finish_events(int start, long long wall_ns) {
+    if (pending.size() != projections) {
+        throw std::runtime_error("unexpected Glimmer event count");
+    }
+    fprintf(stderr, "PP_WALL %d %lld\n", start, wall_ns);
+    for (const auto & p : pending) {
+        using namespace sycl::info::event_profiling;
+        const auto begin = p.event.get_profiling_info<command_start>();
+        const auto end   = p.event.get_profiling_info<command_end>();
+        fprintf(stderr, "PP_EVENT %d %c %llu %llu\n", start, p.kind, (unsigned long long) begin,
+                (unsigned long long) end);
+    }
+    pending.clear();
+}
+#endif
+
 namespace {
 struct Report {
     std::atomic<unsigned> up{ 0 }, down{ 0 }, qg{ 0 }, o{ 0 };
@@ -419,11 +452,14 @@ extern "C" void glimmer_joint_swiglu(void *       queue,
          63)) {
         throw std::runtime_error("unsupported Glimmer joint input");
     }
-    q.parallel_for(
+    auto done = q.parallel_for(
         sycl::nd_range<1>(624 * 16, 16),
         xmx2::Joint<4, 4, 16, 2, 3, false>{ static_cast<const uint32_t *>(wu), up_prefix,
                                             static_cast<sycl::half *>(down_input), static_cast<const uint32_t *>(w),
                                             static_cast<const uint32_t *>(a), prefix, nullptr, 6656, 19968 });
+#ifdef GLIMMER_CAPTURE_EVENTS
+    pending.push_back({ 'J', done });
+#endif
     ++report.joint;
     report.up += 2;
 }
@@ -452,9 +488,13 @@ sycl::event glimmer_project_kv(sycl::queue & queue, const void * w, const void *
         throw std::runtime_error("unsupported Glimmer KV input");
     }
     auto * leaves = static_cast<float *>(scratch);
-    q.parallel_for(sycl::nd_range<1>(32 * 16, 16),
-                   xmx2::KV<0>{ static_cast<const uint32_t *>(w), nullptr, static_cast<const uint32_t *>(a), leaves });
-    auto done = q.parallel_for(sycl::nd_range<1>(1024, 8), xmx2::Fold<0>{ leaves, out, nullptr });
+    auto   leaf = q.parallel_for(sycl::nd_range<1>(32 * 16, 16), xmx2::KV<0>{ static_cast<const uint32_t *>(w), nullptr,
+                                                                              static_cast<const uint32_t *>(a), leaves });
+    auto   done = q.parallel_for(sycl::nd_range<1>(1024, 8), xmx2::Fold<0>{ leaves, out, nullptr });
+#ifdef GLIMMER_CAPTURE_EVENTS
+    pending.push_back({ 'L', leaf });
+    pending.push_back({ 'F', done });
+#endif
     ++report.kv;
     return done;
 }
@@ -472,6 +512,9 @@ sycl::event glimmer_project(sycl::queue & queue, const void * w, const void * a,
     }
     auto done =
         xmx2::submit<4, 4, 16, 2, 3>(q, static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), o, k, n);
+#ifdef GLIMMER_CAPTURE_EVENTS
+    pending.push_back({ n == 4096 ? 'Q' : k == 4096 ? 'O' : k == 6656 ? 'U' : 'D', done });
+#endif
     ++(n == 4096 ? report.qg : k == 4096 ? report.o : k == 6656 ? report.up : report.down);
     return done;
 }

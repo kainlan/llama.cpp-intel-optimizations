@@ -167,3 +167,24 @@ alone does not show that the overlay ran: require 153 joint calls,
 and 30 replays. Do not time a build that fails this check or any of
 the three short controls in section 57. Do not leave graph diagnostics
 on for timing.
+
+## Optional projection profile (section 69)
+
+For a separate **capture only** build, add `-DGLIMMER_CAPTURE_EVENTS`
+to both the diagnostic DSO and capture compiler commands. Append
+`"$D/libexperiment.so"` to the capture link line. Recheck the five
+device text hashes and loader paths. Use only this serial capture
+client with the instrumented library, not a server or benchmark.
+Also set `GGML_SYCL_QUEUE_PROFILING=1` for the guarded capture above.
+Pass `--events` to the offline checker. A missing batch, wrong order,
+overlap or negative outside time rejects the profile.
+
+Each row reports nanoseconds except for the start token index.
+Single letters are kernel durations: Q includes the attention gate,
+L and F are K/V leaves and folds, O is attention output, J is the
+joint gate/up/SwiGLU kernel and D is down. Pairs are summed gaps
+from the end of one event to the start of the next, **not idle
+time**. Outside is process-to-logits wall time minus the first-to-last
+device span. The host queries events after ordinary logits readback.
+These instrumented batches include cold costs and different KV
+lengths; they do not replace the unprofiled PP512 benchmark.
