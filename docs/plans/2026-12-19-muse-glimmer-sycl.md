@@ -1900,3 +1900,23 @@ One unprofiled run: 102 pairs across warm-up and prompt,
 0 to 1, launch load 3.14. Only 1.41 ms below §46 in separate runs;
 not a confirmed incremental win. Still 118.80 ms over budget.
 No production change or sustained claim.
+
+### 51. Split only the final eight down groups (15a6, synthetic)
+
+Keep 96 groups of 512 × 64 using §46's exact kernel text. In a second
+launch cover columns 6144–6655 with eight more such groups, 16 groups
+of 256 × 64 or 32 groups of 128 × 64. Use 16, eight or four workers
+respectively. The smaller groups refill all weight fragments after
+the compute loop rather than using the eight early producers. Keep
+each original K32 split. No spills. Parity and timed binaries have
+identical device code. All 132,907,008 expanded halves and 3,407,872
+output floats matched, with guards; removing cuts changed 1,830,783
+outputs.
+
+Use §37's eight-call trains. Include the internal gap between launches
+in every split sample. Both guards VALID 0/0. Median µs per product:
+**1277.32 single**, 1747.42 two launches at original height, 1778.65
+with the half-height tail, 1944.26 with the quarter-height tail. Zero
+wins out of 12 against single for each alternative. Even the unchanged
+height lost; do not attribute the whole loss to repeated expansion.
+Reject the two-launch tail.
