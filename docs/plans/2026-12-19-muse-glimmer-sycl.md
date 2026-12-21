@@ -2214,3 +2214,33 @@ more elementwise kernels alone nor perfectly balancing the same
 groups at the §42 clock would suffice under these assumptions.
 The next matrix schedule needs both a cycle count and observed clocks;
 no change to hardware limits or acceptance targets.
+
+### 59. One continuous dependent train (gl8s, B70 Q4)
+
+Use §42's 51 distinct real inputs and 153 matrices with the measured
+§57 Joint and Reuse device sections. Run the first 24 FFNs, poison
+all outputs again, then submit the complete train on one in-order
+queue. Each down consumes the preceding joint result; the next FFN
+starts from its captured norm. Check all half inputs, down outputs,
+untouched F32 SwiGLU storage and guards after the last event. All
+exact. The 102 event intervals were ordered and did not overlap.
+
+| Device span | Joint | Down | Gaps | Host span | Useful TFLOP/s |
+|---:|---:|---:|---:|---:|---:|
+| 178.314 ms | 108.904 ms | 69.366 ms | 0.044 ms | 178.364 ms | 116.78 |
+
+Read frequency and throttle status as in §39. VALID 0/0, yet 17/75
+interior samples flagged throttling, mean 2258 MHz. Neither frequency
+nor power settings changed. This is **not** §57's eight-set rotating
+experiment; do not treat the difference as a speedup or subtract the
+train from model wall time.
+
+At that sampled mean the 832-panel schedule would need **153.92 ms**
+at perfect issue against §32's optimistic 148.11 ms allowance. With
+perfect division, 140.70 ms. Conversely, keeping the estimated cycle
+cost (178.314 ms × 2258.27 MHz ≈ 402.68 million cycles) at 2800 MHz
+would take **143.81 ms**. Even with all other counted work at §58's
+whole-group peak (26.84 ms), that leaves only **2.50 ms**, less than
+the 5.95 ms serial traffic scenario. These are sensitivity estimates,
+not cycle counters, clock limits, or proof of impossibility. The gaps
+between these launches are not the missing 97 ms.
