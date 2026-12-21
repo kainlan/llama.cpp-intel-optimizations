@@ -2438,6 +2438,54 @@ Even choosing X/2 or identity per channel with free hindsight
 saves only 1.93% and 0.31% on this proxy. It excludes weight
 switching, decisions, scaling and the cost of checking live
 inputs. It is not a power or frequency model. At unchanged
-§59 cycle cost even 2800 MHz projects to 143.80 ms for FFNs
+§59 cycle cost even 2800 MHz projects to 143.81 ms for FFNs
 alone; §64 already rejects a clock-only solution for the full
 graph. Do not add data-dependent scaling or run a GPU trial.
+
+### 67. Ordered down checkpoints without repeating expansion (8hmg)
+
+Keep all 512 rows of each 64-column tile together. Divide some
+tiles across two in-order launches. Write the FP32 accumulator
+to its own output and load it **as the accumulator** in the next
+launch. Choose tiles where both row halves have their §36 cut
+strictly after the checkpoint, so neither needs output to hold a
+live prefix yet. Never add a separately summed tail. No new weight
+expansions, arithmetic cuts, host waits or additional storage.
+
+Two ideal assignments, measured in K256 panels. A slot processes
+one group at a time. These are packings, not claims about SYCL
+group placement, occupancy or attainable bandwidth.
+
+- **32 full-rate slots:** run 32 prefixes of 20 panels. Then eight
+  slots run four continuations of 58 each, and 24 slots run three
+  untouched tiles of 78 each. Cost 20 + 234 = **254**, attaining
+  ceil(104 × 78 / 32). Compare 312 without checkpoints.
+- **64 half-rate slots:** 20 slots run three 26-panel prefixes
+  each, 44 run one untouched tile each. Then 60 slots finish the
+  remaining 52 panels. Cost 2 × (78 + 52) = **260** vs 312.
+  Both assignments have 72 eligible tiles. The §33 timings suggest
+  considering this second case rather than assuming one group/core.
+
+For two phases with a uniform checkpoint and all untouched tiles in
+the mixed phase, each migration costs 256 KiB of logical traffic.
+With 32 slots, to beat 312, a slot taking four tiles must have at
+least two migrated: one merely saves the length of the other phase.
+More generally a slot taking 3 + r tiles for positive r needs at
+least r + 1 migrated (each piece saves less than 78 panels, and
+one saving is cancelled by the other phase). Thus at least nine
+migrations, not necessarily sufficient. With 64 slots at least 41
+must migrate: 64 untouched tiles occupy every slot for 78 panels
+and adding even one fragment then costs at least the original total
+across both phases. The witnesses above cost 8 and 15 MiB per layer.
+
+The offline `check-split.cpp` checks phase coverage, slot capacity,
+both row cuts and a rounding counterexample. Dropping the second
+row check, restarting instead of continuing, and shortening the
+20-panel prefix by one each failed. No device test. Across 51 layers
+at 2800 MHz and perfect issue these packings reduce §58 by 8.65
+and 7.76 ms before checkpoint costs (0.70 and 1.32 ms if streamed
+serially at 608 GB/s). Even the first still requires 2302 MHz
+for all prompt MACs at perfect issue. Scaling only §59 down by
+254/312 leaves **165.38 ms** for the FFN kernels vs 148.11 ms.
+Balancing alone fails the screen; retain the assignments for a
+different compute path rather than timing a standalone migration.

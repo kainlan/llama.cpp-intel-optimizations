@@ -75,7 +75,57 @@ static void check_kv() {
     puts("K/V: 8 contiguous K832 leaves, reverse fold differs");
 }
 
+// A checkpoint is a continuation of the original DPAS chain, not a new
+// reduction leaf. Reuse output only while neither half has saved a split.
+static void check_down_checkpoint(int slots, int checkpoint, int count, int expected_eligible) {
+    constexpr int panels = 19968 / 256;
+    int           tiles[104], n = 0, eligible = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int col = 0; col < 6656; col += 64) {
+            const bool safe = glimmer_split(19968, 6656, 0, col) > checkpoint * 256 &&
+                              glimmer_split(19968, 6656, 256, col) > checkpoint * 256;
+            if (safe == (pass == 0)) {
+                tiles[n++] = col / 64;
+                eligible += safe;
+            }
+        }
+    }
+    check_condition(n == 104 && eligible == expected_eligible && count <= eligible && count <= slots);
+
+    // 32 slots: run the prefixes alone, then mix continuations and full tiles.
+    // 64 half-rate slots: mix prefixes and full tiles first, then resume.
+    const bool prefix_only = slots == 32;
+    const int  mixed       = prefix_only ? panels - checkpoint : checkpoint;
+    const int  alone       = panels - mixed;
+    const int  per_slot    = prefix_only ? 4 : 3;
+    const int  whole       = prefix_only ? 3 : 1;
+    check_condition(count > 0 && count % per_slot == 0 && (n - count) % whole == 0);
+    check_condition(count / per_slot + (104 - count) / whole == slots);
+    check_condition(per_slot * mixed <= whole * panels);
+    check_condition((alone + whole * panels) * (slots / 32) == (prefix_only ? 254 : 260));
+
+    int next[104] = {};
+    for (int phase = 0; phase < 2; ++phase) {
+        const bool single = (phase == 0) == prefix_only;
+        for (int i = 0; i < (single ? count : n); ++i) {
+            int & pos = next[tiles[i]];
+            check_condition(pos == (phase == 1 && i < count ? checkpoint : 0));
+            pos += i < count ? (single ? alone : mixed) : panels;
+        }
+    }
+    for (int pos : next) {
+        check_condition(pos == panels);
+    }
+    // Counterexample to reducing from zero on resume and adding the checkpoint later.
+    volatile float saved = 0x1p24f;
+    volatile float unit  = 1.f;
+    check_condition((saved + unit) - saved == 0.f && saved + (unit - saved) == 1.f);
+    printf("Down: %d slots, %d ordered checkpoints at K%d, reassociation differs\n", slots, count, 256 * checkpoint);
+}
+
 int main() {
+    check_down_checkpoint(32, 20, 32, 72);
+    check_down_checkpoint(64, 26, 60, 72);
     check_kv();
     check<6656, 19968>(cuts6656);
     check<19968, 6656>(cuts19968);
