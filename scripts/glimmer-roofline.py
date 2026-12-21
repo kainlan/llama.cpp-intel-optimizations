@@ -251,6 +251,37 @@ def serial_fused_screen(budget, gbps, cores, max_mhz):
     }
 
 
+def b70_token_strips():
+    """Arithmetic-only schedule screen. Each strip reuses the original row's K cuts.
+
+    Complete Q, gate and causal attention before O. In the pipeline, run O on
+    strip zero, gate/up for that strip, then its down alongside the next O,
+    and so on. Finish the last down before the next layer. Serial instead
+    launches all strips together for each product, without mixing products.
+    """
+    cores, mhz = XE2['B70']
+    groups = EMBED // 64
+    # A mixed stage has 104 O and 104 down groups. Some core must take
+    # at least four down. That lower bound is attainable: 20 cores take
+    # four down each, 12 take two down plus up to nine O (108 slots).
+    pair = math.ceil(groups / cores) * (FFN // 256)
+    per_strip = 2 * math.ceil((FFN // 64) / cores) * (EMBED // 256)
+    edges = math.ceil(groups / cores) * ((HEADS * DIM + FFN) // 256)
+    q_gate = (2 * LAYERS - 1) * ((HEADS * DIM // 64) // cores) * (EMBED // 256)
+    rows = []
+    for strips in (1, 2, 4):
+        serial = math.ceil(groups * strips / cores) * ((HEADS * DIM + FFN) // 256)
+        serial += 2 * math.ceil((FFN // 64) * strips / cores) * (EMBED // 256)
+        pipeline = edges + (strips - 1) * pair + strips * per_strip
+        ms = 2 * 512 * 64 * 256 / (FP16_OPS_PER_CORE_CYCLE * mhz * 1000)
+        rows.append({
+            'strips': strips,
+            'serial_ms': (q_gate + (LAYERS - 1) * serial / strips) * ms,
+            'pipeline_ms': (q_gate + (LAYERS - 1) * pipeline / strips) * ms,
+        })
+    return rows
+
+
 def report(path, cards):
     weights = read_weights(path)
     result = {'file': str(path), 'weights': weights}
@@ -267,6 +298,8 @@ def report(path, cards):
                     work[card]['serial_ffn_512x64_k256'] = serial_ffn_screen(
                         budget['full_ffn_block_budget_ms'], *XE2[card])
                     work[card]['serial_fused_512x64_k256'] = serial_fused_screen(budget, gbps, *XE2[card])
+                if card == 'B70':
+                    work[card]['token_strips_64_k256'] = b70_token_strips()
             if int8 is not None:
                 # Distinct arithmetic comparison only; do not price SDPA as INT8.
                 work[card]['int8_TOPS'] = int8
@@ -378,6 +411,22 @@ class SelfTest(unittest.TestCase):
         even = serial_fused_screen(budget, 608, 8, 2800)
         self.assertAlmostEqual(even['whole_group_peak_ms'], 2 * s['mac'] / (45.8752 * 1e9))
         self.assertEqual(even['swiglu_ms_at_peak'], s['swiglu_ms_at_peak'])
+
+    def test_b70_token_strips(self):
+        # Verify the packing witness before using the mixed-stage floor.
+        self.assertEqual(XE2['B70'][0], 20 + 12)
+        self.assertEqual(EMBED // 64, 20 * 4 + 12 * 2)
+        self.assertGreaterEqual(12 * 9, EMBED // 64)
+        self.assertLessEqual(2 * FFN + 9 * HEADS * DIM, 4 * FFN)
+        rows = b70_token_strips()
+        self.assertEqual([r['strips'] for r in rows], [1, 2, 4])
+        self.assertAlmostEqual(rows[0]['serial_ms'], 149.3635657143)
+        self.assertAlmostEqual(rows[1]['serial_ms'], 142.3506285714)
+        self.assertAlmostEqual(rows[2]['serial_ms'], 136.9044114286)
+        self.assertAlmostEqual(rows[1]['pipeline_ms'], 144.5888)
+        self.assertAlmostEqual(rows[2]['pipeline_ms'], 142.2014171429)
+        for row in rows:
+            self.assertLessEqual(row['serial_ms'], row['pipeline_ms'])
 
     def test_q8(self):
         for t in self.tensors:

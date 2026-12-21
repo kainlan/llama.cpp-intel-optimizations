@@ -1841,3 +1841,33 @@ Both fused variants won 12/12 against separate. The control reproduces
 the scalar operations, not the backend's conversion launch geometry.
 No model throughput claim. Keep both outputs in the graph trial:
 the half-only result does not prove the F32 graph value is disposable.
+
+### 49. Could independent row strips fill the O and down tails? (ju9a)
+
+The mixed FFN experiment in §42 violated data dependencies. Instead
+finish causal attention for all rows, then split rows of O and the
+FFN into equal strips. Use each original row's K walk. After O and
+gate/up for strip zero, down for that strip can run alongside O for
+the next. Repeat, then drain the last down before the next layer.
+Keep Q and the attention gate full-width. Charge no time for other
+work or strip boundaries. The comparison schedule keeps products
+separate but launches all strips together for each product.
+
+Each mixed stage has 104 O groups at 16 K256 panels and 104 down
+groups at 78. At least one core must take four down, hence 312
+panels. That packing fits: 20 cores each take four down, the other
+12 take two down and up to nine O each (108 slots). This is a
+balanced assignment, not a promise about the hardware scheduler.
+
+| Rows per strip | Separate products, ms | Mixed O/down pipeline, ms |
+|---:|---:|---:|
+| 512 | 149.36 | 149.36 |
+| 256 | 142.35 | 144.59 |
+| 128 | 136.90 | 142.20 |
+
+See `token_strips_64_k256` in the B70 report. These are ideal
+arithmetic costs at 2800 MHz, not timings. Four strips already make
+each separate group count divisible by 32. The pipeline loses that
+advantage on gate/up and pays for two edge stages. Do not implement
+this pipeline for balancing alone. Separate strips still duplicate
+weight expansion; §36 found a large penalty from doing so.
