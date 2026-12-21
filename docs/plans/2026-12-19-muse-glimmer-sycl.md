@@ -1506,3 +1506,47 @@ sample mean is below the necessary clock for the native schedule;
 at 2305 MHz even ideal DPAS would take 150.8 ms. The readings are not
 cycle counters or proof of a fixed frequency cap. Endpoint throttle
 flags alone missed in-run throttling. No clock or power settings changed.
+
+### 40. Reverse the operand path or hide the load dependencies?
+
+Two independent reviews agreed to test sharing activations first,
+then isolate operand readiness on the faster schedule. B70, §37
+protocol, guarded parity and timing VALID 0/0, no scratch.
+
+**w194:** keep 32768 outputs per workgroup but assign 128 rows × 256
+columns. Sixteen workers each unpack 16 columns into registers for
+128 rows, and share the activations via two K128 banks in 64 KiB.
+This quarters logical global activation reads but quadruples weight
+expansion. Per group per K256, logical SLM bytes including writes
+double from 557056 to 1114112. Both operand audits and every oneDNN
+output comparison passed. Staging the next panel early on half,
+all or none of the workers gave **235.59, 234.40 and 222.38 ms**
+projected vs 175.21 ms for the §37 byte kernel. Reject.
+
+**okrb:** return to the §37 byte schedule. Use 64 down groups at
+native pitch (first 4096 columns). Each K256 step across those groups
+has a proportional budget of 2 × 9773.21 / 2800 = **6.981 µs** if all
+832 panels in §39 cost the same per core. Divide the eight-call mean
+by 78 panels and take medians over 12 rounds.
+
+| DPAS operands | Measured work | µs per K256 |
+|---|---|---:|
+| Real | Original | 8.458 |
+| Real | Also checksum one word from each activation and SLM load | 9.673 |
+| Register constants | Retain reads and same checksum | 8.031 |
+| Register constants | Omit activation and SLM reads and checksum | 6.797 |
+
+Only the first two rows compute the actual matrix product. Check
+those against oneDNN; for the last two seed 16 distinct accumulator
+chains and check exact sums for constant 0.5 × 0.125 operands.
+Compare all 1024 worker checksums between the middle two arms and
+check output holes and guards. Disassembly confirms 32 DPAS, eight
+512-byte SLM reads and one K32 activation load in the mixed loop,
+with a single repeated register operand pair. Even the last row
+retains global Q4 reads, expansion, SLM writes and barriers.
+
+Only dropping reads passed this proportional screen. The checksum
+has a material cost and the independent operands change scheduling.
+Do not subtract the overhead as if it were constant or interpret
+these controls as an architectural minimum. Neither review found
+a basis for lowering the peak target or promoting a prefill route.
