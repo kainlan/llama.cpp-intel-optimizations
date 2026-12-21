@@ -1987,3 +1987,30 @@ output comparisons, negative controls and guards. VALID 0/0 twice.
 The new group's K32 barriers and K64 expansion schedule already lost
 all 12 rounds on both products with private reads. Sharing added cost
 on top. Reject this design; the test does not isolate barrier cost.
+
+### 54. Parallel K832 leaves for K and V (jloe)
+
+Use the §38 ordering, **not** the four-shape cut formula. For each
+512×256 output, launch four 64-column groups per leaf. Each group
+owns all 512 rows, expands the four intersecting K256 panels and
+consumes only the 26 K32 steps inside its leaf. The next kernel folds
+eight FP32 partials left to right. One output needs 4 MiB of partials;
+a simultaneous pair needs 8 MiB. All submissions use one in-order
+queue. No atomics or cross-group synchronization inside a kernel.
+
+B70 synthetic, independent Q4_K matrices sharing an activation. Two
+full expansion audits, repeated oneDNN reference, guard words, host
+refold and all 2,097,152 output floats per eight-pair train passed.
+Reversing the fold changed 1,278,736 results. Identical parity/timed
+device code, no spills. Both guards VALID 0/0. Medians of 12 balanced
+rounds, from first start through last end, divided by eight:
+
+| Per K/V pair | µs | Wins vs oneDNN |
+|---|---:|---:|
+| Two deterministic oneDNN products, already expanded | 68.89 | — |
+| Separate K and V, including expansion and merges | 62.38 | 11/12 |
+| Joint launch and joint merge | 50.63 | 12/12 |
+
+All arms start with half activations. The faster joint launch does
+not prove graph adjacency. First test separate submissions: preserve
+the original consumer order and reuse one scratch slot.
