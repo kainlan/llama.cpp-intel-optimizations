@@ -2285,7 +2285,28 @@ The smaller SLM reservation is verified, actual occupancy is not.
 | 512×32 | 208 | 108.90 | 103.90 | 212.84 | 2255 | 18/93 | 479.89 |
 
 §59 checks passed in order, VALID 0/0. A concurrent ffmpeg process
-targeted renderD128. Treat as a single diagnostic comparison, not a
+targeted renderD128 (iGPU, not B70). Treat as a diagnostic, not a
 clean baseline. The unchanged joint times were within 1 ms of the
 control, but even perfect group division (416/32) lost over 24 ms
 on down. Reject both before integration.
+
+### 62. Split activation messages in Joint (qqln)
+
+Use the §59 train with unchanged down. Issue two 1 KiB activation
+loads instead of one 2 KiB load. The row split retains each K32
+fragment across all four column strips. The K split uses each K16
+fragment for all 32 rows. Inspect the G31 loop: the control loads
+activations before the eight SLM reads. Both alternatives issue
+all eight SLM reads first. The row split issues both activation
+loads before the first DPAS. The K split delays the second load
+until after eight DPAS. All three have 32 DPAS and no scratch.
+
+| Activation per message | Joint ms | Down ms | Span ms | Mean MHz | Flagged samples | Estimated Mcycles |
+|---|---:|---:|---:|---:|---:|---:|
+| §57 32×K32 | 109.58 | 69.72 | 179.34 | 2242 | 19/77 | 402.05 |
+| 16×K32 | 111.78 | 69.91 | 181.74 | 2218 | 14/76 | 403.13 |
+| 32×K16 | 128.18 | 70.73 | 198.96 | 2192 | 43/86 | 436.13 |
+
+All exact, VALID 0/0. No evidence of a gain for the row split;
+delaying the second K16 load lost over 18 ms on Joint. Single
+observations. Retain §57, no model timing or production change.
