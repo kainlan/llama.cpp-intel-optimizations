@@ -121,6 +121,16 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
         int pitch = N / (J * 16);
         int col = (g % pitch) * J * 16, row = (g / pitch * Workers + tid) * 8 * M;
         int cut = glimmer_split(K, N, row, col);
+        project<false>(tid, row, col, cut, 0);
+    }
+
+    template <bool leaf> ESIMD_INLINE void project(int tid, int row, int col, int cut, int index) const {
+        const glimmer_kv_leaf span(index);
+        const int             first = leaf ? span.first : 0;
+        // Keep K / 256 at the loop and producer tests. Hoisting the common
+        // limit changes register allocation in the measured non-leaf kernel.
+        const int             limit = span.limit;
+
         Acc c[M][J];
 #pragma unroll
         for (int i = 0; i < M; ++i) {
@@ -129,9 +139,9 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
                 c[i][j] = 0.f;
             }
         }
-        fill(0, tid, col);
+        fill(first, tid, col);
 #pragma nounroll
-        for (int ib = 0; ib < K / 256; ++ib) {
+        for (int ib = first; ib < (leaf ? limit : K / 256); ++ib) {
             constexpr int count = 2;
             Src           header[count], words[count];
             const int     pitchw = 144 * (K / 256);
@@ -139,7 +149,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
             // Publish this bank and finish all reads before reusing the other bank.
             fence<fence_mask::global_coherent_fence | fence_mask::local_barrier>();
             xe::split_barrier<xe::split_barrier_action::signal>();
-            if (ib + 1 < K / 256 && early) {
+            if (ib + 1 < (leaf ? limit : K / 256) && early) {
 #pragma unroll
                 for (int h = 0; h < count; ++h) {
                     int y     = col + 32 * h + 16 * side(tid);
@@ -149,7 +159,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
                 }
             }
             xe::split_barrier<xe::split_barrier_action::wait>();
-            if (ib + 1 < K / 256 && early) {
+            if (ib + 1 < (leaf ? limit : K / 256) && early) {
 #pragma unroll
                 for (int h = 0; h < count; ++h) {
                     unpack(header[h], words[h], ib + 1, tid, h * 2 * bank);
@@ -159,9 +169,9 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
             // the output tile, accumulate the suffix from zero, then add once.
             int split = cut / 16 - ib * 16;
 #pragma nounroll
-            for (int start = 0; start < 16;) {
-                bool partial = cut < K && split > start && split <= 16;
-                int  end     = partial ? split : 16;
+            for (int start = leaf ? span.start(ib) : 0; start < 16;) {
+                bool partial = !leaf && cut < K && split > start && split <= 16;
+                int  end     = leaf ? span.end(ib) : (partial ? split : 16);
 #pragma nounroll
                 for (int t = start; t < end; t += Step) {
                     simd<U, 256 * Step> raw[M / 4];
@@ -207,9 +217,12 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
                         c[i][j].template bit_cast_view<U>() &= partial ? 0u : ~0u;
                     }
                 }
+                if constexpr (leaf) {
+                    break;
+                }
                 start = end;
             }
-            if (ib + 1 < K / 256 && !early) {
+            if (ib + 1 < (leaf ? limit : K / 256) && !early) {
                 fill(ib + 1, tid, col);
             }
         }
@@ -217,7 +230,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
         for (int i = 0; i < M; ++i) {
 #pragma unroll
             for (int j = 0; j < J; ++j) {
-                if (cut < K) {
+                if (!leaf && cut < K) {
                     c[i][j] += load_2d<float, 16, 8>(out, 4 * N - 1, 511, 4 * N - 1, col + 16 * j, row + 8 * i);
                 }
                 store_2d<float, 16, 8>(out, 4 * N - 1, 511, 4 * N - 1, col + 16 * j, row + 8 * i, c[i][j]);
@@ -233,17 +246,61 @@ sycl::event submit(sycl::queue & q, const U * w, const U * a, float * out, int K
     return q.parallel_for(sycl::nd_range<1>((N / 16 / J) * (512 / M / 8), Workers),
                           Reuse<M, J, Workers, Step, Mode>{ w, a, out, nullptr, K, N });
 }
+
+// One matrix per invocation, no graph or allocator assumptions. The unused
+// second pointers retain the argument offsets of the paired diagnostic.
+template <int Pair> struct KV {
+    static_assert(Pair == 0);
+    const U *w, *reserved, *a;
+    float *  leaves;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<4 * bank>();
+        int                   tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int                   leaf = g / 4, col = (g % 4) * 64;
+        Reuse<4, 4, 16, 2, 3> tile{ w, a, leaves + leaf * 512 * 256, nullptr, 6656, 256 };
+        tile.project<true>(tid, tid * 32, col, 6656, leaf);
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+template <int Pair> struct Fold {
+    static_assert(Pair == 0);
+    const float * leaves;
+    float *       out, *reserved;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int stride = 512 * 256;
+        const int     id     = it.get_global_linear_id() * 128;
+        // The single-matrix launch covers exactly one stride (matrix == 0).
+        // Preserve the paired probe's address math for the ISA comparison.
+        const int     matrix = id / stride, idx = id % stride;
+        const auto *  src = leaves + matrix * 8 * stride + idx;
+        auto          v   = block_load<float, 128>(src);
+#pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            v += block_load<float, 128>(src + i * stride);
+        }
+        block_store<float, 128>((matrix ? reserved : out) + idx, v);
+    }
+};
 }  // namespace xmx2
 
 namespace {
 struct Report {
     std::atomic<unsigned> up{ 0 }, down{ 0 }, qg{ 0 }, o{ 0 };
 
-    ~Report() { fprintf(stderr, "U5WR gate_up=%u down=%u qg=%u o=%u\n", up.load(), down.load(), qg.load(), o.load()); }
+    std::atomic<unsigned> kv{ 0 };
+
+    ~Report() {
+        fprintf(stderr, "ZGAF kv=%u\n", kv.load());
+        fprintf(stderr, "U5WR gate_up=%u down=%u qg=%u o=%u\n", up.load(), down.load(), qg.load(), o.load());
+    }
 } report;
 }  // namespace
 
-extern "C" void glimmer_pp_experiment(void * queue, const void * w, const void * a, float * o, int k, int n) {
+static sycl::queue & checked_queue(void * queue) {
     if (!queue) {
         throw std::runtime_error("missing Glimmer PP queue");
     }
@@ -253,13 +310,30 @@ extern "C" void glimmer_pp_experiment(void * queue, const void * w, const void *
                            device.get_info<sycl::info::device::driver_version>() == "1.18.40734+11" &&
                            device.get_backend() == sycl::backend::ext_oneapi_level_zero &&
                            std::getenv("GLIMMER_R0NK") && !std::strcmp(std::getenv("GLIMMER_R0NK"), "guarded");
+    if (!ok || !q.is_in_order() || device != q.get_device()) {
+        throw std::runtime_error("unexpected device");
+    }
+    return q;
+}
+
+extern "C" void glimmer_kv(void * queue, const void * w, const void * a, void * scratch, float * out) {
+    auto & q = checked_queue(queue);
+    if (!w || !a || !scratch || !out || ((uintptr_t(w) | uintptr_t(a) | uintptr_t(scratch) | uintptr_t(out)) & 63)) {
+        throw std::runtime_error("unsupported Glimmer KV input");
+    }
+    auto * leaves = static_cast<float *>(scratch);
+    q.parallel_for(sycl::nd_range<1>(32 * 16, 16),
+                   xmx2::KV<0>{ static_cast<const uint32_t *>(w), nullptr, static_cast<const uint32_t *>(a), leaves });
+    q.parallel_for(sycl::nd_range<1>(1024, 8), xmx2::Fold<0>{ leaves, out, nullptr });
+    ++report.kv;
+}
+
+extern "C" void glimmer_pp_experiment(void * queue, const void * w, const void * a, float * o, int k, int n) {
+    auto &     q         = checked_queue(queue);
     const bool ffn       = (k == 6656 && n == 19968) || (k == 19968 && n == 6656);
     const bool attention = (k == 6656 && n == 4096) || (k == 4096 && n == 6656);
     if (!(ffn || attention) || !w || !a || !o || ((uintptr_t(w) | uintptr_t(a) | uintptr_t(o)) & 63)) {
         throw std::runtime_error("unsupported Glimmer PP input");
-    }
-    if (!ok || !q.is_in_order() || device != q.get_device()) {
-        throw std::runtime_error("unexpected device");
     }
     xmx2::submit<4, 4, 16, 2, 3>(q, static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), o, k, n);
     ++(n == 4096 ? report.qg : k == 4096 ? report.o : k == 6656 ? report.up : report.down);

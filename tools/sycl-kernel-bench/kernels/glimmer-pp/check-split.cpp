@@ -48,7 +48,34 @@ template <int K, int N, int L> void check(const int (&map)[L]) {
     check_condition(!errors && cuts == 31 && negative);
 }
 
+static void check_kv() {
+    int next = 0;
+    for (int leaf = 0; leaf < 8; ++leaf) {
+        const glimmer_kv_leaf span(leaf);
+        check_condition(span.limit - span.first == 4);
+        for (int ib = span.first; ib < span.limit; ++ib) {
+            const int start = span.start(ib), end = span.end(ib);
+            check_condition(start >= 0 && start < end && end <= 16 && !(start % 2) && !(end % 2));
+            for (int t = start; t < end; t += 2) {
+                check_condition(ib * 256 + t * 16 == next);
+                next += 32;
+            }
+        }
+        check_condition(next == (leaf + 1) * 832);
+    }
+    // FP32 addition order matters even when there are only three nonzero leaves.
+    const float v[8]    = { 0x1p24f, 1.f, -0x1p24f };
+    float       forward = v[0], reverse = v[7];
+    for (int i = 1; i < 8; ++i) {
+        forward += v[i];
+        reverse += v[7 - i];
+    }
+    check_condition(forward == 0.f && reverse == 1.f);
+    puts("K/V: 8 contiguous K832 leaves, reverse fold differs");
+}
+
 int main() {
+    check_kv();
     check<6656, 19968>(cuts6656);
     check<19968, 6656>(cuts19968);
     int out[52];

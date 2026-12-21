@@ -1,5 +1,21 @@
 #pragma once
 
+// K and V have a different reduction tree. Intersect one K832 leaf
+// with the four K256 weight panels it touches. Inner offsets count K16s.
+struct glimmer_kv_leaf {
+    int begin, finish, first, limit;
+
+    constexpr explicit glimmer_kv_leaf(int leaf) :
+        begin(leaf * 832),
+        finish(begin + 832),
+        first(begin / 256),
+        limit((finish + 255) / 256) {}
+
+    constexpr int start(int ib) const { return ib == first ? (begin % 256) / 16 : 0; }
+
+    constexpr int end(int ib) const { return ib + 1 == limit ? (finish - 256 * ib) / 16 : 16; }
+};
+
 // Diagnostic only: Stream-K reverse walk in K32 units for four B70 descriptors.
 // The extra unit models the boundary between tiles (see Glimmer plan, section 36).
 // Return K for a single linear reduction. Do not infer other oneDNN schedules.

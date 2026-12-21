@@ -1,12 +1,13 @@
 # Glimmer PP512: B70 diagnostic, not a backend
 
-This preserves the device kernel from sections 45–47 of the
+This preserves the device kernels from sections 45–47 and 54 of the
 [Glimmer measurements](../../../../docs/plans/2026-12-19-muse-glimmer-sycl.md).
 It is deliberately outside CMake. The reduction order is an empirical
-match for four descriptors on one installation, **not** part of the oneDNN
+match for five descriptors on one installation, **not** part of the oneDNN
 API. A change to the compiler, driver, library, device, descriptor or
 queue requires a new differential test. Do not dispatch from the shape or
-driver string alone. In particular, the map fails for K/V.
+driver string alone. The four-shape split map fails for K/V; the fifth
+descriptor has its own entry and an eight-way ordered reduction.
 
 ## Offline checks
 
@@ -25,21 +26,38 @@ TMPDIR="$D" icpx -std=c++17 -O3 -fp-model=precise -fPIC -shared -fsycl \
 
 The host check covers 156 up/gate, 52 down and 52 O tiles (31 splits
 per shape), swapped row halves as negative controls, and linear Q/gate.
-It checks indexing, not floating-point equivalence. With oneAPI 2026.2,
+For K/V it checks contiguous coverage of all 208 K32 steps and a
+counterexample to reversing the fold. It does not establish floating-point
+equivalence. With oneAPI 2026.2,
 the embedded G31 ELF section `.text._ZTSN4xmx25ReuseILi4ELi4ELi16ELi2ELi3EEE`
 has 31,168 bytes, SHA256
 `b1cd2c1c5af63bb7828f299da412a9faae0b2f9d66817c9807084412ccc44d6f`.
 This is the measured device text, not a hash of the host DSO. Removing
 the unused pointer shifts the K and N argument registers and changes it.
 
+The two additional G31 sections and SHA256 digests are:
+
+- `.text._ZTSN4xmx22KVILi0EEE` (19,968 bytes):
+  `9493e3956c83eb6bbfcd61848c01645f57b29c3d0306b5f56859f556a1c1bdbf`
+- `.text._ZTSN4xmx24FoldILi0EEE` (1,408 bytes):
+  `1503cff2941c66cd3ef44b2d6681afd079d8c9d49380725af1f6edb2ccfd80c1`
+
 ## Caller contract for an isolated experiment
 
-The external entry takes a pointer to a live in-order SYCL queue, an
+`glimmer_pp_experiment` takes a pointer to a live in-order SYCL queue, an
 N-by-K Q4_K AOS weight base, a 512-by-K half activation base, a writable
 512-by-N float output base, K and N. All views are contiguous, disjoint,
 device-resident, 64-byte aligned and backed by live owners through completion.
 The output is also temporary storage for the prefix. Submission is asynchronous.
 The entry does not check allocation extents, lifetimes, graph use or layout.
+
+`glimmer_kv(queue, w, a, scratch, out)` takes one K **or** V matrix
+(N=256, K=6656), with the same queue, input, output and lifetime rules.
+Scratch must be a separate 64-byte-aligned device region of at least
+4 MiB (eight 512×256 FP32 leaves). It stays live through the merge.
+This exceeds the size of a single expanded weight matrix. Check the
+actual planned capacity, not the size of the current weight. The measured
+caller reused the larger src0 dequantization slot in queue order.
 
 The original scratch-only caller in `ggml_sycl_op_mul_mat_sycl` replaced
 weight expansion and GEMM **after** the ordinary activation conversion,
@@ -54,5 +72,6 @@ Use the repository GPU safety protocol and the single-library layout in
 [verification traps §13](../../../../docs/backend/sycl-verification-traps.md).
 Require all 40 rows of the section 13 differential capture, including graph
 replay and the window crossing, before timing. Expect 102 up/gate, 51 down,
-103 Q/gate and 51 O submissions per complete 512-row batch. Reject a
+103 Q/gate and 51 O submissions per complete 512-row batch. With
+section 54 enabled, also require 104 K/V submissions per batch. Reject a
 nonzero exit even if the process printed timings.
