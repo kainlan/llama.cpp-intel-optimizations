@@ -251,6 +251,42 @@ def serial_fused_screen(budget, gbps, cores, max_mhz):
     }
 
 
+def b70_activation_reuse(budget, gbps):
+    """Section 54 Q4 schedule, not a new ceiling or a measured saving.
+
+    Keep whole 512x64 groups. The 32 K/V groups per matrix divide evenly
+    over B70, so their useful DPAS cost is kv_peak_ms. Treat the selected
+    passes as serial off-chip traffic at peak. Charge the round trip of
+    the K/V leaves, but not the merge arithmetic or final output write.
+    Cache hits or overlap can invalidate the traffic assumption.
+    """
+    full = LAYERS - 1
+    # Q/K/V and (before the final gather) gate share attn_norm. Up/gate
+    # share ffn_norm. O gets a distinct gated input. Down is covered below.
+    separate = 3 * LAYERS + full + 2 * full
+    shared = LAYERS + full
+    o_elements = full * HEADS * DIM
+    separate_bytes = 6 * 512 * (separate * EMBED + o_elements)
+    shared_bytes = 6 * 512 * (shared * EMBED + o_elements)
+    # Read two F32 inputs, write both the F32 graph output and F16 down input.
+    dual_bytes = 14 * 512 * full * FFN
+    partial_bytes = 2 * LAYERS * 512 * KV_HEADS * DIM * 8 * 4 * 2
+    products = serial_fused_screen(budget, gbps, *XE2['B70'])
+    remaining = products['remaining_ms'] - products['kv_peak_ms']
+    remaining -= (dual_bytes + partial_bytes) / (gbps * 1e6)
+    return {
+        'separate_casts': separate + full,
+        'shared_casts': shared + full,
+        'separate_cast_bytes': separate_bytes,
+        'shared_cast_bytes': shared_bytes,
+        'dual_swiglu_bytes': dual_bytes,
+        'kv_partial_bytes': partial_bytes,
+        'duplicate_cast_ms_at_peak': (separate_bytes - shared_bytes) / (gbps * 1e6),
+        'separate_remaining_ms': remaining - separate_bytes / (gbps * 1e6),
+        'shared_remaining_ms': remaining - shared_bytes / (gbps * 1e6),
+    }
+
+
 def b70_token_strips():
     """Arithmetic-only schedule screen. Each strip reuses the original row's K cuts.
 
@@ -300,6 +336,7 @@ def report(path, cards):
                     work[card]['serial_fused_512x64_k256'] = serial_fused_screen(budget, gbps, *XE2[card])
                 if card == 'B70':
                     work[card]['token_strips_64_k256'] = b70_token_strips()
+                    work[card]['q4_activation_reuse_scenario'] = b70_activation_reuse(budget, gbps)
             if int8 is not None:
                 # Distinct arithmetic comparison only; do not price SDPA as INT8.
                 work[card]['int8_TOPS'] = int8
@@ -411,6 +448,22 @@ class SelfTest(unittest.TestCase):
         even = serial_fused_screen(budget, 608, 8, 2800)
         self.assertAlmostEqual(even['whole_group_peak_ms'], 2 * s['mac'] / (45.8752 * 1e9))
         self.assertEqual(even['swiglu_ms_at_peak'], s['swiglu_ms_at_peak'])
+
+    def test_b70_activation_reuse(self):
+        budget = prompt_budget(inventory(self.tensors), 608, 183.5008)
+        s = b70_activation_reuse(budget, 608)
+        # 51 full layers plus Q/K/V, not a final attention gate or FFN.
+        self.assertEqual(s['separate_casts'], 51 * 7 + 3)
+        self.assertEqual(s['shared_casts'], 51 * 3 + 1)
+        self.assertEqual(s['separate_cast_bytes'], 6_959_923_200)
+        self.assertEqual(s['shared_cast_bytes'], 2_747_793_408)
+        self.assertEqual(s['dual_swiglu_bytes'], 14 * 521_404_416)
+        self.assertEqual(s['kv_partial_bytes'], 104 * 2 * 4_194_304)
+        self.assertAlmostEqual(s['duplicate_cast_ms_at_peak'], 6.9278450526)
+        self.assertLess(s['separate_remaining_ms'], 0)
+        self.assertGreater(s['shared_remaining_ms'], 0)
+        self.assertAlmostEqual(s['shared_remaining_ms'] - s['separate_remaining_ms'],
+                               s['duplicate_cast_ms_at_peak'])
 
     def test_b70_token_strips(self):
         # Verify the packing witness before using the mixed-stage floor.

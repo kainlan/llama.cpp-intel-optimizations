@@ -2036,3 +2036,24 @@ not weight conversions. Peak demand 4096 KiB, capacity still 259584
 KiB; src1 used 822 times, no growth in either slot. The difference of
 3.31 ms from §50 is between single observations, not a paired estimate
 or sustained qualification. No production change.
+
+### 55. Repeated activation conversion (f8p0, B70 Q4)
+
+See `q4_activation_reuse_scenario` in the §12 report. For each
+512-row prompt there are 411 src1 uses, **not 411 independent casts**.
+The 51 down inputs already come from dual-output SwiGLU. The other
+360 are 52 × Q/K/V plus 51 each of attention gate, O, up and FFN gate.
+Casting each normalized input once would leave 52 attention inputs,
+51 FFN inputs and 51 O inputs. The final gather precludes a 52nd
+batched gate. Sharing requires a lifetime proof, not a pointer cache.
+
+At 608 GB/s the 206 duplicates represent 4,212,129,792 bytes or
+6.93 ms if fully streamed. Charge the §47 whole-group arithmetic
+floor plus ideal K/V, and price only the following additional traffic:
+standalone casts, dual-output SwiGLU (14 bytes per element), and the
+write/read of eight FP32 K/V leaves. With serial off-chip passes at
+peak this leaves **−2.09 ms** today or **4.84 ms** with reuse, before
+attention, head, normalization, the final single-row products and
+other unpriced work. These are conditional costs, not measured bus
+traffic or an upper bound on cast latency. Reuse may help, but does
+not address the full 115.50 ms shortfall.
