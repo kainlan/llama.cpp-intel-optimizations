@@ -2267,3 +2267,25 @@ the full half, down, event and guard checks, VALID 0/0.
 Reject. Despite a higher sampled mean clock, both products missed
 the control. Single trains do not isolate the extra branch cost.
 No additional model load or dispatch change.
+
+### 61. Smaller down groups with K128 staging (zgsh)
+
+Keep §57 Joint unchanged. Give each down worker 64 rows by 32
+columns and retain K32 activation reads. Stage 128 of the 256
+weights per column at a time, alternating halves of a 16 KiB SLM
+reservation. Four workers cover half the rows and must expand each
+weight twice across groups; eight cover all rows. Both double
+logical activation reads vs the 64-column control. Neither spilled.
+The smaller SLM reservation is verified, actual occupancy is not.
+
+| Down group | Groups | Joint ms | Down ms | Span ms | Mean MHz | Flagged samples | Estimated Mcycles |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| §57 512×64 | 104 | 109.36 | 69.68 | 179.08 | 2231 | 17/77 | 399.49 |
+| 256×32 | 416 | 110.06 | 93.94 | 204.04 | 2242 | 36/88 | 457.40 |
+| 512×32 | 208 | 108.90 | 103.90 | 212.84 | 2255 | 18/93 | 479.89 |
+
+§59 checks passed in order, VALID 0/0. A concurrent ffmpeg process
+targeted renderD128. Treat as a single diagnostic comparison, not a
+clean baseline. The unchanged joint times were within 1 ms of the
+control, but even perfect group division (416/32) lost over 24 ms
+on down. Reject both before integration.
