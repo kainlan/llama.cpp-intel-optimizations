@@ -2369,3 +2369,35 @@ Conversely, scaling the observed time inversely with frequency
 to 2800 MHz would still take 207.44 ms. This optimistic scenario
 scales even host work. The sampled phase mean is not the clock
 of any particular kernel or a ceiling on a different schedule.
+
+### 65. Can the real half activations use a lossless byte dot? (105w)
+
+Extend 9rl6's general counterexample to §42's actual data. Give
+each K16 activation vector its own offset and scale, and permit
+arbitrary individual exceptions computed for free. Ignore weight
+coding, packing, group alignment and accumulation order. For a
+retained subset, multiply the halves by 2²⁴ to obtain integers.
+Subtract the smallest. Let g be the GCD of these differences.
+The subset fits exactly iff the largest difference is at most
+255g, including the constant case. Dividing by g gives the codes;
+any other affine integer coding needs at least that span.
+
+Sort, then extend each candidate subset in order. Its span cannot
+decrease and its positive GCD cannot increase. Prune failed subsets
+and those too small to improve the best count. Compare against all
+65535 nonempty subsets for 24 controls. A separate scan with up
+to two deletions also found no fits. Both reproduced §43's zero
+counts. No GPU run.
+
+| Input | K16 vectors | Fewest exceptions | Mean exceptions | Fit with ≤8 |
+|---|---:|---:|---:|---:|
+| FFN norm | 10,862,592 | 4 | 12.191 | 541 |
+| Down | 32,587,776 | 7 | 12.399 | 209 |
+
+Even giving away half the entries admits only **0.00354%** of
+FFN MACs (weight the fractions 2:1 for up/gate vs down). At the
+§64 PP clock, even starting from perfectly divisible peak FP16
+would require speeding up **11.10%** of FFN MACs by 2× to reach
+the target: 2 × (1 − 2138.18/2240) × 25.419/20.823. Reject this
+affine-byte shortcut. This is not a bound on nonlinear coding,
+other prompts, or a schedule with different clocks.
