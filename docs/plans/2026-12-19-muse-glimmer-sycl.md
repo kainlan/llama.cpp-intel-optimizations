@@ -1816,3 +1816,28 @@ normalization or the head. This is conditional on serial execution
 and off-chip traffic, not a lower bound for cache hits, fused passes
 or differently tiled kernels. Both group scheduling and intermediate
 traffic matter.
+
+The [offline fixture](../../tools/sycl-kernel-bench/kernels/glimmer-pp/README.md)
+preserves §46's G31 device code. Compare the kernel section, not the
+host DSO: cleaning up an unused pointer changed 209 instruction bytes by
+shifting argument registers. Keeping its slot restored byte identity.
+
+### 48. Combine SwiGLU and the down input cast (62ko, B70 Q4)
+
+Read the §42 FFN up and gate outputs. Evaluate the ordinary F32
+`(gate / (1 + native::exp(-gate))) * up` on a 256-thread launch.
+Compare separate SwiGLU and F32-to-half conversion against writing both
+representations in one pass, or only the half input to down. The first
+two matched the captured F32 SwiGLU bitwise. All three matched its host
+half conversion on **521,404,416 values**, including sign bits. Check
+both ends of each output and that the half-only trial leaves the entire
+F32 destination poisoned.
+
+Use the last eight resident sets in a rotating pool, measuring first
+start through last end with queue profiling. One warm-up per arm, then
+12 balanced rounds, VALID 0/0. Median span divided by eight and scaled
+to 51 blocks: **19.56 ms separate, 15.46 ms dual, 11.49 ms half-only**.
+Both fused variants won 12/12 against separate. The control reproduces
+the scalar operations, not the backend's conversion launch geometry.
+No model throughput claim. Keep both outputs in the graph trial:
+the half-only result does not prove the F32 graph value is disposable.
