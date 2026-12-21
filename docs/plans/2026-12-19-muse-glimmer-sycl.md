@@ -1709,3 +1709,42 @@ weight panel: only 1 of 78 up/gate and 5 of 26 down column regions
 split both row halves, and their short leaves lie at opposite ends
 without overlap. Reject these arithmetic substitutions on correctness
 alone. No model reload or performance claim.
+
+### 45. Full model with fused FFN weight conversion (r0nk, i780)
+
+The §42 time screen rejects the current kernel as a complete solution,
+not as an improvement over separate conversion and GEMM. Measure the
+actual model before choosing the next bottleneck. Use a scratch-only
+backend on d0ffbb64ee, B70 driver 1.18.40734+11, §12 Q4 protocol.
+
+After the existing activation conversion in ggml_sycl_op_mul_mat_sycl,
+submit §37's byte kernel instead of expanding weights and calling
+oneDNN. Restrict to the full 512-row FFN shapes, contiguous resolved
+AOS Q4_K weights at their base address, F32 input/output, aligned
+pointers, deterministic mode, planned half activation scratch and the
+context's in-order queue. Keep the memory plan and all other paths.
+Compute the §36 cuts from the reverse tile index rather than loading
+a table. All 208 entries matched the empirical maps; exchanging row
+halves failed 60/156 and 52/52 entries. G31 AOT: 256 GRF, 64 KiB SLM,
+32 DPAS in the inner loop, no spills. These cuts are not a public
+oneDNN contract. **No production dispatch change.**
+
+- Three 512-row batches in the §13 capture submitted 306 up/gate and
+  153 down products. All 40 × 202048 logits matched byte for byte,
+  including the SWA crossing. Three graph recordings, 30 replays,
+  no alias declines. B50 Mistral stopped at 10, GPT-OSS counted to 5,
+  and B70 Glimmer answered 42. Those short prompts did not exercise
+  the new kernel.
+- Reject the initial benchmark: it aborted at process exit. A separate
+  TG8 diagnostic stopped in a global worker destructor. A model-free
+  check found two backend constructors for the same global object.
+  See docs/backend/sycl-verification-traps.md §13. Corrected deployment
+  loaded one backend and exited normally.
+- With the single backend, **1651.78 PP512 / 33.23 TG128** (44.69% /
+  81.53% of ideal), VALID 0/0, launch load 1.16, peak host backing
+  10.58 GiB. Warm-up plus measured prompt submitted 204 up/gate and
+  102 down products. Weight conversions fell from 822 to 516; activation
+  conversions stayed at 822. No scratch growth or alias refusals.
+- PP took 309.97 ms vs §34's 427.48 ms, a 37.9% throughput difference
+  between single observations. Still **136.82 ms over budget**.
+  Neither a sustained result nor a new baseline. No decode change.
