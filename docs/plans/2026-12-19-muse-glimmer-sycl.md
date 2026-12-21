@@ -2057,3 +2057,31 @@ attention, head, normalization, the final single-row products and
 other unpriced work. These are conditional costs, not measured bus
 traffic or an upper bound on cast latency. Reuse may help, but does
 not address the full 115.50 ms shortfall.
+
+**Graph trial (8msi, scratch only).** At graph construction, extend
+the existing direct Q4_K decode projection ordering to exactly 512
+rows. Expand Q/K/V and the independent attention gate before the
+first consumer, not after assigning storage. Leave the last gate
+after the gather. In the eager backend, group only adjacent products
+of one F32 input. Check active nodes, dense shapes, default precision,
+resident AOS bindings, disjoint outputs and inputs, queue and planned
+capacity. Write every output and retain the owners through the last
+event. Submit K and V separately using the same 4 MiB region in order.
+No retained activation pointer or extra allocation.
+
+The three §54 G31 sections matched exactly. B70 §13 capture passed
+40 rows byte for byte with 153 four-product groups, three final
+Q/K/V groups and 153 FFN pairs. Src1 uses fell by 618 across three
+full batches (1644 to 1026 including the short batch). All 30 graph
+replays and the alias checks passed, VALID 0/0.
+
+B50 Mistral and GPT-OSS and B70 Glimmer short controls passed with
+zero experimental groups, VALID 0/1, 0/0 and 0/0 respectively. B70
+Q4 §12: **1809.24 PP512 / 33.36 TG128** (48.95% / 81.85%). VALID 0/1,
+launch load 1.89, peak backing 10.72 GiB, 53/53 layers offloaded, FA
+replay engaged. Across warm-up and measured prompt, src1 used 410
+times (2 × (154 casts + 51 dual outputs)), src0 used 104 times. No
+slot growth or alias declines. Prompt time 282.99 ms, 5.66 ms below
+§54 in separate runs, still **109.84 ms over budget**. The post-run
+throttle flag and single observations preclude a sustained claim.
+No production dispatch or hardware settings changed.
