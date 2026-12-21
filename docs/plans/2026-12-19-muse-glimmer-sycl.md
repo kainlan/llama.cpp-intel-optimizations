@@ -1774,3 +1774,45 @@ reserved capacity. Launch load 2.52, free VRAM 31947.9 MiB, VALID
 81.92%** of ideal. Still **120.21 ms** over the prompt budget. These
 are individual observations, not paired estimates or evidence of
 a decode speedup. No change to production selection.
+
+### 47. Where the fused prompt spends time (5zd9, jolj)
+
+Use the §46 binary's backend object with a timing wrapper. Enable
+queue profiling. Retain all 307 returned events per full prompt batch.
+Read them **after** the ordinary last-row logits readback, with no
+intermediate waits. Require the four exact shape counts, ordered
+non-overlapping event intervals, and the §13 capture. All 40 rows
+exact, 921 events, VALID 0/0. Times in ms:
+
+| Start token | Q + gate | O | Up + gate | Down | Event sum | Between events | Outside span | Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 24.57 | 15.15 | 113.58 | 66.70 | 220.01 | 136.16 | 64.52 | 420.69 |
+| 528 | 24.69 | 14.55 | 110.48 | 66.31 | 216.03 | 90.17 | 25.37 | 331.57 |
+| 1040 | 24.22 | 14.38 | 111.47 | 66.99 | 217.07 | 101.46 | 24.91 | 343.44 |
+
+Wall runs from llama_process through logits. Outside span is wall
+minus first-start to last-end. Between events includes **real work**,
+not just idle time. The gap from the second FFN input product to down
+totals 18.77/18.69/18.81 ms, including SwiGLU and the down input cast.
+The Q-to-attention-gate interval includes K/V and attention. Only
+the first row starts with an empty cache; it includes cold costs.
+Do not subtract these instrumented times from §46. Even free gaps
+would not put this trace under the 173.15 ms budget.
+
+**Serial schedule screen.** See `serial_fused_512x64_k256` in the §12
+report. At ideal B70 rates, 12,561,034,510,336 MACs take 136.90 ms.
+With whole groups (§39), charge 51 × 832 core-panels for FFN, 103 ×
+52 for Q/gate and 51 × 64 for O. At 2800 MHz the 51,052 panels need
+149.36 ms, leaving only 23.79 ms. Even ideal execution of this
+schedule requires a mean active clock of at least 2415 MHz if all
+other work is free.
+
+If every separate F32-to-half activation conversion for these 307
+products and every standalone F32 SwiGLU streams off chip at peak,
+they cost 13.10 + 10.29 ms. The casts include the down input: do not
+add it twice. These passes alone still fit by 0.40 ms, but adding
+even ideal K/V GEMMs (0.99 ms) exceeds the remainder before SDPA,
+normalization or the head. This is conditional on serial execution
+and off-chip traffic, not a lower bound for cache hits, fused passes
+or differently tiled kernels. Both group scheduling and intermediate
+traffic matter.

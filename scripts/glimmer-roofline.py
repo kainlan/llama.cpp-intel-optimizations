@@ -213,6 +213,44 @@ def serial_ffn_screen(block_ms, cores, max_mhz, rows=512, columns=64):
     }
 
 
+def serial_fused_screen(budget, gbps, cores, max_mhz):
+    """Price the 307 full-size products in the Q4 experiment, excluding K/V.
+
+    This is a schedule scenario, not another target. Assume independent serial
+    launches and one core per whole 512x64 output group. A group consumes K/256
+    panels. Charge every standalone activation pass at peak off-chip bandwidth
+    for comparison only: cache hits, reuse and fusion can remove that traffic.
+    """
+    full = LAYERS - 1
+    q = HEADS * DIM
+    # (launches, K, N). Only the final Q still precedes the last-row gather.
+    products = ((LAYERS + full, EMBED, q), (full, q, EMBED),
+                (2 * full, EMBED, FFN), (full, FFN, EMBED))
+    panels = sum(count * math.ceil((n // 64) / cores) * (k // 256) for count, k, n in products)
+    cycles = 2 * 512 * 64 * 256 / FP16_OPS_PER_CORE_CYCLE
+    peak_ms = panels * cycles / (1000 * max_mhz)
+    mac = 512 * sum(count * k * n for count, k, n in products)
+    # K and V still run over all rows. Reserve their ideal arithmetic time;
+    # no charge here for attention itself, single-row products or the head.
+    kv_mac = budget['batched_linear_weights'] * 512 - mac
+    kv_ms = 2 * kv_mac / (cores * max_mhz * 1000 * FP16_OPS_PER_CORE_CYCLE)
+    # Each cast reads F32 and writes F16. SwiGLU reads two F32s and writes one.
+    cast_bytes = 6 * 512 * sum(count * k for count, k, _ in products)
+    swiglu_elements = full * 512 * FFN
+    return {
+        'products': sum(count for count, _, _ in products),
+        'mac': mac,
+        'kv_peak_ms': kv_ms,
+        'busy_core_panels': panels,
+        'whole_group_peak_ms': peak_ms,
+        'remaining_ms': budget['target_ms'] - peak_ms,
+        'activation_cast_ms_at_peak': cast_bytes / (gbps * 1e6),
+        'swiglu_ms_at_peak': 12 * swiglu_elements / (gbps * 1e6),
+        # Subtotal for the gap before down, not additional to the two entries above.
+        'swiglu_and_down_cast_bytes': 18 * swiglu_elements,
+    }
+
+
 def report(path, cards):
     weights = read_weights(path)
     result = {'file': str(path), 'weights': weights}
@@ -228,6 +266,7 @@ def report(path, cards):
                 if card in XE2:
                     work[card]['serial_ffn_512x64_k256'] = serial_ffn_screen(
                         budget['full_ffn_block_budget_ms'], *XE2[card])
+                    work[card]['serial_fused_512x64_k256'] = serial_fused_screen(budget, gbps, *XE2[card])
             if int8 is not None:
                 # Distinct arithmetic comparison only; do not price SDPA as INT8.
                 work[card]['int8_TOPS'] = int8
@@ -319,6 +358,26 @@ class SelfTest(unittest.TestCase):
                 self.assertLessEqual(s['mixed_whole_group_panels_lower_bound'], s['busy_core_panels_per_block'])
                 if cores == 8:
                     self.assertEqual(s['divisible_panels_per_core'], s['busy_core_panels_per_block'])
+
+    def test_serial_fused_prompt(self):
+        budget = prompt_budget(inventory(self.tensors), 608, 183.5008)
+        s = serial_fused_screen(budget, 608, 32, 2800)
+        # 153 FFNs, Q on all layers, gate and O only before the final gather.
+        self.assertEqual(s['products'], 307)
+        self.assertEqual(s['mac'], budget['batched_linear_weights'] * 512 - 104 * 512 * 6656 * 256)
+        self.assertEqual(s['busy_core_panels'], 51 * 832 + 103 * 52 + 51 * 64)
+        self.assertAlmostEqual(s['whole_group_peak_ms'], 149.3635657143)
+        self.assertAlmostEqual(s['remaining_ms'], budget['target_ms'] - s['whole_group_peak_ms'])
+        self.assertEqual(s['swiglu_and_down_cast_bytes'], 18 * 521_404_416)
+        self.assertAlmostEqual(s['activation_cast_ms_at_peak'], 13.0951275789)
+        self.assertAlmostEqual(s['kv_peak_ms'], 0.9888914286)
+        passes = s['activation_cast_ms_at_peak'] + s['swiglu_ms_at_peak']
+        self.assertLess(passes, s['remaining_ms'])
+        self.assertGreater(passes + s['kv_peak_ms'], s['remaining_ms'])
+        # With eight cores no whole group rounding remains; traffic is unchanged.
+        even = serial_fused_screen(budget, 608, 8, 2800)
+        self.assertAlmostEqual(even['whole_group_peak_ms'], 2 * s['mac'] / (45.8752 * 1e9))
+        self.assertEqual(even['swiglu_ms_at_peak'], s['swiglu_ms_at_peak'])
 
     def test_q8(self):
         for t in self.tensors:
