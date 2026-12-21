@@ -2489,3 +2489,38 @@ for all prompt MACs at perfect issue. Scaling only §59 down by
 254/312 leaves **165.38 ms** for the FFN kernels vs 148.11 ms.
 Balancing alone fails the screen; retain the assignments for a
 different compute path rather than timing a standalone migration.
+
+### 68. Decode stability across the prefill experiments (0kdt)
+
+Recheck all ten B70 Q4 benchmark logs from §§34–64. Exclude the
+initial §45 deployment (r0nk, SUSPECT signal 134) even though it
+printed JSON. The nine VALID processes span 2026-12-20 21:20 to
+2026-12-21 03:28 UTC. No new GPU run.
+
+| Section | TG128 t/s | Post throttle | Log SHA256 prefix |
+|---|---:|---:|---|
+| 34 | 33.459141 | 1 | 86aa56717c9a |
+| 45 corrected | 33.229752 | 0 | 4c3f5412c1b3 |
+| 46 | 33.391591 | 0 | 984203a98ba6 |
+| 50 | 33.406360 | 1 | 55e11298bedc |
+| 54 | 33.422661 | 0 | 7dd881f2aff0 |
+| 55 | 33.363059 | 1 | 050e9f27d2cb |
+| 56 | 33.401658 | 0 | 0ba572ce88d1 |
+| 57 | 33.400991 | 1 | 52f1b2f06067 |
+| 64 | 33.328831 | 0 | 41b54dac3e0e |
+
+All nine rates agree with 128 divided by the single recorded
+duration to within 0.0000005 t/s. Same §12 arguments and TG JSON
+configuration (effective TG ubatch 128), 53/53 offloaded, raw
+32002.9 MB and 29888 MiB reported free. Each logged 52 ESIMD
+attention nodes on replay admission, 128 graph reuses, 0/1723
+alias declines and 1044 Q8 scratch uses with no growth. The
+benchmark reports base commit d0ffbb64ee even when loading
+different prefill libraries. Do **not** pool as one binary.
+
+Across experiments: **33.378 ± 0.066 t/s** (sample SD), range
+33.230–33.459, mean **81.89%** and minimum **81.53%** of the
+§12 ideal. All nine exceed 32.61 t/s. The five with both endpoint
+flags clear averaged 33.355 ± 0.078 (33.230–33.423). This subset
+is not throttle-free (§64). Neither set establishes a sustained
+single-build baseline, an A/B gain, or PP512 qualification.
