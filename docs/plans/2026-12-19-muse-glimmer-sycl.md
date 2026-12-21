@@ -1680,3 +1680,32 @@ the zero activation fractions weighted 2:1 for up/gate vs down, and
 Serial time must fall by 17.24%; proportional savings cannot suffice.
 This rules out relying on these two shortcuts for this fixture, not
 other sparsity patterns or prompts.
+
+### 44. Can vector FP32 take the short split leaves? (lehp)
+
+Keep the §42 DPAS prefix and replace only a short suffix. From layer
+zero take the first eight activation rows and 16 columns starting at
+14080 for up (cut 6560 of 6656) and 512 for down (cut 17120 of 19968).
+The G31 DPAS loop on both leaves followed by one FP32 add reproduced
+all 128 captured floats per tile. Omitting the suffix changed all 128
+in each case. B70 guard VALID 0/0. Both direct and rounded-range
+kernels had one static DPAS in the loop and no scratch.
+
+With exact half products, emulate alternative suffix sums in FP32.
+Within a group accumulate left to right or use adjacent balanced
+pairs. Accumulate group sums left to right and add to the device
+prefix. Entries count outputs with different bits, out of 128.
+
+| Suffix | Serial | K2 | K4 left/pairs | K8 left/pairs | K16 left/pairs |
+|---|---:|---:|---:|---:|---:|
+| Up | 43 | 34 | 22/20 | 27/26 | 17/15 |
+| Down | 108 | 100 | 90/96 | 83/75 | 52/54 |
+
+The shorter leaves contain 5.12% of up/gate and 15.36% of down MACs.
+Even subtracting these fractions of §42's respective durations and
+ignoring gaps gives 162.66 ms. That estimate assumes proportional
+cost, not a hard lower bound. Each 512-row group still needs every
+weight panel: only 1 of 78 up/gate and 5 of 26 down column regions
+split both row halves, and their short leaves lie at opposite ends
+without overlap. Reject these arithmetic substitutions on correctness
+alone. No model reload or performance claim.
