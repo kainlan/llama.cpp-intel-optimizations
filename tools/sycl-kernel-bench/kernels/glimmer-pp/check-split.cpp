@@ -39,7 +39,8 @@ template <int K, int N, int L> void check(const int (&map)[L]) {
         errors += c != map[i];
         negative += glimmer_split(K, N, 511 - y, x) != map[i];
         for (int a = 0; a < 256; a += 32) {
-            for (int b = 0; b < 256; b += 64) {
+            // Joint uses 32 columns of each sibling; the ordinary group uses 64.
+            for (int b = 0; b < 256; b += 32) {
                 check_condition(glimmer_split(K, N, y + a, x + b) == c);
             }
         }

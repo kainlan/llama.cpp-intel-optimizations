@@ -2140,3 +2140,48 @@ FA replay engaged. Warm-up plus measured prompt: 102 epilogues, 308
 src1 and 206 src0 uses, no slot growth. **275.05 ms**, 7.94 ms below
 §55 in separate observations and **101.89 ms over budget**. Not paired
 model runs or sustained qualification. No production dispatch change.
+
+### 57. Joint gate and up projection (3euw, B70 Q4)
+
+Revisit §36 with the byte unpacker and §56 epilogue. Each of 624
+groups accumulates the same 32 columns of gate and up, not 64 columns
+of a single matrix. The two row halves still have their original
+independent cuts. Store partials in the two original F32 regions.
+Finish both sums before applying the same reciprocal and multiplication
+sequence. No separate up launch, no full up readback and no change to
+the planned half slots or graph admission. This is not half the GEMM
+work: 624 groups replace two sets of 312.
+
+Use §56's dependent train and checks. The control uses the same
+measured device text as §56. Check the joint variant writing both F32
+projections against all captured gate/up values. For the half-only
+variant those buffers are only prefix scratch. Both matched every half
+and down float and passed guards across all 51 layers. No spills.
+Guard VALID 0/1. Median time scaled to 51 FFNs and median of the
+12 paired differences, in ms:
+
+| Schedule | Median | Saving | Wins |
+|---|---:|---:|---:|
+| §56 separate up then gate epilogue | 213.67 | — | — |
+| Joint retaining F32 gate and up | 210.01 | 3.63 | 11/12 |
+| Joint half-only | 208.76 | 4.86 | 11/12 |
+
+The half-only schedule saves 51 launches. At perfect issue it still
+requires 20 whole groups on a busiest core for the two projections
+combined, the same as 10 + 10 in §39. It does not solve the matrix
+throughput shortfall.
+
+The scratch caller replaced only §56's two input launches. The device
+sections for the joint projection, down, K/V and merge matched the
+isolated trials. All 153 joint groups admitted in the §13 capture,
+40 logit rows bit-identical, replay and alias checks passed. Short
+B50 Mistral and GPT-OSS and B70 Glimmer controls passed with zero
+joint launches. Capture and all three controls VALID 0/0.
+
+B70 §12 **1893.93 PP512 / 33.40 TG128** (51.24% / 81.95%), VALID 0/1,
+launch load 1.87, peak backing 10.61 GiB, 53/53 layers on device,
+FA replay engaged. Warm-up plus timed prompt: 102 joint launches,
+308 src1 and 206 src0 uses without growth. Prompt **270.34 ms**,
+4.71 ms below §56 in separate runs but **97.18 ms over budget**.
+One observation with post-run throttling, not sustained qualification.
+No production dispatch change.

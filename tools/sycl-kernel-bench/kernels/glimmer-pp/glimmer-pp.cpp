@@ -107,11 +107,15 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
     int         K, N;
     static_assert(M == 4 && J == 4 && Workers == 16 && Step == 2 && Mode == 3);
 
-    template <class Tile> static ESIMD_INLINE void fill(const Tile & tile, int ib, int tid, int col) {
+    template <bool joint, class Tile> static ESIMD_INLINE void fill(const Tile & tile, int ib, int tid, int col) {
 #pragma nounroll
         for (int h = 0; h < 8 * J / Workers; ++h) {
             int p = tid + h * Workers;
-            produce(tile.w, 144 * (tile.K / 256), tile.N, ib, p & 15, col + 32 * (p / 16), 2 * bank * (p / 16));
+            if constexpr (joint) {
+                produce(h ? tile.wu : tile.w, 144 * (tile.K / 256), tile.N, ib, p & 15, col, 2 * bank * (p / 16));
+            } else {
+                produce(tile.w, 144 * (tile.K / 256), tile.N, ib, p & 15, col + 32 * (p / 16), 2 * bank * (p / 16));
+            }
         }
     }
 
@@ -126,9 +130,10 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
 
     // Use each kernel's fields directly. Repacking Epilogue as a Reuse temporary
     // changes register allocation and duplicates math instructions on G31.
-    template <bool leaf, bool swiglu = false, class Tile>
+    template <bool leaf, bool swiglu = false, bool joint = false, class Tile>
     static ESIMD_INLINE void project(const Tile & tile, int tid, int row, int col, int cut, int index) {
         static_assert(!leaf || !swiglu);
+        static_assert(!joint || swiglu);
         const glimmer_kv_leaf span(index);
         const int             first = leaf ? span.first : 0;
         // Keep K / 256 at the loop and producer tests. Hoisting the common
@@ -143,7 +148,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
                 c[i][j] = 0.f;
             }
         }
-        fill(tile, first, tid, col);
+        fill<joint>(tile, first, tid, col);
 #pragma nounroll
         for (int ib = first; ib < (leaf ? limit : tile.K / 256); ++ib) {
             constexpr int count = 2;
@@ -156,10 +161,14 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
             if (ib + 1 < (leaf ? limit : tile.K / 256) && early) {
 #pragma unroll
                 for (int h = 0; h < count; ++h) {
-                    int y     = col + 32 * h + 16 * side(tid);
-                    header[h] = mx::load_2d<HW, U, 4, 16, 1, true>(tile.w, pitchw - 1, tile.N - 1, pitchw - 1,
+                    int       y       = col + (joint ? 0 : 32 * h) + 16 * side(tid);
+                    const U * weights = tile.w;
+                    if constexpr (joint) {
+                        weights = h ? tile.wu : tile.w;
+                    }
+                    header[h] = mx::load_2d<HW, U, 4, 16, 1, true>(weights, pitchw - 1, tile.N - 1, pitchw - 1,
                                                                    (ib + 1) * 36, y);
-                    words[h]  = mx::load_2d<HW, U, 4, 16, 1, true>(tile.w, pitchw - 1, tile.N - 1, pitchw - 1,
+                    words[h]  = mx::load_2d<HW, U, 4, 16, 1, true>(weights, pitchw - 1, tile.N - 1, pitchw - 1,
                                                                    (ib + 1) * 36 + payload(tid), y);
                 }
             }
@@ -217,8 +226,12 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
 #pragma unroll
                     for (int i = 0; i < M; ++i) {
                         if (partial) {
-                            store_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, 511, 4 * tile.N - 1, col + 16 * j,
-                                                   row + 8 * i, c[i][j]);
+                            float * prefix = tile.out;
+                            if constexpr (joint) {
+                                prefix = j < 2 ? tile.out : tile.up_prefix;
+                            }
+                            store_2d<float, 16, 8>(prefix, 4 * tile.N - 1, 511, 4 * tile.N - 1,
+                                                   col + 16 * (joint ? j % 2 : j), row + 8 * i, c[i][j]);
                         }
                         c[i][j].template bit_cast_view<U>() &= partial ? 0u : ~0u;
                     }
@@ -229,24 +242,33 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
                 start = end;
             }
             if (ib + 1 < (leaf ? limit : tile.K / 256) && !early) {
-                fill(tile, ib + 1, tid, col);
+                fill<joint>(tile, ib + 1, tid, col);
             }
         }
 #pragma unroll
         for (int i = 0; i < M; ++i) {
 #pragma unroll
-            for (int j = 0; j < J; ++j) {
-                if (!leaf && cut < tile.K) {
+            for (int j = 0; j < (joint ? 2 : J); ++j) {
+                if (!leaf && !joint && cut < tile.K) {
                     c[i][j] +=
                         load_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, 511, 4 * tile.N - 1, col + 16 * j, row + 8 * i);
                 }
                 if constexpr (swiglu) {
                     const int x = col + 16 * j, y = row + 8 * i;
-                    Acc       gate  = c[i][j];
-                    Acc       u     = load_2d<float, 16, 8>(tile.up, 4 * tile.N - 1, 511, 4 * tile.N - 1, x, y);
+                    Acc       gate = c[i][j];
+                    Acc       u;
+                    if constexpr (joint) {
+                        u = c[i][j + 2];
+                        if (cut < tile.K) {
+                            gate += load_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, 511, 4 * tile.N - 1, x, y);
+                            u += load_2d<float, 16, 8>(tile.up_prefix, 4 * tile.N - 1, 511, 4 * tile.N - 1, x, y);
+                        }
+                    } else {
+                        u = load_2d<float, 16, 8>(tile.up, 4 * tile.N - 1, 511, 4 * tile.N - 1, x, y);
+                    }
                     // Reproduce the ordinary-math G31 instruction order in a precise TU.
-                    Acc       denom = 1.f + exp2(gate * (-0x1.715476p+0f));
-                    Acc       value = (gate * u) * inv(denom);
+                    Acc denom = 1.f + exp2(gate * (-0x1.715476p+0f));
+                    Acc value = (gate * u) * inv(denom);
                     store_2d<H, 16, 8>(tile.down_input, 2 * tile.N - 1, 511, 2 * tile.N - 1, x, y, simd<H, 128>(value));
                 } else {
                     store_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, 511, 4 * tile.N - 1, col + 16 * j, row + 8 * i,
@@ -283,6 +305,30 @@ template <int M, int J, int Workers, int Step, int Mode, bool keep> struct Epilo
         int col = (g % pitch) * J * 16, row = (g / pitch * Workers + tid) * 8 * M;
         int cut = glimmer_split(K, N, row, col);
         Reuse<M, J, Workers, Step, Mode>::template project<false, true>(*this, tid, row, col, cut, 0);
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// Columns 0..31 and 32..63 of the register tile are the same output
+// interval of gate and up respectively, with identical K32 cuts.
+template <int M, int J, int Workers, int Step, int Mode, bool keep> struct Joint {
+    static_assert(!keep);
+    const U *   wu;
+    float *     up_prefix;
+    H *         down_input;
+    const U *   w, *a;
+    float *     out;
+    const int * reserved;
+    int         K, N;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<J * bank>();
+        int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int pitch = N / 32;
+        int col = (g % pitch) * 32, row = (g / pitch * Workers + tid) * 8 * M;
+        int cut = glimmer_split(K, N, row, col);
+        Reuse<M, J, Workers, Step, Mode>::template project<false, true, true>(*this, tid, row, col, cut, 0);
     }
 
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
@@ -355,6 +401,28 @@ static sycl::queue & checked_queue(void * queue) {
         throw std::runtime_error("unexpected device");
     }
     return q;
+}
+
+extern "C" void glimmer_joint_swiglu(void *       queue,
+                                     const void * w,
+                                     const void * wu,
+                                     const void * a,
+                                     float *      prefix,
+                                     float *      up_prefix,
+                                     void *       down_input) {
+    auto & q = checked_queue(queue);
+    if (!w || !wu || !a || !prefix || !up_prefix || !down_input ||
+        ((uintptr_t(w) | uintptr_t(wu) | uintptr_t(a) | uintptr_t(prefix) | uintptr_t(up_prefix) |
+          uintptr_t(down_input)) &
+         63)) {
+        throw std::runtime_error("unsupported Glimmer joint input");
+    }
+    q.parallel_for(
+        sycl::nd_range<1>(624 * 16, 16),
+        xmx2::Joint<4, 4, 16, 2, 3, false>{ static_cast<const uint32_t *>(wu), up_prefix,
+                                            static_cast<sycl::half *>(down_input), static_cast<const uint32_t *>(w),
+                                            static_cast<const uint32_t *>(a), prefix, nullptr, 6656, 19968 });
+    report.up += 2;
 }
 
 extern "C" void glimmer_gate_swiglu(void *        queue,

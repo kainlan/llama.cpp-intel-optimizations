@@ -1,6 +1,6 @@
 # Glimmer PP512: B70 diagnostic, not a backend
 
-This preserves the device kernels from sections 45–47, 54 and 56 of the
+This preserves the device kernels from sections 45–47, 54 and 56–57 of the
 [Glimmer measurements](../../../../docs/plans/2026-12-19-muse-glimmer-sycl.md).
 It is deliberately outside CMake. The reduction order is an empirical
 match for five descriptors on one installation, **not** part of the oneDNN
@@ -45,6 +45,8 @@ The other G31 sections and SHA256 digests are:
 - `.text._ZTSN4xmx28EpilogueILi4ELi4ELi16ELi2ELi3ELb0EEE` (41,408 bytes):
   `ad29454490b0bb26dda9a3d63dbbb947365de66a0859dd3bafa8e10b22adaec0`
 
+- `.text._ZTSN4xmx25JointILi4ELi4ELi16ELi2ELi3ELb0EEE` (32,256 bytes):
+  `b164cd8effb6f4cb4f3ce51c993419d866ec3f0525e90e952c5b3b2647cc8c5f`
 - `.text._ZTSN4xmx22KVILi0EEE` (19,968 bytes):
   `9493e3956c83eb6bbfcd61848c01645f57b29c3d0306b5f56859f556a1c1bdbf`
 - `.text._ZTSN4xmx24FoldILi0EEE` (1,408 bytes):
@@ -79,6 +81,14 @@ planned src0 slot for the latter, never the src1 norm slot. Require
 an unobserved gate and SwiGLU with no external consumers (section 56).
 Expect 51 such submissions per full batch, counted within the 102
 up/gate products, not in addition to them.
+
+Alternatively, `glimmer_joint_swiglu(queue, w, wu, a, prefix, up_prefix,
+down_input)` replaces **both** input projections and SwiGLU. Pass gate
+weights first and up weights second. No prior up launch. Both prefixes
+are writable, mutually disjoint 512×19968 float regions, not returned
+graph results. The two projections must share the same activation and
+cuts. The same observation, allocation and alignment restrictions apply
+to both. Each of the 51 submissions counts as two logical products.
 
 The original scratch-only caller in `ggml_sycl_op_mul_mat_sycl` replaced
 weight expansion and GEMM **after** the ordinary activation conversion,

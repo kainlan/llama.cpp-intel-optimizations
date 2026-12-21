@@ -15,6 +15,8 @@ EXPECTED = {
         'b1cd2c1c5af63bb7828f299da412a9faae0b2f9d66817c9807084412ccc44d6f',
     '.text._ZTSN4xmx28EpilogueILi4ELi4ELi16ELi2ELi3ELb0EEE':
         'ad29454490b0bb26dda9a3d63dbbb947365de66a0859dd3bafa8e10b22adaec0',
+    '.text._ZTSN4xmx25JointILi4ELi4ELi16ELi2ELi3ELb0EEE':
+        'b164cd8effb6f4cb4f3ce51c993419d866ec3f0525e90e952c5b3b2647cc8c5f',
     '.text._ZTSN4xmx22KVILi0EEE':
         '9493e3956c83eb6bbfcd61848c01645f57b29c3d0306b5f56859f556a1c1bdbf',
     '.text._ZTSN4xmx24FoldILi0EEE':
