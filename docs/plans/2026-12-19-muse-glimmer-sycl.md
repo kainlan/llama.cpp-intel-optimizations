@@ -1655,3 +1655,28 @@ At the serial sample mean even perfect distribution would need about
 96.4% of dense FP16 peak at that clock for the FFNs alone. This is
 a conditional screen, not a measured utilization or a proof that other
 algorithms cannot meet the goal. No model dispatch or target change.
+
+### 43. Can exact zeros or repeated operands close the gap? (mi53)
+
+On §42's inputs, group 16 consecutive half values at fixed layer,
+projection and K offset. Compare across rows of each operand. Treat
+signed zeros alike and normalize nonzero signs and exponents relative
+to the first nonzero element. This admits any common sign flip and
+power-of-two scaling, even if reusing the dot would change rounding.
+Check subnormal, sign, scale, zero and nonmatching controls.
+
+- No zero or repeated vectors among 10,862,592 norm and 32,587,776
+  SwiGLU vectors. Individual half zeros: 8,198 and 896 respectively.
+- Decode 20,334,772,224 Q4_K weights with the scalar §24 half oracle.
+  Of 1,270,923,264 vectors, 14 had a zero fingerprint and 559 more
+  repeated a nonzero fingerprint. Count every collision as skippable
+  (fingerprint details in tracker mi53, c-3ptc). Individual half
+  zeros: 16,381,114.
+
+Even free scalar zero skipping plus free reuse of every candidate
+saves **at most 0.084% of MACs** here. Sum the zero weight fraction,
+the zero activation fractions weighted 2:1 for up/gate vs down, and
+573 / 1,270,923,264. Double counting only increases this bound.
+Serial time must fall by 17.24%; proportional savings cannot suffice.
+This rules out relying on these two shortcuts for this fixture, not
+other sparsity patterns or prompts.
