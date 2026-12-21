@@ -1598,3 +1598,60 @@ All four matched the random reference. Median spans were 170.76,
 173.41, 172.04 and 172.84 ms at mean 2286, 2272, 2287 and 2278 MHz.
 No improvement. All §41 guards VALID 0/0; no production change.
 The observations do not imply a fixed power cap for other kernels.
+
+### 42. Real PP512 operands and the cost of uneven groups (B70 Q4)
+
+**whr4.** Run the first batch of §13 once with an evaluation callback.
+Save the 512-row FP32 tensors ffn_norm, ffn_up, ffn_gate, ffn_swiglu
+and ffn_out on layers 0–50. Check GPU placement, contiguous shapes,
+finiteness and one copy per tensor. All 202048 logits at position 511
+matched the control byte for byte. The callback synchronizes the graph:
+this is a fixture, not a throughput measurement.
+
+Replay the 153 products from distinct raw GGUF Q4_K tensors and the
+captured norm and SwiGLU inputs rounded to half via the §24 oracle.
+Up and gate share the norm input. Use §37's byte kernel, unchanged
+G31 device text, and the original FFN cuts. Audit every expanded half
+of the first up and down weights. Removing the cuts changed 1,702,547
+and 1,816,960 output floats respectively. With the cuts, compare every
+one of **1,216,610,304 FP32 results** and all guard words after each
+train. All exact. The first unconditioned train took 206.51 ms; the
+first 11 of 90 interior frequency samples were only 400–600 MHz.
+
+**5j6r.** Before each measurement run the first 24 layers' products,
+then fill all destinations and guards with the sentinel again. Time
+one complete train per schedule, serial first. The second schedule
+issues one dispatch per layer with 104 down groups first, then 312 up
+and 312 gate groups. This deliberately **breaks the dependency**:
+only a replay can read the correct down input before computing gate
+and up. Both parity and timed binaries passed the same exact checks,
+identical device code between builds, no spills. Capture, parity and
+timing guards VALID 0/0. No clock or power changes.
+
+| Schedule | Span ms | Gaps ms | Useful TFLOP/s | Mean MHz | Flagged samples |
+|---|---:|---:|---:|---:|---:|
+| Serial, 153 launches | 178.97 | 0.069 | 116.35 | 2226 | 16/76 |
+| Independent, 51 launches | 169.76 | 0.022 | 122.66 | 2183 | 36/70 |
+
+Serial up plus gate took 109.76 ms and down took 69.14 ms. One mixed
+sample flagged throttling without a reason bit; all other flagged
+samples reported PL2 alone. Single observations, not paired medians.
+Neither duration includes generating the activations or other model
+work. Even the independent schedule missed the FFN budget by 21.65 ms.
+
+**w151.** Extend §39's screen without changing either hardware peak.
+In the independent case each core still processes an integer multiple
+of gcd(26, 78) = 26 panels. There are 312 + 312 + 3 × 104 = 936 such
+units per layer. At least one of 32 cores must process 30 units.
+If work were perfectly divisible, the average would be 29.25 units.
+
+| Work assigned per layer | Core-panels | Necessary MHz at perfect DPAS issue |
+|---|---:|---:|
+| Serial whole groups | 832 | 2346.99 |
+| Independent whole groups, lower bound | 780 | 2200.30 |
+| Perfectly divisible, lower bound | 760.5 | 2145.29 |
+
+At the serial sample mean even perfect distribution would need about
+96.4% of dense FP16 peak at that clock for the FFNs alone. This is
+a conditional screen, not a measured utilization or a proof that other
+algorithms cannot meet the goal. No model dispatch or target change.

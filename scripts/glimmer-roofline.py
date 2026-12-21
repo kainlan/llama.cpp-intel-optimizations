@@ -187,17 +187,29 @@ def serial_ffn_screen(block_ms, cores, max_mhz, rows=512, columns=64):
             or FFN % 256 or EMBED % 256):
         raise ValueError('expected whole output tiles and K256 panels')
 
-    def panels(n, k):
-        groups = (512 // rows) * (n // columns)
-        return ((groups + cores - 1) // cores) * (k // 256)
+    up_groups = (512 // rows) * (FFN // columns)
+    down_groups = (512 // rows) * (EMBED // columns)
+    up_panels, down_panels = EMBED // 256, FFN // 256
 
-    busy = 2 * panels(FFN, EMBED) + panels(EMBED, FFN)
+    def ceil_per_core(count):
+        return (count + cores - 1) // cores
+
+    busy = 2 * ceil_per_core(up_groups) * up_panels + ceil_per_core(down_groups) * down_panels
+    # Ignore the SwiGLU dependency for comparison only. Even in a single
+    # launch, a core's work is a multiple of the common group quantum.
+    total = 2 * up_groups * up_panels + down_groups * down_panels
+    quantum = math.gcd(up_panels, down_panels)
+    mixed = ceil_per_core(total // quantum) * quantum
     cycles = 2 * rows * columns * 256 / FP16_OPS_PER_CORE_CYCLE
     return {
         'busy_core_panels_per_block': busy,
         'peak_cycles_per_panel': cycles,
         'budget_cycles_per_panel_at_max_clock': max_mhz * 1000 * block_ms / busy,
         'min_mean_clock_mhz': busy * cycles / (1000 * block_ms),
+        'mixed_whole_group_panels_lower_bound': mixed,
+        'mixed_min_mean_clock_mhz': mixed * cycles / (1000 * block_ms),
+        'divisible_panels_per_core': total / cores,
+        'divisible_min_mean_clock_mhz': total * cycles / (cores * 1000 * block_ms),
     }
 
 
@@ -288,6 +300,25 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(serial_ffn_screen(block_ms, 16, 2600)['busy_core_panels_per_block'], 1586)
         with self.assertRaises(ValueError):
             serial_ffn_screen(block_ms, 32, 2800, 512, 96)
+
+    def test_relaxed_ffn_geometry(self):
+        budget = prompt_budget(inventory(self.tensors), 608, 183.5008)
+        block_ms = budget['full_ffn_block_budget_ms']
+        screen = serial_ffn_screen(block_ms, 32, 2800)
+        # Down costs three up groups. Mixing whole groups still rounds 29.25 to 30.
+        self.assertEqual(screen['mixed_whole_group_panels_lower_bound'], 30 * 26)
+        self.assertEqual(screen['divisible_panels_per_core'], 29.25 * 26)
+        self.assertAlmostEqual(screen['mixed_min_mean_clock_mhz'], 2200.3016, places=4)
+        self.assertAlmostEqual(screen['divisible_min_mean_clock_mhz'], 2145.2941, places=4)
+        self.assertAlmostEqual(screen['divisible_min_mean_clock_mhz'],
+                               budget['full_ffn_required_tflops'] * 1e6 / (32 * FP16_OPS_PER_CORE_CYCLE))
+        for cores in (8, 16, 32):
+            for rows, columns in ((512, 64), (256, 64), (128, 32)):
+                s = serial_ffn_screen(block_ms, cores, 2800, rows, columns)
+                self.assertLessEqual(s['divisible_panels_per_core'], s['mixed_whole_group_panels_lower_bound'])
+                self.assertLessEqual(s['mixed_whole_group_panels_lower_bound'], s['busy_core_panels_per_block'])
+                if cores == 8:
+                    self.assertEqual(s['divisible_panels_per_core'], s['busy_core_panels_per_block'])
 
     def test_q8(self):
         for t in self.tensors:
