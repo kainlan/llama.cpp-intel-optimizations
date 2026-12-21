@@ -1748,3 +1748,29 @@ oneDNN contract. **No production dispatch change.**
 - PP took 309.97 ms vs §34's 427.48 ms, a 37.9% throughput difference
   between single observations. Still **136.82 ms over budget**.
   Neither a sustained result nor a new baseline. No decode change.
+
+### 46. Include Q, attention gate and O (u5wr, B70 Q4)
+
+Extend §45's diagnostic to the two attention shapes in §36, not K/V.
+Q and gate have 32 tiles with no cuts. The 52 output-projection cuts
+match §36; swapping halves fails all 52. Retain the same oneDNN,
+driver, hardware and full-batch restrictions. Use the single-library
+layout for every executable. §13 capture matched all 40 rows exactly
+with 306 up/gate, 153 down, 309 Q/gate and 153 O launches. Graph,
+alias and join checks passed. The three short §45 controls passed
+with zero experimental launches.
+
+| Scope | PP512 ms | PP tokens/s | TG128 tokens/s | Separate weight conversions¹ |
+|---|---:|---:|---:|---:|
+| §34 stock | 427.48 | 1197.70 | 33.46 | 822 |
+| §45 FFN | 309.97 | 1651.78 | 33.23 | 516 |
+| FFN + Q/gate/O | 293.37 | 1745.26 | 33.39 | 208 |
+
+¹ Prompt warm-up plus measured prompt. The remaining 208 are consistent
+with K/V on 52 layers twice. Activation conversions still number 822.
+Peak demand for expanded weights fell to 3328 KiB, not a change to
+reserved capacity. Launch load 2.52, free VRAM 31947.9 MiB, VALID
+0/0, peak host backing 10.59 GiB. The last row reaches **47.22% /
+81.92%** of ideal. Still **120.21 ms** over the prompt budget. These
+are individual observations, not paired estimates or evidence of
+a decode speedup. No change to production selection.
