@@ -1959,3 +1959,31 @@ values. Exclude packing time entirely. Same checks, both guards VALID
 blocked. All three lost every gate/up round. K256 won 10/12 on down
 (1266.15 vs 1276.76 µs), only 0.54 ms across the 51 down products
 even before packing. Do not change the activation layout.
+
+### 53. Share K32 activation reads across two output tiles (lze0)
+
+Combine two adjacent 512×64 tiles into one group of 32 workers, not
+two groups communicating through SLM. Keep each worker's 32×64
+accumulators. Stage 128 columns × K64 of weights and 512 rows × K32
+of inputs in separate 32 KiB regions. Either let one worker of each
+pair read both K16 halves and pass them to its peer, or have the
+two exchange one half each. Both halve logical global activation
+requests, saving 256 KiB per group per K256 but adding 512 KiB of
+SLM reads and writes to 1088 KiB. These are not DRAM counters.
+
+B70, §37 protocol. The initial conditional accumulator reset spilled
+7680 bytes per worker. Masking instead restored spill-free code.
+Each new kernel reported a 64-worker limit. Parity and timed ISA
+matched, §46 control unchanged. Both shapes passed exact oneDNN
+output comparisons, negative controls and guards. VALID 0/0 twice.
+
+| Group and activation path | Gate/up µs | Down µs | Projected 51 FFNs ms |
+|---|---:|---:|---:|
+| Original 512×64 | 1076.77 | 1275.51 | 174.88 |
+| 512×128, private reads | 1641.61 | 1988.80 | 268.87 |
+| 512×128, one reader per pair | 1761.14 | 2107.19 | 287.10 |
+| 512×128, exchange halves | 1797.96 | 2176.67 | 294.40 |
+
+The new group's K32 barriers and K64 expansion schedule already lost
+all 12 rounds on both products with private reads. Sharing added cost
+on top. Reject this design; the test does not isolate barrier cost.
