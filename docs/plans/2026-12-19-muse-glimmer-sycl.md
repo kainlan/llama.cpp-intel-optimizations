@@ -1950,3 +1950,12 @@ Parity and timed device code matched per variant. Streaming and uncached
 each changed only one byte of the reference kernel. Explicit caching
 changed 146 bytes, including DPAS ordering; it is not an isolated test
 of cache behavior. No material improvement. Keep the default.
+
+**Blocked activation layout (swf8).** Keep the default cache policy
+and exact 2 KiB loads. Replace the row-major half matrix with a series
+of 512-row panels at widths 32, 64 or 256, without dropping any K
+values. Exclude packing time entirely. Same checks, both guards VALID
+0/0. Projected 51 FFNs: 174.87 ms ordinary, 180.88/177.26/174.82 ms
+blocked. All three lost every gate/up round. K256 won 10/12 on down
+(1266.15 vs 1276.76 µs), only 0.54 ms across the 51 down products
+even before packing. Do not change the activation layout.
