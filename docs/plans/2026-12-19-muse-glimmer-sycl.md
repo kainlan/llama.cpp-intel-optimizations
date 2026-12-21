@@ -2085,3 +2085,58 @@ slot growth or alias declines. Prompt time 282.99 ms, 5.66 ms below
 §54 in separate runs, still **109.84 ms over budget**. The post-run
 throttle flag and single observations preclude a sustained claim.
 No production dispatch or hardware settings changed.
+
+### 56. Fuse SwiGLU into the FFN gate projection (oaxf, B70 Q4)
+
+**Numerical contract.** Run up first. Complete the gate's original
+K32 prefix/suffix sum before applying SwiGLU. Match the ordinary
+G31 dual-output kernel's instructions, not just its source formula:
+multiply gate by −log2(e) rounded to F32, use hardware exp2, add one,
+take the hardware reciprocal, then multiply that by the separately
+rounded product of gate and up. Round to half only at the store.
+The precise TU uses ESIMD operations explicitly. This is an empirical
+match for this installation, not a general rewrite of SiLU.
+
+**Replay.** Use the §42 inputs and all 153 distinct GGUF matrices.
+Unlike the independent train, each down reads the half just produced
+by the gate or dual-output kernel. Compare all produced F32 outputs,
+all 521,404,416 halves and both guard regions per output. The half-only
+variant leaves the F32 SwiGLU buffer poisoned; the gate buffer holds
+only split prefixes, not a valid result. All three arms matched exactly.
+Rotate the last eight resident sets in queue order. Time first up start
+to last down end, excluding the common norm cast. Three warm-ups per
+arm, then 12 balanced rounds, VALID 0/1. Scale each span by 51/8:
+
+| FFN schedule | Median ms | Median paired saving vs §55, ms | Wins |
+|---|---:|---:|---:|
+| §55 up, gate, dual output, down | 221.75 | — | — |
+| Gate epilogue retaining both F32 results | 218.47 | 3.08 | 11/12 |
+| Gate epilogue emitting only half | 212.33 | 9.54 | 12/12 |
+
+Even the best projection exceeds the **entire** 173.15 ms budget.
+These spans are neither a profile of the model nor interchangeable
+with §42's differently conditioned single samples.
+
+**Graph trial, scratch only.** Require adjacent up/gate siblings,
+ordinary two-input SwiGLU and down. Identify the gate via SwiGLU src0,
+not sibling order. Require `ggml_can_fuse_subgraph` with only down
+listed as output: an observed intermediate ends the scheduler's graph
+view, and extra uses or output flags must decline. Check device access,
+bindings, disjoint up and gate storage, aliases, shapes and precision
+before submission. Keep §55's retained owners through down. Gate reads
+the half norm in src1 while writing the new half input to down, so
+queue order alone cannot make src1 safe for both. Use the separate
+planned src0 slot (19.5 MiB), also used for K/V at disjoint times.
+
+All four measured device sections matched the offline fixture. All
+153 epilogues admitted in the §13 capture; all 40 logit rows exact,
+replay and alias checks passed. B50 Mistral and GPT-OSS and B70 Glimmer
+short controls passed without admitting an epilogue. Capture and all
+three controls VALID 0/0.
+
+B70 §12 **1861.50 PP512 / 33.40 TG128** (50.36% / 81.95%), VALID 0/0,
+launch load 3.23, peak backing 10.49 GiB, 53/53 layers on device,
+FA replay engaged. Warm-up plus measured prompt: 102 epilogues, 308
+src1 and 206 src0 uses, no slot growth. **275.05 ms**, 7.94 ms below
+§55 in separate observations and **101.89 ms over budget**. Not paired
+model runs or sustained qualification. No production dispatch change.
