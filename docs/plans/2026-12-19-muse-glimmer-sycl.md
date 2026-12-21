@@ -1550,3 +1550,51 @@ has a material cost and the independent operands change scheduling.
 Do not subtract the overhead as if it were constant or interpret
 these controls as an architectural minimum. Neither review found
 a basis for lowering the peak target or promoting a prefill route.
+
+### 41. Operand values, observed clocks and power flags (B70)
+
+**hzix:** keep the 153-launch train and sampling window from §39.
+Read the derived card's frequency limits and throttle reasons; do not
+change them. Both max_freq and rp0_freq read 2800 MHz. For the byte
+kernel, median unmonitored/monitored spans were 169.40/169.03 ms. Of
+283 interior samples, 15 flagged throttling, each reporting only
+reason_pl2. The mean sampled clock was 2319 MHz. The §40 constant
+register control took 139.12/138.52 ms; all 224 readings were 2800 MHz.
+These paths differ in both loads and values.
+
+**yhez:** keep exactly those two binary kernels. With the real load
+path, random inputs took 169.59 ms at 2294 MHz vs 142.63 ms at
+2731 MHz for constant operands. With the load-bypassing kernel, a
+fixed pair of register fragments filled with two constants took
+138.79 ms at 2800 MHz. Using 17 possible values in those same fragments
+took 140.58 ms at 2769 MHz. Both latter tests reuse the same fragments
+across K and check sums independently; they are not model arithmetic.
+
+**f6t8:** use *only* the real load path and change the input buffers.
+Cross random Q4_K and activations with Q4_K expanding exactly to 0.5
+and activations of 0.125. Require both half audits and all four
+deterministic oneDNN references. Same G31 text and dimensions, four
+balanced rounds, 153 outputs checked per train including all guards.
+
+| Weights | Activations | Median ms | Mean MHz | Flagged samples |
+|---|---|---:|---:|---:|
+| Random | Random | 170.12 | 2291 | 10/282 |
+| Constant | Random | 154.63 | 2516 | 90/253 |
+| Random | Constant | 148.59 | 2641 | 197/234 |
+| Constant | Constant | 142.68 | 2730 | 190/221 |
+
+Every flagged sample reported only PL2. Flag counts do not measure the
+clock deficit. Median duration times pooled mean frequency was about
+389–393 million cycles in all four cases. This is a proxy, not a
+counter. Holding that cycle cost fixed would require about 2.63 GHz
+to reach 148.11 ms. The real-path constant fixture passing that screen
+does not establish feasibility for varying inputs.
+
+**uo4c:** change only the order of independent DPAS updates. In the
+32-instruction K32 loop, disassembly showed 24/0 adjacent repetitions
+of the weight/activation operand registers, then 0/24 with reversed
+nesting. Reversing every other inner traversal gave 24/6 and 6/24.
+All four matched the random reference. Median spans were 170.76,
+173.41, 172.04 and 172.84 ms at mean 2286, 2272, 2287 and 2278 MHz.
+No improvement. All §41 guards VALID 0/0; no production change.
+The observations do not imply a fixed power cap for other kernels.
