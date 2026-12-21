@@ -287,6 +287,41 @@ def b70_activation_reuse(budget, gbps):
     }
 
 
+def b70_joint_prompt(weights, budget, gbps):
+    """Section 57 arithmetic screen, not a new peak or a sustained clock estimate.
+
+    One core owns each group through K. Joint gate/up now has 624 groups
+    and rounds to 20 per core, just as two launches of 312 rounded to 10
+    apiece. Ideal K/V leaves occupy all 32 cores. Price attention and the
+    single-row products as perfectly divisible dense FP16 equivalents.
+    """
+    cores, mhz = XE2['B70']
+    serial = serial_fused_screen(budget, gbps, cores, mhz)
+    separate = 2 * math.ceil((FFN // 64) / cores)
+    joint = math.ceil((FFN // 32) / cores)
+    panels = serial['busy_core_panels'] + (LAYERS - 1) * (joint - separate) * (EMBED // 256)
+    panel_cycles = 2 * 512 * 64 * 256 / FP16_OPS_PER_CORE_CYCLE
+    batched = panels * panel_cycles / (1000 * mhz) + serial['kv_peak_ms']
+    work = phase(weights, 512)
+    ideal = work['useful_ops'] / (cores * mhz * 1000 * FP16_OPS_PER_CORE_CYCLE)
+    whole = batched + (ideal - budget['batched_linear_peak_ms'])
+    target = budget['target_ms']
+    # Optional serial off-chip scenario: no standalone SwiGLU or down cast.
+    reuse = b70_activation_reuse(budget, gbps)
+    passes = (reuse['shared_cast_bytes'] + reuse['kv_partial_bytes']) / (gbps * 1e6)
+    return {
+        'busy_core_panels': panels,
+        'batched_peak_ms': batched,
+        'batched_min_mhz': mhz * batched / target,
+        'divisible_min_mhz': mhz * ideal / target,
+        'whole_min_mhz': mhz * whole / target,
+        'whole_issue_fraction_at_max': whole / target,
+        'peak_slack_ms': target - whole,
+        'streamed_pass_ms': passes,
+        'streamed_min_mhz': mhz * whole / (target - passes),
+    }
+
+
 def b70_token_strips():
     """Arithmetic-only schedule screen. Each strip reuses the original row's K cuts.
 
@@ -337,6 +372,7 @@ def report(path, cards):
                 if card == 'B70':
                     work[card]['token_strips_64_k256'] = b70_token_strips()
                     work[card]['q4_activation_reuse_scenario'] = b70_activation_reuse(budget, gbps)
+                    work[card]['q4_joint_prompt_scenario'] = b70_joint_prompt(weights, budget, gbps)
             if int8 is not None:
                 # Distinct arithmetic comparison only; do not price SDPA as INT8.
                 work[card]['int8_TOPS'] = int8
@@ -464,6 +500,20 @@ class SelfTest(unittest.TestCase):
         self.assertGreater(s['shared_remaining_ms'], 0)
         self.assertAlmostEqual(s['shared_remaining_ms'] - s['separate_remaining_ms'],
                                s['duplicate_cast_ms_at_peak'])
+
+    def test_joint_prompt_screen(self):
+        weights = inventory(self.tensors)
+        budget = prompt_budget(weights, 608, 183.5008)
+        s = b70_joint_prompt(weights, budget, 608)
+        self.assertEqual(s['busy_core_panels'], 51 * (20 * 26 + 4 * 78 + 4 * 16) + 103 * 2 * 26)
+        self.assertAlmostEqual(s['batched_peak_ms'], 149.3635657143 + 0.9888914286)
+        self.assertAlmostEqual(s['divisible_min_mhz'], 0.8 * 2800)
+        self.assertGreater(s['whole_min_mhz'], s['divisible_min_mhz'])
+        self.assertGreater(s['whole_min_mhz'], s['batched_min_mhz'])
+        self.assertAlmostEqual(s['whole_issue_fraction_at_max'], s['whole_min_mhz'] / 2800)
+        self.assertAlmostEqual(s['peak_slack_ms'], budget['target_ms'] * (1 - s['whole_issue_fraction_at_max']))
+        self.assertAlmostEqual(s['streamed_pass_ms'], (2_747_793_408 + 104 * 2 * 4_194_304) / 608e6)
+        self.assertGreater(s['streamed_min_mhz'], s['whole_min_mhz'])
 
     def test_b70_token_strips(self):
         # Verify the packing witness before using the mixed-stage floor.

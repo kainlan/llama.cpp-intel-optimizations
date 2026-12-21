@@ -2185,3 +2185,32 @@ FA replay engaged. Warm-up plus timed prompt: 102 joint launches,
 4.71 ms below §56 in separate runs but **97.18 ms over budget**.
 One observation with post-run throttling, not sustained qualification.
 No production dispatch change.
+
+### 58. Required prompt clock after joint fusion (jhmo)
+
+See `q4_joint_prompt_scenario` in the §12 report. Keep the original
+173.153 ms target and price the §57 schedule, not the observed
+throughput. With separate launches and one core owning each output
+group, the busiest cores still need 51,052 K256 panels for the large
+products. K/V each have 32 equal K832 leaf groups. At perfect issue
+and 2800 MHz these products need 149.36 + 0.99 = **150.35 ms**. At
+2226 MHz, the §42 serial FFN sample mean, that would be **189.12 ms**
+before any other work. This is a sensitivity check, not a clock
+measurement of §57.
+
+| Assumptions | Required mean active MHz at perfect issue |
+|---|---:|
+| All prompt MACs perfectly divisible | 2240.00 |
+| §57 batched projections only, all other work free | 2431.30 |
+| Same plus ideal attention and single-row MACs | 2441.47 |
+| Also stream 154 casts and K/V leaf write/read at 608 GB/s | 2528.42 |
+
+The third row requires 87.20% of peak issue even at maximum clock
+and leaves 22.17 ms at perfect issue. The last row charges 5.95 ms
+of serial passes and requires 90.30% at maximum clock. Neither
+prices the rest of the graph. The last row is conditional on traffic,
+not a floor if reuse or overlap removes passes. Neither eliminating
+more elementwise kernels alone nor perfectly balancing the same
+groups at the §42 clock would suffice under these assumptions.
+The next matrix schedule needs both a cycle count and observed clocks;
+no change to hardware limits or acceptance targets.
