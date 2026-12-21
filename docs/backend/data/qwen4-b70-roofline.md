@@ -456,6 +456,12 @@ it does not check `rsqrt`, gamma multiplication or the rejected device buffers. 
 is 128x32 before `linear_attn_out-0` and depends on recurrent state. Neither synthetic counterexample
 identifies the first live mismatch. Keep the exact history gate closed.
 
+The reduction difference is possible on **real retained inputs** too. The audit uses exact integer
+squares and bounds every grouping within a lane, then applies the same FP32 XOR tree. On prediction
+1's `l_last-17` channel 0, the scalar and float4 sums are `409bb457` and `409bb456`; on prediction
+2's `l_last-12` channel 1 they are `40995f5a` and `40995f5b`. Each bound collapses to one value.
+This compares two possible reductions of the same saved row, not observed divergences on those steps.
+
 ### Raw indexer pools: offline scheduler experiment only
 
 `LLAMA_QWEN4_PACK_KPOOL=1` selects a single-sequence Qwen4Exp experiment with KQV offload. Unset it

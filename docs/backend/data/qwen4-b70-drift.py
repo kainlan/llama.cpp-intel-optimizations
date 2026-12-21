@@ -36,6 +36,14 @@ def prefix(serial, plain, manifest):
         if i < 2:
             assert rows[i * stride:i * stride + len(logits)] == logits
     print('Two complete rows match plain; prediction 3 expected ID 524, actual ID and failed bytes unavailable')
+    # l_last feeds the next layer's HC norm unchanged here (no PLE at these layers).
+    # Test counterfactual grouping on recorded data; these are NOT prediction 3 rows.
+    for step, layer, channel in ((0, 17, 0), (1, 12, 1)):
+        offset = step * stride + 4 * (vocab + layer * (8192 + 8) + channel * 2048)
+        bounds = rms_bounds(struct.unpack_from('<2048f', rows, offset))
+        scalar, vector = bounds['scalar'], bounds['float4']
+        assert scalar[1] < vector[0] or vector[1] < scalar[0]
+        print(f'Prediction {step + 1} l_last-{layer} channel {channel} RMS sum bounds: {bounds}')
 
 
 def prompt_counts(serial, log):
@@ -183,6 +191,17 @@ def rounding_example():
     print(f'Synthetic RMS sum of squares before rsqrt: scalar=0x{scalar}, float4=0x{vector}')
 
 
+def round_significand(n):
+    # Nonnegative integer in fixed units. All nonzero partial sums in these rows are
+    # normal FP32. Discard low bits with nearest-even rounding, without a binary64 detour.
+    shift = n.bit_length() - 24
+    if shift <= 0:
+        return n
+    high, low = divmod(n, 1 << shift)
+    half = 1 << (shift - 1)
+    return (high + int(low > half or (low == half and high & 1))) << shift
+
+
 def embedding_sum(shard):
     # First shard of Qwen4-35B-A3B-Unbound v1.2 Q8_0. Only read the one pinned row.
     # Coalesced GET_ROWS multiplies a half scale and signed byte in float, not half.
@@ -191,10 +210,16 @@ def embedding_sum(shard):
         row = f.read(2176)
     assert hashlib.sha256(row).hexdigest() == '070612341c6246f906feba4efd651aa744474253f041d2e4a07e9a46838be07c'
     x = [d * q for d, *qs in struct.iter_unpack('<e32b', row) for q in qs]
-    squares = [v * v for v in x]
-    # All partial sums of up to four squares (including rounded intermediates) fit exactly
-    # in binary64: the inputs are multiples of 2^-24, squares are below 2^-8.
-    assert len(x) == 2048 and max(squares) < 2**-8
+    bounds = rms_bounds(x)
+    assert all(pair == ['3e92dd6a', '3e92dd6a'] for pair in bounds.values())
+    print(f'Token 5236 first RMS sum bounds: {bounds}; not a device output')
+
+
+def rms_bounds(x):
+    # Choose one power-of-two denominator so that every input and square is exact.
+    assert len(x) == 2048 and all(v == 0 or 2**-60 <= abs(v) < 16 for v in x)
+    denominator = max(v.as_integer_ratio()[1] for v in x)
+    squares = [int(v * denominator)**2 for v in x]
 
     def bound(group, extreme):
         # Enclose every grouping and optional FP32 rounding inside a work-item, including
@@ -206,18 +231,19 @@ def embedding_sum(shard):
             else:
                 value = extreme(partial(i) + partial(mask ^ i) for i in range(1, mask)
                                 if i & mask == i and i < (mask ^ i))
-            return extreme(value, f32(value))
+            return extreme(value, round_significand(value))
 
-        return f32(partial((1 << len(group)) - 1))
+        return round_significand(partial((1 << len(group)) - 1)) / denominator**2
 
     # 1024 work-items; 32-wide subgroups and a second XOR reduction of their lane-zero sums.
+    bounds: dict[str, list[str]] = {}
     for name, groups in [('scalar', [[squares[i], squares[i + 1024]] for i in range(1024)]),
                          ('float4', [squares[i:i + 4] for i in range(0, 2048, 4)])]:
         for extreme in (min, max):
             lanes = [bound(g, extreme) for g in groups] + [0.] * (1024 - len(groups))
             total = xor32([xor32(lanes[i:i + 32]) for i in range(0, 1024, 32)])
-            assert struct.pack('>f', total).hex() == '3e92dd6a'
-        print(f'Token 5236 first RMS ({name}): both bounds 0x3e92dd6a; not a device output')
+            bounds.setdefault(name, []).append(struct.pack('>f', total).hex())
+    return bounds
 
 
 def main(root, shard):
