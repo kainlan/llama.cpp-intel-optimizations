@@ -5117,6 +5117,12 @@ if (GGML_SYCL_F16 AND GGML_SYCL_DNNL)
         SKIP_RETURN_CODE 77
         TIMEOUT 180)
 
+    # Manual exact-bit diagnostic. Do not enroll this in a model or device sweep.
+    add_executable(test-q4r-shared-gate EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-q4r-shared-gate.cpp)
+    target_compile_options(test-q4r-shared-gate PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_options(test-q4r-shared-gate PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_libraries(test-q4r-shared-gate PRIVATE ggml-base ggml ggml-sycl)
+
     add_executable(test-sycl-f16-dot4 ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-f16-dot4.cpp)
     target_compile_options(test-sycl-f16-dot4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
     target_link_options(test-sycl-f16-dot4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
