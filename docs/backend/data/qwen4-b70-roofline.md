@@ -425,7 +425,8 @@ adjacent-node fusions. Counts below are host submissions, **not** timed kernels 
 
 After excluding copies/fills and expanding these three fusions, the two sequences match on all 2,609
 profiler names and RMS shapes. This does not compare tensor values or unprofiled work. Ten 128x4
-RMS+MUL calls appear again on prediction 28; ten more splits record on 29. The rejected `layers`
+RMS+MUL calls appear again on prediction 28, immediately before [indexer query RoPE](../../../src/models/qwen4exp.cpp#L1129)
+in splits 6, 16, …, 96 (layers 3, 7, …, 39). Ten more splits record on 29. The rejected `layers`
 process never records. Its lifetime check totals exceed plain by 40, 143 and 1 respectively, consistent
 with another direct decode minus those ten late warmups. A global fusion mask or a fixed step cutoff
 would not reproduce this history.

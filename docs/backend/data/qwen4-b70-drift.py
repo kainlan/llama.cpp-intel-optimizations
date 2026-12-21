@@ -135,7 +135,20 @@ def decode(log, manifest, events):
                     if ends[2] <= e['host_submit_begin_us'] < ends[-1] and e['name'].startswith('norm.'))
     assert later == {(28, 'norm.rms_norm_mul', 'ncols=128;nrows=4'): 10,
                      (29, 'norm.rms_norm', 'ncols=128;nrows=4'): 10}
-    print('Plain predictions 28/29: ten more 128x4 RMS+MUL warmups then ten recorded splits')
+    # Identify the ten late warmups by named RoPE consumers, not just their shared RMS shape.
+    for gen in (6, 32):
+        spans = re.findall(fr'\[Q4R-SPLIT\].*?generation={gen} split=(\d+) total=101 .*?'
+                           r'begin_ns=(\d+) .*?end_ns=(\d+)', log)
+        indexers = sorted((e for e in events if ends[gen - 6] <= e['host_submit_begin_us'] < ends[gen - 5]
+                           and (e['name'] == 'sycl.rope' or e['name'] == 'norm.rms_norm_mul')),
+                          key=lambda e: e['host_submit_begin_us'])
+        for layer, split in zip(range(3, 40, 4), range(6, 101, 10)):
+            s, start_ns, end_ns = spans[split]
+            assert int(s) == split
+            rms, rope = [e for e in indexers if int(start_ns) // 1000 <= e['host_submit_begin_us'] < int(end_ns) // 1000]
+            assert rms['name'] == 'norm.rms_norm_mul' and rms['metadata'] == 'ncols=128;nrows=4'
+            assert rope['name'] == 'sycl.rope' and rope['node_tensor'] == f'indexer_q-{layer}'
+    print('Plain predictions 28/29: ten indexer_q 128x4 RMS+MUL warmups then ten recorded splits')
 
 
 def f32(v):
