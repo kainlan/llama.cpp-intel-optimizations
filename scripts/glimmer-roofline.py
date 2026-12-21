@@ -37,10 +37,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gguf-py'))
 from gguf import GGML_QUANT_SIZES, GGUFReader
 from gguf import GGMLQuantizationType as Quant
 
+# Xe cores and max dynamic MHz. The group screen does not change the target.
+XE2 = {'B70': (32, 2800), 'B50': (16, 2600)}
+FP16_OPS_PER_CORE_CYCLE = 2048
 # GB/s, derived dense FP16 TFLOPS, published dense INT8 TOPS (separate reference).
 CARDS: dict[str, tuple[float, float, int | None]] = {
-    'B70': (608, 32 * 2048 * 2800 / 1e6, 367),
-    'B50': (224, 16 * 2048 * 2600 / 1e6, 170),
+    'B70': (608, math.prod(XE2['B70']) * FP16_OPS_PER_CORE_CYCLE / 1e6, 367),
+    'B50': (224, math.prod(XE2['B50']) * FP16_OPS_PER_CORE_CYCLE / 1e6, 170),
 }
 LAYERS, EMBED, FFN, VOCAB = 52, 6656, 19968, 202048
 HEADS, KV_HEADS, DIM = 32, 2, 128
@@ -173,6 +176,31 @@ def prompt_budget(weights, gbps, fp16_tflops):
     }
 
 
+def serial_ffn_screen(block_ms, cores, max_mhz, rows=512, columns=64):
+    """Necessary clock for three serial projections, not a hardware-wide bound.
+
+    Each workgroup owns an entire output tile through K. At least one core
+    executes ceil(groups / cores) groups per projection, even with perfect
+    overlap on that core. Count K256 panels, not group latency or waves.
+    """
+    if (rows <= 0 or columns <= 0 or 512 % rows or FFN % columns or EMBED % columns
+            or FFN % 256 or EMBED % 256):
+        raise ValueError('expected whole output tiles and K256 panels')
+
+    def panels(n, k):
+        groups = (512 // rows) * (n // columns)
+        return ((groups + cores - 1) // cores) * (k // 256)
+
+    busy = 2 * panels(FFN, EMBED) + panels(EMBED, FFN)
+    cycles = 2 * rows * columns * 256 / FP16_OPS_PER_CORE_CYCLE
+    return {
+        'busy_core_panels_per_block': busy,
+        'peak_cycles_per_panel': cycles,
+        'budget_cycles_per_panel_at_max_clock': max_mhz * 1000 * block_ms / busy,
+        'min_mean_clock_mhz': busy * cycles / (1000 * block_ms),
+    }
+
+
 def report(path, cards):
     weights = read_weights(path)
     result = {'file': str(path), 'weights': weights}
@@ -183,7 +211,11 @@ def report(path, cards):
             rates = roofline(work, gbps, fp16)
             work[card] = {'GB_s': gbps, 'fp16_TFLOPS': fp16, **rates}
             if tokens == 512:
-                work[card]['prompt_budget'] = prompt_budget(weights, gbps, fp16)
+                budget = prompt_budget(weights, gbps, fp16)
+                work[card]['prompt_budget'] = budget
+                if card in XE2:
+                    work[card]['serial_ffn_512x64_k256'] = serial_ffn_screen(
+                        budget['full_ffn_block_budget_ms'], *XE2[card])
             if int8 is not None:
                 # Distinct arithmetic comparison only; do not price SDPA as INT8.
                 work[card]['int8_TOPS'] = int8
@@ -239,6 +271,23 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(slow['other_fp16_peak_ms'], b70['other_fp16_peak_ms'])
         self.assertAlmostEqual(51 * slow['full_ffn_block_budget_ms'] + slow['other_fp16_peak_ms'],
                                phase(weights, 512)['useful_bytes'] / (0.8 * 10e6))
+
+    def test_serial_ffn_geometry(self):
+        weights = inventory(self.tensors)
+        block_ms = prompt_budget(weights, 608, 183.5008)['full_ffn_block_budget_ms']
+        screen = serial_ffn_screen(block_ms, 32, 2800)
+        # Round each projection separately: 312, 312 and 104 groups.
+        self.assertEqual(screen['busy_core_panels_per_block'], 10 * 26 * 2 + 4 * 78)
+        self.assertEqual(screen['peak_cycles_per_panel'], 8192)
+        self.assertAlmostEqual(screen['budget_cycles_per_panel_at_max_clock'], 9773.20565, places=4)
+        self.assertAlmostEqual(screen['min_mean_clock_mhz'], 2346.98837, places=4)
+        self.assertEqual(screen, serial_ffn_screen(block_ms, 32, 2800, 128, 256))
+        # With eight cores the groups divide evenly; no group-rounding penalty.
+        even = serial_ffn_screen(block_ms, 8, 2800)
+        self.assertEqual(even['busy_core_panels_per_block'], (312 * 26 * 2 + 104 * 78) // 8)
+        self.assertEqual(serial_ffn_screen(block_ms, 16, 2600)['busy_core_panels_per_block'], 1586)
+        with self.assertRaises(ValueError):
+            serial_ffn_screen(block_ms, 32, 2800, 512, 96)
 
     def test_q8(self):
         for t in self.tensors:

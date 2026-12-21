@@ -1438,3 +1438,71 @@ cuts. Unroll by two, four and eight. Static DPAS counts grew from 32
 to 96/160/288 including the remainder. Same §37 checks; the original
 control binary kernel was unchanged. The three projections were
 177.75/177.95/180.20 ms vs 174.75 ms. Reject all three.
+
+### 38. K/V order and a wider gate prefix (B70)
+
+**h6yk:** the §36 K/V witness identifies the first boundary, not
+the number of partials. Test eight leaves. Use one nonzero signed
+power-of-two product per K16, all 135135 binary FP32 add trees on
+eight labeled leaves modulo commutativity, and four ways to distribute
+the K16 fragments. Only contiguous K832 chunks followed by a left
+fold in increasing K order survived. Round-robin K16/K32/K64 stripes
+had no survivors. On independent random data the device DPAS partials
+with that host fold matched **all 131072** oneDNN output floats.
+Linear and single-split controls missed 120471 and 118045 respectively.
+Half audit, input/output guards, repeated references and guard VALID
+0/0 passed. This explains the eighth shape for this implementation,
+not a contract for another driver or even a different descriptor.
+
+**4pt7 and 89pc:** the first 12288 columns of gate/up have no split
+on either row half. Compare 192 groups of 512×64 vs 128 of 512×96
+on that prefix. Same §37 train protocol. The wider worker has 192
+accumulator registers, reads a third fewer activation bytes and uses
+48 KiB of SLM per group. Each K128 panel needs 24 expansions across
+16 workers. With eight or four early workers and K16 loads the medians
+were 682.66/718.70 µs. With eight and K32 loads: 682.77 vs 666.33 µs
+control. A single K256 bank took 720.92 µs. Moving the early K128
+global reads between signal and wait gave 684.45/692.54 µs with
+K16/K32 loads vs 664.89 µs control. Neither experiment supports
+switching to wider groups.
+
+### 39. A conditional clock requirement and continuous FFNs
+
+**dfay:** see `serial_ffn_512x64_k256` in §12's metadata report.
+Assume gate, up and down are serial, each workgroup owns its output
+tile for the entire K reduction, and a group runs on one Xe core.
+With 32 cores and 312, 312 and 104 groups, the busiest core in each
+launch must process at least 10, 10 and 4 groups respectively. These
+need not be the same core. At 26/26/78 panels per group this costs at
+least 832 core-panels per layer. A panel requires 2 × 512 × 64 × 256
+ops, or 8192 cycles at 2048 ops/core/cycle. Resident groups sharing
+a core also share this peak.
+
+The §32 allowance therefore requires at least **2346.99 MHz** mean
+active clock at perfect matrix utilization. At 2800 MHz the average
+budget is 9773 cycles per panel. A 128×256 group has the same counts
+and arithmetic floor. This calculation does not lower the target or
+cover split groups, overlapping projections or a different algorithm.
+
+**vz06:** launch 51 gate/up/down triples in order with no intermediate
+host waits. Use §37's exact byte kernel, eight rotating address sets
+per shape and 153 separately guarded outputs checked after each train.
+Synthetic inputs are independent of prior results. No activation
+functions, conversion of activations, attention or other model work.
+Compare native and padded widths (§37 smkl) with and without read-only
+monitoring, four balanced rounds. Parity and timing VALID 0/0.
+
+| Widths | Median device span ms | With sampling ms | Mean MHz | Throttle samples |
+|---|---:|---:|---:|---:|
+| Native | 169.90 | 169.13 | 2305 | 15/286 |
+| Padded | 171.49 | 171.45 | 2296 | 46/291 |
+
+Read the derived card's act_freq and throttle/status approximately
+every 2 ms; omit the first and last 10 ms of each host interval from
+the samples, not the timings. Native unmonitored inter-launch gaps
+totaled only 0.066 ms (median). Even applying the unmonitored padded
+rates to useful work alone and dropping gaps gives 156.58 ms. The
+sample mean is below the necessary clock for the native schedule;
+at 2305 MHz even ideal DPAS would take 150.8 ms. The readings are not
+cycle counters or proof of a fixed frequency cap. Endpoint throttle
+flags alone missed in-run throttling. No clock or power settings changed.
