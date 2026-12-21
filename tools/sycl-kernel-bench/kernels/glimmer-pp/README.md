@@ -22,7 +22,12 @@ TMPDIR="$D" icpx -std=c++17 -O3 -fp-model=precise -fPIC -shared -fsycl \
     -fsycl-targets=spir64_gen -Xsycl-target-backend \
     '-device bmg-g31 -options "-ze-opt-enable-auto-large-GRF-mode"' \
     -Iggml/src/ggml-sycl "$src/glimmer-pp.cpp" -o "$D/libexperiment.so"
+python3 -B "$src/check-isa.py" "$D/libexperiment.so"   # requires pyelftools
 ```
+
+The Python check scans the uncompressed embedded GPU ELF images in this
+oneAPI build. It rejects missing, duplicate or changed measured sections.
+Matching device text does not check the host submission or graph schedule.
 
 The host check covers 156 up/gate, 52 down and 52 O tiles (31 splits
 per shape), swapped row halves as negative controls, and linear Q/gate.
