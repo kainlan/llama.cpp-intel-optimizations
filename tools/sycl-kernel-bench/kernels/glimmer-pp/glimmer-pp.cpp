@@ -1,0 +1,266 @@
+// Offline B70 G31 diagnostic. Not a general oneDNN replacement.
+// See README.md for the exact input contract and verification procedure.
+#include "split.hpp"
+#include "xmx-compat.hpp"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+namespace xmx2 {
+using namespace sycl::ext::intel::esimd;
+namespace mx = ggml_sycl_xmx::esimd;
+namespace ex = sycl::ext::oneapi::experimental;
+using HW     = ggml_sycl_xmx::xe2;
+using U      = uint32_t;
+using H      = sycl::half;
+using V      = simd<U, 16>;
+using F      = simd<float, 16>;
+using Weight = simd<H, 256>;
+using Acc    = simd<float, 128>;
+static_assert(!ggml_sycl_xmx::emulated && HW::dpas_width == 16);
+constexpr int bank = 2 * 32 * 256;
+
+constexpr int side(int tid) {
+    return tid >> 3;
+}
+
+constexpr int pair_id(int tid) {
+    return (tid >> 1) & 3;
+}
+
+constexpr int payload(int tid) {
+    return 4 + 4 * (tid & 7);
+}
+
+constexpr int shift(int tid, int hi) {
+    return 8 * ((tid & 2) + hi);
+}
+
+constexpr int part(int tid, int hi) {
+    return 4 * pair_id(tid) + (tid & 1) + 2 * hi;
+}
+
+constexpr int slab(int ib, int k16, int j) {
+    return (ib & 1) * bank + (2 * k16 + j) * 512;
+}
+
+constexpr int vnni(int j, int i) {
+    return 32 * (i / 2) + 2 * j + (i & 1);
+}
+
+template <class T> inline T scale6(T a, T c, unsigned mask) {
+    return ((a & 63u) & ~mask) | ((((a & 192u) >> 2) | (c & 15u)) & mask);
+}
+
+template <class T> inline T min6(T b, T c, unsigned mask) {
+    return ((b & 63u) & ~mask) | ((((b & 192u) >> 2) | ((c >> 4) & 15u)) & mask);
+}
+
+// One AOS header plus 16 payload bytes per output. Each producer expands
+// two K16 fragments, separated by 32 K; all sixteen consume each fragment.
+// High nibbles stay in bits 4..7: compensate with an exact power of two.
+using Src = simd<U, 64>;
+
+ESIMD_INLINE void unpack(Src header, Src words, int ib, int tid, int offset) {
+    V dm = header.select<16, 1>(0), a = header.select<16, 1>(16), b = header.select<16, 1>(32),
+      c                = header.select<16, 1>(48);
+    auto        halves = dm.bit_cast_view<H>();
+    simd<H, 16> dh = halves.select<16, 2>(0), mh = halves.select<16, 2>(1);
+    const U     mask = pair_id(tid) >= 2 ? ~0u : 0u;
+#pragma unroll
+    for (int hi = 0; hi < 2; ++hi) {
+        const U s  = shift(tid, hi);
+        V       lo = a >> s, mi = b >> s, top = c >> s;
+        F       d = F(dh) * F(scale6(lo, top, mask)), m0 = F(mh) * F(min6(mi, top, mask));
+        Weight  out;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            V                       word = words.select<16, 1>(16 * (i / 4));
+            F                       value;
+            V                       masked = word & (hi ? 0xf0f0f0f0u : 0x0f0f0f0fu);
+            simd<unsigned char, 16> bytes  = masked.bit_cast_view<unsigned char>().select<16, 4>(i % 4);
+            value                          = F(bytes) * (d * (hi ? 0x1p-4f : 1.f)) - m0;
+            out.select<16, 2>(vnni(0, i))  = simd<H, 16>(value);
+        }
+        slm_block_store<H, 256>(offset + slab(ib, part(tid, hi), side(tid)), out);
+    }
+}
+
+ESIMD_INLINE void produce(const U * w, int pitch, int N, int ib, int tid, int col, int offset = 0) {
+    int  y      = col + 16 * side(tid);
+    auto header = mx::load_2d<HW, U, 4, 16, 1, true>(w, pitch - 1, N - 1, pitch - 1, ib * 36, y);
+    auto words  = mx::load_2d<HW, U, 4, 16, 1, true>(w, pitch - 1, N - 1, pitch - 1, ib * 36 + payload(tid), y);
+    unpack(header, words, ib, tid, offset);
+}
+namespace xe = sycl::ext::intel::experimental::esimd;
+
+template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
+    const U *   w, *a;
+    float *     out;
+    // Preserve the measured kernel argument offsets, including its unused cut table slot.
+    const int * reserved;
+    int         K, N;
+    static_assert(M == 4 && J == 4 && Workers == 16 && Step == 2 && Mode == 3);
+
+    ESIMD_INLINE void fill(int ib, int tid, int col) const {
+#pragma nounroll
+        for (int h = 0; h < 8 * J / Workers; ++h) {
+            int p = tid + h * Workers;
+            produce(w, 144 * (K / 256), N, ib, p & 15, col + 32 * (p / 16), 2 * bank * (p / 16));
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<J * bank>();
+        int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int pitch = N / (J * 16);
+        int col = (g % pitch) * J * 16, row = (g / pitch * Workers + tid) * 8 * M;
+        int cut = glimmer_split(K, N, row, col);
+        Acc c[M][J];
+#pragma unroll
+        for (int i = 0; i < M; ++i) {
+#pragma unroll
+            for (int j = 0; j < J; ++j) {
+                c[i][j] = 0.f;
+            }
+        }
+        fill(0, tid, col);
+#pragma nounroll
+        for (int ib = 0; ib < K / 256; ++ib) {
+            constexpr int count = 2;
+            Src           header[count], words[count];
+            const int     pitchw = 144 * (K / 256);
+            const bool    early  = tid < 8;
+            // Publish this bank and finish all reads before reusing the other bank.
+            fence<fence_mask::global_coherent_fence | fence_mask::local_barrier>();
+            xe::split_barrier<xe::split_barrier_action::signal>();
+            if (ib + 1 < K / 256 && early) {
+#pragma unroll
+                for (int h = 0; h < count; ++h) {
+                    int y     = col + 32 * h + 16 * side(tid);
+                    header[h] = mx::load_2d<HW, U, 4, 16, 1, true>(w, pitchw - 1, N - 1, pitchw - 1, (ib + 1) * 36, y);
+                    words[h]  = mx::load_2d<HW, U, 4, 16, 1, true>(w, pitchw - 1, N - 1, pitchw - 1,
+                                                                   (ib + 1) * 36 + payload(tid), y);
+                }
+            }
+            xe::split_barrier<xe::split_barrier_action::wait>();
+            if (ib + 1 < K / 256 && early) {
+#pragma unroll
+                for (int h = 0; h < count; ++h) {
+                    unpack(header[h], words[h], ib + 1, tid, h * 2 * bank);
+                }
+            }
+            // Each row half can split at a different K32. Save its prefix in
+            // the output tile, accumulate the suffix from zero, then add once.
+            int split = cut / 16 - ib * 16;
+#pragma nounroll
+            for (int start = 0; start < 16;) {
+                bool partial = cut < K && split > start && split <= 16;
+                int  end     = partial ? split : 16;
+#pragma nounroll
+                for (int t = start; t < end; t += Step) {
+                    simd<U, 256 * Step> raw[M / 4];
+#pragma unroll
+                    for (int h = 0; h < M / 4; ++h) {
+                        raw[h] = mx::load_2d<HW, U, 8, 32, Step>(a, 2 * K - 1, 511, 2 * K - 1, ib * 128 + 8 * t,
+                                                                 row + 32 * h);
+                    }
+                    constexpr int chunk = J;
+#pragma unroll
+                    for (int base = 0; base < J; base += chunk) {
+                        Weight buf[2][chunk];
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+#pragma unroll
+                            for (int v = 0; v < chunk; ++v) {
+                                int j     = base + v;
+                                buf[u][v] = slm_block_load<H, 256>((j / 2) * 2 * bank + slab(ib, t + u, j % 2));
+                            }
+                        }
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+#pragma unroll
+                            for (int v = 0; v < chunk; ++v) {
+                                int j = base + v;
+#pragma unroll
+                                for (int i = 0; i < M; ++i) {
+                                    auto         av = raw[i / 4].template bit_cast_view<H>();
+                                    simd<H, 128> ar = av.template select<128, 1>(u * 512 + (i % 4) * 128);
+                                    c[i][j]         = mx::dpas<8, 8, float, float>(c[i][j], buf[u][v], ar);
+                                }
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < J; ++j) {
+#pragma unroll
+                    for (int i = 0; i < M; ++i) {
+                        if (partial) {
+                            store_2d<float, 16, 8>(out, 4 * N - 1, 511, 4 * N - 1, col + 16 * j, row + 8 * i, c[i][j]);
+                        }
+                        c[i][j].template bit_cast_view<U>() &= partial ? 0u : ~0u;
+                    }
+                }
+                start = end;
+            }
+            if (ib + 1 < K / 256 && !early) {
+                fill(ib + 1, tid, col);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < M; ++i) {
+#pragma unroll
+            for (int j = 0; j < J; ++j) {
+                if (cut < K) {
+                    c[i][j] += load_2d<float, 16, 8>(out, 4 * N - 1, 511, 4 * N - 1, col + 16 * j, row + 8 * i);
+                }
+                store_2d<float, 16, 8>(out, 4 * N - 1, 511, 4 * N - 1, col + 16 * j, row + 8 * i, c[i][j]);
+            }
+        }
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+template <int M, int J, int Workers, int Step, int Mode>
+sycl::event submit(sycl::queue & q, const U * w, const U * a, float * out, int K, int N) {
+    return q.parallel_for(sycl::nd_range<1>((N / 16 / J) * (512 / M / 8), Workers),
+                          Reuse<M, J, Workers, Step, Mode>{ w, a, out, nullptr, K, N });
+}
+}  // namespace xmx2
+
+namespace {
+struct Report {
+    std::atomic<unsigned> up{ 0 }, down{ 0 }, qg{ 0 }, o{ 0 };
+
+    ~Report() { fprintf(stderr, "U5WR gate_up=%u down=%u qg=%u o=%u\n", up.load(), down.load(), qg.load(), o.load()); }
+} report;
+}  // namespace
+
+extern "C" void glimmer_pp_experiment(void * queue, const void * w, const void * a, float * o, int k, int n) {
+    if (!queue) {
+        throw std::runtime_error("missing Glimmer PP queue");
+    }
+    auto &            q      = *static_cast<sycl::queue *>(queue);
+    static const auto device = q.get_device();
+    static const bool ok     = device.get_info<sycl::info::device::name>().find("B70") != std::string::npos &&
+                           device.get_info<sycl::info::device::driver_version>() == "1.18.40734+11" &&
+                           device.get_backend() == sycl::backend::ext_oneapi_level_zero &&
+                           std::getenv("GLIMMER_R0NK") && !std::strcmp(std::getenv("GLIMMER_R0NK"), "guarded");
+    const bool ffn       = (k == 6656 && n == 19968) || (k == 19968 && n == 6656);
+    const bool attention = (k == 6656 && n == 4096) || (k == 4096 && n == 6656);
+    if (!(ffn || attention) || !w || !a || !o || ((uintptr_t(w) | uintptr_t(a) | uintptr_t(o)) & 63)) {
+        throw std::runtime_error("unsupported Glimmer PP input");
+    }
+    if (!ok || !q.is_in_order() || device != q.get_device()) {
+        throw std::runtime_error("unexpected device");
+    }
+    xmx2::submit<4, 4, 16, 2, 3>(q, static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), o, k, n);
+    ++(n == 4096 ? report.qg : k == 4096 ? report.o : k == 6656 ? report.up : report.down);
+}

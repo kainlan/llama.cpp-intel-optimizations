@@ -1,0 +1,72 @@
+#include "split.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+
+static void check_condition(bool ok) {
+    if (!ok) {
+        std::abort();
+    }
+}
+
+// Observed FFN cuts, indexed by row half then 256-column region.
+// O is checked against the forward construction rather than a saved map.
+inline constexpr int cuts6656[] = {
+    6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656,
+    6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656,
+    6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656,
+    6656, 6560, 5728, 4896, 4064, 3232, 2400, 1568, 736,  6656, 6656, 6656, 6656, 6656, 6656, 6656, 6624, 5792,
+    4960, 4128, 3296, 2464, 1632, 800,  6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656,
+    6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656,
+    6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656,
+    5696, 4864, 4032, 3200, 2368, 1536, 704,  6656, 6656, 6656, 6656, 6656, 6656, 6656, 6592, 5760, 4928, 4096,
+    3264, 2432, 1600, 768,  6656, 6656, 6656, 6656, 6656, 6656, 6656, 6656
+};
+inline constexpr int cuts19968[] = { 19968, 19968, 17120, 9632,  2144,  19968, 19680, 12192, 4704,  19968, 19968,
+                                     14752, 7264,  19968, 19968, 17312, 9824,  2336,  19968, 19872, 12384, 4896,
+                                     19968, 19968, 14944, 7456,  12096, 4608,  19968, 19968, 14656, 7168,  19968,
+                                     19968, 17216, 9728,  2240,  19968, 19776, 12288, 4800,  19968, 19968, 14848,
+                                     7360,  19968, 19968, 17408, 9920,  2432,  19968, 19968 };
+
+template <int K, int N, int L> void check(const int (&map)[L]) {
+    static_assert(L == 2 * (N / 256));
+    int cuts = 0, errors = 0, negative = 0;
+    for (int i = 0; i < L; ++i) {
+        int x = i % (N / 256) * 256, y = i / (N / 256) * 256;
+        int c = glimmer_split(K, N, y, x);
+        check_condition(c > 0 && c <= K && c % 32 == 0);
+        cuts += c < K;
+        errors += c != map[i];
+        negative += glimmer_split(K, N, 511 - y, x) != map[i];
+        for (int a = 0; a < 256; a += 32) {
+            for (int b = 0; b < 256; b += 64) {
+                check_condition(glimmer_split(K, N, y + a, x + b) == c);
+            }
+        }
+    }
+    printf("K=%d total=%d cuts=%d errors=%d swapped=%d\n", K, L, cuts, errors, negative);
+    check_condition(!errors && cuts == 31 && negative);
+}
+
+int main() {
+    check<6656, 19968>(cuts6656);
+    check<19968, 6656>(cuts19968);
+    int out[52];
+    for (int & v : out) {
+        v = 4096;
+    }
+    for (int i = 1; i < 32; ++i) {
+        int x = 52 * 129 - i * ((52 * 129 + 31) / 32), r = x / 129;
+        int b = 32 * (x % 129 - 1);
+        if (b > 0 && b < 4096) {
+            out[(r % 2) * 26 + r / 2] = b;
+        }
+    }
+    check<4096, 6656>(out);
+    for (int row = 0; row < 512; row += 32) {
+        for (int col = 0; col < 4096; col += 64) {
+            check_condition(glimmer_split(6656, 4096, row, col) == 6656);
+        }
+    }
+    puts("Q/gate all linear");
+}
