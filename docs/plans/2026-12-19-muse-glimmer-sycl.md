@@ -1920,3 +1920,14 @@ with the half-height tail, 1944.26 with the quarter-height tail. Zero
 wins out of 12 against single for each alternative. Even the unchanged
 height lost; do not attribute the whole loss to repeated expansion.
 Reject the two-launch tail.
+
+**One launch (csxc).** Keep 16 workers throughout. On the last eight
+column groups all workers still produce and join the split barrier;
+only the selected 16, eight or four compute and store rows. Compare
+the original kernel against the remapped one with one, two or four
+strips per tail group. Same §51 checks, all exact, no spills,
+both guards VALID 0/0. Median µs: 1277.39 vs 1283.43, 1278.52 and
+1276.57 respectively (3/12, 5/12 and 9/12 wins). The smallest median
+difference in favor of a candidate scales to just 0.042 ms across 51
+products. Keep the original. These are isolated screens, not changes
+to §50's model time.
