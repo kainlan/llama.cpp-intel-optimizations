@@ -1871,3 +1871,32 @@ each separate group count divisible by 32. The pipeline loses that
 advantage on gate/up and pays for two edge stages. Do not implement
 this pipeline for balancing alone. Separate strips still duplicate
 weight expansion; §36 found a large penalty from doing so.
+
+### 50. Integrated dual-output SwiGLU (um9l, B70 Q4)
+
+For adjacent SwiGLU and down nodes in the §46 scratch route, keep the
+F32 graph output and write half values directly to the existing planned
+activation slot. Require single-device eager execution, computed nodes,
+ordinary two-source SwiGLU, full contiguous unscaled shapes, resident
+AOS bindings, alias checks and the context's in-order queue. Retain
+the bound owners through the down event. No new device storage.
+
+**A passing isolated kernel can fail when moved to another translation
+unit.** The first integration admitted all 153 pairs but changed 202044
+of 202048 logits in the first captured row, and the top token in two
+of 40 rows. Reject before timing. On §48's standalone probe, adding
+only the experimental GEMM's `-fp-model=precise` changed 185,798,574
+F32 SwiGLU results and 22,767 half values, including in the unfused
+control. Removing the flag from the entire library changed the GEMM
+device text from 31,168 to 31,104 bytes; reject that build offline.
+
+Compile SwiGLU separately with the ordinary element-wise math options
+and retain precise math for GEMM. The measured G31 GEMM section again
+matched byte for byte. All 40 logit rows, 153 pair admissions, graph
+and alias checks passed, as did the §45 short controls.
+
+One unprofiled run: 102 pairs across warm-up and prompt,
+**1753.68 PP512 / 33.41 TG128**, 291.96 ms prompt. VALID with throttle
+0 to 1, launch load 3.14. Only 1.41 ms below §46 in separate runs;
+not a confirmed incremental win. Still 118.80 ms over budget.
+No production change or sustained claim.
