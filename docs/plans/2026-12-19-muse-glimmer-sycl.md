@@ -2560,3 +2560,51 @@ Even deleting everything outside the projection events leaves
 **222.30 ms** there. Joint plus down alone cost **180.69 ms**.
 These numbers confirm the FFN problem inside the graph, not just
 in §59's replay. Do not subtract them from §57's model wall.
+
+### 70. Register-only issue with real operand fragments (hwhr)
+
+§40's register control reused **one** constant operand pair. Instead
+give each of 4096 workers one K32 slice of a 32×64 product. For worker
+t, take rows starting at 32 × (t mod 16), K32 block 37t mod (K/32),
+and 64-column block (19t + floor(t/(K/32))) mod (N/64). All 4096
+(K, column) pairs distinct per matrix. Use §42 layer zero norm and
+gate weights or SwiGLU and down weights rounded to half. Compare
+with 0.125 × 0.5 constants in the **same** kernel.
+
+Load once into registers. Repeat the two K16 updates 4096 times,
+store 16 FP32 fragments per worker. G31 256 GRF, no spills. The
+loop has 32 DPAS, 16 accumulator chains, eight distinct activation
+and eight distinct weight register fragments and no sends. Device
+text SHA256 d2812ed7d428ddf7da8afcc2a34c608629c492035b2aede6512c173f62130bf1.
+Check constants exactly, all outputs finite, real values nonuniform,
+nine cells per worker after one K32 against a double dot (absolute
+error ≤ 1e−5 × sum of absolute products + 1e−9). Compare all outputs
+and guards after each train against an untimed long-loop run.
+
+Four samples per case in order 012, 210, 120, 021. Four warmups
+then ten launches per sample. Include gaps (at most 5.11 µs total
+per sample), 21,990,232,555,520 repeated ops. Use §39 sampling.
+VALID 0/1. No model load onto GPU, no changes to card settings.
+
+| Inputs | Median ms | Issued TFLOP/s | Mean MHz | Flagged samples |
+|---|---:|---:|---:|---:|
+| 0 constants | 120.62 | 182.31 | 2790 | 29/189 |
+| 1 gate | 137.28 | 160.18 | 2456 | 224/224 |
+| 2 down | 140.57 | 156.44 | 2422 | 225/225 |
+
+These are **not useful model ops**. Repetition eliminates almost
+all operand movement and changes switching across K. The sampled
+clock still fell on real fragments. Conversely, those rates exceed
+§32's 140.59 TFLOP/s screen, so the issue loop alone does not
+explain the miss.
+
+If the two real-fragment rates applied to the three FFN products
+(use gate for up), the arithmetic would take 131.03 ms with perfect
+division. Charge 640/624 for joint and 128/104 for down: **143.49 ms**,
+leaving just 2.82 ms after §59's ideal 26.84 ms for other work.
+Replacing the down factor with §67's 254/253.5 gives **133.34 ms**,
+leaving 12.97 ms before checkpoint traffic, feeding the DPAS,
+elementwise kernels and any losses outside the FFN. In §69 even the
+two residual/norm intervals totalled over 15 ms. A viable experiment
+must address operand supply, group balance and non-GEMM cost together.
+No change to the target or production dispatch.
