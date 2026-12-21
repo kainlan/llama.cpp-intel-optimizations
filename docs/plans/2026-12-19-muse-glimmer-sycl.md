@@ -2338,3 +2338,34 @@ alias denominator and scratch growth. Checked patch application
 and CMake link generation separately; the tested binaries relinked
 the two changed translation units against the existing isolated
 Release objects. Host changes preserved all five G31 text hashes.
+
+### 64. Clocks inside the two timed phases (p952, B70 Q4)
+
+One §12 benchmark with §63's verified binaries, 53/53 GPU, FA replay,
+no alias declines, 102 joint calls and 308/206 src1/src0 uses with
+no growth. Guard VALID 0/0, launch load 2.73, peak host backing
+10.48 GiB. Read-only sampling; no settings changed.
+
+| Phase | Time ms | Tokens/s | Peak fraction | Interior mean MHz | Range MHz | PL2 samples |
+|---|---:|---:|---:|---:|---:|---:|
+| PP512 | 271.647 | 1884.80 | 50.99% | 2138.18 | 2033–2267 | 89/114 |
+| TG128 | 3840.519 | 33.33 | 81.77% | 2295.99 | 2283–2450 | 1748/1748 |
+
+An external reader timestamps each measured `--progress` line
+(not warmup) and the flushed JSON result on the same pipe. The
+intervals were 38 and 111 µs shorter than the reported times.
+Use the reported duration from each start marker, excluding the
+outer 10 ms at each end for sampling only. Maximum sample gaps
+2.32/2.74 ms. Read act_freq, throttle/status and throttle/reason_pl2
+in sequence. Status counts equaled PL2 counts. The two clean
+endpoints missed in-run throttling. Marker delivery and sampling
+can perturb timings. No sustained claim or speedup over §57.
+
+Decode represents 497.16 GB/s of useful traffic, not a bus counter.
+Prompt represents 93.57 useful TFLOP/s and misses by 98.49 ms.
+If all MACs ran at perfect issue at that prompt mean, even perfect
+division would take 181.40 ms; §58's whole groups, 197.71 ms.
+Conversely, scaling the observed time inversely with frequency
+to 2800 MHz would still take 207.44 ms. This optimistic scenario
+scales even host work. The sampled phase mean is not the clock
+of any particular kernel or a ceiling on a different schedule.
