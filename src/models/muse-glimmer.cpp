@@ -94,10 +94,15 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                     n_embd_head, n_head, n_head_kv, il);
 
             ggml_tensor * gate = nullptr;
-            // Schedule independent decode projections before any of their consumers.
+            // Schedule the independent projections before any of their consumers, at every batch size: decode
+            // fuses them into one launch, and the 512-row prompt group (Q, K, V and the gate as consecutive
+            // MUL_MATs) is found only in this order. The ops are the same and every consumer still follows its
+            // producers, so no result changes. The cost is the gate's output staying live through attention
+            // (one n_tokens x 4096 F32 tensor), which the compute buffer reserve sees because it plans from a
+            // graph built the same way.
             // Do this before allocation: moving K/V past Q's norm later can overwrite live storage.
-            // Leave transformed branches (including adapters) and prompt scheduling alone.
-            if (n_tokens == 1 && !model.layers[il].wqkv) {
+            // Leave transformed branches (including adapters) alone.
+            if (!model.layers[il].wqkv) {
                 const auto direct = [&](ggml_tensor * t, ggml_tensor * w) {
                     const auto * mm = t->op == GGML_OP_RESHAPE ? t->src[0] : nullptr;
                     return w && mm && mm->op == GGML_OP_MUL_MAT && mm->src[0] == w && mm->src[1] == cur &&
