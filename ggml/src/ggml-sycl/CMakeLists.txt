@@ -1400,6 +1400,19 @@ if (GGML_SYCL_DEVICE_LINK_JOBS GREATER 1)
     list(APPEND _ggml_sycl_device_link_options "-fsycl-max-parallel-link-jobs=${GGML_SYCL_DEVICE_LINK_JOBS}")
 endif()
 
+# The Q4_K prompt projection kernels (q4-prompt.cpp) are ESIMD kernels written for the 256-register file. In an
+# AOT build the grf_size<256> property does not reach an ESIMD kernel (a plain SYCL kernel gets it), and
+# -ze-opt-large-grf-kernel does not either: without this option those kernels come out at 128 registers with
+# about 10 KiB of scratch spill per thread. The auto mode lets IGC retry a spilling kernel with 256 registers,
+# so it also recompiles every other G31 kernel that spills at 128. G21 is left alone. The options are one group
+# so that `-options` stays next to its value. Off restores the previous device code for the other kernels.
+option(GGML_SYCL_G31_LARGE_GRF
+    "Let IGC use 256 registers for a spilling G31 kernel (the Q4_K prompt kernels need it)" ON)
+if (GGML_SYCL_G31_LARGE_GRF AND GGML_SYCL_BMG_AOT_ENABLED)
+    list(APPEND _ggml_sycl_device_link_options
+        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g31 -options -Xsycl-target-backend=intel_gpu_bmg_g31 -ze-opt-enable-auto-large-GRF-mode")
+endif()
+
 # The launcher (sycl-device-link.sh) also gives each link a private TMPDIR that
 # it removes on exit or signal; killed links used to strand ~700 MB of icpx-*
 # temporaries and ocloc outputs each. <LANG>_LINKER_LAUNCHER needs CMake 3.21.
