@@ -564,11 +564,12 @@ namespace {
 struct Report {
     std::atomic<unsigned> up{ 0 }, down{ 0 }, qg{ 0 }, o{ 0 };
 
-    std::atomic<unsigned> kv{ 0 }, joint{ 0 };
+    std::atomic<unsigned> kv{ 0 }, joint{ 0 }, norm{ 0 };
 
     ~Report() {
         fprintf(stderr, "JOINT ep=%u\n", joint.load());
         fprintf(stderr, "ZGAF kv=%u\n", kv.load());
+        fprintf(stderr, "9IO2 norm=%u\n", norm.load());
         fprintf(stderr, "U5WR gate_up=%u down=%u qg=%u o=%u\n", up.load(), down.load(), qg.load(), o.load());
     }
 } report;
@@ -745,6 +746,7 @@ sycl::event glimmer_norm(sycl::queue & queue,
     if (!x || !w_post || !res || !w_pre || !r || !half_out || ((uintptr_t(half_out)) & 63)) {
         throw std::runtime_error("unsupported Glimmer norm input");
     }
+    ++report.norm;
     return glimmer_norm_submit(q, x, w_post, res, w_pre, r, static_cast<sycl::half *>(half_out), 512, 6656, eps_post,
                                eps_pre);
 }

@@ -172,7 +172,7 @@ on for timing.
 
 Two diagnostics in `graph.patch`, both off by default. `GLIMMER_FA_TILE=<128|256>`
 runs the oneDNN attention in row tiles, each against the K columns its rows can
-attend. It reads the mask and accepts only a host-pinned 512x512 FP16 causal mask at
+attend. It reads the mask and accepts only a host-readable 512x512 FP16 causal mask at
 start position 0; any other shape runs as before. `GLIMMER_MASK_ONCE=1` stages each
 distinct mask once per graph instead of once per layer.
 
@@ -184,6 +184,36 @@ So the gain comes from splitting the rows, not from the shorter K range. 64 and 
 rows are slower than 128, and most of those arms change output bits. At starts 528
 and 1040 and local 4096 the bounded arms change bits, so the hook declines there.
 Staging once saves 1.36 ms per prompt of 52 layers at start 0.
+
+In the model (B70, PP512, one run per arm in the order base, all, tile, norm,
+mask and back): base 1821.8 and 1823.5 t/s, tiles 1840.8 and 1844.6, mask once 1834.8 and
+1829.8, all three hooks (with the norm below) 1889.6 and 1891.2. TG stays at 33.1 to 33.4.
+
+## Fused post norm, residual, pre norm and half cast (9io2)
+
+`GLIMMER_NORM=1` in `graph.patch`, off by default, starts the fused group one step earlier,
+at the post norm. One kernel (`norm.hpp`) then replaces the RMS norm with residual, the next
+RMS norm and the F32 to F16 cast. `norm-plan.hpp` decides if a site may use it;
+`check-norm` covers its decline reasons on the host. The library prints `9IO2 norm=<calls>`
+at exit: 101 per 512-token prompt. A zero means that the hook did not run.
+
+`norm-probe` compares every F32 and half bit with the backend's own kernels, without a
+model. `norm-reference.cpp` includes `norm.cpp` of the backend, so compile it with the
+flags of that file in `compile_commands.json` of a SYCL build (WARP size, fast fp-model),
+plus `-Iggml/src -I"$src"`, to `$D/norm-reference.o`. Compile the probe itself precise:
+
+```bash
+AOT=(-fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend
+     '-device bmg-g31 -options "-ze-opt-enable-auto-large-GRF-mode"')
+TMPDIR="$D" icpx -std=c++17 -O3 -fp-model=precise -fPIC "${AOT[@]}" \
+    -Iggml/src/ggml-sycl -I"$src" -c "$src/norm-probe.cpp" -o "$D/norm-probe.o"
+TMPDIR="$D" icpx -std=c++17 -fPIC "${AOT[@]}" -Wl,--gc-sections \
+    "$D/norm-probe.o" "$D/norm-reference.o" -o "$D/norm-probe"
+ONEAPI_DEVICE_SELECTOR=level_zero:0 "$D/norm-probe" 1e-5 16   # last line: norm-probe PASS
+```
+
+B70: all 12 cases exact, the three negative controls differ, 158.1 us of kernels per site
+becomes 101.2 us. In the model, PP512 goes from 1821.8 and 1823.5 t/s to 1873.5 and 1862.4.
 
 ## Optional projection profile (section 69)
 
