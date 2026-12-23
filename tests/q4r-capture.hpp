@@ -2,6 +2,7 @@
 
 // Included only by the manual Linux carrier, never by test-fixed-prefix or libllama.
 #include "../ggml/src/ggml-sycl/tests/q4r-dot4-witness.hpp"
+#include "../ggml/src/ggml-sycl/tests/q4r-split-policy.hpp"
 #include "../src/llama-model.h"
 #include "arg.h"
 #include "common.h"
