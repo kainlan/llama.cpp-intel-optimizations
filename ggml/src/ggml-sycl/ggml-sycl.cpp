@@ -121282,7 +121282,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             // The norm feeds a bit 9 group, so it needs bit 9 on as well. It reproduces the two kernels the ordinary
             // walk runs on this chain, the fused RMS_NORM + MUL + ADD (bit 1) and the fused RMS_NORM + MUL (bit 4):
             // with either site off the ordinary chain is another sequence of roundings, so the norm declines.
-            if (prompt_walk_ok(GGML_OP_RMS_NORM, 10) && fusion_site_on(9) && fusion_site_on(1) && fusion_site_on(4)) {
+            // GGML_SYCL_FUSION_SKIP_MUL turns those two sites off for a named chain without clearing a mask bit, so
+            // it declines the norm too, as it does the GLU and group-projections sites below.
+            if (prompt_walk_ok(GGML_OP_RMS_NORM, 10) && fusion_site_on(9) && fusion_site_on(1) && fusion_site_on(4) &&
+                !(fusion_skip_mul_prefix && *fusion_skip_mul_prefix)) {
                 const int consumed = ggml_sycl_norm_prompt_try(*sycl_ctx, cgraph, i, fused_nodes);
                 if (consumed) {
                     gpu_queue_dirty = true;

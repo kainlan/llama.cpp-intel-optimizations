@@ -525,6 +525,10 @@ def test_fused_prompt_norm_site_needs_the_sites_whose_kernels_it_reproduces():
             "ordinary chain rounds differently and the norm is not bit-for-bit"
         )
     assert re.search(r"\bprompt_walk_ok\s*\(\s*GGML_OP_RMS_NORM\s*,\s*10\s*\)", cond), "bit 10 is not asked"
+    assert re.search(r"\bfusion_skip_mul_prefix\b", cond), (
+        "the fused prompt norm site ignores GGML_SYCL_FUSION_SKIP_MUL, which keeps the named chain unfused on the "
+        "ordinary walk"
+    )
 
 
 def test_causal_tile_verdict_asks_the_head_dimension_of_q_and_v():
