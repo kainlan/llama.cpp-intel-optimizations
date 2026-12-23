@@ -299,8 +299,8 @@ Run it again with `ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_CPU_FA_F16_ROWS=1 LL
 
 Question: on the ten host-KV layers, can one-token decode attention read a bounded device copy of K and V, with a way
 back to the host that needs no copy and no allocation? This is a design review. It changes no production code. The
-signed verdict is at the end of the section: **GO with conditions**, for the next model-only step and not for a live
-prototype.
+signed verdict is at the end of the section: **GO with conditions**, for the reservation and binding packages (K5 and
+K5b, off by default) and not yet for a live prototype.
 
 Terms. A cell is one token position in one layer. A row is the bytes of one cell in one tensor: 1,024 B in K and
 1,024 B in V (two KV heads of 256 half-precision values), 512 B in the indexer storage. `cap` is the number of cells
@@ -327,20 +327,27 @@ that refuses it. File names without a directory are in `src/`.
 |---|---|---|---|
 | A | noncontiguous edit | `cpy_k` and `cpy_v` write a row list at any cell index (`llama-kv-cache.cpp:1803`, `:1838`); `seq_rm` frees cells below the frontier (`:683-738`) and a later step refills them | the device write list is not the host write list, element for element |
 | B | padded read past the frontier | `get_n_kv` pads the read extent to a multiple of 256 cells (`llama-kv-cache.cpp:1590-1603`) | the padded extent is above `cap` |
-| C | index re-pool | after an edit, the first ubatch rewrites pooled slots below the frontier (`llama-memory-hybrid-idx.cpp:771-781`); any step built in host form has the same shape | a host write with no device twin moved the host epoch |
+| C | index re-pool | after an edit, the first ubatch rewrites pooled slots below the frontier (`llama-memory-hybrid-idx.cpp:771-781`); any step built in host form has the same shape | a step built in host form wrote rows after the last fill (the edit epoch moved) |
 | D | cross-chunk write | a write index at or past `cap` would land outside the mirror | any write index is at or past `cap` |
-| E | restore | `state_read_data` (`llama-kv-cache.cpp:3150`), `state_clear` (`:3349`), `clear` (`:676-679`) and the K-shift (`:1169`) write the host tensor outside the decode graph | the host epoch is not the epoch the mirror was filled at |
-| F | missing durable copy | a device row written with no host row | a device write has no host write before it |
+| E | restore | `state_read_data` (`llama-kv-cache.cpp:3150`), `state_clear` (`:3349`), `clear` (`:676-679`) and the K-shift (`:1169`) write the host tensor outside the decode graph | a writer outside the decode graph ran after the last fill (the host epoch moved) |
+| F | missing durable copy | a device row written with no host row | the device twin has no edge from the host write |
 | G | busy reader | a kernel still reads the mirror when a refill or the next step is planned | the claim on the mirror slot is held |
 | H | insufficient rollback capacity | a host slot smaller than the whole layer | the host slot cannot fund every cell of the layer |
 
 **One mechanism.** One preflight per layer and decode step, on the host, before the graph is built. Its inputs are the
-step's write indices, the padded read extent, the host epoch, the epoch the mirror was filled at, and the slot table.
-It answers bind or refuse, and a refusal names its class. A refused step is built in host form, which is today's graph
-and needs nothing from the mirror. Nothing else decides: the device kernel has no bounds logic of its own, and a
-writer of the host tensor knows nothing about the mirror except that it moves the host epoch. A refill copies host
-cells `[0, cap)` to the mirror at a decode boundary, after the last reader is done, and sets the fill epoch to the
-host epoch. The model of this preflight is `kv_loan_test::mirror` in `ggml/src/ggml-sycl/tests/kv-loan-preflight.hpp`.
+step's write indices, the padded read extent, two counters and the slot table. The host epoch moves when a writer
+outside the decode graph changes the host tensor. The edit epoch moves when a step built in host form writes rows. The
+mirror remembers both as they were at its last fill. The preflight answers bind or refuse, and a refusal names its
+class. It checks A, B, C, D, E, F, H and then G. G is last because it takes the reader claim, the only side effect, so
+a refusal changes nothing. A refused step is built in host form, which is today's graph and needs nothing from the
+mirror. Nothing else decides: the device kernel has no bounds logic of its own, and a writer of the host tensor knows
+nothing about the mirror except that it moves the host epoch. A refill takes the same claim, copies host cells
+`[0, cap)` to the mirror at a decode boundary after the last reader, and remembers both counters.
+
+The model of this preflight is `kv_loan_test::mirror` in `ggml/src/ggml-sycl/tests/kv-loan-preflight.hpp`. It uses the
+production claim table (`kv_tenant_slots`) and host memory only. The `mirror_*` cases of
+`ggml/src/ggml-sycl/tests/test-kv-runtime-demotion.cpp` cover each class, the refusal order, the way back, the refill
+and growth up to the cap. The model proves the decision rule. It does not prove a device queue, a graph or a lifetime.
 
 ### 1. Readers and writers of a host-KV layer
 
@@ -378,8 +385,10 @@ What the table says for the mirror:
 - W2, W3, W4 and W6 run outside the decode graph and write runs or whole tensors. They get no device twin. Each moves
   the host epoch, and the next preflight refuses until a refill (E).
 - R1 is the only padded access (B).
-- No existing reader or writer changes. The one data pointer held across calls (R4) points at the host tensor, which
-  this design never moves, lends or shrinks.
+- No existing reader or writer changes the bytes it reads or writes. W2, W3, W4 and W6 each gain one step: move the
+  host epoch. A writer that forgets leaves a stale mirror bound, so this is the one place the design can fail open.
+  The one data pointer held across calls (R4) points at the host tensor, which this design never moves, lends or
+  shrinks.
 - The indexer storage stays on the host. The mirror holds K and V only.
 - Replay: today these layers' attention runs on the CPU (`docs/backend/data/qwen4-decode-edges.md`, copies 10 to 12),
   so no recorded device graph holds a K or V pointer. In device form a recording holds the mirror's device pointers
@@ -387,3 +396,122 @@ What the table says for the mirror:
   at context destroy (recordings dropped before the mirror is released) is not proven and is K5's to show.
 - Context destroy: the host tenant slots are erased by context id (`ggml-sycl.cpp:12394-12407`). The mirror needs the
   same rule, after the last kernel and recording.
+
+### 2. What it can save
+
+Per decode step, ten layers. The bar is 10 percent of the untraced step of 34.90 ms
+([decode edges](../backend/data/qwen4-decode-edges.md), `default, 87f6604b57`): **3.49 ms**. That step is a median over
+steps 30 to 125, which all attend to 2,048 cells. The same default arm moved by 1.7 ms between loads there, so only
+paired interleaved runs can show a gain of this size.
+
+The attention times are measured in the fixture, not in the model
+([data](../backend/data/qwen4-decode-attn-time-73de8ae399.txt), mean of the two half medians, per layer):
+
+| Attention arm, us a layer | 1,792 cells | 2,048 cells |
+|---|---:|---:|
+| CPU, K and V still in the last-level cache | 343.7 | 399.8 |
+| CPU, K and V evicted first | 387.3 | 445.5 |
+| GPU, queued after its inputs | 84.6 | 88.1 |
+
+| Item, ms a step | Value | Kind | From |
+|---|---:|---|---|
+| Attention saved, CPU evicted | 3.46 | derived | table above, weighted over 26 steps at 1,792 cells and 101 at 2,048 |
+| Attention saved, CPU warm | 3.01 | derived | same |
+| Copies removed (query, mask, attention output; 30 a step) | at most 0.48 | derived from one measured pair | decode edges, rows 10 to 12 and the P5 result |
+| **Best case** (evicted) | **3.94** (11.3 percent) | derived | 0.45 above the bar |
+| **Low case** (warm) | **3.49** (10.0 percent) | derived | 0.00 above the bar |
+| Preflight on the host | unknown | | |
+| 20 row writes into the mirror, and their wait on the host row writes | unknown | | the K and V copies to the host stay |
+| Refill after the first prompt: one copy of `cap` cells, 40 MiB at 2,048 | time unknown | size derived | once, not per step |
+| Graph memory for GPU attention | unknown | | |
+| Other GPU work delayed by the attention kernels | unknown | | |
+| Expert triplets displaced | 0 at up to 2,048 cells | derived | 40 MiB fits in the 85.9 MiB of free room, if the graph needs no extra reserve ([table](../backend/data/qwen4-kv-triplet-loss.txt)) |
+
+At the 2,048 cells of the median step the same sums are 4.05 ms (evicted) and 3.60 ms (warm). Which CPU figure applies
+in the model is unknown. So the 0.45 ms of the best case must cover every unknown row above. In the low case nothing
+is left, and any overhead fails the bar. The traced ledger figures of section 6 are upper bounds. Do not use them
+here.
+
+### 3. Capacity
+
+The planner left 85.9 MiB (90,072,678 B) free for KV with 6,604 expert triplets on the card
+([roofline](../backend/data/qwen4-b70-roofline.md), "Capacity and conditional service limits"). K and V of ten layers
+take 20,480 B a cell. So the mirror holds **4,352 cells** in that room (a multiple of 256). The indexer is not
+mirrored. That room is left over, not reserved: K5 has to plan it.
+
+A longer context stays in host form. The gate prompt of 4,493 tokens with 128 predictions needs 4,864 padded cells,
+95.0 MiB. It does not fit without giving up about three triplets, so class B refuses it and it runs as today. The
+1,766-token prompt with 128 predictions needs 2,048 cells and fits.
+
+### 4. The way back, authority and publication
+
+**Authority.** The host tensor holds every cell at every moment. A device-form step writes the host row first and the
+mirror row after it. So the mirror is never the only copy.
+
+**Way back.** Build the next step in host form. No byte is copied and nothing is allocated. This needs both graph forms
+to be reserved when the context opens. The first version does not go forward again by itself (plan, rule 3): it fills
+once after the first prompt, and after a refusal the context stays in host form.
+
+**Publication.** Two things are bound. The mirror slot and its size are fixed at open. The existing first publish of
+the runtime context can carry them: `llama_context::sycl_publish_runtime_context` (`src/llama-context.cpp:2323`) calls
+`ggml_sycl_set_runtime_context_for_model_impl` (`ggml/src/ggml-sycl/ggml-sycl.cpp:31919`). It already reserves the
+host tenant slots before it publishes anything, and a republish never allocates (`:31990-32015`). It answers busy
+while an invocation or a graph is open (`:32076`). The choice of graph form is made on the host for each step and
+publishes nothing.
+
+**Missing pieces.** The published section and the tenant table have no device mirror row. A second publish in the
+middle of decode has no caller: `ggml_backend_sycl_graph_invalidate` and `_synchronize_for_replan`
+(`ggml-sycl.cpp:128859`, `:128875`) are registered, and only `tests/test-sycl-replan-hooks.cpp` uses them. This
+design needs no second publish, because the mirror never moves or grows. A design that resizes it would.
+
+### 5. The attention form
+
+The mirror needs the masked attention form. The fixture and the 34.90 ms run both set `LLAMA_KV_ROWS_DISABLE=1` (the
+data file, line 2; the P5 device run script, which is not committed, sets it for every arm). Without it this model
+takes row lists for one-token decode (`src/models/qwen4exp.cpp:891-895`, `src/llama-context.cpp:1522-1538`,
+`:2551-2565`). No SYCL kernel takes a row list (R2), so a layer with row lists stays in host form and the mirror gains
+nothing (`llama.cpp-gvfm`). How the row-list CPU time compares with the masked CPU time on these steps is not measured.
+The indexer score, the top-k and the mask already run on the GPU and stay there.
+
+### 6. What each later package implements
+
+**K5 (`llama.cpp-0f3w`), the reservation.** One device tenant for each host-KV layer: K and V, `cap` cells, fixed at
+open, planned together with the graph memory of both graph forms and any staging the refill needs. No room means no
+mirror, and the context opens as today. Host admission does not change. Open proof: the mirror outlives every queued
+kernel and every recorded graph that holds its pointers, in both teardown orders, and two contexts never share a slot.
+
+**K5b (`llama.cpp-rs5a`), the binding, off by default.** The preflight in the step-building path. It refuses on every
+claim result but OK (the model tests only the busy one: a missing slot has no cells there, so class B refuses first).
+The device row write, with the same index list as the host one and an edge from it. The epoch moves at W2, W3, W4, W6
+and at a host-form step that writes. Masked attention that reads the mirror. Open proof: how a graph names the mirror
+tensor, and that a reused or replayed graph of the other form is never run.
+
+**K6 (`llama.cpp-ov7m`), the opt-in prototype.** The refill at a decode boundary: it depends on the claim's event, it
+releases the claim with the copy's event, and the submit thread does not wait. Then the shadow run and the measurement
+below. Open proof: on the real queue no earlier kernel still reads the mirror when the refill writes it, and a failed
+or partial refill leaves the step in host form.
+
+**K7 (`llama.cpp-mcgv`), growth and state.** Growth past `cap`, sequence edits, state save and load, clear, two
+contexts, teardown in both orders. Open proof: every writer of the host tensor moves the host epoch. A test must drive
+each writer and see the refusal, and condition 2 below must catch a writer nobody listed.
+
+### 7. Verdict
+
+**GO with conditions.** Signed: `llama.cpp-tlsj` design review, 2026-12-23.
+
+For: every reader and writer of a host-KV layer is listed, and each hazard found has a refusal with a host test. The way
+back needs no copy and no allocation. K and V of the 1,766-token run fit in room the planner left free. Against: the
+gain clears the bar by 0.45 ms at best and not at all in the low case, the default attention form cannot use the
+mirror, and the long gate prompt does not fit. So the verdict admits K5 and K5b. It does not promise a speedup.
+
+K6 may start when K5 and K5b have closed their open proofs. It stops, and the static host KV stays, if any check fails:
+
+| # | Check | It fails when |
+|---|---|---|
+| 1 | Shadow run in the real model, the ruling of section 6 | decode attention differs from the CPU by more than the CPU paths differ, or K or V writes, top-k or mask differ in any bit, or one generated token differs |
+| 2 | Mirror read back after each bound step and each refill, in a check mode | any byte of `[0, cap)` differs from the host tensor; or, with one epoch move removed on purpose, the check still passes |
+| 3 | Paired interleaved runs, all overhead included, against the fastest default host arm (masked or row lists) | the step is not more than 10 percent shorter |
+| 4 | Unified-cache allocations between the first publish and destroy | switching the graph form allocates anything |
+| 5 | Expert placement with and without the mirror | a triplet moves off the card and check 3 did not include that cost |
+| 6 | The 4,493-token gate prompt on the same day as master | the mirror binds, or the text differs |
+| 7 | Destroy with a kernel queued and a recording alive | the mirror is released before either is done |
