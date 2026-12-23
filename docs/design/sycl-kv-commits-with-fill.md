@@ -293,3 +293,50 @@ each other on the same input, and the generated tokens are identical. How it is 
 
 Run it again with `ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_CPU_FA_F16_ROWS=1 LLAMA_KV_ROWS_DISABLE=1` and
 `test-sycl-fattn-cpu-gpu-parity`, under `GPU.lock`, by hand.
+
+## 7. K4: a bounded device mirror for decode attention, and the way back (`tlsj`)
+
+Question: on the ten host-KV layers, can one-token decode attention read a bounded device copy of K and V, with a way
+back to the host that needs no copy and no allocation? This is a design review. It changes no production code. The
+signed verdict is at the end of the section: **GO with conditions**, for the next model-only step and not for a live
+prototype.
+
+Terms. A cell is one token position in one layer. A row is the bytes of one cell in one tensor: 1,024 B in K and
+1,024 B in V (two KV heads of 256 half-precision values), 512 B in the indexer storage. `cap` is the number of cells
+the mirror of one layer holds. It is fixed when the context opens. The frontier is the highest used cell plus one.
+Host form is today's graph: attention on the CPU over the host tensors. Device form is the same step with K and V
+read from the mirror on the GPU.
+
+### Design note
+
+**Invariant.** While a device kernel can read the mirror of a layer, the mirror bytes equal the host tensor bytes over
+cells `[0, cap)`, and no device access touches a cell at or past `cap`. The host tensor holds every cell at every
+moment, so dropping the mirror loses nothing.
+
+**Failure model.** The mirror is a second copy, so it can fail in three ways. A host cell changes and the mirror cell
+does not. A device access leaves `[0, cap)`. The way back is missing when it is needed. Five actors can cause that:
+the decode graph (row writes at any index, a padded read), every writer of the host tensor that is not the decode
+graph (clear, restore, memset, K-shift, a step built in host form), the indexer's pool rebuild, a kernel that still
+runs when the next step is planned, and the planner that sizes the slots.
+
+**Classes.** One per hazard in the package's RED list. Each row names the code that produces the hazard and the check
+that refuses it. File names without a directory are in `src/`.
+
+| Class | Hazard | Where it comes from | Refused when |
+|---|---|---|---|
+| A | noncontiguous edit | `cpy_k` and `cpy_v` write a row list at any cell index (`llama-kv-cache.cpp:1803`, `:1838`); `seq_rm` frees cells below the frontier (`:683-738`) and a later step refills them | the device write list is not the host write list, element for element |
+| B | padded read past the frontier | `get_n_kv` pads the read extent to a multiple of 256 cells (`llama-kv-cache.cpp:1590-1603`) | the padded extent is above `cap` |
+| C | index re-pool | after an edit, the first ubatch rewrites pooled slots below the frontier (`llama-memory-hybrid-idx.cpp:771-781`); any step built in host form has the same shape | a host write with no device twin moved the host epoch |
+| D | cross-chunk write | a write index at or past `cap` would land outside the mirror | any write index is at or past `cap` |
+| E | restore | `state_read_data` (`llama-kv-cache.cpp:3150`), `state_clear` (`:3349`), `clear` (`:676-679`) and the K-shift (`:1169`) write the host tensor outside the decode graph | the host epoch is not the epoch the mirror was filled at |
+| F | missing durable copy | a device row written with no host row | a device write has no host write before it |
+| G | busy reader | a kernel still reads the mirror when a refill or the next step is planned | the claim on the mirror slot is held |
+| H | insufficient rollback capacity | a host slot smaller than the whole layer | the host slot cannot fund every cell of the layer |
+
+**One mechanism.** One preflight per layer and decode step, on the host, before the graph is built. Its inputs are the
+step's write indices, the padded read extent, the host epoch, the epoch the mirror was filled at, and the slot table.
+It answers bind or refuse, and a refusal names its class. A refused step is built in host form, which is today's graph
+and needs nothing from the mirror. Nothing else decides: the device kernel has no bounds logic of its own, and a
+writer of the host tensor knows nothing about the mirror except that it moves the host epoch. A refill copies host
+cells `[0, cap)` to the mirror at a decode boundary, after the last reader is done, and sets the fill epoch to the
+host epoch. The model of this preflight is `kv_loan_test::mirror` in `ggml/src/ggml-sycl/tests/kv-loan-preflight.hpp`.
