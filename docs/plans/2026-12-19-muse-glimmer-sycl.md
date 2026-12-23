@@ -2776,3 +2776,42 @@ rows only.
   refused as a mix of clocks and would widen the gap to 14.08 ms.
 - Whether the Q hint saves anything in the model, and whether the marks cost
   exactly 3.02 us each (the spread is about 0.5 ms per batch).
+
+### 73. One overlay with every exact, faster hook (ur0k, B70 Q4)
+
+Question: run every exact, faster prompt variant in one build, prove it exact and time it over
+several windows of one model load. Section 72 already shows the prompt target is not met; this
+section builds and qualifies anyway and claims no more than it measures.
+
+**In the overlay.** 128-row attention tiles (`GLIMMER_FA_TILE=128`), mask staged once
+(`GLIMMER_MASK_ONCE=1`), the fused norm (`GLIMMER_NORM=1`) and, new, the 6-panel weight hint for
+the q shape (`GLIMMER_QHINT=1`: Q and the attention gate, k 6656, n 4096; 0.928 of the control in
+the replay, bits equal). `GLIMMER_BEST=1` turns on all four; a single switch that is set wins, so
+`GLIMMER_BEST=1 GLIMMER_QHINT=0` is BEST without the Q hint. Not in: FFN hints and checkpoints
+(slower, §72), 32 and 64-row tiles and K bounding (bits change or no gain). One parser
+(`switches.hpp`) serves the backend patch, the caller and the library.
+
+**Counters.** The library prints the switches and one counter per hook at exit (`9IO2 norm`,
+`QHINT q`, `FATILE ops`, `MASKONCE staged reused`). The hint replaces a launch, so the logical
+counts stay 102 up/gate, 51 down, 103 Q/gate and 51 O per batch. `check-capture.py` now refuses a
+hook that is on with a zero or short counter and a hook that is off with a nonzero one: an earlier
+capture passed with a hook that never ran. Its `--self-test` covers 17 refusals.
+
+**Qualification driver.** `qualify.cpp`: one model load, one context as llama-bench builds pp512
+for `-p 512 -n 128 -b 512 -ub 512 -t 4 -fa on`; at least 8 windows of PP512 and TG128 from an
+empty memory, timed apart, with a logits hash per window. Thresholds unrounded: PP 512 / 173.153296875
+ms = 2956.92 t/s, TG 0.8 x 608 GB/s / 14,916,685,472 B = 32.6078 t/s (§12). A differing hash exits 3,
+a speed miss exits 0 and is named.
+
+Status 2026-12-23: built (overlay at 8f3847cc87 with `graph.patch`, library with `GLIMMER_HINTS`,
+five control device texts unchanged, six hint kernels audited). The GPU runs (capture with
+`GLIMMER_BEST=1`, its negative controls, the three short controls, interleaved bench arms base /
+BEST without the Q hint / BEST, one qualification run) are the lead's; their results belong here.
+
+**Q8 converter (hz8c), merged before this build.** Four-lane-wide Q8 SoA to FP16 converter in
+production dispatch. Device test 74 checks, 0 failed, on B70 and B50; isolated B70 2306.1 to 758.1
+us per gate/up matrix. In the model, B70 Q8 (`-p 512 -n 16 -b 512 -ub 512 -fa on -r 3`, order base
+new new base, complete arm folders, all rc 0, no kernel faults): PP512 76.78 to 80.31 t/s (+4.6%, no
+overlap, 6669 to 6376 ms per 512 tokens); TG not slower (base 8.17 and 7.76, new 8.44 and 8.28; no
+gain claimed, the base runs differ by 5%); long-prompt greedy text identical with both converters.
+Details: comments on llama.cpp-hz8c, logs in `llama.cpp-hz8c-logs/q8-ab2-*.log`.
