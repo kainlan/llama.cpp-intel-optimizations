@@ -68,6 +68,18 @@ struct run {
         if (planted("lost-unfinished", step, s, 5, 20)) {
             pieces.pop_back();
         }
+        if (planted("unfinished-end", step, s, 5, n_splits - 1)) {
+            pieces.pop_back();  // no later split of this step to notice it
+        }
+        if (planted("past-end", step, s, 5, 20)) {
+            pieces.back().second++;
+        }
+        if (planted("cut-at-start", step, s, 5, 20)) {
+            fusion.push_back(0);
+        }
+        if (planted("cut-at-end", step, s, 5, 20)) {
+            fusion.push_back(length);
+        }
         for (const auto & range : pieces) {
             q4r::split_policy::piece piece;
             const void *             base = at(s, range.first);
@@ -151,6 +163,7 @@ struct run {
         }
         for (int step = 0; step < steps; ++step) {
             const int tokens = step ? 1 : 1766;
+            CHECK(!policy.complete());  // a capture that stops here is not a complete one
             if (!policy.begin_step(step, tokens)) {
                 return false;
             }
@@ -226,6 +239,10 @@ int main() {
     expect_failure("cut-pair", "callback cut a fusion pair");
     expect_failure("unknown", "unknown split");
     expect_failure("not-executed", "per-node decision not executed");
+    expect_failure("unfinished-end", "split left unfinished at step end");
+    expect_failure("past-end", "piece runs past its split");
+    expect_failure("cut-at-start", "invalid fusion cut");
+    expect_failure("cut-at-end", "invalid fusion cut");
 
     // Arming is once per process, and nothing runs outside a step.
     q4r::split_policy p;
@@ -236,5 +253,21 @@ int main() {
     CHECK(q.arm(q4r::plain_split_profile()));
     q.note_split(&node, &node, 1);
     CHECK(!q.enter(&node, 1, piece) && q.reason() == "compute outside a step");
+
+    // Steps come in order, once each. Two tokens are already a prompt step.
+    q4r::split_policy skip, repeat, two, one;
+    CHECK(skip.arm(q4r::plain_split_profile()) && !skip.begin_step(1, 1) && skip.reason() == "invalid step");
+    CHECK(two.arm(q4r::plain_split_profile()) && two.begin_step(0, 2) && two.end_step(0) && !two.complete());
+    CHECK(one.arm(q4r::plain_split_profile()) && one.begin_step(0, 1) && !one.end_step(0));
+    CHECK(repeat.arm(q4r::plain_split_profile()) && repeat.begin_step(0, 2) && repeat.end_step(0) &&
+          !repeat.begin_step(0, 2) && repeat.reason() == "invalid step");
+
+    // A new split in reused memory replaces an older one it overlaps, also when it starts elsewhere.
+    q4r::split_policy moved;
+    uintptr_t         nodes[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    CHECK(moved.arm(q4r::plain_split_profile()) && moved.begin_step(0, 2));
+    moved.note_split(&nodes[0], &nodes[0], 5);
+    moved.note_split(&nodes[3], &nodes[3], 5);
+    CHECK(!moved.enter(&nodes[0], 5, piece) && moved.reason() == "unknown split");
     return 0;
 }

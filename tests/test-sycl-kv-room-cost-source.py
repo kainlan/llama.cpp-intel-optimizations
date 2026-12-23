@@ -1340,7 +1340,8 @@ BOUND_CALLS = ("prepare_single_moe_pp_gate_up_primary_layouts_for_pack(dry, devi
                "placement_entries_charge_expert_slots(dry.entries);",
                "const auto groups = build_moe_triplet_groups(dry, moe_indices, nullptr);",
                "planner_moe_group_pp_soa_alternate_charge(dry, group, device_id, kv_info, envelope, nullptr);",
-               "kv_room_checked_add(total, group.charge_bytes, &total)")
+               "kv_room_checked_add(total, group.charge_bytes, &total)",
+               "kv_room_checked_add(total, alternate, &total)")
 BOUND_UBATCH = "size_t total = kv_info.explicit_ubatch.valid ? kv_info.explicit_ubatch.room_bytes : 0;"
 CREDIT_CALL = "if (kv_room_credit_certified(decisions, bound, remaining) > 0) {"
 CREDIT_ORDER_BEFORE_HOLD = "room.held = std::min(room.wanted, remaining);"
@@ -1415,6 +1416,10 @@ def test_mutant_bound_drops_the_microbatch_hold_fails():
 def test_mutant_bound_sum_unchecked_fails():
     assert not claim_certificate_bound_runs_the_packs_own_charges(
         _once(CACHE, BOUND_CALLS[4], "(total += group.charge_bytes, true)"))
+
+
+def test_mutant_bound_computes_the_alternate_but_never_adds_it_fails():
+    assert not claim_certificate_bound_runs_the_packs_own_charges(_once(CACHE, " || !" + BOUND_CALLS[5], ""))
 
 
 def test_mutant_certificate_read_after_the_hold_fails():

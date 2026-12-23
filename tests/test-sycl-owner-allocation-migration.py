@@ -170,7 +170,8 @@ COMMON_IMPL_CODE = _blank_comments(COMMON_IMPL)
 # Each named function must hold exactly one owner-first allocation, refuse on failure (the `if (!allocation)` branch
 # must contain a return, throw or GGML_ABORT( token -- textual, so a return in a nested lambda or a string literal
 # satisfies it -- or, braceless, be one of those statements itself; an empty one does not count), and hand the owner over only
-# through mem_handle::from_owned_alloc, with no legacy unified_alloc( / from_legacy_owned_alloc in it. A function named
+# through mem_handle::from_owned_alloc, with no legacy unified_alloc( / from_legacy_owned_alloc and no raw SYCL
+# allocation or free in it. A function named
 # ggml_backend_sycl_test_* is a PRIVATE_TESTING seam and must sit inside an `#if defined(GGML_SYCL_PRIVATE_TESTING)`
 # block; several hooks may share one block. A function with any other name is production code, needs no guard, and
 # is not required to have one. The next adder is the L4 lane (impl/moua-l4).
@@ -268,6 +269,15 @@ def refusal_branch_refuses(body: str, start: int) -> bool:
     return re.match(r"(return\b|throw\b|GGML_ABORT\()", body[index:semicolon]) is not None
 
 
+# A named body is cut out of every census below, so a raw SYCL allocation in one has to be refused here.
+RAW_SYCL_ALLOC = re.compile(r"\b(?:aligned_alloc|malloc)_(?:device|host|shared)\b|\bsycl::(?:malloc|aligned_alloc|free)\b")
+with gate("the raw SYCL allocation pattern of the named-site rule"):
+    for _raw in ("sycl::malloc_device<char>(n, q)", "malloc_host(n, q)", "sycl::aligned_alloc_shared(64, n, q)",
+                 "sycl::free(p, q)", "sycl::malloc(n, q, kind)"):
+        assert RAW_SYCL_ALLOC.search(_raw), _raw
+    for _fine in ("unified_allocate_owner(req)", "unified_free(p)", "from_owned_alloc(std::move(allocation.owner))"):
+        assert not RAW_SYCL_ALLOC.search(_fine), _fine
+
 RUNTIME_PRODUCTION_CODE = RUNTIME_CODE
 with gate("every named owner-first site in ggml-sycl.cpp is a guarded, owner-first site"):
     _names      = [name for name, _reason in NAMED_OWNER_FIRST_SITES]
@@ -280,6 +290,7 @@ with gate("every named owner-first site in ggml-sycl.cpp is a guarded, owner-fir
         _body = RUNTIME_CODE[_start:_end]
         assert _body.count("unified_allocate_owner(") == 1, "%s: not exactly one owner-first allocation" % _function
         assert "unified_alloc(" not in _body and "from_legacy_owned_alloc" not in _body, _function
+        assert not RAW_SYCL_ALLOC.search(_body), "%s: a raw SYCL allocation or free in a named site" % _function
         _allocation = _body.find("unified_allocate_owner(")
         _refused    = _body.find("if (!allocation)", max(_allocation, 0))
         assert _refused >= 0, "%s: no `if (!allocation)` refusal after the allocation" % _function

@@ -52,8 +52,8 @@ THE CONTRACT.  With comments and string literals blanked:
       the closure sits in that branch.  moe_cpu_job_input_marker_may
       is `!moe_cpu_job_stream_recording(stream)`, the one recording test the CPU job's three decisions share: the
       backend's flag or the stream's own state (a recorded marker would be written only at replay).
-  W5. Every prologue is built with its stream: each moe_cpu_job_prologue call passes the op's stream first, and the
-      event-chained hybrid route builds its prologue before its table copy and its device-expert kernel, so the
+  W5. Every prologue is built with its stream: each moe_cpu_job_prologue call passes the op's stream first and
+      src0 third (the refusal log names the tensor), and the event-chained hybrid route builds its prologue before its table copy and its device-expert kernel, so the
       in-order marker does not wait for that kernel and the CPU and GPU halves still overlap.
   W6. The pool's job lambda (cpu-expert-pool.cpp), and every closure ggml-sycl.cpp hands to submit_batch as a job's
       resolve step, on whatever receiver expression (it runs on the worker after the prologue, before the signal),
@@ -466,6 +466,9 @@ def check_wait_inputs(s: dict[str, str]) -> None:
         if not re.match(r"moe_cpu_job_prologue\s*\(\s*\*?\s*\w*stream\w*\s*,", code[m.start() :]):
             line = code.count("\n", 0, m.start()) + 1
             fail("W5", f"ggml-sycl.cpp:{line} builds a prologue without passing the op's stream first")
+        elif not re.match(r"[^;]*?[)}]\s*,\s*src0\s*[,)]", code[m.end() :]):
+            line = code.count("\n", 0, m.start()) + 1
+            fail("W5", f"ggml-sycl.cpp:{line} builds a prologue without src0: the refusal log could not name its tensor")
     _, cbody = definition(code, CHAINED_SIG, "W5")
     pro = re.search(r"\bmoe_cpu_job_prologue\s*\(", cbody)
     dev = re.search(r"\bmmvq_moe_batched_dispatch\s*\(", cbody)
@@ -1502,6 +1505,9 @@ def mutants() -> list:
              r"std::move\(hybrid_inputs\) \}, src0\);", r"\1[]() {};")),
         ("W5", "backend", "the hybrid prompt job builds its prologue without the stream",
          sub(r"moe_cpu_job_prologue\(\*stream, moe_cpu_job_inputs\{", r"moe_cpu_job_prologue(moe_cpu_job_inputs{")),
+        ("W5", "backend", "the hybrid prompt job builds its prologue without its tensor",
+         sub(r"(moe_cpu_job_prologue\(\*stream, moe_cpu_job_inputs\{ std::move\(hybrid_inputs\) \}, )src0\)",
+             r"\1nullptr)")),
         ("W10", "backend", "the decode resolve step waits the job's inputs natively",
          sub(r"(\n(\s*)if \(predictor\) \{\n\s*predictor->record_actual\(seq_layer,)",
              r"\n\2moe_cpu_job_wait_inputs_native({}, nullptr, 0);\1")),
