@@ -2803,10 +2803,46 @@ empty memory, timed apart, with a logits hash per window. Thresholds unrounded: 
 ms = 2956.92 t/s, TG 0.8 x 608 GB/s / 14,916,685,472 B = 32.6078 t/s (§12). A differing hash exits 3,
 a speed miss exits 0 and is named.
 
-Status 2026-12-23: built (overlay at 8f3847cc87 with `graph.patch`, library with `GLIMMER_HINTS`,
-five control device texts unchanged, six hint kernels audited). The GPU runs (capture with
-`GLIMMER_BEST=1`, its negative controls, the three short controls, interleaved bench arms base /
-BEST without the Q hint / BEST, one qualification run) are the lead's; their results belong here.
+**Build measured.** The overlay with glimmer/2jim merged in (c4db83e03c plus `graph.patch`), one
+library for capture and timing, one SYCL library loaded per tool. The integration branch at 59c69471a7
+differs from it only in this document. Every run: rc 0, no kernel faults; guard VALID on every timed run.
+
+**Exactness.** The capture with `GLIMMER_BEST=1` passes the check: 40 exact rows, every hook counter as
+expected. The library with the K cuts off is refused (`capture does not match section 13`), and so are
+five edited counter logs, each naming its hook. B50 Mistral counts to 10 and stops, B50 GPT-OSS gives the
+exact answer line, B70 Glimmer answers 42. The mask hook is not specific to Glimmer or to 512 rows: it
+also ran in the short controls (124 reuses on Mistral, 350 on Glimmer). The other hooks stayed at 0 there.
+
+**Bench, B70 Q4** (`-p 512 -n 128 -b 512 -ub 512 -t 4 -fa on -r 5`, one load per run, order base, no hint,
+BEST, BEST, no hint, base; load 1.5 to 4.4, no build running). PP512 and TG128 are the llama-bench means;
+settled is the mean of repeats 3 to 5.
+
+| Arm | PP512, t/s | Settled, ms | TG128, t/s |
+|---|---|---:|---|
+| base | 1824.14, 1824.16 | 284.24 | 33.45, 33.08 |
+| BEST without the Q hint | 1887.04, 1880.19 (+3.3%) | 276.23 | 33.38, 33.10 |
+| BEST | 1892.40, 1894.16 (+3.8%) | 275.42 | 33.24, 33.19 |
+
+The Q hint adds 0.5% (0.8 ms settled, against 1.35 ms from the replay). TG does not change beyond the
+difference between two runs of one arm.
+
+**Qualification.** `qualify --windows 10` with `GLIMMER_BEST=1`, one model load:
+
+| | PP512 | TG128 |
+|---|---|---|
+| Threshold (80% of the hardware peak) | 2956.92 t/s, 173.153 ms | 32.6078 t/s |
+| Minimum of the settled windows 3 to 10 | 1914.13 t/s, 267.484 ms | 32.9278 t/s |
+| Minimum of all ten windows | 1259.92 t/s (window 1) | 32.7354 t/s |
+| Share of the hardware peak, settled minimum | 51.8% | 80.8% |
+
+Logits hashes are equal in all ten windows. **TG meets the 80% target in every window. PP does not: it is
+94.331 ms over.** Window 1 carries first-use work (406 ms) and is reported, not dropped. The hooks remain
+a diagnostic overlay; no production dispatch uses them.
+
+**Shape change (2jim), merged before this build.** Production code. When the graph changes between prompt
+and decode, the compute buffer now reuses its per-tensor extras. Reset plus set-up falls from 17.6 to 4.5
+ms (prompt after decode) and from 17.5 to 4.8 ms (decode after prompt), medians of 7, logits hash
+unchanged. A plain PP512 bench does not alternate, so it does not show this. Logs: `llama.cpp-2jim-logs`.
 
 **Q8 converter (hz8c), merged before this build.** Four-lane-wide Q8 SoA to FP16 converter in
 production dispatch. Device test 74 checks, 0 failed, on B70 and B50; isolated B70 2306.1 to 758.1
