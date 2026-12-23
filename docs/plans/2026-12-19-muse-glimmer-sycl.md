@@ -2882,6 +2882,11 @@ last measurement of a normal build before this section is §34 (1197.70 PP512, 4
    `-fp-model=precise`, and are reached from the ordinary graph walk. No separate library, no `GLIMMER_*` variable,
    no include from `tools/`. The files under `tools/sycl-kernel-bench/kernels/glimmer-pp/` stay the measurement
    harness.
+   *Amended 2026-12-23:* the unit is a separate shared library, `ggml-sycl-prompt`. In an AOT build
+   `grf_size<256>` does not reach an ESIMD kernel, so these kernels need the device link option
+   `-ze-opt-enable-auto-large-GRF-mode`. On the main link that option also changed 718 of the 2741 other G31 kernels,
+   69 of them with more scratch (one from 8704 to 131072 bytes per thread). A link of its own keeps it to the prompt
+   kernels.
 2. *Gate.* Dispatch checks the G31 architecture (`ggml_sycl_q4_g31`), deterministic oneDNN, the shapes, the layout and
    the buffers. It does not check the driver version or the device name. The cut map only reproduces the order in which
    oneDNN adds partial sums; with another order the product is still correct and only its rounding differs. A device
