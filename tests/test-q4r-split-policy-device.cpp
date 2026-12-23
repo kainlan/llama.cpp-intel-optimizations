@@ -30,12 +30,15 @@ static constexpr int rows   = 4;
 static constexpr int passes = 3;
 
 // One split: a one-row MUL_MAT (decode evidence), MUL+ADD on the shared-gate cancellation lanes, a callback cut, then
-// RMS_NORM+MUL on the reduction-order lanes. Five computed nodes: one run worth a graph.
+// RMS_NORM+MUL on the reduction-order lanes. A chain of plain ADDs, which nothing fuses, then brings the split to the
+// backend's graph minimum (GGML_SYCL_GRAPH_MIN_NODES, 10): a smaller split runs directly and never reaches a slot.
+static constexpr int split_nodes = 12;
+
 struct split_graph {
     ggml_context *        ctx    = nullptr;
     ggml_backend_buffer_t buffer = nullptr;
     ggml_cgraph *         graph  = nullptr;
-    ggml_tensor *         out[3] = {};
+    ggml_tensor *         out[4] = {};
 
     bool build(ggml_backend_t backend) {
         ctx = ggml_init({ 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
@@ -53,6 +56,10 @@ struct split_graph {
         auto * scaled = ggml_mul(ctx, shared, gate);
         out[1]        = ggml_add(ctx, routed, scaled);
         out[2]        = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), ones);
+        out[3]        = ggml_add(ctx, ones, ones);
+        for (int i = 6; i < split_nodes; ++i) {
+            out[3] = ggml_add(ctx, out[3], ones);
+        }
         ggml_set_name(scaled, "ffn_shexp_gated-0");
         ggml_set_name(out[1], "l_last-0");  // the callback cuts after it, between two fusion pairs
         graph = ggml_new_graph(ctx);
@@ -61,7 +68,7 @@ struct split_graph {
             ggml_build_forward_expand(graph, t);
         }
         buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
-        if (!buffer || ggml_graph_n_nodes(graph) != 5) {
+        if (!buffer || ggml_graph_n_nodes(graph) != split_nodes) {
             return false;
         }
         std::vector<float> a(16 * width), b(16), s(width), r(width), xs(width * rows, 0.f), o(width * rows, 1.f);

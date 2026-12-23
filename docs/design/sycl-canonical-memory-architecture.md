@@ -729,7 +729,7 @@ Consequences, in order of how they present:
   once, and there is no path by which it later succeeds.
 - Whether the hold is permanent depends on which bypass fired. Paths whose
   predicate is a stable property of the graph shape (non-FA attention decode
-  capture disabled, `n_nodes < MIN_GRAPH_NODES`, no `ext_oneapi_limited_graph`
+  capture disabled, `n_nodes < ggml_sycl_graph_min_nodes()`, no `ext_oneapi_limited_graph`
   aspect, MoE segmented-replay disabled) re-fire on every decode and hold until
   context teardown. Paths that alternate with a normal decode (prompt-phase
   bypasses) self-heal on the next decode that reaches the normal exit.

@@ -16,7 +16,8 @@
 //     state machine then names the plain action: WARMUP or DIRECT -> FUSED, RECORD or REPLAY -> PER_NODE.
 //   - The plain run keyed exactly the profitable decode splits of its decode steps: its counters show no unprofitable
 //     key (so keyed splits were profitable) and 41 keyed calls in each decode step, and every capture step must find
-//     that many profitable decode splits. Prompt steps are never changed (PASS).
+//     that many profitable decode splits. A split under the backend's graph minimum never reaches a slot, so the
+//     backend reports it as not profitable. Prompt steps are never changed (PASS).
 //
 // Every inconsistency latches a failure that names its cause. The plain profile below is an oracle: decisions never
 // read it, and each step's counters must match it.

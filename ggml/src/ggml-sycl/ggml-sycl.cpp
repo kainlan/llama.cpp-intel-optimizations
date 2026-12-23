@@ -124378,6 +124378,17 @@ static ggml_sycl::graph_segment_cache::key graph_prologue_memo_slot_key(ggml_bac
     return full;
 }
 
+// Smallest graph the backend records at all: a smaller one runs directly, before any keyed slot sees it.
+// GGML_SYCL_GRAPH_MIN_NODES overrides it, so the threshold can be swept against the eligible split sizes (13, 11 and
+// 16 nodes dominate) without a rebuild (llama.cpp-dkw0, defect #4).
+static int ggml_sycl_graph_min_nodes() {
+    static const int n = [] {
+        const char * env = std::getenv("GGML_SYCL_GRAPH_MIN_NODES");
+        return (env && std::atoi(env) > 0) ? std::atoi(env) : 10;
+    }();
+    return n;
+}
+
 // Smallest segment worth a graph, counted in nodes that dispatch work. GGML_SYCL_SEG_MIN_NODES overrides it for
 // the profitability re-measure (llama.cpp-7pm2).
 static int moe_graph_keyed_min_segment_nodes() {
@@ -134491,7 +134502,9 @@ static void q4r_split_enter(ggml_backend_sycl_context * ctx, ggml_cgraph * cgrap
     // The plain run classified, keyed and planned the whole split, with its own previous phase.
     plan.decode = ggml_sycl::graph_phase_is_decode(full.nodes, full.n_nodes, g_q4r_split_previous_decode);
     g_q4r_split_previous_decode = plan.decode;
-    plan.profitable             = plan.decode && moe_graph_keyed_plan_profitable(&full);
+    // A split under the graph minimum never reached a slot in the plain run, whatever its runs are worth.
+    plan.profitable =
+        plan.decode && full.n_nodes >= ggml_sycl_graph_min_nodes() && moe_graph_keyed_plan_profitable(&full);
     if (plan.profitable) {
         plan.key = moe_segment_slot_key(ctx, &full, ggml_sycl_graph_signature(&full), true);
     }
@@ -136327,20 +136340,9 @@ normal_dispatch:
 
         // Layout finalization decides coalesced usage before graph recording.
         // Minimum nodes to benefit from graph batching - skip tiny graphs
-        //
-        // llama.cpp-dkw0 (defect #4 bisect lever): env-overridable so the team
-        // can sweep the threshold {12, 14, 17, 99, ...} against the eligible
-        // split-size distribution (13/11/16-node splits dominate) without a
-        // recompile per value, to localize which split size's RECORD-MODE
-        // execution (as opposed to eager compute_impl dispatch) produces
-        // garbage. Default unchanged at 10.
-        static const int MIN_GRAPH_NODES = [] {
-            const char * env = std::getenv("GGML_SYCL_GRAPH_MIN_NODES");
-            return (env && std::atoi(env) > 0) ? std::atoi(env) : 10;
-        }();
-        if (cgraph->n_nodes < MIN_GRAPH_NODES) {
+        if (cgraph->n_nodes < ggml_sycl_graph_min_nodes()) {
             GGML_SYCL_DEBUG("[SYCL-GRAPH] skipping - graph too small (%d < %d nodes)\n", cgraph->n_nodes,
-                            MIN_GRAPH_NODES);
+                            ggml_sycl_graph_min_nodes());
             compute_impl_unlocked();
             record_completion(false);
             return GGML_STATUS_SUCCESS;
